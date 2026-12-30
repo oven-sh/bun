@@ -63,6 +63,8 @@ RARE void provoke_pressure(void) {
   if (STRESSING) stress.credit -= 50000;
   give_back(0), begin_pressure(0, collections % 2);
 }
+// See suspicion.h.
+RARE B suspects_build_while_it_fits(MemoryLevel, i64 coming);
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   if (is_feigned(8, true)) return provoke_pressure();
@@ -72,7 +74,7 @@ RARE void check_memory(i64 coming) {
   least_own = i64_min(least_own, level.own), Natives::Memory::noteComing(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
-  has_little_memory = level.reserve && level.left < 256 << 20;
+  Natives::Memory::isLittleLeft = has_little_memory = level.reserve && level.left < 256 << 20;
   if (level.reserve) fit_outside_to(level.own + level.left);
   if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
   if (level.reserve) review_growth(level);
@@ -82,6 +84,7 @@ RARE void check_memory(i64 coming) {
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
   }
+  if (level.reserve && suspects_build_while_it_fits(level, coming)) begin_pressure(coming, true);
   plan_credit(level, coming);
 }
 // For code that takes memory elsewhere, and cannot collect meanwhile.
@@ -179,7 +182,8 @@ RARE B suspects_build(B has_looked) {
   NO_ROOT LastResort look;
   auto level = Natives::Memory::measure(0);
   i64 left = level.left - pressing_bytes;
-  if (!look.is_due(level, left) || has_looked || !doubt_build()) return pressing_bytes = 0, false;
+  // What would not fit whatever is freed may well stay untouched, and come again and again.
+  if (!look.is_due(level, left) || has_looked || !((left + level.own >= 0 && suspect_build()) || doubt_build())) return pressing_bytes = 0, false;
   return look.put_off(left), true;
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
@@ -192,7 +196,7 @@ static void consider_parking(auto&& ids, u64 least, auto park) {
   hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
   if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};
   for (u32 id : ids)
-    if (u64 form = hosts[id].has_object() ? hosts.form_of(hosts[id].object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
+    if (u64 form = hosts.slots[id].has_object() ? hosts.form_of(hosts.slots[id].object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
   // The identity of a weak key matters.
   JSC::MarkedArgumentBuffer keys;
   if (count < least || each_weak_key([&](JSC::JSCell* key) { if (key->type() == JSC::Uint8ArrayType) keys.append(key); }) > MAX_WEAK_KEYS || keys.hasOverflowed()) return;
@@ -319,4 +323,4 @@ static f64 sys_lull(void) {
   return until_end_of_refills(until_end_of_spell(until_ebb(wait)));
 }
 RARE void tell_of_descriptors(void);
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, tell_of_descriptors, []() -> size_t { return is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0; }, make_room_for_threads, have_chunks_piled_up, release_chunks };
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [](size_t size) -> bool { InHeap in_heap; return has_room_for_copy(size, false); }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, tell_of_descriptors, []() -> size_t { return is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0; }, make_room_for_threads, have_chunks_piled_up, release_chunks };

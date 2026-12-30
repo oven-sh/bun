@@ -24,8 +24,8 @@ OUTLINE Replaced find_replaced(P start, Key key) {
 }
 // As "readerOf" in src/parts/lower.ts.
 enum ReaderKind { OF_PROGRAM, FOR_NATIVE, OF_BUNS_MODULES };
-// As "useByBuiltins".
-enum { IS_OF_PROTOCOL = 1, IS_UNSEEN_BY_BUILTINS = 2, HAS_PRIVATE_NAME = 4 };
+// As "useByBuiltins" and "isAddedName".
+enum { IS_OF_PROTOCOL = 1, IS_UNSEEN_BY_BUILTINS = 2, HAS_PRIVATE_NAME = 4, IS_ADDED_NAME = 8 };
 static B wants_original(u32 kind, u32 use) { return kind == FOR_NATIVE || (kind == OF_BUNS_MODULES && use & HAS_PRIVATE_NAME); }
 static ReaderKind reader_at(u32 pc) {
   auto borders = library_borders();
@@ -43,6 +43,17 @@ OUTLINE Reader find_reader(void) {
   return { OF_PROGRAM, false, true };
 }
 static B dyn_is_for_library(void) { return find_reader().kind == FOR_NATIVE; }
+// "from" has the value for the member of "holder", at that position.
+static V read_for_site(P start, Key key, P holder, P from, u32 n, V receiver, Site* site) {
+  if (PROPERTIES(shape_of(from))[n].flags & ACCESSOR) return call_getter(SLOT(body_of(from), n), receiver);
+  if (site && is_cacheable(start, key)) {
+    watch_up_to(start, holder), watch(own_body(from));
+    // As for a memo.
+    if (Address place = body_of(from)->slots + 8 * n; place < UPPER && !may_be_spelled(body_of(start)))
+      answer_site_with(site, { body_of(start)->shape, body_of(start)->proto, 0, (u32)place, key });
+  }
+  return SLOT(body_of(from), n);
+}
 // Or a hole, to read it like any other.
 OUTLINE V get_replaced(P start, Key key, V receiver, Site* site) {
   auto [holder, original, use] = find_replaced(start, key);
@@ -52,15 +63,40 @@ OUTLINE V get_replaced(P start, Key key, V receiver, Site* site) {
   B is_internal = site && is_builtin && use & IS_UNSEEN_BY_BUILTINS;
   P from = is_internal || (wants_original(kind, use) && (is_direct || use & IS_OF_PROTOCOL)) ? original : holder;
   i64 n = find_own(from, key);
-  if (n < 0) return HOLE;
-  if (PROPERTIES(shape_of(from))[n].flags & ACCESSOR) return call_getter(SLOT(body_of(from), n), receiver);
-  if (site && (is_direct || is_internal) && is_cacheable(start, key)) {
-    watch_up_to(start, holder), watch(own_body(from));
-    // As for a memo.
-    if (Address place = body_of(from)->slots + 8 * (u32)n; place < UPPER && !may_be_spelled(body_of(start)))
-      answer_site_with(site, { body_of(start)->shape, body_of(start)->proto, 0, (u32)place, key });
+  return n < 0 ? HOLE : read_for_site(start, key, holder, from, n, receiver, is_direct || is_internal ? site : 0);
+}
+
+// Names that the program has added to Object.prototype. Most native code inherits none of those, neither in its options nor in its own records.
+// So the files of the library that src/frames.ts lists read and store as if they were not there. No memo has these either.
+OUTLINE B is_added_name(Key key) {
+  Body* members = body_of(R_P(replaced_members));
+  i64 n = shape_find(SHAPE(members), key);
+  if (n < 0) return false;
+  P list = V_P(SLOT(members, n));
+  for (u32 at = 0; at < LEN(list); at += 3) if (V_i64(ELEMENT(list, at + 2)) & IS_ADDED_NAME) return true;
+  return false;
+}
+OUTLINE B ignores_added_names(void) {
+  u32 place = 0, flags = 0;
+  B is_by_module = false;
+  auto visit = [&](u32 pc, u64) {
+    if (place || !is_in_part(pc)) return;
+    if (reader_at(pc) == OF_BUNS_MODULES) is_by_module = true;
+    else place = pc;
+  };
+  for (u64 depth : { 1, 8 }) if (!place && !is_prebuilding && (depth == 1 || is_by_module)) each_call(depth, visit, [&](const Evaluation&) { place = place ?: IN_TEXT; });
+  if (place && place != IN_TEXT && reader_at(place) == FOR_NATIVE) each_frame(place, [&](const Frame& f) { flags = f.flags; });
+  // Bun's JavaScript does inherit, unless the top level of a module has called it.
+  return flags & IGNORES_ADDED_NAMES && !(is_by_module && flags & OF_SYSTEM);
+}
+OUTLINE V get_added(P start, Key key, u32 n, V receiver, Site* site) {
+  P holder = R_P(REALM->object);
+  if (auto [kind, is_direct, is_builtin] = find_reader(); kind != OF_PROGRAM || is_builtin) {
+    if (receiver != P_V(holder) && ignores_added_names()) return 0;
+    // Files that differ in this share their sites.
+    site = 0;
   }
-  return SLOT(body_of(from), n);
+  return read_for_site(start, key, holder, holder, n, receiver, site);
 }
 OUTLINE void fill_replaced_cell(BuiltinCell* cell, P holder) {
   Replaced replaced = find_replaced(holder, cell->key);

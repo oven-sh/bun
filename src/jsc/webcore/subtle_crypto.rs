@@ -99,7 +99,9 @@ use bun_webcrypto::{
     Verification,
 };
 
+pub use self::convert::usage_names;
 use self::convert::{Buffer, Convert as _, Member, Refusal, array_buffer, object};
+pub use self::json_web_key::stringify as stringify_jwk;
 pub use self::key::CryptoKey;
 use self::normalize::Identifier;
 use self::settle::{Fallible, Outcome, Output, Work};
@@ -543,10 +545,8 @@ fn wrap_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let bytes = match key.export(format)? {
         Exported::Bytes(bytes) => bytes,
         // RFC 3394 wraps blocks of 8 bytes.
-        Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => {
-            json_web_key::stringify(cx, &jwk, 8)?
-        }
-        Exported::Jwk(jwk) => json_web_key::stringify(cx, &jwk, 1)?,
+        Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => json_web_key::stringify(&jwk, 8)?,
+        Exported::Jwk(jwk) => json_web_key::stringify(&jwk, 1)?,
     };
     let Some(params) = params else {
         let wrapped = webcrypto::key_wrap(&wrapping_key, Direction::Encrypt, &bytes)?;

@@ -123,8 +123,14 @@ OUTLINE V sort_by_function(SIX) {
   NEED(has_room_to_sort(self));
   TAIL within_frame<SORT_FRAME, sorted_in_place>(f, 0, self, a, 0, 0);
 }
+static i64 dyn_direction(V compare) { return is_of_part(compare) ? INFO(compare)->kind()->direction : 0; }
 SHORTCUT(to_sorted) {
-  NEED(is_regular(self) && LEN(self) && can_call(a) && is_dense_for_sorting(self) && !(is_of_part(a) && INFO(a)->kind()->direction && LEN(self) > 128));
+  NEED(is_regular(self) && LEN(self) && can_call(a) && is_dense_for_sorting(self));
   NEED(has_room_to_sort(self));
+  if (LEN(self) > 128 && dyn_direction(a)) {
+    V list = list_of(LEN(self), DATA(self));
+    if (sort_by_difference(V_P(list), dyn_direction(a), FORM_OF_VALUES)) return list;
+    discard_list(list);
+  }
   TAIL within_frame<TO_SORTED_FRAME, sorted_anew>(f, 0, self, a, 0, 0);
 }

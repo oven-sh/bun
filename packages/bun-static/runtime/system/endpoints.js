@@ -509,6 +509,7 @@ for (const [result, lengths] of [
   for (const [name, length] of Object.entries(lengths))
     TCPSocket.prototype[name] = Object.defineProperties(() => result, { length: { value: length }, name: { value: name } });
 $likeNativeClass(TCPSocket, "writeQueueSize");
+$prelude.addUnexported("TCPSocket", TCPSocket.prototype);
 
 function reload(config, options) {
   const handlers = handlersOf($isObject(options) && options.socket);
@@ -592,6 +593,7 @@ class Listener {
   }
 }
 $likeNativeClass(Listener);
+$prelude.addUnexported("Listener", Listener.prototype);
 
 $provide("Bun.listen", function listen(options) {
   const config = configOf(options, true);

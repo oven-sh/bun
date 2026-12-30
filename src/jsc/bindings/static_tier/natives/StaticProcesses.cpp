@@ -45,6 +45,7 @@ int Bun__StaticTier__spawn(SpawnRequest*);
 size_t Bun__StaticTier__which(const char* path, const char* cwd, const char* name, char* out);
 const char* Bun__StaticTier__option(size_t);
 uint64_t Bun__Os__getFreeMemory();
+extern std::atomic<int> Bun__Process__directoryChanges;
 void Bun__willSendSignalToSelf(int);
 bool CrashHandler__isCrashSignal(int);
 void bun_restore_stdio();
@@ -162,8 +163,9 @@ static int changeDirectory(std::string path)
 {
     if (Argument call[] = { { 0, "chdir"_s, {} }, { 0, "."_s, {} }, {} }; Loop::readsMayWait())
         Loop::finishReadsBefore(call);
-    return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, 0);
+    return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, Bun__Process__directoryChanges++, 0);
 }
+static int directoryChanges() { return Bun__Process__directoryChanges; }
 static int swapUmask(int mask) { return umask(mask); }
 static int swapPriority(int pid, bool changes, int priority)
 {
@@ -369,7 +371,9 @@ static int64_t writeStream(int fd, int kind, Bytes bytes, size_t from)
 
 // What each FileSink has yet to write, by its descriptor. It is here because the process can exit without running any more of the program.
 struct Kept {
-    int kind;
+    int fd, kind;
+    // Several may lead to the same file, so they are written in the order of their first writes in this turn.
+    uint64_t place;
     Vector<uint8_t> bytes;
 };
 extern "C" void Bun__atexit(void (*)(void));
@@ -378,10 +382,11 @@ static void writeKept()
 {
     if (gettid() != getpid())
         return;
-    for (int fd = 0; auto& kept : std::exchange(*keptIfAny, {})) {
+    auto all = std::exchange(*keptIfAny, {});
+    std::ranges::sort(all, {}, &Kept::place);
+    for (auto& kept : all) {
         if (!kept.bytes.isEmpty())
-            writeStream(fd, kept.kind, kept.bytes.mutableSpan(), 0);
-        fd++;
+            writeStream(kept.fd, kept.kind, kept.bytes.mutableSpan(), 0);
     }
 }
 static Kept& keptFor(unsigned fd)
@@ -396,7 +401,7 @@ static Kept& keptFor(unsigned fd)
     return (*keptIfAny)[fd];
 }
 // Returns the number of bytes, or 0 if there would be no less than the limit in all.
-static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit)
+static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit, bool isFirstOfTurn)
 {
     std::string encoded;
     std::span<const char> bytes = byteCast<char>(data.bytes);
@@ -407,6 +412,10 @@ static size_t streamKeep(int fd, int kind, const Argument& data, size_t limit)
     auto& kept = keptFor(fd);
     if (kept.bytes.size() + bytes.size() >= limit)
         return 0;
+    static uint64_t places;
+    if (isFirstOfTurn)
+        kept.place = ++places;
+    kept.fd = fd;
     kept.kind = kind;
     kept.bytes.append(byteCast<uint8_t>(bytes));
     return bytes.size();
@@ -569,7 +578,7 @@ static void noteHandling(bool isHandling) { Bun__setIsHandlingUncaughtException(
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(expectPreloads), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
+    static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(expectPreloads), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory), STATIC_NATIVE(directoryChanges),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
         STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(hasHadSignal), STATIC_NATIVE(listenToSignal),
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),

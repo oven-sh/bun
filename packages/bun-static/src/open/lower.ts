@@ -187,8 +187,8 @@ export class OpenLowering extends Lowering {
   /** Programs count on JavaScriptCore to keep the parameters of a function that waits. See "Idle parameters" in DESIGN.md. */
   protected override keptRegisters() {
     const { fn } = this;
-    if (this.suspensions.length < 2 || !fn.parent || !this.seesDeaths) return [];
-    if (!fn.node.async && !(fn.node.seemsToWait ??= seemsToWait(fn.node))) return [];
+    if (this.suspensions.length < 2 || !fn.parent || !(this.seesDeaths || this.mayUpload)) return [];
+    if (!fn.node.async && !this.mayUpload && !(fn.node.seemsToWait ??= seemsToWait(fn.node))) return [];
     const parameters: Node[] = fn.node.params.flatMap(boundNames).slice(0, 64);
     const kept = [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
       this.initialized.has(v) && !this.isGlobal(v) ? this.reg(v.record ?? v) : [],
@@ -196,6 +196,9 @@ export class OpenLowering extends Lowering {
     // A transpiled async function has its parameters in the function around its generator.
     const hasOuter = fn.free.values().some(v => v.kind === "param" && v.fn === fn.parent && !this.isGlobal(v));
     return hasOuter ? [...kept, this.self] : kept;
+  }
+  protected get mayUpload(): boolean {
+    return false;
   }
   protected get seesDeaths(): boolean {
     return !this.fn.prelude && !!this.snapshot.realm.__mentions?.weak;
@@ -227,7 +230,7 @@ export class OpenLowering extends Lowering {
           );
       });
       return void this.if(
-        this.emit("has", [this.receiver, this.const(HIDDEN + BRANDS[expected.name])], "own"),
+        this.emit("has", [this.receiver, this.slot(HIDDEN + BRANDS[expected.name])], "own"),
         undefined,
         otherwise,
       );
@@ -299,9 +302,9 @@ export class OpenLowering extends Lowering {
       this.end("ret", [this.helperWith("forward", [this.const(native), this.receiver], this.given)]);
       return this.const(undefined);
     }
-    if (name === "load") return this.emit("get", [this.expr(nodes[0]), this.const(HIDDEN + nodes[1].value)]);
+    if (name === "load") return this.emit("get", [this.expr(nodes[0]), this.slot(HIDDEN + nodes[1].value)]);
     if (name === "store" && nodes[1].value === "value")
-      return this.emit("set", [this.expr(nodes[0]), this.const(HIDDEN + "value"), this.expr(nodes[2])], "define");
+      return this.emit("set", [this.expr(nodes[0]), this.slot(HIDDEN + "value"), this.expr(nodes[2])], "define");
     if (name === "prototypeOf") return this.native("dyn_prototype", this.expr(nodes[0]));
     if (name === "isRegular") return this.emit(name, [this.expr(nodes[0])], nodes[1]?.value ?? "elements");
     if (name === "isUntouched") return this.emit("isRegular", [this.expr(nodes[0])], "everything");
@@ -835,7 +838,7 @@ export class OpenLowering extends Lowering {
     const start = () => (object ??= this.emit("object", values, { keys, open: true, room: n.properties.length }));
     if (home?.refs.length) this.initialize(home, start());
     for (const p of n.properties) {
-      const name = p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined;
+      const name = this.constantKey(p);
       if (p.type === "SpreadElement") this.copy(start(), this.expr(p.argument));
       else if (p.kind !== "init") this.#member(start(), p, this.#propertyKey(p), 0);
       else if (name === "__proto__" && !p.shorthand && !p.method)

@@ -38,7 +38,7 @@ const WORDS = [
 ].filter(
   word =>
     isName(word) &&
-    !/^__(build|slot|(module|later|outside|annotations|evalIn|undeclared|dflt|stored|thisModule)$)/.test(word),
+    !/^__(build|(module|later|outside|annotations|evalIn|undeclared|dflt|stored|thisModule)$)/.test(word),
 );
 const GLOBALS =
   "undefined NaN Infinity Object Array Symbol Promise Error TypeError ReferenceError Function Reflect Math JSON String Number RegExp Map globalThis global self window require module exports process console Bun Buffer Worker URL args __dirname __filename require_x init_x exports_x import_x x_default constructor prototype toString valueOf hasOwnProperty name length then";
@@ -107,8 +107,7 @@ export const magicString = (r: Random) =>
     .times(1, 3, () =>
       r.choose([3, () => sample(r, r.pick(PATTERNS))], [2, () => r.pick(STRINGS)], [1.5, () => r.pick(CODE)]),
     )
-    .join(r.pick(["", " ", "\n"]))
-    .replaceAll("__slot_", "");
+    .join(r.pick(["", " ", "\n"]));
 /** An expression for a string. */
 export function magicText(r: Random) {
   const text = magicString(r);

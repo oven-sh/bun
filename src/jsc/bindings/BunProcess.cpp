@@ -1062,6 +1062,13 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTimeBigInt, (JSC::JSGlobalObject * gl
     return JSC::JSValue::encode(JSValue(JSC::JSBigInt::createFrom(globalObject, Bun__readHRTime(globalObject->bunVM()))));
 }
 
+#if OS(LINUX)
+// For runtime/system/files.js of the static tier.
+extern "C" {
+std::atomic<int> Bun__Process__directoryChanges;
+}
+#endif
+
 JSC_DEFINE_HOST_FUNCTION(Process_functionChdir, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -1081,6 +1088,9 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionChdir, (JSC::JSGlobalObject * globalObj
     // Node clears its cwd cache on chdir (does_own_process_state.js) and lets
     // the next process.cwd() re-query the OS - do not re-populate it here.
     processObject->clearCachedCwd();
+#if OS(LINUX)
+    Bun__Process__directoryChanges++;
+#endif
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(result));
 }
 

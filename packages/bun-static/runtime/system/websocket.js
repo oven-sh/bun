@@ -10,7 +10,7 @@ const [CONNECTING, OPEN, CLOSING, CLOSED] = [0, 1, 2, 3];
 const [MORE, TEXT, BINARY, CLOSE, PING, PONG] = [0, 1, 2, 8, 9, 10];
 const [COMPRESSED, FRAGMENT] = [64, -1];
 const [MAX_CONTROL, MAX_MESSAGE, MAX_PONGS] = [125, 128 * 2 ** 20, 16 * 2 ** 20];
-const [CLOSING_TIME, MAX_QUOTED] = [30e3, 1024];
+const [CLOSING_TIME, MAX_QUOTED, MAX_UNCHECKED] = [30e3, 1024, 2 ** 20];
 const NOTHING = Buffer.alloc(0);
 const crypto = require("node:crypto");
 const isCloseCode = n => (n >= 1000 && n <= 1003) || (n >= 1007 && n <= 1014) || (n >= 3000 && n <= 4999);
@@ -79,6 +79,7 @@ class Compression {
       pieces.push($sys.copyOfBytes(room, 0, room.length - result[0]));
       if ((size += room.length - result[0]) > MAX_MESSAGE) return null;
       if (result[0]) return Buffer.concat(pieces);
+      if (size > MAX_UNCHECKED && $prelude.isHeapNearlyFull()) throw new RangeError("Out of memory");
     }
   }
   close() {
@@ -238,6 +239,15 @@ class WebSocket extends EventTarget {
     );
     this.#finish(1006, "", Object.assign(error, code && { code }, detail !== undefined && { detail: `${detail}` }));
   }
+  #recover(error) {
+    if (!(error instanceof RangeError && error.message === "Out of memory")) throw error;
+    this.#failForMemory();
+  }
+  /** No message may follow one that is lost. */
+  #failForMemory() {
+    [this.#input, this.#message] = [[]];
+    this.#fail("Failed to allocate memory");
+  }
   #sendClose(code, reason) {
     if (this.#hasSentClose) return;
     [this.#state, this.#hasSentClose] = [CLOSING, true];
@@ -251,6 +261,8 @@ class WebSocket extends EventTarget {
 
   #take(bytes) {
     if (this.#farewell) return;
+    // The next piece could not fail without ending the process.
+    if (this.#missing > MAX_UNCHECKED && $prelude.isHeapNearlyFull()) return this.#failForMemory();
     (this.#input.push(bytes), joinShort(this.#input));
     // The rest waits in the kernel until these frames have had their turns.
     if (this.#isReading) this.#connection.pause();
@@ -265,7 +277,7 @@ class WebSocket extends EventTarget {
     this.#hasRead = true;
     this.#isReading = true;
     try {
-      while (this.#connection && (this.#missing = this.#readFrame() ?? 0) <= 0)
+      while (this.#connection && (this.#missing = this.#readOrFail() ?? 0) <= 0)
         if (this.#missing !== FRAGMENT && (this.#input.length || this.#atEnd)) $prelude.runJobs();
     } finally {
       this.#isReading = false;
@@ -273,6 +285,13 @@ class WebSocket extends EventTarget {
     this.#sendPongs();
     if (this.#atEnd) this.#atEnd();
     else if (this.#state !== OPEN || !this.#isPaused) this.#connection?.resume();
+  }
+  #readOrFail() {
+    try {
+      return this.#readFrame();
+    } catch (error) {
+      this.#recover(error);
+    }
   }
   /** Returns how many bytes it lacks, if any, or FRAGMENT if the message goes on. */
   #readFrame() {
@@ -372,7 +391,11 @@ class WebSocket extends EventTarget {
         `The data size must not be greater than ${MAX_CONTROL} bytes. Received ${sizeOf(payload)} bytes.`,
       );
     if (this.#atEnd && opcode < CLOSE) this.#neverSent += sizeOf(payload);
-    this.#write(opcode, payload);
+    try {
+      this.#write(opcode, payload);
+    } catch (error) {
+      this.#recover(error);
+    }
   }
   #write(opcode, payload) {
     if (this.#atEnd || !this.#connection) return;

@@ -23,7 +23,7 @@ struct Lent {
 
 #ifndef HAS_STATIC_TIER
 
-extern "C" double Bun__StaticServer__callBack(const Lent*, size_t) { return NAN; }
+extern "C" double Bun__StaticServer__callBack(const Lent*, size_t, bool) { return NAN; }
 extern "C" void Bun__StaticServer__give(void*, const Lent*) {}
 extern "C" void Bun__StaticServer__handOver(char*, char*, size_t, size_t) {}
 extern "C" bool Bun__StaticTier__lodge(void*, int) { return false; }
@@ -59,9 +59,11 @@ static Value borrow(const Lent& lent)
 
 extern "C" void Bun__StaticServer__handOver(char* to, char* from, size_t count, size_t all) { Memory::runtime->handOver(to, from, count, all); }
 
-extern "C" double Bun__StaticServer__callBack(const Lent* lent, size_t count)
+extern "C" double Bun__StaticServer__callBack(const Lent* lent, size_t count, bool mayRefuse)
 {
-    Vector<String> decoded;
+    bool isRefused = false;
+    // A long message may leave no memory for a list.
+    Vector<String, 1> decoded;
     Vector<Argument, maxArguments> views(count, [&](size_t n) -> Argument {
         auto [kind, number, data, length] = lent[n];
         std::span bytes(static_cast<uint8_t*>(const_cast<void*>(data)), length);
@@ -74,10 +76,14 @@ extern "C" double Bun__StaticServer__callBack(const Lent* lent, size_t count)
             return { 0, narrow, {} };
         // "decode" goes through a Vector, which cannot have 2 GB.
         auto text = kind == Lent::Utf8 ? Zig::convertUTF8ToString(bytes) : String();
+        if (text.isNull() && mayRefuse) {
+            isRefused = true;
+            return {};
+        }
         decoded.append(text.isNull() ? std::get<String>(borrow(lent[n]).held) : WTF::move(text));
         return { 0, decoded.last(), {} };
     });
-    return callBack({}, views.span());
+    return isRefused ? noRoom : callBack({}, views.span(), mayRefuse);
 }
 
 extern "C" void Bun__StaticServer__give(List* results, const Lent* lent) { results->push_back(borrow(*lent)); }

@@ -30,6 +30,8 @@ const Tag = {
   BYTES: 42,
   /** Only static_tier/borrowers.h writes this. */
   BORROWER: 43,
+  /** Only static_tier/records.h writes this. */
+  BARE: 44,
 };
 const Gift = {
   LIST: 0,
@@ -123,7 +125,8 @@ const Op = {
   PAIR: 88,
   /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. With a third value, it is for settleImports. */
   IMPORTED: 89,
-  /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has. */
+  /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has.
+   * With a key behind them, they only concern that member. */
   FREEZE_BUILTIN: 90,
   /** Whether core-js has made a function pass for a built-in. */
   IS_POLYFILL: 91,
@@ -134,8 +137,16 @@ const Op = {
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
 /** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it,
- * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth. */
-const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32, IS_UNSEEN_BY_LIBRARY: 64 };
+ * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth.
+ * With the last, AOT has locked the member, so only its attributes have changed. */
+const Change = {
+  IS_ORIGINAL: 4,
+  IS_REPEATED: 8,
+  IS_ALIAS: 16,
+  IS_UNSEEN: 32,
+  IS_UNSEEN_BY_LIBRARY: 64,
+  IS_LOCKED: 128,
+};
 /** What the program has put into its version of an object of Op.PAIR. The last is another function of the system library. */
 const Member = { CHANGED: 0, ORIGINAL: 1, OF_LIBRARY: 2 };
 /** What static code has made of it. After the last, each tier has its own value again. */

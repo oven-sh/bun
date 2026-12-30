@@ -68,8 +68,16 @@ class Peer {
   }
   send(data, opcode, isFinal, compresses) {
     if (this.frames.hasSentClose) return;
-    this.frames.write(payloadOf(data, opcode), opcode, isFinal, compresses);
-    if (!this.isCorked || !((this.corkedSize += data.length + 2) < MAX_CORKED) || this.bufferedAmount) this.flush();
+    const payload = payloadOf(data, opcode);
+    // No other message can follow one that has been sent in part, or that only the compressor knows.
+    let hasBegun = compresses;
+    try {
+      (this.frames.write(payload, opcode, isFinal, compresses), (hasBegun = true));
+      if (!this.isCorked || !((this.corkedSize += data.length + 2) < MAX_CORKED) || this.bufferedAmount) this.flush();
+    } catch (error) {
+      if (hasBegun) this.terminate();
+      throw error;
+    }
   }
   ping(data = "") {
     this.send(data, PING, true, false);
@@ -111,9 +119,16 @@ class Served extends Peer {
   onLastFrame(kind, payload, code) {
     this.tell(this.handlers.close, kind < 0 ? kind : code, payload);
   }
+  get closesAtFailure() {
+    return true;
+  }
   onDrain(errno) {
     if (errno) return this.terminate();
     ((this.#isBehind = false), this.#handle.onDrain(0));
+    if (!this.hasStopped) this.tell(this.handlers.drain);
+  }
+  /** As long as anything is left, the handler only restarts the timeout of the socket. */
+  onProgress() {
     if (!this.hasStopped) this.tell(this.handlers.drain);
   }
   onFailure() {

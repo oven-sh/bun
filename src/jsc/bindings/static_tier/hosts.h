@@ -53,7 +53,12 @@ struct Hosts final : JSC::HeapObserver {
     if (latest[0] != id) latest[1] = std::exchange(latest[0], id);
     return id;
   }
-  const Slot& operator[](u64 id) const { return slots[use(id)]; }
+  // For an id from the program.
+  u32 checked(u32 id) const {
+    if (STRESSING && id && !slots[id]) die("an id of the engine has outlived its handle");
+    return id;
+  }
+  const Slot& operator[](u64 id) const { return slots[use(checked(id))]; }
   u64 size(void) const { return slots.size(); }
   JSObject* object_of(i32 entry) const { return entry > 0 ? slots[entry].object : builtins[~entry].object; }
   // In a large index, neighbors follow each other. Otherwise each new one would miss the caches twice.

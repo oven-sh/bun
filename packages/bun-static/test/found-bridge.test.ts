@@ -180,6 +180,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
         tail: function again(n = 0) { return again(n ^ 1); },
         catches() { for (;;) try { for (;;); } catch {} },
         recurs: () => (function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); })(100),
+        executor: () => new Promise(() => (function both(n) { return n && both(n - 1) + both(n - 1); })(100)),
+        async promised() { return (function both(n) { return n && both(n - 1) + both(n - 1); })(100); },
       });`,
       "plugin.mjs": `import { runInNewContext } from "node:vm";
         export default (next, endless) => {
@@ -196,7 +198,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     const flags = ["-o", exe, "--without", mode, "--allow-code-from-disk"];
     expect(await run(bunExe(), cli, `${directory}/program/main.mjs`, ...flags)).toMatchObject({ exitCode: 0 });
     expect(await run(exe, `${directory}/plugin.mjs`)).toMatchObject({
-      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(12),
+      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(14),
       stderr: "",
       exitCode: 0,
     });

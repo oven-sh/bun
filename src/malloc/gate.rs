@@ -8,6 +8,8 @@ use crate::class::{MAX_RUN_BLOCK, SLICE};
 use crate::stats::COMMITTED;
 
 pub(crate) static KEEPER: Link<extern "C" fn(usize)> = Link::none();
+/// See `mi_set_on_failure`.
+pub(crate) static ON_FAILURE: Link<extern "C" fn(usize, u32) -> bool> = Link::none();
 /// In bytes that have ever been committed.
 static END_OF_CREDIT: AtomicUsize = AtomicUsize::new(0);
 

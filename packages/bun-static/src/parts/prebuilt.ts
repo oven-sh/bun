@@ -34,6 +34,7 @@ const PURE = [
   "bytesAreText",
   "bytesOrder",
   "bytesCopy",
+  "secretWipe",
   "digestNamed",
   "digestSize",
   "digestStart",
@@ -73,21 +74,48 @@ const REASONS: Record<string, string> = {
   loads: "loads %",
   differs: "sets %, which had another value in a run of the profile",
 };
-function report(lines: string[][], names: Map<number, string>) {
+/** The name of each step, and what it does. */
+function explained(lines: string[][], names: Map<number, string>) {
   const natives = new Map([...SYSTEM_NATIVES].map(([name, number]) => [number, name]));
   const why = (reason: string, subject: number) =>
     REASONS[reason]?.replace("%", () => names.get(subject)!) ??
     "calls " + (FUNCTIONS.has(reason) ? reason : natives.get(subject));
-  return lines.map(([, step, reason, subject]) => `${names.get(+step)} ${why(reason, +subject)}\n`).join("");
+  return lines.map(([, step, reason, subject]) => [names.get(+step)!, why(reason, +subject)]);
 }
+const report = (lines: string[][], names: Map<number, string>) =>
+  explained(lines, names)
+    .map(([step, why]) => `${step} ${why}\n`)
+    .join("");
+/** The steps by what they rely on. The largest group comes first. */
+function grouped(lines: string[][], names: Map<number, string>) {
+  const groups = Map.groupBy(explained(lines, names), ([, why]) => why);
+  const all = Array.from(groups, ([why, group]) => ({ why, steps: [...new Set(group.map(([step]) => step))] }));
+  return all.sort((a, b) => b.steps.length - a.steps.length);
+}
+const places = (count: number) => (count === 1 ? "1 place" : `${count} places`);
+
+export const assumesEncapsulation = ({
+  without = [],
+  withEncapsulation = false,
+}: {
+  without?: string[];
+  withEncapsulation?: boolean;
+}) => !without.includes("encapsulation") && (withEncapsulation || without.includes("caution"));
 
 /** The image has that size, and is at the end of the file. Returns the names of the steps that ran out of time, and warnings. */
 export async function prebuild(
   file: string,
   size: number,
   plan: Plan,
-  options: { verify?: boolean; keep?: string; without?: string[] },
+  options: {
+    verify?: boolean;
+    keep?: string;
+    without?: string[];
+    profile?: string;
+    withEncapsulation?: boolean;
+  },
 ) {
+  const isCautious = !options.without?.includes("caution");
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
     try {
@@ -111,7 +139,8 @@ export async function prebuild(
       stdin: new Blob([
         new Uint32Array([
           +!!options.verify,
-          +!options.without?.includes("caution"),
+          +isCautious,
+          +assumesEncapsulation(options),
           ...plan.unsteady,
           0,
           ...plan.declared,
@@ -150,8 +179,12 @@ export async function prebuild(
   const slow = lines(log, "left").filter(([, , reason]) => reason === "lasts");
   const risks = options.verify ? [] : lines(log.slice(log.lastIndexOf("precautions\n")), "risk");
   const names = options.keep || options.verify || slow.length || risks.length ? plan.names() : new Map();
-  const warnings = new Set(report(risks, names).split("\n").slice(0, -1));
-  if (options.keep) writeFileSync(join(options.keep, "risks.txt"), [...warnings, ""].join("\n"));
+  const groups = grouped(risks, names);
+  if (options.keep)
+    writeFileSync(
+      join(options.keep, "risks.txt"),
+      groups.map(({ why, steps }) => `${why} (${places(steps.length)}):\n  ${steps.join("\n  ")}\n`).join(""),
+    );
   if (options.keep)
     writeFileSync(join(options.keep, "left.txt"), report([...lines(log, "left"), ...lines(last, "held")], names));
   if (options.keep)
@@ -188,8 +221,11 @@ export async function prebuild(
     write(shapes, fields.heap_offset + heap.length);
     fields.built_shapes_size = shapes.length;
   });
-  const caveat =
-    `the values of the build may be wrong in ${warnings.size} places, as where ${[...warnings][0]}. ` +
-    "That comes of --without caution, and --keep lists them in risks.txt";
-  return { slow: slow.map(([, step]): string => names.get(+step)), caveats: risks.length ? [caveat] : [] };
+  const count = groups.reduce((sum, { steps }) => sum + steps.length, 0);
+  const caveat = () =>
+    `the values of the build may be wrong in ${places(count)}, as where ${groups[0].steps[0]} ${groups[0].why}. ` +
+    `That comes of ${isCautious ? "--with encapsulation" : "--without caution"}` +
+    ", and --keep lists them in risks.txt" +
+    (options.profile ? ". If you change that flag, record the profile again with the new flags" : "");
+  return { slow: slow.map(([, step]): string => names.get(+step)), caveats: count ? [caveat()] : [] };
 }

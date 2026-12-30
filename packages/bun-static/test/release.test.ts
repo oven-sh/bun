@@ -316,6 +316,74 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, `${PARTS} --check`])(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
+  "transfer(0) gives back the memory of a buffer whose views stay, %s",
+  async flag => {
+    const step =
+      "const view = new Uint8Array(4 << 20).fill(1); kept.push(view, view.subarray(n)); view.buffer.transfer(0);";
+    expect(await growth(flag, "const kept = [];", step, 100, "kept.length")).toBeLessThan(200);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
+  "transfer(0) leaves the pages to the next buffer if its views soon die, but not after Bun.gc(true), %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {
+      "main.mjs": `${STATUS}
+        const latest = [];
+        for (let n = 0; n < 200; n++) (latest[n % 4] = new Uint8Array(8 << 20).fill(1)).buffer.transfer(0);
+        const [faults, before] = [process.resourceUsage().minorPageFault, megabytes("RssAnon")];
+        Bun.gc(true);
+        console.log(faults < 100_000, before - megabytes("RssAnon") > 24, latest.length);
+        if (process.argv[9]) console.log(new WeakRef({}).deref());`,
+    });
+    await build(cwd, "main.mjs", flag);
+    expect(await run(cwd, "./main")).toBe("true true 4\n");
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN).each([PARTS, OPEN])(
+  "transfer(0) also leaves the pages to the next buffer if its views die after seconds, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {
+      "main.mjs": `const latest = [];
+        let faults;
+        for (let round = 0; round < 4; round++) {
+          faults = process.resourceUsage().minorPageFault;
+          for (let n = 0; n < 500; n++) {
+            (latest[n] = new Uint8Array(1 << 18).fill(1)).buffer.transfer(0);
+            // A program that waits in the event loop is idle, and gives them all back.
+            Bun.sleepSync(8);
+          }
+        }
+        console.log(process.resourceUsage().minorPageFault - faults, latest.length);`,
+    });
+    await build(cwd, "main.mjs", flag);
+    // A round fills 32,000 pages.
+    expect(parseInt(await run(cwd, "./main"))).toBeLessThan(10_000);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier).each([
+  [PARTS, []],
+  [OPEN, []],
+  [`${PARTS} --check`, []],
+  // Only buffers outside the heap share their first and last pages.
+  [PARTS, ["BUN_STATIC_ACT_LARGE=1"]],
+] as [string, string[]][])(
+  "transfer(0) gives back no memory that is in use, %s %j",
+  async (flags, variables) => {
+    using cwd = tempDir("bun-static-release", {});
+    const [cli, entry] = ["../cli.ts", "detached/spent.mjs"].map(path => join(import.meta.dir, path));
+    await run(cwd, "env", ...variables, bunExe(), cli, entry, "-o", "main", ...flags.split(" "));
+    expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), entry));
+  },
+  600_000,
+);
+
 test.concurrent.skipIf(!hasTier).each([PARTS, OPEN, "--sealed"])(
   "a buffer stays attached until its calls of node:fs have ended, %s",
   async flag => {

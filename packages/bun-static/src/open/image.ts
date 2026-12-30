@@ -264,7 +264,7 @@ export class OpenImage extends ShapedImage {
       this.dynamicKey(HIDDEN + "boundTarget"),
       address("stack"),
       ...["keys", "oldest", "values"].map(name => (snapshot.parts ? 0 : this.dynamicKey(HIDDEN + name))),
-      snapshot.parts ? 0 : this.shape(Object.keys(snapshot.prelude("ENTRY_STEPS")).map(key => [key, 0])),
+      snapshot.parts ? 0 : this.shape(snapshot.keysOf(snapshot.prelude("ENTRY_STEPS")).map(key => [key, 0])),
       this.array([
         ...[...snapshot.prelude("GUARDS")].flatMap(([o, keys]) =>
           this.inference.objects.has(o) ? [...keys].flatMap(key => [address(o), address(key)]) : [],

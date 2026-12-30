@@ -22,6 +22,8 @@ export type Stores = [Statement | string, effects: string][];
 const ANYONE = "(";
 /** Those that a method or a closure hands its objects to. What they may change is only a precaution. */
 const CALLBACKS = "%(";
+/** In place of effects, it has the variables whose data a built-in method may hand out. */
+const UNFOLLOWED = "!";
 /** Keys, as in prebuilt.h. The second leads from a method to the objects that have it, and the third ends the path unless it is at a record. */
 const [ANY_KEY, RECEIVERS, IF_RECORD] = [1, 2, 3];
 /** Any key, where the elements of an array may be the fields of embedded records. */
@@ -46,6 +48,8 @@ const MAY_CHANGE_RECEIVER =
   /^(set(UTC)?(Time|FullYear|Month|Date|Hours|Minutes|Seconds|Milliseconds)|(set|write)(Big)?(U?[Ii]nt|Float|Double)\w*|write|subarray|append|on|once|off|(add|prepend|remove)\w*Listeners?)$/;
 const GIVES_ELEMENTS =
   /^(get|at|values|keys|entries|slice|concat|flat|with|reduce(Right)?|to(Sorted|Reversed|Spliced))$/;
+/** These give their receiver or what is in it, and no path goes on from there. */
+const GIVES_AWAY = /^(\*|valueOf|sort|reverse|fill|copyWithin|pop|shift|splice|getOrInsert(Computed)?|next|deref)$/;
 const READS_ARGUMENT =
   /^(console\.\w+|Math\.\w+|JSON\.stringify|Array\.isArray|Object\.(keys|is\w*|hasOwn|getOwnPropertyNames)|String|Number|Boolean|structuredClone)$/;
 const COPIES_ARGUMENT = /^(Object\.(values|entries|assign)|Array\.from|Set|Map)$/;
@@ -58,6 +62,8 @@ const isStore = (effect: string) => !/[>=?(]/.test(effect);
 /** For a parameter or a captured variable. */
 const isFarFetched = (effect: string) => /[=)]/.test(effect);
 const isReturned = (effect: string) => /^[^)]*=:/.test(effect);
+/** For the owner of the paths that a member may have the value of. The others are of literals and of results. */
+const isOfNamespace = (owner: string) => !/[{)]/.test(owner);
 
 function isTarget(n: Node) {
   const p = n.parent;
@@ -120,6 +126,14 @@ function looseIn(n: Node, path: string): string | undefined {
     return COPIES_ARGUMENT.test(name) ? path + ".*" : path;
   }
   return n.parent && path;
+}
+
+/** By a method of that value or of a member. The third parameter of a callback is the receiver. */
+function isGivenAway(n: Node) {
+  while (n.parent?.object === n) n = n.parent;
+  if (!n.object || n.parent.callee !== n) return false;
+  const [callback] = n.parent.arguments;
+  return (callback?.v?.value ?? callback)?.params?.length > 2 || (GIVES_AWAY.test(keyOf(n)) && !isStatement(n.parent));
 }
 
 type Out = (effect: string) => unknown;
@@ -324,6 +338,7 @@ export function storesOf(
       let owner: ReturnType<typeof ownerOf>;
       follow(node, fn, name, effect => note((owner ??= ownerOf(node, fn)), effect));
       noteLoose(node, fn, name);
+      if (isGivenAway(node)) add(UNFOLLOWED, name);
       const p = node.parent;
       const isMember = p?.object === node && !/^(call|apply|bind)$/.test(keyOf(p));
       if (p && p.callee !== node && p.id !== node && p.left !== node && !isMember) add(ANYONE, name + "(");
@@ -401,7 +416,7 @@ function pathsFromParameters(effects: Map<string, string>) {
 }
 
 /**
- * Three lists for prebuilt.h: statements, edges and paths. Each target has an odd number, which no address is. Those of ANYONE and CALLBACKS come first. A doubtful path has the next one.
+ * Four lists for prebuilt.h: statements, edges, paths and the variables that are not followed. Each target has an odd number, which no address is. Those of ANYONE and CALLBACKS come first. A doubtful path has the next one.
  * A negative word is the complement of an index of the names, which are links or top-level variables (behind a space).
  */
 export function resolveStores(texts: string[], embeds: boolean) {
@@ -412,6 +427,8 @@ export function resolveStores(texts: string[], embeds: boolean) {
   const named = (name: string) => names.getOrInsert(name, ~names.size);
   for (const [owner, all] of stores)
     if (typeof owner === "string") effects.set(owner, effects.has(owner) ? effects.get(owner) + " " + all : all);
+  const givenAway = effects.get(UNFOLLOWED)?.split(" ") ?? [];
+  effects.delete(UNFOLLOWED);
   const ofParameters = pathsFromParameters(effects);
   const numberOf = (target: string) => numbers.getOrInsert(bounded(target), 2 * numbers.size + 1);
   const choices = new Map<string, { byFirstKey: Map<string, string[]>; word?: number }>();
@@ -526,7 +543,13 @@ export function resolveStores(texts: string[], embeds: boolean) {
   for (const to of needed) for (const from of before.get(to) ?? []) (needed.add(from), edges.push(from, to));
   for (let n = 0; n < ofStatements.length; n += 2)
     if (needed.has(ofStatements[n + 1])) edges.push(ofStatements[n], ofStatements[n + 1]);
-  return { words: new Int32Array(statements.concat(0, edges, 0, paths, 0)), names: [...names.keys()] };
+  const unfollowed = [...aliases.values()]
+    .flat()
+    .filter(isOfNamespace)
+    .flatMap(member => effects.get(member)!.split(" "))
+    .concat(givenAway)
+    .map(path => named(" " + keysOf(path)[0]));
+  return { words: new Int32Array(statements.concat(0, edges, 0, paths, 0, unfollowed, 0)), names: [...names.keys()] };
 }
 export type ResolvedStores = ReturnType<typeof resolveStores>;
 

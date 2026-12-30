@@ -28,6 +28,20 @@ const KEEPERS = [
   r => later(r.text(), text => text),
   r => later(r.blob(), async blob => (await blob).text()),
 ];
+/** Returns how many have not been cut. */
+async function pileUp() {
+  let left = 12;
+  for (let n = left; n--;) {
+    const source = {
+      rest: Buffer.alloc(2 ** 22, 1),
+      start: c => c.enqueue(new Uint8Array(1)),
+      cancel: () => (source.rest.fill(0), left--),
+    };
+    await fetch(url, { method: "POST", body: new ReadableStream(source) });
+  }
+  for (let n = 0; left > 1 && n < 500; n++) await Bun.sleep(20);
+  return Math.max(left - 1, 0);
+}
 async function crowd(path, use = ignore) {
   const [kept, dropped, aborter] = [[], [], new AbortController()];
   for (let n = 0; n < 1200; n++) {
@@ -192,6 +206,32 @@ const kinds = {
     if (uploads[0].reasons) throw new Error("they are cut early");
     while (!uploads[0].reasons && kept.push(Buffer.alloc(2 ** 20, 1)) < 128) await Bun.sleep(20);
     console.log(+!uploads[0].reasons);
+    process.exit();
+  },
+  /** A few that keep much go long before the limit. */
+  async "limited-few"() {
+    const wanted = await Promise.all(KEEPERS.map(keep => send("", keep)));
+    let wrong = await pileUp();
+    for (const { controller, text } of wanted) (controller.close(), (wrong += +(await text()) !== 1));
+    console.log(wrong);
+    process.exit();
+  },
+  /** One that comes when the pile has gone is left alone. */
+  async "limited-after"() {
+    const left = await pileUp();
+    await Bun.sleep(1500);
+    const upload = await send("", ignore);
+    await Bun.sleep(3500);
+    console.log(left + +!!upload.reasons);
+    process.exit();
+  },
+  /** A function that waits keeps the response that it was given. */
+  async "limited-given"() {
+    const { promise, resolve } = Promise.withResolvers();
+    const wait = async response => response.ok && (await promise);
+    const upload = await send("", r => void wait(r));
+    const left = await pileUp();
+    resolve(console.log(left + +!!upload.reasons));
     process.exit();
   },
   /** Other responses go first. */

@@ -25,15 +25,20 @@ async function main(name) {
     for (const call of hung) await call;
     console.log(sum);
   } else if (name === "ahead") {
-    writeFileSync("large", "a".repeat(2e5));
+    // The loop has to copy this text, 960 MB in all.
+    writeFileSync("large", "abcdefg\u3042".repeat(2e5));
     const before = status("VmHWM");
-    await readMany("large", 2000);
-    console.log(sum, status("VmHWM") - before < 200_000);
+    const reads = [];
+    for (let n = 0; n < 300; n++) reads.push(readFile("large", "utf8").then(text => void (sum += text.length)));
+    for (const one of reads) await one;
+    console.log(sum, status("VmHWM") - before < 480_000);
   } else {
+    writeFileSync("larger", "a".repeat(1e5));
     // Only a read in a later tick of the clock is the last that stores its time.
-    (await sleep(30), readFileSync("small"));
+    (await sleep(30), readFileSync("small"), readFileSync("larger"));
     const before = status("Threads");
     (await stat("small"), await readMany("small", 10), await Bun.file("small").text());
+    for (let n = 0; n < 100; n++) await Promise.all([stat("larger"), readFile("larger")]);
     const afterReads = status("Threads");
     await writeFile("small", "b");
     console.log(sum, afterReads > before, status("Threads") > before);

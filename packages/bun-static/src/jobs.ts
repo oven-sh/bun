@@ -71,7 +71,7 @@ export function stopInsideOf(made: string) {
 /** What `toString` has to give for a function that has been changed here. */
 export function textWithoutStops(f: Function) {
   const text = Function.prototype.toString.call(f);
-  if (/__build_(stop\(\)|marks\.)/.test(text)) return `function ${f.name}() { [native code] }`;
+  if (/__build_(stop\(\)|marks\.|hide\()/.test(text)) return `function ${f.name}() { [native code] }`;
   const edits = Array.from(text.matchAll(/\/\*__build_(\d+)_(\w*)\*\//g), (found): Edit => {
     const [mark, length, was] = found;
     return [found.index, found.index + mark.length + +length, Buffer.from(was, "hex").toString("utf16le")];

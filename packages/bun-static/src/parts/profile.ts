@@ -99,6 +99,8 @@ export interface Summary {
   unsteady?: string[];
   /** Where a saved profile has had those. */
   whereabouts?: Whereabouts[];
+  /** That of the build that has recorded, or "" if it evaluates nothing. Older profiles do not say. */
+  encapsulation?: Encapsulation;
   leanings?: number[];
   guesses?: Guess[];
   /** For "foresee_shapes" of foreseen_shapes.h, if that is asked for. */
@@ -108,6 +110,8 @@ export interface Summary {
   /** See thrift.ts. */
   hasThrift?: true;
 }
+export type Encapsulation = "with" | "without" | "";
+export const encapsulationBeside = (path: string) => `${path}.encapsulation`;
 /** "note_declaration" of prebuilt.h adds to it. */
 export const mismatchesBeside = (path: string) => `${path}.mismatches`;
 /** "record_pattern" of patterns.h adds to it. */
@@ -197,6 +201,7 @@ export function readProfile(path: string, source: string, withShapes = false, wi
     patterns,
     guesses: guessesIn(linesOf(shapesBeside(path)), (name, from) => rowAt(words, name, from)),
     unsteady: mismatches === false ? undefined : [...new Set(mismatches.match(/(?<=^fatal: )\S+/gm))].sort(),
+    encapsulation: linesOf(encapsulationBeside(path))[0] as Encapsulation | undefined,
     marks: groups.slice(0, RUNTIME.MARKS),
     leanings: leaningsOf(totals.subarray(FIRST_BRANCH)),
     shapeSteps: withShapes ? stepsIn(stepsBeside(path)) : undefined,

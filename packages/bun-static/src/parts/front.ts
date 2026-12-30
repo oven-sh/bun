@@ -56,6 +56,7 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  withEncapsulation?: boolean;
   /** Give a large program the fast paths of a small one. */
   withFloor?: boolean;
   /** Keeps pages for long buffers and texts that grow slowly and are replaced often. See static_tier/berths.h. */
@@ -255,6 +256,9 @@ export class Front {
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const patches = options.sealed ? patchesIn(source.slice(system.length)) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
+    const mayUpload = [/\bfetch\b/, /\bbody\b/, /[sS]tream\b|\.body\b|async (function ?)?\*|asyncIterator/].every(
+      word => word.test(source.slice(system.length)),
+    );
     const hasContexts = HAS_CONTEXTS.test(source.slice(system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
@@ -318,6 +322,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      mayUpload,
       hasContexts,
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),

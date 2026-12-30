@@ -31,17 +31,25 @@ let lacksModules = __mentions.endsModules;
 let expectsPreloads = false;
 /** As $startWithEngine of the system library. */
 function awaitPreloads() {
-  if (!__mentions.preloads) return;
+  if (!__mentions.preloads) return warnOfPreloads();
   expectsPreloads = $c_host_expect_preloads();
+  if (!__inParts) warnOfPreloads();
   if (!lacksModules) endModules();
 }
 function endModules() {
   lacksModules = false;
-  // The reply comes once they have all run.
-  if (expectsPreloads && engine("isInPreload")) engine("return", false);
+  if (!expectsPreloads) return;
   expectsPreloads = false;
+  // What the build has left in these belongs behind the rest of the top level.
+  const [heldJobs, heldRejections] = [[], []];
+  while (jobs.length) $push(heldJobs, $shift(jobs));
+  while (rejections.length) $push(heldRejections, $shift(rejections));
+  // The reply comes once they have all run.
+  if (engine("isInPreload")) engine("return", false);
+  while (heldJobs.length) $push(jobs, $shift(heldJobs));
+  while (heldRejections.length) $push(rejections, $shift(heldRejections));
 }
-const warnOfPreloads = () => $c_host_warn_of_preloads();
+const warnOfPreloads = () => $c_host_warn_of_preloads(__mentions.preloads ? 1 : 0);
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
 function runJob(job) {
@@ -450,9 +458,10 @@ class Timer {
   }
   $$noteMove(isExact) {
     "use reserve";
+    // If there is no room for it, nothing has changed yet.
+    timersInEngine.set(this.$$number, this);
     if (timerHas(this, TimerIs.HELD) && !timerHas(this, TimerIs.MOVED)) heldTimers--;
     (markTimer(this, TimerIs.MOVED, true), markTimer(this, TimerIs.EXACT, isExact));
-    timersInEngine.set(this.$$number, this);
   }
   $$stop(hasFired) {
     "use shared";
@@ -512,13 +521,10 @@ class Timer {
     if (!isImmediate && (!keepsTimeouts() || this.$$place < 0)) return sendCopy("timer", this.$$number);
     // The engine's code may change it, so the engine keeps it from now on. An immediate keeps its place here too.
     const age = isImmediate ? 0 : Math.floor($c_sys_clock(1) + this.$$delay - this.$$due);
-    (removeTimeout(this), this.$$noteMove(true));
-    sendCopy(
-      "timer",
-      this.$$number,
-      "[" + this.$$delay + "," + timerHas(this, TimerIs.REPEATING) + "," + timerHas(this, TimerIs.HELD) + "]",
-      age,
-    );
+    const [id, delay] = [numberOnly(this.$$number), numberOnly(this.$$delay)];
+    const [repeats, isHeld] = [+timerHas(this, TimerIs.REPEATING), +timerHas(this, TimerIs.HELD)];
+    (this.$$noteMove(true), removeTimeout(this), $c_host_note_timer(id, delay, repeats, isHeld, numberOnly(age)));
+    sendCopy("timer", id);
   }
   get _destroyed() {
     return !timerHas(this, TimerIs.WAITING) && !timerHas(this, TimerIs.FIRING);

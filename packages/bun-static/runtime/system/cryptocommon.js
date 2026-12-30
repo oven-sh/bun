@@ -49,6 +49,15 @@ function inputOf(x, encoding) {
 }
 /** The same without buffers. */
 const viewOrText = (x, encoding) => (typeof x === "string" || ArrayBuffer.isView(x) ? inputOf(x, encoding) : undefined);
+/** As "inputOf", for a key. */
+const keyInputOf = (x, encoding) =>
+  typeof x === "string" && isEncoding(encoding) && !isHugeText(x, encoding)
+    ? $prelude.decodeKey(x, encoding)
+    : inputOf(x, encoding);
+/** For the bytes of a key once they have been used. Those that the program has passed stay as they are. */
+function wipeIfDecoded(bytes, given) {
+  if (typeof given === "string") $sys.secretWipe(bytes);
+}
 /** What "update" takes. It ignores an unknown encoding. */
 function chunkOf(x, encoding) {
   if (typeof x !== "string") return ArrayBuffer.isView(x) ? bytesOf(x) : undefined;
@@ -98,6 +107,31 @@ function startJob(callback, native, args) {
   require("./loop").inThread($unlessDisposed(finish), native, ...$prelude.elementsOf(args));
 }
 
+/** As "inputOf", for a native that takes a Password. That encodes a string itself, but cannot throw if a long copy has no room. */
+function passwordOf(x) {
+  if (typeof x !== "string") return bytesOf(x);
+  return x.length <= 2 ** 18 || (x.length <= MAX_INPUT && Buffer.byteLength(x) === x.length) ? x : inputOf(x);
+}
+/** As "inBackground", and wipes the copies, which the list gets. Without a result, "retry" is called instead, while they last. */
+function startWithPasswords(callback, native, args, retry) {
+  for (let n = 0; n < args.length; n++) {
+    const size = typeof args[n] === "string" ? args[n].length : $prelude.sizeOfView(args[n]);
+    // Jobs may pile up, and a cell of less than 1 MB does not ask for room.
+    if (size >= 2 ** 17) $prelude.needRoom(2 ** 21);
+    // A getter among the options may have detached it.
+    if ($isObject(args[n])) args[n] = size ? $prelude.copyOfKey(args[n]) : "";
+  }
+  function finish(result) {
+    try {
+      if (!result && retry) return retry();
+    } finally {
+      for (let n = 0; n < args.length; n++) if ($isObject(args[n])) $sys.secretWipe(args[n]);
+    }
+    callback(result);
+  }
+  startJob(finish, native, args);
+}
+
 let binding;
 /** The native classes behind the engine's node:crypto. */
 const engineBinding = () => (binding ??= $engineNative("node_crypto_binding.cpp:createNodeCryptoBinding"));
@@ -142,4 +176,4 @@ function nativeClass(C, isOurs, holder, areMethodsEnumerable) {
 }
 
 // prettier-ignore
-module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, nativeClass, nativeFunction, ofView, startJob, usualName, viewOrText, withCopies, writableBytesOf };
+module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, keyInputOf, nativeClass, nativeFunction, ofView, passwordOf, startJob, startWithPasswords, usualName, viewOrText, wipeIfDecoded, withCopies, writableBytesOf };

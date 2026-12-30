@@ -15,10 +15,15 @@ const COMPRESSIONS = new Map([
   ["3KB", [145, 11]], ["4KB", [146, 12]], ["8KB", [163, 13]], ["16KB", [180, 14]],
   ["32KB", [197, 15]], ["64KB", [214, 15]], ["128KB", [231, 15]], ["256KB", [248, 15]],
 ]);
+function copyOfCompression(given) {
+  if (!$isObject(given)) return given;
+  const { compress, decompress } = $optionsIn(given);
+  return { compress, decompress };
+}
 function compressionOf(given) {
   if (given == null || typeof given === "boolean") return given ? 1 | (1 << 8) : 0;
   if (!$isObject(given)) return;
-  const { compress, decompress } = $optionsIn(given);
+  const { compress, decompress } = given;
   const [ours, theirs] = [COMPRESSIONS.get(compress ?? false)?.[0], COMPRESSIONS.get(decompress ?? false)?.[1]];
   if (ours === undefined || theirs === undefined) return;
   return ours || theirs ? (compress == null ? 1 : ours) | ((theirs || 1) << 8) : 0;
@@ -32,7 +37,8 @@ function readWebSocketOptions(given) {
     if (handler !== "" && typeof handler !== "function") return;
     handlers[name] = handler || undefined;
   }
-  const compression = compressionOf(options.perMessageDeflate);
+  const perMessageDeflate = copyOfCompression(options.perMessageDeflate);
+  const compression = compressionOf(perMessageDeflate);
   const numbers = [
     options.maxPayloadLength ?? 2 ** 24,
     options.idleTimeout ?? 120,
@@ -44,7 +50,18 @@ function readWebSocketOptions(given) {
   const [maxLength, timeout, limit] = numbers.map(n => Math.min(Math.max(n, 0), 2 ** 32 - 1));
   if (timeout > 960) return;
   const behavior = [compression, maxLength, timeout && Math.max(timeout, 8), limit, flags[0], flags[1]];
-  return { given, handlers, behavior, publishesToSelf: flags[2], context: $sys.context() };
+  // For a later move to the engine. The program may have changed its object by then.
+  const asRead = () => ({
+    ...handlers,
+    perMessageDeflate,
+    maxPayloadLength: numbers[0],
+    idleTimeout: numbers[1],
+    backpressureLimit: numbers[2],
+    closeOnBackpressureLimit: flags[0],
+    sendPings: flags[1],
+    publishToSelf: flags[2],
+  });
+  return { asRead, handlers, behavior, publishesToSelf: flags[2], context: $sys.context() };
 }
 
 // The upgrade
@@ -317,5 +334,6 @@ class ServerWebSocket {
   }
 }
 asNativeClass(ServerWebSocket);
+$prelude.addUnexported("ServerWebSocket", ServerWebSocket.prototype);
 
 module.exports = { publish, readWebSocketOptions, upgrade };

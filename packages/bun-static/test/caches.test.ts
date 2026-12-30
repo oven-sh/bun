@@ -34,6 +34,25 @@ describe.concurrent.skipIf(!hasTier)("the caches and guesses of open programs", 
     },
     300_000,
   );
+  test.each(["open", "parts"] as const)(
+    "an inherited length that becomes read-only, %s",
+    async mode => {
+      using directory = tempDir("bun-static-caches", {
+        "main.mjs": `console.log("start");
+          const store = o => { try { return (o.length = 1); } catch (error) { return error.name; } };
+          for (const change of [Object.freeze, list => Object.defineProperty(list, "length", { writable: false }), Object.seal]) {
+            const list = [1, 2];
+            for (let n = 0; n < 100; n++) store(Object.create(list));
+            change(list);
+            console.log(store(Object.create(list)));
+          }`,
+      });
+      const [cli, exe] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+      expect(await run(bunExe(), cli, exe + ".mjs", "-o", exe, ...MODES[mode])).toMatchObject({ exitCode: 0 });
+      expect(await run(exe)).toEqual({ stdout: "start\nTypeError\nTypeError\n1\n", stderr: "", exitCode: 0 });
+    },
+    300_000,
+  );
   for (const [mode, flags] of Object.entries(MODES))
     test.each(NAMES)(
       `%s, ${mode}`,

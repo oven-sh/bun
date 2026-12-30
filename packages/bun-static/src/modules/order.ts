@@ -98,8 +98,7 @@ export class Order {
     this.#hasContexts =
       source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !/__later(?!\.markNamespace\?)/.test(source);
     if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;
-    // Sections are parsed and edited, so one must not start in a template.
-    const all = Map.groupBy(sectionsOf(source, metafile, testForCode(source)), ({ path }) => path);
+    const all = Map.groupBy(sectionsOf(source, metafile), ({ path }) => path);
     for (const path of contents.keys()) {
       const sections = all.get(path) ?? [];
       const text = sections.map(({ start, end }) => source.slice(start, end)).join("");

@@ -16,6 +16,8 @@ export const COMPUTES =
   /\b__(dir|file)name\b|\b(require|import)\((?!\s*["'][^"']*["']\s*[,)]|\))|\brequire\.(resolve|call)\b|require(?<=(?:[(,=:>]|return) ?require)\s*[,;)}]|\beval\(["']require["']\)|\bmeta\.(url|dir|resolve\()|\bmodule(\.|\[["'])(id|filename|path)\b|\bnew [\w.]*Worker\(|\(module,(?<=[rR]equire\w*\)?\(module,)|\(module, ?["']|import\((?<=\(\s*["'`](?:return )?import\()["']/;
 /** Unlike a relative path, one that starts so does not depend on the working directory. */
 const BESIDE = "./.";
+/** A string that leaves the rest of the name of a dotfile to be computed. */
+const ENDS_IN_DOT = /\/(["'`]\s*\+\s*["'`])?\.(["'`]|\$\{)/;
 const HIDDEN_IMPORT = /^(new )?Function\(\s*.(\w+).,\s*.return import\(\2\);?.,?\s*\)$/;
 const CODE = /(?<!\.d)\.([cm]?[jt]sx?|json)$/;
 const DATA = /\.(json[5c]?|toml|ya?ml|txt)$/;
@@ -246,6 +248,8 @@ export interface Guesses {
   listed: Set<Listing>;
   /** The manifests of other projects that a computed directory has matched. */
   neighbors: Set<string>;
+  /** Those that a computed name has matched. */
+  dotfiles: Set<string>;
 }
 
 export function revealComputed(path: string, source: string, guesses: Guesses) {
@@ -558,9 +562,12 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
       ]) {
         const file = fileOf(name, kind);
         if (!file || (kind === "worker" && !/^[./]/.test(name))) continue;
+        // The dot of "." + name, and the one that stands for __dirname, are not that of a dotfile.
+        const startsWithDirectory =
+          wanted.startsWith(".*") || (wanted.startsWith(BESIDE + "*") && !ENDS_IN_DOT.test(source));
         const fits =
           wanted[0] === "."
-            ? !DATA.test(file) || wanted.endsWith(extname(file))
+            ? !startsWithDirectory && (!DATA.test(file) || wanted.endsWith(extname(file)))
             : passed.includes(name) || given.has(name) || (kind === "import" && imported.has(name));
         const isFound = found.includes(file) || guesses.isFollowed(file);
         const isData = DATA.test(file) && kind !== "worker" && (fits || (!type && isFound));
@@ -571,6 +578,7 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
         if (kind !== "resolve" && !isBuiltin(file) && !(isLoadable && admits(file, fits))) continue;
         if (reads && kind !== "resolve" && wanted[0] === "." && wanted.includes("*"))
           embed(file, DATA.test(file) && (hasMeta || !COMMENTED.test(file)));
+        if (kind !== "resolve" && /^\..*\*/.test(wanted) && basename(name)[0] === ".") guesses.dotfiles.add(file);
         const value = JSON.stringify(kind === "worker" ? addWorker(file) : kind === "resolve" ? file : name);
         const labels = keysOf(kind, name, file, wanted, given.has(name)).map(key => `case ${JSON.stringify(key)}:`);
         // What is asked for as data never runs.

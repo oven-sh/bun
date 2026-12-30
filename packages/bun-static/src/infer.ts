@@ -22,7 +22,7 @@ import { COUNT_BYTES, countsCharacters, NATIVES } from "./natives";
 import { ACTIONS, places, TAIL_CALL } from "./places";
 import { Queues } from "./queues";
 import { RUNTIME } from "./runtime";
-import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
+import { contains, HIDDEN, isFunction, isReserved, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -401,7 +401,7 @@ export function keyOf(v: Instr): Key | undefined {
 function textOf({ args }: Instr) {
   if (!args.every(v => !v.type.cls.length && constantOf(v.type))) return;
   const text = args.map(v => `${constantOf(v.type)!.value}`).join("");
-  if (text.length < 2000 && !isHidden(text)) return T.primitive(text);
+  if (text.length < 2000 && !isReserved(text)) return T.primitive(text);
 }
 
 /** Whether it calls a member of a built-in or spells the way to it, and so has no use for data under that name. */
@@ -456,7 +456,7 @@ export class Inference {
   entries = new Map<Class, Instance>();
   roots!: Record<"main" | "drainJobs" | "newTypeError" | "newStackOverflow" | "uncaught", Instance>;
   /** What reaches a handler, or leaves a function. */
-  #thrownTo = new Map<Block | Instance, Slot & { from?: Set<Instance> }>();
+  #thrownTo = new Map<Block | Instance, Slot & { from?: Set<Block | Instance> }>();
   #ids = new Map<unknown, number>();
   #templates = new Map<string, RegBlock>();
   #regions = new Map<string, Region>();
@@ -672,6 +672,10 @@ export class Inference {
     if (!this.#thrownTo.has(to)) this.#thrownTo.set(to, Object.assign(new Slot(), { growth: -Infinity }));
     return this.#thrownTo.get(to)!;
   }
+  #passExceptions(from: Block | Instance, to: Block | Instance) {
+    const caught = this.#exceptions(to);
+    if (!(caught.from ??= new Set()).has(from)) this.#connect(this.#exceptions(from), (caught.from.add(from), caught));
+  }
   #learn<K extends keyof Class>(c: Class, fact: K, value: Class[K]) {
     if (c[fact] === value) return;
     c[fact] = value;
@@ -799,6 +803,7 @@ export class Inference {
 
   typeOf(value: unknown, path?: string): Type {
     if (typeof value === "bigint" && !this.snapshot.mixed) throw new Error("unsupported: BigInt");
+    if (isReserved(value)) return STRING;
     const isReference = Object(value) === value || typeof value === "symbol" || typeof value === "bigint";
     return isReference ? instanceOf(this.classOf(value, path), value) : T.primitive(value);
   }
@@ -1630,7 +1635,13 @@ export class Inference {
             ? this.fail("changing a prototype at run time", arm)
             : this.#refuse(arm, "storePrototype");
         else if (isInherited && (d?.set || (d && !d.writable && this.snapshot.mixed)) && this.#mayHide(c, key!))
-          this.call(arm, this.typeOf(this.snapshot.prelude("hidingSetter")(d, key, !!isQuiet(i))), type, [value], c);
+          this.call(
+            arm,
+            this.typeOf(this.snapshot.prelude("hidingSetter")(d, this.snapshot.keyInRealm(key), !!isQuiet(i))),
+            type,
+            [value],
+            c,
+          );
         else if (d?.set && !i.x) this.call(arm, this.typeOf(d.set), type, [value], c);
         else if (d && !d.writable && !i.x && this.snapshot.mixed && !c.fields.get(key!)?.defined && !c.unsure.has(key!))
           this.#refuse(arm);
@@ -1770,6 +1781,15 @@ export class Inference {
       )
     );
   }
+  #sendsJSON(c: Class) {
+    const { open, paths, realm } = this.snapshot;
+    return (
+      !open &&
+      realm.__mentions.sendsJSON &&
+      `${paths.get(c.singleton)}` === "Response,value,json" &&
+      this.snapshot.typesBody()
+    );
+  }
   #runsInEngine(c: Class) {
     const { mixed, stubs } = this.snapshot;
     return (
@@ -1809,7 +1829,9 @@ export class Inference {
             ? "new"
             : READERS.test(`${this.snapshot.paths.get(c.singleton)}`.replaceAll(",value,", "."))
               ? "read"
-              : (c.host && !this.current.fn.prelude && shortcutOf(i.node?.callee?.property?.name)) || "call"
+              : this.#sendsJSON(c)
+                ? "json"
+                : (c.host && !this.current.fn.prelude && shortcutOf(i.node?.callee?.property?.name)) || "call"
         ],
       );
       if (i.op !== "call" && i.op !== "new") arm.accessor = callee.only;
@@ -1887,9 +1909,7 @@ export class Inference {
     target.isNamed ||=
       !!((i.on && !receiverClass?.indexed) || i.x?.explicitThis || i.x?.isMethod) ||
       (current.fn.prelude && /^(call|apply)$/.test(current.fn.name));
-    const caught = this.#exceptions(i.block.handler ?? current);
-    if (!(caught.from ??= new Set()).has(target))
-      this.#connect(this.#exceptions(target), (caught.from.add(target), caught));
+    this.#passExceptions(target, i.block.handler ?? current);
     const values = [callee, receiver, ...args];
     for (let n = 0; n < target.params.length; n++)
       if (target.params[n]) this.write(target.params[n]!, values[n] ?? UNDEFINED);
@@ -1917,6 +1937,8 @@ export class Inference {
       i.arms.push(arm);
       if (i.x.super && code && hasDirective(code.fn, "use factory") && f.only !== this.snapshot.realm.Object)
         return this.fail(`extending ${name}`, arm);
+      if (i.x.super && this.#missesInstance(f.only, self))
+        return this.fail(`a subclass that does not inherit from ${f.only.name}.prototype`, arm);
       if (
         code &&
         this.snapshot.paths.has(f.only) &&
@@ -1956,6 +1978,13 @@ export class Inference {
       }
     }
     return i.x.super && result.cls.length ? this.fail("a base constructor that returns an object") : result;
+  }
+  /** In a closed program, these built-ins know their instances by the prototype. */
+  #missesInstance(base: any, self: Type) {
+    const { open, paths } = this.snapshot;
+    return (
+      !open && /^(Map|Set|Date)$/.test(`${paths.get(base)}`) && self.cls.some(c => !this.inherits(c, base.prototype))
+    );
   }
   /** Transpiled classes take `Error.call(this) || this` and give it their prototype. A closed program can only do that to `this`. */
   #restoresPrototype({ node }: Instr) {
@@ -2108,7 +2137,7 @@ export class Inference {
             const key = i.op === "get" && i.args[1].op === "const" && i.args[1].x;
             const helper =
               typeof key === "string" || typeof key === "symbol"
-                ? this.snapshot.prelude("getThrough")(key)
+                ? this.snapshot.prelude("getThrough")(this.snapshot.keyInRealm(key))
                 : this.snapshot.prelude("THROUGH")[i.op === "copy" && i.x ? "spread" : isQuiet(i) ? "assign" : i.op];
             const callee = [helper, undefined].map(x => new Instr("const", [], x, b, i.site, i.node));
             for (const v of callee) v.type = this.typeOf(v.x);
@@ -2301,7 +2330,7 @@ export class Inference {
     // These are most of a function.
     switch (i.op) {
       case "const":
-        return isNever(i.type) ? this.typeOf(i.x) : i.type;
+        return !isNever(i.type) ? i.type : typeof i.x === "string" ? T.primitive(i.x) : this.typeOf(i.x);
       case "param":
         return this.current.params[i.x] ? this.read(this.current.params[i.x]!) : UNDEFINED;
       case "pi":
@@ -2347,6 +2376,10 @@ export class Inference {
       case "ret":
       case "throw":
         this.write(i.op === "ret" ? this.current.result : this.thrown, a);
+        // The bridge throws again what it catches, and the engine calls back. If each new type had to wait in the queue
+        // for that handler, all that uses the engine would be evaluated in more and smaller steps.
+        if (i.op === "throw" && i.args[0].op === "catch" && hasDirective(this.current.fn, "use reserve"))
+          this.#passExceptions(i.args[0].block, i.block.handler ?? this.current);
         // `thrown` has widened the numbers.
         if (i.op === "throw")
           this.write(

@@ -160,6 +160,9 @@ class Source {
   onLock;
   /** The output of a process. */
   isOfChild = false;
+  /** For when the last of that is in the queue. */
+  onComplete;
+  isCloneOfChild = false;
   onRelease;
   /** A reader may wait for that without ever reading. */
   onWaitForEnd;
@@ -426,6 +429,13 @@ class Fork {
   settle() {
     if (this.#left) this.#cancelled.resolve();
   }
+  /** Bun may have all of a child's output in one chunk. Then the first read of a branch leads it to the end, unlike here. */
+  notePull() {
+    const { source } = this;
+    if (!source.isOfChild || source.state !== OPEN || source.onComplete) return;
+    if (!this.branches.some(branch => branch.isDisturbed && branch.state === OPEN)) return;
+    source.isClosing ? this.settle() : (source.onComplete = () => this.settle());
+  }
   /** A branch cannot take a chunk. */
   fail(error) {
     this.branches.forEach(branch => branch.fail(error));
@@ -464,17 +474,19 @@ function teeOfValues(fork) {
   }
   const request = { resolve, reject: nothing };
   const read = () => fork.source.read(request);
-  const pull = () => (isReading ? (readsAgain = true) : ((isReading = true), linked(read)), DONE);
+  const pull = () => (fork.notePull(), isReading ? (readsAgain = true) : ((isReading = true), linked(read)), DONE);
   const branches = [0, 1].map(n => new Source(pull, reason => fork.cancel(n, reason), 1).start());
   return branches;
 }
 /** The branches get those facts. Only the clones of a body stay native. */
-function tee(source, facts) {
-  const fork = new Fork(source, !!facts && !!(facts & require("./contents").NATIVE_STREAM));
+function tee(source, facts, isForBody = false) {
+  // Whether Bun has all of a child's output by now depends on the timing.
+  const clonesChild = isForBody && (source.isOfChild || source.isCloneOfChild);
+  const fork = new Fork(source, clonesChild || (!!facts && !!(facts & require("./contents").NATIVE_STREAM)));
   fork.branches = source.isOfBytes ? source.branches(fork) : teeOfValues(fork);
   fork.passErrorOn();
   if (source.origin) fork.branches.forEach(branch => (branch.origin = fork));
-  return fork.branches.map(branch => ((branch.facts = facts), streamOf(branch)));
+  return fork.branches.map(branch => ((branch.facts = facts), (branch.isCloneOfChild = clonesChild), streamOf(branch)));
 }
 
 function makeRealStream() {
@@ -489,9 +501,14 @@ function makeRealStream() {
   const moved = !source.isLocked && !source.isWatched && source.feed?.makeReal?.();
   const real = moved || (source.mirror = new (require("./streamMirrors").SourceMirror)(source)).real;
   source.hasMoved = !!moved;
-  if (source.facts) amended(real, source.facts);
-  withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
-  return (source.mirror?.takeQueue(true), real);
+  const finish = () => {
+    if (source.facts) amended(real, source.facts);
+    else if (source.isOfChild || source.isCloneOfChild) $prelude.engine("markAsBody", real);
+    return withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
+  };
+  // The content is gone from here. If a request throws, the next crossing does the rest.
+  if (moved) $prelude.crossesAs(this, finish);
+  return (finish(), source.mirror?.takeQueue(true), real);
 }
 let mirrorOf, movedSourceOf;
 

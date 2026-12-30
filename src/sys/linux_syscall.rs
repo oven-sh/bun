@@ -291,6 +291,8 @@ pub(crate) fn pwrite(fd: Fd, buf: &[u8], off: i64) -> Result<usize, i32> {
 /// `Err(EBADF)` etc. on failure; callers only surface `EBADF`.
 #[inline]
 pub(crate) fn close(fd: i32) -> Result<(), i32> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    crate::uncollected::forget(fd);
     // This is *not* the glibc `close(3)` wrapper: `syscall(2)`
     // is a thin register-shuffle + `syscall` instruction with no pthread
     // cancellation point and no per-call PLT entry beyond `syscall` itself.

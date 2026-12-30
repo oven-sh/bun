@@ -31,6 +31,16 @@ function convertedWebSocket(listener, given) {
   if (!$isObject(given) || (open != null && typeof open !== "function")) return given;
   return { __proto__: given, open: socket => (listener.isOpen && publishToBoth(listener, socket), open?.(socket)) };
 }
+/** With what its files had when the server started. */
+function optionsOfCertificate({ options, context: { settings }, files }) {
+  const out = { __proto__: null, ...options };
+  const isBlob = x => $isObject(x) && $inheritsBlob(x);
+  for (const [n, name] of require("./contexts").NAMES.entries()) {
+    const list = [options[name]].flat();
+    if (list.some(isBlob)) out[name] = list.map((x, at) => (isBlob(x) ? Buffer.from(settings[n][at], "latin1") : x));
+  }
+  return files ? require("./tlsFiles").withFirstFiles(out, settings, files) : out;
+}
 /** The handlers still get the server that the program has. */
 function optionsForEngine(listener, given) {
   if (!$isObject(given)) return given;
@@ -64,4 +74,4 @@ function withoutEngine(routes) {
   });
 }
 
-module.exports = { optionsForEngine, withoutEngine, askAgain };
+module.exports = { optionsForEngine, optionsOfCertificate, withoutEngine, askAgain };

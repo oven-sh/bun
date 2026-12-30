@@ -191,7 +191,7 @@ export class DeclaredLowering extends PartLowering {
     const owned = struct.owned.find(it => it.name === name);
     if (!owned) return [this.#cast(value, fieldNamed(struct, name)!, at, given)];
     const moved = this.#cast(this.emit("move", [value], owned), owned, at, given);
-    return structIn(owned.type)!.fields.map(f => this.#cast(this.emit("get", [moved, this.const(f.key)]), f));
+    return structIn(owned.type)!.fields.map(f => this.#cast(this.emit("get", [moved, this.slot(f.key)]), f));
   }
 
   override bindThis() {
@@ -243,7 +243,7 @@ export class DeclaredLowering extends PartLowering {
     const owned = struct.owned.find(it => it.name === name);
     if (owned && this.#moved.size === this.#moved.add(name).size) this.#refuse(owned.rule, "it is assigned to", at!);
     for (const [n, { key }] of struct.fields.filter(f => f.name === name).entries()) {
-      const args = [this.receiver, this.const(key), values[n]];
+      const args = [this.receiver, this.slot(key), values[n]];
       this.#observes ? this.runtime("observed_init", ...args) : this.emit("init", args, struct.number);
     }
   }
@@ -280,11 +280,11 @@ export class DeclaredLowering extends PartLowering {
   override key(n: Node) {
     const isDeleted = (n.parent?.type === "ChainExpression" ? n.parent : n).parent?.operator === "delete";
     const field = !isDeleted && !n.property?.private && this.#fieldIn(n);
-    return field ? this.const(field.key) : super.key(n);
+    return field ? this.slot(field.key) : super.key(n);
   }
   override privateKey(name: PrivateName) {
     const struct = !name.isStatic && this.#structOf(name.classNode.ctor);
-    return struct ? this.const(hiddenKey(struct, name.field ? nameOf(name.field) : "#")) : super.privateKey(name);
+    return struct ? this.slot(hiddenKey(struct, name.field ? nameOf(name.field) : "#")) : super.privateKey(name);
   }
 
   #class?: Node;

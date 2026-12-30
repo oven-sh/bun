@@ -124,6 +124,9 @@ struct DanglingSearch {
     for (auto& entry : live_patterns.all) root = &entry, add(entry.pattern);
     if (root = the_bridge; root) {
       for (auto& entry : BRIDGE.long_strings) add(P_V(entry.string));
+      for (auto& key : BRIDGE.long_keys) add(P_V(key.string));
+      for (auto& text : BRIDGE.crossed_texts.values()) add(P_V(text.string));
+      if (auto* all = BRIDGE.received_texts) for (auto& set : all->sets) for (auto& entry : set) add(entry.text);
       for (P p : BRIDGE.shared.values()) add(P_V(p));
     }
     for (root = target_lists; auto& list : target_lists) for (Target t : std::span(list.all.items, list.all.length)) for (V v : { t.holder, t.object }) if (is_dropped(v)) add(v);

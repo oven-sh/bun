@@ -27,6 +27,7 @@
  * - closeAbandoned(isRareCall) comes when there are no descriptors left. It returns whether it has closed any. "reliefs" changes whenever it has.
  * - makeRoomFor(name) does that before a call on a thread, if the call would find none.
  * - lookAtDescriptors() comes between turns of the engine while many are open, and untilSearch() between those of a static loop.
+ * - hasRegistrations() tells those searches whether a FinalizationRegistry waits for an object.
  * - mindPorts() comes before the loop waits, and when the engine takes the lead.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
@@ -87,9 +88,26 @@ function knownModule(name) {
   if (hasOtherCode) resumePairs(id);
   return module;
 }
-const ownModule = name => knownModule(name);
+const ownModule = name => (name ? knownModule(name) : UNEXPORTED);
+/** The library's classes that code only reaches through an instance. They count as the members of a module without a name. */
+const UNEXPORTED = Object.create(null);
+function addUnexported(name, prototype) {
+  "use shared";
+  "use rare";
+  UNEXPORTED[name] = $any({ __proto__: null, prototype });
+  if (hasOtherCode) pairUnexported(name);
+}
+function pairUnexported(name) {
+  try {
+    engine("followUnexported", name);
+  } catch {
+    // The stack is full.
+  }
+}
 const namesOfOwnModules = () =>
   [...Object.keys(SYSTEM_MODULES), ...Object.keys(MODULES)].map(name => ` ${name} node:${name}`).join("");
+/** $startWithEngine runs or refuses them. */
+const warnOfPreloads = () => {};
 const FIRST_EXPORTS = Object.create(null);
 let hasOtherCode = false;
 /**
@@ -116,6 +134,7 @@ function resumePairs(id) {
 /** The library's object for a pair. That is not made for it, unless it takes the getter of a module to tell. */
 function versionOfPair(pair) {
   const [name, [key, inner]] = [textOnly(pair.name), textOnly(pair.path).split(".")];
+  if (!name) return UNEXPORTED[key].prototype;
   const waitFor = id => void ((pair.earlier = WAITING_PAIRS[id]), (WAITING_PAIRS[id] = pair));
   const [id, parent] = [SYSTEM_MODULES[name], SYSTEM_MODULES[name.split("/")[0]]];
   const path = name === "globalThis" ? key : `${name.replace("node:process", "process")}.${key}`;
@@ -163,6 +182,7 @@ function pairVersions() {
   "use rare";
   hasOtherCode = true;
   for (const path in SUPPLIED) pairVersion(path);
+  for (const name in UNEXPORTED) pairUnexported(name);
 }
 function pairVersion(path) {
   "use shared";
@@ -744,8 +764,12 @@ function awaitInContext(operation, values) {
   if (posted !== values) return posted;
   for (let i = 0; i < values.length; i++) $put(values, i, sendable($at(values, i)));
   (giveContext(), $c_host_text(operation));
-  for (const value of values) send(value);
-  return awaitEngine();
+  try {
+    for (const value of values) send(value);
+    return awaitEngine();
+  } catch (error) {
+    throw ($c_host_drop_message(), error);
+  }
 }
 function callInEngine(f, self, args) {
   const count = args.length;
@@ -1633,7 +1657,8 @@ function afterHandOver(began) {
 
 function warnOfLeak(emitter, type, count, most) {
   const warning = new Error(leakMessage(emitter, type, count, most));
-  $any(process).emitWarning(Object.assign(warning, { name: "MaxListenersExceededWarning", emitter, type, count }));
+  defineOwn(warning, "name", plainly("MaxListenersExceededWarning"));
+  $any(process).emitWarning(Object.assign(warning, { emitter, type, count }));
 }
 
 // Native resources
@@ -1715,10 +1740,16 @@ const SYSTEM = {
   outlastTimeout(f) {
     const wasStopping = $c_host_is_stopping();
     try {
-      f();
+      f(wasStopping);
     } catch (error) {
       if (wasStopping || !$c_host_cancel_stop()) throw error;
     }
+  },
+  stopIfTimedOut: () => void (__mentions.vm && stopIfAsked()),
+  /** Unlike the program's abort, it takes place even if such a timeout is due. */
+  abortDespiteTimeout(controller, reason, hasTimedOut) {
+    if (!__mentions.vm || !isStaticSignal(controller.$$signal)) return void controller.abort(reason);
+    (abortSignal(controller.$$signal, reason, hasTimedOut), stopIfAsked());
   },
   /** Calls both, even if such a timeout ends the first. */
   despiteTimeout(first, second) {
@@ -1728,6 +1759,15 @@ const SYSTEM = {
       throw (second(), error);
     }
     return second();
+  },
+  /** For a Message of bodies.js, whose own handlers would let such a timeout pass. */
+  moveMessage(message, o, name, make) {
+    const { body } = message;
+    try {
+      return message.move(o, name, make);
+    } catch (error) {
+      throw (message.finishMoveLater(o, name, body), error);
+    }
   },
   uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
@@ -1758,8 +1798,8 @@ const SYSTEM = {
   engineRunsScripts: () => $c_host_runs_code(),
   /** For such an object and the engine's. */
   watchProperties(o, real) {
-    o.$$twinIn = "";
-    ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
+    engine("watchReal", real);
+    ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
   },
   /** Whether it is a static array of bytes that has some, and all of an ordinary buffer that only static code has. */
   canMoveBytes(x) {
@@ -1831,6 +1871,7 @@ const SYSTEM = {
   crossed: o => o.$$real,
   isInBoth: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$twinAt"),
   awaitInstance: (path, prototype) => void (awaitedClasses = { path, prototype, earlier: awaitedClasses }),
+  addUnexported,
   showToEngine: (holder, key, value) => void (engineMembers = { holder, key, value, earlier: engineMembers }),
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),

@@ -26,3 +26,7 @@ export class ProgramText {
     ) as string[];
   }
 }
+
+/** See STATED_MODULES in open/host.js. */
+export const statedModules = (text: ProgramText) =>
+  text.has(/syncBuiltinESMExports/) ? "" : text.all(/= ?__module\("(?:node:)?([^"]+)"/g).join(" ");

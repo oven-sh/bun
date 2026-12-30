@@ -35,6 +35,125 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
   });
 });
 
+describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
+  async function runBurst(source: string, flags = ["--without", "inference"], prefix: string[] = []) {
+    using directory = tempDir("bun-static-system", {
+      "main.js": `import { promisify } from "node:util"; import zlib from "node:zlib";
+        const burst = (length, start) => Promise.all(Array.from({ length }, () => start().then(bytes => bytes.length)));
+        ${source}`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    const built = await run([bunExe(), cli, `${output}.js`, "-o", output, ...flags]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    const result = await run([...prefix, output]);
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    return JSON.parse(result.stdout);
+  }
+
+  test.each(["Bun.zstdCompress(text, { level: 22 })", "promisify(zlib.gunzip)(packed)"])(
+    "leaves most of the work for later: %s",
+    async call => {
+      const share =
+        await runBurst(`const text = Buffer.from(Array.from({ length: 999 }, (_, n) => n ** 3 % 997).join());
+      const packed = zlib.gzipSync(Buffer.alloc(5e5, text));
+      const start = process.threadCpuUsage(), all = burst(2000, () => ${call}), own = process.threadCpuUsage(start);
+      await all;
+      const total = process.cpuUsage();
+      console.log((own.user + own.system) / (total.user + total.system));`);
+      expect(share).toBeLessThan(0.6);
+    },
+  );
+
+  test("makes a chunk only for a call that takes steps", async () => {
+    const sizes = await runBurst(`const sizes = [], { push } = zlib.Gzip.prototype;
+      zlib.Gzip.prototype.push = function (bytes) { return bytes && sizes.push(this._outBuffer.length), push.call(this, bytes); };
+      for (const options of [{}, { maxOutputLength: 99 }, { info: true }]) await burst(1, () => promisify(zlib.gzip)("", options));
+      try { zlib.gzip("", { level: 99 }, () => {}); } catch {}
+      console.log([sizes.shift(), ...new Set(sizes), zlib.createGzip()._outBuffer.length]);`);
+    expect(sizes).toEqual([0, 16384, 16384]);
+  });
+
+  test("does not keep all results at once", async () => {
+    const [sizes, most] = await runBurst(`import { readFileSync } from "node:fs";
+      const frames = [2e6, 1e5].map(size => Bun.zstdCompressSync(Buffer.alloc(size)));
+      const resident = () => +/VmRSS:(.*)kB/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+      let [count, most, sizes] = [0, 0, []];
+      for (const expand of [Bun.zstdDecompress, promisify(zlib.zstdDecompress)]) {
+        const before = resident(), all = burst(600, () => expand(frames[count++ % 2]));
+        Bun.sleepSync(500);
+        most = Math.max(most, resident() - before);
+        sizes.push(...(await all));
+      }
+      console.log(JSON.stringify([sizes, most]));`);
+    expect(sizes).toEqual(Array(600).fill([2e6, 1e5]).flat());
+    if (!isASAN) expect(most).toBeLessThan(300);
+  });
+
+  test("does not compress short inputs far ahead of the loop", async () => {
+    const share = await runBurst(`const text = Buffer.from(Array.from({ length: 999 }, (_, n) => n ** 3 % 997).join());
+      const all = burst(4000, () => Bun.zstdCompress(text, { level: 22 }));
+      Bun.sleepSync(500);
+      const [early, own] = [process.cpuUsage(), process.threadCpuUsage()];
+      await all;
+      const sum = ({ user, system }) => user + system;
+      console.log((sum(early) - sum(own)) / sum(process.cpuUsage()));`);
+    expect(share).toBeLessThan(0.4);
+  });
+
+  test.skipIf(isASAN).each([0, 1])("needs no engine to reject what has no room, with a size: %d", async hasSize => {
+    const source = `const frame = zlib.zstdCompressSync(Buffer.alloc(2e6, "ab"), { params: { [zlib.constants.ZSTD_c_contentSizeFlag]: ${hasSize} } });
+      const all = await Promise.allSettled(Array.from({ length: 900 }, () => Bun.zstdDecompress(frame)));
+      console.log(JSON.stringify([...new Set(all.map(x => x.reason?.name ?? x.value.latin1Slice(2e6 - 2)))].sort()));`;
+    // Under some limits, the results leave no room for the program's small objects.
+    const script = `ulimit -c 0; for n in 120 125 130 135 140 145; do
+      (ulimit -d $((n * 10000)) && BUN_STATIC_STATS=requests exec "$0") 2>>log && break
+    done; ! grep "starting the engine" log >&2`;
+    expect(await runBurst(source, undefined, ["sh", "-c", script])).toEqual(["RangeError", "ab"]);
+  });
+
+  test.each(["parts", "closed,parts", "inference,system"])("keeps few results without %s", async without => {
+    const source = `import { readFileSync } from "node:fs";
+      const resident = () => +/VmRSS:(.*)kB/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+      const [packed, before, events] = [zlib.gzipSync(Buffer.alloc(1e6, "ab")), resident(), []];
+      let left = 0;
+      function start(input, maxOutputLength) {
+        const [scratch, options, n] = [Buffer.from(input), { maxOutputLength }, left++];
+        zlib.gunzip(scratch, options, (error, bytes) => {
+          events.push(error ? error.code : bytes[999999] === 98 && n);
+          if (!--left) console.log(JSON.stringify([events, growth]));
+        });
+        scratch.fill(0), (options.maxOutputLength = 2e6 - maxOutputLength + 1);
+      }
+      for (let n = 0; n < 400; n++) start(packed, 2e6);
+      const growth = resident() - before;
+      start(packed, 99), start("damaged", 2e6);`;
+    const [events, growth] = await runBurst(source, ["--without", without]);
+    if (!isASAN) expect(growth).toBeLessThan(100);
+    expect(events.slice(0, 400)).toEqual([...Array(400).keys()]);
+    expect(events.slice(400).sort()).toEqual(["ERR_BUFFER_TOO_LARGE", "Z_DATA_ERROR"]);
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {
+  using directory = tempDir("bun-static-system", {
+    "large": "",
+    "main.js": `import fs from "node:fs";
+      const url = Bun.pathToFileURL(process.argv[2]);
+      fs.truncateSync(url, 2 ** 29 + 9);
+      for (const change of [options => (options.encoding = "hex"), () => (url.href += "r")]) {
+        const options = {};
+        const read = new Promise(resolve => fs.readFile(url, options, (error, bytes) => resolve(error?.code ?? bytes.length)));
+        change(options);
+        console.log(await read);
+        Bun.gc(true);
+      }`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  expect(await run([output, `${directory}/large`])).toMatchObject({ stdout: "536870921\n".repeat(2), exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("a query has as many pairs as Bun's limit on lists allows", async () => {
   using directory = tempDir("bun-static-system", {
     "main.js": `const query = new URLSearchParams(await new Response("a&".repeat(4096)).text());

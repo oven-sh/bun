@@ -202,7 +202,15 @@ function getnameinfo(request, ip, port) {
 
 function exception(errno, code, syscall, hostname) {
   const error = new Error(`${syscall} ${code}${hostname === undefined ? "" : ` ${hostname}`}`);
-  Object.assign(error, { code: "DNS_" + code, syscall }, hostname && { hostname }, { errno, name: "DNSException" });
+  Object.assign(error, { code: "DNS_" + code, syscall }, hostname && { hostname }, { errno });
+  // A store would fail if Error.prototype is frozen.
+  Object.defineProperty(error, "name", {
+    __proto__: null,
+    value: "DNSException",
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
   return Object.defineProperty(error, "stack", {
     __proto__: null,
     value: "DNSException: " + error.message,

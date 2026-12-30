@@ -220,6 +220,27 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
       "let p = [n]; for (const x of LIST) { const q = [x]; q.push(p[0]); p = q; } return p[1];",
       /after its drop/,
     ],
+    [
+      "an early drop of what also comes to a guessed getter",
+      EARLY_DROP,
+      `let p = [n]; const usual = (globalThis.usual ??= { get me() { return this; } });
+      for (const x of LIST) { const q = [x]; q.push(p[0]); p = q; globalThis.me = (n < 0 ? q : usual).me; } return p[1];`,
+      /after its drop/,
+    ],
+    [
+      "a lost store in a callee that may be missing",
+      LOST_STORE,
+      `const box = { v: 0 }, put = n >= 0 && ((box, v) => { box.v = v; });
+      put(box, [n]); return box;`,
+      /after its drop/,
+    ],
+    [
+      "a lost store in a method that may be missing",
+      LOST_STORE,
+      `const box = { v: 0 }, api = { put: n >= 0 && ((box, v) => { box.v = v; }) };
+      api.put(box, [n]); return box;`,
+      /after its drop/,
+    ],
     ["a frame for what may be released", FRAMES_ALL, "return second(n)[0];", /has no proof/],
     ["a lost return", LOST_RETURN, "return [n];", /after its drop|is returned/],
     [

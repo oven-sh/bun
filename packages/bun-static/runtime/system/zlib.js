@@ -1,11 +1,13 @@
 // The native half of node:zlib, as node_zlib_binding.rs. Some packages use a stream's handle directly.
 
-const { tokenFor } = require("./compression");
+const { tokenFor, convertNow, convertLater, isShortResult, answerSoon } = require("./compression");
 const { holdViews, releaseViews } = require("./attached");
 const realBinding = name => $engineNative(`node_zlib_binding.bind.ts:${name}`);
 const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_DECODE, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 8, 9, 10];
 const ENOMEM = -12;
 const NO_MEMORY = ["Out of memory", -4, "Z_MEM_ERROR"];
+/** Where a job is done: on a thread, at once, or at once in Bun too. */
+const [LONG, QUICK, SHORT] = [0, 1, 2];
 const MAX_COUNT = 2 ** 32 - 1;
 const NOTHING = new Uint8Array(0);
 
@@ -56,6 +58,8 @@ class Handle {
   #isClosing = false;
   #hasBegun = false;
   #fullSteps = 0;
+  /** The input that an encoder has had since its last flush. */
+  #unflushed = 0;
   /** More input than this goes to a thread. */
   #quickLength;
   /** The input of a step that has filled its room, with its bytes. */
@@ -113,8 +117,8 @@ class Handle {
   #callBack(result) {
     if (this.#record(result)) this.#callback?.(this.#uncountedIn(result));
   }
-  /** "result" is what "native" returned if that was quick. The two views stay attached meanwhile. */
-  #answer(use, input, out, isQuick, result, native, ...args) {
+  /** "result" is what "native" returned, unless the job is long. Without a native, the job is all of the input. The two views stay attached meanwhile. */
+  #answer(use, input, out, kind, result, native, ...args) {
     const call = holdViews({ views: [originals?.get(input) ?? input, out], place: 0 });
     use = $unlessDisposed(use);
     const finish = result => {
@@ -125,7 +129,9 @@ class Handle {
       if (!this.#isBusy) this.#isClosing = false;
     };
     this.#isBusy = true;
-    isQuick ? $prelude.soon(finish, result) : require("./loop").inThread(finish, native, this.#id, ...args);
+    if (kind !== LONG) answerSoon(finish, result, kind === SHORT);
+    else if (native) require("./loop").inThread(finish, native, this.#id, ...args);
+    else convertLater(finish, this.#quickLength === 65536 && input.length <= 65536, this.#id, ...args);
   }
   #checkIdle() {
     if (!this.#isBusy && !this.#isClosed) return;
@@ -202,7 +208,7 @@ class Handle {
     [at, room] = [countOf(at), countOf(room)];
     out = this.#beginWrite(true, flush, input, from, count, out, at, room);
     const use = result => this.#callBack(result);
-    if (!this.#id) return this.#answer(use, out, out, true, this.#stepWithoutCodec(count, room));
+    if (!this.#id) return this.#answer(use, out, out, QUICK, this.#stepWithoutCodec(count, room));
     const isHuge = this.#isHuge(input);
     const bytes = isHuge ? input : lastingBytes(input);
     // The next step need not copy them again.
@@ -210,13 +216,16 @@ class Handle {
     const args = [flush, bytes, from, count, out, at, room];
     if (isHuge || $prelude.isHost(out)) return this.#goOn(this.#steps(...args), bytes, out);
     const isQuick = count <= this.#quickLength && room <= 2 ** 20;
-    this.#answer(use, bytes, out, isQuick, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
+    const work = this.#unflushed + count;
+    this.#unflushed = flush || this.#quickLength === 65536 ? 0 : work;
+    const kind = !isQuick ? LONG : !this.#fullSteps && work <= $sys.codecQuickLength(this.#id) ? SHORT : QUICK;
+    this.#answer(use, bytes, out, kind, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
   }
   #goOn(steps, input, out, result) {
     const { done, value } = steps.next(result);
     if (done) return this.#callBack(value);
     const use = next => this.#goOn(steps, input, out, next);
-    this.#answer(use, input, out, false, undefined, $sys.codecStep, ...value);
+    this.#answer(use, input, out, LONG, undefined, $sys.codecStep, ...value);
   }
   /** Whether an encoder may have to stop early. */
   #mayExceed(bytes, most) {
@@ -239,6 +248,9 @@ class Handle {
     // The first step refuses it. To ask a static view would make its buffer.
     if ($prelude.isHost(input) && input.buffer?.resizable) return false;
     const bytes = lastingBytes(input);
+    const isShort = bytes.length <= $sys.codecQuickLength(this.#id);
+    // That also goes for its steps, if it takes any.
+    if (isShort && this.#quickLength < 0) this.#quickLength = bytes.length;
     if (this.#mayExceed(bytes, limit)) return false;
     const use = result => {
       // Without a result, the steps start again from there, and a buffer of the engine's may be gone by now.
@@ -246,8 +258,9 @@ class Handle {
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     };
     // A short input may turn out to have a long result, which is for a thread too.
-    const result = bytes.length <= this.#quickLength && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20));
-    this.#answer(use, bytes, bytes, !!result, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28));
+    const result = bytes.length <= this.#quickLength && convertNow(this.#id, bytes, Math.min(limit, 2 ** 20), isShort);
+    const kind = !result ? LONG : isShort && isShortResult(result) ? SHORT : QUICK;
+    this.#answer(use, bytes, bytes, kind, result, undefined, bytes, Math.min(limit, 2 ** 28));
     return (this.#hasBegun = true);
   }
   reset() {

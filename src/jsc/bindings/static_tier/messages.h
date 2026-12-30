@@ -134,7 +134,7 @@ struct Departure {
   }
   // However often it is mentioned, its characters are copied and serialized once. The engine is not told of those that it only shares: see `await_reply`.
   NEVER_INLINE JSValue long_text(V x) {
-    return JSC::jsOwnedString(vm, texts.ensure(x, [&] { return String(Message::string(V_P(x))->tryGetValue().data.get()); }).iterator->value.impl());
+    return JSC::jsOwnedString(vm, texts.ensure(x, [&] { return flatten(x), String(Message::string(V_P(x))->tryGetValue().data.get()); }).iterator->value.impl());
   }
   ALWAYS_INLINE JSValue value(void) {
     V x = ELEMENT(plan, at++);

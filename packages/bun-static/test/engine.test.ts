@@ -26,14 +26,37 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     }
   });
 
+  test("allocUnsafe gives the same on both sides", async () => {
+    const source = `() => [Buffer.allocUnsafe, Buffer.allocUnsafeSlow, Bun.allocUnsafe].map(allocate => {
+      for (let round = 0; round < 3; round++, Bun.gc(true))
+        for (let size = 9; size < 2e6; size += size >> 2) {
+          const bytes = allocate(size);
+          if (!Buffer.alloc(size).equals(bytes)) return size;
+          bytes.fill(1);
+        }
+      return allocate(1).constructor.name;
+    }).join()`;
+    using cwd = tempDir("bun-static-engine", {
+      "main.js": `import vm from "node:vm";
+        for (const f of [${source}, vm.runInThisContext(process.argv[2])]) console.log(f());`,
+    });
+    expect(await build(`${cwd}`, "main.js")).toMatchObject({ exitCode: 0 });
+    const line = "Buffer,Buffer,Uint8Array\n";
+    expect(await run(`${cwd}`, `${cwd}/main`, source)).toEqual({ stdout: line + line, stderr: "", exitCode: 0 });
+  });
+
   const cc = Bun.which("cc") ?? Bun.which("clang");
   test.skipIf(!cc).each([
+    ["imported", "--check"],
     ["lifetimes", "--check"],
     ["lifetimes", "--without closed --check"],
     ["lifetimes", "--without inference"],
+    ["properties", "--without parts --check"],
+    ["properties", "--without inference"],
     ["prototypes", "--check"],
     ["prototypes", "--without parts --check"],
     ["prototypes", "--without inference"],
+    ["unnoticed", "--check"],
   ])("an addon and %s %s", async (name, flags) => {
     using cwd = tempDir("bun-static-engine", {});
     const at = (path: string) => join(import.meta.dir, path);
@@ -44,6 +67,7 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
     const built = await run(`${cwd}`, bunExe(), at("../cli.ts"), entry, "-o", "main", ...flags.split(" "));
     expect(built).toMatchObject({ exitCode: 0 });
+    if (name === "unnoticed") expected.stderr = expect.stringContaining("does not see what an addon does");
     expect(await run(`${cwd}`, `${cwd}/main`, ...args)).toEqual(expected);
   });
 
@@ -177,6 +201,31 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
       expect(await run(`${cwd}`, `${cwd}/main`)).toMatchObject({ stdout, exitCode: 0 });
     },
   );
+
+  test.each(["parts", "inference"])("a plugin's constructor uses super on a static class, without %s", async mode => {
+    using cwd = tempDir("bun-static-engine", {
+      "main.js": `class Base { tell() { return "base"; } }
+        Object.freeze(Base);
+        (await import(process.cwd() + "/plugin" + process.argv.slice(2) + ".mjs")).default(Base);`,
+    });
+    const flags = ["-o", "main", "--allow-code-from-disk", "--without", mode];
+    expect(await run(`${cwd}`, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags)).toMatchObject({
+      exitCode: 0,
+    });
+    await Bun.write(
+      `${cwd}/plugin.mjs`,
+      `const extend = Base => class extends Base {
+        constructor() { super(); super.told = super.tell() + " " + (() => super.tell())(); }
+        tell() { return "heir"; }
+      };
+      export default Base => {
+        for (const Parent of [Base, class extends Base {}, extend(Base)]) console.log(new (extend(Parent))().told);
+        try { new (class extends Base { constructor() { super.tell; } })(); } catch (error) { console.log(error.name); }
+      };`,
+    );
+    const stdout = "base base\nbase base\nheir heir\nReferenceError\n";
+    expect(await run(`${cwd}`, `${cwd}/main`)).toMatchObject({ stdout, exitCode: 0 });
+  });
 
   test("an import of a member that may be replaced, without the system library", async () => {
     using cwd = tempDir("bun-static-engine", {

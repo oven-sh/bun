@@ -164,11 +164,28 @@ RARE B has_far_room(P buffer, u64 more, u64 length) {
 }
 // See common_text.h. Such a string has pages of its own.
 INLINE B may_be_common(u64 length, B is_wide) { return UNLIKELY(length << is_wide > MAX_MEDIUM); }
+INLINE Address first_own(void);
+INLINE B can_be_common(P owner) { return may_be_common(LEN(owner), IS_WIDE(owner)) && (u64)owner >= first_own(); }
+INLINE Page* pages_of_common(P owner) {
+  if (CHECKING && (!can_be_common(owner) || PAGE_OF(owner)->size || PAGE_OF(owner)->count < 4)) die("a cell is taken for a common one, and cannot be");
+  return PAGE_OF(owner);
+}
 constexpr u32 COMMON_CELL = 1, REPORTED_CELL = 2;
 // Zero or one of those. While the engine has the cell, its pages are added to the second. Its third page has no other use for this.
-#define SHARING(owner) (PAGE_OF(owner)[2].next)
-INLINE Address first_own(void);
-INLINE B is_common(P owner) { return may_be_common(LEN(owner), IS_WIDE(owner)) && (u64)owner >= first_own() && SHARING(owner); }
+#define SHARING(owner) (pages_of_common(owner)[2].next)
+// What has been done with a common one. See common_ropes.h.
+struct __attribute__((may_alias)) TextHistory {
+  // Once its room has gone to a sum that did not last, so many of the latest sums stay ropes.
+  u8 sums_above;
+  // After a rope over it has been read, so many more are flattened before they cross. That doubles with each such read in a row.
+  u8 flat_sums, reads;
+  // Whether its small parts cross without a copy, and whether it has crossed as a piece of a rope.
+  B shares_parts : 1, is_piece : 1;
+};
+static_assert(sizeof(TextHistory) <= sizeof(Page::next));
+#define HISTORY(owner) (*(TextHistory*)&pages_of_common(owner)[3].next)
+constexpr u64 MAX_SUMS_ABOVE = 128;
+INLINE B is_common(P owner) { return can_be_common(owner) && SHARING(owner); }
 // Where a sum goes. Its main operand is flat, and gives it "middle" characters.
 struct Growth {
   P main;
@@ -199,8 +216,9 @@ struct Growth {
     if (stays_common && length < 32 * HUGE_TEXT) room = ((((((length + std::clamp(16 * (before + after), length / 16, length)) << wide) + 32) | (PAGE - 1)) - 31) >> wide) - length;
     if (UNLIKELY(length > HUGE_TEXT) && growing && length < TOO_LONG) room = lasting_room(length, wide, room);
     if (UNLIKELY(room > MAX_SMALL) && is_near_end((length + room) << wide)) room = affordable_room(length << wide, room << wide) >> wide;
+    u8 sums_above = stays_common ? HISTORY(buffer).sums_above : 0;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
-    if (stays_common) SHARING(buffer) = COMMON_CELL;
+    if (stays_common) SHARING(buffer) = COMMON_CELL, HISTORY(buffer).sums_above = sums_above;
     shift_data(buffer, front << wide), EXTRA(buffer) |= as_buffer(length + room - front), LEN(buffer) = length, data = DATA(buffer);
   }
 };

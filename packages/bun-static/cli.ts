@@ -8,8 +8,8 @@ import { ownFile } from "./src/home";
 import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,shapes]] [--with tours,floor,thrift,unmapping,stowing,berths,attic,squeezing,tomes,ebbs]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,areas,sums,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,drafts,trimming,tidying,decoding,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,predictions,training,precompiled,bootstrap]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,encapsulation,shapes]] [--with tours,floor,thrift,unmapping,stowing,berths,attic,squeezing,tomes,ebbs]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,bodies,closed,layouts,structs,snapshot,caution,encapsulation,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,areas,sums,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,drafts,trimming,tidying,decoding,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>] [--keep-recorded-patterns] [--record-coverage <file> | --coverage <file>]] [--map-by-page] [--file-calls threads|inline] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> [--whole-runs] -- <command that starts it>`;
 const SYNTAX = {
@@ -31,14 +31,14 @@ const SYNTAX = {
     "sealed": { type: "boolean" },
     "no-bundle": { type: "boolean" },
     "map-by-page": { type: "boolean" },
-    "file-calls": { type: "string", default: "inline" },
+    "file-calls": { type: "string", default: "threads" },
     "no-function-source": { type: "boolean" },
     "no-function-names": { type: "boolean" },
     "exec-argv": { type: "string", multiple: true },
     "signatures": { type: "string" },
     "asset": { type: "string", multiple: true },
-    "with": { type: "string" },
-    "without": { type: "string" },
+    "with": { type: "string", multiple: true },
+    "without": { type: "string", multiple: true },
     "keep": { type: "string" },
     "record": { type: "string" },
     "observe": { type: "string" },
@@ -65,8 +65,8 @@ function parse() {
 }
 const { values, positionals } = parse();
 if (values.help) (console.log(USAGE), process.exit(0));
-const without = values.without?.split(",") ?? [];
-const extras = values.with?.split(",") ?? [];
+const without = values.without?.join().split(",") ?? [];
+const extras = values.with?.join().split(",") ?? [];
 if (values.propose) {
   await Bun.write(Bun.stdout, (await import("./src/parts/proposals")).propose(values.propose));
   process.exit(0);
@@ -86,11 +86,11 @@ if (
   extras.some(
     name =>
       !/^(tours|floor|thrift|unmapping|stowing|berths|attic|squeezing|tomes|ebbs)$/.test(name) &&
-      (!/^(records|shapes|caution)$/.test(name) || !values.sealed),
+      (!/^(records|shapes|caution|encapsulation)$/.test(name) || !values.sealed),
   ) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|stretches|cells|records|embedding|packing|recursion|leanings|areas|sums|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|drafts|trimming|tidying|decoding|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|floor|predictions|training|precompiled|bootstrap)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|bodies|closed|layouts|structs|snapshot|caution|encapsulation|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|stretches|cells|records|embedding|packing|recursion|leanings|areas|sums|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|drafts|trimming|tidying|decoding|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|floor|predictions|training|precompiled|bootstrap)$/.test(
         name,
       ),
   )
@@ -118,6 +118,7 @@ try {
     assumeEnv: values["assume-env"],
     sealed: values.sealed,
     withRecords: extras.includes("records"),
+    withEncapsulation: extras.includes("encapsulation"),
     withFloor: extras.includes("floor"),
     withStowing: extras.includes("stowing"),
     withBerths: extras.includes("berths"),

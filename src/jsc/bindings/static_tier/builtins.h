@@ -1083,8 +1083,8 @@ ONLY_COUNTED(spread, V to, V from, V except, V spare) {
   u32 before = plan->before, after = plan->after;
   begin_copy(b, plan->result, before, after, spare);
   if (LIKELY(!plan->has_getters)) return copy_values(to, plan, R_P(source->slots)), 0;
-  // A getter may replace the plan, or change the source.
-  u8 positions[MAX_SHARED_KEYS];
+  // A getter may replace the plan, or change the source. What earlier calls have left in the rest of these would be roots while it runs.
+  u8 positions[MAX_SHARED_KEYS] {};
   memcpy(positions, plan->positions, s->count);
   memset(R_P(b->slots) + 8 * before, 0, 8 * (after - before));
   for (u32 n = 0; n < s->count && !*throwing; n++) {

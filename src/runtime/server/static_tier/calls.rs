@@ -29,7 +29,7 @@ pub(super) struct Lent<'a> {
 }
 
 unsafe extern "C" {
-    fn Bun__StaticServer__callBack(values: *const Lent<'_>, count: usize) -> f64;
+    fn Bun__StaticServer__callBack(values: *const Lent<'_>, count: usize, may_refuse: bool) -> f64;
     fn Bun__StaticServer__give(results: *mut c_void, value: &Lent<'_>);
 }
 
@@ -191,10 +191,13 @@ impl<'a> Call<'a> {
 }
 
 /// Returns NaN unless the callback has run to its end.
-pub(super) fn call_back(values: &[Lent<'_>]) -> f64 {
+pub(super) fn call_back(values: &[Lent<'_>], may_refuse: bool) -> f64 {
     // SAFETY: it reads that many values, and copies them before any JavaScript runs.
-    unsafe { Bun__StaticServer__callBack(values.as_ptr(), values.len()) }
+    unsafe { Bun__StaticServer__callBack(values.as_ptr(), values.len(), may_refuse) }
 }
+
+/// With `may_refuse`, it returns this if there is no memory for the values. As in `Natives.h`.
+pub(super) const NO_ROOM: f64 = f64::NEG_INFINITY;
 
 /// The fields of a message as JavaScript has them: each name and each value ends in a line feed.
 pub(super) fn fields_in(lines: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {

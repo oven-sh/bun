@@ -247,3 +247,70 @@ test.skipIf(!hasTier).each(["bundler", "linker"])(
     );
   },
 );
+
+test.skipIf(!hasTier).each(["bundler", "linker"])(
+  "the build names the imported scripts for development that stay, without the %s",
+  async without => {
+    const uses = {
+      "direct": 'if (process.env.NODE_ENV !== "production") console.log(data);',
+      "function": "function f() { return isDev ? data.host : 1; } console.log(f());",
+      "logical": "if (process.argv[2] && isDev) console.log({ data }); console.log(!isDev || data);",
+      "namespace": 'import * as flags from "./flag.js"; console.log(flags.isDev && data);',
+      "string": 'if (mode === "production") console.log(1); else console.log(data);',
+      "fine-assigned": "if (changed) console.log(data);",
+      "fine-function": "if (isDev) log();",
+      "fine-loaded": 'if (isDev) console.log(data); import("./fine-loaded.data.js").then(console.log);',
+      "fine-number": "if (isDev) console.log(port);",
+      "fine-production": "if (!isDev) console.log(data);",
+      "fine-read": 'if (process.env.NODE_ENV !== "production" || isDev) console.log(data); console.log(data);',
+      "fine-shadowed": "process.argv.forEach(isDev => isDev && console.log(data));",
+      "fine-unknown": "if (isDev || process.argv[2]) console.log(data);",
+    };
+    const files: Record<string, string> = {
+      "flag.js": `export const mode = process.env.NODE_ENV, isDev = mode !== "production";
+        export let changed = isDev; changed ||= process.argv[2];`,
+      "main.js": "",
+    };
+    for (const [name, use] of Object.entries(uses)) {
+      files["main.js"] += `import "./${name}.ts";`;
+      files[`${name}.data.js`] = `export default { host: process.env.HOST ?? "localhost" };
+        export const port = [1, "|"], log = () => console.log("text");`;
+      files[`${name}.ts`] = `import { changed, isDev, mode } from "./flag.js";
+        import data, { log, port } from "./${name}.data.js"; ${use}`;
+    }
+    using cwd = tempDir("bun-static-mode", files);
+    const { warnings } = await flatten(`${cwd}/main.js`, true, { script: "main.js", without: [without] }, {});
+    expect(warnings).toEqual(
+      Object.keys(uses)
+        .filter(name => !name.startsWith("fine"))
+        .map(name => expect.stringContaining(`/${name}.data.js" may be in the executable although the branch`)),
+    );
+  },
+);
+
+test.concurrent.skipIf(!hasTier).each([
+  ["main.js", ["fallback", "frozen", "wide"]],
+  ["main.js --without closed,parts", ["fallback", "frozen", "literal", "wide"]],
+  ["main.js --without inference", ["fallback", "frozen", "literal", "wide"]],
+])("the build of %s only names the scripts whose strings stay for nothing", async (command, expected) => {
+  using cwd = tempDir("bun-static-mode", {
+    "flag.js": 'export const isDev = process.env.NODE_ENV !== "production";',
+    "compared.js": 'export default process.env.VERBOSE === "true";',
+    "fallback.js": 'export default { host: process.env.HOST ?? "host of fallback" };',
+    "literal.js": 'export default { host: "host of literal" };',
+    "wide.js": 'export default { host: process.env.HOST ?? "host of wide →" };',
+    "frozen.js": 'export const frozen = { host: process.env.HOST ?? "host of frozen" }; Object.freeze(frozen);',
+    "used.js": 'export const used = { host: "host of used" }; console.log(used);',
+    "main.js": `import { isDev } from "./flag.js"; import literal from "./literal.js";
+      import fallback from "./fallback.js"; import compared from "./compared.js"; import wide from "./wide.js";
+      import { frozen } from "./frozen.js"; import { used } from "./used.js";
+      if (isDev) console.log(compared, fallback, literal, wide);
+      if (process.env.NODE_ENV !== "production") console.log(frozen, used);`,
+  });
+  const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), ...command.split(" "), "-o", "main"];
+  await using proc = Bun.spawn({ cmd, cwd: String(cwd), stdout: "ignore", stderr: "pipe", env: bunEnv });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect<unknown>(stderr.match(/(?<=values of ")\w+/g)).toEqual(expected);
+  expect(stderr).not.toContain("host of");
+  expect(exitCode).toBe(0);
+});

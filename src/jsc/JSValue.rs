@@ -766,6 +766,14 @@ impl JSValue {
             JSC__JSValue__createUninitializedUint8Array(global, len)
         })
     }
+    /// The same for a script to fill.
+    #[inline]
+    pub(crate) fn alloc_unsafe(global: &JSGlobalObject, len: usize) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            safe fn Bun__allocUnsafe(global: &JSGlobalObject, len: usize) -> JSValue;
+        }
+        host_fn::from_js_host_call(global, || Bun__allocUnsafe(global, len))
+    }
     pub fn coerce_to_i32(self, global: &JSGlobalObject) -> JsResult<i32> {
         host_fn::from_js_host_call_generic(global, || JSC__JSValue__coerceToInt32(self, global))
     }
@@ -2595,7 +2603,11 @@ impl JSValue {
         }
     }
     /// Structured-clone to bytes.
-    pub fn serialize(self, global: &JSGlobalObject, to: SerializeFor) -> JsResult<Vec<u8>> {
+    pub fn serialize(
+        self,
+        global: &JSGlobalObject,
+        to: SerializeFor,
+    ) -> JsResult<structured_clone::Serialized> {
         let bytes = JsScope::of(global, |cx| {
             structured_clone::to_bytes(cx, JsLocal::new(&cx.heap, self), to.into())
         });

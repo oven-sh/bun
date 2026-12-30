@@ -88,7 +88,7 @@ pub use performance_observer::{
 pub mod structured_clone;
 #[path = "webcore/subtle_crypto.rs"]
 pub(crate) mod subtle_crypto;
-pub use subtle_crypto::{CryptoKey, SubtleCrypto};
+pub use subtle_crypto::{CryptoKey, SubtleCrypto, stringify_jwk, usage_names};
 
 #[path = "webcore/transfer_list.rs"]
 mod transfer_list;

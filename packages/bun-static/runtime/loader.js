@@ -651,7 +651,11 @@ function __notFound(name, from, isImport) {
   const error = new Error(
     `Cannot find ${what} '${name}'${isImport ? " imported from " : "\nRequire stack:\n- "}${from}`,
   );
-  error.name = "ResolveMessage";
+  try {
+    error.name = "ResolveMessage";
+  } catch {
+    // Its prototype is frozen.
+  }
   error.code = isImport ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
   error.specifier = name;
   error.referrer = from;

@@ -49,6 +49,13 @@ static f64 native_take_number(u64 n) {
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
 static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
+// The last argument of "hand_over" for a result. With hardly any memory left, what a burst of reads leaves behind in malloc matters as much as a huge one.
+INLINE u64 bytes_of_burst(void) { return (UNLIKELY(has_little_memory) && std::abs(known_level.left) < 32 << 20) || STRESSING ? UINT64_MAX : 0; }
+// Of a file that a thread of the engine has read.
+static P native_take_read_text(void) {
+  auto* text = native_result<String>(0);
+  return text && text->sizeInBytes() > MAX_SMALL && bytes_of_burst() ? str_of_spent(WTF::move(*text), bytes_of_burst()) : native_take_text(0);
+}
 // These take the first result, which may be a room. The text is null if it is bytes, or if there is no memory to decode it.
 static B native_has_room(void) { return native_result<Natives::Block>(0) && native_result<Natives::Block>(0)->kind == Natives::Block::Room; }
 static void native_take_room(P to) {
@@ -68,13 +75,15 @@ static void native_take_status(void) {
   if (auto x = native_result_bytes(0); x && x->size() == sizeof s) memcpy(&s, x->data(), sizeof s);
   keep_status(s);
 }
-static void native_take_bytes(u64 n, P to) {
+INLINE void take_result_bytes(u64 n, P to, u64 all) {
   auto x = native_result_bytes(n);
   if (!x) return;
-  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size());
+  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size(), all);
   else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
   native_state().results[n] = Natives::Buffer();
 }
+static void native_take_bytes(u64 n, P to) { take_result_bytes(n, to, 0); }
+static void native_take_read_bytes(P to) { take_result_bytes(0, to, bytes_of_burst()); }
 
 // As Buffer.prototype.write, with a BufferEncodingType.
 static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {
@@ -83,6 +92,16 @@ static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {
   // ASCII is written as Latin-1.
   encoding -= encoding == 4;
   return flatten(s), IS_WIDE(s) ? Bun__encoding__writeUTF16((const char16_t*)DATA(s), LEN(s), to, most, encoding & 7) : Bun__encoding__writeLatin1((const Latin1Character*)DATA(s), LEN(s), to, most, encoding & 7);
+}
+// The same from the start, as decodeKeyString() does it.
+static i64 bytes_encode_key(P bytes, P s, u64 encoding) {
+  if (flatten(s); !IS_WIDE(s) || !LEN(s) || !LEN(bytes) || (encoding != 5 && encoding != 6)) return bytes_encode(bytes, 0, LEN(bytes), s, encoding);
+  Natives::Buffer narrowed(LEN(s));
+  std::copy_n((const u16*)DATA(s), LEN(s), narrowed.begin());
+  i64 size = Bun__encoding__writeLatin1((const Latin1Character*)narrowed.begin(), narrowed.size(), (u8*)BYTES_OF(bytes), LEN(bytes), encoding);
+  memset(narrowed.begin(), 0, narrowed.size());
+  asm volatile("" : : "r"(narrowed.begin()) : "memory");
+  return size;
 }
 static f64 num_fused(f64 a, f64 b, f64 c) { return purify(fma(a, b, c)); }
 static f64 num_half(f64 x) { return purify(static_cast<f64>(Float16 { x })); }
@@ -147,8 +166,9 @@ static B dyn_append_view(P out, P handle) {
   }
 }
 INLINE JSValue known_member(JSObject* o, Bridge::Member& member, P key) {
-  if (member.key != P_R(key) || member.structure.get() != o->structure()) return {};
-  if (member.above && (o = JSC::asObject(o->getPrototypeDirect()))->structure() != member.above.get()) return {};
+  if (member.kind >= Bridge::Member::GETTER || !(o = member.holder_for(o, P_R(key)))) return {};
+  // An open program may have given the key to its own version of a prototype.
+  if (member.kind == Bridge::Member::MISSING) return program.realm ? JSValue() : JSC::jsUndefined();
   JSValue x = o->getDirect(member.offset);
   return x && replacements_of(x) ? JSValue() : x;
 }
@@ -160,14 +180,15 @@ static B host_read_member(u64 id, P key) {
   if (o->structure() == BRIDGE.realm->typedArrayStructureConcurrently(JSC::TypeUint8, false) && view_of(key) == "byteLength"_s) return put_quietly(JSC::jsNumber(uncheckedDowncast<JSC::JSUint8Array>(o)->length()));
   return put_quietly(known_member(o, member_for(o, P_R(key)), key));
 }
-// The id of an inherited function that has one already, or 0. For a closed program.
+// The id of an inherited function that has one already, -1 for a getter, or 0. For a closed program.
 static i64 host_method(u64 id, P key) {
   JSObject* o = BRIDGE.hosts[id].get();
   if (!o || (u64)key >= HEAP) return 0;
   auto& member = member_for(o, P_R(key));
-  JSValue x = member.above ? known_member(o, member, key) : JSValue();
+  if (member.kind >= Bridge::Member::GETTER && member.key == P_R(key) && member.structure.get() == o->structure()) return -1;
+  JSValue x = member.above.size() ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
-  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
+  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts.slots[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
   return BRIDGE.hosts.use(member.id);
 }
 static B host_write_element(u64 id, u64 n, f64 x) {
@@ -338,4 +359,5 @@ static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
 #include "stepping.h"
 #include "messages.h"
 #include "peeking.h"
+#include "records.h"
 #include "plain.h"

@@ -21,6 +21,8 @@ namespace Bun::StaticTier::Natives {
 using Bytes = std::span<uint8_t>;
 using Buffer = Vector<uint8_t>;
 
+class Password;
+
 // Each kind converts to every parameter type, so that a wrong one is 0 or empty and never a wild pointer.
 struct Argument {
     double number { 0 };
@@ -29,7 +31,7 @@ struct Argument {
 
     template<typename T> T as() const
     {
-        if constexpr (std::is_same_v<std::decay_t<T>, Argument>)
+        if constexpr (std::is_same_v<std::decay_t<T>, Argument> || std::is_same_v<T, Password>)
             return *this;
         else if constexpr (std::is_same_v<T, StringView>)
             return text;
@@ -45,10 +47,22 @@ struct Argument {
     // Of a string or of bytes. It may have a NUL.
     std::string utf8() const;
 };
+// Bytes, or a string as UTF-8. If that takes a copy, it is wiped.
+class Password : public std::span<const uint8_t> {
+    WTF_MAKE_NONCOPYABLE(Password);
+
+public:
+    Password(const Argument&);
+    ~Password();
+
+private:
+    std::unique_ptr<uint8_t[]> m_copy;
+};
 using Arguments = std::span<const Argument>;
+// Whether one of them begins among those bytes.
 inline bool has(Arguments given, Bytes bytes)
 {
-    return std::ranges::any_of(given, [&](auto& x) { return x.bytes.data() == bytes.data(); });
+    return std::ranges::any_of(given, [&](auto& x) { return reinterpret_cast<uintptr_t>(x.bytes.data()) - reinterpret_cast<uintptr_t>(bytes.data()) < bytes.size(); });
 }
 
 // Bytes from another allocator, which would take long to copy. Nothing else has them.
@@ -207,8 +221,10 @@ template<typename Run> void onThreadStack(Run run)
 // With "$sys.callingFromSQL(f, $sys.name, a, b, c)" it is not called again once it has thrown, and the native has to return.
 // A text or bytes among the arguments of the native may have moved after a call.
 // "f" gets the values, and then copies of what is lent, which must not be in the static heap. Bytes with a number are a Uint8Array, not a Buffer.
-inline double (*callback)(std::span<const Value>, Arguments);
-inline double callBack(std::span<const Value> values, Arguments lent = {}) { return callback ? callback(values, lent) : NAN; }
+// With "mayRefuse", it gives "noRoom" instead of ending the process if those do not fit.
+inline double (*callback)(std::span<const Value>, Arguments, bool mayRefuse);
+inline double callBack(std::span<const Value> values, Arguments lent = {}, bool mayRefuse = false) { return callback ? callback(values, lent, mayRefuse) : NAN; }
+constexpr double noRoom = -INFINITY;
 
 // For the length of one call on the main thread. Its address is much harder to guess than one on the stack of static code.
 std::span<uint8_t> roomForInput();
@@ -251,16 +267,24 @@ inline bool isNearLimit(const Level& level) { return level.left < 2 * level.rese
 // See budget.h.
 extern "C" void mi_grant_credit(size_t) noexcept;
 extern "C" void mi_set_gate(void (*const*)(size_t)) noexcept;
+// See addresses.h.
+extern "C" void mi_set_on_failure(bool (*const*)(size_t, unsigned)) noexcept;
+extern "C" size_t mi_unmap_free_groups(bool onlyCounts) noexcept;
 inline pthread_t threadOfProgram;
 inline std::atomic<bool> hasServed;
 // Other threads may let the process grow to this many bytes without asking.
 inline std::atomic<int64_t> granted;
+// For those threads: has_little_memory, and whether a collection is under way that is the first since a job of the engine has begun or ended.
+inline std::atomic<bool> isLittleLeft, isCollectingAfterJobs;
+inline bool hadJobsSinceCollection;
 void renewCreditOfThread(int64_t coming);
 // See pressure.h.
 inline const struct Runtime {
     Level (*levelOfHeap)();
     // Of a text or of bytes.
     size_t (*mostLength)();
+    // It may collect.
+    bool (*hasRoomForBytes)(size_t);
     void (*check)();
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);
@@ -298,6 +322,47 @@ inline std::atomic<bool> hasHeldReads;
 inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_order_relaxed); }
 // If so, this comes before a synchronous call. It takes the arguments of fileJob.
 void finishReadsBefore(Arguments call);
+// Whether a server may read so much from the caches before it deals with any of it.
+bool hasRoomForBurst(size_t);
+// How long the engine's threads may still pause for the loop, which they do together. That has to be earned first, so they go on even if the loop waits for them.
+class Patience {
+public:
+    constexpr Patience(Seconds step, Seconds most)
+        : m_step(step)
+        , m_most(most)
+    {
+    }
+    void earn(Seconds time)
+    {
+        for (Seconds left = m_left; !m_left.compare_exchange_weak(left, std::min(left + time, m_most));) {
+        }
+    }
+    void reset(Seconds time) { m_left.store(time, std::memory_order_relaxed); }
+    // The rest of the pause, which this may begin. It is 0 if too little is left for one.
+    Seconds spend()
+    {
+        MonotonicTime now = MonotonicTime::now(), end = m_end;
+        if (now < end)
+            return end - now;
+        if (m_left.load() < m_step)
+            return 0_s;
+        if (m_end.compare_exchange_strong(end, now + m_step))
+            earn(-m_step);
+        return m_step;
+    }
+
+private:
+    const Seconds m_step, m_most;
+    std::atomic<Seconds> m_left;
+    std::atomic<MonotonicTime> m_end;
+};
+// While little memory is left: when the program may have started jobs of the engine, and when it gets so many bytes that may be the result of one. See awaitEarlierResults.
+void noteNewJobs();
+void noteResultOfEngine(size_t);
+// For those that it takes in another way.
+void noteCopyOfResult(size_t);
+// Before a file that is not small is read.
+void noteRead(size_t);
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
 // The same for any native that knows how many bytes it is going to make, whether or not it runs as a job. It may collect. Null if they are few.

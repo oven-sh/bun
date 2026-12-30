@@ -3,7 +3,7 @@
 const { Watch, WRITABLE } = require("./loop");
 const { FILE, TERMINAL, guardOf, unguard } = require("./pipes");
 
-const [ENOENT, EBADF, EAGAIN, EINVAL, EPIPE, ENOTCONN] = [-2, -9, -11, -22, -32, -107];
+const [ENOENT, EBADF, EAGAIN, EINVAL, EPIPE, ECONNRESET, ENOTCONN] = [-2, -9, -11, -22, -32, -104, -107];
 const failure = (errno, syscall = "write", path) => require("./errors").systemError(errno, syscall, path);
 /** Less than this is kept until the end of the turn. */
 const CHUNK = 4096;
@@ -49,6 +49,8 @@ class Writer {
   #sentEarly = 0;
   /** Gets the error of a write that nobody was waiting for. */
   onError;
+  /** Without that, the next flush, end or close throws it, unless the reader has just left. */
+  #lateErrno = 0;
 
   open(fd, kind, isPrompt) {
     // One that has ended stays so.
@@ -125,11 +127,19 @@ class Writer {
     const errno = this.#drain();
     if (this.#pending) this.#total += this.#sent;
     if (errno === EAGAIN) return;
-    if (!this.#settle(errno) && errno) ((this.#isDone = true), this.onError?.(failure(errno)));
+    if (!this.#settle(errno) && errno) {
+      this.#isDone = true;
+      if (this.onError) this.onError(failure(errno));
+      else if (errno !== EPIPE && errno !== ECONNRESET) this.#lateErrno = errno;
+    }
     if (errno || this.#isDone) this.#close();
   }
+  #throwLate() {
+    const errno = this.#lateErrno;
+    if (errno) throw ((this.#lateErrno = 0), failure(errno));
+  }
   #keep(data) {
-    const size = $sys.streamKeep(this.#fd, this.#kind, data, CHUNK);
+    const size = $sys.streamKeep(this.#fd, this.#kind, data, CHUNK, !this.#willFlush);
     this.#buffered += size;
     if (size && !this.#willFlush) this.#flushLater();
     $flushFileSinks = flushFiles;
@@ -173,7 +183,7 @@ class Writer {
     return (this.#settle(0), bytes.length);
   }
   flush() {
-    if (this.#pending || this.#isDone) return this.#pending?.promise;
+    if (this.#pending || this.#isDone) return this.#pending?.promise ?? this.#throwLate();
     if (this.#fd < 0) return true;
     const errno = this.#drain();
     this.#total += this.#sent;
@@ -181,7 +191,7 @@ class Writer {
     return errno ? this.#wait(this.#sent) : this.#sent;
   }
   end() {
-    if (this.#isDone) return this.#pending?.promise ?? this.#total;
+    if (this.#isDone) return this.#pending?.promise ?? (this.#throwLate(), this.#total);
     if (this.#fd < 0) return 0;
     const errno = this.#drain();
     this.#isDone = !!errno;
@@ -391,8 +401,9 @@ Object.defineProperties(prototype, {
   [Symbol.toStringTag]: { __proto__: null, value: "FileSink", configurable: true },
 });
 
-/** For process.stdout and the like. */
-function sinkOf(original) {
+/** For process.stdout and the like. A tty.WriteStream only writes at once if it does have a terminal. */
+function sinkOf(original, isOfTTY) {
+  if (isOfTTY) return new FileSink(writerOf(original));
   const fd = descriptorFor(original);
   return ($sys.setStreamBlocking(fd, true), new FileSink(new Writer().open(fd, $sys.streamKind(fd), true)));
 }

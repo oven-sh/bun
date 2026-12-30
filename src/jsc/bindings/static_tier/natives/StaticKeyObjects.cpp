@@ -12,6 +12,7 @@
 #include "CryptoUtil.h"
 #include "JSPrivateKeyObject.h"
 #include "JSPublicKeyObject.h"
+#include "JSSecretKeyObject.h"
 #include "JSSign.h"
 #include "JSVerify.h"
 #include "KeyObject.h"
@@ -144,7 +145,7 @@ static Value keyWrite(Bytes sealed, bool isPrivate, EVPKeyPointer::PKFormatType 
     if (!written)
         return cryptoFailure(written.openssl_error.value_or(0), isPrivate ? "Failed to encode private key" : "Failed to encode public key");
     BUF_MEM* memory = written.value;
-    return Buffer(std::span(byteCast<uint8_t>(memory->data), memory->length));
+    return Crypto::asSecret(Buffer(std::span(byteCast<uint8_t>(memory->data), memory->length)));
 }
 
 static bool keysAreEqual(Bytes first, Bytes second)
@@ -277,6 +278,14 @@ static uint64_t keyOffer(Bytes sealed, bool isPrivate)
     });
 }
 
+static uint64_t secretOffer(Bytes bytes)
+{
+    return offer([key = KeyObject::create(Buffer(bytes))](JSC::JSGlobalObject* realm) -> JSC::JSValue {
+        auto* global = defaultGlobalObject(realm);
+        return JSSecretKeyObject::create(global->vm(), global->m_JSSecretKeyObjectClassStructure.get(global), global, KeyObject(key));
+    });
+}
+
 // Signatures. A padding or a length of the salt that is left out is NaN.
 
 // crypto.sign() and crypto.verify(), as SignJobCtx::fromJS() prepares them.
@@ -383,7 +392,7 @@ static Value keysAgree(Bytes privateKey, Bytes publicKey)
 {
     ncrypto::ClearErrorOnReturn clearErrors;
     auto secret = ncrypto::DHPointer::stateless(keyOf(privateKey)->asymmetricKey, keyOf(publicKey)->asymmetricKey);
-    return secret ? Value(Buffer(secret.span())) : Value();
+    return secret ? Value(Crypto::asSecret(Buffer(secret.span()))) : Value();
 }
 
 static ncrypto::ECGroupPointer curveNamed(const std::string& name) { return ncrypto::ECGroupPointer::NewByCurveName(OBJ_sn2nid(name.c_str())); }
@@ -409,6 +418,12 @@ static Value ecdhKeyOf(std::string curve, Argument number)
     if (!point.mul(ec.getGroup(), scalar.get()) || !ec.setPublicKey(point) || !key.set(ec))
         return {};
     return describe(KeyObjectData::create(WTF::move(key)), true);
+}
+
+static Value ecdhNumber(Bytes sealed)
+{
+    auto key = keyOf(sealed);
+    return Crypto::asSecret(bytesOf(EC_KEY_get0_private_key(key->asymmetricKey)));
 }
 
 static Value ecdhPoint(Bytes sealed, point_conversion_form_t form)
@@ -438,15 +453,15 @@ static Value ecdhSecret(Bytes sealed, Bytes bytes)
     Buffer secret(sizeOfCoordinate(group));
     if (ECDH_compute_key(secret.begin(), secret.size(), point, key->asymmetricKey, nullptr) != static_cast<int>(secret.size()))
         return {};
-    return secret;
+    return Crypto::asSecret(WTF::move(secret));
 }
 
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(keyParse), STATIC_NATIVE(keyWrite), STATIC_NATIVE(keysAreEqual),
-        STATIC_NATIVE(keyDetails), STATIC_NATIVE(keyNumbers), STATIC_NATIVE(keyOfNumbers), STATIC_NATIVE(curveExists), STATIC_NATIVE(keyGenerate), STATIC_NATIVE(keyOffer),
+        STATIC_NATIVE(keyDetails), STATIC_NATIVE(keyNumbers), STATIC_NATIVE(keyOfNumbers), STATIC_NATIVE(curveExists), STATIC_NATIVE(keyGenerate), STATIC_NATIVE(keyOffer), STATIC_NATIVE(secretOffer),
         STATIC_NATIVE(signatureOfData), STATIC_NATIVE(signatureOfDigest), STATIC_NATIVE(signatureOffer), STATIC_NATIVE(rsaTransform),
-        STATIC_NATIVE(keysAgree), STATIC_NATIVE(ecdhKeyOf), STATIC_NATIVE(ecdhPoint), STATIC_NATIVE(ecdhConvertPoint), STATIC_NATIVE(ecdhSecret) };
+        STATIC_NATIVE(keysAgree), STATIC_NATIVE(ecdhKeyOf), STATIC_NATIVE(ecdhNumber), STATIC_NATIVE(ecdhPoint), STATIC_NATIVE(ecdhConvertPoint), STATIC_NATIVE(ecdhSecret) };
     return natives;
 }
 

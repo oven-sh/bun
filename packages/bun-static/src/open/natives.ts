@@ -86,6 +86,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_find: pure("avii", () => T.int(-1, T.MAX_LENGTH)),
   dyn_detach: pure("oi", BOOLEAN),
   dyn_transfer: pure("ooi", BOOLEAN),
+  dyn_spend_bytes: pure("oi", VOID),
   dyn_view_epoch: pure("", () => T.LENGTH),
   sys_start_wasm: pure("f", BOOLEAN),
   wasm_is_engine_due: pure("", BOOLEAN),
@@ -194,5 +195,6 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   forget_everything: runs("", VOID),
   dyn_start: pure("i", ANY),
   dyn_source: pure("f", () => T.make(T.STR)),
+  dyn_direction: pure("v", () => T.int(-1, 1)),
   dyn_source_end: pure("f", () => T.int(0, T.MAX_LENGTH)),
 };

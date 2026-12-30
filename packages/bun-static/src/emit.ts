@@ -151,7 +151,7 @@ import {
 } from "./primitives";
 import { IS_FOR_STRESS, RUNTIME, sanitized } from "./runtime";
 import { HIDDEN } from "./scope";
-import { functionName, isHidden, type Key } from "./snapshot";
+import { functionName, isHidden, MAKER, type Key } from "./snapshot";
 import { base, isQuiet, type Block, type Instr } from "./ssa";
 import { maskOfWords, masksOfValues } from "./stale";
 import { DEEP } from "./tails";
@@ -247,7 +247,8 @@ function staysSafe(type: Type, x: Node, step: Type) {
 const IS_SMALL_KEY = below(add(INDEX, 2 ** 30), 2 ** 31);
 const INDEX_AS_KEY = add(shl(INDEX, 1), 1);
 const IS_STRAY = not(below(INDEX, 2 ** 32 - 1));
-/** As in object.h. */
+/** These are as in object.h. */
+const IS_LITERAL = 2;
 const PROTO_SETTER = 32;
 /** The word of that field in a `Description`. */
 const IS_PRIMITIVE = 15;
@@ -2556,6 +2557,14 @@ export class Emitter {
       flags.every(f => f === PROTO_SETTER || !(f & ~1))
         ? image.key("__proto__")
         : 0;
+    const isLiteral =
+      guarded &&
+      isPlain &&
+      c.kind === "object" &&
+      c.proto === snapshot.realm.Object.prototype &&
+      !(c.indexed || c.shared || c.host || c.standIn || c.inherited) &&
+      listed.length === fields.length &&
+      [...plan.inlineFields(c)].every(f => !isHidden(f.key) || f.key === MAKER);
 
     return [
       members,
@@ -2571,7 +2580,7 @@ export class Emitter {
       isPlain ? image.array([listed.length, ...listed.map(key => image.key(key))]) : 0,
       attributes ? 0 : guarded,
       guarded,
-      +!c.indexed,
+      isLiteral ? IS_LITERAL : +!c.indexed,
       +fields.some(f => f.removable),
     ];
   }

@@ -73,6 +73,7 @@
 #include "JavaScriptCore/JSModuleRecord.h"
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/JSONObject.h"
+#include "JavaScriptCore/JSRawJSONObject.h"
 #include "JavaScriptCore/JSObject.h"
 #include "JavaScriptCore/JSSet.h"
 #include "JavaScriptCore/Strong.h"
@@ -3131,8 +3132,10 @@ void JSC__JSValue__jsonStringifyFast(JSC::EncodedJSValue JSValue0, JSC::JSGlobal
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSValue value = Bun::likenessOf(arg1, JSC::JSValue::decode(JSValue0));
     RETURN_IF_EXCEPTION(scope, );
+    // The static tier passes the text that it has written as raw JSON. That needs no copy.
+    auto* raw = Bun__StaticTier__isRunning() ? dynamicDowncast<JSC::JSRawJSONObject>(value) : nullptr;
     // Passing jsUndefined() for space triggers JSC's FastStringifier optimization
-    WTF::String str = JSC::JSONStringify(arg1, value, JSC::jsUndefined());
+    WTF::String str = raw ? JSC::JSValue(raw->rawJSON(vm)).toWTFString(arg1) : JSC::JSONStringify(arg1, value, JSC::jsUndefined());
     RETURN_IF_EXCEPTION(scope, );
     *arg3 = Bun::toStringRef(str).leak();
 }

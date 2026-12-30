@@ -49,6 +49,8 @@ pub(super) mod text_change {
     pub(crate) const SET: u32 = 4;
     pub(crate) const SORT: u32 = 5;
     pub(crate) const PAIR: u32 = 7;
+    /// Only for `note_changed_text` of `static_tier/bridge.h`.
+    pub(crate) const NEW_QUERY: u32 = 8;
 }
 
 type This<'a> = JsWrapper<'a, DOMURL>;
@@ -776,6 +778,10 @@ impl DOMURL {
         params.static_id.0.set(self.static_id.0.get());
         let params = params.into_js(this.realm(heap));
         js_URL::set_search_params(this, heap, params);
+        if let Some(id) = self.static_id.get() {
+            let payload = core::ptr::from_ref(self).cast();
+            Bun__StaticTier__noteChangedText(payload, id, text_change::NEW_QUERY, None, None, 0);
+        }
         Ok(params)
     }
 

@@ -1161,7 +1161,7 @@ export class OpenEmitter extends Emitter {
     return seq(newCell(NEW, size), store(HEADER(NEW), tag), storeWords(NEW, 4, words, tag === TAG.array ? 3 : 0), NEW);
   }
   #shapeOf(model: object) {
-    return this.image.shape(Object.keys(model).map(key => [key, 0]));
+    return this.image.shape(this.inference.snapshot.keysOf(model).map(key => [key, 0]));
   }
   /** A copy of one of the prelude's MODELS. */
   #like(prototype: Value, model: object) {
@@ -1215,11 +1215,14 @@ export class OpenEmitter extends Emitter {
   }
   /** Where such a copy has this slot, and whether the object is one. */
   #modelSlot(object: Value, key: Key): [Node, Place] | undefined {
-    const model = isHidden(key) && this.inference.snapshot.prelude("MODELS").find((m: object) => key in m);
+    if (!isHidden(key)) return;
+    const { snapshot } = this.inference;
+    const name = snapshot.inRealm(key as string);
+    const model = snapshot.prelude("MODELS").find((m: object) => name in m);
     if (!model) return;
     return [
       this.#isLike(object, model),
-      word(load(word(boxed(object), 12, "slots")), 8 * Object.keys(model).indexOf(key as string), "V"),
+      word(load(word(boxed(object), 12, "slots")), 8 * Object.keys(model).indexOf(name), "V"),
     ];
   }
   #infoOf(closure: Instr) {

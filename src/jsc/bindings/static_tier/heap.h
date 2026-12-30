@@ -167,7 +167,7 @@ RARE void close_gap(void) {
 INLINE u64 mapped_end(void) { return upper_size ? UPPER + upper_size : state.heap_end; }
 // Of the free pages, so much has to be mapped again before it is used.
 NO_ROOT u64 vacant_bytes;
-RARE B map_pages(u64 from, u64 to), could_map_pages(u64 from, u64 to), makes_room_beside_heap(u64 bytes), suits_outside(u64 size, u64 step);
+RARE B map_pages(u64 from, u64 to, u64 margin = 0), could_map_pages(u64 from, u64 to), makes_room_beside_heap(u64 bytes), suits_outside(u64 size, u64 step);
 RARE void look_at_limits(void), vacate_surplus(void);
 INLINE B may_be_unmapped(u64 end) { return UNLIKELY(end > mapped_end() - PAGE || vacant_bytes); }
 // Of free pages. The one behind them has to be there too.
@@ -479,6 +479,8 @@ OUTLINE void shorten_first_credit(void);
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale() || feigns_pressure)) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
+// Since a long key was last copied, or a long text copied again. See "long_without_copy" in bridge.h.
+NO_ROOT u64 pages_since_key;
 // Under a limit, there is no telling whether the heap can be extended.
 INLINE u64 sure_page_limit(void) { return lean.is_on ? page_limit() : last_page_limit(); }
 // It only counts on what is behind all that has been in use.
@@ -506,7 +508,7 @@ OUTLINE void put_pages_to_use(u64 head, u64 from, u64 to, B zeroed) {
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
   }
   state.pages[head].count = to - head;
-  state.used_pages += to - from, pages_since_rest += to - from;
+  state.used_pages += to - from, pages_since_rest += to - from, pages_since_key += to - from;
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
   if (HAS_PARTS && !is_prebuilding) limit_peak(fresh / PAGE);
   if (to <= page_top) return note_room();
@@ -557,23 +559,45 @@ INLINE B cannot_get_pages_for(u64 bytes) { return lacks_pages_for(bytes) && !cou
 // A large cell leaves so much, or else the error for the next one might not fit.
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B extends_instead(u64 bytes);
+// The next collection is of that kind once this many bytes are marked.
+static i64 full_at = -1, complete_at = 64 << 20;
+// See suspicion.h.
+NO_ROOT B is_build_suspected, has_found_dead_in_build;
+RARE B suspect_build(B is_vital = false), is_room_behind_build(u64 bytes, B attempt(u64), B is_vital = false);
+RARE void begin_suspicion(void), end_suspicion(void);
+OUTLINE void review_addresses(void);
+// See addresses.h.
+RARE B gets_pages_from_malloc(u64 bytes), gets_pages_after_error(u64 bytes), would_exhaust_limit(u64 bytes), has_room_for_copy(u64 size, B is_text);
+OUTLINE void make_room_for_message(void), review_room_before_cell(i64 bytes);
+// Whether the long keys and texts that are copied often stay through the next collection. See "long_without_copy" in bridge.h.
+NO_ROOT B do_keys_stay;
+static B fits_with_error(u64 bytes) { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); }
+RARE B frees_room(u64 bytes) {
+  auto fits = [&] { return fits_with_error(bytes); };
+  // It may only be the room for the error that is missing.
+  auto gets_pages = [&] { return gets_pages_from_malloc(bytes) && (fits() || (gets_pages_after_error(bytes + ROOM_FOR_ERROR), true)); };
+  return (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits()) ||
+    (lean.is_on && (gets_pages() || extend_heap(bytes + ROOM_FOR_ERROR)) && fits());
+}
 RARE B makes_room(u64 bytes) {
   if (lean.is_on) look_at_limits();
-  auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
-  return fits() || extends_instead(bytes + ROOM_FOR_ERROR) || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits());
+  if (do_keys_stay && lacks_pages_for(bytes + ROOM_FOR_ERROR)) do_keys_stay = false;
+  return fits_with_error(bytes) || extends_instead(bytes + ROOM_FOR_ERROR) || frees_room(bytes) || is_room_behind_build(bytes, frees_room);
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
 // The same for any cell that has pages of its own.
 OUTLINE B has_pages_for(u64 bytes) { return bytes >= 1 << 20 ? has_room(bytes) : bytes <= MAX_SMALL || !(is_short_of(2 << 20) || lacks_pages_for(bytes)) || makes_room(bytes); }
-// Once those have said no: whether "claim_pages" would get them anyway, out of what the heap leaves to the rest of the process.
+// Whether a cell would not even leave "margin" bytes, from which the tables also have to grow. It maps nothing.
+RARE B is_beyond_limit(u64 bytes, u64 margin);
+// Once "has_pages_for" has said no: whether "claim_pages" would get them anyway, out of what the heap leaves to the rest of the process.
+// Some of that has to remain, for the small blocks of malloc, which cannot fail. The tables keep what they take, so they do not grow for a hopeless size.
 RARE B maps_pages_if_needed(u64 count) {
+  constexpr u64 MARGIN = 2 << 20;
   u64 start = find_pages(count);
-  return map_pages(start, start + count + 1);
+  return !is_beyond_limit(count * PAGE, MARGIN) && map_pages(start, start + count + 1, MARGIN);
 }
 INLINE B fits_if_needed(u64 bytes) { return maps_pages_if_needed((bytes + ROOM_FOR_ERROR) / PAGE); }
-// Whether that would not even leave "margin" bytes, for the tables to grow. It maps nothing.
-RARE B is_beyond_limit(u64 bytes, u64 margin);
 RARE B makes_room_beside_heap(u64 bytes);
 RARE B provide_shapes(u64 end) {
   SetForScope keeps(errno, +errno);
@@ -591,8 +615,9 @@ RARE u64 affordable_room(u64 bytes, u64 wanted) {
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
-  auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
-  return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short()) && !extend_heap(2 * spare);
+  static constexpr auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
+  auto frees = [](u64) -> B { return (collect(AMID_OBJECT | FULLY), !is_short()) || (evict_strings(), !is_short()) || extend_heap(2 * spare); };
+  return is_short() && (collect(AMID_OBJECT), is_short()) && !frees(0) && !is_room_behind_build(0, frees);
 }
 // Two small integers on the stack read as an address near a multiple of 4 GB, and may be there for good. A long list there would keep all that it holds.
 // If these pages include some of those, it returns the first one behind them. Going there must not waste too many addresses.
@@ -639,6 +664,15 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 // See "note_time" in pacing.h.
 static B has_leisure;
 static i64 haste;
+// Finds how many bytes the heap has to use up between two collections, for those to take a twentieth of the time. That goes by the last 16 or so. See pacing.h.
+struct Meter {
+  MonotonicTime end;
+  Seconds spent, passed;
+  i64 bytes, paying;
+  void note(Seconds took, i64 used_up);
+  i64 least_garbage(void) const;
+};
+NO_ROOT constinit Meter server_meter {};
 // Each collection goes through all pages, also if a few long strings have had most of them.
 static i64 least_allowance;
 // How many bytes of garbage the process has room for beside its code, or 0 if that is not known to be short. See ration.h.
@@ -1307,6 +1341,8 @@ static void bytes_adopt(P bytes, P owner, u64 size) {
   bytes_free(bytes), set_bytes(bytes, LEN(owner) * size, BYTES_OF(owner), HEADER(owner) & (OWNS_BYTES | KEEPS_BYTES));
   HEADER(owner) &= ~(OWNS_BYTES | KEEPS_BYTES);
 }
+// Takes a new Uint8Array without a buffer, and leaves it empty.
+static void bytes_hand_over(P to, P from) { bytes_adopt(to, from, 1), set_bytes(from, 0, 0, 0); }
 static B bytes_view(P view, P bytes, u64 offset, u64 count, u64 size) {
   if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size || is_too_long(count, size)) return false;
   return bytes_free(view), note_view(view), set_bytes(view, count, BYTES_OF(bytes) + offset, 0), true;

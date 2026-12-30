@@ -93,9 +93,12 @@ RARE void evict_strings(void) {
   for (u64 n = 0; n < shelf.length; n++) {
     R cell = cell_of(n);
     if (!cell || PAGE_OF(cell)->used != EVICTABLE) continue;
+    P s = R_P(shelf.items[n].rope);
+    // Under a limit, the copy needs the addresses of the cells before it. What is left may stay where it is.
+    if (lean.is_on) makes_room_beside_heap(bytes_of_text(s));
     // Routines for text read a chunk too many.
-    P s = R_P(shelf.items[n].rope), copy = (P)calloc(bytes_of_text(s) + 64, 1);
-    if (!copy) die("out of memory");
+    P copy = (P)calloc(bytes_of_text(s) + 64, 1);
+    if (!copy) break;
     Sequence piece { {}, LEN(s), P_R(shelf.items[n].characters), IS_WIDE(s) };
     shelf.items[n].characters = (P)memcpy(copy, DATA(&piece), bytes_of_text(s));
     ROPE(s)->left = P_R(EMPTY), ROPE(s)->split = size_to_keep((P)&piece);

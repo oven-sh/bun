@@ -27,7 +27,10 @@ class Closing {
   abort(reason = CLOSED) {
     this.#reason = reason;
     // As for_native_caller in AbortSignal.rs.
-    if (this.#controller) $prelude.outlastTimeout(() => this.#controller.abort(abortError(this.#reason)));
+    if (this.#controller)
+      $prelude.outlastTimeout(isLate =>
+        $prelude.abortDespiteTimeout(this.#controller, abortError(this.#reason), isLate),
+      );
   }
 }
 

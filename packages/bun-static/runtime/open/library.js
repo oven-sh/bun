@@ -201,9 +201,14 @@ function grownMemory(buffer, length) {
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
 const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);
-function detach(buffer, mayBeInUse) {
-  const mayDrop = !mayBeInUse && buffer.$$bytes.length >= 256 && !isOnThread(buffer);
-  if ($c_dyn_detach(buffer.$$bytes, buffer.$$epoch | 0) && mayDrop) dropBytes(buffer);
+/** It is spent after transfer(0), which is meant to free the memory even if a view stays. */
+function detach(buffer, mayBeInUse, isSpent = false) {
+  const size = buffer.$$bytes.length;
+  const mayDrop = !mayBeInUse && size >= 256 && !isOnThread(buffer);
+  if ($c_dyn_detach(buffer.$$bytes, buffer.$$epoch | 0) && mayDrop) {
+    if (isSpent && size >= 1 << 16) $c_dyn_spend_bytes(buffer.$$bytes, size);
+    dropBytes(buffer);
+  }
   buffer.$$detached = true;
 }
 /** Undefined if it has to be copied. */
@@ -228,7 +233,7 @@ for (const name of ["transfer", "transferToFixedLength"])
       else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);
       // Native code may be using the bytes, and then they are only copied.
       if (staysAttached(this)) return moved;
-      if (!exposedIds.has(this)) detach(this, false);
+      if (!exposedIds.has(this)) detach(this, false, length === 0);
       else if (engine("detach", this)) detach(this, true);
       return moved;
     },

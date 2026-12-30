@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5bde78f0e65fa4f09cc26496cd1739bf51297416ab8f9ea3d943456400e5a915.
+// Written against that file with the SHA-256 e5b5431c7b18dc641a4a8e197c0a125c217c97ebae4d97d8d30954c71188907d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -867,9 +867,12 @@ function isWrappableStream(stream) {
 function isNotConnected(socket) {
   return socket.pending || socket.destroyed;
 }
-// Other programs are not asked: a Proxy around a stream may have an answer for every key.
-function staticNetOf(stream: any) {
-  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+let knownStaticNet: unknown;
+// A Proxy around a stream may have an answer for every key. So other programs are not asked, and the real answer names its key.
+function staticNetOf(stream: any): any {
+  const found = isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+  if (found === undefined || found === knownStaticNet) return found;
+  return found?.key === kStaticNet ? (knownStaticNet = found) : staticNetOf(Object.getPrototypeOf(stream));
 }
 // Of this module or of the static tier.
 function isNetSocket(stream: any): boolean {

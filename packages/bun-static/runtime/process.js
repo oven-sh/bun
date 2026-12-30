@@ -4,7 +4,15 @@
 const Fact = { PID: 0, PPID: 1, UID: 2, GID: 3, COLUMNS: 4, ROWS: 5 };
 let exitCode, execPath;
 /** Bun reads `process.nextTick` when it makes a standard stream, so no later tick is the first. */
-const noteStream = () => void ($runtimeOnly(), (hasTicked = true));
+function noteStream() {
+  $runtimeOnly();
+  // A preload starts the engine before handOver could tell it of this.
+  if (__mentions.preloads && engineLeads && !hasTicked) {
+    ((hasTicked = true), engine("prepareTicks"));
+    if (__mentions.emitterOfProcess) engine("get", process, "stdout");
+  }
+  hasTicked = true;
+}
 function standardStream(fd) {
   const size = fact => (noteStream(), $c_sys_fact(fact, fd) < 0 ? undefined : $c_sys_fact(fact, fd));
   return __host({

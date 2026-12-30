@@ -31,6 +31,7 @@ const imported = (o, key) =>
   o.$$imports && key in o.$$imports ? o.$$imports[key] : (refusesEngine && checkExport(o, key), presentExport(o, key));
 const checkExport = (o, key) => {};
 const presentExport = (o, key) => o[key];
+const isImportedModule = id => textOnly(PROGRAM.statedModules).includes(` ${id} `);
 /** Each with one of its names. */
 const loadedModules = () => Object.entries(MODULES);
 const renewExports = (module, id) => void (module.$$imports = undefined);

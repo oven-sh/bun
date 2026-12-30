@@ -109,6 +109,8 @@ struct Prebuild {
   struct Path { u32 target; B is_doubtful; u32 at; std::span<const Key> keys; };
   // Each has its number of keys in front of those.
   WTF::Vector<u32> paths;
+  // The variables whose data a namespace or a built-in method may hand out.
+  WTF::Vector<u32> unfollowed;
   // Where a module may let other code run: at a step, or at an import if that is 0.
   struct Pause { u32 step, time, progress; };
   // As "declared" of a Plan.
@@ -126,7 +128,7 @@ struct Prebuild {
   u64 failed;
   // The variables that a recorded run has given another value than its build, and the steps that it has not finished.
   HashSet<u32> unsteady;
-  B is_cautious;
+  B is_cautious, assumes_encapsulation;
   // For a build that verifies.
   B lists_digests;
   Digests seen;
@@ -277,6 +279,7 @@ class StaleSteps {
   // How many of the edges are in order.
   u64 sorted = 0;
   u32 depth = 0;
+  B doubts_owners = false;
 
   void sort_edges(void) { std::sort(b.edges.begin() + sorted, b.edges.end()), std::ranges::inplace_merge(b.edges, b.edges.begin() + sorted), sorted = b.edges.size(); }
   auto edges_from(u32 node) { return std::ranges::equal_range(b.edges.span().first(sorted), node, {}, &std::pair<u32, u32>::first); }
@@ -373,6 +376,25 @@ class StaleSteps {
     for (u32 n = 0; n < count; n++)
       if (auto [key, flags] = PROPERTIES(SHAPE(body))[n]; key) code += flags & (+LAZY | ACCESSOR) || is_function(SLOT(body, n));
     return 2 * code <= count;
+  }
+  static void each_inner(V o, auto visit) { if (!is_tagged(o, I8_TAG, BYTES_TAG)) digest_with(o, [&](V inner) { return visit(inner), true; }); }
+  // Whether it has no code that could hand it out. An accessor is a cell, and a record may have had methods.
+  static B is_bare_data(V o) {
+    B is_bare = is_object(o) && is_data(o) && !is_promise(o);
+    if (is_bare) each_inner(o, [&](V inner) { is_bare &= is_object(inner) && !is_function(inner); });
+    return is_bare;
+  }
+  // The paths only show where code lets go of bare data that it has by name. Anything else may get anywhere, with all that it holds.
+  void expose_unfollowed(void) {
+    WTF::Vector<u32> work, of_system;
+    HashSet<u32> seen;
+    auto add = [&](V o) { if (has_contents(o) && seen.add(o).isNewEntry) work.append(o); };
+    for (auto& [at, variable] : b.variables) if (variable.module == NO_MODULE && !exposed.contains(at)) of_system.append(at);
+    for (auto& final : b.finals) if (!is_bare_data(final.object)) add(final.object);
+    for (u32 at : b.unfollowed) add(b.variables.get(at).value);
+    while (work.size())
+      if (u32 o = work.takeLast(); each_inner(o, add), !is_frozen_data(o)) expose(o);
+    for (u32 at : of_system) exposed.remove(at);
   }
   // Returns false if the key may lead elsewhere too.
   B look_into(const Prebuild::Path& path, V o, u64 n, auto go_on) {
@@ -477,7 +499,7 @@ class StaleSteps {
       if (b.shared->starts_over && b.is_left(at)) return { "state", at };
       if (variable.module != NO_MODULE && progress[variable.module].is_held_up && !is_function(variable.value)) return { "unfinished", at };
       if (causes.contains(at) && !comes_first(time, variable.module, causes.get(at))) return { "stale", at };
-      if (exposed.contains(at) && (variable.module != step.module || variable.time < progress[step.module].left) && !only_keeps(time, variable.value)) return { "exposed", at };
+      if (exposed.contains(at) && (variable.module != step.module || variable.time < progress[step.module].left) && (doubts_owners || !only_keeps(time, variable.value))) return { "exposed", at };
     }
     for (auto& change : step.changes) if (b.variables.get(change.at).time < progress[step.module].dropped) return { "changes", change.at };
     return {};
@@ -516,9 +538,9 @@ class StaleSteps {
     return found;
   }
   void confirm(const WTF::Vector<Left>& found) { for (auto [time, reason, subject] : found) dprintf(2, "left %u %s %u\n", b.history[time].at, reason, subject); }
-  // Against what hardly ever happens. Without caution, the steps are only reported.
-  void take_precaution(std::string_view its_reason, auto assume) {
-    if (b.is_cautious) return assume(), confirm(find_stale());
+  // Against what hardly ever happens. Unless it is taken, the steps are only reported.
+  void take_precaution(B is_taken, std::string_view its_reason, auto assume) {
+    if (is_taken) return assume(), confirm(find_stale());
     auto before = std::tuple(causes, exposed, b.shared->starts_over);
     auto found = (assume(), find_stale());
     std::tie(causes, exposed, b.shared->starts_over) = std::move(before);
@@ -544,8 +566,11 @@ public:
     for (auto [time, module, at] : left) for (u32 guesses = 0; guesses <= !b.was_tried_in_full(at); guesses++) spread(at + guesses, { module, time });
     confirm(find_stale());
     dprintf(2, "precautions\n");
-    take_precaution("exposed", [&] { allowance += 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
-    take_precaution("cycle", [&] { cycles = find_cycles(); });
+    take_precaution(b.is_cautious, "exposed", [&] { allowance += 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
+    take_precaution(b.is_cautious, "cycle", [&] { cycles = find_cycles(); });
+    // Only the last report is read.
+    if (b.assumes_encapsulation && (!b.is_cautious || b.shared->starts_over)) return;
+    take_precaution(!b.assumes_encapsulation, "exposed", [&] { doubts_owners = true, expose_unfollowed(); });
   }
 };
 // This finds the changes that a step has made through a variable of its own module.
@@ -894,7 +919,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   WTF::Vector<u64> before[] = { areas[0], areas[1], areas[2], areas[3] };
   auto next = [] { u32 word = 0; return fread_unlocked(&word, 4, 1, stdin) ? word : 0; };
   auto& b = *(prebuild = new Prebuild {});
-  b.lists_digests = next(), b.is_cautious = next();
+  b.lists_digests = next(), b.is_cautious = next(), b.assumes_encapsulation = next();
   while (u32 at = next()) b.unsteady.add(at);
   while (u32 at = next()) b.declared.append({ at, next(), next() });
   WTF::Vector<u32> steps_of_shapes(next(), [&](size_t) { return next(); });
@@ -906,6 +931,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     b.paths.appendList({ target, next(), next() });
     for (u32 keys = b.paths.last(); keys--;) b.paths.append(next());
   }
+  while (u32 at = next()) b.unfollowed.append(at);
   // The variables of an executable that is not at a fixed address cannot be kept.
   if (!b.lists_digests && (CHECKING || (u64)areas[0].data() >= IMAGE)) _exit(0);
   b.shared = (Prebuild::Shared*)mmap(0, sizeof *b.shared, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

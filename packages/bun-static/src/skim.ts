@@ -95,6 +95,7 @@ export function testForCode(source: string) {
 export const findInCode = (source: string, pattern: RegExp) =>
   source.search(pattern) < 0 ? ([] as RegExpExecArray[]).values() : matchesInCode(source, cutsOf(source), pattern);
 export const hasInCode = (source: string, pattern: RegExp) => findInCode(source, pattern).some(Boolean);
+export const hasComment = (source: string, comment: string) => hasInCode(source, RegExp(RegExp.escape(comment), "g"));
 /** Those that do not start in a string, a comment or a pattern. */
 export const matchesInCode = (source: string, cuts: ArrayLike<number>, pattern: RegExp) =>
   source.matchAll(pattern).filter(({ index }) => skip(source, cuts[lastUpTo(cuts, index)], index) === index);

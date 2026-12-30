@@ -222,7 +222,8 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     // Any other text would be copied all the same.
     static std::atomic<bool> wasASCII = true;
     bool isLarge = size > 256 << 10;
-    noteSize(size);
+    if (noteSize(size); size >= 64 << 10)
+        Loop::noteRead(size);
     // With room to find out that there is more.
     auto lent = isLarge && (!isForText || leavesUTF8 || wasASCII || size > 16 << 20) ? Loop::askForRoom(size + 1, isForText) : nullptr;
     RefPtr<StringImpl> storage;
@@ -273,6 +274,12 @@ struct Contents {
     // Undefined if the engine has to read the file.
     Value value;
     int error = 0;
+    size_t size() const
+    {
+        if (auto* text = std::get_if<String>(&value.held))
+            return text->sizeInBytes();
+        return value.bytes() ? value.bytes()->size() : 0;
+    }
 };
 static Contents contentsOf(std::string path, const String& encoding)
 {
@@ -285,7 +292,13 @@ static Contents contentsOf(std::string path, const String& encoding)
     List reply = std::get<List>(fileJob(encoding == "text"_s ? "readPart" : "readFile", { 0, {}, byteCast<uint8_t>(std::span(path)) }, { 0, encoding, {} }, 0, -1, 0, 0).held);
     return { reply.size() == 2 ? std::move(reply[0]) : Value() };
 }
+static auto& finishedReads()
+{
+    static NeverDestroyed<std::map<uint64_t, Contents>> all;
+    return all.get();
+}
 struct PendingRead {
+    uint64_t id;
     std::string path;
     String encoding;
     JSC::Strong<JSC::JSPromise> promise;
@@ -295,34 +308,40 @@ struct PendingRead {
     static void finish(PendingRead* given)
     {
         std::unique_ptr<PendingRead> read(given);
-        double number = read->contents.error == -ENOENT ? -ENOENT : 0;
-        if (read->contents.value.held.index())
-            number = Handles<Contents>::add(std::make_unique<Contents>(std::move(read->contents)));
-        read->promise->fulfill(read->promise->vm(), JSC::jsNumber(number));
+        finishedReads().emplace(read->id, std::move(read->contents));
+        read->promise->fulfill(read->promise->vm(), JSC::jsNumber(read->id));
     }
 };
 extern "C" void Bun__StaticFiles__readInPool(JSC::JSGlobalObject*, PendingRead*, void (*run)(PendingRead*), void (*finish)(PendingRead*));
-// Offers a promise of a number for fileTakeRead, or of -ENOENT. Either number is 0 if the engine has to read the file.
-static uint64_t fileOfferRead(std::string path, StringView encoding)
+// Offers a promise of the id, which is for fileTakeRead. Returns 0 if the engine has to read the file.
+static uint64_t fileOfferRead(std::string path, StringView encoding, uint64_t id)
 {
     if (path.empty() || path.size() >= 1024 || path.contains('\0') || !Bun__StaticFiles__isOnlyOnDisk({ path.data(), path.size() }))
         return 0;
-    return offer([path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
+    // The loop would only notice once it has taken all the files of a first request.
+    if (!Memory::hasServed && Loop::isServing())
+        Memory::hasServed = true;
+    return offer([id, path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
         auto* promise = JSC::JSPromise::create(realm->vm(), realm->promiseStructure());
-        auto* read = new PendingRead { std::move(path), std::move(encoding), { realm->vm(), promise }, {} };
+        auto* read = new PendingRead { id, std::move(path), std::move(encoding), { realm->vm(), promise }, {} };
         return Bun__StaticFiles__readInPool(realm, read, PendingRead::run, PendingRead::finish), promise;
     });
 }
-// The text or the bytes, and the room that they take.
-static List fileTakeRead(uint64_t number)
+// The text or the bytes, and the room that they take. Only the error if the file is missing, and nothing if the engine has to read it.
+// It gets 0 once a large one has been copied.
+static List fileTakeRead(uint64_t id)
 {
     List reply;
-    if (auto found = Handles<Contents>::all().extract(number)) {
-        auto& value = reply.emplace_back(std::move(found.mapped()->value));
-        reply.emplace_back(value.bytes() ? value.bytes()->size() : std::get<String>(value.held).sizeInBytes());
-    }
+    if (auto found = finishedReads().extract(id); !found)
+        return reply;
+    else if (auto& contents = found.mapped(); contents.value.held.index()) {
+        size_t size = contents.size();
+        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), Loop::noteCopyOfResult(size);
+    } else if (contents.error == -ENOENT)
+        reply.emplace_back(contents.error);
     return reply;
 }
+static int fileBurstFits(uint64_t bytes) { return Loop::hasRoomForBurst(bytes); }
 
 // A thread costs more than most calls, so the loop makes those that the kernel answers from its caches.
 
@@ -480,6 +499,8 @@ static Value success(Value&& result)
     List reply;
     return reply.reserve(3), reply.push_back(std::move(result)), reply.emplace_back(0), std::move(reply);
 }
+// Read from the caches since the loop last came round. All that is in the heap at once.
+static size_t bytesOfBurst;
 // These two reply as fileJob, or with nothing.
 static Value cachedContent(const Argument& file, StringView encoding)
 {
@@ -488,7 +509,7 @@ static Value cachedContent(const Argument& file, StringView encoding)
     int fd = path.contains('\0') ? -1 : openCached(path.c_str(), size);
     if (fd < 0)
         return fd == -ENOENT ? failure("open"_s, path, fd) : Value();
-    noteSize(size);
+    noteSize(size), bytesOfBurst += size;
     std::span<Latin1Character> characters;
     RefPtr storage = StringImpl::tryCreateUninitialized(size, characters);
     if (!storage)
@@ -676,9 +697,12 @@ static Value fileTry(Arguments given)
     auto name = given[1].text;
     bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
     bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]);
+    if (given[0].as<int>() & First)
+        bytesOfBurst = 0;
+    bool isFarAhead = triesCache && bytesOfBurst > 4 << 20;
     if (!(triesCache && Loop::isServing())) {
         if (!areInline && !(given[0].as<int>() & EvenInServers)) {
-            if (given[0].as<int>() & AmongMany)
+            if (given[0].as<int>() & AmongMany || isFarAhead)
                 return {};
             Value reply = triesCache ? cachedContent(given[2], given[3].text) : cachedAnswer(given.subspan(1));
             if (name == "readPart"_s)
@@ -686,6 +710,8 @@ static Value fileTry(Arguments given)
             return reply;
         }
         triesCache = false;
+    } else if (isFarAhead && !(given[0].as<int>() & EvenInServers) && !Loop::hasRoomForBurst(bytesOfBurst)) {
+        return {};
     } else if (static int crowding; !areInline && !(given[0].as<int>() & EvenInServers)) {
         // The loop is what limits a busy server.
         crowding = std::clamp(crowding + (given[0].as<int>() & BesideOthers ? 1 : -1), 0, 256);
@@ -787,7 +813,7 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
-        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead),
+        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead), STATIC_NATIVE(fileBurstFits),
         STATIC_NATIVE(filesAreInline), STATIC_NATIVE(fileIsCached), STATIC_NATIVE(filePlainJob) };
     return natives;
 }

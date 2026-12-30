@@ -25,10 +25,12 @@ void Bun__StaticCodec__freeOutput(void* owner);
 void* Bun__StaticCodec__create(uint8_t mode, const Lent& parameters, double size, const Lent& dictionary);
 void Bun__StaticCodec__destroy(void*);
 Outcome Bun__StaticCodec__step(void*, uint32_t flush, const Lent& input, Lent&& output);
-void Bun__StaticCodec__whole(void*, const Lent& input, size_t most, Value*, Taker);
+void Bun__StaticCodec__whole(void*, const Lent& input, size_t most, bool freesState, Value*, Taker);
 void Bun__StaticCodec__oneShot(bool isGzip, const Lent& input, int level, Value*, Taker);
 size_t Bun__StaticCodec__lengthOfGzip(void*, const Lent& input);
 bool Bun__StaticCodec__gunzipExactly(const Lent& input, Lent&& output);
+int Bun__StaticCodec__quickLength(void*);
+double Bun__StaticCodec__lengthOfZstd(const Lent& input);
 Outcome Bun__StaticCodec__reset(void*);
 Outcome Bun__StaticCodec__change(void*, int level, int strategy);
 uint32_t Bun__StaticCodec__crc32(const Lent&, uint32_t);
@@ -78,6 +80,11 @@ static Value codecStep(uint64_t id, uint32_t flush, Bytes input, size_t from, si
         source = (copy = Buffer(source)).mutableSpan();
     return withCodec(id, [&](void* codec) { return Bun__StaticCodec__step(codec, flush, lend(source), lend(target)).value(); });
 }
+static Value codecQuickLength(uint64_t id)
+{
+    return withCodec(id, [](void* codec) -> Value { return Bun__StaticCodec__quickLength(codec); });
+}
+static double codecLengthOfZstd(Bytes input) { return Bun__StaticCodec__lengthOfZstd(lend(input)); }
 static Value codecReset(uint64_t id)
 {
     return withCodec(id, [](void* codec) { return Bun__StaticCodec__reset(codec).value(); });
@@ -98,7 +105,8 @@ static void takeOutput(Value* to, uint8_t* bytes, size_t count, size_t, void* ow
 // The end of a gzip stream can claim any length, and room for that may cost a full collection. After a false claim, so many bytes of real output have to pay for the next try.
 static std::atomic<int64_t> untilTrusted;
 // The output and the input that is left, or nothing if it takes steps. A text has to be in ASCII, or else the result is false.
-static Value codecWhole(uint64_t id, const Argument& given, size_t most)
+// Any number of results may wait for a busy program. With "isForLater", their codecs take no memory meanwhile, and cannot be used again.
+static Value codecWhole(uint64_t id, const Argument& given, size_t most, bool isForLater)
 {
     if (given.text.length() && !(given.text.is8Bit() && given.text.containsOnlyASCII()))
         return false;
@@ -120,7 +128,7 @@ static Value codecWhole(uint64_t id, const Argument& given, size_t most)
                 untilTrusted += 16 * size;
         }
         auto start = ApproximateTime::now();
-        Bun__StaticCodec__whole(codec, input, most, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
+        Bun__StaticCodec__whole(codec, input, most, isForLater, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
             if (untilTrusted > 0)
                 untilTrusted -= count;
             List pair { Value(), left };
@@ -138,7 +146,8 @@ static Value codecDrain(uint64_t id, Bytes input, uint32_t flush, size_t chunk, 
 {
     return withCodec(id, [&](void* codec) -> Value {
         for (Buffer out; chunk && chunk < 1 << 28 && out.size() < 1 << 28;) {
-            out.grow(out.size() + chunk);
+            if (!out.tryGrow(out.size() + chunk))
+                break;
             Outcome step = Bun__StaticCodec__step(codec, flush, lend(input), lend(out.mutableSpan().last(chunk)));
             if (step.code || out.size() - step.outputLeft > most)
                 break;
@@ -159,7 +168,8 @@ static uint32_t codecChecksum(Bytes bytes, uint32_t start) { return Bun__StaticC
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(codecOpen), STATIC_NATIVE(codecClose), STATIC_NATIVE(codecStep), STATIC_NATIVE(codecReset),
-        STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum) };
+        STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum),
+        STATIC_NATIVE(codecQuickLength), STATIC_NATIVE(codecLengthOfZstd) };
     return natives;
 }
 

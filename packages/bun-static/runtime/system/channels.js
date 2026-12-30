@@ -4,6 +4,8 @@
 // onData also gets whether the event loop has called it, so that jobs may run.
 // write(bytes) returns true, false if onDrain will follow, or an errno. The bytes must not change until then.
 // An owner may also have onLoss(size), which hears of output that has waited and is dropped, even by closing.
+// And it may have onProgress(), which hears when the socket has room for more of such output, before that is sent.
+// One that has "closesAtFailure" may get the input that waits before it hears that the peer has refused its output.
 
 const { Backlog, discard, isCrowded } = require("./backlogs");
 const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, afterWholeTurn, noteSent } = require("./loop");
@@ -64,6 +66,9 @@ function resumeHandshakes(turns) {
   for (let n = 0; n < turns * MAX_HANDSHAKES && lastParked; n++) lastParked.channel.unpark();
   [handshakes, arePaced] = [(1 - turns) * MAX_HANDSHAKES, hadAny && afterWholeTurn(resumeHandshakes)];
 }
+
+/** By channel, the errno of output that has failed while there was input. Another try may give another one. */
+let laterFailures;
 
 class Channel {
   below = undefined;
@@ -128,7 +133,23 @@ class Channel {
     this.close();
     this.owner.onClose(errno);
   }
-  #flush() {
+  get #wouldLoseInput() {
+    const { owner } = this;
+    if (this.isPaused || this.hasEnded || !has(owner, "closesAtFailure") || !owner.closesAtFailure) return false;
+    return $sys.socketHasData(this.fd);
+  }
+  /** Closing would lose what the peer sent before it left. If so, the output stays, and fails again after that input. */
+  #putsOff(errno) {
+    if (errno !== EPIPE && errno !== ECONNRESET) return false;
+    if (!this.watch.isOfClient || !this.#wouldLoseInput) return false;
+    // This makes another event certain, and an end of the input.
+    $sys.socketShutDownInput(this.fd);
+    return ((laterFailures ??= new WeakMap()).set(this, errno), true);
+  }
+  get #hasPutOffFailure() {
+    return !!this.unsent && !!laterFailures?.has(this);
+  }
+  #flush(mayPutOff) {
     for (noteSent(); this.unsent;) {
       const first = this.queue[0];
       const count =
@@ -136,7 +157,11 @@ class Channel {
           ? first.write(this.fd, this.isSocket)
           : $sys.writeSome(this.fd, first, this.offset, this.isSocket);
       if (count === EAGAIN) return false;
-      if (count < 0) return (dropQueue(this, this.unsent), (this.unsent = 0), count);
+      if (count < 0) {
+        const errno = laterFailures?.get(this) ?? count;
+        if (mayPutOff && this.#putsOff(errno)) return false;
+        return (dropQueue(this, this.unsent), (this.unsent = 0), errno);
+      }
       this.unsent -= count;
       if (!advance(this, count)) return false;
     }
@@ -158,7 +183,9 @@ class Channel {
   }
   #onEnd() {
     if (delaysEnd(this.owner, 0)) return;
-    if (this.wantsEnd && !this.unsent) this.#finish(0);
+    // That is no end of the peer's: the write may have taken the error of a reset.
+    if (this.#hasPutOffFailure) this.#onEvents(WRITABLE);
+    else if (this.wantsEnd && !this.unsent) this.#finish(0);
     else ((this.hasEnded = true), this.#update(), this.owner.onEnd());
   }
   #onEvents(events) {
@@ -169,6 +196,7 @@ class Channel {
       if (!this.unsent) this.#flush();
       return (this.#update(), this.owner.onOpen());
     }
+    if (this.#hasPutOffFailure && !this.#wouldLoseInput) events = WRITABLE;
     if (this.watch?.isOfClient) return this.#onEventsOfClient(events);
     if (this.drainsOnReset && events & FAILED) return this.#onReset();
     if (this.isPaused && this.watchesInPause && !this.hasEnded && events & (FAILED | HUNG_UP)) {
@@ -185,6 +213,7 @@ class Channel {
       if (this.fd < 0 || events & (FAILED | HUNG_UP)) return;
     }
     if (this.unsent && events !== READABLE) {
+      if (has(this.owner, "onProgress")) this.owner.onProgress();
       const status = this.#flush();
       if (status) return (this.#update(), this.owner.onDrain(status === true ? 0 : status));
     }
@@ -193,10 +222,11 @@ class Channel {
   /** As us_internal_dispatch_ready_poll, so that the same input leaves the connections of a server in the same states. */
   #onEventsOfClient(events) {
     if (events & FAILED) {
-      while (this.fd >= 0) (this.#onReset(), $prelude.runJobs());
+      while (this.fd >= 0) ($sys.setContext(this.watch.context), this.#onReset(), $prelude.runJobs());
       return;
     }
-    const status = events !== READABLE && this.unsent && this.#flush();
+    if (events !== READABLE && this.unsent && has(this.owner, "onProgress")) this.owner.onProgress();
+    const status = events !== READABLE && this.unsent && this.#flush(true);
     if (status) (this.#update(), this.owner.onDrain(status === true ? 0 : status));
     if (events === WRITABLE) return;
     if (status) $prelude.runJobs();
@@ -236,7 +266,7 @@ class Channel {
   }
   /** Sends what waits, if there is room by now. onDrain still follows. */
   retry() {
-    const status = this.#flush();
+    const status = this.#flush(true);
     if (status)
       (this.#update(), $prelude.soon(() => this.fd < 0 || this.unsent || this.owner.onDrain(Math.min(status, 0))));
   }
@@ -483,6 +513,9 @@ class SecureChannel {
   }
   onLoss(size) {
     if (has(this.owner, "onLoss")) this.owner.onLoss(size);
+  }
+  onProgress() {
+    if (has(this.owner, "onProgress")) this.owner.onProgress();
   }
   // These two come from the TLS below this, to a proxy.
   onEvent() {}

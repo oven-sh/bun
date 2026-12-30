@@ -2,7 +2,7 @@
 // Spelled: KeyObject|create(Secret|Public|Private)Key|generateKey
 
 // prettier-ignore
-const { DONE, checked, cryptoFunction, fail, inBackground, inputOf, isBetween, isRecord, nativeClass } = require("./cryptocommon");
+const { DONE, checked, cryptoFunction, fail, inBackground, inputOf, isBetween, isRecord, keyInputOf, nativeClass, wipeIfDecoded } = require("./cryptocommon");
 const { constructInEngine, tag, withOwnProperties } = require("./interfaces");
 
 /** As in EVPKeyPointer. */
@@ -28,6 +28,7 @@ class KeyObject {
   static from(key) {
     const state = $optional("./subtle")?.contentsOf(key);
     const found = state && (state.type === "secret" ? state : parsed(state.bytes, state.type, DER, usualType(state)));
+    if (found !== state) $sys.secretWipe(state.bytes);
     return found ? newKey(found) : $inEngine("node:crypto.KeyObject").from(key);
   }
   equals(other) {
@@ -42,11 +43,8 @@ class KeyObject {
 }
 function makeReal() {
   const { type, bytes } = stateOf(this);
-  const real =
-    type === "secret"
-      ? $leaveToEngine("node:crypto.createSecretKey", bytes)
-      : $prelude.engine("offered", $sys.keyOffer(bytes, type === "private"));
-  return withOwnProperties(real, this);
+  const offer = type === "secret" ? $sys.secretOffer(bytes) : $sys.keyOffer(bytes, type === "private");
+  return withOwnProperties($prelude.engine("offered", offer), this);
 }
 makeReal.brand = "KeyObject";
 
@@ -57,7 +55,11 @@ const derOf = state => written(state, [DER, usualType(state)]);
 function toCryptoKey(state, algorithm, isExtractable, usages) {
   const [format, bytes] =
     state.type === "secret" ? ["raw-secret", state.bytes] : [TYPES[usualType(state)], derOf(state)];
-  return $optional("./subtle")?.cryptoKeyOf(format, bytes, algorithm, isExtractable, usages);
+  try {
+    return $optional("./subtle")?.cryptoKeyOf(format, bytes, algorithm, isExtractable, usages);
+  } finally {
+    if (state.type !== "secret") $sys.secretWipe(bytes);
+  }
 }
 
 class SecretKeyObject extends KeyObject {
@@ -69,7 +71,7 @@ class SecretKeyObject extends KeyObject {
     if (options !== undefined && !isRecord(options)) return;
     const format = options?.format;
     if (format === "jwk") return { kty: "oct", k: stateOf(this).bytes.toString("base64url") };
-    if (format === undefined || format === "buffer") return $sys.bytesCopy(stateOf(this).bytes);
+    if (format === undefined || format === "buffer") return $prelude.copyOfKey(stateOf(this).bytes);
   }
   get symmetricKeySize() {
     return stateOf(this).bytes.length;
@@ -122,6 +124,9 @@ const CLASSES = {
   public: halfOfPair("public"),
   private: halfOfPair("private"),
 };
+$prelude.addUnexported("SecretKeyObject", CLASSES.secret.prototype);
+$prelude.addUnexported("PublicKeyObject", CLASSES.public.prototype);
+$prelude.addUnexported("PrivateKeyObject", CLASSES.private.prototype);
 const newKey = state => state && new CLASSES[state.type](OURS, state);
 const newSecret = bytes => newKey({ type: "secret", bytes, family: undefined });
 /** Takes what "describe" returns in C++. */
@@ -167,7 +172,9 @@ function fromWebKey(key, type) {
   const names = type === "private" || key.d !== undefined ? NUMBERS[kty].flat() : NUMBERS[kty][0];
   const texts = names.map(name => key[name]);
   if (!texts.every(text => typeof text === "string")) return;
-  const made = $sys.keyOfNumbers(type === "private", kty, curve, ...texts.map(text => Buffer.from(text, "base64")));
+  const numbers = texts.map(text => $prelude.decodeKey(text, "base64"));
+  const made = $sys.keyOfNumbers(type === "private", kty, curve, ...numbers);
+  for (const number of numbers) $sys.secretWipe(number);
   if (made === false) fail(TypeError, "ERR_CRYPTO_INVALID_JWK", `Invalid JWK ${kty} key`);
   return stateFrom(made, type);
 }
@@ -185,25 +192,34 @@ function asymmetricKeyOf(given, type) {
   const fitting = state => (state.type === type || state.type === "private" ? state : undefined);
   if (stateOf(given)) return fitting(stateOf(given));
   const text = inputOf(given);
-  if (text) return parsed(text, type, PEM, PKCS1);
+  try {
+    if (text) return parsed(text, type, PEM, PKCS1);
+  } finally {
+    wipeIfDecoded(text, given);
+  }
   if (ArrayBuffer.isView(given) || !isRecord(given)) return;
   if (require("node:util/types").isKeyObject(given) || require("node:util/types").isCryptoKey(given)) return;
 
   const { key, encoding, format: formatName = "pem" } = given;
   if (stateOf(key)) return fitting(stateOf(key));
   if (formatName === "jwk") return fromWebKey(key, type);
-  const [bytes, format] = [inputOf(key, encoding), FORMATS.indexOf(formatName)];
+  const [bytes, format] = [keyInputOf(key, encoding), FORMATS.indexOf(formatName)];
   if (!bytes || format < 0) return;
   const { type: structureName = format === PEM ? "pkcs8" : undefined, passphrase: secret } = given;
-  const [structure, passphrase] = [TYPES.indexOf(structureName), inputOf(secret, encoding)];
-  if (structure < 0 || (structure === SPKI && type === "private") || (secret !== undefined && !passphrase)) return;
-  return parsed(bytes, type, format, structure, passphrase);
+  const [structure, passphrase] = [TYPES.indexOf(structureName), keyInputOf(secret, encoding)];
+  try {
+    if (structure < 0 || (structure === SPKI && type === "private") || (secret !== undefined && !passphrase)) return;
+    return parsed(bytes, type, format, structure, passphrase);
+  } finally {
+    wipeIfDecoded(bytes, key);
+    wipeIfDecoded(passphrase, secret);
+  }
 }
 const keyObjectIn = given => stateOf(given) ?? ($isObject(given) ? stateOf(given.key) : undefined);
 
 function createSecretKey(key, encoding) {
-  const bytes = inputOf(key, encoding);
-  return bytes && newSecret($sys.bytesCopy(bytes));
+  const bytes = keyInputOf(key, encoding);
+  return bytes && newSecret(typeof key === "string" ? bytes : $prelude.copyOfKey(bytes));
 }
 $provide("node:crypto.createSecretKey", cryptoFunction(createSecretKey));
 
@@ -236,15 +252,17 @@ function outputEncodingOf(options, type, family) {
     (structure === SEC1 && family === "ec" && type === "private");
   if (format < 0 || !fits) return;
   if (isPlain) return [format, structure];
-  const passphrase = inputOf(secret, encoding);
+  const passphrase = keyInputOf(secret, encoding);
   if (passphrase && typeof cipher === "string" && $sys.cipherFacts(cipher) && (format === PEM || structure === PKCS8))
-    return [format, structure, $sys.bytesCopy(passphrase), cipher];
+    return [format, structure, typeof secret === "string" ? passphrase : $prelude.copyOfKey(passphrase), cipher];
 }
 function written(state, encoding) {
   if (encoding === JWK) return webKeyOf(state);
   const [format, structure, passphrase, cipher] = encoding;
   const isPrivate = state.type === "private";
-  const bytes = checked($sys.keyWrite(state.bytes, isPrivate, format, structure, !!passphrase, passphrase, cipher));
+  const result = $sys.keyWrite(state.bytes, isPrivate, format, structure, !!passphrase, passphrase, cipher);
+  $sys.secretWipe(passphrase);
+  const bytes = checked(result);
   return format === PEM ? bytes.toString() : bytes;
 }
 

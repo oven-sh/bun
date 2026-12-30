@@ -44,11 +44,12 @@ import { clearOrders } from "./orders";
 import { FIRST_FUNCTION, positionOfId } from "./outline";
 import { FINDS_DANGLING } from "./owned";
 import { allStructs } from "./packing";
-import type { Plan } from "./prebuilt";
+import { assumesEncapsulation, type Plan } from "./prebuilt";
 import type { Stages } from "./prelude";
 import {
   CLOCK,
   emptyProfile,
+  encapsulationBeside,
   mismatchesBeside,
   patternsBeside,
   saveProfile,
@@ -413,6 +414,14 @@ export class Linker {
         writeFileSync(stepsBeside(record), ""),
         writeFileSync(shapesBeside(record), ""));
     if (record) (writeFileSync(mismatchesBeside(record), ""), clearOrders(record));
+    if (record) {
+      const { options } = this.front;
+      const setting = assumesEncapsulation(options) ? "with" : "without";
+      writeFileSync(
+        encapsulationBeside(record),
+        (options.sealed && !options.without?.includes("snapshot") ? setting : "") + "\n",
+      );
+    }
 
     const bodies = new Map<number, number[]>();
     function bodyOf({ length, variant, constructs, hasPrototype, direction = 0 }: Description) {

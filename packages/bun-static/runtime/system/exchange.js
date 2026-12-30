@@ -159,6 +159,10 @@ class Link {
   #until = Infinity;
   #alarm = Infinity;
   #timer;
+  /** The time that it was last allowed. That starts again whenever output leaves. */
+  #allowed = 0;
+  /** The end of its rest by the wall clock. The other one misses the time in which the machine sleeps. */
+  #lastDate = Infinity;
   /** Input and an end that have come during a blocking call, and those that would pass them. */
   #deferred = [];
   constructor(key, context, options) {
@@ -191,16 +195,17 @@ class Link {
     return (hasDropped = true);
   }
   /** From now on. Zero is no limit. */
-  allow(time) {
-    this.#until = time ? $prelude.clock(1) + time : Infinity;
+  allow(time, left = time) {
+    this.#allowed = time;
+    this.#until = time ? $prelude.clock(1) + left : Infinity;
     if (this.#until >= this.#alarm) return;
     clearTimeout(this.#timer);
-    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), time), this.#until];
+    [this.#timer, this.#alarm] = [inBackground(() => this.#checkTime(), left), this.#until];
   }
   #checkTime() {
-    const left = this.#until - $prelude.clock(1);
+    const left = Math.max(this.#until, this.socket.sentAt + this.#allowed) - $prelude.clock(1);
     this.#alarm = Infinity;
-    if (left > 0) return this.allow(left);
+    if (left > 0) return this.allow(this.#allowed, left);
     this.lookAtDozer() || this.dozer?.exchange?.wake();
     this.user ? this.user.expire() : this.close();
   }
@@ -209,6 +214,7 @@ class Link {
     [this.user, this.pool, this.sweeps, this.laggard] = [undefined, pool, 0, undefined];
     (this.socket.expect(false), offerTurn(this));
     this.allow(lifetime);
+    this.#lastDate = $prelude.clock(0) + (lifetime || Infinity);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
     if (alike.length > (this.isUnix ? 2 : 1) * pool.size) alike[0].close();
@@ -219,7 +225,8 @@ class Link {
   }
   /** The loop may not have had a turn since the server closed it. */
   revive() {
-    if ($prelude.clock(1) > this.#until || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
+    const isTooOld = $prelude.clock(1) > this.#until || $prelude.clock(0) > this.#lastDate;
+    if (isTooOld || $sys.readSome(this.socket.fd) !== EAGAIN) return void this.close();
     return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {
@@ -375,6 +382,36 @@ function watchMemory() {
     if (isShortOfMemory() && !cutOrphans(3 / 4)) return;
   }
   memoryTimer = inBackground(watchMemory, MEMORY_TICK);
+}
+// Orphans may keep much. Once they have piled up with a good part of the memory, a collection ends each one, as with AOT.
+const [LEAST_PILE, ROOM_PER_BYTE] = [3, 8];
+/** That lasts until the timer has taken the rest of the pile. */
+let [arrivals, sizeBefore, leastGrowth, pileTimer] = [0, Infinity, 0];
+const collectAll = () => ($prelude.engineLeads() && $prelude.engine("collect"), $prelude.releaseUnused(true));
+const isMuch = growth => growth > LEAST_STUCK && $sys.isShortOfMemory(ROOM_PER_BYTE * growth);
+/** An upload goes on behind the head of its response. */
+function noteSender() {
+  const size = $prelude.heapSize();
+  const growth = size - (sizeBefore = Math.min(sizeBefore, size));
+  if (++arrivals < LEAST_PILE || growth <= Math.max(leastGrowth, LEAST_STUCK, sizeBefore / 8)) return;
+  leastGrowth = 1.5 * growth;
+  if (pileTimer || isMuch(growth)) $prelude.soon(() => endOrphans(!!pileTimer) && awaitRest());
+}
+function awaitRest() {
+  clearTimeout(pileTimer);
+  pileTimer = inBackground(() => ((pileTimer = undefined), endOrphans(true)), FAST_TICK);
+}
+/** Returns whether it has ended any. */
+function endOrphans(isOfPile) {
+  const [senders, least] = [usersWhere(user => user.mayBeOrphan), isOfPile ? 1 : LEAST_PILE];
+  if (senders.length >= least) {
+    findWith(collectAll, senders);
+    const orphans = senders.filter(sender => sender.isOrphan);
+    if (orphans.length < least || !(isOfPile || isMuch($prelude.heapSize() - sizeBefore))) return false;
+    for (const orphan of orphans) orphan.cut();
+  }
+  [sizeBefore, leastGrowth] = [Infinity, 0];
+  return senders.length >= least;
 }
 /** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
 function limitSenders(count) {
@@ -829,7 +866,7 @@ class Exchange {
     if (typeof content === "string") this.deflate(new Deflation(id, content), finish);
     else if (!level) inSteps();
     else if (content.length <= MAX_INLINE_COMPRESSION) takeWhole($sys.codecWhole(id, content, 2 ** 29));
-    else require("./loop").inThread(takeWhole, $sys.codecWhole, id, content, 2 ** 29);
+    else require("./loop").inThread(takeWhole, $sys.codecWhole, id, content, 2 ** 29, true);
   }
   deflate(deflation, finish) {
     const args = deflation.next();
@@ -1257,6 +1294,7 @@ class Exchange {
     this.source.feed = this.source.origin = feed;
     if (this.streams) [feed.source, this.isUntouched] = [this.source, status !== 101];
     else if (this.upload) this.isUntouched = status !== 101;
+    if (this.streams && !this.isSent) noteSender();
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => {
       if (!this.source.isDisturbed) feed.stopDelayingEnd();

@@ -309,7 +309,11 @@ function throwTypeError(message) {
   "use shared";
   throw new TypeError(message);
 }
-const newStackOverflow = isText => new RangeError(isText ? "Out of memory" : "Maximum call stack size exceeded.");
+/** A recursion's check of the stack may also be that for a timeout of node:vm, which passTimeout has to recognize. */
+const newStackOverflow = isText =>
+  __open && __mentions.limitsFromDisk && $c_host_may_stop()
+    ? "Script execution was terminated"
+    : new RangeError(isText ? "Out of memory" : "Maximum call stack size exceeded.");
 function throwTooLong() {
   "use shared";
   "use rare";
@@ -469,9 +473,12 @@ function rejectModule(promise, error) {
   if (engineLeads) engine("failTopLevel", reportable(error));
   else ((hasEntryFailed = true), rejectPromise(promise, error));
 }
+let attemptsToReport = 0;
 /** Outside of parts, nothing is below to catch it. So the process ends at once, as in Node.js. */
 function uncaught(error) {
   "use shared";
+  // If it cannot cross, the error that says so comes here too. There may be no room for that one either.
+  if (engineLeads && ++attemptsToReport > 2) ($c_host_text("refuse"), awaitEngine());
   if (engineLeads) engine("throw", reportable(error));
   (printUncaught(error), $c_sys_exit(1));
 }
@@ -494,8 +501,24 @@ function callForPrimitive(o, key) {
     const method = o.valueOf;
     return typeof method === "function" ? $call(method, o) : o;
   }
+  if (!__typesBodies) {
+    const method = o.toString;
+    return typeof method === "function" ? $call(method, o) : o;
+  }
+  // The `toString` of arrays has one instance for all. Among those are gifts, whose `join` may return anything.
+  if (!$is(o, "array")) {
+    const method = o.toString;
+    return typeof method === "function" ? $call(method, o) : o;
+  }
   const method = o.toString;
-  return typeof method === "function" ? $call(method, o) : o;
+  if (method !== textOfArray) return typeof method === "function" ? $call(method, o) : o;
+  const join = o.join;
+  if (join === joinOfArray) return joinWithCommas(o);
+  return typeof join === "function" ? $call(join, o) : taggedText(o);
+}
+function joinWithCommas(list) {
+  "use shared";
+  return $call(joinOfArray, list);
 }
 const toPrimitiveOrSymbol = (x, hint) => ($is(x, "object") ? convertObject(x, hint) : x);
 function convertObject(x, hint) {
@@ -927,10 +950,11 @@ function sortList(list, compare) {
     item !== undefined ? $push(from, item) : $present(list, i) ? absent++ : holes++;
   }
   const count = from.length;
+  const direction = __inParts && $isDynamic(compare) ? $c_dyn_direction(compare) : $direction(compare);
   const order =
     compare === undefined
       ? orderOfTexts(from)
-      : $direction(compare) && count > 128 && $c_sort_by_difference(from, $direction(compare))
+      : direction && count > 128 && $c_sort_by_difference(from, direction)
         ? undefined
         : mergeSort(from, compare, !$is(list, "typed"));
 
@@ -2625,8 +2649,12 @@ tagged(IndexSteps, "Array Iterator");
 const isOmitted = x => x === undefined || typeof x === "function" || typeof x === "symbol";
 function jsonValue(holder, x, key, replacer) {
   "use visible";
-  const method = ($is(x, "object") || typeof x === "bigint") && x.toJSON;
-  const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
+  let value = x;
+  if ($is(x, "object") || typeof x === "bigint") {
+    // Only for such a plain read does inference know which classes have which method. Else one of the engine would expose them all.
+    const method = x.toJSON;
+    if (typeof method === "function") value = $call(method, x, `${key}`);
+  }
   if (replacer) stopIfLate();
   const result = replacer ? $call(replacer, holder, `${key}`, value) : value;
   return $is(result, "host") ? (kindOfHost(result) ? result : engine("unbox", result)) : unboxed(result);

@@ -13,13 +13,14 @@ use bun_core::WTFString;
 use bun_core::ffi::FfiSlice;
 use bun_jsc::JSValue;
 use bun_jsc::bindgen::JsHeap;
-use bun_jsc::webcore::CryptoKey;
+use bun_jsc::webcore::{CryptoKey, stringify_jwk, usage_names};
 use bun_threading::Guarded;
 use bun_webcrypto::{
     Algorithm, Attributes, Cipher, CipherParams, Curve, Derivation, DeriveParams, Details,
     Direction, Error, ErrorKind, Exported, ExportedJwk, Family, Format, GenerateParams, Generated,
-    Hash, ImportParams, ImportedJwk, Key, KeyData, KeyOps, KeyType, LengthParams, Result, Secret,
-    SignParams, Signing, Source, Stored, Usages, Verification, encode_base64url, key_wrap,
+    Hash, ImportParams, ImportedJwk, Json, JwkString, Key, KeyData, KeyOps, KeyType, LengthParams,
+    Result, Secret, SignParams, Signing, Source, Stored, Usages, Verification, encode_base64url,
+    key_wrap,
 };
 
 // Arguments
@@ -131,6 +132,62 @@ impl Source for Input<'_> {
     }
 }
 
+fn strings_of(key: &mut ImportedJwk) -> [(&'static str, &mut Option<JwkString>); 17] {
+    [
+        ("alg", &mut key.alg),
+        ("crv", &mut key.crv),
+        ("d", &mut key.d),
+        ("dp", &mut key.dp),
+        ("dq", &mut key.dq),
+        ("e", &mut key.e),
+        ("k", &mut key.k),
+        ("kty", &mut key.kty),
+        ("n", &mut key.n),
+        ("p", &mut key.p),
+        ("priv", &mut key.r#priv),
+        ("pub", &mut key.r#pub),
+        ("q", &mut key.q),
+        ("qi", &mut key.qi),
+        ("use", &mut key.r#use),
+        ("x", &mut key.x),
+        ("y", &mut key.y),
+    ]
+}
+
+/// The engine has whatever could throw in the conversion, and unusual "key_ops".
+fn web_key_in_json(text: &[u8]) -> Result<ImportedJwk> {
+    let json = (Json::new(text).map_err(|_| ErrorKind::Type)?)
+        .ok_or_else(|| ErrorKind::Data.with("WrappedKey cannot be converted to a JSON object"))?;
+    ErrorKind::Type.unless(json.is_object(), "")?;
+    let mut key = ImportedJwk::EMPTY;
+    for (name, value) in json.members() {
+        if let Some((_, member)) = strings_of(&mut key)
+            .into_iter()
+            .find(|it| name.is_string(it.0))
+        {
+            let string = value.try_to_string().map_err(|_| ErrorKind::Type)?;
+            *member = Some(JwkString::Unwrapped(string));
+        } else if name.is_string("ext") {
+            key.ext = Some(value.to_boolean());
+        } else if name.is_string("key_ops") {
+            ErrorKind::Type.unless(value.is_array(), "")?;
+            let mut usages = Usages::empty();
+            for item in value.elements() {
+                usages |= (usages.complement().iter())
+                    .find(|&usage| usage_names(usage).any(|it| item.is_string(it)))
+                    .ok_or(ErrorKind::Type)?;
+            }
+            key.key_ops = Some(KeyOps {
+                usages,
+                has_duplicates: false,
+            });
+        } else if name.is_string("oth") {
+            return Err(ErrorKind::Type.into());
+        }
+    }
+    Ok(key)
+}
+
 /// Each member starts with "name=number:". The number is the length of a string that follows, or else the bits of "ext" or "key_ops".
 fn web_key_of<T: Copy + Into<u16>>(
     mut text: &[T],
@@ -155,30 +212,12 @@ fn web_key_of<T: Copy + Into<u16>>(
                 has_duplicates: false,
             });
         } else {
-            let members = [
-                ("alg", &mut key.alg),
-                ("crv", &mut key.crv),
-                ("d", &mut key.d),
-                ("dp", &mut key.dp),
-                ("dq", &mut key.dq),
-                ("e", &mut key.e),
-                ("k", &mut key.k),
-                ("kty", &mut key.kty),
-                ("n", &mut key.n),
-                ("p", &mut key.p),
-                ("priv", &mut key.r#priv),
-                ("pub", &mut key.r#pub),
-                ("q", &mut key.q),
-                ("qi", &mut key.qi),
-                ("use", &mut key.r#use),
-                ("x", &mut key.x),
-                ("y", &mut key.y),
-            ];
-            let (_, member) = members
+            let (_, member) = strings_of(&mut key)
                 .into_iter()
                 .find(|it| spells(name, it.0))
                 .ok_or(ErrorKind::Type)?;
-            *member = Some(string(text.split_off(..number).ok_or(ErrorKind::Type)?)?);
+            let units = text.split_off(..number).ok_or(ErrorKind::Type)?;
+            *member = Some(JwkString::FromScript(string(units)?));
         }
     }
     Ok(key)
@@ -361,6 +400,9 @@ fn import_bytes(
     bytes: &[u8],
 ) -> Result<Key> {
     match format {
+        Format::Jwk if bytes.trim_ascii_start().starts_with(b"{") => {
+            Key::import(attributes, params, KeyData::Jwk(&web_key_in_json(bytes)?))
+        }
         Format::Jwk => Key::import(
             attributes,
             params,
@@ -534,6 +576,7 @@ fn generate(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
 }
 
 /// Takes a format, the bytes or the text of a JWK, whether it is extractable, its usages, and whether the bytes are sealed.
+/// A sealed JWK is JSON.
 fn import(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     let (algorithm, [first, second, _]) = parameters(given)?;
     let params = match algorithm.family() {
@@ -555,6 +598,9 @@ fn import(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     let plain = plain.transpose()?;
     let bytes = plain.as_deref().unwrap_or_else(|| input.bytes());
     let key = match input.utf16.as_slice() {
+        [] if format == Format::Jwk && plain.is_some() => {
+            Key::import(attributes, &params, KeyData::Jwk(&web_key_in_json(bytes)?))
+        }
         [] => import_bytes(attributes, &params, format, bytes),
         text => Key::import(
             attributes,
@@ -611,6 +657,9 @@ fn give_web_key(caller: &Caller, key: &ExportedJwk) -> Result<()> {
 fn export(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     match key_of(caller, given[1].bytes())?.export(FORMATS[given[0].number as usize])? {
         Exported::Bytes(bytes) => caller.result(&bytes, given[2].number != 0.0)?,
+        Exported::Jwk(key) if given[2].number != 0.0 => {
+            caller.result(&stringify_jwk(&key, 1)?, true)?
+        }
         Exported::Jwk(key) => give_web_key(caller, &key)?,
     }
     Ok(())
@@ -674,11 +723,11 @@ extern "C" fn Bun__StaticTier__subtleKeep(serial: u64, data: FfiSlice<'_>) {
 }
 
 /// Takes the name of an operation, the key, the data or the number of bits, and the signature to verify.
-/// The data of "wrapKey" and the results of "deriveKey" and "unwrapKey" are sealed.
+/// The data of "wrapKey" and "wrapJSON" and the results of "deriveKey" and "unwrapKey" are sealed.
 fn use_key(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     let operation = &given[0];
     let derives = operation.is("deriveBits") || operation.is("deriveKey");
-    let wraps = operation.is("wrapKey");
+    let wraps = operation.is("wrapKey") || operation.is("wrapJSON");
     let seals = operation.is("deriveKey") || operation.is("unwrapKey");
     let data = match given[2].number as u64 {
         serial @ 1.. if !derives => Input(Cow::Owned(
@@ -739,6 +788,12 @@ fn use_key(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
             Direction::Decrypt
         };
         let params = match algorithm {
+            Algorithm::AesKw if operation.is("wrapJSON") => {
+                // It takes at least two blocks of 8 bytes.
+                let len = data.0.len().next_multiple_of(8).max(16);
+                let padded = Secret::try_padded(&[&data.0], b' ', len).ok_or_else(out_of_memory)?;
+                return caller.result(&key_wrap(&key, direction, &padded)?, false);
+            }
             Algorithm::AesKw => {
                 return caller.result(&key_wrap(&key, direction, &data.0)?, seals);
             }

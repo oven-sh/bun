@@ -4,6 +4,7 @@
 #include "ncrypto.h"
 #include "ExceptionOr.h"
 #include "CryptoKeyType.h"
+#include "CryptoUtil.h"
 #include "KeyObjectData.h"
 
 namespace Bun::Bindgen::Generated {
@@ -91,6 +92,7 @@ public:
         std::optional<ncrypto::EVPKeyPointer::PKEncodingType> encodingType { std::nullopt };
         const EVP_CIPHER* cipher { nullptr };
         std::optional<ncrypto::DataPointer> passphrase = { std::nullopt };
+        DecodedKey decodedKey {};
     };
 
     static PrepareAsymmetricKeyResult prepareAsymmetricKey(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::JSValue keyValue, PrepareAsymmetricKeyMode mode, WTF::ASCIILiteral name = "key"_s);

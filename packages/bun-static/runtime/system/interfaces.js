@@ -115,8 +115,8 @@ class OwnProperties {
       if (keys[n] !== before[n]) this.#show(keys[n], Object.getOwnPropertyDescriptor(o, keys[n]).enumerable);
     // Unlike native code, a script may keep the object and add to it.
     if (!$prelude.engineRunsScripts()) return;
-    this.#keys = undefined;
     $prelude.watchProperties(o, real);
+    this.#keys = undefined;
   }
   /** Before the object crosses again. */
   whenSent() {

@@ -223,9 +223,9 @@ public:
   void check_hosts(void) {
     Hosts& hosts = BRIDGE.hosts;
     u64 parked = 0;
-    for (u32 id = 1; id < hosts.size(); parked += hosts[id++].is_parked(), work += 20)
-      if (i32 found = hosts[id].has_object() ? hosts.id_of(hosts[id].object) : -1; found >= 0) need(found == (i32)id, "an object of the engine does not lead to its id");
-    for (u32 id : BRIDGE.free_ids) need(!hosts[id], "an id in use is free");
+    for (u32 id = 1; id < hosts.size(); parked += hosts.slots[id++].is_parked(), work += 20)
+      if (i32 found = hosts.slots[id].has_object() ? hosts.id_of(hosts.slots[id].object) : -1; found >= 0) need(found == (i32)id, "an object of the engine does not lead to its id");
+    for (u32 id : BRIDGE.free_ids) need(!hosts.slots[id], "an id in use is free");
     count(PARKED, parked);
   }
   void check_pages(void) {
@@ -613,6 +613,9 @@ public:
     for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
     if (!the_bridge) return;
     for (auto& entry : BRIDGE.long_strings) need(!entry.string || cell_with((V)entry.string), "the bridge remembers a free cell", (V)entry.string);
+    for (auto& key : BRIDGE.long_keys) need(!key.string || cell_with((V)key.string), "the bridge remembers a free key", (V)key.string);
+    for (auto& text : BRIDGE.crossed_texts.values()) need(!text.string || cell_with((V)text.string), "the bridge remembers a free text", (V)text.string);
+    if (auto* all = BRIDGE.received_texts) for (auto& set : all->sets) for (auto& entry : set) need(!entry.text || cell_with((V)R_P(entry.text)), "the bridge remembers a free text", (V)R_P(entry.text));
     for (auto& item : BRIDGE.outgoing) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
     for (auto& item : BRIDGE.incoming.span().subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size()))) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
   }
@@ -746,7 +749,7 @@ public:
       for (R cell : std::span((R*)mark_stack, top)) if (!has_objects(*PAGE_OF(cell))) read(cell);
       walk(in.holder = R_P(o), *this), in.holder = 0;
       while (top > (R*)mark_stack) put_bit(seen, *--top, false);
-      while (pending.size()) flip(*pending.takeLast());
+      while (pending.size()) flip(pieces[pending.takeLast()]);
     }
     void check_unfinished(P frame) {
       // Nothing is left of the image to search.

@@ -44,6 +44,7 @@ import { Inference } from "./infer";
 import { runsText, withCompiledModules } from "./library";
 import { FOLDS_NO_METHOD, homeOf, virtualPath } from "./loader";
 import { resolveName } from "./modules/graph";
+import { mayHave } from "./modules/unreached";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
@@ -55,7 +56,8 @@ import { showPositions } from "./parts/annotations";
 import { caveatsOfCoverage } from "./parts/coverage";
 import { Front, type PartOptions } from "./parts/front";
 import { Linker } from "./parts/link";
-import { prebuild } from "./parts/prebuilt";
+import { assumesEncapsulation, prebuild } from "./parts/prebuilt";
+import type { Summary } from "./parts/profile";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
 import { blursMany, exactReads, passesPattern, reflectiveCalls } from "./reflection";
@@ -129,6 +131,10 @@ export interface CompileOptions extends PartOptions {
   keep?: string;
   /** Of the bundle, once there is one. */
   origins?: Origins;
+  /** See withTypedBodies. */
+  typesBodies?: boolean;
+  /** See withPreloads. */
+  awaitsPreloads?: boolean;
   /** What the entry is called at run time. */
   script?: string;
   /** As in `FlattenOptions`. */
@@ -179,9 +185,8 @@ function planClosed(
   const { sharesHashes = false, sharesCopies = false, leavesBytes = false, callerOfFound = "callLeftOut" } = learned;
   const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
   if (flat.length > MAX_CLOSED_SOURCE && !options.strict && !signatures) throw new Error("a program this large");
-  // Only an open program finds out when it is done with an object that an addon has wrapped.
-  if (flat.includes("process.dlopen(") && !options.strict && !rulesOf(signatures).includes("closed"))
-    throw new Error("an addon");
+  // Only an open program finds out when it is done with an object that an addon has wrapped, or sees what one does to a copy.
+  if (opensAddon(flat) && !options.strict && !rulesOf(signatures).includes("closed")) throw new Error("an addon");
   const snapshot = Snapshot.withMadeFunctions(flat, {
     assumeEnv: !!options.assumeEnv,
     signatures,
@@ -190,6 +195,8 @@ function planClosed(
     origins: options.origins,
     sharesHashes,
     leavesBytes,
+    typesBodies: !!options.typesBodies,
+    awaitsPreloads: !!options.awaitsPreloads,
     makesReaders: learned.makesReaders,
     avoidsHoles: !!learned.avoidsHoles,
     script: EMBEDDED + options.script,
@@ -211,12 +218,17 @@ function planClosed(
   if (plan.errors.length) return snapshot.lateFunctions ? retry({ makesReaders: true }) : plan;
   return !("leavesBytes" in learned) && onlyPassesFiles(plan) ? retry({ leavesBytes: true }) : plan;
 }
+/** bun:ffi has a function of the same name. */
+const opensAddon = (flat: string) =>
+  flat.includes("dlopen") &&
+  (/\bprocess("\))?\.dlopen\b/.test(flat) || (/\bdlopen\([\w$]+, /.test(flat) && !/\bbun:ffi\b|\bFFI\b/.test(flat)));
 const openOptions = (flat: string, options: CompileOptions) => ({
   mixed: true,
   open: true,
   inlinesFiles: !!options.inlinesFiles,
   origins: options.origins,
   sharesHashes: SHARES_HASHES.test(flat),
+  awaitsPreloads: !!options.allowCodeFromDisk,
   script: EMBEDDED + options.script,
 });
 const refusesSystem = ({ without = [] }: CompileOptions) => without.includes("system") || without.includes("modules");
@@ -224,6 +236,20 @@ const caveatsOfParts = (options: CompileOptions) => [
   ...(refusesSystem(options) ? ["there is no system library"] : []),
   ...(options.rules && !options.sealed ? [IGNORED_RULES] : []),
 ];
+/** A recording compares what its own build evaluates, and does not count that as running. */
+function caveatsOfEncapsulation({ encapsulation }: Summary, isAssumed: boolean) {
+  const advice = "Record it again with the flags of this build";
+  if (isAssumed)
+    return encapsulation === "without"
+      ? [
+          `the profile was recorded without encapsulation, so its runs have not compared all that this build evaluates. ${advice}`,
+        ]
+      : [];
+  if ((encapsulation ?? "with") !== "with") return [];
+  return [
+    `the profile ${encapsulation ? "was" : "may have been"} recorded with encapsulation, so the program may start more slowly and use more memory. ${advice}`,
+  ];
+}
 /** The profile may lose track of these variables, and does not know of new ones. */
 function caveatsOfProfile(unsteady?: string[]) {
   if (!unsteady)
@@ -273,6 +299,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
       ...caveatsOfParts(options),
       ...(prebuilds && front.profile ? caveatsOfProfile(front.profile.unsteady) : []),
       ...caveatsOfCoverage(front.coverage),
+      ...(prebuilds && front.profile ? caveatsOfEncapsulation(front.profile, assumesEncapsulation(options)) : []),
       ...caveats,
     ],
     summary: linker.omittedPatterns
@@ -314,6 +341,36 @@ function planOpen(
     if (runsNothing || !(error instanceof NeedsRunTime || error instanceof RangeError)) throw error;
     return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed, avoidsHoles);
   }
+}
+/**
+ * Infers a server again once it is sure to be closed. Its loops over a request's body then get exact types.
+ * That is no reason to close it, since in parts they are about as fast, and the rest of a request is faster.
+ */
+function withTypedBodies(first: Plan, flat: string, signatures: string, options: CompileOptions) {
+  if (first.errors.length || !first.inference.snapshot.hasBodies || options.without?.includes("bodies")) return first;
+  return planAgainWith("typesBodies", flat, signatures, options);
+}
+/** Preloads take the engine, which not every closed program can have. They are no reason to open it, or to break a rule. */
+function withPreloads(first: Plan, flat: string, signatures: string, options: CompileOptions) {
+  const hasRules = options.strict || options.noCollector || signatures || USES_NO_HEAP.test(flat);
+  if (!options.allowCodeFromDisk || first.errors.length || hasRules) return first;
+  return planAgainWith("awaitsPreloads", flat, signatures, options);
+}
+/** The option stays set if the program can be closed with it. */
+function planAgainWith(
+  name: "typesBodies" | "awaitsPreloads",
+  flat: string,
+  signatures: string,
+  options: CompileOptions,
+) {
+  try {
+    const plan = planClosed(flat, signatures, { ...options, [name]: true });
+    if (!plan.errors.length) return ((options[name] = true), plan);
+  } catch (error) {
+    if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
+  }
+  // Only the latest snapshot can be compiled.
+  return planClosed(flat, signatures, options);
 }
 /** Infers a closed program again if it may call any method that a computed key has found. */
 function withFoundMethods(first: Plan, flat: string, signatures: string, options: CompileOptions) {
@@ -458,6 +515,8 @@ export async function compileProgram(entry: string, signatures: string, options:
       }
       if (!forSystem) {
         let caveat: string | undefined;
+        plan = withTypedBodies(plan, bundle.source, signatures, options);
+        plan = withPreloads(plan, bundle.source, signatures, options);
         ({ plan, caveat } = withFoundMethods(plan, bundle.source, signatures, options));
         const result = await compileImage(bundle, plan, options);
         if (caveat) result.caveats.push(caveat);
@@ -1045,7 +1104,12 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       progress("evaluated the declarations");
     }
     if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));
-    result.caveats.push(...(result.warnings ?? []), ...caveatsOfListings(result, given.assets));
+    // Unless it is closed, a program has all of its source. That cannot be searched, nor can the modules that run in AOT.
+    const isPacked =
+      result.reason !== undefined || startsItself || result.workers.length || forked?.length || others.size;
+    const searched = [...result.image, Buffer.from(result.engine ?? "")];
+    const warnings = result.warnings?.filter(text => isPacked || mayHave(searched, result.evidence?.get(text))) ?? [];
+    result.caveats.push(...warnings, ...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);
     const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;

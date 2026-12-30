@@ -371,6 +371,8 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
     u8 is_resident;
     for (u64 start = at - std::min<u64>(at, 4); start <= at + 2 && start + 6 <= size; start++) {
       u64 p = (u64)UNTYPED(u16, block + start + 4) << 32 | UNTYPED(u32, block + start);
+      // The static atoms are variables of Bun, so they have low addresses.
+      if (start == at + 2 && p >= (u64)__data_start && p + sizeof(WTF::StringImpl) <= (u64)_end && is_hash_or_text((P)p, 0, sizeof(WTF::StringImpl))) return true;
       // In the table of atoms, one may follow an empty slot, which has what was there before. Unless it points near the table, it may be the top of a tagged value.
       if (start == at + 2 && std::abs((i64)(p - (u64)block)) >> 32) break;
       if (p >> 40 && !mincore((P)(p & -getpagesize()), 1, &is_resident)) return true;

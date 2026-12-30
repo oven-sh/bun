@@ -17,7 +17,12 @@
 #include "GeneratedBlob.h"
 #include "GeneratedDOMURL.h"
 #include "GeneratedEventTarget.h"
+#include "GeneratedListener.h"
+#include "GeneratedServer.h"
+#include "GeneratedSocketBody.h"
+#include "GeneratedSubprocess.h"
 #include "GeneratedTextEncoder.h"
+#include "GeneratedUdpSocket.h"
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
@@ -38,6 +43,7 @@
 #include <wtf/Deque.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTObject.h>
+#include <JavaScriptCore/AOTRealmStartup.h>
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/AOTWasmInterface.h>
 #include <JavaScriptCore/ChainedWatchpoint.h>
@@ -55,6 +61,7 @@
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSONObject.h>
+#include <JavaScriptCore/JSRawJSONObject.h>
 #include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
@@ -68,6 +75,7 @@
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
 #include <JavaScriptCore/ObjectPrototype.h>
+#include <JavaScriptCore/OwedOutOfMemoryError.h>
 #include <JavaScriptCore/PreventCollectionScope.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
@@ -184,6 +192,17 @@ extern "C" void Bun__StaticTier__startCrashHandler();
 extern "C" size_t Bun__Feature__static_tier;
 extern "C" bool CrashHandler__getAction(struct sigaction*);
 
+// As in AOTRuntimeHooks.h, which is not among the installed headers.
+namespace JSC::AOT::RuntimeHooks {
+class NoHelperThreadsScope {
+    WTF_MAKE_NONCOPYABLE(NoHelperThreadsScope);
+
+public:
+    NoHelperThreadsScope();
+    ~NoHelperThreadsScope();
+};
+}
+
 namespace Bun {
 namespace StaticSolver {
 void solve(const char* directory);
@@ -227,6 +246,8 @@ static char** arguments;
 // In milliseconds of CLOCK_MONOTONIC, from whichever runtime runs.
 static double startOfClock;
 static const u8* notes;
+// A packer may have loaded them into memory with no file behind it. Pages that are dropped there come back as zeros.
+static bool mustKeepNotes;
 extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
@@ -386,7 +407,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(add_static_sites) X(note_capture) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(share_property) X(lasting_wasm_buffer) X(with_static_frames) X(add_static_sites) X(note_capture) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -490,6 +511,8 @@ RARE bool moveLoadedImage(Program& header)
         notes = (u8*)&imageInMemory[SEGMENT + header.data_size + header.code_size];
     if (!provideAddresses(header))
         return false;
+    // The header has been copied, so it can serve as a test.
+    mustKeepNotes = madvise(imageInMemory.data(), SEGMENT, MADV_DONTNEED) || memcmp(&header, &imageInMemory[HEADER_OFFSET], sizeof header);
     memcpy((P)SHAPES, imageInMemory.data() + SEGMENT + header.shapes, header.shapes_size);
     memcpy((P)SHAPES + header.shapes_size, imageInMemory.data() + header.heap_offset + header.heap_size, header.built_shapes_size);
     return move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
@@ -712,6 +735,12 @@ extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
         OF_RUNTIME(anchor_wrapper)(JSC::asObject(value));
 }
 
+extern "C" void Bun__StaticTier__shareProperty(JSC::JSObject* object, WTF::UniquedStringImpl* key, Bun::PropertyChange change)
+{
+    if (likenessOf)
+        OF_RUNTIME(share_property)(object, key, change);
+}
+
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer* buffer)
 {
     return JSC::JSValue::encode(likenessOf ? OF_RUNTIME(lasting_wasm_buffer)(buffer) : JSC::JSValue());
@@ -725,6 +754,15 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks()
 
 extern "C" bool Bun__StaticTier__isRunning()
 {
+    return arguments;
+}
+
+// Whether allocUnsafe() gives zeros, as it does in static code. Such buffers often stay half empty, which must take no memory.
+extern "C" bool Bun__StaticTier__zeroesBuffers()
+{
+    constexpr int skipBlankPages = 62;
+    if (arguments && !mi_option_get(skipBlankPages))
+        mi_option_set(skipBlankPages, 1);
     return arguments;
 }
 
@@ -1166,6 +1204,7 @@ extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, const WTF::String
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
+extern "C" void Bun__StaticTier__shareProperty(JSC::JSObject*, WTF::UniquedStringImpl*, uint8_t) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }
@@ -1186,6 +1225,7 @@ extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; 
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
+extern "C" bool Bun__StaticTier__zeroesBuffers() { return false; }
 extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
 extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}

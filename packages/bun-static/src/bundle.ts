@@ -43,13 +43,16 @@ import {
   DEFERS,
   define,
   File,
+  hasComments,
   IMPORTS_MACRO,
   isTarget,
   isUnfinished,
+  loaderFor,
   loaderOf,
   MAX_BLANK_DATA,
   MODE,
   NeedsBundler,
+  readOf,
   READS_MODE,
   SOURCE_PHASE,
   transpile,
@@ -82,12 +85,13 @@ import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
 import { bareNamesOf, isFollowedData, mayBeGivenPackage } from "./modules/subpaths";
+import { behindVariables, leftByBranches } from "./modules/unreached";
 import { bundleWithoutUnread } from "./modules/unread";
 import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
-import { cutsOf, findInCode, hasInCode, matchesInCode } from "./skim";
+import { cutsOf, findInCode, hasComment, hasInCode, matchesInCode, testForCode } from "./skim";
 import { applyEdits, ODD_NAMES, resolveAlone, respell, saysUseStrict, WITH, type Edit } from "./sloppy";
 import { failOnMacro, ToolFailure } from "./tools";
 
@@ -119,6 +123,8 @@ export interface Bundle {
   inputs?: string[];
   /** Where its modules will differ from Bun's. */
   warnings?: string[];
+  /** The warnings that only hold if the executable has one of these texts. */
+  evidence?: Map<string, string[]>;
   /** Those that no file names. They are loaded by their paths. */
   addons?: string[];
   /** The shared libraries that addons may need. */
@@ -342,6 +348,7 @@ export class Lessons {
   forwarding = new Map<string, string[]>();
   /** As in `Guesses`. */
   neighbors = new Set<string>();
+  dotfiles = new Set<string>();
   /** The HTML files that the program imports. */
   pages?: Pages;
   constructor(
@@ -476,6 +483,7 @@ class Revealer {
       embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
       listed: this.listed,
       neighbors: this.lessons.neighbors,
+      dotfiles: this.lessons.dotfiles,
       named: (isRequired = false) => this.#named(path, isRequired),
       admitsData: (file, isLikely) => {
         this.hasData = true;
@@ -702,7 +710,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
               if (file) return { path: revealer.addWorker(file), namespace: "worker" };
             })
             .onLoad({ filter: /./, namespace: "worker" }, ({ path }) => ({
-              contents: `export default function WorkerWrapper(options) { return new Worker("${path}", options); }`,
+              contents: `export default function WorkerWrapper(options) { return new Worker(${JSON.stringify(path)}, options); }`,
               loader: "js",
             })),
       },
@@ -1139,9 +1147,10 @@ async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOp
     made = await bundle(entry, options.assetNaming, lessons).catch(() => made);
   }
 }
+const modulesIn = (made: ReturnType<typeof load>) => made.inputs ?? Array.from(filesIn(made), name => resolve(name));
 /** AOT also follows NODE_ENV through imports, variables and control flow. This names the files that it leaves out that way. */
-async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, contents }: Lessons) {
-  const modules = made.inputs ?? Array.from(filesIn(made), name => resolve(name));
+async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, contents }: Lessons, bundled?: Bundle) {
+  const modules = modulesIn(made);
   const own = [...new Set([...modules, ...made.workers, ...(made.data?.keys() ?? [])])].filter(
     path => path[0] === "/" && !homeOf(path) && !entries.includes(path),
   );
@@ -1162,14 +1171,39 @@ async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, cont
     (made.warnings ??= []).push(
       `data of "${relative("", path)}" may be in the executable although the branch that reads it never runs. If that is for development, have it test process.env.NODE_ENV itself`,
     );
+  const scripts = [...shared].filter(path => loaderFor(path) === "code").sort();
+  if (!scripts.length) return made;
+  const unreached = Map.groupBy(
+    [...(bundled ? behindVariables(bundled) : []), ...(needed ? leftByBranches(scripts, made.origins, needed) : [])],
+    ({ path }) => path,
+  );
+  for (const path of scripts.filter(path => unreached.has(path))) {
+    const warning = `values of "${relative("", path)}" may be in the executable although the branch that reads them never runs. If that is for development, have it test process.env.NODE_ENV itself and load the file with require or import()`;
+    (made.warnings ??= []).push(warning);
+    (made.evidence ??= new Map()).set(
+      warning,
+      unreached.get(path)!.map(({ text }) => text),
+    );
+  }
   return made;
 }
 /** The build cannot tell which of these the program is going to read. */
-function withWarningsOfNeighbors(made: ReturnType<typeof load>, { neighbors, assets }: Lessons) {
+function withWarningsOfMatches(made: ReturnType<typeof load>, { neighbors, dotfiles, assets, contents }: Lessons) {
+  const isConfirmed = (path: string) => assets.some(asset => `${path}/`.startsWith(`${asset}/`));
+  for (const path of dotfiles.size ? new Set(modulesIn(made).toSorted()) : [])
+    if (dotfiles.has(path) && !contents?.has(path) && !isConfirmed(path))
+      (made.warnings ??= []).push(
+        `the dotfile "${relative("", path)}" is in the executable since a computed name matches it. Remove it, or confirm it with --asset`,
+      );
   for (const path of [...neighbors].sort())
-    if (made.data?.get(path) && !assets.some(asset => `${path}/`.startsWith(`${asset}/`)))
+    if (made.data?.get(path) && !isConfirmed(path))
       (made.warnings ??= []).push(
         `"${relative("", path)}" is outside the project, but is in the executable since a computed path matches it. Spell out the paths that the program reads, or confirm this one with --asset`,
+      );
+  for (const [path, hasContents] of [...(made.data ?? [])].sort())
+    if (hasContents && !homeOf(path) && !isConfirmed(path) && hasComments(path))
+      (made.warnings ??= []).push(
+        `the comments of "${relative("", path)}" may be in the executable, in case the program reads it as a file. Import it by a constant path, or confirm it with --asset`,
       );
   return made;
 }
@@ -1204,7 +1238,7 @@ async function combine(entry: string, options: FlattenOptions) {
     return { ...loaded, warnings: warningsIf(false) };
   }
   const finish = (chosen: ReturnType<typeof load>) =>
-    withWarningsOfMode(withWarningsOfNeighbors(chosen, lessons), lessons);
+    withWarningsOfMode(withWarningsOfMatches(chosen, lessons), lessons, made);
   if (made && (assignsToEnum(made.source) || lessons.takesNameOfWrapper)) return choose().then(finish);
   // The bundler lets a bad pattern through.
   return choose(made)
@@ -1218,12 +1252,14 @@ function withDefaultMode(source: string, origins: Origins) {
   // Positions come from comparing the two texts, which fails between edits that look alike.
   origins.text = origins.text.replaceAll(`process.env.${MODE}`, '(process.env.NODE_ENV ?? "production")');
   const [hasMode, edits] = [mentions(source, RegExp(MODE, "g")), [] as Edit[]];
+  const before = "process.env" in GIVEN_DEFINES ? "" : ".env.";
   function visit(n: Node) {
-    if (n.property?.name !== MODE) for (const c of children(n).filter(hasMode)) visit(Object.assign(c, { parent: n }));
+    if (n.property?.name !== MODE || !source.endsWith(before + MODE, n.end))
+      for (const c of children(n).filter(hasMode)) visit(Object.assign(c, { parent: n }));
     else if (!isTarget(n)) edits.push([n.start, n.end, `(${source.slice(n.start, n.end)} ?? "production")`]);
   }
   statementsOf(source, 0, source.lastIndexOf(MODE)).forEach(visit);
-  return applyEdits(source, edits).replaceAll(MODE, "NODE_ENV");
+  return applyEdits(source, edits).replaceAll(before + MODE, before + "NODE_ENV");
 }
 
 /** `made` has what the closed attempt got from the bundler. */
@@ -1254,7 +1290,7 @@ export async function flatten(
     );
     at = s.end;
   }
-  const isCommonJS = source.includes(COMMON_JS_ENTRY);
+  const isCommonJS = hasComment(source, COMMON_JS_ENTRY);
   // The bundler drops an import that nothing uses. Bun only does that in TypeScript.
   const written = Object.entries(files.metafile?.inputs ?? {})
     .flatMap(([name, input]) => (/\.m?jsx?$/.test(name) ? input.imports : []))
@@ -1288,14 +1324,15 @@ function variablesFor(s: Node, open: boolean, isCopy: (namespace: string, module
   return s.specifiers.map(({ type, local: { name }, imported }: Node) => {
     // Only this one has a default that is not itself.
     const byDefault = s.source.value === "bun:sqlite" ? "Database" : undefined;
-    const member = (imported?.name ?? "default") === "default" ? byDefault : imported.name;
+    const key = imported?.name ?? imported?.value ?? "default";
+    const member = key === "default" ? byDefault : key;
     if (type === "ImportNamespaceSpecifier") {
       const mark = isBuiltin(s.source.value) ? "/*namespace*/" : "";
       return `const ${name}=${isCopy(name, s.source.value) ? `(m=>({...m,default:m${byDefault ? `.${byDefault}` : ""}}))(${module})` : module}${mark};`;
     }
     return open && member && isHostData(s.source.value, member)
-      ? `let ${name};__later(()=>{${name}=${module}.${member}});`
-      : `const ${name}=${module}${member ? `.${member}` : ""};`;
+      ? `let ${name};__later(()=>{${name}=${readOf(module, member)}});`
+      : `const ${name}=${member === undefined ? module : readOf(module, member)};`;
   });
 }
 
@@ -1387,9 +1424,12 @@ const DECLARED_IMPORT =
  * In a program that calls `syncBuiltinESMExports`, named imports become variables that it sets again.
  */
 export function withNamespaces(source: string, program = source) {
-  source = source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports =>
-    imports.replace(/=[^;_]*(__module\("[^"]+"\))\)?\/\*namespace\*\//g, "=$1.__namespace"),
-  );
+  source = source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports => {
+    const isCode = testForCode(imports);
+    return imports.replace(/=[^;_]*(__module\("[^"]+"\))\)?\/\*namespace\*\//g, (all, module, at) =>
+      isCode(at + all.lastIndexOf(")")) ? `=${module}.__namespace` : all,
+    );
+  });
   if (!syncsExports(program)) return source;
   return source.replace(DECLARED_IMPORT, (all, name, value) =>
     name ? `let ${name};__later.andOnSync(()=>{${name}=${value}});` : all,

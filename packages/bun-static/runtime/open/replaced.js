@@ -48,6 +48,19 @@ function staysForLibrary(o, key) {
   if (key === "toString") return FORMATTING_CLASSES.some(name => path.startsWith(`["${name}"`));
   return typeof key === "string" ? !HOOK_KEYS.includes(key) : PROTOCOL_KEYS.includes(key);
 }
+/** The language reads these for whoever awaits, iterates or copies. */
+const LANGUAGE_KEYS = ["then", "next", "return", "throw", "done", "value", "length"];
+/**
+ * Whether a new member has to be kept from the library, which makes its use 8 more. See "is_added_name".
+ * That slows the program's reads of it, so it is only for the names that the library spells, and those like variables of the environment.
+ */
+function isAddedName(o, key) {
+  const { hashesOfNames } = SYSTEM_HOOKS;
+  if (!hashesOfNames || o !== Object.prototype || typeof key !== "string" || LANGUAGE_KEYS.includes(key)) return false;
+  let hash = 0;
+  for (let n = 0; n < key.length; n++) hash = (hash * 61 + key.charCodeAt(n)) % 16777213;
+  return key.indexOf("_") > 0 || hashesOfNames().includes(hash.toString(16).padStart(6, "0"));
+}
 /** Comes before the change. There is no descriptor for a deletion. */
 function keepOriginal(o, key, d) {
   "use shared";
@@ -70,8 +83,10 @@ function keepOriginal(o, key, d) {
     else if (typeof value === "function" || (original && o.$$path === '["globalThis"]'))
       $c_dyn_put(objectOnly(original), key, value, flags);
     else if (original) return;
-    ($push(list, o), $push(list, original), $push(list, useByBuiltins(o, key)));
+    const isName = !original && isAddedName(o, key);
+    ($push(list, o), $push(list, original), $push(list, useByBuiltins(o, key) + 8 * isName));
     REPLACED_MEMBERS[key] = list;
+    if (isName) $c_dyn_note_replaced(REPLACED_MEMBERS, objectOnly(o), key);
     if (!original) return;
   }
   hasReplacedMembers = true;

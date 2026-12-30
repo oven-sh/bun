@@ -43,13 +43,27 @@ static V part_discard_bytes(V bytes, V start, V end) {
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
+static B some_native_may_have(Natives::Bytes all) {
+  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return true;
+  return Natives::Loop::someJobMayHave(all);
+}
 // From a long array that the library is done with. One that has had a view does not own them.
 static B may_take_bytes(V bytes) {
   if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || !owns_bytes(V_P(bytes)) || is_prebuilding) return false;
   // A program that observes a prototype may have got the array, and given it to a native.
-  Natives::Bytes all((u8*)BYTES_OF(bytes), +LEN(bytes));
-  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return false;
-  return !Natives::Loop::someJobMayHave(all);
+  return !some_native_may_have({ (u8*)BYTES_OF(bytes), +LEN(bytes) });
+}
+// What long buffers have had before a transfer(0). Their views keep that allocated. See "sweep_spent_bytes".
+struct SpentBytes { P start; u64 size; SpentBytes* next; B is_given_back = false; };
+// The second has old ones that have been given back, which only a full collection frees.
+NO_ROOT SpentBytes* spent_bytes[2];
+// Takes the storage of a buffer that has just been detached, and the size that it has had.
+static void dyn_spend_bytes(P bytes, u64 size) {
+  if (TAG(bytes) != BYTES_TAG || !owns_bytes(bytes) || is_prebuilding || (the_bridge && BRIDGE.shared.contains(bytes))) return;
+  if ((u64)BYTES_OF(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return;
+  // This may collect.
+  auto* entry = new SpentBytes;
+  *entry = { BYTES_OF(bytes), size, spent_bytes[0] }, spent_bytes[0] = entry;
 }
 // Empties it, so that its pages need not wait for a collection.
 static V part_free_bytes(V bytes) {
@@ -247,7 +261,7 @@ ONLY_COUNTED(native_with, V number, V count, V values) {
 // The function that the innermost native may call, and the frame that has called the native.
 // There is none while that function runs, since the compiler takes a plain call of a native not to run any code.
 static struct Callback* callback_of_native;
-static double call_from_native(std::span<const Natives::Value>, Natives::Arguments);
+static double call_from_native(std::span<const Natives::Value>, Natives::Arguments, bool may_refuse);
 INLINE void allow_callback(Callback* callback) { callback_of_native = callback, Natives::callback = callback ? call_from_native : nullptr; }
 struct Callback {
   V f;
@@ -259,7 +273,8 @@ struct Callback {
   ALWAYS_INLINE Callback(V f, B goes_on = false) : f(f), frame((u64)__builtin_frame_address(0)), goes_on(goes_on) { allow_callback(this), lending = &lent; }
   ~Callback() { allow_callback(nullptr), lending = lent.outer; }
 };
-static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent) {
+RARE B has_room_for_lent(const Natives::Argument& lent) { return lent.text.isNull() ? has_room_for_copy(lent.bytes.size(), false) : has_room_for_copy(lent.text.sizeInBytes(), true); }
+static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent, bool may_refuse) {
   Callback* own = callback_of_native;
   InHeap in_heap;
   if (!is_callable(own->f) || *throwing) return NAN;
@@ -273,6 +288,7 @@ static double call_from_native(std::span<const Natives::Value> values, Natives::
   // On ARM64, up to ten more words of this frame lie above its link.
   NativeFrames frames { (P)(link + (JSC::isARM64() ? 12 : 2)), (P)(in_heap.outer >> 32), native_frames };
   SetForScope innermost(native_frames, &frames);
+  if (may_refuse && !std::ranges::all_of(lent, has_room_for_lent)) return *link = caller, Natives::noRoom;
   for (auto& value : values) args[count++] = value_or_number(value);
   for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0, false) : f64_V(purify(number));
   allow_callback(nullptr);

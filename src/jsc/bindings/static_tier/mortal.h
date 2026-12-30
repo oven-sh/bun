@@ -31,6 +31,8 @@ struct ImagePiece {
 
 // Right after a collection.
 struct ImageSearch {
+  // One that may be the last resort cannot count on room for its own.
+  B borrows_bits = false;
   std::span<const ImagePiece> pieces { (ImagePiece*)R_P(program.pieces), program.piece_count };
   // Those that will be cleared unless they are reached. The search ends when there are none.
   B* is_suspect = (B*)Scratch::calloc(pieces.size());
@@ -39,19 +41,26 @@ struct ImageSearch {
   u8* unreached = (u8*)Scratch::calloc(program.data_size / 32 + 1);
   u64 low = first_own(), size = page_top * PAGE - low;
   // Most searches touch little of it.
-  std::span<char> room_of_seen { map_room(size / GRANULE / 8 + 8), size / GRANULE / 8 + 8 };
-  u64* seen = (u64*)room_of_seen.data() - low / GRANULE / 64;
-  ~ImageSearch() { munmap(room_of_seen.data(), room_of_seen.size()); }
+  std::span<char> room_of_seen = borrows_bits ? std::span<char>() : std::span(map_room(size / GRANULE / 8 + 8), size / GRANULE / 8 + 8);
+  u64* seen = borrows_bits ? borrow_bits() : (u64*)room_of_seen.data() - low / GRANULE / 64;
+  ~ImageSearch() { if (!borrows_bits) munmap(room_of_seen.data(), room_of_seen.size()); }
+  // Without parts, nothing reads these between the end of a full collection and the start of the next, which clears them.
+  u64* borrow_bits(void) {
+    RELEASE_ASSERT(!HAS_PARTS && !is_collecting);
+    return clear_sparingly(older_bits + low / GRANULE / 64, older_bits + (low + size) / GRANULE / 64), older_bits;
+  }
   // The long ones come last, since the search makes resident what it reads, and may end without them.
-  List<const ImagePiece*> pending, long_pending;
+  List<u32> pending, long_pending;
   R* top = (R*)mark_stack;
+  // With the lists of "scan_roots". It may be the last resort, so no long list grows by doubling.
+  static u64 most_scratch(P frame) { return 5ul * program.piece_count + program.data_size / 16 + (first_frame - frame) / 4 * (upper_size ? 13 : 5) + PAGE; }
 
   void flip(const ImagePiece& piece) {
     for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n = (n | 7) + 1) unreached[n / 8] ^= ((1 << std::min(end - n, 8u)) - 1) << n % 8;
   }
   [[gnu::noinline]] void reach_piece(u32 p) {
-    const ImagePiece* piece = &std::ranges::upper_bound(pieces, p, {}, &ImagePiece::at)[-1];
-    flip(*piece), (piece->size > PAGE ? long_pending : pending).append(piece), suspects -= std::exchange(is_suspect[piece - pieces.data()], false);
+    u32 n = std::ranges::upper_bound(pieces, p, {}, &ImagePiece::at) - pieces.begin() - 1;
+    flip(pieces[n]), (pieces[n].size > PAGE ? long_pending : pending).append(n), suspects -= std::exchange(is_suspect[n], false);
   }
   static B may_be_at(Address p, P at) { return !at || (!is_number(at) && !is_in_canary(at) && may_refer(p, at)); }
   // A guess comes with its place.
@@ -108,8 +117,9 @@ struct ImageSearch {
 
   B find_suspects(B suspects_all) {
     for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
-    if (suspects) for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
-    return suspects;
+    if (!suspects) return false;
+    for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
+    return pending.reserveCapacity(pieces.size()), true;
   }
   void scan_between_pieces(void) {
     u32 from = IMAGE;
@@ -127,7 +137,7 @@ struct ImageSearch {
     scan_between_pieces();
     B* is_read = (B*)Scratch::calloc(program.data_size / BLOCK + 1);
     for (u64 next = 0, blocks = 0; suspects && (next < pending.size() || long_pending.size());) {
-      const ImagePiece* piece = next < pending.size() ? pending[next++] : long_pending.takeLast();
+      const ImagePiece* piece = &pieces[next < pending.size() ? pending[next++] : long_pending.takeLast()];
       if (!was_written(piece->at)) {
         B& is_known = is_read[(piece->at - IMAGE) / BLOCK];
         u64 more = !is_known + piece->size / BLOCK;
@@ -143,6 +153,7 @@ struct ImageSearch {
     skipped.each_range_between([&](P start, P end) { scan(start, end); });
     // The objects that the stack points at may be unfinished.
     List<R> pinned;
+    pinned.reserveCapacity(top - (R*)mark_stack);
     top = std::remove_if((R*)mark_stack, top, [&](R cell) { return has_objects(*PAGE_OF(cell)) && (pinned.append(cell), true); });
     for (R cell : pinned) scan(R_P(cell), R_P(cell) + size_of_cell(cell));
     scan_between_pieces(), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
@@ -171,7 +182,7 @@ struct ImageSearch {
     for (scan_roots(frame); suspects && (pending.size() || long_pending.size() || top > (R*)mark_stack);) {
       // Mostly, the image leads to all of them without the heap.
       if (auto& list = pending.size() ? pending : long_pending; list.size()) {
-        const ImagePiece* piece = list.takeLast();
+        const ImagePiece* piece = &pieces[list.takeLast()];
         scan(R_P(piece->at), R_P(piece->at) + piece->size);
         continue;
       }
@@ -206,17 +217,23 @@ OUTLINE void clear_dead_pieces(void) {
   // A check then notices the use of any piece that the search has missed.
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32) || (is_pressed && is_feigned(2)));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
-  if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed || is_relieving_both ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
-  if (UNLIKELY(lean.is_on) && !makes_room_beside_heap((page_top * PAGE - first_own()) / GRANULE / 8)) return;
+  B waits = !is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed || is_relieving_both ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20));
+  if (waits && !is_build_suspected) return;
+  u64 spare = 0;
+  // On suspicion, the lists of a large image may borrow the last room.
+  if (u64 bytes = ImageSearch::most_scratch((P)__builtin_frame_address(0)); UNLIKELY(lean.is_on) && bytes > scratch_size)
+    for (bytes += 512 << 10, spare = spare_count(); !makes_room_beside_heap(bytes) && growth.left < bytes;)
+      if (!is_build_suspected || !gives_spare_piece()) return map_spare_pieces(spare);
   {
-    ImageSearch search;
+    ImageSearch search { true };
     has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test) || is_feigned(2);
+    has_found_dead_in_build |= has_cleared_pieces;
     fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);
     paid_at = (state.allocated + (128 << fruitless) * (i64)search.work) / (i64)PAGE;
     barely_paid_at = (state.allocated + 4 * (i64)search.work) / (i64)PAGE - live / 8;
   }
   if (is_test || live > due) due = next;
-  Scratch::release();
+  if (Scratch::release(); spare) map_spare_pieces(spare);
   // A full collection frees what they have kept. If it came any later, the next queue would pass for live data, and each would get longer than the last.
   if (has_cleared_pieces) allowance -= std::exchange(until_collection, 0);
 }

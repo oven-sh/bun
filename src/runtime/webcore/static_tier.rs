@@ -17,7 +17,7 @@ use bun_resolver::data_url::DataURL;
 use bun_url::form_urlencoded;
 
 use super::blob::store::{Data, mime_from_path_ext};
-use super::body::{BodyMixin, Value, ValueError};
+use super::body::{BodyMixin, BodySourceHandle, Value, ValueError};
 use super::form_data::for_each_multipart_entry;
 use super::node_types::PathOrFileDescriptor;
 use super::{BlobExt as _, EncodingLabel, ReadableStream, Request, Response, TextDecoder};
@@ -560,6 +560,24 @@ impl Amendments<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether it is a Request whose body is bytes of its own, as from a socket, or has none to read.
+/// The readers decode a string, a Blob and a stream each in their own way.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__hasPlainBody(value: JSValue) -> bool {
+    let Some(request) = value.as_class_ref::<Request>() else {
+        return false;
+    };
+    request.get_body_readable_stream().is_none()
+        && match request.get_body_value() {
+            Value::InternalBlob(_) | Value::Null | Value::Used | Value::Error(_) => true,
+            Value::Locked(pending) => matches!(
+                pending.body_source,
+                Some(BodySourceHandle::ServerRequestBody(_))
+            ),
+            Value::Blob(_) | Value::WTFStringImpl(_) | Value::Empty => false,
+        }
 }
 
 /// How many bytes in memory a Blob has, or the files among the `last` entries of a form. Zero for anything else.

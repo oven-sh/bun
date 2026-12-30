@@ -1,6 +1,7 @@
 // crypto.subtle. This only converts the arguments and the results of static_tier_webcrypto.rs.
 // Each function is done when it returns, and all but the last may run on any thread.
 #include "SealedKeys.h"
+#include "StaticCrypto.h"
 
 #ifdef HAS_STATIC_TIER
 
@@ -93,12 +94,18 @@ static NEVER_INLINE Value run(InRust* function, Arguments arguments)
     return items.takeLast();
 }
 
+static Value asSecret(Value result)
+{
+    auto* bytes = std::get_if<Buffer>(&result.held);
+    return bytes ? Value(Crypto::asSecret(WTF::move(*bytes))) : WTF::move(result);
+}
+
 static List subtleAlgorithm(Arguments given) { return std::get<List>(run(Bun__StaticTier__subtleAlgorithm, given).held); }
 static Value subtleGenerate(Arguments given) { return run(Bun__StaticTier__subtleGenerate, given); }
 static Value subtleImport(Arguments given) { return run(Bun__StaticTier__subtleImport, given); }
-static Value subtleExport(Arguments given) { return run(Bun__StaticTier__subtleExport, given); }
-static Value subtleContents(Arguments given) { return run(Bun__StaticTier__subtleContents, given); }
-static Value subtleUnseal(Arguments given) { return run(Bun__StaticTier__subtleUnseal, given); }
+static Value subtleExport(Arguments given) { return asSecret(run(Bun__StaticTier__subtleExport, given)); }
+static Value subtleContents(Arguments given) { return asSecret(run(Bun__StaticTier__subtleContents, given)); }
+static Value subtleUnseal(Arguments given) { return asSecret(run(Bun__StaticTier__subtleUnseal, given)); }
 static Value subtleKeyLength(Arguments given) { return run(Bun__StaticTier__subtleKeyLength, given); }
 
 static uint64_t subtleKeep(Bytes data)

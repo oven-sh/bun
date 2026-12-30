@@ -108,7 +108,7 @@ static double preciseSum(Bytes doubles)
     return sum.compute();
 }
 
-static Value stretchKey(std::string digest, Bytes password, Bytes salt, uint32_t rounds, uint16_t size)
+static Value stretchKey(std::string digest, Password password, Bytes salt, uint32_t rounds, uint16_t size)
 {
     Buffer out(size);
     auto* type = EVP_get_digestbyname(digest.c_str());

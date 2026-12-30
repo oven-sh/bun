@@ -178,7 +178,12 @@ const cases = {
     }
     return peak();
   },
-  files: () => readForClient(200),
+  async files() {
+    // While the calls are being made, the loop lends room in the heap to the threads. Those results are never copied.
+    let lent;
+    const most = await readForClient(200, () => ((lent = process.memoryUsage().heapUsed >> 20), Bun.sleepSync(500)));
+    return most - lent;
+  },
   zlib() {
     const stored = zlib.gzipSync(bytes, { level: 0 });
     return heapBeside(200, () => new Promise(resolve => zlib.gunzip(stored, (_, result) => resolve(result))));

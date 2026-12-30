@@ -407,19 +407,28 @@ for (const [name, [takes, run]] of Object.entries({ ...FILE_FUNCTIONS, ...SYNCHR
     return forward(call, undefined, file, ...rest);
   };
 }
+/** What gets the outcome of each read, by its id. They share a follower: with one each, every collection would search what those lead to. */
+const pendingReads = new Map();
+let lastRead = 0;
+let followerOfReads;
+function finishRead(_, given) {
+  const id = numberOnly(given) | 0;
+  const settled = pendingReads.get(id);
+  (pendingReads.delete(id), settled?.(callNative(Native.fileTakeRead, id)));
+}
 /** For a server. `take` makes the value from the first result of a native. `inEngine` settles the promise if the file is unusual. */
 function readOnThread(promise, path, encoding, take, inEngine) {
-  const offer = isWellFormed(path) && nativeNumber(Native.fileOfferRead, path, encoding);
+  const id = (lastRead = ((lastRead & 0x3fffffff) + 1) | 0);
+  const offer = isWellFormed(path) && nativeNumber(Native.fileOfferRead, path, encoding, id);
   if (!offer) return inEngine();
-  const settled = (_, number) => {
-    if (!number) return void inEngine();
-    const size = callNative(Native.fileTakeRead, numberOnly(number)) ? $c_native_take_number(1) : 0;
-    // A large file must not stay until the engine collects the follower, or until the next call of a native.
-    const release = () =>
-      void (size > 4096 && ((follower.$$onSettled = undefined), callNative(Native.fileTakeRead, 0)));
+  const settled = count => {
+    if (!count) return void inEngine();
+    const size = count > 1 ? $c_native_take_number(1) : 0;
+    // A large file must not stay until the next call of a native.
+    const release = () => void (size > 4096 && callNative(Native.fileTakeRead, 0));
     let value;
     try {
-      if (number === ENOENT) throwFileError(ENOENT, "open", path);
+      if (count === 1) throwFileError(ENOENT, "open", path);
       if (size > HUGE) needRoom(size + 16);
       value = take();
     } catch (error) {
@@ -430,16 +439,17 @@ function readOnThread(promise, path, encoding, take, inEngine) {
     if ((release(), __open)) settleNow(promise, true, value);
     else ($store(promise, "value", value), settleNow(promise, true));
   };
-  const follower = sendFollower(hostOnly(engine("offered", offer)), settled, false);
+  engine("watch", hostOnly(engine("offered", offer)), (followerOfReads ??= newFollower(finishRead)), false);
+  pendingReads.set(id, settled);
   return promise;
 }
 function takeBytesOfFile() {
   const bytes = $typed("Buffer", $c_native_take_number(1) >>> 0);
-  return ($c_native_take_bytes(0, bytes), bytes);
+  return ($c_native_take_read_bytes(bytes), bytes);
 }
 function readForServer(readFile, path, encoding) {
   const promise = newPromise();
-  const take = () => (encoding == null ? takeBytesOfFile() : textOnly($c_native_take_text(0)));
+  const take = () => (encoding == null ? takeBytesOfFile() : textOnly($c_native_take_read_text()));
   const narrow = x => (encoding == null ? ownBytes(x) : textOnly(x));
   const inEngine = () => followInEngine(promise, hostOnly(forward(readFile, undefined, path, encoding)), narrow, false);
   return readOnThread(promise, path, encoding == null ? "buffer" : textOnly(encoding), take, inEngine);
@@ -584,7 +594,7 @@ function bytesOfReply(count) {
   }
 }
 /**
- * "takeText", if any, may get the file as UTF-8, or with "isBlob" if it is ASCII. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
+ * "takeText", if any, may get the file as UTF-8, which with "isBlob" has no byte order mark. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
  * A huge file is never outside the heap, so that takes a second job unless the caches have its size.
  */
 function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
@@ -596,6 +606,9 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
     (!changingJobs || (!$c_sys_cached_status(path, 1) && kindOfLastFile() === FILE_KINDS.isFile));
   const knownSize = hasSize ? $c_sys_status_field(SIZE_FIELD) : 0;
   if (fd === ENOENT) throwFileError(ENOENT, "open", path);
+  // All of these are in the heap at once, so a large one counts as several.
+  if (fd >= 0 && answeredCalls >= 4)
+    overlappingCalls = (overlappingCalls + ($c_sys_status_field(SIZE_FIELD) >> 15)) | 0;
   if (fd >= 0 && takeText && !isBlob && $c_sys_status_field(SIZE_FIELD) >= 16) {
     const text = $c_sys_cached_text(fd, $c_sys_status_field(SIZE_FIELD) | 0);
     if (text !== undefined) return void takeText(text);
@@ -610,13 +623,15 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
   const readAgain = () => onThread("readFile", path, "buffer", 0, 0, fail, takeAll);
   const readLarge = size => {
     if (!size || size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return void giveUp();
-    let blank = takeText && !isBlob && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
+    let blank = takeText && size < TOO_LONG ? $c_sys_blank_text(size | 0) : undefined;
     if (takeText && blank !== undefined)
       return onThread("fill", path, textOnly(blank), 0, 0, fail, () => {
         const filled = textOnly(blank);
         blank = undefined;
         const text = $c_sys_filled_text(filled, $c_native_take_number(0) | 0);
-        text === undefined ? readAgain() : takeText(text);
+        // A Blob drops the byte order mark of UTF-8. That of UTF-16 has been replaced.
+        if (text === undefined || (isBlob && text.charCodeAt(0) === 0xfffd)) readAgain();
+        else takeText(isBlob && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
       });
     if (size > HUGE) needRoomForBytes(size);
     const bytes = $typed("Buffer", size >>> 0);

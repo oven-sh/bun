@@ -53,6 +53,31 @@ pub(crate) fn live_count() -> f64 {
     c::us_ssl_ctx_live_count() as f64
 }
 
+/// The engine's copy of a context that static code has made earlier. `options` include the defaults
+/// of that time, so the present ones do not apply.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__copySecureContext(
+    global: &JSGlobalObject,
+    options: JSValue,
+    is_private: bool,
+    ca_is_default: bool,
+) -> JSValue {
+    bun_jsc::to_js_host_call(global, || {
+        let options = TLSOptions::from_js(global, options)?;
+        let given = ParsedTls::given(global, &options, TlsRole::Client)?.unwrap_or_default();
+        let reject_unauthorized = given.reject_unauthorized.unwrap_or(true);
+        let mut config = given.build(reject_unauthorized, None, None);
+        config.ca_is_default = ca_is_default;
+        let context = if is_private {
+            SecureContext::create_unshared(global, &config)?
+        } else {
+            SecureContext::create(global, &config)?
+        };
+        Ok(context.to_js(global))
+    })
+}
+
 /// An out-string of `us_ssl_parse_pkcs12`: null, or `len` bytes from libc `malloc`.
 #[derive(Default)]
 struct MallocPem {
@@ -213,7 +238,10 @@ impl SecureContext {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let global = cx.global();
         let config = Self::config_from_js(global, options.to_js())?;
+        Ok(Self::create_unshared(global, &config)?.into_js(&cx.heap))
+    }
 
+    fn create_unshared(global: &JSGlobalObject, config: &SSLConfig) -> JsResult<SecureContext> {
         let ctx_opts = config.as_usockets();
         let d = ctx_opts.digest();
 
@@ -240,7 +268,7 @@ impl SecureContext {
             shared: false,
         };
         sc.apply_session_id_context();
-        Ok(sc.into_js(&cx.heap))
+        Ok(sc)
     }
 
     /// `tls.createSecureContext(opts)`. Equal configs get the same live wrapper, which `Listener` compares by pointer.

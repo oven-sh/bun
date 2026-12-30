@@ -1,6 +1,7 @@
 // What decides where a client connects and whom it trusts. Each program has to print what plain Bun does.
 import { describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -80,6 +81,76 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
       console.log(await outcome(() => fetch(process.argv[2])));
       process.exit();`);
     await program.compare([server.url.href]);
+  });
+
+  test.each([
+    ["values", "add(key, { value, writable: true })"],
+    ["constants", "add(key, { value })"],
+    ["accessors", "add(key, { get: () => value, set() {} })"],
+  ])("names that are added to Object.prototype are not those of native code, %s", async (_, addition) => {
+    using secure = secureServer();
+    using plain = rawServer(() => ok("direct"));
+    using program = await built(`const [secure, plain] = process.argv.slice(2);
+      const ca = await Bun.file("ca.pem").text();
+      const add = (key, d) => Object.defineProperty(Object.getPrototypeOf({}), key, d);
+      const show = async f => console.log((await outcome(f)).replace(/^[0-9]+$/, "answered"));
+      async function use() {
+        for (let n = 0; n < 2; n++) {
+          const o = { pool: n };
+          console.log(JSON.stringify([o.tls, o.proxy, o.unix, "tls" in o, process.env.http_proxy, process.env["http_" + "proxy".slice(n)]]));
+          await show(() => fetch(secure));
+          await show(() => fetch(secure, { tls: { ca } }));
+          await show(() => fetch(plain));
+          await show(() => new Bun.FetchSession().fetch(plain));
+        }
+      }
+      await use();
+      const added = { tls: { ca }, proxy: plain, unix: "missing", http_proxy: "http://127.0.0.1:1", headers: { a: "b" },
+        checkServerIdentity: () => new Error(), sessionKey: "key", encoding: "gzip" };
+      for (const [key, value] of Object.entries(added)) (${addition}, await use());`);
+    await program.compare([secure.url.href, `http://127.0.0.1:${plain.port}/`]);
+  });
+
+  test("the native parts of node:http, ws and fs.Stats store names that Object.prototype has as constants", async () => {
+    using program = await built(`import http from "node:http";
+      import WebSocket, { WebSocketServer } from "ws";
+      import fs from "node:fs";
+      Object.defineProperty(Object.getPrototypeOf({}), process.argv[2], { value: 1 });
+      await fs.promises.stat(".");
+      const server = http.createServer();
+      new WebSocketServer({ server }).on("connection", socket => socket.send("answer"));
+      server.listen(0, "127.0.0.1", () =>
+        new WebSocket("ws://127.0.0.1:" + server.address().port).on("message", text => (console.log("" + text), process.exit())),
+      );`);
+    for (const key of ["onRequest", "owner", "blksize"]) expect(await program.compare([key])).toBe("answer\n");
+  });
+
+  test("each file of the network is in FILES_WITHOUT_ADDED_NAMES", async () => {
+    const { FILES_WITHOUT_ADDED_NAMES } = await import("../src/frames");
+    const listed = new Set(Array.from(FILES_WITHOUT_ADDED_NAMES, file => basename(file) + ".js"));
+    const directory = join(import.meta.dir, "../runtime/system");
+    const files = readdirSync(directory).filter(name => name.endsWith(".js"));
+    expect([...listed].filter(name => !files.includes(name))).toEqual([]);
+    const natives = /\$sys\.(socket|tls|server|exchange|peer|udp|h2|frames|upload|fetch|(request|response)Parser)/;
+    const modules =
+      /"\.\/(acceptors|channels|connections|contexts|exchanges?|fetch|frames|handles|handshake|heads|serving|sockets|upgrades)"/;
+    const ofNetwork = files.filter(name => {
+      const code = readFileSync(join(directory, name), "utf8");
+      return natives.test(code) || modules.test(code);
+    });
+    expect(ofNetwork).toContain("exchange.js");
+    // These only pass on classes and the settings of the engine.
+    expect(ofNetwork.filter(name => !listed.has(name)).sort()).toEqual(["network.top.js", "nodefetch.js"]);
+  });
+
+  test("a module that is imported does not see the names that are added later", async () => {
+    using direct = rawServer(() => ok("direct"));
+    using proxy = rawServer(() => ok("proxy"));
+    using program = await built(`import http from "node:http";
+      Object.defineProperty(Object.getPrototypeOf({}), process.argv[3], { value: "1" });
+      http.get(process.argv[2], response => response.on("data", text => (console.log("" + text), process.exit())));`);
+    const [url, http_proxy] = [direct, proxy].map(({ port }) => `http://127.0.0.1:${port}/`);
+    expect(await program.compare([url, "NODE_USE_ENV_PROXY"], { http_proxy })).toBe("direct\n");
   });
 
   test("a session keeps the files that it was made with", async () => {
@@ -1585,7 +1656,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
             const messages = stdout.match(/^.*(does not see|has replaced|was replaced).*$/gm);
             expect(messages, `${name} ${indices}`).not.toBeNull();
             for (const message of messages!)
-              expect(message).toEndWith('Build with "--without system" to make it apply');
+              expect(message).toEndWith('Build with "--without system,inference" to make it apply');
             expect(await remedied.compare(args)).toBe("stopped\n");
           }
       });
@@ -2110,13 +2181,41 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
-  test("a closed program warns of a change to the copy of a URL", async () => {
-    const source = `const change = [String, Function][process.argv.length - 1]("url", "/* bun:jsc */ url.protocol = 'https:'");
-      change(new URL("http://localhost/"));`;
+  test("the setter of a URL can be called by itself", async () => {
+    const source = `const url = new URL("http://localhost/");
+      Object.getOwnPropertyDescriptor(URL.prototype, "pathname").set.call(url, "/a");
+      console.log(url.href);`;
+    using program = await built(source, []);
+    expect(await program.compare([])).toBe("http://localhost/a\n");
+  });
+
+  test("a closed program and the engine take turns to change a URL and a query", async () => {
+    const source = `const text = "/* bun:jsc */ return n => (url.hash = n, query.append('a', n), url + ' ' + query)";
+      for (const isOfURL of [true, false]) {
+        const url = new URL("http://localhost/");
+        const query = isOfURL ? url.searchParams : new URLSearchParams();
+        const change = [String, Function][process.argv.length - 1]("url", "query", text)(url, query);
+        for (let n = 0; n < 3; n++) {
+          url.pathname = "/" + n;
+          query.set("b", "" + n);
+          console.log(change(n), url.href, query.toString());
+        }
+      }`;
     using program = await built(source, ["--without=parts"]);
-    expect((await run(program.cwd, ["sh", "-c", "./main 2>&1"], { NODE_NO_WARNINGS: undefined })).stdout).toContain(
-      "copy of a URL",
-    );
+    expect(await program.compare([])).toContain("http://localhost/2?b=2&a=0&a=1&a=2#2");
+  });
+
+  test("a closed program follows a URL of which the engine only keeps the query", async () => {
+    const source = `const take = [String, Function][process.argv.length - 1]("url", "/* bun:jsc */ return url.searchParams");
+      const urls = Array.from({ length: 100 }, () => new URL("http://localhost/?a"));
+      const queries = urls.map(url => take(url));
+      for (let n = 0; n < 4; n++) (Bun.gc(true), await new Promise(resolve => setImmediate(resolve)));
+      for (const query of queries) query.delete("a");
+      console.log(urls.every(url => !url.search));
+      for (const url of urls) url.search = "b";
+      console.log(queries.every(query => query.has("b")));`;
+    using program = await built(source, ["--without=parts"]);
+    expect(await program.compare([])).toBe("true\ntrue\n");
   });
 
   test.each(TWO_TIERS)("a URL and a query with members of their own, %s", async (flags, other) => {
@@ -2292,7 +2391,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       for (const file of ["", "/loaded.cjs"])
         for (const form of ["function", "proxy", "sentry", "restored"]) {
           const isQuiet = form === "restored" || (form === "sentry" && key === "serve");
-          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system" to make it apply\n`;
+          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system,inference" to make it apply\n`;
           expect(await withWarnings(program, [file, key, form]), `${file} ${key} ${form}`).toBe(isQuiet ? "" : warning);
         }
   });
@@ -2401,6 +2500,80 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(["--without=inference", "--sealed --allow-code-from-disk"])(
+    "a hook of an unexported class warns, %s",
+    async flags => {
+      const isFromDisk = flags.includes("disk");
+      const uses = `const address = { hostname: "127.0.0.1", port: 0, socket: { data() {} } };
+      const pair = () => require("node:crypto").generateKeyPairSync("ed25519");
+      const makers = {
+        FileHandle: () => require("node:fs").promises.open("ca.pem"),
+        Subprocess: () => Bun.spawn(["true"]),
+        Listener: () => Bun.listen(address),
+        TCPSocket: () => Bun.connect({ ...address, port: Bun.listen(address).port }),
+        UDPSocket: () => Bun.udpSocket(address),
+        ServerWebSocket: () => new Promise(open => new WebSocket("ws://127.0.0.1:" +
+          Bun.serve({ ...address, fetch: (request, server) => void server.upgrade(request), websocket: { open, message() {} } }).port)),
+        SecretKeyObject: () => require("node:crypto").createSecretKey("a"),
+        PublicKeyObject: () => pair().publicKey,
+        PrivateKeyObject: () => pair().privateKey,
+      };
+      const steps = {
+        use: async (name, key) => (await makers[name]())[key](key === "export" ? { format: "jwk" } : undefined),
+        async hook(name, key) {
+          const prototype = Object.getPrototypeOf(steps.kept = await makers[name]()), method = prototype[key];
+          prototype[key] = function (x) { return method.call(this, x); };
+        },
+      };`;
+      const source = `${uses} const [, , , name, key, ...order] = process.argv;
+      for (const step of order) await (steps[step] ?? (${isFromDisk ? required : evaluated})[step.toLowerCase()])(name, key);
+      process.nextTick(process.exit);`;
+      using program = await built(source, flags.split(" "), {
+        "loaded.cjs": uses + "module.exports = steps;",
+      });
+      const members = `FileHandle.close Subprocess.kill Listener.stop TCPSocket.end UDPSocket.close ServerWebSocket.close
+      SecretKeyObject.export PublicKeyObject.export PrivateKeyObject.export`;
+      for (const [name, key] of members.split(/\s+/).map(member => member.split("."))) {
+        // Such a program only has the engine's.
+        if (isFromDisk && name === "UDPSocket") continue;
+        // The other code takes the steps in capitals.
+        const output = (order: string) =>
+          withWarnings(program, ["/loaded.cjs", name, key, ...order.split(" ")], { NODE_ENV: "production" });
+        expect(await output("use USE use")).toBe("");
+        expect(await output("hook use")).toBe("");
+        for (const order of ["hook USE", "USE hook USE"])
+          expect(await output(order)).toContain(`what the program has done to "${key}" of ${name}.prototype`);
+        for (const order of ["HOOK use", "use HOOK use"])
+          expect(await output(order)).toContain(`warn: ${name}.prototype.${key} was replaced by code outside`);
+      }
+    },
+  );
+
+  test("each tier can run its own copy of a patch of an unexported class", async () => {
+    const uses = `const open = () => require("node:fs").promises.open("data.txt"), handles = [];
+      const wrap = (p, first) => (p.readFile = async function (x) { return (await first(this).call(this, x)).toUpperCase(); });
+      const patches = {
+        mark: (p, f) => p.isPatched || ((p.isPatched = true), wrap(p, () => f)),
+        fixed: (p, f) => p[Symbol.for("mark")] || wrap(Object.defineProperty(p, Symbol.for("mark"), { value: 1 }), () => f),
+        alias: (p, f) => ((p[Symbol.for("first")] ??= f), wrap(p, o => o[Symbol.for("first")])),
+      };
+      const steps = {
+        open: async () => handles.unshift(await open()),
+        hook: async name => (await steps.open(), patches[name](Object.getPrototypeOf(handles[0]), handles[0].readFile)),
+        use: async () => (await steps.open(), console.log(await handles[0].readFile("utf8"))),
+      };`;
+    const source = `${uses} const [, , , name, ...order] = process.argv;
+      for (const step of order) await (steps[step] ?? ${required}[step.toLowerCase()])(name);
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], {
+      "loaded.cjs": uses + "module.exports = steps;",
+      "data.txt": "text",
+    });
+    for (const name of ["mark", "fixed", "alias"])
+      for (const order of ["hook HOOK", "HOOK hook", "OPEN hook HOOK", "open HOOK hook"])
+        expect(await program.compare(["/loaded.cjs", name, ...order.split(" "), "use", "USE"])).toBe("TEXT\nTEXT\n");
+  });
+
   test("node:child_process warns if it misses a replacement of Bun.spawnSync", async () => {
     const source = `const { spawnSync } = Bun;
       if (process.argv[2]) Bun.spawnSync = (...args) => spawnSync(...args);
@@ -2408,7 +2581,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     using program = await built(source, ["--without", "inference"]);
     expect(await withWarnings(program, [])).toBe("a\nb\n");
     expect(await withWarnings(program, ["1"])).toBe(
-      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system" to make it apply\na\nb\n',
+      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system,inference" to make it apply\na\nb\n',
     );
   });
 
@@ -2444,6 +2617,26 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs"])).toBe("100,010,000\n");
   });
 
+  test.each(["inference", "inference,system"])("a preload hooks the coders of text, without %s", async without => {
+    const source = `const { port1 } = new (require("node:worker_threads").MessageChannel)();
+      const [encoder, decoder] = [new TextEncoder(), new TextDecoder()];
+      console.log(decoder.decode(encoder.encode("text")));
+      port1.close(() => console.log("closed"));`;
+    using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+      "preload.cjs": `for (const [{ prototype }, key] of [[TextEncoder, "encode"], [TextDecoder, "decode"]]) {
+        const method = prototype[key];
+        prototype[key] = function (x) { return console.log(key), method.call(this, x); };
+      }
+      // This one takes no callback yet.
+      const { close } = MessagePort.prototype;
+      MessagePort.prototype.close = function (...args) { return close.apply(this, args); };
+      require("node:fs");`,
+    });
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+      "encode\ndecode\ntext\nclosed\n",
+    );
+  });
+
   test("a server refuses an object of the engine that only inherits from Response", async () => {
     const source = `const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: ${required} });
       console.log((await fetch(server.url)).status);
@@ -2454,6 +2647,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, ["/loaded.cjs"])).toBe(
       "error: Expected a Response object, but received 'other'\n204\n",
     );
+  });
+
+  test.each(["system", "system,inference"])("hooks of headers and bodies apply without %s", async without => {
+    const source = `const [{ get }, { text }] = [Headers.prototype, Response.prototype];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => new Response(request.headers.get("user")) });
+      const ask = async () => console.log(await (await fetch(server.url, { headers: { user: "name" } })).text());
+      await ask();
+      Headers.prototype.get = function (name) { return get.call(this, name).toUpperCase(); };
+      Response.prototype.text = async function () { return await text.call(this) + "!"; };
+      await ask();
+      [Headers.prototype.get, Response.prototype.text] = [get, text];
+      await ask();
+      const { entries } = Headers.prototype;
+      Headers.prototype.entries = Headers.prototype[Symbol.iterator] = () => "hooked";
+      Headers.prototype[Symbol.iterator] = entries;
+      console.log(new Headers().entries());
+      server.stop(true);`;
+    using program = await built(source, ["--without", without]);
+    expect(await program.compare([])).toBe("name\nNAME!\nname\nhooked\n");
   });
 
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
@@ -2598,6 +2810,30 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe("a Other string\n");
   });
 
+  test("the flag that a warning names makes a hook and a preload apply", async () => {
+    const source = `const { spawnSync } = Bun;
+      Bun.spawnSync = (...args) => (console.log("hook"), spawnSync(...args));
+      console.log(process.env.REMOVED);
+      require("node:child_process").spawnSync("true");`;
+    const [disk, files] = ["--allow-code-from-disk", { "preload.cjs": "delete process.env.REMOVED;" }];
+    using first = await built(source, [disk, "--without=inference"], files);
+    const [, flag] = (await withWarnings(first, [])).match(/Build with "(.*?)"/)!;
+    using second = await built(source, [disk, ...flag.split(" ")], files);
+    const variables = { REMOVED: "1", BUN_OPTIONS: "--preload ./preload.cjs" };
+    expect(await withWarnings(second, [], variables)).toBe("undefined\nhook\n");
+  });
+
+  test.each(["parts", "closed,parts", "system,inference"])(
+    "a program that takes no code from the disk warns of a preload, without %s",
+    async without => {
+      using program = await built(`console.log("main");`, ["--without", without], { "preload.cjs": "" });
+      expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--allow-code-from-disk --without system,inference" to make it apply\nmain\n',
+      );
+      expect(await withWarnings(program, [], { BUN_OPTIONS: "--smol" })).toBe("main\n");
+    },
+  );
+
   test.each(["parts", "closed,parts"])("a program with inference warns of a preload, without %s", async without => {
     using program = await built(`console.log("main");`, ["--allow-code-from-disk", "--without", without], {
       "preload.cjs": "",
@@ -2605,10 +2841,86 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     const outputWith = (BUN_OPTIONS: string) => withWarnings(program, [], { BUN_OPTIONS });
     for (const option of ["--preload ", "--require=", "--smol --import ", "-r "])
       expect(await outputWith(option + "./preload.cjs")).toBe(
-        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without inference" to make it apply\nmain\n',
+        'warn: this program may miss what a preload does to globals and built-ins. Build with "--without system,inference" to make it apply\nmain\n',
       );
     for (const options of ["", "--unhandled-rejections=warn --dns-result-order=ipv4first"])
       expect(await outputWith(options)).toBe("main\n");
+  });
+
+  /** Returns the output for the last of them, with its warnings. */
+  async function compareWithPreloads(mode: string, source: string, preloads: string[], flags: string[] = []) {
+    using directory = tempDir("bun-static-clients", { "main.mjs": source });
+    const [cwd, cli] = [String(directory), join(import.meta.dir, "../cli.ts")];
+    const build = await run(cwd, [bunExe(), cli, "main.mjs", "-o", "main", "--allow-code-from-disk", ...flags]);
+    expect(build).toMatchObject({ exitCode: 0 });
+    expect(build.stdout.includes("in parts") ? "parts" : build.stdout.includes("are dynamic") ? "open" : "closed").toBe(
+      mode,
+    );
+    const variables = { REMOVED: "1", BUN_OPTIONS: "--preload ./preload.mjs" };
+    for (const text of preloads) {
+      await Bun.write(join(cwd, "preload.mjs"), text);
+      const { stdout, exitCode } = await run(cwd, [bunExe(), "main.mjs"], variables);
+      expect(await run(cwd, ["./main"], variables), text).toMatchObject({ stdout, exitCode });
+    }
+    return await withWarnings({ cwd }, [], variables);
+  }
+
+  test.each([
+    ["closed", "--check"],
+    ["open", "--check --without=closed"],
+    ["open", "--without=closed,snapshot"],
+  ])("preloads come first in a program that is %s, with %s", async (mode, flags) => {
+    // The build runs the first three statements, and leaves a job and a rejection.
+    const source = `const steps = [];
+      Promise.resolve().then(() => steps.push("job"));
+      const rejected = Promise.reject(new Error("handled"));
+      console.log(process.env.REMOVED, process.env.ADDED);
+      steps.push("main");
+      rejected.catch(error => console.log(error.message));
+      process.nextTick(() => console.log("tick"));
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(steps.join());`;
+    const preloads = [
+      "",
+      `delete process.env.REMOVED; process.env.ADDED = "1";`,
+      `await new Promise(setImmediate); delete process.env.REMOVED; console.log("preload");`,
+      `process.on("exit", () => console.log("exit"));`,
+      "process.exit(3);",
+      "throw new Error();",
+    ];
+    await compareWithPreloads(mode, source, preloads, flags.split(" "));
+  });
+
+  test("a preload does not change the order of ticks behind a standard stream", async () => {
+    const source = `console.log(process.stdin.fd, typeof process._eventsCount);
+      await 0;
+      queueMicrotask(() => console.log("job"));
+      process.nextTick(() => console.log("tick"));`;
+    await compareWithPreloads("closed", source, ["", 'console.log("preload");']);
+  });
+
+  test("an open program sees what a preload has changed", async () => {
+    const source = `import { Readable } from "node:stream";
+      import fs from "node:fs";
+      console.log(process.argv.length, globalThis.added, Date.now() === 1, fs.existsSync("/"));
+      console.log(Object.isFrozen(Object.prototype));
+      for await (const item of Readable.from(["a"])) console.log(item);`;
+    const preloads = [
+      `process.argv.push(""); globalThis.added = 1; Date.now = require("node:fs").existsSync = () => 1;`,
+      `const { log } = console; console.log = (...values) => log("hook", ...values);`,
+      `require("node:stream"); Object.freeze(Object.prototype);`,
+    ];
+    await compareWithPreloads("open", source, preloads, ["--without=parts"]);
+  });
+
+  test.each([
+    ["process.env.ADDED = process.argv[1];", []],
+    ["", ["--strict"]],
+  ])("a program that can only be closed without the engine stays closed: %s %j", async (start, flags) => {
+    const source = start + "console.log(typeof process.env.ADDED);";
+    expect(await compareWithPreloads("closed", source, [""], [...flags])).toStartWith(
+      "warn: a preload may run late or not at all",
+    );
   });
 
   test.each([

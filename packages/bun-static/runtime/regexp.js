@@ -663,14 +663,23 @@ function newPattern(source, flags) {
   if (pattern.error) checkPattern(source, flags);
   return pattern;
 }
+/** Takes any pattern, which native code needs as a sample. A new one may be found from then on. */
+function livePattern(sample, source, flags, isNew) {
+  const list = [];
+  ($push(list, sample), $c_re_share(list, source, flags, +isNew));
+  // The first test also gives patterns an identity. Without one, the list would have a copy of their fields.
+  for (const other of list) if (other !== sample && other.source === source && other.flags === flags) return other;
+}
+/** Only set once there have been too many for the recent ones. */
+let latestPattern;
 /** One that has dropped out of the recent ones may still be in use. */
 function sharedPattern(source, flags) {
+  const live = latestPattern && livePattern(latestPattern, source, flags, false);
+  if (live) return live;
   const pattern = newPattern(source, flags);
-  if (!$c_re_shares()) return pattern;
-  const list = [];
-  ($push(list, pattern), $c_re_share(list, pattern.source, pattern.flags));
-  for (const other of list) if (other.source === pattern.source && other.flags === pattern.flags) return other;
-  return pattern;
+  if (latestPattern || recentPatterns.size === 255) latestPattern = pattern;
+  else if (!$c_re_shares()) return pattern;
+  return livePattern(pattern, pattern.source, pattern.flags, true) ?? pattern;
 }
 const recentPatterns = new Map();
 function recentPattern(source, flags) {

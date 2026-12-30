@@ -12,10 +12,10 @@ import { spin } from "./random.mjs";
 const log = (...args) => writeSync(1, `${args.join(" ")}\n`);
 const show = x => new Function("x", "/* bun:jsc */")(x);
 const sleep = () => new Promise(resolve => setTimeout(resolve, 10));
-function withTimeout(f) {
+function withTimeout(f, timeout = 1000) {
   globalThis.timed = () => (f(), log("not stopped"));
   try {
-    runInThisContext("timed()", { timeout: 100 });
+    runInThisContext("timed()", { timeout });
   } catch (error) {
     log(error.code);
   }
@@ -142,6 +142,33 @@ const cases = {
     signal.onabort = () => log("dependent");
     new ReadableStream().pipeTo(new WritableStream(), { signal }).catch(log);
     withTimeout(() => controller.abort("reason"));
+  },
+  "a timeout that is due before an abort"() {
+    const controller = new AbortController();
+    const stream = new WritableStream({ start: ({ signal }) => void (signal.onabort = () => log("stream")) });
+    controller.signal.onabort = () => log("listener");
+    withTimeout(() => (Bun.sleepSync(1000), controller.abort()), 10);
+    withTimeout(() => (Bun.sleepSync(1000), stream.abort()), 10);
+    const writer = stream.getWriter();
+    withTimeout(() => (Bun.sleepSync(1000), writer.abort()), 10);
+    log(controller.signal.aborted, writer.desiredSize);
+  },
+  async "a timeout between an abort and its first listener"() {
+    let [isInScript, wrong] = [false, 0];
+    for (const timeout of [1, 1, 1, 1, 2, 2, 2, 4]) {
+      const controller = new AbortController();
+      // It takes a while to remove these.
+      const targets = Array.from({ length: 20000 }, () => new EventTarget());
+      for (const target of targets) target.addEventListener("a", log, { signal: controller.signal });
+      let calls = 0;
+      controller.signal.addEventListener("abort", () => (isInScript ? forever() : wrong++));
+      controller.signal.addEventListener("abort", () => calls++);
+      [globalThis.timed, isInScript] = [() => controller.abort(), true];
+      attempt(() => runInThisContext("timed()", { timeout }));
+      isInScript = false;
+      while (controller.signal.aborted && !calls) await sleep();
+    }
+    log(wrong);
   },
   async "a timeout in the abort of a stream"() {
     const writer = new WritableStream({ start: ({ signal }) => void (signal.onabort = forever) }).getWriter();

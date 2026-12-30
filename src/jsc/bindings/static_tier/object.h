@@ -511,6 +511,7 @@ static B array_append(P out, P list, u64 from, u64 to, u64 size, u64 hole) {
 
 enum { REP_B, REP_R, REP_i32, REP_N32, REP_i64, REP_N, REP_f64, REP_V };
 enum { UNLISTED = 1, READ_ONLY = 2, PERMANENT = 4, ACCESSOR = 8, CLOSED = 16, PROTO_SETTER = 32 };
+enum { IS_LITERAL = 2 };
 typedef struct Member { Key key; u32 offset; u16 rep, flags; } Member;
 typedef struct Description {
   // `index` leads from a key to its member. `builtins` has the keys of built-in prototypes, whose values are not compiled in.
@@ -528,7 +529,7 @@ typedef struct Description {
   Key guarded;
   // The same for an object that has been given no attributes.
   Key guarded_at_first;
-  // Whether it has no elements in its side table, which may then be a tray.
+  // Whether it has no elements in its side table, which may then be a tray. It is IS_LITERAL if its objects may be those of records.h.
   u32 is_record;
   // Whether a member that has been deleted is no member of that object any more. Its key may come back in the side table.
   u32 loses_members;

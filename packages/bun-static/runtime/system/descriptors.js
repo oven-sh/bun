@@ -218,6 +218,12 @@ function look(now, allowance = AS_PRECAUTION) {
   if (!hasFailed && now < relievedAt + TICK && now < grownAt + SETTLING) return ((due = grownAt + SETTLING), -1);
   const { young, full } = allowance;
   if (now < young.nextAt) return ((due = young.nextAt), -1);
+  // While there is room, the pause would cost a server more descriptors than it could find. The count passes for a search in vain.
+  if (!isOut && !mayFindEnough()) {
+    searchedAt = $prelude.clock(1);
+    [survivors, cost, failures] = [held, searchedAt - end, failures + 1];
+    return (young.charge(end, searchedAt), (due = owedAt = 0), -1);
+  }
   const paidAt = Math.max(full.nextAt, isOut || isUrgent ? 0 : sizePaidAt);
   const isThorough = now >= paidAt;
   const found = search(held, isThorough, isOut, allowance);
@@ -225,6 +231,12 @@ function look(now, allowance = AS_PRECAUTION) {
   [due, nextCount] = [searchedAt + pause(failures), count + 4];
   return found;
 }
+/** Only a FinalizationRegistry gives an owner to the files of uncollected.rs. */
+const mayFindEnough = () =>
+  count >= FEW ||
+  $prelude.hooks.hasRegistrations?.() ||
+  $sys.hasCollectibleDescriptors(FEW, limit) ||
+  $sys.engineHasRegistrations();
 const sizeOfHeaps = () => $prelude.heapSize() - $prelude.sizeOfBuffers() + $sys.sizeOfEngine();
 
 /** A collection that takes fewer milliseconds only waits for its share. */

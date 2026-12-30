@@ -21,7 +21,9 @@ const LIBM =
 
 /** Their results go up to the size of the program's largest buffer. */
 export const COUNT_BYTES = new Set(
-  "bytes_write bytes_move bytes_find bytes_encode typed_find array_find_integer host_view_size".split(" "),
+  "bytes_write bytes_move bytes_find bytes_encode bytes_encode_key typed_find array_find_integer host_view_size".split(
+    " ",
+  ),
 );
 
 export const NATIVES: Record<string, { params: string; result: T.Type }> = {
@@ -43,6 +45,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   num_fixed: native("di", STRING),
   num_exponential: native("di", STRING),
   bytes_adopt: native("tti", VOID),
+  bytes_hand_over: native("tt", VOID),
   bytes_view: native("ttiii", T.make(T.BOOL)),
   bytes_offset: native("tt", T.int(0, T.MAX_BUFFER)),
   bytes_detach: native("ti", VOID),
@@ -138,7 +141,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   re_is_valid: native("ss", T.make(T.BOOL)),
   re_search: native("psii", IN_TEXT),
   re_adopt: native("p", VOID),
-  re_share: native("pss", VOID),
+  re_share: native("pssi", VOID),
   re_shares: native("", T.make(T.BOOL)),
   array_append: native("ppii", T.make(T.BOOL)),
   array_find_integer: native("pi", T.int(-2, T.MAX_LENGTH)),
@@ -184,7 +187,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_leave_turn: native("ii", VOID),
   host_microtasks: native("", T.INT32),
   host_expect_preloads: native("", T.make(T.BOOL)),
-  host_warn_of_preloads: native("", VOID),
+  host_warn_of_preloads: native("i", VOID),
   host_may_pause: native("", T.make(T.BOOL)),
   host_is_quiet: native("", T.make(T.BOOL)),
   host_pass_checkpoint: native("", VOID),
@@ -195,11 +198,16 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_enter: native("i", VOID),
   host_view_size: native("ii", POSITION),
   host_view_copy: native("it", VOID),
+  host_view_move: native("it", VOID),
   host_view_lend: native("it", T.make(T.BOOL)),
   host_take_number: native("", DOUBLE),
   host_take_text: native("", STRING),
   host_symbol: native("p", VOID),
   host_end_message: native("", VOID),
+  host_drop_message: native("", VOID),
+  host_note_instance: native("s", VOID),
+  host_note_timer: native("ddiid", VOID),
+  host_skip_to_handle: native("", T.make(T.BOOL)),
   // Or a symbol.
   symbol_new: native("ps", T.NEVER),
   symbol_hide: native("p", T.NEVER),
@@ -291,8 +299,11 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   native_call: native("ii", T.LENGTH),
   native_take_number: native("i", DOUBLE),
   native_take_text: native("i", OPTIONAL_STRING),
+  native_take_read_text: native("", OPTIONAL_STRING),
   native_take_bytes: native("it", VOID),
+  native_take_read_bytes: native("t", VOID),
   bytes_encode: native("tiisi", T.LENGTH),
+  bytes_encode_key: native("tsi", T.LENGTH),
   host_read_element: native("ii", T.make(T.BOOL)),
   host_read_member: native("is", T.make(T.BOOL)),
   host_write_element: native("iid", T.make(T.BOOL)),
@@ -308,7 +319,11 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_end_of_elements: native("", T.int(0, 2 ** 27)),
   host_keep_result: native("", T.int(0, 2 ** 27)),
   host_length: native("i", T.int(-1, 2 ** 29)),
-  host_method: native("is", T.LENGTH),
+  host_can_copy: native("pi", T.make(T.BOOL)),
+  host_copy: native("p", VOID),
+  host_is_record: native("p", T.make(T.BOOL)),
+  host_record: native("p", VOID),
+  host_method: native("is", POSITION),
   host_walker: native("i", T.int(0, 8)),
   host_is_walkable: native("i", T.make(T.BOOL)),
   host_access: native("iiddi", DOUBLE),

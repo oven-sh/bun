@@ -33,6 +33,10 @@ const duplexOver = (raw, onWrite = nothing) => {
   return duplex.on("close", () => raw.destroy());
 };
 const TRANSPORTS = [port => ({ port }), port => ({ socket: duplexOver(net.connect(port, host)) })];
+const anything = new Proxy(nothing, { get: () => anything });
+const ANSWERS = [undefined, null, 0, nothing, {}, anything];
+const answering = (stream, answer) =>
+  new Proxy(stream, { get: (target, key) => (typeof key === "symbol" && !(key in target) ? answer : target[key]) });
 function record(socket, ...names) {
   const events = [];
   for (const name of names) socket.on(name, x => events.push(name + " " + (x?.code ?? x ?? "")));
@@ -680,6 +684,29 @@ const CASES = {
     child.disconnect();
   },
   sentServersBehindProxies: () => CASES.sentServers(server => new Proxy(server, { get: (target, key) => target[key] })),
+  async proxiesThatAnswerEverySymbol() {
+    const port = await listen(tls.createServer(identity, socket => socket.once("data", data => socket.end(data))));
+    for (const connect of [tls.connect, options => ofEngine("tls", "connect(given)", options)])
+      for (const wrap of [raw => raw, duplexOver])
+        for (const answer of ANSWERS) {
+          const raw = net.connect(port, host);
+          await once(raw, "connect");
+          const secure = connect({ ...lax, socket: answering(wrap(raw), answer) });
+          secure.write("hello");
+          log(typeof answer, `${await once(secure, "data")}`);
+          (secure.destroy(), raw.destroy());
+        }
+  },
+  async sessionsOverSuchProxies() {
+    const server = ofEngine("http2", `createServer((request, response) => response.end("hello"))`);
+    const port = await listen(server);
+    for (const answer of ANSWERS) {
+      const createConnection = () => answering(duplexOver(net.connect(port, host)), answer);
+      const session = ofEngine("http2", `connect("http://localhost", given)`, { createConnection });
+      log(typeof answer, `${await once(session.request(), "data")}`);
+      session.destroy();
+    }
+  },
   membersOfServers() {
     for (const { Server } of [net, http, https]) log(Reflect.ownKeys(Server.prototype).map(String));
     log(Reflect.ownKeys(http.Server.prototype).filter(key => !Object.hasOwn(https.Server.prototype, key)).length);

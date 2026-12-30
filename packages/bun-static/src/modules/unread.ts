@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { homeOf } from "../loader";
 import { expressionAt } from "../parse";
 import { contains, type Node } from "../scope";
-import { findInCode, testForCode } from "../skim";
+import { findInCode } from "../skim";
 import { applyEdits, type Edit } from "../sloppy";
 import { isCalled, loaderFor, memberOf } from "./file";
 import { sectionsOf } from "./sections";
@@ -62,7 +62,7 @@ export function bundleWithoutUnread(source: string, metafile: Bun.BuildMetafile)
     if (!homeOf(path) && list.every(i => /^(json[5c]?|toml|yaml)$/.test(loaderFor(path, i.with?.type))))
       paths.add(path);
   if (!paths.size) return source;
-  const own = sectionsOf(source, metafile, testForCode(source)).filter(({ path }) => !homeOf(path));
+  const own = sectionsOf(source, metafile).filter(({ path }) => !homeOf(path));
   const data = own.filter(({ path }) => paths.has(path));
   if (!data.length || own.some(({ start, end }) => /\beval\(/.test(source.slice(start, end)))) return source;
   const mentions = Map.groupBy(source.matchAll(USE), ([name]) => name);

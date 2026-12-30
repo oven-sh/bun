@@ -146,24 +146,45 @@ extern "C" fn Bun__StaticCodec__freeOutput(output: Option<Box<Output>>) {
 }
 
 /// Calls `take` with the output and what is left of the input, unless the work has to be done in steps.
+/// Before that, `frees_state` gives up the memory of the codec.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__whole(
     codec: &mut Codec,
     input: &Lent<u8>,
     max: usize,
+    frees_state: bool,
     to: *mut c_void,
     take: Taker,
 ) {
     let (input, mut out) = (input.get(), Vec::new());
+    let is_zstd = matches!(codec, Codec::Zstd(_));
     let result = with_context!(codec, it => {
         let may_fit = it.is_encoder() || it.announced_len(input) <= max;
+        if is_zstd && !may_fit {
+            return;
+        }
         // Bytes behind a gzip stream pass for its length, so a short try is still worth it.
         let max = if may_fit { max } else { max / 16 };
         it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max))
     });
     if let Some(Some(Ok(left))) = result {
+        if frees_state {
+            with_context!(codec, it => it.free_state());
+        }
         take(to, out.as_mut_ptr(), out.len(), left, Box::new(Output(out)));
     }
+}
+
+/// The most input that is not worth a thread, or -1.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__quickLength(codec: &Codec) -> c_int {
+    with_context!(codec, it => it.quick_input_len()).map_or(-1, |len| len as c_int)
+}
+
+/// What all the frames of zstd claim to hold. Infinite if one does not say.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__lengthOfZstd(input: &Lent<u8>) -> f64 {
+    bun_zstd::declared_len(input.get()).map_or(f64::INFINITY, |len| len as f64)
 }
 
 /// What the end of a gzip stream claims, if the codec would take all of it at once. Otherwise 0.

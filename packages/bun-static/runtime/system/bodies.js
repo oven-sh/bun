@@ -3,7 +3,8 @@
 
 // prettier-ignore
 const { OURS, bytesIn, newInEngine, amended, constructInEngine, callInEngine, readInEngine, withOwnProperties, asBareInterface, listStatics, codedTypeError } = require("./interfaces");
-const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, initOf } = require("./headers");
+// prettier-ignore
+const { Fields, nameOf, fieldsFrom, fieldsIn, fieldsOfEngine, headersOf, moveHeaders, refilled, initOf } = require("./headers");
 const { DECODED, DECODED_FROM, NO_TYPE, typeOfHeader, isString } = require("./contents");
 const {
   NULL,
@@ -106,6 +107,17 @@ class Message {
     if (fieldsIn(headers))
       ($prelude.crossesAs(headers, () => moveHeaders(headers, headersOf(real))), $prelude.engine("list", headers));
     return withOwnProperties(real, o);
+  }
+  /** After a throw. The engine's object may have taken the body, so it stays. The headers may change until they next cross. */
+  finishMoveLater(o, name, { stream }) {
+    const { real, fields, headers } = this;
+    if (!real) return;
+    if (fieldsIn(headers))
+      $prelude.crossesAs(headers, () => moveHeaders(headers, refilled(readInEngine(name, "headers", real), fields)));
+    $prelude.crossesAs(o, () => {
+      if (stream) readInEngine(name, "body", real);
+      return ($prelude.engine("list", stream, headers), withOwnProperties(real, o));
+    });
   }
   /** For the engine's object. If the engine has the headers already, its constructor would only copy them. */
   shareHeaders(real) {
@@ -281,7 +293,7 @@ function makeRealResponse() {
   if (state.real) return state.real;
   const { status, statusText, method, url, redirected } = state;
   const { facts, sizeHint } = state.body;
-  return state.move(this, "Response", (body, headers) => {
+  return $prelude.moveMessage(state, this, "Response", (body, headers) => {
     const real = $prelude.engine("newResponse", body, statusText, headers, method);
     return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
@@ -528,7 +540,7 @@ function makeRealRequest() {
   const state = stateOfRequest(this);
   if (state.real) return state.real;
   const { url, method, redirect, signal, cache, mode, arrival } = state;
-  const real = state.move(this, "Request", (body, headers) => {
+  const real = $prelude.moveMessage(state, this, "Request", (body, headers) => {
     const make = (...args) => newInEngine("Request", ...args);
     const options = { __proto__: null, method, redirect, signal, cache, mode, body, headers };
     // A server may have got no host. An address is not checked if all else is from another request.

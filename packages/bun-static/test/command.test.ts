@@ -91,6 +91,18 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
   });
 
   test.each([
+    ["--without inference --without stack", "compiled in parts"],
+    ["--without closed --without parts", "some objects are dynamic"],
+  ])("takes all of %s", async (flags, kind) => {
+    using cwd = tempDir("bun-static-command", FILES);
+    expect(await run(cwd, CLI, "main.ts", "-o", "main", ...flags.split(" "))).toMatchObject({
+      stdout: expect.stringContaining(kind),
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["main.ts -o main --with nothing --with floor", /^usage: /, 2],
     ["main.ts -o main --minify", /^error: Unknown option '--minify'\nusage: /, 2],
     ["main.ts -o main --verify-prebuilt", /^error: --verify-prebuilt needs --sealed/, 1],
     ["main.ts -o main --observe seen", /^error: --observe needs --sealed/, 1],

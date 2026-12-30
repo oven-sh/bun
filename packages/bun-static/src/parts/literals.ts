@@ -1,12 +1,12 @@
 // While nothing can see an object, its keys are defined many at a time, and what is spread into it need not be made.
 
 import type { Reg } from "../lower";
-import { contains, isFunction, privateMembers, type Node } from "../scope";
+import { contains, isFunction, isReserved, privateMembers, type Node } from "../scope";
 import type { PartLowering } from "./lower";
 
 export const MAX_KEYS = 90;
 const nameOf = (p: Node) => String(p.key.name ?? p.key.value);
-const isNamed = (p: Node) => !p.computed && !/^(-?\d|__proto__$)/.test(nameOf(p));
+const isNamed = (p: Node) => !p.computed && !/^(-?\d|__proto__$)/.test(nameOf(p)) && !isReserved(nameOf(p));
 const isSpread = (p: Node) => p.type === "SpreadElement";
 /** A getter would be called if the literal were spread. */
 const isPlain = (n: Node, kinds = /init/) =>
@@ -49,7 +49,7 @@ class Pending {
     if (object === undefined)
       return (this.object = lowering.emit("object", values, { keys, room: keys.length + this.room }));
     if (keys.length === 1 && typeof keys[0] === "string")
-      lowering.emit("set", [object, lowering.const(keys[0]), values[0]], "define");
+      lowering.emit("set", [object, lowering.slot(keys[0]), values[0]], "define");
     else if (keys.length) lowering.emit("fields", [object, ...values], { keys, spare: this.spare });
     return object;
   }

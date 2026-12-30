@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { testForCode } from "../skim";
 
 /** What follows the comment with which the bundler names a file. A file may have several. */
 export interface Section {
@@ -6,7 +7,9 @@ export interface Section {
   start: number;
   end: number;
 }
-export function sectionsOf(source: string, { inputs }: Bun.BuildMetafile, isCode = (at: number) => true): Section[] {
+export function sectionsOf(source: string, { inputs }: Bun.BuildMetafile): Section[] {
+  // Sections are parsed and edited, so one must not start in a template.
+  const isCode = testForCode(source);
   // The line break after this is part of its comment.
   const top = /^(#!.*\n)?\/\/ @bun.*/.exec(source)?.[0].length;
   // A name that is not ASCII is in a block comment.

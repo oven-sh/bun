@@ -19,7 +19,7 @@ module.exports = {
     const source = $readableStateOf?.(stream);
     const isNative =
       source?.isOfChild || (source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen);
-    if (isNative && source.feed) source.isDisturbed = true;
+    if (isNative && source.feed) ((source.isDisturbed = true), source.feed.noteTransfer?.());
     return isNative;
   },
   /** If its file cannot be opened, the first read fails. */

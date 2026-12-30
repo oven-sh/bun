@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
-import { spawnWatched } from "./shortage";
+import { inShort, spawnWatched } from "./shortage";
 import { hasTier } from "./tier";
 
 const PROGRAM = `
@@ -139,10 +139,11 @@ async function run(cwd: string, ...cmd: string[]) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
+const expectOutcome = (outcome: Awaited<ReturnType<typeof run>>) => expect(outcome, inShort(outcome));
 async function build(source: string, flag: string) {
   const cwd = tempDir("bun-static-rlimits", { "main.js": source });
   const cli = join(import.meta.dir, "../cli.ts");
-  expect(await run(cwd, bunExe(), cli, "main.js", "-o", "main", flag)).toMatchObject({ exitCode: 0 });
+  expectOutcome(await run(cwd, bunExe(), cli, "main.js", "-o", "main", flag)).toMatchObject({ exitCode: 0 });
   return cwd;
 }
 /** Without --trimmable, an executable has all of Bun, which takes so many more megabytes of addresses. */
@@ -164,52 +165,54 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
   describe.concurrent.each(["-v", "-d"])("under ulimit %s", limit => {
     test("starts, and reaches the engine", async () => {
       for (const megabytes of [512, 1024, 2048, 4096, 6000, 9000])
-        expect(await within(cwd, limit, megabytes, "fill=20 engine fill=20")).toEqual(prints(true, "object", true));
+        expectOutcome(await within(cwd, limit, megabytes, "fill=20 engine fill=20")).toEqual(
+          prints(true, "object", true),
+        );
     });
     test("can use most of it", async () => {
-      expect(await within(cwd, limit, 1024, "fill=500")).toEqual(prints(true));
-      expect(await within(cwd, limit, 1536, "engine fill=700")).toEqual(prints("object", true));
+      expectOutcome(await within(cwd, limit, 1024, "fill=500")).toEqual(prints(true));
+      expectOutcome(await within(cwd, limit, 1536, "engine fill=700")).toEqual(prints("object", true));
     });
     test("gets back what a long text has taken", async () => {
-      expect(await within(cwd, limit, 1024, "join=200 fill=400")).toEqual(prints(200, true));
+      expectOutcome(await within(cwd, limit, 1024, "join=200 fill=400")).toEqual(prints(200, true));
     });
     test("can use for anything what buffers have had", async () => {
-      expect(await within(cwd, limit, 1024, "exhaust=2e6 fill=550")).toEqual(prints("RangeError", true));
-      expect(await within(cwd, limit, 1024, "exhaust=2e6 engine fill=300")).toEqual(
+      expectOutcome(await within(cwd, limit, 1024, "exhaust=2e6 fill=550")).toEqual(prints("RangeError", true));
+      expectOutcome(await within(cwd, limit, 1024, "exhaust=2e6 engine fill=300")).toEqual(
         prints("RangeError", "object", true),
       );
-      expect(await within(cwd, limit, 1024, "exhaust=2e6 join=200")).toEqual(prints("RangeError", 200));
+      expectOutcome(await within(cwd, limit, 1024, "exhaust=2e6 join=200")).toEqual(prints("RangeError", 200));
     });
     test("can catch a text beyond it", async () => {
       const result = await within(cwd, limit, 500, "concatenate=500 stringify=500 concatenate=220");
-      expect(result).toEqual(prints("RangeError", "RangeError", -1));
+      expectOutcome(result).toEqual(prints("RangeError", "RangeError", -1));
     });
     test("can catch the last of many shorter buffers", async () => {
-      expect(await within(cwd, limit, 1024, "exhaust=2e5")).toEqual(prints("RangeError"));
+      expectOutcome(await within(cwd, limit, 1024, "exhaust=2e5")).toEqual(prints("RangeError"));
     });
     test.each(["repeat=500", "repeat=260", "pad=500", "from=500", "compare=250"])("can catch %s", async step => {
-      expect(await within(cwd, limit, 500, step)).toEqual(prints("RangeError"));
+      expectOutcome(await within(cwd, limit, 500, step)).toEqual(prints("RangeError"));
     });
     test("makes a text in the room for the result", async () => {
-      expect(await within(cwd, limit, 500, "pad=260")).toEqual(prints(-1));
-      expect(await within(cwd, limit, 500, "escape=190")).toEqual(prints(13));
+      expectOutcome(await within(cwd, limit, 500, "pad=260")).toEqual(prints(-1));
+      expectOutcome(await within(cwd, limit, 500, "escape=190")).toEqual(prints(13));
     });
     test("has a list that cannot double", async () => {
-      expect(await within(cwd, limit, 1024, "push=680")).toEqual(prints(-1));
+      expectOutcome(await within(cwd, limit, 1024, "push=680")).toEqual(prints(-1));
     });
     test("can catch a list beyond it", async () => {
       for (const step of ["push=600", "store=600", ...(flag.includes("parts") ? [] : ["map=1"])])
-        expect(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
+        expectOutcome(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
     });
     test("sorts numbers in place", async () => {
-      expect(await within(cwd, limit, 500, "sort=250")).toEqual(prints(-1));
+      expectOutcome(await within(cwd, limit, 500, "sort=250")).toEqual(prints(-1));
     });
     test("has all of its stack", async () => {
-      expect(await within(cwd, limit, 512, "recurse=300000")).toEqual(prints(300000));
+      expectOutcome(await within(cwd, limit, 512, "recurse=300000")).toEqual(prints(300000));
     });
     test("can catch an allocation beyond it", async () => {
       const result = await within(cwd, limit, 1024, "allocate=1500 allocate=500 allocate=500");
-      expect(result).toEqual(prints("RangeError", true, true));
+      expectOutcome(result).toEqual(prints("RangeError", true, true));
     });
   });
 });
@@ -222,18 +225,18 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("at the end of i
   const growers = "slice concat spread iterate rest map filter flat from sort new".split(" ");
   test.concurrent.each(growers)("can catch %s", async name => {
     for (const state of ["empty", "full"])
-      expect(await within(cwd, "-v", 800, `${name} ${state}`)).toEqual(prints("RangeError"));
+      expectOutcome(await within(cwd, "-v", 800, `${name} ${state}`)).toEqual(prints("RangeError"));
   });
 });
 
 test.skipIf(!hasTier || isASAN)("an engine that does not start needs no room", async () => {
   using cwd = await build(`import "node:net";${PROGRAM}`, "--sealed");
-  expect(await within(cwd, "-v", 240, "fill=5")).toEqual(prints(true));
+  expectOutcome(await within(cwd, "-v", 240, "fill=5")).toEqual(prints(true));
 });
 
 test.skipIf(!hasTier)("a limit that is high enough for ASan is no obstacle", async () => {
   using cwd = await build(PROGRAM, "--without=parts");
-  expect(await run(cwd, "sh", "-c", "ulimit -d 900000000000; exec ./main fill=5")).toEqual(prints(true));
+  expectOutcome(await run(cwd, "sh", "-c", "ulimit -d 900000000000; exec ./main fill=5")).toEqual(prints(true));
 });
 
 // The heap of libc starts at a random address, which one time in fifteen is among the cards.
@@ -241,12 +244,10 @@ test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", 
   const { CARDS, STATE } = (await import("../src/runtime")).RUNTIME;
   using cwd = await build(`console.log(require("node:fs").readFileSync("/proc/self/maps", "latin1"));`, "--sealed");
   for (let n = 0; n < 200; n++) {
-    const { stdout, exitCode } = await within(cwd, "-v", 512);
-    const closed = stdout.split("\n").filter(line => line.includes(" ---p "));
-    expect([closed.filter(line => parseInt(line, 16) >= CARDS && parseInt(line, 16) < STATE), exitCode]).toEqual([
-      [],
-      0,
-    ]);
+    const outcome = await within(cwd, "-v", 512);
+    const closed = outcome.stdout.split("\n").filter(line => line.includes(" ---p "));
+    const inTheWay = closed.filter(line => parseInt(line, 16) >= CARDS && parseInt(line, 16) < STATE);
+    expect([inTheWay, outcome.exitCode], inShort({ ...outcome, stdout: inTheWay.join() })).toEqual([[], 0]);
   }
 });
 
@@ -258,7 +259,7 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a rope in a ful
   test.concurrent.each([
     ...["find", "same", "code", "slice", "pattern", "split"].map(name => name + " garbage"),
     ...["find", "same", "code", "slice", "unread"].map(name => name + " live"),
-  ])("%s", async steps => expect(await within(cwd, "-v", 800, steps)).toEqual(prints(true)));
+  ])("%s", async steps => expectOutcome(await within(cwd, "-v", 800, steps)).toEqual(prints(true)));
 });
 
 describe.skipIf(!hasTier || isASAN)("repetitions that are read one after another get the room of garbage", () => {
@@ -277,7 +278,8 @@ describe.skipIf(!hasTier || isASAN)("repetitions that are read one after another
   afterAll(() => cwd[Symbol.dispose]());
 
   test.concurrent.each(["find", "same", "less", "number"])("%s", async name => {
-    for (const size of [3e3, 5e4, 9e5]) expect(await within(cwd, "-v", 800, `${name} ${size}`)).toEqual(prints(true));
+    for (const size of [3e3, 5e4, 9e5])
+      expectOutcome(await within(cwd, "-v", 800, `${name} ${size}`)).toEqual(prints(true));
   });
 });
 
@@ -313,7 +315,8 @@ describe.skipIf(!hasTier || isASAN).each([MODES.open, MODES["in parts"]])("so do
   afterAll(() => cwd[Symbol.dispose]());
 
   test.concurrent.each(Object.keys(reads))("%s", async name => {
-    for (const size of [3e3, 5e4, 9e5]) expect(await within(cwd, "-v", 800, `${name} ${size}`)).toEqual(prints(true));
+    for (const size of [3e3, 5e4, 9e5])
+      expectOutcome(await within(cwd, "-v", 800, `${name} ${size}`)).toEqual(prints(true));
   });
 });
 
@@ -333,13 +336,13 @@ test.skipIf(!hasTier || isASAN)("an edit that does not fit in a full heap throws
     "--check",
   );
   const command = `ulimit -v ${(800 + surplusIn(cwd)) << 10}; BUN_STATIC_STRESS=2 exec ./main`;
-  expect(await run(cwd, "sh", "-c", command)).toEqual(prints(true));
+  expectOutcome(await run(cwd, "sh", "-c", command)).toEqual(prints(true));
 });
 
 test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
   using cwd = await build(SERVER, "--sealed");
   for (let megabytes = 448; megabytes < 800; megabytes += 16)
-    expect(await within(cwd, "-v", megabytes)).toEqual(prints(true));
+    expectOutcome(await within(cwd, "-v", megabytes)).toEqual(prints(true));
 });
 
 test.skipIf(!hasTier || isASAN).each(["inference", "parts"])(
@@ -357,8 +360,10 @@ test.skipIf(!hasTier || isASAN).each(["inference", "parts"])(
     const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
     const body = JSON.stringify(Array(3000).fill(Buffer.alloc(1000, "x").toString()));
     const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
-    for (let n = 0; n < 5; n++)
-      expect(new Set(await Promise.all(Array.from({ length: 50 }, ask)))).toEqual(new Set(["3000"]));
+    for (let n = 0; n < 5; n++) {
+      const replies = new Set(await Promise.all(Array.from({ length: 50 }, ask)));
+      expect(replies, JSON.stringify([server.exitCode ?? server.signalCode, ...replies])).toEqual(new Set(["3000"]));
+    }
   },
 );
 
@@ -389,20 +394,23 @@ test.skipIf(!hasTier || isASAN)("a server has room to search for cycles until a 
     fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
   let n = 0;
   while (n < 2000 && !server.shortages() && (await ask("")) === "kept") n++;
-  expect(await ask("count")).toBe("true");
+  const soFar = (stdout: string) =>
+    inShort({ stdout, stderr: server.errors(), exitCode: server.exitCode ?? server.signalCode });
+  const counted = await ask("count");
+  expect(counted, soFar(counted)).toBe("true");
   while (n < 2000 && (await ask("")) === "kept") n++;
-  expect(n).toBeLessThan(2000);
+  expect(n, soFar(n + " kept")).toBeLessThan(2000);
   // If it is an array that has found no room, that has only thrown.
-  await ask("fill");
-  expect(server.errors()).toContain("fatal: out of memory");
-  expect(await server.exited).toBe(70);
+  const filled = await ask("fill");
+  expect(server.errors(), soFar(filled)).toContain("fatal: out of memory");
+  expect(await server.exited, soFar(filled)).toBe(70);
 });
 
 test.skipIf(!hasTier || isASAN)("under a distant limit, the search for cycles is as frugal as ever", async () => {
   using cwd = await build(`import ${JSON.stringify(join(import.meta.dir, "scarcity/held.mjs"))};`, "--without=parts");
-  const { stdout, exitCode } = await run(cwd, "sh", "-c", "ulimit -d 3000000 && BUN_STATIC_MEMORY_MB=512 exec ./main");
-  expect(parseInt(stdout.replace("true", ""))).toBeLessThan(512);
-  expect(exitCode).toBe(0);
+  const outcome = await run(cwd, "sh", "-c", "ulimit -d 3000000 && BUN_STATIC_MEMORY_MB=512 exec ./main");
+  expect(parseInt(outcome.stdout.replace("true", "")), inShort(outcome)).toBeLessThan(512);
+  expectOutcome(outcome).toMatchObject({ exitCode: 0 });
 });
 
 test.skipIf(!hasTier || isASAN)("without memory, decoders and forms throw, and a stream of text goes on", async () => {
@@ -432,7 +440,7 @@ test.skipIf(!hasTier || isASAN)("without memory, decoders and forms throw, and a
     console.log(...outcomes);`,
     "--without=inference",
   );
-  expect(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
+  expectOutcome(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
     stdout: "RangeError\nERR_MEMORY_ALLOCATION_FAILED \uac00\n",
     stderr: "",
     exitCode: 0,
@@ -460,7 +468,7 @@ describe.skipIf(!hasTier || isASAN)("a long data: URL or MIME type throws until 
     ["file", SIZE + 2],
     ["extension", SIZE + 2],
   ])("%s", async (name, result) => {
-    expect(await run(cwd, "sh", "-c", 'ulimit -v 4194304 && exec ./main "$0"', name)).toEqual({
+    expectOutcome(await run(cwd, "sh", "-c", 'ulimit -v 4194304 && exec ./main "$0"', name)).toEqual({
       stdout: result + "\n",
       stderr: "",
       exitCode: 0,
@@ -474,10 +482,16 @@ test.skipIf(!hasTier || isASAN)("a huge URL has no copies but those of the parse
   for (const [name, most] of Object.entries({ kept: 0, rewritten: 2, relative: 2, port: 1, hash: 1 })) {
     const { stdout, stderr, exitCode } = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=400", "./main", name);
     const [isRight, copies] = stdout.split(" ");
-    expect([name, isRight, Math.max(+copies, most), stderr, exitCode]).toEqual([name, "true", most, "", 0]);
+    expect([name, isRight, Math.max(+copies, most), stderr, exitCode], inShort({ stdout, stderr, exitCode })).toEqual([
+      name,
+      "true",
+      most,
+      "",
+      0,
+    ]);
   }
   const nearLimit = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=130", "./main", "decoded");
-  expect(nearLimit).toEqual({ stdout: "true 1\n", stderr: "", exitCode: 0 });
+  expectOutcome(nearLimit).toEqual({ stdout: "true 1\n", stderr: "", exitCode: 0 });
 });
 
 test.skipIf(!hasTier || isASAN)("a long URL that has hardly grown shares no pages with the parser", async () => {
@@ -485,7 +499,12 @@ test.skipIf(!hasTier || isASAN)("a long URL that has hardly grown shares no page
   using cwd = await build(source, "--without=inference");
   const { stdout, stderr, exitCode } = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=200", "./main");
   const [areRight, megabytes] = stdout.split(" ");
-  expect([areRight, +megabytes < 12, stderr, exitCode]).toEqual(["true", true, "", 0]);
+  expect([areRight, +megabytes < 12, stderr, exitCode], inShort({ stdout, stderr, exitCode })).toEqual([
+    "true",
+    true,
+    "",
+    0,
+  ]);
 });
 
 test.skipIf(!hasTier || isASAN)("the parser of URLs gets the addresses of the heap's free pages", async () => {
@@ -500,7 +519,7 @@ test.skipIf(!hasTier || isASAN)("the parser of URLs gets the addresses of the he
     console.log(String(URL.canParse(text, "http://a/")));`,
     "--without=inference",
   );
-  expect(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
+  expectOutcome(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
     stdout: "true\n",
     stderr: "",
     exitCode: 0,
@@ -532,11 +551,39 @@ test.skipIf(!hasTier || isASAN)("a URL that is a sum throws at every length that
     console.log(String([n > 128, n < 800, held.length > 0]));`,
     "--without=inference",
   );
-  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+  expectOutcome(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
     stdout: "false\ntrue,true,true\n",
     stderr: "",
     exitCode: 0,
   });
+});
+
+// The heap grows by 2 MB, so what the longest one leaves depends on the limit. The short URLs need more pages of malloc.
+test.skipIf(!hasTier || isASAN)("a URL that is a sum and just fits leaves room for the parser", async () => {
+  using cwd = await build(
+    `const piece = Buffer.alloc(2 ** 20, "a").toString("latin1");
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 24));
+    } catch {}
+    let n = 100;
+    for (; n; n--)
+      try {
+        let text = "?";
+        for (let k = 0; k < n; k++) text += piece;
+        URL.canParse(text), held.push(text);
+        break;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+    const areValid = [40, 80, 160, 320, 640, 1280].every(length => URL.canParse("A:" + piece.slice(0, length)));
+    console.log(String([areValid, n > 8, n < 100, held.length > 1]));`,
+    "--without=inference",
+  );
+  for (let limit = 500_000; limit < 502_048; limit += 32)
+    expectOutcome(await run(cwd, "sh", "-c", `ulimit -d ${limit} && exec ./main`)).toEqual(
+      prints("true,true,true,true"),
+    );
 });
 
 test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that it was cut from", async () => {
@@ -558,9 +605,80 @@ test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that 
     console.log(RegExp.$1);`,
     "--without=inference",
   );
-  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+  expectOutcome(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
     stdout: "120,2200000,2006,2000\nq\n",
     stderr: "",
     exitCode: 0,
+  });
+});
+
+describe.skipIf(!hasTier || isASAN)("a WebSocket fails if there is no room for a message", () => {
+  const SIZE = 40 << 20;
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => {
+    cwd = await build(
+      `import { WebSocketServer } from "ws";
+      const [role, action, form, port] = process.argv.slice(2);
+      const [url, perMessageDeflate] = ["ws://127.0.0.1:" + port, form === "deflated"];
+      const end = outcome => (console.log(outcome), process.exit());
+      let hasError = false;
+      function open(socket) {
+        if (action === "receives") return socket.send("send");
+        try {
+          socket.send(Buffer.alloc(${SIZE}));
+        } catch (error) {
+          end(error.name === "RangeError" ? "failed" : error);
+        }
+      }
+      const message = data => end([${SIZE}, ${SIZE / 2}].includes(data.length) || data == ${SIZE} ? "delivered" : "cut");
+      const close = code => end(code === 1006 && (hasError || role === "serve") ? "failed" : code);
+      const error = () => (hasError = true);
+      const watch = socket => socket.on("message", message).on("error", error).on("close", close);
+      const invite = port => void (new WebSocket(url).onopen = ({ target }) => target.send(String(port)));
+      if (role === "ws-server") {
+        const options = { host: "127.0.0.1", port: 0, perMessageDeflate };
+        const server = new WebSocketServer(options, () => invite(server.address().port));
+        server.on("connection", socket => open(watch(socket)));
+      } else {
+        const handlers = { open, message: (_, data) => message(data), close: (_, code) => close(code) };
+        const websocket = { perMessageDeflate, maxPayloadLength: ${SIZE}, ...handlers };
+        const fetch = (request, server) => void server.upgrade(request);
+        invite(Bun.serve({ hostname: "127.0.0.1", port: 0, fetch, websocket }).port);
+      }`,
+      "--without=inference",
+    );
+  });
+  afterAll(() => cwd[Symbol.dispose]());
+
+  const cases = [
+    ...["ws-server", "serve"].flatMap(role => ["bytes", "text", "deflated"].map(form => [role, "receives", form])),
+    ...["bytes", "deflated"].map(form => ["ws-server", "sends", form]),
+  ];
+  test.each(cases)("%s %s %s", async (role, action, form) => {
+    const data = form === "text" ? Buffer.alloc(SIZE, "\u0101").toString() : Buffer.alloc(SIZE);
+    const perMessageDeflate = form === "deflated";
+    function answer(message: string | Buffer, send: (reply: typeof data) => void) {
+      if (typeof message !== "string") return send(`${message.length}`);
+      if (message === "send") return send(data);
+      const socket = new WebSocket(`ws://127.0.0.1:${message}`);
+      socket.onmessage = event => answer(event.data, reply => socket.send(reply));
+    }
+    using peer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request, server) => void server.upgrade(request),
+      websocket: {
+        perMessageDeflate,
+        maxPayloadLength: SIZE,
+        message: (socket, message) => answer(message, reply => void socket.send(reply, perMessageDeflate)),
+      },
+    });
+    const outcomeWithin = (megabytes: number) => within(cwd, "-d", megabytes, `${role} ${action} ${form} ${peer.port}`);
+    let outcome = await outcomeWithin(100);
+    expectOutcome(outcome).toEqual(prints("failed"));
+    // Each copy of the message is the one that does not fit under some limit.
+    for (let megabytes = 110; megabytes < 500 && outcome.stdout === "failed\n"; megabytes += 10)
+      outcome = await outcomeWithin(megabytes);
+    expectOutcome(outcome).toEqual(prints("delivered"));
   });
 });

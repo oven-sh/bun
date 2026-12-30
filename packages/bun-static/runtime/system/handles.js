@@ -49,6 +49,10 @@ class Handle {
   onEnd() {
     this.tell(this.handlers.end);
   }
+  /** A session of node:http2, or TLS above this, decides itself how much it still reads. */
+  get closesAtFailure() {
+    return !this.reader && !this.above;
+  }
   onDrain(errno) {
     if (this.isWriting) ((this.isWriting = false), this.handlers.writeComplete(this, errno));
     this.reader?.onDrain(errno);
@@ -376,4 +380,15 @@ function endPlainText(socket, wrap) {
   return made;
 }
 
-module.exports = { Handle, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };
+let initInEngine;
+/** Calls the engine's initAcceptedTLSSocket, after which its socket reports the handshake to this server. */
+function acceptInEngine(server, socket) {
+  if (!initInEngine) {
+    const { prototype } = $inEngine("node:net.Server");
+    const key = Object.getOwnPropertySymbols(prototype).find(key => key.description === "kArmHandshakeTimeout");
+    initInEngine = prototype[key];
+  }
+  Reflect.apply(initInEngine, server, [socket]);
+}
+
+module.exports = { Handle, acceptInEngine, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };

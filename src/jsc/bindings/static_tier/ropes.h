@@ -201,7 +201,7 @@ static B str_can_be_read(P s) {
   auto is_within_limit = [&] { return !is_rope(s) || !is_beyond_limit(bytes, bytes / 16 + 2 * HUGE_PAGE); };
   if (is_within_limit() || str_can_be_flat(s) || is_within_limit()) return true;
   // Close to the limit, only an attempt tells. The pages are then taken at once, since a collection could give them back.
-  return !is_beyond_limit(bytes, 0) && maps_pages_if_needed((bytes + PAGE - 1) / PAGE) && (flatten(s), true);
+  return maps_pages_if_needed((bytes + PAGE - 1) / PAGE) && (flatten(s), true);
 }
 // For what can do without. A shelved text mostly has its room.
 static B gets_flat(P rope) { return (is_shelved(rope) || makes_room_to_read(rope, finds_room)) && (flatten(rope), true); }
@@ -318,6 +318,12 @@ static P as_piece(P s) {
   P copy = str_new(LEN(s), IS_WIDE(s));
   return str_copy(copy, 0, s), copy;
 }
+// Whether it is only a few sums above a cell whose room is best left to the bridge. See common_ropes.h.
+RARE B is_left_to_bridge(P rope) {
+  Spine main { rope };
+  for (u32 n = 0; n < 4 * MAX_SUMS_ABOVE && is_sum(main.piece); n++) main.descend();
+  return !is_rope(main.piece) && EXTRA(main.piece) & VIEW && is_common(R_P(OWNER(main.piece))) && HISTORY(R_P(OWNER(main.piece))).sums_above;
+}
 // Whether a sum should flatten this operand. It then copies 128 characters on average, and a rope has about that many for each node.
 // Chance decides, since a count would stay at its limit in a rope that many sums start from.
 static B is_ripe(P rope) {
@@ -331,7 +337,8 @@ static B is_ripe(P rope) {
       if (!is_sum(piece = R_P(is_sum(R_P(ROPE(piece)->left)) ? ROPE(piece)->left : ROPE(piece)->right)) || (ROPE(piece)->kind == 2 && are_sums_kept())) return false;
   // Without a second sum, a buffer is worth more, since nothing else would take its room.
   P earlier = R_P(is_sum(R_P(ROPE(rope)->left)) ? ROPE(rope)->left : ROPE(rope)->right);
-  return is_sum(earlier) && ((random = random * 6364136223846793005 + 1442695040888963407) >> 32) * LEN(rope) >> 32 < (ROPE(earlier)->kind < 2 ? 1024 : 128);
+  return is_sum(earlier) && ((random = random * 6364136223846793005 + 1442695040888963407) >> 32) * LEN(rope) >> 32 < (ROPE(earlier)->kind < 2 ? 1024 : 128) &&
+    !(may_be_common(LEN(rope), IS_WIDE(rope)) && is_left_to_bridge(rope));
 }
 // Whether a sum is a rope although its operand keeps growing. To move to a larger buffer takes twice the memory, which there may not be.
 RARE B has_long_pieces(P s, u64 length) {

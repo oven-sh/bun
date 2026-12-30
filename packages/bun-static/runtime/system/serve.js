@@ -54,7 +54,7 @@ function certificatesOf(tls) {
     const context = require("./contexts").contextFor(options, true, true, () => [...contextsInUse.values()].flat());
     for (const key in options) options[key] = snapshotOf(options[key]);
     if (!context) return;
-    certificates.push({ context, name, options });
+    certificates.push({ context, name, options, files: context.stamp && require("./tlsFiles").filesOf(context) });
   }
   return certificates;
 }
@@ -150,6 +150,7 @@ class Listener {
   /** The options that no reload changes, in case the engine's server needs them. */
   #settings;
   #token;
+  #certificates;
   #contexts;
   #routes = [];
   #fd = -1;
@@ -161,9 +162,9 @@ class Listener {
   #closed;
   constructor(id, { place, development, certificates, idleTimeout, maxBodySize, ofDevelopment }) {
     [this.id, this.place, this.development] = [id, place, development];
-    const tls = certificates.length > 1 ? certificates.map(({ options }) => options) : certificates.at(0)?.options;
-    this.#settings = { __proto__: null, tls, idleTimeout, maxRequestBodySize: maxBodySize, development: ofDevelopment };
+    this.#settings = { __proto__: null, idleTimeout, maxRequestBodySize: maxBodySize, development: ofDevelopment };
     this.protocol = certificates.length ? "https" : "http";
+    this.#certificates = certificates;
     this.#contexts = certificates.map(({ context }) => context);
     this.#token = $prelude.whenUnused(releaser(id));
   }
@@ -242,11 +243,13 @@ class Listener {
     const routes = {};
     for (const { method, path, callback } of this.handled)
       routes[path] = method ? { ...routes[path], [method]: callback } : callback;
+    const tls = this.#certificates.map(require("./movedserver").optionsOfCertificate);
     const current = {
       routes,
       fetch: this.onRequest?.callback,
       error: this.onError?.callback,
-      webSocket: this.webSocket?.given,
+      webSocket: this.webSocket?.asRead(),
+      tls: tls.length > 1 ? tls : tls.at(0),
     };
     // Bun wants some route.
     if (!this.onRequest && !this.handled.length) routes["/"] = new Response();
@@ -489,6 +492,7 @@ function newClass(name) {
   Object.defineProperty(Server.prototype.publish, "length", { value: 3 });
   Object.defineProperty(Server.prototype[Symbol.dispose], "displayName", { value: "[Symbol.dispose]" });
   delete asNativeClass(Object.defineProperty(Server, "name", { value: name })).prototype.constructor;
+  $prelude.addUnexported(name, Server.prototype);
   return Server;
 }
 

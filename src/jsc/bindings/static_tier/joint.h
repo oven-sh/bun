@@ -141,8 +141,12 @@ struct Joint final : JSC::HeapAnalyzer {
       tables[kind].taken = { first, end };
     }
   }
+  // What a search has found if it came to the end.
+  i64 most_behind = INT64_MAX;
   // Whether what only the pairs lead to has about so many bytes. The marks are only borrowed.
   B leads_to(Marker& m, i64 bytes) {
+    if (bytes > most_behind) return false;
+    i64 wanted = bytes;
     List<R> found, storage;
     // A detached view has lost its length, but not its storage. Other views may keep that too, or a live buffer may own it by now.
     auto weigh_detached = [&](P view) {
@@ -167,10 +171,11 @@ struct Joint final : JSC::HeapAnalyzer {
       }
     for (R p : found) put_bit(live_bits, p, false);
     for (R p : storage) put_bit(live_bits, p, false);
+    if (bytes > 0) most_behind = wanted - bytes;
     return bytes <= 0;
   }
-  void put_back(Marker& m, B keeps_all) {
-    for (u32 kind : { EXPOSED, EXPOSED_IDS, HANDLES }) {
+  void put_back(Marker& m, B keeps_all, std::initializer_list<u32> kinds = { EXPOSED, EXPOSED_IDS, HANDLES }) {
+    for (u32 kind : kinds) {
       auto [list, taken] = tables[kind];
       if (taken.empty()) continue;
       for (Elements all(list); auto [o, at] : taken)
@@ -235,7 +240,8 @@ struct Joint final : JSC::HeapAnalyzer {
     pairs = both, views = &more;
     if (!(extent & WITHOUT_ENGINE)) both[WRAPPERS].all.reserveCapacity(tables[EXPOSED].taken.size()), both[HOSTS].all.reserveCapacity(tables[HANDLES].taken.size());
     mark_under_way(m);
-    if (!(extent & WITHOUT_ENGINE)) joint_collections++, switchStack(&programStack, engineStack, [] { return BRIDGE.joint->collect_engine(), programStack; });
+    // The frames that collect lie where those of the last request were.
+    if (!(extent & WITHOUT_ENGINE)) joint_collections++, scrub_engine_stack(), switchStack(&programStack, engineStack, [] { return BRIDGE.joint->collect_engine(), programStack; });
     put_back(m, false), mark_storage(m);
     if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) != OLD_IN_ENGINE) return;
     weight_after_full = BRIDGE.weight, owes_full = false;
@@ -243,9 +249,30 @@ struct Joint final : JSC::HeapAnalyzer {
     least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
     if (tables[HANDLES].list) patience.whole_at = collections;
   }
+  // An entry of a weak table, or a WeakRef, would notice that its handle has been replaced. Returns whether it has marked any.
+  B mark_weak_handles(Marker& m) {
+    if (waiting->isEmpty()) return false;
+    WTF::Vector<u32, 4> tags;
+    for (auto [o, at] : tables[HANDLES].taken) tags.appendIfNotContains((u32)TAG(R_P(o)));
+    B has_marked = false;
+    for (Waiting w : *waiting) if (m.is_dead(w.key) && tags.contains((u32)TAG(R_P(w.key)))) has_marked = true, m.mark(w.key);
+    return has_marked;
+  }
+  // A handle of a closed program has nothing but its id, so a new one can take its place. It goes once static code has dropped it, whatever becomes of its object.
+  void release_handles(Marker& m) {
+    List<u64> ids = ids_under_way();
+    for (auto [o, at] : tables[HANDLES].taken) if (ids.size() && m.is_dead(o) && std::ranges::binary_search(ids, tagged(Tag::Host, at))) m.mark(o);
+    (*go_on)(false);
+    // A long chain of entries would take a round for each.
+    for (u32 round = 0; mark_weak_handles(m); (*go_on)(false)) if (++round == 4) return put_back(m, true, { HANDLES });
+    for (auto [o, at] : tables[HANDLES].taken) if (auto slot = BRIDGE.hosts.slots[at]; m.is_dead(o) && slot.has_object()) measure_again(slot.object, at);
+    put_back(m, false, { HANDLES });
+    BRIDGE.swept_at = collections;
+  }
   void keep_all(Marker& m) {
-    put_back(m, true), mark_heirs(m), is_joint = false;
+    put_back(m, true, { EXPOSED, EXPOSED_IDS }), mark_heirs(m), is_joint = false;
     for (P owner : BRIDGE.shared.values()) m.mark(P_V(owner));
+    program.realm || !tables[HANDLES].list ? put_back(m, true, { HANDLES }) : release_handles(m);
   }
 
   // On the engine's stack
@@ -406,6 +433,7 @@ struct Joint final : JSC::HeapAnalyzer {
 template<typename Visitor> void Held::mark(Visitor& visitor) {
   constexpr B is_real = std::same_as<Visitor, JSC::SlotVisitor>;
   u64 from = is_real && heap->collectionScope() == JSC::CollectionScope::Eden ? old : 0, to = all.size();
+  if (is_real && UNLIKELY(lean.is_on)) halt_urged_engine();
   if (BRIDGE.joint && BRIDGE.joint->is_marking) {
     if constexpr (is_real) BRIDGE.joint->converge(&visitor);
     // With some options, the engine makes it full unasked. The old wrappers have not been looked at for that.
@@ -425,6 +453,7 @@ template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
 }
 void Held::connect(JSC::VM& vm) {
   (heap = &vm.heap)->addObserver(this);
+  if (UNLIKELY(lean.is_on)) start_urging();
   heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stw"_s, "Static tier's wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark(visitor); })),
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));
   // This one comes last, when few wrappers are left unmarked.
@@ -490,11 +519,13 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + engine_cost, i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   // So a few new buffers, which a young one frees too, do not pay for a full one.
-  // Those that are asked for come often, so there only what has been added since the last full one pays.
+  // Those that are asked for come often, so there only what has been added since the last full one pays. So it is for a busy server, whose handlers lead to all of its data.
   i64 survived = marked_bytes + marked_bulk;
-  least_marked = i64_min(least_marked, survived), survived -= joint.is_asked_for * least_marked;
+  least_marked = i64_min(least_marked, survived), survived -= (joint.is_asked_for || server_meter.paying > allowance) * least_marked;
   if (!joint.extent && !m.is_young() && survived > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
-  if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
+  // Or "release_handles" would hardly ever be tested.
+  B is_left_out = is_tested && !program.realm && collections % 2;
+  if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || (!is_left_out && joint.leads_to(m, young_cost))) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
     i64 large = large_since_joint;
@@ -514,6 +545,18 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);
 }
+// Before a collection under a limit. If the engine's garbage has taken the room for the stack, that has to go first.
+RARE B makes_room_for_mark_stack(void) {
+  if (!lacks_room_for_mark_stack(0) && !(STRESSING && stress.seed && !stress.below(8 + collections / 16))) return true;
+  if (is_connected() && !(BRIDGE.joint || question || symbol_search || doubts || has_finished || BRIDGE.keeps_tables) && can_engine_collect()) {
+    // Or malloc could collect this heap meanwhile.
+    SetForScope is_inside(is_in_malloc, true);
+    with_room_to_collect([] {
+      switchStack(&programStack, engineStack, [] { return BRIDGE.held.heap->collectSync(JSC::CollectionScope::Full), sweep_engine(), programStack; });
+    });
+  }
+  return !lacks_room_for_mark_stack(spare_room());
+}
 OUTLINE B collect_jointly(u32 extent, u32 reason) {
   B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
   // A search for symbols marks the values of their entries last, when the engine has already freed its objects.
@@ -527,11 +570,12 @@ OUTLINE B collect_jointly(u32 extent, u32 reason) {
     BRIDGE.wanted_joint = { extent, reason }, BRIDGE.wanted_room = FOR_JOINT, switchStack(&engineStack, nullptr, [] { return programStack; });
     return engineStack = waiting, is_complete;
   }
+  if (UNLIKELY(lean.is_on) && !makes_room_for_mark_stack()) return false;
   if (!is_complete) extent |= WITHOUT_ENGINE;
   // No cache keeps anything through a full one.
   if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) {
     for (auto& member : BRIDGE.members) member = {};
-    if (extent & SWEEPING) for (auto& entry : BRIDGE.long_strings) forget_long(entry);
+    if (extent & SWEEPING && !BRIDGE.keeps_long_strings) for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   }
   // In a small heap, most entries would be old before they are looked at.
   B is_full = extent & OLD_IN_PROGRAM || (STRESSING || program.inspects ? !(collections % 5) : full_work < 2 << 20 && state.used_pages < (8 << 20) / PAGE);

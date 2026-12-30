@@ -1,11 +1,11 @@
 // Syntax tree to register code. Parameter 0 is the closure, 1 is `this`, and the arguments follow.
 
 import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
+import { readerOfBody } from "./bodies";
 import { isMostlyStatic } from "./library";
 import { shareSlots } from "./open/slots";
 import { placeAt, Placer, places, START } from "./places";
 import { seesCoercion } from "./receivers";
-import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
   afterSuper,
   awaitsIn,
@@ -16,12 +16,18 @@ import {
   isCoroutine,
   isFunction,
   isInField,
+  isReserved,
   lasting,
   loaderCall,
   needsCell,
   originalNames,
   privateMembers,
   valueIn,
+  type Fn,
+  type Node,
+  type PrivateName,
+  type Scope,
+  type Var,
 } from "./scope";
 import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";
@@ -318,10 +324,10 @@ export class Lowering {
     if (this.#hasAwaitedEntry) this.emit("const", [], false, this.isAwaited);
     const promise = n.async && !n.generator ? this.promiseAtEntry() : undefined;
     if (code.sharesCaptures && [...fn.free].some(v => !this.global(v))) {
-      this.self = this.get(this.receiver, this.const(classKey(n.parent.parent.parent)));
+      this.self = this.get(this.receiver, this.slot(classKey(n.parent.parent.parent)));
       this.if(this.self, undefined, () => this.unsupported("a method of a run-time class on another object"));
     }
-    if (code.prototype) this.emit("set", [this.receiver, this.const(classKey(fn.classNode)), this.self], "define");
+    if (code.prototype) this.emit("set", [this.receiver, this.slot(classKey(fn.classNode)), this.self], "define");
     const given = { regs: args, spread: argc === SPREAD };
     if (fn.parent && snapshot.units.has(n)) {
       this.end("ret", [this.runInEngine(n, given)]);
@@ -450,7 +456,7 @@ export class Lowering {
       this.if(this.denseLength(this.receiver), undefined, () => void this.helper("checkAttached", this.receiver));
     // A copy of an object can have its prototype without its slots.
     if (!this.snapshot.open && /^(Map|Set)$/.test((expected as Function).name))
-      this.if(this.emit("has", [this.receiver, this.const(HIDDEN + "table")], "own"), undefined, otherwise);
+      this.if(this.emit("has", [this.receiver, this.slot(HIDDEN + "table")], "own"), undefined, otherwise);
   }
   /** By calling itself, so that `this` stays a parameter and the global object gets an instance of its own. */
   coerceThis(given: Args) {
@@ -464,7 +470,7 @@ export class Lowering {
   /** Tells the closures that may run too early. The mark is on the object, since a cell would take an allocation. */
   #markUnborn(isUnborn: boolean) {
     if (this.snapshot.open || !implicitVar(this.fn, "this")?.refs.some(r => mayPrecedeSuper(r.node))) return;
-    this.emit("set", [this.receiver, this.const(unbornKey(this.fn)), this.const(isUnborn)], "define");
+    this.emit("set", [this.receiver, this.slot(unbornKey(this.fn)), this.const(isUnborn)], "define");
   }
   bindThis() {
     if (this.fn.classNode?.superClass) this.superDone = this.const(false);
@@ -532,7 +538,15 @@ export class Lowering {
     this.hold(dst);
     if (this.handling.handler) this.fallInto();
   }
-  const(value: unknown) {
+  /** A key as it is, which may be that of an internal slot or a private name. */
+  slot(key: string) {
+    return this.emit("const", [], key);
+  }
+  const(value: unknown): Reg {
+    if (typeof value === "string")
+      return isReserved(value) && !this.fn.prelude
+        ? this.emit("concat", [this.const(value[0]), this.const(value.slice(1))])
+        : this.slot(value);
     return typeof value === "bigint" && !this.snapshot.mixed
       ? this.unsupported("BigInt")
       : this.emit("const", [], value);
@@ -560,7 +574,7 @@ export class Lowering {
     for (const key of except) this.emit("delete", [to, key]);
   }
   invoke(object: Reg, key: string, ...regs: Reg[]) {
-    return this.call(this.get(object, this.const(key)), object, { regs, spread: false });
+    return this.call(this.get(object, this.slot(key)), object, { regs, spread: false });
   }
   call(callee: Reg, receiver: Reg, { regs, spread }: Args, explicitThis = false) {
     this.emit("callable", [callee]);
@@ -928,6 +942,11 @@ export class Lowering {
     if (!regs) this.#ifMapped(id.mapping, (list, index) => this.emit("set", [list, index, value]));
     else if (id.mapping.index < regs.length) this.move(regs[id.mapping.index], value);
   }
+  /** That of a member of a literal. */
+  protected constantKey(p: Node) {
+    const name = p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined;
+    return isReserved(name) && !this.fn.prelude ? undefined : name;
+  }
   key(n: Node): Reg {
     const key = n.key ?? n.property;
     return n.computed
@@ -960,7 +979,7 @@ export class Lowering {
   }
   privateKey({ classNode, slot, own }: PrivateName): Reg {
     if (classNode.superClass && this.isRepeated(classNode)) return this.read(own);
-    return this.const(slot + (this.evaluationOf(classNode)?.suffix ?? ""));
+    return this.slot(slot + (this.evaluationOf(classNode)?.suffix ?? ""));
   }
   hasOwnPrivate(object: Reg, key: Reg) {
     return this.emit("has", [object, key], "own");
@@ -971,7 +990,7 @@ export class Lowering {
     return this.logical("&&", has, () => this.isOfEvaluation(object, name));
   }
   isOfEvaluation(object: Reg, { classNode, isStatic, own }: PrivateName) {
-    return this.emit("seq", [this.get(object, this.const(brandOf(classNode, isStatic))), this.read(own)]);
+    return this.emit("seq", [this.get(object, this.slot(brandOf(classNode, isStatic))), this.read(own)]);
   }
   /** In its constructor, an object has every private name of the class but the fields that are still to come. */
   isSurelyBranded(member: Node) {
@@ -1016,7 +1035,7 @@ export class Lowering {
     const names: PrivateName[] = privateMembers(n, isStatic).map(m => m.key.private);
     const needed = names.find(name => name.slot === brandOf(n, isStatic));
     if (names.length && !n.superClass && this.isRepeated(n))
-      this.emit("set", [object, this.const(brandOf(n, isStatic)), this.read(names[0].own)], "define");
+      this.emit("set", [object, this.slot(brandOf(n, isStatic)), this.read(names[0].own)], "define");
     else if (needed) this.emit("set", [object, this.privateKey(needed), this.const(true)], "define");
   }
   #privatePlace(n: Node, object: Reg) {
@@ -1286,7 +1305,7 @@ export class Lowering {
       if (v.captured || !v.refs.some(r => r.node.start >= this.snapshot.rest[0]?.start)) continue;
       this.move(this.reg(v), this.const(this.snapshot.global(v, this.snapshot.env).value));
     }
-    if (!this.snapshot.parts && this.snapshot.realm.__mentions.preloads) this.helper("warnOfPreloads");
+    if (!this.snapshot.parts) this.helper(this.snapshot.awaitsPreloads ? "awaitPreloads" : "warnOfPreloads");
     for (const f of this.snapshot.postponed.keys()) this.call(this.const(f), this.const(undefined), this.args([]));
     const ends = Array.from(this.snapshot.deadZones, ([v, flag]) => ({ type: "Declared", start: v.ready - 1, flag }));
     const statements = [...this.snapshot.rest, ...ends];
@@ -1434,7 +1453,7 @@ export class Lowering {
     const methods = members.filter(m => m.type === "MethodDefinition" && m.kind !== "constructor");
     if (!(n.prototypes ??= new Map()).has(root)) {
       const prototype = Object.create(snapshot.realm.Object.prototype, {
-        constructor: { get: snapshot.prelude("slotGetter")(classKey(n)) },
+        constructor: { get: snapshot.prelude("slotGetter")(snapshot.inRealm(classKey(n))) },
       });
       for (const {
         kind,
@@ -1539,8 +1558,8 @@ export class Lowering {
   protected takeRequest(mode: Reg, sent: Reg) {
     const { open } = this.snapshot;
     const request = open ? this.promise : this.invoke(this.promise, HIDDEN + "oldest");
-    this.move(mode, this.get(request, this.const(open ? HIDDEN + "mode" : "mode")));
-    this.move(sent, this.get(request, this.const(open ? HIDDEN + "given" : "value")));
+    this.move(mode, this.get(request, this.slot(open ? HIDDEN + "mode" : "mode")));
+    this.move(sent, this.get(request, this.slot(open ? HIDDEN + "given" : "value")));
   }
   protected afterAsyncYield(_isUsed: boolean): Reg {
     const sent = this.invoke(this.promise, HIDDEN + "sent");
@@ -1694,7 +1713,7 @@ export class Lowering {
           keys: [STATE, HIDDEN + "result", ...keys],
         });
         const { async } = this.fn.node;
-        if (async && this.fn.node.generator) this.emit("set", [this.promise, this.const(HIDDEN + "frame"), frame]);
+        if (async && this.fn.node.generator) this.emit("set", [this.promise, this.slot(HIDDEN + "frame"), frame]);
         else if (async) this.emit("call", [frame, this.const(undefined)], {});
         this.end("ret", [async ? this.promise : this.helper("newGenerator", frame, ...this.above)]);
       }
@@ -2117,6 +2136,11 @@ export class Lowering {
       return this.call(this.optional(n, this.member(callee, object)), object, this.args(n.arguments));
     }
 
+    const reader = !this.fn.prelude && !this.snapshot.open && readerOfBody(n, this.snapshot.source);
+    // With an argument of many classes, all such calls would share one instance.
+    if (reader && this.snapshot.typesBody())
+      return this.helper(reader, this.helper("hostOnly", this.expr(callee.object)));
+
     const name = callee.computed ? null : callee.property.name;
     const single = (args: Node[]) => args.length === 1 && args[0].type !== "SpreadElement";
     const made = callee.object;
@@ -2242,7 +2266,7 @@ export class Lowering {
     const values: Reg[] = [];
     let object: Reg | undefined;
     let tag = "";
-    const nameOf = (p: Node) => (p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined);
+    const nameOf = (p: Node) => this.constantKey(p);
     const isDescriptor = n.properties.some((p: Node) => /^(enumerable|writable|configurable)$/.test(nameOf(p)!));
     const shape = { keys, accessors: new Map<string, PropertyDescriptor>(), bare: false, open: isDescriptor };
     for (const p of n.properties) {
@@ -2260,7 +2284,11 @@ export class Lowering {
         values[keys.push(slot(p.kind)) - 1] = this.expr(p.value);
         shape.accessors.set(
           name,
-          this.snapshot.prelude("accessorFor")(...["get", "set"].map(kind => keys.find(key => key === slot(kind)))),
+          this.snapshot.prelude("accessorFor")(
+            ...["get", "set"].map(kind =>
+              keys.includes(slot(kind)) ? this.snapshot.inRealm(HIDDEN) + `${kind} ${name}` : undefined,
+            ),
+          ),
         );
         shape.open = true;
         continue;
@@ -2369,7 +2397,7 @@ export class Lowering {
       case "ThisExpression": {
         const object = this.readName(n);
         if (!this.snapshot.open && mayPrecedeSuper(n))
-          this.if(this.get(object, this.const(unbornKey(n.v.fn))), () =>
+          this.if(this.get(object, this.slot(unbornKey(n.v.fn))), () =>
             this.helper("throwReferenceError", this.const(NEEDS_SUPER)),
           );
         return object;

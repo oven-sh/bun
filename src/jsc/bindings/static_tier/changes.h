@@ -86,6 +86,9 @@ static Changes::Member present_element(JSObject* o, const JSC::Identifier& key, 
   return { key, { o->vm(), slot.isAccessor() ? slot.getterSetter() : slot.getValue(BRIDGE.realm, index) }, slot.attributes(), true };
 }
 static B has_index(const Changes::Member& member) { return !!JSC::parseIndex(member.key); }
+// All that can happen to a member that AOT has locked is to gain these. It is only listed once it has one.
+constexpr unsigned RESTRICTIONS = JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete;
+static B is_locked(JSObject* o, const JSC::Identifier& key) { return o->structure()->isImmutableProperty(key.impl()); }
 static WTF::Vector<Changes::Member> present_members(JSObject* o) {
   JSC::PropertyNameArrayBuilder keys(o->vm(), JSC::PropertyNameMode::StringsAndSymbols, JSC::PrivateSymbolMode::Exclude);
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
@@ -94,7 +97,8 @@ static WTF::Vector<Changes::Member> present_members(JSObject* o) {
   WTF::Vector<Changes::Member> members;
   for (auto& key : keys) {
     if (auto index = JSC::parseIndex(key)) members.append(present_element(o, key, *index)), scope.clearExceptionExceptTermination();
-    else if (!o->structure()->isImmutableProperty(key.impl())) members.append(present_member(o, key));
+    else if (!is_locked(o, key)) members.append(present_member(o, key));
+    else if (unsigned attributes = 0; o != BRIDGE.realm && !as_compiled(o) && o->getDirect(o->vm(), key, attributes) && attributes & RESTRICTIONS) members.append({ key, {}, attributes, true });
   }
   members.shrinkToFit();
   return members;
@@ -119,7 +123,7 @@ static void guard_properties(Changes::Followed& f, JSObject* holder) {
     if (auto* declared = declared_global(holder, member.key)) check_word(f, declared);
     auto offset = structure->get(vm, member.key);
     // Only a transition replaces an accessor.
-    if (!JSC::isValidOffset(offset) || (is_watchable && member.attributes & JSC::PropertyAttribute::AccessorOrCustomAccessorOrValue)) continue;
+    if (!JSC::isValidOffset(offset) || (!member.value && is_locked(holder, member.key)) || (is_watchable && member.attributes & JSC::PropertyAttribute::AccessorOrCustomAccessorOrValue)) continue;
     if (is_watchable && watches(structure->ensurePropertyReplacementWatchpointSet(vm, offset))) continue;
     if (JSC::isOutOfLineOffset(offset) && !std::exchange(checks_storage, true)) check_word(f, (P)holder + JSObject::butterflyOffset());
     check_word(f, holder->locationForOffset(offset), &member - f.members.begin());
@@ -166,21 +170,24 @@ static B is_still_extensible(JSObject* o) {
 static void compare_members(Changes::Followed& f) {
   JSObject* o = f.object.get();
   auto before = std::exchange(f.members, o == BRIDGE.realm ? f.members.map([&](auto& member) { return present_member(o, member.key); }) : present_members(o));
-  auto note = [&](Changes::Member&& was) { note_change(o, WTF::move(was)); };
+  B is_restricted = false;
+  auto note = [&](Changes::Member&& was, Changes::Member* now) { is_restricted |= now && now->attributes & ~was.attributes & RESTRICTIONS, note_change(o, WTF::move(was)); };
   HashMap<UniquedStringImpl*, Changes::Member*> added;
   for (auto& member : f.members) added.add(member.key.impl(), &member);
   for (auto& was : before)
-    if (auto* now = added.take(was.key.impl()); !now || now->value.get() != was.value.get() || now->attributes != was.attributes || now->is_present != was.is_present) note(WTF::move(was));
-  for (auto& member : f.members) if (added.contains(member.key.impl())) note({ member.key, {} });
+    if (auto* now = added.take(was.key.impl()); !now || now->value.get() != was.value.get() || now->attributes != was.attributes || now->is_present != was.is_present) note(WTF::move(was), now);
+  for (auto& member : f.members) if (added.contains(member.key.impl())) note({ member.key, {} }, &member);
   // See "passState" in engine.js.
   JSObject* shown = o == BRIDGE.realm ? BRIDGE.realm->globalThis() : o;
   if (f.prototype.get() != o->getPrototypeDirect()) f.prototype.set(o->vm(), o->getPrototypeDirect()), note_store(shown, JSC::Identifiers::underscoreProtoAtom());
-  if (f.is_extensible && !(f.is_extensible = is_still_extensible(o))) note_store(shown, JSC::Identifiers::emptyIdentifier());
+  // One that cannot be extended can still be sealed or frozen. Object.prototype starts like that.
+  if ((f.is_extensible || is_restricted) && !(f.is_extensible = is_still_extensible(o))) note_store(shown, JSC::Identifiers::emptyIdentifier());
 }
 OUTLINE void find_changes(void) {
   B has_fired = CHANGES.alarm->hasBeenInvalidated();
   if (LIKELY(!has_fired && CHANGES.checks.hold())) return;
   JSC::DeferTerminationForAWhile whole(BRIDGE.realm->vm());
+  SetForScope borrows(BRIDGE.may_borrow_room, true);
   CHANGES.alarm.emplace(JSC::IsWatched);
   B has_new_guards = false;
   for (auto& f : CHANGES.followed) {
@@ -238,7 +245,7 @@ static void tell_changes(void) {
     // As Former and Change in protocol.js.
     int former = !was.is_present ? 0 : !old || old.isCustomGetterSetter() ? 1 : old.isGetterSetter() ? 2 : 3;
     JSValue shown = former == 3 ? old : former == 2 && !uncheckedDowncast<JSC::GetterSetter>(old.asCell())->isGetterNull() ? uncheckedDowncast<JSC::GetterSetter>(old.asCell())->getter() : JSC::jsUndefined();
-    call_part(PART(TellChange), { o.get(), JSC::identifierToJSValue(o->vm(), was.key), JSC::jsNumber(former + 8 * std::exchange(is_tried, true)), shown });
+    call_part(PART(TellChange), { o.get(), JSC::identifierToJSValue(o->vm(), was.key), JSC::jsNumber(former + 8 * std::exchange(is_tried, true) + 128 * (!old && is_locked(o.get(), was.key))), shown });
     if (!scope.exception()) continue;
     if (!scope.clearExceptionExceptTermination()) break;
     if (is_worth_retrying(CHANGES.untold.first())) postponed.append(WTF::move(CHANGES.untold.first()));
@@ -288,9 +295,15 @@ static B is_word_of_code(StringView word, B skips_files) {
   }
   return std::ranges::any_of(providers, [&](auto& provider) { return (!skips_files || provider->sourceURL().isEmpty() || provider->sourceURL().startsWith("evalmachine"_s)) && has_word(provider->source(), word); });
 }
-static void follow_object(JSObject* o) {
+// The caller may well ignore this refusal, since nothing can be added to the engine's Object.prototype anyway.
+static void note_refusal(JSC::JSGlobalObject* realm, const String& refusal) {
+  if (&realm->vm() == &BRIDGE.realm->vm() && (refusal == "Cannot delete Object.prototype.__proto__"_s || refusal == "Cannot define Object.prototype.__proto__"_s))
+    note_store(BRIDGE.realm->objectPrototype(), JSC::Identifiers::underscoreProtoAtom());
+}
+// With "is_closed", other code has already prevented its extension.
+static void follow_object(JSObject* o, B is_closed) {
   if (!BRIDGE.changes) BRIDGE.changes = new Changes;
-  noteModule = note_module;
+  if (!std::exchange(noteModule, note_module)) JSC::AOT::setRejectedChangeListener(note_refusal);
   if (o == BRIDGE.realm->globalThis()) o = BRIDGE.realm;
   if (CHANGES.followed.containsIf([&](auto& f) { return f.object.get() == o; })) return;
   JSC::DeferTerminationForAWhile whole(o->vm());
@@ -300,6 +313,7 @@ static void follow_object(JSObject* o) {
   f.began_with_elements = std::ranges::any_of(f.members, has_index);
   f.prototype.set(o->vm(), o->getPrototypeDirect()), f.is_extensible = is_still_extensible(o);
   guard_followed(f), CHANGES.checks.add(f.checks);
+  if (is_closed) note_store(o, JSC::Identifiers::emptyIdentifier());
 }
 // The global object is the first to be followed. Returns how many of its members are.
 static u64 follow_global(const JSC::Identifier& key, B is_followed) {

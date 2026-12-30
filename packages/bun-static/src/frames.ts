@@ -17,7 +17,20 @@ export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, A
   1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
 ];
 const [OF_SYSTEM, STANDS_FOR_NEW, SERVES_ENGINE, REFUSES, SHOWS_HEIRS] = [4096, 8192, 16384, 32768, 65536];
-const [GENERATES, BORROWS_NAME, SEEKS_HTTPS] = [131072, 262144, 524288];
+const [GENERATES, BORROWS_NAME, SEEKS_HTTPS, IGNORES_ADDED_NAMES] = [131072, 262144, 524288, 1048576];
+/**
+ * The files of runtime/system that do not see the names which a program adds to Object.prototype. See static_tier/replaced.h.
+ * One that takes a dictionary of Web IDL or stands for Bun's JavaScript does not belong here, since those do inherit in Bun.
+ */
+export const FILES_WITHOUT_ADDED_NAMES = new Set(
+  `acceptors addresses adoption answers backlogs bodies body bunfile certificates channels compression connections
+  contents contexts copies datagrams diff drain endpoints enginebodies errors exchange exchanges fetch files
+  firstSettings frames handles handshake headers heads http http2-fields inflow localfetch loop movedserver peers pipes
+  records repetitions responses routes serve servers serving sessions sinks sockets spawn stats terminal tls tlsFiles
+  tlsOptions upgrades uploads watchers websocket writes ws zlib`
+    .split(/\s+/)
+    .map(name => "internal:system/" + name),
+);
 const ROLES = new Map([
   ["awaitEngine", SERVES_ENGINE],
   ["complain", REFUSES],
@@ -188,6 +201,8 @@ export class FrameTable {
     const flags =
       (owner.flags & ~(this.#commonJS.has(file) ? MODULE : 0)) |
       (this.#systemFiles.has(file) ? OF_SYSTEM : 0) |
+      // In Bun's modules it only holds for the top level, which runs later than it would in Bun. See "readerOf".
+      (FILES_WITHOUT_ADDED_NAMES.has(file) || file.startsWith("node:") ? IGNORES_ADDED_NAMES : 0) |
       (seeksHttps ? SEEKS_HTTPS : 0);
     for (const n of [flags, owner.end, owner.callee ? owner.callee - RUNTIME.IMAGE : 0, at - text]) out.number(n);
     out.text((!owner.callee && owner.given) || owner.name);

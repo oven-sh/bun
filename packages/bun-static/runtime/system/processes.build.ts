@@ -22,7 +22,7 @@ export const patches: Area["patches"] = {
     [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, "$$prelude.basename"],
   ],
   "internal/fs/streams": [
-    ["Bun.file(fd).writer()", `require("./sinks").sinkOf(fd)`],
+    ["Bun.file(fd).writer()", `require("./sinks").sinkOf(fd, fastPath === "tty")`],
     [/\$peekPromiseStatus\(maybePromise\)/, "$$prelude.stateOfPromise(maybePromise)[0]"],
     [/\$peekPromiseSettledValue\(maybePromise\)/, "$$prelude.stateOfPromise(maybePromise)[1]"],
     [/\$pokePromiseAsHandled\(maybePromise\)/, "maybePromise.catch(() => {})"],
@@ -47,6 +47,8 @@ export const patches: Area["patches"] = {
       `get WriteStream() { return prototypeOfWriteStream.get(), tty.WriteStream = WriteStream; },
       set WriteStream(value) { Reflect.defineProperty(tty, "WriteStream", { value, writable: true }); },`,
     ],
+    // For sinkOf.
+    ["fastPath: true", `fastPath: "tty"`],
   ],
   "internal/repl/node-inspect": [
     [`require("internal/util/inspect")`, `require("node:util")`],

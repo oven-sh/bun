@@ -245,18 +245,23 @@ INLINE P try_outside(u64 size, B zeroed) {
   if (!goes_outside(size) && !(STRESSING && stress.seed && size && !FENCING && !census && may_go_outside() && stress.below(2))) return 0;
   return size > MAX_SMALL ? pace_large_cell(size) : (void)0, alloc_outside(size, zeroed);
 }
+static B has_clean_hole(u64 size) { return outside->clean.bytes && outside->clean.by_size.rbegin()->first >= size; }
 RARE B makes_room_outside(u64 size) {
   // It may well prefer the heap, which is no reason to collect.
   if (lean.is_on && (look_at_limits(), !lacks_pages_for(size + ROOM_FOR_ERROR))) return true;
   int error = errno;
   outside = outside ?: new Outside;
-  auto fits = [&](Holes& holes) { return holes.bytes && holes.by_size.rbegin()->first >= size; };
-  B has_it = fits(outside->clean) || outside->grow(size) || (collect(AMID_OBJECT | FULLY), outside->purge(), fits(outside->clean));
+  B has_it = has_clean_hole(size) || outside->grow(size) || (collect(AMID_OBJECT | FULLY), outside->purge(), has_clean_hole(size));
   return errno = error, has_it;
+}
+RARE B makes_room_anywhere(u64 size) {
+  SetForScope keeps(errno, +errno);
+  // The last resort of the heap may have freed buffers too.
+  return makes_room_outside(size) || has_room(std::max(size, 1ul << 20)) || (outside->purge(), has_clean_hole(size));
 }
 // As "has_room", for the bytes of a typed array.
 INLINE B has_room_for_bytes(u64 size) {
   // The end of a limit still leaves room for the error.
   if (LIKELY(size < 1 << 20) && !(size > 1 << 17 && lean.is_on && lacks_pages_for(1 << 20))) return true;
-  return (goes_outside(size) && makes_room_outside(size)) || has_room(std::max(size, 1ul << 20));
+  return goes_outside(size) ? makes_room_anywhere(size) : has_room(std::max(size, 1ul << 20));
 }

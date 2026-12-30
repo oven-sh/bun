@@ -1,6 +1,6 @@
 // Lowering for code that is compiled without the rest of the program. Whatever lies outside is a Link.
 
-import { isSymbolCall, OF_SYMBOL, SYMBOL_CALL } from "../constants";
+import { isSymbolCall, SYMBOL_CALL } from "../constants";
 import { RUNS_AGAIN } from "../loader";
 import {
   FRAME_KEYS,
@@ -26,6 +26,7 @@ import {
   HIDDEN,
   isFunction,
   needsCell,
+  OF_SYMBOL,
   says,
   symbolOfMethod,
   syncedImport,
@@ -203,6 +204,8 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
+  /** It may send a stream, which can end when its response is collected. */
+  mayUpload: boolean;
   /** It can tell asynchronous contexts apart. */
   hasContexts: boolean;
   /** See ../addresses.ts. */
@@ -337,8 +340,11 @@ export class PartLowering extends OpenLowering {
   word(n: number) {
     return this.emit("word", [], n);
   }
+  override slot(key: string) {
+    return (this.#names.set(this.nextReg, key), super.slot(key));
+  }
   override const(value: unknown): Reg {
-    if (typeof value === "string") this.#names.set(this.nextReg, value);
+    if (typeof value === "string") return super.const(value);
     if (value === globalThis && this.part.sealed) this.#builtins.set(this.nextReg, "globalThis");
     return this.emit("const", [], typeof value === "bigint" ? ofPrelude(value + "n") : (BUILTINS.get(value) ?? value));
   }
@@ -1139,6 +1145,9 @@ export class PartLowering extends OpenLowering {
     const bare = this.runtime("stepped", this.frame);
     const unpack = () => this.valueOfStep(this.helper("iteratorResult", this.runtime("awaited", this.frame)), finish);
     return this.if(this.#isHole(bare), unpack, () => bare);
+  }
+  protected override get mayUpload() {
+    return this.part.mayUpload && !this.part.isSystem;
   }
   protected override get seesDeaths() {
     return this.part.seesDeaths && !this.part.isSystem;

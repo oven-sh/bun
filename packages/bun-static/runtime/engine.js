@@ -8,7 +8,7 @@ function bridge(roots, units, open) {
   let isInPreload = binding.isInPreload();
   /** Static code only hears of their last changes with the request behind them. */
   let tellsOfPreloads = isInPreload;
-  const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect } = binding;
+  const { idOf, handlerOf, newWrapper, wrapperAt, setKnownLength, setPosition, collect } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
   const { Function, Promise, fetch, performance, structuredClone } = globalThis;
@@ -141,8 +141,14 @@ function bridge(roots, units, open) {
    */
   const GLOBALS = "*";
   const isOfGlobals = ([root, ...steps]) =>
-    /^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) &&
+    (/^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) || isAlsoGlobal(root, steps)) &&
     steps.every(([how, key]) => how === "value" && (key === "prototype" || isCapital(key[0])));
+  /**
+   * The paths of these classes start at a module, but a preload has them without that.
+   * MessagePort cannot be among them, since its module wraps "close" when it loads.
+   */
+  const isAlsoGlobal = (root, [[, key] = []]) =>
+    root.startsWith("node:") && ["TextDecoder", "TextEncoder"].includes(key);
   /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
   function nameMarked(mark, root, wanted) {
     const left = unnamed.get(mark);
@@ -310,7 +316,8 @@ function bridge(roots, units, open) {
     if (shared.has(path)) return shared.get(path);
     const [root, ...steps] = parse(path);
     // By now, a global may be the system library's version, which is asking for this one.
-    let o = firstValues.get(globalThis)?.get(root) ?? loaded(root, roots.get(root)());
+    let o = isInPreload && isAlsoGlobal(root, steps) ? globalThis : firstValues.get(globalThis)?.get(root);
+    o ??= loaded(root, roots.get(root)());
     // `process` only inherits from EventEmitter once that has been loaded.
     if (open && root === "process" && steps[0]?.[0] === "prototype" && steps[1]?.[0] === "prototype")
       require("node:events");
@@ -379,10 +386,19 @@ function bridge(roots, units, open) {
   /** The library has no use for the original of this method, so it is replaced in a built-in too. */
   function replaceToJSON(method, given) {
     if (typeof method !== "function") return;
-    const isBack = ownValue(replaceForStatic(method, "toJSON", given), "toJSON") === method;
-    if (isBack) replacements.delete(method);
+    const isBack = replaceLocked(method, "toJSON", given);
     if (method === dateToJSON) DATE_METHODS[0] = isBack ? method : null;
   }
+  /** Returns whether that puts back the original. */
+  function replaceLocked(method, key, given) {
+    const members = replaceForStatic(method, key, given);
+    const isBack = key => ownValue(members, key) === method;
+    // It may have two keys, as "entries" does.
+    if (Reflect.ownKeys(members).every(isBack)) replacements.delete(method);
+    return isBack(key);
+  }
+  /** The tags of locked prototypes whose instances are all the engine's, unless there is the system library. */
+  const LOCKED_INTERFACES = ["Blob", "CookieMap", "Headers", "Request", "Response"];
   const firstPrototypeOf = o =>
     firstPrototypes.getOrInsertComputed(o, () =>
       Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
@@ -424,10 +440,6 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
-      case "instance":
-        for (let n = 4; n < arguments.length; n++)
-          (crossedClasses.add(arguments[n]), atFirstInstance.get(arguments[n])?.());
-        return a;
       case "pinned":
         return (pinBuffer(a, true), a);
       case "pattern":
@@ -438,29 +450,30 @@ function bridge(roots, units, open) {
         if (!Object.is(times.get((o ??= new Date())), a)) times.set(o, setTime.call(o, a));
         return o;
       case "url":
-        if (open && o && times.get(o) !== a && binding.isUntold(o)) return o;
+        if (o && times.get(o) !== a && binding.isUntold(o)) return o;
         if (o && times.get(o) !== a) Reflect.set(URL.prototype, "href", a, binding.followText(o, 0));
         // The last operand of each is the other, or its id. See `url_of_query`.
-        if (open && !o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
+        if (!o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
         times.set((o ??= new URL(a)), a);
-        return open ? followed(o, id, b) : withProperties(followed(o, id, true), [...arguments].slice(4));
+        return open ? followed(o, id, b) : withProperties(followed(o, id, b), [...arguments].slice(6));
       case "query":
-        if (open && c && id > 0) o ??= binding.queryOfCopy(c);
+        if (c && id > 0) o ??= binding.queryOfCopy(c);
         if (o && typeof times.get(o) === "object") return o;
         if (o && times.get(o) !== a) {
-          if (open && binding.isUntold(o)) return o;
+          if (binding.isUntold(o)) return o;
           const { keys, delete: remove, append } = URLSearchParams.prototype;
           const now = stateOf(binding.followText(o, 0), kind);
           const same = a === now || a.startsWith(`${now}&`) ? now.length : 0;
           if (!same) for (const name of new Set(keys.call(o))) remove.call(o, name);
           for (const [name, value] of new URLSearchParams(a.slice(same))) append.call(o, name, value);
         }
-        return (times.set((o ??= new URLSearchParams(a)), a), followed(o, id, b || !open));
+        return (times.set((o ??= new URLSearchParams(a)), a), followed(o, id, b));
     }
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
     // It has settled, and comes back ahead of the job that would tell. The value of a promise may lead back to it.
-    if (kind === "promise" && o && !subscriptions) unsubscribed.push({ promise: o, id: undefined, isEarly: true });
+    if (kind === "promise" && o && !subscriptions)
+      unsubscribed.push({ promise: o, id: undefined, isEarly: true, isPending: false, isLate: false });
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
@@ -476,9 +489,8 @@ function bridge(roots, units, open) {
     if (kind === "twin") return addTwin(memberAt(a, b));
     if (kind === "promise") {
       const { promise } = newResolvers();
-      return (unsubscribed.push({ promise, id, isEarly: false }), promise);
+      return (unsubscribed.push({ promise, id, isEarly: false, isPending: !a, isLate: false }), promise);
     }
-    if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...parse(b)), c && (timers.get(a)._idleStart -= c));
     if (kind === "timer") {
       const timer = timers.get(a) ?? setTimeout(() => {}).close();
       // It has one number in both tiers.
@@ -545,7 +557,7 @@ function bridge(roots, units, open) {
     if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
     return binding.resume();
   }
-  /** The copy of a URL or a query only tells of its changes if the original does, or for the warning of a closed program. */
+  /** The copy of a URL or a query only tells of its changes if the original does. */
   function followed(o, id, tells) {
     return tells && id > 0 ? binding.followText(o, id) : o;
   }
@@ -556,8 +568,6 @@ function bridge(roots, units, open) {
   }
   /** If the program has changed the original too, that may have been later. */
   function update(o, kind) {
-    if (!open && (kind === "url" || kind === "query"))
-      return isQuiet() || warnOfUnseen("a change to the engine's copy of a URL");
     const [now, sent] = [stateOf(o, kind), times.get(o)];
     // The reply may renew the copy.
     if (request(Op.RENEW, o, kind, now, sent) && Object.is(times.get(o), sent)) times.set(o, now);
@@ -594,11 +604,26 @@ function bridge(roots, units, open) {
       const old = before?.get(key);
       if (numberers.has(d.value) || (old && FIELDS.every(name => Object.is(old[name], d[name])))) continue;
       // One from before the first script may be out of date.
-      if (!before && decorations.get(o)?.includes(key) && request(Op.FLAGS, o, key) >= 0) continue;
-      if (!old) decorations.getOrInsert(o, []).push(key);
-      request(Op.DEFINE, o, key, ...Object.entries(d).flat());
+      if (!before && decorationsAsSet(o).has(key) && request(Op.FLAGS, o, key) >= 0) continue;
+      if (!old) decorationsAsSet(o).add(key);
+      defineInOriginal(o, key, d);
     }
     if (now.closure !== undefined && now.closure !== before?.closure) request(Op.FREEZE, o, now.closure);
+  }
+  /** An addon has changed this one. The others may be out of date. */
+  function giveProperty(o, key) {
+    if (!open) return isQuiet() || warnOfUnseen("what an addon does to the properties of a buffer, a date or the like");
+    if (binding.hasOtherCode() && !agreed.has(o)) giveProperties(o);
+    const d = Reflect.getOwnPropertyDescriptor(o, key);
+    if (d) return (agreed.get(o)?.set(key, d), decorationsAsSet(o).add(key), defineInOriginal(o, key, d));
+    (agreed.get(o)?.delete(key), decorationsAsSet(o).delete(key));
+    const flags = request(Op.FLAGS, o, key);
+    if (flags >= 0 && !(flags & 4)) request(Op.DELETE, o, key);
+  }
+  function defineInOriginal(o, key, d) {
+    const isData = Object.hasOwn(d, "value");
+    const [x, y] = [isData ? "value" : "get", isData ? "writable" : "set"];
+    request(Op.DEFINE, o, key, x, d[x], y, d[y], "enumerable", d.enumerable, "configurable", d.configurable);
   }
   /** At the end of a request, static code gets what that has changed in the copies. */
   function reclaim(from, to) {
@@ -657,17 +682,29 @@ function bridge(roots, units, open) {
   const takenReactions = new WeakMap();
   /** How many requests of `follow` are in progress. */
   let subscriptions = 0;
+  /** The pending promises whose request has failed, as on a full stack. Each message tries them again. */
+  const postponed = [];
   function follow() {
     if (unpaired.length) pairAll();
+    while (!subscriptions && postponed.length) unsubscribed.push(postponed.shift());
+    let failure;
     for (let deferred; (deferred = unsubscribed.shift());) {
       subscriptions++;
       try {
-        const state = request(Op.THEN, deferred.promise, deferred, deferred.id);
+        const { promise, id, isLate } = deferred;
+        const state = isLate ? request(Op.THEN, promise, deferred, id, true) : request(Op.THEN, promise, deferred, id);
         if (state) OPERATIONS.settle(deferred, true, state[0], state[1]);
+      } catch (error) {
+        // A late one has nothing to do with this message.
+        if (!deferred.isLate) failure ??= { error };
+        // Only a settled one is looked at again when it next crosses.
+        if (deferred.isPending) ((deferred.isLate = true), postponed.push(deferred));
       } finally {
         subscriptions--;
       }
     }
+    if (failure || postponed.length) binding.followLater();
+    if (failure) throw failure.error;
     if (isDecorating) return;
     try {
       isDecorating = true;
@@ -687,8 +724,13 @@ function bridge(roots, units, open) {
     if (Reflect.getPrototypeOf(buffer) === ArrayBuffer.prototype)
       Reflect.setPrototypeOf(buffer, hiddenBuffers.getOrInsert(buffer, binding.foreignBuffers(prototype)));
   }
-  /** The keys that a copy has been given. */
+  /** The keys that a copy has been given: a list, or a set once the engine has changed them. */
   const decorations = new WeakMap();
+  function decorationsAsSet(o) {
+    let keys = decorations.get(o);
+    if (!keys || Array.isArray(keys)) decorations.set(o, (keys = new Set(keys)));
+    return keys;
+  }
   /** These are the engine's own timers, and keep their members. */
   const timerCopies = new WeakSet();
   /** Gives a copy the prototype and the properties of its static object. */
@@ -710,8 +752,9 @@ function bridge(roots, units, open) {
         flags & 8 ? { get: x, set: y, enumerable, configurable } : { value: x, writable: y, enumerable, configurable },
       );
     }
-    for (let n = 0; known && n < known.length; n++)
-      if (known[n] !== keys[n] && request(Op.FLAGS, o, known[n]) < 0) Reflect.deleteProperty(o, known[n]);
+    let n = 0;
+    if (known)
+      for (const key of known) if (key !== keys[n++] && request(Op.FLAGS, o, key) < 0) Reflect.deleteProperty(o, key);
     if (known || keys.length) decorations.set(o, keys);
     if (mayDiffer) noteProperties(o);
     if (!closing.size || !closing.delete(o)) return;
@@ -1355,9 +1398,29 @@ function bridge(roots, units, open) {
   SPECIAL.add(jsonResponse).add(getBuiltinModule);
   function respondWithJSON(value, options) {
     const text = request(Op.JSON, value);
-    if (text) return new Response(text, jsonResponse(null, options));
     // False means that the program has not looked at the value. Otherwise its toJSON has run already.
-    return jsonResponse(text === false ? value : { toJSON() {} }, options);
+    return text === false ? jsonResponse(value, options) : respondWithText(text, options);
+  }
+  const respondWithText = (text, options) => jsonResponse(text ? binding.rawJSON(text) : { toJSON() {} }, options);
+  /** As `Reader` in host.js. */
+  const BODY_READERS = ["json", "bytes", "arrayBuffer"];
+  /** The inverse of `parse`. Unlike `stringify`, it keeps -0 and the infinities, calls no toJSON, and takes any depth. */
+  function textOfParsed(root) {
+    let text = "";
+    for (const waiting = [{ before: "", x: root }]; waiting.length;) {
+      const { before, x } = waiting.pop();
+      text += before;
+      if (typeof x === "number") text += Object.is(x, -0) ? "-0" : `${x}`.replace("Infinity", "1e999");
+      else if (Object(x) !== x) text += stringify(x) ?? "";
+      else {
+        const [isList, keys] = [Array.isArray(x), listedNames(x)];
+        text += isList ? "[" : "{";
+        waiting.push({ before: isList ? "]" : "}", x: undefined });
+        for (let n = keys.length; n--;)
+          waiting.push({ before: (n ? "," : "") + (isList ? "" : `${stringify(keys[n])}:`), x: x[keys[n]] });
+      }
+    }
+    return text;
   }
   const { __lookupGetter__ } = Object.prototype;
   const isInert = o => !isProxy(o) && !isStatic(o);
@@ -1512,9 +1575,24 @@ function bridge(roots, units, open) {
     followedBuiltins.add(o);
     // The library's classes of streams cross as these. Nothing else would lead to followModule.
     if (root === "node:stream" && staticModules !== undefined) getBuiltinModule(root);
-    if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o);
+    if (o === Object.prototype || (LANGUAGE.test(root) && o !== ofAsyncGenerators())) ofLanguage.add(o);
+    // A preload may have got to it first. Some members of modules are frozen from the start.
+    const isLate = isClosed(o) && (ofLanguage.has(o) || Object.hasOwn(globalThis, nameOfHolder(o).split(".")[0]));
+    if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o, isLate);
   }
   const followedBuiltins = new Set();
+  /** Those of them that static code freezes together with the engine. */
+  const ofLanguage = new Set();
+  /** Where their paths start. That to Function.prototype starts at "isNaN". The system library has its own WeakRef and a few others. */
+  const LANGUAGE =
+    /^(\(.*|isNaN|Object|Function|(\w+\d(Clamped)?)?Array|String|Number|Boolean|Symbol|BigInt|RegExp|Date|(Eval|Range|Reference|Syntax|Type|URI|Aggregate|Suppressed)?Error|(Weak)?(Map|Set)|Promise|Iterator|(Shared)?ArrayBuffer|DataView|Math|JSON|Reflect|Proxy|Atomics)$/;
+  /** The engine's Object.prototype is never extensible. */
+  const isClosed = o => (o === Object.prototype ? Object.isSealed(o) : !Object.isExtensible(o));
+  function followMethod(f) {
+    f = adapted.get(f) ?? f;
+    if (followedBuiltins.has(f) || places.has(f) || twins.includes(f) || !isOwnFunction(f)) return;
+    (ofLanguage.add(f), binding.followObject(f, isClosed(f)));
+  }
   const isCapital = letter => letter >= "A" && letter <= "Z";
   const isClassName = key => (isCapital(key[0]) && key !== key.toUpperCase() && !key.includes("_")) || key === "ECDH";
   /** The members of modules, besides classes, that have members which a program may change. */
@@ -1543,22 +1621,43 @@ function bridge(roots, units, open) {
     if (Object(o) !== o || isProxy(o) || isWrapper(o) || (typeof o === "function" && !isOwnFunction(o))) return;
     // Its prototype stands for the library's.
     if (isInterface) return addPair(o, name, key, root);
-    for (const holder of [o, typeof o === "function" && ownValue(o, "prototype")]) {
-      if (!holder || places.has(holder)) continue;
-      // Other code has changed these before.
-      const changed = Reflect.ownKeys(holder).filter(key => {
-        const d = Reflect.getOwnPropertyDescriptor(holder, key);
-        const f = ownValue(d, "value") ?? ownValue(d, "get");
-        // Sealing alone has every member count as overwritten.
-        if (overwritten.get(holder)?.delete(key) && !Object.isSealed(holder)) return true;
-        return typeof f === "function" && !isOwnFunction(f) && !isStatic(f);
-      });
-      followPlace(holder, name, holder === o ? key : key + ".prototype", root);
-      const own = changed.length && request(Op.OWN_VERSION, process, ...places.get(holder));
-      for (const key of own && own !== holder ? changed : [])
-        tellChange(holder, key, Object.hasOwn(own, key) ? Former.DATA : Former.ABSENT, undefined);
-    }
+    followLate(o, name, key, root);
+    if (typeof o === "function") followLate(ownValue(o, "prototype"), name, key + ".prototype", root);
   }
+  function followLate(holder, ...place) {
+    if (!holder || places.has(holder)) return;
+    // Other code has changed these before.
+    const changed = Reflect.ownKeys(holder).filter(key => {
+      const d = Reflect.getOwnPropertyDescriptor(holder, key);
+      const f = ownValue(d, "value") ?? ownValue(d, "get");
+      // Sealing alone has every member count as overwritten.
+      if (overwritten.get(holder)?.delete(key) && !Object.isSealed(holder)) return true;
+      if (typeof f !== "function" || isOwnFunction(f) || isStatic(f)) return false;
+      return !/^(async|class) [^{]*\{ \[native code\] \}$/.test(textOfFunction(f));
+    });
+    followPlace(holder, ...place);
+    const own = changed.length && request(Op.OWN_VERSION, process, ...place);
+    for (const key of own && own !== holder ? changed : [])
+      tellChange(holder, key, Object.hasOwn(own, key) ? Former.DATA : Former.ABSENT, undefined);
+  }
+  /** The engine's node:fs/promises once other code has it, and whether the system library has loaded its own. */
+  let filePromises, hasFileHandles;
+  /**
+   * For a class of UNEXPORTED in open/system.js. Its place has no name, and only leads to warnings.
+   * No member is passed on, since each tier may run its own copy of a patch.
+   */
+  function followUnexported(name) {
+    if (name === "FileHandle" && ((hasFileHandles = true), !filePromises)) return;
+    followLate(binding.unexportedPrototype(name, filePromises), "", name + ".prototype", undefined);
+  }
+  function warnOfUnexported(o, key, former) {
+    if (former === Former.ABSENT && !(key in Object(Reflect.getPrototypeOf(o))))
+      entryOf(additions, o, new Set()).add(key);
+    const name = `${places.get(o)[1]}.${String(key)}`;
+    if (!additions.get(o)?.has(key) && (!isQuiet() || remedyFor(name))) warnOnce(textOfReplaced(name));
+  }
+  const textOfReplaced = name =>
+    `${name} was replaced by code outside of this executable, and its own code goes on using the original${remedyFor(name)}`;
   /** It saves static code two requests for each of them. */
   function listOfMembers(id) {
     const [o] = pairs[id];
@@ -1576,9 +1675,11 @@ function bridge(roots, units, open) {
   const isMirrored = (path, key) =>
     MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));
   const isQuiet = () => ownValue(env, "NODE_NO_WARNINGS") === "1" || ownValue(process, "noProcessWarnings");
-  /** Without the system library, there is only one copy of the network's modules. */
+  /** Without the system library, there is only one copy of the network's modules. With inference, a preload would still be missed. */
   const remedyFor = owner =>
-    /^node:(net|tls|https?|_http_agent)\b/.test(owner) ? '. Build with "--without system" to make it apply' : "";
+    /^(node:(net|tls|https?|_http_agent)|Listener|(TCP|UDP|ServerWeb)Socket)\b/.test(owner)
+      ? '. Build with "--without system,inference" to make it apply'
+      : "";
   function warnOfMissed(key, owner) {
     // Warnings are mostly turned off for the sake of deprecations, and a missed hook of the network may be a check of access.
     if (isQuiet() && (!remedyFor(owner) || /STATUS_CODES|METHODS/.test(owner + String(key)))) return;
@@ -1651,6 +1752,7 @@ function bridge(roots, units, open) {
     const held = d?.[field];
     const [own, isInherited] = unpatched.get(held) ?? [held, holder !== o];
     const value = given && ownValue(given, "value");
+    if (!name && (typeof own !== "function" || additions.get(o)?.has(key))) return;
     if (!d || additions.get(o)?.has(key)) {
       // Such a function takes the library's instances only.
       const isLacked = !!given && kind !== Member.CHANGED && path.endsWith(".prototype");
@@ -1693,6 +1795,7 @@ function bridge(roots, units, open) {
       /^(_|(open|write|assignSocket|addRequest|createConnection|createSocket)$)/.test(String(key))
     )
       return missChange(o, key, given, owner, IMPLICIT_SIGNS);
+    if (!name && isInherited) return missChange(o, key, given, owner, IMPLICIT_SIGNS);
     if (path === "Assert.prototype") return missChange(o, key, given, owner);
     // These are compared by identity.
     if (typeof own !== "function" || isClassName(String(key)) || key === "constructor")
@@ -1893,6 +1996,7 @@ function bridge(roots, units, open) {
     }
     follow(module, "");
     if (name === "node:vm") expectScripts();
+    if (name === "node:fs/promises" && ((filePromises ??= module), hasFileHandles)) followUnexported("FileHandle");
     if (name === "node:os") for (const key of ["signals", "errno"]) follow(module.constants?.[key], "constants." + key);
     if (name === "node:util")
       for (const key of ["defaultOptions", "styles", "colors"]) follow(module.inspect?.[key], "inspect." + key);
@@ -1959,10 +2063,6 @@ function bridge(roots, units, open) {
   /** The seal only refuses a change silently if evaluated text has been given the built-in. */
   function expectModuleText(text) {
     ((textChangesBuiltin = true), expectChanges(text));
-    // AOT has locked the engine's already, so only the text tells of this. It has to be a statement at the top of the file.
-    const freezes =
-      text.includes("ze(Object.prototype)") && /^( {2})?Object\.freeze\(Object\.prototype\);$/m.test(text);
-    if (open && freezes) warnOfFreezing(Object.prototype);
   }
   let [hasVM, expectsScripts] = [false, false];
   const expectScripts = () => void (expectsScripts ||= (request(Op.SHARE, process, true), true));
@@ -1977,6 +2077,8 @@ function bridge(roots, units, open) {
     if (!open) return;
     searchMissed(text);
     if (text) network.noteText(text);
+    // That changes nothing in the engine, so only the text tells of it.
+    if (text?.includes("preventExtensions(Object.prototype)")) warnOfFreezing(Object.prototype);
     if (text?.includes("STATUS_CODES") || text?.includes("METHODS")) binding.expectElements();
   }
   /** By path, those that system/process.js calls. The engine's code may replace them with functions that call that file's. */
@@ -1997,6 +2099,7 @@ function bridge(roots, units, open) {
     binding.shareTimers();
     binding.followObject(globalThis);
     shared.forEach(followBuiltin);
+    followIterators();
     for (const o of [...twins, ...mirrors.keys()]) binding.followObject(o);
     for (const key of ["features", "hrtime", "memoryUsage", "release", "versions"])
       followPlace(firstAt(process, key), "node:process", key, process);
@@ -2127,16 +2230,15 @@ function bridge(roots, units, open) {
     if (o === env) return typeof key === "string" && request(Op.CHANGED_VARIABLE, key, ownValue(env, key));
     if (overwritten && old === INHERITED && (key === "" || key === "__proto__")) return passState(o, key);
     if (!overwritten || mirrors.get(o)?.(key)) return;
+    if (how & Change.IS_LOCKED) return passRestriction(o, key);
     if (typeof key === "symbol") pollSettings();
     if (o === globalThis && !dropForwarders(o, key, old)) return;
     let d = Reflect.getOwnPropertyDescriptor(o, key);
     const isKept =
       former && d?.configurable === false && Object.is(former === Former.LAZY ? null : old, d.get ?? d.value);
     // Otherwise it would be taken for a replacement, which these do not take.
-    const isFixed = () =>
-      o === globalThis ||
-      needsRealReceiver(o, key) ||
-      (places.get(o)?.[1].endsWith(".prototype") && !twins.includes(o));
+    if (isKept && ofLanguage.has(o) && Object.isSealed(o)) return passRestriction(o, key);
+    const isFixed = () => o === globalThis || (places.get(o)?.[1].endsWith(".prototype") && !twins.includes(o));
     if (isKept && isFixed() && Object.isSealed(o)) return passState(o, "");
     if (old === INHERITED) {
       if (!hasNativeValue(o, key) || nativeValues[key] === o[key]) return;
@@ -2148,6 +2250,7 @@ function bridge(roots, units, open) {
       if (former !== Former.ABSENT || !isAlias(o, key, d?.value)) return;
       how |= Change.IS_ALIAS;
     }
+    if (places.get(o)?.[0] === "") return warnOfUnexported(o, key, former);
     const earlier = entryOf(overwritten, o, new Map());
     const first = earlier.get(key);
     if (former === Former.DATA && isOwnFunction(old)) entryOf(entryOf(firstValues, o, new Map()), key, old);
@@ -2192,7 +2295,7 @@ function bridge(roots, units, open) {
       ((first ?? former) !== Former.ABSENT || inheritsOwnMethod(o, key))
     ) {
       const name = [place[0], place[1], String(key)].join(".");
-      const text = `${name} was replaced by code outside of this executable, and its own code goes on using the original${remedyFor(name)}`;
+      const text = textOfReplaced(name);
       if (first === undefined) isQuiet() && remedyFor(name) ? warnOnce(text) : process.emitWarning(text);
       return void entryOf(earlier, key, former);
     }
@@ -2212,19 +2315,41 @@ function bridge(roots, units, open) {
       (timerReplacements.add(d.value), SPECIAL.add(d.value));
     if (holder !== o && first === undefined) unlessThrown(Op.ACCEPT, process, place[0].split("/")[0], key);
   }
+  /** Even if warnings are off, which they mostly are for the sake of deprecations. */
   function warnOfFreezing(o) {
-    if (!isQuiet() && !(o && unlessThrown(Op.FREEZE_BUILTIN, o)))
+    if (!(o && unlessThrown(Op.FREEZE_BUILTIN, o)))
       warnOnce("statically compiled code does not see that other code has frozen or sealed a built-in");
   }
-  /** An object has got another prototype, or without a key, can no longer be extended. */
+  /** A member has kept its value, and has become read-only or permanent. */
+  function passRestriction(o, key) {
+    // The object's own state is told next.
+    const d = ofLanguage.has(o) && !Object.isFrozen(o) && Reflect.getOwnPropertyDescriptor(o, key);
+    if (d) request(Op.FREEZE_BUILTIN, o, !d.configurable, d.writable === false, key);
+  }
+  /** Static code has one of its own, which is not the one that this stands for. See replaceGenerators. */
+  const ofAsyncGenerators = () => Reflect.getPrototypeOf(async function* () {}).prototype;
+  /** No path leads to their prototypes, so freezing one only leads to a warning. */
+  function followIterators() {
+    const samples = [[], "", new Map(), new Set(), "".matchAll(/a/g), [].keys().take(0)].map(o => o[Symbol.iterator]());
+    samples.push(async function* () {}.prototype, ofAsyncGenerators());
+    for (const o of samples.map(Reflect.getPrototypeOf))
+      (followedBuiltins.add(o), binding.followObject(o, isClosed(o)));
+  }
+  function passClosing(o) {
+    if (!isClosed(o)) return;
+    request(Op.FREEZE_BUILTIN, o, Object.isSealed(o), Object.isFrozen(o));
+    // Nothing would tell if the same had been done to Object.prototype.
+    if (Object.hasOwn(o, "constructor") && !Object.isSealed(o) && !isClosed(Object.prototype))
+      warnOfFreezing(Object.prototype);
+  }
+  /** An object has got another prototype, or without a key, can no longer be extended or has been sealed or frozen. */
   function passState(o, key) {
+    if (!key && ofLanguage.has(o)) return passClosing(o);
     // Asking for the library's version would make that.
     if (!key && places.has(o) && !twins.includes(o) && !followedBuiltins.has(o)) return warnOfFreezing();
     const own = places.has(o) && !twins.includes(o) && unlessThrown(Op.OWN_VERSION, process, ...places.get(o));
     const holder = own || ((followedBuiltins.has(o) || twins.includes(o)) && o);
     if (!holder) return;
-    if (!key && (o === Math || o === JSON || o === Reflect))
-      return void request(Op.FREEZE_BUILTIN, holder, Object.isSealed(o), Object.isFrozen(o));
     // The system library sets up its modules and their subclasses later than Bun does, and would fail to.
     if (!key) return warnOfFreezing(holder);
     // Bun links the prototypes of `process` and of its streams late.
@@ -2446,7 +2571,7 @@ function bridge(roots, units, open) {
     "an odd delay": delay => void setTimeout(() => {}, delay).close(),
     "this exit code": code => ((process.exitCode = code), process.exitCode),
     "listing the properties of a built-in": path => ["", ...Object.getOwnPropertyNames(builtin(path))].join("\n"),
-    same: (id, path) => hostAt(id) === builtin(path),
+    same: (o, path) => o === builtin(path),
   };
   /** Those that run the static ones with the same ids. */
   const [timers, rejections] = [new Map(), new Map()];
@@ -2548,6 +2673,8 @@ function bridge(roots, units, open) {
   }
   const { group, groupEnd } = console;
   let consoleIndent = 0;
+  /** From then on, bridge.h constructs these itself, unless the arguments need more. See "only_constructs". */
+  const USUAL_CLASSES = new WeakSet();
   const OPERATIONS = {
     call(f, self, ...args) {
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
@@ -2592,6 +2719,11 @@ function bridge(roots, units, open) {
       for (const [id, { _destroyed }] of timers) if (_destroyed) request(Op.TIMER, id, true);
       timerLimit = 2 * timers.size + 64;
     },
+    moveTimer(id, delay, repeats, isHeld, age) {
+      OPERATIONS.startTimer(id, delay, repeats, isHeld);
+      if (age) timers.get(id)._idleStart -= age;
+    },
+    noteInstance: path => (crossedClasses.add(path), atFirstInstance.get(path)?.()),
     // Without a computed read of Intl itself, AOT would lock its classes.
     format: (name, setup) => new (firstValues.get(Intl)?.get(name) ?? Intl[name])(...fromSetup(setup)),
     claimWarning(code) {
@@ -2635,6 +2767,7 @@ function bridge(roots, units, open) {
       if (F === Script && typeof args[0] === "string") scriptTexts.set(made, args[0]);
       if (F === SourceTextModule && made.context === undefined) expectChanges(args[0]);
       if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
+      if (!EVALUATORS.has(F)) USUAL_CLASSES.add(F);
       return made;
     },
     /** See host.js. The copies have no prototypes, so no code can come by them. */
@@ -2652,6 +2785,20 @@ function bridge(roots, units, open) {
       }
       const first = next();
       return at < items.length ? OPERATIONS.new(F, first, next()) : OPERATIONS.new(F, first);
+    },
+    respondWithText,
+    /** Checks what src/bodies.ts expects. Returns nothing if the bytes do not tell what that reader gives. */
+    bytesOfRequest(o, reader) {
+      const name = BODY_READERS[reader];
+      if (o?.[name] !== Request.prototype[name])
+        fail("replacing a method of a request that the build took for a server's");
+      if (binding.hasPlainBody(o)) return Reflect.apply(Request.prototype.bytes, o, []);
+    },
+    readRequest: (o, reader) => Reflect.apply(Request.prototype[BODY_READERS[reader]], o, []),
+    /** A text or new bytes that give the same result. */
+    sourceOfResult(promise, reader) {
+      const result = binding.resultOf(promise);
+      return BODY_READERS[reader] === "json" ? textOfParsed(result) : new Uint8Array(result.slice(0));
     },
     /** The operands have got their wrappers. */
     wrap() {},
@@ -3520,6 +3667,7 @@ function bridge(roots, units, open) {
       takeMember: withoutSearch(takeMember),
       listOfMembers,
       followVersion: withoutSearch(followVersion),
+      followUnexported: withoutSearch(followUnexported),
       isInPair: withoutSearch((id, key) => key in pairs[id][0]),
       hasInPair(id, key, value) {
         const [o, , path] = pairs[id];
@@ -3528,6 +3676,7 @@ function bridge(roots, units, open) {
         return [o[key]].includes(value);
       },
       missPrototype: id => warnOfMissed("__proto__", nameOfPair(id)),
+      followMethod,
       warnOfSealed: key => void (textChangesBuiltin && warnOfChange(key)),
       contextSteps: made => contextSteps.get(made.context),
       followContext: (context, f) => void (contextSteps ?? recordContexts(), contextFollowers.set(context, f)),
@@ -3634,6 +3783,31 @@ function bridge(roots, units, open) {
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
+      copySecureContext: binding.copySecureContext,
+      /** A tls.SecureContext whose own members are those of a static one. `ask` calls a function of Reflect on that. */
+      shareSecureContext(prototype, ask, ...members) {
+        // Printing goes by this, and not through the traps.
+        const copy = { __proto__: prototype };
+        for (let n = 0; n < members.length; n += 2) copy[members[n]] = members[n + 1];
+        function update(key) {
+          const d = ask("getOwnPropertyDescriptor", key);
+          d ? Reflect.defineProperty(copy, key, { __proto__: null, ...d }) : Reflect.deleteProperty(copy, key);
+        }
+        const updateAll = () => [...Reflect.ownKeys(copy), ...ask("ownKeys")].forEach(key => update(key));
+        const handler = {
+          __proto__: null,
+          // Each connection reads this one several times.
+          get: (_, key, self) =>
+            key === "context" ? ask("get", key, self) : (update(key), Reflect.get(copy, key, self)),
+          ownKeys: () => (updateAll(), Reflect.ownKeys(copy)),
+          preventExtensions: () => (ask("preventExtensions"), updateAll(), Reflect.preventExtensions(copy)),
+        };
+        for (const name of ["set", "has", "getOwnPropertyDescriptor"])
+          handler[name] = (...args) => (update(args[1]), Reflect[name](...args));
+        for (const name of ["defineProperty", "deleteProperty"])
+          handler[name] = (_, key, d) => ask(name, key, d) && (update(key), true);
+        return new Proxy(copy, handler);
+      },
       addLoader: (_, extension, load) => void (getBuiltinModule("module")._extensions[extension] = load),
       moduleCache: () => getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,
@@ -3651,6 +3825,8 @@ function bridge(roots, units, open) {
       },
       /** Returns whether it is a Blob of a file on a disk. */
       amend: (o, ...list) => binding.amend(o, list) === true,
+      /** Its clones do not wait for each other to be cancelled. "amend" does that too. */
+      markAsBody: stream => binding.markAsBody(stream),
       pin: pinBuffer,
       /** For an object that only the library has. */
       newReadable(highWaterMark, size, run, isOpen, type, autoAllocateChunkSize) {
@@ -3817,7 +3993,11 @@ function bridge(roots, units, open) {
         return (Reflect.set(o, key, orDefaultHook(o, key, value)), forgetChange(o, key), true);
       },
       change(o, key, given, old, isOfInterface) {
+        const method =
+          !isOfInterface && LOCKED_INTERFACES.includes(ownValue(o, Symbol.toStringTag)) && ownValue(o, key);
         withoutSearch(isOfInterface ? OPERATIONS.changeInterface : OPERATIONS.changeMember)(o, key, given, old);
+        if (typeof method === "function" && key !== "constructor" && ownValue(o, key) === method)
+          replaceLocked(method, key, given);
       },
       changeMember(o, key, given, old, isOfLibrary) {
         if (key === "constructor") changeConstructor(o, given);
@@ -4083,8 +4263,7 @@ function bridge(roots, units, open) {
   const runTick = () => void (request(Op.TICK, binding.isLastTick()) && binding.finishJobs());
   let checksRejections = false;
   const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
-  function owe(jobs, ticks, hasRejections) {
-    while (jobs--) enqueue(runJob);
+  function owe(ticks, hasRejections) {
     while (ticks--) (nextTick(runTick), hasTicked && binding.markTick());
     // A tick that a microtask asks for comes after all other microtasks.
     if (hasRejections && !checksRejections && (checksRejections = true)) enqueue(() => nextTick(reportRejections));
@@ -4098,7 +4277,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, giveProperty, OPERATIONS, USUAL_CLASSES, runJob, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

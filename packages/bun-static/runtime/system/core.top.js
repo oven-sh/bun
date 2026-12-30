@@ -46,6 +46,7 @@ function $provided(key) {
 var $firstEnv;
 $prelude.hooks.fallbacks = $loadFallbacks;
 $prelude.hooks.supply = $supplierOf;
+$prelude.hooks.hashesOfNames = () => $data.hashesOfNames;
 $prelude.hooks.takeMirrored = $takeMirrored;
 $prelude.hooks.closeAbandoned = isRareCall => require("./descriptors").closeAbandoned(isRareCall);
 $prelude.hooks.lookAtDescriptors = () => require("./descriptors").untilSearch();

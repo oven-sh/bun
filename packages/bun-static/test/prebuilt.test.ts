@@ -40,7 +40,9 @@ async function left(directory: string) {
   const text = await Bun.file(join(`${directory}`, "kept/left.txt")).text();
   return Object.fromEntries(text.matchAll(/^(\S+) (.*)/gm).map(match => match.slice(1)));
 }
-const SEALED = ["--sealed", "--without", "linker"];
+const WARY = ["--sealed", "--without", "linker"];
+/** Otherwise a store that the build fails to find would hardly show. */
+const SEALED = [...WARY, "--with", "encapsulation"];
 const CARELESS = ["--sealed", "--without", "linker,caution"];
 /** Its "load" makes a change that a careless build does not find. */
 const SETTINGS = `
@@ -49,6 +51,24 @@ const SETTINGS = `
 
 // An executable that is not at a fixed address keeps nothing from the build.
 describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
+  test("objects with room to spare give the same executable twice", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import("./rules.js").then(({ rules }) => console.log(JSON.stringify(rules)));`,
+      "helper.cjs": "exports.same = x => x;",
+      "rules.js": `import { same } from "./helper.cjs";
+        const ref = "ref", argv = "argv", get = "get", result = "result";
+        const first = { [ref]: result }, second = { fn: get, [argv]: [{ [ref]: get }, "a"] }, third = { fn: get, [argv]: [first, "b"] };
+        export const rules = same([first, second, third, { fn: get, [argv]: [{ [ref]: result }, "c"] }]);`,
+    });
+    async function hashWith(flag: string) {
+      await build(directory, "--sealed", "--without", "inference,linker", flag, `${directory}/profile`);
+      await agrees(directory);
+      return Bun.hash(await Bun.file(`${directory}/main`).bytes());
+    }
+    await hashWith("--record");
+    expect(await hashWith("--profile")).toBe(await hashWith("--profile"));
+  });
+
   test("namespaces, and what follows a dead zone in a large program", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `if (process.env.COLOR) console.log("color"); import("./user.js").then(user => console.log(user.show()));`,
@@ -63,6 +83,136 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     await build(directory, ...CARELESS);
     await agrees(directory);
     expect(Object.keys(await left(directory)).filter(name => name !== "<statement>")).toEqual([]);
+  });
+  describe.each([
+    ["an instance", "new (class { color; read() { return this.color; } })()", "owner"],
+    ["a class", "class { static color; static read() { return this.color; } }", "owner"],
+    ["an object with methods", "{ color: undefined, read() { return this.color; }, other() {} }", "owner"],
+    [
+      "a field",
+      "new (class { #all = {}; open() { return [this.#all]; } read() { return this.#all.color; } })()",
+      "owner.open()[0]",
+    ],
+    ["a closure", "(all => ({ open: () => [all], read: () => all.color }))({})", "owner.open()[0]"],
+    ["an object with nothing but methods", "{ read() { return this.color; } }", "owner"],
+    ["a prototype", "class C { static read() { return new C().color; } }", "owner.prototype"],
+    [
+      "data that a method hands out",
+      "{ a: 1, all: {}, open() { return [this.all]; }, read() { return this.all.color; } }",
+      "owner.open()[0]",
+    ],
+  ])("%s that is changed by another name", (name, owner, target) => {
+    const files = {
+      "main.js": `import { owner } from "./owner.js";
+        class Loader { constructor(target) { this.target = target; } load() { this.target.color = process.env.COLOR; } }
+        function start() { new Loader(${target}).load(); }
+        start();
+        import("./user.js").then(user => console.log(user.show()));`,
+      "owner.js": `export const owner = ${owner}; export const sizes = new Map([[1, 2]]);`,
+      "user.js": `import { owner, sizes } from "./owner.js";
+        const color = owner.read(), size = sizes.has(1);
+        export const show = () => [color, size].join();`,
+    };
+    test("is read at run time", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      expect(await build(directory, ...WARY)).not.toContain("may be wrong");
+      await agrees(directory);
+      expect(await left(directory)).not.toHaveProperty("size");
+    });
+    if (!/instance|field|prototype/.test(name)) return;
+    test("is read at run time with a profile whose run has not changed it", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      const profile = join(`${directory}`, "profile");
+      await build(directory, ...WARY, "--record", profile);
+      expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+      const warnings = await build(directory, ...WARY, "--profile", profile);
+      await agrees(directory);
+      expect(warnings).toBe("");
+      expect(await left(directory)).not.toHaveProperty("size");
+    });
+    if (name !== "an instance") return;
+    test("is found by verifying, but only with encapsulation", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      await build(directory, ...SEALED, "--verify-prebuilt");
+      expect(await run([join(`${directory}`, "main")], { COLOR: "red" })).toMatchObject({
+        stderr: "fatal: color had another value during the build\n",
+        exitCode: 70,
+      });
+      await build(directory, ...WARY, "--verify-prebuilt");
+      await agrees(directory);
+    });
+    test.each([
+      ["with", SEALED, WARY],
+      ["without", WARY, SEALED],
+    ])("has a profile that knows that it was recorded %s encapsulation", async (setting, same, other) => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      const [profile, saved] = [`${directory}/profile`, `${directory}/saved`];
+      await build(directory, ...same, "--record", profile);
+      expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+      const mismatch = `warning: the profile was recorded ${setting} encapsulation`;
+      expect(await build(directory, ...other, "--profile", profile, "--save-profile", saved)).toContain(mismatch);
+      expect(await build(directory, ...other, "--profile", saved)).toContain(mismatch);
+      expect(await build(directory, ...same, "--profile", saved)).toMatch(
+        same === WARY ? /^$/ : /^.*color uses owner.*record the profile again.*\n$/,
+      );
+    });
+    test("has a profile of a build that evaluates nothing, or one that does not say", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      const profile = join(`${directory}`, "profile");
+      await build(directory, "--sealed", "--without", "linker,snapshot", "--record", profile);
+      expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+      expect(await build(directory, ...WARY, "--profile", profile)).toBe("");
+      await Bun.file(profile + ".encapsulation").delete();
+      expect(await build(directory, ...WARY, "--profile", profile)).toContain(
+        "may have been recorded with encapsulation",
+      );
+      await agrees(directory);
+    });
+  });
+  test("a function, and data from a namespace or a built-in method, that are changed by another name", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import { app, names, pattern, ready, rows } from "./owner.js";
+        const plugins = [target => { target.color = process.env.COLOR; }];
+        const extend = target => plugins.forEach(plugin => plugin(target));
+        async function start() {
+          extend(app), extend((await import("./config.js")).config), await ready.then(extend);
+          names.forEach((name, at, all) => { all[at] += process.env.COLOR; });
+          extend(rows.sort()[0]), extend(pattern);
+        }
+        start().then(() => import("./user.js")).then(user => console.log(user.show()));`,
+      "owner.js": `export function app() {}
+        export const theme = {}, ready = Promise.resolve(theme), limits = { sizes: [1] };
+        export const names = ["a"], first = {}, rows = [first], pattern = /a/;`,
+      "config.js": "export const config = {};",
+      "user.js": `import { basename } from "node:path";
+        import { app, first, limits, names, pattern, theme } from "./owner.js"; import { config } from "./config.js";
+        const a = app.color, b = config.color, c = theme.color, d = names.join(), e = first.color, f = pattern.color;
+        const sizes = limits.sizes.join(), name = basename("a/b");
+        export const show = () => [a, b, c, d, e, f, sizes, name].join();`,
+    });
+    await build(directory, ...WARY);
+    await agrees(directory);
+    expect(await left(directory)).not.toContainAnyKeys(["sizes", "name"]);
+    expect(await build(directory, ...SEALED)).toContain("may be wrong");
+    expect(await Bun.file(join(`${directory}`, "kept/risks.txt")).text()).toMatch(
+      /^uses app.*\n  a\nuses config.*\n  b\nuses theme.*\n  c$/m,
+    );
+  });
+  test("risks are listed by the object, and the most used one comes first", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import("./user.js").then(user => console.log(user.show()));`,
+      "owner.js": `export const rare = { n: 1, read() { return this.n; } }, common = { n: 2, read() { return this.n; } };`,
+      "user.js": `import { common, rare } from "./owner.js";
+        const a = rare.read(), b = common.read(), c = common.read();
+        export const show = () => [a, b, c].join();`,
+    });
+    const warning = await build(directory, ...SEALED);
+    expect(warning).toContain("in 3 places, as where b uses common");
+    expect(warning).not.toContain("profile");
+    const why = "which a method or a callback may change";
+    expect(await Bun.file(join(`${directory}`, "kept/risks.txt")).text()).toBe(
+      `uses common, ${why} (2 places):\n  b\n  c\nuses rare, ${why} (1 place):\n  a\n`,
+    );
   });
   test("a direct eval in another file leaves no namespace", async () => {
     using directory = tempDir("bun-static-prebuilt", {
@@ -127,9 +277,9 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         syncBuiltinESMExports();
         console.log(count());`,
     });
-    await build(directory, ...SEALED, "--record", `${directory}/profile`);
+    await build(directory, ...WARY, "--record", `${directory}/profile`);
     await agrees(directory);
-    await build(directory, ...SEALED, "--profile", `${directory}/profile`);
+    await build(directory, ...WARY, "--profile", `${directory}/profile`);
     await agrees(directory);
   });
 
@@ -326,7 +476,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         const ports = [], append = (to, x) => to.push(x);
         export const count = append(ports, b.port), all = [...ports], { own } = { own: o.own };`,
     });
-    await build(directory, ...SEALED, "--with", "records");
+    await build(directory, ...WARY, "--with", "encapsulation,records");
     await agrees(directory);
     // A store through one field of a record counts for all of them.
     await build(directory, ...SEALED);
@@ -354,7 +504,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
       ...Object.fromEntries(files),
       "main.js": `(async () => { ${steps.join("\n")} })();`,
     });
-    for (const flags of [SEALED, [...SEALED, "--with", "records"]]) {
+    for (const flags of [SEALED, [...WARY, "--with", "encapsulation,records"]]) {
       await build(directory, ...flags);
       await agrees(directory);
     }
@@ -849,7 +999,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         show();`,
     });
     const profile = ["--profile", `${directory}/profile`];
-    await build(directory, ...SEALED, "--record", profile[1]);
+    await build(directory, ...WARY, "--record", profile[1]);
     await run([join(`${directory}`, "main")]);
     for (const flags of [[], profile, [...profile, "--verify-prebuilt"]]) {
       await build(directory, ...SEALED, ...flags);
@@ -889,11 +1039,11 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         console.log(before, show(), kept.length);`,
     });
     for (const flag of ["--record", "--profile"]) {
-      await build(directory, ...SEALED, flag, `${directory}/profile`);
+      await build(directory, ...WARY, flag, `${directory}/profile`);
       await agrees(directory);
     }
     expect(Object.keys(await left(directory))).not.toContain("kept");
-    await build(directory, ...SEALED, "--verify-prebuilt");
+    await build(directory, ...WARY, "--verify-prebuilt");
     expect(await run([join(`${directory}`, "main")])).toEqual({
       stdout: "",
       stderr: "fatal: names had another value during the build\n",
@@ -911,9 +1061,9 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         isReady = true;
         setUp();`,
     });
-    await build(directory, ...SEALED, "--record", `${directory}/profile`);
+    await build(directory, ...WARY, "--record", `${directory}/profile`);
     await run([join(`${directory}`, "main")]);
-    await build(directory, ...SEALED, "--profile", `${directory}/profile`);
+    await build(directory, ...WARY, "--profile", `${directory}/profile`);
     await agrees(directory);
   });
 });

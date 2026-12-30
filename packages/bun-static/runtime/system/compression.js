@@ -3,6 +3,7 @@
 const [INFLATE, GZIP, GUNZIP, DEFLATE_RAW, INFLATE_RAW, BROTLI_DECODE, ZSTD_ENCODE, ZSTD_DECODE] = [
   2, 3, 4, 5, 6, 8, 10, 11,
 ];
+const ZSTD_END = 2;
 const ENOMEM = -12;
 const NOTHING = Buffer.alloc(0);
 const zlibParameters = (level = -1, memLevel = 8, strategy = 0) => new Int32Array([15, level, memLevel, strategy]);
@@ -73,6 +74,67 @@ class Decompressor {
   }
 }
 
+// Bun does a short job before the call returns, so the program may change the input then. The answer is in its next batch of tasks.
+// A somewhat longer one is not worth a thread here either, but a burst of those must not hold up the loop.
+
+/** As QUICK_OUTPUT_LEN. */
+const SHORT_OUTPUT = 32768;
+/** In milliseconds: how long the longer ones may take until the next tasks run, and how long they have. */
+const SPARE_TIME = 20;
+let timeTaken = 0;
+const forgetTime = () => void (timeTaken = 0);
+const isShortResult = result => typeof result === "object" && result[0].length <= SHORT_OUTPUT;
+/** Without a result, it is for a thread. */
+function convertNow(id, input, most, isShort) {
+  if (timeTaken > SPARE_TIME) return isShort && $sys.codecWhole(id, input, Math.min(most, SHORT_OUTPUT), true);
+  const start = $prelude.clock(1);
+  const result = $sys.codecWhole(id, input, most, true);
+  if (isShort && isShortResult(result)) return result;
+  if (!timeTaken) $prelude.soon(forgetTime);
+  timeTaken += $prelude.clock(1) - start;
+  return result;
+}
+/** While the engine leads, each mail costs a switch. So the rest of a burst shares one of its tasks. */
+let [mailed, posted] = [0, 0];
+function answerSoon(answer, result, isShort) {
+  if (!isShort) $prelude.soon(answer, result);
+  else if (posted || (mailed && $prelude.engineLeads())) ($prelude.post(() => (posted--, answer(result))), posted++);
+  else (require("./mail").post(() => (mailed--, answer(result))), mailed++);
+}
+
+// Threads convert short inputs faster than the loop copies the results, which Bun need not do. So all those of a burst would pile up.
+
+const MOST_EXPANDING = 32;
+/** In bytes per millisecond. More jobs than that keep up this rate, for a loop that is busy with something else. */
+const LEAST_RATE = 1e6;
+/** Behind a result of up to this size, the next job is likely not worth a thread. */
+const QUICK_OUTPUT = 2 ** 18;
+const waitingJobs = [];
+let [expanding, nextIsDue] = [0, 0];
+function startWaitingJobs(size) {
+  const now = $prelude.clock(1);
+  const interval = Math.max(size, SHORT_OUTPUT) / LEAST_RATE;
+  while (waitingJobs.length && (expanding < MOST_EXPANDING || nextIsDue < now))
+    ((nextIsDue = Math.min(nextIsDue + interval, now + 100)), waitingJobs.shift()(size <= QUICK_OUTPUT));
+}
+/** The answer may come in any context. */
+function convertLater(answer, isPaced, id, input, most) {
+  const { inThread } = require("./loop");
+  if (!isPaced) return inThread(answer, $sys.codecWhole, id, input, most, true);
+  const finish = result => {
+    expanding--;
+    if (waitingJobs.length) startWaitingJobs(typeof result === "object" ? result[0].length : input.length);
+    answer(result);
+  };
+  const start = mayBeQuick => {
+    const result = mayBeQuick && convertNow(id, input, Math.min(most, QUICK_OUTPUT), false);
+    result ? $prelude.soon(finish, result) : inThread(finish, $sys.codecWhole, id, input, most, true);
+    expanding++;
+  };
+  if (expanding < MOST_EXPANDING) start(false);
+  else if (waitingJobs.push(start) === 1) nextIsDue = $prelude.clock(1);
+}
+
 // The engine gets unusual options and bad data.
 
 const isBetween = (x, least, most) => x === undefined || (Number.isInteger(x) && x >= least && x <= most);
@@ -100,6 +162,28 @@ function withLibdeflate(mode, input, options) {
   if (isBetween(level, 0, 12) && (memLevel ?? strategy) === undefined)
     return $sys.codecOneShot(mode === GZIP, input, level);
 }
+/** Bun does not trust a greater claim of a frame. */
+const MOST_CLAIMED = 2 ** 24;
+/** Of frames that do not say. Infinite for bad data, and beyond that size. */
+function countOutput(input) {
+  const [size, id] = [(scratch ??= Buffer.allocUnsafe(32768)).length, openDecoder(ZSTD_DECODE)];
+  let [left, total] = [[0, input.length], 0];
+  while (left?.[0] === 0 && total <= MOST_CLAIMED)
+    ((left = $sys.codecStep(id, ZSTD_END, input, input.length - left[1], left[1], scratch, 0, size)), (total += size));
+  $sys.codecClose(id);
+  if (left?.at(2) === "ZSTD_error_memory_allocation") throw new RangeError("Out of memory");
+  return left?.length === 2 && left[0] ? total - left[0] : Infinity;
+}
+/** The first try may have lacked memory, and then the engine could not start. Throws if the heap has no room either. */
+function expandInHeap(input) {
+  const claimed = $sys.codecLengthOfZstd(input);
+  const length = claimed === Infinity ? countOutput(input) : claimed;
+  if (length <= SHORT_OUTPUT || length > MOST_CLAIMED) return;
+  const [out, id] = [Buffer.allocUnsafe(length), openDecoder(ZSTD_DECODE)];
+  const left = $sys.codecStep(id, ZSTD_END, input, 0, input.length, out, 0, length);
+  $sys.codecClose(id);
+  if (left?.[0] === 0 && left[1] === 0) return [out];
+}
 function atOnce(name, mode) {
   const f = (data, ...rest) => {
     const input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
@@ -110,23 +194,27 @@ function atOnce(name, mode) {
     const finish = result => {
       $sys.codecClose(id);
       if (result === ENOMEM) throw new RangeError("Out of memory");
+      if (!result && mode === ZSTD_DECODE) result = expandInHeap(input);
       // The output may have been too long. Its memory is still with malloc then.
       if (!result && input.length > 2 ** 12) $sys.releaseMemory();
       if (!result) return $inEngine(`Bun.${name}`)(input, ...rest);
       return mode < BROTLI_DECODE ? new Uint8Array(result[0].buffer) : result[0];
     };
     if (name.endsWith("Sync")) return finish($sys.codecWhole(id, input, 2 ** 28));
+    const length = input.length > 4096 ? Infinity : mode === ZSTD_ENCODE ? 0 : $sys.codecLengthOfZstd(input);
+    const isShort = length <= SHORT_OUTPUT && $sys.codecQuickLength(id) >= 0;
+    const early = length <= 2 ** 17 && convertNow(id, input, 2 ** 17, isShort);
+    if (isShort && !early) return finish(undefined);
     const { holdViews, releaseViews } = require("./attached");
     const call = holdViews({ views: $prelude.isHost(data) ? data : input, place: 0 });
     return new Promise(resolve => {
       resolve = $unlessDisposed(resolve);
       const answer = result => (releaseViews(call), resolve(result));
-      // A short input can expand to any size.
-      if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(answer, $sys.codecWhole(id, input, 2 ** 28));
+      if (early) answerSoon(answer, early, isShort);
       else
-        require("./loop").inThread(
+        convertLater(
           x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),
-          $sys.codecWhole,
+          input.length <= (mode === ZSTD_DECODE ? 65536 : 4096),
           id,
           input,
           2 ** 28,
@@ -144,4 +232,4 @@ $provideLazily("Bun.zstdCompress", () => atOnce("zstdCompress", ZSTD_ENCODE));
 $provideLazily("Bun.zstdDecompressSync", () => atOnce("zstdDecompressSync", ZSTD_DECODE));
 $provideLazily("Bun.zstdDecompress", () => atOnce("zstdDecompress", ZSTD_DECODE));
 
-module.exports = { Decompressor, tokenFor };
+module.exports = { Decompressor, tokenFor, convertNow, convertLater, isShortResult, answerSoon };

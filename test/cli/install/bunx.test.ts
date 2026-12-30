@@ -82,6 +82,7 @@ type FixturePackage = {
   bin?: Record<string, string>;
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
+  bundledDependencies?: string[];
   os?: string[];
   cpu?: string[];
   scripts?: Record<string, string>;
@@ -2524,6 +2525,26 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
     using box = sandbox(registry);
     expect(await box.run(["many-bins"])).toMatchObject({ stdout: "real 1.0.0\n", exitCode: 0 });
     expect(await box.run(["many-bins"])).toMatchObject({ stdout: "real 1.0.0\n", exitCode: 0, requests: [] });
+  });
+
+  // The tool ships `helper`, which is an alias of a package that the registry does not have.
+  it.concurrent("a bundled dependency that the registry does not have is the copy that the tool ships", async () => {
+    using registry = await localRegistry({
+      name: "tool",
+      version: "1.0.0",
+      bin: { tool: "cli.js" },
+      dependencies: { helper: "npm:@private/helper@1.0.0" },
+      bundledDependencies: ["helper"],
+      files: {
+        "cli.js": `#!/usr/bin/env node\nconsole.log("tool 1.0.0 with " + require("helper"));\n`,
+        "node_modules/helper/package.json": JSON.stringify({ name: "@private/helper", version: "1.0.0" }),
+        "node_modules/helper/index.js": `module.exports = "the helper that it ships";\n`,
+      },
+    });
+    using box = sandbox(registry);
+    const ran = "tool 1.0.0 with the helper that it ships\n";
+    expect(await box.run(["tool"])).toMatchObject({ stdout: ran, exitCode: 0 });
+    expect(await box.run(["tool"])).toMatchObject({ stdout: ran, exitCode: 0, requests: [] });
   });
 
   // Like on a file system without locks.

@@ -460,6 +460,51 @@ test.concurrent.each([
   ]);
 });
 
+// `host` ships `bd`, which the registry does not have, and depends on `plugin`, which can use `bd`.
+test.concurrent("a bundled dependency that the registry does not have is the copy that the tarball ships", async () => {
+  const packages: Record<string, object> = {
+    host: { dependencies: { bd: "1.0.0", plugin: "1.0.0" }, bundledDependencies: ["bd"] },
+    plugin: { peerDependencies: { bd: "^1.0.0" }, peerDependenciesMeta: { bd: { optional: true } } },
+  };
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const { origin, pathname } = new URL(req.url);
+      const name = pathname.slice(1).replace(/-1\.0\.0\.tgz$/, "");
+      if (!(name in packages)) return new Response("{}", { status: 404 });
+      const manifest = { name, version: "1.0.0", ...packages[name] };
+      if (pathname.endsWith(".tgz")) {
+        const files: Record<string, string> = { "package/package.json": JSON.stringify(manifest) };
+        files["package/index.js"] = `module.exports = "plugin";`;
+        if (name === "host") {
+          files["package/index.js"] = `module.exports = [require("bd"), require("plugin")].join(" and ");`;
+          files["package/node_modules/bd/index.js"] = `module.exports = "the bd that host ships";`;
+        }
+        return new Response(await new Bun.Archive(files, { compress: "gzip" }).bytes());
+      }
+      const versions = { "1.0.0": { ...manifest, dist: { tarball: `${origin}/${name}-1.0.0.tgz` } } };
+      return Response.json({ name, "dist-tags": { latest: "1.0.0" }, versions });
+    },
+  });
+  using dir = tempDir("isolated-bundled-unpublished", {
+    "package.json": JSON.stringify({ name: "root", dependencies: { host: "1.0.0" } }),
+    "index.js": `console.log(require("host"));`,
+    "bunfig.toml": `[install]\nlinker = "isolated"\ncache = "./.bun-cache"\nregistry = "${server.url.href}"\n`,
+  });
+  const project = String(dir);
+  const env = { ...bunEnv, BUN_INSTALL_CACHE_DIR: undefined };
+
+  await runBunInstall(env, project);
+  expect(await bunRun(join(project, "index.js"))).toSpawn("the bd that host ships and plugin");
+  expect(await file(join(project, "bun.lock")).text()).toContain(
+    '"host/bd": ["bd@file:node_modules/bd", { "bundled": true }],',
+  );
+
+  rmSync(join(project, "node_modules"), { recursive: true, force: true });
+  await runBunInstall(env, project, { frozenLockfile: true });
+  expect(await bunRun(join(project, "index.js"))).toSpawn("the bd that host ships and plugin");
+});
+
 test.concurrent("early dedupe keeps declarer-specific resolutions of an unprovided peer", async () => {
   // `dedupe-divergent-peers` pulls in two declarers of the peer name
   // `no-deps` with divergent ranges: `dedupe-cycle-peer` wants 1.0.0 and

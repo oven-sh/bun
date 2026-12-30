@@ -3810,6 +3810,73 @@ describe("the tree a fresh install saves is the tree built with its optional pee
       expect(out).toContain("(no changes)");
     },
   );
+
+  // The registry does not have `shipped`, so the copy that bundler ships is the only one. below@1.0.0 is
+  // under bundler and shares it. above@1.0.0 is at the root, where no copy is.
+  it.concurrent.each(["hoisted", "isolated"] as const)(
+    "a bundled dependency that the registry does not have gets an entry, and a peer on it gets none (%s linker)",
+    async linker => {
+      using registry = await serveRegistry({
+        above: { "1.0.0": optionalPeer("shipped", "*") },
+        below: { "1.0.0": optionalPeer("shipped", "*"), "2.0.0": {} },
+        bundler: {
+          "1.0.0": {
+            dependencies: { shipped: "1.0.0", above: "1.0.0", below: "1.0.0" },
+            bundledDependencies: ["shipped"],
+          },
+        },
+      });
+      using dir = tempDir("bundled-unpublished-", {
+        "package.json": JSON.stringify({ name: "app", dependencies: { bundler: "1.0.0", below: "2.0.0" } }),
+        "bunfig.toml": Bun.TOML.stringify({ install: { registry: registry.url, linker } }),
+      });
+      const cwd = String(dir);
+
+      await installWithOwnCache(cwd);
+      const lockfile = await file(join(cwd, "bun.lock")).text();
+      expect(Array.from(lockfile.matchAll(/^ {4}"([^"]+)": \["([^"]+)"/gm), entry => entry.slice(1))).toEqual([
+        ["above", "above@1.0.0"],
+        ["below", "below@2.0.0"],
+        ["bundler", "bundler@1.0.0"],
+        ["bundler/below", "below@1.0.0"],
+        ["bundler/shipped", "shipped@file:node_modules/shipped"],
+      ]);
+      expect(lockfile).toContain('"bundler/shipped": ["shipped@file:node_modules/shipped", { "bundled": true }],');
+      expect(registry.requests.filter(path => path === "/shipped")).toEqual(["/shipped"]);
+
+      registry.requests.length = 0;
+      await expectSettled(cwd);
+      expect(registry.requests).not.toContain("/shipped");
+    },
+  );
+
+  // bundler ships `shipped@2.0.0`. The registry has 1.0.0 only, and the manifest cache has that answer
+  // on the second resolve. The registry is asked again before the copy in the tarball is used.
+  it.concurrent(
+    "a bundled version that the registry does not have resolves the same with a warm manifest cache",
+    async () => {
+      using registry = await serveRegistry({
+        shipped: { "1.0.0": {} },
+        bundler: { "1.0.0": { dependencies: { shipped: "2.0.0" }, bundledDependencies: ["shipped"] } },
+      });
+      using dir = tempDir("bundled-unpublished-version-", {
+        "package.json": JSON.stringify({ name: "app", dependencies: { bundler: "1.0.0" } }),
+        "bunfig.toml": Bun.TOML.stringify({ install: { registry: registry.url, linker: "hoisted" } }),
+      });
+      const cwd = String(dir);
+      const manifestRequests = () => registry.requests.splice(0).filter(path => !path.endsWith(".tgz"));
+
+      await installWithOwnCache(cwd);
+      const cold = await file(join(cwd, "bun.lock")).text();
+      expect(cold).toContain('"bundler/shipped": ["shipped@file:node_modules/shipped", { "bundled": true }],');
+      expect(manifestRequests().toSorted()).toEqual(["/bundler", "/shipped"]);
+
+      await rm(join(cwd, "bun.lock"));
+      await installWithOwnCache(cwd);
+      expect(await file(join(cwd, "bun.lock")).text()).toBe(cold);
+      expect(manifestRequests()).toEqual(["/shipped"]);
+    },
+  );
 });
 
 // A package is printed at more than one path when another version of it holds the slot above

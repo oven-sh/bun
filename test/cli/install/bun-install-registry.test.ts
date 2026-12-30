@@ -1681,6 +1681,89 @@ describe.concurrent("bundledDependencies", () => {
     expect(out).toMatch(/Checked \d+ installs? across \d+ packages \(no changes\)/);
   }
 
+  type Published = { name: string; version: string; ships?: string[]; [field: string]: unknown };
+
+  /**
+   * A registry that has the packages in `published` and no other. The tarball of a package has a
+   * `node_modules/<name>` for each name in its `ships`. `answers` replaces the manifest of a name.
+   */
+  async function shippingRegistry(published: Published[], answers: Record<string, () => Response> = {}) {
+    const tarballs = new Map<string, Uint8Array>();
+    const integrity = new Map<string, string>();
+    for (const { ships = [], ...json } of published) {
+      const files: Record<string, string> = { "package/package.json": JSON.stringify(json) };
+      for (const name of ships) {
+        files[`package/node_modules/${name}/package.json`] = JSON.stringify({ name, version: "1.0.0-shipped" });
+      }
+      const path = `/${json.name}-${json.version}.tgz`;
+      tarballs.set(path, await new Bun.Archive(files, { compress: "gzip" }).bytes());
+      integrity.set(path, `sha512-${new Bun.CryptoHasher("sha512").update(tarballs.get(path)!).digest("base64")}`);
+    }
+    const requests: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const { origin, pathname } = new URL(request.url);
+        requests.push(pathname);
+        const tarball = tarballs.get(pathname);
+        if (tarball) return new Response(tarball);
+        const name = pathname.slice(1);
+        if (answers[name]) return answers[name]();
+        const versions = published.filter(json => json.name === name);
+        if (versions.length === 0) return new Response("{}", { status: 404 });
+        return Response.json({
+          name,
+          "dist-tags": { latest: versions.at(-1)!.version },
+          versions: Object.fromEntries(
+            versions.map(({ ships, ...json }) => {
+              const path = `/${name}-${json.version}.tgz`;
+              return [json.version, { ...json, dist: { tarball: origin + path, integrity: integrity.get(path) } }];
+            }),
+          ),
+        });
+      },
+    });
+    return {
+      url: server.url.href,
+      requests,
+      [Symbol.dispose]() {
+        server.stop(true);
+      },
+    };
+  }
+
+  /** A project that installs `dependencies` from `registry`. `more` goes into its package.json. */
+  async function projectOn(
+    registry: { url: string },
+    dependencies: Record<string, string>,
+    { linker = "hoisted", ...more }: { linker?: string; [field: string]: unknown } = {},
+  ) {
+    const project = await setupTest();
+    await Promise.all([
+      write(
+        join(project.packageDir, "bunfig.toml"),
+        Bun.TOML.stringify({ install: { registry: registry.url, linker, saveTextLockfile: false } }),
+      ),
+      write(project.packageJson, JSON.stringify({ name: "root", dependencies, ...more })),
+    ]);
+    return project;
+  }
+
+  /** `path -> "name@resolution"` for each entry of the packages object of bun.lock. */
+  async function lockedPackages(packageDir: string) {
+    const lockfile = await file(join(packageDir, "bun.lock")).text();
+    return Object.fromEntries(Array.from(lockfile.matchAll(/^ {4}"([^"]+)": \["([^"]+)"/gm), m => [m[1], m[2]]));
+  }
+
+  // `outer` ships `bd`. The registry has no package of that name. npm and pnpm never ask for one.
+  const outer: Published = {
+    name: "outer",
+    version: "1.0.0",
+    dependencies: { bd: "1.0.0" },
+    bundledDependencies: ["bd"],
+    ships: ["bd"],
+  };
+
   for (const textLockfile of [true, false]) {
     test(`(${textLockfile ? "bun.lock" : "bun.lockb"}) basic`, async () => {
       const { packageDir, packageJson, env } = await setupTest();
@@ -2186,6 +2269,124 @@ describe.concurrent("bundledDependencies", () => {
 
       await check();
     });
+
+    test(`(${textLockfile ? "bun.lock" : "bun.lockb"}) a bundled dependency that the registry does not have is the copy that the tarball ships`, async () => {
+      using registry = await shippingRegistry([outer]);
+      const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
+      const copy = () => manifestAt(packageDir, "node_modules", "outer", "node_modules", "bd");
+
+      await installSavingLockfile(packageDir, env, textLockfile);
+      expect(registry.requests.toSorted()).toEqual(["/bd", "/outer", "/outer-1.0.0.tgz"]);
+      expect(await copy()).toEqual({ name: "bd", version: "1.0.0-shipped" });
+      if (textLockfile) {
+        const lockfile = await file(join(packageDir, "bun.lock")).text();
+        expect(lockfile.replaceAll(/localhost:\d+/g, "localhost:1234").replaceAll(/sha512-[^"]+/g, "sha512-..."))
+          .toMatchInlineSnapshot(`
+          "{
+            "lockfileVersion": 2,
+            "configVersion": 1,
+            "workspaces": {
+              "": {
+                "name": "root",
+                "dependencies": {
+                  "outer": "1.0.0",
+                },
+              },
+            },
+            "packages": {
+              "outer": ["outer@1.0.0", "http://localhost:1234/outer-1.0.0.tgz", { "dependencies": { "bd": "1.0.0" } }, "sha512-..."],
+
+              "outer/bd": ["bd@file:node_modules/bd", { "bundled": true }],
+            }
+          }
+          "
+        `);
+      }
+
+      // The lockfile has everything: the registry is not asked again.
+      registry.requests.length = 0;
+      await expectReinstallIsNoop(packageDir, env);
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await install(packageDir, env, ["--frozen-lockfile"]);
+      expect(registry.requests).toEqual([]);
+      expect(await copy()).toEqual({ name: "bd", version: "1.0.0-shipped" });
+    });
+
+    // `host` ships `bd` and depends on plugins that have a peer dependency on `bd`. A plugin below
+    // `host` loads the copy that `host` ships, and no plugin gets a copy of its own. A plugin that
+    // needs `bd` asks the registry, which has none in the first two cases: only an optional peer
+    // can do without. Nobody asks the registry for a `file:` dependency.
+    test.each(
+      ["1.0.0", "file:vendor/bd"].flatMap(spec => [
+        [spec, "below the package that ships it"],
+        [spec, "above the package that ships it"],
+      ]),
+    )(
+      `(${textLockfile ? "bun.lock" : "bun.lockb"}) a peer on a bundled dependency on %p, %s`,
+      async (spec, placement) => {
+        const plugins = spec === "1.0.0" ? ["optional-plugin"] : ["optional-plugin", "plugin"];
+        const nested = placement.startsWith("below");
+        const peer = { peerDependencies: { bd: "^1.0.0" } };
+        using registry = await shippingRegistry([
+          {
+            name: "host",
+            version: "1.0.0",
+            dependencies: { bd: spec, ...Object.fromEntries(plugins.map(name => [name, "1.0.0"])) },
+            bundledDependencies: ["bd"],
+            ships: ["bd"],
+          },
+          { name: "plugin", version: "1.0.0", ...peer },
+          { name: "plugin", version: "2.0.0" },
+          { name: "optional-plugin", version: "1.0.0", ...peer, peerDependenciesMeta: { bd: { optional: true } } },
+          { name: "optional-plugin", version: "2.0.0" },
+        ]);
+        // The root's own plugins keep the ones of `host` below `host`.
+        const { packageDir, env } = await projectOn(registry, {
+          host: "1.0.0",
+          ...(nested && Object.fromEntries(plugins.map(name => [name, "2.0.0"]))),
+        });
+        const root = join(packageDir, "node_modules");
+        const host = join(root, "host", "node_modules");
+        const placed = nested ? host : root;
+
+        await installSavingLockfile(packageDir, env, textLockfile);
+
+        async function check() {
+          expect(
+            await Promise.all([
+              readdirSorted(root),
+              readdirSorted(host),
+              ...plugins.map(name => manifestAt(placed, name).then(json => json.version)),
+              ...plugins.map(name => exists(join(placed, name, "node_modules"))),
+            ]),
+          ).toEqual([
+            ["host", ...plugins],
+            nested ? ["bd", ...plugins] : ["bd"],
+            ...plugins.map(() => "1.0.0"),
+            ...plugins.map(() => false),
+          ]);
+          if (nested) {
+            expect(plugins.map(name => Bun.resolveSync("bd/package.json", join(host, name)))).toEqual(
+              plugins.map(() => join(host, "bd", "package.json")),
+            );
+          }
+        }
+        await check();
+        if (textLockfile) {
+          expect(await lockedPackages(packageDir)).toEqual({
+            "host": "host@1.0.0",
+            ...Object.fromEntries(plugins.map(name => [name, `${name}@${nested ? "2.0.0" : "1.0.0"}`])),
+            "host/bd": spec === "1.0.0" ? "bd@file:node_modules/bd" : "bd@file:vendor/bd",
+            ...(nested && Object.fromEntries(plugins.map(name => [`host/${name}`, `${name}@1.0.0`]))),
+          });
+        }
+
+        await expectReinstallIsNoop(packageDir, env);
+        await rm(root, { recursive: true, force: true });
+        await install(packageDir, env, ["--frozen-lockfile"]);
+        await check();
+      },
+    );
   }
 
   // bundled-file@1.0.0 depends on "bundled-file-dep" through a `file:` spec and
@@ -2399,6 +2600,484 @@ describe.concurrent("bundledDependencies", () => {
     };
     expect(await run("install")).toEqual(["1.0.0", "1.0.0"]);
     expect(await run(...command)).toEqual(["2.0.0", "1.0.0"]);
+  });
+
+  /** `bun install`, which may fail. `saved` says which of bun.lock and bun.lockb it wrote. */
+  async function attempt(packageDir: string, env: NodeJS.Dict<string>, args: string[] = []) {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", ...args],
+      cwd: packageDir,
+      env,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const saved = await Promise.all(["bun.lock", "bun.lockb"].map(name => exists(join(packageDir, name))));
+    return { err, saved, exitCode };
+  }
+
+  // The registry has `published@1.0.0`. For `unpublished` it answers what registry.npmjs.org
+  // answers for a package that was unpublished.
+  const leftovers = {
+    unpublished: () => Response.json({ name: "unpublished", modified: "2026-08-29T09:26:15.315Z" }),
+  };
+
+  describe.each(["hoisted", "isolated"])("(%s) a bundled dependency is the copy that the tarball ships", linker => {
+    test.each([
+      ["a name that the registry does not have", { bd: "1.0.0" }],
+      ["a scoped name that the registry does not have", { "@scope/bd": "1.0.0" }],
+      ["a version that the registry does not have", { published: "2.0.0" }],
+      ["a tag that the registry does not have", { published: "next" }],
+      ["an alias of a package that was unpublished", { bd: "npm:unpublished@1.0.0" }],
+      ["a workspace that the project does not have", { bd: "workspace:*" }],
+      ["a link that nobody registered", { bd: "link:not-registered" }],
+    ])("%s", async (_, dependencies) => {
+      const [name] = Object.keys(dependencies);
+      using registry = await shippingRegistry(
+        [
+          { name: "outer", version: "1.0.0", dependencies, bundledDependencies: [name], ships: [name] },
+          { name: "published", version: "1.0.0" },
+        ],
+        leftovers,
+      );
+      const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { linker });
+      const copy = () => file(join(packageDir, "node_modules", "outer", "node_modules", name, "package.json")).json();
+
+      const { err } = await install(packageDir, env, ["--save-text-lockfile"]);
+      expect(err).not.toContain("warn:");
+      expect(await copy()).toEqual({ name, version: "1.0.0-shipped" });
+      expect(await lockedPackages(packageDir)).toEqual({
+        "outer": "outer@1.0.0",
+        [`outer/${name}`]: `${name}@file:node_modules/${name}`,
+      });
+
+      await expectReinstallIsNoop(packageDir, env);
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await install(packageDir, env, ["--frozen-lockfile"]);
+      expect(await copy()).toEqual({ name, version: "1.0.0-shipped" });
+    });
+  });
+
+  test.each([{ bundledDependencies: true }, { bundleDependencies: ["bd"] }])(
+    "a package with %j ships what the registry does not have",
+    async bundled => {
+      using registry = await shippingRegistry([{ ...outer, bundledDependencies: undefined, ...bundled }]);
+      const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      expect(await lockedPackages(packageDir)).toEqual({
+        "outer": "outer@1.0.0",
+        "outer/bd": "bd@file:node_modules/bd",
+      });
+    },
+  );
+
+  test("a local tarball and a registry package bundle the same name, which the registry does not have", async () => {
+    using registry = await shippingRegistry([outer]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0", local: "file:local-1.0.0.tgz" });
+    await Bun.Archive.write(
+      join(packageDir, "local-1.0.0.tgz"),
+      {
+        "package/package.json": JSON.stringify({ ...outer, name: "local", ships: undefined }),
+        "package/node_modules/bd/package.json": JSON.stringify({ name: "bd", version: "1.0.0-local" }),
+      },
+      { compress: "gzip" },
+    );
+
+    await install(packageDir, env, ["--save-text-lockfile"]);
+    const copies = () =>
+      Promise.all(
+        ["outer", "local"].map(async name => {
+          const json = await file(join(packageDir, "node_modules", name, "node_modules", "bd", "package.json")).json();
+          return json.version;
+        }),
+      );
+    expect(await copies()).toEqual(["1.0.0-shipped", "1.0.0-local"]);
+    expect(await lockedPackages(packageDir)).toEqual({
+      "local": "local@local-1.0.0.tgz",
+      "outer": "outer@1.0.0",
+      "local/bd": "bd@file:node_modules/bd",
+      "outer/bd": "bd@file:node_modules/bd",
+    });
+    expect(registry.requests.filter(path => path === "/bd")).toEqual(["/bd"]);
+
+    await expectReinstallIsNoop(packageDir, env);
+    expect(await copies()).toEqual(["1.0.0-shipped", "1.0.0-local"]);
+  });
+
+  /** Writes the entry at `path` as Bun 1.4.2 and older do, without `"bundled": true`, and installs from that bun.lock. */
+  async function installFromOlderLockfile(packageDir: string, env: NodeJS.Dict<string>, path: string) {
+    const lockfile = join(packageDir, "bun.lock");
+    const entry = `"${path}": ["bd@file:node_modules/bd", { "bundled": true }],`;
+    const written = await file(lockfile).text();
+    expect(written).toContain(entry);
+    await write(lockfile, written.replace(entry, `"${path}": ["bd@file:node_modules/bd", {}],`));
+    await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+    await install(packageDir, env, ["--frozen-lockfile"]);
+  }
+
+  // A rule for `other>bd` or for `bd@^2` does not reach the `bd@1.0.0` of `outer`.
+  describe.each(["hoisted", "isolated"])(
+    "(%s) bun.lock from an older Bun keeps the copy that the tarball ships",
+    linker => {
+      test.each([
+        ["without an override", undefined],
+        ["with a rule for the name below another package", { "other>bd": "2.0.0" }],
+        ["with a rule for another range of the name", { "bd@^2": "3.0.0" }],
+      ])("%s", async (_, overrides) => {
+        using registry = await shippingRegistry([outer]);
+        const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { linker, overrides });
+
+        await install(packageDir, env, ["--save-text-lockfile"]);
+        await installFromOlderLockfile(packageDir, env, "outer/bd");
+        expect(
+          await file(join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json")).json(),
+        ).toEqual({ name: "bd", version: "1.0.0-shipped" });
+      });
+    },
+  );
+
+  // A local package installs its devDependencies, so it can ship one of them.
+  test.each(["hoisted", "isolated"])(
+    "(%s) bun.lock from an older Bun keeps the devDependency that a local package ships",
+    async linker => {
+      using registry = await shippingRegistry([]);
+      const { packageDir, env } = await projectOn(registry, { local: "file:./local" }, { linker });
+      await Promise.all([
+        write(
+          join(packageDir, "local", "package.json"),
+          JSON.stringify({ name: "local", devDependencies: { bd: "1.0.0" }, bundledDependencies: ["bd"] }),
+        ),
+        write(
+          join(packageDir, "local", "node_modules", "bd", "package.json"),
+          JSON.stringify({ name: "bd", version: "1.0.0-shipped" }),
+        ),
+      ]);
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      await installFromOlderLockfile(packageDir, env, "local/bd");
+      expect(await loaded(packageDir, ["local"], "bd")).toBe("1.0.0-shipped");
+    },
+  );
+
+  // The package or the project names the folder, so each Bun writes this entry without the flag.
+  // `version` is what `outer` gets. The hoisted linker installs nothing for a folder that a
+  // registry package names, and it removes the one that the tarball has.
+  const folder = "file:node_modules/bd";
+  const fromCatalog = { overrides: { bd: "catalog:" }, workspaces: { catalog: { bd: folder } } };
+  test.each([
+    ["a package names in its node_modules", folder, {}, null],
+    ["an override names", "1.0.0", { overrides: { bd: folder } }, "1.0.0-project"],
+    ["a scoped override names", "1.0.0", { overrides: { "outer>bd": folder } }, "1.0.0-project"],
+    ["an override takes from the catalog", "1.0.0", fromCatalog, "1.0.0-project"],
+  ])("bun.lock does not change what is installed for a folder that %s", async (_, bd, more, version) => {
+    using registry = await shippingRegistry([{ name: "outer", version: "1.0.0", dependencies: { bd }, ships: ["bd"] }]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, more);
+    const installed = join(packageDir, "node_modules", "outer", "node_modules", "bd", "package.json");
+    const copy = async () => ((await exists(installed)) ? (await file(installed).json()).version : null);
+    await write(
+      join(packageDir, "node_modules", "bd", "package.json"),
+      JSON.stringify({ name: "bd", version: "1.0.0-project" }),
+    );
+
+    await install(packageDir, env, ["--save-text-lockfile"]);
+    const fresh = await copy();
+    expect(await file(join(packageDir, "bun.lock")).text()).toContain(`"outer/bd": ["bd@file:node_modules/bd", {}],`);
+    await rm(join(packageDir, "node_modules", "outer"), { recursive: true, force: true });
+
+    await install(packageDir, env, ["--frozen-lockfile"]);
+    expect({ fresh, fromLockfile: await copy() }).toEqual({ fresh: version, fromLockfile: version });
+  });
+
+  // An older Bun gives a peer on the name an entry for a copy that nothing ships. Only the entry
+  // of the package that depends on the name is a shipped copy.
+  test("bun.lock from an older Bun with an entry for a peer on the shipped copy", async () => {
+    using registry = await shippingRegistry([
+      { ...outer, name: "host", dependencies: { bd: "1.0.0", plugin: "1.0.0" } },
+      {
+        name: "plugin",
+        version: "1.0.0",
+        peerDependencies: { bd: "*" },
+        peerDependenciesMeta: { bd: { optional: true } },
+      },
+      { name: "published", version: "1.0.0" },
+    ]);
+    const { packageDir, packageJson, env } = await projectOn(registry, { host: "1.0.0" });
+    const lockfile = join(packageDir, "bun.lock");
+    const entry = `"host/bd": ["bd@file:node_modules/bd", { "bundled": true }],\n`;
+
+    await install(packageDir, env, ["--save-text-lockfile"]);
+    const written = await file(lockfile).text();
+    expect(written).toContain(entry);
+    await write(lockfile, written.replace(entry, `${entry}\n    "plugin/bd": ["bd@file:node_modules/bd", {}],\n`));
+    await install(packageDir, env, ["--frozen-lockfile"]);
+
+    // A new dependency makes bun write bun.lock again.
+    await write(packageJson, JSON.stringify({ name: "root", dependencies: { host: "1.0.0", published: "1.0.0" } }));
+    await install(packageDir, env, []);
+    expect(await lockedPackages(packageDir)).toEqual({
+      "host": "host@1.0.0",
+      "plugin": "plugin@1.0.0",
+      "published": "published@1.0.0",
+      "host/bd": "bd@file:node_modules/bd",
+    });
+  });
+
+  // Only "the registry does not have it" means that the tarball has the only copy.
+  test.each([401, 403, 500])(
+    "a bundled dependency that the registry answers %d for fails the install",
+    async status => {
+      using registry = await shippingRegistry([outer], { bd: () => new Response("{}", { status }) });
+      const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
+
+      const { err, saved, exitCode } = await attempt(packageDir, env);
+      expect(err).toContain(`error: GET ${registry.url}bd - ${status}`);
+      expect(err).toContain("error: bd@1.0.0 failed to resolve");
+      expect({ saved, exitCode }).toEqual({ saved: [false, false], exitCode: 1 });
+    },
+  );
+
+  // A name that is no folder name is refused before the lookup, so no copy stands in for it.
+  test.each([
+    ["../../bd", "1.0.0"],
+    ["../../bd", "workspace:*"],
+    ["../../bd", "link:not-registered"],
+    [".bin", "1.0.0"],
+  ])("a bundled dependency with the unsafe name %p (%s) fails the install", async (name, specifier) => {
+    using registry = await shippingRegistry([
+      { name: "outer", version: "1.0.0", dependencies: { [name]: specifier }, bundledDependencies: [name] },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
+
+    const { err, saved, exitCode } = await attempt(packageDir, env);
+    expect(err).toContain(`error: invalid dependency name "${name}"`);
+    expect({ saved, exitCode }).toEqual({ saved: [false, false], exitCode: 1 });
+    expect(registry.requests.filter(path => !path.startsWith("/outer"))).toEqual([]);
+  });
+
+  // An optional dependency may be missing, and a peer is not the package's own dependency.
+  test.each([
+    ["optionalDependencies", "warn", 0, { outer: "outer@1.0.0" }],
+    ["peerDependencies", "error", 1, null],
+  ])("the registry is still asked for a bundled name in %s", async (group, level, code, packages) => {
+    using registry = await shippingRegistry([
+      { name: "outer", version: "1.0.0", [group]: { bd: "1.0.0" }, bundledDependencies: ["bd"], ships: ["bd"] },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" });
+
+    const { err, saved, exitCode } = await attempt(packageDir, env, ["--save-text-lockfile"]);
+    expect(err).toContain(`${level}: GET ${registry.url}bd - 404`);
+    const written = saved[0] ? await lockedPackages(packageDir) : null;
+    expect({ exitCode, packages: written }).toEqual({ exitCode: code, packages });
+  });
+
+  // `needs-bd` does not ship `bd`, so the registry has to have it.
+  test.each(
+    ["dependencies", "peerDependencies"].flatMap(group => [
+      [group, "next to"],
+      [group, "below"],
+    ]),
+  )("a package with %s on the name, %s the package that ships it, needs the registry", async (group, where) => {
+    const below = where === "below" && { dependencies: { ...outer.dependencies, "needs-bd": "1.0.0" } };
+    using registry = await shippingRegistry([
+      { ...outer, ...below },
+      { name: "needs-bd", version: "1.0.0", [group]: { bd: "1.0.0" } },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0", ...(!below && { "needs-bd": "1.0.0" }) });
+
+    const { err, saved, exitCode } = await attempt(packageDir, env);
+    expect(err).toContain(`error: GET ${registry.url}bd - 404`);
+    expect({ saved, exitCode }).toEqual({ saved: [false, false], exitCode: 1 });
+  });
+
+  // `host` ships `published@2.0.0`, which the registry does not have. `plugin` takes the 1.0.0 that it has.
+  test("a peer on the name of a shipped copy resolves to a version that the registry has", async () => {
+    using registry = await shippingRegistry([
+      {
+        name: "host",
+        version: "1.0.0",
+        dependencies: { published: "2.0.0", plugin: "1.0.0" },
+        bundledDependencies: ["published"],
+        ships: ["published"],
+      },
+      { name: "plugin", version: "1.0.0", peerDependencies: { published: "^1.0.0" } },
+      { name: "published", version: "1.0.0" },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { host: "1.0.0" });
+    const root = join(packageDir, "node_modules");
+
+    await install(packageDir, env, ["--save-text-lockfile"]);
+    expect(
+      await Promise.all([
+        file(join(root, "published", "package.json")).json(),
+        file(join(root, "host", "node_modules", "published", "package.json")).json(),
+      ]),
+    ).toEqual([
+      { name: "published", version: "1.0.0" },
+      { name: "published", version: "1.0.0-shipped" },
+    ]);
+    expect(await lockedPackages(packageDir)).toEqual({
+      "host": "host@1.0.0",
+      "plugin": "plugin@1.0.0",
+      "published": "published@1.0.0",
+      "host/published": "published@file:node_modules/published",
+    });
+    await expectReinstallIsNoop(packageDir, env);
+  });
+
+  // No version of `published` satisfies `plugin`. It takes the 1.0.0 that `other` installs, as it does without `host`.
+  test("a shipped copy does not hide an installed version from a peer that no version satisfies", async () => {
+    using registry = await shippingRegistry([
+      {
+        name: "host",
+        version: "1.0.0",
+        dependencies: { published: "2.0.0" },
+        bundledDependencies: ["published"],
+        ships: ["published"],
+      },
+      { name: "other", version: "1.0.0", dependencies: { published: "1.0.0" } },
+      { name: "plugin", version: "1.0.0", peerDependencies: { published: "^3.0.0" } },
+      { name: "published", version: "1.0.0" },
+    ]);
+    const { packageDir, env } = await projectOn(registry, { host: "1.0.0", other: "1.0.0", plugin: "1.0.0" });
+
+    const { err } = await install(packageDir, env, ["--save-text-lockfile"]);
+    expect(err).not.toContain("warn:");
+    expect(await loaded(packageDir, ["plugin"], "published")).toBe("1.0.0");
+  });
+
+  // The project says what the name is. The copy in the tarball does not stand in for a mistake there.
+  test.each([
+    ["2.0.0", (url: string) => `error: GET ${url}bd - 404`],
+    ["link:./nope", () => `error: directory "./nope" not found for linked dependency "bd"`],
+  ])("an override of the bundled name to %p that cannot be met fails the install", async (override, message) => {
+    using registry = await shippingRegistry([outer]);
+    const { packageDir, env } = await projectOn(registry, { outer: "1.0.0" }, { overrides: { bd: override } });
+
+    const { err, saved, exitCode } = await attempt(packageDir, env);
+    expect(err).toContain(message(registry.url));
+    expect({ saved, exitCode }).toEqual({ saved: [false, false], exitCode: 1 });
+  });
+
+  /** The version of `name` that the package `from` loads, or null. `from` is a chain of names, from the project down. */
+  async function loaded(packageDir: string, from: string[], name: string) {
+    let dir = packageDir;
+    for (const next of from) dir = dirname(Bun.resolveSync(`${next}/package.json`, dir));
+    let found: string;
+    try {
+      found = Bun.resolveSync(`${name}/package.json`, dir);
+    } catch {
+      return null;
+    }
+    return (await file(found).json()).version;
+  }
+
+  // The folders below are in the project, so bun can install them for any package that needs them.
+  describe.each(["hoisted", "isolated"])("(%s) a peer gets its own copy of a bundled folder of the project", linker => {
+    test.each(["file:./overrides/stub", "file:overrides/stub"])("that an override %p names", async override => {
+      using registry = await shippingRegistry([
+        { ...outer, name: "host", dependencies: { bd: "1.0.0", plugin: "1.0.0" } },
+        { name: "plugin", version: "1.0.0", peerDependencies: { bd: "^1.0.0" } },
+      ]);
+      const { packageDir, env } = await projectOn(registry, { host: "1.0.0" }, { linker, overrides: { bd: override } });
+      await write(
+        join(packageDir, "overrides", "stub", "package.json"),
+        JSON.stringify({ name: "bd", version: "1.0.0-stub" }),
+      );
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe("1.0.0-stub");
+      expect(await lockedPackages(packageDir)).toHaveProperty("plugin/bd");
+
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await install(packageDir, env, ["--frozen-lockfile"]);
+      expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe("1.0.0-stub");
+    });
+
+    // `host>bd` names the folder for `host` only. The peer of `plugin` takes the package that `host` has.
+    test("that a scoped override names for the package that bundles it", async () => {
+      using registry = await shippingRegistry([
+        { ...outer, name: "host", dependencies: { bd: "1.0.0", plugin: "1.0.0" } },
+        { name: "plugin", version: "1.0.0", peerDependencies: { bd: "^1.0.0" } },
+      ]);
+      const overrides = { "host>bd": "file:./overrides/stub" };
+      const { packageDir, env } = await projectOn(registry, { host: "1.0.0" }, { linker, overrides });
+      await write(
+        join(packageDir, "overrides", "stub", "package.json"),
+        JSON.stringify({ name: "bd", version: "1.0.0-stub" }),
+      );
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      expect(await lockedPackages(packageDir)).toHaveProperty("plugin/bd", "bd@file:./overrides/stub");
+      // The hoisted linker does not link it (as before).
+      const linked = linker === "isolated" ? "1.0.0-stub" : null;
+      expect(await loaded(packageDir, ["host", "plugin"], "bd")).toBe(linked);
+    });
+
+    test("that a local package bundles", async () => {
+      using registry = await shippingRegistry([
+        { name: "plugin", version: "1.0.0", peerDependencies: { shipped: "*" } },
+      ]);
+      const { packageDir, env } = await projectOn(registry, { local: "file:./local" }, { linker });
+      await Promise.all([
+        write(
+          join(packageDir, "local", "package.json"),
+          JSON.stringify({
+            name: "local",
+            version: "1.0.0",
+            dependencies: { shipped: "file:./vendor/shipped", plugin: "1.0.0" },
+            bundledDependencies: ["shipped"],
+          }),
+        ),
+        write(
+          join(packageDir, "local", "vendor", "shipped", "package.json"),
+          JSON.stringify({ name: "shipped", version: "1.0.0-vendor" }),
+        ),
+      ]);
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      const entries = await lockedPackages(packageDir);
+      expect(entries).toHaveProperty("plugin/shipped", "shipped@file:local/vendor/shipped");
+
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      await install(packageDir, env, ["--frozen-lockfile"]);
+      expect(await lockedPackages(packageDir)).toEqual(entries);
+      // The hoisted linker does not link it (as before).
+      const linked = linker === "isolated" ? "1.0.0-vendor" : null;
+      expect(await loaded(packageDir, ["local", "plugin"], "shipped")).toBe(linked);
+    });
+
+    test("that a local package bundles, for another local package", async () => {
+      using registry = await shippingRegistry([]);
+      const dependencies = { local: "file:./local", "local-plugin": "file:./local-plugin" };
+      const { packageDir, env } = await projectOn(registry, dependencies, { linker });
+      await Promise.all([
+        write(
+          join(packageDir, "local", "package.json"),
+          JSON.stringify({
+            name: "local",
+            version: "1.0.0",
+            dependencies: { shipped: "file:./vendor/shipped", "local-plugin": "file:../local-plugin" },
+            bundledDependencies: ["shipped"],
+          }),
+        ),
+        write(
+          join(packageDir, "local", "vendor", "shipped", "package.json"),
+          JSON.stringify({ name: "shipped", version: "1.0.0-vendor" }),
+        ),
+        write(
+          join(packageDir, "local-plugin", "package.json"),
+          JSON.stringify({ name: "local-plugin", version: "1.0.0", peerDependencies: { shipped: "*" } }),
+        ),
+      ]);
+
+      await install(packageDir, env, ["--save-text-lockfile"]);
+      expect(await lockedPackages(packageDir)).toHaveProperty(
+        "local-plugin/shipped",
+        "shipped@file:local/vendor/shipped",
+      );
+      expect(await loaded(packageDir, ["local-plugin"], "shipped")).toBe("1.0.0-vendor");
+    });
   });
 });
 

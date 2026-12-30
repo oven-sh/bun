@@ -81,21 +81,75 @@ function adoptReal(real, o, usual) {
   return real;
 }
 const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !o.$$real;
-/** The engine numbers the listeners of a target. "count" is how many it has had. */
-function moveListeners(target, real, usual, count = 0) {
-  adoptReal(real, target, usual);
-  if (target.$$listenerLimit !== undefined)
-    forward(__module("node:events").setMaxListeners, undefined, target.$$listenerLimit, target);
-  // A dispatch that is under way keeps the old list.
-  const entries = target.$$listeners;
-  [target.$$listeners, target.$$hasMovedHandlers] = [[], !!usual];
-  for (const entry of entries)
-    if (!entry.follows) ((entry.id = count++), moveHandler(target, entry) || moveEntry(target, entry));
-    else if (!addAbortAlgorithm(target, entry.callback)) target.$$listeners.push(entry);
+/**
+ * The engine numbers the listeners of a target. "count" is how many it has had.
+ *
+ * Any request may throw, as with a full heap. The next use of the target then goes on from "cut".
+ * The engine's object cannot be dropped instead: what has moved meanwhile may have it, and so do the sources of a signal.
+ */
+function moveListeners(target, real, usual, count = 0, isSignal = false, cut) {
+  "use shared";
+  let hasState = !isSignal || !!cut?.hasState;
+  let isAdopted = !!cut?.isAdopted;
+  let entries = cut?.entries;
+  let n = cut ? cut.n | 0 : 0;
+  try {
+    if (!hasState) (linkReal(target, real), moveStateOfSignal(target, real), (hasState = true));
+    try {
+      if (!isAdopted) (adoptReal(real, target, usual), (isAdopted = true));
+    } catch (error) {
+      // Such a property must not fail every use.
+      if (!cut || !hasFragileProperty(target)) throw error;
+    }
+    if (!entries) {
+      if (target.$$listenerLimit !== undefined)
+        forward(__module("node:events").setMaxListeners, undefined, target.$$listenerLimit, target);
+      // A dispatch that is under way keeps the old list.
+      entries = target.$$listeners;
+      [target.$$listeners, target.$$hasMovedHandlers] = [[], !!usual];
+    }
+    for (const list = listOnly(entries); n < list.length; n = (n + 1) | 0) {
+      const entry = $at(list, n);
+      if (entry.follows) addAbortAlgorithm(target, entry.callback) || target.$$listeners.push(entry);
+      else if (moveHandler(target, entry) || moveEntry(target, entry)) entry.id = count++;
+    }
+    if (isSignal) leaveSources(target);
+  } catch (error) {
+    [hasCutMoves, real.$$cutMove] = [true, { usual, count, isSignal, hasState, isAdopted, entries, n }];
+    throw error;
+  }
 }
+/** A proxy may be too deep to ever cross, and another kind of move may have been cut for good. */
+function hasFragileProperty(o) {
+  "use shared";
+  "use rare";
+  const isFragile = x => $is(x, "object") && (isProxy(x) || ($hasOwn(x, "$$makeReal") && !movesInSteps(x)));
+  for (const key of ownKeys(o)) if (isFragile(describe(o, key).value)) return true;
+  return isFragile($prototypeOf(o));
+}
+let hasCutMoves = false;
+/** Also takes the controller of a signal. */
+function finishMove(o) {
+  "use shared";
+  "use rare";
+  if (!$is(o, "object")) return;
+  const target = $hasOwn(o, "$$signal") ? o.$$signal : o;
+  const real = $hasOwn(target, "$$listeners") && target.$$real;
+  const cut = real && $hasOwn(real, "$$cutMove") && real.$$cutMove;
+  if (!cut) return;
+  real.$$cutMove = undefined;
+  try {
+    inGraphOf(target, () => moveListeners(target, real, cut.usual, cut.count | 0, !!cut.isSignal, cut));
+  } catch (error) {
+    throw ((real.$$cutMove ??= cut), error);
+  }
+}
+const leaveSources = signal => {};
+/** Returns false if its signal has removed it since the move began. */
 function moveEntry(target, entry) {
   const { type, callback, capture, once, passive, resists, signal } = entry;
-  if (resists) return void engine("addResistingListener", target.$$real, type, callback, once);
+  if (entry.isRemoved) return false;
+  if (resists) return (engine("addResistingListener", target.$$real, type, callback, once), true);
   const options = { capture, once, passive, signal: undefined };
   // Otherwise it is about to remove the listener.
   if (
@@ -103,7 +157,8 @@ function moveEntry(target, entry) {
     !(isStaticSignal(signal) ? signal.$$aborted : inEngine("get", AbortSignal.prototype, "aborted", signal))
   )
     (signal.$$onAbort.delete(entry), listenersChanged(signal), (options.signal = realOf(signal)));
-  forward(EventTarget.prototype.addEventListener, target.$$real, type, callback, options);
+  else if (signal && !signal.$$onAbort.has(entry)) return false;
+  return (forward(EventTarget.prototype.addEventListener, target.$$real, type, callback, options), true);
 }
 const moveHandler = (target, entry) => false;
 const addAbortAlgorithm = (signal, f) => false;
@@ -170,11 +225,12 @@ function entriesBehind(found, entry) {
 function dispatchInEngine(event, entries, capturing, bubbling) {
   "use shared";
   "use rare";
-  const { target } = event.$$event;
+  // The end of its move numbers the listeners.
+  const target = realTarget(event.$$event.target);
   let [first, end] = [Infinity, 0];
   for (const { id } of entries) if (id !== undefined) [first, end] = [$min(first, +id), $max(end, id + 1)];
   const endOf = phase => (phase === Phase.UNDER_WAY ? end : phase);
-  return engine("finishDispatch", realTarget(target), realOf(event), first, endOf(capturing), endOf(bubbling));
+  return engine("finishDispatch", target, realOf(event), first, endOf(capturing), endOf(bubbling));
 }
 const Phase = { TO_COME: -1, OVER: 0, UNDER_WAY: 1 };
 /** Undefined for the face of the global one. */
@@ -465,13 +521,14 @@ for (const name of ["target", "srcElement", "currentTarget"]) {
 
 const isStaticSignal = o => isStaticTarget(o) && $hasOwn(o, "$$aborted");
 function controllerInEngine(signal) {
-  if (signal.$$controller) return signal.$$controller;
-  const controller = engine("new", AbortController);
-  const real = linkReal(signal, controller.signal);
-  signal.$$controller = controller;
-  if (signal.$$aborted) controller.abort(signal.$$abortReason);
+  if (signal.$$real) return (realOf(signal), signal.$$controller);
+  const controller = (signal.$$controller = engine("new", AbortController));
+  return (moveListeners(signal, controller.signal, undefined, 0, true), controller);
+}
+/** It may be repeated. */
+function moveStateOfSignal(signal, real) {
+  if (signal.$$aborted) signal.$$controller.abort(signal.$$abortReason);
   if (signal.$$onAbort?.size) engine("addAbortAlgorithm", real, () => removeDependents(signal));
-  return (moveListeners(signal, real), controller);
 }
 function removeDependents(signal) {
   if (signal.$$onAbort) for (const entry of signal.$$onAbort) removeEntry(entry.target, entry);

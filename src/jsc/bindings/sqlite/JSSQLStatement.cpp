@@ -410,6 +410,7 @@ private:
     static constexpr ThreadID unknownThread = std::numeric_limits<ThreadID>::max();
     static ThreadID currentThread(JSC::VM& vm) { return vm.isThreadVM() ? cleaner + JSC::ThreadScheduler::becomeOwner(vm) : mainThread; }
     static constexpr Seconds defaultPatience = 5_s;
+    static constexpr size_t maxTimedOut = 1024;
 
     bool waitForTurn(JSC::VM&, ThreadID) WTF_REQUIRES_LOCK(lock);
     void wakeNext();
@@ -431,8 +432,10 @@ private:
         Ref<JSC::ThreadWaiter> sleeper;
     };
     Vector<Waiter> m_waiters;
-    // Since when the current turn has kept a thread waiting. Zero if it has not.
+    // Since when the keeper, or else the current call, has kept a thread waiting. Zero if it has not.
     MonotonicTime m_contendedSince;
+    // The latest threads to time out since then. They get no new limit, or each cleanup after the error would wait as long again.
+    Vector<ThreadID> m_timedOut;
     // A switch of threads costs more than most calls, so the queue is only served once in a while.
     MonotonicTime m_endOfOvertaking;
     Seconds m_patience { defaultPatience };
@@ -3334,6 +3337,7 @@ bool SharedConnection::waitForTurn(JSC::VM& vm, ThreadID thread)
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto position = [&] { return m_waiters.findIf([&](auto& waiter) { return waiter.thread == thread; }); };
     m_waiters.append({ thread, JSC::ThreadWaiter::createSync(vm) });
+    const MonotonicTime arrival = m_timedOut.contains(thread) ? MonotonicTime() : MonotonicTime::now();
     bool hasTurn = false;
     while (!hasTurn) {
         MonotonicTime now = MonotonicTime::now();
@@ -3342,9 +3346,14 @@ bool SharedConnection::waitForTurn(JSC::VM& vm, ThreadID thread)
         // Only one waiter is woken, and its native thread may be busy with something else.
         MonotonicTime deadline = now + (isFreeFor(thread) ? 5_ms : 250_ms);
         if (bool isKept = m_keeper && m_keeper != thread; isKept || (m_caller && m_caller != cleaner && !m_isOnlyInSQLite))
-            deadline = std::min(deadline, m_contendedSince + (isKept ? m_patience : std::max(m_patience, defaultPatience)));
-        if (deadline <= now)
+            deadline = std::min(deadline, std::max(m_contendedSince, arrival) + (isKept ? m_patience : std::max(m_patience, defaultPatience)));
+        if (deadline <= now) {
+            m_timedOut.removeFirst(thread);
+            m_timedOut.append(thread);
+            if (m_timedOut.size() > maxTimedOut)
+                m_timedOut.removeAt(m_timedOut.first() == mainThread ? 1 : 0);
             break;
+        }
 
         Ref sleeper = JSC::ThreadWaiter::createSync(vm);
         m_waiters[position()].sleeper = sleeper.copyRef();
@@ -3426,8 +3435,12 @@ NEVER_INLINE void SharedConnection::leave()
     if (m_cursors.isEmpty() && (!db || m_hasLostTransaction || sqlite3_get_autocommit(db))) {
         m_keeper = nobody;
         m_contendedSince = {};
-    } else if (!m_keeper)
+        m_timedOut.clear();
+    } else if (!m_keeper) {
         m_keeper = m_caller;
+        m_contendedSince = m_waiters.isEmpty() ? MonotonicTime() : MonotonicTime::now();
+        m_timedOut.clear();
+    }
     if (std::exchange(m_caller, nobody) != m_keeper)
         wakeNext();
 }

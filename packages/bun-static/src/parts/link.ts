@@ -808,6 +808,7 @@ export class Linker {
         tours: +!!this.front.options.withTours,
         unmaps: +!!options.withUnmapping,
         inlines_files: +!!options.inlinesFiles,
+        decodes_aside: +!!options.without?.includes("decoding"),
         recorded_patterns,
         coverage,
         reads,

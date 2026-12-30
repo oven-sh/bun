@@ -83,6 +83,8 @@ console.log(Math.round(((await peak()) - before) / length));`,
     let sizes = "";
     for (let n = 0; n < 20 && sizes !== "3\n"; n++) sizes = await run(cwd, "./main");
     expect(sizes).toBe("3\n");
+    await build(cwd, "--without", "inference,decoding", "--file-calls", "threads");
+    expect(await run(cwd, "./main")).toBe("4\n");
   },
   300_000,
 );

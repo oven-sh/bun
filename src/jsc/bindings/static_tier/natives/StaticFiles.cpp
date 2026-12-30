@@ -178,7 +178,7 @@ static String textOf(Bytes bytes, StringView encoding)
 static bool paysToAskForRoom(size_t size)
 {
     static std::atomic<uint64_t> lastTime, count;
-    if (size <= 1 << 20 || size > maxLength / 8)
+    if (size <= 1 << 20 || size > maxLength / 8 || areDecodedAside)
         return false;
     if (uint64_t now = MonotonicTime::now().secondsSinceEpoch().milliseconds(); now > lastTime.exchange(now) + 1000)
         count = 0;

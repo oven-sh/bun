@@ -557,6 +557,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         expectCrashes();
     if (header.inlines_files)
         Natives::Files::areInline = true;
+    if (header.decodes_aside)
+        Natives::Files::areDecodedAside = true;
     if (header.has_system)
         Natives::Processes::start();
 #if ASSERT_ENABLED

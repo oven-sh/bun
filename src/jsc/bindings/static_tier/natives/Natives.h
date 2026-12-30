@@ -329,6 +329,8 @@ inline us_loop_t* servingInEngine;
 namespace Files {
 // For "--file-calls inline", in parts.
 inline bool areInline;
+// For "--without decoding", in parts. See textInRoom.
+inline bool areDecodedAside;
 // Whether this thread runs a job that was started while the main thread was serving. Without "areInline", any job counts.
 inline thread_local bool worksForServer;
 // See "Detour". The thread frees it once it has nothing to do.

@@ -341,6 +341,31 @@ declare module "bun:ffi" {
      * Engine-native only; not supported inside `cc()`.
      */
     buffer_length = 21,
+
+    /**
+     * Pointer address passed and returned as an unsigned 64-bit `bigint`
+     * (`0` to `2^64 - 1`), preserving high tag bits such as Android AArch64
+     * tagged pointers.
+     *
+     * As a `returns` type, Bun always returns a `bigint`: NULL becomes `0n` and
+     * small addresses also stay `bigint`. This avoids the
+     * `Pointer | bigint | null` union of {@link FFIType.ptr} and avoids the
+     * lossy `number` results produced by `FFIType.ptr` in `cc()`.
+     *
+     * As an `args` type, pass an address as a `bigint` (`0n` for NULL). Bun
+     * converts `bigint` arguments modulo `2^64` (`BigInt.asUintN(64, value)`),
+     * so negative values such as `-1n` pass their two's-complement bits.
+     * Numbers are also converted with `u64` semantics, but a `number` above
+     * `2^53 - 1` may already have lost precision in JavaScript.
+     *
+     * Unlike `FFIType.ptr`, `ptr_bigint` arguments do not accept `TypedArray`,
+     * `ArrayBuffer`, `JSCallback`, `{ ptr }` objects, `null`, or `undefined`.
+     * Pass views and callbacks to `ptr` or `function` arguments instead.
+     *
+     * In C, values occupy a 64-bit integer slot (`uintptr_t`), which has the
+     * same ABI as a pointer parameter or return value on supported 64-bit targets.
+     */
+    ptr_bigint = 22,
   }
 
   type Pointer = number & { __pointer__: null };
@@ -374,6 +399,7 @@ declare module "bun:ffi" {
     [FFIType.napi_value]: unknown;
     [FFIType.buffer]: NodeJS.TypedArray | DataView;
     [FFIType.buffer_length]: NodeJS.TypedArray | DataView;
+    [FFIType.ptr_bigint]: number | bigint;
   }
   interface FFITypeToReturnsType {
     [FFIType.char]: number;
@@ -398,6 +424,7 @@ declare module "bun:ffi" {
     [FFIType.napi_value]: unknown;
     [FFIType.buffer]: NodeJS.TypedArray | DataView;
     [FFIType.buffer_length]: NodeJS.TypedArray | DataView;
+    [FFIType.ptr_bigint]: bigint;
   }
   interface FFITypeStringToType {
     ["char"]: FFIType.char;
@@ -435,6 +462,7 @@ declare module "bun:ffi" {
     ["buffer"]: FFIType.buffer;
     ["buffer_length"]: FFIType.buffer_length;
     ["buffer_bytelength"]: FFIType.buffer_length;
+    ["ptr_bigint"]: FFIType.ptr_bigint;
   }
 
   type FFITypeOrString = FFIType | keyof FFITypeStringToType;
@@ -446,6 +474,7 @@ declare module "bun:ffi" {
      * Defaults to an empty array, which means no arguments.
      *
      * To pass a pointer, use "ptr" or "pointer" as the type name. To get a pointer, see {@link ptr}.
+     * To pass a pointer address as a `bigint`, use `"ptr_bigint"` or {@link FFIType.ptr_bigint}.
      *
      * @example
      * From JavaScript:
@@ -475,6 +504,7 @@ declare module "bun:ffi" {
      * Defaults to {@link FFIType.void}
      *
      * To pass a pointer, use "ptr" or "pointer" as the type name. To get a pointer, see {@link ptr}.
+     * For a return value that is always a lossless unsigned `bigint`, use `"ptr_bigint"`.
      *
      * @example
      * From JavaScript:
@@ -786,11 +816,35 @@ declare module "bun:ffi" {
    * pointer, or reading past the end of the memory it points to, can crash
    * the program or cause undefined behavior.
    *
-   * @param ptr The memory address to read
+   * @param ptr The memory address to read as a number or BigInt. BigInt avoids rounding high addresses or pointer tags.
    * @param byteOffset bytes to skip before reading
    * @param byteLength bytes to read
    */
   function toBuffer(ptr: Pointer | number | bigint, byteOffset?: number, byteLength?: number): Buffer;
+  /**
+   * Read a pointer as a {@link Buffer} with a finalizer.
+   * @param ptr The memory address to read as a number or BigInt.
+   * @param deallocator C deallocator function pointer (number or BigInt) called when the view is garbage-collected.
+   */
+  function toBuffer(
+    ptr: Pointer | number | bigint,
+    byteOffset: number | undefined,
+    byteLength: number | undefined,
+    deallocator: Pointer | number | bigint | null,
+  ): Buffer;
+  /**
+   * Read a pointer as a {@link Buffer} with a finalizer and context pointer.
+   * @param ptr The memory address to read as a number or BigInt.
+   * @param deallocatorContext Context pointer (number or BigInt) passed to `deallocator`, preserving all BigInt bits.
+   * @param deallocator C deallocator function pointer (number or BigInt) called when the view is garbage-collected.
+   */
+  function toBuffer(
+    ptr: Pointer | number | bigint,
+    byteOffset: number | undefined,
+    byteLength: number | undefined,
+    deallocatorContext: Pointer | number | bigint | null,
+    deallocator: Pointer | number | bigint | null,
+  ): Buffer;
 
   /**
    * Read a pointer as an {@link ArrayBuffer}
@@ -801,15 +855,44 @@ declare module "bun:ffi" {
    * pointer, or reading past the end of the memory it points to, can crash
    * the program or cause undefined behavior.
    *
-   * @param ptr The memory address to read
+   * @param ptr The memory address to read as a number or BigInt. BigInt avoids rounding high addresses or pointer tags.
    * @param byteOffset bytes to skip before reading
    * @param byteLength bytes to read
    */
   function toArrayBuffer(ptr: Pointer | number | bigint, byteOffset?: number, byteLength?: number): ArrayBuffer;
+  /**
+   * Read a pointer as an {@link ArrayBuffer} with a finalizer.
+   * @param ptr The memory address to read as a number or BigInt.
+   * @param deallocator C deallocator function pointer (number or BigInt) called when the view is garbage-collected.
+   */
+  function toArrayBuffer(
+    ptr: Pointer | number | bigint,
+    byteOffset: number | undefined,
+    byteLength: number | undefined,
+    deallocator: Pointer | number | bigint | null,
+  ): ArrayBuffer;
+  /**
+   * Read a pointer as an {@link ArrayBuffer} with a finalizer and context pointer.
+   * @param ptr The memory address to read as a number or BigInt.
+   * @param deallocatorContext Context pointer (number or BigInt) passed to `deallocator`, preserving all BigInt bits.
+   * @param deallocator C deallocator function pointer (number or BigInt) called when the view is garbage-collected.
+   */
+  function toArrayBuffer(
+    ptr: Pointer | number | bigint,
+    byteOffset: number | undefined,
+    byteLength: number | undefined,
+    deallocatorContext: Pointer | number | bigint | null,
+    deallocator: Pointer | number | bigint | null,
+  ): ArrayBuffer;
 
   /**
    * Read a value directly from a memory address, without creating a
-   * `DataView` or `ArrayBuffer`
+   * `DataView` or `ArrayBuffer`.
+   *
+   * Every function accepts a non-zero `bigint` address as well as a `number`
+   * address. Use `bigint` for addresses or pointer tags that do not fit exactly
+   * in an IEEE-754 `number`, and use {@link read.u64} to read a pointer-sized
+   * value without converting it to a `number`.
    */
   namespace read {
     /**
@@ -1048,7 +1131,7 @@ declare module "bun:ffi" {
      * console.log(new CString(ptr, 0, 4));
      * ```
      *
-     * @param ptr The pointer to the C string
+     * @param ptr The pointer to the C string as a number or BigInt, or `null`. BigInt avoids rounding high addresses.
      * @param byteOffset bytes to skip before reading
      * @param byteLength bytes to read
      */

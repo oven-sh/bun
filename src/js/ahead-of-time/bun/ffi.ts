@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 86a6fe21060c1ef1770437dfaf872060318fff1e7d0486f8de4a913ffc9d2eae.
+// Written against that file with the SHA-256 39b15be80d3ca63e9400ed726b66f9101339692c14e9ace7d91bcea7fd38b27f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -63,6 +63,7 @@ const FFIType = {
   buffer: 20,
   buffer_length: 21,
   buffer_bytelength: 21,
+  ptr_bigint: 22,
 };
 
 const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";

@@ -1,10 +1,14 @@
 use crate::a11y::{
     cow_to_ascii_lowercase, is_nullish_value, is_valid_aria_property, is_valid_aria_property_for_role, is_valid_aria_role,
 };
+use crate::a11y_get_element_type as package;
+use crate::a11y_implicit_roles;
+use crate::aria_query_roles::role as role_of;
 use crate::jsx::{
     as_jsx_element, get_element_type, get_jsx_attribute_name, get_prop_value, get_string_literal_prop_value,
     has_jsx_prop_ignore_case,
 };
+use crate::jsx_ast_utils::{self, get_literal_prop_value, get_prop, prop_name};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
@@ -16,9 +20,16 @@ const IS_IMPLICIT: &Message = &Message::new(
     "",
     "The attribute `{{attr_name}}` is not supported by the role `{{role}}`. This role is implicit on the element `{{el_name}}`.",
 );
+const PACKAGE_DEFAULT: &Message = &Message::new("", "The attribute {{attr}} is not supported by the role {{role}}.");
+const PACKAGE_IS_IMPLICIT: &Message = &Message::new(
+    "",
+    "The attribute {{attr}} is not supported by the role {{role}}. This role is implicit on the element {{tag}}.",
+);
 
 impl Rule for RoleSupportsAriaProps {
-    const META: Meta = Meta::oxlint(Plugin::JsxA11y, "role-supports-aria-props", Kind::Problem);
+    const META: Meta = Meta::plugin(Plugin::JsxA11y, "role-supports-aria-props", Kind::Problem)
+        .oxlint_without_eslint()
+        .package_declares(Kind::None);
     const ON: On = On::new().exprs(&[ExprTag::Jsx]);
     no_state!();
 
@@ -30,6 +41,10 @@ impl Rule for RoleSupportsAriaProps {
         let Some(jsx_el) = as_jsx_element(e) else {
             return;
         };
+        if cx.language().follows_package() {
+            package_element(jsx_el, cx);
+            return;
+        }
         let is_aria = |attr: Prop| get_jsx_attribute_name(attr).is_some_and(|it| it.get(4) == Some(&b'-'));
         if !jsx_el.attrs().iter().any(is_aria) {
             return;
@@ -55,6 +70,33 @@ impl Rule for RoleSupportsAriaProps {
             }
             let message = if role.is_none() { IS_IMPLICIT } else { DEFAULT };
             cx.report(attr, message).data("attr_name", name).data("role", role_value).data("el_name", el_type.clone());
+        }
+    }
+}
+
+/// The package's listener.
+fn package_element<'a>(jsx: Jsx<'a>, cx: &Cx<'a, RoleSupportsAriaProps>) {
+    if !jsx.attrs().iter().any(|it| prop_name(it).starts_with(b"aria-")) {
+        return;
+    }
+    // `implicitRoles[type]` and the message have the type as a string.
+    let element_type = package::get_element_type_as_string(cx.file(), jsx);
+    let explicit = get_prop(jsx, "role", true);
+    let role = match explicit {
+        Some(role) => get_literal_prop_value(role).as_str().and_then(role_of),
+        None => a11y_implicit_roles::get_implicit_role(&element_type, jsx).and_then(|it| role_of(it.as_bytes())),
+    };
+    let Some(role) = role else {
+        return;
+    };
+    let message = if explicit.is_none() { PACKAGE_IS_IMPLICIT } else { PACKAGE_DEFAULT };
+    for attr in jsx.attrs() {
+        let name = prop_name(attr);
+        if role.lacks_aria_property(name) && !jsx_ast_utils::get_prop_value(attr).is_nullish() {
+            cx.report(jsx.opening_span(), message)
+                .data("attr", name)
+                .data("role", role.name())
+                .data("tag", element_type.clone());
         }
     }
 }

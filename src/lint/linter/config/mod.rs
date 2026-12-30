@@ -695,6 +695,8 @@ pub struct Config {
     flavor: ConfigFlavor,
     /// [`LanguageOptions::eslint_major`]
     eslint_major: u8,
+    /// [`LanguageOptions::next_plugin`]
+    next_plugin: (u32, u32, u32),
     /// [`LanguageOptions::without_modules`]
     without_modules: bool,
     /// [`LanguageOptions::infers_globals`]
@@ -710,6 +712,8 @@ pub struct Config {
     oxlint_print_config: Vec<(Vec<u8>, Json)>,
     notes: Vec<Vec<u8>>,
     advice: Vec<Vec<u8>>,
+    /// [`Config::packages_below_floor`]
+    packages_below_floor: Vec<Vec<u8>>,
     unknown_rules: Vec<Box<[u8]>>,
     js_plugins: Vec<Arc<js_plugin::Plugin>>,
     /// Each one's index in `js_locations`.
@@ -1028,6 +1032,12 @@ impl Config {
     /// Things the user may want to know even though nothing is wrong, one line each.
     pub fn advice(&self) -> &[Vec<u8>] {
         &self.advice
+    }
+
+    /// One line for each plugin whose own rules run only because the installed package is older than the built-in
+    /// rules [replace](crate::rule::Plugin::floor). Nothing is wrong with that, so only `--doctor` says it.
+    pub fn packages_below_floor(&self) -> &[Vec<u8>] {
+        &self.packages_below_floor
     }
 
     /// Returns what oxlint's `--print-config` prints, if the config was built from an `.oxlintrc.json`.
@@ -1683,6 +1693,11 @@ impl Config {
         config.language.has_oxc_scopes = self.flavor == ConfigFlavor::Oxlint;
         config.language.eslint_8 = eslint_8;
         config.language.eslint_major = self.eslint_major;
+        // `plugin_indices` has the file's own `@next/next` where objects for other files register another.
+        let own_next_plugin =
+            |index: &u32| flat::next_plugin_at(self.js_locations.get(*index as usize)?);
+        let next_plugin = plugin_indices.iter().find_map(own_next_plugin);
+        config.language.next_plugin = next_plugin.unwrap_or(self.next_plugin);
         config.language.without_modules = self.without_modules;
         config.language.infers_globals = self.infers_globals;
         let decides_by_syntax = self.flavor == ConfigFlavor::BuiltIn

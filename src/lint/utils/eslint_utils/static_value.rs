@@ -2,6 +2,7 @@
 //! on them.
 
 use super::builtins::Builtin;
+use super::js_bigint;
 use crate::utils::text::number_to_string;
 use bun_core::strings;
 use std::borrow::Cow;
@@ -393,7 +394,7 @@ impl<'a> StaticValue<'a> {
             (Bool(_), _) => Number(self.to_number()?).loose_equals(other),
             (_, Bool(_)) => self.loose_equals(&Number(other.to_number()?)),
             (BigInt(a), Number(b)) | (Number(b), BigInt(a)) => {
-                Ok(compare_bigint_with_number(*a, *b) == Some(Ordering::Equal))
+                Ok(js_bigint::compare_with_number(*a, *b) == Some(Ordering::Equal))
             }
             (a, b) if a.is_object() && !b.is_object() => a.to_primitive()?.loose_equals(b),
             (a, b) if !a.is_object() && b.is_object() => a.loose_equals(&b.to_primitive()?),
@@ -410,74 +411,24 @@ impl<'a> StaticValue<'a> {
             (BigInt(a), String(b)) => string_to_bigint(&b)?.map(|b| a.cmp(&b)),
             (String(a), BigInt(b)) => string_to_bigint(&a)?.map(|a| a.cmp(&b)),
             (BigInt(a), BigInt(b)) => Some(a.cmp(&b)),
-            (BigInt(a), b) => compare_bigint_with_number(a, b.to_number()?),
-            (a, BigInt(b)) => compare_bigint_with_number(b, a.to_number()?).map(Ordering::reverse),
+            (BigInt(a), b) => js_bigint::compare_with_number(a, b.to_number()?),
+            (a, BigInt(b)) => {
+                js_bigint::compare_with_number(b, a.to_number()?).map(Ordering::reverse)
+            }
             (a, b) => a.to_number()?.partial_cmp(&b.to_number()?),
         })
     }
 }
 
-/// How the mathematical values of `a` and `b` compare.
-fn compare_bigint_with_number(a: i128, b: f64) -> Option<Ordering> {
-    if b.is_nan() {
-        return None;
-    }
-    // Every `i128` is between these bounds.
-    if b >= 1.8e38 {
-        return Some(Ordering::Less);
-    }
-    if b <= -1.8e38 {
-        return Some(Ordering::Greater);
-    }
-    let floor = b.floor();
-    Some(a.cmp(&(floor as i128)).then(if b > floor {
-        Ordering::Less
-    } else {
-        Ordering::Equal
-    }))
-}
-
 /// The value of the digits of a `bigint` literal, or of the argument of `BigInt(text)`, without a sign. `Ok(None)` if
 /// they aren't digits.
 pub(super) fn parse_bigint_digits(text: &[u8]) -> Eval<Option<i128>> {
-    let (radix, digits) = match text {
-        [b'0', b'x' | b'X', digits @ ..] => (16, digits),
-        [b'0', b'o' | b'O', digits @ ..] => (8, digits),
-        [b'0', b'b' | b'B', digits @ ..] => (2, digits),
-        _ => (10, text),
-    };
-    if digits.is_empty() {
-        return Ok(None);
-    }
-    let mut value: i128 = 0;
-    for &digit in digits {
-        let Some(digit) = char::from(digit).to_digit(radix) else {
-            return Ok(None);
-        };
-        value = (value.checked_mul(i128::from(radix)))
-            .and_then(|value| value.checked_add(i128::from(digit)))
-            .ok_or(Stop::Abort)?;
-    }
-    Ok(Some(value))
+    js_bigint::parse_digits(text).map_err(|_| Stop::Abort)
 }
 
 /// `StringToBigInt`. `Ok(None)` is its `undefined`.
 pub(super) fn string_to_bigint(text: &[u8]) -> Eval<Option<i128>> {
-    match strings::trim_js_whitespace(text) {
-        [] => Ok(Some(0)),
-        [b'-', digits @ ..]
-            if digits.first().is_some_and(u8::is_ascii_digit) && !is_prefixed(digits) =>
-        {
-            Ok(parse_bigint_digits(digits)?.map(|value| -value))
-        }
-        [b'+', digits @ ..] if !is_prefixed(digits) => parse_bigint_digits(digits),
-        digits => parse_bigint_digits(digits),
-    }
-}
-
-/// `0x..`, `0o..`, `0b..`, which can't have a sign.
-fn is_prefixed(digits: &[u8]) -> bool {
-    matches!(digits, [b'0', b'x' | b'X' | b'o' | b'O' | b'b' | b'B', ..])
+    js_bigint::from_string(text).map_err(|_| Stop::Abort)
 }
 
 /// `items.join(separator)`

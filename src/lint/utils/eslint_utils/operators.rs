@@ -1,10 +1,9 @@
 //! The unary and binary operators on static values.
 
-use super::js_number::{to_int32, to_uint32};
-use super::js_string;
+use super::js_number::to_int32;
 use super::static_value::{Eval, MAX_LEN, StaticValue, Stop};
+use super::{js_bigint, js_number, js_string};
 use crate::ast::{BinOp, UnOp};
-use bun_ast::math::libm_pow;
 use std::cmp::Ordering;
 
 /// `ToNumeric`
@@ -37,51 +36,6 @@ pub(super) fn unary<'a>(op: UnOp, operand: &StaticValue<'a>) -> Eval<StaticValue
         UnOp::Typeof => StaticValue::string(operand.type_of().as_bytes()),
         _ => return Err(Stop::NotStatic),
     })
-}
-
-fn number_operation(op: BinOp, a: f64, b: f64) -> Eval<f64> {
-    let shift = to_uint32(b) & 31;
-    Ok(match op {
-        BinOp::Add => a + b,
-        BinOp::Sub => a - b,
-        BinOp::Mul => a * b,
-        BinOp::Div => a / b,
-        BinOp::Rem => a % b,
-        BinOp::Pow => libm_pow(a, b),
-        BinOp::Shl => f64::from(to_int32(a).wrapping_shl(shift)),
-        BinOp::Shr => f64::from(to_int32(a) >> shift),
-        BinOp::UShr => f64::from(to_uint32(a) >> shift),
-        BinOp::BitAnd => f64::from(to_int32(a) & to_int32(b)),
-        BinOp::BitOr => f64::from(to_int32(a) | to_int32(b)),
-        BinOp::BitXor => f64::from(to_int32(a) ^ to_int32(b)),
-        _ => return Err(Stop::NotStatic),
-    })
-}
-
-/// `None` if it throws, or if the result doesn't fit.
-fn bigint_operation(op: BinOp, a: i128, b: i128) -> Option<i128> {
-    // `a << b` for `b >= 0`
-    let shift_left = |a: i128, b: i128| {
-        let shifted = a.checked_shl(u32::try_from(b).ok()?)?;
-        ((shifted >> b) == a).then_some(shifted)
-    };
-    let shift_right = |a: i128, b: i128| Some(a >> b.min(127));
-    match op {
-        BinOp::Add => a.checked_add(b),
-        BinOp::Sub => a.checked_sub(b),
-        BinOp::Mul => a.checked_mul(b),
-        BinOp::Div => a.checked_div(b),
-        BinOp::Rem => a.checked_rem(b),
-        BinOp::Pow => a.checked_pow(u32::try_from(b).ok()?),
-        BinOp::Shl if b >= 0 => shift_left(a, b),
-        BinOp::Shl => shift_right(a, b.checked_neg()?),
-        BinOp::Shr if b >= 0 => shift_right(a, b),
-        BinOp::Shr => shift_left(a, b.checked_neg()?),
-        BinOp::BitAnd => Some(a & b),
-        BinOp::BitOr => Some(a | b),
-        BinOp::BitXor => Some(a ^ b),
-        _ => None,
-    }
 }
 
 /// `left op right`, for the operators that ESTree calls a `BinaryExpression`, except `in` and
@@ -117,11 +71,11 @@ pub(super) fn binary<'a>(
         _ => {}
     }
     match (to_numeric(left)?, to_numeric(right)?) {
-        (Numeric::Number(a), Numeric::Number(b)) => {
-            Ok(StaticValue::Number(number_operation(op, a, b)?))
-        }
+        (Numeric::Number(a), Numeric::Number(b)) => Ok(StaticValue::Number(
+            js_number::binary_operation(op, a, b).ok_or(Stop::NotStatic)?,
+        )),
         (Numeric::BigInt(a), Numeric::BigInt(b)) => Ok(StaticValue::BigInt(
-            bigint_operation(op, a, b).ok_or(Stop::Abort)?,
+            js_bigint::binary_operation(op, a, b).ok_or(Stop::Abort)?,
         )),
         _ => Err(Stop::Abort),
     }

@@ -25,10 +25,10 @@ use bun_glob::{BunGlobWalker, Pattern};
 use bun_lint::ast::File;
 use bun_lint::language::{ConfigFlavor, LanguageOptions, Parser};
 use bun_lint::modules::{
-    Declaration, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId, ModuleSystem,
-    Modules, Reader, Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
+    Declaration, DirectoryEntry, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId,
+    ModuleSystem, Modules, Reader, Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
 };
-use bun_lint::paths::{is_absolute, relative};
+use bun_lint::paths::{PathKind, is_absolute, relative};
 use bun_sema::atom::Interner;
 use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
 use bun_sema::config::{
@@ -38,8 +38,8 @@ use bun_sema::config::{
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, join,
-    typescript_path,
+    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, inside,
+    join, typescript_path,
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
@@ -1470,6 +1470,25 @@ impl Modules for Graph<'_> {
 
     fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
         self.store.disk().read(&from_native(path))
+    }
+
+    fn read_directory(&self, path: &[u8]) -> Vec<DirectoryEntry> {
+        let (path, disk) = (from_native(path), self.store.disk());
+        let (files, directories) = disk.entries(&path);
+        let real = disk.realpath(&path);
+        // The real path of an entry that isn't a link is its name in the real directory. The listing has told the
+        // disk which entries are links, so it only asks the system about those.
+        let entry = |name: Vec<u8>, kind: PathKind| {
+            let led_to = disk.realpath(&inside(&path, &name));
+            DirectoryEntry {
+                link: (led_to != inside(&real, &name)).then_some(led_to),
+                name,
+                kind,
+            }
+        };
+        let files = files.into_iter().map(|name| entry(name, PathKind::File));
+        let directories = (directories.into_iter()).map(|name| entry(name, PathKind::Directory));
+        files.chain(directories).collect()
     }
 
     fn list_files(&self, patterns: &[&[u8]], extensions: &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> {

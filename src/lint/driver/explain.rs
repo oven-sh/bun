@@ -12,6 +12,7 @@ use bun_core::fmt::TerminalHyperlink;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::json::{object, text};
+use bun_lint::language::ConfigFlavor;
 use bun_lint::linter::{FileConfig, Registry, schema_and_defaults};
 use bun_lint::options::Json;
 use bun_lint::rule::{Fixable, Kind, Meta, Plugin, Suggestions};
@@ -117,8 +118,9 @@ pub(crate) fn write_rules_as_json(out: &mut Vec<u8>, registry: &Registry) {
         let category = bun_lint::linter::oxlint_category(meta.plugin, meta.name);
         let names = registry.names_of(meta);
         let native = in_native_mode(registry, meta, &names.id);
-        let fixes = native.fixable != Fixable::No && !native.never_fixes;
-        let fix: &[u8] = match (fixes, native.suggestions == Suggestions::Yes) {
+        let declared = native.declared(ConfigFlavor::BuiltIn);
+        let fixes = declared.fixable != Fixable::No && !native.never_fixes;
+        let fix: &[u8] = match (fixes, declared.suggestions == Suggestions::Yes) {
             (true, true) => b"fixable_safe_fix_or_suggestion",
             (true, false) => b"fixable_fix",
             (false, true) => b"fixable_suggestion",
@@ -164,7 +166,7 @@ pub(crate) fn write_rules_as_json(out: &mut Vec<u8>, registry: &Registry) {
             ),
             (
                 b"kind",
-                match native.kind {
+                match declared.kind {
                     Kind::Problem => text(b"problem"),
                     Kind::Suggestion => text(b"suggestion"),
                     Kind::Layout => text(b"layout"),
@@ -292,7 +294,7 @@ fn facts(
         Some(Severity::Warn) => "On by default as a warning",
         Some(Severity::Off) | None => "Off by default",
     }];
-    if meta.fixable != Fixable::No {
+    if meta.declared(ConfigFlavor::BuiltIn).fixable != Fixable::No {
         facts.push("fixable");
     }
     if meta.needs_types() {

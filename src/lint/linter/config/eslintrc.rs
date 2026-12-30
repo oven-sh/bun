@@ -1382,9 +1382,17 @@ impl<'c> Legacy<'_, '_, 'c> {
             };
             let location = location.clone();
             self.reader.reject_duplicate_plugin(id, &location, None)?;
+            // A package that's older than the built-in rules reproduce runs its own rules. `Reader::object` reads the
+            // version from the location too.
+            let version = location.get(b"version").and_then(Json::as_str);
+            let is_too_old = !crate::rule::Plugin::reproduces(id, version);
+            let is_built_in = is_built_in_plugin(registry, id) && !is_too_old;
+            if is_built_in_plugin(registry, id) && is_too_old {
+                self.reader.foreign_prefixes.push(id.clone());
+            }
             self.reader.js_locations.push((id.clone(), location));
             // A plugin that isn't built in provides all of its rules itself, and a comment can turn any of them on.
-            if !is_built_in_plugin(registry, id) {
+            if !is_built_in {
                 self.reader
                     .unknown_rules
                     .push([&id[..], b"/"].concat().into());
@@ -2251,6 +2259,7 @@ impl Config {
                 objects: Vec::new(),
                 notes: Vec::new(),
                 advice: Vec::new(),
+                packages_below_floor: Vec::new(),
                 unknown_rules: Vec::new(),
                 js_plugins: Vec::new(),
                 js_plugin_location_indices: Vec::new(),

@@ -24,5 +24,5 @@ FAIL more/reviews/typescript-eslint/prefer-optional-chain#184 messages differ
 
 70 cases have a fix that --fix holds back
 
-632 rules, 625 without failures, 0 not implemented
-76535 cases passed, 21 failed, 258 skipped
+660 rules, 653 without failures, 0 not implemented
+78103 cases passed, 21 failed, 262 skipped

@@ -15,6 +15,7 @@
 use crate::ast::{ExprKind, ExprTag, File, Name, StmtKind};
 use crate::language::LanguageOptions;
 use crate::options::Json;
+use crate::paths::PathKind;
 use crate::span::Span;
 use bun_core::strings;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -172,6 +173,15 @@ pub struct Listed {
     pub is_ignored: bool,
 }
 
+/// An entry found by [`Modules::read_directory`].
+pub struct DirectoryEntry {
+    pub name: Vec<u8>,
+    /// What it is, or what it leads to. `Dirent.isDirectory()` is false for a link to a directory.
+    pub kind: PathKind,
+    /// The real path of what the entry leads to, if it's a symbolic link.
+    pub link: Option<Vec<u8>>,
+}
+
 /// [`Modules::list_files`]
 pub type ListFiles<'h> =
     Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> + Send + Sync + 'h>;
@@ -285,6 +295,11 @@ pub trait Modules: Sync {
     /// The text of the file at `path`, decoded according to its byte order mark. UTF-16 is converted to UTF-8, and the
     /// mark itself is dropped. Can be called at any time.
     fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>>;
+
+    /// `fs.readdirSync(path, { withFileTypes: true })`, in no particular order. Empty if there's no directory at `path`
+    /// or if it can't be read. A link to nothing isn't listed, and neither is anything that's not a file or a
+    /// directory. Can be called at any time.
+    fn read_directory(&self, path: &[u8]) -> Vec<DirectoryEntry>;
 
     /// `Array.from(new FileEnumerator({ extensions }).iterateFiles(patterns))` in ESLint 8 and 9, run from the working
     /// directory. It always uses ESLint 8's config files, whatever config the run itself uses. Returns `Err` with the

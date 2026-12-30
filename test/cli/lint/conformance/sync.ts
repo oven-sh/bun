@@ -5,14 +5,16 @@
 //   bun test/cli/lint/conformance/sync.ts [<fixtures>]                # default: `fixtures` next to this file
 //   bun test/cli/lint/conformance/sync.ts --more <name> <directory>   # replaces `more/<name>/` with `<directory>`
 //   bun test/cli/lint/conformance/sync.ts --oxlint <directory>        # replaces `oxlint/` with `<directory>`
-//   bun test/cli/lint/conformance/sync.ts --plugin <name> <fixtures>  # replaces `<name>/` with `<fixtures>/<name>/<rule>.json`
+//   bun test/cli/lint/conformance/sync.ts --plugin <name> <fixtures>  # replaces `<name>/` with `<fixtures>/<name>/<rule>.json`,
+//                                                                     # or with all of `<fixtures>/<name>` for a project
 //   bun test/cli/lint/conformance/sync.ts --file <path in the bundle> <file>   # replaces that one file with `<file>`
 //   bun test/cli/lint/conformance/sync.ts --extract <part of a path, or ""> <directory>
 //
 // Each of the first five leaves the rest of the bundle untouched.
 //
-// The eslint-plugin-import, -react and -prettier suites are recorded with the published packages. A rule's suite is
-// added to the bundle once the rule here passes all of it. Only `--plugin` replaces them. See `RECORDED`.
+// The eslint-plugin-import, -react, -jsx-a11y, -prettier and @next/eslint-plugin-next suites are recorded with the
+// published packages. A rule's suite is added to the bundle once the rule here passes all of it. Only `--plugin`
+// replaces them. See `RECORDED`.
 import { $ } from "bun";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -43,7 +45,18 @@ const PACKAGES = [
 ] as const;
 
 /** The suites that are added to the bundle rule by rule, and the projects their cases are linted in. */
-const RECORDED = ["import/", "import-project/", "react/", "prettier/", "prettier-project/", "json/", "markdown/"];
+const RECORDED = [
+  "import/",
+  "import-project/",
+  "react/",
+  "jsx-a11y/",
+  "nextjs/",
+  "nextjs-project/",
+  "prettier/",
+  "prettier-project/",
+  "json/",
+  "markdown/",
+];
 
 function directoryOf(variable: string): string {
   const directory = process.env[variable];
@@ -89,7 +102,7 @@ if (first === "--extract" && rest.length === 2) {
   const [name, directory] = rest;
   const files = kept(path => !path.startsWith(`more/${name}/`));
   const found = new Map<string, Uint8Array>();
-  for (const plugin of ["eslint", "typescript-eslint", "n", "react"]) {
+  for (const plugin of ["eslint", "typescript-eslint", "n", "react", "jsx-a11y", "nextjs"]) {
     if (existsSync(join(directory, plugin))) collect(directory, plugin, found, file => !file.endsWith(".json"));
   }
   clean(found, [directory]);
@@ -115,7 +128,8 @@ if (first === "--extract" && rest.length === 2) {
   const [name, fixtures] = rest;
   const files = kept(path => !path.startsWith(`${name}/`));
   const found = new Map<string, Uint8Array>();
-  collect(fixtures, name, found, file => !file.endsWith(".json"));
+  // A project is taken whole. Of a plugin, only the fixtures.
+  collect(fixtures, name, found, file => !name.endsWith("-project") && !file.endsWith(".json"));
   clean(found, [fixtures]);
   for (const [path, bytes] of found) files.set(path, bytes);
   writeBundle(bundle, files);

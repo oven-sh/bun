@@ -90,6 +90,19 @@ fn installed_version(directory: &[u8], specifier: &[u8]) -> Option<Vec<u8>> {
     Some(package.get(b"version")?.as_str()?.to_vec())
 }
 
+/// The version of the package called `package` that has the file `module`, from the nearest `package.json` above the
+/// file that has a name. One without a name only tells the module format of a directory. `versionOf` in
+/// evaluate-describe.js is the same for a plugin that a configuration file loads.
+fn version_of(module: &[u8], package: &[u8]) -> Option<Vec<u8>> {
+    let manifest = paths::ancestors(paths::dirname(module)).find_map(|it| {
+        let json = bun_lint::json::parse(&fs::read(&paths::join(it, b"package.json")).ok()?)?;
+        json.get(b"name").is_some().then_some(json)
+    })?;
+    let is_the_package = manifest.get(b"name")?.as_str()? == package;
+    let version = manifest.get(b"version")?.as_str();
+    Some(version.filter(|_| is_the_package)?.to_vec())
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Syntax {
     /// JavaScript or TypeScript that has to be executed.
@@ -1609,11 +1622,18 @@ impl<'l> Loader<'l> {
                             Ok(file) => {
                                 let mut packages = self.built_in_plugin_packages.lock();
                                 if !packages.iter().any(|it| it.0 == short) {
-                                    let location = object(vec![
-                                        (b"module", Json::String(file)),
+                                    // Which versions the built-in rules replace depends on the plugin.
+                                    let has_floor = Plugin::from_prefix(&short)
+                                        .is_some_and(|it| it.floor().is_some());
+                                    let version = (has_floor.then(|| version_of(&file, package)))
+                                        .flatten()
+                                        .map(|it| (&b"version"[..], Json::String(it)));
+                                    let mut location = vec![
+                                        (&b"module"[..], Json::String(file)),
                                         (b"export", strings_of(&[b"default".to_vec()])),
-                                    ]);
-                                    packages.push((short, location));
+                                    ];
+                                    location.extend(version);
+                                    packages.push((short, object(location)));
                                 }
                             }
                             // The rule hands many files over to the package.

@@ -165,7 +165,7 @@ pub(crate) struct OxlintChanges {
 
 /// `meta` is the rule that the report is attributed to.
 pub(crate) fn oxlint_changes(meta: &Meta, message_id: &str) -> OxlintChanges {
-    if meta.follows_oxlint {
+    if meta.is_oxlints_with(ConfigFlavor::Oxlint) {
         return OxlintChanges::default();
     }
     let is_in = |list: &[(&str, &str)]| {
@@ -1236,6 +1236,7 @@ impl Config {
                 objects: Vec::new(),
                 notes: Vec::new(),
                 advice: Vec::new(),
+                packages_below_floor: Vec::new(),
                 unknown_rules: Vec::new(),
                 js_plugins: Vec::new(),
                 js_plugin_location_indices: Vec::new(),

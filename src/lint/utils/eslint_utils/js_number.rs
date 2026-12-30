@@ -7,9 +7,12 @@
 //! | `n.toFixed(digits)`, `n.toExponential(digits)`, `n.toPrecision(precision)` | [`bun_core::fmt::FormatDouble`]: `to_fixed`, `to_exponential`, `to_precision` |
 //! | `n.toString(radix)` | [`to_radix_string`] |
 //! | `n \| 0`, `n >>> 0` | [`to_int32`], [`to_uint32`] |
+//! | `a + b`, `a << b`, `a & b`, .. | [`binary_operation`] |
 //! | `String(n)` | [`number_to_string`](crate::utils::text::number_to_string) |
 
+use crate::ast::BinOp;
 use crate::utils::text::number_to_string;
+use bun_ast::math::libm_pow;
 
 /// `n | 0`: `ToInt32`.
 pub fn to_int32(n: f64) -> i32 {
@@ -22,6 +25,26 @@ pub fn to_uint32(n: f64) -> u32 {
         return 0;
     }
     n.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+/// `a op b` for the arithmetic, shift and bitwise operators. `None` for any other operator.
+pub fn binary_operation(op: BinOp, a: f64, b: f64) -> Option<f64> {
+    let shift = to_uint32(b) & 31;
+    Some(match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        BinOp::Rem => a % b,
+        BinOp::Pow => libm_pow(a, b),
+        BinOp::Shl => f64::from(to_int32(a).wrapping_shl(shift)),
+        BinOp::Shr => f64::from(to_int32(a) >> shift),
+        BinOp::UShr => f64::from(to_uint32(a) >> shift),
+        BinOp::BitAnd => f64::from(to_int32(a) & to_int32(b)),
+        BinOp::BitOr => f64::from(to_int32(a) | to_int32(b)),
+        BinOp::BitXor => f64::from(to_int32(a) ^ to_int32(b)),
+        _ => return None,
+    })
 }
 
 /// The value of ASCII text that `js_decimal_literal_len` accepts.

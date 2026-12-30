@@ -1,7 +1,8 @@
 //! `@eslint-community/eslint-utils`, which typescript-eslint re-exports as `ASTUtils` and from
 //! `@typescript-eslint/utils/ast-utils`.
 //!
-//! The number conversions that `getStaticValue` needs are useful on their own: [`js_number`].
+//! The operations on numbers and on `bigint`s that `getStaticValue` needs are useful on their own: [`js_number`] and
+//! [`js_bigint`]. Another evaluator of constants, like the port of jsx-ast-utils, computes with these.
 //!
 //! | JavaScript | [`js_number`] |
 //! | --- | --- |
@@ -9,6 +10,13 @@
 //! | `n.toFixed(d)`, `n.toExponential(d)`, `n.toPrecision(p)` | not here: `bun_core::fmt::FormatDouble::to_fixed`, `to_exponential`, `to_precision` |
 //! | `parseInt(s, radix)`, `parseFloat(s)` | `parse_int`, `parse_float` |
 //! | `n \| 0`, `n >>> 0` | `to_int32`, `to_uint32` |
+//! | `a + b`, `a << b`, `a & b`, .. of two numbers | `binary_operation` |
+//!
+//! | JavaScript | [`js_bigint`] |
+//! | --- | --- |
+//! | the digits of `0x1fn`, `BigInt(s)` | `parse_digits`, `from_string`, and `_saturating` of both |
+//! | `1n < n`, `1n == n` for a number `n` | `compare_with_number` |
+//! | `a + b`, `a << b`, `a & b`, .. of two `bigint`s | `binary_operation` |
 //!
 //! Known differences from upstream:
 //! - [`get_static_value`] has no value for anything [`StaticValue`] doesn't represent: `Date`, typed arrays, a `bigint`
@@ -31,6 +39,7 @@ mod get_static_value;
 mod get_string_if_constant;
 mod has_side_effect;
 mod is_parenthesized;
+pub mod js_bigint;
 pub mod js_number;
 mod js_string;
 mod operators;

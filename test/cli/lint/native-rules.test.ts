@@ -2,6 +2,7 @@
 // `[lint.rules]`, with `--rule`, and in comments, under any of its names. An unknown rule name is an error.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { endChildren, spawn } from "../children";
 
@@ -2067,5 +2068,231 @@ describe.concurrent("ESLint and oxlint configs keep their own behavior", () => {
       lengths.flatMap(line => Array(2).fill(`${line} no-dupe-else-if`)),
     );
     expect(exitCode).toBe(1);
+  });
+
+  // `bun lint` has one rule under each of these names. It's a port of oxlint's rule, and with an ESLint config a port
+  // of the rule of eslint-plugin-jsx-a11y 6.10.2 or @next/eslint-plugin-next 16.5.3.
+  describe("a jsx-a11y or @next/next rule is oxlint's, and the package's with an ESLint config", () => {
+    // A debug build takes seconds to evaluate an eslint.config.js.
+    const timeout = 120_000;
+    type Rules = Record<string, Setting>;
+
+    /** A stand-in for an installed package. Each of its rules reports "the package ran". */
+    const installed = (name: string, version: string, meta: object, rules: string[]) => ({
+      [`node_modules/${name}/package.json`]: JSON.stringify({ name, version, main: "index.js" }),
+      [`node_modules/${name}/index.js`]: `module.exports = {
+        meta: ${JSON.stringify(meta)},
+        rules: Object.fromEntries(${JSON.stringify(rules)}.map(rule => [rule, { create: context => ({ Program(node) { context.report({ node, message: "the package ran" }); } }) }])),
+      };\n`,
+    });
+    const packages = {
+      ...installed("eslint-plugin-jsx-a11y", "6.10.2", { name: "eslint-plugin-jsx-a11y", version: "6.10.2" }, [
+        "alt-text",
+        "aria-props",
+      ]),
+      ...installed("@next/eslint-plugin-next", "16.5.3", { name: "@next/eslint-plugin-next" }, [
+        "no-document-import-in-page",
+        "no-html-link-for-pages",
+        "no-img-element",
+        "no-typos",
+      ]),
+    };
+    const jsx = { ecmaFeatures: { jsx: true } };
+    const configs = {
+      "eslint.config.js": (rules: Rules) => ({
+        ...packages,
+        "eslint.config.js": `module.exports = [{
+          languageOptions: { parserOptions: ${JSON.stringify(jsx)} },
+          plugins: { "jsx-a11y": require("eslint-plugin-jsx-a11y"), "@next/next": require("@next/eslint-plugin-next") },
+          rules: ${JSON.stringify(rules)},
+        }];\n`,
+      }),
+      ".eslintrc.json": (rules: Rules) => ({
+        ...packages,
+        ".eslintrc.json": JSON.stringify({
+          root: true,
+          parserOptions: { ecmaVersion: 2022, sourceType: "module", ...jsx },
+          plugins: ["jsx-a11y", "@next/next"],
+          rules,
+        }),
+      }),
+      ".oxlintrc.json": (rules: Rules) => ({
+        ".oxlintrc.json": JSON.stringify({
+          plugins: ["jsx-a11y", "nextjs"],
+          categories: { correctness: "off" },
+          rules,
+        }),
+      }),
+      // No config file.
+      "--rule": () => ({}),
+    };
+    type Config = keyof typeof configs;
+    const ofESLint: Config[] = ["eslint.config.js", ".eslintrc.json"];
+    const notOfESLint: Config[] = [".oxlintrc.json", "--rule"];
+
+    /** Runs `bun lint ...args` on `source` with `rules` set the way `config` says. Returns `read` as it is afterwards. */
+    async function run(config: Config, rules: Rules, source: Record<string, string>, args: string[], read = "a.js") {
+      using dir = tempDir("bun-lint-native", { ...source, ...configs[config](rules) });
+      await using proc = spawn({
+        cmd: [bunExe(), "lint", ...(config === "--rule" ? ["--rule", JSON.stringify(rules)] : []), ...args],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode, text: readFileSync(join(String(dir), read), "utf8") };
+    }
+
+    // Each of oxlint's four rules reports something here.
+    const link = {
+      "a.js": `export const link = (\n  <a href="/about">\n    <img src="/a.png" aria-labeledby="b" />\n  </a>\n);\n`,
+    };
+
+    test.each([
+      ["jsx-a11y/alt-text", { img: "x" }, [`Value "x" should be array.`], true],
+      ["jsx-a11y/aria-props", "x", [`Value "x" should be object.`], false],
+      [
+        "@next/next/no-html-link-for-pages",
+        1,
+        [`Value 1 should be string.`, `Value 1 should be array.`, `Value 1 should match exactly one schema in oneOf.`],
+        false,
+      ],
+      // The package's rule has no schema, so for ESLint it takes no options.
+      ["@next/next/no-img-element", {}, [`Value [{}] should NOT have more than 0 items.`], false],
+    ] as const)(
+      "%s: only an ESLint config checks the option %j against the package's schema",
+      async (id, option, lines, takesOptionsInOxlint) => {
+        const rules: Rules = { [id]: ["error", option] };
+        const ruleIds = ({ stdout }: { stdout: string }) => problems(stdout).map(it => it.split(" ")[1]);
+        // An .eslintrc.json is checked against the schema that the installed package's rule has, which is none here.
+        const inFlat = await run("eslint.config.js", rules, link, ["-f", "json", "a.js"]);
+        expect({
+          stderr: inFlat.stderr.trimEnd().split("\n"),
+          stdout: inFlat.stdout,
+          exitCode: inFlat.exitCode,
+        }).toEqual({
+          stderr: [
+            "error: Invalid config in eslint.config.js",
+            `Key "rules": Key "${id}":`,
+            ...lines.map(it => `\t${it}`),
+          ],
+          stdout: "",
+          exitCode: 2,
+        });
+        // oxlint's rule ignores what it doesn't know.
+        const byFlag = await run("--rule", rules, link, ["-f", "json", "a.js"]);
+        expect({ ran: ruleIds(byFlag), exitCode: byFlag.exitCode }).toEqual({ ran: [id], exitCode: 1 });
+        // oxlint rejects options for a rule of its own that takes none, in its own words.
+        if (takesOptionsInOxlint) {
+          const inOxlint = await run(".oxlintrc.json", rules, link, ["-f", "unix", "a.js"]);
+          expect(inOxlint.stdout).toStartWith("a.js:3:5: Missing `alt` attribute. [Error/jsx-a11y(alt-text)]\n");
+          expect(inOxlint.exitCode).toBe(1);
+        }
+      },
+      timeout,
+    );
+
+    // Both ports of @next/next/no-document-import-in-page report the same words, and only oxlint's has a help text.
+    test.each([...ofESLint.map(it => [it, false] as const), ...notOfESLint.map(it => [it, true] as const)])(
+      "with %s, oxlint's help is printed: %p",
+      async (config, hasHelp) => {
+        const page = {
+          "pages/index.js": `import Document from "next/document";\nexport const photo = <img src="/a.png" />;\nexport default Document;\n`,
+        };
+        const rules: Rules = { "@next/next/no-document-import-in-page": "error", "jsx-a11y/alt-text": "error" };
+        const { stdout, exitCode } = await run(
+          config,
+          rules,
+          page,
+          ["-f", "pretty", "pages/index.js"],
+          "pages/index.js",
+        );
+        const noDocument =
+          "error: `<Document />` from `next/document` should not be imported outside of `pages/_document.js`. See: https://nextjs.org/docs/messages/no-document-import-in-page  @next/next/no-document-import-in-page";
+        expect(stdout.split("\n").filter(line => /^(error|note): /.test(line))).toEqual(
+          hasHelp
+            ? [
+                noDocument,
+                "note: Prevent importing `next/document` outside of `pages/_document.js`.",
+                "error: Missing `alt` attribute.  jsx-a11y/alt-text",
+                "note: Must have `alt` prop, either with meaningful text, or an empty string for decorative images.",
+              ]
+            : [
+                noDocument,
+                "error: img elements must have an alt prop, either with meaningful text, or an empty string for decorative images.  jsx-a11y/alt-text",
+              ],
+        );
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    // oxlint's jsx-a11y/aria-props has a fix. The package's has none.
+    test.each([
+      ...ofESLint.map(it => [it, [], false] as const),
+      ...notOfESLint.map(it => [it, [], true] as const),
+      // oxlint's rule is a `problem`.
+      ["--rule", ["--fix-type", "problem"], true],
+      ["--rule", ["--fix-type", "layout"], false],
+    ] as const)(
+      "with %s, --fix %j corrects aria-labeledby: %p",
+      async (config, flags, isFixed) => {
+        const source = { "a.js": `export const photo = <img alt="" src="/a.png" aria-labeledby="b" />;\n` };
+        const rules: Rules = { "jsx-a11y/aria-props": "error" };
+        const { stdout, exitCode, text } = await run(config, rules, source, ["--fix", ...flags, "-f", "unix", "a.js"]);
+        const said = /:1:\d+: (.*) \[/.exec(stdout)?.[1];
+        expect({ text, said, exitCode }).toEqual(
+          isFixed
+            ? { text: source["a.js"].replace("labeledby", "labelledby"), said: undefined, exitCode: 0 }
+            : {
+                text: source["a.js"],
+                said: ofESLint.includes(config)
+                  ? "aria-labeledby: This attribute is an invalid ARIA attribute. Did you mean to use aria-labelledby?"
+                  : "'aria-labeledby' is not a valid ARIA attribute.",
+                exitCode: 1,
+              },
+        );
+      },
+      timeout,
+    );
+
+    // With an ESLint config, what ESLint 10.17 prints with the two packages, less `docs` and `schema`, which `bun lint`
+    // prints for no rule: eslint-plugin-jsx-a11y's rules declare nothing else, and @next/eslint-plugin-next's only a
+    // `type`.
+    test.each([
+      ...ofESLint.map(
+        it =>
+          [
+            it,
+            { "@next/next/no-typos": { type: "problem" }, "jsx-a11y/alt-text": {}, "jsx-a11y/aria-props": {} },
+          ] as const,
+      ),
+      [
+        "--rule",
+        {
+          "@next/next/no-typos": { type: "problem", hasSuggestions: true },
+          "jsx-a11y/alt-text": { type: "problem" },
+          "jsx-a11y/aria-props": { type: "problem", fixable: "code" },
+        },
+      ],
+    ] as const)(
+      "with %s, rulesMeta is %j",
+      async (config, rulesMeta) => {
+        const page = {
+          "pages/index.js": `export async function getStaticprops() {}\nexport default function Page() {\n  return <img src="/a.png" aria-labeledby="title" />;\n}\n`,
+        };
+        const rules: Rules = {
+          "jsx-a11y/aria-props": "error",
+          "jsx-a11y/alt-text": "error",
+          "@next/next/no-typos": "error",
+        };
+        const args = ["-f", "json-with-metadata", "pages/index.js"];
+        const { stdout, exitCode } = await run(config, rules, page, args, "pages/index.js");
+        expect(JSON.parse(stdout).metadata.rulesMeta).toEqual(rulesMeta);
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
   });
 });

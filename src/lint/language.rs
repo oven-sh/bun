@@ -279,6 +279,10 @@ pub struct LanguageOptions {
     /// installed `eslint`. Otherwise it's 8 with ESLint 8 config files and 10 with an `eslint.config.js`. It's also 10
     /// with an oxlint config, where [`is_oxlint`](Self::is_oxlint) decides instead.
     pub eslint_major: u8,
+    /// The version of the installed `@next/eslint-plugin-next`, for the `@next/next` rules that did something else in
+    /// an earlier version: major, minor, patch. It's the version the built-in rules are recorded with if the package
+    /// isn't what runs: [`Plugin::follows`](crate::rule::Plugin::follows).
+    pub next_plugin: (u32, u32, u32),
     /// Don't read any file other than the one being linted. oxlint only does that with its `import` plugin.
     pub without_modules: bool,
     pub infers_globals: InferGlobals,
@@ -290,6 +294,9 @@ pub struct LanguageOptions {
     #[doc(hidden)]
     pub config_globals: OnceLock<ConfigGlobals>,
 }
+
+/// [`LanguageOptions::next_plugin`] of the version that the `@next/next` rules are recorded with.
+pub const NEXT_PLUGIN: (u32, u32, u32) = (16, 5, 3);
 
 fn is_truthy(value: Option<&Json>) -> bool {
     match value {
@@ -332,6 +339,13 @@ impl LanguageOptions {
     #[inline]
     pub fn has_no_foreign_config(&self) -> bool {
         self.flavor == ConfigFlavor::BuiltIn
+    }
+
+    /// The config is an ESLint config, so a rule that replaces a package's has to be the package's. For a rule that is
+    /// [oxlint's everywhere else](crate::rule::Meta::oxlint_without_eslint).
+    #[inline]
+    pub fn follows_package(&self) -> bool {
+        matches!(self.flavor, ConfigFlavor::Eslint | ConfigFlavor::EslintRc)
     }
 
     /// The variables that oxlint's `addGlobals` defines for a plugin, in its order: for each enabled `env` the
@@ -543,6 +557,7 @@ impl LanguageOptions {
             parser_tracks_names: false,
             eslint_8: None,
             eslint_major: 10,
+            next_plugin: NEXT_PLUGIN,
             without_modules: false,
             infers_globals: InferGlobals::No,
             parser_options,
@@ -742,6 +757,7 @@ impl Default for LanguageOptions {
             parser_tracks_names: false,
             eslint_8: None,
             eslint_major: 10,
+            next_plugin: NEXT_PLUGIN,
             without_modules: false,
             infers_globals: InferGlobals::No,
             parser_options: Json::Null,

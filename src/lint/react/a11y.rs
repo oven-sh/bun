@@ -247,7 +247,7 @@ pub(crate) fn is_valid_aria_property(name: &[u8]) -> bool {
 }
 
 /// Returns the set of the space-separated states and properties in `names`. Bit `1 << i` is `ARIA_PROPERTIES[i]`.
-const fn props(names: &str) -> u64 {
+pub(crate) const fn props(names: &str) -> u64 {
     let names = names.as_bytes();
     let (mut set, mut start) = (0, 0);
     while start < names.len() {

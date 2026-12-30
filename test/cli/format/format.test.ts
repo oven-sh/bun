@@ -781,7 +781,7 @@ describe.concurrent("bun fmt", () => {
       ["flow.yaml", "a: [1, 2\nb: 3\n", "Unexpected token", 2, 1],
       ["string.yaml", 'a: "x\n', "Unexpected character", 2, 1],
       ["single.yaml", "a: 'x\n", "Unexpected character", 2, 1],
-      ["tab.yaml", "\ta: 1\n", "Tabs cannot be used for indentation", 1, 3],
+      ["tab.yaml", "\ta: 1\n", "Tabs cannot be used for indentation", 1, 1],
       ["anchors.yaml", "a: &x &y 1\n", "A node can have at most one anchor and one tag", 1, 7],
       ["token.yaml", "- a\nb: 1\n", "Unexpected token", 2, 1],
       ["directive.yaml", "%YAML 1.2\na: 1\n", "Unexpected token", 2, 1],
@@ -794,11 +794,11 @@ describe.concurrent("bun fmt", () => {
       ["anchor.yaml", "a: & b\n", "Unexpected character", 1, 5],
       ["plain.yaml", "a: @b\n", "Unexpected token", 1, 4],
       ["escape.yaml", 'a: "\\q"\n', "Unexpected character", 1, 6],
-      ["comma.yaml", "a: [b c: d e]\n[a b]\n", "Unexpected token", 3, 1],
+      ["comma.yaml", "a: [b c: d e]\n[a b]\n", "Unexpected token", 2, 1],
       ["missing-comma.yaml", "[a: b c: d]\n", "Unexpected token", 1, 8],
       ["comment.yaml", 'a: "b"#c\n', "Unexpected character", 1, 7],
       ["key.yaml", "[a\nb: c]\n", 'A key without "?" must be on one line', 2, 2],
-      ["colon.yaml", "a: 1\nb\n", "Unexpected token", 3, 1],
+      ["colon.yaml", "a: 1\nb\n", "Unexpected token", 2, 1],
       ["indent.yaml", "a:\n  - b\n - c\n", "Unexpected token", 3, 2],
       ["block-in-flow.yaml", "[a: |\n  b\n]\n", "Unexpected token", 1, 5],
       ["seq-prop.yaml", "a: &b - c\n", "Unexpected token", 1, 7],
@@ -855,9 +855,9 @@ describe.concurrent("bun fmt", () => {
           at c.js:1:11
 
       2 | 	- b
-           ^
+          ^
       error: Tabs cannot be used for indentation
-          at d.yaml:2:2
+          at d.yaml:2:1
 
       Formatted 0 files, 0 unchanged"
     `);

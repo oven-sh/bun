@@ -160,13 +160,13 @@ Bun then:
 You can define custom templates on your local file system. Put them in one of the following directories:
 
 - `$HOME/.bun-create/<name>`: global templates
-- `<project root>/.bun-create/<name>`: project-specific templates
+- `<current directory>/.bun-create/<name>`: project-specific templates
 
-<Note>Set the `BUN_CREATE_DIR` environment variable to change the global template path.</Note>
+<Note>Set the `BUN_CREATE_DIR` environment variable to change the global template path. Bun searches `$BUN_CREATE_DIR`, then the current directory's `.bun-create`, then `$HOME/.bun-create`, in that order — setting `BUN_CREATE_DIR` does not disable the `$HOME/.bun-create` fallback. The project directory is the folder you run `bun create` from; Bun does not search parent directories for it.</Note>
 
 You can also pass the absolute path of a template folder: `bun create /path/to/template mydir`.
 
-Like a remote template, a local template is merged into an existing destination folder. Bun does _not overwrite_ existing files unless you pass `--force`, and never deletes files the template doesn't have. A symlink where the template has a file or a folder counts as an existing file: Bun never writes through it, and `--force` replaces the link itself.
+Like a remote template, a local template is merged into an existing destination folder. Bun does _not overwrite_ existing files unless you pass `--force` (except `README.md`, which is always overwritten), and never deletes files the template doesn't have. A symlink where the template has a file or a folder counts as an existing file: Bun never writes through it, and `--force` replaces the link itself.
 
 To create a local template, create a directory in `$HOME/.bun-create` named after your template.
 
@@ -245,33 +245,33 @@ When you run `bun create ${template} ${destination}`, here’s what happens:
 IF remote template (`elysia`, `elysia-buchta`, or `stric`; Bun hands any other npm template name to `bunx create-${template}` instead, except `react` and `next`, for which it only prints a message pointing to `react-app`/`vite` and `next-app`)
 
 1. GET `registry.npmjs.org/@bun-examples/${template}/latest` and parse it
-2. GET `registry.npmjs.org/@bun-examples/${template}/-/${template}-${latestVersion}.tgz`
-3. Decompress & extract `${template}-${latestVersion}.tgz` into `${destination}`
-   - If files would be overwritten, warn and exit unless you pass `--force`
+2. GET the tarball URL (`dist.tarball`) from that response
+3. Decompress & extract the tarball into `${destination}`
+   - If files would be overwritten, warn and exit unless you pass `--force` (except `README.md`, which is always overwritten)
 
 IF GitHub repo
 
 1. Download the tarball from GitHub’s API
 2. Decompress & extract into `${destination}`
-   - If files would be overwritten, warn and exit unless you pass `--force`
+   - If files would be overwritten, warn and exit unless you pass `--force` (except `README.md`, which is always overwritten)
 
 ELSE IF local template
 
 1. Open local template folder
-2. If files would be overwritten, warn and exit unless you pass `--force`
-3. Copy files recursively using the fastest system calls available (on macOS, `fcopyfile`; on Linux, `copy_file_range`). Do not copy or traverse into the `node_modules` folder if it exists (this alone makes it faster than `cp`)
+2. If files would be overwritten, warn and exit unless you pass `--force` (except `README.md`, which is always overwritten)
+3. Copy files recursively using the fastest system calls available (on macOS, `fcopyfile`; on Linux, `copy_file_range`). Do not copy or traverse into the `node_modules` folder if it exists (this alone makes it faster than `cp`); `.git` folders are likewise skipped, as are `package-lock.json`, `yarn.lock`, and `pnpm-lock.yaml` files at any depth (`bun.lock` is not skipped)
 
 THEN, for remote templates, GitHub repos, and local templates alike:
 
-4. Parse the `package.json` (again!), update `name` to be `${basename(destination)}`, remove the `bun-create` section from the `package.json` and save the updated `package.json` to disk.
-5. Run `git init; git add -A .; git commit -am "Initial Commit";`
-   - Skipped if `${destination}/.git` already exists.
-   - Without a git `user.name` and `user.email`, the files are staged but not committed.
+4. Parse the `package.json` (again!), update `name` (when present) to be `${basename(destination)}`, remove the `bun-create` section from the `package.json` and save the updated `package.json` to disk. Scripts containing `react-scripts start`, `next dev`, or `react-scripts eject` are removed, and `react-scripts build` is rewritten to `npx react-scripts build`.
+5. Run `git init --quiet; git add ${destination} --ignore-errors; git commit -am "Initial commit (via bun create)" --quiet;`
+   - Skipped if `${destination}/.git` already existed before the template was copied.
+   - If the commit fails because git cannot determine an identity (no `user.name`/`user.email` and no auto-detected identity), the files are left staged but not committed.
    - Rename `gitignore` to `.gitignore`, unless there is a `.gitignore` already (`--force` replaces one that was yours). npm strips `.gitignore` files from published packages.
    - Git finishes before the tasks and `bun install` start.
    - We tested using libgit2 if available, and it performed 3x slower in microbenchmarks
 6. Run any tasks defined in `"bun-create": { "preinstall" }`
-7. Run `bun install` unless you pass `--no-install` OR no dependencies are in package.json
+7. Run `bun install` unless you pass `--no-install` OR no `dependencies` or `devDependencies` are in package.json
 8. Run any tasks defined in `"bun-create": { "postinstall" }`
 
 </Accordion>

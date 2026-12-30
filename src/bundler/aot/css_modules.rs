@@ -7,7 +7,7 @@ use bun_sema::hir_from_data::DataValue;
 use super::services::BuildContext;
 use crate::Transpiler;
 pub(crate) use crate::bun_css::css_modules::is_module;
-use crate::css_module_graph::{Failure, Host, load_exports, without_bom};
+use crate::css_module_graph::{Failure, HashedBelow, Host, load_exports, without_bom};
 
 struct CssModuleHost<'a> {
     transpiler: &'a mut Transpiler<'static>,
@@ -33,12 +33,16 @@ pub(crate) fn exported_names<'s>(
     note_file_read: &dyn Fn(&[u8], usize),
 ) -> Result<&'s DataValue<'s>, Failed> {
     let contents = without_bom(file.contents.to_vec());
+    let hashed_below = match context.runs_tests {
+        true => HashedBelow::PackageDirectory,
+        false => HashedBelow::WorkingDirectory,
+    };
     let exports = context.with_worker(|transpiler| {
         let mut host = CssModuleHost {
             transpiler,
             note_file_read,
         };
-        load_exports(&mut host, file.path, file.loader, &contents)
+        load_exports(&mut host, hashed_below, file.path, file.loader, &contents)
     });
     match exports {
         Ok(exports) => {

@@ -67,6 +67,50 @@ async function run(cwd: string, ...args: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+describe.concurrent("css module names", () => {
+  const files = {
+    "package.json": `{ "name": "root" }`,
+    "packages/ui/package.json": `{ "private": true }`,
+    "packages/ui/src/package.json": `{ "type": "module" }`,
+    "packages/ui/src/a.module.css": ".a { composes: b from '../b.module.css' }",
+    "packages/ui/b.module.css": ".b { color: red }",
+    "packages/ui/src/a.test.ts": `
+      import styles from "./a.module.css";
+      import { expect, test } from "bun:test";
+      test("t", async () => {
+        console.log(styles.a);
+        const worker = new Worker(new URL("./worker.ts", import.meta.url).href);
+        const { promise, resolve, reject } = Promise.withResolvers();
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = reject;
+        expect(await promise).toBe(styles.a);
+        worker.terminate();
+      });
+    `,
+    "packages/ui/src/worker.ts": `import styles from "./a.module.css"; postMessage(styles.a);`,
+    "packages/ui/src/a.ts": `import styles from "./a.module.css"; console.log(styles.a);`,
+  };
+  const namesIn = (stdout: string) => stdout.split("\n").find(line => /^b_\S+ a_\S+$/.test(line));
+
+  test("are the same in a test whichever directory it runs from", async () => {
+    using dir = tempDir("css-module-test-names", files);
+    const inPackage = join(String(dir), "packages", "ui");
+    const [fromRoot, fromPackage, fromSource, outsideTest] = await Promise.all([
+      run(String(dir), "test", "./packages/ui/src/a.test.ts"),
+      run(inPackage, "test", "./src/a.test.ts"),
+      run(join(inPackage, "src"), "test", "./a.test.ts"),
+      run(inPackage, "./src/a.ts"),
+    ]);
+    const names = namesIn(fromPackage.stdout);
+    expect(names).toBeString();
+    expect(namesIn(fromRoot.stdout)).toBe(names);
+    expect(namesIn(fromSource.stdout)).toBe(names);
+    // The bundler's, in that directory.
+    expect(namesIn(outsideTest.stdout)).toBe(names);
+    expect([fromRoot, fromPackage, fromSource, outsideTest].map(({ exitCode }) => exitCode)).toEqual([0, 0, 0, 0]);
+  });
+});
+
 describe.concurrent("css module exports", () => {
   // The runtime import and `Bun.build` share one process because scoped names hash the path relative to the cwd.
   const parity = `

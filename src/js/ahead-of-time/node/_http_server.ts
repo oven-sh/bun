@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cb7ee8c4de0c43c7ebecb60573217b7e32e89e5a00e07e73324fa35a293fee40.
+// Written against that file with the SHA-256 df527acf0109ab1a2620792a5b5944a0943ced81247da7b4d33403c7f012b828.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -3102,8 +3102,8 @@ class UpgradeStream extends Duplex {
     (this[kSocket] as Partial<$Node.Socket>).setNoDelay?.(enable);
     return this;
   }
-  setKeepAlive(enable?: boolean, initialDelay?: number) {
-    (this[kSocket] as Partial<$Node.Socket>).setKeepAlive?.(enable, initialDelay);
+  setKeepAlive(enable?: boolean, initialDelay?: number, interval?: number, count?: number) {
+    (this[kSocket] as Partial<$Node.Socket>).setKeepAlive?.(enable, initialDelay, interval, count);
     return this;
   }
   ref() {

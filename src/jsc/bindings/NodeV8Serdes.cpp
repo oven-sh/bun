@@ -232,7 +232,7 @@ public:
     }
 
     static void destroy(JSCell* cell) { static_cast<JSV8Serializer*>(cell)->~JSV8Serializer(); }
-    ~JSV8Serializer() { fastFree(m_data); }
+    ~JSV8Serializer() { freeData(); }
 
     void writeHeader()
     {
@@ -269,6 +269,7 @@ public:
     void throwIfOutOfMemory(JSGlobalObject*);
     JSValue releaseBuffer(JSGlobalObject*);
     std::span<uint8_t> written() { return { m_data, m_size }; }
+    bool holdsSecret() const { return m_holdsSecret; }
     void releaseMemory();
 
 private:
@@ -295,6 +296,7 @@ private:
     ALWAYS_INLINE void write(Tag tag) { write(static_cast<uint8_t>(tag)); }
 
     bool grow(size_t length);
+    void freeData();
     std::optional<uint32_t> findOrAssignId(VM&, JSObject*);
     void writeNumber(double);
     void writeInt32(int32_t);
@@ -325,6 +327,8 @@ private:
     HashMap<JSArrayBuffer*, uint32_t> m_transfers;
     Host m_host;
     bool m_viewsAreHostObjects;
+    // If so, m_data is never reallocated or handed over, and is zeroed before it is freed.
+    bool m_holdsSecret { false };
     bool m_isOutOfMemory { false };
 };
 
@@ -353,13 +357,24 @@ NEVER_INLINE bool JSV8Serializer::grow(size_t length)
     }
     size_t capacity = std::max(m_size + length, m_capacity * 2) + 64;
     uint8_t* data = nullptr;
-    if (!WTF::tryFastRealloc(m_data, capacity).getValue(data)) {
+    if (!WTF::tryFastRealloc(m_holdsSecret ? nullptr : m_data, capacity).getValue(data)) {
         m_isOutOfMemory = true;
         return false;
+    }
+    if (m_holdsSecret) {
+        memcpySpan(std::span { data, capacity }, written());
+        freeData();
     }
     m_data = data;
     m_capacity = capacity;
     return true;
+}
+
+void JSV8Serializer::freeData()
+{
+    if (m_holdsSecret && m_data)
+        WTF::secureZeroSpan(written());
+    fastFree(std::exchange(m_data, nullptr));
 }
 
 void JSV8Serializer::throwIfOutOfMemory(JSGlobalObject* globalObject)
@@ -370,6 +385,8 @@ void JSV8Serializer::throwIfOutOfMemory(JSGlobalObject* globalObject)
 
 JSValue JSV8Serializer::releaseBuffer(JSGlobalObject* globalObject)
 {
+    if (m_holdsSecret)
+        return WebCore::createBuffer(globalObject, m_data, m_size);
     size_t size = std::exchange(m_size, 0);
     if (size <= JSArrayBufferView::fastSizeLimit)
         return WebCore::createBuffer(globalObject, m_data, size);
@@ -380,7 +397,7 @@ JSValue JSV8Serializer::releaseBuffer(JSGlobalObject* globalObject)
 
 void JSV8Serializer::releaseMemory()
 {
-    fastFree(std::exchange(m_data, nullptr));
+    freeData();
     m_size = m_capacity = 0;
     Locker locker { cellLock() };
     m_ids.clear();
@@ -854,14 +871,17 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
 NEVER_INLINE void JSV8Serializer::writeBunClone(JSGlobalObject* globalObject, JSObject* object)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
-    JSValue buffer = JSValue::decode(Bun__StructuredClone__serializeForAnotherProcess(globalObject, JSValue::encode(object)));
+    bool isSecret = false;
+    JSValue buffer = JSValue::decode(Bun__StructuredClone__serializeForAnotherProcess(globalObject, JSValue::encode(object), &isSecret));
     RETURN_IF_EXCEPTION(scope, );
     EnsureStillAliveScope ensureBufferStillAlive { buffer };
-    auto bytes = uncheckedDowncast<JSArrayBufferView>(buffer)->span();
+    auto bytes = uncheckedDowncast<JSUint8Array>(buffer)->typedSpan();
+    m_holdsSecret |= isSecret;
     write(Tag::HostObject);
     writeVarint<uint32_t>(ChannelTag::BunClone);
     writeVarint<uint32_t>(bytes.size());
     writeBytes(bytes);
+    WTF::secureZeroSpan(bytes);
 }
 
 NEVER_INLINE void JSV8Serializer::writeHostObject(JSGlobalObject* globalObject, JSObject* object)
@@ -967,6 +987,7 @@ public:
     void transferArrayBuffer(VM&, uint32_t id, JSArrayBuffer*);
     size_t position() const { return m_position; }
     uint32_t version() const { return m_version; }
+    bool hasReadBunClone() const { return m_hasReadBunClone; }
     void releaseMemory();
 
 private:
@@ -1034,6 +1055,7 @@ private:
     Host m_host;
     // _readHostObject() can get hold of an object that is still being read.
     bool m_hasCalledScript { false };
+    bool m_hasReadBunClone { false };
 };
 
 const ClassInfo JSV8Deserializer::s_info = { "Deserializer"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSV8Deserializer) };
@@ -1601,6 +1623,7 @@ JSValue JSV8Deserializer::readHostObject(JSGlobalObject* globalObject)
         object = readValue(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
     } else if (tag == ChannelTag::BunClone) {
+        m_hasReadBunClone = true;
         auto length = readVarint<uint32_t>();
         auto bytes = length ? readBytes(*length) : std::nullopt;
         Vector<uint8_t> copy;
@@ -1608,6 +1631,7 @@ JSValue JSV8Deserializer::readHostObject(JSGlobalObject* globalObject)
             return {};
         m_hasCalledScript = true;
         object = JSValue::decode(Bun__StructuredClone__deserializeFromAnotherProcess(globalObject, copy.span().data(), copy.size()));
+        WTF::secureZeroSpan(copy.mutableSpan());
         RETURN_IF_EXCEPTION(scope, {});
     }
     return object && object.isObject() ? remember(vm, asObject(object), id) : nullptr;
@@ -1634,7 +1658,7 @@ JSValue JSV8Deserializer::readViewAsHostObjectOrThrow(JSGlobalObject* globalObje
     RELEASE_AND_RETURN(scope, createView(globalObject, type, WTF::move(buffer), 0, bytes->size() / elementSize(type)));
 }
 
-static JSValue serialize(Zig::GlobalObject* globalObject, JSValue value, Host host)
+static JSValue serialize(Zig::GlobalObject* globalObject, JSValue value, Host host, bool* holdsSecret = nullptr)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1652,6 +1676,8 @@ static JSValue serialize(Zig::GlobalObject* globalObject, JSValue value, Host ho
         length = std::byteswap(static_cast<uint32_t>(serializer->written().size() - sizeof(length)));
         memcpySpan(serializer->written(), asByteSpan(length));
     }
+    if (holdsSecret)
+        *holdsSecret = serializer->holdsSecret();
     RELEASE_AND_RETURN(scope, serializer->releaseBuffer(globalObject));
 }
 
@@ -1693,6 +1719,9 @@ static JSValue deserialize(Zig::GlobalObject* globalObject, JSValue value, Host 
     deserializer->readHeader(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     JSValue result = deserializer->readValueOrThrow(globalObject);
+    // There can also be a key behind what could not be read.
+    if (isChannel(host) && (scope.exception() || deserializer->hasReadBunClone())) [[unlikely]]
+        WTF::secureZeroSpan(uncheckedDowncast<JSUint8Array>(view)->typedSpan());
     deserializer->releaseMemory();
     ensureStillAliveHere(view);
     RETURN_IF_EXCEPTION(scope, {});
@@ -2009,9 +2038,9 @@ __attribute__((minsize)) JSValue createV8SerdesBinding(Zig::GlobalObject* global
     return binding;
 }
 
-JSValue serializeForChannel(Zig::GlobalObject* globalObject, JSValue message, bool isPeerBun)
+JSValue serializeForChannel(Zig::GlobalObject* globalObject, JSValue message, bool isPeerBun, bool* holdsSecret)
 {
-    return V8Serdes::serialize(globalObject, message, isPeerBun ? V8Serdes::Host::BunChannel : V8Serdes::Host::Channel);
+    return V8Serdes::serialize(globalObject, message, isPeerBun ? V8Serdes::Host::BunChannel : V8Serdes::Host::Channel, holdsSecret);
 }
 
 JSValue deserializeFromChannel(Zig::GlobalObject* globalObject, JSValue bytes)

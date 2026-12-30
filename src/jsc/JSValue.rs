@@ -2572,7 +2572,11 @@ impl JSValue {
         }
     }
     /// Structured-clone to bytes.
-    pub fn serialize(self, global: &JSGlobalObject, to: SerializeFor) -> JsResult<Vec<u8>> {
+    pub fn serialize(
+        self,
+        global: &JSGlobalObject,
+        to: SerializeFor,
+    ) -> JsResult<structured_clone::Serialized> {
         let bytes = JsScope::of(global, |cx| {
             structured_clone::to_bytes(cx, JsLocal::new(&cx.heap, self), to.into())
         });
@@ -2591,9 +2595,14 @@ pub fn structured_copy(global: &JSGlobalObject, value: JSValue) -> JsResult<JSVa
 }
 
 // HOST_EXPORT(Bun__StructuredClone__serializeForAnotherProcess, c)
-pub fn serialize_for_another_process(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
-    let bytes = value.serialize(global, SerializeFor::AnotherProcess)?;
-    JSValue::create_buffer(global, bytes)
+pub fn serialize_for_another_process(
+    global: &JSGlobalObject,
+    value: JSValue,
+    holds_secret: &mut bool,
+) -> JsResult<JSValue> {
+    let serialized = value.serialize(global, SerializeFor::AnotherProcess)?;
+    *holds_secret = serialized.holds_secret();
+    ArrayBuffer::create_uint8_array(global, serialized.bytes())
 }
 
 // HOST_EXPORT(Bun__StructuredClone__deserializeFromAnotherProcess, c)

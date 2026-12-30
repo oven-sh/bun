@@ -30,8 +30,9 @@ const queuesCallback = {
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
 const stringOrBuffer = b.bytes({ from: ["string", "buffer"] });
-/** For a job: the body isolates a string, and copies a buffer once nothing more can run JavaScript. */
+/** The body encodes a string, and reads a buffer once nothing more can run JavaScript. */
 const stringOrBufferHandle = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
+const onlyRead = [table.readsContents()];
 const passwordAndSaltHandles = { password: stringOrBufferHandle, salt: stringOrBufferHandle };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
 const keylen = b.u32.validateInteger(0, INT32_MAX);
@@ -69,13 +70,13 @@ export const ScryptOptions = b.dictionary(
 
 const positiveUint32 = b.u32.validateInteger(1, UINT32_MAX);
 const argon2Parameters = (bytes: b.Type) => ({
-  message: bytes,
+  message: stringOrBufferHandle,
   nonce: bytes,
   parallelism: positiveUint32,
   tagLength: positiveUint32,
   memory: positiveUint32,
   passes: positiveUint32,
-  secret: bytes,
+  secret: stringOrBufferHandle,
   associatedData: bytes,
   /** `kArgon2Types` of `crypto.ts`. */
   variant: b.u8.validateInteger(0, 2),
@@ -99,7 +100,8 @@ export const crypto = b.namespace({
     },
   ],
   pbkdf2Sync: {
-    args: { password: stringOrBuffer, salt: stringOrBuffer, ...pbkdf2Parameters, digest: b.string.utf8 },
+    uses: { password: onlyRead },
+    args: { password: stringOrBufferHandle, salt: stringOrBuffer, ...pbkdf2Parameters, digest: b.string.utf8 },
     expected: { ...passwordAndSaltNames, digest: ["string"] },
     returns: b.bufferSource,
     capability: "heap",
@@ -186,17 +188,20 @@ export const crypto = b.namespace({
     },
   ],
   scryptSync: {
-    args: { password: stringOrBuffer, salt: stringOrBuffer, keylen, options: ScryptOptions },
+    uses: { password: onlyRead },
+    args: { password: stringOrBufferHandle, salt: stringOrBuffer, keylen, options: ScryptOptions },
     expected: passwordAndSaltNames,
     returns: b.bufferSource,
     capability: "heap",
     throws: true,
   },
   argon2: {
+    uses: { message: onlyRead, secret: onlyRead },
     args: { ...argon2Parameters(b.bytes({ from: ["buffer"], held: "copied" })), callback: b.callable },
-    capability: "js",
+    ...js,
   },
   argon2Sync: {
+    uses: { message: onlyRead, secret: onlyRead },
     args: argon2Parameters(b.bytes({ from: ["buffer"] })),
     returns: b.bufferSource,
     capability: "heap",

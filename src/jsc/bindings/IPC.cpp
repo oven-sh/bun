@@ -74,7 +74,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCDeserializeV8(Zi
     return JSC::JSValue::encode(Bun::deserializeFromChannel(global, JSC::JSValue::decode(bytes)));
 }
 
-extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCSerializeV8(Zig::GlobalObject* global, JSC::EncodedJSValue message, bool isPeerBun)
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCSerializeV8(Zig::GlobalObject* global, JSC::EncodedJSValue message, bool isPeerBun, [[ZIG_NONNULL]] bool* holdsSecret)
 {
-    return JSC::JSValue::encode(Bun::serializeForChannel(global, JSC::JSValue::decode(message), isPeerBun));
+    return JSC::JSValue::encode(Bun::serializeForChannel(global, JSC::JSValue::decode(message), isPeerBun, holdsSecret));
 }

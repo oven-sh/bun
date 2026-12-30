@@ -285,7 +285,8 @@ test("URL.createObjectURL() of a File while another thread names a property with
         const table = {};
         parentPort.postMessage("ready");
         for (let i = 0; i < names.length; i++) {
-          Atomics.wait(turn, REGISTERING, i);
+          // The notify() for the file before can come late.
+          while (Atomics.load(turn, REGISTERING) === i) Atomics.wait(turn, REGISTERING, i);
           // Another moment of the other thread's call each time.
           for (let wait = (i % 16) << (i >> 4) % 6; wait > 0; wait--) Atomics.load(turn, REGISTERING);
           table[names[i]] = i;

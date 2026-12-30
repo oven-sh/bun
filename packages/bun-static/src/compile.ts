@@ -365,7 +365,7 @@ function planAgainWith(
     const plan = planClosed(flat, signatures, { ...options, [name]: true });
     if (!plan.errors.length) return ((options[name] = true), plan);
   } catch (error) {
-    if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
+    if (endsBuild(error)) throw error;
   }
   // Only the latest snapshot can be compiled.
   return planClosed(flat, signatures, options);
@@ -384,8 +384,9 @@ function withFoundMethods(first: Plan, flat: string, signatures: string, options
     try {
       const plan = planClosed(flat, "", options, { callerOfFound });
       if (!plan.errors.length) return plan;
-    } catch {
-      // The methods that it has so far will have to do.
+    } catch (error) {
+      // Otherwise the methods that it has so far will have to do.
+      if (error instanceof ToolFailure) throw error;
     }
   };
   const exact = exactReads(first);
@@ -424,7 +425,7 @@ function planIfComputing({ source, origins }: Bundle, signatures: string, option
     const plan = planOpen(flat, signatures, options, options.without?.includes("snapshot"));
     if (mostlyComputes(plan, mayNeedLibraryOften)) return plan;
   } catch (error) {
-    if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
+    if (endsBuild(error)) throw error;
   }
 }
 function hidePaths({ origins }: Bundle, entry: string, script: string) {
@@ -486,6 +487,9 @@ const isOwnFault = (error: any) =>
   error instanceof TypeError ||
   error instanceof ReferenceError ||
   /^(cannot emit|unknown operation) /.test(error?.message);
+/** It is no reason to settle for another plan. One that asks for a JIT depends on the load of the machine. */
+const endsBuild = (error: unknown) =>
+  error instanceof ToolFailure || (!!process.env.BUN_STATIC_VERIFY && isOwnFault(error));
 export async function compileProgram(entry: string, signatures: string, options: CompileOptions) {
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
@@ -522,8 +526,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       }
       reason = forSystem;
     } catch (error: any) {
-      if (options.strict || error instanceof BrokenRule || error instanceof ToolFailure) throw error;
-      if (process.env.BUN_STATIC_VERIFY && isOwnFault(error)) throw error;
+      if (options.strict || error instanceof BrokenRule || endsBuild(error)) throw error;
       if (rulesOf(signatures).includes("closed")) throw new BrokenRule(`closed: ${error?.message ?? error}`);
       reason = String(error?.message ?? error)
         .replace(/^unsupported: /, "")

@@ -258,12 +258,14 @@ impl WTFString {
     /// become the atom, so each use would look that up: it gives way to an 8-bit copy.
     #[inline]
     pub fn into_name(self) -> Self {
+        /// The GC is not told of the copy.
+        const MAX_COPIED_LENGTH: usize = 128;
         // To release a string that does not own its characters can run the finalizer of an addon.
         if self.is_8bit() || !WTFStringImpl__ownsCharacters(&self) {
             return self;
         }
         let text = EncodedSlice::utf16(self.utf16_slice());
-        if !text.is_latin1() {
+        if text.len > MAX_COPIED_LENGTH || !text.is_latin1() {
             return self;
         }
         let fill = |to: BorrowedCursor<'_, u8>| bun_highway::copy_u16_to_u8(self.utf16_slice(), to);

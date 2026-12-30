@@ -147,6 +147,14 @@ export const lsquic: Dependency = {
     // ClientHello after a Retry could then fail the connection while it
     // resized a packet that was one byte too large.
     "patches/lsquic/initial-token-length.patch",
+    // lsquic gave every QPACK encoder a history of the fields it sent, which only
+    // a dynamic table reads and which ls-qpack grows with a full copy for every
+    // 4 fields of a block. Bun.serve and node:quic encode without a table, and
+    // their first block of N fields on a connection cost N^2 / 8 copies.
+    // On an lsquic or ls-qpack bump, check that nothing calls
+    // lsqpack_enc_set_max_capacity(), and drop the patch once ls-qpack itself
+    // keeps no history at capacity 0.
+    "patches/lsquic/qpack-no-history-without-table.patch",
     // send_headers_ietf() encoded every header block into 64 KB on the stack
     // and failed for a larger one. Such a block gets a heap buffer, sized from
     // the header list.

@@ -26,22 +26,23 @@ async function compare(name: string, flags: string[], environments: object[], ar
     expect({ variables, ...(await run([output, ...args], variables)) }).toEqual({ variables, ...expected });
 }
 
-async function hasInMemory(pid: number, bytes: Buffer) {
+/** Says where, if anywhere. */
+async function findInMemory(pid: number, bytes: Buffer) {
   await using memory = await open(`/proc/${pid}/mem`);
   await using pages = await open(`/proc/${pid}/pagemap`);
   const maps = await readFile(`/proc/${pid}/smaps`, "latin1");
   const page = Buffer.alloc(1024 * +/KernelPageSize: +(\d+)/.exec(maps)![1]);
-  for (const [, from, to, resident] of maps.matchAll(/^(\w+)-(\w+) rw[^]*?^Rss: +(\d+)/gm)) {
+  for (const [, from, to, name, resident] of maps.matchAll(/^(\w+)-(\w+) rw(?:\S+ +){4}(.*)[^]*?^Rss: +(\d+)/gm)) {
     if (!+resident) continue;
     const [first, end] = [from, to].map(address => parseInt(address, 16) / page.length);
     const { buffer: flags } = await pages.read(Buffer.alloc(8 * (end - first)), { position: 8 * first });
     for (let n = first; n < end; n++) {
       if (flags[8 * (n - first) + 7] < 128) continue;
       await memory.read(page, { position: n * page.length });
-      if (page.includes(bytes)) return true;
+      const at = page.indexOf(bytes);
+      if (at >= 0) return `${(end - n) * page.length - at} before the end of ${from}-${to} ${name}`;
     }
   }
-  return false;
 }
 
 describe.concurrent.skipIf(!hasTier)("cryptography", () => {
@@ -81,7 +82,7 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     for (const use of ["a Buffer", "ECDH", "a passphrase"]) {
       await using proc = Bun.spawn([directory + "/main", use, key.toString("hex")], { env: bunEnv, stdin: "pipe" });
       expect((await proc.stdout.getReader().read()).done).toBe(false);
-      if (await hasInMemory(proc.pid, key.subarray(32))) found.push(use);
+      if (await findInMemory(proc.pid, key.subarray(32))) found.push(use);
     }
     expect(found).toEqual(["a Buffer"]);
   });
@@ -96,15 +97,16 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
       const ecdh = createECDH("secp521r1");
       ecdh.setPrivateKey(password);
       const uses: string[] = JSON.parse((await run([output, "", "[]"])).stdout);
-      const found = [];
+      const found: Record<string, string> = {};
       // In an open program, the others are the engine's.
       for (const use of uses.filter(use => without === "inference" || /Buffer|pbkdf2Sync/.test(use))) {
         await using proc = Bun.spawn([output, use, JSON.stringify([...password])], { env: bunEnv, stdin: "pipe" });
         expect((await proc.stdout.getReader().read()).done).toBe(false);
         const secret = use === "computeSecret" ? ecdh.computeSecret(ecdh.getPublicKey()) : password;
-        if (await hasInMemory(proc.pid, secret.subarray(-32))) found.push(use);
+        const place = await findInMemory(proc.pid, secret.subarray(-32));
+        if (place) found[use] = place;
       }
-      expect(found).toEqual(["a Buffer"]);
+      expect(Object.keys(found), JSON.stringify(found)).toEqual(["a Buffer"]);
     },
   );
   test("reads a password after its options", () => compare("options.js", [], [{}]));

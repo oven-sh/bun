@@ -51,7 +51,7 @@ private:
     bool m_isConverted { false };
 };
 
-// Pre-hashed, and no symbol or substring. Any number of threads may hold the result and use it as a property key, which can make it an atom in place. Copies only atoms, symbols and substrings.
+// No symbol or substring. Any number of threads may hold the result, hash it and use it as a property key, which can make it an atom in place. Copies only atoms, symbols and substrings.
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl&);
 // A message copies a shorter one. It is likely to become a name.
 constexpr size_t minBytesOfSharedString = 256;

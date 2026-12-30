@@ -125,7 +125,6 @@ export const hardeningFlags = [
   "-D_GLIBCXX_ASSERTIONS=1",
   "-fPIE",
   "-DBUN_HARDENED=1",
-  "-DENABLE_AOT_POSITION_INDEPENDENT_IMAGE=1",
 ];
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1954,7 +1953,6 @@ export function bunIncludes(cfg: Config): string[] {
     join(cwd, "packages/bun-usockets/src"),
     join(cwd, "src/jsc/bindings"),
     join(cwd, "src/jsc/bindings/webcore"),
-    join(cwd, "src/jsc/bindings/webcrypto"),
     join(cwd, "src/jsc/bindings/node/crypto"),
     join(cwd, "src/jsc/bindings/node/http"),
     join(cwd, "src/jsc/bindings/sqlite"),

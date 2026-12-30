@@ -2,14 +2,12 @@
 #include "JavaScriptCore/JSArrayBufferView.h"
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "JavaScriptCore/JSType.h"
-#include "SubtleCrypto.h"
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
 #include "JSDOMExceptionHandling.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "JSBufferEncodingType.h"
-#include "JSCryptoKey.h"
 #include "NodeValidator.h"
 #include "JSBuffer.h"
 #include "CryptoUtil.h"
@@ -18,9 +16,6 @@
 #include <openssl/rsa.h>
 #include "ncrypto.h"
 #include "JSSign.h"
-#include "JsonWebKey.h"
-#include "CryptoKeyEC.h"
-#include "CryptoKeyRSA.h"
 #include "wtf/text/Base64.h"
 #include "KeyObject.h"
 
@@ -141,7 +136,7 @@ JSVerifyConstructor::JSVerifyConstructor(JSC::VM& vm, JSC::Structure* structure)
 void JSVerifyConstructor::finishCreation(JSC::VM& vm, JSC::JSObject* prototype)
 {
     Base::finishCreation(vm, 1, "Verify"_s);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
 }
 
 JSVerifyConstructor* JSVerifyConstructor::create(JSC::VM& vm, JSC::Structure* structure, JSC::JSObject* prototype)

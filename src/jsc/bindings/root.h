@@ -81,16 +81,15 @@
 #include <wtf/PlatformCallingConventions.h>
 #include <JavaScriptCore/JSCJSValue.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/SymbolRegistry.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/StrongSet.h>
 #include <wtf/Ref.h>
 #include <wtf/ThreadSafeRefCounted.h>
+// Parsed before USE_OPENSSL is defined below: it changes the members of WTF::SHA1, and WTF is built without it.
+#include <wtf/SHA1.h>
 #include "RemovableFeatures.h"
 #endif
-
-#define ENABLE_WEB_CRYPTO 1
-#define USE_OPENSSL 1
-#define HAVE_RSA_PSS 1
 
 #if OS(WINDOWS)
 #include <stdint.h>

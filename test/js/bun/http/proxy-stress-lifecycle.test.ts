@@ -13,10 +13,12 @@
  *   - proxy drops the upstream leg at each of the above
  *   - origin RSTs after 0/partial response bytes
  *   - client aborts before connect / mid-CONNECT / mid-handshake / mid-body
+ *   - proxy reads the request body slowly, or stops reading it
  */
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN } from "harness";
+import { bunEnv, bunExe, isASAN, isWindows } from "harness";
+import type { Socket } from "node:net";
 import {
   ProxyStage,
   cartesian,
@@ -551,4 +553,152 @@ describe("abort churn", () => {
       expect(aborted).toBeGreaterThan(0);
     }, 60_000);
   }
+});
+
+describe("idle timer during an upload", () => {
+  const MiB = 1024 * 1024;
+  const countBytes = {
+    port: 0,
+    hostname: "127.0.0.1",
+    idleTimeout: 0,
+    async fetch(request: Request) {
+      let received = 0;
+      for await (const chunk of request.body!) received += chunk.length;
+      return new Response(String(received));
+    },
+  };
+  const post = (url: URL, body: Uint8Array<ArrayBuffer> | ReadableStream, proxy?: string) =>
+    fetch(url, { method: "POST", body, proxy, tls: laxTls, timeout: 4_000 }).then(
+      response => response.text(),
+      error => error.name,
+    );
+
+  /** The proxy stops reading after a MiB, until `resume()`. */
+  async function upload(origin: URL, proxyTls: boolean, body: Uint8Array<ArrayBuffer> | ReadableStream) {
+    await using proxy = await createAdversarialProxy({ tls: proxyTls });
+    const { promise: paused, resolve } = Promise.withResolvers<void>();
+    let client: Socket | undefined;
+    let budget = MiB;
+    proxy.server.once(proxyTls ? "secureConnection" : "connection", (socket: Socket) => {
+      client = socket.on("data", chunk => {
+        if ((budget -= chunk.length) > 0) return;
+        socket.pause();
+        resolve();
+      });
+    });
+    const outcome = post(origin, body, proxy.url);
+    await Promise.race([paused, outcome]);
+    return {
+      outcome,
+      resume(bytes: number) {
+        budget = bytes;
+        client?.resume();
+      },
+      [Symbol.dispose]: () => void client?.destroy(),
+    };
+  }
+
+  test("restarts while the proxy reads the body, and fires once it stops", async () => {
+    // More than the socket buffers hold, plus what the pace lets through before the timer fires.
+    const bytes = new Uint8Array(48 * MiB);
+    const ended = () =>
+      new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += MiB) controller.enqueue(bytes.subarray(i, i + MiB));
+          controller.close();
+        },
+      });
+    using origin = Bun.serve({ ...countBytes, tls: tlsCert });
+    using cleanup = new DisposableStack();
+    const slow: Awaited<ReturnType<typeof upload>>[] = [];
+    const pace = setInterval(() => slow.forEach(request => request.resume(MiB)), 300);
+    cleanup.defer(() => clearInterval(pace));
+
+    slow.push(cleanup.use(await upload(origin.url, true, bytes)));
+    // Winsock takes a send() of any size whole, so a plain socket has nothing left to send.
+    if (!isWindows) {
+      slow.push(cleanup.use(await upload(origin.url, false, bytes)));
+      slow.push(cleanup.use(await upload(origin.url, false, ended())));
+    }
+    // It starts last, so a timer that never restarted fires no later than this one.
+    using stalled = await upload(origin.url, false, bytes.subarray(0, 16 * MiB));
+    expect(await stalled.outcome).toBe("TimeoutError");
+
+    clearInterval(pace);
+    slow.forEach(request => request.resume(Infinity));
+    expect(await Promise.all(slow.map(request => request.outcome))).toEqual(slow.map(() => String(bytes.length)));
+  }, 60_000);
+
+  /** By default Linux buffers up to 36 MiB for a connection. */
+  const MORE_THAN_SOCKET_BUFFERS = 48 * MiB;
+
+  /** A chunk after each `interval`, until `end()`. */
+  function produce(size: number, interval: number) {
+    let ended = false;
+    const stream = {
+      sent: 0,
+      end: () => void (ended = true),
+      [Symbol.dispose]: () => stream.end(),
+      body: new ReadableStream({
+        async pull(controller) {
+          await Bun.sleep(interval);
+          if (ended) return controller.close();
+          controller.enqueue(new Uint8Array(size));
+          stream.sent += size;
+        },
+      }),
+    };
+    return stream;
+  }
+
+  test.concurrent(
+    "restarts for each chunk of a streamed body",
+    async () => {
+      let arrived = () => {};
+      const options = { ...countBytes, fetch: (request: Request) => (arrived(), countBytes.fetch(request)) };
+      using plain = Bun.serve(options);
+      using secure = Bun.serve({ ...options, tls: tlsCert });
+      await using proxy = await createAdversarialProxy();
+      using cleanup = new DisposableStack();
+
+      const slow: { outcome: Promise<string>; stream: ReturnType<typeof produce> }[] = [];
+      for (const [url, via] of [[plain.url], [secure.url], [secure.url, proxy.url]] as [URL, string?][]) {
+        const head = new Promise<void>(resolve => (arrived = resolve));
+        const stream = cleanup.use(produce(1, 300));
+        const outcome = post(url, stream.body, via);
+        slow.push({ outcome, stream });
+        await Promise.race([head, outcome]);
+      }
+      // It starts last, so a timer that never restarted fires no later than this one.
+      expect(await post(plain.url, new ReadableStream())).toBe("TimeoutError");
+
+      slow.forEach(request => request.stream.end());
+      const outcomes = await Promise.all(slow.map(request => request.outcome));
+      expect(outcomes).toEqual(slow.map(request => String(request.stream.sent)));
+    },
+    60_000,
+  );
+
+  test.concurrent(
+    "a streamed body goes at the pace of the proxy",
+    async () => {
+      using origin = Bun.serve({ ...countBytes, tls: tlsCert });
+      using fast = produce(MiB, 20);
+      using slow = await upload(origin.url, false, fast.body);
+      const pace = setInterval(() => slow.resume(MiB), 300);
+      try {
+        // It starts last, so a timer that never restarted fires no later than this one.
+        using endless = produce(MiB, 20);
+        using stalled = await upload(origin.url, false, endless.body);
+        expect(await stalled.outcome).toBe("TimeoutError");
+        expect(endless.sent).toBeLessThan(MORE_THAN_SOCKET_BUFFERS);
+      } finally {
+        clearInterval(pace);
+      }
+      fast.end();
+      slow.resume(Infinity);
+      expect(await slow.outcome).toBe(String(fast.sent));
+    },
+    60_000,
+  );
 });

@@ -10,7 +10,7 @@ static void exportTestModuleObject(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // Export as default
-    exportNames.append(vm.propertyNames->defaultKeyword);
+    exportNames.append(JSC::Identifiers::defaultAtom());
     exportValues.append(object);
 
     // Also export all properties as named exports

@@ -280,15 +280,31 @@ pub enum Picomatch {
 /// - `(a|b)` is a group even without a prefix, so it becomes `@(a|b)`.
 /// - `[id]` matches one of its characters or the literal text `[id]`, unless it contains a regex special character.
 /// - `[!a]` is only a negated class for fast-glob. micromatch reads it as the characters `!` and `a`.
-/// - `a/**` also matches `a` itself.
+/// - `a/**` also matches `a` itself, unless `a` ends with a star.
 pub fn from_picomatch(pattern: &[u8], how: Picomatch) -> Vec<u8> {
     let pattern = pattern.strip_prefix(b"./").unwrap_or(pattern);
     let (body, is_deep) = match pattern.strip_suffix(b"/**") {
-        Some(before) if !before.is_empty() && before != b"*" => (before, true),
+        Some(before)
+            if !before.is_empty() && (!before.ends_with(b"*") || before.ends_with(b"\\*")) =>
+        {
+            (before, true)
+        }
         _ => (pattern, false),
     };
     let mut grouped = Vec::with_capacity(pattern.len() + 8);
     let mut at = 0;
+    // picomatch's fast path: `**.js` matches at any depth. fast-glob expands braces first.
+    if let Some(extensions) = pattern.strip_prefix(b"**.")
+        && !extensions.is_empty()
+        && extensions.iter().all(|it| {
+            it.is_ascii_alphanumeric()
+                || matches!(it, b'_' | b'.')
+                || how == Picomatch::FastGlob && matches!(it, b'{' | b',' | b'}')
+        })
+    {
+        grouped.extend_from_slice(b"**/*");
+        at = 2;
+    }
     while let Some(&byte) = body.get(at) {
         let len = match byte {
             b'\\' => 2,

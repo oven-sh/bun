@@ -4,12 +4,26 @@
 #include "ncrypto.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ThrowScope.h>
-#include "CryptoAlgorithmRegistry.h"
 #include "JSBufferEncodingType.h"
 
 namespace Bun {
 
 using namespace JSC;
+
+struct WipeBuffer {
+    void operator()(JSC::JSArrayBufferView*) const;
+};
+
+// Zeroes the buffer that a key was decoded into from a string. Never for a buffer that a script has passed.
+class DecodedKey : public std::unique_ptr<JSC::JSArrayBufferView, WipeBuffer> {
+    WTF_FORBID_HEAP_ALLOCATION;
+
+public:
+    using unique_ptr::unique_ptr;
+};
+
+// As constructFromEncoding(), which narrows 16-bit base64 into memory that it does not zero.
+JSC::EncodedJSValue decodeKeyString(JSGlobalObject*, WTF::StringView, WebCore::BufferEncodingType);
 
 enum class DSASigEnc {
     DER,

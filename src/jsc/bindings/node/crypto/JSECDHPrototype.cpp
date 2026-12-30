@@ -120,14 +120,14 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncComputeSecret, (JSC::JSGlobalObject * gl
     int fieldSize = EC_GROUP_get_degree(ecdh->m_group);
     size_t outLen = (fieldSize + 7) / 8;
 
-    WTF::Vector<uint8_t> secret;
-    if (!secret.tryGrow(outLen)) {
+    auto secret = ncrypto::DataPointer::Alloc(outLen);
+    if (!secret) {
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
 
     // Compute the shared secret
-    int written = ECDH_compute_key(secret.begin(), secret.size(), pubPoint, ecdh->m_key.get(), nullptr);
+    int written = ECDH_compute_key(secret.get(), secret.size(), pubPoint, ecdh->m_key.get(), nullptr);
     if (written != static_cast<int>(secret.size())) {
         return Bun::ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to compute ECDH key"_s);
     }
@@ -181,7 +181,7 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncGetPrivateKey, (JSC::JSGlobalObject * gl
     size_t byteLength = ncrypto::BignumPointer::GetByteCount(privKey);
 
     // Create a buffer to hold the private key
-    auto result = JSC::ArrayBuffer::tryCreate(byteLength, 1);
+    auto result = ncrypto::DataPointer::Alloc(byteLength);
     if (!result) {
         throwError(globalObject, scope, ErrorCode::ERR_MEMORY_ALLOCATION_FAILED, "Failed to allocate buffer for private key"_s);
         return {};
@@ -189,7 +189,7 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncGetPrivateKey, (JSC::JSGlobalObject * gl
 
     // Encode the BIGNUM into the buffer
     if (ncrypto::BignumPointer::EncodePaddedInto(privKey,
-            static_cast<unsigned char*>(result->data()),
+            static_cast<unsigned char*>(result.get()),
             byteLength)
         != byteLength) {
         throwError(globalObject, scope, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "Failed to encode private key"_s);
@@ -200,11 +200,8 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncGetPrivateKey, (JSC::JSGlobalObject * gl
     BufferEncodingType encodingType = Bun::getEncodingDefaultBuffer(globalObject, scope, callFrame->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
 
-    // Create a span from the result data for encoding
-    std::span<const uint8_t> resultSpan(static_cast<const uint8_t*>(result->data()), byteLength);
-
     // Return the encoded result
-    RELEASE_AND_RETURN(scope, StringBytes::encode(globalObject, scope, resultSpan, encodingType));
+    RELEASE_AND_RETURN(scope, StringBytes::encode(globalObject, scope, result.span(), encodingType));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncSetPublicKey, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -288,6 +285,7 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncSetPrivateKey, (JSC::JSGlobalObject * gl
     // Convert the input to a buffer with encoding if provided
     auto* bufferValue = Bun::getArrayBufferOrView(globalObject, scope, keyValue, "key"_s, encodingValue);
     RETURN_IF_EXCEPTION(scope, {});
+    DecodedKey decoded { keyValue.isString() ? bufferValue : nullptr };
 
     if (!bufferValue) {
         throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Failed to convert key to buffer"_s);

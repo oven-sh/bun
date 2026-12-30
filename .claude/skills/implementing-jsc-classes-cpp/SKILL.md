@@ -17,7 +17,7 @@ For publicly accessible Constructor and Prototype, create 3 classes:
 
 No public constructor? Only Prototype and class needed.
 
-A wrapper around a ref-counted C++ object derives from `JSDOMInterface` and uses `JSDOMPrototype` and `JSDOMConstructorNotConstructable` instead (see `src/jsc/bindings/webcrypto/JSCryptoKey.{h,cpp}`).
+A wrapper around a ref-counted C++ object derives from `JSDOMInterface` and uses `JSDOMPrototype` instead (see `src/jsc/bindings/webcore/JSWasmStreamingCompiler.{h,cpp}`).
 
 ## Iso Subspaces
 
@@ -143,7 +143,7 @@ private:
 
     void finishCreation(JSC::VM& vm, JSC::JSObject* prototype) {
         Base::finishCreation(vm, 0, "Foo"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     }
 };
 ```

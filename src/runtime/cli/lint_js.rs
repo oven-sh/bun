@@ -103,6 +103,29 @@ fn collect_between_files() {
     });
 }
 
+/// Lets the collector thread finish a collection, which until then keeps the marking threads that all VMs share (#49314).
+struct HeapAccessReleased {
+    global: &'static JSGlobalObject,
+    /// Taking access back runs finalizers, which need it.
+    _lock: jsc::vm::Lock<'static>,
+}
+
+impl HeapAccessReleased {
+    /// `None` if this thread has no VM.
+    fn new() -> Option<Self> {
+        let global = VirtualMachine::is_loaded().then(|| VirtualMachine::get().global())?;
+        let _lock = global.vm().get_api_lock();
+        Bun__Lint__releaseHeapAccess(global);
+        Some(Self { global, _lock })
+    }
+}
+
+impl Drop for HeapAccessReleased {
+    fn drop(&mut self) {
+        Bun__Lint__acquireHeapAccess(self.global);
+    }
+}
+
 /// Clears `LintVm::call` when the call is over.
 struct CallGuard<'v>(&'v LintVm, &'v JSGlobalObject);
 
@@ -125,6 +148,8 @@ unsafe extern "C" {
     /// src/jsc/bindings/LintHost.cpp. Drops every span that native code holds.
     safe fn Bun__Lint__endFile(global: &JSGlobalObject);
     safe fn Bun__Lint__collectBetweenFiles(global: &JSGlobalObject, allocated_before: u64) -> u64;
+    safe fn Bun__Lint__releaseHeapAccess(global: &JSGlobalObject);
+    safe fn Bun__Lint__acquireHeapAccess(global: &JSGlobalObject);
 }
 
 /// Converts the thrown value to text. It can be any value, and the conversion runs plugin code, which can throw again.
@@ -1005,6 +1030,8 @@ impl Crew {
 
     /// Waits for something to do for the member `at`.
     fn next(&self, at: usize) -> Next {
+        // Dropped after `state`: taking access back can block and run finalizers.
+        let mut released = None;
         let mut state = self.state.lock();
         loop {
             let member = &mut state.all[at];
@@ -1074,6 +1101,12 @@ impl Crew {
                 (Some(shared), None) if holds_typed && !has_others(shared) => {}
                 (Some(shared), None) => return Next::Light(shared),
                 (None, _) => {}
+            }
+            if released.is_none() {
+                drop(state);
+                released = Some(HeapAccessReleased::new());
+                state = self.state.lock();
+                continue;
             }
             if state.all[at].helpers == 0 {
                 state.all[at].activity = Activity::Idle;
@@ -1149,6 +1182,7 @@ impl Crew {
         if !VirtualMachine::is_loaded() {
             log.clear_and_free();
         }
+        let _released = HeapAccessReleased::new();
         wait_for_exit()
     }
 

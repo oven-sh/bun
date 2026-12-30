@@ -133,7 +133,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsolatedModuleCacheSourceType, (JSC::JSGlobal
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto key = callFrame->argument(0).toWTFString(globalObject);
+    WTF::String key = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto* provider = IsolatedModuleCache::lookup(vm, key);
     if (!provider)

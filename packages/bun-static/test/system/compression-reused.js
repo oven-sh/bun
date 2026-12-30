@@ -1,4 +1,5 @@
 // A short input may change as soon as the call has returned.
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { log, needEngine } from "./common.js";
 
@@ -12,7 +13,11 @@ async function check(name, input, start, expand) {
   log(name, input.length, ...new Set(await Promise.all(calls)));
 }
 const text = size => Buffer.alloc(size, "text");
+await check("zstd", text(4096), promisify(zlib.zstdCompress), zlib.zstdDecompressSync);
+await check("brotli", text(128), promisify(zlib.brotliCompress), zlib.brotliDecompressSync);
 await check("Bun", Bun.zstdCompressSync(text(20000)), Bun.zstdDecompress);
+const quality = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
+await check("brotli", text(4096), input => promisify(zlib.brotliCompress)(input, quality), zlib.brotliDecompressSync);
 // Some of these are too long for the first try.
 log((await Bun.zstdDecompress(Buffer.concat(Array(9).fill(Bun.zstdCompressSync(text(60000)))))).equals(text(540000)));
 for (const size of [0, 255, 65791, 65792, 1e6])

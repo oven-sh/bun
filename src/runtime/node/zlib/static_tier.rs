@@ -171,6 +171,12 @@ extern "C" fn Bun__StaticCodec__whole(
     }
 }
 
+/// The most input that is not worth a thread, or -1.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__quickLength(codec: &Codec) -> c_int {
+    with_context!(codec, it => it.quick_input_len()).map_or(-1, |len| len as c_int)
+}
+
 /// What the end of a gzip stream claims, if the codec would take all of it at once. Otherwise 0.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__lengthOfGzip(codec: &Codec, input: &Lent<u8>) -> usize {

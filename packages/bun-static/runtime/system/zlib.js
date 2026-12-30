@@ -233,6 +233,10 @@ class Handle {
     this.#context = undefined;
     if (typeof result === "object" && result[0].length <= most) return result[0];
   }
+  /** Bun converts so much before the call returns, so the program may change it then. */
+  #isShort(length) {
+    return length <= (this.#quickLength < 0 ? $sys.codecQuickLength(this.#id) : this.#quickLength);
+  }
   writeAll(input, limit, callback) {
     this.#checkIdle();
     if (this.#hasBegun || $hugeBytes(input)) return false;
@@ -246,8 +250,7 @@ class Handle {
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     };
     // A short input may turn out to have a long result, which is for a thread too.
-    const result =
-      bytes.length <= this.#quickLength && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20), true);
+    const result = this.#isShort(bytes.length) && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20), true);
     this.#answer(use, bytes, bytes, !!result, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28), true);
     return (this.#hasBegun = true);
   }

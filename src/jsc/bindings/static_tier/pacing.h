@@ -106,10 +106,14 @@ static void purge_unneeded(MonotonicTime now, u32 reason) {
   static u64 least, rounds;
   static MonotonicTime since;
   if (outside) outside->purge_unneeded(now);
-  if (!rounds++) least = dirty_pages, since = STRESSING ? MonotonicTime() : now;
-  least = std::min(least, dirty_pages);
+  least_free_pages = std::min(least_free_pages, all_dirty_pages());
+  if (!rounds++) least = UINT64_MAX, since = STRESSING ? MonotonicTime() : now;
+  least = std::min(least, dirty_pages + ebbed_pages);
   // If they are needed after all, the faults take under 1% of that time.
   if (rounds < 16 || !(reason & FULLY) || now < since + 500_us * least) return;
+  // These would be gone by now anyway.
+  u64 absent = std::min(least, ebbed_pages);
+  ebbed_pages -= absent, least -= absent;
   if (rounds = 0; least > (768 << 10) / PAGE + state.used_pages / 32) purge(least);
 }
 // See "grace".

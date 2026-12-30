@@ -277,6 +277,10 @@ KEPT_VARIABLES
 NO_ROOT i64 earlier_allocated;
 INLINE u64 dirty_pages_outside(void);
 INLINE u64 all_dirty_pages(void) { return dirty_pages + HAS_PARTS * dirty_pages_outside(); }
+// See ebbs.h. Of the pages that would have stayed but for an ebb, those that are still absent, and those that have been needed.
+NO_ROOT u64 ebbed_pages, missed_pages;
+// The least of "all_dirty_pages" in its period.
+NO_ROOT u64 least_free_pages;
 INLINE B is_purge_due(void) { return all_dirty_pages() > most_dirty_bytes() / PAGE + refilled_pages; }
 INLINE void collect_before(u64 bytes) {
   if (bytes > MAX_SMALL) collect_for(bytes);
@@ -333,6 +337,7 @@ static f64 until_end_of_refills(f64 wait) {
   return left < 0 ? (stop_refilling(), wait) : std::min(wait, left + 1);
 }
 INLINE void note_refill(u64 count) {
+  if (u64 missed = std::min(count, ebbed_pages); UNLIKELY(missed)) ebbed_pages -= missed, missed_pages += missed;
   if (UNLIKELY(count = std::min(count, returned_pages))) returned_pages -= count, refilled_pages += count;
 }
 // So many may be resident without a use, rather than be given back and brought in again.

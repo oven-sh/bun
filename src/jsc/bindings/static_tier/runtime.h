@@ -567,6 +567,7 @@ END_UNSANITIZED
 #include "reviews.h"
 #include "scout.h"
 #include "lull.h"
+#include "ebbs.h"
 #include "leftovers.h"
 BEGIN_UNSANITIZED
 #include "census.h"

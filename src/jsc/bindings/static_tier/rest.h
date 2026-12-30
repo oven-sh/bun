@@ -109,6 +109,7 @@ static void sys_pause(void) {
 }
 static void sys_before_input(void) { Natives::Loop::beforeInput(); }
 OUTLINE void clear_litter(void);
+static void end_ebb(void);
 RARE void weigh_leftovers(const char* occasion);
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
@@ -128,7 +129,7 @@ static void sys_rest(void) {
   rest_patterns();
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
-  pages_since_rest = 0;
+  pages_since_rest = 0, end_ebb();
   if (program.unmaps) unmap_executable();
   pages_at_rest = std::exchange(has_more_to_compress, false) ? 0 : pages_in_use(), rest_cost = thread_time() - rested_at, rested_at += rest_cost;
 }

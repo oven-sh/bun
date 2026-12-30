@@ -100,9 +100,11 @@ function withLibdeflate(mode, input, options) {
   if (isBetween(level, 0, 12) && (memLevel ?? strategy) === undefined)
     return $sys.codecOneShot(mode === GZIP, input, level);
 }
+/** Whether the header of a zstd frame has its length in one or two bytes. */
+const declaresLittle = frame => frame[4] >= 0x20 && frame[4] < 0x80;
 function atOnce(name, mode) {
   const f = (data, ...rest) => {
-    const input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
+    let input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
     const packed = input && withLibdeflate(mode, input, rest[0]);
     if (packed) return new Uint8Array(packed.buffer);
     const id = input ? openWith(mode, rest[0], input) : 0;
@@ -116,14 +118,18 @@ function atOnce(name, mode) {
       return mode < BROTLI_DECODE ? new Uint8Array(result[0].buffer) : result[0];
     };
     if (name.endsWith("Sync")) return finish($sys.codecWhole(id, input, 2 ** 28));
+    const views = $prelude.isHost(data) ? data : input;
+    // As in Bun, a short input is read before this returns. But it can expand to any size, or be for the engine.
+    const isShort = input.length <= 4096;
+    const early =
+      isShort && (mode === ZSTD_ENCODE || declaresLittle(input)) && $sys.codecWhole(id, input, 2 ** 17, true);
+    if (isShort && !early) input = new Uint8Array(input);
     const { holdViews, releaseViews } = require("./attached");
-    const call = holdViews({ views: $prelude.isHost(data) ? data : input, place: 0 });
+    const call = holdViews({ views, place: 0 });
     return new Promise(resolve => {
       resolve = $unlessDisposed(resolve);
       const answer = result => (releaseViews(call), resolve(result));
-      // A short input can expand to any size.
-      if (input.length <= 4096 && mode === ZSTD_ENCODE)
-        $prelude.soon(answer, $sys.codecWhole(id, input, 2 ** 28, true));
+      if (early) $prelude.soon(answer, early);
       else
         require("./loop").inThread(
           x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),

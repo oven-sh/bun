@@ -568,6 +568,13 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
             return false;
         };
     }
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        // Other threads take the lock too, so this comes first.
+        OpenDatabaseOwner owner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) };
+        WTF::Locker locker { openDatabasesLock };
+        openDatabases().set(db, owner);
+        return;
+    }
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });
 }

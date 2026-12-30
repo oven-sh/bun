@@ -409,6 +409,37 @@ impl TrimPlan {
     pub fn is_empty(&self) -> bool {
         self.decision.unused.is_empty() && self.icu_packages.is_empty()
     }
+
+    /// What the plan takes from an executable: bytes that two plans for one executable have in common only if they
+    /// leave it the same. A plan that takes nothing has none.
+    pub fn name_parts(&self) -> Vec<u8> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut parts = vec![
+            u8::from(self.keeps_table),
+            u8::from(self.decision.unretained.contains(Feature::Test)),
+        ];
+        for feature in self.removed().iter() {
+            parts.extend_from_slice(&feature.index().to_le_bytes());
+            parts.push(self.removal_of(feature) as u8);
+        }
+        let removed = self.ranges.iter().map(|planned| planned.range);
+        let refused = self.refused_entry_points.iter().map(|entry| entry.range);
+        let packages = self.icu_packages.iter().map(|package| package.range);
+        for range in removed.chain(refused).chain(packages) {
+            parts.extend_from_slice(&range.start.to_le_bytes());
+            parts.extend_from_slice(&range.end.to_le_bytes());
+        }
+        let removed_items = (self.icu_packages.iter())
+            .flat_map(|package| &package.removed_items)
+            .map(|removed| &removed.items);
+        for items in removed_items {
+            parts.extend_from_slice(&items.start.to_le_bytes());
+            parts.extend_from_slice(&items.end.to_le_bytes());
+        }
+        parts
+    }
 }
 
 #[derive(Clone, Debug)]

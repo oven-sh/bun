@@ -979,12 +979,17 @@ fn unsigned_x86_64_file_stays_unsigned() {
 #[cfg(not(windows))]
 mod files {
     use super::*;
+    use crate::build_id::{MACHO_NAME_SIZE, write_into_macho_uuid};
+    use crate::identity::{UUID_BYTES_OUTSIDE_IDENTITY, find_macho_uuid};
     use crate::mapped_file::tests::TemporaryFile;
     use crate::mapped_file::{FileBytes, MappedFile};
+
+    const NAME: [u8; MACHO_NAME_SIZE] = *b"named";
 
     fn sign_in_memory(template: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
         let mut template = template.to_vec();
         let mut signed = Vec::new();
+        write_into_macho_uuid(&mut template, NAME);
         remove_ranges(&mut template, cuts).unwrap();
         let mut file = MachoFile::init(&template, PAYLOAD.len()).unwrap();
         file.write_section(&PAYLOAD, None).unwrap();
@@ -1009,7 +1014,7 @@ mod files {
         let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
         let output_file = bun_sys::File::open(&output.0, flags, 0).unwrap();
         let written = file
-            .build_and_sign_into(&output_file, held.is_some())
+            .build_and_sign_into(&output_file, held.is_some(), NAME)
             .unwrap();
         assert!(template_file.read() == template);
         let mut signed = output.read();
@@ -1024,6 +1029,24 @@ mod files {
             let expected = sign_in_memory(&template, &[]);
             assert!(sign_into("whole", &template, &[], None) == expected);
             assert!(sign_into("held", &template, &[], Some(&template)) == expected);
+        }
+    }
+
+    #[test]
+    fn file_that_holds_its_template_gets_a_name_that_its_signature_covers() {
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            let template = toy_macho(architecture);
+            let uuid = find_macho_uuid(&template).unwrap();
+            let signed = sign_into("named", &template, &[], Some(&template));
+            for (position, byte) in UUID_BYTES_OUTSIDE_IDENTITY.into_iter().zip(NAME) {
+                assert_eq!(signed[uuid.start + position], byte);
+                assert_ne!(template[uuid.start + position], byte);
+            }
+            assert_ad_hoc_signature(&signed);
+
+            let again = sign_into("named-again", &signed, &[], Some(&signed));
+            assert!(again[uuid.clone()] == signed[uuid]);
+            assert_ad_hoc_signature(&again);
         }
     }
 

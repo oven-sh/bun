@@ -2,6 +2,7 @@ use core::mem::size_of;
 
 // `std.macho` types ported locally (see macho_types.rs).
 use crate::align_up as align_size;
+use crate::build_id::{MACHO_NAME_SIZE, write_into_macho_uuid};
 use crate::image::{ImageError, KnownSection};
 use crate::macho_ranges::{CUT_ALIGNMENT, OldSignature};
 use crate::macho_types as macho;
@@ -639,13 +640,16 @@ impl MachoFile {
         }
     }
 
-    /// As `build_and_sign`, at the start of `file`. `holds_template`: the file holds the bytes that `self` was made over.
-    /// A mapping is let go of as it is written, so the process never has the whole file in memory.
+    /// As `build_and_sign`, at the start of `file`, with `name` in the UUID. `holds_template`: the file holds the bytes
+    /// that `self` was made over. A mapping is let go of as it is written, so the process never has the whole file in
+    /// memory.
     pub fn build_and_sign_into(
         &mut self,
         file: &bun_sys::File,
         holds_template: bool,
+        name: [u8; MACHO_NAME_SIZE],
     ) -> crate::Result<usize> {
+        write_into_macho_uuid(&mut self.data, name);
         let held = match holds_template {
             true => self.bytes_of_template(),
             false => 0..0,

@@ -108,6 +108,12 @@ describe.concurrent.skipIf(!hasTier)("a flat string of the engine that crosses a
   test.each([{ BUN_STATIC_STRESS: "5" }, { BUN_STATIC_INSPECT: "1" }])("also with %j", variables =>
     compare("again.cjs", "--without=inference --check", ["40000", "60", "20", "keep"], variables),
   );
+  test.each(["4x100", "5x100"])("also where cells move, with the seed %s", seed =>
+    compare("jobs.cjs", "--without=inference --check", [], { BUN_STATIC_STRESS: seed }),
+  );
+  test.skipIf(isASAN).each(["dropped", "slices", "turns"])("is not kept in vain, %s", kind =>
+    compare("in-vain.cjs", "--without=parts", [kind], { MOST_GROWTH: "40" }),
+  );
 });
 
 describe.concurrent.skipIf(!hasTier)("a long key", () => {

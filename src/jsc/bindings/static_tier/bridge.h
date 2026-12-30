@@ -208,6 +208,8 @@ struct Bridge {
   };
   HashMap<JSC::JSString*, CrossedText> crossed_texts;
   u32 text_crossings { 0 };
+  // No more of them stay through a collection than there are keys.
+  B is_recent(const CrossedText& text) const { return text_crossings - text.crossing < std::size(long_keys); }
   // The second is about what the latest literal takes.
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   // See common_ropes.h.
@@ -1446,6 +1448,7 @@ static P text_of_cell(const String& text, JSC::JSString* cell, auto find_equal) 
   // A dead one may have had the same address.
   B is_new = !known.cell;
   if (is_new) known = { .cell = JSC::Weak(cell) };
+  B was_recent = BRIDGE.is_recent(known);
   known.crossing = ++BRIDGE.text_crossings;
   if (P s = known.string; s && !is_rope(s) && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit()) {
     if (STRESSING && memcmp(DATA(s), characters_of(text), text.sizeInBytes())) die("the copy of a string of the engine has other characters");
@@ -1454,7 +1457,8 @@ static P text_of_cell(const String& text, JSC::JSString* cell, auto find_equal) 
   // As for a key, below. A collection neither adds nor removes an entry.
   B counts = !is_new && 2 * pages_since_key * PAGE < text.sizeInBytes();
   known.string = find_equal() ?: str_of(text);
-  if (counts) known.copies++, do_keys_stay |= known.is_copied_often();
+  // Where too many take turns, each would stay in vain.
+  if (counts && was_recent) known.copies++, do_keys_stay |= known.is_copied_often();
   if (!is_new) pages_since_key = 0;
   return known.string;
 }

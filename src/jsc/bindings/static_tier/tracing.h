@@ -1285,9 +1285,7 @@ static void mark_bridge(auto& m) {
   if (program.realm) for (auto& member : BRIDGE.members) m.mark(member.handle);
   for (auto& entry : BRIDGE.long_strings) if (entry.has_returned && entry.is_used_by_engine()) m.mark(P_V(entry.string));
   if (do_keys_stay && !is_pressed) for (auto& key : BRIDGE.long_keys) if (key.is_copied_often()) m.mark(P_V(key.string));
-  // No more than there are keys.
-  if (do_keys_stay && !is_pressed)
-    for (auto& text : BRIDGE.crossed_texts.values()) if (text.is_copied_often() && BRIDGE.text_crossings - text.crossing < std::size(BRIDGE.long_keys)) m.mark(P_V(text.string));
+  if (do_keys_stay && !is_pressed) for (auto& text : BRIDGE.crossed_texts.values()) if (text.is_copied_often() && BRIDGE.is_recent(text)) m.mark(P_V(text.string));
   if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
 }

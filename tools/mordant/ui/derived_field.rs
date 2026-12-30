@@ -1,5 +1,5 @@
 // compile-flags: --crate-type=lib
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code, unused_variables, stringly_error)]
 
 pub const MAX_WORDS: u32 = 1024;
 pub const MAX_TYPES: u32 = 256;

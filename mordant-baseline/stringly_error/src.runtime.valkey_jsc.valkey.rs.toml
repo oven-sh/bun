@@ -1,0 +1,2 @@
+[bun_runtime]
+"stringly_error:src/runtime/valkey_jsc/valkey.rs" = 2

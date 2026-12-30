@@ -523,7 +523,7 @@ fn main() -> ExitCode {
                 "the baseline allows {gone} finding(s) that are gone; edit it as shown above, or \
                  run again with `--lower-baseline`"
             )),
-            Err(message) => Some(message),
+            Err(error) => Some(error.to_string()),
         };
         if let Some(message) = message {
             baseline_failed = true;
@@ -545,7 +545,11 @@ fn main() -> ExitCode {
             finished["success"] = Json::Bool(false);
         }
         print_finished(&output, finished);
-        return fail(format_args!("could not write {err}"));
+        return fail(format_args!(
+            "could not write {}: {}",
+            err.path.display(),
+            err.cause
+        ));
     }
     print_finished(&output, finished);
     // What cargo exits with when a crate fails to compile.

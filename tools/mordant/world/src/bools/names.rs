@@ -50,7 +50,7 @@ const QUALITIES: &str = "first last async open closed done visible hidden read w
 /// A name with one of these asks a question.
 const QUESTIONS: &str = "is are was has can does";
 
-fn lists(list: &str, word: &str) -> bool {
+pub fn lists(list: &str, word: &str) -> bool {
     list.split_ascii_whitespace().any(|it| it == word)
 }
 
@@ -159,10 +159,22 @@ impl Claim {
 #[serde(try_from = "String")]
 pub struct Pair(String);
 
-impl TryFrom<String> for Pair {
-    type Error = String;
+pub struct NotAPair(String);
 
-    fn try_from(entry: String) -> Result<Pair, String> {
+impl std::fmt::Display for NotAPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let entry = &self.0;
+        write!(
+            f,
+            "`{entry}` in `opposite-names` is not two words with a `/` between them"
+        )
+    }
+}
+
+impl TryFrom<String> for Pair {
+    type Error = NotAPair;
+
+    fn try_from(entry: String) -> Result<Pair, NotAPair> {
         let is_word = |it: &str| {
             let inner = it.strip_prefix('(').and_then(|it| it.strip_suffix(')'));
             let word = inner.unwrap_or(it);
@@ -173,9 +185,7 @@ impl TryFrom<String> for Pair {
         };
         match entry.split_once('/') {
             Some((a, b)) if is_word(a) && is_word(b) => Ok(Pair(entry)),
-            _ => Err(format!(
-                "`{entry}` in `opposite-names` is not two words with a `/` between them"
-            )),
+            _ => Err(NotAPair(entry)),
         }
     }
 }

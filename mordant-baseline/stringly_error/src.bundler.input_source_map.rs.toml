@@ -1,0 +1,2 @@
+[bun_bundler]
+"stringly_error:src/bundler/input_source_map.rs" = 1

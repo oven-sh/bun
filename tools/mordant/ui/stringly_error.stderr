@@ -1,58 +1,302 @@
-warning: `public_string_err_is_flagged` is public and returns `Result<_, String>`. Callers can only tell failures apart by reading the message
-  --> $DIR/stringly_error.rs:7:48
+warning: `string_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:9:8
    |
-LL | pub fn public_string_err_is_flagged(x: u32) -> Result<u32, String> {
-   |                                                ^^^^^^^^^^^^^^^^^^^
+LL | pub fn string_is_flagged(x: u32) -> Result<u32, String> {
+   |        ^^^^^^^^^^^^^^^^^
    |
-   = help: return an error enum with a variant per failure, and keep the text in its `Display` impl
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
    = note: `#[warn(stringly_error)]` on by default
 
-warning: `public_str_err_is_flagged` is public and returns `Result<_, &str>`. Callers can only tell failures apart by reading the message
-  --> $DIR/stringly_error.rs:11:45
+warning: `str_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:13:4
    |
-LL | pub fn public_str_err_is_flagged(x: u32) -> Result<u32, &'static str> {
-   |                                             ^^^^^^^^^^^^^^^^^^^^^^^^^
+LL | fn str_is_flagged(x: u32) -> Result<u32, &'static str> {
+   |    ^^^^^^^^^^^^^^
    |
-   = help: return an error enum with a variant per failure, and keep the text in its `Display` impl
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: `public_cow_err_is_flagged` is public and returns `Result<_, Cow<str>>`. Callers can only tell failures apart by reading the message
-  --> $DIR/stringly_error.rs:15:45
+warning: `cow_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:17:4
    |
-LL | pub fn public_cow_err_is_flagged(x: u32) -> Result<u32, Cow<'static, str>> {
-   |                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+LL | fn cow_is_flagged(x: u32) -> Result<u32, Cow<'static, str>> {
+   |    ^^^^^^^^^^^^^^
    |
-   = help: return an error enum with a variant per failure, and keep the text in its `Display` impl
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: `req$DIRred_method_is_flagged` is public and returns `Result<_, String>`. Callers can only tell failures apart by reading the message
-  --> $DIR/stringly_error.rs:20:58
+warning: `bytes_are_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:21:4
    |
-LL |     fn req$DIRred_method_is_flagged(&self, input: &str) -> Result<u32, String>;
-   |                                                          ^^^^^^^^^^^^^^^^^^^
+LL | fn bytes_are_flagged(x: u32) -> Option<Result<u32, Vec<u8>>> {
+   |    ^^^^^^^^^^^^^^^^^
    |
-   = help: return an error enum with a variant per failure, and keep the text in its `Display` impl
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: this `map_err` turns a `std::num::ParseIntError` into a `String`. From here on, callers cannot match on which failure it was
-  --> $DIR/stringly_error.rs:42:9
+warning: `listed_type_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:25:4
    |
-LL |         s.parse().map(Numeric).map_err(|e| e.to_string())
-   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+LL | fn listed_type_is_flagged(x: u32) -> Result<u32, Rope> {
+   |    ^^^^^^^^^^^^^^^^^^^^^^
    |
-   = help: return `std::num::ParseIntError` itself, or an error enum that wraps it, and turn it into text only where it is shown
-   = note: `#[warn(stringified_error)]` on by default
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: `stringly_error::private_string_err_is_fine` has the same signature and the same body as `stringly_error::public_string_err_is_flagged`, apart from names. A fix to one will miss the other
-  --> $DIR/stringly_error.rs:31:4
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:30:10
    |
-LL | fn private_string_err_is_fine(x: u32) -> Result<u32, String> {
-   |    ^^^^^^^^^^^^^^^^^^^^^^^^^^
+LL |     done(Err("it broke".into()));
+   |          ^^^^^^^^^^^^^^^^^^^^^^
    |
-note: the other copy
-  --> $DIR/stringly_error.rs:7:8
+note: a message is written here
+  --> $DIR/stringly_error.rs:30:14
    |
-LL | pub fn public_string_err_is_flagged(x: u32) -> Result<u32, String> {
-   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = help: delete this function and call the other one
-   = note: `#[warn(reimplemented_helper)]` on by default
+LL |     done(Err("it broke".into()));
+   |              ^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
 
-warning: 6 warnings emitted
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:34:5
+   |
+LL |     result_is_flagged: Result<u32, String>,
+   |     ^^^^^^^^^^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `declaration_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:38:8
+   |
+LL |     fn declaration_is_flagged(&self, input: &str) -> Result<u32, String>;
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `from_str` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:52:8
+   |
+LL |     fn from_str(s: &str) -> Result<Self, String> {
+   |        ^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:57:16
+   |
+LL | struct Newtype(Vec<u8>);
+   |                ^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:64:18
+   |
+LL |     Err(joined(&[b"Cannot find ", name]))
+   |                  ^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:71:15
+   |
+LL |     Formatted(String),
+   |               ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:103:30
+   |
+LL |         3 => Load::Formatted(format!("cannot open {path}")),
+   |                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:72:13
+   |
+LL |     Written(String),
+   |             ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:98:22
+   |
+LL |     written.push_str("it is empty");
+   |                      ^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:73:15
+   |
+LL |     Flattened(String),
+   |               ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:105:30
+   |
+LL |         5 => Load::Flattened(inner.to_string()),
+   |                              ^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:78:5
+   |
+LL |     text: &'static str,
+   |     ^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:106:27
+   |
+LL |         _ => Load::Nested(Detail { text: "it is a directory" }),
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:112:5
+   |
+LL |     error: Option<&'static str>,
+   |     ^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:116:60
+   |
+LL |     Download { title_is_fine: "the first one", error: Some("no network") }
+   |                                                            ^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:120:5
+   |
+LL |     x.checked_sub(5).ok_or((1, "too small"))?;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:120:28
+   |
+LL |     x.checked_sub(5).ok_or((1, "too small"))?;
+   |                            ^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:121:5
+   |
+LL |     Err((2, "too large"))
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:121:13
+   |
+LL |     Err((2, "too large"))
+   |             ^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:125:16
+   |
+LL |     let step = || x.checked_sub(6).ok_or("too small");
+   |                ^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `validate_port` returns a failure as a message
+  --> $DIR/stringly_error.rs:129:4
+   |
+LL | fn validate_port(port: u32) -> Option<String> {
+   |    ^^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:130:28
+   |
+LL |     (port > 65535).then(|| format!("port {port} is out of range"))
+   |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:150:15
+   |
+LL |     Converted(String),
+   |               ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:169:21
+   |
+LL |         None => Err(format!("port {port} is taken").into()),
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:151:12
+   |
+LL |     Mapped(String),
+   |            ^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:130:28
+   |
+LL |     (port > 65535).then(|| format!("port {port} is out of range"))
+   |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this field holds a failure as a message
+  --> $DIR/stringly_error.rs:152:12
+   |
+LL |     Caught(&'static str),
+   |            ^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:165:4
+   |
+LL | fn connect(port: u32) -> Result<u32, Connect> {
+   |    ^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this gives a failure back as a message
+  --> $DIR/stringly_error.rs:173:29
+   |
+LL | fn out_parameter(port: u32, error: &mut String) {
+   |                             ^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:174:14
+   |
+LL |     *error = format!("port {port} is taken");
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:178:5
+   |
+LL |     std::io::Error::other(format!("port {port} is taken"))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a message is written here
+  --> $DIR/stringly_error.rs:178:27
+   |
+LL |     std::io::Error::other(format!("port {port} is taken"))
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `function_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:181:4
+   |
+LL | fn function_is_flagged(_: fn(u32) -> Result<u32, String>) {}
+   |    ^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: this fails with a message
+  --> $DIR/stringly_error.rs:184:14
+   |
+LL |     Box::new(move || Err(stderr.clone()))
+   |              ^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `main` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:188:8
+   |
+LL |     fn main(&self) -> Result<u32, String> {
+   |        ^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: `implementation_is_flagged` has a `Result` whose error is a message
+  --> $DIR/stringly_error.rs:200:8
+   |
+LL |     fn implementation_is_flagged(&self) -> Result<u32, String> {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use an enum with a variant for each failure and the data in its payload, and make the text where it is shown
+
+warning: 28 warnings emitted
 

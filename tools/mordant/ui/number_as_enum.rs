@@ -1,5 +1,5 @@
 // A number that only holds a few constants and is only tested against them.
-#![allow(dead_code)]
+#![allow(dead_code, stringly_error)]
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicI8, AtomicU8, Ordering};

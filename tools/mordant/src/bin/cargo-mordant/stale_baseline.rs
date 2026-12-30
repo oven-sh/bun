@@ -1,6 +1,7 @@
 //! The entries of a baseline that allow more than the run found.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::baseline_file::{self, Doc};
@@ -13,6 +14,25 @@ pub(crate) enum Stale {
     Ignore,
     Deny,
     Lower,
+}
+
+pub(crate) enum Error {
+    NotCounted { src: PathBuf, facts: PathBuf },
+    File(baseline_file::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::NotCounted { src, facts } => write!(
+                f,
+                "`{}` left no count of its findings; remove `{}`, then run again",
+                src.display(),
+                facts.parent().unwrap_or(facts).display(),
+            ),
+            Error::File(it) => it.fmt(f),
+        }
+    }
 }
 
 pub(crate) struct Counts {
@@ -44,17 +64,14 @@ impl Counts {
         facts: &Path,
         units: impl Iterator<Item = &'a Unit>,
         baseline_of: impl Fn(&Unit) -> Option<PathBuf>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         for unit in units.filter(|it| !it.test) {
             let Some(baseline) = baseline_of(unit) else {
                 continue;
             };
-            let found = Found::read(&unit.found(facts)).ok_or_else(|| {
-                format!(
-                    "`{}` left no count of its findings; remove `{}`, then run again",
-                    unit.src.display(),
-                    facts.parent().unwrap_or(facts).display(),
-                )
+            let found = Found::read(&unit.found(facts)).ok_or_else(|| Error::NotCounted {
+                src: unit.src.clone(),
+                facts: facts.into(),
             })?;
             self.found.entry(baseline.clone()).or_default();
             for (entry, n) in found.counts {
@@ -71,7 +88,7 @@ impl Counts {
         root: &Path,
         printer: &mut Printer<'_>,
         unit: &RunUnit,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, Error> {
         let mut gone = 0;
         for (path, found) in &self.found {
             for it in lowered(&read(path)?, found, &self.off) {
@@ -105,7 +122,7 @@ impl Counts {
     }
 
     /// How many findings the baselines no longer allow.
-    pub(crate) fn lower(&self) -> Result<u64, String> {
+    pub(crate) fn lower(&self) -> Result<u64, Error> {
         let mut gone = 0;
         for (path, found) in &self.found {
             let mut doc = read(path)?;
@@ -119,14 +136,15 @@ impl Counts {
             }
             (doc.values_mut()).for_each(|entries| entries.retain(|_, n| *n > 0));
             doc.retain(|_, entries| !entries.is_empty());
-            baseline_file::write(path, &doc)?;
+            baseline_file::write(path, &doc).map_err(Error::File)?;
         }
         Ok(gone)
     }
 }
 
-fn read(path: &Path) -> Result<Doc, String> {
-    Result::<Vec<_>, _>::from_iter(baseline_file::read_parts(path)).map(baseline_file::joined)
+fn read(path: &Path) -> Result<Doc, Error> {
+    let parts = Result::<Vec<_>, _>::from_iter(baseline_file::read_parts(path));
+    parts.map(baseline_file::joined).map_err(Error::File)
 }
 
 struct Lowered {

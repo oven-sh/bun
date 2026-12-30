@@ -1,5 +1,5 @@
-// The destruction site: a typed error collapsed to a string. Fns are private
-// so stringly_error (public signatures only) stays out of this file's output.
+// The destruction site: a typed error collapsed to a string.
+#![allow(stringly_error)]
 
 use std::fmt;
 

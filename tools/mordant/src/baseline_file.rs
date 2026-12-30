@@ -10,7 +10,7 @@
 //! key.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Display;
+use std::fmt;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
@@ -58,16 +58,33 @@ fn parts(baseline: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(parts)
 }
 
-pub fn read_parts(baseline: &Path) -> Vec<Result<Doc, String>> {
-    let not_read =
-        |path: &Path, cause: &dyn Display| format!("could not read `{}`: {cause}", path.display());
-    let read = |part: &PathBuf| {
-        let text = std::fs::read_to_string(part).map_err(|it| not_read(part, &it))?;
-        toml::from_str(&text).map_err(|it| not_read(part, &it))
+pub enum Error {
+    Read(PathBuf, std::io::Error),
+    Parse(PathBuf, toml::de::Error),
+    Serialize(PathBuf, toml::ser::Error),
+    Write(PathBuf, std::io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (verb, path, cause): (_, _, &dyn fmt::Display) = match self {
+            Error::Read(path, cause) => ("read", path, cause),
+            Error::Parse(path, cause) => ("read", path, cause),
+            Error::Serialize(path, cause) => ("write", path, cause),
+            Error::Write(path, cause) => ("write", path, cause),
+        };
+        write!(f, "could not {verb} `{}`: {cause}", path.display())
+    }
+}
+
+pub fn read_parts(baseline: &Path) -> Vec<Result<Doc, Error>> {
+    let read = |part: PathBuf| match std::fs::read_to_string(&part) {
+        Ok(text) => toml::from_str(&text).map_err(|it| Error::Parse(part, it)),
+        Err(cause) => Err(Error::Read(part, cause)),
     };
     match parts(baseline) {
-        Ok(parts) => parts.iter().map(read).collect(),
-        Err(cause) => vec![Err(not_read(baseline, &cause))],
+        Ok(parts) => parts.into_iter().map(read).collect(),
+        Err(cause) => vec![Err(Error::Read(baseline.into(), cause))],
     }
 }
 
@@ -85,9 +102,7 @@ fn readable(baseline: &Path) -> Doc {
 }
 
 /// Touches only the files whose text changes.
-pub fn write(baseline: &Path, doc: &Doc) -> Result<(), String> {
-    let not_written =
-        |path: &Path, cause: &dyn Display| format!("could not write `{}`: {cause}", path.display());
+pub fn write(baseline: &Path, doc: &Doc) -> Result<(), Error> {
     let mut split: BTreeMap<PathBuf, Doc> = BTreeMap::new();
     if baseline.is_dir() {
         for (section, entries) in doc {
@@ -100,15 +115,15 @@ pub fn write(baseline: &Path, doc: &Doc) -> Result<(), String> {
         split.insert(baseline.to_path_buf(), doc.clone());
     }
     for (part, doc) in &split {
-        let text = toml::to_string_pretty(doc).map_err(|it| not_written(part, &it))?;
+        let text = toml::to_string_pretty(doc).map_err(|it| Error::Serialize(part.clone(), it))?;
         if std::fs::read_to_string(part).is_ok_and(|it| it == text) {
             continue;
         }
-        write_whole(part, text).map_err(|it| not_written(part, &it.cause))?;
+        write_whole(part, text).map_err(|it| Error::Write(it.path, it.cause))?;
     }
-    for part in parts(baseline).map_err(|it| not_written(baseline, &it))? {
+    for part in parts(baseline).map_err(|it| Error::Write(baseline.into(), it))? {
         if !split.contains_key(&part) {
-            std::fs::remove_file(&part).map_err(|it| not_written(&part, &it))?;
+            std::fs::remove_file(&part).map_err(|it| Error::Write(part.clone(), it))?;
             // Fails unless it is empty.
             let _ = part.parent().map(std::fs::remove_dir);
         }

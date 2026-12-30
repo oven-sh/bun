@@ -587,6 +587,7 @@ mod draft {
     #[derive(Clone, Copy)]
     pub enum CrashReason<'a> {
         /// From @panic()
+        #[cfg_attr(mordant, allow(stringly_error))] // A panic has nothing but its message.
         Panic(&'a [u8]),
         /// "reached unreachable code"
         Unreachable,

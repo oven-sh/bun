@@ -1,0 +1,2 @@
+[bun_lint]
+"message_matched:src/lint/linter/syntax/espree/early.rs" = 2

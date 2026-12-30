@@ -25,6 +25,7 @@ mod pending_error;
 mod promise_abandoned;
 mod repeated_condition;
 mod siblings;
+mod stringly_error;
 mod tested_then_unwrapped;
 mod unhandled_variant;
 mod variant_never_arrives;
@@ -105,6 +106,12 @@ config! {
     promise_handled_fns: Patterns,
     /// Functions that resolve or reject their first argument.
     settle_fns: Patterns,
+    /// The string types of the workspace.
+    text_types: Patterns,
+    /// Fields, as `Type::field`, that hold a message to show. `message_matched` reports tests of it.
+    logged_messages: Patterns,
+    /// `stringly_error` also reports `Box<dyn Error>`.
+    stringly_error_include_box_dyn: bool,
 }
 
 impl Config {
@@ -135,6 +142,7 @@ pub const LINTS: &[Lint] = &[
     found_then_looked_up::LINT,
     generic_body_not_generic::LINT,
     leaked_on_exit::LINT,
+    stringly_error::MESSAGE_MATCHED,
     never_read::LINT,
     never_set::LINT,
     null_means_absent::LINT,
@@ -147,6 +155,7 @@ pub const LINTS: &[Lint] = &[
     promise_abandoned::LINT,
     duplicate_body::REIMPLEMENTED_HELPER,
     repeated_condition::LINT,
+    stringly_error::STRINGLY_ERROR,
     closed_sets::STRINGLY_STATE,
     tested_then_unwrapped::ASSERTED,
     tested_then_unwrapped::INDEXED,
@@ -239,6 +248,10 @@ pub(crate) fn passes<'a>(
     add(
         &[failure_as_success::LINT],
         Box::new(failure_as_success::FailureAsSuccess),
+    );
+    add(
+        stringly_error::LINTS,
+        Box::new(stringly_error::StringlyError(config)),
     );
     add(
         &[leaked_on_exit::LINT, promise_abandoned::LINT],

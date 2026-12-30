@@ -1,0 +1,2 @@
+[bun_lint_plugins]
+"message_matched:src/lint/plugins/import_export_record.rs" = 1

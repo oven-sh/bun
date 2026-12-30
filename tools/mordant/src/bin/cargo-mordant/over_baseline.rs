@@ -14,7 +14,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::baseline_file::write_mode;
-use crate::records::{self, Over, Unit};
+use crate::records::{self, NotWritten, Over, Unit};
 use crate::report::RunUnit;
 
 /// Reads the `.over` file of every unit in `units` and of every build
@@ -162,7 +162,7 @@ pub(crate) fn write_over_baseline(
     target_dir: &Path,
     file_name: &str,
     lines: impl IntoIterator<Item = OverBaselineLine>,
-) -> Result<(), std::io::Error> {
+) -> Result<(), NotWritten> {
     if write_mode() {
         return Ok(());
     }
@@ -188,8 +188,9 @@ pub(crate) fn write_over_baseline(
     Ok(())
 }
 
-fn at_path(path: &Path, err: std::io::Error) -> std::io::Error {
-    std::io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+fn at_path(path: &Path, cause: std::io::Error) -> NotWritten {
+    let path = path.into();
+    NotWritten { path, cause }
 }
 
 /// Whether the file at `path` holds exactly `text`. It reads the file in
@@ -221,12 +222,9 @@ fn same_contents(path: &Path, text: &str) -> bool {
 /// `.<file name>.<process id>.tmp` next to `path`, deleted when the returned
 /// value is dropped unless it was renamed away first. It returns an
 /// `InvalidInput` error when `path` has no UTF-8 file name.
-fn temp_file(path: &Path) -> Result<DeleteOnDrop, std::io::Error> {
+fn temp_file(path: &Path) -> Result<DeleteOnDrop, NotWritten> {
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path must have a file name",
-        ));
+        return Err(at_path(path, std::io::ErrorKind::InvalidInput.into()));
     };
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
     Ok(DeleteOnDrop(tmp))

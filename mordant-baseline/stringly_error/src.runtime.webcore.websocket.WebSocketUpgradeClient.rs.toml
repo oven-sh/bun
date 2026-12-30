@@ -1,0 +1,2 @@
+[bun_runtime]
+"stringly_error:src/runtime/webcore/websocket/WebSocketUpgradeClient.rs" = 1

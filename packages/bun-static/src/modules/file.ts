@@ -572,6 +572,20 @@ export const PARSERS: Record<string, (text: any) => unknown> = {
   md: text => (text.trim() ? Bun.markdown.html(text) : undefined),
   markdown: text => PARSERS.md(text),
 };
+const OPENINGS: Record<string, RegExp> = { jsonc: /\/[/*]/g, json5: /\/[/*]/g, toml: /#/g, yaml: /#/g, xml: /<!--/g };
+/** Of a data file. What only looks like the start of one is still there in its value. */
+export function hasComments(path: string) {
+  const loader = loaderFor(path);
+  if (!Object.hasOwn(OPENINGS, loader)) return false;
+  let count = 0;
+  const text = readFileSync(path, "utf8").replace(OPENINGS[loader], opening => `${opening}__opening${count++}_`);
+  try {
+    // Unlike JSON, this does not repeat what an alias stands for.
+    return count > 0 && new Set(Bun.YAML.stringify(PARSERS[loader](text)).match(/__opening\d+_/g)).size < count;
+  } catch {
+    return true;
+  }
+}
 export function literalOf(value: any): string {
   if (typeof value === "string") return JSON.stringify(value);
   if (Object(value) !== value) return Object.is(value, -0) ? "-0" : String(value);

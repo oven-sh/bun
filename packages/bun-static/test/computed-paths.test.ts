@@ -51,3 +51,36 @@ test.skipIf(!hasTier).each(["bundler", "linker"])(
     );
   },
 );
+
+test.skipIf(!hasTier).each(["bundler", "linker"])(
+  "the build names the data files that keep their comments, without the %s",
+  async without => {
+    const files = {
+      "a.json5": "{ a: 1 /* comment */ }",
+      "a.jsonc": '{ "a": "http://a" } // comment',
+      "a.toml": 'a = "#"# comment',
+      "a.yaml": "a: it's # it's a comment",
+      "fine-confirmed.yaml": "a: 1 # comment",
+      "fine.json": '["#", "//"]',
+      "fine.jsonc": '{ "a": "http://a/*" }',
+      "fine.toml": 'a = " # text"',
+      "fine.yaml": 'a: "#fff"\nb: a#b\nc: |\n  # text\n',
+    };
+    const name = Object.keys(files).reduce(
+      (rest, name, n) => `process.argv[${n}] ? "${name}" : ${rest}`,
+      '"fine.json"',
+    );
+    using cwd = tempDir("bun-static-paths", {
+      settings: files,
+      "spelled.yaml": "a: 1 # comment",
+      "main.js": `import { readFileSync } from "node:fs"; import spelled from "./spelled.yaml";
+        const path = import.meta.dir + "/settings/" + (${name});
+        console.log(spelled, await import(path), readFileSync(path));`,
+    });
+    const options = { script: "main.js", without: [without], assets: [`${cwd}/settings/fine-confirmed.yaml`] };
+    const { warnings } = await flatten(`${cwd}/main.js`, true, options, {});
+    expect(warnings).toEqual(
+      ["json5", "jsonc", "toml", "yaml"].map(end => expect.stringMatching(`^the comments of ".*/a.${end}" may be`)),
+    );
+  },
+);

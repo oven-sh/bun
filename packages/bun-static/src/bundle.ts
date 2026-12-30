@@ -43,6 +43,7 @@ import {
   DEFERS,
   define,
   File,
+  hasComments,
   IMPORTS_MACRO,
   isTarget,
   isUnfinished,
@@ -1198,6 +1199,11 @@ function withWarningsOfMatches(made: ReturnType<typeof load>, { neighbors, dotfi
     if (made.data?.get(path) && !isConfirmed(path))
       (made.warnings ??= []).push(
         `"${relative("", path)}" is outside the project, but is in the executable since a computed path matches it. Spell out the paths that the program reads, or confirm this one with --asset`,
+      );
+  for (const [path, hasContents] of [...(made.data ?? [])].sort())
+    if (hasContents && !homeOf(path) && !isConfirmed(path) && hasComments(path))
+      (made.warnings ??= []).push(
+        `the comments of "${relative("", path)}" may be in the executable, in case the program reads it as a file. Import it by a constant path, or confirm it with --asset`,
       );
   return made;
 }

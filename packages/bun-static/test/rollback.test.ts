@@ -149,6 +149,7 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
     turnOfTarget: ["cut,a"],
     pipe: ["cut,why"],
     release: ["20,true,false"],
+    ports: ["cut,message"],
     handler: ["cut,message"],
   });
   check("leaves no object unwatched", "watching", [PARTS], {

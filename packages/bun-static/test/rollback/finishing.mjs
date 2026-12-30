@@ -63,6 +63,14 @@ const cases = {
     for (let n = 0; n < 8; n++) (await new Promise(setImmediate), Bun.gc(true));
     heard.splice(0, 20, heard.length, signals.filter(signal => signal.deref()).length < 10, controller.signal.aborted);
   },
+  async ports() {
+    const { port1, port2 } = new MessageChannel();
+    const received = new Promise(resolve => Object.assign(port2, { obstacle, onmessage: resolve }));
+    (cut(port2), take(port2), take(port1));
+    port1.postMessage("message");
+    heard.push((await received).data);
+    (port1.close(), port2.close());
+  },
   handler() {
     const channel = Object.assign(new BroadcastChannel("finishing"), { obstacle });
     cut(channel);

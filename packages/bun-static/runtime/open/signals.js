@@ -359,6 +359,14 @@ SYSTEM.decode = (decoder, input, options) => $call(firstDecode, decoder, input, 
 // For "crossesAs" of a target and of an event. Both take the library's prototype, which the engine has its own version of.
 SYSTEM.moveListeners = (target, real, prototype, count) => moveListeners(target, real, prototype, count | 0);
 SYSTEM.realEvent = (event, C, members, prototype) => realEvent(event, C, members, prototype);
+/** It is not finished after a cut: the other port then moves both to a new channel, and the listeners have to go there. */
+SYSTEM.moveListenersOfPort = (port, real, prototype) => {
+  try {
+    moveListeners(port, real, prototype);
+  } finally {
+    if (finishCutMove) real.$$cutMove = undefined;
+  }
+};
 SYSTEM.noteHandler = (listener, name, valueOf) => void HANDLERS.set(listener, [name, valueOf]);
 /** Whether the engine's target has such properties of its own. */
 SYSTEM.hasMovedHandlers = target => (finishCutMove?.(target), !!target.$$hasMovedHandlers);

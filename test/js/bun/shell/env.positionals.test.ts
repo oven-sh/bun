@@ -13,7 +13,32 @@ describe("$ argv", async () => {
       .exitCode(0)
       .stdout(process.argv[i] + "\n")
       .runAsTest(`$${i} should equal process.argv[${i}]`);
+    TestBuilder.command`echo ${{ raw: "${" + i + "}x" }}`
+      .exitCode(0)
+      .stdout(process.argv[i] + "x\n")
+      .runAsTest(`\${${i}} should equal process.argv[${i}]`);
   }
+  TestBuilder.command`echo ${{ raw: "a${9}b" }}`
+    .exitCode(0)
+    .stdout("ab\n")
+    .runAsTest("${9} is empty when process.argv is shorter");
+});
+
+test("$ argv: standalone: braced", async () => {
+  const script = path.join(import.meta.dir, "fixtures", "positionals3.bun.sh");
+  await using proc = spawn({
+    cmd: [bunExe(), "run", script, "a"],
+    stdout: "pipe",
+    stdin: "ignore",
+    stderr: "pipe",
+    env: bunEnv,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.split("\n"), stderr, exitCode }).toEqual({
+    stdout: [script, "ab", "x", ""],
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test("$ argv: standalone", async () => {

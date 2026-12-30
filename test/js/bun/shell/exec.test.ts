@@ -16,6 +16,11 @@ describe("bun exec", () => {
     .stderr("bun: command not found: sldkfjslkdjflksdjflj\n")
     .runAsTest("it works on command fail");
 
+  TestBuilder.command`${BUN} exec ${'echo ${PROBE_SET} "${PROBE_SET}" ${PROBE_SET}bar'}`
+    .env({ ...bunEnv, PROBE_SET: "given" })
+    .stdout("given given givenbar\n")
+    .runAsTest("it expands ${NAME}");
+
   // Without a POSIX shell (always on Windows), lifecycle scripts and `--filter`
   // run a script as `bun exec --no-env-file <script>`. The command in front of
   // the open quote does not run.

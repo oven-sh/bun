@@ -954,12 +954,36 @@ impl<'a> TablePrinter<'a> {
 
         // if the "properties" arg was provided, pre-populate the columns
         if !self.properties.is_undefined() {
-            let mut properties_iter = jsc::JSArrayIterator::init(self.properties, global_object)?;
-            while let Some(value) = properties_iter.next()? {
-                columns.push(Column {
-                    name: value.to_bun_string(global_object)?,
-                    width: 1,
-                });
+            // Each hole reads as the name "undefined": however many there are, they are one column, where the first one is.
+            let mut holes_column: Option<usize> = None;
+            let mut next_index: u64 = 0;
+            let length = self.properties.get_length(global_object)?;
+            self.properties.for_each_present_element(
+                global_object,
+                crate::js_value::PresentElements::All,
+                |index, name| {
+                    if u64::from(index) != next_index {
+                        holes_column.get_or_insert(columns.len());
+                    }
+                    next_index = u64::from(index) + 1;
+                    columns.push(Column {
+                        name: name.to_bun_string(global_object)?,
+                        width: 1,
+                    });
+                    Ok(())
+                },
+            )?;
+            if next_index != length {
+                holes_column.get_or_insert(columns.len());
+            }
+            if let Some(at) = holes_column {
+                columns.insert(
+                    at,
+                    Column {
+                        name: JSValue::UNDEFINED.to_bun_string(global_object)?,
+                        width: 1,
+                    },
+                );
             }
         }
 
@@ -969,7 +993,22 @@ impl<'a> TablePrinter<'a> {
         let mut cell_text: Vec<u8> = Vec::new();
         let mut rows: Vec<CollectedRow> = Vec::new();
         {
-            if self.is_iterable {
+            if self.is_iterable && self.jstype.is_array() {
+                // The iterator of an array visits each index below `length`, which can be 2^32 - 1 with nothing held. Its rows are the elements it holds.
+                self.tabular_data.for_each_present_element(
+                    global_object,
+                    crate::js_value::PresentElements::Enumerable,
+                    |index, value| {
+                        self.collect_row::<ENABLE_ANSI_COLORS>(
+                            &mut cell_text,
+                            &mut columns,
+                            RowKey::Num(index),
+                            value,
+                        )
+                        .map(|row| rows.push(row))
+                    },
+                )?;
+            } else if self.is_iterable {
                 self.tabular_data.try_for_each(global_object, |value| {
                     self.collect_row::<ENABLE_ANSI_COLORS>(
                         &mut cell_text,

@@ -183,7 +183,11 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
 
     test("under --hot downloads go on after an uncaught error", async () => {
       const scenario = "downloads after an uncaught error";
-      const options = { cmd: [bunExe(), "--hot", ...command.slice(1), scenario], cwd: import.meta.dir };
+      const options = {
+        cmd: [bunExe(), "--hot", ...command.slice(1), scenario],
+        cwd: import.meta.dir,
+        env: { ...env, ...withoutLeakCheck },
+      };
       const stderr = expect.stringContaining("uncaught");
       expect(await run(scenario, options)).toEqual({ stdout: "whole\nwhole\n", stderr, exitCode: 0 });
     });

@@ -349,6 +349,52 @@ const cases = {
     }
   },
 
+  // The readers pause now and then, so that the writer stops keeping the size.
+  sizeAgreesWithLookups() {
+    // Where the compiler does not know that it is a Set, a read of the size settles it.
+    const set = new Set([-2]);
+    striped(set);
+    const count = 20000 * scale;
+    for (const adds of [true, false]) {
+      onThreads(3, reads => {
+        for (let key = 0; !reads && key < count; key++) adds ? set.add(key) : set.delete(key);
+        const numberDone = () => (adds ? set.size - 1 : count + 1 - set.size);
+        for (let i = 0, done = 0; reads && done < count; i++) {
+          done = numberDone();
+          if (done) same(set.has(done - 1), adds);
+          if (done < count && set.has(done) === adds) same(numberDone() > done, true);
+          if (i % 500 === 499) while (set.has(Math.min(done + 4000, count - 1)) !== adds);
+        }
+      });
+    }
+  },
+
+  sizeLeavesStripes() {
+    const set = new Set();
+    const before = numberOfStripedTables();
+    onThreads(1, () => {
+      striped(set);
+      for (let i = 1; i < 200; i++) (set.add(i), same(set.size, i));
+    });
+    for (let i = 0; i < 100; i++) onThreads(1, () => same(set.size, 199));
+    same(numberOfStripedTables(), before + 1);
+    same(set.has(1), true);
+  },
+
+  copiesAreSmall() {
+    const [set, map] = onThreads(1, () => [new Set([1, "b", objects[8]]), new Map([["a", 1]])])[0].map(striped);
+    const sizeOfHeap = () => (Bun.gc(true), heapStats().heapSize);
+    const before = sizeOfHeap();
+    const copies = Array.from({ length: 1000 }, () => [new Set(set), new Map(map)]);
+    same(sizeOfHeap() - before < 4e6, true);
+    const [copyOfSet, copyOfMap] = copies[999];
+    for (let i = 2; i < 100; i++) copyOfMap.set(i, copyOfSet.add(i).size);
+    same(
+      [copyOfSet.has("b"), copyOfSet.has(objects[8]), copyOfMap.get("a"), copyOfMap.get(99), set.size].join(),
+      "true,true,1,101,3",
+    );
+  },
+
   iterationsGoOn() {
     const change = map => {
       for (const key of [0, 2, 5, 6]) map.delete(key);

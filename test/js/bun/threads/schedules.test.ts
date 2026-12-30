@@ -47,6 +47,8 @@ const fixtures: Record<string, Fixture> = {
       "deadTablesLeaveNoContention",
       "deadTablesLeaveNoSoughtStrings",
       "soughtStringsStripeAtNextWrite",
+      "sizeLeavesStripes",
+      "copiesAreSmall",
       "insertionThrows",
       "stripedMapsAreSettled",
       "fullMapCanBeRead",

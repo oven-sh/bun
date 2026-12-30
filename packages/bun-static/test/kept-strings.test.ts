@@ -81,6 +81,7 @@ const PROGRAMS: Record<string, string> = {
   "the name of a file": `import data from ${quote("./" + FILE)}; import count from "./count.cjs"; console.log(data, count);`,
   "a text that is like an enum": `import text from "./enum.txt"; console.log(text);`,
   "a text with the heading of a file": `import text from "./heading.txt"; console.log(text);`,
+  "a text with an annotation": `console.log('{ "use struct Point { x: unknown }"; }');`,
   "a quoted name of an import": `await import("./quoted.mjs").catch(() => console.log("missing"));`,
   "an export of WebAssembly": `${START}
     const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0,

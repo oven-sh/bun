@@ -5,6 +5,7 @@ import { lastUpTo } from "../origins";
 import { RUNTIME } from "../runtime";
 import { PRIVATE, type Node } from "../scope";
 import { BrokenRule } from "../signatures";
+import { findInCode } from "../skim";
 
 /** A type has the bits of MAY in facts.ts, and above them the number of the struct that all its objects are. */
 export const TYPES: Record<string, number> = {
@@ -163,7 +164,7 @@ export function readAnnotations(
   const uses = (name: string) => !observes && !without.includes(name);
   const statements: { text: string; at?: number; place?: string }[] = [];
   if (["struct", "class", "let", "borrowed"].some(word => source.includes(`use ${word} `, start)))
-    for (const { 2: text, index: at } of source.matchAll(DIRECTIVE))
+    for (const { 2: text, index: at } of findInCode(source, DIRECTIVE))
       if (at >= start && /[{;]\s*$/.test(source.slice(Math.max(at - 200, 0), at))) statements.push({ text, at });
   let place = "";
   for (const [, text] of signatures.replace(/(^|\s)#( +[^}\s].*| *$)/gm, "").matchAll(STATEMENT))

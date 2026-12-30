@@ -180,7 +180,7 @@ impl DOMFormData {
         filename: Option<JsLocal<'a>>,
     ) -> Result<'a, ()> {
         let value = Value::convert(cx, value, filename)?;
-        Ok(self.push((name, value))?)
+        Ok(self.push((name.into_name(), value))?)
     }
 
     pub(crate) fn set<'a>(
@@ -195,9 +195,9 @@ impl DOMFormData {
         let first = (entries.iter()).position(|it| it.0.eq_code_units(&name));
         let Some(first) = first else {
             drop(entries);
-            return Ok(self.push((name, value))?);
+            return Ok(self.push((name.into_name(), value))?);
         };
-        let old = core::mem::replace(&mut entries[first], (name, value));
+        let old = core::mem::replace(&mut entries[first], (name.into_name(), value));
         let is_removed = |it: &Entry| it.0.eq_code_units(&old.0);
         let removed = webidl::remove_all(&mut entries, first + 1, is_removed);
         drop(entries);

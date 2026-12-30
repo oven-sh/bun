@@ -551,7 +551,7 @@ impl String {
         debug_assert!(copy.is_thread_isolated());
         copy
     }
-    /// For a WTF-backed impl that several threads/VMs will hold: copies an atom/symbol/substring, and pre-hashes; hand it out with `clone()`. A holder's property key makes it an atom in place, at any moment. Copy an addon's external string first.
+    /// For a WTF-backed impl that several threads/VMs will hold: copies an atom/symbol/substring; hand it out with `clone()`. A holder's property key makes it an atom in place, at any moment. Copy an addon's external string first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
@@ -568,7 +568,7 @@ impl String {
     pub(crate) fn is_thread_isolated(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_isolated()
     }
-    /// What [`make_thread_shareable`] yields: pre-hashed, and no symbol or substring. It can be an atom: a holder's property key makes it one.
+    /// What [`make_thread_shareable`] yields: no symbol or substring. It can be an atom: a holder's property key makes it one.
     #[inline]
     pub(crate) fn is_thread_shareable(&self) -> bool {
         self.tag != Tag::WTFStringImpl || self.as_wtf().is_thread_shareable()

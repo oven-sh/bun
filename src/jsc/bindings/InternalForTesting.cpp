@@ -612,6 +612,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_makeThreadShareableThenAtomize, (J
 
     JSObject* result = constructEmptyObject(globalObject);
     result->putDirect(vm, Identifier::fromString(vm, "sharedInPlace"_s), jsBoolean(shared.ptr() == original.ptr()));
+    result->putDirect(vm, Identifier::fromString(vm, "wasHashed"_s), jsBoolean(shared->hasHash()));
     result->putDirect(vm, Identifier::fromString(vm, "wasAtom"_s), jsBoolean(shared->isAtom()));
     result->putDirect(vm, Identifier::fromString(vm, "wasThreadShareable"_s), jsBoolean(WTFStringImpl__isThreadShareable(shared.ptr())));
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync, realpathSync } from "fs";
-import { bunEnv, bunExe, bunRun, compileFixture, isGlibc, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, compileFixture, isGlibc, isLinux, isWindows, tempDir } from "harness";
 import { isIPv4, isIPv6 } from "node:net";
 import * as os from "node:os";
 import { join } from "node:path";
@@ -224,6 +224,38 @@ it("networkInterfaces", () => {
   }
 });
 
+// Only Linux needs a file descriptor to list the interfaces.
+it.skipIf(!isLinux)("networkInterfaces throws a SystemError when it fails", async () => {
+  const script = `
+    const fs = require("node:fs"), os = require("node:os");
+    const fds = [];
+    let error;
+    try { for (;;) fds.push(fs.openSync("/dev/null")); } catch {}
+    try { os.networkInterfaces(); } catch (e) { error = e; }
+    for (const fd of fds) fs.closeSync(fd);
+    console.log(JSON.stringify({ name: error.name, message: error.message, ...error }));
+  `;
+  await using proc = Bun.spawn({
+    cmd: ["sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", bunExe(), "-e", script],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const errno = os.constants.errno.EMFILE;
+  const label = `Unknown system error ${errno}`;
+  const syscall = "uv_interface_addresses";
+  expect(JSON.parse(stdout)).toEqual({
+    name: "SystemError",
+    code: "ERR_SYSTEM_ERROR",
+    message: `A system error occurred: ${syscall} returned ${label} (${label})`,
+    errno,
+    syscall,
+    info: { errno, syscall, code: label, message: label },
+  });
+  expect(exitCode).toBe(0);
+});
+
 it("networkInterfaces IPv6 loopback", () => {
   // The loopback interface's IPv6 address/netmask/cidr must be the actual
   // address, not a placeholder like "<addr family=...>".
@@ -286,6 +318,47 @@ void freeifaddrs(struct ifaddrs *list) {}
       { address: "fe80::1", cidr: "fe80::1/0", netmask: "::", family: "IPv6", scopeid: 7, ...shared },
     ],
   });
+});
+
+it.skipIf(!isGlibc || !cc)("networkInterfaces gives an alias the MAC address of its device", async () => {
+  using dir = tempDir("getifaddrs-alias", {
+    "alias.c": `
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netpacket/packet.h>
+
+static struct sockaddr_ll one = {.sll_family = AF_PACKET, .sll_halen = 6, .sll_addr = {2, 0, 0, 0, 0, 0x01}};
+static struct sockaddr_ll ten = {.sll_family = AF_PACKET, .sll_halen = 6, .sll_addr = {2, 0, 0, 0, 0, 0x10}};
+static struct sockaddr_in v4 = {.sin_family = AF_INET};
+
+#define ENTRY(next, name, addr) {.ifa_next = next, .ifa_name = name, .ifa_flags = IFF_UP | IFF_RUNNING, .ifa_addr = (void *)addr, .ifa_netmask = (void *)&v4}
+static struct ifaddrs list[] = {
+  ENTRY(&list[1], "eth1", &one), ENTRY(&list[2], "eth10", &ten),
+  ENTRY(&list[3], "eth1", &v4), ENTRY(&list[4], "eth1:0", &v4), ENTRY(&list[5], "eth10:a", &v4), ENTRY(0, "eth11", &v4),
+};
+
+int getifaddrs(struct ifaddrs **out) {
+  *out = list;
+  return 0;
+}
+
+void freeifaddrs(struct ifaddrs *list) {}
+`,
+  });
+  const shim = compileFixture(join(String(dir), "alias.c"));
+
+  const result = await bunRun(["-p", `JSON.stringify(require("os").networkInterfaces())`], {
+    LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
+  });
+  expect(result).toSpawn();
+
+  expect(Object.entries(JSON.parse(result.stdout)).map(([name, [{ mac }]]) => [name, mac])).toEqual([
+    ["eth1", "02:00:00:00:00:01"],
+    ["eth1:0", "02:00:00:00:00:01"],
+    ["eth10:a", "02:00:00:00:00:10"],
+    ["eth11", "00:00:00:00:00:00"],
+  ]);
 });
 
 it("machine", () => {
@@ -391,6 +464,7 @@ it("getPriority system error object", () => {
     });
     expect(err.errno).toBe(isWindows ? -4040 : -3);
     expect(err.syscall).toBe("uv_os_getpriority");
+    expect(Object.keys(err).sort()).toEqual(["code", "errno", "info", "syscall"]);
   }
 });
 

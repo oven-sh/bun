@@ -3419,7 +3419,7 @@ JSC::EncodedJSValue SystemError__toErrorInstanceWithInfoObject(const SystemError
     auto clientData = WebCore::clientData(vm);
 
     result->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String("SystemError"_s).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
-    result->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, String("ERR_SYSTEM_ERROR"_s).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
+    result->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, String("ERR_SYSTEM_ERROR"_s).releaseImpl()), 0);
 
     info->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, codeString.impl()), JSC::PropertyAttribute::DontDelete | 0);
 

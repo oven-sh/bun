@@ -24,7 +24,8 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--bytecode-depth" type="number">
-  How many levels of nested functions to compile to bytecode ahead of time (a non-negative integer). Defaults to all
+  How many levels of nested functions to compile to bytecode ahead of time (a non-negative integer). Defaults to all.
+  Without <code>--bytecode</code>, Bun checks the value and does not use it
 </ParamField>
 
 <ParamField path="--no-optimize-bytecode" type="boolean">
@@ -168,7 +169,12 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--no-bundle" type="boolean">
-  Transpile only — do not bundle
+  Transpile only — do not bundle. Bun transpiles each entry point on its own and does not bundle the modules it imports.
+  Imports that remain in the output keep their specifiers as written. In a TypeScript file, Bun removes imported names
+  that the file never uses as a value, and an <code>import</code> statement with no name left. A side-effect import such
+  as <code>import "./setup"</code> stays. Some options do less than they do for a bundle: <code>--splitting</code>{" "}
+  creates no chunks, <code>--format</code> does not convert the module format, <code>--bytecode</code> writes no
+  bytecode file, and <code>--watch</code> does not rebuild. Cannot be used with <code>--compile</code>
 </ParamField>
 
 <ParamField path="--css-chunking" type="boolean">
@@ -268,7 +274,8 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--watch" type="boolean">
-  Rebuild automatically when files change
+  Rebuild automatically when files change. With <code>--no-bundle</code>, Bun runs the first build and then keeps the
+  process alive without rebuilding
 </ParamField>
 
 <ParamField path="--no-clear-screen" type="boolean">

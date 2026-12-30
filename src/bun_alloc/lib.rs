@@ -608,9 +608,6 @@ impl WTFStringImplStruct {
     pub(crate) const S_HASH_FLAG_8BIT_BUFFER: u32 = 1 << 2;
     pub(crate) const S_HASH_FLAG_STRING_KIND_IS_ATOM: u32 = 1 << 4;
     pub(crate) const S_HASH_FLAG_STRING_KIND_IS_SYMBOL: u32 = 1 << 5;
-    /// `s_hashMaskStringKind`: both flags are clear in a string that is in neither the atom table nor the symbol registry.
-    const S_HASH_MASK_STRING_KIND: u32 =
-        Self::S_HASH_FLAG_STRING_KIND_IS_ATOM | Self::S_HASH_FLAG_STRING_KIND_IS_SYMBOL;
     /// The bottom bit in the ref count indicates a static (immortal) string.
     pub(crate) const S_REF_COUNT_FLAG_IS_STATIC_STRING: u32 = 0x1;
     /// This allows us to ref / deref without disturbing the static string flag.
@@ -677,40 +674,29 @@ impl WTFStringImplStruct {
                 || old & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0
         );
     }
-    /// Inline port of `WTF::StringImpl::deref()`, with a subtract where that has a compare-exchange:
-    /// this does not notice contention, so it never makes a name immortal.
+    /// Inline port of `WTF::StringImpl::deref()`, for a reference that is not the last one.
     ///
-    /// At most one `lock xadd`; only the last-ref branch crosses FFI
-    /// to `StringImpl::destroy`. `Release` matches WebKit's `m_state.exchangeSub<MemoryOrder::Release>(s_refCountIncrementBits)`, which `hasOneRef()` and `~StringImpl()` acquire.
+    /// The write is a compare-exchange and not a subtract because its failure tells that another thread is at the same count. WTF makes a name that threads keep meeting at immortal, and it has to see the meetings for that.
+    /// `Release` matches WebKit's compare-exchange, which `hasOneRef()` and `~StringImpl()` acquire.
     ///
     /// SAFETY: the caller owns one reference, which this releases.
     #[inline]
     pub unsafe fn deref(&self) {
-        // One load: the count and the kind of the string are in the same word.
         let state = self.m_state.load(Ordering::Relaxed);
         let count = Self::ref_count_half(state);
         if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        // The only reference to a string that is neither an atom nor a symbol is not subtracted: the string is in no table, and only
-        // a thread that holds a reference can put it into one, so nobody else can reach it any more.
-        // The atom table and the symbol registry hold their strings without a reference, and `tryRef()` takes one on any thread until
-        // the count is zero. So an atom or a symbol is counted down atomically, as in `StringImpl::derefSlowCase()`.
-        let is_atom_or_symbol = (state as u32 & Self::S_HASH_MASK_STRING_KIND) != 0;
-        if count != Self::S_REF_COUNT_INCREMENT || is_atom_or_symbol {
-            let old = Self::ref_count_half(
-                self.m_state
-                    .fetch_sub(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Release),
-            );
-            debug_assert!(old > 0); // hasAtLeastOneRef
-            if old != Self::S_REF_COUNT_INCREMENT {
-                return;
-            }
+        debug_assert!(count > 0); // hasAtLeastOneRef
+        let less = state.wrapping_sub(Self::S_REF_COUNT_INCREMENT_BITS);
+        if count == Self::S_REF_COUNT_INCREMENT
+            || (self.m_state)
+                .compare_exchange(state, less, Ordering::Release, Ordering::Relaxed)
+                .is_err()
+        {
+            // SAFETY: the caller's reference is still counted, and this gives it up. `self` is not touched again after this call.
+            unsafe { Bun__WTFStringImpl__derefSlowCase(self) };
         }
-        // Last reference dropped — hand the impl to C++ for
-        // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: no thread holds a reference or can get one: the count is zero, or it is one and no table has the string. `self` is not touched again after this call.
-        unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`
     /// union is a valid byte pointer regardless of encoding (both arms share
@@ -783,10 +769,10 @@ unsafe extern "C" {
     // `m_state`, which is interior-mutable, so writes through
     // a `&`-derived pointer are sound. The type encodes the only validity
     // precondition, so `safe fn` discharges the link-time proof.
-    // `ref`/`deref` are inlined in Rust above; only the cold last-ref
-    // `destroy` path crosses FFI. `*const` + `unsafe`: it frees the
+    // `ref`/`deref` are inlined in Rust above; only the last reference and a
+    // contended count cross FFI. `*const` + `unsafe`: it can free the
     // allocation backing the pointer.
-    pub fn Bun__WTFStringImpl__destroy(this: *const WTFStringImplStruct);
+    fn Bun__WTFStringImpl__derefSlowCase(this: *const WTFStringImplStruct);
     safe fn WTFStringImpl__isThreadIsolated(this: &WTFStringImplStruct) -> bool;
     safe fn WTFStringImpl__isThreadShareable(this: &WTFStringImplStruct) -> bool;
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
@@ -798,7 +784,8 @@ unsafe extern "C" {
 mod wtf_string_impl_tests {
     use super::{WTFStringImplPtr, WTFStringImplStruct};
     use core::cell::Cell;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     const STATIC: u32 = WTFStringImplStruct::S_REF_COUNT_FLAG_IS_STATIC_STRING;
     const ONE: u32 = WTFStringImplStruct::S_REF_COUNT_INCREMENT;
@@ -806,16 +793,16 @@ mod wtf_string_impl_tests {
     const SYMBOL: u32 = WTFStringImplStruct::S_HASH_FLAG_STRING_KIND_IS_SYMBOL;
 
     thread_local! {
-        /// The state of the string that the `deref()` of this thread handed to `destroy`.
-        static STATE_AT_DESTROY: Cell<Option<u64>> = const { Cell::new(None) };
+        /// The state of the string that the `deref()` of this thread handed to C++.
+        static STATE_IN_SLOW_CASE: Cell<Option<u64>> = const { Cell::new(None) };
     }
 
-    /// The C++ side is not linked into the tests of this crate. This stands in for it and records the call.
+    /// The C++ side is not linked into the tests of this crate. This stands in for it: it records the call and takes the reference.
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__WTFStringImpl__destroy(this: *const WTFStringImplStruct) {
+    extern "C" fn Bun__WTFStringImpl__derefSlowCase(this: *const WTFStringImplStruct) {
         // SAFETY: `deref()` passes the string it was called on, and the test owns that string.
-        let state = unsafe { (*this).m_state.load(Ordering::Relaxed) };
-        STATE_AT_DESTROY.set(Some(state));
+        let state = unsafe { &(*this).m_state };
+        STATE_IN_SLOW_CASE.set(Some(state.fetch_sub(state_of(ONE, 0), Ordering::Relaxed)));
     }
 
     fn state_of(ref_count: u32, hash_and_flags: u32) -> u64 {
@@ -832,15 +819,15 @@ mod wtf_string_impl_tests {
         }
     }
 
-    /// The state that `deref()` leaves in a string with this state, and the state that `destroy` saw if it was called.
+    /// The state that `deref()` leaves in a string with this state, and the state that C++ saw if it was called.
     fn deref(state: u64) -> (u64, Option<u64>) {
         let string = string_with(state);
-        STATE_AT_DESTROY.set(None);
-        // SAFETY: the test owns the string, and this crate's `destroy` frees nothing.
+        STATE_IN_SLOW_CASE.set(None);
+        // SAFETY: the test owns the string, and the stand-in for C++ frees nothing.
         unsafe { string.deref() };
         (
             string.m_state.load(Ordering::Relaxed),
-            STATE_AT_DESTROY.take(),
+            STATE_IN_SLOW_CASE.take(),
         )
     }
 
@@ -858,26 +845,46 @@ mod wtf_string_impl_tests {
     }
 
     #[test]
-    fn the_only_reference_is_counted_down_for_an_atom_or_a_symbol() {
+    fn only_the_last_reference_goes_to_cpp() {
         let hash_and_flags = WTFStringImplStruct::S_HASH_FLAG_8BIT_BUFFER | 0x1234 << 8;
-        // No table holds the string, so nobody else can get a reference: it is destroyed with its count as it is.
-        let plain = state_of(ONE, hash_and_flags);
-        assert_eq!(deref(plain), (plain, Some(plain)));
-        // A table can give out a reference to an atom or a symbol until the count is zero.
-        for kind in [ATOM, SYMBOL] {
-            let dying = state_of(0, hash_and_flags | kind);
-            assert_eq!(
-                deref(state_of(ONE, hash_and_flags | kind)),
-                (dying, Some(dying))
-            );
-        }
-        // Another reference is left: counted down, and not destroyed.
         for kind in [0, ATOM, SYMBOL] {
-            assert_eq!(
-                deref(state_of(2 * ONE, hash_and_flags | kind)),
-                (state_of(ONE, hash_and_flags | kind), None)
-            );
+            let with = |references| state_of(references * ONE, hash_and_flags | kind);
+            assert_eq!(deref(with(2)), (with(1), None));
+            // Still counted: a table can give out a reference to an atom or a symbol until the count is zero.
+            assert_eq!(deref(with(1)).1, Some(with(1)));
         }
+    }
+
+    #[test]
+    fn a_count_that_threads_meet_at_goes_to_cpp() {
+        struct Shared(WTFStringImplStruct);
+        // SAFETY: the state is atomic, and the rest is not written.
+        unsafe impl Sync for Shared {}
+
+        // This reference stays, so that no thread has the last one.
+        let state = state_of(ONE, ATOM);
+        let string = Shared(string_with(state));
+        let have_met = AtomicBool::new(false);
+        // Threads meet on one core too, when one is preempted between its load and its write.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let contend = |string: &Shared| {
+            while !have_met.load(Ordering::Relaxed) && Instant::now() < deadline {
+                for _ in 0..1000 {
+                    string.0.r#ref();
+                    // SAFETY: releases the reference taken on the line above.
+                    unsafe { string.0.deref() };
+                }
+                if STATE_IN_SLOW_CASE.take().is_some() {
+                    have_met.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| contend(&string));
+            scope.spawn(|| contend(&string));
+        });
+        assert!(have_met.load(Ordering::Relaxed));
+        assert_eq!(string.0.m_state.load(Ordering::Relaxed), state);
     }
 }
 

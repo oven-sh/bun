@@ -73,6 +73,34 @@ class Decompressor {
   }
 }
 
+// Bun does a short job before the call returns, so the program may change the input then. The answer is in its next batch of tasks.
+// A somewhat longer one is not worth a thread here either, but a burst of those must not hold up the loop.
+
+/** As QUICK_OUTPUT_LEN. */
+const SHORT_OUTPUT = 32768;
+/** In milliseconds: how long the longer ones may take until the next tasks run, and how long they have. */
+const SPARE_TIME = 20;
+let timeTaken = 0;
+const forgetTime = () => void (timeTaken = 0);
+const isShortResult = result => typeof result === "object" && result[0].length <= SHORT_OUTPUT;
+/** Without a result, it is for a thread. */
+function convertNow(id, input, most, isShort) {
+  if (timeTaken > SPARE_TIME) return isShort && $sys.codecWhole(id, input, Math.min(most, SHORT_OUTPUT), true);
+  const start = $prelude.clock(1);
+  const result = $sys.codecWhole(id, input, most, true);
+  if (isShort && isShortResult(result)) return result;
+  if (!timeTaken) $prelude.soon(forgetTime);
+  timeTaken += $prelude.clock(1) - start;
+  return result;
+}
+/** While the engine leads, each mail costs a switch. So the rest of a burst shares one of its tasks. */
+let [mailed, posted] = [0, 0];
+function answerSoon(answer, result, isShort) {
+  if (!isShort) $prelude.soon(answer, result);
+  else if (posted || (mailed && $prelude.engineLeads())) ($prelude.post(() => (posted--, answer(result))), posted++);
+  else (require("./mail").post(() => (mailed--, answer(result))), mailed++);
+}
+
 // The engine gets unusual options and bad data.
 
 const isBetween = (x, least, most) => x === undefined || (Number.isInteger(x) && x >= least && x <= most);
@@ -100,11 +128,9 @@ function withLibdeflate(mode, input, options) {
   if (isBetween(level, 0, 12) && (memLevel ?? strategy) === undefined)
     return $sys.codecOneShot(mode === GZIP, input, level);
 }
-/** Whether the header of a zstd frame has its length in one or two bytes. */
-const declaresLittle = frame => frame[4] >= 0x20 && frame[4] < 0x80;
 function atOnce(name, mode) {
   const f = (data, ...rest) => {
-    let input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
+    const input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
     const packed = input && withLibdeflate(mode, input, rest[0]);
     if (packed) return new Uint8Array(packed.buffer);
     const id = input ? openWith(mode, rest[0], input) : 0;
@@ -118,18 +144,16 @@ function atOnce(name, mode) {
       return mode < BROTLI_DECODE ? new Uint8Array(result[0].buffer) : result[0];
     };
     if (name.endsWith("Sync")) return finish($sys.codecWhole(id, input, 2 ** 28));
-    const views = $prelude.isHost(data) ? data : input;
-    // As in Bun, a short input is read before this returns. But it can expand to any size, or be for the engine.
-    const isShort = input.length <= 4096;
-    const early =
-      isShort && (mode === ZSTD_ENCODE || declaresLittle(input)) && $sys.codecWhole(id, input, 2 ** 17, true);
-    if (isShort && !early) input = new Uint8Array(input);
+    const length = input.length > 4096 ? Infinity : mode === ZSTD_ENCODE ? 0 : $sys.codecLengthOfZstd(input);
+    const isShort = length <= SHORT_OUTPUT && $sys.codecQuickLength(id) >= 0;
+    const early = length <= 2 ** 17 && convertNow(id, input, 2 ** 17, isShort);
+    if (isShort && !early) return finish(undefined);
     const { holdViews, releaseViews } = require("./attached");
-    const call = holdViews({ views, place: 0 });
+    const call = holdViews({ views: $prelude.isHost(data) ? data : input, place: 0 });
     return new Promise(resolve => {
       resolve = $unlessDisposed(resolve);
       const answer = result => (releaseViews(call), resolve(result));
-      if (early) $prelude.soon(answer, early);
+      if (early) answerSoon(answer, early, isShort);
       else
         require("./loop").inThread(
           x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),
@@ -152,4 +176,4 @@ $provideLazily("Bun.zstdCompress", () => atOnce("zstdCompress", ZSTD_ENCODE));
 $provideLazily("Bun.zstdDecompressSync", () => atOnce("zstdDecompressSync", ZSTD_DECODE));
 $provideLazily("Bun.zstdDecompress", () => atOnce("zstdDecompress", ZSTD_DECODE));
 
-module.exports = { Decompressor, tokenFor };
+module.exports = { Decompressor, tokenFor, convertNow, isShortResult, answerSoon };

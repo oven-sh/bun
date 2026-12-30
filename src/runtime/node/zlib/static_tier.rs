@@ -157,8 +157,12 @@ extern "C" fn Bun__StaticCodec__whole(
     take: Taker,
 ) {
     let (input, mut out) = (input.get(), Vec::new());
+    let is_zstd = matches!(codec, Codec::Zstd(_));
     let result = with_context!(codec, it => {
         let may_fit = it.is_encoder() || it.announced_len(input) <= max;
+        if is_zstd && !may_fit {
+            return;
+        }
         // Bytes behind a gzip stream pass for its length, so a short try is still worth it.
         let max = if may_fit { max } else { max / 16 };
         it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max))
@@ -175,6 +179,12 @@ extern "C" fn Bun__StaticCodec__whole(
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__quickLength(codec: &Codec) -> c_int {
     with_context!(codec, it => it.quick_input_len()).map_or(-1, |len| len as c_int)
+}
+
+/// What all the frames of zstd claim to hold. Infinite if one does not say.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__lengthOfZstd(input: &Lent<u8>) -> f64 {
+    bun_zstd::declared_len(input.get()).map_or(f64::INFINITY, |len| len as f64)
 }
 
 /// What the end of a gzip stream claims, if the codec would take all of it at once. Otherwise 0.

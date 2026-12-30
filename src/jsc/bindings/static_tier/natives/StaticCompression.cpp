@@ -30,6 +30,7 @@ void Bun__StaticCodec__oneShot(bool isGzip, const Lent& input, int level, Value*
 size_t Bun__StaticCodec__lengthOfGzip(void*, const Lent& input);
 bool Bun__StaticCodec__gunzipExactly(const Lent& input, Lent&& output);
 int Bun__StaticCodec__quickLength(void*);
+double Bun__StaticCodec__lengthOfZstd(const Lent& input);
 Outcome Bun__StaticCodec__reset(void*);
 Outcome Bun__StaticCodec__change(void*, int level, int strategy);
 uint32_t Bun__StaticCodec__crc32(const Lent&, uint32_t);
@@ -83,6 +84,7 @@ static Value codecQuickLength(uint64_t id)
 {
     return withCodec(id, [](void* codec) -> Value { return Bun__StaticCodec__quickLength(codec); });
 }
+static double codecLengthOfZstd(Bytes input) { return Bun__StaticCodec__lengthOfZstd(lend(input)); }
 static Value codecReset(uint64_t id)
 {
     return withCodec(id, [](void* codec) { return Bun__StaticCodec__reset(codec).value(); });
@@ -166,7 +168,8 @@ static uint32_t codecChecksum(Bytes bytes, uint32_t start) { return Bun__StaticC
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(codecOpen), STATIC_NATIVE(codecClose), STATIC_NATIVE(codecStep), STATIC_NATIVE(codecReset),
-        STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum), STATIC_NATIVE(codecQuickLength) };
+        STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum),
+        STATIC_NATIVE(codecQuickLength), STATIC_NATIVE(codecLengthOfZstd) };
     return natives;
 }
 

@@ -35,6 +35,36 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
   });
 });
 
+describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
+  async function runBurst(source: string) {
+    using directory = tempDir("bun-static-system", {
+      "main.js": `import { promisify } from "node:util"; import zlib from "node:zlib";
+        const burst = (length, start) => Promise.all(Array.from({ length }, () => start().then(bytes => bytes.length)));
+        ${source}`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    const result = await run([output]);
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    return JSON.parse(result.stdout);
+  }
+
+  test.each(["Bun.zstdCompress(text, { level: 22 })", "promisify(zlib.gunzip)(packed)"])(
+    "leaves most of the work for later: %s",
+    async call => {
+      const share =
+        await runBurst(`const text = Buffer.from(Array.from({ length: 999 }, (_, n) => n ** 3 % 997).join());
+      const packed = zlib.gzipSync(Buffer.alloc(5e5, text));
+      const start = process.threadCpuUsage(), all = burst(2000, () => ${call}), own = process.threadCpuUsage(start);
+      await all;
+      const total = process.cpuUsage();
+      console.log((own.user + own.system) / (total.user + total.system));`);
+      expect(share).toBeLessThan(0.6);
+    },
+  );
+});
+
 test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {
   using directory = tempDir("bun-static-system", {
     "large": "",

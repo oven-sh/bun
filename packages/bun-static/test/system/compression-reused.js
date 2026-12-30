@@ -18,7 +18,7 @@ await check("brotli", text(128), promisify(zlib.brotliCompress), zlib.brotliDeco
 await check("Bun", Bun.zstdCompressSync(text(20000)), Bun.zstdDecompress);
 const quality = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } };
 await check("brotli", text(4096), input => promisify(zlib.brotliCompress)(input, quality), zlib.brotliDecompressSync);
-// Some of these are too long for the first try.
+// Some of these are for a thread.
 log((await Bun.zstdDecompress(Buffer.concat(Array(9).fill(Bun.zstdCompressSync(text(60000)))))).equals(text(540000)));
 for (const size of [0, 255, 65791, 65792, 1e6])
   for (const packed of [

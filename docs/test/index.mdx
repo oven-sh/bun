@@ -393,10 +393,11 @@ See [Snapshots](/test/snapshots).
 Bun is compatible with popular UI testing libraries:
 
 - [HappyDOM](https://github.com/capricorn86/happy-dom)
+- [jsdom](https://github.com/jsdom/jsdom)
 - [DOM Testing Library](https://testing-library.com/docs/dom-testing-library/intro/)
 - [React Testing Library](https://testing-library.com/docs/react-testing-library/intro)
 
-See [DOM testing](/test/dom).
+To run your test files with HappyDOM or jsdom, set [`environment`](/test/configuration#environment) in `bunfig.toml` or use `bun test --environment=jsdom`. See [DOM testing](/test/dom).
 
 ## Large codebases
 

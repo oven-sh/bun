@@ -480,6 +480,8 @@ function ReadableState(this: ReadableState, options?, stream?, isDuplex?) {
   }
 }
 ReadableState.prototype = {};
+// See jsFunctionToClass().
+if (USES_THREADS) Object.$defineProperty(ReadableState, "prototype", { __proto__: null, configurable: false });
 definePropertiesWhereBunRunDoes(ReadableState.prototype, {
   objectMode: {
     enumerable: false,
@@ -855,6 +857,8 @@ interface WritableState {
 }
 
 WritableState.prototype = {} as { getBuffer?(this: WritableState): (BufferedWrite | null)[] };
+// See jsFunctionToClass().
+if (USES_THREADS) Object.$defineProperty(WritableState, "prototype", { __proto__: null, configurable: false });
 definePropertiesWhereBunRunDoes(WritableState.prototype, {
   // Object stream flag to indicate whether or not this stream contains buffers or objects.
   objectMode: {

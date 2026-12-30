@@ -178,6 +178,7 @@ test.concurrent("optimized code follows the prototype of a built-in constructor,
       import { Socket } from "node:net";
       import { Duplex, Readable, Transform, Writable } from "node:stream";
       const all = [ClientRequest, IncomingMessage, ServerResponse, Socket, Duplex, Readable, Transform, Writable];
+      all.push(require("node:events"), Readable.ReadableState, Writable.WritableState);
       // This one makes its prototype when it is first read.
       require("node:tty").ReadStream.prototype.setRawMode.name;
       const stale = [IncomingMessage, Readable].filter(Made => {

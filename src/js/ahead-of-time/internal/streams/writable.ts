@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e3cc654673e8e25b9b179aec62094e02f50f9b2733541706feb3219f6947908.
+// Written against that file with the SHA-256 d159db66cb2e4645a03e346e81cdfcf6b5a3c8f11cf3351c270862900260cfdc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.

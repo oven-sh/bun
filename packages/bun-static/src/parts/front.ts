@@ -74,6 +74,8 @@ export interface PartOptions {
   withAttic?: boolean;
   /** See squeezing.h. */
   withSqueezing?: boolean;
+  /** A rest also compresses strings of several megabytes, which makes their next few reads slower. See cold.h. */
+  withTomes?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */

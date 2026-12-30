@@ -803,6 +803,7 @@ export class Linker {
         tidies: +!this.front.options.without?.includes("tidying"),
         sleep_rules,
         squeezes: +!!this.front.options.withSqueezing,
+        compresses_tomes: +!!this.front.options.withTomes,
         ebbs: +!this.front.options.without?.some(name => name === "ebbs" || name === "trimming"),
         tours: +!!this.front.options.withTours,
         unmaps: +!!options.withUnmapping,

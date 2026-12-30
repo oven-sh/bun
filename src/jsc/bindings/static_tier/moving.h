@@ -27,6 +27,8 @@ class Mover {
   // See cold.h.
   i64 credit = compression_credit(m.reason), saved = 0;
   P parcel = (P)Scratch::malloc(PARCEL_ROOM);
+  // A parcel is there twice for a moment, which a process must be able to afford.
+  B takes_tomes = program.compresses_tomes && m.reason & TIGHTLY && !is_move_needed && !has_little_memory && !lean.is_on, has_left_tome = false;
   // See "loosen_pages".
   static inline i64 sparse_credit, text_credit;
   static inline u64 last_text;
@@ -89,7 +91,7 @@ class Mover {
   }
   void give_characters(P view) { OWNER(view) = P_R(new_string(DATA(view), LEN(view), IS_WIDE(view))), ((Sequence*)view)->data_word = OWNER(view) + 16; }
   B is_pinned(u32 p) { return !PAGE_OF(p)->is_loose || has_bit(m.pin_bits, p); }
-  B is_cold(u32 s) { return credit > 0 && !is_pinned(s) && (m.reason & TIGHTLY || STRESSING || is_old(s)) && suits_compression(R_P(s)); }
+  B is_cold(u32 s) { return credit > 0 && !is_pinned(s) && (m.reason & TIGHTLY || STRESSING || is_old(s)) && suits_compression(R_P(s), takes_tomes); }
   // Takes a flat string or a view, and returns whether it has left.
   B compress(u32 from) {
     P s = R_P(from);
@@ -97,11 +99,24 @@ class Mover {
     if (!is_cold(from) || !has_room_for(0) || !str_hash(s) || (STRESSING && stress.seed && !stress.below(4))) return false;
     // What has been expanded is probably read again.
     if (was_compressed(s) && !(m.reason & TIGHTLY) && !STRESSING && (str_hash(s) + text_moves) % 4) return false;
-    u64 bytes = bytes_of_text(s), size = pack_text(parcel, s);
+    return UNLIKELY(is_tome(s)) ? pack_tome(from) : pack(from, parcel);
+  }
+  [[gnu::noinline]] B pack_tome(u32 from) {
+    i64 bytes = bytes_of_text(R_P(from));
+    if (!has_room_for(2 * bytes)) return false;
+    if (bytes > credit) return has_left_tome = true, false;
+    if (!may_shrink(parcel, R_P(from))) return credit -= 4 * cold_block(), false;
+    P room = map_room(bytes + BLOCK_ROOM);
+    B has_left = pack(from, room);
+    return munmap(room, bytes + BLOCK_ROOM), has_left;
+  }
+  B pack(u32 from, P room) {
+    P s = R_P(from);
+    u64 bytes = bytes_of_text(s), size = pack_text(room, s);
     // Each frame takes a while to set up.
     if (credit -= bytes + 2048; !size) return false;
     u32 to = take_hole(BINS + bin_of(sizeof(Rope)));
-    *ROPE(R_P(to)) = cold_rope(s, parcel, size, [&](P data, u64 length) { return new_string(data, length, 0); });
+    *ROPE(R_P(to)) = cold_rope(s, room, size, [&](P data, u64 length) { return new_string(data, length, 0); });
     // What the program keeps reading would make it rest over and over.
     saved += was_compressed(s) ? 0 : bytes - size;
     return make_old(to), leave(from, to), true;
@@ -169,7 +184,7 @@ class Mover {
       u64 first = m.views.size(), size = size_of_cell(cell), total = 0;
       while (first && owner_of(m.views[first - 1]) == cell) total += bytes_of_text(R_P(m.views[--first]));
       u64 count = m.views.size() - first;
-      B is_seen = !m.is_dead(cell), is_parcel = size <= PARCEL_ROOM + PAGE && UNTYPED(u32, R_P(cell) + 16) == Parcel::MARK;
+      B is_seen = !m.is_dead(cell), is_parcel = size <= MAX_TOME && UNTYPED(u32, R_P(cell) + 16) == Parcel::MARK;
       if (count) m.set_loosely(cell);
       // Each view takes a cell now, and a copy of its own later.
       B suits = count <= 4 + size / (STRESSING ? 64 : 32 << 10) && total <= 4 * size && first_own() / PAGE + state.used_pages + BINS + count / 8 < last_heap_end() / PAGE;
@@ -254,7 +269,7 @@ public:
     settle_views();
     merge_strings();
     if (credit > 0) compress_strings();
-    has_more_to_compress = credit <= 0 && saved > 2 << 20;
+    has_more_to_compress = (credit <= 0 || has_left_tome) && saved > 2 << 20;
     text_after_move = credit <= 0 && saved > 512 << 10 ? 0 : INT64_MAX, text_moved_at = MonotonicTime::now(), text_moves++;
     memset(targets, 0, sizeof targets);
     List<u32> chosen = choose_pages();

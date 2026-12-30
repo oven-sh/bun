@@ -26,8 +26,12 @@ INLINE u64 bytes_of_text(P s) { return (u64)LEN(s) << IS_WIDE(s); }
 #include "shelf.h"
 INLINE B was_compressed(P s) { return has_objects(*PAGE_OF(s)) && is_compressed(s); }
 constexpr u64 MIN_COMPRESSED = 768;
-static B suits_compression(P s) {
-  if (LEN(s) <= MAX_COPIED || EXTRA(s) & BUFFER || bytes_of_text(s) >= HUGE_TEXT || UNTYPED(u32, DATA(s)) == Parcel::MARK) return false;
+// It takes milliseconds to expand. So only a rest compresses it, and only once.
+INLINE B is_tome(P s) { return bytes_of_text(s) >= HUGE_TEXT; }
+constexpr u64 MAX_TOME = 16 << 20;
+static B suits_compression(P s, B takes_tomes = false) {
+  if (LEN(s) <= MAX_COPIED || EXTRA(s) & BUFFER || UNTYPED(u32, DATA(s)) == Parcel::MARK) return false;
+  if (is_tome(s)) return takes_tomes && bytes_of_text(s) < MAX_TOME && !was_compressed(s);
   return STRESSING || bytes_of_text(s) >= MIN_COMPRESSED;
 }
 
@@ -54,6 +58,12 @@ static u64 pack_text(P room, P s) {
   TextSize size;
   size.add_escaped(s);
   return parcel.mark = Parcel::MARK, parcel.escaped_length = size.length, parcel.escaped_more_bytes = size.more_bytes, out - room;
+}
+// Going by a few blocks. Otherwise each rest would try all of it again.
+static B may_shrink(P room, P s) {
+  u64 size = 0, bytes = 0;
+  for (u64 k = 0, n; n = k * count_blocks(s) / 4, k < 4; k++) size += (pack_block(room, s, n) ?: room + BLOCK_ROOM) - room, bytes += length_of_block(s, n) << IS_WIDE(s);
+  return size < bytes - bytes / 5;
 }
 // What stands for the string once it is packed. The function makes a Latin-1 string of some bytes.
 static Rope cold_rope(P s, P room, u64 size, auto make) {

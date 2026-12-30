@@ -3,7 +3,7 @@
 
 use core::cell::Cell;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 /// Relaxed: set from the command line, before any thread that reads it is started.
@@ -49,6 +49,36 @@ static VERSION_OF_INPUT: AtomicU32 = AtomicU32::new(0);
 pub fn did_receive_input() {
     if VERSION_OF_INPUT.load(Ordering::Relaxed) & 1 == 0 {
         VERSION_OF_INPUT.fetch_or(1, Ordering::Relaxed);
+    }
+}
+
+/// Events that are input only after a quiet second. A build can cause a stream of them itself, and
+/// would then be scheduled like a busy server.
+pub struct RareInput {
+    /// Relaxed: it is a hint.
+    quiet_at_ms: AtomicU64,
+}
+
+/// Shared by all watchers, because a tool may have one for each file.
+pub static FILE_CHANGES: RareInput = RareInput::new();
+pub static SIGNALS: RareInput = RareInput::new();
+
+impl RareInput {
+    const fn new() -> Self {
+        Self {
+            quiet_at_ms: AtomicU64::new(0),
+        }
+    }
+
+    pub fn did_receive(&self) {
+        const QUIET_MS: u64 = 1000;
+        if !enabled() {
+            return;
+        }
+        let now = crate::current_work::milliseconds_now();
+        if now >= self.quiet_at_ms.swap(now + QUIET_MS, Ordering::Relaxed) {
+            did_receive_input();
+        }
     }
 }
 

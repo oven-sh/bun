@@ -1,5 +1,7 @@
 // How a queue of Threads shares the cores with later events. jit.test.ts tests when there is such a queue.
 import { describe, expect, test } from "bun:test";
+import { isWindows, tempDir } from "harness";
+import { join } from "node:path";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { afterStarts, countOf, noFreeCore } from "./backlog";
 
@@ -125,5 +127,64 @@ describe("a queue of busy Threads", () => {
       await start(1, 1100);
       exitWith((await start(12, 120)).sort((a, b) => a - b)[6]);`;
     expect(await countOf(source, noFreeCore), dependsOnLoad).toBeGreaterThan(3);
+  });
+});
+
+describe("events that a build can cause itself", () => {
+  // Each has `onEvent()` called some time after `cause()`.
+  const write = `const cause = () => fs.appendFileSync(file, "a");`;
+  const watch = `fs.watch(file, onEvent); ${write}`;
+  const sources = [
+    ["fs.watch()", watch],
+    ["fs.watchFile()", `fs.watchFile(file, { interval: 5 }, onEvent); ${write}`],
+  ];
+  // On Windows, process.kill() cannot send a signal to a listener.
+  if (!isWindows) {
+    sources.push([
+      "a signal",
+      `process.on("SIGUSR2", onEvent); const cause = () => process.kill(process.pid, "SIGUSR2");`,
+    ]);
+  }
+
+  async function countWith(define: string, source: string) {
+    using dir = tempDir("threads-backlog", { file: "" });
+    const prelude = `import fs from "node:fs";
+      const file = ${JSON.stringify(join(dir, "file"))};
+      let got, timeOfEvent;
+      const onEvent = () => ((timeOfEvent = performance.now()), got?.());
+      ${define}
+      async function event() {
+        // A watcher may miss what happens while it starts.
+        const timer = setInterval(cause, 10);
+        await new Promise(resolve => (got = resolve));
+        clearInterval(timer);
+      }`;
+    return await countOf(helpers + prelude + source, noFreeCore);
+  }
+  const answer = `start(400, 10); ${afterStarts(5)}
+    await event();
+    await fs.promises.readFile(file);
+    exitWith(await new Thread(started).asyncJoin());`;
+
+  test.each(sources)("let a Thread pass a queue: %s", async (_, define) => {
+    expect(await countWith(define, answer), dependsOnLoad).toBeLessThan(200);
+  });
+
+  test("do so again after a quiet second", async () => {
+    const source = `await event(); while (performance.now() - timeOfEvent < 1010) await Bun.sleep(10);`;
+    expect(await countWith(watch, source + answer), dependsOnLoad).toBeLessThan(200);
+  });
+
+  test("do not while they keep coming", async () => {
+    const source = `await event();
+      const end = timeOfEvent + 1100;
+      // Any faster, they would be steady input if they counted, and that keeps the order too.
+      const next = () => Bun.sleep(200).then(event);
+      while (timeOfEvent < end - 300) await next();
+      start(90, 10);
+      while (timeOfEvent < end) await next();
+      const before = started();
+      exitWith((await new Thread(started).asyncJoin()) - before);`;
+    expect(await countWith(watch, source), dependsOnLoad).toBeGreaterThan(20);
   });
 });

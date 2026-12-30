@@ -301,6 +301,11 @@ inline std::atomic<bool> hasHeldReads;
 inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_order_relaxed); }
 // If so, this comes before a synchronous call. It takes the arguments of fileJob.
 void finishReadsBefore(Arguments call);
+// Of a file that is not small.
+inline struct Read {
+    std::atomic<MonotonicTime> start;
+    std::atomic<size_t> size;
+} lastRead;
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
 // The same for any native that knows how many bytes it is going to make, whether or not it runs as a job. It may collect. Null if they are few.

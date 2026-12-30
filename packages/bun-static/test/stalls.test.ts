@@ -255,6 +255,25 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("the read
   });
 });
 
+describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET).each([
+  ["burst-alone.mjs", "parts"],
+  ["burst-alone.mjs", "inference"],
+  ["burst-server.mjs", "inference"],
+])("%s without %s", (name, without) => {
+  let built: Promise<string> | undefined;
+  async function growthOf(limit: number, ...given: string[]) {
+    const output = await (built ??= build(name, "--without " + without));
+    const variables = { UV_THREADPOOL_SIZE: "2", BUN_STATIC_MEMORY_MB: limit + "" };
+    const { stdout, ...rest } = await run([output, ...given], variables);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    return parseInt(stdout);
+  }
+
+  test("decodes no more large files at once than Bun", async () => {
+    expect(await growthOf(200, "40", "10000000", "abcdefg\u3042")).toBeWithin(0, 300);
+  });
+});
+
 test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(
   "a busy server leaves its files to threads",
   async () => {

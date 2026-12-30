@@ -761,6 +761,8 @@ struct Job : std::vector<Argument> {
     // See awaitDescriptor.
     bool isStarved = false;
     MonotonicTime askedAt;
+    // Of a read, while a thread of the pool is on it.
+    MonotonicTime startedAt;
     // See startPlainJob.
     bool isPlain = false;
     String copies[2];
@@ -1138,10 +1140,11 @@ static void addThread()
         pool().threads++, pool().starting++;
 }
 
+static bool awaitsTurnToRead();
 // To wake a thread takes longer than many a job. So one wakes at a time, and wakes the next if there is still work.
 static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 {
-    if (pool().waiting.empty() || (pool().pace.hasStandby && pool().waiting.front().isPaced))
+    if (pool().waiting.empty() || (pool().waiting.front().isPaced ? pool().pace.hasStandby.load() : pool().paused && awaitsTurnToRead()))
         return locker.unlock();
     // Likewise, each starts the next.
     if (pool().threads && !pool().idle && !pool().starting)
@@ -1284,10 +1287,13 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     auto& pace = pool().pace;
     bool isPaced = job.isPaced, isHeld = !isPaced && job.isInBacklog;
     pace.backlog.size -= job.isInBacklog;
+    auto now = MonotonicTime::now();
+    if (isRead(job))
+        job.startedAt = now;
     if (isPaced)
-        pace.active.push_back({ &job, MonotonicTime::now(), job.isChange });
+        pace.active.push_back({ &job, now, job.isChange });
     else if (isHeld)
-        pace.lastEnd = MonotonicTime::now();
+        pace.lastEnd = now;
     awaitEarlierReads(locker, place);
     unlockAndWake(locker);
     auto start = isPaced ? MonotonicTime::now() : MonotonicTime();
@@ -1297,8 +1303,8 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         if (!std::exchange(job.hasBegun, false))
             result = makeCall(job);
         // Once it is parked, it belongs to another thread.
-        if (job.suspended && (isPaced || isHeld))
-            locker.lock(), pace.remove(job), locker.unlock();
+        if (job.suspended)
+            locker.lock(), pace.remove(job), job.startedAt = {}, locker.unlock();
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
             return locker.lock();
     } while (job.suspended);
@@ -1363,6 +1369,36 @@ void finishReadsBefore(Arguments call)
         locker.unlock(), usleep(100), locker.lock();
 }
 
+// With the lock. Whether the process has lately taken less than half of a core, as on a slow disk.
+static bool mostlyWaits(MonotonicTime now)
+{
+    static MonotonicTime since;
+    static clock_t before;
+    static bool result;
+    if (Seconds time = now - since; time > 20_ms) {
+        clock_t after = clock();
+        result = time < 500_ms && 2 * (after - before) < time.value() * CLOCKS_PER_SEC;
+        since = now, before = after;
+    }
+    return result;
+}
+// A read takes up to five times the size of its file, and a share of the cores that the loop needs to copy it.
+// So no more are made at once than fit, nor than in Bun, unless they seem to hang, or both time and memory are known to be left.
+static bool awaitsTurnToRead()
+{
+    if (!lastRead.size || pool().waiting.empty())
+        return false;
+    size_t fitting = pool().memoryLeft / (5 * lastRead.size + (1 << 20));
+    unsigned most = std::clamp<size_t>(fitting, 2, Bun__StaticTier__threadCount());
+    if (pool().running.size() < most)
+        return false;
+    auto now = MonotonicTime::now(), since = now - 500_ms;
+    // Any number of the others may be suspended.
+    auto latest = pool().running | std::views::reverse | std::views::take(pool().threads);
+    return lastRead.start.load() > since && isRead(pool().waiting.front())
+        && std::ranges::count_if(latest, [&](auto& job) { return job.startedAt > since; }) >= most
+        && !(mostlyWaits(now) && pool().memoryLeft != SIZE_MAX && fitting > 2 * Pool::maxThreads);
+}
 // Whether the caller should take the next job, perhaps after it has stood by. Or else it may sleep.
 static bool findsJob(std::unique_lock<std::mutex>& locker)
 {
@@ -1370,8 +1406,13 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
     for (bool hasNapped = false;; hasNapped = true) {
         if (pace.hasStandby && pool().waiting.empty())
             emptyInbox();
-        if (!pool().waiting.empty() && !pool().waiting.front().isPaced)
-            return true;
+        if (!pool().waiting.empty() && !pool().waiting.front().isPaced) {
+            if (!awaitsTurnToRead())
+                return true;
+            // A thread that has finished its read takes the next.
+            pool().idle--, pauseFor(locker, 20_ms), pool().idle++;
+            continue;
+        }
         auto now = MonotonicTime::now();
         size_t results = pool().finished.size() + pool().finishedPlain.size();
         if (pool().waiting.empty()) {
@@ -1382,12 +1423,12 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
             // With more threads, the loop would get less time than in Bun.
             bool isAhead = pool().bytesAhead > Pace::lead
                 && (now < std::min(pool().readsAreDue, pace.lastEnd + 20_ms) || pace.countOfQuick(now) >= Bun__StaticTier__threadCount()
-                    || (now < pool().waitsSince + 1_s && pool().fillsMemory()))
-                && !findsUrgentJob(false);
+                    || (now < pool().waitsSince + 1_s && pool().fillsMemory()));
+            bool isHeld = (isAhead || awaitsTurnToRead()) && !findsUrgentJob(false);
             if (!pool().waiting.front().isPaced)
                 return true;
             bool areEnough = pace.countOfQuick(now) >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
-            if (!isAhead && !areEnough && !pace.wouldOvertake(pool().waiting.front(), now))
+            if (!isHeld && !areEnough && !pace.wouldOvertake(pool().waiting.front(), now))
                 return true;
         }
         if (pace.hasStandby)
@@ -1990,7 +2031,7 @@ static void noteCopy(const Finished& job)
     pool().bytesAhead -= job.sizeOfFile, pool().pace.lastUse = pool().waitsSince = MonotonicTime::now();
     // Bun makes no copy. If threads went on for that time too, more would pile up than there.
     postponeReads(Seconds(job.sizeOfFile / 2e9), pool().waitsSince);
-    if (pacedJobs && pool().bytesAhead > Pace::lead)
+    if (pacedJobs && (pool().bytesAhead > Pace::lead || (pacedJobs >= 4 && lastRead.size)))
         noteMemoryLeft(true);
     unlockAndWake(locker);
 }

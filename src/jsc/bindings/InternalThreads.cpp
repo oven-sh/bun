@@ -116,7 +116,10 @@ JSC_DEFINE_HOST_FUNCTION(jsStoreIfEmpty, (JSGlobalObject * globalObject, CallFra
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue base = callFrame->argument(0);
-    PropertyName name(&asSymbol(callFrame->argument(1))->uid());
+    JSValue key = callFrame->argument(1);
+    if (!key.isSymbol()) [[unlikely]]
+        return throwVMTypeError(globalObject, scope, "The key must be a symbol"_s);
+    PropertyName name(&asSymbol(key)->uid());
     JSValue empty = callFrame->argument(2);
     JSValue value = callFrame->argument(3);
     JSObject* object = base.getObject();

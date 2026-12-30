@@ -944,9 +944,8 @@ describe("node:http", () => {
         }
       });
       server.listen({ port: 0 }, () => {
-        var _done = (...args) => {
-          server.close();
-          done(...args);
+        const _done = (err?: unknown) => {
+          server.close(closeError => done(err ?? closeError));
         };
         callback(server, (server.address() as AddressInfo).port, _done);
       });

@@ -309,6 +309,80 @@ test.concurrent.each([
   expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
 });
 
+// Such code is installed although its thread waits in an event loop that nothing else wakes. Bun's own idle collections would do that later.
+test.concurrent.each([
+  [
+    "a Thread",
+    `const thread = new Thread(async () => {
+       const server = Bun.serve({ port: 0, fetch: () => new Response() });
+       setTimeout(letGo, 1);
+       await promise;
+       server.stop(true);
+     });
+     Atomics.wait(state, "isQuiet", 0);
+     // Only one, because what a collection leaves behind wakes the Thread. Nothing shows when the compiler has finished.
+     await Bun.sleep(600);
+     Bun.gc(true);
+     await thread.asyncJoin();`,
+  ],
+  [
+    "the main thread",
+    `new Thread(() => {
+       Atomics.wait(state, "isQuiet", 0);
+       while (!state.isOver) Bun.sleepSync(20), Bun.gc(true);
+     });
+     setTimeout(letGo, 1);
+     await promise;
+     state.isOver = true;`,
+  ],
+])("a FinalizationRegistry reports what finished code for %s in its event loop holds", async (_, main) => {
+  const source = `
+    const { promise, resolve } = Promise.withResolvers();
+    globalThis.registry = new FinalizationRegistry(resolve);
+    const state = { isQuiet: 0 };
+    function letGo() {
+      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
+      registry.register(strings());
+      Atomics.store(state, "isQuiet", 1);
+      Atomics.notify(state, "isQuiet");
+    }
+    const deadline = setTimeout(() => (console.log("still held"), process.exit(1)), 4000);
+    ${main}
+    clearTimeout(deadline);
+    console.log("ok");`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0" })).toEqual(ok);
+});
+
+test.concurrent("finished code for the main thread is installed while that sleeps", async () => {
+  const source = `
+    const state = { step: 0, target: null };
+    const step = n => (Atomics.store(state, "step", n), Atomics.notify(state, "step"));
+    const until = n => { for (let s; (s = Atomics.load(state, "step")) < n; ) Atomics.wait(state, "step", s); };
+    const watcher = new Thread(() => {
+      until(1);
+      const reference = new Thread(() => {
+        const reference = new WeakRef(state.target);
+        state.target = null;
+        return reference;
+      }).join();
+      const isHeld = () => new Thread(() => !!reference.deref()).join();
+      const deadline = performance.now() + 4000;
+      do Bun.sleepSync(20), Bun.gc(true);
+      while (isHeld() && performance.now() < deadline);
+      const result = isHeld() ? "still held" : "ok";
+      step(2);
+      return result;
+    });
+    (() => {
+      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
+      state.target = strings();
+    })();
+    step(1);
+    until(2);
+    console.log(watcher.join());`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0" })).toEqual(ok);
+});
+
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(
   "the failure that has led to a deadlock is printed first, after %s",
   async main => {

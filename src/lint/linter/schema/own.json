@@ -182,6 +182,20 @@
     }
   ],
   "bun/no-negative-repeat-count": [],
+  "bun/no-redos": [
+    {
+      "type": "object",
+      "properties": {
+        "maxComplexity": {
+          "enum": ["linear", "quadratic", "polynomial"]
+        },
+        "reportUnknown": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  ],
   "bun/no-redundant-catch-type": [],
   "bun/no-restricted-text": [
     {

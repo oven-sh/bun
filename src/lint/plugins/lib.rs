@@ -25,6 +25,7 @@ mod module_visitor;
 mod n;
 mod oxlint;
 mod prettier;
+mod redos;
 
 bun_lint::rules! {
     bun_axios_no_unbounded_requests::AxiosNoUnboundedRequests,
@@ -40,6 +41,7 @@ bun_lint::rules! {
     bun_no_env_at_module_scope::NoEnvAtModuleScope,
     bun_no_literal_temp_dir::NoLiteralTempDir,
     bun_no_negative_repeat_count::NoNegativeRepeatCount,
+    bun_no_redos::NoRedos,
     bun_no_redundant_catch_type::NoRedundantCatchType,
     bun_no_restricted_text::NoRestrictedText,
     bun_no_side_effects_on_import::NoSideEffectsOnImport,

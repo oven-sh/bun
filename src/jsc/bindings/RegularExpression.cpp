@@ -112,6 +112,31 @@ extern "C" bool Yarr__RegularExpression__exec(Bun::RegularExpression* re, const 
     return re->exec(WTF::StringView(characters, length, is8Bit), start, offsets) != JSC::Yarr::offsetNoMatch;
 }
 
+// Calls `add` with the first and the last character of each range. False unless the pattern is one class of single characters.
+extern "C" bool Yarr__CharacterClass__ranges(const void* characters, uint32_t length, bool is8Bit, uint16_t flags, bool* isInverted, void* context, void (*add)(void*, uint32_t, uint32_t))
+{
+    using namespace JSC::Yarr;
+    ErrorCode error = ErrorCode::NoError;
+    YarrPattern pattern(WTF::StringView(characters, length, is8Bit), OptionSet<Flags>::fromRaw(flags), error);
+    if (hasError(error) || pattern.m_body->m_alternatives.size() != 1)
+        return false;
+    auto& terms = pattern.m_body->m_alternatives[0]->m_terms;
+    if (terms.size() != 1 || terms[0].type != PatternTerm::Type::CharacterClass || terms[0].characterClass->hasStrings())
+        return false;
+
+    const auto& set = *terms[0].characterClass;
+    for (auto* matches : { &set.m_matches8, &set.m_matches32 }) {
+        for (char32_t character : *matches)
+            add(context, character, character);
+    }
+    for (auto* ranges : { &set.m_ranges8, &set.m_ranges32 }) {
+        for (auto& range : *ranges)
+            add(context, range.begin, range.end);
+    }
+    *isInverted = terms[0].invert();
+    return true;
+}
+
 // The three below are for src/jsc/bindgen/reg_exp.rs.
 
 // Empty if the pattern is not valid.

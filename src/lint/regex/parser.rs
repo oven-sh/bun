@@ -61,18 +61,23 @@ struct Builder<'s> {
 
 impl<'s> Builder<'s> {
     fn new(source: &'s [u8]) -> Self {
+        /// There is about one node for each byte, but far fewer in a long list of escapes.
+        const MAX_RESERVED: usize = 4096;
+        /// The literal, its flags, the pattern and its first alternative.
+        const OUTER_NODES: usize = 4;
+        let nodes = source.len().min(MAX_RESERVED) + OUTER_NODES;
         Builder {
             ast: Ast {
                 source,
-                nodes: Vec::new(),
-                lists: Vec::new(),
+                nodes: Vec::with_capacity(nodes),
+                lists: Vec::with_capacity(nodes),
                 text: Vec::new(),
                 root: NodeId::NONE,
                 utf16: OnceCell::new(),
             },
             node: NodeId::NONE,
             flags: NodeId::NONE,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(nodes),
             backreferences: Vec::new(),
             capturing_groups: Vec::new(),
         }

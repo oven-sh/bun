@@ -304,6 +304,29 @@ test.concurrent("hints for bun:test/valid-expect", async () => {
   expect(await hints(code, "a.test.ts")).toEqual(["bun:test/valid-expect 3: Add await, or return the promise."]);
 });
 
+test.concurrent("hints for bun/no-redos", async () => {
+  const patterns = [
+    /^(\w+\s?)*$/,
+    /^\d+\.?\d*$/,
+    /\s+$/,
+    /^(January|February|March|April|May|\w)*$/,
+    /^(?:a*b|a)*/,
+    // The transpiler would escape the emoji in a literal.
+    "/^😀+.+$/",
+    /(?<=<a[^>]*\s*href=)\w+/,
+  ];
+  const code = `export default [\n${patterns.join(",\n")},\n];\n`;
+  expect(await hints(code, "a.js", { "bunfig.toml": `[lint.rules]\n"bun/no-redos" = "error"\n` })).toEqual([
+    "bun/no-redos 2: (\\w+\\s?)* can match the same text in more than one way.",
+    "bun/no-redos 3: \\d+ and \\d* can match the same text.",
+    "bun/no-redos 4: \\s+ reads the same text again from each start position.",
+    "bun/no-redos 5: (January|February|March|April|… can match the same text in more than one way.",
+    "bun/no-redos 6: (?:a*b|a)* reads the same text again and again.",
+    "bun/no-redos 7: 😀+ and .+ can match the same text.",
+    "bun/no-redos 8: [^>]* reads the same text again from each start position.",
+  ]);
+});
+
 test.concurrent("hints for no-octal", async () => {
   expect(await hints(`module.exports = [071, 09];\n`, "a.cjs")).toEqual([
     "no-octal 1: The leading 0 makes it octal: 071 is 57. Write 0o71.",

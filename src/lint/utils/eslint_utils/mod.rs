@@ -42,7 +42,7 @@ pub use builtins::Builtin;
 pub use find_variable::{find_variable, find_variable_of};
 pub use get_function_name_with_kind::get_function_name_with_kind;
 pub use get_property_name::{get_property_name, property_name_of_key};
-pub use get_static_value::get_static_value;
+pub use get_static_value::{get_static_value, get_static_value_if_unmodified};
 pub use get_string_if_constant::get_string_if_constant;
 pub use has_side_effect::{HasSideEffectOptions, has_side_effect};
 pub use is_parenthesized::{is_parenthesized, is_parenthesized_times};

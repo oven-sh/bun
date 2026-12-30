@@ -546,8 +546,8 @@ impl Default for FakeTimers {
 /// The `run_step` id reserved for `TickMode::NextAsync`. No [`AsyncDrive`] gets it.
 const AUTO_STEP: u32 = 0;
 
-/// `jest.setSystemTime` (C++ `JSMock__jsSetSystemTime`) writes
-/// `globalObject->overridenDateNow` directly; rebase `date_now_offset` here so
+/// `jest.setSystemTime` (C++ `JSMock__jsSetSystemTime`) has stored `ms` with
+/// `JSMock__setOverridenDateNow`; rebase `date_now_offset` here so
 /// the next `advanceTimersByTime` recomputes `Date.now` from the set time
 /// instead of the stale activation-time offset. `performance.now()` does not
 /// move, so `performance.timeOrigin` follows the rebased offset. While fake

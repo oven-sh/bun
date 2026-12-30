@@ -146,6 +146,7 @@ A test run relaxes a few rules so that tests can work.
 | `process.versions`, `process.release`, `process.isBun`     | Tests can change them                                        | Read-only                                                                                |
 | Errors                                                     | Print a source excerpt                                       | [No source excerpt](#stack-traces)                                                       |
 | Unused code                                                | Compiled and counted with `--coverage`                       | Removed                                                                                  |
+| Plugins that you pass to `Bun.build()`                     | [Don't run](/compiler/aot#builds-with-plugins)               | Run during the build                                                                     |
 
 Some build errors, like a macro call (`TS100053`), stop the whole run before the first test.
 
@@ -224,7 +225,7 @@ bun run --aot ./patch.ts
 error: TS100014: this assignment always throws: built-in objects are read-only in a compiled executable
 ```
 
-`bun run --aot` runs the same checks as `bun compile` and exits with code `1` if the build would fail. Then it runs your source files with [read-only built-ins](/compiler/compatibility#built-in-objects-are-read-only). `--watch` and `--inspect` work.
+`bun run --aot` runs the same checks as `bun compile` and exits with code `1` if the build would fail. It doesn't run the [plugins of a `Bun.build()` call](/compiler/aot#builds-with-plugins). Then it runs your source files with [read-only built-ins](/compiler/compatibility#built-in-objects-are-read-only). `--watch` and `--inspect` work.
 
 The code isn't compiled, so other [differences from `bun run`](/compiler/compatibility) don't show up. To see those, use `bun test --aot` or build the executable.
 

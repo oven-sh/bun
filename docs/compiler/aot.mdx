@@ -107,7 +107,7 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 `bun run` removes your types and never checks them. `bun compile` relies on them, so it type checks the program first. If there's a type error, it writes no executable and exits with code `1`.
 
-[`bun check --aot`](/runtime/check) reports the same errors and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
+[`bun check --aot`](/runtime/check) builds nothing and reports the same errors, except in [a build with plugins](#builds-with-plugins). If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
 
 The build only stops where `tsc` reports an error under your own `tsconfig.json`. Without a `tsconfig.json`, it uses [the options of `bun check`](/runtime/check#without-a-tsconfigjson).
 
@@ -120,6 +120,16 @@ The build only stops where `tsc` reports an error under your own `tsconfig.json`
 | A file that only an `import()` of a computed path can load, and that `bun check` doesn't reach     | Yes, but its type errors are warnings                                           |
 
 During development, [`bun run --aot`](/compiler/debugging) runs the same checks and then runs your program from its source. [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) compiles your tests and runs the compiled code.
+
+### Builds with plugins
+
+`bun check --aot`, `bun run --aot` and `bun test --aot` compile the files on disk. They don't run the [plugins](/bundler/plugins) that you pass to `Bun.build()`. If your build uses plugins, these commands can differ from the build:
+
+- A type error in code that a plugin generates or rewrites stops the build. The commands don't report it.
+- An import that only a plugin resolves doesn't resolve in the commands.
+- The [`--explain`](/compiler/explain) report describes the files on disk. It doesn't show what a plugin adds, rewrites or removes.
+
+To see the errors and the report of a build with plugins, run the build. [`Bun.build()` returns the `--explain` report](/compiler/explain#builds-with-plugins) in `result.logs`.
 
 ### Harden the compiled code
 

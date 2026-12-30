@@ -8,7 +8,7 @@ description: "How to read bun compile --explain, and what to change for each ent
 
 `bun compile --explain` lists the lines that slow down your compiled code, worst first, with a fix for each. Fix the first warning and run it again. Stop when no warning is left. Your program works the same either way.
 
-`bun check --aot --explain` prints the same report without building.
+`bun check --aot --explain` prints the same report without building. If you build with `Bun.build()` and plugins, [take the report from the build](#builds-with-plugins).
 
 ## Read an entry
 
@@ -134,6 +134,30 @@ Aim for no warnings rather than 100%. Each access counts once, however often it 
 | `--explain=trim`        | [What `--trim` kept, and why](/compiler/size)               |
 
 You can pass `--explain` more than once. In `Bun.build`, `compile: { explain: ["guards"] }` adds the lines to `result.logs`. The message of an entry starts with `warn:` or `note:`.
+
+## Builds with plugins
+
+`bun check --aot --explain` reads the files on disk and [runs no plugins](/compiler/aot#builds-with-plugins). If you pass `plugins` to `Bun.build()`, the report of the check leaves out the code that they generate, and its totals can differ from the build's. Take the report from the build:
+
+```ts build.ts icon="/icons/typescript.svg"
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import myPlugin from "./my-plugin";
+
+const result = await Bun.build({
+  entrypoints: ["./src/app.ts"],
+  plugins: [myPlugin],
+  compile: { outfile: join(tmpdir(), `explain-${process.pid}`), aot: true, explain: ["text"] },
+});
+
+for (const log of result.logs) {
+  if (log.level === "verbose") console.log(log);
+}
+for (const output of result.outputs) await rm(output.path);
+```
+
+The build writes the executable, so the example puts it in a temporary folder and deletes it. The lines of the report have the level `"verbose"`. With `explain: ["json"]`, print `log.message` to get one JSON object per line.
 
 ## What each one means
 

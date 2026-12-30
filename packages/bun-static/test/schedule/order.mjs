@@ -209,6 +209,25 @@ const CASES = {
     await Promise.all(clients.map(client => once(client, "data")));
     console.log(most);
   },
+  async upload() {
+    writeFileSync("file", Buffer.alloc(4e7));
+    const port = await portOf(
+      http.createServer((request, response) => request.resume().on("end", () => response.end())),
+    );
+    for (const prepare of [() => {}, startEngine]) {
+      prepare();
+      let count = 0;
+      const slow = new TransformStream({
+        transform(_, controller) {
+          (Bun.sleepSync(10), controller.enqueue("a"));
+          if (++count === 3) setTimeout(note, 1, "timeout");
+          if (count === 50) (note("end"), controller.terminate());
+        },
+      });
+      await fetch(`http://${hostname}:${port}`, { method: "POST", body: Bun.file("file").stream().pipeThrough(slow) });
+      flush();
+    }
+  },
   async departure() {
     const server = http.createServer();
     const port = await portOf(server);

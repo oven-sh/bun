@@ -161,6 +161,8 @@ function loadOf(body, method, compresses, isPlain, signal) {
 
 /** A server may read as fast as this writes. After so many writes, other events get a turn. */
 const WRITES_PER_TURN = 64;
+/** Or after so many milliseconds, as when they come from a file on a slow disk. Bun has a turn after each. */
+const TIME_PER_TURN = 2;
 /** See drain.js. */
 class Sink {
   name = "FetchRequestBodySink";
@@ -171,6 +173,7 @@ class Sink {
   beforeEnd;
   wroteAt = 0;
   #writes = 0;
+  #resumedAt = $prelude.clock(1);
   #load;
   #socket;
   #written = 0;
@@ -247,9 +250,13 @@ class Sink {
     this.wroteAt = $prelude.clock(1);
     if (hasRoom || !this.isFull) this.#socket.sentAt = this.wroteAt;
     if ((this.isFull = !hasRoom)) this.onFull();
-    if (this.blocked || (hasRoom && ++this.#writes % WRITES_PER_TURN)) return count;
+    const hasTime = this.wroteAt < this.#resumedAt + TIME_PER_TURN;
+    if (this.blocked || (hasRoom && hasTime && ++this.#writes % WRITES_PER_TURN)) return count;
     ({ promise: this.blocked, resolve: this.#unblock } = Promise.withResolvers());
-    if (hasRoom) $prelude.soon(() => this.isFull || this.resume());
+    if (!hasRoom) return count;
+    const resume = () => this.isFull || this.resume();
+    // Several tasks in a row may come before a timeout.
+    hasTime ? $prelude.soon(resume) : setImmediate(resume);
     return count;
   }
   resultOfWrite(count) {
@@ -275,6 +282,7 @@ class Sink {
   /** The socket has room again. */
   resume() {
     this.isFull = false;
+    this.#resumedAt = $prelude.clock(1);
     this.#unblock?.(0);
     this.blocked = this.#unblock = undefined;
     this.sendFile();

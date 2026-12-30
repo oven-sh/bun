@@ -38,6 +38,7 @@ describe.skipIf(!hasTier)("a server", () => {
     ["runs a timeout while it compresses an endless device", "endless"],
     ["takes no turn to stream a file after a slow read", "stopped"],
     ["streams a file for one request before it takes the next", "streamers"],
+    ["runs a timeout while it uploads a slow stream", "upload"],
     ["has the result of a thread before it closes the response to a client that has left", "departure"],
     ["has that result before it reports the rejection of the body", "rejection"],
   ])(

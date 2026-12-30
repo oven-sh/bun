@@ -416,7 +416,10 @@ function finishRead(_, given) {
   const settled = pendingReads.get(id);
   (pendingReads.delete(id), settled?.(callNative(Native.fileTakeRead, id)));
 }
-/** For a server. `take` makes the value from the first result of a native. `inEngine` settles the promise if the file is unusual. */
+/**
+ * For a server. `inEngine` settles the promise if the file is unusual. `take` makes the value from the first result of a native.
+ * If that is more than a copy, it calls its argument in between, since later reads may pause for as long as it takes until then.
+ */
 function readOnThread(promise, path, encoding, take, inEngine) {
   const id = (lastRead = ((lastRead & 0x3fffffff) + 1) | 0);
   const offer = isWellFormed(path) && nativeNumber(Native.fileOfferRead, path, encoding, id);
@@ -430,7 +433,7 @@ function readOnThread(promise, path, encoding, take, inEngine) {
     try {
       if (count === 1) throwFileError(ENOENT, "open", path);
       if (size > HUGE) needRoom(size + 16);
-      value = take();
+      value = take(release);
     } catch (error) {
       if (__open) noteNativeRejection(promise, error);
       return (release(), settleNow(promise, false, error));

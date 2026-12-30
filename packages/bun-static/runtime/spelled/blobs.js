@@ -102,9 +102,11 @@ const reader = (convert, convertText) =>
     const mustNotWait = !inlinesFiles() || (engineLeads && $c_host_is_serving());
     const bytes =
       typeof file !== "string" ? undefined : mustNotWait ? readCached(file) : readSmall(file, !!convertText);
-    const take = () => {
+    const take = endCopy => {
       const text = $c_native_take_text(0);
-      return convertText && text ? convertText(text) : convert(takeBytesOfFile());
+      if (convertText && text) return (endCopy(), convertText(text));
+      const copy = takeBytesOfFile();
+      return (endCopy(), convert(copy));
     };
     if (
       typeof file === "string" &&

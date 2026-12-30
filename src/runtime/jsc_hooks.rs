@@ -3304,6 +3304,23 @@ fn configured_loaders(jsc_vm: &VirtualMachine) -> Option<&bun_ast::LoaderHashTab
     Some(&transpiler.options.loaders)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__hasDefaultJSONLoader(
+    global: &JSGlobalObject,
+    specifier: &bun_core::String,
+) -> bool {
+    let vm = global.bun_vm();
+    let specifier = specifier.to_utf8();
+    let (path, _, query) = normalize_specifier_for_loader(&vm.origin, specifier.slice());
+    if !bun_paths::is_absolute(path) {
+        return false;
+    }
+    let loader = vm
+        .transpiler
+        .with_loaders(|loaders| loader_for_path(&Fs::Path::init(path), loaders));
+    loader == Some(Loader::Json) && options::ImportSuffix::find(query, loader).is_none()
+}
+
 /// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
 fn contents_in_executable(
     path: &[u8],

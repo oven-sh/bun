@@ -370,6 +370,25 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
     ).toEqual([`{"a": 1}`, { a: 1 }, 1]);
   });
 
+  test("attributed JSON imports and re-exports share their module", async () => {
+    expect(
+      await run({
+        "entry.js": `
+          import state from "./state.json" with { type: "json" };
+          import * as direct from "./state.json" with { type: "json" };
+          import { named, ns } from "./middle.js";
+          state.count++;
+          console.log(JSON.stringify([direct.default === state, named === state, named.count, ns === direct, ns.default.count]));
+        `,
+        "middle.js": `
+          export { default as named } from "./state.json" with { type: "json" };
+          export * as ns from "./state.json" with { type: "json" };
+        `,
+        "state.json": '{"count":0}',
+      }),
+    ).toEqual([true, true, 1, true, 1]);
+  });
+
   test(`type: "json" leaves a re-exported data file to its own loader`, async () => {
     const names = [
       "./a.jsonc",
@@ -466,6 +485,44 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
       }),
     ).toEqual([[0xff, 0xfe, 0x61, 0], [], [32, 10], "a", "string"]);
   });
+});
+
+test.concurrent.each([
+  [
+    "retries after a JSON parse failure",
+    `
+      await Bun.write("./state.json", "invalid JSON");
+      const typed = () => import("./state.json", { with: { type: "json" } });
+      try {
+        await typed();
+      } catch (error) {
+        console.log(error.name);
+      }
+      await Bun.write("./state.json", '{"count":1}');
+      console.log((await typed()).default.count);
+    `,
+    "SyntaxError\n1\n",
+  ],
+  [
+    "reads JSON after clearing a plugin that supplied text",
+    `
+      Bun.plugin({
+        name: "json-as-text",
+        setup(build) {
+          build.onLoad({ filter: /state\\.json$/ }, () => ({ contents: "override", loader: "text" }));
+        },
+      });
+      console.log((await import("./state.json")).default);
+      Bun.plugin.clearAll();
+      console.log((await import("./state.json", { with: { type: "json" } })).default.count);
+    `,
+    "override\n0\n",
+  ],
+])("attributed JSON %s", async (_, source, expected) => {
+  using dir = tempDir("import-attributes-json", { "entry.js": source, "state.json": '{"count":0}' });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
 });
 
 describe.concurrent("a type that is stored as UTF-16", () => {

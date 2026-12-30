@@ -4187,6 +4187,7 @@ extern "C" void Bun__willFetch(void* bunVM, uint32_t graph, const BunString* imp
 extern "C" void Bun__didFetch(void* bunVM);
 extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
 extern "C" void Bun__willImport(void* bunVM, uint32_t graph, const BunString* key, const BunString* importer);
+extern "C" bool Bun__hasDefaultJSONLoader(JSC::JSGlobalObject*, const BunString*);
 
 static uint32_t identifierOf(Bun::JSModuleGraph* graph)
 {
@@ -4541,6 +4542,33 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     }
 
     auto moduleKeyBun = Bun::toString(moduleKey);
+    auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
+    bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
+    using EntryStatus = JSC::ModuleRegistryEntry::Status;
+    if (parameters && parameters->type() == ScriptFetchParameters::Type::JSON
+        && !runsScript && !plugins.timesCleared && !Bun::hasCompiledModules() && !isInExecutable(moduleKey)
+        && Bun__hasDefaultJSONLoader(globalObject, &moduleKeyBun)) {
+        Identifier resolvedKey = Identifier::fromString(vm, moduleKey);
+        constexpr auto defaultType = ScriptFetchParameters::Type::JavaScript;
+        auto* entry = loader->getRegisteredMayBeNull(resolvedKey, defaultType);
+        if (entry && entry->fetchError()) {
+            loader->removeFailedFetchEntry(entry);
+            entry = nullptr;
+        }
+        if (!entry || entry->status() == EntryStatus::New) {
+            auto* fetched = moduleLoaderFetch(globalObject, loader, key, referrer, nullptr, nullptr);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            if (fetched->status() != JSPromise::Status::Fulfilled)
+                return fetched;
+            entry = loader->ensureRegistered(globalObject, resolvedKey, defaultType);
+            entry->provideFetch(globalObject, fetched->result());
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            return entry->ensureModulePromise(globalObject);
+        }
+        if (entry->ensureFetchPromise(globalObject)->status() != JSPromise::Status::Rejected)
+            return entry->ensureModulePromise(globalObject);
+    }
+
     auto& sourceString = JSC::Identifiers::undefinedAtom().string();
     auto typeAttributeString = String();
 
@@ -4558,15 +4586,12 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     auto typeAttribute = Bun::toString(typeAttributeString);
     ErrorableResolvedSource res;
 
-    using EntryStatus = JSC::ModuleRegistryEntry::Status;
     const auto isBeingFetched = [&](JSC::ModuleRegistryEntry* entry) {
         return !entry->record() && entry->ensureFetchPromise(globalObject)->status() == JSC::JSPromise::Status::Pending;
     };
 
     // An onLoad() callback or mock factory run by this fetch can require() a module that imports this one and re-enter the fetch.
     // JSC treats a New entry as never requested, so mark it Fetching first.
-    auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
-    bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
     JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
     if (isFirstFetch && runsScript) {

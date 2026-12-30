@@ -81,6 +81,7 @@ import { restore } from "./stored";
 import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
 import {
   assembleUnlinked,
+  clock,
   fieldOf,
   HUGE_PAGE,
   imageOf,
@@ -134,6 +135,8 @@ export interface CompileOptions extends PartOptions {
   typesBodies?: boolean;
   /** See withPreloads. */
   awaitsPreloads?: boolean;
+  /** As in `SnapshotOptions`, for closed plans. */
+  wasInTime?: boolean;
   /** What the entry is called at run time. */
   script?: string;
   /** As in `FlattenOptions`. */
@@ -196,6 +199,7 @@ function planClosed(
     leavesBytes,
     typesBodies: !!options.typesBodies,
     awaitsPreloads: !!options.awaitsPreloads,
+    wasInTime: !!options.wasInTime,
     makesReaders: learned.makesReaders,
     avoidsHoles: !!learned.avoidsHoles,
     script: EMBEDDED + options.script,
@@ -509,6 +513,7 @@ export async function compileProgram(entry: string, signatures: string, options:
       const bundle = await flatten(entry, false, { ...options, script }, made);
       options.origins = bundle.origins;
       let plan = planClosed(bundle.source, signatures, options);
+      options.wasInTime = !clock.hasRunOut;
       forSystem = wantsClosed ? undefined : reasonForSystem(bundle.source, plan, options);
       if (forSystem && !needsSystemLibrary(bundle.source, wholeLibrary(options))) {
         forSystem = undefined;

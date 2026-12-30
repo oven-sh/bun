@@ -65,5 +65,16 @@ describe.concurrent.skipIf(!hasTier)("the last plan of a program that", () => {
       const { result } = await build(source, flags, "interpreter", (await usualBuild()).runs);
       expect(result).toMatchObject({ stderr: "error: the program needs a JIT\n", exitCode: 1 });
     });
+    // An open plan may run statements that the closed one has not.
+    for (const cause of source === COMPUTES ? ["pause"] : ["pause", "processor"])
+      test(`${name} stays the same if a ${cause} delays it`, async () => {
+        const { runs, result } = await usualBuild();
+        expect((await build(source, flags, cause, runs)).result).toEqual(result);
+      });
   }
+});
+
+test.concurrent.skipIf(!hasTier)("a pause does not cut the first plan short", async () => {
+  const [usual, paused] = await Promise.all([build("", []), build("", [], "pause", 1)]);
+  expect(paused).toEqual({ runs: usual.runs + 1, result: { ...usual.result, exitCode: 0 } });
 });

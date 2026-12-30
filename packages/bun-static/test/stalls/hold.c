@@ -1,6 +1,6 @@
 // hold <n> <command>: stands for a disk that hangs. After "/hold/start", the first n calls on files below "slow" wait for "/hold/end", and no signal interrupts them.
 // The command says those by looking at such a path. "/hold/all" exists while they all wait. None of those files is in the kernel's cache of names.
-// Unless BUN_STATIC_TRUST_SECCOMP is set, the calls that Bun does not need end the command.
+// Unless BUN_STATIC_TRUST_SECCOMP is set, the calls that Bun does not need end the command. With WITHOUT_STATX, so does that.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +20,7 @@
 
 #define OPENAT2 437
 #define CACHESTAT 451
-static const int unneeded[] = { OPENAT2, CACHESTAT, SYS_sched_setaffinity };
+static const int unneeded[] = { OPENAT2, CACHESTAT, SYS_sched_setaffinity, SYS_statx };
 static const int calls[] = {
 #ifdef SYS_open
     SYS_open, SYS_stat, SYS_lstat, SYS_access, SYS_mkdir, SYS_rmdir, SYS_unlink, SYS_rename, SYS_readlink, SYS_chmod, SYS_symlink, SYS_link,
@@ -77,7 +77,7 @@ int main(int count, char** arguments)
     pthread_create(&thread, 0, supervise, 0);
     struct sock_filter code[128] = { BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0) };
     int length = 1, status;
-    for (int n = getenv("BUN_STATIC_TRUST_SECCOMP") ? 0 : sizeof unneeded / sizeof *unneeded; n; n--) {
+    for (int n = getenv("BUN_STATIC_TRUST_SECCOMP") ? 0 : sizeof unneeded / sizeof *unneeded - !getenv("WITHOUT_STATX"); n; n--) {
         code[length++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, unneeded[n - 1], 0, 1);
         code[length++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
     }

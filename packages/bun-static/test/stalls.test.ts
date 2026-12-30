@@ -295,11 +295,12 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET).each([
 describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("a server's change behind large reads", () => {
   let built: Promise<string> | undefined;
   /** How many of five runs print that. Nothing is certain if a thread loses its core. */
-  async function countOf(expected: string, script: string) {
+  async function countOf(expected: string, script: string, prefix = "") {
     const output = await (built ??= build("behind.mjs", "--without inference"));
     const variables = { UV_THREADPOOL_SIZE: "16", BUN_STATIC_MEMORY_MB: "300" };
     const all: string[] = [];
-    while (all.length < 5) all.push((await run(["sh", "-c", '"$0" ' + script, output], variables)).stdout.trim());
+    while (all.length < 5)
+      all.push((await run(["sh", "-c", prefix + '"$0" ' + script, output], variables)).stdout.trim());
     return all.filter(it => it === expected).length;
   }
 
@@ -307,7 +308,22 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("a server
     expect(await countOf("true", name + " look")).toBeGreaterThan(2);
   });
 
-  test.serial.each(["same", "hard", "soft", "link", "directory", "over", "truncate"])(
+  test.serial("needs no other system calls than Bun", async () => {
+    const prefix = `env -i UV_THREADPOOL_SIZE=16 BUN_STATIC_MEMORY_MB=300 WITHOUT_STATX=1 "${hold}" 0 `;
+    expect(await countOf("0", "append wait > /dev/null; echo $?", prefix)).toBe(5);
+  });
+
+  test.serial("does not slow a long queue", async () => {
+    expect(await countOf("true", "long")).toBeGreaterThan(3);
+  });
+
+  test.serial("does not let them go on while an exit waits for it", async () => {
+    // The shell gets the count of its child. Before the server starts, that has read 16 files.
+    const script = "pipe exit; read name bytes < /proc/$$/io; echo $((bytes < 20 * 20000000))";
+    expect(await countOf("1", script, "mkfifo pipe; ")).toBeGreaterThan(2);
+  });
+
+  test.serial.each(["same", "hard", "soft", "link", "directory", "over", "truncate", "around"])(
     "unless they would see it: %s",
     async name => {
       expect(await countOf("true", name + " wait")).toBeGreaterThan(2);

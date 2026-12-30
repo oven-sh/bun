@@ -157,6 +157,7 @@ extern "C" size_t Bun__process_dlopen_count;
 extern "C" void Bun__ageNextTickQueue();
 extern "C" uint64_t Bun__Timer__reserveId(uint64_t least);
 extern "C" void Bun__StaticTier__joinTinyChunks();
+extern "C" bool Bun__ConsoleObject__isPlain(JSC::JSGlobalObject*, bool is_stderr);
 extern "C" void Bun__showLoadedModulesToStaticTier(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__StaticTier__askPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, int32_t kind);
 extern "C" size_t Bun__StaticCodec__compress(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);

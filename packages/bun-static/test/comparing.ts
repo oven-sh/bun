@@ -22,6 +22,14 @@ export async function buildInParts(source: string, directory: string, ...flags: 
   expect(built).toMatchObject({ exitCode: 0 });
   return output;
 }
+/** Makes "main" in that directory too, but returns what the build has printed. */
+export async function buildClosed(source: string, directory: string, ...flags: string[]) {
+  const cli = join(import.meta.dir, "../cli.ts");
+  const built = await run([bunExe(), cli, source, "-o", "main", "--without", "parts", ...flags], directory);
+  expect(built).toMatchObject({ exitCode: 0 });
+  expect(built.stdout + built.stderr).not.toContain("objects are dynamic");
+  return built.stdout + built.stderr;
+}
 
 /** The engine must not start with any of the settings. With the first, it is also made to start at each checkpoint of system/common.js. */
 export async function expectSameAsBun(name: string, settings: Variables[] = [{}], varying = /$^/) {

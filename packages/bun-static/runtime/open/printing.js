@@ -22,13 +22,7 @@ function plainMessage(items) {
   if (!hasObjects) return formatted(items);
   if (engineLeads || hasFormats(items, 0)) return;
   const printer = new Printer();
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    printer.add(i ? " " : "", 0);
-    // Bun counts the bytes of what might be a format.
-    if (typeof item === "string" && i < items.length - 1) printer.add(item, $c_str_utf8_size(item));
-    else if (!printer.value(item)) return;
-  }
+  for (let i = 0; i < items.length; i++) if (!printer.argument(items[i], i, items.length)) return;
   return printer.text;
 }
 /** Code that it evaluates may begin a group too. */

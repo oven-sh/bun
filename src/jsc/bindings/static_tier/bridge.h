@@ -2822,6 +2822,22 @@ static void host_warn_of_preloads(i64 reads_disk) {
   const char* what = heldEntry.stage == HeldEntry::Expected ? "this program may miss what a preload does to globals and built-ins" : "a preload may run late or not at all, and this program may miss its changes";
   fprintf(stderr, "warn: %s. Build with \"%s--without system,inference\" to make it apply\n", what, reads_disk ? "" : "--allow-code-from-disk ");
 }
+// Whether the engine's console would print plain data as "Printer" of process.js does, and at once.
+static B host_prints_plainly(u64 fd) {
+  if (!is_connected() || has_preloads() || BRIDGE.realm->inspectable() || !Bun__ConsoleObject__isPlain(BRIDGE.realm, fd == 2)) return false;
+  auto* realm = uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm);
+  auto& vm = realm->vm();
+  using enum Bun::DiagnosticsHook;
+  for (auto hook : { ConsoleLog, ConsoleInfo, ConsoleDebug, ConsoleWarn, ConsoleError })
+    if (realm->diagnosticsHook(hook)) return false;
+  // Any other search may allocate in the engine's heap, which takes its stack.
+  auto has = [](JSObject* o, const JSC::Identifier& key) { return o && JSC::isValidOffset(o->structure()->getConcurrently(key.impl())); };
+  // These are made when they are first needed.
+  auto prototype_of = [](JSC::Structure* structure) { return structure ? structure->storedPrototypeObject() : nullptr; };
+  for (JSObject* prototype : { (JSObject*)realm->objectPrototype(), (JSObject*)realm->arrayPrototype(), prototype_of(realm->mapStructureConcurrently()), prototype_of(realm->setStructureConcurrently()), prototype_of(realm->dateStructureConcurrently()) })
+    if (has(prototype, WebCore::builtinNames(vm).inspectCustomPublicName())) return false;
+  return !has(realm->objectPrototype(), JSC::Identifiers::toStringTagSymbol()) && realm->mapIteratorProtocolWatchpointSet().isStillValid() && realm->setIteratorProtocolWatchpointSet().isStillValid();
+}
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }

@@ -38,8 +38,8 @@ use bun_sema::config::{
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, join,
-    typescript_path,
+    AsRequire, CaseSensitivity, Host, LinterResolver, OwnPaths, Resolver, ScriptKind, ancestors,
+    is_javascript, is_same_path, join, mangle_scoped, typescript_path,
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
@@ -134,6 +134,11 @@ const EXTENSIONS: [&[u8]; 8] = [
     b".js", b".mjs", b".cjs", b".jsx", b".ts", b".mts", b".cts", b".tsx",
 ];
 
+/// `defaultExtensions` of eslint-import-resolver-typescript 4.
+const TYPESCRIPT_RESOLVER_EXTENSIONS: [&[u8]; 7] = [
+    b".ts", b".tsx", b".d.ts", b".js", b".jsx", b".json", b".node",
+];
+
 struct ProjectResolver<'h> {
     resolver: Resolver<'h>,
     /// `baseUrl`, which TypeScript 7 dropped but ESLint's and oxlint's resolvers still support.
@@ -151,12 +156,15 @@ struct Caches<'h> {
     configs: ShardedMap<Vec<u8>, Vec<u8>>,
     /// Caches [`Graph::scopes_in`] and [`Graph::scopes_of`].
     scopes: ShardedMap<Vec<u8>, Vec<Scope>>,
-    /// Caches [`Graph::configs_of_typescript_resolver`], keyed by the directory and the projects, and
-    /// [`Graph::listed_projects`], keyed by the projects.
+    /// Caches [`Graph::configs_of_typescript_resolver`], keyed by the directory and the projects, or by the file if the
+    /// projects can be several configs, and [`Graph::listed_projects`], keyed by the projects.
     typescript_configs: ShardedMap<Vec<u8>, Vec<Vec<u8>>>,
     /// The resolution of a non-relative specifier, keyed by the `tsconfig.json`, the directory, the kind of import and
     /// the specifier.
     non_relative: ShardedMap<Vec<u8>, Option<(Vec<u8>, bool)>>,
+    /// What eslint-import-resolver-typescript resolves a specifier to, keyed by [`Graph::configs_of_typescript_resolver`],
+    /// the directory and the specifier.
+    typescript_resolver: ShardedMap<Vec<u8>, Option<Vec<u8>>>,
     /// Caches [`Graph::resolve_relative_as_node`], keyed by the directory and the specifier.
     relative: ShardedMap<Vec<u8>, Option<Option<Vec<u8>>>>,
     /// Maps a path to its real path, with symbolic links followed.
@@ -316,6 +324,11 @@ fn directory_of(path: &[u8]) -> &[u8] {
     }
 }
 
+/// tinyglobby's `isDynamicPattern`, as far as a `project` of eslint-import-resolver-typescript goes.
+fn is_dynamic_pattern(project: &[u8]) -> bool {
+    strings::contains_any(project, b"*?[{(!")
+}
+
 fn is_in_package(path: &[u8]) -> bool {
     strings::contains(path, b"/node_modules/")
 }
@@ -458,7 +471,7 @@ impl<'h> Graph<'h> {
         let (cwd, disk) = (&self.store.cwd[..], self.store.disk());
         let mut named: Vec<Vec<u8>> = Vec::new();
         for project in projects {
-            if !strings::contains_any(project, b"*?[{(!") {
+            if !is_dynamic_pattern(project) {
                 named.push(join(cwd, project));
                 continue;
             }
@@ -491,11 +504,15 @@ impl<'h> Graph<'h> {
         self.caches().typescript_configs.insert_ref(key, listed)
     }
 
-    /// Returns the configs whose `paths` eslint-import-resolver-typescript 4 tries for `from`'s imports, in its order.
-    /// An empty path means no config. `projects` is its `project` option.
+    /// Returns the configs that eslint-import-resolver-typescript 4 resolves `from`'s imports with, in its order. An
+    /// empty path means no config. `projects` is its `project` option. For [`Graph::resolve_as_typescript`], each
+    /// config comes after the one it references for `from`, whose `paths` are tried first.
     fn configs_of_typescript_resolver(&self, projects: &[&[u8]], from: &[u8]) -> &[Vec<u8>] {
         let directory = directory_of(from);
-        let key = [directory, b"\0", &projects.join(&b"\0"[..])[..]].concat();
+        // Among several configs, the one that includes the file is chosen. So two files of a directory can differ.
+        let lists_several = projects.len() > 1 || projects.iter().any(|it| is_dynamic_pattern(it));
+        let chosen_for = if lists_several { from } else { directory };
+        let key = [chosen_for, b"\0", &projects.join(&b"\0"[..])[..]].concat();
         if let Some(configs) = self.caches().typescript_configs.get_ref(&key[..]) {
             return configs;
         }
@@ -531,9 +548,8 @@ impl<'h> Graph<'h> {
                 None => listed,
             },
         };
-        let mut configs = Vec::new();
-        for config in chosen {
-            // `references: "auto"`
+        // `references: "auto"`
+        let with_referenced = |config: Vec<u8>| {
             let referenced = self
                 .scopes_of(&config)
                 .split_last()
@@ -542,14 +558,16 @@ impl<'h> Graph<'h> {
                 let rest = directory.strip_prefix(&it.base[..]);
                 !it.config.is_empty() && rest.is_some_and(|it| matches!(it, [] | [b'/', ..]))
             };
-            configs.extend(
-                referenced
-                    .iter()
-                    .find(contains_directory)
-                    .map(|it| it.config.clone()),
-            );
-            configs.push(config);
-        }
+            let referenced = referenced.iter().find(contains_directory);
+            referenced
+                .map(|it| it.config.clone())
+                .into_iter()
+                .chain([config])
+        };
+        let mut configs: Vec<Vec<u8>> = match self.store.uses_nearest_tsconfig {
+            true => chosen.into_iter().flat_map(with_referenced).collect(),
+            false => chosen,
+        };
         if configs.is_empty() {
             configs.push(Vec::new());
         }
@@ -664,9 +682,10 @@ impl<'h> Graph<'h> {
         let paths: SmallVec<[&[u8]; 2]> = paths.iter().map(Vec::as_slice).collect();
         let how = AsRequire {
             extensions,
-            module_directories,
-            paths: &paths,
-            like: LinterResolver::EslintNode,
+            like: LinterResolver::EslintNode {
+                module_directories,
+                paths: &paths,
+            },
         };
         // No TypeScript config applies here.
         let plain = self.resolver_of(b"", cwd);
@@ -681,8 +700,8 @@ impl<'h> Graph<'h> {
         })
     }
 
-    /// Resolves what eslint-import-resolver-typescript finds and TypeScript doesn't: a file by its full name, whatever
-    /// its extension, or with one of `extensions` appended. This also goes through `paths` and `baseUrl`.
+    /// For [`Graph::resolve_as_typescript`], resolves what TypeScript doesn't: a file by its full name, whatever its
+    /// extension, or with one of `extensions` appended. This also goes through `paths` and `baseUrl`.
     fn resolve_other_file(
         &self,
         config: &[u8],
@@ -694,9 +713,7 @@ impl<'h> Graph<'h> {
         } = self.resolver_of(config, directory_of(from));
         let how = AsRequire {
             extensions,
-            module_directories: &[b"node_modules"],
-            paths: &[],
-            like: LinterResolver::EslintTypeScript,
+            like: LinterResolver::BesideTypeScript,
         };
         let from_base_url = || {
             let base_url = base_url
@@ -706,6 +723,172 @@ impl<'h> Graph<'h> {
         };
         let found = resolver.resolve_as_require(specifier, from, &how);
         Some(found.or_else(from_base_url)?.0)
+    }
+
+    /// [`Lookup::TypeScript`] without a config of ESLint, so with no eslint-import-resolver-typescript to agree with:
+    /// what TypeScript resolves `specifier` to, and for what it resolves to nothing (a style sheet, a name with a
+    /// query), the file of that name.
+    fn resolve_as_typescript(
+        &self,
+        projects: &[&[u8]],
+        from: &[u8],
+        specifier: &[u8],
+        module_system: ModuleSystem,
+    ) -> Option<Vec<u8>> {
+        let is_directory_specifier = specifier.starts_with(b".") && specifier.ends_with(b"/");
+        if is_directory_specifier
+            && !self
+                .store
+                .disk()
+                .is_dir(&join(directory_of(from), specifier))
+        {
+            return None;
+        }
+        let real = self.store.disk().realpath(from);
+        let configs = self.configs_of_typescript_resolver(projects, from);
+        // A name that exists as a file resolves to that file before any extension is tried. A name with a
+        // script extension can resolve to another script.
+        let name =
+            &specifier[strings::last_index_of_char(specifier, b'/').map_or(0, |it| it + 1)..];
+        let is_script = ScriptKind::from_file_name(name).is_some();
+        let is_exact_name =
+            |it: &Vec<u8>| it.strip_suffix(name).is_some_and(|it| it.ends_with(b"/"));
+        let found = configs.iter().find_map(|config| {
+            let other = |extensions: &[&[u8]]| {
+                self.resolve_other_file(config, (specifier, from), extensions)
+            };
+            let exact_file = (!is_script && name.len() < specifier.len())
+                .then(|| other(&[]))
+                .flatten();
+            if let Some(exact_file) = exact_file.filter(is_exact_name) {
+                return Some((Cow::Owned(exact_file), false));
+            }
+            let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
+            let added: &[&[u8]] = match is_script {
+                true => &[b".json", b".node"],
+                false => &[
+                    b".ts", b".tsx", b".d.ts", b".js", b".jsx", b".json", b".node",
+                ],
+            };
+            found.or_else(|| Some((Cow::Owned(other(added)?), false)))
+        });
+        // TypeScript doesn't append `.json` or `.node` to a name. Such a file is preferred to a directory.
+        let named = join(directory_of(from), specifier);
+        let is_in_directory = |it: &[u8]| {
+            let rest = it.strip_prefix(&named[..]);
+            let may_be_file = specifier.starts_with(b".") && !specifier.ends_with(b"/");
+            may_be_file && rest.is_some_and(|it| it.starts_with(b"/"))
+        };
+        Some(match found {
+            Some(found) if is_in_directory(&found.0) => {
+                let endings = [&b".json"[..], b".node"];
+                let mut files = endings.iter().map(|it| [&named[..], *it].concat());
+                let file = files.find(|it| self.store.disk().is_file(it));
+                file.unwrap_or_else(|| found.0.into_owned())
+            }
+            found => found?.0.into_owned(),
+        })
+    }
+
+    /// eslint-import-resolver-typescript 4's `resolve` with one `tsconfig.json`, for a file in the directory
+    /// `directory`, which is a real path. It asks unrs-resolver, which is not how TypeScript resolves: the nearest
+    /// package is taken, whether it has types or not. If that's JavaScript or nothing, the types in `@types` are taken
+    /// instead. Links are followed in the result.
+    fn resolve_as_typescript_resolver(
+        &self,
+        config: &[u8],
+        directory: &[u8],
+        specifier: &[u8],
+    ) -> Option<Vec<u8>> {
+        let ProjectResolver {
+            resolver, base_url, ..
+        } = self.resolver_of(config, directory);
+        let how = |own_paths: OwnPaths| AsRequire {
+            extensions: &TYPESCRIPT_RESOLVER_EXTENSIONS,
+            like: LinterResolver::EslintTypeScript {
+                base_url: base_url.as_deref(),
+                own_paths,
+            },
+        };
+        // `references: "auto"`: the projects that the config references, if the file is below their `baseUrl` or else
+        // their directory.
+        let referenced = match config {
+            [] => &[][..],
+            _ => self
+                .scopes_of(config)
+                .split_last()
+                .map_or(&[][..], |it| it.1),
+        };
+        let contains_directory = |it: &&Scope| {
+            let rest = directory.strip_prefix(&it.base[..]);
+            !it.config.is_empty() && rest.is_some_and(|it| matches!(it, [] | [b'/', ..]))
+        };
+        // Only the directory of the importing file matters.
+        let from = join(directory, b"index.js");
+        let require = |specifier: &[u8]| {
+            if specifier.is_empty() {
+                return None;
+            }
+            let mut referenced = referenced.iter().filter(contains_directory);
+            let through_reference = referenced.find_map(|it| {
+                let reference = &self.resolver_of(&it.config, directory).resolver;
+                reference.resolve_through_paths_of_reference(
+                    specifier,
+                    &from,
+                    &how(OwnPaths::Applied),
+                )
+            });
+            let found = match through_reference {
+                Some(Some(found)) => found,
+                Some(None) => {
+                    resolver
+                        .resolve_as_require(specifier, &from, &how(OwnPaths::Replaced))?
+                        .0
+                }
+                None => {
+                    resolver
+                        .resolve_as_require(specifier, &from, &how(OwnPaths::Applied))?
+                        .0
+                }
+            };
+            Some(self.linked(found))
+        };
+        // unrs-resolver's `Specifier::parse`: what follows the first `?` or `#` isn't part of the path, and it's put
+        // back on the result. The first character is never one of the two.
+        let resolve = |specifier: &[u8]| {
+            let is_skipped = matches!(specifier.first(), Some(b'/' | b'.' | b'#'));
+            let path = specifier.get(usize::from(is_skipped)..).unwrap_or_default();
+            let Some(end) = strings::index_of_any(path, b"?#") else {
+                return require(specifier);
+            };
+            let (path, suffix) = specifier.split_at(usize::from(is_skipped) + end);
+            // A `#` can be part of a file's name.
+            let as_named = || require(specifier).filter(|_| suffix.starts_with(b"#"));
+            as_named().or_else(|| Some([&require(path)?[..], suffix].concat()))
+        };
+        let found = resolve(specifier);
+        let in_types = specifier.strip_prefix(b"@types");
+        let has_types_package = found.as_deref().is_none_or(is_javascript)
+            && !in_types.is_some_and(|it| matches!(it, [b'/' | b'\\', ..]))
+            && !specifier.starts_with(b".")
+            && !is_absolute(specifier);
+        let types = || resolve(&[b"@types/", &mangle_scoped(specifier)[..]].concat());
+        has_types_package.then(types).flatten().or(found)
+    }
+
+    /// Returns `path` with symbolic links followed. Unlike [`Graph::real`], it keeps the spelling of `path` where only
+    /// the case differs from the names on the disk, as unrs-resolver does. eslint-plugin-import compares such paths
+    /// as they are spelled.
+    fn linked(&self, path: Vec<u8>) -> Vec<u8> {
+        let case_sensitivity = self.store.disk().case_sensitivity();
+        if case_sensitivity == CaseSensitivity::Sensitive {
+            return self.real(path);
+        }
+        let real = self.real(path.clone());
+        match is_same_path(&real, &path, case_sensitivity) {
+            true => path,
+            false => real,
+        }
     }
 
     /// Returns the path that identifies the file linted as `path`. oxlint follows links. eslint-plugin-import
@@ -871,8 +1054,6 @@ impl<'h> Graph<'h> {
         if self.flavor().resolves_as_node() {
             let how = AsRequire {
                 extensions: &EXTENSIONS,
-                module_directories: &[b"node_modules"],
-                paths: &[],
                 like: LinterResolver::Oxc {
                     base_url: base_url.map(Vec::as_slice),
                 },
@@ -1390,60 +1571,35 @@ impl Modules for Graph<'_> {
                 // `removeQuerystring`
                 let end = strings::last_index_of_char(specifier, b'?').unwrap_or(specifier.len());
                 let specifier = &specifier[..end];
-                let is_directory_specifier =
-                    specifier.starts_with(b".") && specifier.ends_with(b"/");
-                if is_directory_specifier
-                    && !self
-                        .store
-                        .disk()
-                        .is_dir(&join(directory_of(&from), specifier))
-                {
-                    return None;
+                if self.store.uses_nearest_tsconfig {
+                    let found =
+                        self.resolve_as_typescript(projects, &from, specifier, module_system)?;
+                    return Some(typescript_path(&found).to_vec());
                 }
-                let real = self.store.disk().realpath(&from);
                 let configs = self.configs_of_typescript_resolver(projects, &from);
-                // A name that exists as a file resolves to that file before any extension is tried. A name with a
-                // script extension can resolve to another script.
-                let name = &specifier
-                    [strings::last_index_of_char(specifier, b'/').map_or(0, |it| it + 1)..];
-                let is_script = ScriptKind::from_file_name(name).is_some();
-                let is_exact_name =
-                    |it: &Vec<u8>| it.strip_suffix(name).is_some_and(|it| it.ends_with(b"/"));
-                let found = configs.iter().find_map(|config| {
-                    let other = |extensions: &[&[u8]]| {
-                        self.resolve_other_file(config, (specifier, &from), extensions)
-                    };
-                    let exact_file = (!is_script && name.len() < specifier.len())
-                        .then(|| other(&[]))
-                        .flatten();
-                    if let Some(exact_file) = exact_file.filter(is_exact_name) {
-                        return Some((Cow::Owned(exact_file), false));
-                    }
-                    let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
-                    let added: &[&[u8]] = match is_script {
-                        true => &[b".json", b".node"],
-                        false => &[
-                            b".ts", b".tsx", b".d.ts", b".js", b".jsx", b".json", b".node",
-                        ],
-                    };
-                    found.or_else(|| Some((Cow::Owned(other(added)?), false)))
-                });
-                // TypeScript doesn't append `.json` or `.node` to a name. Such a file is preferred to a directory.
-                let named = join(directory_of(&from), specifier);
-                let is_in_directory = |it: &[u8]| {
-                    let rest = it.strip_prefix(&named[..]);
-                    let may_be_file = specifier.starts_with(b".") && !specifier.ends_with(b"/");
-                    may_be_file && rest.is_some_and(|it| it.starts_with(b"/"))
-                };
-                match found {
-                    Some(found) if is_in_directory(&found.0) => {
-                        let endings = [&b".json"[..], b".node"];
-                        let mut files = endings.iter().map(|it| [&named[..], *it].concat());
-                        let file = files.find(|it| self.store.disk().is_file(it));
-                        file.unwrap_or_else(|| found.0.into_owned())
-                    }
-                    found => found?.0.into_owned(),
+                let directory = directory_of(&from);
+                // Each config ends in a NUL. Another one separates them from the directory.
+                let configs_len = configs.iter().map(|it| it.len() + 1).sum::<usize>();
+                let mut key =
+                    Vec::with_capacity(configs_len + directory.len() + specifier.len() + 2);
+                for part in configs.iter().map(Vec::as_slice).chain([b"", directory]) {
+                    key.extend_from_slice(part);
+                    key.push(0);
                 }
+                key.extend_from_slice(specifier);
+                let caches = self.caches();
+                let found = match caches.typescript_resolver.get_ref(&key[..]) {
+                    Some(found) => found,
+                    None => {
+                        // `resolver.sync(path.dirname(file), source)`, which starts at the real path of that directory.
+                        let directory = self.linked(directory.to_vec());
+                        let found = configs.iter().find_map(|config| {
+                            self.resolve_as_typescript_resolver(config, &directory, specifier)
+                        });
+                        caches.typescript_resolver.insert_ref(key, found)
+                    }
+                };
+                return Some(typescript_path(found.as_deref()?).to_vec());
             }
             Lookup::Node(extensions) => {
                 self.resolve_as_require((specifier, &from), extensions, &[], &[b"node_modules"])?

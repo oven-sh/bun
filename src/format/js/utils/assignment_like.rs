@@ -2,6 +2,7 @@
 //! `printAssignment`.
 
 use super::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
+use super::is_short_text;
 use super::member_chain::is_member_call_chain;
 use super::object::{FormatKey, KeyParent, format_computed_or_property_key, write_member_name};
 use super::string::{FormatLiteralStringToken, StringLiteralParentKind};
@@ -1125,35 +1126,32 @@ pub(crate) fn is_short_argument<'a>(
             _ => return false,
         }
     }
-    // Prettier uses a JavaScript string's `length`, oxfmt a Rust string's.
     let flavor = f.options().flavor;
-    let len = |text: &[u8]| match flavor {
-        Flavor::Oxfmt => text.len(),
-        Flavor::Prettier => bun_core::strings::wtf8_len_utf16(text) as usize,
-    };
+    let is_short = |text: &[u8], budget: usize| is_short_text(text, budget, flavor);
     match node {
-        AstNodes::IdentifierReference(_) => len(argument.text()) <= threshold,
+        // A name is measured as it's printed: without escapes.
+        AstNodes::IdentifierReference(_) => {
+            matches!(argument.kind(), ExprKind::Ident(name) if is_short(name.bytes(), threshold))
+        }
         AstNodes::RegExpLiteral(_) => {
-            matches!(argument.kind(), ExprKind::Regex(regex) if len(regex.pattern()) <= threshold)
+            matches!(argument.kind(), ExprKind::Regex(regex) if is_short(regex.pattern(), threshold))
         }
         AstNodes::StringLiteral(_) => {
             let text =
                 FormatLiteralStringToken::new(argument.text(), StringLiteralParentKind::Expression)
                     .clean_text(f);
-            match flavor {
-                Flavor::Oxfmt => text.width() <= threshold,
-                Flavor::Prettier => len(&text) <= threshold,
-            }
+            is_short(&text, threshold)
         }
         AstNodes::TemplateLiteral(_) => matches!(argument.kind(), ExprKind::Template(template) if {
             let raw = template.raw(0);
-            template.quasi_count() == 1 && len(raw) <= threshold && bun_core::strings::index_of_any(raw, b"\r\n").is_none()
+            template.quasi_count() == 1
+                && bun_core::strings::index_of_any(raw, b"\r\n").is_none()
+                && is_short(raw, threshold)
         }),
         AstNodes::CallExpression(_) => argument.as_call_like().is_some_and(|call| {
-            let callee = call.callee();
+            let budget = threshold.saturating_sub(2);
             call.args().is_empty()
-                && matches!(callee.kind(), ExprKind::Ident(_))
-                && len(callee.text()) <= threshold.saturating_sub(2)
+                && matches!(call.callee().kind(), ExprKind::Ident(name) if is_short(name.bytes(), budget))
         }),
         AstNodes::ThisExpression(_)
         | AstNodes::NullLiteral(_)

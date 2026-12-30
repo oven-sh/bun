@@ -1,0 +1,52 @@
+------------------
+{ printWidth: 80 }
+------------------
+古.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+éé.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+古古
+  .object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+ééé
+  .object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+z.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+zzz
+  .object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+古.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+a.object({ aaaaaaaaaaaa: 1 })
+  .bbbbbbbbbbbbbbbbbb()
+  .cccccccccccccccccccc()
+  .ddddddddddddddddd();
+
+-------------------
+{ printWidth: 100 }
+-------------------
+古.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+éé.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+古古.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+ééé.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+z.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+zzz.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+古.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+a.object({ aaaaaaaaaaaa: 1 }).bbbbbbbbbbbbbbbbbb().cccccccccccccccccccc().ddddddddddddddddd();
+
+===================== End =====================

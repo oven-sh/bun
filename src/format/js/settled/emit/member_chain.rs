@@ -1,6 +1,8 @@
 use super::follow::Watched;
 use super::*;
+use crate::js::utils::is_short_text;
 use crate::js::utils::member_chain::is_factory;
+use crate::js::utils::member_chain::simple_argument::is_short_pattern;
 
 /// The head of the chain, then the node of each link.
 type Members = SmallVec<[Id; 12]>;
@@ -94,8 +96,12 @@ impl Emitter<'_, '_> {
                 K::Ident => {
                     has_computed_property
                         || is_factory(name)
-                        || (name.len() <= self.f.options().indent_width.value() as usize
-                            && self.kind(self.node(root).parent) == K::ExprStmt)
+                        || (self.kind(self.node(root).parent) == K::ExprStmt
+                            && is_short_text(
+                                name,
+                                self.f.options().indent_width.value() as usize,
+                                self.flavor,
+                            ))
                 }
                 kind => kind == K::This,
             };
@@ -331,11 +337,7 @@ impl Emitter<'_, '_> {
                 K::Regex => {
                     let text = self.text_of(id);
                     let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
-                    let pattern = text.get(1..end).unwrap_or_default();
-                    return match self.flavor {
-                        Flavor::Oxfmt => pattern.len() <= 5,
-                        Flavor::Prettier => crate::ir::width::string_width(pattern) <= 5,
-                    };
+                    return is_short_pattern(text.get(1..end).unwrap_or_default(), self.flavor);
                 }
                 K::Template => {
                     return items.iter().all(|&it| match self.kind(it) {

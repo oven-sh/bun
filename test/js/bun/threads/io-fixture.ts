@@ -711,6 +711,7 @@ const scenarios: Record<string, () => unknown> = {
 };
 
 const HEAD = "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+const UPGRADE_HEAD = "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n";
 const chunk = (text: string) => `${text.length.toString(16)}\r\n${text}\r\n`;
 const FLOOD_LIMIT = 1024;
 const filler = Buffer.alloc(1 << 16, ".").toString();
@@ -722,20 +723,23 @@ function fail(error: unknown): never {
 }
 
 /** The server of one request, on its own thread. `tell()` makes it act. The body is `<p id=0><p id=1>...`. */
-function startPeer(tls?: Bun.TLSOptions) {
-  const state = { url: "", control: "", received: "", sent: 0, isReady: 0 };
+function startPeer(tls?: Bun.TLSOptions, upgrades = false) {
+  const state = { url: "", control: "", received: "", sent: 0, hasEnded: false, isReady: 0 };
   async function listen() {
     const connected = Promise.withResolvers<Bun.Socket>();
     connected.promise.catch(fail);
     let socket: Bun.Socket;
     let unsent = "";
-    let head = HEAD;
+    let head = upgrades ? UPGRADE_HEAD : HEAD;
     let floods = false;
-    const next = (padding = "") => chunk(`<p id=${state.sent++}>${padding}`);
+    let isOver = false;
+    const frame = upgrades ? String : chunk;
+    const next = (padding = "") => frame(`<p id=${state.sent++}>${padding}`);
     function send(text: string) {
       unsent += head + text;
       head = "";
       unsent = unsent.slice(Math.max(0, socket.write(unsent)));
+      if (upgrades && isOver && !unsent) socket.shutdown();
     }
     function flood() {
       while (floods && !unsent && state.sent < FLOOD_LIMIT) send(next(filler));
@@ -744,7 +748,9 @@ function startPeer(tls?: Bun.TLSOptions) {
       hostname: "127.0.0.1",
       port: 0,
       tls,
+      allowHalfOpen: upgrades,
       socket: {
+        end: () => void (state.hasEnded = true),
         handshake: it => connected.resolve(it),
         data: (it, data) => ((state.received += data), connected.resolve(it)),
         drain: () => void (unsent && (send(""), flood())),
@@ -758,7 +764,7 @@ function startPeer(tls?: Bun.TLSOptions) {
       chunk: () => send(next()),
       large: () => send(next(filler)),
       flood: () => ((floods = true), flood()),
-      last: () => ((floods = false), send(next() + chunk(""))),
+      last: () => ((floods = false), (isOver = true), send(next() + frame(""))),
       reset: () => socket.terminate(),
       redirect: () =>
         socket.write(`HTTP/1.1 303 See Other\r\nLocation: ${control.url}nothing\r\nContent-Length: 0\r\n\r\n`),
@@ -817,6 +823,17 @@ function rewrite(it: Transfer, response: Response) {
   return text;
 }
 
+async function upgrade(it: Transfer, { halfCloses = false } = {}) {
+  const body = new ReadableStream({ pull: stream => void (halfCloses && stream.close()) }, { highWaterMark: 0 });
+  const headers = { Connection: "upgrade", Upgrade: "test" };
+  const response = fetch(it.state.url, { headers, body, signal: it.controller.signal });
+  it.tell("head");
+  const upgraded = await response;
+  it.tell("nothing");
+  if (it.state.hasEnded !== halfCloses) fail(`half-closed: ${it.state.hasEnded}`);
+  return rewrite(it, upgraded);
+}
+
 /** Each calls `callback` once, while it handles news from the HTTP thread. */
 const callbacksOfTransfer: Record<string, (it: Transfer) => Promise<unknown>> = {
   "the first pull": it => upload(it, it.callback),
@@ -833,6 +850,8 @@ const callbacksOfTransfer: Record<string, (it: Transfer) => Promise<unknown>> = 
     it.tell("head");
     return rewrite(it, await response);
   },
+  "a handler of an upgraded connection": it => upgrade(it),
+  "a handler of a half-closed upgraded connection": it => upgrade(it, { halfCloses: true }),
   "a handler of an S3 download"(it) {
     const client = new Bun.S3Client({ endpoint: it.state.url, bucket: "b", accessKeyId: "a", secretAccessKey: "s" });
     return rewrite(it, new Response(client.file("key").stream()));
@@ -870,7 +889,7 @@ const eventsOfTransfer: Record<string, (it: Transfer) => unknown> = {
 async function transfer(place: string, event: (it: Transfer) => unknown) {
   const tls = place.includes("checkServerIdentity") ? JSON.parse(process.env.TEST_TLS!) : undefined;
   const it: Transfer = {
-    ...startPeer(tls),
+    ...startPeer(tls, place.includes("upgraded")),
     tls,
     controller: new AbortController(),
     ids: [],

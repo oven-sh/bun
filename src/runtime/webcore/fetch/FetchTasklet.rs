@@ -942,6 +942,7 @@ impl FetchTasklet {
         is_buffering: bool,
         failed: &mut Option<Progress>,
     ) -> JsResult<()> {
+        self.signal_store.begin_delivery();
         let shared = &mut *lock;
         shared.owes_update = false;
         // The HTTP thread may have reserved room for the rest behind them.
@@ -977,6 +978,9 @@ impl FetchTasklet {
         }
         let shared = &self.progress;
         let result = self.update_progress(vm, TakenProgress { taken, shared }, is_done, failed);
+        if self.signal_store.end_delivery() {
+            self.schedule_receive_resume();
+        }
         if unread_bytes > 0 {
             vm.jsc_vm().report_extra_memory(unread_bytes);
         }

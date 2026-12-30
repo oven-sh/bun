@@ -135,6 +135,10 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     });
   });
 
+  test.each(["an", "a half-closed"])("a flood waits for a handler of %s upgraded connection", kind =>
+    expectResult(`a flood during a handler of ${kind} upgraded connection`, ["whole", "whole"]),
+  );
+
   test("a body that is not read yet counts towards the next collection", async () => {
     const options = { env: { ...env, ...withoutLeakCheck, BUN_JSC_useGC: "0" } };
     expect(await run("unread body", options)).toEqual(success([true, "<p id=0><p id=1><p id=2><p id=3>"]));

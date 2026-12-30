@@ -869,9 +869,14 @@ pub(crate) mod command {
         if !is_setting && !matches!(option, b"--node-arg" | b"--node-options") {
             return;
         }
-        // A value from `BUN_OPTIONS` still has its quotes.
-        for word in strings::tokenize_any(value, b" \"'") {
-            let flag = normalize(without_value(word));
+        // npm trims the value. Node.js reads `\--a` as the value of the option before it.
+        for word in
+            strings::tokenize_any(value.trim_ascii(), b" ").filter(|it| !it.starts_with(b"\\"))
+        {
+            // A value from `BUN_OPTIONS` still has its quotes, and Node.js takes them inside a name too.
+            let mut word = word.to_vec();
+            word.retain(|it| !matches!(it, b'"' | b'\'' | b'\\'));
+            let flag = normalize(without_value(&word));
             if let Some(name) = flag.strip_prefix(b"--")
                 && (name == b"permission" || REMOVED_RESTRICTIONS.contains(&name))
             {

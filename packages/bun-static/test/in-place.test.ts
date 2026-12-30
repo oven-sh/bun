@@ -25,6 +25,7 @@ const STARTS_ENGINE = {
   texts: false,
   posted: true,
   rows: true,
+  ranges: false,
 };
 for (const [name, startsEngine] of Object.entries(STARTS_ENGINE))
   test.concurrent.skipIf(!hasTier).each([[[...PARTS, "--check"]], [PARTS], [[]]])(`${name} %j`, async flags => {

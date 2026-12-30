@@ -45,6 +45,12 @@ OUTLINE V mapped_positions(V source, V map, V self) {
   }
   return list;
 }
+// For the same loop in generated code. Zero leaves the call to the built-in.
+static u64 part_range_length(V self, V source) {
+  if (self != parts.array_constructor || !has_only_length(source) || look(source, parts.iterator_symbol)) return 0;
+  f64 length = V_f64(FIELD(source, 0));
+  return length >= 1 && length <= 1 << 24 && length < state.sure_elements ? (release_region(), length) : 0;
+}
 MAKER(array_from) {
   // The prelude has a loop for typed arrays.
   NEED((self == parts.array_constructor || !self || is_record(self)) && (!b || can_call(b)) && !is_tagged(a, I8_TAG, BYTES_TAG));

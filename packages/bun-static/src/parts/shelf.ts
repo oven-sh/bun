@@ -122,7 +122,7 @@ export function newShelf(hasMembers = false, hasClasses = hasMembers) {
         const holder = (callee ?? node)?.object;
         const isBuiltin = lowering.reader > 0 && mayBeBuiltin((holder?.property ?? holder)?.name);
         const object = (counts || isBuiltin || /^(Math|Number)$/.test(callee?.object?.name)) && holder;
-        words[at++] = (text(node?.type) << 8) | (callee?.name ? 128 : 0) | quote[2];
+        words[at++] = (text(isRange(node) ? RANGE : node?.type) << 8) | (callee?.name ? 128 : 0) | quote[2];
         words[at++] = node?.start ?? 0;
         words[at++] = quote[0];
         words[at++] = quote[1];
@@ -177,6 +177,14 @@ class Shelf {
 }
 /** In place of the name of the callee. */
 const SYMBOL_KEY = "[]";
+/** In place of the type of a call. */
+const RANGE = "Range";
+/** As in `Array.from({ length }, f)`. */
+const isRange = (n?: Node) =>
+  n?.type === "CallExpression" &&
+  n.callee?.property?.name === "from" &&
+  n.callee.object?.name === "Array" &&
+  n.arguments?.[0]?.properties?.length === 1;
 /** All that is left of the node of an instruction. */
 class Sketch {
   constructor(
@@ -184,7 +192,11 @@ class Sketch {
     private at: number,
   ) {}
   get type() {
-    return this.shelf.text(this.shelf.words[this.at] >>> 8);
+    const type = this.shelf.text(this.shelf.words[this.at] >>> 8);
+    return type === RANGE ? "CallExpression" : type;
+  }
+  get isRange() {
+    return this.shelf.text(this.shelf.words[this.at] >>> 8) === RANGE;
   }
   get start() {
     return this.shelf.words[this.at + 1];

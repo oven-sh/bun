@@ -377,7 +377,7 @@ const LOOPS = [...WALKS, "reduce"];
 /** How long their arrays are taken to be, where no profile tells. */
 const USUAL_ROUNDS = 4;
 /** As in builtins.h. */
-const REDUCE_FRAME = 10;
+const [REDUCE_FRAME, FROM_FRAME] = [10, 12];
 const AUDITS = !!process.env.BUN_STATIC_AUDIT && !sanitized;
 const KINDS = { V: "i", B: "w", I: "i", D: "d" };
 const SPECIALS: unknown[] = [undefined, null, false, true, HOLE];
@@ -4059,12 +4059,12 @@ export class PartEmitter {
     return this.#either("i", walk, shortly);
   }
   /** If a walk with that callback is worth a loop of its own. */
-  #callbackOfLoop(f: Value): Callback | undefined {
+  #callbackOfLoop(f: Value, limit = SMALL): Callback | undefined {
     const [{ profile }, name] = [this.around, f.constant?.name];
     const id = f.closes ?? (name?.[0] === "f" && +name.slice(1));
     if (!id) return;
     if (!this.#count) {
-      const flow = !this.#profile && this.#inlinable(id, Infinity, 0, SMALL, -1);
+      const flow = !this.#profile && this.#inlinable(id, Infinity, 0, limit, -1);
       return flow ? { id, rounds: USUAL_ROUNDS, flow } : undefined;
     }
     const peak = f.closes && profile!.countsOf(id, 1, "peaks")?.[0];
@@ -4177,6 +4177,42 @@ export class PartEmitter {
     this.#line(`Block ${done}`);
     return this.#line(`Get i ${result}`);
   }
+  /** Whether a call of `Array.from` may get a loop of its own. */
+  #seemsRange({ op, node, args }: RegInstr) {
+    if (op !== "call" || args.length !== 4 || !node.isRange) return false;
+    return !this.flow.lowering.part.sealed && !this.around.records && !this.around.without.includes("walks");
+  }
+  /** That loop, if the callback is worth a copy. Nothing else has the literal, so it gets no elements meanwhile. */
+  #range(from: Value, self: Value, [literal, f]: Value[]) {
+    const { rounds, flow } = this.#callbackOfLoop(f, 2 * MEDIUM) ?? {};
+    if (!flow) return;
+    return (need: Need) => {
+      need(this.#op("Equal", this.#as(from, "V"), this.#address("pArray.from")));
+      const length = this.#stub("range_length", self, literal);
+      need(this.#not(this.#is(length, 0)));
+      const out = this.#stub("list", length);
+      this.claims?.framed.set(out, TAG.array);
+      const [head, end, counter] = [this.#nextBlock++, this.#nextBlock++, this.#nextVariable++];
+      this.lines.push(`Set ${this.#int(0)} ${counter}`, `Jump ${head}`, `Block ${head}`);
+      if (this.around.stops) this.#poll();
+      const index: Value = { type: INT, rep: "I", line: this.#line(`Get i ${counter}`) };
+      const item = this.#either(
+        "i",
+        need => (need(this.#not(this.#load(this.#state("list_flags"), 0, "w"))), this.#as(UNDEFINED, "V")),
+        () => this.#stub("walk_item", literal, index.line!, this.#int(1)),
+      );
+      const operands: Value[] = [f, UNDEFINED, { type: ANY, rep: "V", line: item }, index];
+      this.#builtinFrame = [FROM_FRAME, 0];
+      const answer = this.#inline(flow, operands, this.#count * rounds!, { accepts: () => false });
+      this.#builtinFrame = [];
+      const slowly = () => this.#stub("push", out, answer);
+      this.#either("v", need => this.#pushInLine(out, answer, need), slowly);
+      const next = this.#op("Add", index.line!, this.#int(1));
+      this.#line(`Set ${next} ${counter}`);
+      this.#branch(this.#op("Below", next, length), [head, end], [0.9, 0.1], -1);
+      return (this.#line(`Block ${end}`), out);
+    };
+  }
   /** On the stack, unless something may keep it. */
   #closure(i: RegInstr, captures: Value[], next: RegInstr): Value {
     const { flow } = this;
@@ -4194,7 +4230,8 @@ export class PartEmitter {
         : false;
     if (!stays || captures.length > 12 || (isGuess && !this.#canHoldUnmade(i.dst))) {
       const made = this.#construct("closure", captures, [this.#address(`i${i.x}`)]);
-      return isWalked && (this.#count || this.#isHot) && this.around.sourceOf(i.x)?.classNode === false
+      const isLooped = isWalked || (next.args[3] === i.dst && this.#seemsRange(next));
+      return isLooped && (this.#count || this.#isHot) && this.around.sourceOf(i.x)?.classNode === false
         ? { ...made, closes: i.x }
         : made;
     }
@@ -4720,6 +4757,8 @@ export class PartEmitter {
       const isIt = () => this.#op("Equal", this.#as(f, "V"), this.#address(`p${math}`));
       return this.#made(this.#either("i", need => (code || need(isIt()), compute(need)), slowly));
     }
+    const range = this.#seemsRange(i) && this.#range(f, self, args);
+    if (range) return this.#made(this.#either("i", need => this.#onHeap(() => range(need)), slowly));
     if (helper) {
       const lends =
         helper === "keys" &&

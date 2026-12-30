@@ -322,7 +322,46 @@ impl Drop for SourceCodeContext {
 }
 
 pub type BunLogLevel = sys::BunLogLevel;
-pub type BunLoader = sys::BunLoader;
+
+/// How Bun reads a file: the `loader` byte of the C API.
+///
+/// Bun appends a loader from time to time, so a plugin can get a value that this version of the crate has no
+/// constant for. Keep such a value and give it back unchanged. A `match` on a `BunLoader` needs a `_` arm.
+///
+/// The constants have the values of Bun 1.2.5 and later.
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct BunLoader(pub u8);
+
+impl BunLoader {
+    pub const BUN_LOADER_JSX: BunLoader = BunLoader(0);
+    pub const BUN_LOADER_JS: BunLoader = BunLoader(1);
+    pub const BUN_LOADER_TS: BunLoader = BunLoader(2);
+    pub const BUN_LOADER_TSX: BunLoader = BunLoader(3);
+    pub const BUN_LOADER_CSS: BunLoader = BunLoader(4);
+    pub const BUN_LOADER_FILE: BunLoader = BunLoader(5);
+    pub const BUN_LOADER_JSON: BunLoader = BunLoader(6);
+    pub const BUN_LOADER_JSONC: BunLoader = BunLoader(7);
+    pub const BUN_LOADER_TOML: BunLoader = BunLoader(8);
+    pub const BUN_LOADER_WASM: BunLoader = BunLoader(9);
+    pub const BUN_LOADER_NAPI: BunLoader = BunLoader(10);
+    pub const BUN_LOADER_BASE64: BunLoader = BunLoader(11);
+    pub const BUN_LOADER_DATAURL: BunLoader = BunLoader(12);
+    pub const BUN_LOADER_TEXT: BunLoader = BunLoader(13);
+    pub const BUN_LOADER_BUNSH: BunLoader = BunLoader(14);
+    pub const BUN_LOADER_SQLITE: BunLoader = BunLoader(15);
+    pub const BUN_LOADER_SQLITE_EMBEDDED: BunLoader = BunLoader(16);
+    pub const BUN_LOADER_HTML: BunLoader = BunLoader(17);
+    pub const BUN_LOADER_YAML: BunLoader = BunLoader(18);
+    pub const BUN_LOADER_JSON5: BunLoader = BunLoader(19);
+    pub const BUN_LOADER_MD: BunLoader = BunLoader(20);
+    pub const BUN_LOADER_XML: BunLoader = BunLoader(21);
+    pub const BUN_LOADER_BINARY: BunLoader = BunLoader(22);
+    pub const BUN_LOADER_EMPTY: BunLoader = BunLoader(23);
+    pub const BUN_LOADER_COPY: BunLoader = BunLoader(24);
+    pub const BUN_LOADER_LOCAL_CSS: BunLoader = BunLoader(25);
+    pub const BUN_LOADER_GLOBAL_CSS: BunLoader = BunLoader(26);
+}
 
 fn get_from_raw_str<'a>(ptr: *const u8, len: usize) -> PluginResult<Cow<'a, str>> {
     let slice: &'a [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
@@ -618,7 +657,7 @@ impl<'a> OnBeforeParse<'a> {
 
         // SAFETY: We don't hand out mutable references to `result_raw` so dereferencing it is safe.
         unsafe {
-            (*self.result_raw).loader = loader as u8;
+            (*self.result_raw).loader = loader.0;
             (*self.result_raw).source_ptr = source_ptr;
             (*self.result_raw).source_len = source_len;
         }
@@ -628,13 +667,16 @@ impl<'a> OnBeforeParse<'a> {
     pub fn set_output_loader(&self, loader: BunLoader) {
         // SAFETY: We don't hand out mutable references to `result_raw` so dereferencing it is safe.
         unsafe {
-            (*self.result_raw).loader = loader as u8;
+            (*self.result_raw).loader = loader.0;
         }
     }
 
     /// Get the output loader for the current file.
+    ///
+    /// It can be a value that `BunLoader` has no constant for: see [`BunLoader`].
     pub fn output_loader(&self) -> BunLoader {
-        unsafe { std::mem::transmute((*self.result_raw).loader as u32) }
+        // SAFETY: We don't hand out mutable references to `result_raw` so dereferencing it is safe.
+        BunLoader(unsafe { (*self.result_raw).loader })
     }
 
     /// Log an error message.

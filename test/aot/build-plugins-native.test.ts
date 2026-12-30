@@ -98,6 +98,11 @@ build.onLoad({ filter: /empty\\.node$/ }, (args: any) => { tell("onLoad", args);
       plugins: [`${napiModule} build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "refuse" });`],
       fails: "the native plugin refuses this file",
     },
+    "a loader that Bun does not have": {
+      files,
+      plugins: [`${napiModule} build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "unknown_loader" });`],
+      fails: "which is not a loader in this version of Bun.",
+    },
     "a symbol that the addon does not have": {
       files,
       plugins: [`${napiModule} build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "missing" });`],

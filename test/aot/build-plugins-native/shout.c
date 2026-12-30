@@ -1,5 +1,6 @@
 // A native plugin for onBeforeParse. `shout` writes LOUD! over every "quiet" in the text of a file, `count` also counts the files it
-// has seen in the number that `external` points at, and `refuse` logs an error.
+// has seen in the number that `external` points at, `refuse` logs an error, and `unknown_loader` shouts and sets the first loader
+// that Bun does not have.
 #include <node_api.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,11 @@ EXPORTED void refuse(const OnBeforeParseArguments *args, OnBeforeParseResult *re
   options.path_len = args->path_len;
   options.level = BUN_LOG_LEVEL_ERROR;
   result->log(args, &options);
+}
+
+EXPORTED void unknown_loader(const OnBeforeParseArguments *args, OnBeforeParseResult *result) {
+  shout(args, result);
+  result->loader = BUN_LOADER_MAX + 1;
 }
 
 static void release(napi_env env, void *data, void *hint) { free(data); }

@@ -682,4 +682,69 @@ plugin_impl_context_without_source(const OnBeforeParseArguments *args,
       (void (*)(void *))compilation_ctx_free;
 }
 
+// A plugin is built apart from Bun, so it can write a loader or a log level
+// that the Bun which runs it does not have.
+
+// Gives the source back in memory of the plugin, with `loader`.
+static void return_source_with_loader(const OnBeforeParseArguments *args,
+                                      OnBeforeParseResult *result,
+                                      uint8_t loader) {
+  if (result->fetchSourceCode(args, result) != 0) {
+    return;
+  }
+  External *external = (External *)args->external;
+  char *source = (char *)malloc(result->source_len);
+  memcpy(source, result->source_ptr, result->source_len);
+  result->source_ptr = (uint8_t *)source;
+  result->plugin_source_code_context = compilation_ctx_new(
+      source, result->source_len, &external->compilation_ctx_freed_count);
+  result->free_plugin_source_code_context =
+      (void (*)(void *))compilation_ctx_free;
+  result->loader = loader;
+}
+
+extern "C" BUN_PLUGIN_EXPORT void
+plugin_impl_highest_loader(const OnBeforeParseArguments *args,
+                           OnBeforeParseResult *result) {
+  return_source_with_loader(args, result, BUN_LOADER_MAX);
+}
+
+extern "C" BUN_PLUGIN_EXPORT void
+plugin_impl_unknown_loader(const OnBeforeParseArguments *args,
+                           OnBeforeParseResult *result) {
+  return_source_with_loader(args, result, BUN_LOADER_MAX + 1);
+}
+
+extern "C" BUN_PLUGIN_EXPORT void
+plugin_impl_far_unknown_loader(const OnBeforeParseArguments *args,
+                               OnBeforeParseResult *result) {
+  return_source_with_loader(args, result, 200);
+}
+
+extern "C" BUN_PLUGIN_EXPORT void
+plugin_impl_unknown_loader_without_source(const OnBeforeParseArguments *args,
+                                          OnBeforeParseResult *result) {
+  result->loader = 200;
+}
+
+static void log_at_level(const OnBeforeParseArguments *args,
+                         OnBeforeParseResult *result, int8_t level,
+                         const char *message) {
+  BunLogOptions options = {};
+  options.__struct_size = sizeof(options);
+  options.message_ptr = (const uint8_t *)message;
+  options.message_len = strlen(message);
+  options.path_ptr = args->path_ptr;
+  options.path_len = args->path_len;
+  options.level = level;
+  result->log(args, &options);
+}
+
+extern "C" BUN_PLUGIN_EXPORT void
+plugin_impl_unknown_log_levels(const OnBeforeParseArguments *args,
+                               OnBeforeParseResult *result) {
+  log_at_level(args, result, BUN_LOG_MAX + 1, "a message above the levels");
+  log_at_level(args, result, -1, "a message below the levels");
+}
+
 NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)

@@ -9,7 +9,9 @@ use enum_map::Enum;
 
 /// The max integer value in this enum can only be appended to.
 /// It has dependencies in several places:
-/// - bun-native-bundler-plugin-api/bundler_plugin.h
+/// - packages/bun-native-bundler-plugin-api/bundler_plugin.h (`BUN_LOADER_*`) and
+///   packages/bun-native-plugin-rs/src/lib.rs (`BunLoader`), which
+///   test/internal/source-lints/loader-numbering.test.ts compares with this enum
 /// - src/jsc/bindings/headers-handwritten.h
 #[repr(u8)]
 #[derive(
@@ -23,6 +25,7 @@ use enum_map::Enum;
     Enum,
     strum::IntoStaticStr,
     strum::VariantNames,
+    strum::FromRepr,
 )]
 // The lower_snake names are exposed to JS (HTMLImportManifest
 // `"loader":`, BuildArtifact.loader) so the strum serialization must match exactly.
@@ -62,9 +65,7 @@ pub enum Loader {
 
 // Crosses FFI as `uint8_t default_loader` / `uint8_t loader` in
 // `OnBeforeParseArguments` / `OnBeforeParseResult` (`bundler_plugin.h`); lock
-// the discriminant width and the values native plugins observe. NB: the C
-// header's `BUN_LOADER_TOML = 7` etc. predate `Jsonc`'s insertion at 7 and are
-// known-stale — this enum is the source of truth.
+// the discriminant width and the values native plugins observe.
 bun_core::assert_ffi_discr!(
     Loader, u8;
     Jsx = 0, Js = 1, Ts = 2, Tsx = 3, Css = 4, File = 5, Json = 6,

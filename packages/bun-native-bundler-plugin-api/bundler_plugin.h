@@ -4,6 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The values of `default_loader` and `loader`, as Bun 1.2.5 and later read
+// them. Bun appends a value for each new loader and does not change a value.
+// A plugin can get a value that this header has no name for: give it back
+// unchanged. If a plugin sets `source_ptr` and a `loader` that Bun does not
+// have, Bun fails the file.
 typedef enum {
   BUN_LOADER_JSX = 0,
   BUN_LOADER_JS = 1,
@@ -12,14 +17,20 @@ typedef enum {
   BUN_LOADER_CSS = 4,
   BUN_LOADER_FILE = 5,
   BUN_LOADER_JSON = 6,
-  BUN_LOADER_TOML = 7,
-  BUN_LOADER_WASM = 8,
-  BUN_LOADER_NAPI = 9,
-  BUN_LOADER_BASE64 = 10,
-  BUN_LOADER_DATAURL = 11,
-  BUN_LOADER_TEXT = 12,
+  BUN_LOADER_JSONC = 7,
+  BUN_LOADER_TOML = 8,
+  BUN_LOADER_WASM = 9,
+  BUN_LOADER_NAPI = 10,
+  BUN_LOADER_BASE64 = 11,
+  BUN_LOADER_DATAURL = 12,
+  BUN_LOADER_TEXT = 13,
+  BUN_LOADER_BUNSH = 14,
+  BUN_LOADER_SQLITE = 15,
+  BUN_LOADER_SQLITE_EMBEDDED = 16,
   BUN_LOADER_HTML = 17,
   BUN_LOADER_YAML = 18,
+  BUN_LOADER_JSON5 = 19,
+  BUN_LOADER_MD = 20,
   BUN_LOADER_XML = 21,
   BUN_LOADER_BINARY = 22,
   BUN_LOADER_EMPTY = 23,
@@ -28,6 +39,7 @@ typedef enum {
   BUN_LOADER_GLOBAL_CSS = 26,
 } BunLoader;
 
+// The highest value that this header has a name for.
 const BunLoader BUN_LOADER_MAX = BUN_LOADER_GLOBAL_CSS;
 
 typedef struct BunLogOptions {

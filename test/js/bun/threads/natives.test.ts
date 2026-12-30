@@ -36,6 +36,28 @@ describe("bun --useJSThreads", () => {
     },
   );
 
+  test.concurrent("a collection in the getter of BlockList's rules does not wait for a thread in check()", async () => {
+    const script = `
+      const list = new (require("node:net").BlockList)();
+      for (let i = 0; i < 1000; i++) list.addAddress("10.0." + (i >> 8) + "." + (i & 255));
+      const state = { checks: 0, isDone: false };
+      const thread = new Thread(() => {
+        while (!Atomics.load(state, "isDone")) list.check("11.0.0.1"), Atomics.add(state, "checks", 1);
+      });
+      while (!Atomics.load(state, "checks"));
+      let count = 0;
+      for (let i = 0; i < 100; i++) count += list.rules.length;
+      Atomics.store(state, "isDone", true);
+      thread.join();
+      console.log(count);`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", script],
+      env: { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "50" },
+    });
+    expect(await proc.stdout.text()).toBe("100000\n");
+    expect(await proc.exited).toBe(0);
+  });
+
   test.concurrent("the timeout of an ended thread does not fire in the next isolated file", async () => {
     const file = `
       import { test } from "bun:test";

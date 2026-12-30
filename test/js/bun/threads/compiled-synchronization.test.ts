@@ -152,7 +152,7 @@ describe.each([
 
   describe("striped tables", () => {
     const executable = compiled("compiled-striped-tables-fixture.js");
-    test.each(casesOfStripedTables)("%s", async name => {
+    test.each([...casesOfStripedTables, "copiesAreSmall"])("%s", async name => {
       expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
     });
 

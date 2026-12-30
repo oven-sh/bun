@@ -1,8 +1,9 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe } from "harness";
+import { hasLongTimeSlices, shortenTimeSlices } from "./schedules";
 
 /** Each write of the program to stderr is answered on its stdin. */
-export async function countOf(source: string, env = {}) {
+export async function countOf(source: string, env = {}, { needsSteadyInput = false } = {}) {
   const prelude = `
       const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
       const warmUp = () => functions.forEach(f => f());
@@ -33,6 +34,7 @@ export async function countOf(source: string, env = {}) {
     stdin: "pipe",
     stderr: "pipe",
   });
+  if (needsSteadyInput && hasLongTimeSlices) shortenTimeSlices(proc.pid);
   let stderr = "";
   async function echo() {
     for await (const chunk of proc.stderr) {

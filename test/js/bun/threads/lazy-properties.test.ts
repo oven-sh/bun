@@ -160,7 +160,21 @@ async function compile(dir: string, name: string) {
   return executable;
 }
 
-const sizeOfProgram = async (dir: string, name: string) => Bun.file(await compile(dir, name)).size;
+async function sizeOfProgram(source: string) {
+  using dir = tempDir("threads-lazy-size", { "main.js": source });
+  return Bun.file(await compile(String(dir), "main")).size;
+}
+
+const withThread = (source: string) => `${source} new Thread(() => {}).join();`;
+const sizesOf = (source: string) => Promise.all([source, withThread(source)].map(sizeOfProgram));
+let sizesOfEmptyProgram: Promise<number[]> | undefined;
+
+/** `added` is without the runtime of threads, which a release build leaves out of a program that has none. */
+async function sizeWithThreads(source: string) {
+  sizesOfEmptyProgram ??= sizesOf("console.log(1);");
+  const [[emptyPlain, emptyThreads], [plain, threads]] = await Promise.all([sizesOfEmptyProgram, sizesOf(source)]);
+  return { total: threads, added: threads - plain - (emptyThreads - emptyPlain) };
+}
 
 // The fixture hands the modules to code that the compiler does not follow. In these it knows every use.
 test.concurrent.skipIf(isWindows)(
@@ -203,13 +217,13 @@ test.concurrent.skipIf(isWindows)(
 test.concurrent(
   "a compiled program that assigns a lazy export does not get the whole module",
   async () => {
-    const program = (use: string) => `import util from "node:util"; ${use}; new Thread(() => {}).join();`;
-    using dir = tempDir("threads-lazy-size", {
-      "reads.js": program("console.log(util.inspect(5))"),
-      "assigns.js": program("util.inspect = 5"),
-    });
-    const [reads, assigns] = await Promise.all(["reads", "assigns"].map(name => sizeOfProgram(String(dir), name)));
-    expect(assigns - reads).toBeLessThan(500_000);
+    const program = (use: string) => `import util from "node:util"; ${use};`;
+    const [reads, assigns] = await Promise.all([
+      sizeOfProgram(withThread(program("console.log(util.inspect(5))"))),
+      sizeWithThreads(program("util.inspect = 5")),
+    ]);
+    expect(assigns.total - reads).toBeLessThan(500_000);
+    expect(assigns.added).toBeLessThan(500_000);
   },
   120_000,
 );
@@ -217,13 +231,8 @@ test.concurrent(
 test.concurrent(
   "a lazy export does not bring the others into a compiled program",
   async () => {
-    const program = `import https from "node:https"; console.log(typeof https.Server);`;
-    using dir = tempDir("threads-lazy-size", {
-      "plain.js": program,
-      "threads.js": `${program} new Thread(() => {}).join();`,
-    });
-    const [plain, threads] = await Promise.all(["plain", "threads"].map(name => sizeOfProgram(String(dir), name)));
-    expect(threads - plain).toBeLessThan(500_000);
+    const { added } = await sizeWithThreads(`import https from "node:https"; console.log(typeof https.Server);`);
+    expect(added).toBeLessThan(500_000);
   },
   120_000,
 );

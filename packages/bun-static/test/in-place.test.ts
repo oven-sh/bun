@@ -20,6 +20,7 @@ const STARTS_ENGINE = {
   atomics: false,
   caches: false,
   clones: false,
+  graphs: true,
   globals: true,
   texts: false,
   posted: true,

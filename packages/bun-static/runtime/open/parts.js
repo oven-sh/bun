@@ -437,11 +437,22 @@ function findLeads(first, watches) {
 const LEAD_MARK = () => {};
 const watchLeads = promise => $c_dyn_watch_leads(promise);
 const noteSpecies = o => void (o === Promise && $c_dyn_distrust_species());
-function clonePlainly(x, copies, depth) {
-  const out = ($runtimeOnly(), $c_dyn_plain_copy(x));
-  if (!out) return;
-  $call(MAP_SET, copies, x, out);
-  return $c_dyn_clone_members(objectOnly(out), cloneOf, copies, depth + 1) ? out : copies;
+// The runtime keeps track of the copies. See web.h.
+const knownCopy = (copies, x) => $c_dyn_known_copy(x);
+const noteClone = (copies, x, copy) => void $c_dyn_note_copy(x, copy);
+const countOriginal = () => $c_dyn_count_original();
+const clonePlainly = (x, copies, depth) => $c_dyn_clone_plainly(x, cloneOf, copies, depth);
+const COPIES_IN_RUNTIME = {};
+const newCopies = () => $any(COPIES_IN_RUNTIME);
+function cloneWhole(x, copies) {
+  "use shared";
+  if (!$is(x, "object")) return cloneOf(x, copies, 0);
+  $runtimeOnly();
+  try {
+    return cloneOf(x, copies, 0);
+  } finally {
+    $c_dyn_end_clone(x);
+  }
 }
 /** Rejected promises, each with its context behind it. Most get a handler while they are here, and so keep their shape. */
 const rejectionContexts = [];

@@ -1716,7 +1716,7 @@ const SYSTEM = {
   promiseThen: Promise.prototype.then,
   plainClone(x) {
     const copies = newCopies();
-    const copy = cloneOf($any(x), copies, 0);
+    const copy = cloneWhole($any(x), copies);
     return copy === copies ? undefined : [copy];
   },
   resolvePromise: (promise, value) => void resolvePromise(objectOnly(promise), value),

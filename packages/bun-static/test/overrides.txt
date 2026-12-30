@@ -48,6 +48,7 @@ changeMirrored open/host.js open/system.js
 checkExport open/parts.js open/system.js
 cloneLeaf open/node.js open/utilities.js
 clonePlainly open/node.js open/parts.js
+cloneWhole open/node.js open/parts.js
 closeSteps open/iterators.js prelude.js
 closeUpstream collections.js open/parts.js
 collectTargets open/targets.js open/weak.js
@@ -58,6 +59,7 @@ converted open/webassembly.js spelled/data.js spelled/zlib.js
 copyElements open/arrays.js open/webassembly.js
 copyOfView library.js open/arrays.js
 countKeys open/objects.js prelude.js
+countOriginal open/node.js open/parts.js
 currentContext open/node.js open/system.js
 currentGraph loop.js open/host.js
 defaultLimit node.js open/events.js
@@ -165,6 +167,7 @@ keysOf open/objects.js prelude.js
 keysToSend host.js open/host.js
 kindOf host.js spelled/data.js
 kindOfBuffer open/host.js open/utilities.js
+knownCopy open/node.js open/parts.js
 lastExactStatus files.js open/parts.js
 laterSteps collections.js open/parts.js
 latestMatch open/parts.js regexp.js
@@ -192,6 +195,7 @@ namesInText evaluator/entry.js open/host.js
 namesOf open/objects.js prelude.js
 namesOfOwnModules open/host.js open/system.js
 newAsyncGenerator open/generators.js prelude.js
+newCopies open/node.js open/parts.js
 newGenerator open/generators.js prelude.js
 newHandle host.js open/host.js
 newMeta open/host.js open/requests.js
@@ -199,6 +203,7 @@ newPattern open/parts.js open/utilities.js regexp.js
 newPromise open/library.js prelude.js
 newTimer loop.js open/system.js
 noteAbsent open/objects.js open/requests.js
+noteClone open/node.js open/parts.js
 noteContext open/host.js open/system.js
 noteCopy open/parts.js open/patterns.js
 noteFollower open/parts.js open/traces.js

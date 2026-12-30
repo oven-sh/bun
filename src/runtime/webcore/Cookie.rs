@@ -628,9 +628,11 @@ impl Cookie {
         cx: &mut JsScope<'a>,
         domain: JsLocal<'a>,
     ) -> Result<'a, ()> {
-        let domain = StringType::Usv.convert(cx, domain)?;
-        validate_domain(&domain).map_err(|it| it.into_error(&cx.heap))?;
-        let old = self.data.domain.replace(Some(domain));
+        let domain = (!domain.is_undefined_or_null())
+            .then(|| StringType::Usv.convert(cx, domain))
+            .transpose()?;
+        (domain.as_ref().map_or(Ok(()), validate_domain)).map_err(|it| it.into_error(&cx.heap))?;
+        let old = self.data.domain.replace(domain);
         Ok(cx.heap.release(old)?)
     }
 

@@ -63,6 +63,15 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
       expect(share).toBeLessThan(0.6);
     },
   );
+
+  test("makes a chunk only for a call that takes steps", async () => {
+    const sizes = await runBurst(`const sizes = [], { push } = zlib.Gzip.prototype;
+      zlib.Gzip.prototype.push = function (bytes) { return bytes && sizes.push(this._outBuffer.length), push.call(this, bytes); };
+      for (const options of [{}, { maxOutputLength: 99 }, { info: true }]) await burst(1, () => promisify(zlib.gzip)("", options));
+      try { zlib.gzip("", { level: 99 }, () => {}); } catch {}
+      console.log([sizes.shift(), ...new Set(sizes), zlib.createGzip()._outBuffer.length]);`);
+    expect(sizes).toEqual([0, 16384, 16384]);
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {

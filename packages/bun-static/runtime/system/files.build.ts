@@ -54,6 +54,23 @@ export const patches: Area["patches"] = {
       `require("./errors").codedError(RangeError, "ERR_BUFFER_TOO_LARGE", "Cannot create a Buffer larger than " + $1 + " bytes")`,
     ],
     ["input.buffer.resizable", "($prelude.isHost(input) && $&)"],
+    // A call that converts all at once has no use for a chunk. Those of a burst would cause most of its collections.
+    [
+      /function ignoreResult\(/,
+      `const noChunkYet = Buffer.alloc(0);
+      let isForOneCall = false;
+      function forOneCall(ctor, opts) {
+        try { return (isForOneCall = true), new ctor(opts); } finally { isForOneCall = false; }
+      }
+      function needChunk(self) {
+        if (self._outBuffer === noChunkYet) self._outBuffer = Buffer.allocUnsafe(Z_DEFAULT_CHUNK);
+      }
+      $&`,
+    ],
+    ["zlibBuffer(new ctor(opts),", "zlibBuffer(forOneCall(ctor, opts),"],
+    [/this\._outBuffer = /, "$&isForOneCall && chunkSize === Z_DEFAULT_CHUNK ? noChunkYet : "],
+    [/engine\.end\(buffer\)/, "(engine[kAllInput] || needChunk(engine), $&)"],
+    [/function processChunk(Sync)?\(self.*{/g, "$& needChunk(self);"],
     // The pieces may fit into the heap where the whole does not.
     [/buf = .*Buffer\.concat\(bufs, this\.nread\);/, "try { $& } catch (error) { return void this.destroy(error); }"],
   ],

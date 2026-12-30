@@ -192,7 +192,7 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     static std::atomic<bool> wasASCII = true;
     bool isLarge = size > 256 << 10;
     if (noteSize(size); size >= 64 << 10)
-        Loop::lastRead.start = MonotonicTime::now(), Loop::lastRead.size = size;
+        Loop::noteRead(size);
     // With room to find out that there is more.
     auto lent = isLarge && (!isForText || leavesUTF8 || wasASCII || size > 16 << 20) ? Loop::askForRoom(size + 1, isForText) : nullptr;
     RefPtr<StringImpl> storage;

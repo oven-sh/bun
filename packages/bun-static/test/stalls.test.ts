@@ -282,6 +282,14 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET).each([
     const files = name === "burst-server.mjs" ? ["3000", "50000"] : ["130", "1000000"];
     expect(await growthOf(60, ...files, "a")).toBeWithin(0, 90);
   });
+
+  test("does not take calls that hang for large reads", async () => {
+    const output = await (built ??= build(name, "--without " + without));
+    const variables = { UV_THREADPOOL_SIZE: "16", BUN_STATIC_MEMORY_MB: "150" };
+    const { stdout, ...rest } = await run([hold, "6", output, "hung"], variables);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    expect(parseFloat(stdout)).toBeWithin(0, 350);
+  });
 });
 
 test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(

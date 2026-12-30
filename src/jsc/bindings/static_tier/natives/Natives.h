@@ -303,11 +303,8 @@ inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_o
 void finishReadsBefore(Arguments call);
 // Whether a server may read so much from the caches before it deals with any of it.
 bool hasRoomForBurst(size_t);
-// Of a file that is not small.
-inline struct Read {
-    std::atomic<MonotonicTime> start;
-    std::atomic<size_t> size;
-} lastRead;
+// Before a file that is not small is read.
+void noteRead(size_t);
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
 // The same for any native that knows how many bytes it is going to make, whether or not it runs as a job. It may collect. Null if they are few.

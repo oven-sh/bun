@@ -763,6 +763,7 @@ struct Job : std::vector<Argument> {
     MonotonicTime askedAt;
     // Of a read, while a thread of the pool is on it.
     MonotonicTime startedAt;
+    std::atomic<bool> hasLargeFile = false;
     // See startPlainJob.
     bool isPlain = false;
     String copies[2];
@@ -772,6 +773,16 @@ struct Job : std::vector<Argument> {
 };
 static thread_local Job* jobOfThread;
 static thread_local bool isInPool;
+static struct {
+    std::atomic<MonotonicTime> start;
+    std::atomic<size_t> size;
+} lastRead;
+void noteRead(size_t size)
+{
+    lastRead.start = MonotonicTime::now(), lastRead.size = size;
+    if (jobOfThread)
+        jobOfThread->hasLargeFile = true;
+}
 extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThread->suspended : nullptr; }
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
@@ -1404,8 +1415,11 @@ static bool awaitsTurnToRead()
     auto now = MonotonicTime::now(), since = now - 500_ms;
     // Any number of the others may be suspended.
     auto latest = pool().running | std::views::reverse | std::views::take(pool().threads);
+    auto isRecent = [&](auto& job) { return job.startedAt > since; };
+    // One that has not soon come to a large file takes a thread, but no memory.
+    auto takesMemory = [&](auto& job) { return job.startedAt > (job.hasLargeFile ? since : now - 5_ms); };
     return lastRead.start.load() > since && isRead(pool().waiting.front())
-        && std::ranges::count_if(latest, [&](auto& job) { return job.startedAt > since; }) >= most
+        && (std::ranges::count_if(latest, takesMemory) >= most || std::ranges::count_if(latest, isRecent) >= Bun__StaticTier__threadCount())
         && !(mostlyWaits(now) && pool().memoryLeft != SIZE_MAX && fitting > 2 * Pool::maxThreads);
 }
 // Whether the caller should take the next job, perhaps after it has stood by. Or else it may sleep.

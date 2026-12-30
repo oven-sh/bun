@@ -133,6 +133,8 @@ function ReadableState(options, stream, isDuplex) {
   }
 }
 ReadableState.prototype = {};
+// See jsFunctionToClass().
+if (USES_THREADS) Object.$defineProperty(ReadableState, "prototype", { __proto__: null, configurable: false });
 ObjectDefineProperties(ReadableState.prototype, {
   objectMode: makeBitMapDescriptor(kObjectMode),
   ended: makeBitMapDescriptor(kEnded),

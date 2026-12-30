@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 440774e5f157f2cd62e32db08ae657dca5d88d0793083cb257cc8f50bd748add.
+// Written against that file with the SHA-256 e813429d936a4a53916d991cfc65ca15fbd91c720b1080b317dfe48e2ce4d917.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -71,7 +71,7 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
 
 // The class stands below fs.ReadStream, and internal/fs/streams loads node:stream. So it is put there when it is first read.
 function setUpReadStream() {
-  $toClass(ReadStream, "ReadStream", require("internal/fs/streams").ReadStream);
+  $toClass(ReadStream, "ReadStream", require("internal/fs/streams").ReadStream, true);
   Object.defineProperty(ReadStream, "prototype", prototypeOfReadStream);
   return ReadStream;
 }

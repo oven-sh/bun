@@ -129,6 +129,8 @@ function EventEmitter(opts) {
 }
 Object.defineProperty(EventEmitter, "name", { value: "EventEmitter", configurable: true });
 const EventEmitterPrototype = (EventEmitter.prototype = {} as EventEmitter);
+// See jsFunctionToClass().
+if (USES_THREADS) Object.$defineProperty(EventEmitter, "prototype", { __proto__: null, configurable: false });
 
 EventEmitterPrototype.setMaxListeners = function setMaxListeners(n) {
   validateNumber(n, "setMaxListeners", 0);

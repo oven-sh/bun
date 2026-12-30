@@ -68,7 +68,7 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
 
 // The class stands below fs.ReadStream, and internal/fs/streams loads node:stream. So it is put there when it is first read.
 function setUpReadStream() {
-  $toClass(ReadStream, "ReadStream", require("internal/fs/streams").ReadStream);
+  $toClass(ReadStream, "ReadStream", require("internal/fs/streams").ReadStream, true);
   Object.defineProperty(ReadStream, "prototype", prototypeOfReadStream);
   return ReadStream;
 }

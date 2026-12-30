@@ -80,6 +80,8 @@ function makeBitMapDescriptor(bit) {
   };
 }
 WritableState.prototype = {};
+// See jsFunctionToClass().
+if (USES_THREADS) Object.$defineProperty(WritableState, "prototype", { __proto__: null, configurable: false });
 ObjectDefineProperties(WritableState.prototype, {
   // Object stream flag to indicate whether or not this stream
   // contains buffers or objects.

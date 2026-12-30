@@ -21,6 +21,7 @@ describe.concurrent.skipIf(!hasTier)("the attic", () => {
     ["uses.mjs", [], []],
     ["addresses.mjs", [], ["tables"]],
     ["queues.mjs", ["3000"], ["5000"]],
+    ["calls.mjs", ["1", "2"], ["2", "1", "50000"]],
     ["graph.mjs", ["1", "1000"], ["2", "600", "engine"], ["3", "1000"]],
   ] as const)
     for (const [flags, env] of [

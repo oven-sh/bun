@@ -16,8 +16,9 @@
 // The natively streamed bodies further down (HTMLRewriter, proxied fetch) pin
 // the same contract for the non-ReadableStream path, which also dropped the
 // producer's error without reporting it.
-import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN } from "harness";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "serve-stream-body-error-fixture.ts");
@@ -483,3 +484,321 @@ test.skipIf(!isASAN)(
   },
   30_000,
 );
+
+// https://github.com/oven-sh/bun/issues/51243
+// `onBodyError` is the application's channel for a body that fails after the
+// status line is committed. With it set, Bun calls it and prints nothing. What
+// the client sees does not change: `error()` still does not run and the
+// connection is still closed without the terminating chunk.
+describe("onBodyError", () => {
+  // [variant, what the callback receives]
+  const committedFailures = [
+    // Already errored when Bun.serve starts to render the body.
+    ["controller-error", "boom"],
+    // Rejects the promise of the stream pump.
+    ["mid-stream-reject", "boom"],
+    ["async-iterable-mid-stream", "boom"],
+    // handle_reject: the direct stream's pull() threw inside the render.
+    ["direct-pull-throw", "boom"],
+    // end_chunk: no JS ReadableStream pumps these.
+    ["rewriter-mid-stream-throw", "boom"],
+    ["proxied-fetch-mid-stream", "ECONNRESET"],
+    ["proxied-fetch-after-status", "ECONNRESET"],
+  ] as const;
+
+  for (const flags of [[], ["development"]]) {
+    const mode = flags.length ? "development" : "production";
+    test.concurrent.each(flags.length ? [committedFailures[1], committedFailures[5]] : committedFailures)(
+      `%s in ${mode} mode: the callback receives the error, nothing is printed, the wire is unchanged`,
+      async (variant, received) => {
+        const [withCallback, without] = await Promise.all([
+          runFixture(variant, ...flags, "on-body-error"),
+          runFixture(variant, ...flags),
+        ]);
+        const { bodyErrors, ...result } = JSON.parse(withCallback.stdout);
+        expect({ bodyErrors, stderr: withCallback.stderr, exitCode: withCallback.exitCode }).toEqual({
+          bodyErrors: [{ error: received, thisIsServer: true }],
+          stderr: "",
+          exitCode: 0,
+        });
+        expect(result).toEqual(JSON.parse(without.stdout));
+        expect(result).toMatchObject({
+          cleanChunkedTerminator: false,
+          errorCb: 0,
+          unhandled: 0,
+          secondStatusLine: "HTTP/1.1 200 OK",
+        });
+        // Without the callback the same failure is still printed.
+        expect(without.stderr).toContain(received);
+      },
+    );
+  }
+
+  // The bake dev server still appends its error page to the body. The printer
+  // is what lists the exceptions for that page, so this arm prints as well.
+  test.concurrent.each([
+    ["rewriter-mid-stream-throw", "e\r\n<b>chunk-a</b>\r\n"],
+    ["mid-stream-reject", "7\r\nchunk-a\r\n"],
+  ])("%s under a dev server: the callback runs and the error page is appended", async (variant, firstChunk) => {
+    const { stdout, stderr, exitCode } = await runFixture(variant, "development", "dev-server", "on-body-error");
+    const { body, ...result } = JSON.parse(stdout);
+    expect({ result, exitCode }).toEqual({
+      result: {
+        statusLine: "HTTP/1.1 200 OK",
+        cleanChunkedTerminator: true,
+        errorCb: 0,
+        unhandled: 0,
+        secondStatusLine: "HTTP/1.1 200 OK",
+        bodyErrors: [{ error: "boom", thisIsServer: true }],
+      },
+      exitCode: 0,
+    });
+    expect(body).toStartWith(firstChunk);
+    expect(body).toContain("Stream error during server-side rendering");
+    expect(body).toContain("boom");
+    expect(stderr.match(/^error: boom$/gm)).toEqual(["error: boom"]);
+  });
+
+  // A callback that fails must not lose the body error, and must not take the
+  // server down. Its own error is reported like one that error() throws: it
+  // is printed, it is not an unhandledRejection, and the exit code is 1 once
+  // the process ends. The body error is printed after it. The callback fails
+  // synchronously, with a promise that is already rejected, or with one that
+  // rejects after the callback returned.
+  test.concurrent.each(["throw", "reject", "reject-later"])(
+    "a callback that fails (%s) is reported with the body error and the server keeps serving",
+    async failure => {
+      const { stdout, stderr, exitCode } = await runFixture("mid-stream-reject", `on-body-error=${failure}`);
+      expect({ result: JSON.parse(stdout), reports: stderr.match(/^error: .*$/gm), exitCode }).toEqual({
+        result: {
+          statusLine: "HTTP/1.1 200 OK",
+          cleanChunkedTerminator: false,
+          body: "7\r\nchunk-a\r\n",
+          errorCb: 0,
+          unhandled: 0,
+          secondStatusLine: "HTTP/1.1 200 OK",
+          bodyErrors: [{ error: "boom", thisIsServer: true }],
+        },
+        reports: ["error: hook failed", "error: boom"],
+        exitCode: 1,
+      });
+    },
+  );
+
+  // So an assertion inside the callback counts in a test run, as one inside
+  // error() does.
+  test.concurrent("a failed expect() in the callback fails the test that is running", async () => {
+    using dir = tempDir("on-body-error-in-test", {
+      "hook.test.ts": `
+        import { expect, test } from "bun:test";
+        test("a body fails", async () => {
+          using server = Bun.serve({
+            port: 0,
+            fetch: () => new Response(new ReadableStream({ pull() { throw new Error("boom"); } })),
+            onBodyError(error) {
+              expect(error.message).toBe("not boom");
+            },
+          });
+          await fetch(server.url).then(res => res.text(), () => {});
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "hook.test.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain('Expected: "not boom"');
+    expect(stderr).toContain("1 fail");
+    expect(exitCode).toBe(1);
+  });
+
+  // Under a dev server the error page has already printed the body error when
+  // the callback rejects.
+  test.concurrent("a callback that rejects later under a dev server does not print the body error twice", async () => {
+    const { stdout, stderr, exitCode } = await runFixture(
+      "mid-stream-reject",
+      "development",
+      "dev-server",
+      "on-body-error=reject-later",
+    );
+    const { unhandled, bodyErrors } = JSON.parse(stdout);
+    expect({ unhandled, bodyErrors, reports: stderr.match(/^error: .*$/gm), exitCode }).toEqual({
+      unhandled: 0,
+      bodyErrors: [{ error: "boom", thisIsServer: true }],
+      reports: ["error: boom", "error: hook failed"],
+      exitCode: 1,
+    });
+  });
+
+  // A body that fails with `undefined` has nothing to report: the connection
+  // is closed the same way, with no print and no call.
+  test.concurrent.each([[[]], [["on-body-error"]]])(
+    "a body that fails with undefined is not reported (%j)",
+    async flags => {
+      const { stdout, stderr, exitCode } = await runFixture("mid-stream-error-undefined", ...flags);
+      expect({ result: JSON.parse(stdout), stderr, exitCode }).toEqual({
+        result: {
+          statusLine: "HTTP/1.1 200 OK",
+          cleanChunkedTerminator: false,
+          body: "7\r\nchunk-a\r\n",
+          errorCb: 0,
+          unhandled: 0,
+          secondStatusLine: "HTTP/1.1 200 OK",
+          ...(flags.length ? { bodyErrors: [] } : {}),
+        },
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.concurrent("a client abort is not a body error", async () => {
+    const { stdout, stderr, exitCode } = await runFixture("cancel-throw", "on-body-error");
+    const { bodyErrors, errorCb, unhandled } = JSON.parse(stdout);
+    expect({ bodyErrors, errorCb, unhandled, stderr, exitCode }).toEqual({
+      bodyErrors: [],
+      errorCb: 0,
+      unhandled: 0,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  const failingBody = () =>
+    new Response(
+      new ReadableStream({
+        pull() {
+          throw new Error("boom");
+        },
+      }),
+    );
+  const failedRequest = (server: Bun.Server<undefined>) =>
+    fetch(server.url).then(
+      res => res.text(),
+      () => {},
+    );
+
+  test("must be a function", () => {
+    expect(() => Bun.serve({ port: 0, fetch: failingBody, onBodyError: "log" as never })).toThrow(
+      "Expected onBodyError to be a function",
+    );
+  });
+
+  test("reload() installs or replaces the callback, and keeps it when the new options have none", async () => {
+    const calls: string[] = [];
+    using server = Bun.serve({ port: 0, fetch: failingBody });
+    server.reload({ fetch: failingBody, onBodyError: error => calls.push(`first: ${error.message}`) });
+    // The server object is the only root of the callback.
+    Bun.gc(true);
+    await failedRequest(server);
+    server.reload({ fetch: failingBody });
+    await failedRequest(server);
+    server.reload({ fetch: failingBody, onBodyError: error => calls.push(`second: ${error.message}`) });
+    await failedRequest(server);
+    expect(calls).toEqual(["first: boom", "first: boom", "second: boom"]);
+  });
+
+  // One more instantiation of the request context for each: TLS, and the
+  // multiplexed transports, where a failed body resets its stream and the
+  // connection goes on.
+  test.each([
+    ["HTTP/1.1 over TLS", {}, {}],
+    ["HTTP/2", { http2: true }, { protocol: "http2" }],
+    ["HTTP/3", { http3: true }, { protocol: "http3" }],
+  ])("is called over %s", async (_, serverOptions, fetchOptions) => {
+    const received: string[] = [];
+    let failedBodies = 0;
+    using server = Bun.serve({
+      port: 0,
+      tls,
+      ...serverOptions,
+      fetch(request) {
+        if (new URL(request.url).pathname === "/ok") return new Response("ok");
+        failedBodies++;
+        return new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue("chunk-a");
+              await null;
+              throw new Error("boom");
+            },
+          }),
+        );
+      },
+      onBodyError: error => received.push(error.message),
+    });
+    const request = (path: string) =>
+      fetch(`https://localhost:${server.port}${path}`, {
+        ...fetchOptions,
+        tls: { rejectUnauthorized: false },
+      } as RequestInit).then(res => res.text());
+    const failed = await request("/").then(
+      () => "complete",
+      () => "cut",
+    );
+    // Once for each body: the HTTP/3 client sends its request again after a reset.
+    expect({ received, failed }).toEqual({ received: Array(failedBodies).fill("boom"), failed: "cut" });
+    expect(failedBodies).toBeGreaterThan(0);
+    expect(await request("/ok")).toBe("ok");
+  });
+
+  // The callback is a pending promise when it returns here, and fulfills.
+  test("runs in the async context that called Bun.serve()", async () => {
+    const storage = new AsyncLocalStorage<string>();
+    const stores: (string | undefined)[] = [];
+    using server = storage.run("serve", () =>
+      Bun.serve({
+        port: 0,
+        fetch: failingBody,
+        async onBodyError() {
+          stores.push(storage.getStore());
+          await null;
+          stores.push(storage.getStore());
+        },
+      }),
+    );
+    await failedRequest(server);
+    expect(stores).toEqual(["serve", "serve"]);
+  });
+
+  // The callback runs before the failed response is closed, so it can pull
+  // the request and the server out from under that close.
+  test.each([
+    // Fails inside the render of the Response.
+    ["throws in pull()", failingBody],
+    // Fails from the promise reaction of the stream pump.
+    [
+      "rejects a pending pull()",
+      () =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue("chunk-a");
+              await null;
+              throw new Error("boom");
+            },
+          }),
+        ),
+    ],
+  ])("can stop the server from a body that %s", async (_, fetch) => {
+    const received: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch,
+      onBodyError(error) {
+        this.stop(true);
+        received.push(error.message);
+      },
+    });
+    try {
+      await failedRequest(server);
+      expect(received).toEqual(["boom"]);
+    } finally {
+      server.stop(true);
+    }
+  });
+});

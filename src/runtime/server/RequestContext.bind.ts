@@ -24,3 +24,15 @@ export const [onResolve, onReject, onResolveStream, onRejectStream] = reactions(
 export const [onResolveTLS, onRejectTLS, onResolveStreamTLS, onRejectStreamTLS] = reactions(false, true);
 export const [onResolveMux, onRejectMux, onResolveStreamMux, onRejectStreamMux] = reactions(true, false);
 export const [onResolveMuxTLS, onRejectMuxTLS, onResolveStreamMuxTLS, onRejectStreamMuxTLS] = reactions(true, true);
+
+/** The reactions to a promise that `onBodyError` returned while it was pending. The context is the body error that the hook took. */
+function hookReaction(name: string, rustName: string) {
+  return b.fn({
+    export: `Bun__HTTPRequestContext__${name}`,
+    args: { value: b.any, context: b.any },
+    capability: "js",
+    rustPath: `crate::server::request_context::${rustName}`,
+  });
+}
+export const onBodyErrorHookFulfilled = hookReaction("onBodyErrorHookFulfilled", "on_body_error_hook_fulfilled");
+export const onBodyErrorHookRejected = hookReaction("onBodyErrorHookRejected", "on_body_error_hook_rejected");

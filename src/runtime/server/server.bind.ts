@@ -32,6 +32,7 @@ function server(name: string) {
       "routeList",
       "onRequest",
       "onError",
+      "onBodyError",
       "onNodeHTTPRequest",
       "onClientError",
       "socketHandlers",

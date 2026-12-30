@@ -1017,7 +1017,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
     // all trigger a GC in that window, so gcProtect each handler for its
     // duration. `Protected`'s `Drop` unprotects on every exit path (including
     // a thrown `listen()` and the hot-reload early return).
-    let _handler_pins: [bun_jsc::js_value::Protected; 10] =
+    let _handler_pins: [bun_jsc::js_value::Protected; 11] =
         crate::server::protect_handler_shadows(&config);
 
     let vm = global_object.bun_vm();
@@ -1098,6 +1098,15 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                     global_object,
                     <$ServerType>::js_gc_on_error_set,
                 );
+                // Unset on almost every server: skip the slot write, as for `websocket`.
+                if !config.on_body_error.is_empty() {
+                    crate::server::wrap_handler_slot(
+                        &mut config.on_body_error,
+                        obj,
+                        global_object,
+                        <$ServerType>::js_gc_on_body_error_set,
+                    );
+                }
                 crate::server::wrap_handler_slot(
                     &mut config.on_node_http_request,
                     obj,

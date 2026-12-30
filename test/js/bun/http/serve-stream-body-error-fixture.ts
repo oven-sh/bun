@@ -9,7 +9,12 @@
 //            "dev-server" to also give it an HTML route, which makes the
 //            development server run a bake dev server (the requests below
 //            still go to fetch());
-//            "no-error-handler" to run the server without an error() callback
+//            "no-error-handler" to run the server without an error() callback;
+//            "on-body-error" to give the server an onBodyError() callback, which
+//            adds `bodyErrors` (what it was called with) to the output;
+//            "on-body-error=throw", "=reject" or "=reject-later" to also make
+//            that callback fail: synchronously, with an already rejected
+//            promise, or with a promise that rejects after it returned
 //
 // Prints a single JSON object on stdout. Exits 0, except that a run without
 // error() reports the failure as unhandled, which makes Bun exit 1.
@@ -21,6 +26,8 @@ const flags = process.argv.slice(3);
 const development = flags.includes("development");
 const devServer = flags.includes("dev-server");
 const withErrorHandler = !flags.includes("no-error-handler");
+const onBodyErrorFlag = flags.find(flag => flag.startsWith("on-body-error"));
+const onBodyErrorFailure = onBodyErrorFlag?.split("=")[1];
 
 // Set by the mid-stream variants so they only error once their chunk has
 // provably reached the client socket, i.e. after the 200 response is committed
@@ -49,7 +56,7 @@ let statusLineReceivedResolve: (() => void) | undefined;
 // the test observes any resulting rejection before declaring success.
 const cancelRan = Promise.withResolvers<void>();
 
-const sources: Record<string, () => ReadableStream> = {
+const sources: Record<string, () => ReadableStream | AsyncIterable<string>> = {
   // Already errored by the time Bun.serve starts rendering the body.
   "pull-throw": () =>
     new ReadableStream({
@@ -111,6 +118,34 @@ const sources: Record<string, () => ReadableStream> = {
         throw new Error("boom");
       },
     }),
+  // Same, with a reason nothing can report.
+  "mid-stream-error-undefined": () =>
+    new ReadableStream({
+      async pull(c) {
+        const reached = chunkReachedClient();
+        c.enqueue("chunk-a");
+        await reached;
+        c.error(undefined);
+      },
+    }),
+  // Same, for a body that is not a ReadableStream when the handler returns it.
+  "async-iterable-mid-stream": async function* () {
+    const reached = chunkReachedClient();
+    yield "chunk-a";
+    await reached;
+    throw new Error("boom");
+  },
+  // A direct stream whose pull() throws synchronously, after its write
+  // committed the status line.
+  "direct-pull-throw": () =>
+    new ReadableStream({
+      type: "direct",
+      pull(c: ReadableStreamDirectController) {
+        c.write("chunk-a");
+        c.flush();
+        throw new Error("boom");
+      },
+    } as UnderlyingSource),
   // The client aborts the download mid-stream, which makes Bun cancel the body
   // stream; the source's cancel() then throws. That rejection belongs to a
   // promise Bun created internally and must not surface as unhandledRejection.
@@ -313,9 +348,26 @@ process.on("unhandledRejection", () => {
 });
 
 let errorCb = 0;
+const bodyErrors: { error: string; thisIsServer: boolean }[] = [];
 await using server = Bun.serve({
   port: 0,
   development,
+  onBodyError: onBodyErrorFlag
+    ? function (this: unknown, error: Error & { code?: string }) {
+        bodyErrors.push({ error: error.code ?? error.message, thisIsServer: this === server });
+        switch (onBodyErrorFailure) {
+          case "throw":
+            throw new Error("hook failed");
+          case "reject":
+            return Promise.reject(new Error("hook failed"));
+          case "reject-later":
+            return (async () => {
+              await null;
+              throw new Error("hook failed");
+            })();
+        }
+      }
+    : undefined,
   ...(devServer ? { routes: { "/dev-server-page": devServerPage } } : {}),
   // The body names the error that reached error(), so the wire pins both the
   // channel and the error's identity.
@@ -381,5 +433,6 @@ console.log(
     errorCb,
     unhandled,
     secondStatusLine: secondWire.split("\r\n")[0],
+    ...(onBodyErrorFlag ? { bodyErrors } : {}),
   }),
 );

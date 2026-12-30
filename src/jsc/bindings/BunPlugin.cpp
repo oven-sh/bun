@@ -15,6 +15,7 @@
 #include <JavaScriptCore/FunctionCodeBlock.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSCallee.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSMap.h>
@@ -4930,21 +4931,27 @@ extern "C" BunString Bun__afterEachRegistrationModule(Zig::GlobalObject* globalO
     const auto& plugins = globalObject->onLoadPlugins;
     String module;
     JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) {
-        // Find the module body that ran the registration, even through a helper function.
         auto* code = visitor->codeBlock();
         if (!code)
             return WTF::IterationStatus::Continue;
         const URL& url = code->source().provider()->sourceOrigin().url();
         if (!url.protocolIsFile())
             return WTF::IterationStatus::Continue;
-        String path = url.fileSystemPath();
-        bool evaluating = code->codeType() == JSC::ModuleCode || Bun::isRunningAsCommonJS(globalObject, loader, JSC::Identifier::fromString(vm, path));
-        if (scope.exception())
-            return WTF::IterationStatus::Done;
-        if (!evaluating)
-            return WTF::IterationStatus::Continue;
-        if (plugins.testFileOfModule.get(path) == plugins.testFile)
-            module = WTF::move(path);
+        String key;
+        if (code->codeType() == JSC::ModuleCode) {
+            auto* callee = uncheckedDowncast<JSC::JSCallee>(visitor->callFrame()->jsCallee());
+            auto* environment = uncheckedDowncast<JSC::JSModuleEnvironment>(callee->scope());
+            key = environment->moduleRecord()->moduleKey().string();
+        } else {
+            key = url.fileSystemPath();
+            bool evaluating = Bun::isRunningAsCommonJS(globalObject, loader, JSC::Identifier::fromString(vm, key));
+            if (scope.exception())
+                return WTF::IterationStatus::Done;
+            if (!evaluating)
+                return WTF::IterationStatus::Continue;
+        }
+        if (plugins.testFileOfModule.get(key) == plugins.testFile)
+            module = WTF::move(key);
         return WTF::IterationStatus::Done;
     });
     RETURN_IF_EXCEPTION(scope, BunString {});
@@ -4958,8 +4965,6 @@ extern "C" void Bun__evictTestHookModules(Zig::GlobalObject* globalObject, const
     Vector<String> modules;
     for (size_t i = 0; i < count; ++i)
         modules.append(paths[i].toWTFString());
-    // The runner rebuilds each file's hook list on a rerun. Evict its hook registrars
-    // and their importers so the next evaluation can register the hooks again.
     RELEASE_AND_RETURN(scope, evictModulesAndTheirImporters(globalObject, WTF::move(modules)));
 }
 

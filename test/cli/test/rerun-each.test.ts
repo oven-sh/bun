@@ -98,6 +98,48 @@ test.concurrent("--rerun-each runs afterEach registered by an imported module", 
   });
 });
 
+test.concurrent("--rerun-each reloads the queried module that registers afterEach", async () => {
+  using dir = tempDir("test-rerun-each-queried-after-each", {
+    "cleanup.ts": `
+      import { afterEach } from "bun:test";
+      const keyed = import.meta.url.includes("?tag=one");
+      console.log("evaluated", keyed ? "keyed" : "plain");
+      if (keyed) afterEach(() => console.log("keyed cleanup"));
+      export const value = {};
+    `,
+    "counter.test.ts": `
+      import { expect, test } from "bun:test";
+      import { value as plain } from "./cleanup.ts";
+      import { value as keyed } from "./cleanup.ts?tag=one";
+      const state = globalThis as typeof globalThis & { plain?: object };
+
+      test("plain cache identity stays stable", () => {
+        expect(plain).not.toBe(keyed);
+        state.plain ??= plain;
+        expect(plain).toBe(state.plain);
+      });
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "counter.test.ts", "--rerun-each=3"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.match(/^(evaluated plain|keyed cleanup)$/gm)).toEqual([
+    "evaluated plain",
+    "keyed cleanup",
+    "keyed cleanup",
+    "keyed cleanup",
+  ]);
+  expect(stderr).toMatch(/3 pass/);
+  expect(exitCode).toBe(0);
+});
+
 test("--rerun-each should report correct file count", async () => {
   using dir = tempDir("test-rerun-each-file-count", {
     "test1.test.ts": `

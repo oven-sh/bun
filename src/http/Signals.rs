@@ -42,6 +42,15 @@ impl BodyReceiveMode {
     }
 }
 
+/// With threads: whether script is handling an update, during which the HTTP thread goes on.
+#[repr(u8)]
+enum Delivery {
+    Idle,
+    Running,
+    /// Running, and its end has to resume the transport.
+    Awaited,
+}
+
 impl<'a> Signals<'a> {
     #[inline]
     pub(crate) fn get(self, field: Field) -> bool {
@@ -108,6 +117,17 @@ impl<'a> Signals<'a> {
             .is_ok()
         })
     }
+
+    /// Whether a delivery is running. If so, its end resumes the transport.
+    pub(crate) fn hold_for_delivery(self) -> bool {
+        let Self::WithBackpressure(store) = self else {
+            return false;
+        };
+        let hold = |it| (it != Delivery::Idle as u8).then_some(Delivery::Awaited as u8);
+        (store.delivery)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, hold)
+            .is_ok()
+    }
 }
 
 pub struct Store {
@@ -117,6 +137,7 @@ pub struct Store {
     /// The program has the response and isn't reading its body. Whoever changes it schedules a resume.
     pub body_unread: AtomicBool,
     pub(crate) body_receive_mode: AtomicU8,
+    delivery: AtomicU8,
 }
 
 impl Default for Store {
@@ -127,6 +148,7 @@ impl Default for Store {
             cert_errors: AtomicBool::new(false),
             body_unread: AtomicBool::new(false),
             body_receive_mode: AtomicU8::new(BodyReceiveMode::Flowing as u8),
+            delivery: AtomicU8::new(Delivery::Idle as u8),
         }
     }
 }
@@ -201,6 +223,17 @@ impl Store {
         self.body_receive_mode
             .swap(BodyReceiveMode::BufferAll as u8, Ordering::AcqRel)
             == BodyReceiveMode::Paused as u8
+    }
+
+    #[inline]
+    pub fn begin_delivery(&self) {
+        (self.delivery).store(Delivery::Running as u8, Ordering::SeqCst);
+    }
+
+    /// Returns whether the caller has to schedule the transport's resume.
+    #[inline]
+    pub fn end_delivery(&self) -> bool {
+        self.delivery.swap(Delivery::Idle as u8, Ordering::SeqCst) == Delivery::Awaited as u8
     }
 
     /// Terminal.

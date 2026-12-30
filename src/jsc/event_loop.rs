@@ -1306,11 +1306,13 @@ impl EventLoop {
             self.auto_tick_active();
         } else {
             vm.gc_controller.process_gc_timer();
+            let has_yielded = crate::js_threads::enabled() && self.promote_yield_tasks();
+            let sec = if has_yielded { 0 } else { 1 };
             // `tick()` below can start work (e.g. a --hot reload) whose only wake
             // source is a cross-thread `wakeup()`; bound the park, same as the GC
             // timerfd used to.
             loop_.tick_with_timeout(
-                Some(&bun_core::Timespec { sec: 1, nsec: 0 }),
+                Some(&bun_core::Timespec { sec, nsec: 0 }),
                 uws::NOW_NS_UNKNOWN,
             );
             vm.on_after_event_loop();

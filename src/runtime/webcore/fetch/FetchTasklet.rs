@@ -1,4 +1,5 @@
 use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::Ordering;
 
 use bun_boringssl as boringssl;
@@ -124,8 +125,10 @@ struct HttpThreadState {
 struct Progress {
     result: HTTPClientResult<'static>,
     metadata: Option<HTTPResponseMetadata>,
-    /// `None` while the ref is queued.
+    /// `None` while the ref is queued, or a `TakenProgress` has it.
     js_ref: Option<JsThreadRef>,
+    /// With threads: a result has found no `js_ref` to post since the last `TakenProgress` was made.
+    owes_update: bool,
     /// buffer used to stream response to JS
     scheduled_response_buffer: MutableString,
     /// Body bytes received that the garbage collector hasn't been told about.
@@ -141,6 +144,55 @@ impl Progress {
             (true, false) => StreamResult::OwnedAndDone(core::mem::take(list)),
             (false, true) => StreamResult::Temporary(list),
             (false, false) => StreamResult::TemporaryAndDone(list),
+        }
+    }
+}
+
+/// With threads, replaces the lock's guard: script can wait for a Thread that needs the HTTP thread.
+struct TakenProgress<'a> {
+    /// Has `js_ref`, so no other update starts until this is dropped.
+    taken: Progress,
+    shared: &'a Guarded<Progress>,
+}
+
+impl Deref for TakenProgress<'_> {
+    type Target = Progress;
+    fn deref(&self) -> &Progress {
+        &self.taken
+    }
+}
+
+impl DerefMut for TakenProgress<'_> {
+    fn deref_mut(&mut self) -> &mut Progress {
+        &mut self.taken
+    }
+}
+
+impl Drop for TakenProgress<'_> {
+    fn drop(&mut self) {
+        let taken = &mut self.taken;
+        let mut shared = self.shared.lock();
+        if taken.metadata.is_some() {
+            shared.metadata = taken.metadata.take();
+        }
+        if shared.result.certificate_info.is_none() {
+            shared.result.certificate_info = taken.result.certificate_info.take();
+        }
+        shared.unreported_body_bytes += taken.unreported_body_bytes;
+        let older = &mut taken.scheduled_response_buffer.list;
+        let newer = &mut shared.scheduled_response_buffer.list;
+        if !older.is_empty() || newer.capacity() == 0 {
+            older.append(newer);
+            core::mem::swap(older, newer);
+        }
+        if !shared.owes_update {
+            shared.js_ref = taken.js_ref.take();
+        }
+        drop(shared);
+        if let Some(update) = taken.js_ref.take() {
+            // A fast peer always has more, so timers and I/O go first.
+            let update = Task::new::<FetchTasklet>(update);
+            (VirtualMachine::get().event_loop()).enqueue_task_after_yield(update);
         }
     }
 }
@@ -572,6 +624,7 @@ impl FetchTasklet {
         result
     }
 
+    /// `is_buffering` has to be false whenever this takes a chunk before the last.
     fn deliver_body(&self, progress: &mut Progress) -> (ScheduledBuffer, JsResult<()>) {
         use ScheduledBuffer::{Keep, Reset};
         let success = progress.result.is_success();
@@ -764,6 +817,7 @@ impl FetchTasklet {
         let _context = vm.enter_context(this.context);
         // Rebound so that the ref is dropped before `_context`.
         let this = this;
+        let is_buffering = jsc::js_threads::enabled().then(|| this.is_buffering());
         let mut progress = this.progress.lock();
         let deferred_failure = if let Some(fail) = this.deferred_failure.take() {
             // Not deferred again: a buffered body keeps its bytes until the last update.
@@ -782,7 +836,12 @@ impl FetchTasklet {
             progress.js_ref = next_update.take();
         }
         let mut failed = None;
-        let result = this.update_progress(vm, progress, is_done, &mut failed);
+        let result = match is_buffering {
+            None => this.update_progress(vm, progress, is_done, &mut failed),
+            Some(is_buffering) => {
+                this.update_progress_unlocked(vm, progress, is_done, is_buffering, &mut failed)
+            }
+        };
         if let Some(update) = next_update {
             // This run delivered the bytes, and the HTTP thread is done. The next one fails the body.
             this.deferred_failure.set(deferred_failure);
@@ -862,11 +921,77 @@ impl FetchTasklet {
         err
     }
 
+    /// Whether body bytes stay in `scheduled_response_buffer` until the last update.
+    fn is_buffering(&self) -> bool {
+        if self.waiting.get() != Some(Waiting::Body) {
+            return true;
+        }
+        !self.response_stream.is_held()
+            && (self.native_response.get().as_deref()).is_some_and(|response| {
+                (response.get_body_readable_stream()).is_none_or(|it| it.source().bytes().is_none())
+                    && matches!(response.get_body_value(), BodyValue::Locked(_))
+            })
+    }
+
+    #[inline(never)]
+    fn update_progress_unlocked(
+        self: &RefPtr<Self>,
+        vm: &VirtualMachine,
+        mut lock: GuardedLock<'_, Progress, Mutex>,
+        is_done: bool,
+        is_buffering: bool,
+        failed: &mut Option<Progress>,
+    ) -> JsResult<()> {
+        self.signal_store.begin_delivery();
+        let shared = &mut *lock;
+        shared.owes_update = false;
+        // The HTTP thread may have reserved room for the rest behind them.
+        let leaves_bytes = is_buffering && !is_done;
+        let mut taken = Progress {
+            result: HTTPClientResult {
+                body_owned: Vec::new(),
+                metadata: None,
+                certificate_info: shared.result.certificate_info.take(),
+                dns_hostname: shared.result.dns_hostname.take(),
+                proxy_connect_response: shared.result.proxy_connect_response.take(),
+                ..shared.result
+            },
+            metadata: shared.metadata.take(),
+            js_ref: shared.js_ref.take(),
+            unreported_body_bytes: core::mem::take(&mut shared.unreported_body_bytes),
+            ..Default::default()
+        };
+        if !leaves_bytes {
+            taken.scheduled_response_buffer =
+                core::mem::take(&mut shared.scheduled_response_buffer);
+        }
+        drop(lock);
+
+        // `deliver_progress` skips this when it gets no bytes.
+        let mut unread_bytes = 0;
+        if leaves_bytes
+            && vm.script_allowed()
+            && let Some(response) = self.native_response.get().as_deref()
+        {
+            response.set_size_hint(taken.size_hint());
+            unread_bytes = self.take_unread_bytes(&mut taken);
+        }
+        let shared = &self.progress;
+        let result = self.update_progress(vm, TakenProgress { taken, shared }, is_done, failed);
+        if self.signal_store.end_delivery() {
+            self.schedule_receive_resume();
+        }
+        if unread_bytes > 0 {
+            vm.jsc_vm().report_extra_memory(unread_bytes);
+        }
+        result
+    }
+
     /// If a traced request failed, moves the final `Progress` into `failed`.
     fn update_progress(
         self: &RefPtr<Self>,
         vm: &VirtualMachine,
-        mut lock: GuardedLock<'_, Progress, Mutex>,
+        mut lock: impl DerefMut<Target = Progress>,
         is_done: bool,
         failed: &mut Option<Progress>,
     ) -> JsResult<()> {
@@ -2638,6 +2763,9 @@ impl http::RequestOwner for HttpThreadState {
         }
 
         let Some(js_ref) = progress.js_ref.take() else {
+            if jsc::js_threads::enabled() {
+                progress.owes_update = true;
+            }
             return;
         };
         let update = Task::new::<FetchTasklet>(js_ref);

@@ -100,6 +100,50 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     }),
   )("%s", expectResult);
 
+  // In each of these callbacks, a thread joins another that calls fetch().
+  const whole = { "more chunks": "whole", "the last chunk": "whole", "a flood": "whole" };
+  const streamed = { ...whole, "a chunk for each call, one in each turn of the event loop": "whole" };
+  describe.each(
+    Object.entries({
+      "the first pull": { ...whole, "a reset": "ECONNRESET", "an abort": "AbortError", "a redirect": "control" },
+      "the first pull after checkServerIdentity": { "the last chunk": "whole" },
+      "a microtask of the first pull": { ...whole, "a chunk and a reset": "ECONNRESET", "an abort": "AbortError" },
+      "a handler of the body": { ...streamed, "a chunk and a reset": "0,1,ECONNRESET", "an abort": "0,AbortError" },
+      "a handler of an S3 download": { ...streamed, "a reset": "0,ConnectionClosed" },
+      "checkServerIdentity": {
+        "the last chunk": "UnexpectedData",
+        "a reset": "ECONNRESET",
+        "a reset and a refusal": "RangeError",
+        "a reset in a getter of the result": "ERR_INVALID_RETURN_VALUE",
+        "an abort": "AbortError",
+      },
+    }),
+  )("other requests go on during %s", (place, outcomes) => {
+    test.each(Object.entries(outcomes))("with %s", (event, outcome) =>
+      expectResult(`${event} during ${place}`, [outcome, outcome]),
+    );
+
+    test("with the last chunk, on one native thread", async () => {
+      const options = { env: { ...env, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
+      const outcome = outcomes["the last chunk"];
+      expect(await run(`the last chunk during ${place}`, options)).toEqual(success([outcome, outcome]));
+    });
+
+    test("until the thread is terminated", async () => {
+      const options = { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT: "1" } };
+      expect(await run(`the thread is terminated during ${place}`, options)).toEqual(success("exiting"));
+    });
+  });
+
+  test.each(["an", "a half-closed"])("a flood waits for a handler of %s upgraded connection", kind =>
+    expectResult(`a flood during a handler of ${kind} upgraded connection`, ["whole", "whole"]),
+  );
+
+  test("a body that is not read yet counts towards the next collection", async () => {
+    const options = { env: { ...env, ...withoutLeakCheck, BUN_JSC_useGC: "0" } };
+    expect(await run("unread body", options)).toEqual(success([true, "<p id=0><p id=1><p id=2><p id=3>"]));
+  });
+
   const envWithoutMode = { ...env, NODE_ENV: undefined, BUN_ENV: undefined };
 
   test("a thread's server is in production by default", async () => {
@@ -117,6 +161,35 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       // On Windows, --hot warns about a file outside the working directory.
       const options = { cmd, cwd: import.meta.dir, env: { ...envWithoutMode, ...variables } };
       expect(await run("development mode", options)).toEqual(success([it, it]));
+    });
+
+    test.each(["the body", "an S3 download"])("between the lines of the REPL, the chunks of %s go on", async what => {
+      using home = tempDir("threads-io-repl", {});
+      const scenario = "download() for the REPL";
+      const lines = [
+        `process.argv[2] = "${scenario}"; await import(${JSON.stringify(fixture)}); 0`,
+        `download("a handler of ${what}")`,
+        ...Array(5).fill("0"),
+        `console.log("got", ids.join()); process.exit(0)`,
+      ];
+      const options = {
+        cmd: [bunExe(), "--useJSThreads", "repl"],
+        env: { ...env, ...withoutLeakCheck, HOME: String(home), USERPROFILE: String(home) },
+        stdin: Buffer.from(lines.join("\n") + "\n"),
+      };
+      const { stdout, ...rest } = await run(scenario, options);
+      expect({ ids: stdout.match(/got ([\d,]+)/)?.[1], ...rest }).toEqual({ ids: "0,1,2", stderr: "", exitCode: 0 });
+    });
+
+    test("under --hot downloads go on after an uncaught error", async () => {
+      const scenario = "downloads after an uncaught error";
+      const options = {
+        cmd: [bunExe(), "--hot", ...command.slice(1), scenario],
+        cwd: import.meta.dir,
+        env: { ...env, ...withoutLeakCheck },
+      };
+      const stderr = expect.stringContaining("uncaught");
+      expect(await run(scenario, options)).toEqual({ stdout: "whole\nwhole\n", stderr, exitCode: 0 });
     });
   }
 

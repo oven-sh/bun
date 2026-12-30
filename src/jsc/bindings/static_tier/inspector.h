@@ -606,6 +606,7 @@ public:
     for (auto& entry : BRIDGE.long_strings) need(!entry.string || cell_with((V)entry.string), "the bridge remembers a free cell", (V)entry.string);
     for (auto& key : BRIDGE.long_keys) need(!key.string || cell_with((V)key.string), "the bridge remembers a free key", (V)key.string);
     for (auto& text : BRIDGE.crossed_texts.values()) need(!text.string || cell_with((V)text.string), "the bridge remembers a free text", (V)text.string);
+    if (auto* all = BRIDGE.received_texts) for (auto& set : all->sets) for (auto& entry : set) need(!entry.text || cell_with((V)R_P(entry.text)), "the bridge remembers a free text", (V)R_P(entry.text));
     for (auto& item : BRIDGE.outgoing) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
     for (auto& item : BRIDGE.incoming.span().subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size()))) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
   }

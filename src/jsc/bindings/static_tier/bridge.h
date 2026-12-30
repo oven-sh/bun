@@ -186,10 +186,10 @@ struct Bridge {
     JSC::Weak<JSC::JSString> latest {};
     inline B is_used_by_engine(void) const;
   } long_strings[4];
-  // The texts with pages of their own that have lately gone to the engine, by a hash of their samples. An entry keeps nothing alive, and is only a hint.
-  struct SentTexts {
+  // The texts that have lately crossed with pages of their own, by a hash of their samples. An entry keeps nothing alive, and is only a hint.
+  template<typename Text> struct LongTexts {
     struct Entry {
-      JSC::Weak<JSC::JSString> text {};
+      Text text {};
       u32 hash { 0 };
       // Many may have the same samples. After a look in vain, so many go without one.
       u32 pause { 0 };
@@ -205,8 +205,11 @@ struct Bridge {
       return { *std::ranges::min_element(set, {}, &Entry::last_use) = { .hash = hash, .last_use = ++uses }, true };
     }
   };
-  // See "earlier_text".
-  SentTexts* sent_texts { nullptr };
+  // See "received_text" and "earlier_text".
+  LongTexts<R>* received_texts { nullptr };
+  LongTexts<JSC::Weak<JSC::JSString>>* sent_texts { nullptr };
+  // A bit for each set of the first that may have a string.
+  u64 received_sets { 0 };
   // The last few long atoms that have crossed. An entry keeps neither side's string. See "known_key".
   struct LongKey {
     P string { nullptr };
@@ -761,7 +764,7 @@ inline B Bridge::LongString::is_used_by_engine(void) const {
 // So this returns the text that it still has for this flat string, or null. Then "place" may be set, for the cell that gets a new one.
 static String earlier_text(P s, B is_shared, JSC::Weak<JSC::JSString>*& place) {
   if (!may_be_common(LEN(s), IS_WIDE(s))) return {};
-  if (!BRIDGE.sent_texts) BRIDGE.sent_texts = new Bridge::SentTexts;
+  if (!BRIDGE.sent_texts) BRIDGE.sent_texts = new Bridge::LongTexts<JSC::Weak<JSC::JSString>>;
   u64 bytes = (u64)LEN(s) << IS_WIDE(s);
   auto [entry, is_new] = BRIDGE.sent_texts->find_or_add(is_shared ? mix((u64)DATA(s) * 0x85ebca6b + bytes) : hash_of_samples(DATA(s), bytes));
   // Most cross once, and a weak handle takes time.
@@ -1494,11 +1497,23 @@ static P known_key(const String& text) {
   }
   return nullptr;
 }
+// Shorter texts take the places of the recent ones, and end the looks for them. Each copy of one with pages of its own costs too much for that.
+static P received_text(StringView text, P copy) {
+  if (!may_be_common(text.length(), !text.is8Bit())) return copy;
+  if (!BRIDGE.received_texts) SetForScope(waiting_frame, 0), BRIDGE.received_texts = new Bridge::LongTexts<R>;
+  auto& all = *BRIDGE.received_texts;
+  u32 hash = hash_of_samples((P)text.rawCharacters(), text.sizeInBytes());
+  auto& entry = all.find_or_add(hash).first;
+  P s = R_P(entry.text);
+  if (!entry.has_paused() && s && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit() && !is_rope(s) && entry.check(!memcmp(DATA(s), text.rawCharacters(), text.sizeInBytes()))) return s;
+  s = copy ?: str_of(text);
+  return entry.text = P_R(s), BRIDGE.received_sets |= 1ull << hash % std::size(all.sets), s;
+}
 // The same text may cross any number of times, and be kept each time. See "shared_text" in json_tokens.h.
 // It is either a whole string of the engine, or a copy that has just been made of some pieces.
 static P shared_long_text(StringView text, StringImpl* whole, P copy) {
   NO_ROOT u64 misses;
-  if (!is_worth_a_look(misses)) return copy;
+  if (!is_worth_a_look(misses)) return received_text(text, copy);
   u32 hash = hash_of_samples((P)text.rawCharacters(), text.sizeInBytes());
   // Two that take turns must not evict each other.
   auto pair = [&] { return std::span(recent_texts + (hash % std::size(recent_texts) & -2), 2); };
@@ -1511,7 +1526,7 @@ static P shared_long_text(StringView text, StringImpl* whole, P copy) {
   // Many have the same samples.
   if (!s && pair()[0].hash == hash && pair()[1].hash == hash && text.length() <= HUGE_TEXT) hash = whole ? whole->hash() : text.hash(), s = find();
   if (s) return misses = 0, s;
-  s = copy ?: str_of(text);
+  s = received_text(text, copy) ?: str_of(text);
   return pair()[1] = pair()[0], pair()[0] = { P_R(s), hash }, has_recent_texts = true, s;
 }
 // The collections of a small heap are too short to look at the recent texts.

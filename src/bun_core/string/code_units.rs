@@ -426,7 +426,10 @@ impl<'a> EncodedSlice<'a> {
     pub fn is_latin1(self) -> bool {
         match self.code_units() {
             CodeUnits::U8(_) => true,
-            CodeUnits::U16(units) => units.iter().fold(0, |all, unit| all | unit) < 0x100,
+            // In chunks, so that a long text is not read to its end once it is known not to be.
+            CodeUnits::U16(units) => {
+                (units.chunks(256)).all(|it| it.iter().fold(0, |all, unit| all | unit) < 0x100)
+            }
         }
     }
 

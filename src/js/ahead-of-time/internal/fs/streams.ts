@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c41f9c8d49aac72fb166c6c0cd630fe7e930c1a019d835ba3e782071fedefed0.
+// Written against that file with the SHA-256 cd34288c5c65c9afb2821baf427f26065020a9381ae4a01944fbb504578847bf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -697,12 +697,6 @@ function unwrittenChunks(chunks: Buffer[], bytesWritten: number, size: number): 
   return rest.length > 1 && size <= kMaxJoinedSize ? [Buffer.concat(rest) as Buffer] : rest;
 }
 
-function noProgressError(info: string): Error {
-  const { SystemError } = require("internal/system_error");
-  // Node passes a string as the context here, so the message reads "undefined returned undefined".
-  return new SystemError("ERR_SYSTEM_ERROR", "A system error occurred", info as any);
-}
-
 function writeAll(
   this: $Node.WriteStream,
   data: Buffer,
@@ -736,7 +730,8 @@ function writeAll(
 
       // Try writing non-zero number of bytes up to 5 times.
       if (retries > 5) {
-        cb(noProgressError("write failed"));
+        // cb($ERR_SYSTEM_ERROR('write failed'));
+        cb(new Error("write failed"));
       } else if (size) {
         retryWrite(this, retries, cb, () => writeAll.$call(this, buffer!.slice(bytesWritten), size, pos, cb, retries));
       } else {
@@ -773,7 +768,8 @@ function writevAll(
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {
-      cb(noProgressError("writev failed"));
+      // cb($ERR_SYSTEM_ERROR('writev failed'));
+      cb(new Error("writev failed"));
     } else if (size) {
       const rest = unwrittenChunks(chunks, bytesWritten!, size);
       retryWrite(this, retries, cb, () => writevAll.$call(this, rest, size, pos, cb, retries));

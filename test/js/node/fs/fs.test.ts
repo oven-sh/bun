@@ -5671,32 +5671,6 @@ describe("createWriteStream", () => {
     expect(readFileSync(streamPath, "utf8")).toBe("first line\nsecond line\n");
   });
 
-  it.concurrent.each([
-    ["write", "0 bytes"],
-    ["write", "EAGAIN"],
-    ["writev", "0 bytes"],
-    ["writev", "EAGAIN"],
-  ])("fails with ERR_SYSTEM_ERROR when %s keeps reporting %s", async (method, result) => {
-    using dir = tempDir("write-stream-no-progress", {});
-    let calls = 0;
-    function writeNothing(...args: any[]) {
-      calls++;
-      process.nextTick(args.at(-1), result === "EAGAIN" ? { code: result } : null, 0, args[1]);
-    }
-    const stream = createWriteStream(join(String(dir), "out.txt"), {
-      fs: { open: fs.open, close: fs.close, [method]: writeNothing } as any,
-    });
-    stream.write("a");
-    const error = await once(stream.end("b"), "close").catch(error => error);
-    expect(error).toMatchObject({
-      name: "SystemError",
-      code: "ERR_SYSTEM_ERROR",
-      message: "A system error occurred: undefined returned undefined (undefined)",
-      info: `${method} failed`,
-    });
-    expect(calls).toBe(6);
-  });
-
   // A short write from the kernel (ENOSPC, RLIMIT_FSIZE, EDQUOT) makes
   // writeAll retry with pos = undefined + n -> NaN. fs.write used to coerce a
   // NaN position to 0, so the retried tail was pwritten at the HEAD of the

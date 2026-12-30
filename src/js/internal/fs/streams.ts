@@ -576,12 +576,6 @@ function unwrittenChunks(chunks: Buffer[], bytesWritten: number, size: number): 
   return rest.length > 1 && size <= kMaxJoinedSize ? [Buffer.concat(rest)] : rest;
 }
 
-function noProgressError(info: string): Error {
-  const { SystemError } = require("internal/system_error");
-  // Node passes a string as the context here, so the message reads "undefined returned undefined".
-  return new SystemError("ERR_SYSTEM_ERROR", "A system error occurred", info as any);
-}
-
 function writeAll(data, size, pos, cb, retries = 0) {
   this[kFs].write(this.fd, data, 0, size, pos, (er, bytesWritten, buffer) => {
     // No data currently available and operation should be retried later.
@@ -602,7 +596,8 @@ function writeAll(data, size, pos, cb, retries = 0) {
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {
-      cb(noProgressError("write failed"));
+      // cb($ERR_SYSTEM_ERROR('write failed'));
+      cb(new Error("write failed"));
     } else if (size) {
       retryWrite(this, retries, cb, () => writeAll.$call(this, buffer.slice(bytesWritten), size, pos, cb, retries));
     } else {
@@ -631,7 +626,8 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {
-      cb(noProgressError("writev failed"));
+      // cb($ERR_SYSTEM_ERROR('writev failed'));
+      cb(new Error("writev failed"));
     } else if (size) {
       const rest = unwrittenChunks(chunks, bytesWritten, size);
       retryWrite(this, retries, cb, () => writevAll.$call(this, rest, size, pos, cb, retries));

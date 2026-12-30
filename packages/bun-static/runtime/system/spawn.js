@@ -216,7 +216,7 @@ class Output {
     if (!state) return;
     if (isLast) this.#state = state.onRelease = undefined;
     if (this.#backlog.size) for (const chunk of this.#backlog.take(this.#joins)) state.enqueue(chunk);
-    if (isLast) this.#error ? state.fail(this.#error) : state.close();
+    if (isLast) this.#error ? state.fail(this.#error) : (state.close(), state.onComplete?.());
   }
   #start(state) {
     [this.#isStarted, state.limit] = [true, QUEUE_LIMIT];

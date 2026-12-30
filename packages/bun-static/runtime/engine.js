@@ -3825,6 +3825,8 @@ function bridge(roots, units, open) {
       },
       /** Returns whether it is a Blob of a file on a disk. */
       amend: (o, ...list) => binding.amend(o, list) === true,
+      /** Its clones do not wait for each other to be cancelled. "amend" does that too. */
+      markAsBody: stream => binding.markAsBody(stream),
       pin: pinBuffer,
       /** For an object that only the library has. */
       newReadable(highWaterMark, size, run, isOpen, type, autoAllocateChunkSize) {

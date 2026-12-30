@@ -1,4 +1,5 @@
 // How much of its output a child can write while the stream waits: all of it until that is started, and a little after that.
+import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 
 const COUNT = 800_000;
@@ -82,6 +83,32 @@ const cases = {
   cancelledRequest: () =>
     finished(body => new Request(new Request("http://localhost/", { method: "POST", body })).body.cancel()),
   cancelledCloneOfEngine: () => finished(inEngine("new Response(stream).clone().body.cancel()")),
+  async leftBranch() {
+    const child = start("read line; exec dd if=/dev/zero bs=100000 count=1", { stdin: "pipe" });
+    const [first, second] = child.stdout.tee();
+    await child.stdin.end();
+    // All of it is in the pipe before the first read.
+    while (!readFileSync(`/proc/${child.pid}/stat`, "utf8").includes(") Z")) Bun.sleepSync(1);
+    for await (const _ of first) break;
+    print(await second.bytes());
+  },
+  async leftLazyBranch() {
+    const { stdout, exited } = start("echo line", { lazy: true });
+    await exited;
+    const [first, second] = stdout.tee();
+    const reader = first.getReader();
+    reader.read();
+    // Bun reads the pipe without a turn of the loop.
+    for (let n = 0; n < 20; n++) await n;
+    print(await reader.cancel(), await second.text());
+  },
+  async leftLazyCloneOfEngine() {
+    const { stdout, exited } = start("echo line", { lazy: true });
+    await exited;
+    const branches = inEngine("new Response(stream).clone().body.tee()")(stdout);
+    for (let n = 0; n < 20; n++) await n;
+    print(...(await Promise.all(branches.map(it => it.cancel()))));
+  },
   typeOfBody: () => finished(async stream => (await new Response(stream).blob()).type),
 
   reader: () => waits(stream => stream.getReader(), rest),

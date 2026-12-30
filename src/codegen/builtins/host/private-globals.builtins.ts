@@ -250,7 +250,8 @@ export default b.declarations(
       throws: true,
       uses: {
         object: [b.definedBy(b.keyFrom("key"), "descriptor"), ...b.ownPropertyTraps],
-        descriptor: b.inspected,
+        // The analysis of sharing does not follow its value into the object.
+        descriptor: [b.everything],
         hash: b.inspected,
       },
       writes: ["MemberGuards"],

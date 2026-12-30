@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 642d0ec514a1b85c3af66e76cb4f7bba64634a27647ed1fd4ccea5667a9cd3d3.
+// Written against that file with the SHA-256 fa41232515cc7aef01b9a9897acea2f1c41df6551a6e8023d416dcc7453effa4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -4849,7 +4849,15 @@ const netExports: NetModule = {
     return lazyBlockList();
   },
   set BlockList(value) {
-    Object.defineProperty(netExports, "BlockList", { value, writable: true, enumerable: true, configurable: true });
+    if (USES_THREADS)
+      $defineIfStillLazy(
+        netExports,
+        "BlockList",
+        { value, writable: true, enumerable: true, configurable: true },
+        true,
+      );
+    else
+      Object.defineProperty(netExports, "BlockList", { value, writable: true, enumerable: true, configurable: true });
   },
   get SocketAddress() {
     return (SocketAddress ??= $bindgen(
@@ -4858,7 +4866,20 @@ const netExports: NetModule = {
     ) as unknown as $Node.SocketAddressConstructor);
   },
   set SocketAddress(value) {
-    Object.defineProperty(netExports, "SocketAddress", { value, writable: true, enumerable: true, configurable: true });
+    if (USES_THREADS)
+      $defineIfStillLazy(
+        netExports,
+        "SocketAddress",
+        { value, writable: true, enumerable: true, configurable: true },
+        true,
+      );
+    else
+      Object.defineProperty(netExports, "SocketAddress", {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
   },
   // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/net.js#L2456
   Stream: Socket as unknown as $Node.SocketConstructor,

@@ -1263,7 +1263,7 @@ function globSync(pattern: string | string[], options): string[] {
 // an assignment, replaces the accessor with a data property. Once user code has sealed or frozen `exports` the accessor
 // is not configurable: Reflect.defineProperty returns false instead of throwing and the accessor stays in place.
 function materializeStream<T>(name: string, value: T): T {
-  if (USES_THREADS) $defineIfStillLazy(exports, name, { value, writable: true, configurable: true }, null);
+  if (USES_THREADS) $defineIfStillLazy(exports, name, { value, writable: true, configurable: true }, false);
   else Reflect.defineProperty(exports, name, { value, writable: true, configurable: true });
   return value;
 }

@@ -677,7 +677,7 @@ function linkServerClass() {
 
 // Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
 function materializeServerExport(value) {
-  if (USES_THREADS) $defineIfStillLazy(https, "Server", { value, writable: true, configurable: true }, null);
+  if (USES_THREADS) $defineIfStillLazy(https, "Server", { value, writable: true, configurable: true }, false);
   else ReflectDefineProperty(https, "Server", { value, writable: true, configurable: true });
   return value;
 }

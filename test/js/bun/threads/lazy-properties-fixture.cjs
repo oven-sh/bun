@@ -114,6 +114,14 @@ function checkDefinitionOutlastsStore(exports, key) {
   same([key, countRaces(make, assign, define, it => it[key] !== "theirs", STEPS * 4)], [key, 0]);
 }
 
+const exportsThatStayLazy = () => [
+  [require("node:util"), ["format", "formatWithOptions", "inspect", "stripVTControlCharacters"]],
+  [require("node:net"), ["BlockList", "SocketAddress"]],
+  [require("node:readline"), ["promises"]],
+  [require("node:assert"), ["AssertionError", "CallTracker"]],
+  [require("node:assert/strict"), ["AssertionError", "CallTracker"]],
+];
+
 function makeMessage() {
   const message = new (require("node:http").IncomingMessage)();
   message._addHeaderLines(["a", "1", "b", "2"], 4);
@@ -170,6 +178,45 @@ const cases = {
   "fs.ReadStream is defined while it is assigned": () => checkDefinitionOutlastsStore(fs, "ReadStream"),
 
   "https.Server is defined while it is assigned": () => checkDefinitionOutlastsStore(require("node:https"), "Server"),
+
+  "the exports of util, net, readline and assert are defined while they are assigned"() {
+    for (const [exports, keys] of exportsThatStayLazy()) {
+      // Its setters still race there: see src/js/node/util.ts.
+      if (Bun.isStandaloneExecutable && exports === require("node:util")) continue;
+      for (const key of keys) checkDefinitionOutlastsStore(exports, key);
+    }
+  },
+
+  "the setters of util, net, readline and assert throw once they are not configurable"() {
+    for (const [exports, keys] of exportsThatStayLazy()) {
+      for (const key of keys) {
+        defineProperty(exports, key, { configurable: false });
+        require("node:assert").throws(() => Reflect.set(exports, key, 1), TypeError);
+      }
+    }
+  },
+
+  "a setter that comes after a definition acts as an assignment"() {
+    const net = require("node:net"),
+      { throws } = require("node:assert");
+    const { set } = getOwnPropertyDescriptor(net, "BlockList");
+    const attributes = { writable: true, enumerable: false, configurable: false };
+    defineProperty(net, "BlockList", { value: 1, ...attributes });
+    set.call(net, 2);
+    same(getOwnPropertyDescriptor(net, "BlockList"), { value: 2, ...attributes });
+    defineProperty(net, "BlockList", { writable: false });
+    throws(() => set.call(net, 3), TypeError);
+  },
+
+  "the setters of assert take any receiver"() {
+    const assert = require("node:assert");
+    for (const key of ["AssertionError", "CallTracker"]) {
+      assert.throws(() => Reflect.set(assert, key, 1, "primitive"), TypeError);
+      const target = {};
+      Reflect.set(assert, key, 1, new Proxy(target, {}));
+      same(target[key], 1);
+    }
+  },
 
   "zlib.ZipFile is defined at its first read": () =>
     checkValueOutlastsFirstRead(require("node:zlib"), "ZipFile", changes["a definition"]),

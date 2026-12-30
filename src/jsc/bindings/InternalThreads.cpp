@@ -81,14 +81,19 @@ static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject*
     JSValue current = object->getDirect(vm, name, attributes);
     // A value can have come since the lookup of the accessor, and before its hash.
     bool isValue = current && !current.isGetterSetter();
-    if (hash.isNull() ? isValue && attributes & PropertyAttribute::ReadOnly : isValue || hashOfProperty(current) != hash.asNumber())
+    if (hash.isNumber() && (isValue || hashOfProperty(current) != hash.asNumber()))
         return;
+    if (isValue) {
+        PutPropertySlot slot(object, hash.isTrue() && attributes & PropertyAttribute::DontDelete);
+        object->methodTable()->put(object, globalObject, name, descriptor.value(), slot);
+        return;
+    }
 #if ENABLE(AOT)
     // A stop lets go of the lock, so the test has to be inside it.
     if (AOT::replacingAccessorStopsOtherThreads(vm, object, name))
         return vm.group()->runWithOtherThreadsStopped(vm, [&] { replaceAccessor(globalObject, object, name, descriptor, hash); });
 #endif
-    object->methodTable()->defineOwnProperty(object, globalObject, name, descriptor, false);
+    object->methodTable()->defineOwnProperty(object, globalObject, name, descriptor, hash.isTrue());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDefineIfStillLazy, (JSGlobalObject * globalObject, CallFrame* callFrame))

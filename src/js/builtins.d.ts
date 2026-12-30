@@ -82,9 +82,9 @@ declare function $unlockForLibrary(object: unknown): void;
 declare function $hashOfProperty(object: object, key: string): number;
 /**
  * `Reflect.defineProperty()`, unless the property is a value or has another hash by now. The test and the definition are one step.
- * A setter passes `null`, and replaces anything but a read-only value.
+ * A setter replaces any accessor, and assigns to a value. In place of the hash it passes whether to throw if a non-configurable property refuses.
  */
-declare function $defineIfStillLazy(object: object, key: string, descriptor: object, hash: number | null): void;
+declare function $defineIfStillLazy(object: object, key: string, descriptor: object, hash: number | boolean): void;
 
 /**
  * True only if looking up `name` on `object` finds nothing, on the object or on its prototype chain.

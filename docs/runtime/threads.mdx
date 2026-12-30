@@ -1028,8 +1028,8 @@ Threads share the dates of an `fs.Stats`. If you call a date getter of `Stats.pr
 
 Most other properties that are made at the first read also give every thread the same object and keep what another thread assigns. If that object is a stream, it belongs to the thread that reads first. These first uses can race, so make them before you share the object:
 
-- The first read of an export such as `fs.ReadStream` keeps a value that another thread assigns or defines. It can undo a deletion or a new accessor that comes just as the read begins. In a compiled program it can undo the value too, if an object inherits from the module.
-- The first assignment to a built-in accessor that turns into a value, such as `fs.ReadStream` or `util.inspect`, can overwrite another thread's `Object.defineProperty()`. So can one to `stats.mtime` or `require.cache` through a `Proxy`, if a function lies between the target and the accessor in the prototype chain.
+- The first read of an export such as `fs.ReadStream` keeps a value that another thread assigns or defines. It can undo a deletion or a new accessor that comes just as the read begins.
+- The first assignment to a built-in accessor that turns into a value, such as `fs.ReadStream` or `util.inspect`, can overwrite another thread's `Object.defineProperty()`. So can one to `stats.mtime` or `require.cache` through a `Proxy`, if a function lies between the target and the accessor in the prototype chain. A read-only value is safe from a direct assignment to an export of `node:assert`, `node:fs`, `node:https`, `node:net` or `node:readline`, and of `node:util` unless the program is compiled.
 - The first read of the following can undo or miss another thread's change, or give a different or incomplete value:
   - the headers, trailers and `signal` of an HTTP message, and `socket` of an HTTP/2 request or response and `originSet`. If you wrap or restrict `rawHeaders`, or use a `Proxy`, a read that throws a `ConcurrentAccessError` can leave the headers empty.
   - `stdin`, `stdout`, `stderr` and `stdio` of a child process, also of one that has started

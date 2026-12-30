@@ -14,7 +14,7 @@ use crate::generated_bindgen::server_body::{
 use crate::node::types::PathLikeExt as _;
 use crate::socket::listener::Connections;
 use crate::webcore::BlobExt;
-use crate::webcore::body::Value as BodyValue;
+use crate::webcore::body::{ExtractedType, HeadersCopy, Value as BodyValue};
 use crate::webcore::fetch as Fetch;
 use crate::webcore::fetch::request_init::HeadersInit;
 use crate::webcore::response::HeadersRef;
@@ -1603,7 +1603,7 @@ impl<const SSL: bool> NewServer<SSL> {
             .to_js());
         }
 
-        let mut headers: Option<HeadersRef> = None;
+        let mut headers = HeadersCopy::default();
         let mut method = OwnedMethod::from(Method::GET);
 
         let input = input.to_js();
@@ -1660,12 +1660,21 @@ impl<const SSL: bool> NewServer<SSL> {
                 }
 
                 if let Some(headers_) = init.fast_get(global, jsc::BuiltinName::Headers)? {
-                    headers = HeadersInit::copy_from_js(global, headers_)?;
+                    headers.list = HeadersInit::copy_from_js(global, headers_)?;
                 }
 
                 if let Some(body__) = init.fast_get(global, jsc::BuiltinName::Body)? {
                     match Blob::get::<true, false>(global, body__) {
-                        Ok(new_blob) => body = BodyValue::Blob(new_blob),
+                        Ok(new_blob) => {
+                            // As `Request::construct_into`: an empty body with a method that has none is no body.
+                            if body__.js_type().is_string_like()
+                                && (new_blob.size.get() > 0
+                                    || method.known().is_none_or(|verb| verb.has_request_body()))
+                            {
+                                headers.owed_content_type = ExtractedType::Text;
+                            }
+                            body = BodyValue::Blob(new_blob);
+                        }
                         Err(err) => {
                             return Ok(JSPromise::rejected_promise_with_caught_exception(
                                 global, err,

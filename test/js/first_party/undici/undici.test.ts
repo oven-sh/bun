@@ -248,6 +248,26 @@ describe("undici", () => {
       expect(json.data).toBe("Hello world");
     });
 
+    it("sends a string body without a Content-Type, as undici does", async () => {
+      using server = Bun.serve({
+        port: 0,
+        fetch: async req => Response.json([req.headers.get("content-type"), await req.text()]),
+      });
+      const sent = async (body: unknown) =>
+        (await request(server.url.href, { method: "POST", body: body as string })).body.json();
+      expect({
+        "string": await sent("Hello"),
+        "not ASCII": await sent("héllo"),
+        "empty": await sent(""),
+        "String object": await sent(new String("Hello")),
+      }).toEqual({
+        "string": [null, "Hello"],
+        "not ASCII": [null, "héllo"],
+        "empty": [null, ""],
+        "String object": [null, "Hello"],
+      });
+    });
+
     it("should stream a node:stream Readable body", async () => {
       const firstChunkReceived = Promise.withResolvers<void>();
       await using server = Bun.serve({

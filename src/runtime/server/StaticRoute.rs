@@ -17,7 +17,7 @@ use crate::server::file_route::{status_for_preconditions, write_route_headers};
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult};
 use crate::server::{AnyServer, HTTPStatusText, RangeRequest, write_status};
 use crate::webcore::blob::BodyFacts;
-use crate::webcore::body::Value as BodyValue;
+use crate::webcore::body::{ExtractedType, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type;
 use crate::webcore::{AnyBlob, Blob, FetchHeaders, InternalBlob, Response};
 
@@ -207,9 +207,11 @@ impl StaticRoute {
             // Consuming the body left a plain `Blob` behind, which no longer implies
             // the `text/plain` a string body carried. Record it on the response's own
             // headers so re-registering the same `Response` serves the same type.
-            if was_string {
+            // It replaces the type that the headers were still to take: a route sends `MimeType::TEXT`.
+            let owed = response.take_owed_content_type();
+            if was_string || owed != ExtractedType::None {
                 let text_mime = bun_http_types::MimeType::TEXT;
-                response.get_or_create_headers(global_this)?.put_default(
+                response.headers_or_empty().put_default(
                     HTTPHeaderName::ContentType,
                     &bun_core::StringView::ascii(text_mime.value.as_ref()),
                     global_this,

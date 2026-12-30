@@ -197,6 +197,7 @@ use crate::server::{
     file_response_stream,
 };
 use crate::webcore::blob::BodyFacts;
+use crate::webcore::body::ExtractedType;
 use crate::webcore::sink::ReadableSinkController;
 use crate::webcore::streams::ResponseEnd;
 use crate::webcore::{Blob, body as Body};
@@ -3397,8 +3398,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let blob = self.blob.get();
         let mut needs_content_range = self.flags.needs_content_range();
 
-        let (content_type, needs_content_type) =
-            get_content_type(response.get_init_headers(), blob);
+        let (headers, owed) = response.headers_for_send();
+        let (content_type, needs_content_type) = get_content_type(headers, owed, blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
         if let Some(headers_) = response.swap_init_headers() {
@@ -4195,7 +4196,12 @@ fn is_qdtext(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
 }
 
-fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
+/// `owed`: the `Content-Type` that `headers` are still to take.
+fn get_content_type(
+    headers: Option<&FetchHeaders>,
+    owed: ExtractedType,
+    blob: &AnyBlob,
+) -> (MimeType, bool) {
     let mut needs_content_type = true;
 
     let content_type: MimeType = 'brk: {
@@ -4210,7 +4216,10 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
             }
         }
 
-        if !blob.content_type().is_empty() {
+        // Script that reads the headers finds this type in them, whatever the body is.
+        if owed == ExtractedType::Text {
+            bun_http_types::MimeType::TEXT
+        } else if !blob.content_type().is_empty() {
             MimeType::init(blob.content_type())
         } else if let Some(content) = bun_http_types::MimeType::sniff(blob.slice()) {
             content

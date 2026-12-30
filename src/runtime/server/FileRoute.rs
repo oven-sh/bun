@@ -22,7 +22,7 @@ use crate::server::{
     write_status,
 };
 use crate::webcore::blob::store::Data as StoreData;
-use crate::webcore::body::Value as BodyValue;
+use crate::webcore::body::{ExtractedType, Value as BodyValue};
 use crate::webcore::{Blob, FetchHeaders, Response};
 
 #[derive(bun_ptr::CellRefCounted)]
@@ -49,12 +49,15 @@ pub(crate) struct InitOptions<'a> {
 
 use crate::webcore::headers_ref::blob_content_type;
 
+/// `owed`: the `Content-Type` that `fetch_headers` were still to take. It comes before the type of `blob`.
 fn headers_from(
     global: &JSGlobalObject,
     fetch_headers: Option<&FetchHeaders>,
+    owed: ExtractedType,
     blob: &Blob,
 ) -> JsResult<Headers> {
-    bun_http_jsc::headers_jsc::from_fetch_headers(global, fetch_headers, blob_content_type(blob))
+    let content_type = owed.served_value().or_else(|| blob_content_type(blob));
+    bun_http_jsc::headers_jsc::from_fetch_headers(global, fetch_headers, content_type)
 }
 
 /// The headers of a route's `Response`, and the server's Alt-Svc.
@@ -150,7 +153,7 @@ impl FileRoute {
         blob: Blob,
         opts: &InitOptions<'_>,
     ) -> JsResult<RefPtr<FileRoute>> {
-        let headers = headers_from(global, opts.headers, &blob)?;
+        let headers = headers_from(global, opts.headers, ExtractedType::None, &blob)?;
         Ok(RefPtr::new(FileRoute::new(
             blob,
             headers,
@@ -179,7 +182,8 @@ impl FileRoute {
 
                 let blob = body_value.use_();
                 *body_value = BodyValue::Blob(blob.dupe());
-                let headers = headers_from(global, response.get_init_headers(), &blob)?;
+                let (fetch_headers, owed) = response.headers_for_send();
+                let headers = headers_from(global, fetch_headers, owed, &blob)?;
                 let status_code = response.status_code();
 
                 return Ok(Some(RefPtr::new(FileRoute::new(
@@ -193,7 +197,7 @@ impl FileRoute {
         if let Some(blob) = argument.as_class_ref::<Blob>() {
             if blob.needs_to_read_file() {
                 let b = blob.dupe();
-                let headers = headers_from(global, None, &b)?;
+                let headers = headers_from(global, None, ExtractedType::None, &b)?;
                 return Ok(Some(RefPtr::new(FileRoute::new(b, headers, None, 200))));
             }
         }

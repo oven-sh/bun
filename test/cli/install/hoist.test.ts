@@ -1362,14 +1362,22 @@ describe.concurrent("where a package is placed doesn't depend on the flags of th
   const bunfig = (server: { url: URL }) => `[install]\nregistry = "${server.url}"\nlinker = "hoisted"\n`;
   const thisOs = process.platform;
   const otherOs = thisOs === "darwin" ? "linux" : "darwin";
+  // `skip` is a flag of the install or a line of bunfig.toml.
+  const install = async (dir: string, server: { url: URL }, skip = "") => {
+    const flags = skip.startsWith("--") ? [skip] : [];
+    await write(join(dir, "bunfig.toml"), bunfig(server) + (flags.length ? "" : `${skip}\n`));
+    return run(dir, "install", ...flags);
+  };
 
   // aa and h take `jj` (1.1.0) and `h` at the root. Without them these would go to e's jj@1.0.0 and c's h@1.1.0.
   test.each([
     ["--production", "devDependencies", {}],
     ["--omit=dev", "devDependencies", {}],
+    ["dev = false", "devDependencies", {}],
     ["--omit=optional", "optionalDependencies", {}],
+    ["optional = false", "optionalDependencies", {}],
     [`--os=${otherOs}`, "optionalDependencies", { os: [thisOs] }],
-  ])("%s", async (flag, group, only) => {
+  ])("%s", async (skip, group, only) => {
     using server = await serveGraph({
       jj: { "1.0.0": {}, "1.1.0": {} },
       h: { "1.1.0": { dependencies: { jj: "1.1.0" } }, "2.0.0": only },
@@ -1389,15 +1397,15 @@ describe.concurrent("where a package is placed doesn't depend on the flags of th
     const all = ["aa@1.0.0", "c@1.0.0", "c/h@1.1.0", "e@1.0.0", "e/jj@1.0.0", "h@2.0.0", "jj@1.1.0"];
     const some = ["c@1.0.0", "c/h@1.1.0", "e@1.0.0", "e/jj@1.0.0", "jj@1.1.0"];
 
-    await run(dir, "install");
+    await install(dir, server);
     expect(layout(dir)).toEqual(all);
-    await run(dir, "install", flag);
+    await install(dir, server, skip);
     expect(layout(dir)).toEqual(all);
 
     await rm(join(dir, "node_modules"), { recursive: true, force: true });
-    await run(dir, "install", flag);
+    await install(dir, server, skip);
     expect(layout(dir)).toEqual(some);
-    await run(dir, "install");
+    await install(dir, server);
     expect(layout(dir)).toEqual(all);
   });
 
@@ -1423,6 +1431,41 @@ describe.concurrent("where a package is placed doesn't depend on the flags of th
     expect(layout(dir, "pk/w1", "pk/w2")).toEqual(["pk/w1/d@2.0.0"]);
     await run(dir, "install");
     expect(layout(dir, "pk/w1", "pk/w2")).toEqual(all);
+  });
+
+  // lib's peer is what takes the root for d@2.0.0. Without it, web's d@1.0.0 would go to the root and d@2.0.0 below t,
+  // and lib would load d@1.0.0. Only lib's peer needs p.
+  test.each(["--omit=peer", "peer = false"])("%s", async skip => {
+    using server = await serveGraph({
+      d: { "1.0.0": {}, "2.0.0": {} },
+      p: { "1.0.0": {} },
+      t: { "1.0.0": { dependencies: { d: "^2.0.0" } } },
+    });
+    using tmp = tempDir("hoist-peer", {
+      "bunfig.toml": bunfig(server),
+      "package.json": JSON.stringify({ name: "root", workspaces: ["pk/*"] }),
+      "pk/lib/package.json": JSON.stringify({ name: "lib", peerDependencies: { d: "*", p: "1.0.0" } }),
+      "pk/web/package.json": JSON.stringify({
+        name: "web",
+        dependencies: { d: "1.0.0" },
+        devDependencies: { t: "1.0.0" },
+      }),
+    });
+    const dir = String(tmp);
+    const all = ["d@2.0.0", "p@1.0.0", "t@1.0.0", "pk/web/d@1.0.0"];
+    const some = ["d@2.0.0", "t@1.0.0", "pk/web/d@1.0.0"];
+
+    await install(dir, server);
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(all);
+    await install(dir, server, skip);
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(all);
+
+    await rm(join(dir, "node_modules"), { recursive: true, force: true });
+    await rm(join(dir, "pk", "web", "node_modules"), { recursive: true, force: true });
+    await install(dir, server, skip);
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(some);
+    await install(dir, server);
+    expect(layout(dir, "pk/lib", "pk/web")).toEqual(all);
   });
 
   // b finds its d@2.0.0 in the place that the devDependency took.
@@ -1888,6 +1931,7 @@ describe.concurrent("upgrading a node_modules that Bun <= 1.4.3 installed with s
     { title: "--production, below a package", args: ["--production"], leftOut: { devDependencies: { a: "1.0.0" } } },
     { title: "--omit=dev", args: ["--omit=dev"], leftOut: { devDependencies: { b: "^2.0.0" } } },
     { title: "--omit=optional", args: ["--omit=optional"], leftOut: { optionalDependencies: { a: "1.0.0" } } },
+    { title: "--omit=peer", args: ["--omit=peer"], leftOut: { peerDependencies: { b: "^2.0.0" } } },
     { title: "a package for another os", args: [], leftOut: { optionalDependencies: { "a-os": "1.0.0" } } },
     { title: "a package for another cpu", args: [], leftOut: { optionalDependencies: { "a-cpu": "1.0.0" } } },
     { title: "--filter", args: ["--filter", "svc"], leftOut: { dependencies: { b: "^2.0.0" } }, member: true },

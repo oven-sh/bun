@@ -223,6 +223,10 @@ bun install --omit=dev --omit=peer --omit=optional
 
 A package listed under both `devDependencies` and optional `peerDependencies` is left out by `--omit dev` and `--production`, unless an installed package still depends on it.
 
+In `bunfig.toml`, [`install.dev`](/runtime/bunfig#install-dev), [`install.optional`](/runtime/bunfig#install-optional) and [`install.peer`](/runtime/bunfig#install-peer) set to `false` are the same as `--omit dev`, `--omit optional` and `--omit peer`.
+
+With the hoisted linker, `--omit`, `--production`, `--filter`, `--os` and `--cpu` decide which packages are installed, not where. Each package goes to the place that `bun.lock` has for it. Bun 1.4.3 and earlier hoisted again without the packages that were left out, so the same `bun.lock` could put another version of a package at the top of `node_modules`. If `bun.lock` has two versions of a package and one of them satisfies every range, [`bun dedupe`](/pm/cli/dedupe) removes the other.
+
 ---
 
 ## Dry run

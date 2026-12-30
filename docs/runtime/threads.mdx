@@ -408,6 +408,7 @@ A few operations pause all other threads while they run. That's harmless now and
 | Changing the prototype of `globalThis`                                     | Change it before you start threads.                                                         |
 | Making a global `var` or function read-only, also by freezing `globalThis` | Use `const` instead.                                                                        |
 | Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
+| The first `mock.module()`, or `spyOn()` of a module's exports              | Make the first mock before you start threads.                                               |
 | Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
 
 Only the first read-only variable of a realm pauses, but from then on every assignment to a global `var` of that realm takes a lock. In a `node:vm` context assignments always take that lock, so there is no such pause.
@@ -676,6 +677,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - In a program with a plugin, if a thread retries a failed import of such a cycle and the cycle imports a name that doesn't exist, a later import of one of its modules can crash. Retry on the main thread.
 - Suppose `a.js` defers `b.js`, and `b.js` imports `a.js`. If the top-level code of `a.js` blocks on a thread that uses the deferred namespace while a third thread is evaluating `b.js`, then `b.js` can run before `a.js` has finished. As in a circular import, it can see exports of `a.js` as `undefined` without an error.
 - If you define a getter on a built-in module, each thread that imports that export can call the getter, and the first result is kept. Until the getter returns, a module that it has loaded can throw a `ReferenceError` on other threads, and an ES module that fails this way stays failed. Import the export by name before you start the threads. Don't join a thread that imports the module from inside the getter, which can recurse without end.
+- `require()` can throw `ERR_REQUIRE_ASYNC_MODULE` for a module that imports its caller, if the caller depends on a top-level `await`. With threads on, that module still runs once the caller has ended, even if nothing imports it.
 - In a compiled program that has started a thread, a CommonJS file from disk can get `ERR_REQUIRE_ASYNC_MODULE` when it requires a compiled module that is still being loaded.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once. Once a thread has started, `require()` doesn't reuse the answer that an async callback gave to a pending import, so it throws.
 - On a thread, an imported CommonJS file that deletes itself from `require.cache` runs a second time if a cycle imports it again.
@@ -788,6 +790,8 @@ In such a run, a thread that loads a mocked CommonJS file or ES module package w
 With `--useJSThreads` and `--rerun-each`, the runs of a compiled test file share its imports. If a module loads again, a function left over from an earlier run reads the new module.
 
 Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. Even without a mock, calling `resetModules()` while other threads load modules can hang the run, and with one it can crash. Join those threads first.
+
+The first `mock.module()`, or the first `spyOn()` of a module's exports, pauses the other threads if the JIT has already optimized code that reads a module's `const`. Like a garbage collection, it then waits for a thread that is blocked in a native call that can't be paused.
 
 ### Async module mocks
 

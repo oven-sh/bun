@@ -70,7 +70,9 @@ const program = `
       Bun.gc(true);
       console.error("MEASURE");
       for (let i = 0; i < 5e5; i++) map.set((i * 7919) % 5e4, tree(3));
-      return count(map.get(0));
+      let nodes = 0;
+      map.forEach(node => (nodes += count(node)));
+      console.log(nodes);
     },
     weakChain() {
       const links = new WeakMap();
@@ -82,8 +84,10 @@ const program = `
       return links.has(first);
     },
   };
-  globalThis.result = cases[process.argv[2]]();
+  const work = cases[process.argv[2]];
 `;
+
+type Entry = "main" | "threads";
 
 const oneCore = {
   BUN_JSC_numberOfGCMarkers: "1",
@@ -93,19 +97,24 @@ const oneCore = {
 
 describe.skipIf(isASAN || isDebug || !without("locked environment"))("the collector of a compiled program", () => {
   let dir: ReturnType<typeof tempDir>;
-  const executable = () => join(String(dir), isWindows ? "main.exe" : "main");
+  const executable = (entry: Entry) => join(String(dir), isWindows ? `${entry}.exe` : entry);
 
   beforeAll(async () => {
-    dir = tempDir("aot-collection-pacing", { "main.js": program });
-    const built = await run(
-      [bunExe(), "build", "--compile", "--aot", "main.js", "--outfile", executable()],
-      String(dir),
-    );
-    expect(built).toMatchObject({ exitCode: 0 });
+    dir = tempDir("aot-collection-pacing", {
+      "main.js": `${program} globalThis.result = work();`,
+      "threads.js": `${program} globalThis.result = new Thread(work).join();`,
+    });
+    const build = (entry: Entry, ...flags: string[]) =>
+      run(
+        [bunExe(), "build", "--compile", "--aot", ...flags, `${entry}.js`, "--outfile", executable(entry)],
+        String(dir),
+      );
+    const built = await Promise.all([build("main"), build("threads", "--compile-exec-argv=--useJSThreads")]);
+    expect(built).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
   }, 120_000);
   afterAll(() => dir?.[Symbol.dispose]());
 
-  async function runCase(name: string, options: Record<string, string> = {}) {
+  async function runCase(name: string, options: Record<string, string> = {}, entry: Entry = "main") {
     const env = {
       ...bunEnv,
       BUN_GARBAGE_COLLECTOR_LEVEL: "0",
@@ -114,16 +123,19 @@ describe.skipIf(isASAN || isDebug || !without("locked environment"))("the collec
       BUN_JSC_forceRAMSize: String(2 ** 35),
       ...options,
     };
-    const ran = await run([executable(), name], String(dir), env);
+    const ran = await run([executable(entry), name], String(dir), env);
     expect(ran).toMatchObject({ exitCode: 0 });
     return ran;
   }
 
-  async function collectionsOf(name: string, options: Record<string, string> = {}) {
-    const { stderr } = await runCase(name, { BUN_JSC_logGC: "1", ...options });
+  function collectionsIn(stderr: string) {
     const collections = stderr.split("MEASURE").at(-1)!.split(": START ").slice(1);
     expect(collections).not.toBeEmpty();
     return collections;
+  }
+
+  async function collectionsOf(name: string, options: Record<string, string> = {}) {
+    return collectionsIn((await runCase(name, { BUN_JSC_logGC: "1", ...options })).stderr);
   }
 
   function expectAtMost(what: string, read: number, bound: number, unit: string) {
@@ -152,12 +164,6 @@ describe.skipIf(isASAN || isDebug || !without("locked environment"))("the collec
     expect(collections.filter(log => log.includes("FullCollection"))).not.toBeEmpty();
   });
 
-  test.each(["0", "1"])("finishes marking although a large Map keeps changing (pacer: %s)", async pacer => {
-    const collections = await collectionsOf("largeMap", { ...oneCore, BUN_JSC_useCollectionPacer: pacer });
-    const rounds = collections.map(log => log.split("i#").length - 1);
-    expectAtMost("the longest collection", Math.max(...rounds), 16, "rounds of constraints");
-  });
-
   test("does not pause longer with each link of a chain of WeakMap entries", async () => {
     const collections = await collectionsOf("weakChain", {
       ...oneCore,
@@ -170,14 +176,31 @@ describe.skipIf(isASAN || isDebug || !without("locked environment"))("the collec
     expectAtMost("the longest pause of the quietest collection", Math.min(...longestPauses), 8, "ms");
   });
 
+  async function changeLargeMap(entry: Entry, options: Record<string, string>) {
+    const { stdout, stderr } = await runCase("largeMap", { BUN_JSC_logGC: "1", ...options }, entry);
+    expect(parseInt(stdout)).toBe(5e4 * 15 + (1e6 - 5e4));
+    const collections = collectionsIn(stderr);
+    expect(collections[0]).toContain("END]");
+    return Math.max(...collections.map(log => log.split("i#").length - 1));
+  }
+
+  // Only with threads do pauses grow until marking finishes, which bounds the rounds.
+  test.each(["0", "1"])("finishes marking although a large Map keeps changing (pacer: %s)", async pacer => {
+    const options = { ...oneCore, BUN_JSC_useCollectionPacer: pacer };
+    await changeLargeMap("main", options);
+    expectAtMost("the longest collection", await changeLargeMap("threads", options), 16, "rounds of constraints");
+  });
+
   test("finishes marking although the large Map that a helper visits keeps changing", async () => {
-    const collections = await collectionsOf("largeMap", {
+    const options = {
       BUN_JSC_numberOfGCMarkers: "4",
       BUN_JSC_useStochasticMutatorScheduler: "0",
       BUN_JSC_useCollectionPacer: "0",
-      BUN_JSC_gcMaxHeapSize: String(16 << 20),
-    });
-    const rounds = collections.map(log => log.split("i#").length - 1);
-    expectAtMost("the longest collection", Math.max(...rounds), 12, "rounds of constraints");
+    };
+    await changeLargeMap("main", { ...options, BUN_JSC_gcMaxHeapSize: String(16 << 20) });
+    // With threads, so small a heap takes as many rounds whether or not pauses grow. One run can finish early by chance.
+    for (let i = 0; i < 3; i++) {
+      expectAtMost("the longest collection", await changeLargeMap("threads", options), 12, "rounds of constraints");
+    }
   });
 });

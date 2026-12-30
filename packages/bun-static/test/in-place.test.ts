@@ -1,5 +1,6 @@
 // The shortcuts that answer without a request to the engine, or without a lookup.
 import { expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasTier } from "./tier";
@@ -38,6 +39,70 @@ for (const [name, startsEngine] of Object.entries(STARTS_ENGINE))
     );
     expect(await run([exe], { BUN_STATIC_STRESS: "97" })).toMatchObject({ stdout });
   });
+
+test.concurrent.skipIf(!hasTier).each([
+  [
+    "a hash",
+    // The function itself has it on the fast path and on the slow one.
+    2,
+    `function mix(a, b) {
+      const x = Math.imul(a ^ (a >>> 15), 0x2c1b3c6d) ^ Math.imul(b + 1, 1000000009);
+      return Math.imul(x ^ (x >>> 13), 0x45d9f3b) >>> 2;
+    }
+    globalThis.f = list => {
+      let hash = 0;
+      for (const x of list) hash = mix(hash, x ^ 7);
+      return hash;
+    };
+    globalThis.g = x => mix(x, 1) + mix(x, 2);`,
+  ],
+  [
+    "the callback for a range",
+    1,
+    `globalThis.f = list => {
+      for (const x of list) globalThis.kept = Array.from({ length: x & 7 }, (_, n) => n ^ 1000000009);
+    };`,
+  ],
+])("%s is copied into its loop", async (_, withoutCopy, code) => {
+  using directory = tempDir("bun-static-in-place", { "main.js": `${code} f([process.argv.length]);` });
+  const [entry, exe, kept] = ["main.js", "main", "kept"].map(name => `${directory}/${name}`);
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...PARTS, "--keep", kept]);
+  const parts = readdirSync(kept).filter(name => /^part.*\.ir$/.test(name));
+  const text = parts.map(name => readFileSync(join(kept, name), "utf8")).join();
+  expect(text.match(/\b1000000009\b/g)!.length).toBeGreaterThan(withoutCopy);
+});
+
+test.concurrent.skipIf(!hasTier).each(["hashes", "ranges"])("%s pass the audit", async name => {
+  using directory = tempDir("bun-static-in-place", {});
+  const [entry, exe] = [join(import.meta.dir, `in-place/${name}.js`), `${directory}/main`];
+  const flags = ["--without", "inference,system"];
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags], { BUN_STATIC_AUDIT: "1" });
+});
+
+test.concurrent.skipIf(!hasTier)("clones pass the inspector, also in the upper heap", async () => {
+  using directory = tempDir("bun-static-in-place", {});
+  const [entry, exe] = [join(import.meta.dir, "in-place/graphs.js"), `${directory}/main`];
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...PARTS, "--check"]);
+  const { stdout } = await run([bunExe(), entry]);
+  for (const variables of [{}, { BUN_STATIC_UPPER_HEAP: "always" }, { BUN_STATIC_PRESSURE: "1" }])
+    expect(await run([exe], { BUN_STATIC_INSPECT: "1", ...variables })).toMatchObject({ stdout });
+});
+
+test.concurrent.skipIf(!hasTier)("what is cloned may inherit from a packed object", async () => {
+  using directory = tempDir("bun-static-in-place", {
+    "main.js": `function point(x, y) {
+        "use struct Point { x: int, y: int }";
+        return { x, y };
+      }
+      for (let x = 4 * process.argv.length; x < 2 ** 30; x *= 8) {
+        const heir = Object.assign(Object.create(point(x, 1)), { own: point(x, 2) });
+        console.log(structuredClone([heir, Object.create(heir)]));
+      }`,
+  });
+  const [entry, exe] = ["main.js", "main"].map(name => `${directory}/${name}`);
+  await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, "--sealed"]);
+  expect((await run([exe])).stdout).toBe((await run([bunExe(), entry])).stdout);
+});
 
 test.concurrent.skipIf(!hasTier)("the caches of evaluated code pass the inspector", async () => {
   using directory = tempDir("bun-static-in-place", {});

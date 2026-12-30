@@ -96,6 +96,18 @@ To force a script to always run with Bun, give it a `bun` shebang.
 #!/usr/bin/env bun
 ```
 
+## Minimum release age
+
+`bunx` applies [`minimumReleaseAge`](/runtime/bunfig#install-minimumreleaseage) and [`minimumReleaseAgeExcludes`](/runtime/bunfig#install-minimumreleaseageexcludes) to the packages it installs. It reads them from the global `.bunfig.toml` and from the `bunfig.toml` at the root of the project. Without a project, it reads the `bunfig.toml` of the working directory. A setting in the project's file overrides the same setting in the global file, and the `--minimum-release-age` flag overrides both.
+
+```bash terminal icon="terminal"
+bunx --minimum-release-age 3d my-cli
+```
+
+These two are the only settings that `bunx` takes from the `bunfig.toml` of a project. When the working directory is inside `node_modules`, the project is the one that the `node_modules` directory belongs to.
+
+`bunx` reads the two files when it has to install a package, or to run one that it installed earlier. If one of them, or the `package.json` that marks the project, does not parse, `bunx` exits with an error.
+
 ---
 
 <Bunx />

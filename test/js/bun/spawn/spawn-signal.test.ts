@@ -138,6 +138,22 @@ test("spawnSync AbortSignal works as timeout", async () => {
   expect(end - start).toBeLessThan(100);
 });
 
+// No timer fires while spawnSync waits: it reads the deadline of the signal, or of what aborts the signal.
+test.each([
+  ["one timeout", () => AbortSignal.any([new AbortController().signal, AbortSignal.timeout(10)])],
+  ["the first of two timeouts", () => AbortSignal.any([AbortSignal.timeout(60_000), AbortSignal.timeout(10)])],
+  ["a timeout of another AbortSignal.any()", () => AbortSignal.any([AbortSignal.any([AbortSignal.timeout(10)])])],
+])("spawnSync takes the timeout of an AbortSignal.any() signal: %s", (_, signal) => {
+  const start = performance.now();
+  const { signalCode } = Bun.spawnSync({
+    cmd: [bunExe(), "--eval", "await Bun.sleep(3000)"],
+    env: bunEnv,
+    signal: signal(),
+  });
+  expect(signalCode).toBe("SIGTERM");
+  expect(performance.now() - start).toBeLessThan(2000);
+});
+
 test("spawnSync kills the child immediately when AbortSignal.timeout() has already elapsed", () => {
   const signal = AbortSignal.timeout(1);
   // The timer is due but cannot fire until the next event loop iteration.

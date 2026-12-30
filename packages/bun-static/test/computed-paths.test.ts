@@ -20,3 +20,34 @@ test.skipIf(!hasTier).each(["bundler", "linker"])(
     expect(warnings).toEqual([expect.stringContaining('/billing/package.json" is outside the project')]);
   },
 );
+
+test.skipIf(!hasTier).each(["bundler", "linker"])(
+  "a computed name only matches a dotfile of a package if it spells the dot, without the %s",
+  async without => {
+    const names = {
+      "fine-dirname": "__dirname + name",
+      "fine-dot": '"." + name',
+      "fine-ending": '__dirname + name + ".json"',
+      "fine-slash": '__dirname + "/" + name',
+      "known": '__dirname + (name ? "/.settings.json" : "/package.json")',
+      "relative": '"./." + name + ".json"',
+      "split": '"./" + `.${name}.json`',
+      "template": "`${__dirname}/.${name}.json`",
+    };
+    const files: Record<string, string> = { "main.js": "" };
+    for (const [name, argument] of Object.entries(names)) {
+      files["main.js"] += `console.log(require("${name}")(process.argv[2]));`;
+      files[`node_modules/${name}/package.json`] = "{}";
+      files[`node_modules/${name}/index.js`] = `module.exports = name => require(${argument});`;
+      files[`node_modules/${name}/.settings.json`] = `["hidden in ${name}"]`;
+    }
+    using cwd = tempDir("bun-static-paths", files);
+    const { source, warnings } = await flatten(`${cwd}/main.js`, true, { script: "main.js", without: [without] }, {});
+    expect(source.match(/(?<=hidden in )[\w-]+/g)?.sort()).toEqual(["known", "relative", "split", "template"]);
+    expect(warnings).toEqual(
+      ["relative", "split", "template"].map(name =>
+        expect.stringContaining(`/${name}/.settings.json" is in the executable`),
+      ),
+    );
+  },
+);

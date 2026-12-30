@@ -343,6 +343,7 @@ export class Lessons {
   forwarding = new Map<string, string[]>();
   /** As in `Guesses`. */
   neighbors = new Set<string>();
+  dotfiles = new Set<string>();
   /** The HTML files that the program imports. */
   pages?: Pages;
   constructor(
@@ -477,6 +478,7 @@ class Revealer {
       embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
       listed: this.listed,
       neighbors: this.lessons.neighbors,
+      dotfiles: this.lessons.dotfiles,
       named: (isRequired = false) => this.#named(path, isRequired),
       admitsData: (file, isLikely) => {
         this.hasData = true;
@@ -1140,9 +1142,10 @@ async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOp
     made = await bundle(entry, options.assetNaming, lessons).catch(() => made);
   }
 }
+const modulesIn = (made: ReturnType<typeof load>) => made.inputs ?? Array.from(filesIn(made), name => resolve(name));
 /** AOT also follows NODE_ENV through imports, variables and control flow. This names the files that it leaves out that way. */
 async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, contents }: Lessons) {
-  const modules = made.inputs ?? Array.from(filesIn(made), name => resolve(name));
+  const modules = modulesIn(made);
   const own = [...new Set([...modules, ...made.workers, ...(made.data?.keys() ?? [])])].filter(
     path => path[0] === "/" && !homeOf(path) && !entries.includes(path),
   );
@@ -1166,9 +1169,15 @@ async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, cont
   return made;
 }
 /** The build cannot tell which of these the program is going to read. */
-function withWarningsOfNeighbors(made: ReturnType<typeof load>, { neighbors, assets }: Lessons) {
+function withWarningsOfMatches(made: ReturnType<typeof load>, { neighbors, dotfiles, assets, contents }: Lessons) {
+  const isConfirmed = (path: string) => assets.some(asset => `${path}/`.startsWith(`${asset}/`));
+  for (const path of dotfiles.size ? new Set(modulesIn(made).toSorted()) : [])
+    if (dotfiles.has(path) && !contents?.has(path) && !isConfirmed(path))
+      (made.warnings ??= []).push(
+        `the dotfile "${relative("", path)}" is in the executable since a computed name matches it. Remove it, or confirm it with --asset`,
+      );
   for (const path of [...neighbors].sort())
-    if (made.data?.get(path) && !assets.some(asset => `${path}/`.startsWith(`${asset}/`)))
+    if (made.data?.get(path) && !isConfirmed(path))
       (made.warnings ??= []).push(
         `"${relative("", path)}" is outside the project, but is in the executable since a computed path matches it. Spell out the paths that the program reads, or confirm this one with --asset`,
       );
@@ -1205,7 +1214,7 @@ async function combine(entry: string, options: FlattenOptions) {
     return { ...loaded, warnings: warningsIf(false) };
   }
   const finish = (chosen: ReturnType<typeof load>) =>
-    withWarningsOfMode(withWarningsOfNeighbors(chosen, lessons), lessons);
+    withWarningsOfMode(withWarningsOfMatches(chosen, lessons), lessons);
   if (made && (assignsToEnum(made.source) || lessons.takesNameOfWrapper)) return choose().then(finish);
   // The bundler lets a bad pattern through.
   return choose(made)

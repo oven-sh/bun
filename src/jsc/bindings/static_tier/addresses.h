@@ -147,7 +147,8 @@ struct Urging final : JSC::HeapObserver {
     // Any other has malloc fail first, which makes more way.
     while (step && room < 2 << 20 && gives_spare_piece()) lent++;
     // The threads for a collection keep megabytes, for their stacks and their pages of malloc. A small heap is quickly marked without them.
-    B is_alone = has_few_cells() && room < (has_hardly_any_cells() ? 3 * LEAST_LEFT : LEAST_LEFT / 2);
+    // But a single thread may pile all the values of a linked list on its stack.
+    B is_alone = has_hardly_any_cells() ? room < 3 * LEAST_LEFT : has_few_cells() && room < LEAST_LEFT / 2 && (step || room + spare_room() > most_for_marking_engine());
     if (is_alone || (STRESSING && stress.seed && stress.below(2))) halts = true, without_helpers.emplace();
   }
   // By now it has set how much may be allocated meanwhile.

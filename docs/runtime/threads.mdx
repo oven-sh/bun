@@ -1282,11 +1282,11 @@ Some threads wait longer because of the queue:
 
 - **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second.
 - **Requests that start dozens of threads.** Behind a batch on one core, a request that starts 64 takes 1 second instead of 0.1. On an overloaded server it can take several seconds, in the first seconds of load and now and then after that.
-- **Threads that spin.** If 64 threads spin until queued ones have run, 2 seconds of work take 30 on one core, and 0.6 take 3.4 on four. If 32 spin for each other in a batch with 32 short ones, they meet after 8 seconds instead of 0.8 on one core. Wait with `Atomics.wait()` instead of a loop, which avoids both delays.
+- **Threads that spin.** Threads that pass the queue take the cores from it, whether a request, a timer, a signal or a file change started them. If 16 to 64 spin until queued ones have run, 2 seconds of work take up to 30 on one core, and 0.7 take up to 9 on four. If 32 spin for each other in a batch with 32 short ones, they meet after 8 seconds instead of 0.8 on one core. Wait with `Atomics.wait()` instead of a loop, which avoids both delays.
 - **Threads that never end.** Starting 64 of them takes about 2 seconds on one core, or 7 if short threads keep starting too. A race that the last thread wins takes at least that long.
 - **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. That can take several seconds. It applies to a thread that you start for the output of a child process, after a `--hot` reload, or for a file change while other watched files keep changing, even ignored ones. To let it pass the queue, `await Bun.sleep(1)` right before you start it.
 
-Input also makes the queue less effective. On one core, a build with a thread for each file can take twice the time and memory if input arrives every 300 ms, and 30% more time if it arrives about once a second.
+Input also makes the queue less effective. On one core, a build with a thread for each file can take twice the time and memory if input arrives every 300 ms, and 20 to 30% more time if it arrives about once a second.
 
 For a big batch on few cores, use [a thread pool](#a-thread-pool) with one thread per core instead of a thread for each job. It's faster, uses less memory, and leaves no queue for other threads to wait behind.
 

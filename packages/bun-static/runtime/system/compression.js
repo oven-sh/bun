@@ -150,6 +150,7 @@ function roomForJobs() {
 }
 /** Or else the program could not deal with the errors of the next ones. The answer "no" takes collections, so it lasts for a part of the burst. */
 function mayKeepOutput() {
+  if (roomForJobs() > 2 ** 27) return true;
   const start = $prelude.clock(1);
   if (start < refusesUntil) return false;
   if ($prelude.hasRoom(2 ** 21 + 512 * Math.min(limitedJobs.length, 2 ** 13))) return true;
@@ -175,8 +176,9 @@ function expandUnderLimit(answer, isPaced, id, input, most) {
       $prelude.soon(endLimitedJob, room);
       answer(typeof result === "object" && length > SHORT_OUTPUT && !mayKeepOutput() ? ENOMEM : result);
     };
-    const result =
-      isPaced && longestOutput && longestOutput <= QUICK_OUTPUT && convertNow(id, input, QUICK_OUTPUT, false);
+    // With room for more jobs, their results would pile up.
+    const isQuick = isPaced && longestOutput && longestOutput <= QUICK_OUTPUT && promisedRoom <= MOST_EXPANDING * room;
+    const result = isQuick && convertNow(id, input, QUICK_OUTPUT, false);
     result ? $prelude.soon(finish, result) : convertLater(finish, isPaced, id, input, most);
   };
   // The program may have freed memory to try again.

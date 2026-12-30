@@ -150,6 +150,203 @@ describe.concurrent("bun build --dts", () => {
     expect(readdirSync(join(String(dir), "out"))).toContain("index.aot.ts");
   });
 
+  // What a package has installed whose sources are written for Node.js, in small.
+  const typesOfNode = {
+    "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+    "node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+declare module "node:events" {
+  export class EventEmitter {
+    emit(name: string, ...values: unknown[]): boolean;
+  }
+}
+declare module "node:fs" {
+  export function readFile(path: string, done: (error: Error | null, data: Uint8Array) => void): void;
+}
+`,
+  };
+  // An `@types/bun` that is not the one of the Bun that builds.
+  const otherTypesOfBun = {
+    "node_modules/@types/bun/package.json": JSON.stringify({ name: "@types/bun", version: "0.0.1" }),
+    "node_modules/@types/bun/index.d.ts": `declare function setTimeout(callback: () => void, delay?: number): number;
+declare module "bun" {
+  export type OnlyInstalled = number;
+}
+`,
+  };
+  const startTimer = `export function startTimer() {
+  const timer = setTimeout(() => {}, 1000);
+  timer.unref();
+}
+`;
+  const readUser = `export interface User {
+  id: number;
+}
+export async function readUser(response: Response): Promise<User> {
+  const user: User = await response.json();
+  return user;
+}
+`;
+  const nodeNext = { module: "NodeNext", strict: true, target: "ES2022", types: ["node"] };
+  const leftOut = (reason: string, error: string) =>
+    new RegExp(
+      String.raw`^warn: the \.aot\.ts files that --aot compiles a package from are left out: they have type errors${reason.replace(/[.[\]]/g, "\\$&")}, the first at index\.aot\.ts:\d+:\d+: ${error}: .*\n$`,
+    );
+  type Row = {
+    files: Record<string, string>;
+    compilerOptions: object;
+    stated?: object;
+    flags?: string[];
+    warning?: RegExp;
+  };
+  const packageOf = ({ files, compilerOptions, stated }: Row) =>
+    tempDir("build-dts-bun-types", {
+      ...files,
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "package.json": JSON.stringify({ name: "timers", version: "1.0.0", compilerOptions: stated }),
+    });
+  const build = async (dir: string, { flags = [] }: Row) => {
+    const built = await bun(dir, "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
+    return { built, written: readdirSync(join(dir, "out")).sort() };
+  };
+
+  test.each<[string, Row]>([
+    ["a timer of Node.js", { files: { ...typesOfNode, "src/index.ts": startTimer }, compilerOptions: nodeNext }],
+    [
+      "a timer of Node.js, for Node.js",
+      { files: { ...typesOfNode, "src/index.ts": startTimer }, compilerOptions: nodeNext, flags: ["--target=node"] },
+    ],
+    [
+      "a timer of Node.js, for Bun",
+      { files: { ...typesOfNode, "src/index.ts": startTimer }, compilerOptions: nodeNext, flags: ["--target=bun"] },
+    ],
+    [
+      "a timer of Node.js under a lib with the DOM",
+      {
+        files: { ...typesOfNode, "src/index.ts": startTimer },
+        compilerOptions: { strict: true, lib: ["ES2022", "DOM"], types: ["node"] },
+        stated: { strict: true, lib: ["es2022", "dom"] },
+      },
+    ],
+    [
+      "a timer of Node.js beside an @types/bun that types it otherwise",
+      { files: { ...typesOfNode, ...otherTypesOfBun, "src/index.ts": startTimer }, compilerOptions: nodeNext },
+    ],
+    [
+      "a class that extends one of Node.js",
+      {
+        files: {
+          ...typesOfNode,
+          "src/index.ts": `import { EventEmitter } from "node:events";
+export class Bus extends EventEmitter {
+  send(text: string): boolean {
+    return this.emit("text", text);
+  }
+}
+`,
+        },
+        compilerOptions: nodeNext,
+        flags: ["--target=node"],
+      },
+    ],
+    [
+      "import.meta.dir under a lib without the DOM",
+      {
+        files: {
+          "src/bun.d.ts": `interface ImportMeta {\n  readonly dir: string;\n}\n`,
+          "src/index.ts": `export const here: string = import.meta.dir;\n`,
+        },
+        compilerOptions: { strict: true, lib: ["ESNext"], types: [] },
+        stated: { strict: true, lib: ["esnext"] },
+      },
+    ],
+    [
+      "what the DOM types as any, under a lib with the DOM",
+      {
+        files: { "src/index.ts": readUser },
+        compilerOptions: { strict: true, lib: ["ESNext", "DOM"], types: [] },
+        stated: { strict: true, lib: ["esnext", "dom"] },
+      },
+    ],
+  ])("the .aot.ts files are type checked with Bun's types: %s", async (_, row) => {
+    using dir = packageOf(row);
+    const { built, written } = await build(String(dir), row);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(written).toEqual(["index.aot.ts", "index.d.ts", "index.js"]);
+  });
+
+  test.each<[string, Row]>([
+    [
+      "a timer that is a number, as in the DOM",
+      {
+        files: { "src/index.ts": `export const id: number = setTimeout(() => {}, 1000);\n` },
+        compilerOptions: { strict: true, types: [] },
+        warning: leftOut("", "TS2322"),
+      },
+    ],
+    [
+      "what the DOM types as any, without a lib",
+      {
+        files: { "src/index.ts": readUser },
+        compilerOptions: { strict: true, types: [] },
+        warning: leftOut(
+          ` without "dom" in "lib", which tsconfig.json has to state for a project that installs the package to have it`,
+          "TS2322",
+        ),
+      },
+    ],
+    [
+      "a member of a newer lib than the one of the sources",
+      {
+        files: {
+          "src/index.ts": `export class Items<T> extends Array<T> {\n  findLast(): number {\n    return 1;\n  }\n}\n`,
+        },
+        compilerOptions: { strict: true, lib: ["ES2020"], types: [] },
+        warning: leftOut(` under "lib": ["esnext"], which a project that installs the package may have`, "TS2416"),
+      },
+    ],
+    [
+      "a type that only the installed @types/bun has",
+      {
+        files: {
+          ...otherTypesOfBun,
+          "src/index.ts": `import type { OnlyInstalled } from "bun";\nexport const one: OnlyInstalled = 1;\n`,
+        },
+        compilerOptions: { strict: true, lib: ["ESNext"], types: ["bun"] },
+        warning: leftOut("", "TS2305"),
+      },
+    ],
+  ])("the .aot.ts files with a type error under Bun's types are left out: %s", async (_, row) => {
+    using dir = packageOf(row);
+    const { built, written } = await build(String(dir), row);
+    expect(built.stderr).toMatch(row.warning!);
+    expect(built.exitCode).toBe(0);
+    expect(written).toEqual(["index.d.ts", "index.js"]);
+  });
+
+  test("a callback that Node.js types gets no annotation in the .aot.ts file", async () => {
+    const row = {
+      files: {
+        ...typesOfNode,
+        "src/index.ts": `import { readFile } from "node:fs";
+export function size(path: string, done: (size: number) => void): void {
+  readFile(path, (error, data) => done(error ? 0 : data.length));
+}
+`,
+      },
+      compilerOptions: nodeNext,
+      flags: ["--target=node"],
+    };
+    using dir = packageOf(row);
+    const { built } = await build(String(dir), row);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.aot.ts"), "utf8")).toContain("(error, data) =>");
+  });
+
   test("--no-bundle: an entry point that is data gets no declaration file", async () => {
     using dir = tempDir("build-dts-no-bundle-data", { "a.json": `{ "a": 1 }`, "b.yaml": `a: 1` });
     const built = await bun(String(dir), "build", "a.json", "b.yaml", "--outdir", "out", "--dts", "--no-bundle");

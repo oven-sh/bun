@@ -1569,6 +1569,8 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet
 ```
 
+- **`index.aot.ts` is type checked with Bun's types,** as in a program that installs your package. The `types` in your `tsconfig.json` don't count. Without a `lib` there, the check has no DOM: `await response.json()` is `unknown`, not `any`. If the check finds an error, Bun leaves out the file and warns with the first error. To keep the DOM, write `"lib": ["ESNext", "DOM"]`.
+
 - **The bundle isn't byte for byte what you get without `dts`.** A `const` stays a `const`, dead code is removed, and `--minify-syntax` skips a few rewrites, so that `index.aot.ts` type checks like your sources.
 
 ### features

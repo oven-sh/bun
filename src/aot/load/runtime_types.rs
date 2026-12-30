@@ -1,6 +1,8 @@
 use std::sync::OnceLock;
 
 use bun_builtin_sources::Archive;
+use bun_builtin_sources::TYPE_PACKAGES_IN_ARCHIVE as IN_ARCHIVE;
+pub(crate) use bun_builtin_sources::{TYPE_PACKAGES as PACKAGES, read_type_packages as read_all};
 
 use crate::builtins::{BuiltinName, table};
 
@@ -50,9 +52,6 @@ pub(crate) const PROMISED_TYPES: &[u8] = b"declare module \"bun\" {
 }
 ";
 
-pub(crate) const PACKAGES: &[u8] = b"/$bun/packages/node_modules/";
-const IN_ARCHIVE: &[u8] = b"types/";
-
 fn name_in_archive(path: &[u8]) -> Option<Vec<u8>> {
     Some([IN_ARCHIVE, path.strip_prefix(PACKAGES)?].concat())
 }
@@ -72,14 +71,6 @@ pub(crate) fn is_dir(path: &[u8]) -> bool {
 
 pub(crate) fn read(path: &[u8]) -> Option<Vec<u8>> {
     Archive::read(&name_in_archive(path)?)
-}
-
-/// Every file of the packages, with its path.
-pub(crate) fn read_all() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
-    Archive::names_that_begin_with(IN_ARCHIVE).filter_map(|name| {
-        let path = [PACKAGES, &name[IN_ARCHIVE.len()..]].concat();
-        Some((path, Archive::read(name)?))
-    })
 }
 
 pub(crate) fn entries(path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {

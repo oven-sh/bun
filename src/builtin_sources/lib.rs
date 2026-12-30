@@ -322,14 +322,8 @@ impl Archive {
     }
 
     pub fn read(name: &[u8]) -> Option<Vec<u8>> {
-        let records = records();
-        let found = records.binary_search_by(|record| name_of(record).cmp(name));
-        let numbers = &records[found.ok()?][1 + NAME_LEN..];
-        let archive = archive();
-        let files = &archive[4 + u32_at(archive)..];
-        let frame = &files[u32_at(numbers)..][..u32_at(&numbers[4..])];
-        // One more than the id of the module whose evaluated text the file follows on.
-        match u32_at(&numbers[8..]).checked_sub(1) {
+        let (frame, follows_on) = frame_of(name)?;
+        match follows_on.checked_sub(1) {
             None => bun_zstd::decompress_alloc(frame).ok(),
             Some(module) => {
                 bun_zstd::decompress_alloc_with_prefix(frame, evaluated_text(module as u32)?).ok()
@@ -350,6 +344,34 @@ impl Archive {
         let names = records[first..].iter().map(name_of);
         names.take_while(move |name| name.starts_with(prefix))
     }
+}
+
+/// The archive holds the packages that declare Bun's types as an install lays them out: `@types/bun`, `bun-types` and what
+/// they refer to. Their paths begin with this one, which no disk has.
+pub const TYPE_PACKAGES: &[u8] = b"/$bun/packages/node_modules/";
+pub const TYPE_PACKAGES_IN_ARCHIVE: &[u8] = b"types/";
+
+/// Every file of `TYPE_PACKAGES`, with its path. None of them follows on the evaluated text of a module, so an executable
+/// that keeps this and not `Archive::read` does not keep those texts.
+pub fn read_type_packages() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+    Archive::names_that_begin_with(TYPE_PACKAGES_IN_ARCHIVE).filter_map(|name| {
+        let path = [TYPE_PACKAGES, &name[TYPE_PACKAGES_IN_ARCHIVE.len()..]].concat();
+        let (frame, 0) = frame_of(name)? else {
+            return None;
+        };
+        Some((path, bun_zstd::decompress_alloc(frame).ok()?))
+    })
+}
+
+/// The bytes of a file in the archive, and one more than the id of the module whose evaluated text the file follows on.
+fn frame_of(name: &[u8]) -> Option<(&'static [u8], usize)> {
+    let records = records();
+    let found = records.binary_search_by(|record| name_of(record).cmp(name));
+    let numbers = &records[found.ok()?][1 + NAME_LEN..];
+    let archive = archive();
+    let files = &archive[4 + u32_at(archive)..];
+    let frame = &files[u32_at(numbers)..][..u32_at(&numbers[4..])];
+    Some((frame, u32_at(&numbers[8..])))
 }
 
 fn u32_at(bytes: &[u8]) -> usize {
@@ -568,6 +590,15 @@ mod tests {
             wrap.and_then(|id| archive.path(id)),
             Some(&b"/$bun/js/runtime.out.js"[..])
         );
+    }
+
+    #[test]
+    fn reads_every_file_of_the_type_packages() {
+        let names = Archive::names_that_begin_with(TYPE_PACKAGES_IN_ARCHIVE);
+        let read: Vec<(Vec<u8>, Vec<u8>)> = read_type_packages().collect();
+        assert_eq!(read.len(), names.count());
+        let bun = [TYPE_PACKAGES, b"@types/bun/index.d.ts"].concat();
+        assert!(read.iter().any(|file| file.0 == bun && !file.1.is_empty()));
     }
 
     #[test]

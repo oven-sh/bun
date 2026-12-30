@@ -48,4 +48,5 @@ bun_core::declare_linked! {
     pub fn bun_aot_lists_laid_anew_between_test_files() -> Vec<u32>;
     pub fn bun_aot_imports_vitest(path: &[u8], text: &[u8]) -> bool;
     pub fn bun_aot_name_values_of_unlinked_files<'a>(files: &'a Files<'_>) -> Box<dyn NamedValues + 'a>;
+    pub fn bun_aot_carried_bun_types() -> (&'static [u8], Vec<(Vec<u8>, Vec<u8>)>);
 }

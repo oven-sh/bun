@@ -2788,6 +2788,34 @@ describe.concurrent("the .aot.ts file that bun build --library writes", () => {
     expect(filesIn(join(String(dir), "packages/links/dist"))).toContain("index.aot.ts");
   });
 
+  test("a timer of Node.js is type checked with Bun's types, which the package.json does not name", async () => {
+    using dir = tempDir("library-typed-file-timer", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { module: "NodeNext", strict: true, target: "ES2022", types: ["node"] },
+      }),
+      "package.json": JSON.stringify({ name: "timers", version: "1.0.0" }),
+      "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+      "node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+`,
+      "src/index.ts": `export function startTimer() {
+  const timer = setTimeout(() => {}, 1000);
+  timer.unref();
+}
+`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--target=node");
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const manifest = json(join(String(dir), "dist/package.json"));
+    expect(manifest.compilerOptions).toEqual({ strict: true });
+    expect(manifest.exports["."].aot).toBe("./index.aot.ts");
+    expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
+  });
+
   test("keeps the source maps that the build asks for", async () => {
     using dir = tempDir("library-typed-file-maps", library(sources));
     const built = await bun(String(dir), "build", "--library", "src/index.ts", "--sourcemap=external");
@@ -3158,6 +3186,24 @@ export{first,second};
       javascript.map(path => imported(path).map(typedName)),
     );
     expect(json(join(dist, "package.json")).files).toContain(typedName(chunk!));
+  });
+
+  // A program that installs the package reads the chunk as a module, and so does the build: `process` is the chunk's own.
+  test("--splitting: a chunk that only runs, and names a variable like a global of Bun", async () => {
+    using dir = tempDir(
+      "library-typed-files-chunk-that-only-runs",
+      library({
+        "src/shared.ts": `const process = { pid: 1 };\nglobalThis.String(process.pid);\n`,
+        "src/index.ts": `import "./shared";\nexport const one: number = 1;\n`,
+        "src/two.ts": `import "./shared";\nexport const two: number = 2;\n`,
+      }),
+    );
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/two.ts", "--splitting");
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const typed = filesIn(join(String(dir), "dist")).filter(path => path.endsWith(".aot.ts"));
+    expect(typed).toHaveLength(3);
+    const chunk = typed.find(path => !["index.aot.ts", "two.aot.ts"].includes(path))!;
+    expect(text(join(String(dir), "dist", chunk))).not.toMatch(/^(import|export)\b/m);
   });
 
   // index.aot.ts imports make.aot.ts, so the two are type checked together before they are written.

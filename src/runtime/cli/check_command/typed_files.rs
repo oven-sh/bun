@@ -217,6 +217,33 @@ pub(crate) fn warn_unless_package_states(
     );
 }
 
+// A program that loads a typed file has Bun's types, reads the file as a module, and has the libraries of `bun init` unless
+// the package states its own. The types are the copy that Bun carries, so that what the builder has installed does not decide.
+fn view_of_installing_program(options: &mut CompilerOptions, type_root: &[u8]) {
+    let text = |value: &[u8]| Json::String(value.to_vec());
+    let list = |values: &[&[u8]]| Json::Array(values.iter().map(|value| text(value)).collect());
+    // A type root does not serve `import .. from "bun"`, which finds the `@types/bun` of the builder first.
+    let module = [type_root, b"/bun/index.d.ts"].concat();
+    let mut view: Vec<(&[u8], Json)> = vec![
+        (b"types", list(&[b"bun"])),
+        (b"typeRoots", list(&[type_root])),
+        (
+            b"paths",
+            Json::Object(vec![(b"bun".to_vec(), list(&[&module]))]),
+        ),
+        (b"moduleDetection", text(b"force")),
+    ];
+    if !states_lib(options) {
+        view.push((b"lib", list(&[b"esnext"])));
+    }
+    let view = view.into_iter().map(|(name, value)| (name.to_vec(), value));
+    config::merge_compiler_options(options, view.collect(), &[]);
+}
+
+fn states_lib(options: &CompilerOptions) -> bool {
+    options.iter().any(|option| option.0 == b"lib")
+}
+
 pub(crate) fn typed_files_for_build(
     asked: &TypedFilesRequest<'_>,
     log: &bun_ast::Log,
@@ -249,16 +276,14 @@ pub(crate) fn typed_files_for_build(
         None => tsconfig_of_sources(&outputs, modules),
     };
     let tsconfig = tsconfig.or(tsconfig_of_sources.as_deref());
-    let newest_lib: Texts = vec![(
-        [
-            outdir.strip_suffix(b"/").unwrap_or(outdir),
-            b"/newest-lib.d.ts",
-        ]
-        .concat(),
-        b"/// <reference lib=\"esnext\" />\n".to_vec(),
-    )];
-    // The typed files are judged as a project that installs the package judges them: without the sources, under what the
-    // package.json says of them. What the application's own tsconfig.json asks for does not count.
+    let lib = |file: &[u8], name: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        let directory = outdir.strip_suffix(b"/").unwrap_or(outdir);
+        let path = [directory, b"/", file].concat();
+        (path, [b"/// <reference lib=\"", name, b"\" />\n"].concat())
+    };
+    let newest_lib: Texts = vec![lib(b"newest-lib.d.ts", b"esnext")];
+    // The typed files are judged as a project that installs the package judges them: without the sources, with Bun's types,
+    // under what the package.json says of them. The `types` that the sources' own tsconfig.json asks for do not count.
     let outdir_without_slash = outdir.strip_suffix(b"/").unwrap_or(outdir);
     let typed_names = paths.iter().filter_map(|(path, _)| {
         let typed = typed_path_beside(path)?;
@@ -268,6 +293,9 @@ pub(crate) fn typed_files_for_build(
     let compiler_options = options_of_sources(cwd, tsconfig);
     let mut all_options = default_options_of_aot_package();
     config::merge_compiler_options(&mut all_options, compiler_options.clone(), &[]);
+    // Without a guard for the compiler: an executable that keeps the type checker alone keeps these types.
+    let (type_root, bun_types) = bun_aot::load::carried_bun_types();
+    view_of_installing_program(&mut all_options, type_root);
     let mut config_text = Vec::new();
     Json::Object(vec![
         (b"compilerOptions".to_vec(), Json::Object(all_options)),
@@ -295,8 +323,10 @@ pub(crate) fn typed_files_for_build(
             let texts = typed.iter().chain(declarations).chain(libs);
             let texts = texts.chain(&without_sources);
             let mut texts = texts.map(|file| (to_native(&file.0), &file.1[..]));
+            let mut already_read = already_read(cwd, &mut texts);
+            already_read.extend(bun_types.iter().cloned());
             let provided = Provided {
-                already_read: already_read(cwd, &mut texts),
+                already_read,
                 ..Default::default()
             };
             let provided = with_pages(cwd, provided);
@@ -386,15 +416,24 @@ pub(crate) fn typed_files_for_build(
                 inside.strip_prefix(separator).unwrap_or(inside)
             });
         let text = bun_core::strings::split(&first.text[..], b"\n").next();
-        let without_newest_lib = check(
+        // Sources that state no `lib` are checked under the newest one already, and without the DOM, which they may count on.
+        let (other_libs, under) = match states_lib(&compiler_options) {
+            true => (
+                Vec::new(),
+                " under \"lib\": [\"esnext\"], which a project that installs the package may have",
+            ),
+            false => (
+                vec![lib(b"dom-lib.d.ts", b"dom")],
+                " without \"dom\" in \"lib\", which tsconfig.json has to state for a project that installs the package to have it",
+            ),
+        };
+        let under_other_libs = check(
             &mut found.typed,
             &found.declarations_while_checked,
-            &Vec::new(),
+            &other_libs,
         );
-        let under = match first_error(&without_newest_lib) {
-            None => {
-                " under \"lib\": [\"esnext\"], which a project that installs the package may have"
-            }
+        let under = match first_error(&under_other_libs) {
+            None => under,
             Some(_) => "",
         };
         return warn(format_args!(

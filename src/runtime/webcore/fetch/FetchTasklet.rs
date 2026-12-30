@@ -2076,6 +2076,7 @@ impl FetchTasklet {
         http.client.flags.is_streaming_request_body = is_stream;
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
         http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
+        http.client.flags.default_accept_language = fetch_options.default_accept_language;
         if fetch_options.upgraded_connection {
             http.client.expect_upgrade();
         }
@@ -2689,6 +2690,7 @@ pub(crate) struct FetchOptions {
     pub(crate) idle_timeout_seconds: Option<core::ffi::c_uint>,
     pub(crate) disable_keepalive: bool,
     pub(crate) disable_decompression: bool,
+    pub(crate) default_accept_language: bool,
     pub(crate) max_redirects: Option<u8>,
     pub(crate) reject_unauthorized: bool,
     /// Length of the URL at the start of `url_proxy_buffer`.

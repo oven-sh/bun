@@ -130,10 +130,7 @@ fn to_data(d: &Diagnostic, style: &Style, includes_code: bool, max_lines: usize)
 pub fn metadata_of(d: &Diagnostic) -> bun_ast::Metadata {
     match d.code {
         0 => bun_ast::Metadata::Build,
-        code => bun_ast::Metadata::TypeScript {
-            code,
-            kind: bun_ast::TypeScriptKind::Checker,
-        },
+        code => bun_ast::Metadata::TypeScript { code },
     }
 }
 

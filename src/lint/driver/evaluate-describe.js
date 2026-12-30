@@ -217,8 +217,6 @@ function describe(name, plugin, isWanted = () => true) {
       name: ruleName,
       at: locate(original.rules[ruleName]) ?? undefined,
       type: meta?.type,
-      fixable: Boolean(meta?.fixable),
-      hasSuggestions: meta?.hasSuggestions === true,
       schema: asJson(meta?.schema),
       defaultOptions: asJson(meta?.defaultOptions),
       deprecated: asJson(meta?.deprecated) || undefined,

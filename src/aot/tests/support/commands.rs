@@ -430,7 +430,7 @@ mod tests {
     use super::*;
     use bun_aot::ir::generated::UserDiagnosticKind;
     use bun_aot::statistics::Stage;
-    use bun_ast::{BabyString, Data, ImportKind, MetadataResolve, Msg, TypeScriptKind};
+    use bun_ast::{BabyString, Data, ImportKind, MetadataResolve, Msg};
     use std::borrow::Cow;
 
     fn create_failed_build(is_internal_error: bool) -> BuildFailed {
@@ -504,10 +504,7 @@ mod tests {
 
     #[test]
     fn user_error_finishes_build() {
-        let type_error = Metadata::TypeScript {
-            code: 2322,
-            kind: TypeScriptKind::Checker,
-        };
+        let type_error = Metadata::TypeScript { code: 2322 };
         let resolve_error = Metadata::Resolve(MetadataResolve {
             specifier: BabyString::new(0, 0),
             import_kind: ImportKind::Stmt,

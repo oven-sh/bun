@@ -223,6 +223,19 @@ const cases = {
     checkFirstReadsAgree(i => workers[i], "performance", workers.length);
   },
 
+  "a property is defined while a native setter is called for it"() {
+    const fields = Object.fromEntries(many((_, i) => ["field" + i, i], 200));
+    // Each has its own assignment, so that it gets an inline cache. With that many fields it stays generic.
+    for (const [key, make, assign] of [
+      ["mtime", () => fs.statSync("."), it => (it.mtime = "mine")],
+      ["atime", () => Object.assign(fs.statSync("."), fields), it => (it.atime = "mine")],
+      ["ppid", () => Object.create(process), it => (it.ppid = "mine")],
+    ]) {
+      const define = it => changes["the definition of an accessor"](it, key);
+      same([key, countRaces(make, assign, define, it => it[key] !== "theirs", STEPS * 4)], [key, 0]);
+    }
+  },
+
   "a property is defined while it is assigned through a Proxy"() {
     const makeRequire = () => require("node:module").createRequire(process.execPath);
     const makers = { mtime: () => fs.statSync("."), cache: makeRequire, extensions: makeRequire };

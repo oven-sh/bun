@@ -69,7 +69,7 @@ fn do_send_err(
 }
 
 struct MessageOfThread {
-    data: bun_io::StreamBuffer,
+    data: IPC::MessageBuffer,
     callback: Option<SharedCell>,
     _main_thread: Ticket,
 }

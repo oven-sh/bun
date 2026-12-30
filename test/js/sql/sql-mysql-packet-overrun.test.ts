@@ -13,6 +13,8 @@ import {
   mysqlErrPacket,
   mysqlHandshakeV10,
   mysqlLenencInt,
+  mysqlLenencStr,
+  mysqlNullMarker,
   mysqlOkPacket,
   mysqlRawPacket,
   mysqlReadPackets,
@@ -23,7 +25,21 @@ import {
 const MYSQL_TYPE_LONG = 0x03;
 const MYSQL_TYPE_LONGLONG = 0x08;
 const MYSQL_TYPE_TIME = 0x0b;
+const MYSQL_TYPE_VARCHAR = 0x0f;
+const MYSQL_TYPE_BIT = 0x10;
+const MYSQL_TYPE_JSON = 0xf5;
+const MYSQL_TYPE_NEWDECIMAL = 0xf6;
+const MYSQL_TYPE_ENUM = 0xf7;
+const MYSQL_TYPE_SET = 0xf8;
+const MYSQL_TYPE_TINY_BLOB = 0xf9;
+const MYSQL_TYPE_MEDIUM_BLOB = 0xfa;
+const MYSQL_TYPE_LONG_BLOB = 0xfb;
+const MYSQL_TYPE_BLOB = 0xfc;
 const MYSQL_TYPE_VAR_STRING = 0xfd;
+const MYSQL_TYPE_STRING = 0xfe;
+const MYSQL_TYPE_GEOMETRY = 0xff;
+const BINARY_FLAG = 0x80;
+const BINARY_CHARSET = 63;
 const COM_QUERY = 0x03;
 const COM_STMT_PREPARE = 0x16;
 const COM_STMT_EXECUTE = 0x17;
@@ -32,11 +48,13 @@ type Outcome = { rows: unknown[] } | { code: string; message: string };
 
 /**
  * Runs `query` against a server that answers each command once with the bytes scripted for it and is silent
- * otherwise. It never closes the socket: that would settle a query that waits for bytes which never come.
+ * otherwise. With `everyTime` it answers each time. It never closes the socket: that would settle a query that
+ * waits for bytes which never come.
  */
 async function against(
   replies: { [command: number]: Buffer },
   query: (sql: SQL) => Promise<unknown[]>,
+  everyTime = false,
 ): Promise<Outcome> {
   const { server, port } = await listeningServer(socket => {
     let buffered = Buffer.alloc(0);
@@ -52,7 +70,7 @@ async function against(
         }
         if (mysqlAckSessionSetup(socket, payload)) return;
         const reply = pending[payload[0]];
-        delete pending[payload[0]];
+        if (!everyTime) delete pending[payload[0]];
         if (reply) socket.write(reply);
       });
     });
@@ -186,4 +204,124 @@ test("a binary TIME no server sends", async () => {
     "a column of 31 decimals": { rows: [{ t: "01:02:03.500000" }] },
     "4,294,967,295 days": { rows: [{ t: "103079215080:59:58" }] },
   });
+});
+
+type Column = Parameters<typeof mysqlColumnDefinition>[1];
+const definitions = (columns: Column[]) => columns.map((column, i) => mysqlColumnDefinition(2 + i, column));
+const oneString: Column[] = [{ name: "v", type: MYSQL_TYPE_STRING }];
+
+/** Runs `query` against a server that has one prepared statement and answers each execution with the one row of `values`. */
+const preparedRow = (
+  columns: Column[],
+  values: (Buffer | null)[],
+  query: (sql: SQL) => Promise<unknown[]> = sql => sql`select v`,
+) =>
+  against(
+    {
+      [COM_STMT_PREPARE]: Buffer.concat([mysqlStmtPrepareOk(1, 1, columns.length, 0), ...definitions(columns)]),
+      [COM_STMT_EXECUTE]: Buffer.concat([
+        mysqlRawPacket(1, mysqlLenencInt(columns.length)),
+        ...definitions(columns),
+        mysqlBinaryResultSetRow(2 + columns.length, values),
+        mysqlOkPacket(3 + columns.length, 0xfe),
+      ]),
+    },
+    query,
+    true,
+  );
+
+// https://github.com/oven-sh/bun/issues/51420: StarRocks answers `SELECT to_bitmap(5)` with the binary row `00 00 fb`.
+// The NULL-bitmap bit is clear and the value is the NULL marker of a text row. No MySQL server sends that.
+test("a binary row's string<lenenc> value that is the NULL marker is NULL", async () => {
+  const everyType: Column[] = [
+    { name: "newdecimal", type: MYSQL_TYPE_NEWDECIMAL, charset: BINARY_CHARSET, flags: BINARY_FLAG },
+    { name: "varchar", type: MYSQL_TYPE_VARCHAR },
+    { name: "bit", type: MYSQL_TYPE_BIT, columnLength: 1 },
+    { name: "bits", type: MYSQL_TYPE_BIT, columnLength: 8 },
+    { name: "json", type: MYSQL_TYPE_JSON },
+    { name: "enum", type: MYSQL_TYPE_ENUM },
+    { name: "set", type: MYSQL_TYPE_SET },
+    { name: "tiny_blob", type: MYSQL_TYPE_TINY_BLOB, charset: BINARY_CHARSET, flags: BINARY_FLAG },
+    { name: "medium_blob", type: MYSQL_TYPE_MEDIUM_BLOB, charset: BINARY_CHARSET, flags: BINARY_FLAG },
+    { name: "long_blob", type: MYSQL_TYPE_LONG_BLOB, charset: BINARY_CHARSET, flags: BINARY_FLAG },
+    { name: "blob", type: MYSQL_TYPE_BLOB, charset: BINARY_CHARSET, flags: BINARY_FLAG },
+    { name: "var_string", type: MYSQL_TYPE_VAR_STRING },
+    { name: "string", type: MYSQL_TYPE_STRING },
+    { name: "geometry", type: MYSQL_TYPE_GEOMETRY, charset: BINARY_CHARSET, flags: BINARY_FLAG },
+    { name: "last", type: MYSQL_TYPE_VAR_STRING },
+  ];
+  const markers = everyType.slice(0, -1).map(() => mysqlNullMarker());
+  const nulls = Object.fromEntries(everyType.slice(0, -1).map(column => [column.name, null]));
+  const twoStrings: Column[] = [
+    { name: "a", type: MYSQL_TYPE_STRING },
+    { name: "b", type: MYSQL_TYPE_STRING },
+  ];
+  const long = Buffer.alloc(300, "b").toString();
+
+  expect({
+    // The statement is prepared by the first execution. The second one runs it from the cache.
+    "the row of the issue, twice": await preparedRow(oneString, [mysqlNullMarker()], async sql => [
+      ...(await sql`select v`),
+      ...(await sql`select v`),
+    ]),
+    // 251 is how many bytes the marker claims when it is read as a length.
+    "ahead of a value of 300 bytes": await preparedRow(twoStrings, [mysqlNullMarker(), mysqlLenencStr(long)]),
+    "behind a NULL of the bitmap": await preparedRow(twoStrings, [null, mysqlNullMarker()]),
+    "raw": await preparedRow(twoStrings, [mysqlNullMarker(), mysqlLenencStr("b")], sql => sql`select v`.raw()),
+    "values": await preparedRow(twoStrings, [mysqlNullMarker(), mysqlLenencStr("b")], sql => sql`select v`.values()),
+    "every type that is a string<lenenc>": await preparedRow(everyType, [...markers, mysqlLenencStr("aligned")]),
+    "every type that is a string<lenenc>, raw": await preparedRow(
+      everyType,
+      [...markers, mysqlLenencStr("aligned")],
+      sql => sql`select v`.raw(),
+    ),
+  }).toEqual({
+    "the row of the issue, twice": { rows: [{ v: null }, { v: null }] },
+    "ahead of a value of 300 bytes": { rows: [{ a: null, b: long }] },
+    "behind a NULL of the bitmap": { rows: [{ a: null, b: null }] },
+    "raw": { rows: [[null, Buffer.from("b")]] },
+    "values": { rows: [[null, "b"]] },
+    "every type that is a string<lenenc>": { rows: [{ ...nulls, last: "aligned" }] },
+    "every type that is a string<lenenc>, raw": { rows: [[...markers.map(() => null), Buffer.from("aligned")]] },
+  });
+});
+
+test("a value of 251 bytes is not the NULL marker", async () => {
+  // Its length is `fc fb 00`: the marker is the byte 0xfb where a length would start.
+  const value = Buffer.alloc(251, "a").toString();
+  const twoColumns = Buffer.concat([
+    mysqlRawPacket(1, mysqlLenencInt(2)),
+    mysqlColumnDefinition(2, { name: "a", type: MYSQL_TYPE_VAR_STRING }),
+    mysqlColumnDefinition(3, { name: "b", type: MYSQL_TYPE_VAR_STRING }),
+  ]);
+  const text = Buffer.concat([twoColumns, mysqlTextResultSetRow(4, [null, value]), mysqlOkPacket(5, 0xfe)]);
+  expect({
+    binary: await preparedRow(oneString, [mysqlLenencStr(value)]),
+    text: await simple(text),
+    "text, raw": await against({ [COM_QUERY]: text }, sql => sql.unsafe("select x").simple().raw()),
+  }).toEqual({
+    binary: { rows: [{ v: value }] },
+    text: { rows: [{ a: null, b: value }] },
+    "text, raw": { rows: [[null, Buffer.from(value)]] },
+  });
+});
+
+test.each([
+  ["has fewer fields than columns", Buffer.from([0x03, 0x61, 0x62, 0x63]), "ERR_MYSQL_INVALID_RESULT_ROW"],
+  ["ends in the first byte of a length", Buffer.from([0x01, 0x61, 0xfc]), "ERR_MYSQL_INVALID_RESULT_ROW"],
+  ["ends in the second byte of a length", Buffer.from([0x01, 0x61, 0xfc, 0x01]), "ERR_MYSQL_INVALID_RESULT_ROW"],
+  ["ends in the third byte of a length", Buffer.from([0x01, 0x61, 0xfd, 0x01, 0x02]), "ERR_MYSQL_INVALID_RESULT_ROW"],
+  ["ends in a field", Buffer.from([0x01, 0x61, 0x03, 0x61]), "ERR_MYSQL_MALFORMED_PACKET"],
+])("a text row that %s rejects the query", async (_name, row, code) => {
+  const reply = Buffer.concat([
+    mysqlRawPacket(1, mysqlLenencInt(2)),
+    mysqlColumnDefinition(2, { name: "a", type: MYSQL_TYPE_VAR_STRING }),
+    mysqlColumnDefinition(3, { name: "b", type: MYSQL_TYPE_VAR_STRING }),
+    mysqlRawPacket(4, row),
+    mysqlOkPacket(5, 0xfe),
+  ]);
+  expect({
+    objects: await simple(reply),
+    raw: await against({ [COM_QUERY]: reply }, sql => sql.unsafe("select x").simple().raw()),
+  }).toMatchObject({ objects: { code }, raw: { code } });
 });

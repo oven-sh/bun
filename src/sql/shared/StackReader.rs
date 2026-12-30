@@ -1,4 +1,5 @@
 use core::cell::Cell;
+use core::hint::cold_path;
 
 use bun_core::strings;
 
@@ -50,9 +51,13 @@ impl<'a> StackReader<'a> {
         self.offset.set(offset + ucount);
     }
 
+    #[inline(always)]
     pub(crate) fn read<E: ShortRead>(&self, count: usize) -> Result<&'a [u8], E> {
         let offset = self.offset.get();
         if !self.ensure_capacity(count) {
+            // Without the hint LLVM weighs the two sides alike, and each read inlined into a
+            // loop halves the frequency it computes for the rest of the loop.
+            cold_path();
             return Err(E::SHORT_READ);
         }
 

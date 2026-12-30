@@ -406,6 +406,7 @@ struct Joint final : JSC::HeapAnalyzer {
 template<typename Visitor> void Held::mark(Visitor& visitor) {
   constexpr B is_real = std::same_as<Visitor, JSC::SlotVisitor>;
   u64 from = is_real && heap->collectionScope() == JSC::CollectionScope::Eden ? old : 0, to = all.size();
+  if (is_real && UNLIKELY(lean.is_on)) halt_urged_engine();
   if (BRIDGE.joint && BRIDGE.joint->is_marking) {
     if constexpr (is_real) BRIDGE.joint->converge(&visitor);
     // With some options, the engine makes it full unasked. The old wrappers have not been looked at for that.
@@ -425,6 +426,7 @@ template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
 }
 void Held::connect(JSC::VM& vm) {
   (heap = &vm.heap)->addObserver(this);
+  if (UNLIKELY(lean.is_on)) start_urging();
   heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stw"_s, "Static tier's wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark(visitor); })),
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));
   // This one comes last, when few wrappers are left unmarked.
@@ -514,6 +516,18 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);
 }
+// Before a collection under a limit. If the engine's garbage has taken the room for the stack, that has to go first.
+RARE B makes_room_for_mark_stack(void) {
+  if (!lacks_room_for_mark_stack(0) && !(STRESSING && stress.seed && !stress.below(8 + collections / 16))) return true;
+  if (is_connected() && !(BRIDGE.joint || question || symbol_search || doubts || has_finished || BRIDGE.keeps_tables) && can_engine_collect()) {
+    // Or malloc could collect this heap meanwhile.
+    SetForScope is_inside(is_in_malloc, true);
+    with_room_to_collect([] {
+      switchStack(&programStack, engineStack, [] { return BRIDGE.held.heap->collectSync(JSC::CollectionScope::Full), sweep_engine(), programStack; });
+    });
+  }
+  return !lacks_room_for_mark_stack(spare_room());
+}
 OUTLINE B collect_jointly(u32 extent, u32 reason) {
   B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
   // A search for symbols marks the values of their entries last, when the engine has already freed its objects.
@@ -527,6 +541,7 @@ OUTLINE B collect_jointly(u32 extent, u32 reason) {
     BRIDGE.wanted_joint = { extent, reason }, BRIDGE.wanted_room = FOR_JOINT, switchStack(&engineStack, nullptr, [] { return programStack; });
     return engineStack = waiting, is_complete;
   }
+  if (UNLIKELY(lean.is_on) && !makes_room_for_mark_stack()) return false;
   if (!is_complete) extent |= WITHOUT_ENGINE;
   // No cache keeps anything through a full one.
   if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) {

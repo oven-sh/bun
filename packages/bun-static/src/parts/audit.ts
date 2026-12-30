@@ -695,6 +695,8 @@ class Audit extends Terms {
   /**
    * Whether an object in the frame has passed for one with more room inside. "may_have_shape" of structs.h rules that out for a struct.
    * Any other object moves its slots out when it outgrows its room, as it does on the heap. A closure never has them inside.
+   * An array has its length in place of a shape, and shared shapes are above all lengths.
+   * A declared struct has only accessors or a decoy, until "unpack" gives it slots outside.
    */
   #passesForLarger(slot: Term, offset: number, size: number, writes: boolean) {
     const [shape, room] = [4, 16].map(at => {
@@ -703,7 +705,9 @@ class Audit extends Terms {
     });
     const isLiteral = shape?.op === "Link" && shape.x[0] === "o";
     const hasRoom = room?.op === "Const" && 20 + 8 * (Number(room.x) >> 1) <= +slot.x;
-    if (!(isLiteral && hasRoom) && !this.#infoOf(slot)) return false;
+    const isDeclared = shape?.op === "Load" && !+shape.x && shape.args[0].op === "Link" && shape.args[0].x[0] === "D";
+    const hasNoSlots = isDeclared || this.#kindsOf(slot) === tagged(TAG.array);
+    if (!(isLiteral && hasRoom) && !this.#infoOf(slot) && !hasNoSlots) return false;
     if (this.#isInStruct(slot, offset, size, writes)) return true;
     return size === 8 && this.#hasSlot(slot, offset - 20, writes) && this.#hasSlotsInside(slot);
   }

@@ -28,6 +28,30 @@ function side() {
       while (count--) chain = { count, chain };
       kept.chain = chain;
     },
+    keepWide(kind, count) {
+      const wide = (kept.wide = kind === "map" ? new Map() : kind === "weak" ? new WeakMap() : []);
+      for (let n = 0; n < count; n++) {
+        if (kind === "list") wide.push({ n });
+        else wide.set(kind === "map" ? n : (kept.chain = { chain: kept.chain }), { n });
+      }
+    },
+    catchAndDrop(size) {
+      try {
+        for (;;) kept.push(new Uint8Array(size));
+      } catch (error) {
+        kept.length = 0;
+        return error.name;
+      }
+    },
+    workAfterErrors() {
+      let sum = 0;
+      for (let round = 0; round < 3; round++) {
+        this.catchAndDrop(2e6);
+        // Without lists, whose storage may be refused.
+        for (let n = 0; n < 100_000; n++) sum += JSON.parse(JSON.stringify({ s: String(n).padEnd(100) })).s.length;
+      }
+      return sum;
+    },
     pair: n => n + text(10, n) + text(10, n + 1),
     keep: text => kept.push(text),
     at: n => kept[n],
@@ -66,6 +90,8 @@ function fillHeap(bytes, dropped = 0) {
   } catch {}
   texts.length -= dropped;
 }
+
+const status = key => +RegExp(key + ":\\s*(\\d+)").exec(require("node:fs").readFileSync("/proc/self/status"))[1];
 
 const cases = {
   engineAfterProgram: () => [program.fill(600, 1), program.drop(), engine.fill(600, 1)],
@@ -152,10 +178,25 @@ const cases = {
     } catch {}
     return [engine.drop(), engine.fill(20, 1)];
   },
+  firstCollection: () => [engine.catchAndDrop(200_000)],
+  withinCall: () => (Bun.gc(true), [engine.workAfterErrors()]),
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),
-  textsBesideCells: () => (engine.keepChain(1e6), overfill("json", 6)),
+  // Not so many that they just fill the engine's first addresses for cells, which cannot grow later on.
+  textsBesideCells: () => (engine.keepChain(7e5), overfill("json", 6)),
+  textsBesideWide() {
+    const results = [];
+    engine.keepWide(process.argv[3], 1.2e6);
+    while (results.length < 2) {
+      try {
+        engine.fill(1, 1);
+      } catch (error) {
+        results.push(error.name);
+      }
+    }
+    return [...results, engine.measure("a")];
+  },
   sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
   textFitsTwice: () => [program.read(engine.text(400))],
   // The engine needs its own pages back, and there are no addresses for a third copy.
@@ -170,6 +211,17 @@ const cases = {
     const before = mapped();
     for (let n = 0; n < 5; n++) Bun.gc(true);
     return new Promise(resolve => setTimeout(() => resolve([mapped() - before < 8000]), 100));
+  },
+  megabytesAtStart: () => (engine.read("a"), [status("VmData") >> 10]),
+  // One is that of malloc.
+  threadsForRefusal() {
+    engine.read("a");
+    const before = status("Threads");
+    try {
+      program.text(100);
+    } catch (error) {
+      return [error.name, status("Threads") - before <= 1];
+    }
   },
   // The strings are shelved between two jobs. The last one has the others evicted, and may not fit all the same.
   async shelved() {

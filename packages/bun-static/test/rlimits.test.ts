@@ -611,3 +611,74 @@ test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that 
     exitCode: 0,
   });
 });
+
+describe.skipIf(!hasTier || isASAN)("a WebSocket fails if there is no room for a message", () => {
+  const SIZE = 40 << 20;
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => {
+    cwd = await build(
+      `import { WebSocketServer } from "ws";
+      const [role, action, form, port] = process.argv.slice(2);
+      const [url, perMessageDeflate] = ["ws://127.0.0.1:" + port, form === "deflated"];
+      const end = outcome => (console.log(outcome), process.exit());
+      let hasError = false;
+      function open(socket) {
+        if (action === "receives") return socket.send("send");
+        try {
+          socket.send(Buffer.alloc(${SIZE}));
+        } catch (error) {
+          end(error.name === "RangeError" ? "failed" : error);
+        }
+      }
+      const message = data => end([${SIZE}, ${SIZE / 2}].includes(data.length) || data == ${SIZE} ? "delivered" : "cut");
+      const close = code => end(code === 1006 && (hasError || role === "serve") ? "failed" : code);
+      const error = () => (hasError = true);
+      const watch = socket => socket.on("message", message).on("error", error).on("close", close);
+      const invite = port => void (new WebSocket(url).onopen = ({ target }) => target.send(String(port)));
+      if (role === "ws-server") {
+        const options = { host: "127.0.0.1", port: 0, perMessageDeflate };
+        const server = new WebSocketServer(options, () => invite(server.address().port));
+        server.on("connection", socket => open(watch(socket)));
+      } else {
+        const handlers = { open, message: (_, data) => message(data), close: (_, code) => close(code) };
+        const websocket = { perMessageDeflate, maxPayloadLength: ${SIZE}, ...handlers };
+        const fetch = (request, server) => void server.upgrade(request);
+        invite(Bun.serve({ hostname: "127.0.0.1", port: 0, fetch, websocket }).port);
+      }`,
+      "--without=inference",
+    );
+  });
+  afterAll(() => cwd[Symbol.dispose]());
+
+  const cases = [
+    ...["ws-server", "serve"].flatMap(role => ["bytes", "text", "deflated"].map(form => [role, "receives", form])),
+    ...["bytes", "deflated"].map(form => ["ws-server", "sends", form]),
+  ];
+  test.each(cases)("%s %s %s", async (role, action, form) => {
+    const data = form === "text" ? Buffer.alloc(SIZE, "\u0101").toString() : Buffer.alloc(SIZE);
+    const perMessageDeflate = form === "deflated";
+    function answer(message: string | Buffer, send: (reply: typeof data) => void) {
+      if (typeof message !== "string") return send(`${message.length}`);
+      if (message === "send") return send(data);
+      const socket = new WebSocket(`ws://127.0.0.1:${message}`);
+      socket.onmessage = event => answer(event.data, reply => socket.send(reply));
+    }
+    using peer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request, server) => void server.upgrade(request),
+      websocket: {
+        perMessageDeflate,
+        maxPayloadLength: SIZE,
+        message: (socket, message) => answer(message, reply => void socket.send(reply, perMessageDeflate)),
+      },
+    });
+    const outcomeWithin = (megabytes: number) => within(cwd, "-d", megabytes, `${role} ${action} ${form} ${peer.port}`);
+    let outcome = await outcomeWithin(100);
+    expectOutcome(outcome).toEqual(prints("failed"));
+    // Each copy of the message is the one that does not fit under some limit.
+    for (let megabytes = 110; megabytes < 500 && outcome.stdout === "failed\n"; megabytes += 10)
+      outcome = await outcomeWithin(megabytes);
+    expectOutcome(outcome).toEqual(prints("delivered"));
+  });
+});

@@ -39,6 +39,15 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     });
   });
 
+  describe("with hardly more room than the engine starts with", () => {
+    async function check(name: string, megabytes: number, results: unknown[]) {
+      const { stdout } = await within(cwd, "-d", 250, "megabytesAtStart");
+      const outcome = await within(cwd, "-d", +stdout + megabytes, name);
+      expect(outcome, inShort(outcome)).toEqual(prints(...results));
+    }
+    test("a collection starts no threads", () => check("threadsForRefusal", 16, ["RangeError", true]));
+  });
+
   describe.each(["-v", "-d"])("under ulimit %s", limit => {
     const check = (title: string, name: string, results: unknown[], megabytes = 1075) =>
       test(title, async () => {
@@ -70,9 +79,14 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("a sum of the program crosses although it cannot be flattened", "ownSum", [600 << 20, "ab"]);
     check("what is dropped after an error goes before the next call", "callAfterError", [0, 20]);
     check("also where that was in large cells", "callAfterLists", [0, 20]);
+    check("the first collection may come when the engine has taken all", "firstCollection", ["RangeError"]);
+    check("also where the spare room is less than its stack", "firstCollection", ["RangeError"], 290);
+    check("what the engine drops after an error goes within the same call", "withinCall", [3e7]);
     check("to refuse a size takes no full collection each time", "refusedSizes", [300, true]);
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);
     check("and again, beside many cells that stay", "textsBesideCells", Array(6).fill(["RangeError", true]), 700);
+    for (const kind of ["list", "map", "weak"])
+      check(`and beside too many to mark, ${kind}`, `textsBesideWide ${kind}`, ["RangeError", "RangeError", 1], 500);
   });
 });

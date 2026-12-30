@@ -147,24 +147,26 @@ enum Event {
 
 /// Returns whether JavaScript has handled it, which only a full stack prevents.
 fn emit(event: Event, target: Id, details: &[Lent<'_>]) -> bool {
+    !offer(event, target, details, false).is_nan()
+}
+
+/// Returns the same as [`calls::call_back`].
+fn offer(event: Event, target: Id, details: &[Lent<'_>], may_refuse: bool) -> f64 {
     let mut values = [Lent::number(event as u8); 10];
     values[1] = Lent::number(target.0 as f64);
     values[2..][..details.len()].copy_from_slice(details);
     swap_loops();
-    let is_handled = !calls::call_back(&values[..2 + details.len()]).is_nan();
+    let result = calls::call_back(&values[..2 + details.len()], may_refuse);
     swap_loops();
-    is_handled
+    result
 }
 
 /// The tier's `Date.parse`, for a conditional request.
 pub(crate) fn parse_date(text: &[u8]) -> f64 {
     // Bun's own server refers to this function, also in an executable without the tier.
     removable_body_behind_value!(StaticTier, {
-        calls::call_back(&[
-            Lent::number(Event::Date as u8),
-            Lent::number(0),
-            Lent::utf8(text),
-        ])
+        let event = Lent::number(Event::Date as u8);
+        calls::call_back(&[event, Lent::number(0), Lent::utf8(text)], false)
     })
 }
 

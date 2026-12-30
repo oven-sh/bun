@@ -75,8 +75,6 @@ RARE B unmap_free_groups(void) {
   u64 bytes = mi_unmap_free_groups(false);
   return bytes && (taken_from_malloc += bytes, look_at_limits(), true);
 }
-// See addresses.h.
-RARE B gives_spare_piece(void);
 // For any other mapping. It does not collect.
 RARE B makes_room_beside_heap(u64 bytes) {
   if (bytes += 2 * HUGE_PAGE; 4 * bytes > growth.left ? look_at_limits() : look_unless_recent(10_ms), growth.left < bytes) vacate(bytes - growth.left, false);

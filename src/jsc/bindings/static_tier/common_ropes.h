@@ -306,7 +306,7 @@ RARE JSC::JSString* sum_for_engine(P s) {
   JSC::JSRopeString::RopeBuilder<WTF::RecordOverflow> builder(vm);
   pieces.each([&](P common, u64 at, u64 length) {
     auto copy = [&](auto units) {
-      SetForScope is_copying(BRIDGE.is_copying_string, true);
+      SetForScope borrows(BRIDGE.may_borrow_room, true);
       String text = String::createUninitialized(length, units);
       return copy_range((P)units.data(), IS_WIDE(s), s, at, length), text;
     };

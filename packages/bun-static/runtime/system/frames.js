@@ -41,7 +41,9 @@ class Frames {
   /** What has to be written to the channel, if anything. A socket with room takes it at once. */
   outputFor(channel) {
     require("./loop").noteSent();
-    return $sys.framesOutput(this.#id, channel?.isReady ? channel.fd : -1);
+    const rest = $sys.framesOutput(this.#id, channel?.isReady ? channel.fd : -1);
+    if (rest === false) throw new RangeError("Out of memory");
+    return rest;
   }
   close() {
     ($sys.framesFree(this.#id), (this.#token.release = undefined));

@@ -261,7 +261,7 @@ ONLY_COUNTED(native_with, V number, V count, V values) {
 // The function that the innermost native may call, and the frame that has called the native.
 // There is none while that function runs, since the compiler takes a plain call of a native not to run any code.
 static struct Callback* callback_of_native;
-static double call_from_native(std::span<const Natives::Value>, Natives::Arguments);
+static double call_from_native(std::span<const Natives::Value>, Natives::Arguments, bool may_refuse);
 INLINE void allow_callback(Callback* callback) { callback_of_native = callback, Natives::callback = callback ? call_from_native : nullptr; }
 struct Callback {
   V f;
@@ -273,7 +273,8 @@ struct Callback {
   ALWAYS_INLINE Callback(V f, B goes_on = false) : f(f), frame((u64)__builtin_frame_address(0)), goes_on(goes_on) { allow_callback(this), lending = &lent; }
   ~Callback() { allow_callback(nullptr), lending = lent.outer; }
 };
-static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent) {
+RARE B has_room_for_lent(const Natives::Argument& lent) { return lent.text.isNull() ? has_room_for_copy(lent.bytes.size(), false) : has_room_for_copy(lent.text.sizeInBytes(), true); }
+static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent, bool may_refuse) {
   Callback* own = callback_of_native;
   InHeap in_heap;
   if (!is_callable(own->f) || *throwing) return NAN;
@@ -287,6 +288,7 @@ static double call_from_native(std::span<const Natives::Value> values, Natives::
   // On ARM64, up to ten more words of this frame lie above its link.
   NativeFrames frames { (P)(link + (JSC::isARM64() ? 12 : 2)), (P)(in_heap.outer >> 32), native_frames };
   SetForScope innermost(native_frames, &frames);
+  if (may_refuse && !std::ranges::all_of(lent, has_room_for_lent)) return *link = caller, Natives::noRoom;
   for (auto& value : values) args[count++] = value_or_number(value);
   for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0, false) : f64_V(purify(number));
   allow_callback(nullptr);

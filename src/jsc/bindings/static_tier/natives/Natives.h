@@ -220,8 +220,10 @@ template<typename Run> void onThreadStack(Run run)
 // With "$sys.callingFromSQL(f, $sys.name, a, b, c)" it is not called again once it has thrown, and the native has to return.
 // A text or bytes among the arguments of the native may have moved after a call.
 // "f" gets the values, and then copies of what is lent, which must not be in the static heap. Bytes with a number are a Uint8Array, not a Buffer.
-inline double (*callback)(std::span<const Value>, Arguments);
-inline double callBack(std::span<const Value> values, Arguments lent = {}) { return callback ? callback(values, lent) : NAN; }
+// With "mayRefuse", it gives "noRoom" instead of ending the process if those do not fit.
+inline double (*callback)(std::span<const Value>, Arguments, bool mayRefuse);
+inline double callBack(std::span<const Value> values, Arguments lent = {}, bool mayRefuse = false) { return callback ? callback(values, lent, mayRefuse) : NAN; }
+constexpr double noRoom = -INFINITY;
 
 // For the length of one call on the main thread. Its address is much harder to guess than one on the stack of static code.
 std::span<uint8_t> roomForInput();
@@ -277,6 +279,8 @@ inline const struct Runtime {
     Level (*levelOfHeap)();
     // Of a text or of bytes.
     size_t (*mostLength)();
+    // It may collect.
+    bool (*hasRoomForBytes)(size_t);
     void (*check)();
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);

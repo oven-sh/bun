@@ -1301,6 +1301,8 @@ export class PartEmitter {
     if (!this.#stretch.mayFail && !pieces.some(isRare)) this.lines[first] = `Jump ${labels.get(pieces[0])}`;
     this.#stretch = undefined;
     this.#warmLines += 4 * (this.lines.length - first);
+    if (pieces.some(({ steps }) => steps.some(step => step.kind === "callee")))
+      this.ledger.guesses.push([first, this.lines.length]);
 
     for (const label of [failure, pausing]) {
       this.#line(`Block ${label}`);
@@ -2311,6 +2313,7 @@ export class PartEmitter {
   }
   #isReference(v: Value) {
     if (within(v.type, STRING | OBJECT | BIGINT)) return this.#word(1);
+    if (v.rep === "B") return this.#word(0);
     if (!(v.type & NUMBER)) return this.#not(this.#below(this.#as(v, "V"), SPECIALS.length));
     return this.#isFrom(this.#as(v, "V"), 1 << 28, 28);
   }
@@ -2834,7 +2837,9 @@ export class PartEmitter {
     if (id && f.line && !roster) need(this.#hasWord(f.line, 20, this.#address(`i${id}`)));
     const flow = id && this.#inlinable(id, args.length);
     if (!this.#checksStack && (!flow || makesCalls(flow.blocks))) need(this.#not(this.#isStackLow()));
-    return flow ? this.#as(this.#inline(flow, [f, self, ...args]), "V") : this.#callFunction(id, f, self, args);
+    return this.#behindGuess(() =>
+      flow ? this.#as(this.#inline(flow, [f, self, ...args]), "V") : this.#callFunction(id, f, self, args),
+    );
   }
   #mayAdd(key: string, { claims }: Facts) {
     return claims === (CLAIMS_INSIDE | CLAIMS_NOTHING_ABOVE) && !key.startsWith(HIDDEN) && key !== "lastIndex";
@@ -3207,9 +3212,9 @@ export class PartEmitter {
       const flow = id && !facts.roster && this.#inlinable(id, 0);
       // A function that calls none does not check the stack.
       if (!this.#checksStack && (!flow || makesCalls(flow.blocks))) need(this.#not(this.#isStackLow()));
-      if (flow) this.ledger.getters.add(id);
-      if (flow) return this.#as(this.#inline(flow, [{ type: OBJECT, rep: "V", line: getter }, object]), "V");
-      return this.#enter(id, { type: OBJECT, rep: "V", line: getter }, object, []);
+      const f: Value = { type: OBJECT, rep: "V", line: getter };
+      if (flow) return this.#behindGuess(() => this.#as(this.#inline(flow, [f, object]), "V"));
+      return this.#enter(id, f, object, []);
     };
     return this.#either("i", quickly, () => this.#missed("get_accessor_at", facts, object, site));
   }
@@ -3412,7 +3417,18 @@ export class PartEmitter {
     if (!this.#count && !this.#isHot) return false;
     return (this.#refuse(this.#below(this.#as(object, "V"), 2), verb, object, ...rest), true);
   }
+  /**
+   * For a value that is proven to be a cell. The facts are those of all calls of a function, so an inlined one may have a constant or
+   * a number in its place. That never gets here, and must not be taken for an address.
+   */
+  #trapUnlessCell(v: Value, mayBeConstant: boolean) {
+    if (v.rep === "V" && (v.line !== undefined || mayBeConstant)) return;
+    this.#trap();
+    this.#line(`Block ${this.#nextBlock++}`);
+  }
   #provenSlot(object: Value, { slot, isInline } = this.#instr.fact!): [Line, number] {
+    // What is nullish has been refused.
+    this.#trapUnlessCell(object, object.constant == null);
     const o = this.#as(object, "V");
     this.claims?.known.push({ line: o, known: UNKNOWN, slot, isInline, from: this.lines.length });
     return isInline ? [o, 20 + 8 * slot!] : [this.#fixedPointer("Slots", o, 12), 8 * slot!];
@@ -3654,7 +3670,10 @@ export class PartEmitter {
     if (isIdle && !this.#body.call) this.#unread.add(i.dst);
     for (const use of isIdle ? this.flow.usersOf(i.dst) : []) this.#unreadMethods.set(use, key);
     if (isIdle || isAbsent) return UNDEFINED;
-    if (isLength) return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
+    if (isLength) {
+      this.#trapUnlessCell(object, object.constant == null || object.type === STRING);
+      return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
+    }
     return this.#made(this.#loadProperty(...this.#provenSlot(object)));
   }
   /** On the way for one of those tags. */
@@ -4584,10 +4603,12 @@ export class PartEmitter {
     if (i.guards?.receiver && !this.#method && !this.#body.methods.get(i.args[0])?.isLeft)
       this.#guard(self, i.guards.receiver);
     const method = this.#body.methods.get(i.args[0]);
-    if (method)
-      return this.#made(
-        method.isGuess ? this.#callWalk(method.key.constant, self, args) : this.#callSealed(i, self, args),
-      );
+    if (method) {
+      const call = () =>
+        method.isGuess ? this.#callWalk(method.key.constant, self, args) : this.#callSealed(i, self, args);
+      const isProven = onlyFunction(this.flow.proofs?.known[i.args[0]]) === method.code;
+      return this.#made(isProven ? call() : this.#behindGuess(call));
+    }
     if (this.#method) {
       const key = this.#value(this.#method.args[1]);
       const facts = this.#reaches(WARM) && this.#factsOf(this.#method, nameIn(key)!);
@@ -4619,11 +4640,17 @@ export class PartEmitter {
       (this.#count || callee!.may === MAY.function)
     ) {
       if (callee!.may !== MAY.function) this.#refuse(this.#not(this.#isReference(f)), i.op + 0, f);
-      if (i.op === "new") return this.#made(this.#new(only, f, second, args));
-      const flow = this.#inlinable(only, args.length);
-      return flow
-        ? this.#inline(flow, [f, self, ...args])
-        : this.#made(this.#enter(only, f, self, args, source.callee));
+      // #getProven leaves out a method that does not need its function object.
+      this.#trapUnlessCell(f, f.constant?.name?.[0] === "f" || (i.op === "call" && !!source.ignoresSelf));
+      const run = () => {
+        if (i.op === "new") return this.#made(this.#new(only, f, second, args));
+        const flow = this.#inlinable(only, args.length);
+        return flow
+          ? this.#inline(flow, [f, self, ...args])
+          : this.#made(this.#enter(only, f, self, args, source.callee));
+      };
+      // Some of the receivers may lack the method. For the other operands, the callee is proven.
+      return callee!.may === MAY.function || self.line === undefined ? run() : this.#behindGuess(run, self.line);
     }
     const known: number | undefined =
       i.x.known?.id ??
@@ -4668,7 +4695,8 @@ export class PartEmitter {
       if (!expected?.classNode && !expected?.takesThis) return this.#made(slowly());
       const quickly = (need: Need) => {
         const callee = this.#needGuess(f, facts!, need);
-        return this.#new(facts!.callee!, callee, second === f ? { ...callee, type: OBJECT } : second, args);
+        const target = second === f ? { ...callee, type: OBJECT } : second;
+        return this.#behindGuess(() => this.#new(facts!.callee!, callee, target, args));
       };
       return this.#made(this.#either("i", quickly, slowly));
     }
@@ -4755,7 +4783,13 @@ export class PartEmitter {
 
       return result ? this.#as(result, "V") : directly(SHORTCUTS.get(builtin));
     };
-    return this.#either("i", guessed, () => this.#callAny("call", f, self, args));
+    const slowly = () => this.#callAny("call", f, self, args);
+    return this.#either("i", need => this.#behindGuess(() => guessed(need)), slowly);
+  }
+  /** Tells drops.ts that these lines are for a callee which is not proven, for any operand or for the one that is given. */
+  #behindGuess<T>(run: () => T, operand?: Line) {
+    const [start, result] = [this.lines.length, run()];
+    return (this.ledger.guesses.push([start, this.lines.length, operand]), result);
   }
   /** As `#needCallee`, where the code of that function is going to run. */
   #needGuess(f: Value, guess: Facts, need: Need) {

@@ -18,9 +18,14 @@ static bool withSlice(const Argument& given, auto use)
 struct Frames;
 extern "C" void* Bun__StaticFrames__new(bool isServer, bool isServed, bool validatesText, uint32_t maxLength, const uint8_t deflate[4]);
 extern "C" void Bun__StaticFrames__free(void*);
-extern "C" size_t Bun__StaticFrames__read(void*, uint8_t*, size_t, List*, void (*)(List*, int32_t kind, uint16_t closeCode, Slice));
+using OnMessage = void(List*, int32_t kind, uint16_t closeCode, Slice);
+extern "C" size_t Bun__StaticFrames__read(void*, uint8_t*, size_t, List*, OnMessage*);
+extern "C" void Bun__StaticFrames__refuse(void*, List*, OnMessage*);
 extern "C" void Bun__StaticFrames__write(void*, Slice, uint8_t opcode, bool isFinal, bool compresses, Frames*, void (*)(Frames*, Slice head, Slice payload));
 extern "C" void Bun__StaticFrames__acceptValue(Slice key, char out[28]);
+// If a short message does not fit, nothing else would either. It may collect.
+static bool fitsInHeap(size_t size) { return size <= 128 << 10 || Memory::runtime->hasRoomForBytes(size); }
+
 struct Frames {
     us_unique_ptr<void, Bun__StaticFrames__free> state;
     bool isServer;
@@ -43,10 +48,14 @@ static Value framesRead(uint64_t id, Bytes more)
         return {};
     frames->input.append(more);
     List out;
-    frames->unread = Bun__StaticFrames__read(frames->state.get(), frames->input.end() - frames->unread, frames->unread, &out, [](List* out, int32_t kind, uint16_t closeCode, Slice payload) {
+    OnMessage* add = [](List* out, int32_t kind, uint16_t closeCode, Slice payload) {
+        Buffer copy;
         out->reserve(4);
-        out->push_back(kind), out->push_back(Buffer(payload.span())), out->push_back(closeCode);
-    });
+        out->push_back(kind), out->push_back(copy.tryAppend(payload.span()) ? Value(std::move(copy)) : Value()), out->push_back(closeCode);
+    };
+    frames->unread = Bun__StaticFrames__read(frames->state.get(), frames->input.end() - frames->unread, frames->unread, &out, add);
+    if (!out.empty() && !(out[1].bytes() && fitsInHeap(out[1].bytes()->size()))) [[unlikely]]
+        out.clear(), frames->unread = 0, Bun__StaticFrames__refuse(frames->state.get(), &out, add);
     if (!frames->unread)
         frames->input.clear();
     if (out.empty())
@@ -82,7 +91,7 @@ static size_t framesWrite(uint64_t id, Argument data, uint8_t opcode, bool isFin
     withSlice(data, [&](Slice payload) { Bun__StaticFrames__write(frames->state.get(), payload, opcode, isFinal, compresses, frames, add); });
     return frames->output.size() > before ? frames->output.size() : 0;
 }
-// Sends the output to the descriptor, if there is one, and gives what that has not taken.
+// Sends the output to the descriptor, if there is one, and gives what that has not taken, or false if there is no memory for it.
 static Value framesOutput(uint64_t id, int fd)
 {
     auto* frames = Handles<Frames>::get(id);
@@ -91,7 +100,9 @@ static Value framesOutput(uint64_t id, int fd)
     Buffer output = std::exchange(frames->output, {});
     if (ssize_t sent = fd < 0 ? 0 : send(fd, output.begin(), output.size(), MSG_NOSIGNAL | MSG_DONTWAIT); sent > 0)
         output.removeAt(0, sent);
-    return output.isEmpty() ? Value() : Value(std::move(output));
+    if (output.isEmpty())
+        return {};
+    return fitsInHeap(output.size()) ? Value(std::move(output)) : Value(false);
 }
 static String framesAcceptValue(Argument key)
 {

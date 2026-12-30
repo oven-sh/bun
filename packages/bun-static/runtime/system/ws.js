@@ -68,8 +68,16 @@ class Peer {
   }
   send(data, opcode, isFinal, compresses) {
     if (this.frames.hasSentClose) return;
-    this.frames.write(payloadOf(data, opcode), opcode, isFinal, compresses);
-    if (!this.isCorked || !((this.corkedSize += data.length + 2) < MAX_CORKED) || this.bufferedAmount) this.flush();
+    const payload = payloadOf(data, opcode);
+    // No other message can follow one that has been sent in part, or that only the compressor knows.
+    let hasBegun = compresses;
+    try {
+      (this.frames.write(payload, opcode, isFinal, compresses), (hasBegun = true));
+      if (!this.isCorked || !((this.corkedSize += data.length + 2) < MAX_CORKED) || this.bufferedAmount) this.flush();
+    } catch (error) {
+      if (hasBegun) this.terminate();
+      throw error;
+    }
   }
   ping(data = "") {
     this.send(data, PING, true, false);

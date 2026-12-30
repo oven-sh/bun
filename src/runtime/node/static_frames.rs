@@ -209,11 +209,26 @@ unsafe extern "C" fn Bun__StaticFrames__read(
     let Err(failure) = frames.read(&mut input, report) else {
         return input.len();
     };
+    fail(frames, failure, result, on_message);
+    0
+}
+
+fn fail(frames: &mut Frames, failure: Failure, result: *mut c_void, on_message: OnMessage) {
     frames.reader = Reader::new(false);
     let (kind, detail) = failure.for_ws_package();
     let detail = detail.map(|number| number.to_string()).unwrap_or_default();
-    report(-kind, failure.close().0, detail.as_bytes());
-    0
+    let detail = FfiSlice::new(detail.as_bytes());
+    on_message(result, -kind, failure.close().0, detail);
+}
+
+/// Reports a failure in place of a message that there is no memory for.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticFrames__refuse(
+    frames: &mut Frames,
+    result: *mut c_void,
+    on_message: OnMessage,
+) {
+    fail(frames, Failure::OutOfMemory, result, on_message);
 }
 
 /// `on_frame` gets the head and the payload, without a mask.

@@ -558,7 +558,7 @@ RARE B suspect_build(B is_vital = false), is_room_behind_build(u64 bytes, B atte
 RARE void begin_suspicion(void), end_suspicion(void);
 OUTLINE void review_addresses(void);
 // See addresses.h.
-RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes);
+RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes), has_room_for_copy(u64 size, B is_text);
 OUTLINE void make_room_for_message(void), review_room_before_cell(i64 bytes);
 // Whether the long keys that are copied often stay through the next collection. See "long_without_copy" in bridge.h.
 NO_ROOT B do_keys_stay;

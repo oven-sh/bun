@@ -139,7 +139,8 @@ static Value codecDrain(uint64_t id, Bytes input, uint32_t flush, size_t chunk, 
 {
     return withCodec(id, [&](void* codec) -> Value {
         for (Buffer out; chunk && chunk < 1 << 28 && out.size() < 1 << 28;) {
-            out.grow(out.size() + chunk);
+            if (!out.tryGrow(out.size() + chunk))
+                break;
             Outcome step = Bun__StaticCodec__step(codec, flush, lend(input), lend(out.mutableSpan().last(chunk)));
             if (step.code || out.size() - step.outputLeft > most)
                 break;

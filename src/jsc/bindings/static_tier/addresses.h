@@ -47,6 +47,11 @@ RARE B lacks_room_for_mark_stack(i64 spare) {
   u64 size = needed_mark_stack();
   return size > mark_stack_size && room_under_limit() + spare + mark_stack_size < grown_mark_stack(size) + !mark_stack * SEGMENT;
 }
+// Of what a native has. The original may have taken the room that a collection needs.
+RARE B has_room_for_copy(u64 size, B is_text) {
+  B may_collect = !lean.is_on || !lacks_pages_for(size + ROOM_FOR_ERROR) || room_under_limit() + i64(spare_room()) > i64(needed_to_collect() + HUGE_PAGE);
+  return (may_collect && (is_text ? has_room(size) : has_room_for_bytes(size))) || fits_if_needed(size);
+}
 // A collection ends the program if it finds no memory for itself, so none of these starts with less.
 // The engine's stack takes all the elements of an array at once, and there are the lists of joint.h.
 // It has an entry for each cell at most, however large that is. This takes them for 32 bytes, so a list of strings may need twice as much.

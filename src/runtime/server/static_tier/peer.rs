@@ -9,9 +9,9 @@ use bun_uws_sys::web_socket::{Event as SocketEvent, UserData, WebSocketHandler};
 use bun_uws_sys::{Opcode, SendStatus};
 use bun_websocket::frame::MAX_CONTROL_PAYLOAD;
 
-use super::calls::{Call, Lent, fields_in};
+use super::calls::{Call, Lent, NO_ROOM, fields_in};
 use super::server::{Server, give_address};
-use super::{DONE, Event, Id, Outcome, STATE, emit};
+use super::{DONE, Event, Id, Outcome, STATE, emit, offer};
 
 pub(super) struct Peer {
     server: Rc<Server>,
@@ -32,6 +32,9 @@ fn socket_of<'a>(call: &mut Call<'a>) -> Option<&'a AnyWebSocket> {
     Some(unsafe { socket.as_ref() })
 }
 
+/// If a shorter one does not fit in memory, nothing else would either. As in `StaticFrames.h`.
+const LONG_MESSAGE: usize = 128 << 10;
+
 pub(super) struct PeerHandler;
 
 impl WebSocketHandler for PeerHandler {
@@ -50,8 +53,17 @@ impl WebSocketHandler for PeerHandler {
             {
                 return socket.close();
             }
-            SocketEvent::Message(text, Opcode::Text) => corked(Event::Message, &[Lent::utf8(text)]),
-            SocketEvent::Message(bytes, _) => corked(Event::Message, &[Lent::bytes(bytes)]),
+            SocketEvent::Message(bytes, opcode) => {
+                let message = match opcode {
+                    Opcode::Text => Lent::utf8(bytes),
+                    _ => Lent::bytes(bytes),
+                };
+                let is_long = bytes.len() > LONG_MESSAGE;
+                if socket.cork(|| offer(Event::Message, id, &[message], is_long)) == NO_ROOM {
+                    socket.fail_out_of_memory();
+                }
+                return;
+            }
             SocketEvent::Drain => corked(Event::Writable, &[]),
             SocketEvent::Ping(bytes) => emit(Event::Ping, id, &[Lent::bytes(bytes)]),
             SocketEvent::Pong(bytes) => emit(Event::Pong, id, &[Lent::bytes(bytes)]),

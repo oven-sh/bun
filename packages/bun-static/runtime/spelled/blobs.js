@@ -61,10 +61,15 @@ function readLongText(path) {
   const isPlain = fd => $c_sys_transfer(0, fd, first, 0, 1, 0) === 1 && first[0] < 0xef;
   return withFile(path, 0, "open", fd => (isPlain(fd) ? $c_sys_file_text(fd, size | 0) : undefined));
 }
+/** Of the files that have been read at once, and wait for a task to settle their promises. */
+let bytesReadAhead = 0;
+/** The rest of a burst is left to the threads. Their copies take less time than ever more fresh memory. */
+const mayReadAhead = () =>
+  bytesReadAhead < 2 ** 22 || (bytesReadAhead < 2 ** 25 && nativeNumber(Native.fileBurstFits, bytesReadAhead) === 1);
 /** Undefined unless the kernel has all of it in memory. */
 function readCached(path) {
   "use shared";
-  const fd = isPlainPath(path) ? $c_sys_open_cached(path) : -1;
+  const fd = isPlainPath(path) && mayReadAhead() ? $c_sys_open_cached(path) : -1;
   if (fd >= 0) return cachedBytes(fd);
 }
 /** The second function, if any, makes the same of a text as the first would of its bytes. */
@@ -109,7 +114,10 @@ const reader = (convert, convertText) =>
       return engineLeads && isPlainPath(file) && $c_host_has_server()
         ? readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine)
         : inEngine();
+    const size = bytes?.length ?? 0;
+    bytesReadAhead += size;
     const finish = () => {
+      bytesReadAhead -= size;
       if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0))
         return void inEngine();
       settleWith(() =>

@@ -343,6 +343,7 @@ static List fileTakeRead(uint64_t id)
         reply.emplace_back(contents.error);
     return reply;
 }
+static int fileBurstFits(uint64_t bytes) { return Loop::hasRoomForBurst(bytes); }
 
 // A thread costs more than most calls, so the loop makes those that the kernel answers from its caches.
 
@@ -814,7 +815,7 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
-        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead),
+        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead), STATIC_NATIVE(fileBurstFits),
         STATIC_NATIVE(filesAreInline), STATIC_NATIVE(fileIsCached), STATIC_NATIVE(filePlainJob) };
     return natives;
 }

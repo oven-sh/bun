@@ -4,6 +4,7 @@
 
 use super::{sorted, texts};
 use crate::configs::installed_package;
+use crate::fs::LinkKind;
 use crate::{fs, paths};
 use bstr::BStr;
 use bun_core::strings;
@@ -167,6 +168,89 @@ fn run_by(manifest: &Json, name: &[u8]) -> Option<Need> {
         .then_some(Need::LintStaged)
 }
 
+/// The `package.json` closest to the directory where the command runs.
+pub(crate) struct Manifest {
+    directory: Vec<u8>,
+    json: Json,
+}
+
+impl Manifest {
+    pub(crate) fn nearest(cwd: &[u8]) -> Option<Manifest> {
+        let read = |it: &[u8]| fs::read(&paths::join(it, b"package.json")).ok();
+        let (directory, text) = paths::ancestors(cwd).find_map(|it| Some((it, read(it)?)))?;
+        Some(Manifest {
+            directory: directory.to_vec(),
+            json: bun_lint::json::parse(&text)?,
+        })
+    }
+
+    fn dependencies(&self) -> Vec<Vec<u8>> {
+        names_in(&self.json, &[b"dependencies", b"devDependencies"])
+    }
+}
+
+/// The dependencies that `node_modules` links to a directory whose path doesn't name them: a workspace package, a
+/// `link:` or `file:` directory, an alias in a package manager's store. Each entry is that directory's real path and
+/// the dependency's name in `package.json`. The module loader reports real paths, so this is the only way back from a
+/// module of such a package to the dependency.
+#[derive(Default)]
+pub(crate) struct Links(Vec<(Vec<u8>, Vec<u8>)>);
+
+impl Links {
+    #[optimize(size)]
+    pub(crate) fn of(manifest: Option<&Manifest>) -> Links {
+        let Some(manifest) = manifest else {
+            return Links::default();
+        };
+        // The real path of each directory that has a dependency as a plain directory. It differs from the directory's
+        // own path if `node_modules` or the scope's directory is a link.
+        let mut parents: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut links = Vec::new();
+        for name in manifest.dependencies() {
+            let entry = [b"node_modules/", &name[..]].concat();
+            // Like the module loader, this goes on past a link to nothing and a directory that isn't a package.
+            let root = paths::ancestors(&manifest.directory).find_map(|it| {
+                let path = paths::join(it, &entry);
+                match fs::lstat(&path)?.0 {
+                    LinkKind::Link => fs::real_path(&path),
+                    LinkKind::Directory if fs::is_file(&paths::join(&path, b"package.json")) => {
+                        let parent = paths::dirname(&path);
+                        let real = match parents.iter().find(|it| it.0 == parent) {
+                            Some(known) => known.1.clone(),
+                            None => {
+                                let real = fs::real_path(parent);
+                                parents.push((parent.to_vec(), real.clone()));
+                                real
+                            }
+                        };
+                        real.map(|it| paths::join(&it, paths::basename(&path)))
+                    }
+                    LinkKind::Directory | LinkKind::File => None,
+                }
+            });
+            if let Some(root) = root.filter(|it| *paths::package_of(it) != name[..]) {
+                links.push((root, name));
+            }
+        }
+        Links(links)
+    }
+
+    /// The dependencies that are linked to the directory of the file at `path`, which has `/` as its separator. A file
+    /// in a `node_modules` of that directory belongs to another package.
+    pub(crate) fn of_file<'a>(&'a self, path: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let is_in = |root: &[u8]| {
+            paths::inside(root, path)
+                .is_some_and(|rest| strings::split(rest, b"/").all(|it| it != b"node_modules"))
+        };
+        let roots = self.0.iter().filter(move |it| is_in(&it.0));
+        // A linked directory can be inside another one.
+        let innermost = roots.clone().map(|it| it.0.len()).max();
+        roots
+            .filter(move |it| Some(it.0.len()) == innermost)
+            .map(|it| &it.1[..])
+    }
+}
+
 /// The verdict on `package.json`'s dependencies: which can be removed, and which are still needed and why.
 #[derive(Default)]
 pub(crate) struct Packages {
@@ -175,26 +259,22 @@ pub(crate) struct Packages {
 }
 
 impl Packages {
-    /// Reads the `package.json` closest to `cwd`. `is_tool_package` says whether a package only exists to serve the
-    /// replaced tool. `need` says why a run still needs a package, if it does.
+    /// `is_tool_package` says whether a package only exists to serve the replaced tool. `need` says why a run still
+    /// needs a package, if it does.
     #[optimize(size)]
     pub(crate) fn new(
-        cwd: &[u8],
+        manifest: Option<&Manifest>,
         is_tool_package: &dyn Fn(&[u8]) -> bool,
         need: &dyn Fn(&[u8]) -> Option<Need>,
     ) -> Packages {
         let mut packages = Packages::default();
-        let read = |it: &[u8]| fs::read(&paths::join(it, b"package.json")).ok();
-        let nearest = paths::ancestors(cwd).find_map(|it| Some((it, read(it)?)));
-        let Some((directory, Some(manifest))) =
-            nearest.map(|it| (it.0, bun_lint::json::parse(&it.1)))
-        else {
+        let Some(manifest) = manifest else {
             return packages;
         };
         let mut staying = Vec::new();
-        for name in names_in(&manifest, &[b"dependencies", b"devDependencies"]) {
+        for name in manifest.dependencies() {
             let is_tool_package = is_tool_package(&name);
-            let used = || run_by(&manifest, &name).filter(|_| is_tool_package);
+            let used = || run_by(&manifest.json, &name).filter(|_| is_tool_package);
             match need(&name).or_else(used) {
                 Some(need) => packages.needed.push((name.clone(), need)),
                 None if is_tool_package => {
@@ -207,7 +287,7 @@ impl Packages {
         }
         // A package that stays keeps its own dependencies installed, and so on down the tree.
         while let Some(stays) = staying.pop().filter(|_| !packages.removable.is_empty()) {
-            let Some(installed) = installed_package(directory, &stays) else {
+            let Some(installed) = installed_package(&manifest.directory, &stays) else {
                 continue;
             };
             let uses = required_by(&installed);

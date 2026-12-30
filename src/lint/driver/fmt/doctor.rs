@@ -3,7 +3,8 @@
 use super::config::{self, Configs, Flavor};
 use super::files::{Expanded, Target};
 use crate::doctor::{
-    How, Kinds, Modules, Need, Packages, is_for_formatting, sorted, texts, write_count, write_notes,
+    How, Kinds, Links, Manifest, Modules, Need, Packages, is_for_formatting, sorted, texts,
+    write_count, write_notes,
 };
 use crate::paths;
 use crate::print_config::write_indented;
@@ -130,10 +131,11 @@ pub(super) fn report(
     }
     notes.extend(configs.classes.note());
 
-    let loaded = modules.packages();
+    let manifest = Manifest::nearest(cwd);
+    let loaded = modules.packages(&Links::of(manifest.as_ref()));
     let is_not_supported = |name: &[u8]| plugins.not_supported.iter().any(|it| it == name);
     let packages = Packages::new(
-        cwd,
+        manifest.as_ref(),
         &|name| is_for_formatting(name) && !is_not_supported(name),
         &|name| {
             if for_files.iter().any(|it| it == name) {

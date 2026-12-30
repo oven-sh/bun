@@ -165,6 +165,13 @@ pub fn configuration_read_by(script: &[u8]) -> Option<&[u8]> {
     rest.get(..end).filter(|_| rest.get(end) == Some(&b'"'))
 }
 
+/// The path that [`run`] has given the script that starts with `head`.
+pub(crate) fn path_given_to(head: &[u8]) -> Option<Vec<u8>> {
+    let given = head.strip_prefix(b"const given = ")?.trim_ascii_end();
+    let given = bun_lint::json::parse(given.strip_suffix(b";")?)?;
+    given.get(b"path")?.as_str().map(<[u8]>::to_vec)
+}
+
 /// Finds the object that the script's `finish` wrote. `printed` is everything the script printed.
 fn finish_payload(printed: &[u8]) -> Option<Vec<(Vec<u8>, Json)>> {
     let printed = &printed[..strings::last_index_of(printed, MARKER)?];

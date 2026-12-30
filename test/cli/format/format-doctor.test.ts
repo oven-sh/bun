@@ -1,15 +1,20 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { endChildren, spawn } from "../children";
 
 afterAll(endChildren);
 
 const env = { ...bunEnv, NO_COLOR: undefined, FORCE_COLOR: undefined };
 
-async function doctor(files: Record<string, string>, args: string[] = []) {
+/** `links` has, for each link to a directory, its path and where it leads. */
+async function doctor(files: Record<string, string>, args: string[] = [], links: Record<string, string> = {}) {
   using dir = tempDir("bun-format-doctor", files);
+  for (const [path, target] of Object.entries(links)) {
+    mkdirSync(dirname(join(String(dir), path)), { recursive: true });
+    symlinkSync(join(String(dir), target), join(String(dir), path), "junction");
+  }
   const list = () => (readdirSync(String(dir), { recursive: true }) as string[]).sort();
   const before = list();
   await using proc = spawn({
@@ -404,6 +409,58 @@ You can remove: prettier
 Still needed:   prettier-config-shared (prettier.config.cjs loads it)
 Not checked:    other tools' configs, CI files, Git hooks
 `);
+    expect(exitCode).toBe(0);
+  });
+
+  // The module loader reports where such a package really is, and that path doesn't name it.
+  test("workspace packages that a JavaScript config file imports are still needed", async () => {
+    const { stdout, exitCode } = await doctor(
+      {
+        "packages/prettier-config-shared/package.json": JSON.stringify({
+          name: "prettier-config-shared",
+          main: "index.js",
+        }),
+        "packages/prettier-config-shared/index.js": "module.exports = { semi: false };",
+        "packages/prettier-plugin-mine/package.json": JSON.stringify({
+          name: "prettier-plugin-mine",
+          main: "index.js",
+        }),
+        "packages/prettier-plugin-mine/index.js": "module.exports = { languages: [], parsers: {}, printers: {} };",
+        "package.json": dependencies("prettier-config-shared", "prettier-plugin-mine", "prettier-plugin-other"),
+        "prettier.config.cjs": `module.exports = { ...require("prettier-config-shared"), plugins: [require("prettier-plugin-mine")] };`,
+        "a.js": ugly,
+      },
+      [],
+      {
+        "node_modules/prettier-config-shared": "packages/prettier-config-shared",
+        "node_modules/prettier-plugin-mine": "packages/prettier-plugin-mine",
+      },
+    );
+    expect(stdout).toEndWith(`
+You can remove: prettier-plugin-other
+Still needed:   prettier-config-shared, prettier-plugin-mine (prettier.config.cjs loads them)
+Not checked:    other tools' configs, CI files, Git hooks
+`);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a workspace package that is the config is still needed", async () => {
+    const { stdout, exitCode } = await doctor(
+      {
+        "packages/prettier-config-shared/package.json": JSON.stringify({
+          name: "prettier-config-shared",
+          main: "index.js",
+        }),
+        "packages/prettier-config-shared/index.js": "module.exports = { semi: false };",
+        "package.json": dependencies("prettier-config-shared"),
+        "a.js": ugly,
+      },
+      ["--config", "node_modules/prettier-config-shared/index.js"],
+      { "node_modules/prettier-config-shared": "packages/prettier-config-shared" },
+    );
+    expect(stdout).toEndWith(
+      `\nStill needed:   prettier-config-shared (node_modules/prettier-config-shared/index.js loads it)\n`,
+    );
     expect(exitCode).toBe(0);
   });
 

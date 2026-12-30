@@ -11,7 +11,7 @@ use crate::configs::{Flavor, Loaded, Loader, plugin_shorthand};
 use crate::discover::{self, Status};
 use crate::print_config::write_indented;
 use crate::run::{Environment, Fatal, Pool, Script};
-use crate::{evaluate, paths};
+use crate::{evaluate, fs, paths};
 use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
@@ -20,7 +20,7 @@ use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
-pub(crate) use packages::{Need, Packages, is_for_formatting};
+pub(crate) use packages::{Links, Manifest, Need, Packages, is_for_formatting};
 use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
@@ -39,16 +39,22 @@ pub(crate) struct How {
     pub(crate) colors: bool,
 }
 
-/// Paths of the modules that were loaded while evaluating the config files.
+/// Paths of the modules that were loaded while evaluating the config files, with `/` as the separator.
 #[derive(Default)]
 pub(crate) struct Modules(Guarded<Vec<Vec<u8>>>);
 
 impl Modules {
     /// The packages those modules belong to.
-    pub(crate) fn packages(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn packages(&self, links: &Links) -> Vec<Vec<u8>> {
         let modules = self.0.lock();
-        let packages = modules.iter().filter_map(|it| package_of_file(it));
-        sorted(packages.map(Cow::into_owned).collect())
+        let linked = modules.iter().flat_map(|it| links.of_file(it));
+        let named = modules.iter().filter_map(|it| package_in_path(it));
+        sorted(
+            linked
+                .map(<[u8]>::to_vec)
+                .chain(named.map(Cow::into_owned))
+                .collect(),
+        )
     }
 }
 
@@ -63,7 +69,16 @@ pub(crate) fn watching<R>(
             loads_all: true,
             ..*script
         })?;
-        modules.0.lock().extend(evaluate::modules_in(&printed));
+        let loaded = evaluate::modules_in(&printed).into_iter();
+        let loaded = loaded.map(|it| paths::from_native(&it));
+        // A config file is a module too. Unless it was found in a `node_modules`, it's there whether or not its
+        // directory is a package that a dependency links to.
+        let config = evaluate::path_given_to(script.head);
+        let config = config.filter(|it| package_in_path(it).is_none());
+        let config = config.and_then(|it| fs::real_path(&it));
+        let is_config =
+            |module: &Vec<u8>| config.as_ref() == Some(module) && package_in_path(module).is_none();
+        modules.0.lock().extend(loaded.filter(|it| !is_config(it)));
         Ok(printed)
     };
     let environment = Environment {
@@ -80,8 +95,8 @@ pub(crate) fn sorted(mut names: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     names
 }
 
-/// The package that contains the file at `path`, if any.
-fn package_of_file(path: &[u8]) -> Option<Cow<'_, [u8]>> {
+/// The package that the `node_modules` in `path` names, if any.
+fn package_in_path(path: &[u8]) -> Option<Cow<'_, [u8]>> {
     let package = paths::package_of(path);
     (package.len() < path.len()).then_some(package)
 }
@@ -291,25 +306,27 @@ impl Rules {
 
 /// Where a plugin comes from, for display: its package name, or its file path relative to `cwd` if it isn't in a
 /// package. `location` comes from [`Host::plugins`].
-fn source_of(location: &Json, cwd: &[u8]) -> Option<Vec<u8>> {
-    let file = |path: &[u8]| {
+fn source_of(location: &Json, cwd: &[u8], links: &Links) -> Option<Vec<u8>> {
+    // Only a module that was imported can have been found through a link. A path that the config names wasn't, and
+    // neither was the config file.
+    let file = |path: &[u8], is_imported: bool| {
         let path = paths::from_native(path);
-        package_of_file(&path).map_or_else(|| paths::relative(cwd, &path), Cow::into_owned)
+        let linked = links.of_file(&path).next().filter(|_| is_imported);
+        let package = linked.map(Cow::Borrowed).or_else(|| package_in_path(&path));
+        package.map_or_else(|| paths::relative(cwd, &path), Cow::into_owned)
     };
     match location.as_array()? {
         [Json::String(directory), Json::String(specifier), ..] => {
             let is_path = specifier.starts_with(b".") || paths::is_absolute(specifier);
             Some(match is_path {
-                true => file(&paths::resolve(directory, specifier)),
-                false => file(&[b"node_modules/", &specifier[..]].concat()),
+                true => file(&paths::resolve(directory, specifier), false),
+                false => file(&[b"node_modules/", &specifier[..]].concat(), false),
             })
         }
-        [origin, ..] => Some(file(
-            origin
-                .get(b"module")
-                .or_else(|| origin.get(b"config"))?
-                .as_str()?,
-        )),
+        [origin, ..] => Some(match origin.get(b"module") {
+            Some(module) => file(module.as_str()?, true),
+            None => file(origin.get(b"config")?.as_str()?, false),
+        }),
         [] => None,
     }
 }
@@ -409,8 +426,10 @@ pub(crate) fn lint(
     }
 
     let plugins = js_plugins.plugins();
-    let loaded = modules.packages();
-    let source = |it: &Json| package_of_prefix(it, &loaded).or_else(|| source_of(it, cwd));
+    let manifest = Manifest::nearest(cwd);
+    let links = Links::of(manifest.as_ref());
+    let loaded = modules.packages(&links);
+    let source = |it: &Json| package_of_prefix(it, &loaded).or_else(|| source_of(it, cwd, &links));
     let sources: Vec<(&Arc<js_plugin::Plugin>, Vec<u8>)> = (plugins.iter())
         .filter_map(|it| Some((&it.0, source(&it.1)?)))
         .collect();
@@ -440,7 +459,7 @@ pub(crate) fn lint(
     let file = own.file.as_ref().map(to_relative);
     let nested = all_loaded.iter().skip(1).filter_map(|it| it.file.as_ref());
     let nested = sorted(nested.map(to_relative).collect());
-    let packages = Packages::new(cwd, &packages::is_for_linting, &|name| {
+    let packages = Packages::new(manifest.as_ref(), &packages::is_for_linting, &|name| {
         let is_named = || sources.iter().any(|it| it.1 == name);
         if javascript.iter().any(|it| it.0 == name) {
             Some(Need::Rules)

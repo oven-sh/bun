@@ -646,6 +646,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Stack traces** have the original files, lines and names. Taking one apart keeps a program from being closed, and a closed one has no async frames. An error is printed without an excerpt of its source.
   Frames of some built-ins are missing, and the column may differ in a report, or for an implicit operation such as a conversion.
 - **The text of a function** is as the bundler prints it, with the original names of its variables.
+- An asynchronous read may see a change that is made to its file before the read is awaited. Bun has that race too, but here it lasts several times as long, and near a memory limit until the program has dealt with the earlier results.
 - An error message quotes the source as the bundler has printed it. One that the engine makes may quote the bridge.
 - **Differs silently:** the order of the keys of a built-in, patched iteration
   protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.

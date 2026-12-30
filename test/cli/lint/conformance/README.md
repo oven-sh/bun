@@ -29,6 +29,10 @@ One of these cases fails, and 28 in `more/reviews` (with `--every-typed=1`: the 
 because upstream's fix is wrong there. Upstream makes `foo?.bar && b` of `a && (foo && foo.bar && b)`, which loses the `a`, and
 `(a && foo?.bar` of `(a && foo) && foo.bar`, which loses a parenthesis.
 
+`prefer-string-starts-ends-with` follows typescript-eslint 8.72.2, which reads a pattern with the `v` flag as that flag does
+(typescript-eslint#13102). 8.71.1 reads `/^\p{Lu}/v` as the text `p{Lu}`. None of the recorded cases has a pattern with that flag, so
+they are those of 8.71.1. Upstream's two cases with it are not recorded: `../lint.test.ts` has them.
+
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and
 of oxlint's port of the rule: see `extract-plugins.ts`.

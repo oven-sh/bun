@@ -1110,6 +1110,7 @@ impl EsSyntax {
         if !active.has_regexp_pattern() || ![&b"(?<"[..], b"\\k", b"\\p", b"\\P"].iter().any(|it| strings::contains(pattern, it)) {
             return;
         }
+        // eslint-plugin-es-x 7, which eslint-plugin-n uses, gives `validatePattern` only `flags.includes("u")`.
         let mode = RegexMode {
             unicode: flags.is_some_and(|it| strings::contains_char(it, b'u')),
             unicode_sets: false,

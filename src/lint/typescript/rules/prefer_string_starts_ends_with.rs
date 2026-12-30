@@ -234,12 +234,8 @@ fn get_property_range<'a>(node: Expr<'a>, object: Expr<'a>) -> Span {
 }
 
 /// Returns the only string that `pattern` matches apart from its `^` or `$`, if there's exactly one.
-fn parse_reg_exp_text(pattern: &[u8], unicode: bool) -> Option<Vec<u8>> {
-    let mode = Mode {
-        unicode,
-        unicode_sets: false,
-    };
-    let ast = parse_pattern(pattern, mode, RegexOptions::default()).ok()?;
+fn parse_reg_exp_text(pattern: &[u8], flags: &[u8]) -> Option<Vec<u8>> {
+    let ast = parse_pattern(pattern, Mode::from_flags(flags), RegexOptions::default()).ok()?;
     let RegexKind::Pattern { alternatives } = ast.pattern().kind() else {
         return None;
     };
@@ -358,7 +354,7 @@ fn parse_reg_exp(node: Expr) -> Option<(Side, Vec<u8>)> {
     if is_starts_with == is_ends_with || strings::index_of_any(flags, b"im").is_some() {
         return None;
     }
-    let text = parse_reg_exp_text(source, strings::contains_char(flags, b'u'))?;
+    let text = parse_reg_exp_text(source, flags)?;
     Some((if is_starts_with { Side::Start } else { Side::End }, text))
 }
 

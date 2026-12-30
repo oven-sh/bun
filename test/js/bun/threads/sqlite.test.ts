@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunExe, isASAN, isDebug, isMacOS, tempDir } from "harness";
 import { join } from "node:path";
 import { badSchedules, compiled, interpreted, run } from "./schedules";
 
@@ -186,3 +186,27 @@ describe.each(["terminate", "exit"])("%s() of a Worker does not wait for the bus
     60_000,
   );
 });
+
+// The other platforms link SQLite statically.
+test.concurrent.skipIf(!isMacOS).each([
+  ["before", "", "/nonexistent"],
+  ["after", "new Database().close()", "SQLite already loaded"],
+])(
+  "Database.setCustomSQLite() that fails %s SQLite is loaded does not hold up a collection",
+  async (_, load, message) => {
+    const script = `
+      import { Database } from "bun:sqlite";
+      const state = { started: 0 };
+      ${load};
+      function countErrors() {
+        let errors = 0;
+        for (Atomics.add(state, "started", 1); Atomics.load(state, "started") < 4; );
+        for (let i = 0; i < 500; i++) try { Database.setCustomSQLite("/nonexistent"); } catch (error) { errors += error.message.includes("${message}"); }
+        return errors;
+      }
+      console.log(Array.from({ length: 4 }, () => new Thread(countErrors)).reduce((sum, thread) => sum + thread.join(), 0));`;
+    const env = { BUN_JSC_slowPathAllocsBetweenGCs: "5", BUN_JSC_numberOfGCMarkers: "1" };
+    expect(await run([bunExe(), "--useJSThreads", "-e", script], { env })).toEqual({ ...passed, stdout: "2000\n" });
+  },
+  60_000,
+);

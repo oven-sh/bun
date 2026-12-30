@@ -32,8 +32,8 @@ const queuesCallback = {
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
 /** `.view` takes no reference to the string: dropping the last one can run the finalizer of an addon. */
-export const PasswordOrSalt = b.union({ text: b.string.allowStringObject.view, buffer: b.bufferSource.allowShared });
-const passwordAndSalt = { password: PasswordOrSalt, salt: PasswordOrSalt };
+export const KdfInput = b.union({ text: b.string.allowStringObject.view, buffer: b.bufferSource.allowShared });
+const passwordAndSalt = { password: KdfInput, salt: KdfInput };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
 /** Setting the properties of an error from BoringSSL can run a setter. */
 const syncKdf = { returns: b.bufferSource, ...js } as const;
@@ -73,13 +73,13 @@ export const ScryptOptions = b.dictionary(
 const positiveUint32 = b.u32.validateInteger(1, UINT32_MAX);
 const bytes = b.bytes({ from: ["buffer"], held: "handle" });
 const argon2Parameters = {
-  message: bytes,
+  message: KdfInput,
   nonce: bytes,
   parallelism: positiveUint32,
   tagLength: positiveUint32,
   memory: positiveUint32,
   passes: positiveUint32,
-  secret: bytes,
+  secret: KdfInput,
   associatedData: bytes,
   /** `kArgon2Types` of `crypto.ts`. */
   variant: b.u8.validateInteger(0, 2),

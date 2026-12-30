@@ -42,7 +42,7 @@ pub(crate) mod sign;
 #[path = "crypto/spkac.rs"]
 pub(crate) mod spkac;
 #[path = "crypto/string_bytes.rs"]
-mod string_bytes;
+pub(crate) mod string_bytes;
 #[path = "crypto/util.rs"]
 mod util;
 #[path = "crypto/x509_certificate.rs"]

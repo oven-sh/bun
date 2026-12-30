@@ -27,6 +27,15 @@ use crate::{
     MarkedList, MarkedValues,
 };
 
+/// What follows `CRYPTO_KEY` or `KEY_OBJECT`.
+fn read_key<'a>(heap: &JsHeap<'a>, tag: u8, input: &mut Reader<'_>) -> Result<JsLocal<'a>> {
+    if tag == tag::CRYPTO_KEY {
+        return crypto_key::read(heap, input.counted()?);
+    }
+    let key = key_object::read(input)?;
+    Ok(serializable::create_key_object(heap, key))
+}
+
 /// What comes with the bytes of a `Message`.
 pub(super) struct Envelope<'m, 'a> {
     pub(super) attached: Attached<'m>,
@@ -1710,8 +1719,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let port = self.envelope()?.ports.and_then(|port_at| port_at(index));
                 port.ok_or(Failure::Invalid)?
             }
-            tag::CRYPTO_KEY => {
-                let key = crypto_key::read(heap, self.input.counted()?)?;
+            tag::CRYPTO_KEY | tag::KEY_OBJECT => {
+                let key = read_key(heap, tag, &mut self.input)?;
                 self.pooled_since_14(key)
             }
             tag::BLOB if self.has_blobs => {
@@ -1723,10 +1732,6 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let _clear = ClearErrorOnReturn::new();
                 let cert = OwnedX509::from_der(self.input.counted()?).ok_or(Failure::Invalid)?;
                 self.pooled_since_14(serializable::create_x509_certificate(heap, cert))
-            }
-            tag::KEY_OBJECT => {
-                let key = key_object::read(&mut self.input)?;
-                self.pooled_since_14(serializable::create_key_object(heap, key))
             }
             _ => return Err(Failure::Invalid),
         })
@@ -1789,6 +1794,12 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 return memory.map(JsLocal::as_value).ok_or(Failure::Invalid);
             }
             Some(Attachment::Native(shared)) => shared.to_js(heap.default_realm()),
+            Some(Attachment::Key(record)) => {
+                let input = &mut Reader {
+                    rest: record[..].into(),
+                };
+                read_key(heap, input.u8()?, input)?
+            }
             _ => return Err(Failure::Invalid),
         };
         Ok(self.pooled(pooled))

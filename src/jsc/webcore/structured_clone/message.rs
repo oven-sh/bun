@@ -41,8 +41,6 @@ enum Bytes {
     /// What follows the value means nothing.
     Few(FewBytes),
     Many(Vec<u8>),
-    /// However few they are: each move of a `Few` leaves a copy behind.
-    Secret(Secret),
 }
 
 impl Bytes {
@@ -52,18 +50,12 @@ impl Bytes {
 
     #[inline]
     fn take_from(&mut self, writer: &mut Writer) {
-        if let (Self::Few(few), Some(written)) = (&mut *self, writer.padded(Self::PADDING))
-            && !writer.holds_secret
-        {
+        if let (Self::Few(few), Some(written)) = (&mut *self, writer.padded(Self::PADDING)) {
             let few: &mut [u8; Self::FEW] = few;
             *few = *written;
         } else {
             writer.u64(0);
-            let bytes = writer.take();
-            *self = match writer.holds_secret {
-                true => Self::Secret(bytes.into()),
-                false => Self::Many(bytes),
-            };
+            *self = Self::Many(writer.take());
         }
     }
 
@@ -72,7 +64,6 @@ impl Bytes {
         match self {
             Self::Few(few) => few.as_slice(),
             Self::Many(many) => many,
-            Self::Secret(secret) => secret,
         }
     }
 }
@@ -84,6 +75,8 @@ pub(super) enum Attachment {
     Module(WasmModule),
     Memory(Option<SharedWasmMemory>),
     Native(Box<dyn serializable::Shared>),
+    /// A `CRYPTO_KEY`, with its tag.
+    Key(Box<Secret>),
     Nothing,
 }
 
@@ -102,6 +95,7 @@ impl Attachment {
             Self::String(string) => string.byte_length(),
             Self::Memory(memory) => memory.as_ref().map_or(0, SharedWasmMemory::byte_length),
             Self::Native(shared) => shared.memory_cost(),
+            Self::Key(record) => record.len(),
             Self::Module(_) | Self::Nothing => 0,
         }
     }

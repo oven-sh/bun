@@ -27,7 +27,7 @@ use super::key_object::KeyObject;
 use super::util::{
     Text, check_size_int32, digest_by_name, incompatible_option_pair, invalid_key_length,
 };
-use crate::generated_bindgen::node_crypto_binding::{PasswordOrSalt, ScryptOptions};
+use crate::generated_bindgen::node_crypto_binding::{KdfInput, ScryptOptions};
 
 type KdfResult = core::result::Result<Secret, OpensslError>;
 
@@ -198,6 +198,16 @@ enum Pbkdf2OrScrypt {
     Scrypt(ScryptParams),
 }
 
+fn to_byte_source<'h, 'a>(
+    heap: &'h JsHeap<'a>,
+    input: KdfInput<'a>,
+) -> Result<'a, ByteSource<'h, 'a>> {
+    Ok(match input {
+        KdfInput::Text(text) => ByteSource::from_string_view(text)?,
+        KdfInput::Buffer(buffer) => ByteSource::Buffer(buffer.bytes_guard(heap)),
+    })
+}
+
 struct PasswordAndSalt<'h, 'a> {
     password: ByteSource<'h, 'a>,
     salt: ByteSource<'h, 'a>,
@@ -205,14 +215,11 @@ struct PasswordAndSalt<'h, 'a> {
 
 fn read_password_and_salt<'h, 'a>(
     heap: &'h JsHeap<'a>,
-    password: PasswordOrSalt<'a>,
-    salt: PasswordOrSalt<'a>,
+    password: KdfInput<'a>,
+    salt: KdfInput<'a>,
 ) -> Result<'a, PasswordAndSalt<'h, 'a>> {
     let read = |input, too_big_message| -> Result<'a, _> {
-        let bytes = match input {
-            PasswordOrSalt::Text(text) => ByteSource::from_string_view(text)?,
-            PasswordOrSalt::Buffer(buffer) => ByteSource::Buffer(buffer.bytes_guard(heap)),
-        };
+        let bytes = to_byte_source(heap, input)?;
         check_size_int32(heap, bytes.len(), too_big_message)?;
         Ok(bytes)
     };
@@ -287,8 +294,8 @@ impl Pbkdf2OrScrypt {
     fn derive_sync<'a>(
         self,
         cx: &mut JsScope<'a>,
-        password: PasswordOrSalt<'a>,
-        salt: PasswordOrSalt<'a>,
+        password: KdfInput<'a>,
+        salt: KdfInput<'a>,
         keylen: u32,
     ) -> Result<'a, JsLocal<'a, BufferSource>> {
         let heap = &cx.heap;
@@ -309,8 +316,8 @@ impl Pbkdf2OrScrypt {
     fn derive_async<'a>(
         self,
         cx: &mut JsScope<'a>,
-        password: PasswordOrSalt<'a>,
-        salt: PasswordOrSalt<'a>,
+        password: KdfInput<'a>,
+        salt: KdfInput<'a>,
         keylen: u32,
         callback: JsLocal<'a, Callable>,
     ) -> Result<'a, ()> {
@@ -349,8 +356,8 @@ impl CryptoJob for Pbkdf2OrScryptJob {
 
 pub(crate) fn pbkdf2<'a>(
     cx: &mut JsScope<'a>,
-    password: PasswordOrSalt<'a>,
-    salt: PasswordOrSalt<'a>,
+    password: KdfInput<'a>,
+    salt: KdfInput<'a>,
     iterations: u32,
     keylen: u32,
     digest: Text<'a>,
@@ -367,8 +374,8 @@ pub(crate) fn pbkdf2<'a>(
 /// `pbkdf2(password, salt, iterations, keylen, callback)`: Node reports the digest as missing.
 pub(crate) fn pbkdf2_without_digest<'a>(
     cx: &mut JsScope<'a>,
-    _: PasswordOrSalt<'a>,
-    _: PasswordOrSalt<'a>,
+    _: KdfInput<'a>,
+    _: KdfInput<'a>,
     _: u32,
     _: u32,
     _: JsLocal<'a, Callable>,
@@ -378,8 +385,8 @@ pub(crate) fn pbkdf2_without_digest<'a>(
 
 pub(crate) fn pbkdf2_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: PasswordOrSalt<'a>,
-    salt: PasswordOrSalt<'a>,
+    password: KdfInput<'a>,
+    salt: KdfInput<'a>,
     iterations: u32,
     keylen: u32,
     digest: Text<'a>,
@@ -391,8 +398,8 @@ pub(crate) fn pbkdf2_sync<'a>(
 
 pub(crate) fn scrypt<'a>(
     cx: &mut JsScope<'a>,
-    password: PasswordOrSalt<'a>,
-    salt: PasswordOrSalt<'a>,
+    password: KdfInput<'a>,
+    salt: KdfInput<'a>,
     keylen: u32,
     options: &ScryptOptions,
     callback: JsLocal<'a, Callable>,
@@ -406,8 +413,8 @@ pub(crate) fn scrypt<'a>(
 
 pub(crate) fn scrypt_with_defaults<'a>(
     cx: &mut JsScope<'a>,
-    password: PasswordOrSalt<'a>,
-    salt: PasswordOrSalt<'a>,
+    password: KdfInput<'a>,
+    salt: KdfInput<'a>,
     keylen: u32,
     callback: JsLocal<'a, Callable>,
 ) -> Result<'a, ()> {
@@ -417,8 +424,8 @@ pub(crate) fn scrypt_with_defaults<'a>(
 
 pub(crate) fn scrypt_sync<'a>(
     cx: &mut JsScope<'a>,
-    password: PasswordOrSalt<'a>,
-    salt: PasswordOrSalt<'a>,
+    password: KdfInput<'a>,
+    salt: KdfInput<'a>,
     keylen: u32,
     options: &ScryptOptions,
 ) -> Result<'a, JsLocal<'a, BufferSource>> {
@@ -511,13 +518,13 @@ impl CryptoJob for Argon2Job {
 
 pub(crate) fn argon2<'a>(
     cx: &mut JsScope<'a>,
-    message: JsBytes<'a>,
+    message: KdfInput<'a>,
     nonce: JsBytes<'a>,
     parallelism: u32,
     tag_length: u32,
     memory: u32,
     passes: u32,
-    secret: JsBytes<'a>,
+    secret: KdfInput<'a>,
     associated_data: JsBytes<'a>,
     variant: u8,
     callback: JsLocal<'a, Callable>,
@@ -525,9 +532,9 @@ pub(crate) fn argon2<'a>(
     let heap = &cx.heap;
     let job = Argon2Job {
         params: Argon2Params::new(parallelism, tag_length, memory, passes, variant),
-        message: Secret::try_copy(message.get(heap)).ok_or(AllocError)?,
+        message: to_byte_source(heap, message)?.into_owned()?,
         nonce: Secret::try_copy(nonce.get(heap)).ok_or(AllocError)?,
-        secret: Secret::try_copy(secret.get(heap)).ok_or(AllocError)?,
+        secret: to_byte_source(heap, secret)?.into_owned()?,
         associated_data: Secret::try_copy(associated_data.get(heap)).ok_or(AllocError)?,
     };
     job.schedule(cx, callback);
@@ -536,13 +543,13 @@ pub(crate) fn argon2<'a>(
 
 pub(crate) fn argon2_sync<'a>(
     cx: &mut JsScope<'a>,
-    message: JsBytes<'a>,
+    message: KdfInput<'a>,
     nonce: JsBytes<'a>,
     parallelism: u32,
     tag_length: u32,
     memory: u32,
     passes: u32,
-    secret: JsBytes<'a>,
+    secret: KdfInput<'a>,
     associated_data: JsBytes<'a>,
     variant: u8,
 ) -> Result<'a, JsLocal<'a, BufferSource>> {
@@ -550,9 +557,9 @@ pub(crate) fn argon2_sync<'a>(
     let heap = &cx.heap;
     let _clear = ClearErrorOnReturn::new();
     let result = params.derive(
-        message.get(heap),
+        to_byte_source(heap, message)?.as_slice(),
         nonce.get(heap),
-        secret.get(heap),
+        to_byte_source(heap, secret)?.as_slice(),
         associated_data.get(heap),
     );
     kdf_result_to_buffer(cx, result)

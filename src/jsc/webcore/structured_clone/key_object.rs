@@ -8,7 +8,7 @@ use super::{Failure, Result};
 
 pub(super) fn write(writer: &mut Writer, key: &KeyObjectData) -> Result<()> {
     let _clear = ClearErrorOnReturn::new();
-    writer.holds_secret = true;
+    writer.holds_secret |= key.key_type() != KeyType::Public;
     let pem = match key {
         KeyObjectData::Public(key) => key.to_spki(DerOrPem::Pem),
         KeyObjectData::Private(key) => key.to_pkcs8(DerOrPem::Pem, None),

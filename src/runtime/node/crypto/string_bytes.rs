@@ -185,7 +185,7 @@ pub(super) fn string_to_bytes(
     Ok(bytes)
 }
 
-pub(super) fn string_to_utf8(text: EncodedSlice<'_>) -> core::result::Result<Secret, AllocError> {
+pub(crate) fn string_to_utf8(text: EncodedSlice<'_>) -> core::result::Result<Secret, AllocError> {
     let mut utf8;
     match text.code_units() {
         CodeUnits::U16(utf16) => {

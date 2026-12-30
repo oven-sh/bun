@@ -262,10 +262,9 @@ Object.assign(HOST.Buffer, {
     );
     if (!$is(out, "typed")) return hostOnly(onBytes(concat, Buffer, list, length));
     let at = 0;
-    for (const given of list) {
-      const part = $is(given, "host") && isWorthLending(given) ? borrowedBytes(given) : localBytes(given);
+    for (const part of list)
       if ($is(part, "typed")) at = (at + $c_bytes_move(out, at, part, 0, part.length)) >>> 0;
-    }
+      else if ($is(part, "host")) at = (at + $c_host_view_write(out, at, idOf(part) | 0)) >>> 0;
     return out;
   },
 });

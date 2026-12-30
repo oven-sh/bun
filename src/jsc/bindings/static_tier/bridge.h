@@ -2978,6 +2978,13 @@ static void host_view_move(u64 id, P to) {
 static void host_view_copy(u64 id, P to) {
   if (auto* view = view_at(id); view && view->byteLength()) memmove(BYTES_OF(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));
 }
+// As "bytes_move", from all of a view.
+static i64 host_view_write(P target, u64 at, u64 id) {
+  auto* view = view_at(id);
+  u64 count = view && at < LEN(target) ? std::min<u64>(view->byteLength(), LEN(target) - at) : 0;
+  if (count) memmove(BYTES_OF(target) + at, view->vector(), count);
+  return count;
+}
 // False unless it is an element of a typed array of numbers.
 static B host_set_byte(P handle, u64 n, f64 x) {
   auto slot = BRIDGE.hosts[V_i64(SLOT(body_of(handle), 0))];

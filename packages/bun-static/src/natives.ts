@@ -21,7 +21,7 @@ const LIBM =
 
 /** Their results go up to the size of the program's largest buffer. */
 export const COUNT_BYTES = new Set(
-  "bytes_write bytes_move bytes_find bytes_encode bytes_encode_key typed_find array_find_integer host_view_size".split(
+  "bytes_write bytes_move bytes_find bytes_encode bytes_encode_key typed_find array_find_integer host_view_size host_view_write".split(
     " ",
   ),
 );
@@ -198,6 +198,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_enter: native("i", VOID),
   host_view_size: native("ii", POSITION),
   host_view_copy: native("it", VOID),
+  host_view_write: native("tii", T.LENGTH),
   host_view_move: native("it", VOID),
   host_view_lend: native("it", T.make(T.BOOL)),
   host_take_number: native("", DOUBLE),

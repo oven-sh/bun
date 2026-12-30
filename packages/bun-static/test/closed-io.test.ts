@@ -37,7 +37,8 @@ async function answerOf(output: string) {
 }
 
 describe.concurrent.skipIf(!hasTier)("a closed program whose I/O the engine does", () => {
-  describe.each(["bodies.js", "handles.js", "members.js", "patterns.js", "records.js", "responses.js"])("%s", name => {
+  const names = ["bodies.js", "handles.js", "joins.js", "members.js", "patterns.js", "records.js", "responses.js"];
+  describe.each(names)("%s", name => {
     test.each([[[]], [["--check"]]])("prints the same as in Bun %j", async flags => {
       using directory = tempDir("bun-static-closed-io", {});
       const output = join(String(directory), "main");
@@ -104,6 +105,18 @@ describe.concurrent.skipIf(!hasTier)("a closed program whose I/O the engine does
       expect((await megabytesWith(Math.ceil(plenty.rest) + 16)).heap).toBeLessThan(5);
     },
   );
+
+  test.skipIf(isASAN || !Bun.which("cc"))("Buffer.concat leaves no copies of the engine's chunks", async () => {
+    using directory = tempDir("bun-static-closed-io", {});
+    const [output, LD_PRELOAD] = [join(String(directory), "main"), join(String(directory), "leaping.so")];
+    await build("joined-chunks.js", output);
+    const compiled = await run(["cc", "-shared", "-fPIC", source("leaping.c"), "-o", LD_PRELOAD]);
+    expect(compiled).toMatchObject({ exitCode: 0 });
+    // As above, garbage would grow to 8 MB.
+    const { stdout, ...rest } = await run([output], { LD_PRELOAD, BUN_STATIC_MEMORY_MB: "1000" });
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    expect(parseFloat(stdout)).toBeWithin(0.01, 4);
+  });
 
   test.skipIf(isASAN)("dead handles do not pile up in a server whose heap has been large", async () => {
     using directory = tempDir("bun-static-closed-io", {});

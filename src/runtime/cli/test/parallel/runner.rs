@@ -75,11 +75,6 @@ pub(crate) fn run_as_coordinator(
         return Ok(false);
     }
 
-    // Workers' stderr is a pipe; have them format with ANSI when we will be
-    // rendering to a color terminal so streamed lines match serial output.
-    if Output::enable_ansi_colors_stderr() {
-        env.map.put(b"FORCE_COLOR", b"1");
-    }
     // Each worker gets a unique JEST_WORKER_ID / BUN_TEST_WORKER_ID (1-indexed,
     // matching Jest) so tests can pick distinct ports/databases. Serialize the
     // env map once per worker after .put() — appending after the fact would
@@ -296,6 +291,16 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     argv.push(exe.as_bytes());
     argv.push(b"test");
     argv.push(b"--test-worker");
+    // Forward the coordinator's output preferences separately from the child
+    // environment: setting FORCE_COLOR here would also affect tests' subprocesses.
+    argv.flag(
+        "--test-worker-color-stdout",
+        Output::enable_ansi_colors_stdout(),
+    );
+    argv.flag(
+        "--test-worker-color-stderr",
+        Output::enable_ansi_colors_stderr(),
+    );
     // Not everything in the file has a flag below.
     argv.option("--config", opts.config_file.as_deref().map(BStr::new));
     argv.push(match (opts.isolate_modules, opts.isolate) {

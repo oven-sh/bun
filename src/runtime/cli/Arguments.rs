@@ -1045,6 +1045,8 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
     parse_param!(
         "--test-worker                    (internal) Run as a --parallel worker, receiving files over IPC."
     ),
+    parse_param!("--test-worker-color-stdout"),
+    parse_param!("--test-worker-color-stderr"),
     parse_param!(
         "--files-from <STR>...            Read test file paths from a file, one per line, besides those on the command line. For lists longer than a command line may be."
     ),
@@ -2498,6 +2500,18 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         }
     };
     ctx.test_options.test_worker = args.flag(b"--test-worker");
+    if ctx.test_options.test_worker {
+        // Worker stdio is piped; format output for the coordinator's streams
+        // without changing FORCE_COLOR in the environment visible to user code.
+        Output::ENABLE_ANSI_COLORS_STDOUT.store(
+            args.flag(b"--test-worker-color-stdout"),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        Output::ENABLE_ANSI_COLORS_STDERR.store(
+            args.flag(b"--test-worker-color-stderr"),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
 
     if let Some(parallel_str) = args.option(b"--parallel") {
         let parsed: u32 = if !parallel_str.is_empty() {

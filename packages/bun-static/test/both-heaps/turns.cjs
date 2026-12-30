@@ -172,6 +172,19 @@ const cases = {
     });
     return [errors, refusals < 50 * full || `the time of ${Math.round(refusals / full)} full collections`];
   },
+  refusedByBoth() {
+    (engine.keepChain(2e6), engine.fill(260, 1));
+    let errors = 0;
+    const full = timeOf(3, () => Bun.gc(true)) / 3;
+    const refusals = timeOf(600, n => {
+      try {
+        n % 2 ? program.text(250) : engine.huge();
+      } catch {
+        errors++;
+      }
+    });
+    return [errors, refusals < 100 * full || `the time of ${Math.round(refusals / full)} full collections`];
+  },
   sumFitsOnce: () => [program.read(engine.sum(600))],
   tooManySums() {
     try {

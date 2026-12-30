@@ -83,6 +83,7 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("also where the spare room is less than its stack", "firstCollection", ["RangeError"], 290);
     check("what the engine drops after an error goes within the same call", "withinCall", [3e7]);
     check("to refuse a size takes no full collection each time", "refusedSizes", [300, true]);
+    check("nor if both heaps refuse in turn", "refusedByBoth", [600, true], 520);
     for (const name of ["tooManyLists", "tooManyBytes", "tooManyTexts"])
       check(`both go on after the engine has run out, ${name}`, name, ["RangeError", true, "RangeError", true]);
     check("and again, beside many cells that stay", "textsBesideCells", Array(6).fill(["RangeError", true]), 700);

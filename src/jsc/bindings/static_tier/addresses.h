@@ -114,9 +114,13 @@ RARE B gets_pages_after_error(u64 bytes) {
   if (!turn_of_error || is_in_malloc || !is_connected() || has_finished || (u64)__builtin_frame_address(0) >= HEAP) return false;
   if (bytes >= engine_size() || !is_likely_to_suffice(room_under_limit() + needed_to_collect())) return false;
   auto fits = [&] { return fits_after_collecting_both(bytes); };
-  // The collections that led up to the error were all in vain, so the first one after it does not wait.
+  // The collections that led up to the error were all in vain, so the first one after it does not wait for those.
+  // It has a share of its own, since a peer can cause one error after another.
   NO_ROOT u64 last_error;
-  return std::exchange(last_error, turn_of_error) != turn_of_error ? fits() : unless_in_vain(fits);
+  // A second attempt uses the same share as the first, or it would never have to wait.
+  NO_ROOT B is_new_error;
+  if (!is_second_attempt) is_new_error = std::exchange(last_error, turn_of_error) != turn_of_error;
+  return is_new_error ? unless_in_vain([&] { return fits(); }) : unless_in_vain(fits);
 }
 // For this heap, once a collection of its own has not helped.
 RARE B gets_pages_from_malloc(u64 bytes) {

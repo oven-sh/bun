@@ -110,6 +110,28 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
     done; ! grep "starting the engine" log >&2`;
     expect(await runBurst(source, undefined, ["sh", "-c", script])).toEqual(["RangeError", "ab"]);
   });
+
+  test.each(["parts", "closed,parts", "inference,system"])("keeps few results without %s", async without => {
+    const source = `import { readFileSync } from "node:fs";
+      const resident = () => +/VmRSS:(.*)kB/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+      const [packed, before, events] = [zlib.gzipSync(Buffer.alloc(1e6, "ab")), resident(), []];
+      let left = 0;
+      function start(input, maxOutputLength) {
+        const [scratch, options, n] = [Buffer.from(input), { maxOutputLength }, left++];
+        zlib.gunzip(scratch, options, (error, bytes) => {
+          events.push(error ? error.code : bytes[999999] === 98 && n);
+          if (!--left) console.log(JSON.stringify([events, growth]));
+        });
+        scratch.fill(0), (options.maxOutputLength = 2e6 - maxOutputLength + 1);
+      }
+      for (let n = 0; n < 400; n++) start(packed, 2e6);
+      const growth = resident() - before;
+      start(packed, 99), start("damaged", 2e6);`;
+    const [events, growth] = await runBurst(source, ["--without", without]);
+    if (!isASAN) expect(growth).toBeLessThan(100);
+    expect(events.slice(0, 400)).toEqual([...Array(400).keys()]);
+    expect(events.slice(400).sort()).toEqual(["ERR_BUFFER_TOO_LARGE", "Z_DATA_ERROR"]);
+  });
 });
 
 test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {

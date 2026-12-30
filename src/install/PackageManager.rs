@@ -779,6 +779,14 @@ impl Subcommand {
         !matches!(self, Self::Link) || has_package_args
     }
 
+    /// These warn when the root package.json asks for another Bun than the one that runs.
+    pub(crate) fn checks_declared_bun(self) -> bool {
+        matches!(
+            self,
+            Self::Install | Self::Add | Self::Remove | Self::Update
+        )
+    }
+
     /// `init` opens package.json read-write for these so a read-only file fails before any work.
     pub(crate) fn writes_package_json(self, has_package_args: bool) -> bool {
         matches!(
@@ -1032,8 +1040,12 @@ impl PackageManager {
     /// `nothing` is the end of the error message for a missing lockfile, e.g. "nothing to update".
     pub fn load_lockfile_from_cwd_or_exit(&mut self, nothing: &str) {
         let silent = self.options.log_level == package_manager_options::LogLevel::Silent;
-        match self.load_lockfile_from_cwd::<true>() {
-            lockfile::LoadResult::Ok(_) => return,
+        let load_result = self.load_lockfile_from_cwd::<true>();
+        if matches!(load_result, lockfile::LoadResult::Ok(_)) {
+            return;
+        }
+        install_with_manager::check_declared_bun_before_exit(self);
+        match load_result {
             lockfile::LoadResult::NotFound if !silent => {
                 Output::err_generic("missing lockfile, {s}", (nothing,));
                 bun_core::note!("run 'bun install' first");

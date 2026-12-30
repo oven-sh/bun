@@ -17084,7 +17084,6 @@ describe.concurrent("the flags of npm, yarn and pnpm", () => {
     ["--no-update-notifier"],
     ["--update-notifier=false"],
     ["--legacy-peer-deps"],
-    ["--ignore-engines"],
     ["--unsafe-perm"],
     ["--non-interactive"],
     ["--prefer-frozen-lockfile"],
@@ -17254,6 +17253,312 @@ describe.concurrent("the flags of npm, yarn and pnpm", () => {
     );
     expect(packageJson).toEqual({ name: "foo", version: "0.0.1", ...groups });
     expect(exitCode).toBe(1);
+  });
+});
+
+// `packageManager: "bun@x.y.z"` is the oldest bun the project accepts, and `engines.bun` is a range.
+describe.concurrent("a root package.json that asks for another bun", () => {
+  // A canary or debug build counts as the release it leads to.
+  const running = Bun.version.replace(/-.*$/, "");
+  const [major, minor, patch] = running.split(".").map(Number);
+  const nextPatch = `${major}.${minor}.${patch + 1}`;
+  const fromPackageManager = (pin: string) =>
+    `warn: packageManager in <root>/package.json is "${pin}", which is newer than this bun (${running})`;
+  const fromEngines = (range: string) =>
+    `warn: engines.bun in <root>/package.json is "${range}", which this bun (${running}) does not satisfy`;
+  const isCheck = (line: string) => /^warn: (packageManager|engines\.bun) in /.test(line);
+
+  type Setup = { cwd?: string; lock?: boolean; files?: Record<string, string>; edit?: object };
+  async function outcome(pkg: object | string, cmd: string[], { cwd = "", lock, files, edit }: Setup = {}) {
+    const base = { name: "foo", version: "0.0.1", dependencies: { dep: "./dep" } };
+    using dir = tempDir("install-declared-bun", {
+      "package.json": typeof pkg === "string" ? pkg : JSON.stringify({ ...base, ...pkg }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      "other/package.json": JSON.stringify({ name: "other", version: "1.0.0" }),
+      ...files,
+    });
+    const root = String(dir);
+    if (lock) {
+      expect((await bunIn(root, ["install", "--lockfile-only", "--ignore-engines"])).exitCode).toBe(0);
+    }
+    if (edit) await writeFile(join(root, "package.json"), JSON.stringify({ ...base, ...(pkg as object), ...edit }));
+    const { stdout, stderr, exitCode } = await bunIn(join(root, cwd), cmd);
+    const lines = stderr
+      .replaceAll(realpathSync(root), "<root>")
+      .replaceAll("\\", "/")
+      .replace(/\[[\d.]+m?s\]/g, "[time]")
+      .split("\n");
+    return {
+      warnings: lines.filter(isCheck),
+      // Whether the warning is above the first error.
+      warnsFirst: lines.findIndex(isCheck) < lines.findIndex(line => line.includes("error: ")),
+      stderr: lines.filter(line => !isCheck(line)),
+      stdout: stdout.replace(/\[[\d.]+m?s\]/g, "[time]"),
+      exitCode,
+      packageJson: typeof pkg === "string" ? null : await file(join(root, "package.json")).json(),
+    };
+  }
+  // Everything but the warning is what the command prints and does without the pin.
+  function expectSameAs(plain: Awaited<ReturnType<typeof outcome>>, pinned: typeof plain, pin: object) {
+    expect({ ...pinned, warnings: [], warnsFirst: false }).toEqual({
+      ...plain,
+      warnsFirst: false,
+      packageJson: { ...plain.packageJson, ...pin },
+    });
+  }
+
+  const commands: [string[], Setup][] = [
+    [["install"], {}],
+    [["install"], { lock: true }],
+    [["ci"], { lock: true }],
+    [["install", "--frozen-lockfile"], { lock: true }],
+    [["install", "--production"], { lock: true }],
+    [["install", "./other"], {}],
+    [["add", "./other"], {}],
+    [["add", "./other"], { lock: true }],
+    [["remove", "dep"], { lock: true }],
+    [["update"], { lock: true }],
+    [["update", "dep"], { lock: true }],
+  ];
+
+  it.each(commands)("bun %j warns once and does the same as without the pin", async (cmd, setup) => {
+    const pin = { packageManager: "bun@99.0.0" };
+    const plain = await outcome({}, cmd, setup);
+    expect(plain.warnings).toEqual([]);
+    expect(plain.exitCode).toBe(0);
+
+    const pinned = await outcome(pin, cmd, setup);
+    expect(pinned.warnings).toEqual([fromPackageManager("bun@99.0.0")]);
+    expectSameAs(plain, pinned, pin);
+  });
+
+  it.each([
+    // One past the running version.
+    [{ packageManager: `bun@${nextPatch}` }, fromPackageManager(`bun@${nextPatch}`)],
+    [{ packageManager: `bun@${nextPatch}-canary.1` }, fromPackageManager(`bun@${nextPatch}-canary.1`)],
+    [{ packageManager: `bun@${major}.${minor + 1}.0` }, fromPackageManager(`bun@${major}.${minor + 1}.0`)],
+    [{ packageManager: `bun@${major + 1}.0.0` }, fromPackageManager(`bun@${major + 1}.0.0`)],
+    [{ engines: { bun: `>${running}` } }, fromEngines(`>${running}`)],
+    [{ engines: { bun: `>=${nextPatch}` } }, fromEngines(`>=${nextPatch}`)],
+    // A range can also end below the running version.
+    [{ engines: { bun: `<${running}` } }, fromEngines(`<${running}`)],
+    [{ packageManager: "bun@99.0.0+sha512.2f1c" }, fromPackageManager("bun@99.0.0")],
+    [{ packageManager: "bun@99.0.0-canary.1" }, fromPackageManager("bun@99.0.0-canary.1")],
+    [{ packageManager: "bun@99.0.0", engines: { bun: "*" } }, fromPackageManager("bun@99.0.0")],
+    [{ engines: { bun: ">=99.0.0" } }, fromEngines(">=99.0.0")],
+    [{ engines: { bun: "^0.1.0" } }, fromEngines("^0.1.0")],
+    [{ engines: { bun: " 99.x || 98.x " } }, fromEngines("99.x || 98.x")],
+    [{ packageManager: "yarn@4.5.0", engines: { bun: ">=99" } }, fromEngines(">=99")],
+    [{ packageManager: 1, engines: { bun: ">=99" } }, fromEngines(">=99")],
+  ])("%j warns", async (pkg, warning) => {
+    const { warnings, stderr, exitCode } = await outcome(pkg, ["install"]);
+    expect(warnings).toEqual([warning]);
+    expect(stderr.join("\n")).not.toContain("error:");
+    expect(exitCode).toBe(0);
+  });
+
+  it.each([
+    // Not older than the pin.
+    [{ packageManager: "bun@0.0.1" }],
+    [{ packageManager: `bun@${running}` }],
+    [{ packageManager: `bun@${running}+sha512.2f1c` }],
+    [{ packageManager: `bun@${running}-canary.1` }],
+    // A lower major with a higher minor and patch.
+    [{ packageManager: `bun@${major - 1}.${minor + 1}.${patch + 1}` }],
+    [{ engines: { bun: `<=${running}` } }],
+    [{ engines: { bun: `~${running}` } }],
+    [{ engines: { bun: `<${nextPatch}` } }],
+    [{ engines: { bun: `>=${running}` } }],
+    [{ engines: { bun: `^${running}` } }],
+    [{ engines: { bun: "*" } }],
+    // `packageManager` for bun is the one that counts.
+    [{ packageManager: "bun@0.0.1", engines: { bun: ">=99" } }],
+    [{ packageManager: "bun@latest", engines: { bun: ">=99" } }],
+    // Another package manager, or another engine.
+    [{ packageManager: "yarn@99.0.0" }],
+    [{ packageManager: "pnpm@99.0.0+sha512.2f1c", engines: { node: ">=99", npm: ">=99" } }],
+    // Neither a version nor a range.
+    [{ packageManager: "bun@" }],
+    [{ packageManager: "bun@^99.0.0" }],
+    [{ packageManager: "bun@99.0" }],
+    [{ packageManager: "bun" }],
+    [{ packageManager: ["bun@99.0.0"] }],
+    [{ engines: [">=99"] }],
+    [{ engines: ">=99" }],
+    [{ engines: { bun: 99 } }],
+    [{ engines: { bun: "" } }],
+    [{ engines: { bun: "latest" } }],
+    [{ engines: { bun: ">=99 and more" } }],
+  ])("%j doesn't warn", async pkg => {
+    const { warnings, stderr, exitCode } = await outcome(pkg, ["install"]);
+    expect(warnings).toEqual([]);
+    expect(stderr.join("\n")).not.toContain("error:");
+    expect(exitCode).toBe(0);
+  });
+
+  // The value is optional and never the next argument, which would be the name of a package to add.
+  it.each([
+    [["install", "--ignore-engines"], { dep: "./dep" }],
+    [["install", "--ignore-engines=true"], { dep: "./dep" }],
+    [["install", "--ignore-engines", "true"], { dep: "./dep" }],
+    [["install", "--ignore-engines=1"], { dep: "./dep" }],
+    [["install", "--ignore-engines=foo"], { dep: "./dep" }],
+    [["install", "--silent"], { dep: "./dep" }],
+    [["install", "--ignore-engines", "./other"], { dep: "./dep", other: "./other" }],
+    [["add", "--ignore-engines", "./other"], { dep: "./dep", other: "./other" }],
+    [["add", "./other", "--ignore-engines=true"], { dep: "./dep", other: "./other" }],
+    [["add", "--ignore-engines", "true", "./other"], { dep: "./dep", other: "./other" }],
+    [["remove", "--ignore-engines", "dep"], undefined],
+    [["remove", "dep", "--ignore-engines"], undefined],
+    [["update", "--ignore-engines"], { dep: "./dep" }],
+    [["update", "--ignore-engines", "dep"], { dep: "./dep" }],
+  ])("bun %j doesn't warn", async (cmd, dependencies) => {
+    const { warnings, stderr, exitCode, packageJson } = await outcome({ packageManager: "bun@99.0.0" }, cmd, {
+      lock: true,
+    });
+    expect(warnings).toEqual([]);
+    expect(stderr.join("\n")).not.toContain("error:");
+    expect(packageJson.dependencies).toEqual(dependencies);
+    expect(exitCode).toBe(0);
+  });
+
+  it.each([
+    [["install", "--ignore-engines=false"], { dep: "./dep" }],
+    [["install", "--ignore-engines", "false"], { dep: "./dep" }],
+    [["install", "--no-ignore-engines"], { dep: "./dep" }],
+    [["install", "--quiet"], { dep: "./dep" }],
+    [["add", "--ignore-engines", "false", "./other"], { dep: "./dep", other: "./other" }],
+  ])("bun %j warns", async (cmd, dependencies) => {
+    const { warnings, stderr, exitCode, packageJson } = await outcome({ engines: { bun: ">=99" } }, cmd);
+    expect(warnings).toEqual([fromEngines(">=99")]);
+    expect(stderr.join("\n")).not.toContain("error:");
+    expect(packageJson.dependencies).toEqual(dependencies);
+    expect(exitCode).toBe(0);
+  });
+
+  it("is the root of the workspace, from a member too", async () => {
+    const member = (pkg: object) => ({ "packages/a/package.json": JSON.stringify({ name: "a", ...pkg }) });
+    const workspaces = ["packages/*"];
+
+    const root = { workspaces, packageManager: "bun@99.0.0" };
+    const old = member({ packageManager: "bun@0.0.1" });
+    expect((await outcome(root, ["install"], { files: old })).warnings).toEqual([fromPackageManager("bun@99.0.0")]);
+    const inMember = await outcome(root, ["install"], { files: old, cwd: "packages/a" });
+    expect(inMember.warnings).toEqual([fromPackageManager("bun@99.0.0")]);
+    expect(inMember.exitCode).toBe(0);
+
+    const onlyMember = member({ packageManager: "bun@99.0.0", engines: { bun: ">=99" } });
+    expect((await outcome({ workspaces }, ["install"], { files: onlyMember })).warnings).toEqual([]);
+    const inPinnedMember = await outcome({ workspaces }, ["install"], { files: onlyMember, cwd: "packages/a" });
+    expect(inPinnedMember.warnings).toEqual([]);
+    expect(inPinnedMember.exitCode).toBe(0);
+  });
+
+  // The exit code and the error are the ones of the same command without the pin.
+  it.each([
+    [["install", "--frozen-lockfile"], { lock: true, edit: { dependencies: { dep: "./dep", other: "./other" } } }],
+    [["ci"], { lock: true, edit: { dependencies: { other: "./other" } } }],
+    [["ci"], { files: { "bun.lock": "{ not a lockfile" } }],
+    [["install", "--production"], { files: { "bun.lock": "{ not a lockfile" } }],
+    [["update", "--recursive"], { files: { "bun.lock": "{ not a lockfile" } }],
+    [["update", "--recursive"], {}],
+    [["update", "de*"], { files: { "bun.lock": "{ not a lockfile" } }],
+    [["update", "de*"], {}],
+  ] as [string[], Setup][])("bun %j that fails with %j warns first", async (cmd, setup) => {
+    const pin = { packageManager: "bun@99.0.0" };
+    const plain = await outcome({}, cmd, setup);
+    expect(plain.warnings).toEqual([]);
+    expect(plain.stderr.join("\n")).toContain("error:");
+    expect(plain.exitCode).toBe(1);
+
+    const pinned = await outcome(pin, cmd, setup);
+    expect(pinned.warnings).toEqual([fromPackageManager("bun@99.0.0")]);
+    expect(pinned.warnsFirst).toBe(true);
+    expectSameAs(plain, pinned, pin);
+    expect((await outcome(pin, [...cmd, "--silent"], setup)).warnings).toEqual([]);
+  });
+
+  it("a package.json that doesn't parse is reported once", async () => {
+    const broken = `{ "name": "foo", "packageManager": "bun@99.0.0", `;
+    using locked = tempDir("install-declared-bun-lock", {
+      "package.json": JSON.stringify({ name: "foo", dependencies: { dep: "./dep" } }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+    });
+    expect((await bunIn(String(locked), ["install", "--lockfile-only"])).exitCode).toBe(0);
+    const lockfiles = [undefined, "{ not a lockfile", await file(join(String(locked), "bun.lock")).text()];
+
+    for (const lockfile of lockfiles) {
+      for (const cmd of [["install"], ["ci"], ["add", "./other"], ["update"]]) {
+        const files = lockfile === undefined ? {} : { "bun.lock": lockfile };
+        const { warnings, stderr, exitCode } = await outcome(broken, cmd, { files });
+        expect(warnings).toEqual([]);
+        expect(stderr.filter(line => /^\w*error: .*package\.json/i.test(line))).toHaveLength(1);
+        expect(exitCode).toBe(1);
+      }
+    }
+  });
+
+  it("isn't checked for a package in node_modules", async () => {
+    const pin = { name: "pkg", packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
+    const files = {
+      "node_modules/pkg/package.json": JSON.stringify(pin),
+      "not_modules/pkg/package.json": JSON.stringify(pin),
+    };
+    const elsewhere = await outcome({}, ["install"], { files, cwd: "not_modules/pkg" });
+    expect(elsewhere.warnings).toEqual([fromPackageManager("bun@99.0.0").replace("<root>", "<root>/not_modules/pkg")]);
+
+    const { warnings, exitCode } = await outcome({}, ["install"], { files, cwd: "node_modules/pkg" });
+    expect(warnings).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
+
+  it("isn't checked with --global", async () => {
+    const pin = { packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
+    using dir = tempDir("install-declared-bun-global", {
+      "package.json": JSON.stringify(pin),
+      ".bun/install/global/package.json": JSON.stringify(pin),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+    });
+    const local = await bunIn(String(dir), ["add", "./dep"]);
+    expect(local.stderr.split("\n").filter(isCheck)).toHaveLength(1);
+
+    const { stderr, exitCode } = await bunIn(String(dir), ["add", "--global", "./dep"]);
+    expect(stderr.split("\n").filter(isCheck)).toEqual([]);
+    expect(stderr).not.toContain("error:");
+    // The package.json of the global folder is the root of this install.
+    expect(await file(join(String(dir), ".bun/install/global/package.json")).json()).toEqual({
+      ...pin,
+      dependencies: { dep: expect.any(String) },
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  it("isn't checked when bun add creates the package.json", async () => {
+    using dir = tempDir("install-declared-bun-new", {
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+    });
+    const { stderr, exitCode } = await bunIn(String(dir), ["add", "./dep"]);
+    expect(stderr.split("\n").filter(isCheck)).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
+
+  // They aren't one of the five commands. `dedupe` installs, and `outdated` shares an exit with `bun update`.
+  // The last two load the lockfile and stop before they install, so there is nothing that an older bun gets wrong.
+  it.each([
+    [["dedupe"], { lock: true }, 0],
+    [["link"], { lock: true }, 0],
+    [["outdated"], { lock: true }, 0],
+    [["outdated"], {}, 1],
+    [["outdated"], { files: { "bun.lock": "{ not a lockfile" } }, 1],
+    [["update", "zz*"], { lock: true }, 1],
+    [["update", "--dev"], { lock: true }, 0],
+  ] as [string[], Setup, number][])("bun %j with %j doesn't check", async (cmd, setup, exitCode) => {
+    const pin = { packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
+    const plain = await outcome({}, cmd, setup);
+    expect(plain.exitCode).toBe(exitCode);
+    const pinned = await outcome(pin, cmd, setup);
+    expect(pinned.warnings).toEqual([]);
+    expectSameAs(plain, pinned, pin);
   });
 });
 

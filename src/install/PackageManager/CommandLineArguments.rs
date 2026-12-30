@@ -80,6 +80,12 @@ const RUNTIME_FLAGS_PARAM: ParamType = clap::param!(
     "-b, --bun/--runExternalCode/--no-orphans/--workspaces/--parallel/--sequential/--no-exit-on-error/--version/--revision/--watch/--hot/--no-clear-screen/--smol/--cpu-prof/--cpu-prof-md/--heap-prof/--heap-prof-md/--if-present/--no-install/--prefer-latest/--experimental-http2-fetch/--experimental-http3-fetch/--insecure-http-parser/--experimental-stream-iter/--expose-gc/--no-deprecation/--throw-deprecation/--no-warnings/--trace-warnings/--trace-deprecation/--pending-deprecation/--zero-fill-buffers/--tls-min-v1.0/--tls-min-v1.1/--tls-min-v1.2/--tls-min-v1.3/--tls-max-v1.2/--tls-max-v1.3/--redis-preconnect/--sql-preconnect/--no-addons/--no-ffi-cc/--trace-events-enabled/--trace-env/--trace-env-js-stack/--trace-env-native-stack/--trace-exit/--expose-internals/--preserve-symlinks/--preserve-symlinks-main/--no-macros/--jsx-side-effects/--ignore-dce-annotations/--aot/--aot-allow-code-from-disk/--debug-aot/--aot-huge-heap"
 );
 
+// Only the commands of `Subcommand::checks_declared_bun` have it. The value is optional so that
+// `--ignore-engines=<anything>` stays accepted, as it was when the flag did nothing.
+const IGNORE_ENGINES_PARAM: ParamType = clap::param!(
+    "--ignore-engines <STR>?               Don't check the version of Bun that package.json asks for"
+);
+
 const SHARED_HEAD_PARAMS: &[ParamType] = &[
     clap::param!("-c, --config <STR>?                   Specify path to config file (bunfig.toml)"),
     clap::param!("-y, --yarn                            Write a yarn.lock file (yarn v1)"),
@@ -226,6 +232,7 @@ pub(crate) static INSTALL_PARAMS: ParamTable = &[
         clap::param!(
             "--catalog <STR>?                Add the resolved version to the root package.json catalog and depend on it as \"catalog:\" (use --catalog=NAME for a named catalog)"
         ),
+        IGNORE_ENGINES_PARAM,
         clap::param!("<POS> ...                         "),
     ],
 ];
@@ -259,6 +266,7 @@ pub(crate) static UPDATE_PARAMS: ParamTable = &[
         clap::param!(
             "-E, --exact                           Write exact versions to package.json instead of ^ or ~ ranges"
         ),
+        IGNORE_ENGINES_PARAM,
         clap::param!(
             "<POS> ...                             \"name\" or pattern (\"@scope/*\", \"!name\") of packages to update"
         ),
@@ -397,6 +405,8 @@ const FOREIGN_FLAGS: &[(&[u8], ForeignFlag)] = &[
     (b"--only=prod", AliasOf(b"--omit=dev")),
     (b"--only=production", AliasOf(b"--omit=dev")),
     (b"--production=true", AliasOf(b"--production")),
+    (b"--ignore-engines=true", AliasOf(b"--ignore-engines")),
+    (b"--ignore-engines=false", Satisfied),
     (b"--package-lock-only", AliasOf(b"--lockfile-only")),
     (b"--immutable", AliasOf(b"--frozen-lockfile")),
     (b"--shamefully-hoist", AliasOf(b"--linker=hoisted")),
@@ -416,10 +426,9 @@ const FOREIGN_FLAGS: &[(&[u8], ForeignFlag)] = &[
     (b"--fund=false", Satisfied),
     (b"--no-update-notifier", Satisfied),
     (b"--update-notifier=false", Satisfied),
-    // Bun only warns about conflicting peer dependencies, does not check `engines`, runs scripts as
-    // the current user, and never prompts.
+    // Bun only warns about conflicting peer dependencies, runs scripts as the current user, and
+    // never prompts.
     (b"--legacy-peer-deps", Satisfied),
-    (b"--ignore-engines", Satisfied),
     (b"--unsafe-perm", Satisfied),
     (b"--non-interactive", Satisfied),
     (b"--prefer-frozen-lockfile", Satisfied),
@@ -537,6 +546,7 @@ pub(crate) static ADD_PARAMS: ParamTable = &[
         clap::param!(
             "--catalog <STR>?                Add the resolved version to the root package.json catalog and depend on it as \"catalog:\" (use --catalog=NAME for a named catalog)"
         ),
+        IGNORE_ENGINES_PARAM,
         clap::param!(
             "<POS> ...                         \"name\" or \"name@version\" of package(s) to install"
         ),
@@ -549,6 +559,7 @@ pub(crate) static REMOVE_PARAMS: ParamTable = &[
         clap::param!(
             "-F, --filter <STR>...            Remove the package(s) from the matching workspaces instead of the current package"
         ),
+        IGNORE_ENGINES_PARAM,
         clap::param!(
             "<POS> ...                         \"name\" of package(s) to remove from package.json"
         ),
@@ -823,6 +834,7 @@ pub struct CommandLineArguments {
     pub(crate) offline: bool,
     pub(crate) prefer_offline: bool,
     pub(crate) ignore_scripts: bool,
+    pub(crate) ignore_engines: bool,
     pub(crate) trusted: bool,
     pub(crate) no_summary: bool,
     pub(crate) latest: bool,
@@ -1673,6 +1685,8 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
             Options::LogLevel::Default
         };
         cli.ignore_scripts = args.flag(b"--ignore-scripts");
+        cli.ignore_engines =
+            subcommand.checks_declared_bun() && args.option(b"--ignore-engines").is_some();
         cli.trusted = args.flag(b"--trust");
         cli.no_summary = args.flag(b"--no-summary");
         cli.ca = args.options(b"--ca");

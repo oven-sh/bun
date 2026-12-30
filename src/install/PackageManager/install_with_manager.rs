@@ -89,6 +89,11 @@ pub fn install_with_manager(
         Global::crash();
     }
 
+    // Before the lockfile loads: a lockfile that a newer Bun wrote can fail the install.
+    if manager.subcommand.checks_declared_bun() {
+        check_declared_bun(manager, root_package_json_path);
+    }
+
     let load_result = if manager.options.do_.load_lockfile() {
         manager.load_lockfile_from_cwd::<true>()
     } else {
@@ -1487,6 +1492,119 @@ fn overrides_field(
     Field::of(&entry.root).map_or(Field::Overrides, |(field, _)| field)
 }
 
+/// Reads the root package.json into the cache, where the later readers find it. Warns when it
+/// asks for another Bun than this one.
+fn check_declared_bun(manager: &mut PackageManager, root_package_json_path: &ZStr) {
+    let path = root_package_json_path.as_bytes();
+    let (verb, err) = match manager.workspace_package_json_cache.get_with_path(
+        manager.log,
+        path,
+        Default::default(),
+    ) {
+        WorkspacePackageJsonCacheResult::Entry(entry) => {
+            if manager.options.skips_declared_bun_check() {
+                return;
+            }
+            let package_manager = entry.root.get(b"packageManager");
+            let engines = entry.root.get(b"engines");
+            if package_manager.is_some() || engines.is_some() {
+                warn_unless_declared_bun_matches(path, package_manager, engines);
+            }
+            return;
+        }
+        WorkspacePackageJsonCacheResult::ReadErr(err) => ("read", err),
+        WorkspacePackageJsonCacheResult::ParseErr(err) => ("parse", err),
+    };
+    exit_on_root_package_json_error(manager, verb, err, path)
+}
+
+/// For the `bun update` paths that give up on the lockfile before `install_with_manager` runs.
+#[cold]
+#[inline(never)]
+pub(crate) fn check_declared_bun_before_exit(manager: &mut PackageManager) {
+    if !manager.subcommand.checks_declared_bun() || manager.options.skips_declared_bun_check() {
+        return;
+    }
+    let path = manager.root_package_json_path.as_bytes();
+    // The command exits next, so nothing else reports what is wrong with this file.
+    let unreported = bun_ast::Log::init();
+    if let WorkspacePackageJsonCacheResult::Entry(entry) = manager
+        .workspace_package_json_cache
+        .get_with_path(&unreported, path, Default::default())
+    {
+        warn_unless_declared_bun_matches(
+            path,
+            entry.root.get(b"packageManager"),
+            entry.root.get(b"engines"),
+        );
+    }
+}
+
+/// `packageManager: "bun@1.2.3"` is the oldest Bun the project accepts: a newer one is fine.
+/// Without one, or with one for another package manager, `engines.bun` is a range, which a Bun
+/// that is too new does not satisfy either. A value that is neither is skipped.
+#[cold]
+#[inline(never)]
+fn warn_unless_declared_bun_matches(
+    root_package_json_path: &[u8],
+    package_manager: Option<bun_ast::Expr>,
+    engines: Option<bun_ast::Expr>,
+) {
+    use bun_semver::{SlicedString, Version, query};
+
+    // A dependency's lifecycle script can run `bun install` in its own folder.
+    if strings::contains(root_package_json_path, bun_paths::NODE_MODULES_NEEDLE) {
+        return;
+    }
+    // Without the `-canary` or `-debug` suffix: a canary of 1.2.3 writes the lockfile of 1.2.3.
+    let running_text = bun_core::env::VERSION_STRING.as_bytes();
+    let Some(running) = Version::parse_exact(SlicedString::init(running_text, running_text)) else {
+        return;
+    };
+
+    let package_manager = package_manager
+        .as_ref()
+        .and_then(bun_ast::Expr::as_utf8_string_literal);
+    if let Some(pin) = package_manager.and_then(|spec| spec.strip_prefix(b"bun@")) {
+        // corepack appends `+sha512.<hash>` of the release.
+        let version = strings::split_once_char(pin, b'+').map_or(pin, |(version, _)| version);
+        let is_newer = Version::parse_exact(SlicedString::init(version, version))
+            .is_some_and(|wanted| running.order(wanted, running_text, version).is_lt());
+        if is_newer {
+            bun_core::warn!(
+                "packageManager in {} is \"bun@{}\", which is newer than this bun ({})",
+                bstr::BStr::new(root_package_json_path),
+                bstr::BStr::new(version),
+                bun_core::env::VERSION_STRING,
+            );
+            Output::flush();
+        }
+        return;
+    }
+
+    let range = engines.and_then(|engines| engines.get(b"bun"));
+    let Some(range) = range
+        .as_ref()
+        .and_then(bun_ast::Expr::as_utf8_string_literal)
+    else {
+        return;
+    };
+    let range = strings::trim(range, &strings::WHITESPACE_CHARS);
+    let Ok(group) = query::parse(range, SlicedString::init(range, range)) else {
+        return;
+    };
+    if group.has_skipped() || group.satisfies(running, range, running_text) {
+        return;
+    }
+    bun_core::warn!(
+        "engines.bun in {} is \"{}\", which this bun ({}) does not satisfy",
+        bstr::BStr::new(root_package_json_path),
+        bstr::BStr::new(range),
+        bun_core::env::VERSION_STRING,
+    );
+    Output::flush();
+}
+
 pub(crate) fn loaded_lockfile_name(load_result: &lockfile::LoadResult) -> &'static str {
     if let Some(source) = load_result.migrated_from() {
         source
@@ -1960,13 +2078,24 @@ fn root_package_json_source(
         WorkspacePackageJsonCacheResult::ReadErr(err) => ("read", err),
         WorkspacePackageJsonCacheResult::ParseErr(err) => ("parse", err),
     };
+    exit_on_root_package_json_error(manager, verb, err, root_package_json_path.as_bytes())
+}
+
+#[cold]
+#[inline(never)]
+fn exit_on_root_package_json_error(
+    manager: &PackageManager,
+    verb: &str,
+    err: crate::Error,
+    root_package_json_path: &[u8],
+) -> ! {
     if manager.log.has_errors() {
-        manager.log.print(Output::error_writer())?;
+        let _ = manager.log.print(Output::error_writer());
     }
     Output::err(
         err,
         "failed to {} '{}'",
-        (verb, bstr::BStr::new(root_package_json_path.as_bytes())),
+        (verb, bstr::BStr::new(root_package_json_path)),
     );
     Global::exit(1);
 }

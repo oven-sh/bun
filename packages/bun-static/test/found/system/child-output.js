@@ -31,6 +31,19 @@ async function trickle(child, lines) {
   child.stdin.end();
 }
 const echo = () => start(`while read line; do echo $line; done`, { stdin: "pipe" });
+/** The stream is only asked for after the exit. */
+async function finished(use) {
+  for (const lazy of [false, true])
+    for (const lines of [0, 1, 20_000]) {
+      const child = start(`exec seq ${lines}`, { lazy });
+      print(await child.exited, await Promise.race([use(child.stdout), Bun.sleep(5000).then(() => false)]));
+    }
+  process.exit();
+}
+function withClone(stream, use) {
+  const response = new Response(stream);
+  return use(response.clone().body).then(() => response.text());
+}
 
 const cases = {
   getter: () => ends(same, text),
@@ -62,6 +75,14 @@ const cases = {
     const { stdout, exited } = start(":");
     print(await exited, await stdout.getReader().closed);
   },
+
+  cancelledClone: () => finished(stream => withClone(stream, body => body.cancel())),
+  cancelledBranches: () =>
+    finished(stream => withClone(stream, body => Promise.all(body.tee().map(it => it.cancel())))),
+  cancelledRequest: () =>
+    finished(body => new Request(new Request("http://localhost/", { method: "POST", body })).body.cancel()),
+  cancelledCloneOfEngine: () => finished(inEngine("new Response(stream).clone().body.cancel()")),
+  typeOfBody: () => finished(async stream => (await new Response(stream).blob()).type),
 
   reader: () => waits(stream => stream.getReader(), rest),
   releasedReader: () => waits(stream => (stream.getReader().releaseLock(), stream), text),

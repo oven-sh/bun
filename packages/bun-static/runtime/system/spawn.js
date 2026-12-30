@@ -177,6 +177,7 @@ const HIGH_WATER_MARK = 16384;
  */
 class Output {
   ownsChunks = true;
+  childHasExited = false;
   #backlog = new Backlog();
   #waitsForRead = false;
   #isStarted = false;
@@ -250,6 +251,10 @@ class Output {
     [state.feed, state.isOfChild, this.#joins] = [this, true, this.source.fd >= 0];
     // Once a reader has left, reading ahead does not keep the process alive.
     state.onRelease = () => (this.source.hold(false), (state.onLock = () => this.source.hold(true)));
+    // Once Bun has all of it, it is the stream of a Blob, whose clones do not wait for each other to be cancelled.
+    // Bun also reads a lazy pipe at the exit.
+    if (this.#hasEnded ? this.#backlog.size && !this.#error : this.childHasExited)
+      state.facts = require("./contents").NATIVE_STREAM;
     if (this.#hasEnded) this.#advance();
     return (this.#stream = readable.streamOf(state));
   }
@@ -308,6 +313,7 @@ class Subprocess {
       }
       if (goesOn) return;
       if (isStopped) for (const it of outputs) if (!it.isTaken) it.source.close();
+      for (const it of outputs) it.childHasExited = true;
       if (this.#exited) this.#settle();
       const report = () => onExit.call(this, this, this.exitCode, this.signalCode, this.#error);
       if (onExit) this.#exited ? $prelude.soon(report) : report();

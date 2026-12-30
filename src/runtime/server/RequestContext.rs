@@ -3443,7 +3443,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let headers = response.get_init_headers();
         let given_type = headers.and_then(|it| it.fast_get(jsc::HTTPHeaderName::ContentType));
         let inferred_type = given_type.is_none().then(|| infer_content_type(blob));
-        let needs_file_name = matches!(blob, AnyBlob::Blob(_))
+        let needs_file_name = blob.get_file_name().is_some()
             && !headers.is_some_and(|it| it.fast_has(jsc::HTTPHeaderName::ContentDisposition))
             && (given_type.map(|it| MimeType::init(it.slice()).category))
                 .or_else(|| inferred_type.as_ref().map(|it| it.category))

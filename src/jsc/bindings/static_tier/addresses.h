@@ -311,7 +311,6 @@ static void provoke_review(void) {
   if (STRESSING && stress.seed && urging && !stress.below(16 + BRIDGE.turns / 64)) urging->ask();
   if (STRESSING && stress.seed && !stress.below(16 + BRIDGE.turns / 64)) collect_for_room(stress.below(2) * OLD_IN_PROGRAM | stress.below(2) * OLD_IN_ENGINE), unmap_free_groups();
 }
-static B can_engine_collect(void);
 // The first large cell after a turn is likely to be for the next message. A review with that would make it old, and then only a full collection could free it.
 OUTLINE void review_room_before_cell(i64 bytes) {
   NO_ROOT u64 turns;

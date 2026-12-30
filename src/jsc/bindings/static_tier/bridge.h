@@ -7,7 +7,7 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower, Bare };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
+enum { RETURN_OP, THROW_OP, JOB_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, TIMER_OP, SETTLED_OP, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Record, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
@@ -1705,7 +1705,8 @@ INLINE B only_constructs(const JSC::ArgList& values) {
   for (u64 n = 2; n < values.size(); n++) if (JSObject* o = values.at(n).getObject(); o && (handler_of(o) || is_near_limit())) return false;
   return true;
 }
-static JSValue perform(Bridge::Constant& operation, B is_question) {
+#include "owed_error.h"
+static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedArgumentBuffer& values) {
   Word word = operation.word;
   P last = BRIDGE.outgoing.last().pointer;
   auto* realm = BRIDGE.realm;
@@ -1713,9 +1714,12 @@ static JSValue perform(Bridge::Constant& operation, B is_question) {
   std::optional<JSC::DeferTerminationForAWhile> whole;
   if (P name = BRIDGE.outgoing[BRIDGE.start].pointer; BRIDGE.has_realms && std::string_view((char*)DATA(name), LEN(name)).ends_with("Timer")) whole.emplace(realm->vm());
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
-  JSC::MarkedArgumentBuffer values;
   take_message(values);
   RETURN_IF_EXCEPTION(scope, {});
+  if (UNLIKELY(lean.is_on) && is_error_held && !is_question) {
+    throw_held_error(word, values);
+    RETURN_IF_EXCEPTION(scope, {});
+  }
   JSObject* o = BRIDGE.is_tracing ? nullptr : values.at(1).getObject();
   if (o && (word == Word::Get || word == Word::Set)) {
     if (values.at(2).isUInt32() && word == Word::Get) RELEASE_AND_RETURN(scope, o->get(realm, values.at(2).asUInt32()));
@@ -1754,7 +1758,12 @@ static void* serve(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   B is_question = BRIDGE.is_answering = BRIDGE.flags & IS_QUESTION;
   u64 lent = BRIDGE.lent, loans = BRIDGE.loans.size();
-  JSValue result = perform(operation, is_question);
+  JSValue result;
+  {
+    JSC::MarkedArgumentBuffer values;
+    result = perform(operation, is_question, values);
+    if (UNLIKELY(lean.is_on) && is_error_owed()) settle_owed_error(word, values, !is_question && !scope.exception());
+  }
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();
   // A script of node:vm has timed out. The static frames above it cannot be skipped, so each request throws until they have returned.
@@ -1836,6 +1845,7 @@ BINDING(connect) {
   BRIDGE.hosts.connect(realm), BRIDGE.held.connect(vm), BRIDGE.members.grow(512);
   Bun__StaticTier__joinTinyChunks();
   new EarlyFrames(vm);
+  if (UNLIKELY(lean.is_on)) watch_last_reserve();
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
   Natives::Loop::followEngine();
@@ -1889,7 +1899,7 @@ BINDING(run) {
   JSValue reply = await_reply(serve);
   // What the top level has left on the stack would show through the frames that serve each turn.
   careful_switches |= 1;
-  return Natives::Guest::isCalledByLoop = false, reply;
+  return Natives::Guest::isCalledByLoop = false, end_of_task(reply);
 }
 // Goes on with a turn that has paused, and tells it whether the engine is idle.
 BINDING(resume) {
@@ -1898,7 +1908,7 @@ BINDING(resume) {
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated())) adopt_changes();
   if (UNLIKELY(BRIDGE.changes)) tell_changes();
-  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(program.has_system && Natives::Guest::isIdle())), await_reply([] { return programStack; });
+  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(program.has_system && Natives::Guest::isIdle())), end_of_task(await_reply([] { return programStack; }));
 }
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
 BINDING(isTooLong) { return JSC::jsBoolean(is_too_long(ARGUMENT(0))); }
@@ -1950,7 +1960,8 @@ BINDING(request) {
   i32 op = ARGUMENT(0).asNumber();
   u64 count = frame->argumentCount() - 1;
   if (JSValue found = BRIDGE.exposed && !BRIDGE.is_answering ? peek(op, count, ARGUMENT(1), ARGUMENT(2)) : JSValue()) return found;
-  return make_request(realm, op, count, [&](u64 n) { return ARGUMENT(n + 1); });
+  JSValue reply = make_request(realm, op, count, [&](u64 n) { return ARGUMENT(n + 1); });
+  return UNLIKELY(lean.is_on) && (op == JOB_OP || op == TICK_OP || op == TIMER_OP || Natives::Guest::isCalledByLoop) ? end_of_task(reply) : reply;
 }
 // Takes the result and the bytes. A handle of it holds about as much, which no look at the object itself would tell.
 BINDING(noteDeserialized) { return BRIDGE.deserialized = { ARGUMENT(0).getObject(), ARGUMENT(1).isObject() ? bytes_behind(JSC::asObject(ARGUMENT(1))) : 0 }, ARGUMENT(0); }
@@ -2148,6 +2159,7 @@ extern "C" bool Bun__StaticWeb__hasPlainBody(JSC::EncodedJSValue);
 BINDING(hasPlainBody) { return JSC::jsBoolean(Bun__StaticWeb__hasPlainBody(JSValue::encode(ARGUMENT(0)))); }
 extern "C" JSC::EncodedJSValue Bun__StaticWeb__amend(JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::EncodedJSValue list);
 extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleReadableStream);
+BINDING(markAsBody) { return ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(amend) {
   ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0)));
   return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1))));
@@ -2518,7 +2530,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(collect)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(anchorWrapper)
-  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
+  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(markAsBody) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(rememberObject) X(takeChangedObject) X(rememberFinding) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
   X(claimInput) X(lendInput) X(handleOfStream) X(mayHaveNativeSource) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
   X(isInPreload) X(holdEntry) X(isLoopAlive) X(unexportedPrototype)

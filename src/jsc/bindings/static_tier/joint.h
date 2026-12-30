@@ -240,7 +240,8 @@ struct Joint final : JSC::HeapAnalyzer {
     pairs = both, views = &more;
     if (!(extent & WITHOUT_ENGINE)) both[WRAPPERS].all.reserveCapacity(tables[EXPOSED].taken.size()), both[HOSTS].all.reserveCapacity(tables[HANDLES].taken.size());
     mark_under_way(m);
-    if (!(extent & WITHOUT_ENGINE)) joint_collections++, switchStack(&programStack, engineStack, [] { return BRIDGE.joint->collect_engine(), programStack; });
+    // The frames that collect lie where those of the last request were.
+    if (!(extent & WITHOUT_ENGINE)) joint_collections++, scrub_engine_stack(), switchStack(&programStack, engineStack, [] { return BRIDGE.joint->collect_engine(), programStack; });
     put_back(m, false), mark_storage(m);
     if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) != OLD_IN_ENGINE) return;
     weight_after_full = BRIDGE.weight, owes_full = false;

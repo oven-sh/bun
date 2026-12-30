@@ -265,7 +265,7 @@ class State {
   #moveTo(real) {
     this.hasMoved = true;
     this.#updateHold();
-    $prelude.moveListeners(this.port, real, MessagePort.prototype);
+    $prelude.moveListenersOfPort(this.port, real, MessagePort.prototype);
     if (this.isStarted) inEngine(this.port, "start");
     if (this.#wantsRef !== undefined) this.ref(this.#wantsRef);
   }

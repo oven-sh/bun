@@ -30,13 +30,14 @@ function askSources(signal) {
 function listenersChanged(target) {
   "use shared";
   if (target?.$$deadline) return awaitDeadline(target);
+  if (finishCutMove && target?.$$keptSources && !target.$$sources && !target.$$onAbort.size)
+    for (const source of listOnly(target.$$keptSources)) source.$$dependents.delete(target);
   if (!target?.$$sources) return void target?.$$watcher?.listenersChanged();
+  if (target.$$real) return;
   const isWanted = !target.$$aborted && (target.$$listeners.length || target.$$onAbort?.size);
-  if (isWanted && !target.$$real && (askSources(target), target.$$aborted)) return;
+  if (isWanted && (askSources(target), target.$$aborted)) return;
   for (const source of listOnly(target.$$sources)) {
-    isWanted && !target.$$real
-      ? (source.$$dependents ??= $any(new Set())).add(target)
-      : source.$$dependents?.delete(target);
+    isWanted ? (source.$$dependents ??= $any(new Set())).add(target) : source.$$dependents?.delete(target);
     if (source.$$deadline) awaitDeadline(source);
   }
 }
@@ -56,7 +57,7 @@ function markAborted(signal, reason) {
   signal.$$abortedAfter = lastDeadline;
   // Any listener may add the first ones to a dependent, which then joins these.
   signal.$$followers = $any([]);
-  if (signal.$$dependents?.size) for (const dependent of signal.$$dependents) askSources(dependent);
+  if (signal.$$dependents?.size) for (const dependent of signal.$$dependents) dependent.$$real || askSources(dependent);
 }
 function announceDependents(source) {
   "use shared";
@@ -66,7 +67,7 @@ function announceDependents(source) {
     const dependent = $pop(followers);
     if (((sorted = followers.length), dependent.$$madeAt < last)) continue;
     last = dependent.$$madeAt;
-    announceAbort(dependent);
+    finishCutMove && dependent.$$lacksAlgorithms ? runLackingAlgorithms(dependent) : announceAbort(dependent);
   }
   source.$$followers = undefined;
 }
@@ -77,6 +78,7 @@ const isStopping = () => __mentions.vm && $c_host_is_stopping();
  */
 function announceAbort(signal, some) {
   "use shared";
+  finishCutMove?.(signal);
   const entries = listOnly(some ?? signal.$$listeners);
   let n = 0;
   while (n < entries.length && !$at(entries, n).follows) n++;
@@ -96,6 +98,7 @@ const fireEvent = (target, event, some) => void ((event.$$event.isTrusted = true
 /** Returns false if that is no signal, or an aborted one. */
 function addAbortAlgorithm(signal, f) {
   "use shared";
+  finishCutMove?.(signal);
   if (signal.$$algorithms?.has(f)) return true;
   const id = engine("addAbortAlgorithm", signal.$$real ?? signal, f);
   if (id) (signal.$$algorithms ??= $any(new Map())).set(f, id);
@@ -103,6 +106,7 @@ function addAbortAlgorithm(signal, f) {
 }
 function removeAbortAlgorithm(signal, f) {
   "use shared";
+  finishCutMove?.(signal);
   const id = $is(signal, "object") && $hasOwn(signal, "$$algorithms") && signal.$$algorithms.get(f);
   if (id) (signal.$$algorithms.delete(f), engine("removeAbortAlgorithm", signal.$$real ?? signal, id));
   return !!id;
@@ -124,27 +128,70 @@ function waitsForScript(target, state, entry) {
   return ($push(listOnly(state.remaining), entry), true);
 }
 function controllerInEngine(signal) {
-  if (signal.$$controller) return signal.$$controller;
+  if (signal.$$real) return (realOf(signal), signal.$$controller);
   const sources = isStaticSignal(signal) && signal.$$sources;
   // Their listeners may lead back to it.
   if (sources && (listOnly(sources).forEach(source => realOf(source)), signal.$$real)) return;
-  const controller = sources ? undefined : engine("new", AbortController);
-  const real = linkReal(signal, sources ? forward(AbortSignal.any, AbortSignal, sources) : controller.signal);
-  signal.$$controller = controller;
+  const controller = (signal.$$controller = sources ? undefined : engine("new", AbortController));
+  const real = sources ? forward(AbortSignal.any, AbortSignal, sources) : controller.signal;
+  return (moveListeners(signal, real, AbortSignal.prototype, 0, signal), controller);
+}
+/** It may be repeated. */
+function moveStateOfSignal(signal, real) {
   listenersChanged(signal);
-  signal.$$sources = undefined;
-  if (signal.$$aborted) controller.abort(reasonOf(signal));
+  if (signal.$$aborted) signal.$$controller.abort(reasonOf(signal));
   if (signal.$$isSource || signal.$$onAbort?.size)
     engine("addAbortAlgorithm", real, reason => noteAbortOfEngine(signal, reason));
   // A dependent has its turn behind the listeners of its source. This one stands for all that are static.
   if (signal.$$isSource)
     engine("addAbortAlgorithm", forward(AbortSignal.any, AbortSignal, [real]), finishAbortOfEngine);
-  return (moveListeners(signal, real, AbortSignal.prototype), controller);
+}
+/** Only at the end of its move, which an abort of one of them has to finish. */
+function leaveSources(signal) {
+  if (signal.$$controller) return;
+  if (!finishCutMove || !signal.$$keptSources || !signal.$$onAbort.size)
+    for (const source of listOnly(signal.$$sources)) source.$$dependents?.delete(signal);
+  signal.$$sources = undefined;
+}
+const sourcesOfSignal = signal => signal.$$sources ?? signal.$$keptSources;
+/** For a listener that has failed to move. A signal of "any" is aborted some time before its turn comes to remove it. */
+function keepRemoval(entry, sources) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  const { signal } = entry;
+  if (signal.$$real ? signal.$$controller : !sources) return;
+  (signal.$$onAbort.add(entry), listenersChanged(signal));
+  if (!sources || !signal.$$real) return;
+  // It has moved without the listener, so only its sources can tell it.
+  signal.$$keptSources = sources;
+  for (const source of listOnly(sources)) (source.$$dependents ??= $any(new Set())).add(signal);
+}
+/** The engine has marked those whose move was cut as aborted, and so takes no more algorithms for them. */
+function noteCutDependents(source) {
+  "use shared";
+  "use rare";
+  for (const signal of source.$$dependents)
+    if (signal.$$real && !signal.$$lacksAlgorithms)
+      ((signal.$$lacksAlgorithms = true), source.$$followers.push(signal));
+}
+/** The engine then calls the listeners. */
+function runLackingAlgorithms(signal) {
+  "use shared";
+  "use rare";
+  runFollower(() => finishMove(signal));
+  for (const entry of signal.$$listeners.slice())
+    if (entry.follows && !entry.isRemoved) (removeEntry(signal, entry), runFollower(entry.callback));
+  removeDependents(signal);
 }
 /** Those whose listeners the engine is calling. */
 const abortingSources = [];
 function noteAbortOfEngine(signal, reason) {
-  (markAborted(signal, reason), removeDependents(signal));
+  // A request that threw may have added this algorithm all the same.
+  if (signal.$$aborted) return;
+  markAborted(signal, reason);
+  if (finishCutMove && signal.$$dependents?.size) noteCutDependents(signal);
+  removeDependents(signal);
   if (signal.$$isSource) $push(abortingSources, signal);
 }
 const finishAbortOfEngine = () => void (abortingSources.length && announceDependents($pop(abortingSources)));
@@ -229,7 +276,7 @@ function startDeadlineTimer(time) {
     runReporting(() => {
       $c_dyn_enter(signal.$$timeoutContext);
       const reason = ((signal.$$timeoutContext = undefined), newTimeoutReason());
-      signal.$$real ? signal.$$controller.abort(reason) : abortSignal(signal, reason);
+      signal.$$real ? controllerInEngine(signal).abort(reason) : abortSignal(signal, reason);
     });
     // Not sooner, since the engine may run code that asks the signal before it tells any listener.
     setAwaited(signal, false);
@@ -312,9 +359,17 @@ SYSTEM.decode = (decoder, input, options) => $call(firstDecode, decoder, input, 
 // For "crossesAs" of a target and of an event. Both take the library's prototype, which the engine has its own version of.
 SYSTEM.moveListeners = (target, real, prototype, count) => moveListeners(target, real, prototype, count | 0);
 SYSTEM.realEvent = (event, C, members, prototype) => realEvent(event, C, members, prototype);
+/** It is not finished after a cut: the other port then moves both to a new channel, and the listeners have to go there. */
+SYSTEM.moveListenersOfPort = (port, real, prototype) => {
+  try {
+    moveListeners(port, real, prototype);
+  } finally {
+    if (finishCutMove) real.$$cutMove = undefined;
+  }
+};
 SYSTEM.noteHandler = (listener, name, valueOf) => void HANDLERS.set(listener, [name, valueOf]);
 /** Whether the engine's target has such properties of its own. */
-SYSTEM.hasMovedHandlers = target => !!target.$$hasMovedHandlers;
+SYSTEM.hasMovedHandlers = target => (finishCutMove?.(target), !!target.$$hasMovedHandlers);
 /** For a subclass of the library's, which its "makeReal" stands for. */
 SYSTEM.extendEvent = (event, makeReal, members) => {
   const state = event.$$event;

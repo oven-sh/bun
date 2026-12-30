@@ -75,6 +75,7 @@
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
 #include <JavaScriptCore/ObjectPrototype.h>
+#include <JavaScriptCore/OwedOutOfMemoryError.h>
 #include <JavaScriptCore/PreventCollectionScope.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>

@@ -177,6 +177,7 @@ const HIGH_WATER_MARK = 16384;
  */
 class Output {
   ownsChunks = true;
+  childHasExited = false;
   #backlog = new Backlog();
   #waitsForRead = false;
   #isStarted = false;
@@ -215,7 +216,7 @@ class Output {
     if (!state) return;
     if (isLast) this.#state = state.onRelease = undefined;
     if (this.#backlog.size) for (const chunk of this.#backlog.take(this.#joins)) state.enqueue(chunk);
-    if (isLast) this.#error ? state.fail(this.#error) : state.close();
+    if (isLast) this.#error ? state.fail(this.#error) : (state.close(), state.onComplete?.());
   }
   #start(state) {
     [this.#isStarted, state.limit] = [true, QUEUE_LIMIT];
@@ -250,6 +251,10 @@ class Output {
     [state.feed, state.isOfChild, this.#joins] = [this, true, this.source.fd >= 0];
     // Once a reader has left, reading ahead does not keep the process alive.
     state.onRelease = () => (this.source.hold(false), (state.onLock = () => this.source.hold(true)));
+    // Once Bun has all of it, it is the stream of a Blob, whose clones do not wait for each other to be cancelled.
+    // Bun also reads a lazy pipe at the exit.
+    if (this.#hasEnded ? this.#backlog.size && !this.#error : this.childHasExited)
+      state.facts = require("./contents").NATIVE_STREAM;
     if (this.#hasEnded) this.#advance();
     return (this.#stream = readable.streamOf(state));
   }
@@ -274,7 +279,9 @@ class Subprocess {
     let isStopped = false;
     const stop = () => void (this.killed || ((isStopped = true), $sys.sendSignal(pid, killSignal)));
     // The program can dispatch that event too.
-    const abort = () => void (signal.aborted && stop());
+    // If the move of the signal was cut, the engine may call this twice.
+    let isAborted = false;
+    const abort = () => void (!isAborted && (isAborted = signal.aborted) && stop());
     [this.#pid, this.#slots, this.#killSignal] = [pid, plan.slots, killSignal];
     this.#ends = Array.from(ends, (fd, n) =>
       fd < 0 ? undefined : n > 2 ? fd : n ? new Output(fd, plan, stop) : sinkToChild(fd, SOCKET),
@@ -308,6 +315,7 @@ class Subprocess {
       }
       if (goesOn) return;
       if (isStopped) for (const it of outputs) if (!it.isTaken) it.source.close();
+      for (const it of outputs) it.childHasExited = true;
       if (this.#exited) this.#settle();
       const report = () => onExit.call(this, this, this.exitCode, this.signalCode, this.#error);
       if (onExit) this.#exited ? $prelude.soon(report) : report();

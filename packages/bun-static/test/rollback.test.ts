@@ -125,6 +125,33 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
       "endless threw Script execution timed out after 100ms",
     ],
   });
+  const allHeard = (names: string) => names.split(" ").map(name => `${name} true true`);
+  check("loses no listener of a target that is moving", "targets", [OPEN, PARTS], {
+    "": allHeard(
+      "target dispatchedByEngine changed removedBySignal dispatching signal controller aborted aborting cycle",
+    ),
+  });
+  check("loses no listener of the system library's signals", "targets", [PARTS], {
+    system: allHeard("handler source dependent timeout pipe"),
+  });
+  const usable = [`crossing ${DEEP}`, "first", "second", "dispatch true"];
+  check("by a property that never crosses leaves the target usable", "obstacle", [OPEN, PARTS], { "": usable });
+  check("leaves a signal that still follows its source", "obstacle", [PARTS], {
+    dependent: [...usable, `crossing ${DEEP}`, "aborted", "why"],
+  });
+  check("leaves a move that fails no other object", "finishing", [OPEN, PARTS], {
+    owner: ["cut,aborted"],
+    itself: ["cut,aborted"],
+    list: ["cut,20000"],
+  });
+  check("leaves a move that the system library finishes in time", "finishing", [PARTS], {
+    turnOfSignal: ["cut,a"],
+    turnOfTarget: ["cut,a"],
+    pipe: ["cut,why"],
+    release: ["20,true,false"],
+    ports: ["cut,message"],
+    handler: ["cut,message"],
+  });
   check("leaves no object unwatched", "watching", [PARTS], {
     "": ["script threw Script execution timed out after 100ms", "1 2"],
   });

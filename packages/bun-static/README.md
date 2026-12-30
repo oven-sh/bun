@@ -212,6 +212,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - As in Node.js, what a listener of `unhandledRejection` starts keeps the process alive, and a paused socket does not notice a reset.
 - What has arrived of a body can be read after its connection has failed, if the stream has had a reader by then.
 - Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
+- A child's output comes in smaller chunks. So once a branch of its `tee()` has been read, cancelling one only waits until all of the output has arrived. A `tee()` in the engine waits for the other branch, even where Bun would have reached the end.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
 
 ### Starting from the build's memory

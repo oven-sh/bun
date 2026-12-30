@@ -458,7 +458,10 @@ function realOf(o) {
   "use shared";
   if ($is(o, "host")) return o;
   if (!$is(o, "object") || !$hasOwn(o, "$$makeReal")) return badReceiver();
-  return o.$$real ?? (__open && engineLeads && movesInSteps(o) ? uninterrupted(newRealOf, o) : newRealOf(o));
+  const real = o.$$real ?? (__open && engineLeads && movesInSteps(o) ? uninterrupted(newRealOf, o) : newRealOf(o));
+  // Nothing may be left to do after this: the next call can be in the middle of a message.
+  if (__open) finishCutMove?.(o);
+  return real;
 }
 const newRealOf = o => linkReal(o, o.$$makeReal());
 /** A target, an event or a controller is the engine's before all of its state has arrived. */

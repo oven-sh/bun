@@ -94,12 +94,14 @@ export function interpreted(fixture: string) {
   return () => [bunExe(), "--useJSThreads", resolve(import.meta.dir, fixture)];
 }
 
-export function compiled(fixture: string, ...flags: string[]) {
+export function compiled(fixture: string | { source: string }, ...flags: string[]) {
   let dir: ReturnType<typeof tempDir>;
   const executable = () => join(String(dir), isWindows ? "program.exe" : "program");
   beforeAll(async () => {
-    dir = tempDir("threads-compiled", {});
-    const cmd = [bunExe(), "compile", ...flags, resolve(import.meta.dir, fixture), "--outfile", executable()];
+    const isFile = typeof fixture === "string";
+    dir = tempDir("threads-compiled", isFile ? {} : { "index.js": fixture.source });
+    const entry = isFile ? resolve(import.meta.dir, fixture) : join(String(dir), "index.js");
+    const cmd = [bunExe(), "compile", ...flags, entry, "--outfile", executable()];
     expect(await run(cmd)).toMatchObject({ exitCode: 0 });
   }, 120_000);
   afterAll(() => dir[Symbol.dispose]());

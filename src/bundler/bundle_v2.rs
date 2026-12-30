@@ -2485,7 +2485,7 @@ pub mod bv2_impl {
             let values: Vec<_> = (self.graph.entry_points.iter())
                 .map(|it| it.get() as usize)
                 .filter(|&index| {
-                    self.transpiler.options.is_library
+                    self.transpiler.options.library.is_library()
                         && loaders[index].is_javascript_like_or_json()
                         && !loaders[index].is_javascript_like()
                         && sources[index].path.is_file()

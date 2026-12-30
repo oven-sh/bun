@@ -1056,6 +1056,36 @@ impl SourceMapOption {
     }
 }
 
+/// What `--dts` and `--library` write beside the JavaScript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Library {
+    #[default]
+    No,
+    /// Only `.d.ts` files.
+    Declarations,
+    /// Also `.aot.ts` files, which the front end makes from the bundled JavaScript and its source map.
+    TypedFiles,
+}
+
+impl Library {
+    pub fn new(is_library: bool, writes_typed_files: bool) -> Library {
+        match (is_library, writes_typed_files) {
+            (false, _) => Library::No,
+            (true, false) => Library::Declarations,
+            (true, true) => Library::TypedFiles,
+        }
+    }
+
+    /// See `Features::is_library` of the parser.
+    pub fn is_library(self) -> bool {
+        self != Library::No
+    }
+
+    fn reads_source_maps(self) -> bool {
+        self == Library::TypedFiles
+    }
+}
+
 // hoisted from `impl SourceMapOption` — Rust forbids `static` in inherent impls.
 bun_core::comptime_string_map! {
     pub static SOURCE_MAP_OPTION_MAP: SourceMapOption = {
@@ -1294,8 +1324,7 @@ pub struct BundleOptions<'a> {
     pub minify_syntax: bool,
     /// See `Features::minify_restructure` of the parser.
     pub minify_restructure: bool,
-    /// See `Features::is_library` of the parser.
-    pub is_library: bool,
+    pub library: Library,
     pub minify_identifiers: bool,
     pub keep_names: bool,
     pub dead_code_elimination: bool,
@@ -1536,7 +1565,7 @@ impl<'a> BundleOptions<'a> {
             minify_whitespace: self.minify_whitespace,
             minify_syntax: self.minify_syntax,
             minify_restructure: self.minify_restructure,
-            is_library: self.is_library,
+            library: self.library,
             minify_identifiers: self.minify_identifiers,
             keep_names: self.keep_names,
             dead_code_elimination: self.dead_code_elimination,
@@ -1604,20 +1633,33 @@ impl<'a> BundleOptions<'a> {
         (self.output.abs_paths.metafile).then(|| bun_paths::Path::resolve(&[cwd, dir]))
     }
 
-    /// Whether there are source maps, and they are for other tools. The dev server, an executable and
-    /// the typed files of `--dts` read the maps themselves: they expect one source per bundled
-    /// JavaScript file, named by its path.
+    /// Whether source maps were asked for, and other tools can read them. The dev server and an
+    /// executable read the maps themselves.
+    pub(crate) fn has_source_maps_for_tools(&self) -> bool {
+        self.source_map != SourceMapOption::None && !self.is_only_run()
+    }
+
+    /// The form of the source map of bundled JavaScript. The dev server, an executable and the typed
+    /// files of `--dts` read that map themselves: they expect one source per bundled JavaScript file,
+    /// named by its path. Whether a map exists is not decided here.
     pub(crate) fn full_source_maps(&self) -> bool {
-        self.source_map != SourceMapOption::None
-            && !self.is_only_run()
-            && (!self.is_library || self.minify_identifiers)
+        self.has_source_maps_for_tools() && !self.library.reads_source_maps()
+    }
+
+    /// The source map of bundled JavaScript. The typed files need one even if none was asked for: the
+    /// front end then removes it.
+    pub(crate) fn javascript_source_map(&self) -> SourceMapOption {
+        match self.source_map {
+            SourceMapOption::None if self.library.reads_source_maps() => SourceMapOption::External,
+            asked => asked,
+        }
     }
 
     /// For CSS and `--no-bundle`: no `.map` file if the output goes to stdout or into one HTML file.
     /// The build of a framework writes none either.
     pub(crate) fn source_map_that_fits_destination(&self) -> SourceMapOption {
         let is_stdout = matches!(self.destination, Destination::Stdout);
-        if !self.full_source_maps()
+        if !self.has_source_maps_for_tools()
             || self.compile_mode.is_standalone_html()
             || ((is_stdout || self.framework.is_some()) && self.source_map.has_external_files())
         {
@@ -1846,7 +1888,7 @@ impl<'a> BundleOptions<'a> {
             minify_whitespace: false,
             minify_syntax: false,
             minify_restructure: false,
-            is_library: false,
+            library: Library::No,
             minify_identifiers: false,
             keep_names: false,
             dead_code_elimination: true,

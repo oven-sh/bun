@@ -961,7 +961,6 @@ impl JSBundleCompletionTask {
         transpiler.options.root_dir = Box::from(config.rootdir.list.as_slice());
         transpiler.options.minify_syntax = config.minify.syntax;
         transpiler.options.minify_restructure = config.minify.restructure;
-        transpiler.options.is_library = config.dts;
         transpiler.options.minify_whitespace = config.minify.whitespace;
         transpiler.options.minify_identifiers = config.minify.identifiers;
         transpiler.options.keep_names = config.minify.keep_names;
@@ -1016,11 +1015,10 @@ impl JSBundleCompletionTask {
                 TypedFiles::SkippedFor(option)
             } else {
                 let drops_source_maps = config.source_map == options::SourceMapOption::None;
-                if drops_source_maps {
-                    transpiler.options.source_map = options::SourceMapOption::External;
-                }
                 TypedFiles::Written { drops_source_maps }
             };
+            let writes_typed_files = matches!(typed_files, TypedFiles::Written { .. });
+            transpiler.options.library = options::Library::new(true, writes_typed_files);
             *declarations = Some(DeclarationOutputs {
                 loaders: transpiler.options.loaders.clone(),
                 typed_files,

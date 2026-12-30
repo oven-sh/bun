@@ -5,7 +5,6 @@ import { isMostlyStatic } from "./library";
 import { shareSlots } from "./open/slots";
 import { placeAt, Placer, places, START } from "./places";
 import { seesCoercion } from "./receivers";
-import { isReserved, type Fn, type Node, type PrivateName, type Scope, type Var } from "./scope";
 import {
   afterSuper,
   awaitsIn,
@@ -16,12 +15,18 @@ import {
   isCoroutine,
   isFunction,
   isInField,
+  isReserved,
   lasting,
   loaderCall,
   needsCell,
   originalNames,
   privateMembers,
   valueIn,
+  type Fn,
+  type Node,
+  type PrivateName,
+  type Scope,
+  type Var,
 } from "./scope";
 import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";

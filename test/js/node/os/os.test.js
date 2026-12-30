@@ -224,8 +224,29 @@ it("networkInterfaces", () => {
   }
 });
 
+it("networkInterfaces IPv6 loopback", () => {
+  // The loopback interface's IPv6 address/netmask/cidr must be the actual
+  // address, not a placeholder like "<addr family=...>".
+  const entries = Object.values(os.networkInterfaces())
+    .flat()
+    .filter(i => i.internal && i.family === "IPv6" && i.scopeid === 0);
+  // Skip on hosts where IPv6 is disabled entirely (no ::1 on lo). The preceding
+  // test still catches the regression for any IPv6 entries that do exist.
+  if (entries.length === 0) return;
+  const lo = entries.find(e => e.address === "::1") ?? entries[0];
+  expect(lo).toEqual({
+    address: "::1",
+    cidr: "::1/128",
+    netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    family: "IPv6",
+    mac: expect.stringMatching(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/),
+    internal: true,
+    scopeid: 0,
+  });
+});
+
 // Only Linux needs a file descriptor to list the interfaces.
-it.skipIf(!isLinux)("networkInterfaces throws a SystemError when it fails", async () => {
+it.concurrent.skipIf(!isLinux)("networkInterfaces throws a SystemError when it fails", async () => {
   const script = `
     const fs = require("node:fs"), os = require("node:os");
     const fds = [];
@@ -256,31 +277,10 @@ it.skipIf(!isLinux)("networkInterfaces throws a SystemError when it fails", asyn
   expect(exitCode).toBe(0);
 });
 
-it("networkInterfaces IPv6 loopback", () => {
-  // The loopback interface's IPv6 address/netmask/cidr must be the actual
-  // address, not a placeholder like "<addr family=...>".
-  const entries = Object.values(os.networkInterfaces())
-    .flat()
-    .filter(i => i.internal && i.family === "IPv6" && i.scopeid === 0);
-  // Skip on hosts where IPv6 is disabled entirely (no ::1 on lo). The preceding
-  // test still catches the regression for any IPv6 entries that do exist.
-  if (entries.length === 0) return;
-  const lo = entries.find(e => e.address === "::1") ?? entries[0];
-  expect(lo).toEqual({
-    address: "::1",
-    cidr: "::1/128",
-    netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-    family: "IPv6",
-    mac: expect.stringMatching(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/),
-    internal: true,
-    scopeid: 0,
-  });
-});
-
 // getifaddrs(3): `ifa_addr` and `ifa_netmask` "may contain a null pointer".
 // bun-musl is statically linked: LD_PRELOAD cannot load the shim.
 const cc = Bun.which("cc") || Bun.which("clang") || Bun.which("gcc");
-it.skipIf(!isGlibc || !cc)("networkInterfaces with an address that has no netmask", async () => {
+it.concurrent.skipIf(!isGlibc || !cc)("networkInterfaces with an address that has no netmask", async () => {
   using dir = tempDir("getifaddrs-no-netmask", {
     "shim.c": `
 #include <ifaddrs.h>
@@ -320,7 +320,7 @@ void freeifaddrs(struct ifaddrs *list) {}
   });
 });
 
-it.skipIf(!isGlibc || !cc)("networkInterfaces gives an alias the MAC address of its device", async () => {
+it.concurrent.skipIf(!isGlibc || !cc)("networkInterfaces gives an alias the MAC address of its device", async () => {
   using dir = tempDir("getifaddrs-alias", {
     "alias.c": `
 #include <ifaddrs.h>

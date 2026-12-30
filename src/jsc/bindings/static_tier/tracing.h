@@ -1422,11 +1422,12 @@ static void verify_marks(Marker m) {
 }
 // The garbage of the build is never used again, but where it has been stored to, it is a root until it is cleared.
 static void sweep_build(void) {
+  auto clear = [](P p, u64 size) UNSANITIZED { if (*p || memcmp(p, p + 1, size - 1)) memset(p, 0, size), has_found_dead_in_build = true; };
   for (u32 at = HEAP; at < HEAP + program.heap_size; at += CARD) {
     Page& page = *PAGE_OF(at);
     if (!was_written(at) || page_state[at / PAGE] != USED) continue;
     for (Address cell = start_of_cell(at); cell < at + CARD && (!page.size || cell % PAGE < page.carved); cell += size_of_cell(cell))
-      if (!has_bit(live_bits, cell) && PAGE_OF(cell)->used != FOREVER) page.size ? memset(R_P(cell), 0, page.size) : memset(R_P(at), 0, CARD);
+      if (!has_bit(live_bits, cell) && PAGE_OF(cell)->used != FOREVER) page.size ? clear(R_P(cell), page.size) : clear(R_P(at), CARD);
   }
 }
 #include "cold.h"
@@ -1827,6 +1828,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
   NO_ROOT u32 depth;
   NO_ROOT B was_pressed;
   depth++;
+  if (UNLIKELY(is_build_suspected) && !(reason & TOURED)) begin_suspicion();
   if (has_cleared_pieces || is_build_suspected || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
   is_descending = follow_descent(reason), awaited_cell = 0;
@@ -1841,7 +1843,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
     INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
-    if (!(reason & TOURED)) is_build_suspected = false;
+    if (UNLIKELY(is_build_suspected) && !(reason & TOURED)) end_suspicion();
     // If the remains make memory short, that takes a full collection of its own.
     was_pressed = is_pressed;
     // Before any other collection, which would free what they are to keep and add its plan to this one.
@@ -1944,7 +1946,7 @@ RARE void collect_for_lack_of(i64 bytes) {
     // It is not going to be refused, so it may take what the heap leaves to the rest of the process.
     return !cannot_get_pages_for(bytes) || (last_heap_end() < HEAP_END && !is_beyond_limit(bytes, needed_to_collect() + HUGE_PAGE + bytes / 16));
   };
-  if (!frees(bytes)) is_room_behind_build(bytes, frees);
+  if (!frees(bytes)) is_room_behind_build(bytes, frees, true);
 }
 // Before a large allocation. Next to filling a very large one, a full collection costs little.
 OUTLINE void collect_for(i64 bytes) {

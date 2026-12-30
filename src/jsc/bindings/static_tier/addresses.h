@@ -96,7 +96,7 @@ static void vacate_for_malloc(size_t bytes, B collects) {
   };
   auto frees = [](u64 bytes) -> B { return collect_for_foreign_code(), vacates(bytes); };
   if (!collects) vacates(bytes);
-  else if (!HAS_WASM && room_under_limit() + spare_room() > needed_to_collect() + (1 << 20)) unless_in_vain([&] { return frees(bytes) || is_room_behind_build(bytes, frees); });
+  else if (!HAS_WASM && room_under_limit() + spare_room() > needed_to_collect() + (1 << 20)) unless_in_vain([&] { return frees(bytes) || is_room_behind_build(bytes, frees, true); });
 }
 // Called by malloc, on any thread, for as long as it fails and this returns true.
 RARE bool make_way_for_malloc(size_t bytes, u32 attempt) {
@@ -195,7 +195,7 @@ RARE void review_room_of_engine(u64 coming) {
         i64 before = free_pieces(), gain = gain_of(FULL);
         return gain - std::clamp<i64>(free_pieces() - before, 0, 2 * LEAST_LEFT) > gone / 8;
       };
-      return helps() || (suffices_to_collect_both(room) && suspect_build() && helps());
+      return helps() || (suffices_to_collect_both(room) && suspect_build(true) && helps());
     });
   }
   if (!spare_piece_size && room > 4 * LEAST_LEFT) spare_piece_size = std::clamp<u64>(room / 64, MB, 8 * MB) / std::size(spare_pieces) & -PAGE;

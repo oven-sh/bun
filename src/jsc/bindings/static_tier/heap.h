@@ -552,9 +552,10 @@ constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B extends_instead(u64 bytes);
 // The next collection is of that kind once this many bytes are marked.
 static i64 full_at = -1, complete_at = 64 << 20;
-// See suspicion.h. The second is set while room is asked for that nothing depends on.
-NO_ROOT B is_build_suspected, can_do_without;
-RARE B suspect_build(void), is_room_behind_build(u64 bytes, B attempt(u64));
+// See suspicion.h.
+NO_ROOT B is_build_suspected, has_found_dead_in_build;
+RARE B suspect_build(B is_vital = false), is_room_behind_build(u64 bytes, B attempt(u64), B is_vital = false);
+RARE void begin_suspicion(void), end_suspicion(void);
 OUTLINE void review_addresses(void);
 // See addresses.h.
 RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes);

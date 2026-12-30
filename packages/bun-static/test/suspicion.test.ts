@@ -52,19 +52,41 @@ const PLAIN = `
   import { readFileSync } from "node:fs";
   ${COMMON}
   const table = Array.from({ length: 100_000 }, (_, n) => ({ name: "entry" + n, parts: [n, n + 1] }));
+  const megabytesOf = label => parseInt(readFileSync("/proc/self/status", "utf8").split(label)[1]) >> 10;
   function peak(count) {
     let most = 0;
     pass(count, () => {
-      most = Math.max(most, parseInt(readFileSync("/proc/self/status", "utf8").split("RssAnon:")[1]) >> 10);
+      most = Math.max(most, megabytesOf("RssAnon:"));
       return new Uint8Array(1 << 18).fill(1);
     });
     return most;
   }
+  function readToReach(megabytes) {
+    const before = megabytesOf("RssFile:");
+    for (table.at(-1).parts = [before]; megabytesOf("RssAnon:") < megabytes; ) ballast.push(new Uint8Array(1 << 12).fill(1));
+    return megabytesOf("RssFile:") - before;
+  }
+  function refuse(size) {
+    const start = performance.now();
+    try {
+      ballast.push(new Uint8Array(size));
+    } catch {
+      return performance.now() - start;
+    }
+    return NaN;
+  }
+  function speedUpOfRefusals(count) {
+    table.at(-1).parts = [count];
+    const times = Array.from({ length: count }, () => refuse(48 << 20));
+    return times[0] / times.sort((a, b) => a - b)[count / 2];
+  }
   async function main(name, count) {
     if (!table[process.argv.length].name) return false;
     if (name === "peak") return peak(count);
+    if (name === "read") return readToReach(count);
     if (count) leaveOnly(24);
     switch (name) {
+      case "refusals": return speedUpOfRefusals(count);
       case "buffers": return pass(count, () => new Uint8Array(1 << 18).fill(1));
       case "lists": return pass(count, () => new Array(1 << 15).fill(0.5));
       case "cells": return pass(count * 256, () => new Array(128).fill(0.5));
@@ -129,9 +151,24 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
   });
 
   test("looks through a build that is large for its memory", async () => {
-    const { stdout, ...rest } = await plain("export BUN_STATIC_MEMORY_MB=24", "peak 300");
-    expect(parseInt(stdout)).toBeLessThanOrEqual(24);
+    const { stdout, ...rest } = await plain("export BUN_STATIC_MEMORY_MB=36", "peak 300");
+    // The heap of a sealed build is larger than the reserve, so that cannot wait until memory is short.
+    expect(parseInt(stdout)).toBeLessThanOrEqual(mode === "sealed" ? 28 : 36);
     expect(rest).toEqual({ stderr: "", exitCode: 0 });
+  });
+
+  // The search of an image ends as soon as it has reached all that was stored to.
+  describe.if(mode === "sealed")("with nothing dead", () => {
+    test("does not read a build that its memory has no room for", async () => {
+      const { stdout, ...rest } = await plain("export BUN_STATIC_MEMORY_MB=14", "read 14");
+      expect(parseInt(stdout)).toBeLessThanOrEqual(5);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    });
+    test("does not look through its build for each refusal", async () => {
+      const { stdout, ...rest } = await plain("ulimit -d 200000", "refusals 1000");
+      expect(parseFloat(stdout)).toBeGreaterThan(4);
+      expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    });
   });
 
   describe.if(mode !== "closed")("with the engine", () => {

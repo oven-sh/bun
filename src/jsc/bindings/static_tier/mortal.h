@@ -222,6 +222,7 @@ OUTLINE void clear_dead_pieces(void) {
   {
     ImageSearch search;
     has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test) || is_feigned(2);
+    has_found_dead_in_build |= has_cleared_pieces;
     fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);
     paid_at = (state.allocated + (128 << fruitless) * (i64)search.work) / (i64)PAGE;
     barely_paid_at = (state.allocated + 4 * (i64)search.work) / (i64)PAGE - live / 8;

@@ -63,6 +63,8 @@ RARE void provoke_pressure(void) {
   if (STRESSING) stress.credit -= 50000;
   give_back(0), begin_pressure(0, collections % 2);
 }
+// See suspicion.h.
+RARE B suspects_build_while_it_fits(MemoryLevel, i64 coming);
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   if (is_feigned(8, true)) return provoke_pressure();
@@ -82,6 +84,7 @@ RARE void check_memory(i64 coming) {
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
   }
+  if (level.reserve && suspects_build_while_it_fits(level, coming)) begin_pressure(coming, true);
   plan_credit(level, coming);
 }
 // For code that takes memory elsewhere, and cannot collect meanwhile.
@@ -180,7 +183,7 @@ RARE B suspects_build(B has_looked) {
   auto level = Natives::Memory::measure(0);
   i64 left = level.left - pressing_bytes;
   // What would not fit whatever is freed may well stay untouched, and come again and again.
-  if (!look.is_due(level, left) || has_looked || !(left + level.own < 0 ? doubt_build() : suspect_build())) return pressing_bytes = 0, false;
+  if (!look.is_due(level, left) || has_looked || !((left + level.own >= 0 && suspect_build()) || doubt_build())) return pressing_bytes = 0, false;
   return look.put_off(left), true;
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.

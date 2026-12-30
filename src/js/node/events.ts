@@ -129,7 +129,6 @@ function EventEmitter(opts) {
 }
 Object.defineProperty(EventEmitter, "name", { value: "EventEmitter", configurable: true });
 const EventEmitterPrototype = (EventEmitter.prototype = {} as EventEmitter);
-if (USES_THREADS) require("internal/threads").pinPrototype(EventEmitter);
 
 EventEmitterPrototype.setMaxListeners = function setMaxListeners(n) {
   validateNumber(n, "setMaxListeners", 0);

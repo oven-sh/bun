@@ -107,12 +107,6 @@ function createStateOfThread(): ThreadState {
   return thread;
 }
 
-/** With threads, `new` only allocates in line if `prototype` is not configurable, which is also how it is in Node.js. */
-function pinPrototype(constructor: Function): void {
-  if (!IS_COMPILED_AHEAD_OF_TIME)
-    Object.$defineProperty(constructor, "prototype", { __proto__: null, configurable: false } as PropertyDescriptor);
-}
-
 function noTickWaits(): boolean {
   const { ring } = currentThread();
   return ring.read === ring.write;
@@ -527,7 +521,6 @@ export default {
   mainThread,
   asyncContextOfMainThread,
   currentThread,
-  pinPrototype,
   noTickWaits,
   becomeOwner,
   ofThread,

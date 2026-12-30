@@ -2014,7 +2014,6 @@ function Socket(options?): void {
   }
 }
 $toClass(Socket, "Socket", Duplex);
-if (USES_THREADS) require("internal/threads").pinPrototype(Socket);
 
 Socket.prototype.address = function address() {
   return {

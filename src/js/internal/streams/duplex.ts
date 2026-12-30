@@ -85,7 +85,6 @@ function Duplex(options): void {
   }
 }
 $toClass(Duplex, "Duplex", Readable);
-if (USES_THREADS) require("internal/threads").pinPrototype(Duplex);
 
 // Use the `destroy` method of `Writable`.
 Duplex.prototype.destroy = Writable.prototype.destroy;

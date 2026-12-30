@@ -3242,7 +3242,6 @@ function ServerResponse(req, options): void {
   if (onResponseCreatedChannel.hasSubscribers) publishResponseCreated(req, this);
 }
 $toClass(ServerResponse, "ServerResponse", OutgoingMessage);
-if (USES_THREADS) require("internal/threads").pinPrototype(ServerResponse);
 
 function publishResponseCreated(request, response) {
   const handle = response[kHandle];

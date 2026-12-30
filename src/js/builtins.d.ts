@@ -785,8 +785,9 @@ declare function $ERR_HTTP2_PING_CANCEL(): Error;
  * @param fn - The function to convert to a class
  * @param name - The name of the class
  * @param base - The base class to inherit from
+ * @param staysConfigurable - Without this, `fn.prototype` is not configurable with threads
  */
-declare function $toClass(fn: Function, name: string, base?: Function | undefined | null);
+declare function $toClass(fn: Function, name: string, base?: Function | undefined | null, staysConfigurable?: boolean);
 
 declare function $min(a: number, b: number): number;
 

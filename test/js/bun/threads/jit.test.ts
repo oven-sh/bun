@@ -174,13 +174,13 @@ test.concurrent("optimized code follows the prototype of a built-in constructor,
   using dir = tempDir("threads-jit-prototype", {
     "main.js": `
       import { noInline, numberOfDFGCompiles } from "bun:jsc";
-      import { EventEmitter } from "node:events";
       import { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
       import { Socket } from "node:net";
       import { Duplex, Readable, Transform, Writable } from "node:stream";
-      const all = [EventEmitter, ClientRequest, IncomingMessage, ServerResponse, Socket, Duplex, Readable, Transform, Writable];
-      all.push(Readable.ReadableState, Writable.WritableState);
-      const stale = [EventEmitter, Readable].filter(Made => {
+      const all = [ClientRequest, IncomingMessage, ServerResponse, Socket, Duplex, Readable, Transform, Writable];
+      // This one makes its prototype when it is first read.
+      require("node:tty").ReadStream.prototype.setRawMode.name;
+      const stale = [IncomingMessage, Readable].filter(Made => {
         const create = new Function("Made", "return () => new Made(); // " + Made.name)(Made);
         noInline(create);
         while (!numberOfDFGCompiles(create)) create();

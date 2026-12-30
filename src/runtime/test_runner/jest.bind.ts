@@ -20,8 +20,6 @@ export const setDefaultTimeout = b.fn({
   export: "Bun__Jest__setDefaultTimeout",
   args: { milliseconds: b.f64 },
   expected: { milliseconds: "setTimeout() expects a number (milliseconds)" },
-  capability: "heap",
-  throws: true,
 });
 /** Vitest's `assertType` and `inject`. */
 export const returnUndefined = b.fn({ export: "Bun__Jest__returnUndefined" });

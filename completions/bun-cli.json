@@ -4686,7 +4686,7 @@
         },
         {
           "name": "css-target",
-          "description": "The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away",
+          "description": "The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" turns syntax lowering off",
           "hasValue": true,
           "valueType": "val",
           "required": false,

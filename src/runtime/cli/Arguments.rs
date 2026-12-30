@@ -922,7 +922,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--css-chunking                   Chunk CSS files together to reduce duplicated CSS loaded in a browser. Only has an effect when multiple entrypoints import CSS"
         ),
         parse_param!(
-            "--css-target <STR>...            The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away"
+            "--css-target <STR>...            The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" turns syntax lowering off"
         ),
         parse_param!("--conditions <STR>...            Pass custom conditions to resolve"),
         parse_param!(

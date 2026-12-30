@@ -44,6 +44,8 @@ For the HTML routes of `Bun.serve`, set it [in `bunfig.toml`](/bundler/fullstack
 
 Bun rewrites a feature only when one of the target browsers lacks it. The default targets have most of the features in this section.
 
+Other rewrites do not depend on the targets, and `cssTarget: "esnext"` does not turn them off. Bun always prints each value in a short form (`blue` becomes `#00f`, `0px` becomes `0`), computes `color-mix()` of two known colors, reorders declarations, and merges adjacent rules that have equal declarations. When every target has media query ranges, `(min-width: 48rem)` prints as `(width >= 48rem)`.
+
 ### Nesting
 
 With CSS Nesting, you write child styles directly inside their parent blocks instead of repeating parent selectors across your CSS file.

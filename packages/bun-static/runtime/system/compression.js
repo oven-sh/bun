@@ -3,6 +3,7 @@
 const [INFLATE, GZIP, GUNZIP, DEFLATE_RAW, INFLATE_RAW, BROTLI_DECODE, ZSTD_ENCODE, ZSTD_DECODE] = [
   2, 3, 4, 5, 6, 8, 10, 11,
 ];
+const ZSTD_END = 2;
 const ENOMEM = -12;
 const NOTHING = Buffer.alloc(0);
 const zlibParameters = (level = -1, memLevel = 8, strategy = 0) => new Int32Array([15, level, memLevel, strategy]);
@@ -161,6 +162,28 @@ function withLibdeflate(mode, input, options) {
   if (isBetween(level, 0, 12) && (memLevel ?? strategy) === undefined)
     return $sys.codecOneShot(mode === GZIP, input, level);
 }
+/** Bun does not trust a greater claim of a frame. */
+const MOST_CLAIMED = 2 ** 24;
+/** Of frames that do not say. Infinite for bad data, and beyond that size. */
+function countOutput(input) {
+  const [size, id] = [(scratch ??= Buffer.allocUnsafe(32768)).length, openDecoder(ZSTD_DECODE)];
+  let [left, total] = [[0, input.length], 0];
+  while (left?.[0] === 0 && total <= MOST_CLAIMED)
+    ((left = $sys.codecStep(id, ZSTD_END, input, input.length - left[1], left[1], scratch, 0, size)), (total += size));
+  $sys.codecClose(id);
+  if (left?.at(2) === "ZSTD_error_memory_allocation") throw new RangeError("Out of memory");
+  return left?.length === 2 && left[0] ? total - left[0] : Infinity;
+}
+/** The first try may have lacked memory, and then the engine could not start. Throws if the heap has no room either. */
+function expandInHeap(input) {
+  const claimed = $sys.codecLengthOfZstd(input);
+  const length = claimed === Infinity ? countOutput(input) : claimed;
+  if (length <= SHORT_OUTPUT || length > MOST_CLAIMED) return;
+  const [out, id] = [Buffer.allocUnsafe(length), openDecoder(ZSTD_DECODE)];
+  const left = $sys.codecStep(id, ZSTD_END, input, 0, input.length, out, 0, length);
+  $sys.codecClose(id);
+  if (left?.[0] === 0 && left[1] === 0) return [out];
+}
 function atOnce(name, mode) {
   const f = (data, ...rest) => {
     const input = typeof data === "string" ? !$isHugeText(data) && Buffer.from(data) : $steadyBytes(data);
@@ -171,6 +194,7 @@ function atOnce(name, mode) {
     const finish = result => {
       $sys.codecClose(id);
       if (result === ENOMEM) throw new RangeError("Out of memory");
+      if (!result && mode === ZSTD_DECODE) result = expandInHeap(input);
       // The output may have been too long. Its memory is still with malloc then.
       if (!result && input.length > 2 ** 12) $sys.releaseMemory();
       if (!result) return $inEngine(`Bun.${name}`)(input, ...rest);

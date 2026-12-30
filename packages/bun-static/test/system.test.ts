@@ -36,16 +36,16 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
 });
 
 describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
-  async function runBurst(source: string) {
+  async function runBurst(source: string, flags = ["--without", "inference"], prefix: string[] = []) {
     using directory = tempDir("bun-static-system", {
       "main.js": `import { promisify } from "node:util"; import zlib from "node:zlib";
         const burst = (length, start) => Promise.all(Array.from({ length }, () => start().then(bytes => bytes.length)));
         ${source}`,
     });
     const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
-    const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+    const built = await run([bunExe(), cli, `${output}.js`, "-o", output, ...flags]);
     expect(built).toMatchObject({ exitCode: 0 });
-    const result = await run([output]);
+    const result = await run([...prefix, output]);
     expect(result).toMatchObject({ stderr: "", exitCode: 0 });
     return JSON.parse(result.stdout);
   }
@@ -98,6 +98,17 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
       const sum = ({ user, system }) => user + system;
       console.log((sum(early) - sum(own)) / sum(process.cpuUsage()));`);
     expect(share).toBeLessThan(0.4);
+  });
+
+  test.skipIf(isASAN).each([0, 1])("needs no engine to reject what has no room, with a size: %d", async hasSize => {
+    const source = `const frame = zlib.zstdCompressSync(Buffer.alloc(2e6, "ab"), { params: { [zlib.constants.ZSTD_c_contentSizeFlag]: ${hasSize} } });
+      const all = await Promise.allSettled(Array.from({ length: 900 }, () => Bun.zstdDecompress(frame)));
+      console.log(JSON.stringify([...new Set(all.map(x => x.reason?.name ?? x.value.latin1Slice(2e6 - 2)))].sort()));`;
+    // Under some limits, the results leave no room for the program's small objects.
+    const script = `ulimit -c 0; for n in 120 125 130 135 140 145; do
+      (ulimit -d $((n * 10000)) && BUN_STATIC_STATS=requests exec "$0") 2>>log && break
+    done; ! grep "starting the engine" log >&2`;
+    expect(await runBurst(source, undefined, ["sh", "-c", script])).toEqual(["RangeError", "ab"]);
   });
 });
 

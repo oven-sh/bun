@@ -288,6 +288,7 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHProtoFuncSetPrivateKey, (JSC::JSGlobalObject * gl
     // Convert the input to a buffer with encoding if provided
     auto* bufferValue = Bun::getArrayBufferOrView(globalObject, scope, keyValue, "key"_s, encodingValue);
     RETURN_IF_EXCEPTION(scope, {});
+    DecodedKey decoded { keyValue.isString() ? bufferValue : nullptr };
 
     if (!bufferValue) {
         throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Failed to convert key to buffer"_s);

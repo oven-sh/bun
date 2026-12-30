@@ -24,7 +24,6 @@ unsafe extern "C" {
     fn Bun__ExportedKey__delete(key: *mut RawExportedKey);
     safe fn Bun__ExportedKey__bytes(key: &RawExportedKey) -> FfiSlice<'_>;
     safe fn Bun__createCryptoError<'a>(global: &JSGlobalObject, code: u32) -> Maybe<'a>;
-    safe fn Bun__tryParseSecretJSON<'a>(heap: &JsHeap<'a>, latin1: &FfiSlice<'_>) -> Maybe<'a>;
     safe fn Bun__JSKeyObject__asymmetricKey(key: JsLocal<'_, JSKeyObject>) -> Option<PKey>;
     safe fn Bun__JSKeyObject__isInstance(value: JSValue) -> bool;
     safe fn Bun__JSKeyObject__type(key: JsLocal<'_, JSKeyObject>) -> KeyType;
@@ -82,13 +81,6 @@ impl<'a> JsScope<'a> {
     pub(crate) fn create_crypto_error(&mut self, code: u32) -> JsResult<JsLocal<'a>> {
         let global = self.global();
         crate::call_null_is_throw(global, || Bun__createCryptoError(global, code).get())
-    }
-}
-
-impl<'a> JsHeap<'a> {
-    /// It makes no `SyntaxError`, which would quote the text.
-    pub(crate) fn try_parse_secret_json(&self, latin1: &[u8]) -> JsResult<Option<JsLocal<'a>>> {
-        self.unless_thrown(|| Bun__tryParseSecretJSON(self, &latin1.into()).get())
     }
 }
 

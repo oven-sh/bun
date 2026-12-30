@@ -28,6 +28,13 @@ function side() {
       while (count--) chain = { count, chain };
       kept.chain = chain;
     },
+    keepWide(kind, count) {
+      const wide = (kept.wide = kind === "map" ? new Map() : kind === "weak" ? new WeakMap() : []);
+      for (let n = 0; n < count; n++) {
+        if (kind === "list") wide.push({ n });
+        else wide.set(kind === "map" ? n : (kept.chain = { chain: kept.chain }), { n });
+      }
+    },
     catchAndDrop(size) {
       try {
         for (;;) kept.push(new Uint8Array(size));
@@ -176,6 +183,18 @@ const cases = {
   tooManyBytes: () => overfill("bytes"),
   tooManyTexts: () => overfill("json"),
   textsBesideCells: () => (engine.keepChain(1e6), overfill("json", 6)),
+  textsBesideWide() {
+    const results = [];
+    engine.keepWide(process.argv[3], 1.2e6);
+    while (results.length < 2) {
+      try {
+        engine.fill(1, 1);
+      } catch (error) {
+        results.push(error.name);
+      }
+    }
+    return [...results, engine.measure("a")];
+  },
   sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
   textFitsTwice: () => [program.read(engine.text(400))],
   // The engine needs its own pages back, and there are no addresses for a third copy.

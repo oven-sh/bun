@@ -49,19 +49,47 @@ RARE B lacks_room_for_mark_stack(i64 spare) {
 }
 // A collection ends the program if it finds no memory for itself, so none of these starts with less.
 // The engine's stack takes all the elements of an array at once, and there are the lists of joint.h.
-// It has an entry for each cell at most, however large that is.
+// It has an entry for each cell at most, however large that is. This takes them for 32 bytes, so a list of strings may need twice as much.
 static i64 most_for_marking_engine(void) {
   auto& space = BRIDGE.held.heap->objectSpace();
   return space.blocks().set().size() * JSC::MarkedBlock::blockSize / 4 + 8 * space.preciseAllocations().size();
 }
+// It seldom needs much unless there are wide lists or maps. This samples the long cells for references, those of dead ones too.
+RARE i64 likely_for_marking_engine(void) {
+  auto& heap = *BRIDGE.held.heap;
+  // Its lists may be changing.
+  if (is_in_malloc || !heap.hasAccess() || heap.mutatorState() != JSC::MutatorState::Running) return most_for_marking_engine();
+  using Cage = JSC::MarkedBlockCage;
+  auto is_narrow_reference = [&](u32 index) { return index >= Cage::minIndex && heap.objectSpace().blocks().set().contains(JSC::MarkedBlock::blockFor(Cage::decode(heap.cage().base(), index))); };
+  // Whole entries of a map or a set.
+  constexpr i64 SAMPLE = 6;
+  i64 count = 0;
+  for (auto* each : heap.objectSpace().preciseAllocations()) {
+    i64 samples = i64_min(each->cellSize() >> 15, 256);
+    if (samples < 4) continue;
+    i64 step = each->cellSize() / 8 / samples;
+    for (auto* words = (JSC::EncodedJSValue*)each->cell() + step / 2; samples--; words += step)
+      for (i64 n = 0; n < SAMPLE; n++) {
+        if (!words[n] || words[n] == words[n - SAMPLE]) continue;
+        if (JSValue::decode(words[n]).isCell()) count += step / SAMPLE;
+        else if (each->attributes().cellKind == JSC::HeapCell::JSCell) count += (is_narrow_reference(words[n]) + is_narrow_reference(words[n] >> 32)) * step / SAMPLE;
+      }
+  }
+  if (auto* maps = heap.weakMapSpace<JSC::SubspaceAccess::Concurrently>()) maps->forEachMarkedCell([&](JSC::HeapCell* map, auto) { count += static_cast<JSC::JSWeakMap*>(map)->size(); });
+  return i64_min(9 * count, 2 * most_for_marking_engine());
+}
 static i64 least_to_collect_both(void) { return needed_to_collect() + 64 * BRIDGE.wrappers.size() + 32 * BRIDGE.hosts.size() + (1 << 20); }
+RARE B is_likely_to_suffice(i64 room) {
+  i64 left = room + spare_room() - least_to_collect_both();
+  return left > 2 * most_for_marking_engine() || (left > 0 && left > likely_for_marking_engine());
+}
 // It may also have to start threads.
 static i64 needed_to_collect_both(void) { return least_to_collect_both() + most_for_marking_engine() + (2 << 20); }
-static B suffices_to_collect_both(i64 room) { return room + spare_room() > needed_to_collect_both(); }
+static B suffices_to_collect_both(i64 room) { return room + spare_room() > needed_to_collect_both() && is_likely_to_suffice(room); }
 // Few collections need the most. So a program that has gone on after an error, and has used up most of the spare room, takes that chance.
 // Otherwise nothing that it drops would ever be freed.
 static B is_last_chance_to_collect(i64 room) {
-  return turn_of_error && spare_count() < std::size(spare_pieces) / 2 && room + spare_room() > least_to_collect_both();
+  return turn_of_error && spare_count() < std::size(spare_pieces) / 2 && is_likely_to_suffice(room);
 }
 // See "is_room_behind_build". It may collect whatever the first one has.
 NO_ROOT B is_second_attempt;
@@ -244,9 +272,8 @@ RARE void review_room_of_engine(u64 coming) {
   // But one that leaves much room has only refused too large a size, which a peer can ask for again and again.
   // The garbage of the call that threw may bring the spare room back before anything has been dropped.
   B has_just_thrown = turn_of_error && BRIDGE.turns - turn_of_error < 4;
-  B may_collect = suffices_to_collect_both(room + needed_for_bits()) || is_last_chance_to_collect(room + needed_for_bits());
-  if ((has_just_thrown || is_spare_room_in_use()) && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT && may_collect) {
-    auto helps = [&] { return suspect_build(), gain_of(FULL) > LEAST_LEFT; };
+  if ((has_just_thrown || is_spare_room_in_use()) && room < i64(pages_in_use() * PAGE + engine_size()) + 3 * LEAST_LEFT) {
+    auto helps = [&] { return (suffices_to_collect_both(room + needed_for_bits()) || is_last_chance_to_collect(room + needed_for_bits())) && (suspect_build(), gain_of(FULL) > LEAST_LEFT); };
     has_just_thrown && room < 3 * LEAST_LEFT ? helps() : unless_in_vain(helps);
     gone = most_room - room;
   }

@@ -56,6 +56,7 @@ const program = `
 `;
 
 describe.skipIf(!without("locked environment"))("a thread that marks alone", () => {
+  // Only a program with threads has that marker.
   const builds = { plain: [], threads: ["--aot-testing=Threads"] };
   let dir: ReturnType<typeof tempDir>;
   const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe` : name);
@@ -93,12 +94,13 @@ describe.skipIf(!without("locked environment"))("a thread that marks alone", () 
       });
       expect({ stdout: ran.stdout, markedAlone: / solo=\d/.test(ran.stderr), exitCode: ran.exitCode }).toEqual({
         stdout: "0 8191\n",
-        markedAlone: true,
+        markedAlone: name === "threads",
         exitCode: 0,
       });
     });
   }
 
+  // This is without threads. With them, markers also work between two pauses, so the counts below say nothing about one pause.
   // Its 17 million objects take too long in those builds.
   test.skipIf(isASAN || isDebug)("does not visit many large arrays in one pause", async () => {
     const length = 50_000;

@@ -1,4 +1,5 @@
-// A rule that reports, for each node, `type.flags` and the name of `type.getSymbol()`.
+// A rule that reports, for each node, `type.flags` and the name of `type.getSymbol()`, and for each file, what the parser services
+// have.
 
 // This is what `getParserServices` in @typescript-eslint/utils does.
 function services(context) {
@@ -38,6 +39,12 @@ module.exports = {
       create: context => ({
         "*"(node) {
           context.report({ node, message: `${kindOf(node)}: ${answerFor(context, node)}` });
+        },
+        "Program:exit"(node) {
+          const has = Object.entries(services(context)).map(
+            ([key, value]) => `${key}${typeof value === "function" ? "()" : ""}`,
+          );
+          context.report({ node, message: `parserServices: ${has.sort().join(" ")}` });
         },
       }),
     },

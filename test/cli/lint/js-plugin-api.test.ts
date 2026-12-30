@@ -667,6 +667,13 @@ declare const either: Shape | Store;
       ],
       ["(services, node) => services.esTreeNodeToTSNodeMap.get(node).kind", "Node.kind"],
       ["(services, node) => services.tsNodeToESTreeNodeMap.get(node)", "tsNodeToESTreeNodeMap.get"],
+      ["(services, node) => services.getContextualType(node)", "getContextualType(Identifier)"],
+      ["(services, node) => services.getResolvedSignature(node)", "getResolvedSignature(Identifier)"],
+      ["(services, node) => services.getTypeFromTypeNode(node)", "getTypeFromTypeNode(Identifier)"],
+      [
+        "(services, node) => services.getTypeOfSymbolAtLocation(services.getTypeAtLocation(node).symbol, node)",
+        "getTypeOfSymbolAtLocation(Identifier)",
+      ],
     ])(
       "a rule that reads anything else is skipped, and the error says what it read: %s",
       async (reads, named) => {

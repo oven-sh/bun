@@ -2313,6 +2313,7 @@ export class PartEmitter {
   }
   #isReference(v: Value) {
     if (within(v.type, STRING | OBJECT | BIGINT)) return this.#word(1);
+    if (v.rep === "B") return this.#word(0);
     if (!(v.type & NUMBER)) return this.#not(this.#below(this.#as(v, "V"), SPECIALS.length));
     return this.#isFrom(this.#as(v, "V"), 1 << 28, 28);
   }
@@ -3416,7 +3417,18 @@ export class PartEmitter {
     if (!this.#count && !this.#isHot) return false;
     return (this.#refuse(this.#below(this.#as(object, "V"), 2), verb, object, ...rest), true);
   }
+  /**
+   * For a value that is proven to be a cell. The facts are those of all calls of a function, so an inlined one may have a constant or
+   * a number in its place. That never gets here, and must not be taken for an address.
+   */
+  #trapUnlessCell(v: Value, mayBeConstant: boolean) {
+    if (v.rep === "V" && (v.line !== undefined || mayBeConstant)) return;
+    this.#trap();
+    this.#line(`Block ${this.#nextBlock++}`);
+  }
   #provenSlot(object: Value, { slot, isInline } = this.#instr.fact!): [Line, number] {
+    // What is nullish has been refused.
+    this.#trapUnlessCell(object, object.constant == null);
     const o = this.#as(object, "V");
     this.claims?.known.push({ line: o, known: UNKNOWN, slot, isInline, from: this.lines.length });
     return isInline ? [o, 20 + 8 * slot!] : [this.#fixedPointer("Slots", o, 12), 8 * slot!];
@@ -3658,7 +3670,10 @@ export class PartEmitter {
     if (isIdle && !this.#body.call) this.#unread.add(i.dst);
     for (const use of isIdle ? this.flow.usersOf(i.dst) : []) this.#unreadMethods.set(use, key);
     if (isIdle || isAbsent) return UNDEFINED;
-    if (isLength) return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
+    if (isLength) {
+      this.#trapUnlessCell(object, object.constant == null || object.type === STRING);
+      return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
+    }
     return this.#made(this.#loadProperty(...this.#provenSlot(object)));
   }
   /** On the way for one of those tags. */
@@ -4625,6 +4640,8 @@ export class PartEmitter {
       (this.#count || callee!.may === MAY.function)
     ) {
       if (callee!.may !== MAY.function) this.#refuse(this.#not(this.#isReference(f)), i.op + 0, f);
+      // #getProven leaves out a method that does not need its function object.
+      this.#trapUnlessCell(f, f.constant?.name?.[0] === "f" || (i.op === "call" && !!source.ignoresSelf));
       const run = () => {
         if (i.op === "new") return this.#made(this.#new(only, f, second, args));
         const flow = this.#inlinable(only, args.length);

@@ -120,6 +120,7 @@ describe.skipIf(!hasTier)("the audit", () => {
 
   test.concurrent.each([
     ["an owned object at a call whose guessed callee would keep it", "misguessed.js"],
+    ["an operand that the proofs of an inlined function leave out", "excluded.js"],
   ])("accepts %s", async (_, name) => {
     using directory = scratch();
     const [source, exe, recording, saved] = [name, "exe", "recording", "saved"].map(directory.file);

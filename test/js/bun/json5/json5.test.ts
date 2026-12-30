@@ -529,6 +529,54 @@ describe("error messages", () => {
     }
   });
 
+  test("the SyntaxError has the position of the error in the document", () => {
+    function thrown(input: string) {
+      let err: unknown;
+      try {
+        JSON5.parse(input);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(SyntaxError);
+      const { message, position } = err as SyntaxError & { position?: Bun.ParseErrorPosition };
+      return { message, position };
+    }
+
+    // https://github.com/oven-sh/bun/issues/51343
+    expect(thrown("{\n  a: 1,\n  b: [1, 2\n}")).toEqual({
+      message: "JSON5 Parse error: Expected ']'",
+      position: { line: 4, column: 1, offset: 21, lineText: "}" },
+    });
+    expect(thrown("{a: }")).toEqual({
+      message: "JSON5 Parse error: Unexpected token",
+      position: { line: 1, column: 5, offset: 4, lineText: "{a: }" },
+    });
+    expect(thrown("[1, 2, @]")).toEqual({
+      message: "JSON5 Parse error: Unexpected character",
+      position: { line: 1, column: 8, offset: 7, lineText: "[1, 2, @]" },
+    });
+    // `column` counts UTF-16 code units and `offset` counts UTF-8 bytes.
+    expect(thrown("{'\u{1F600}': }")).toEqual({
+      message: "JSON5 Parse error: Unexpected token",
+      position: { line: 1, column: 8, offset: 9, lineText: "{'\u{1F600}': }" },
+    });
+    // At the end of the input, `offset` is the length in bytes and `column` is that of the last character.
+    expect(thrown("{a: [1,")).toEqual({
+      message: "JSON5 Parse error: Unexpected end of input",
+      position: { line: 1, column: 7, offset: 7, lineText: "{a: [1," },
+    });
+    expect(thrown("{a: [1,\n")).toEqual({
+      message: "JSON5 Parse error: Unexpected end of input",
+      position: { line: 1, column: 8, offset: 8, lineText: "{a: [1," },
+    });
+    // The parser's location right after a carriage return is column 0, which is no place in the text:
+    // https://github.com/oven-sh/bun/pull/45554
+    expect(thrown("{a: [1,\r\n")).toEqual({
+      message: "JSON5 Parse error: Unexpected end of input",
+      position: undefined,
+    });
+  });
+
   // -- Unexpected end of input --
   test("empty string", () => {
     expect(() => JSON5.parse("")).toThrow("Unexpected end of input");

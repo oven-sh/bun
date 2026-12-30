@@ -297,6 +297,11 @@ describe("well-formedness", () => {
     expect(syntaxError(`<a b/>`).message).toBe("XML Parse error: Expected '=' after the attribute name but found '/>'");
     expect(syntaxError(`<a b="<"/>`).message).toBe("XML Parse error: '<' is not allowed in attribute values");
     expect(syntaxError(`<A></a>`).message).toBe("XML Parse error: Expected closing tag </A> but found </a>");
+    // The parser has no place for an error in a UTF-16 string, and one in Latin-1 units for a Latin-1 string:
+    // https://github.com/oven-sh/bun/issues/49029
+    for (const input of ["<a></b>", "<a>\xe9</b>", "<a>\u4e2d</b>"]) {
+      expect("position" in syntaxError(input)).toBe(false);
+    }
     // A stray token is named where it stands, not scanned for what it might have started.
     expect(syntaxError(`<r/>\n'junk`).message).toBe("XML Parse error: Unexpected ''' after the root element");
     expect(syntaxError(`'<r/>`).message).toBe("XML Parse error: Expected the root element but found '''");

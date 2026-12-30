@@ -121,6 +121,25 @@ try {
 }
 ```
 
+The error's `position` property says where in the document the error is:
+
+```ts
+try {
+  Bun.YAML.parse("a: 1\nb: [1, 2\nc: 3\n");
+} catch (error: any) {
+  console.log(error.position);
+  // { line: 3, column: 1, offset: 14, lineText: "c: 3" }
+}
+```
+
+- `line` and `column` start at 1. `column` counts UTF-16 code units.
+- `offset` is a byte offset in the UTF-8 form of the input.
+- `lineText` is the text of the line, or a part of it when the line is long.
+- For an error at the end of the input, `offset` is the length of the input in bytes, and `line` and `column` are those
+  of the last character.
+
+`position` is absent when the parser has no line and column for the error, so check it before you read its fields.
+
 ---
 
 ## Module Import

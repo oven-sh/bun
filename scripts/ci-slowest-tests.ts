@@ -47,8 +47,9 @@ export function parseLog(text: string): Map<string, number> {
     const hdr = /^(--- )?\[\d+\/\d+\] (.+)$/.exec(body);
     if (hdr) {
       close(ts);
+      // A further try has the mark at its start, and in front of its seconds where it has passed.
       const title = hdr[2]
-        .replace(/ \[attempt #\d+\]$/, "")
+        .replace(/ \[attempt #\d+\](?= \(\d|$)/, "")
         .replace(/\\/g, "/")
         .trim();
       // Parallel-bucket summaries carry the authoritative wall clock inline.

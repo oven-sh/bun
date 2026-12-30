@@ -43,10 +43,10 @@
 // # RUN: run-in-shell $SHELL
 // # CHECK: 28 of 28 of 28
 // # CHECK-NEXT: exited with 0
-declare function report(value: unknown): void;
 // # RUN(LISTED): run-in-shell mechanisms=-TypedSlots $SHELL
 // # LISTED: 28 of 28 of 28
 // # LISTED-NEXT: exited with 0
+declare function report(value: unknown): void;
 const hidden = JSON.parse('{"define":"defineProperty","lift":"setPrototypeOf","a":"a","b":"b","prototype":"prototype"}');
 let log = "";
 let seen = "";

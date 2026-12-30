@@ -106,6 +106,8 @@ const Op = {
   OWN: 58,
   /** The engine's code has changed a member of MIRRORED. Takes the object or its path, the key, and the fields of the change. */
   MIRROR: 60,
+  /** The object of a copy crosses again, which renews the copy. */
+  ORIGINAL: 61,
   /** The engine is about to run code other than its own. */
   SHARE: 80,
   /** The engine's version of a built-in has changed, or its process.env has. */

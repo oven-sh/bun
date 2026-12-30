@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Record, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "new"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "record"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, Operations, UsualClasses, RunJob, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, CloseOriginal, Operations, UsualClasses, RunJob, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -955,7 +955,14 @@ OUTLINE void update_original(JSObject* o) {
   BRIDGE.depth++, call_part(PART(Update), { o, JSC::jsNumber(is_ahead * kind), JSC::jsBoolean(has_properties) }), BRIDGE.depth--;
   scope.clearExceptionExceptTermination();
 }
+OUTLINE void share_closing(JSObject* o, Bun::PropertyChange change) {
+  if (!is_copy(o)) return;
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
+  BRIDGE.depth++, call_part(PART(CloseOriginal), { o, JSC::jsNumber((u8)change) }), BRIDGE.depth--;
+  scope.clearExceptionExceptTermination();
+}
 OUTLINE void share_property(JSObject* o, UniquedStringImpl* key, Bun::PropertyChange change) {
+  if (!key) return share_closing(o, change);
   auto& vm = o->vm();
   unsigned attributes = 0;
   // The structure has neither the elements nor the "lastIndex" of a pattern.

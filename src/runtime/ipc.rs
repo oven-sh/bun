@@ -162,8 +162,14 @@ impl MessageBuffer {
         self.write(&other.list);
     }
 
-    /// Moves what is left to the start.
+    /// Moves what is left to the start. A large allocation with nothing left in it is freed.
     fn compact(&mut self) {
+        if self.slice().is_empty()
+            && self.list.capacity() >= JSONLineBuffer::COMPACTION_THRESHOLD as usize
+        {
+            *self = Self::for_incoming();
+            return;
+        }
         self.used = self.used.max(self.list.len());
         self.list.drain_front(core::mem::take(&mut self.cursor));
     }

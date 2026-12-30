@@ -12,6 +12,7 @@ import {
   isWindows,
   libcPathForDlopen,
   tempDir,
+  withoutAsanQuarantine,
 } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
@@ -287,6 +288,39 @@ describe("ipc mode advanced", () => {
     // Once each time that the buffer doubles, not once for each read.
     expect(stderr.match(/failed to allocate/g)?.length).toBeWithin(1, 6);
     expect(exitCode).toBe(0);
+  });
+
+  it.concurrent("does not keep the memory that a large message arrived in", async () => {
+    const megabytes = isDebug ? 17 : 64;
+    const { stdout, stderr, exitCode } = await runPair(
+      `let answer;
+       const child = spawnChild({
+         serialization: "advanced",
+         ipc: message => answer.resolve(message.length),
+         onDisconnect: () => answer.reject(new Error("disconnected")),
+       });
+       const receive = length => (child.send(length), (answer = Promise.withResolvers()).promise);
+       await receive(1);
+       Bun.gc(true);
+       const before = process.memoryUsage.rss();
+       console.log(await receive(${megabytes} * 2 ** 20));
+       const isFreed = () => process.memoryUsage.rss() - before < ${megabytes * (isASAN || isDebug ? 0.6 : 0.4)} * 2 ** 20;
+       for (const end = performance.now() + 3000; !isFreed() && performance.now() < end; ) {
+         Bun.gc(true);
+         await Bun.sleep(10);
+       }
+       console.log(isFreed());
+       // It also takes several reads.
+       console.log(await receive(2 ** 20));
+       child.disconnect();`,
+      `process.on("message", length => process.send(new Uint8Array(length)));`,
+      { ASAN_OPTIONS: withoutAsanQuarantine(bunEnv).ASAN_OPTIONS ?? "" },
+    );
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: [String(megabytes * 2 ** 20), "true", String(2 ** 20)],
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   it("unwraps the Buffer envelope before cmd dispatch", async () => {

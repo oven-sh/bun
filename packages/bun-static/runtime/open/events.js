@@ -82,28 +82,24 @@ function adoptReal(real, o, usual) {
 }
 const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !o.$$real;
 /**
- * The engine numbers the listeners of a target. "count" is how many it has had.
+ * The engine numbers the listeners of a target. "count" is how many it has had. "signal" is the target, if it is one.
  *
  * Any request may throw, as with a full heap. The next use of the target then goes on from "cut".
  * The engine's object cannot be dropped instead: what has moved meanwhile may have it, and so do the sources of a signal.
  */
-function moveListeners(target, real, usual, count = 0, isSignal = false, cut) {
+function moveListeners(target, real, usual, count = 0, signal) {
   "use shared";
-  let hasState = !isSignal || !!cut?.hasState;
+  // As a parameter, it would make inference copy this function again and again.
+  const cut = finishCutMove && $hasOwn(real, "$$cutMove") ? real.$$cutMove : undefined;
+  let hasState = !!cut?.hasState;
   let isAdopted = !!cut?.isAdopted;
   let entries = cut?.entries;
   let n = cut ? cut.n | 0 : 0;
   try {
-    if (!hasState) (linkReal(target, real), moveStateOfSignal(target, real), (hasState = true));
-    try {
-      if (!isAdopted) (adoptReal(real, target, usual), (isAdopted = true));
-    } catch (error) {
-      // Such a property must not fail every use.
-      if (!cut || !hasFragileProperty(target)) throw error;
-    }
+    if (signal && !hasState) (linkReal(signal, real), moveStateOfSignal(signal, real), (hasState = true));
+    if (!cut) (adoptReal(real, target, usual), moveLimit(target), (isAdopted = true));
+    else if (!isAdopted) tryToMove(moveLimit, target);
     if (!entries) {
-      if (target.$$listenerLimit !== undefined)
-        forward(__module("node:events").setMaxListeners, undefined, target.$$listenerLimit, target);
       // A dispatch that is under way keeps the old list.
       entries = target.$$listeners;
       [target.$$listeners, target.$$hasMovedHandlers] = [[], !!usual];
@@ -113,35 +109,56 @@ function moveListeners(target, real, usual, count = 0, isSignal = false, cut) {
       if (entry.follows) addAbortAlgorithm(target, entry.callback) || target.$$listeners.push(entry);
       else if (moveHandler(target, entry) || moveEntry(target, entry)) entry.id = count++;
     }
-    if (isSignal) leaveSources(target);
+    // Last, since with a heap that is still full they would all be left out.
+    if (!isAdopted) adoptWhatCrosses(real, target, usual);
+    if (signal) leaveSources(signal);
   } catch (error) {
-    [hasCutMoves, real.$$cutMove] = [true, { usual, count, isSignal, hasState, isAdopted, entries, n }];
+    real.$$cutMove = { usual, count, signal, hasState, isAdopted, entries, n, isUnderWay: false };
+    finishCutMove = finishMove;
     throw error;
   }
 }
-/** A proxy may be too deep to ever cross, and another kind of move may have been cut for good. */
-function hasFragileProperty(o) {
+function moveLimit(target) {
+  if (target.$$listenerLimit !== undefined)
+    forward(__module("node:events").setMaxListeners, undefined, target.$$listenerLimit, target);
+}
+/** A property that fails again may never cross, as with a long list of targets. It must not fail every use. */
+function adoptWhatCrosses(real, o, usual) {
   "use shared";
   "use rare";
-  const isFragile = x => $is(x, "object") && (isProxy(x) || ($hasOwn(x, "$$makeReal") && !movesInSteps(x)));
-  for (const key of ownKeys(o)) if (isFragile(describe(o, key).value)) return true;
-  return isFragile($prototypeOf(o));
+  const prototype = $prototypeOf(o);
+  if (!isBuiltin(prototype) && prototype !== usual) tryToMove(() => Object.setPrototypeOf(real, prototype));
+  for (const key of ownKeys(o))
+    tryToMove(() => Reflect.defineProperty(real, key, { __proto__: null, ...describe(o, key) }));
 }
-let hasCutMoves = false;
+function tryToMove(f, given) {
+  "use shared";
+  "use rare";
+  try {
+    f(given);
+  } catch (error) {
+    if (__mentions.vm && $c_host_is_stopping()) throw error;
+  }
+}
+/** Only a cut sets it, so that a program without targets has none of this. */
+let finishCutMove;
 /** Also takes the controller of a signal. */
 function finishMove(o) {
   "use shared";
   "use rare";
   if (!$is(o, "object")) return;
   const target = $hasOwn(o, "$$signal") ? o.$$signal : o;
-  const real = $hasOwn(target, "$$listeners") && target.$$real;
-  const cut = real && $hasOwn(real, "$$cutMove") && real.$$cutMove;
-  if (!cut) return;
-  real.$$cutMove = undefined;
+  if (!$hasOwn(target, "$$listeners")) return;
+  const real = target.$$real;
+  if (!real || !$hasOwn(real, "$$cutMove")) return;
+  const cut = real.$$cutMove;
+  if (!cut || cut.isUnderWay) return;
+  cut.isUnderWay = true;
   try {
-    inGraphOf(target, () => moveListeners(target, real, cut.usual, cut.count | 0, !!cut.isSignal, cut));
-  } catch (error) {
-    throw ((real.$$cutMove ??= cut), error);
+    inGraphOf(target, () => moveListeners(target, real, cut.usual, cut.count | 0, cut.signal));
+    real.$$cutMove = undefined;
+  } finally {
+    cut.isUnderWay = false;
   }
 }
 const leaveSources = signal => {};
@@ -156,10 +173,22 @@ function moveEntry(target, entry) {
     signal &&
     !(isStaticSignal(signal) ? signal.$$aborted : inEngine("get", AbortSignal.prototype, "aborted", signal))
   )
-    (signal.$$onAbort.delete(entry), listenersChanged(signal), (options.signal = realOf(signal)));
-  else if (signal && !signal.$$onAbort.has(entry)) return false;
+    return (moveEntryWithSignal(target, entry, options), true);
+  if (signal && !signal.$$onAbort.has(entry)) return false;
   return (forward(EventTarget.prototype.addEventListener, target.$$real, type, callback, options), true);
 }
+function moveEntryWithSignal(target, entry, options) {
+  const { signal } = entry;
+  const sources = sourcesOfSignal(signal);
+  try {
+    (signal.$$onAbort.delete(entry), listenersChanged(signal), (options.signal = realOf(signal)));
+    forward(EventTarget.prototype.addEventListener, target.$$real, entry.type, entry.callback, options);
+  } catch (error) {
+    throw (keepRemoval(entry, sources), error);
+  }
+}
+const sourcesOfSignal = signal => undefined;
+const keepRemoval = (entry, sources) => {};
 const moveHandler = (target, entry) => false;
 const addAbortAlgorithm = (signal, f) => false;
 const removeAbortAlgorithm = (signal, f) => false;
@@ -195,8 +224,9 @@ function removeEntry(target, entry) {
   else if (target.$$listeners.includes(entry)) target.$$listeners.splice(target.$$listeners.indexOf(entry), 1);
   (listenersChanged(target), listenersChanged(entry.signal));
   target.$$onRemoval?.(entry);
+  // This does not finish its move, which could take along a signal in the middle of its abort.
   if (target.$$real)
-    forward(EventTarget.prototype.removeEventListener, target, entry.type, entry.callback, entry.capture);
+    forward(EventTarget.prototype.removeEventListener, target.$$real, entry.type, entry.callback, entry.capture);
 }
 function callHandler(listener, event) {
   const { handleEvent } = listener;
@@ -523,7 +553,7 @@ const isStaticSignal = o => isStaticTarget(o) && $hasOwn(o, "$$aborted");
 function controllerInEngine(signal) {
   if (signal.$$real) return (realOf(signal), signal.$$controller);
   const controller = (signal.$$controller = engine("new", AbortController));
-  return (moveListeners(signal, controller.signal, undefined, 0, true), controller);
+  return (moveListeners(signal, controller.signal, undefined, 0, signal), controller);
 }
 /** It may be repeated. */
 function moveStateOfSignal(signal, real) {

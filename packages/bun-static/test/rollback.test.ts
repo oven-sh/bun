@@ -139,6 +139,16 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
   check("leaves a signal that still follows its source", "obstacle", [PARTS], {
     dependent: [...usable, `crossing ${DEEP}`, "aborted", "why"],
   });
+  check("leaves a move that fails no other object", "finishing", [OPEN, PARTS], {
+    owner: ["cut,aborted"],
+    list: ["cut,20000"],
+  });
+  check("leaves a move that the system library finishes in time", "finishing", [PARTS], {
+    turnOfSignal: ["cut,a"],
+    turnOfTarget: ["cut,a"],
+    pipe: ["cut,why"],
+    handler: ["cut,message"],
+  });
   check("leaves no object unwatched", "watching", [PARTS], {
     "": ["script threw Script execution timed out after 100ms", "1 2"],
   });

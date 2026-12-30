@@ -1,0 +1,65 @@
+// What is the first to come upon a target whose move has been cut.
+import vm from "node:vm";
+
+/** A channel is only static before the engine has started. */
+const take = x => vm.runInThisContext("/* bun:jsc */ () => {}")(x);
+let deep = {};
+for (let n = 0; n < 5000; n++) deep = new Proxy(deep, {});
+const [obstacle, heard] = [new Date(), []];
+function cut(x) {
+  obstacle.x = deep;
+  try {
+    take(x);
+  } catch {
+    heard.push("cut");
+  }
+  obstacle.x = 0;
+}
+const [controller, target] = [new AbortController(), new EventTarget()];
+const fire = () => target.dispatchEvent(new Event("a"));
+function newDependent() {
+  const signal = AbortSignal.any([controller.signal]);
+  return (signal.addEventListener("never", obstacle), signal);
+}
+/** The listener stays until the listeners of the source have been called. */
+function removeInTurn(pick) {
+  const signal = newDependent();
+  target.addEventListener("a", () => heard.push("a"), { signal });
+  controller.signal.addEventListener("abort", fire);
+  (cut(pick(signal)), controller.abort(), fire());
+}
+const cases = {
+  owner() {
+    Object.assign(target, { obstacle, controller });
+    target.addEventListener("a", () => heard.push("a"), { signal: controller.signal });
+    controller.signal.addEventListener("abort", () => heard.push("aborted"));
+    (cut(target), controller.abort(), fire());
+  },
+  list() {
+    const nodes = Array.from({ length: 20000 }, () => new EventTarget());
+    let count = 0;
+    nodes.forEach((node, n) => ((node.next = nodes[n + 1]), node.addEventListener("a", () => count++)));
+    cut(nodes[0]);
+    for (const node of nodes) node.dispatchEvent(new Event("a"));
+    heard.push(count);
+  },
+  turnOfSignal: () => removeInTurn(signal => signal),
+  turnOfTarget: () => removeInTurn(() => target),
+  async pipe() {
+    const signal = newDependent();
+    const piped = new ReadableStream().pipeTo(new WritableStream(), { signal });
+    controller.signal.addEventListener("abort", () => cut(signal));
+    controller.abort("why");
+    await piped.catch(reason => heard.push(reason));
+  },
+  handler() {
+    const channel = Object.assign(new BroadcastChannel("finishing"), { obstacle });
+    cut(channel);
+    channel.onmessage = () => heard.push("message");
+    channel.dispatchEvent(new Event("message"));
+    channel.onmessage = null;
+    (channel.dispatchEvent(new Event("message")), channel.close());
+  },
+};
+await cases[process.argv[2]]();
+console.log(heard.join());

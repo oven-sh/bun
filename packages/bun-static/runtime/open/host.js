@@ -460,7 +460,7 @@ function realOf(o) {
   if (!$is(o, "object") || !$hasOwn(o, "$$makeReal")) return badReceiver();
   const real = o.$$real ?? (__open && engineLeads && movesInSteps(o) ? uninterrupted(newRealOf, o) : newRealOf(o));
   // Nothing may be left to do after this: the next call can be in the middle of a message.
-  if (__open && hasCutMoves) finishMove(o);
+  if (__open) finishCutMove?.(o);
   return real;
 }
 const newRealOf = o => linkReal(o, o.$$makeReal());

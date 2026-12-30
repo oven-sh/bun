@@ -200,6 +200,14 @@ const cases = {
     }
     return [...results, engine.measure("a")];
   },
+  async tooManyCellsInTurns() {
+    try {
+      for (;;) (engine.keepCells(), await new Promise(setImmediate));
+    } catch (error) {
+      engine.drop();
+      return [error.name, program.work() === engine.work()];
+    }
+  },
   tooManyCells() {
     "use strict";
     const results = [];

@@ -271,7 +271,7 @@ static B review_targets_if_due(void) {
 // Only the program can let go of what waits for a callback, or of the engine's targets. If it has any such, lull.h gives it a turn for that.
 NO_ROOT B minds_looks, has_looked;
 // As in runtime/protocol.js, and in "serveOwnTask".
-constexpr i32 TIMER_OP = 32, TIMER_OF_LULL = -2, TIMER_OF_DESCRIPTORS = -3;
+constexpr i32 TIMER_OF_LULL = -2, TIMER_OF_DESCRIPTORS = -3;
 // Between two turns of the engine.
 static void give_turn(i32 timer) {
   if ((u64)__builtin_frame_address(0) < HEAP || BRIDGE.start) return;

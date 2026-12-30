@@ -7,7 +7,7 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower, Bare };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
+enum { RETURN_OP, THROW_OP, JOB_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, TIMER_OP, SETTLED_OP, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Record, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
@@ -1705,6 +1705,7 @@ INLINE B only_constructs(const JSC::ArgList& values) {
   for (u64 n = 2; n < values.size(); n++) if (JSObject* o = values.at(n).getObject(); o && (handler_of(o) || is_near_limit())) return false;
   return true;
 }
+#include "owed_error.h"
 static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedArgumentBuffer& values) {
   Word word = operation.word;
   P last = BRIDGE.outgoing.last().pointer;
@@ -1715,6 +1716,10 @@ static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedAr
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
   take_message(values);
   RETURN_IF_EXCEPTION(scope, {});
+  if (UNLIKELY(lean.is_on) && is_error_held && !is_question) {
+    throw_held_error(word, values);
+    RETURN_IF_EXCEPTION(scope, {});
+  }
   JSObject* o = BRIDGE.is_tracing ? nullptr : values.at(1).getObject();
   if (o && (word == Word::Get || word == Word::Set)) {
     if (values.at(2).isUInt32() && word == Word::Get) RELEASE_AND_RETURN(scope, o->get(realm, values.at(2).asUInt32()));
@@ -1743,7 +1748,6 @@ static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedAr
   return is_question || BRIDGE.is_tracing ? call_part(is_question ? PART(Answer) : PART(Serve), values) : call_operation(operation, values);
 }
 #include "changes.h"
-#include "owed_error.h"
 // A request runs below the call of `request` that the engine waits in, and a reply ends that call. Returns the stack to go on with.
 static void* serve(void) {
   void* waiting = engineStack;
@@ -1895,7 +1899,7 @@ BINDING(run) {
   JSValue reply = await_reply(serve);
   // What the top level has left on the stack would show through the frames that serve each turn.
   careful_switches |= 1;
-  return Natives::Guest::isCalledByLoop = false, reply;
+  return Natives::Guest::isCalledByLoop = false, end_of_task(reply);
 }
 // Goes on with a turn that has paused, and tells it whether the engine is idle.
 BINDING(resume) {
@@ -1904,7 +1908,7 @@ BINDING(resume) {
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated())) adopt_changes();
   if (UNLIKELY(BRIDGE.changes)) tell_changes();
-  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(program.has_system && Natives::Guest::isIdle())), await_reply([] { return programStack; });
+  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(program.has_system && Natives::Guest::isIdle())), end_of_task(await_reply([] { return programStack; }));
 }
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
 BINDING(isTooLong) { return JSC::jsBoolean(is_too_long(ARGUMENT(0))); }
@@ -1956,7 +1960,8 @@ BINDING(request) {
   i32 op = ARGUMENT(0).asNumber();
   u64 count = frame->argumentCount() - 1;
   if (JSValue found = BRIDGE.exposed && !BRIDGE.is_answering ? peek(op, count, ARGUMENT(1), ARGUMENT(2)) : JSValue()) return found;
-  return make_request(realm, op, count, [&](u64 n) { return ARGUMENT(n + 1); });
+  JSValue reply = make_request(realm, op, count, [&](u64 n) { return ARGUMENT(n + 1); });
+  return UNLIKELY(lean.is_on) && (op == JOB_OP || op == TICK_OP || op == TIMER_OP || Natives::Guest::isCalledByLoop) ? end_of_task(reply) : reply;
 }
 // Takes the result and the bytes. A handle of it holds about as much, which no look at the object itself would tell.
 BINDING(noteDeserialized) { return BRIDGE.deserialized = { ARGUMENT(0).getObject(), ARGUMENT(1).isObject() ? bytes_behind(JSC::asObject(ARGUMENT(1))) : 0 }, ARGUMENT(0); }

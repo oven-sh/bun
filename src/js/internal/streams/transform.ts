@@ -89,6 +89,7 @@ function Transform(options): void {
   this.on("prefinish", prefinish);
 }
 $toClass(Transform, "Transform", Duplex);
+if (USES_THREADS) require("internal/threads").pinPrototype(Transform);
 
 function final(cb?) {
   if (typeof this._flush === "function" && !this.destroyed) {

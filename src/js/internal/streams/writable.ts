@@ -80,6 +80,7 @@ function makeBitMapDescriptor(bit) {
   };
 }
 WritableState.prototype = {};
+if (USES_THREADS) require("internal/threads").pinPrototype(WritableState);
 ObjectDefineProperties(WritableState.prototype, {
   // Object stream flag to indicate whether or not this stream
   // contains buffers or objects.
@@ -384,6 +385,7 @@ function Writable(options): void {
   }
 }
 $toClass(Writable, "Writable", Stream);
+if (USES_THREADS) require("internal/threads").pinPrototype(Writable);
 
 Writable.WritableState = WritableState;
 

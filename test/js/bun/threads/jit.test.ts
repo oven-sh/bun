@@ -170,6 +170,31 @@ test.concurrent("a Worker exits while code of its Thread is being compiled", asy
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent("optimized code follows the prototype of a built-in constructor, which cannot be deleted", async () => {
+  using dir = tempDir("threads-jit-prototype", {
+    "main.js": `
+      import { noInline, numberOfDFGCompiles } from "bun:jsc";
+      import { EventEmitter } from "node:events";
+      import { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
+      import { Socket } from "node:net";
+      import { Duplex, Readable, Transform, Writable } from "node:stream";
+      const all = [EventEmitter, ClientRequest, IncomingMessage, ServerResponse, Socket, Duplex, Readable, Transform, Writable];
+      all.push(Readable.ReadableState, Writable.WritableState);
+      const stale = [EventEmitter, Readable].filter(Made => {
+        const create = new Function("Made", "return () => new Made(); // " + Made.name)(Made);
+        noInline(create);
+        while (!numberOfDFGCompiles(create)) create();
+        const other = new Thread(() => (Made.prototype = Object.create(Made.prototype))).join();
+        return Object.getPrototypeOf(create()) !== other;
+      });
+      const deleted = all.filter(Made => Reflect.deleteProperty(Made, "prototype"));
+      console.log(JSON.stringify([stale, deleted].map(list => list.map(Made => Made.name))));`,
+  });
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0" };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[[],[]]\n", stderr: "", exitCode: 0 });
+});
+
 // Most run one at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
   /** Each write of the program to stderr is answered on its stdin. */

@@ -131,6 +131,7 @@ function IncomingMessage(socket) {
   this._readableState.readingMore = true;
 }
 $toClass(IncomingMessage, "IncomingMessage", Readable);
+if (USES_THREADS) require("internal/threads").pinPrototype(IncomingMessage);
 
 // Defaults observed before the parser (or the native server) fills these in.
 IncomingMessage.prototype.httpVersion = "1.1";

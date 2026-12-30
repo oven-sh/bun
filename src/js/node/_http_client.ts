@@ -482,6 +482,7 @@ function ClientRequest(input?, options?, cb?): void {
   }
 }
 $toClass(ClientRequest, "ClientRequest", OutgoingMessage);
+if (USES_THREADS) require("internal/threads").pinPrototype(ClientRequest);
 
 ObjectDefineProperty(ClientRequest.prototype, "path", {
   __proto__: null,

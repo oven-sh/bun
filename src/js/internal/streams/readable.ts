@@ -133,6 +133,7 @@ function ReadableState(options, stream, isDuplex) {
   }
 }
 ReadableState.prototype = {};
+if (USES_THREADS) require("internal/threads").pinPrototype(ReadableState);
 ObjectDefineProperties(ReadableState.prototype, {
   objectMode: makeBitMapDescriptor(kObjectMode),
   ended: makeBitMapDescriptor(kEnded),
@@ -304,6 +305,7 @@ function Readable(options): void {
   }
 }
 $toClass(Readable, "Readable", Stream);
+if (USES_THREADS) require("internal/threads").pinPrototype(Readable);
 
 Readable.ReadableState = ReadableState;
 

@@ -372,8 +372,6 @@ function submit(job) {
     (!areInline && isAmongMany() ? AMONG_MANY : 0);
   hasTried ||= !follows;
   const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
-  // The task still ends the burst.
-  if (reply && call.isPrompt) return (deliver(ignore), (job.reply = reply), queueMicrotask(() => callback(job)));
   if (reply) return ((job.reply = reply), deliver(callback, job));
   const place = follows || use >= WAITING || file === 0 || news & AMONG_MANY ? -1 : answered;
   const early = require("./loop").awaitFileJob(job, place, endJob);

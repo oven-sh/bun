@@ -1,7 +1,9 @@
 // Shared code finds its VM in another way on each system, and the engine leaves the JIT off if that fails. WebKit's CI only tests Linux.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, tempDir } from "harness";
+import { bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
+import { afterStarts, countOf, noFreeCore } from "./backlog";
 import { run, withJIT } from "./schedules";
 
 const command = withJIT("jit-fixture.js");
@@ -77,23 +79,36 @@ test.concurrent("Error.captureStackTrace() keeps the code of async callers while
   });
 });
 
+// The replacement comes during the search, which does not poll.
+const readsConstant = `
+  export function read(state, text) {
+    state.found = text.indexOf("b");
+    return state.isReplaced ? constant : null;
+  }`;
+const importsConstant = `
+  import * as namespace from "./constant.js";
+  import { constant } from "./constant.js";
+  ${readsConstant}`;
+const hasConstantInContext = `
+  import vm from "node:vm";
+  const source = ${JSON.stringify(`export const constant = () => {}; ${readsConstant}`)};
+  const record = new vm.SourceTextModule(source, { context: vm.createContext() });
+  await record.link(() => {});
+  await record.evaluate();
+  const { namespace } = record, { constant, read } = namespace;`;
+
 test.concurrent.each([
-  ["mock.module()", `mock.module("./constant.js", () => ({ constant() {} }))`],
-  ["spyOn()", `spyOn(namespace, "constant")`],
-])("optimized code of a Thread sees a constant that %s has replaced", async (_, replace) => {
+  ["mock.module()", importsConstant, `mock.module("./constant.js", () => ({ constant() {} }))`],
+  ["spyOn()", importsConstant, `spyOn(namespace, "constant")`],
+  ["spyOn() of a vm module", hasConstantInContext, `spyOn(namespace, "constant")`],
+])("optimized code of a Thread sees a constant that %s has replaced", async (_, define, replace) => {
   using dir = tempDir("threads-jit-constant", {
     "constant.js": `export const constant = () => {};`,
     "main.js": `
       import { noInline, numberOfDFGCompiles } from "bun:jsc";
       import { mock, spyOn } from "bun:test";
-      import * as namespace from "./constant.js";
-      import { constant } from "./constant.js";
+      ${define}
       const original = constant, state = { calls: 0, found: 0, isReplaced: false };
-      // The replacement comes during the search, which does not poll.
-      function read(state, text) {
-        state.found = text.indexOf("b");
-        return state.isReplaced ? constant : null;
-      }
       noInline(read);
       const reader = new Thread(() => {
         for (let i = 0; !numberOfDFGCompiles(read); i++) read({ calls: 0, found: 0, isReplaced: !(i & 1) }, "ab");
@@ -107,14 +122,58 @@ test.concurrent.each([
       state.isReplaced = true;
       console.log(reader.join());`,
   });
-  const env = { BUN_JSC_useConcurrentJIT: "0" };
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0" };
   const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.skipIf(isWindows)("mock.module() does not wait for a Thread that is reading a pipe", async () => {
+  using dir = tempDir("threads-jit-mock", {
+    "main.js": `
+      import { mock } from "bun:test";
+      import fs from "node:fs";
+      const path = import.meta.dir + "/fifo";
+      const reader = new Thread(() => {
+        const form = new FormData();
+        form.append("file", Bun.file(path));
+        new Response(form);
+        return "read";
+      });
+      // Returns once the Thread has opened the pipe, which it reads until it is closed.
+      const fd = fs.openSync(path, "w");
+      mock.module("never-loaded", () => ({}));
+      fs.closeSync(fd);
+      console.log(reader.join());`,
+  });
+  mkfifo(`${dir}/fifo`, 0o600);
+  const env = { BUN_JSC_useJSThreadsJIT: "1" };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "read\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a Worker exits while code of its Thread is being compiled", async () => {
+  using dir = tempDir("threads-jit-worker", {
+    "worker.js": `
+      import { numberOfDFGCompiles } from "bun:jsc";
+      const factor = 3, body = Array(60).fill("x = x * factor + 1 | 0;").join("");
+      const functions = Array.from({ length: 40 }, (_, n) => eval("x => {" + body + "return x + " + n + "}"));
+      await new Thread(() => {
+        for (let i = 0; !numberOfDFGCompiles(functions[0]); i++) for (const f of functions) f(i);
+      }).asyncJoin();`,
+    "main.js": `
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+      const exits = Array.from({ length: 4 }, () => once(new Worker(import.meta.dir + "/worker.js"), "exit"));
+      console.log((await Promise.all(exits)).join());`,
+  });
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_validateDoesGC: "0" };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+});
+
 // The limit does not apply to root. The leak check of ASAN needs a native thread.
 test.concurrent.skipIf(!isLinux || isASAN || process.getuid!() === 0)(
-  "Bun.gc() returns if no compiler thread can start",
+  "code is optimized and Bun.gc() returns if no compiler thread can start",
   async () => {
     const source = `
     const { symbols } = require("bun:ffi").dlopen(${JSON.stringify(libcPathForDlopen())}, { setrlimit: { args: ["i32", "ptr"], returns: "i32" } });
@@ -126,64 +185,22 @@ test.concurrent.skipIf(!isLinux || isASAN || process.getuid!() === 0)(
       for (let i = 0; i < 1e5; i++) hot();
       Bun.gc(true);
     }
-    console.log(result);`;
+    console.log(result, require("bun:jsc").numberOfDFGCompiles(hot));`;
     // Nothing may start a helper thread before the limit is set.
     const env = {
+      BUN_JSC_useJSThreadsJIT: "1",
       BUN_JSC_useConcurrentJIT: "1",
       BUN_JSC_numberOfGCMarkers: "1",
       BUN_JSC_thresholdForJITAfterWarmUp: "100000",
     };
     const result = await run([bunExe(), "--useJSThreads", "-e", source], {}, env);
-    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+    // With assertions, each native thread that cannot start is logged.
+    expect(result).toMatchObject({ stdout: "0 1\n", exitCode: 0 });
   },
 );
 
 // Most run one at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
-  /** Each write of the program to stderr is answered on its stdin. */
-  async function countOf(source: string, env = {}) {
-    const prelude = `
-      const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
-      const warmUp = () => functions.forEach(f => f());
-      warmUp();
-      await new Thread(warmUp).asyncJoin();
-      const state = { running: 0, started: 0, onStart: null };
-      const start = (length, time) => Promise.all(Array.from({ length }, () => new Thread(() => {
-        warmUp();
-        Atomics.add(state, "started", 1);
-        const count = Atomics.add(state, "running", 1) + 1;
-        state.onStart?.(count);
-        for (const end = performance.now() + time; performance.now() < end; );
-        Atomics.sub(state, "running", 1);
-        return count;
-      }).asyncJoin()));
-      const hostname = "127.0.0.1", serve = () => Bun.serve({ hostname, port: 0, fetch: () => new Response() }).url;
-      const exitWith = count => (console.log(count), process.exit());`;
-    await using proc = Bun.spawn({
-      // The child of a concurrent test that times out is not killed.
-      cmd: [bunExe(), "--no-orphans", "--useJSThreads", "-e", prelude + source],
-      env: {
-        ...bunEnv,
-        BUN_JSC_jsThreadCarriers: "1",
-        BUN_JSC_jsThreadsKeptApart: "512",
-        ...env,
-      },
-      stdin: "pipe",
-      stderr: "pipe",
-    });
-    let stderr = "";
-    async function echo() {
-      for await (const chunk of proc.stderr) {
-        stderr += Buffer.from(chunk).toString().replaceAll("\0", "");
-        // The program may have ended.
-        Promise.try(() => Promise.all([proc.stdin.write("a"), proc.stdin.flush()])).catch(() => {});
-      }
-    }
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited, echo()]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
-    return Number(stdout);
-  }
-
   /** Each defines `input()`, which waits for some. */
   const inputs = Object.entries({
     "HTTP": `const url = serve(), input = () => fetch(url);`,
@@ -225,11 +242,6 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source), dependsOnLoad).toBeGreaterThan(0);
   });
 
-  // Or a carrier that has been added once would go on taking Threads.
-  const noFreeCore = { WTF_numberOfProcessorCores: "1" };
-  const afterStarts = (count: number) =>
-    `while (Atomics.load(state, "started") < ${count}) await new Promise(setImmediate);`;
-
   test("lets a timer's Threads go first after one of them has started another", async () => {
     const source = `start(400, 10); ${afterStarts(3)}
       await Bun.sleep(1);
@@ -256,56 +268,6 @@ describe("a queue of busy Threads", () => {
       start(400, 10);
       exitWith(Math.max(...(await Promise.all(answers))));`;
     expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(40);
-  });
-
-  describe("takes turns with the Threads that an event starts after its 16th", () => {
-    const answer = `new Thread(() => Atomics.load(state, "started")).asyncJoin()`;
-    const answers = (length: number) =>
-      `await Bun.sleep(1); const answers = Array.from({ length: ${length} }, () => ${answer});`;
-
-    test.concurrent.each([
-      ["one", answers(17)],
-      ["more than are ahead", answers(500)],
-      [
-        "between two busy events",
-        `await Bun.sleep(1); start(400, 3); ${answers(20)} await Bun.sleep(1); start(400, 3);`,
-      ],
-      [
-        "if too many are urgent",
-        `const answers = [];
-        for (let i = 0; i < 12; i++) await Bun.sleep(1), answers.push(...Array.from({ length: 40 }, () => ${answer}));`,
-      ],
-      [
-        "over many turns",
-        `await fetch(url); const answers = [];
-        for (; answers.length < 20; await (answers.length === 17 ? Bun.sleep(1) : new Promise(setImmediate)))
-          answers.push(${answer});`,
-      ],
-    ])("%s", async (_, event) => {
-      const source = `const url = serve(); start(400, 3); ${afterStarts(3)} ${event}
-        exitWith(Math.max(...(await Promise.all(answers))));`;
-      expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(300);
-    });
-
-    test("and gets half of the time if those take longer", async () => {
-      const source = `const first = start(100, 1); ${afterStarts(3)}
-        await Bun.sleep(1);
-        start(16, 0), start(400, 10);
-        await first;
-        exitWith(Atomics.load(state, "started") - 116);`;
-      expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(40);
-    });
-
-    test("and few of those start if they block until it is done", async () => {
-      const source = `const first = start(100, 1), gate = { waiting: 0, isOpen: 0 }; ${afterStarts(3)}
-        await Bun.sleep(1);
-        start(16, 0);
-        for (let i = 0; i < 100; i++)
-          new Thread(() => Atomics.load(state, "started") < 100 && (Atomics.add(gate, "waiting", 1), Atomics.wait(gate, "isOpen", 0)));
-        await first;
-        exitWith(Atomics.load(gate, "waiting"));`;
-      expect(await countOf(source, noFreeCore), dependsOnLoad).toBeLessThan(15);
-    });
   });
 
   test("comes down to one VM once a timer has started all of it", async () => {

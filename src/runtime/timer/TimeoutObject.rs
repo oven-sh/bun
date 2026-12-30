@@ -461,7 +461,7 @@ impl TimeoutObject {
 
 impl Drop for TimeoutObject {
     fn drop(&mut self) {
-        const MAX_SLACK: usize = 256 * 1024 / size_of::<(u64, NamedTimer)>();
+        const MAX_SLACK: usize = 16 * 1024;
         if self.id_was_read.load(Ordering::Relaxed) {
             let mut timers = TimerIds::of(VirtualMachine::get()).timers.lock();
             if timers.swap_remove(&self.id) && timers.capacity() - timers.count() > MAX_SLACK {

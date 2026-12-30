@@ -1,4 +1,6 @@
-pub(crate) fn is_taken_by_json_parse(text: &[u8]) -> bool {
+use bun_alloc::AllocError;
+
+pub fn is_taken_by_json_parse(text: &[u8]) -> Result<bool, AllocError> {
     let mut reader = Reader { text, at: 0 };
     let mut open = Vec::new();
     loop {
@@ -6,7 +8,7 @@ pub(crate) fn is_taken_by_json_parse(text: &[u8]) -> bool {
         let is_read = match reader.take() {
             Some(b'{') if reader.skip_blanks_and_take(b'}') => true,
             Some(b'{') => {
-                open.push(b'}');
+                try_push(&mut open, b'}')?;
                 match reader.read_key() {
                     true => continue,
                     false => false,
@@ -14,7 +16,7 @@ pub(crate) fn is_taken_by_json_parse(text: &[u8]) -> bool {
             }
             Some(b'[') if reader.skip_blanks_and_take(b']') => true,
             Some(b'[') => {
-                open.push(b']');
+                try_push(&mut open, b']')?;
                 continue;
             }
             Some(b'"') => reader.read_rest_of_string(),
@@ -29,12 +31,12 @@ pub(crate) fn is_taken_by_json_parse(text: &[u8]) -> bool {
             _ => false,
         };
         if !is_read {
-            return false;
+            return Ok(false);
         }
         loop {
             reader.skip_blanks();
             let Some(&end) = open.last() else {
-                return reader.at == text.len();
+                return Ok(reader.at == text.len());
             };
             match reader.take() {
                 Some(byte) if byte == end => {
@@ -42,10 +44,16 @@ pub(crate) fn is_taken_by_json_parse(text: &[u8]) -> bool {
                 }
                 Some(b',') if end == b']' => break,
                 Some(b',') if reader.read_key() => break,
-                _ => return false,
+                _ => return Ok(false),
             }
         }
     }
+}
+
+fn try_push(list: &mut Vec<u8>, byte: u8) -> Result<(), AllocError> {
+    list.try_reserve(1).map_err(|_| AllocError)?;
+    list.push(byte);
+    Ok(())
 }
 
 struct Reader<'a> {
@@ -139,7 +147,8 @@ mod tests {
 
     #[test]
     fn takes_what_json_parse_takes() {
-        let deep = [vec![b'['; 100_000], vec![b']'; 100_000]].concat();
+        let depth = if cfg!(miri) { 100 } else { 100_000 };
+        let deep = [vec![b'['; depth], vec![b']'; depth]].concat();
         let taken: &[&[u8]] = &[
             b"{}",
             b"[]",
@@ -156,7 +165,7 @@ mod tests {
         ];
         for text in taken {
             let head = String::from_utf8_lossy(&text[..text.len().min(60)]);
-            assert!(is_taken_by_json_parse(text), "{head}");
+            assert!(is_taken_by_json_parse(text).unwrap(), "{head}");
         }
     }
 
@@ -216,7 +225,7 @@ mod tests {
         ];
         for text in refused {
             let shown = String::from_utf8_lossy(text);
-            assert!(!is_taken_by_json_parse(text), "{shown}");
+            assert!(!is_taken_by_json_parse(text).unwrap(), "{shown}");
         }
     }
 }

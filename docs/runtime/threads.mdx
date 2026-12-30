@@ -408,6 +408,7 @@ A few operations pause all other threads while they run. That's harmless now and
 | Changing the prototype of `globalThis`                                     | Change it before you start threads.                                                         |
 | Making a global `var` or function read-only, also by freezing `globalThis` | Use `const` instead.                                                                        |
 | Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
+| The first `mock.module()`, or `spyOn()` of a module's exports              | Make the first mock before you start threads.                                               |
 | Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
 
 Only the first read-only variable of a realm pauses, but from then on every assignment to a global `var` of that realm takes a lock. In a `node:vm` context assignments always take that lock, so there is no such pause.
@@ -676,6 +677,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - In a program with a plugin, if a thread retries a failed import of such a cycle and the cycle imports a name that doesn't exist, a later import of one of its modules can crash. Retry on the main thread.
 - Suppose `a.js` defers `b.js`, and `b.js` imports `a.js`. If the top-level code of `a.js` blocks on a thread that uses the deferred namespace while a third thread is evaluating `b.js`, then `b.js` can run before `a.js` has finished. As in a circular import, it can see exports of `a.js` as `undefined` without an error.
 - If you define a getter on a built-in module, each thread that imports that export can call the getter, and the first result is kept. Until the getter returns, a module that it has loaded can throw a `ReferenceError` on other threads, and an ES module that fails this way stays failed. Import the export by name before you start the threads. Don't join a thread that imports the module from inside the getter, which can recurse without end.
+- `require()` can throw `ERR_REQUIRE_ASYNC_MODULE` for a module that imports its caller, if the caller depends on a top-level `await`. With threads on, that module still runs once the caller has ended, even if nothing imports it.
 - In a compiled program that has started a thread, a CommonJS file from disk can get `ERR_REQUIRE_ASYNC_MODULE` when it requires a compiled module that is still being loaded.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once. Once a thread has started, `require()` doesn't reuse the answer that an async callback gave to a pending import, so it throws.
 - On a thread, an imported CommonJS file that deletes itself from `require.cache` runs a second time if a cycle imports it again.
@@ -788,6 +790,8 @@ In such a run, a thread that loads a mocked CommonJS file or ES module package w
 With `--useJSThreads` and `--rerun-each`, the runs of a compiled test file share its imports. If a module loads again, a function left over from an earlier run reads the new module.
 
 Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. Even without a mock, calling `resetModules()` while other threads load modules can hang the run, and with one it can crash. Join those threads first.
+
+The first `mock.module()`, or the first `spyOn()` of a module's exports, pauses the other threads if the JIT has already optimized code that reads a module's `const`. Like a garbage collection, it then waits for a thread that is blocked in a native call that can't be paused.
 
 ### Async module mocks
 
@@ -1274,7 +1278,7 @@ If you start more busy threads than there are cores, Bun can queue them and run 
 
 Some threads wait longer because of this:
 
-- **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second. One that starts dozens can wait up to two.
+- **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second. One that starts dozens can wait several.
 - **Threads that spin or never end.** Starting 64 of them takes about 2 seconds on one core, or 7 if short threads keep starting too. Threads that spin until queued ones have run can make those over 10 times slower. To wait for another thread, use `Atomics.wait()` or a [`Condition`](#condition) instead of a loop.
 - **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. That can take seconds.
 
@@ -1289,6 +1293,9 @@ On an overloaded server, short requests can wait longer behind jobs that take ju
 - **Freezing a `node:vm` context or a mocked module.** If another thread adds, deletes or redefines a property meanwhile, `Object.freeze()` and `Object.seal()` can undo that, or throw. That includes `import.meta.env` as a context's object. Freeze it before you share it, or hold a `Lock`.
 - **Built-in properties that run JavaScript to compute their value.** An assignment to one through `Reflect.set()` or a `Proxy` can undo another thread's deletion or redefinition of it, and leave it read-only. A few can also lose another thread's change while they're being computed. Read the property once before you share the object, or hold a `Lock`.
 - **Elements of a prototype or of `globalThis`.** An assignment to one through `Reflect.set()`, `super` or a `Proxy` can undo another thread's deletion or redefinition of it, and leave it read-only. Hold a `Lock`.
+- **Assigning through a `Proxy` with a `getOwnPropertyDescriptor` or `defineProperty` trap.** Finding the property and storing to it are separate steps, so the assignment can undo another thread's deletion or redefinition, and leave the property read-only. So can one through a `Proxy` whose handler is a `Proxy`, has getters or is being changed, and one whose receiver is a `node:vm` context or a mocked module. Hold a `Lock`.
+- **Assigning through any `Proxy`.** If another thread defines a setter at that moment, the assignment can fail instead of calling it. If it deletes a property that hid an inherited setter or read-only property, the assignment can bring it back. Hold a `Lock`.
+- **Giving a field a value of another type in a compiled executable.** Through `Reflect.set()`, `super` or a `Proxy`, the assignment can undo another thread's deletion or redefinition of the field. If that change makes `Reflect.set()` fail, it can throw instead of returning `false`. Hold a `Lock`.
 - **Short slices of a long string.** In a compiled program with threads, a short slice can keep the whole string in memory after a loop has read it with `charCodeAt()`. Without threads that loop copies it. To keep only the slice, store `structuredClone(slice)`.
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate`, `fstat`, `fcntl`, `lseek` and `fchmod`. Threads also call `membarrier`, and their synchronous `node:fs` functions can call `openat2`, `statx` and `fstatfs`. Allow those four, or make them fail with an error. `readFileSync()` can also read `/proc/self/status`, and is slower if it can't.
 - **Hardened builds.** A hardened executable with threads keeps a file descriptor open for the memory that holds its module variables and method table, so code in the process can read that memory. Stray writes to the descriptor fail, but code that means to can reopen the file and write to it. When threads share a native thread, Bun can copy the stack frames of a waiting thread to the heap, including their return addresses. Before Linux 6.13, a thread can run without a guard page below its stack once more than 8,192 stacks are in use.

@@ -51,9 +51,8 @@ pub(crate) fn import(
     if let KeyData::Jwk(jwk) = data {
         jwk.check_use(attributes)?;
         let crv = jwk.crv.as_ref().ok_or_else(invalid_key_data)?;
-        let order = (crv.to_encoded_slice()).cmp_code_units(named_curve.to_encoded_slice());
         Data.unless(
-            order.is_eq(),
+            crv.equals(named_curve.to_encoded_slice()),
             "JWK \"crv\" does not match the requested algorithm",
         )?;
         if attributes.algorithm == Algorithm::Ecdsa {

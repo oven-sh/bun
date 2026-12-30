@@ -73,13 +73,15 @@ JSC_DEFINE_HOST_FUNCTION(jsHashOfProperty, (JSGlobalObject * globalObject, CallF
     return JSValue::encode(jsNumber(hashOfProperty(object->getDirect(vm, name))));
 }
 
-static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, unsigned hash)
+static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, JSValue hash)
 {
     auto& vm = globalObject->vm();
     CellLocker locker { object };
-    JSValue current = object->getDirect(vm, name);
-    // A value can have come between the lookup of the getter and its hash.
-    if ((current && !current.isGetterSetter()) || hashOfProperty(current) != hash)
+    unsigned attributes = 0;
+    JSValue current = object->getDirect(vm, name, attributes);
+    // A value can have come since the lookup of the accessor, and before its hash.
+    bool isValue = current && !current.isGetterSetter();
+    if (hash.isNull() ? isValue && attributes & PropertyAttribute::ReadOnly : isValue || hashOfProperty(current) != hash.asNumber())
         return;
 #if ENABLE(AOT)
     // A stop lets go of the lock, so the test has to be inside it.
@@ -99,7 +101,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDefineIfStillLazy, (JSGlobalObject * globalObject, Ca
     toPropertyDescriptor(globalObject, callFrame->argument(2), descriptor);
     RETURN_IF_EXCEPTION(scope, {});
     scope.release();
-    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3).asNumber());
+    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3));
     return encodedJSUndefined();
 }
 

@@ -161,7 +161,6 @@ export default {
   StringPrototypeTrim: (s: string) => StringPrototypeTrimFn.$call(s),
   StringPrototypeTrimStart: (s: string) => StringPrototypeTrimStartFn.$call(s),
   Symbol,
-  SymbolAsyncIterator: Symbol.asyncIterator,
   SymbolDispose: Symbol.dispose,
   SyntaxError,
 };

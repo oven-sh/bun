@@ -198,8 +198,6 @@ pub enum Error {
     #[error(transparent)]
     Parsers(#[from] bun_parsers::Error),
     #[error(transparent)]
-    Bunfig(#[from] bun_bunfig::Error),
-    #[error(transparent)]
     JsParser(#[from] bun_js_parser::Error),
     #[error(transparent)]
     JsLexer(#[from] bun_js_parser::lexer::Error),
@@ -387,7 +385,6 @@ impl Error {
             Self::Install(e) => e.name(),
             Self::Resolver(e) => e.name(),
             Self::Parsers(e) => e.name(),
-            Self::Bunfig(e) => e.name(),
             Self::JsParser(e) => e.name(),
             Self::JsLexer(e) => <&'static str>::from(e),
             Self::StdFmt(_) => "FmtError",

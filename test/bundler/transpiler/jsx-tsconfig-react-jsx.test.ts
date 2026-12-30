@@ -158,6 +158,31 @@ describe("an option that bunfig.toml or a --jsx-* flag states is not taken from 
       "from-tsconfig jsxDEV",
       `from "from-tsconfig/jsx-dev-runtime"`,
     ],
+    // bunfig.toml takes the three names in any letter case, as tsconfig.json does.
+    [
+      'bunfig.toml: jsx = "react-jsxdev"',
+      automatic,
+      `jsx = "react-jsxdev"\n`,
+      [],
+      "from-tsconfig jsxDEV",
+      `from "from-tsconfig/jsx-dev-runtime"`,
+    ],
+    [
+      'bunfig.toml: jsx = "React-JSX"',
+      automaticDev,
+      `jsx = "React-JSX"\n`,
+      [],
+      "from-tsconfig jsx",
+      `from "from-tsconfig/jsx-runtime"`,
+    ],
+    [
+      'bunfig.toml: jsx = "REACT"',
+      automatic,
+      `jsx = "REACT"\n`,
+      [],
+      "React.createElement",
+      `React.createElement("div"`,
+    ],
     [
       "flags: --jsx-runtime and --jsx-factory",
       automatic,

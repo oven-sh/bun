@@ -220,8 +220,6 @@ pub enum Error {
     #[error(transparent)]
     JsPrinter(#[from] bun_js_printer::Error),
     #[error(transparent)]
-    Bunfig(#[from] bun_bunfig::Error),
-    #[error(transparent)]
     Fmt(#[from] core::fmt::Error),
 }
 
@@ -360,7 +358,6 @@ impl Error {
             Self::Dotenv(e) => e.name(),
             Self::Parsers(e) => e.name(),
             Self::JsPrinter(e) => e.name(),
-            Self::Bunfig(e) => e.name(),
             Self::Fmt(_) => "FmtError",
         }
     }

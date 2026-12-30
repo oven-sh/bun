@@ -1123,13 +1123,13 @@ impl Parser<'_, '_> {
 
         if let Some(expr) = json.get(b"jsx") {
             if let Some(value) = expr.as_string(self.bump) {
-                if value == b"react" {
+                if value.eq_ignore_ascii_case(b"react") {
                     jsx_runtime = api::JsxRuntime::Classic;
-                } else if value == b"react-jsx" {
+                } else if value.eq_ignore_ascii_case(b"react-jsx") {
                     jsx_runtime = api::JsxRuntime::Automatic;
                     jsx_dev = false;
                     jsx_dev_origin = api::JsxOrigin::Stated;
-                } else if value == b"react-jsxDEV" {
+                } else if value.eq_ignore_ascii_case(b"react-jsxdev") {
                     jsx_runtime = api::JsxRuntime::Automatic;
                     jsx_dev = true;
                     jsx_dev_origin = api::JsxOrigin::Stated;
@@ -1715,9 +1715,7 @@ impl SectionParser<'_> {
             }
         }
 
-        // Remap PnpmMatcher errors so callers (and the
-        // crash handler's `"Invalid Bunfig"` match) see the canonical
-        // bunfig error; only OOM passes through unchanged.
+        // PnpmMatcher errors become the bunfig error. Only OOM passes through unchanged.
         let remap = |e: FromExprError| -> crate::Error {
             match e {
                 FromExprError::OutOfMemory => crate::Error::Alloc(bun_alloc::AllocError),

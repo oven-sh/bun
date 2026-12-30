@@ -301,6 +301,8 @@ inline std::atomic<bool> hasHeldReads;
 inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_order_relaxed); }
 // If so, this comes before a synchronous call. It takes the arguments of fileJob.
 void finishReadsBefore(Arguments call);
+// Whether a server may read so much from the caches before it deals with any of it.
+bool hasRoomForBurst(size_t);
 // Of a file that is not small.
 inline struct Read {
     std::atomic<MonotonicTime> start;

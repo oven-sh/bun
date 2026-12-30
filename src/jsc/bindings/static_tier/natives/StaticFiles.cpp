@@ -448,6 +448,8 @@ static Value success(Value&& result)
     List reply;
     return reply.reserve(3), reply.push_back(std::move(result)), reply.emplace_back(0), std::move(reply);
 }
+// Read from the caches since the loop last came round. All that is in the heap at once.
+static size_t bytesOfBurst;
 // These two reply as fileJob, or with nothing.
 static Value cachedContent(const Argument& file, StringView encoding)
 {
@@ -456,7 +458,7 @@ static Value cachedContent(const Argument& file, StringView encoding)
     int fd = path.contains('\0') ? -1 : openCached(path.c_str(), size);
     if (fd < 0)
         return fd == -ENOENT ? failure("open"_s, path, fd) : Value();
-    noteSize(size);
+    noteSize(size), bytesOfBurst += size;
     std::span<Latin1Character> characters;
     RefPtr storage = StringImpl::tryCreateUninitialized(size, characters);
     if (!storage)
@@ -644,9 +646,12 @@ static Value fileTry(Arguments given)
     auto name = given[1].text;
     bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
     bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]);
+    if (given[0].as<int>() & First)
+        bytesOfBurst = 0;
+    bool isFarAhead = triesCache && bytesOfBurst > 4 << 20;
     if (!(triesCache && Loop::isServing())) {
         if (!areInline && !(given[0].as<int>() & EvenInServers)) {
-            if (given[0].as<int>() & AmongMany)
+            if (given[0].as<int>() & AmongMany || isFarAhead)
                 return {};
             Value reply = triesCache ? cachedContent(given[2], given[3].text) : cachedAnswer(given.subspan(1));
             if (name == "readPart"_s)
@@ -654,6 +659,8 @@ static Value fileTry(Arguments given)
             return reply;
         }
         triesCache = false;
+    } else if (isFarAhead && !(given[0].as<int>() & EvenInServers) && !Loop::hasRoomForBurst(bytesOfBurst)) {
+        return {};
     } else if (static int crowding; !areInline && !(given[0].as<int>() & EvenInServers)) {
         // The loop is what limits a busy server.
         crowding = std::clamp(crowding + (given[0].as<int>() & BesideOthers ? 1 : -1), 0, 256);

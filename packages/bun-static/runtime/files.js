@@ -596,6 +596,9 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
     (!changingJobs || (!$c_sys_cached_status(path, 1) && kindOfLastFile() === FILE_KINDS.isFile));
   const knownSize = hasSize ? $c_sys_status_field(SIZE_FIELD) : 0;
   if (fd === ENOENT) throwFileError(ENOENT, "open", path);
+  // All of these are in the heap at once, so a large one counts as several.
+  if (fd >= 0 && answeredCalls >= 4)
+    overlappingCalls = (overlappingCalls + ($c_sys_status_field(SIZE_FIELD) >> 15)) | 0;
   if (fd >= 0 && takeText && !isBlob && $c_sys_status_field(SIZE_FIELD) >= 16) {
     const text = $c_sys_cached_text(fd, $c_sys_status_field(SIZE_FIELD) | 0);
     if (text !== undefined) return void takeText(text);

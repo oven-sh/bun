@@ -272,6 +272,11 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET).each([
   test("decodes no more large files at once than Bun", async () => {
     expect(await growthOf(200, "40", "10000000", "abcdefg\u3042")).toBeWithin(0, 300);
   });
+
+  test.skipIf(!hasCache)("does not fill its memory from the kernel's cache", async () => {
+    const files = name === "burst-server.mjs" ? ["3000", "50000"] : ["130", "1000000"];
+    expect(await growthOf(60, ...files, "a")).toBeWithin(0, 90);
+  });
 });
 
 test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(

@@ -1200,6 +1200,11 @@ static void noteMemoryLeft(bool isBurst)
     pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
     pool().mostMemory = (Memory::level.own + Memory::level.room()) / 16 * 15;
 }
+bool hasRoomForBurst(size_t bytes)
+{
+    std::unique_lock locker(pool().lock);
+    return noteMemoryLeft(true), bytes < pool().memoryLeft / 4;
+}
 static bool findsUrgentJob(bool alsoOfServers);
 // A loop that copies nothing for a second may be waiting for a later job.
 static void pauseWhileMemoryIsShort(std::unique_lock<std::mutex>& locker)

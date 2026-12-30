@@ -129,41 +129,42 @@ describe.skipIf(!without("locked environment"))("a thread that marks alone", () 
     expect(Math.max(...waiting.map((count, i) => count - (waiting[i - 1] ?? 0)))).toBeLessThan(4 * length);
   });
 
-  // It would visit a large table that keeps changing in more rounds, and take longer in all.
-  test.skipIf(isASAN || isDebug)("leaves a collection that takes many rounds to the usual marker", async () => {
+  // It would visit a large table that keeps changing in more rounds, and take longer in all. Here the rounds come from a chain: each key is
+  // only reached through the value of the one before.
+  test("leaves a collection that takes many rounds to the usual marker", async () => {
     using dir = tempDir("aot-solo-marking-rounds", {
-      "map.js": `
-        const map = new Map();
-        for (let i = 0; i < 1e6; i++) map.set(i, { i });
-        for (let i = 0; i < 5e5; i++) map.set((i * 7919) % 5e4, { a: { i }, b: { i } });
-        console.log(map.size);`,
+      "chain.js": `
+        const links = new WeakMap(), first = {};
+        let key = first;
+        for (let i = 0; i < 300; i++) {
+          const next = { i };
+          links.set(key, { next });
+          key = next;
+        }
+        key = null;
+        Bun.gc(true);
+        let length = 0;
+        for (let key = first; (key = links.get(key)?.next); ) length++;
+        console.log(length);`,
     });
-    const command = [bunExe(), "compile", "map.js", "--outfile", executable("map")];
+    const command = [bunExe(), "compile", "chain.js", "--outfile", executable("chain")];
     expect(await run(command, String(dir), { ...bunEnv, BUN_DEBUG_TEST_AOT_THREADS: undefined })).toMatchObject({
       exitCode: 0,
     });
-    const env = {
+    const { stdout, stderr, exitCode } = await run([executable("chain")], String(dir), {
       ...bunEnv,
       BUN_JSC_logGC: "1",
+      BUN_JSC_verifyGC: "1",
       BUN_JSC_verifySoloMarking: "1",
-      BUN_JSC_gcMaxHeapSize: String(16 << 20),
-      BUN_JSC_numberOfGCMarkers: "1",
-      BUN_JSC_useStochasticMutatorScheduler: "0",
-    };
-    // On a busy machine, a run can do without a collection that takes many.
-    let collections: string[][], stdout: string, exitCode: number | null;
-    let attempts = 0;
-    do {
-      let stderr: string;
-      ({ stdout, stderr, exitCode } = await run([executable("map")], String(dir), env));
-      collections = stderr.split(": START ").map(log => log.split("i#17:"));
-    } while (exitCode === 0 && !collections.some(rounds => rounds.length > 1) && ++attempts < 20);
+      ...modes["in one pause"],
+    });
+    const collections = stderr.split(": START ").map(log => log.split("i#17:"));
     expect({
       stdout,
       hasManyRounds: collections.some(rounds => rounds.length > 1),
       marksAlone: collections.some(([early]) => early.includes(" solo=")),
       marksAloneForLong: collections.some(([, late]) => late?.includes(" solo=")),
       exitCode,
-    }).toEqual({ stdout: "1000000\n", hasManyRounds: true, marksAlone: true, marksAloneForLong: false, exitCode: 0 });
+    }).toEqual({ stdout: "300\n", hasManyRounds: true, marksAlone: true, marksAloneForLong: false, exitCode: 0 });
   });
 });

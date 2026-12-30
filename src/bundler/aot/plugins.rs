@@ -809,6 +809,8 @@ mod tests {
             source_code: Box::from(&b"from plugin"[..]),
             loader: Loader::Json,
             resolve_dir: Box::default(),
+            watch_files: Vec::new(),
+            watch_dirs: Vec::new(),
         });
         let loaded = loaded_from_value(
             value,

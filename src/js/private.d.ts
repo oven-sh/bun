@@ -770,6 +770,7 @@ declare namespace $Node {
     onResolve: [filter: RegExp, BundlerPlugin.OnResolveCallback, namespace: string | undefined][] | undefined;
     promises: Promise<unknown>[] | undefined;
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
+    $onStartCallbacks: BundlerPlugin.OnStartCallback[] | undefined;
     /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
     dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
     /** By module. The dev server loads a changed file again without an import. */
@@ -801,6 +802,8 @@ declare namespace $Node {
       loaderKey: number | null,
       /** Absolute, or empty if the callback did not return one. */
       resolveDir: string | null,
+      watchFiles?: string[],
+      watchDirs?: string[],
     ): void;
     onResolveAsync(
       internalID: number,
@@ -835,6 +838,8 @@ declare namespace $Node {
     interface OnLoadResult extends Messages {
       contents?: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer;
       loader?: string;
+      watchFiles?: string[];
+      watchDirs?: string[];
       /** With `loader: "object"`. */
       exports?: Record<string, unknown>;
       resolveDir?: string;
@@ -895,6 +900,8 @@ declare namespace $Node {
       target?: string;
       experimentalCss?: boolean;
       experimentalHtml?: boolean;
+      reactFastRefresh?: boolean;
+      jsx?: { development: boolean };
     }
     /** `build`: the object that `runSetupFunction` makes. */
     type Setup = (build: object) => void | Promise<void>;

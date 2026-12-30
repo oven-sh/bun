@@ -1245,6 +1245,8 @@ pub mod bv2_impl {
                 pub loader: Loader,
                 /// Absolute. Empty if the callback did not return one.
                 pub resolve_dir: Box<[u8]>,
+                pub watch_files: Vec<Box<[u8]>>,
+                pub watch_dirs: Vec<Box<[u8]>>,
             }
             /// Mirrors `JSBundler.Load.Value` (`union(enum)`).
             #[derive(Default)]
@@ -3255,6 +3257,13 @@ pub mod bv2_impl {
             self.schedule_barrel_imports_after_plugin_resolve(source_index);
         }
 
+        pub fn original_entry_point_name(&self, source_index: IndexInt) -> Option<&[u8]> {
+            self.graph
+                .entry_point_original_names
+                .get(&source_index)
+                .copied()
+        }
+
         /// An onResolve callback named the module of an entry point: `answer` holds its path.
         fn enqueue_answered_entry_point(
             &mut self,
@@ -3303,6 +3312,18 @@ pub mod bv2_impl {
                     self.set_existing_entry_point(slot, source_index);
                 } else {
                     self.set_entry_point(slot, bun_ast::Index::init(source_index));
+                }
+            }
+            if let Some(dev) = self.dev_server {
+                let source = &self.graph.input_files.items_source()[source_index as usize];
+                if !source.path.is_file() {
+                    dev.track_plugin_entry_point(
+                        source.path.key_for_incremental_graph(),
+                        target.bake_graph(),
+                        record.specifier,
+                        record.loader == Some(Loader::Html),
+                    )
+                    .expect("OOM");
                 }
             }
             // The name the entry point was asked for by names its output file.
@@ -4613,6 +4634,18 @@ pub mod bv2_impl {
                 jsc_api::JSBundler::LoadValue::NoMatch => {
                     let source =
                         &this.graph.input_files.items_source()[source_index.get() as usize];
+                    if let Some(dev) = this.dev_server
+                        && source.path.is_file()
+                    {
+                        dev.replace_plugin_watch_dependencies(
+                            source.path.key_for_incremental_graph(),
+                            parse_task.known_target.bake_graph(),
+                            !source.path.is_file(),
+                            &[],
+                            &[],
+                        )
+                        .expect("OOM");
+                    }
                     // If it's a file namespace, we should run it through the parser like normal.
                     // The file could be on disk.
                     if source.path.is_file() {
@@ -4649,7 +4682,18 @@ pub mod bv2_impl {
                     this.decrement_scan_counter();
                 }
                 jsc_api::JSBundler::LoadValue::Success(code) => {
-                    // `code`: LoadSuccess { source_code, loader }
+                    if let Some(dev) = this.dev_server {
+                        let source =
+                            &this.graph.input_files.items_source()[source_index.get() as usize];
+                        dev.replace_plugin_watch_dependencies(
+                            source.path.key_for_incremental_graph(),
+                            parse_task.known_target.bake_graph(),
+                            !source.path.is_file(),
+                            &code.watch_files,
+                            &code.watch_dirs,
+                        )
+                        .expect("OOM");
+                    }
                     if code.loader == Loader::Html
                         && parse_task.on_load_decides_html_import
                         && !this.html_import_after_on_load(&mut parse_task)
@@ -4714,9 +4758,6 @@ pub mod bv2_impl {
                                 break 'add_watchers;
                             }
 
-                            // TODO: support explicit watchFiles array. this is not done
-                            // right now because DevServer requires a table to map
-                            // watched files and dirs to their respective dependants.
                             let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
                                 match bun_sys::File::open(
                                     &bun_paths::Path::from(path.text),

@@ -223,6 +223,7 @@ pub static LOADER_API_NAMES: api::Loader = {
     b"html" => api::Loader::html,
     b"md" => api::Loader::md,
     b"markdown" => api::Loader::md,
+    b"mdx" => api::Loader::mdx,
 };
 }
 
@@ -260,6 +261,7 @@ impl LoaderExt for Loader {
             Loader::Copy => api::Loader::copy,
             Loader::LocalCss => api::Loader::local_css,
             Loader::GlobalCss => api::Loader::global_css,
+            Loader::Mdx => api::Loader::mdx,
         }
     }
 
@@ -293,6 +295,7 @@ impl LoaderExt for Loader {
             api::Loader::copy => Loader::Copy,
             api::Loader::local_css => Loader::LocalCss,
             api::Loader::global_css => Loader::GlobalCss,
+            api::Loader::mdx => Loader::Mdx,
         }
     }
 }

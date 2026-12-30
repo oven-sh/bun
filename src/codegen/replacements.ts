@@ -175,6 +175,7 @@ export const enums = {
     "copy",
     "local-css",
     "global-css",
+    "mdx",
   ],
   // Indexed by `bun_ast::ImportKind`.
   ImportKind: [

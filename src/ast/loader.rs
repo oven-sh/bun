@@ -58,6 +58,7 @@ pub enum Loader {
     LocalCss = 25,
     #[strum(serialize = "global-css")]
     GlobalCss = 26,
+    Mdx = 27,
 }
 
 // Crosses FFI as `uint8_t default_loader` / `uint8_t loader` in
@@ -71,7 +72,7 @@ bun_core::assert_ffi_discr!(
     Jsonc = 7, Toml = 8, Wasm = 9, Napi = 10, Base64 = 11, Dataurl = 12,
     Text = 13, Bunsh = 14, Sqlite = 15, SqliteEmbedded = 16, Html = 17,
     Yaml = 18, Json5 = 19, Md = 20, Xml = 21, Binary = 22, Empty = 23, Copy = 24,
-    LocalCss = 25, GlobalCss = 26,
+    LocalCss = 25, GlobalCss = 26, Mdx = 27,
 );
 
 // E0658: inherent assoc types are nightly-only; lifted to module scope.
@@ -110,6 +111,7 @@ bun_core::comptime_string_map! {
         b"html" => Loader::Html,
         b"md" => Loader::Md,
         b"markdown" => Loader::Md,
+        b"mdx" => Loader::Mdx,
     };
 }
 
@@ -121,7 +123,7 @@ impl Loader {
 
     #[inline]
     pub fn is_js_like(self) -> bool {
-        matches!(self, Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx)
+        self.is_javascript_like()
     }
 
     pub fn should_copy_for_bundling(self) -> bool {
@@ -161,13 +163,22 @@ impl Loader {
     // methods (would back-edge into bun_http::MimeType).
 
     pub fn can_have_source_map(self) -> bool {
-        matches!(self, Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx)
+        matches!(
+            self,
+            Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Mdx
+        )
     }
 
     pub fn can_be_run_by_bun(self) -> bool {
         matches!(
             self,
-            Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Wasm | Loader::Bunsh
+            Loader::Jsx
+                | Loader::Js
+                | Loader::Ts
+                | Loader::Tsx
+                | Loader::Wasm
+                | Loader::Bunsh
+                | Loader::Mdx
         )
     }
 
@@ -191,6 +202,7 @@ impl Loader {
             Loader::Bunsh => "input.sh",
             Loader::Html => "input.html",
             Loader::Md => "input.md",
+            Loader::Mdx => "input.mdx",
             _ => "",
         }
     }
@@ -261,6 +273,7 @@ impl Loader {
         use Loader::{Bunsh, File, Wasm};
         match (self, own) {
             (File, Bunsh | Wasm) => true,
+            (Loader::Mdx, _) | (_, Loader::Mdx) => self == own,
             _ => self == own || (self.is_javascript_like() && own.is_javascript_like()),
         }
     }
@@ -312,19 +325,24 @@ impl Loader {
         }
     }
 
+    /// `.mdx` counts: it compiles to TSX.
     #[inline]
     pub fn is_jsx(self) -> bool {
-        self == Loader::Jsx || self == Loader::Tsx
+        matches!(self, Loader::Jsx | Loader::Tsx | Loader::Mdx)
     }
 
+    /// `.mdx` counts: it compiles to TSX.
     #[inline]
     pub fn is_typescript(self) -> bool {
-        self == Loader::Tsx || self == Loader::Ts
+        matches!(self, Loader::Ts | Loader::Tsx | Loader::Mdx)
     }
 
     #[inline]
     pub fn is_javascript_like(self) -> bool {
-        matches!(self, Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx)
+        matches!(
+            self,
+            Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Mdx
+        )
     }
 
     // Spelling-aliases for the canonical `is_typescript` /

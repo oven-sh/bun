@@ -20,15 +20,17 @@ typedef enum {
   BUN_LOADER_TEXT = 12,
   BUN_LOADER_HTML = 17,
   BUN_LOADER_YAML = 18,
+  BUN_LOADER_MD = 20,
   BUN_LOADER_XML = 21,
   BUN_LOADER_BINARY = 22,
   BUN_LOADER_EMPTY = 23,
   BUN_LOADER_COPY = 24,
   BUN_LOADER_LOCAL_CSS = 25,
   BUN_LOADER_GLOBAL_CSS = 26,
+  BUN_LOADER_MDX = 27,
 } BunLoader;
 
-const BunLoader BUN_LOADER_MAX = BUN_LOADER_GLOBAL_CSS;
+const BunLoader BUN_LOADER_MAX = BUN_LOADER_MDX;
 
 typedef struct BunLogOptions {
   size_t __struct_size;

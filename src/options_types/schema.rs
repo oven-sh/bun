@@ -420,6 +420,7 @@ pub mod api {
         copy = 25,
         local_css = 26,
         global_css = 27,
+        mdx = 28,
     }
 
     impl Loader {
@@ -456,6 +457,7 @@ pub mod api {
                 25 => Loader::copy,
                 26 => Loader::local_css,
                 27 => Loader::global_css,
+                28 => Loader::mdx,
                 _ => Loader::_none,
             }
         }

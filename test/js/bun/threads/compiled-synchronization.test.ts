@@ -153,6 +153,29 @@ describe.each([
     });
   });
 
+  describe("a long search holds up no collection", () => {
+    const executable = compiled("compiled-long-searches-fixture.js");
+    test.each([
+      "test",
+      "exec",
+      "group",
+      "search",
+      "wide",
+      "interpreted",
+      "unknown",
+      "sticky",
+      "stickyBehindDenseOnes",
+      "match",
+      "matchAll",
+      "replace",
+      "replaceFirst",
+      "replaceByFunction",
+      "split",
+    ])("%s", async name => {
+      expect(await run([executable(), name])).toEqual(printing(name + "\n"));
+    });
+  });
+
   describe("striped tables", () => {
     const executable = compiled("compiled-striped-tables-fixture.js");
     test.each(casesOfStripedTables)("%s", async name => {

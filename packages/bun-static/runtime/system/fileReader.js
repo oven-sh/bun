@@ -129,7 +129,7 @@ class FileReader {
   #size = 0;
   #limit = Infinity;
   #toSkip = 0;
-  /** A file that Bun gives in one chunk comes in one. A larger one comes in smaller chunks, which takes far less memory. */
+  /** A file that Bun gives in one chunk comes in one. A larger one on stdin comes in smaller chunks, which takes far less memory. */
   #chunkSize = LONGEST_READ;
   #flow = NOT_STARTED;
   /** By the flow, or because it has buffered enough. */
@@ -213,9 +213,16 @@ class FileReader {
     if (!error) return false;
     throw ((this.#error = undefined), error);
   }
+  /**
+   * Any other device takes no turns, as in Bun, since each event in between might start one more stream.
+   * After the first, its chunks are so large that a CompressionStream gives them to a thread. The loop runs meanwhile, as in Bun.
+   */
+  #isFileOnStdin() {
+    return this.#type === FILE && this.#feed.target === 0;
+  }
   /** A file never makes it wait, and may be endless. Timers and other input get their turn in between. */
   #mustYield() {
-    return this.#type === FILE && ++pullsOfFiles > READS_PER_TURN;
+    return this.#isFileOnStdin() && ++pullsOfFiles > READS_PER_TURN;
   }
   /** Calls it unless the pull that waits has been answered or paused by then. */
   #afterTurn(f) {
@@ -405,7 +412,7 @@ class FileReader {
     if (count <= 0) return ((this.#hasFailed = count !== END && count !== EAGAIN), count);
     this.#limit -= count;
     this.#lastCount = count;
-    if (isFile) [this.#at, this.#chunkSize] = [this.#at + count, USUAL_PIPE];
+    if (isFile) [this.#at, this.#chunkSize] = [this.#at + count, this.#isFileOnStdin() ? USUAL_PIPE : LONGEST_READ];
     else (this.#budget.charge(count), this.#grace.charge(count));
     if (!room) return $sys.takeInput(wantsBuffer);
     if (count === wanted) return room;

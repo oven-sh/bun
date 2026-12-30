@@ -50,7 +50,7 @@ impl CompileFailure {
                     b"\nnote: use a Bun built from the same sources with the same configuration",
                 );
             }
-            CompileFailure::Build { .. } => {}
+            CompileFailure::Build => {}
             CompileFailure::Assets(error) => write_asset_error(error, out),
             CompileFailure::Trim(error) => error.write_message(out),
             CompileFailure::Executable(error) => out.extend_from_slice(error.slice()),

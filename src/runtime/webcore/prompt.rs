@@ -101,7 +101,7 @@ pub(crate) fn alert(heap: &JsHeap<'_>, message: Option<&[u8]>) {
     Output::flush();
 
     // 7. Optionally, pause while waiting for the user to acknowledge the message.
-    let _turn = question.ask(heap);
+    let _turn = js_threads::enabled().then(|| question.ask(heap));
     let mut reader = Output::stdin_reader();
     loop {
         let Ok(byte) = reader.take_byte() else { break };
@@ -140,7 +140,7 @@ pub(crate) fn confirm(heap: &JsHeap<'_>, message: Option<&[u8]>) -> bool {
     Output::flush();
 
     // 6. Pause until the user responds either positively or negatively.
-    let _turn = question.ask(heap);
+    let _turn = js_threads::enabled().then(|| question.ask(heap));
     let mut reader = Output::stdin_reader();
 
     let Ok(first_byte) = reader.take_byte() else {

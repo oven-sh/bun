@@ -88,7 +88,7 @@ static ALL_RECORDS: OnceLock<Box<[Record]>> = OnceLock::new();
 static STEP_OF_BUILD: AtomicU8 = AtomicU8::new(0);
 static STEP_OF_BUILD_STARTED_AT: AtomicU64 = AtomicU64::new(0);
 
-fn milliseconds_now() -> u64 {
+pub(crate) fn milliseconds_now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }

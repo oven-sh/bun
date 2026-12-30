@@ -181,6 +181,41 @@ test("supports unicode surrogate pairs", () => {
   );
 });
 
+// Added in wrap-ansi 10.0.0.
+test("does not split multi-codepoint grapheme clusters across lines", () => {
+  const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
+  const us = "\u{1F1FA}\u{1F1F8}";
+  const gb = "\u{1F1EC}\u{1F1E7}";
+  const wave = "\u{1F44B}\u{1F3FD}";
+  const tamil = "\u0BA8\u0BBF";
+
+  // ZWJ family emoji (7 codepoints, width 2)
+  expect(Bun.wrapAnsi(`a${family}b`, 2, { hard: true })).toBe(`a\n${family}\nb`);
+
+  // Flag emoji (2 regional indicators, width 2)
+  expect(Bun.wrapAnsi(`a${us}b`, 2, { hard: true })).toBe(`a\n${us}\nb`);
+
+  // Skin tone modifier (2 codepoints, width 2)
+  expect(Bun.wrapAnsi(`a${wave}b`, 2, { hard: true })).toBe(`a\n${wave}\nb`);
+
+  // Tamil combining character (2 codepoints)
+  expect(Bun.wrapAnsi(tamil + tamil, 1, { hard: true })).toBe(`${tamil}\n${tamil}`);
+
+  // Multiple grapheme clusters fitting on one line
+  expect(Bun.wrapAnsi(us + gb, 4, { hard: true })).toBe(us + gb);
+  expect(Bun.wrapAnsi(us + gb, 3, { hard: true })).toBe(`${us}\n${gb}`);
+
+  // Grapheme cluster at exact column boundary
+  expect(Bun.wrapAnsi(`ab${family}cd`, 4, { hard: true })).toBe(`ab${family}\ncd`);
+  expect(Bun.wrapAnsi(`ab${us}cd`, 4, { hard: true })).toBe(`ab${us}\ncd`);
+
+  // Soft wrapping does not split grapheme clusters
+  expect(Bun.wrapAnsi(`test ${family}`, 4)).toBe(`test\n${family}`);
+
+  // Colored grapheme clusters preserve ANSI codes across wraps
+  expect(stripAnsi(Bun.wrapAnsi(red(`a${family}b`), 2, { hard: true }))).toBe(`a\n${family}\nb`);
+});
+
 test("#23, properly wraps whitespace with no trimming", () => {
   expect(Bun.wrapAnsi("   ", 2, { trim: false })).toBe("  \n ");
   expect(Bun.wrapAnsi("   ", 2, { trim: false, hard: true })).toBe("  \n ");

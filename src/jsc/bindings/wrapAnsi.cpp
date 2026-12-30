@@ -1,6 +1,7 @@
 #include "root.h"
 #include "wrapAnsi.h"
 #include "ANSIHelpers.h"
+#include "stringWidth.h"
 #include "StringSizeLimit.h"
 #include "VectorSizeLimit.h"
 
@@ -9,6 +10,7 @@
 #include <wtf/text/StringBuilder.h>
 #include <wtf/Vector.h>
 #include <wtf/MathExtras.h>
+#include <array>
 #include <cmath>
 #include <optional>
 
@@ -224,6 +226,15 @@ template<typename Char>
     return rows.size() < maxVectorSize<Row<Char>>() && rows.tryAppend(Row<Char>());
 }
 
+static constexpr size_t measuredClustersBatch = 64;
+
+// Ends the last row with the text from `start` to `end` and starts the next row.
+template<typename Char>
+[[nodiscard]] static bool endRow(Vector<Row<Char>>& rows, const Char* start, const Char* end)
+{
+    return rows.last().append(start, end) && appendRow(rows);
+}
+
 // ============================================================================
 // Word Wrapping Core Logic
 // ============================================================================
@@ -232,45 +243,68 @@ template<typename Char>
 [[nodiscard]] static bool wrapWord(Vector<Row<Char>>& rows, const Char* wordStart, const Char* wordEnd, size_t columns, const WrapAnsiOptions& options)
 {
     size_t vis = rows.last().width(options.ambiguousIsNarrow);
+    const bool ambiguousIsWide = !options.ambiguousIsNarrow;
+    // 16-bit: the clusters from `it` on that StringWidth::leadingCodepointClusters() measured, a batch at a time.
+    std::array<StringWidth::CodepointCluster, measuredClustersBatch> measured;
+    size_t measuredCount = 0;
+    size_t measuredIndex = 0;
 
     const Char* it = wordStart;
+    // The last row gets the text from here to `it` when the row ends.
+    const Char* rowText = wordStart;
+
     while (it < wordEnd) {
         // An escape sequence is zero-width and never split across rows.
-        if (ANSI::isEscapeCharacter(*it)) {
-            const Char* seqEnd = ANSI::consumeANSI(it, wordEnd);
-            if (!rows.last().append(it, seqEnd))
-                return false;
-            it = seqEnd;
+        if (measuredIndex == measuredCount && ANSI::isEscapeCharacter(*it)) {
+            it = ANSI::consumeANSI(it, wordEnd);
             continue;
         }
 
-        size_t charLen = 1;
-        char32_t cp;
+        // A grapheme cluster is never split across rows either.
+        const Char* clusterEnd;
+        size_t clusterWidth;
         if constexpr (sizeof(Char) == 1) {
-            // Latin1: each byte is one character, direct 1:1 mapping to U+0000-U+00FF
-            cp = static_cast<uint8_t>(*it);
+            // Latin1: each byte is one character, direct 1:1 mapping to U+0000-U+00FF, and no two of them join.
+            clusterEnd = it + 1;
+            clusterWidth = getVisibleWidth(static_cast<uint8_t>(*it), ambiguousIsWide);
         } else {
-            cp = decodeUTF16(it, wordEnd - it, charLen);
+            if (measuredIndex == measuredCount) {
+                measuredCount = StringWidth::leadingCodepointClusters({ it, static_cast<size_t>(wordEnd - it) }, measured, ambiguousIsWide);
+                measuredIndex = 0;
+            }
+            if (measuredIndex < measuredCount) {
+                const auto cluster = measured[measuredIndex++];
+                clusterEnd = it + cluster.length;
+                clusterWidth = cluster.width;
+            } else {
+                // A cluster that is not in a batch. An escape sequence inside it moves with it.
+                const auto cluster = StringWidth::firstCluster({ it, static_cast<size_t>(wordEnd - it) }, ambiguousIsWide);
+                clusterEnd = it + cluster.length;
+                clusterWidth = cluster.width;
+            }
         }
-        uint8_t charWidth = getVisibleWidth(cp, !options.ambiguousIsNarrow);
 
-        if (vis + charWidth > columns) {
-            // Character doesn't fit on current line, start a new line
-            if (!appendRow(rows))
-                return false;
-            vis = 0;
+        if (vis + clusterWidth > columns) [[unlikely]] {
+            // wrap-ansi 10: a cluster without width stays in the row, and a row without text takes any cluster.
+            if (vis > 0 && clusterWidth > 0) {
+                if (!endRow(rows, rowText, it))
+                    return false;
+                rowText = it;
+                vis = 0;
+            }
         }
-        if (!rows.last().append(it, it + charLen))
-            return false;
-        vis += charWidth;
-        it += charLen;
+        vis += clusterWidth;
+        it = clusterEnd;
 
         if (vis == columns && it < wordEnd) {
-            if (!appendRow(rows))
+            if (!endRow(rows, rowText, it))
                 return false;
+            rowText = it;
             vis = 0;
         }
     }
+    if (!rows.last().append(rowText, wordEnd))
+        return false;
 
     // Handle edge case: last row is only ANSI escape codes
     if (vis == 0 && !rows.last().m_data.isEmpty() && rows.size() > 1) {

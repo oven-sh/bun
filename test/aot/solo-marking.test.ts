@@ -105,9 +105,14 @@ describe.skipIf(!without("locked environment"))("a thread that marks alone", () 
     const length = 50_000;
     using dir = tempDir("aot-solo-marking-donations", {
       "main.js": `
+        import { edenGC } from "bun:jsc";
         const item = {};
-        globalThis.kept = Array.from({ length: 40 }, () => Array(${length}).fill(item));
+        // From then on there is little else to mark, whatever the build.
         Bun.gc(true);
+        for (let i = 0; i < 10; i++) {
+          globalThis.kept = Array.from({ length: 40 }, () => Array(${length}).fill(item));
+          edenGC();
+        }
         console.log(kept.length);`,
     });
     const command = [bunExe(), "compile", "--aot-testing=Threads", "main.js", "--outfile", executable("donations")];

@@ -46,10 +46,11 @@
 using namespace JSC;
 extern "C" BunString BunString__fromBytes(const char* bytes, size_t length);
 
-// For the Rust-side inlined `deref()`, which has found the last reference.
-extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__destroy(WTF::StringImpl* impl)
+// For the Rust-side inlined `deref()`, which has found the last reference or a count that another thread has just written.
+// Not StringImpl::deref(): a compare-exchange right after a failed one mostly succeeds, and the contention would go unseen.
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__derefSlowCase(WTF::StringImpl* impl)
 {
-    WTF::StringImpl::destroy(impl);
+    WTF::StringImpl::derefSlowCase(impl);
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] bool BunString__fromJS(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue, [[ZIG_NONNULL]] BunString* bunString)
@@ -389,15 +390,6 @@ WTF::String copyCharacters(const WTF::String& string)
     return string.isNull() ? WTF::String() : WTF::String(copyCharacters(*string.impl()));
 }
 
-// Pre-hashed like what makeThreadShareable() shares in place. The copy of an empty string is the static one.
-static Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
-{
-    Ref<WTF::StringImpl> copy = copyCharacters(impl);
-    if (!copy->isStatic())
-        copy->hash();
-    return copy;
-}
-
 template<typename CharacterType>
 static RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes)
 {
@@ -415,9 +407,7 @@ RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool i
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
 {
     if (impl.isAtom() || impl.isSymbol() || impl.isSubString())
-        return threadShareableCopy(impl);
-    if (!impl.isStatic())
-        impl.hash();
+        return copyCharacters(impl);
     return impl;
 }
 
@@ -1042,11 +1032,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadIsolated(
     return !wtf->isAtom() && !wtf->isSymbol() && !wtf->isSubString();
 }
 
-// What BunString__makeThreadShareable yields: no base impl, and its hash already computed. A property key of any holder makes it an atom.
+// What BunString__makeThreadShareable yields: no base impl. A property key of any holder makes it an atom.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadShareable(
     const WTF::StringImpl* wtf)
 {
-    return !wtf->isSymbol() && !wtf->isSubString() && (wtf->isStatic() || wtf->hasHash());
+    return !wtf->isSymbol() && !wtf->isSubString();
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::StringImpl* str)
@@ -1077,6 +1067,8 @@ extern "C" WTF::StringImpl* WTFStringImpl__toWellFormed(WTF::StringImpl* string)
 
 extern "C" bool WTFStringImpl__borrowsCharacters(const WTF::StringImpl& string) { return string.isExternal(); }
 
+extern "C" bool WTFStringImpl__ownsCharacters(const WTF::StringImpl& string) { return WTF::AtomStringImpl::ownsCharacters(string); }
+
 extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
 
 static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
@@ -1092,8 +1084,7 @@ extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string,
 
 extern "C" WTF::StringImpl* WTFStringImpl__tryCopyToShare(const WTF::StringImpl& string)
 {
-    RefPtr copy = Bun::tryCopyCharacters(bytesOf(string), string.is8Bit());
-    return copy ? &Bun::makeThreadShareable(*copy).leakRef() : nullptr;
+    return Bun::tryCopyCharacters(bytesOf(string), string.is8Bit()).leakRef();
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSValue__upsertBunStringArray(

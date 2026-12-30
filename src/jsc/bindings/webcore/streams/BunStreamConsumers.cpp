@@ -28,8 +28,6 @@
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
 #include "SharedNative.h"
-#include "JSBuffer.h"
-#include "Bindgen/JSBytesView.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/ConstructData.h>
@@ -594,12 +592,6 @@ static JSValue convertChunksToText(JSGlobalObject* globalObject, JSValue chunksV
             if (exceedsStringLimit(span.size())) [[unlikely]] {
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
-            }
-            MallocSpan<uint8_t, WTF::StringImplMalloc> copy;
-            if (Bun::Bindgen::isSharedBuffer(chunk)) [[unlikely]] {
-                copy = Bun::copySharedBytes(globalObject, scope, span);
-                RETURN_IF_EXCEPTION(scope, {});
-                span = copy.span();
             }
             WTF::String text = Zig::convertUTF8ToString(span);
             if (text.isNull() && !span.empty()) [[unlikely]] {

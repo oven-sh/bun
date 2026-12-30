@@ -442,7 +442,7 @@ type TickFrame = import("../internal/process/tick_ring").Frame;
 // test/js/node/process/process-nexttick-is-native-code.test.ts holds their frames, without the line and column.
 export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTickQueue, drain: DrainMicrotasks) {
   const { ring, takeTick, setUp, asyncContext, install } = require("internal/process/next_tick_queue");
-  if (!USES_THREADS) $putInternalField(marker, 0, 0);
+  void (USES_THREADS || $putInternalField(marker, 0, 0));
   function startRing() {
     const tickRing = require("internal/process/tick_ring"),
       thread = USES_THREADS ? require("internal/threads").currentThread() : (undefined as never);

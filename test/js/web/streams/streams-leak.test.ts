@@ -179,3 +179,19 @@ test.skipIf(isWindows)(
     expect(after).toBeLessThan(before * (isASAN ? 3 : 1.5));
   },
 );
+
+test("text() does not copy a single chunk that is on a SharedArrayBuffer", async () => {
+  const size = 128 << 20;
+  async function peakWith(buffer: string) {
+    const script = `
+      const chunk = new Uint8Array(new ${buffer}(${size})).fill(97);
+      const text = await new ReadableStream({ start: it => (it.enqueue(chunk), it.close()) }).text();
+      console.log(JSON.stringify({ length: text.length, peak: process.resourceUsage().maxRSS * 1024 }));`;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv });
+    const [{ length, peak }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    expect({ length, exitCode }).toEqual({ length: size, exitCode: 0 });
+    return peak;
+  }
+  const [shared, plain] = await Promise.all([peakWith("SharedArrayBuffer"), peakWith("ArrayBuffer")]);
+  expect(shared - plain).toBeLessThan(size / 2);
+});

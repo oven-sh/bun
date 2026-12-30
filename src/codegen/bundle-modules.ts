@@ -361,7 +361,7 @@ const internalModuleDependencyTable = (() => {
   const flat: number[] = [];
   jsModules.forEach((id, n) => {
     offsets.push(flat.length);
-    const src = outputs.get(id)! + (outputsWithThreads.get(id) ?? "");
+    const src = outputs.get(id)!;
     const edges = new Set<number>();
     // Lazy require() calls inside functions count too: internal/util/inspect, internal/fs/watch and friends are only
     // ever reached that way, and the first is loaded by nearly every program (util.inspect, format, console, error

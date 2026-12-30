@@ -468,6 +468,34 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
   });
 });
 
+describe.concurrent("a type that is stored as UTF-16", () => {
+  test.each([
+    ["import()", `(await import("./config.txt", { with: { type } })).default`],
+    // The AOT suites run this compiled too, where a literal path gets its loader at the build.
+    ["require()", `require(process.cwd() + "/config.txt", { type })`],
+    // The statement gets the atom of its type, which is 8-bit although the property key has made it of the UTF-16 string.
+    ["an import statement", `((globalThis.names = { [type]: 1 }), await import("./statement.js")).default`],
+  ])("%s", async (_, expression) => {
+    using dir = tempDir("import-attributes-utf16", {
+      "config.txt": "key = 1",
+      "statement.js": `import config from "./config.txt" with { type: "toml" }; export default config;`,
+      "main.js": `
+        import { jscDescribe } from "bun:jsc";
+        const type = Buffer.from("74006f006d006c00", "hex").toString("utf16le");
+        const isUTF16 = jscDescribe(type).includes("8Bit:(0)");
+        console.log(JSON.stringify({ type, isUTF16, config: ${expression} }));
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ type: "toml", isUTF16: true, config: { key: 1 } }),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("other loaders do not crash", () => {
   for (const skipped_loader of other_loaders_do_not_crash) {
     test(skipped_loader, async () => {

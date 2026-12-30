@@ -82,6 +82,35 @@ test("a spy's implementation replaces the method, and mockRestore() gives it bac
   });
 });
 
+test("a mock of an array method answers a call with a simple callback", async () => {
+  const calls = Object.entries({
+    some: "x => x > 1",
+    every: "x => x > 1",
+    find: "x => x > 1",
+    findIndex: "x => x > 1",
+    filter: "x => x > 1",
+    map: "x => x * 2",
+    reduce: "(sum, x) => sum + x, 0",
+  });
+  const tests = calls.map(
+    ([method, passed]) => `
+      function ${method}InTail(list) { return list.${method}(${passed}); }
+      test("${method}", () => {
+        const spy = spyOn(Array.prototype, "${method}").mockReturnValue("mocked");
+        const answers = [];
+        try {
+          for (let i = 0; i < 2; i++) answers.push([3, i, 2].${method}(${passed}), ${method}InTail([3, i, 2]));
+        } finally {
+          spy.mockRestore();
+        }
+        expect(answers).toEqual(["mocked", "mocked", "mocked", "mocked"]);
+      });`,
+  );
+  await expectCompiledToRunAsPlain({
+    "one.test.js": `import { expect, spyOn, test } from "bun:test";${tests.join("")}`,
+  });
+});
+
 test("mock.restore() gives back every member that was spied on", async () => {
   await expectCompiledToRunAsPlain({
     ...app,

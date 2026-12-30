@@ -562,13 +562,6 @@ function getArgon2BufferSource(buffer: string | BufferSource, name: string): Buf
 
 const BufferByteLength = Buffer.byteLength;
 
-// A string is left for native code to encode, which zeroes its copy.
-function validateArgon2Password(value: string | BufferSource, name: string) {
-  const byteLength =
-    typeof value === "string" ? BufferByteLength(value) : getArgon2BufferSource(value, name).byteLength;
-  validateInteger(byteLength, `${name}.byteLength`, 0, 2 ** 32 - 1);
-}
-
 // Mirrors `check()` in node's lib/internal/crypto/argon2.js, except a
 // wrong-typed secret/associatedData names the property (node passes no name
 // there and trips ERR_INTERNAL_ASSERTION on it).
@@ -609,8 +602,13 @@ function checkArgon2(
   const { parallelism, tagLength, memory, passes } = parameters;
   const MAX_POSITIVE_UINT_32 = 2 ** 32 - 1;
 
+  // A message or secret that is a string is left for native code to encode, which zeroes its copy.
   const message = parameters.message;
-  validateArgon2Password(message, "parameters.message");
+  const messageLength =
+    typeof message === "string"
+      ? BufferByteLength(message)
+      : getArgon2BufferSource(message, "parameters.message").byteLength;
+  validateInteger(messageLength, "parameters.message.byteLength", 0, MAX_POSITIVE_UINT_32);
 
   const nonce = getArgon2BufferSource(parameters.nonce, "parameters.nonce");
   validateInteger(nonce.byteLength, "parameters.nonce.byteLength", 8, MAX_POSITIVE_UINT_32);
@@ -624,7 +622,11 @@ function checkArgon2(
   if (secret === undefined) {
     secret = new Uint8Array(0);
   } else {
-    validateArgon2Password(secret, "parameters.secret");
+    const secretLength =
+      typeof secret === "string"
+        ? BufferByteLength(secret)
+        : getArgon2BufferSource(secret, "parameters.secret").byteLength;
+    validateInteger(secretLength, "parameters.secret.byteLength", 0, MAX_POSITIVE_UINT_32);
   }
 
   let associatedData = parameters.associatedData;

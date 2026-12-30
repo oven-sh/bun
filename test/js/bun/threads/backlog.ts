@@ -2,7 +2,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
 /** Each write of the program to stderr is answered on its stdin. */
-export async function countOf(source: string, env = {}) {
+export async function countOf(source: string, env = {}, { inWorker = false, descriptors = 0 } = {}) {
   const prelude = `
       const functions = Array.from({ length: 200 }, (_, i) => new Function("return " + i));
       const warmUp = () => functions.forEach(f => f());
@@ -18,9 +18,16 @@ export async function countOf(source: string, env = {}) {
       }).asyncJoin()));
       const hostname = "127.0.0.1", serve = () => Bun.serve({ hostname, port: 0, fetch: () => new Response() }).url;
       const exitWith = count => (console.log(count), process.exit());`;
+  let program = prelude + source;
+  if (inWorker) {
+    program = `const worker = new Worker(URL.createObjectURL(new Blob([${JSON.stringify(program)}])));
+      worker.addEventListener("error", ({ message }) => console.error(message));
+      worker.addEventListener("close", ({ code }) => (process.exitCode = code));`;
+  }
+  const limit = descriptors ? ["sh", "-c", `ulimit -n ${descriptors} && exec "$@"`, "sh"] : [];
   await using proc = Bun.spawn({
     // The child of a concurrent test that times out is not killed.
-    cmd: [bunExe(), "--no-orphans", "--useJSThreads", "-e", prelude + source],
+    cmd: [...limit, bunExe(), "--no-orphans", "--useJSThreads", "-e", program],
     env: {
       ...bunEnv,
       BUN_JSC_useJSThreadsJIT: "1",

@@ -50,4 +50,43 @@ bun run dev
 
 ---
 
+## Check your app before deployment
+
+If your host sets `PORT`, check that your server listens on that port. Replace `export default app;` in `server.ts` above with a health route and an explicit call to `Bun.serve`.
+
+```ts server.ts icon="/icons/typescript.svg"
+app.get("/healthz", c => c.text("ok"));
+
+Bun.serve({
+  hostname: "0.0.0.0",
+  port: Number(process.env.PORT || 3000),
+  fetch: app.fetch,
+});
+```
+
+Commit `bun.lock` to pin dependency versions. The start command selects the runtime. Node.js lacks `Bun.serve`, so add a `start` script to `package.json` that runs Bun. Set your host’s start command to `bun run start`.
+
+```json package.json icon="file-json"
+{
+  "scripts": {
+    "start": "bun server.ts"
+  }
+}
+```
+
+Test the start command locally with a port other than the default of `3000`.
+
+```sh terminal icon="terminal"
+bun install --frozen-lockfile
+PORT=4100 bun run start
+```
+
+In another terminal, check that the server returns `200 OK` with the body `ok` on port `4100`.
+
+```sh terminal icon="terminal"
+curl -i http://localhost:4100/healthz
+```
+
+---
+
 Refer to Hono's [getting started with Bun](https://hono.dev/docs/getting-started/bun) guide.

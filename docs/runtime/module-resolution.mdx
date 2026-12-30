@@ -186,7 +186,7 @@ Once it finds the `foo` package, Bun reads its `package.json` to determine the p
   "name": "foo",
   "exports": {
     "bun": "./index.js",
-    "node-addons": "./index.js", // unless --no-addons was passed
+    "node-addons": "./index.js", // unless --no-addons was passed or the build target is "browser"
     "module-sync": "./index.mjs", // an ES module without top-level await
     "node": "./index.js",
     "require": "./index.js", // if the importer uses require()

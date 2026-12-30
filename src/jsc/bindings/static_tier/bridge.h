@@ -198,6 +198,16 @@ struct Bridge {
     B was_sent { false };
     B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
   } long_keys[4];
+  // Likewise for other long strings in the engine's own memory. See "text_of_cell".
+  struct CrossedText {
+    JSC::Weak<JSC::JSString> cell {};
+    P string { nullptr };
+    // The first is what "text_crossings" was when it last crossed.
+    u32 crossing { 0 }, copies { 0 };
+    B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
+  };
+  HashMap<JSC::JSString*, CrossedText> crossed_texts;
+  u32 text_crossings { 0 };
   // The second is about what the latest literal takes.
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   // See common_ropes.h.
@@ -1428,6 +1438,26 @@ static P shared_copy(P s) {
   if (LEN(s) <= MAX_COPIED || !shares_long_texts(0)) return s;
   return shared_long_text(IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)), nullptr, s);
 }
+// To compare or copy the characters again would make each crossing take as long as the first.
+static P text_of_cell(const String& text, JSC::JSString* cell, auto find_equal) {
+  auto& all = BRIDGE.crossed_texts;
+  if (all.size() >= 256 && !all.contains(cell)) all.clear();
+  auto& known = all.add(cell, Bridge::CrossedText {}).iterator->value;
+  // A dead one may have had the same address.
+  B is_new = !known.cell;
+  if (is_new) known = { .cell = JSC::Weak(cell) };
+  known.crossing = ++BRIDGE.text_crossings;
+  if (P s = known.string; s && !is_rope(s) && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit()) {
+    if (STRESSING && memcmp(DATA(s), characters_of(text), text.sizeInBytes())) die("the copy of a string of the engine has other characters");
+    return s;
+  }
+  // As for a key, below. A collection neither adds nor removes an entry.
+  B counts = !is_new && 2 * pages_since_key * PAGE < text.sizeInBytes();
+  known.string = find_equal() ?: str_of(text);
+  if (counts) known.copies++, do_keys_stay |= known.is_copied_often();
+  if (!is_new) pages_since_key = 0;
+  return known.string;
+}
 // Or null.
 OUTLINE P long_without_copy(const String& text, JSC::JSString* cell) {
   auto shared = [&] { return shares_long_texts(text.sizeInBytes()) ? shared_long_text(text, text.impl(), nullptr) : nullptr; };
@@ -1437,7 +1467,7 @@ OUTLINE P long_without_copy(const String& text, JSC::JSString* cell) {
   waiting_frame = 0;
   if (P s = known_key(text)) return text.impl()->isAtom() ? remember_key(s, text, cell).string : s;
   if (P s = str_without_copy(*text.impl()) ?: take_back_long(text)) return s;
-  if (!text.impl()->isAtom()) return shared();
+  if (!text.impl()->isAtom()) return cell && may_be_common(text.length(), !text.is8Bit()) ? text_of_cell(text, cell, shared) : shared();
   // Each copy may lead to a collection that frees it. That only matters if the program allocates far less than that itself.
   B counts = 2 * pages_since_key * PAGE < text.sizeInBytes();
   auto& key = remember_key(shared() ?: str_of(text), text, cell);

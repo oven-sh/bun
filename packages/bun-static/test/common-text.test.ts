@@ -97,6 +97,19 @@ test.concurrent.skipIf(!hasTier || isASAN)("with little memory, garbage goes bef
   compare("dropped.cjs", "--without=inference", [], { BUN_STATIC_MEMORY_MB: "800" }),
 );
 
+describe.concurrent.skipIf(!hasTier)("a flat string of the engine that crosses again", () => {
+  // That would read 32 TB.
+  const sizes = [String(2 ** 24), "2", "1000000"];
+  test.skipIf(isASAN).each(MODES)("is not copied each time, %s", flags => compare("again.cjs", flags, sizes));
+  test.skipIf(isASAN)("nor compared", () => compare("again.cjs", "--without=inference", [...sizes, "keep"]));
+  test.each(MODES)("keeps its characters, %s", flags =>
+    compare("again.cjs", `${flags} --check`, ["40000", "1000", "20", "keep"]),
+  );
+  test.each([{ BUN_STATIC_STRESS: "5" }, { BUN_STATIC_INSPECT: "1" }])("also with %j", variables =>
+    compare("again.cjs", "--without=inference --check", ["40000", "60", "20", "keep"], variables),
+  );
+});
+
 describe.concurrent.skipIf(!hasTier)("a long key", () => {
   const sizes = isASAN ? [String(length), "8000"] : [String(2 ** 24), "400000"];
   test.each(["argument", "kept"])("is not read each time that it comes from the engine, %s", kind =>

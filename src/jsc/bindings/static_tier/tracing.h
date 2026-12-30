@@ -1285,6 +1285,9 @@ static void mark_bridge(auto& m) {
   if (program.realm) for (auto& member : BRIDGE.members) m.mark(member.handle);
   for (auto& entry : BRIDGE.long_strings) if (entry.has_returned && entry.is_used_by_engine()) m.mark(P_V(entry.string));
   if (do_keys_stay && !is_pressed) for (auto& key : BRIDGE.long_keys) if (key.is_copied_often()) m.mark(P_V(key.string));
+  // No more than there are keys.
+  if (do_keys_stay && !is_pressed)
+    for (auto& text : BRIDGE.crossed_texts.values()) if (text.is_copied_often() && BRIDGE.text_crossings - text.crossing < std::size(BRIDGE.long_keys)) m.mark(P_V(text.string));
   if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
 }
@@ -1296,6 +1299,7 @@ static void sweep_long_strings(Marker& m) {
     if (key.string && (m.reason & SHELVING || m.is_dead(P_V(key.string)))) key.string = nullptr;
     if (key.string) m.pin(P_V(key.string));
   }
+  for (auto& text : BRIDGE.crossed_texts.values()) if (text.string && (m.reason & (MOVING | SHELVING) || m.is_dead(P_V(text.string)))) text.string = nullptr;
   for (auto& entry : BRIDGE.long_strings) {
     P& string = entry.string;
     String& text = entry.text;

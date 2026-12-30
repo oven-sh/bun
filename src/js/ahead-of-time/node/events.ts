@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6e820457e12d9c91390f1c656d673f0dcd85d660864dded3d62b02fb94de369f.
+// Written against that file with the SHA-256 1dcdaafd3c84245e7dbb9840ca7ef175e41924fba90c83dffc18eedec3e5e40d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -279,8 +279,6 @@ function initializeProxyReceiver(emitter: any, opts?: $Node.EventEmitterOptions)
 Object.defineProperty(EventEmitter, "name", { value: "EventEmitter", configurable: true });
 // Two statements: the object goes nowhere but under `prototype`, so a compiler that reads this text knows the members that are laid below.
 EventEmitter.prototype = {} as $Node.EventEmitterPrototype;
-// See jsFunctionToClass().
-if (USES_THREADS) Object.$defineProperty(EventEmitter, "prototype", { __proto__: null, configurable: false });
 const EventEmitterPrototype = EventEmitter.prototype;
 
 EventEmitterPrototype.setMaxListeners = function setMaxListeners(this: $Node.EventEmitter, n: number) {

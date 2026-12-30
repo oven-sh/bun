@@ -3686,16 +3686,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionToClass, (JSC::JSGlobalObject * globalObject,
     prototype->didBecomePrototype(vm);
     prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), target, PropertyAttribute::DontEnum | 0);
 
-    unsigned attributes = PropertyAttribute::DontEnum | 0;
-    // With threads, `new` only allocates in line if `prototype` is not configurable, which is also how it is in Node.js.
-    if (JSC::threadsEnabled() && !callFrame->argument(3).isTrue()) [[unlikely]]
-        attributes |= PropertyAttribute::DontDelete;
-
 #if ENABLE(AOT)
-    if (vm.hasCompiledCode() && JSC::AOT::CompiledCallee::isCompiledCallee(target)) {
+    if (target->vm().hasCompiledCode() && JSC::AOT::CompiledCallee::isCompiledCallee(target)) {
         target->methodTable()->setPrototype(target, globalObject, base, true);
         RETURN_IF_EXCEPTION(scope, {});
-        JSC::AOT::CompiledCallee::setPrototypeProperty(vm, target, prototype, attributes);
+        JSC::AOT::CompiledCallee::setPrototypeProperty(vm, target, prototype, PropertyAttribute::DontEnum | 0);
         // The first read of name replaces what the putDirect below stores (JSFunction::reifyName): by the function's own name, with these attributes.
         String ownName = JSC::AOT::CompiledCallee::name(target);
         JSC::AOT::CompiledCallee::setNameProperty(globalObject, target, jsString(vm, ownName.impl()), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
@@ -3704,7 +3699,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionToClass, (JSC::JSGlobalObject * globalObject,
     }
 #endif
     target->setPrototypeDirect(vm, base);
-    target->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, attributes);
+    target->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | 0);
     target->putDirect(vm, JSC::Identifiers::nameAtom(), name, PropertyAttribute::DontEnum | 0);
 
     return JSValue::encode(jsUndefined());

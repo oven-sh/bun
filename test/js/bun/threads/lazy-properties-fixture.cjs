@@ -410,6 +410,15 @@ const withoutRaces = {
     same(calls, 0);
   },
 
+  "the descriptors of any two built-in classes are copied to one object, as merge-descriptors does"() {
+    const { Readable, Writable } = require("node:stream");
+    const classes = [Readable, Readable.ReadableState, Writable.WritableState];
+    classes.push(require("node:events"), require("node:tty").ReadStream, require("node:url").Url);
+    const merge = (target, source) => Object.defineProperties(target, Object.getOwnPropertyDescriptors(source));
+    for (const first of classes)
+      for (const second of classes) assert.strictEqual(merge(merge({}, first), second).prototype, second.prototype);
+  },
+
   "a header line reads the headers"() {
     const message = makeMessage();
     message.rawHeaders = ["a", "1", "a", { toString: () => Object.keys(message.headers).length }];

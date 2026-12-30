@@ -353,7 +353,7 @@ export default b.declarations(
     },
     // It makes a function a class: under the base, with a new object under the prototype of the base as its prototype, and with the name.
     toClass: {
-      args: { target: b.any, name: b.any.optional, base: b.any.optional, staysConfigurable: b.any.optional },
+      args: { target: b.any, name: b.any.optional, base: b.any.optional },
       returns: b.undefined,
       capability: "js",
       throws: true,
@@ -361,7 +361,6 @@ export default b.declarations(
         target: [...retainedByNativeCode, b.prototypeSetTo("base"), b.definesName(["prototype", "name"], b.any)],
         name: retainedByNativeCode,
         base: retainedByNativeCode,
-        staysConfigurable: retainedByNativeCode,
       },
       implementation: b.hostCall,
     },

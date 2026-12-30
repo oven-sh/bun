@@ -199,30 +199,26 @@ test.concurrent.skipIf(!isLinux || isASAN || process.getuid!() === 0)(
   },
 );
 
-test.concurrent("optimized code follows the prototype of a built-in constructor, which cannot be deleted", async () => {
+test.concurrent("optimized code follows the prototype of a built-in constructor", async () => {
   using dir = tempDir("threads-jit-prototype", {
     "main.js": `
       import { noInline, numberOfDFGCompiles } from "bun:jsc";
-      import { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
-      import { Socket } from "node:net";
-      import { Duplex, Readable, Transform, Writable } from "node:stream";
-      const all = [ClientRequest, IncomingMessage, ServerResponse, Socket, Duplex, Readable, Transform, Writable];
-      all.push(require("node:events"), Readable.ReadableState, Writable.WritableState);
-      // This one makes its prototype when it is first read.
-      require("node:tty").ReadStream.prototype.setRawMode.name;
+      import { IncomingMessage } from "node:http";
+      import { Readable } from "node:stream";
       const stale = [IncomingMessage, Readable].filter(Made => {
+        // Otherwise the prototype is not cached.
+        Object.defineProperty(Made, "prototype", { configurable: false });
         const create = new Function("Made", "return () => new Made(); // " + Made.name)(Made);
         noInline(create);
         while (!numberOfDFGCompiles(create)) create();
         const other = new Thread(() => (Made.prototype = Object.create(Made.prototype))).join();
         return Object.getPrototypeOf(create()) !== other;
       });
-      const deleted = all.filter(Made => Reflect.deleteProperty(Made, "prototype"));
-      console.log(JSON.stringify([stale, deleted].map(list => list.map(Made => Made.name))));`,
+      console.log(JSON.stringify(stale.map(Made => Made.name)));`,
   });
   const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0" };
   const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[[],[]]\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[]\n", stderr: "", exitCode: 0 });
 });
 
 // Most run one at a time: a Thread that gets no core for too long is taken for stuck.

@@ -1,11 +1,11 @@
 // Shared code finds its VM in another way on each system, and the engine leaves the JIT off if that fails. WebKit's CI only tests Linux.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
-import { interpreted, run } from "./schedules";
+import { run, withJIT } from "./schedules";
 
-const command = interpreted("jit-fixture.js");
-const baseline = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useDFGJIT: "0", BUN_JSC_useConcurrentJIT: "0" };
+const command = withJIT("jit-fixture.js");
+const baseline = { BUN_JSC_useDFGJIT: "0", BUN_JSC_useConcurrentJIT: "0" };
 
 test.concurrent.each(["the main thread", "a Thread"])("what %s has compiled is not compiled again", async first => {
   const env = { ...baseline, BUN_JSC_reportBaselineCompileTimes: "1" };
@@ -107,10 +107,36 @@ test.concurrent.each([
       state.isReplaced = true;
       console.log(reader.join());`,
   });
-  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0" };
+  const env = { BUN_JSC_useConcurrentJIT: "0" };
   const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 });
+
+// The limit does not apply to root. The leak check of ASAN needs a native thread.
+test.concurrent.skipIf(!isLinux || isASAN || process.getuid!() === 0)(
+  "Bun.gc() returns if no compiler thread can start",
+  async () => {
+    const source = `
+    const { symbols } = require("bun:ffi").dlopen(${JSON.stringify(libcPathForDlopen())}, { setrlimit: { args: ["i32", "ptr"], returns: "i32" } });
+    await new Thread(() => {}).asyncJoin();
+    Bun.gc(true);
+    const RLIMIT_NPROC = 6, result = symbols.setrlimit(RLIMIT_NPROC, new BigUint64Array([1n, 1n]));
+    function hot() {}
+    for (let round = 0; round < 2; round++) {
+      for (let i = 0; i < 1e5; i++) hot();
+      Bun.gc(true);
+    }
+    console.log(result);`;
+    // Nothing may start a helper thread before the limit is set.
+    const env = {
+      BUN_JSC_useConcurrentJIT: "1",
+      BUN_JSC_numberOfGCMarkers: "1",
+      BUN_JSC_thresholdForJITAfterWarmUp: "100000",
+    };
+    const result = await run([bunExe(), "--useJSThreads", "-e", source], {}, env);
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  },
+);
 
 // Most run one at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
@@ -138,7 +164,6 @@ describe("a queue of busy Threads", () => {
       cmd: [bunExe(), "--no-orphans", "--useJSThreads", "-e", prelude + source],
       env: {
         ...bunEnv,
-        BUN_JSC_useJSThreadsJIT: "1",
         BUN_JSC_jsThreadCarriers: "1",
         BUN_JSC_jsThreadsKeptApart: "512",
         ...env,

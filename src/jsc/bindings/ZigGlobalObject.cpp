@@ -483,7 +483,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                     if (runsCompiledCode && !isOptionThatCompiledCodeTakesFromEnvironment(env + 8)) [[unlikely]]
                         onCrash({ env, strcspn(env, "=") });
 #endif
-                    // Skipped and not set back afterwards, because setting it turns the JIT off.
+                    // Skipped and not set back afterwards, because setting it changes other options.
                     if (Bun__JSThreads__areRefused() && StringView::fromLatin1(env + 8).startsWithIgnoringASCIICase("useJSThreads="_s))
                         continue;
                     if (!JSC::Options::setOption(env + 8)) [[unlikely]] {

@@ -5,7 +5,7 @@ import { bunExe } from "harness";
 import { join } from "node:path";
 import { run } from "../threads/schedules";
 
-// There is no JIT with threads. A file that is in test/no-validate-*.txt would be validated here.
+// A file that is in test/no-validate-*.txt would be validated here.
 const files = [
   "bun/bun-object/deep-equals.test.ts",
   "bun/console/console-table.test.ts",

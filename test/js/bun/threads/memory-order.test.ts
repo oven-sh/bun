@@ -3,12 +3,13 @@ import { bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
-import { compiled, interpreted, run } from "./schedules";
+import { compiled, interpreted, run, withJIT } from "./schedules";
 
 const ways = ["a field", "a computed name", "read-modify-write", "an element", "a typed array", "a Lock"];
 
 describe.each([
   ["interpreted", interpreted, "1"],
+  ["with the JIT", withJIT, "1"],
   ["compiled", compiled, "16"],
 ])("%s", (_, way, repeats) => {
   const command = way("memory-order-fixture.js");

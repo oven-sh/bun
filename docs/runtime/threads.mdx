@@ -50,7 +50,7 @@ console.log(thread.join()); // 3
 bun --useJSThreads app.ts
 ```
 
-`--useJSThreads` turns off the JIT for JavaScript, so your code runs in the interpreter. For speed, [compile it ahead of time](/compiler/aot). `bun compile` sees that your program uses `Thread` and needs no flag.
+With `--useJSThreads`, [the JIT](#the-jit) compiles your code on every thread. You can also [compile it ahead of time](/compiler/aot). `bun compile` sees that your program uses `Thread` and needs no flag.
 
 ```bash terminal icon="terminal"
 bun compile ./app.ts && ./app
@@ -1250,6 +1250,38 @@ io.on("connection", socket => {
 });
 ```
 
+## The JIT
+
+With `bun --useJSThreads`, every thread runs JIT-compiled code, and threads that call the same function usually share its code. This section doesn't apply to code that's compiled ahead of time.
+
+Code that's safe for threads is slower, even if you never start one. Prettier on the main thread takes about 15% longer with the flag than without it.
+
+To run all JavaScript in the interpreter, set `BUN_JSC_useJSThreadsJIT=0`. That uses less memory, but Prettier then takes about 5 times as long.
+
+### Slow cases
+
+| Case                                                                                        | What happens                                                                                                                                                      | How to avoid it                                                 |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Many more running threads than cores                                                        | Each native thread warms up and keeps its own caches. Prettier on 8 cores used 0.6 GB with 8 threads, 3 GB with 64 and up to 21 GB with 500.                      | [Run one job per core](#run-many-jobs).                         |
+| Each thread takes a different branch of one hot function, or passes it a different callback | Bun compiles the function several times. A property read in such a branch can stay about 3 times slower.                                                          | Give each kind of job its own function, and share one callback. |
+| `shift()` on an array that has named properties                                             | Each call moves every element. Emptying an array of 200,000 takes seconds.                                                                                        | Keep the array and the properties in separate objects.          |
+| Freezing a `RegExp` that has the `g` or `y` flag, or passing any to `Thread.restrict()`     | It [pauses every thread](#operations-that-pause-every-thread).                                                                                                    | Skip regular expressions in a deep-freeze helper.               |
+| Many regular expressions on many threads                                                    | Each native thread compiles its own copy. When there's no room left, threads interpret patterns instead. On ARM64 that takes about 1,000 patterns on 100 threads. | Limit how many threads run at once.                             |
+
+### When a thread starts
+
+If you start more busy threads than there are cores, Bun can queue them and run about one per core. That's faster and uses less memory than warming up a native thread for each. Bun doesn't queue them while input arrives steadily, from about 10 times a second. Threads that you start right after input or in a timer can pass the queue.
+
+Some threads wait longer because of this:
+
+- **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second. One that starts dozens can wait up to two.
+- **Threads that spin or never end.** Starting 64 of them takes about 2 seconds on one core, or 7 if short threads keep starting too. Threads that spin until queued ones have run can make those over 10 times slower. To wait for another thread, use `Atomics.wait()` or a [`Condition`](#condition) instead of a loop.
+- **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. That can take seconds.
+
+Input also makes the queue less effective. On one core, a build with a thread for each file can take twice the time and memory if input arrives every 300 ms.
+
+On an overloaded server, short requests can wait longer behind jobs that take just under 100 ms than behind slower jobs. To keep latency low, [limit how many jobs run at once](#run-many-jobs).
+
 ## Limits
 
 - **Compiler bugs.** If the compiler wrongly decides that threads don't share an object, the executable can lose writes to it or crash. If a compiled program fails and `bun --useJSThreads` runs it correctly, [report it](https://github.com/oven-sh/bun/issues). `--aot-harden=proof-checks` can also abort a correct program, when nested loops read an array while another thread stores a new type of value in it.
@@ -1270,7 +1302,7 @@ io.on("connection", socket => {
 - **A slice of a file as `stdin`.** `Bun.spawn()` sends it from the event loop of its thread, like a stream. So does `Bun.$` for a slice of a file descriptor or a slice in a `Response`. If that thread blocks until the child has finished, both can wait forever.
 - **Descriptors while a child starts.** On Linux, a child that one thread is starting briefly holds the descriptors that other threads close. Running a file that you have just written can then fail with `ETXTBSY`, and listening on an address that you have just closed can fail too. Retry the call.
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
-- **Hundreds of threads.** Bun doesn't limit running threads to the number of cores. If each computes for tens of milliseconds or more, all of them can run at once, each with its own memory. If running threads keep every core busy by starting new ones, those waiting to start can begin as slowly as 10 a second, or not at all while the process has no free file descriptor. That takes more than 512 threads, or fewer under `ulimit` limits. Bursts on an overloaded machine can also leave about 500 native threads, which stay until the process exits. To bound latency and memory, [limit how many run at once](#run-many-jobs).
+- **Hundreds of threads.** Unless it [queues them for the JIT](#when-a-thread-starts), Bun doesn't limit running threads to the number of cores. If each computes for tens of milliseconds or more, all of them can run at once, each with its own memory. If running threads keep every core busy by starting new ones, those waiting to start can begin as slowly as 10 a second, or not at all while the process has no free file descriptor. That takes more than 512 threads, or fewer under `ulimit` limits. Bursts on an overloaded machine can also leave about 500 native threads, which stay until the process exits. To bound latency and memory, [limit how many run at once](#run-many-jobs).
 - **Work that isn't interrupted.** An endless chain of promise callbacks that are all built-in functions keeps its native thread, so the threads that share it never run. Garbage collection and other pauses wait for a run of promises that have no callbacks, for built-in `FinalizationRegistry` callbacks and for a deep recursion to return.
 - **Running out of memory.** A server that writes a lot of shared data can peak at 3 to 4 times its live data. 1,000 threads that each passed 20 MB to a promise callback peaked at 18 GB. On Linux, a process that is close to `vm.max_map_count` can abort during garbage collection. Limit how many threads run at once.
 - **Memory of native threads.** Each native thread keeps the buffers and caches of the APIs that its threads have used, even when it is idle. In a program that uses many APIs on short-lived threads, that can slowly grow to 5 MB or more for each. To keep it low, limit how many threads run at once.

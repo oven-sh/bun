@@ -5194,7 +5194,7 @@
     },
     {
       "name": "useJSThreads",
-      "description": "(Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal. Disables the JIT",
+      "description": "(Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal",
       "hasValue": false,
       "required": false,
       "multiple": false

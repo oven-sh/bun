@@ -353,7 +353,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--redis-preconnect                Preconnect to $REDIS_URL at startup"),
     parse_param!("--sql-preconnect                  Preconnect to PostgreSQL at startup"),
     parse_param!(
-        "--useJSThreads                    (Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal. Disables the JIT"
+        "--useJSThreads                    (Experimental) Enable shared-memory threads: Thread, Lock, Condition and ThreadLocal"
     ),
     parse_param!(
         "--no-addons                       Throw an error if process.dlopen or bun:ffi cc() is called, and disable export condition \"node-addons\""

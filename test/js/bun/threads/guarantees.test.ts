@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { isLinux, isMusl, isWindows } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { compiled, interpreted, run } from "./schedules";
+import { compiled, interpreted, run, withJIT } from "./schedules";
 
 const fixture = join(import.meta.dir, "guarantees-fixture.mjs");
 const cases = Array.from(readFileSync(fixture, "utf8").matchAll(/^  async "(.+ .+)"\(\) \{/gm), ([, name]) => name);
@@ -20,7 +20,7 @@ test("every case of the fixture is run", async () => {
   expect(JSON.parse(stdout).sort()).toEqual([...cases, "console", "exit"].sort());
 });
 
-describe.each(Object.entries({ interpreted, compiled }))("%s", (_, prepare) => {
+describe.each(Object.entries({ interpreted, withJIT, compiled }))("%s", (_, prepare) => {
   const command = prepare(fixture);
 
   for (const name of cases) {

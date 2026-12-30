@@ -2,7 +2,7 @@
 //
 // Prints the median wall-clock milliseconds of a fixed amount of work, their range, and the peak RSS of the median run.
 // "none" is that work in a program without threads. The libraries can also run in Workers.
-// Threads turn off the JIT, so the interpreted "none" has it off too. Compiled programs get ten times the work.
+// The interpreted mode has the JIT off in every column. Compiled programs get ten times the work.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,7 +36,7 @@ function prepare(name, mode, hasThreads, hasWorkers = false) {
   ];
   if (mode === "interpreted") {
     const flags = hasThreads ? ["--useJSThreads"] : [];
-    const env = hasThreads ? process.env : { ...process.env, BUN_JSC_useBaselineJIT: "0", BUN_JSC_useDFGJIT: "0" };
+    const env = { ...process.env, BUN_JSC_useJSThreadsJIT: "0", BUN_JSC_useBaselineJIT: "0", BUN_JSC_useDFGJIT: "0" };
     return count => execFileSync(process.execPath, [...flags, ...source, count, "1"], { env });
   }
   const executable = join(directory, `${name}-${hasThreads}-${hasWorkers}.exe`);

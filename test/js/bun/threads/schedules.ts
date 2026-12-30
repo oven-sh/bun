@@ -51,9 +51,16 @@ const cores = allowedCores();
 const freeCores = [...cores];
 const waitingForCore: ((core: number) => void)[] = [];
 
+/** As the first word of a command for `run()`. */
+export const withoutJIT = "BUN_JSC_useJSThreadsJIT=0";
+
 /** Runs no more children at a time than there are cores. */
 export async function run(cmd: string[], schedule: Schedule = {}, moreEnv: NodeJS.Dict<string> = {}) {
   const { env, isOnOneCore } = schedule;
+  if (cmd[0] === withoutJIT) {
+    cmd = cmd.slice(1);
+    moreEnv = { BUN_JSC_useJSThreadsJIT: "0", ...moreEnv };
+  }
   using dir = tempDir("threads-schedule", {});
   const core = freeCores.pop() ?? (await new Promise<number>(resolve => waitingForCore.push(resolve)));
   function spawn() {
@@ -89,8 +96,12 @@ export async function expectCompiledRaceToPrint(files: Record<string, string>, s
   }
 }
 
-/** Each of these two gives the command that runs a fixture in the tests of the current `describe()`. */
+/** Each of these three gives the command that runs a fixture in the tests of the current `describe()`. */
 export function interpreted(fixture: string) {
+  return () => [withoutJIT, ...withJIT(fixture)()];
+}
+
+export function withJIT(fixture: string) {
   return () => [bunExe(), "--useJSThreads", resolve(import.meta.dir, fixture)];
 }
 

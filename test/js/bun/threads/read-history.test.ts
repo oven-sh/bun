@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { fenceAt, groups, program } from "./read-history-generator.mjs";
-import { badSchedules, run, type Schedule } from "./schedules";
+import { badSchedules, run, type Schedule, withoutJIT } from "./schedules";
 
 const millisecondsOfGroup = 300;
 const allGroups = Object.keys(groups);
@@ -19,10 +19,11 @@ const nothingWrong = { stdout: "0\n", stderr: "", exitCode: 0 };
 
 describe.each([
   ["interpreted", null, allGroups],
+  ["with the JIT", null, allGroups],
   ["compiled", [], allGroups],
   ["compiled with everything shared", ["--aot-testing=ShareEverything"], allGroups],
   ["compiled straight", ["--aot-testing=ForceStraightCompilation"], ["steps of for-in"]],
-])("readers see the history of a place in order, %s", (_, flags, groupsToRun) => {
+])("readers see the history of a place in order, %s", (way, flags, groupsToRun) => {
   let dir: ReturnType<typeof tempDir>;
   let command: string[];
 
@@ -31,6 +32,7 @@ describe.each([
     const source = join(String(dir), "program.mjs");
     const executable = join(String(dir), isWindows ? "program.exe" : "program");
     command = flags ? [executable] : [bunExe(), "--useJSThreads", source];
+    if (way === "interpreted") command.unshift(withoutJIT);
     if (flags) {
       expect(await run([bunExe(), "compile", ...flags, source, "--outfile", executable])).toMatchObject({
         exitCode: 0,

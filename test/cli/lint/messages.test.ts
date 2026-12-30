@@ -15,13 +15,23 @@ const env = {
   NO_COLOR: "1",
 };
 
-async function bun(files: Record<string, string | Buffer>, args: string[]) {
+async function bun(files: Record<string, string | Buffer>, args: string[], stdin?: string) {
   using dir = tempDir("bun-lint-messages", files);
-  await using proc = spawn({ cmd: [bunExe(), ...args], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+  await using proc = spawn({
+    cmd: [bunExe(), ...args],
+    env,
+    cwd: String(dir),
+    stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const normalize = (text: string) => normalizeBunSnapshot(text, String(dir));
   return { stdout: normalize(stdout), stderr: normalize(stderr), exitCode };
 }
+
+// The warnings in `stderr`, each with the indented lines that belong to it.
+const warnings = (stderr: string) => stderr.match(/^warn: .*(\n  .*)*/gm) ?? [];
 
 describe.concurrent("bun lint", () => {
   test("warns that it skipped the rules that need types", async () => {
@@ -49,6 +59,165 @@ describe.concurrent("bun lint", () => {
 export default [{ plugins: { "@typescript-eslint": plugin }, rules: { "@typescript-eslint/await-thenable": "error" } }];\n`;
     const { stderr } = await bun({ "a.js": "export const a = 1;\n", "eslint.config.mjs": config }, ["lint", "a.js"]);
     expect(stderr).toStartWith("warn: Skipped 1 rule that needs type information\n  Use --type-aware to run it.\n");
+  });
+
+  test("warns about the rules that were on and did not run, not about the config's", async () => {
+    const config = `const plugin = { meta: { name: "@typescript-eslint/eslint-plugin" }, rules: {} };
+export default [{ plugins: { "@typescript-eslint": plugin }, rules: { "@typescript-eslint/await-thenable": "warn" } }];\n`;
+    const files = { "a.js": "export const a = 1;\n", "eslint.config.mjs": config };
+    const comment = `/* eslint @typescript-eslint/no-floating-promises: "error" */\n${files["a.js"]}`;
+    const [text, quiet, inComment] = await Promise.all([
+      bun(files, ["lint", "--stdin", "--stdin-filename", "a.js"], files["a.js"]),
+      // `--quiet` turns off a rule that warns.
+      bun(files, ["lint", "--quiet", "a.js"]),
+      bun({ ...files, "a.js": comment }, ["lint", "a.js"]),
+    ]);
+    expect([text, quiet, inComment].map(it => warnings(it.stderr))).toEqual([
+      ["warn: Skipped 1 rule that needs type information\n  Use --type-aware to run it."],
+      [],
+      ["warn: Skipped 2 rules that need type information\n  Use --type-aware to run them."],
+    ]);
+  });
+
+  describe("warns that it skipped the rules that need types in a file that has no types although they are on", () => {
+    const typed = (parser: string) =>
+      `plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" }, rules: {} } },
+      languageOptions: { parser: { meta: { name: "${parser}" } }, parserOptions: { projectService: true } },
+      rules: { "@typescript-eslint/no-floating-promises": "error" }`;
+    const config = (files: string, parser = "typescript-eslint/parser", more = "") =>
+      `export default [{ files: ["${files}"], ${typed(parser)}, ${more} }];\n`;
+    const tsconfig = `{ "compilerOptions": { "strict": true, "target": "es2022", "types": [] } }`;
+    const floating = "Promise.resolve(1);\n";
+    const none = (files: string) =>
+      `warn: There is no type information for ${files}\n  1 rule that needs it did not run there.`;
+
+    test("text from standard input without a file name", async () => {
+      const files = { "tsconfig.json": tsconfig, "eslint.config.mjs": config("**/*.js") };
+      const [on, off] = await Promise.all([
+        bun(files, ["lint", "--stdin"], floating),
+        bun(files, ["lint", "--no-type-aware", "--stdin"], floating),
+      ]);
+      const skipped = "warn: Skipped 1 rule that needs type information\n  Use --stdin-filename to run it.";
+      expect([on, off].map(it => warnings(it.stderr))).toEqual([[skipped], [skipped]]);
+      expect([on.exitCode, off.exitCode]).toEqual([0, 0]);
+    });
+
+    test("a JavaScript file that no TypeScript project has", async () => {
+      const files = {
+        "tsconfig.json": tsconfig,
+        "eslint.config.mjs": config("**/*.{js,ts}"),
+        "a.ts": floating,
+        "b.js": floating,
+        "c.js": floating,
+      };
+      const [all, text] = await Promise.all([
+        bun(files, ["lint", "."]),
+        bun(files, ["lint", "--stdin", "--stdin-filename", "b.js"], floating),
+      ]);
+      // The TypeScript file has types, so the rule reports it.
+      expect(all.stdout).toContain("a.ts\n  1:1  error");
+      expect(all.stdout).not.toContain(".js");
+      expect(warnings(all.stderr)).toEqual([none("b.js, c.js")]);
+      expect(warnings(text.stderr)).toEqual([none("b.js")]);
+      expect([all.exitCode, text.exitCode]).toEqual([1, 0]);
+    });
+
+    // Only a file on disk with such a parser is type checked.
+    test("text from standard input for a parser that is not built in", async () => {
+      const files = {
+        "tsconfig.json": tsconfig,
+        "eslint.config.mjs": config("**/*.ts", "my-parser"),
+        "a.ts": floating,
+      };
+      const stdin = ["--stdin", "--stdin-filename", "a.ts"];
+      const [file, text, off, textOff] = await Promise.all([
+        bun(files, ["lint", "a.ts"]),
+        bun(files, ["lint", ...stdin], floating),
+        bun(files, ["lint", "--no-type-aware", "a.ts"]),
+        bun(files, ["lint", "--no-type-aware", ...stdin], floating),
+      ]);
+      expect(file.stdout).toContain("a.ts\n  1:1  error");
+      const skipped =
+        "warn: Skipped 1 rule that needs type information\n  Remove typeAware = false or --no-type-aware to run it.";
+      expect([file, text, off, textOff].map(it => warnings(it.stderr))).toEqual([
+        [],
+        [none("a.ts")],
+        [skipped],
+        [skipped],
+      ]);
+      expect([file.exitCode, text.exitCode, off.exitCode, textOff.exitCode]).toEqual([1, 0, 0, 0]);
+    });
+  });
+
+  // ESLint lints a block that has no name as the file itself, so there typescript-eslint has types for it.
+  describe("warns that it skipped the rules that need types on the code that a processor returns", () => {
+    const skipped = (count: string, rules: string) =>
+      `warn: Skipped ${count} type information in files that have a processor: ${rules}\n  The code that a processor returns is linted without types.`;
+    const floating = "@typescript-eslint/no-floating-promises";
+    const one = skipped("1 rule that needs", floating);
+    const processor = (preprocess: string) => `{ preprocess: ${preprocess}, postprocess: lists => lists.flat() }`;
+    const typed = `plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" }, rules: {} } },
+      languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } }`;
+    const config = (rules: string, more = `processor: ${processor("text => [text]")}`) =>
+      `export default [{ files: ["**/*.ts"], ${typed}, rules: { ${rules} }, ${more} }];\n`;
+    const on = (rule: string, severity = "error") => `"${rule}": "${severity}"`;
+    const files = {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "es2022", "types": [] } }`,
+      "a.ts": "Promise.resolve(1);\n",
+    };
+
+    test("for a block that is the whole file", async () => {
+      const all = { ...files, "eslint.config.mjs": config(on(floating)) };
+      const await_ = "@typescript-eslint/await-thenable";
+      const two = { ...files, "b.ts": files["a.ts"], "eslint.config.mjs": config(`${on(floating)}, ${on(await_)}`) };
+      const [file, text, fixed, off, both, withoutProcessor] = await Promise.all([
+        bun(all, ["lint", "a.ts"]),
+        bun(all, ["lint", "--stdin", "--stdin-filename", "a.ts"], files["a.ts"]),
+        bun(all, ["lint", "--fix-dry-run", "a.ts"]),
+        // Turning types on wouldn't run the rule, so the warning doesn't say to.
+        bun(all, ["lint", "--no-type-aware", "a.ts"]),
+        bun(two, ["lint", "."]),
+        bun({ ...files, "eslint.config.mjs": config(on(floating), "") }, ["lint", "a.ts"]),
+      ]);
+      expect([file, text, fixed, off].map(it => warnings(it.stderr))).toEqual([[one], [one], [one], [one]]);
+      // Two rules in two files.
+      expect(warnings(both.stderr)).toEqual([skipped("2 rules that need", `${await_}, ${floating}`)]);
+      expect([file, text, fixed, off, both].map(it => it.exitCode)).toEqual([0, 0, 0, 0, 0]);
+      // With types, the rule reports the file.
+      expect(withoutProcessor.stdout).toContain("a.ts\n  1:1  error");
+      expect(warnings(withoutProcessor.stderr)).toEqual([]);
+      expect(withoutProcessor.exitCode).toBe(1);
+    });
+
+    test("for a block with a name and a config of its own", async () => {
+      const blocks = `{ files: ["**/*.md"], processor: ${processor(`text => [{ text, filename: "0.ts" }]`)} }`;
+      const ofBlocks = `export default [{ files: ["**/*.ts"], ${typed}, rules: { ${on(floating)} } }, ${blocks}];\n`;
+      const { stderr, exitCode } = await bun(
+        { "tsconfig.json": files["tsconfig.json"], "a.md": files["a.ts"], "eslint.config.mjs": ofBlocks },
+        ["lint", "a.md"],
+      );
+      expect(warnings(stderr)).toEqual([one]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("for a rule that a comment in the block turns on", async () => {
+      const comment = `/* eslint ${floating}: "error" */\n${files["a.ts"]}`;
+      const { stderr, exitCode } = await bun({ ...files, "a.ts": comment, "eslint.config.mjs": config(on("no-var")) }, [
+        "lint",
+        "a.ts",
+      ]);
+      expect(warnings(stderr)).toEqual([one]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("and not for a rule that needs no types, or that --quiet turns off", async () => {
+      const [untyped, quiet] = await Promise.all([
+        bun({ ...files, "eslint.config.mjs": config(on("no-var")) }, ["lint", "a.ts"]),
+        bun({ ...files, "eslint.config.mjs": config(on(floating, "warn")) }, ["lint", "--quiet", "a.ts"]),
+      ]);
+      expect([untyped, quiet].map(it => warnings(it.stderr))).toEqual([[], []]);
+      expect([untyped.exitCode, quiet.exitCode]).toEqual([0, 0]);
+    });
   });
 
   test("fails if the config file calls process.exit", async () => {

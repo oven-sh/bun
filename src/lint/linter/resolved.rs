@@ -391,6 +391,11 @@ impl ResolvedConfig {
         on.any(|it| is_match(it.entry.meta))
     }
 
+    /// The enabled built-in rules that need types. Empty until a file with this config is linted.
+    pub fn rules_that_need_types(&self) -> &[&'static Meta] {
+        self.prepared.get().map_or(&[], |it| &it.typed)
+    }
+
     /// True if an enabled rule has its [package's rule](ConfiguredRule::or_else) to hand a file back to.
     pub fn may_hand_back(&self) -> bool {
         self.may_hand_back

@@ -191,6 +191,34 @@ pub struct LintResult {
     /// Number of syntax errors in the file that didn't prevent linting. [`verify_and_fix`] reverts fixes that add one.
     /// The code that applies fixes adds the [`redeclarations`] to it.
     pub tolerated_errors: usize,
+    pub without_types: WithoutTypes,
+}
+
+/// The built-in rules that were on for a file and didn't run, because they need types and the file has none. Always
+/// `None` with an oxlint config, which skips them silently, as oxlint does.
+#[derive(Default, Debug)]
+pub enum WithoutTypes {
+    #[default]
+    None,
+    /// [`ResolvedConfig::rules_that_need_types`] of the file's config.
+    OfConfig,
+    /// Other rules than those, because of a comment or [`LintOptions::rule_filter`].
+    These(Vec<&'static Meta>),
+}
+
+impl WithoutTypes {
+    pub fn is_none(&self) -> bool {
+        matches!(self, WithoutTypes::None)
+    }
+
+    /// The rules, for a file with `config`.
+    pub fn rules<'a>(&'a self, config: &'a ResolvedConfig) -> &'a [&'static Meta] {
+        match self {
+            WithoutTypes::None => &[],
+            WithoutTypes::OfConfig => config.rules_that_need_types(),
+            WithoutTypes::These(rules) => rules,
+        }
+    }
 }
 
 /// How linting a file ended.
@@ -760,14 +788,32 @@ impl<S: RuleSet> Linter<S> {
         // Rules that need types are skipped when there are none.
         let skips_typed_rules = file.types.is_none() && ignores_skipped_rules;
         if skips_typed_rules && is_plain {
-            if has_directives {
-                rules_to_ignore.extend(prepared.typed.iter().copied().map(RuleId::Known));
+            if !prepared.typed.is_empty() {
+                if has_directives {
+                    rules_to_ignore.extend(prepared.typed.iter().copied().map(RuleId::Known));
+                }
+                result.without_types = WithoutTypes::OfConfig;
             }
         } else if skips_typed_rules && !options.again.is_some_and(|it| it.had_types) {
-            let without_types = running
-                .iter()
-                .filter(|it| it.severity != Severity::Off && it.entry.meta.needs_types());
-            rules_to_ignore.extend(without_types.map(|it| RuleId::Known(it.entry.meta)));
+            let without_types = || {
+                let on = running.iter().filter(|it| it.severity != Severity::Off);
+                on.map(|it| it.entry.meta).filter(|it| it.needs_types())
+            };
+            // Most files that aren't plain still have the config's rules: `--quiet` with rules that are errors.
+            let mut of_config = prepared.typed.iter();
+            let (mut count, mut is_of_config) = (0, true);
+            for rule in without_types() {
+                count += 1;
+                is_of_config &= of_config.next().is_some_and(|it| std::ptr::eq(*it, rule));
+                rules_to_ignore.push(RuleId::Known(rule));
+            }
+            result.without_types = if count == 0 {
+                WithoutTypes::None
+            } else if is_of_config && of_config.next().is_none() {
+                WithoutTypes::OfConfig
+            } else {
+                WithoutTypes::These(without_types().collect())
+            };
         }
         if options.js_plugins.is_none() {
             let skipped = running_js.iter();

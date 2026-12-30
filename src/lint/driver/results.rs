@@ -1,7 +1,7 @@
 //! The report for one file: ESLint's `LintResult`.
 
 use bun_lint::context::Severity;
-use bun_lint::linter::{LintMessage, ResolvedConfig};
+use bun_lint::linter::{LintMessage, ResolvedConfig, WithoutTypes};
 use bun_lint::source::LineStarts;
 use std::sync::Arc;
 
@@ -48,6 +48,9 @@ pub(crate) struct Linted {
     pub(crate) has_source: bool,
     /// [`LintResult::run_keys`](bun_lint::linter::LintResult::run_keys), for when the file is linted again.
     pub(crate) run_keys: Vec<(u64, u128)>,
+    /// [`LintResult::without_types`](bun_lint::linter::LintResult::without_types). For a file with a processor, of
+    /// the blocks that the processor found.
+    pub(crate) without_types: WithoutTypes,
 }
 
 pub(crate) struct FileResult {

@@ -499,6 +499,10 @@ describe.each(["http", "https"])("%s: an Upgrade request with a body", scheme =>
     const [req, stream] = await once(server, "upgrade");
     expect(stream).not.toBe(req.socket);
     expect(stream.setTimeout(0).setNoDelay(true).setKeepAlive(true, 0).unref().ref()).toBe(stream);
+    let keepAlive: unknown;
+    req.socket.setKeepAlive = (...args: unknown[]) => (keepAlive = args);
+    stream.setKeepAlive(true, 5000, 2000, 9);
+    expect(keepAlive).toEqual([true, 5000, 2000, 9]);
     const describeSocket = (socket: net.Socket) => ({
       address: socket.address(),
       local: [socket.localAddress, socket.localFamily, socket.localPort],

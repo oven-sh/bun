@@ -2340,8 +2340,8 @@ class UpgradeStream extends Duplex {
     this[kSocket].setNoDelay?.(enable);
     return this;
   }
-  setKeepAlive(enable, initialDelay) {
-    this[kSocket].setKeepAlive?.(enable, initialDelay);
+  setKeepAlive(enable, initialDelay, interval, count) {
+    this[kSocket].setKeepAlive?.(enable, initialDelay, interval, count);
     return this;
   }
   ref() {

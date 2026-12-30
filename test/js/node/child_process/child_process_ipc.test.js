@@ -171,3 +171,20 @@ test.concurrent("the error of process.send() goes to errorMonitor listeners firs
   expect(stdout.join("")).toBe("monitor ERR_IPC_CHANNEL_CLOSED\nlistener ERR_IPC_CHANNEL_CLOSED\n");
   expect(exitCode).toBe(0);
 });
+
+test.concurrent("internalBinding('ipc_serdes').deserialize() leaves a view that it cannot read as it is", async () => {
+  const script = `
+    const { deserialize } = require("internal/test/binding").internalBinding("ipc_serdes");
+    for (const View of [Uint8Array, DataView]) {
+      const bytes = new Uint8Array([255, 15, 92, 2]);
+      try { deserialize(new View(bytes.buffer)); } catch (error) { console.log(error.code, bytes.join()); }
+    }`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--expose-internals", "--no-warnings", "-e", script],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const line = "ERR_INVALID_STATE 255,15,92,2\n";
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: line + line, stderr: "", exitCode: 0 });
+});

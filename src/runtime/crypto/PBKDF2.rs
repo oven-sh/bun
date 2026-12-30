@@ -1,7 +1,6 @@
+use bun_boringssl::Secret;
 use bun_boringssl_sys as boringssl;
 use bun_jsc::{JSGlobalObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
-
-use crate::node::{StringOrBuffer, ThreadIsolated};
 
 pub(crate) struct PBKDF2 {
     iteration_count: u32,
@@ -66,8 +65,8 @@ impl PBKDF2 {
 /// `crypto.pbkdf2` off the JS thread.
 pub(crate) struct Pbkdf2Job {
     pub pbkdf2: PBKDF2,
-    pub password: ThreadIsolated<StringOrBuffer<'static>>,
-    pub salt: ThreadIsolated<StringOrBuffer<'static>>,
+    pub password: Secret,
+    pub salt: Secret,
     pub output: Vec<u8>,
     pub err: bool,
 }
@@ -94,7 +93,7 @@ impl JobContext for Pbkdf2Job {
 
         if !this
             .pbkdf2
-            .run(this.password.slice(), this.salt.slice(), &mut this.output)
+            .run(&this.password, &this.salt, &mut this.output)
         {
             this.err = true;
             boringssl::ERR_clear_error();
@@ -146,8 +145,8 @@ impl JobContext for Pbkdf2Job {
 pub(crate) fn create_job(
     cx: &bun_jsc::JsThread<'_>,
     data: PBKDF2,
-    password: ThreadIsolated<StringOrBuffer<'static>>,
-    salt: ThreadIsolated<StringOrBuffer<'static>>,
+    password: Secret,
+    salt: Secret,
     callback: JSValue,
 ) {
     let callback = cx.vm().async_hooks_request_callback(

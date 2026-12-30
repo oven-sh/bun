@@ -663,7 +663,7 @@ JSC::JSArrayBufferView* getArrayBufferOrView(JSGlobalObject* globalObject, Throw
         RETURN_IF_EXCEPTION(scope, {});
 
         encoding = encoding == BufferEncodingType::buffer ? BufferEncodingType::utf8 : encoding;
-        JSValue buf = JSValue::decode(WebCore::constructFromEncoding(globalObject, dataView, encoding));
+        JSValue buf = JSValue::decode(decodeKeyString(globalObject, dataView, encoding));
         RETURN_IF_EXCEPTION(scope, {});
 
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(buf);
@@ -736,6 +736,21 @@ std::optional<Vector<uint8_t>> copyArgumentBytes(JSGlobalObject* globalObject, T
         return std::nullopt;
     }
     return Vector<uint8_t>(bytes);
+}
+
+EncodedJSValue decodeKeyString(JSGlobalObject* globalObject, StringView text, BufferEncodingType encoding)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (text.is8Bit() || text.isEmpty() || (encoding != BufferEncodingType::base64 && encoding != BufferEncodingType::base64url))
+        RELEASE_AND_RETURN(scope, WebCore::constructFromEncoding(globalObject, text, encoding));
+
+    auto narrowed = ncrypto::DataPointer::Alloc(text.length());
+    if (!narrowed) {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    std::ranges::transform(text.span16(), static_cast<uint8_t*>(narrowed.get()), [](char16_t unit) { return static_cast<uint8_t>(unit); });
+    RELEASE_AND_RETURN(scope, WebCore::constructFromEncoding(globalObject, StringView(byteCast<Latin1Character>(narrowed.span())), encoding));
 }
 
 void WipeBuffer::operator()(JSArrayBufferView* buffer) const

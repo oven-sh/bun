@@ -978,7 +978,7 @@ KeyObject KeyObject::create(CryptoKeyType type, ncrypto::EVPKeyPointer&& asymmet
 
 DecodedKey decodeJwkString(JSGlobalObject* globalObject, ThrowScope& scope, GCOwnedDataScope<WTF::StringView> strView, ASCIILiteral keyName)
 {
-    JSValue decoded = JSValue::decode(constructFromEncoding(globalObject, strView, BufferEncodingType::base64));
+    JSValue decoded = JSValue::decode(decodeKeyString(globalObject, strView, BufferEncodingType::base64));
     RETURN_IF_EXCEPTION(scope, {});
     auto* decodedBuf = dynamicDowncast<JSArrayBufferView>(decoded);
     if (!decodedBuf) {
@@ -1838,7 +1838,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
             auto encoding = getInputEncoding(globalObject, scope, encodingValue);
             RETURN_IF_EXCEPTION(scope, {});
 
-            JSValue decoded = JSValue::decode(constructFromEncoding(globalObject, dataView, *encoding));
+            JSValue decoded = JSValue::decode(decodeKeyString(globalObject, dataView, *encoding));
             RETURN_IF_EXCEPTION(scope, {});
             if (DecodedKey decodedView { dynamicDowncast<JSArrayBufferView>(decoded) }) {
                 EVPKeyPointer::PrivateKeyEncodingConfig config;
@@ -1938,7 +1938,7 @@ KeyObject KeyObject::prepareSecretKey(JSGlobalObject* globalObject, ThrowScope& 
         auto encoding = getInputEncoding(globalObject, scope, encodingValue);
         RETURN_IF_EXCEPTION(scope, {});
 
-        JSValue buffer = JSValue::decode(constructFromEncoding(globalObject, keyView, *encoding));
+        JSValue buffer = JSValue::decode(decodeKeyString(globalObject, keyView, *encoding));
         RETURN_IF_EXCEPTION(scope, {});
 
         if (buffer.isEmpty()) {

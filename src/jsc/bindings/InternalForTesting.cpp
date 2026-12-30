@@ -795,7 +795,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_asyncContextOfTimer, (JSC::JSGlobalObject*, 
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_deserializeFromChannel, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return JSValue::encode(deserializeFromChannel(defaultGlobalObject(globalObject), callFrame->argument(0)));
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    JSValue message = callFrame->argument(0);
+    // deserializeFromChannel() takes a Uint8Array that it may zero.
+    if (auto* view = dynamicDowncast<JSArrayBufferView>(message)) {
+        message = WebCore::createBuffer(globalObject, view->span());
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(deserializeFromChannel(defaultGlobalObject(globalObject), message)));
 }
 
 }

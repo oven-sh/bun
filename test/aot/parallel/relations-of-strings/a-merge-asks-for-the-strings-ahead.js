@@ -1,4 +1,5 @@
 // A merge prefetches the strings that it is about to compare. What lies ahead may be anything.
+// Flags: --compile-exec-argv=--useJSThreads
 // STATISTIC: ArraysPrefetchedByLoops >= 2
 function mergeSort(from, to, low, high) {
   if (high - low < 2) return;

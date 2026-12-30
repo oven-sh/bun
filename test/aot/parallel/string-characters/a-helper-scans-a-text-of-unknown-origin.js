@@ -1,4 +1,5 @@
 // A small scanning loop is copied into the loop that calls it, and what is handed to it is guessed to be a string.
+// Flags: --compile-exec-argv=--useJSThreads
 const isLetter = c => c >= 97 && c <= 122;
 function endOfWord(text, i) {
   while (i < text.length && isLetter(text.charCodeAt(i))) i++;

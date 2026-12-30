@@ -1,4 +1,5 @@
 // A merge of two short lists makes no call to prefetch their strings.
+// Flags: --compile-exec-argv=--useJSThreads
 // STATISTIC: ArraysPrefetchedByLoops >= 1
 // COUNTER: operationAOTPrefetchElements = 0
 function countCommon(a, b) {

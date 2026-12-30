@@ -4,6 +4,7 @@
 # function words(json) { const text = JSON.parse(json); const all = []; for (let i = 0; i < text.length; i++) { const end = endOfWord(text, i); if (end > i) all.push(text.slice(i, end)); i = end; } return all; }
 # console.log(words(String(process.argv[2])), words("1"));
 # -- end of source
+# OPTIONS: admit=Threads
 # RUN: walk f2 mechanisms=all
 # CHECK-LABEL: code f2:Body
 # CHECK: = Substring

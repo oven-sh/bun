@@ -35,6 +35,26 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
   });
 });
 
+test.concurrent.skipIf(!hasTier)("a file that only the engine has room for is read as it was asked for", async () => {
+  using directory = tempDir("bun-static-system", {
+    "large": "",
+    "main.js": `import fs from "node:fs";
+      const url = Bun.pathToFileURL(process.argv[2]);
+      fs.truncateSync(url, 2 ** 29 + 9);
+      for (const change of [options => (options.encoding = "hex"), () => (url.href += "r")]) {
+        const options = {};
+        const read = new Promise(resolve => fs.readFile(url, options, (error, bytes) => resolve(error?.code ?? bytes.length)));
+        change(options);
+        console.log(await read);
+        Bun.gc(true);
+      }`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  expect(await run([output, `${directory}/large`])).toMatchObject({ stdout: "536870921\n".repeat(2), exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("a query has as many pairs as Bun's limit on lists allows", async () => {
   using directory = tempDir("bun-static-system", {
     "main.js": `const query = new URLSearchParams(await new Response("a&".repeat(4096)).text());

@@ -104,6 +104,8 @@ const foundStats = r => (r.length ? statsOf(r) : undefined);
 const foundExactStats = r => (r.length ? exactStatsOf(r) : undefined);
 /** Undefined if the engine has to read the file again, since only it has room. What a pipe had comes as the descriptor of a copy then. */
 const contentsOf = r => (r.length > 1 ? readCopy(r[1]) : r[0]);
+const readAgain = (file, encoding, flag) =>
+  encoding === "buffer" ? realBinding().readFileSync(file, { __proto__: null, flag }) : fail(ENOMEM, ["read"]);
 function readCopy(fd) {
   try {
     return realBinding().readFileSync(fd);
@@ -199,10 +201,9 @@ const OPERATIONS = {
   },
   readFile(file, options) {
     const { flag, signal } = optionsOf(options);
-    const convert = r =>
-      contentsOf(r) ??
-      (encodingOf(options, "buffer") !== "buffer" ? fail(ENOMEM, ["read"]) : realBinding().readFileSync(file, options));
-    return withSignal(newCall(WHOLE, convert, fileOf(file), encodingOf(options, "buffer"), flagsOf(flag ?? 0)), signal);
+    const [source, encoding] = [fileOf(file), encodingOf(options, "buffer")];
+    const convert = r => contentsOf(r) ?? readAgain(source, encoding, flag);
+    return withSignal(newCall(WHOLE, convert, source, encoding, flagsOf(flag ?? 0)), signal);
   },
   readlink: findName,
   readv(fd, list, position) {

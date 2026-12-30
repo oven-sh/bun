@@ -387,16 +387,25 @@ function watchMemory() {
 const [LEAST_PILE, ROOM_PER_BYTE] = [3, 8];
 /** That lasts until the timer has taken the rest of the pile. */
 let [arrivals, sizeBefore, leastGrowth, pileTimer] = [0, Infinity, 0];
+/** Of uploads that began together, the program may only keep the responses until the last has come. */
+let retryTimer;
 const collectAll = () => ($prelude.engineLeads() && $prelude.engine("collect"), $prelude.releaseUnused(true));
 const isMuch = growth => growth > LEAST_STUCK && $sys.isShortOfMemory(ROOM_PER_BYTE * growth);
+const sizeBeforeAll = senders => senders.reduce((least, sender) => Math.min(least, sender.sizeBefore), Infinity);
 /** An upload goes on behind the head of its response. */
-function noteSender() {
+function noteSender(sender) {
   const size = $prelude.heapSize();
-  const growth = size - (sizeBefore = Math.min(sizeBefore, size));
+  const early = size - sender.sizeBefore;
+  if (retryTimer) retryTimer.refresh();
+  else if (early > sender.sizeBefore / 8 && isMuch(early)) retryTimer = inBackground(retry, FAST_TICK);
+  sizeBefore = Math.min(sizeBefore, (sender.sizeBefore = Math.min(sender.sizeBefore, size)));
+  const growth = size - sizeBefore;
   if (++arrivals < LEAST_PILE || growth <= Math.max(leastGrowth, LEAST_STUCK, sizeBefore / 8)) return;
   leastGrowth = 1.5 * growth;
-  if (pileTimer || isMuch(growth)) $prelude.soon(() => endOrphans(!!pileTimer) && awaitRest());
+  if (pileTimer || isMuch(growth)) $prelude.soon(lookForPile);
 }
+const lookForPile = () => endOrphans(!!pileTimer) && awaitRest();
+const retry = () => ((retryTimer = undefined), lookForPile());
 function awaitRest() {
   clearTimeout(pileTimer);
   pileTimer = inBackground(() => ((pileTimer = undefined), endOrphans(true)), FAST_TICK);
@@ -404,14 +413,16 @@ function awaitRest() {
 /** Returns whether it has ended any. */
 function endOrphans(isOfPile) {
   const [senders, least] = [usersWhere(user => user.mayBeOrphan), isOfPile ? 1 : LEAST_PILE];
-  if (senders.length >= least) {
-    findWith(collectAll, senders);
-    const orphans = senders.filter(sender => sender.isOrphan);
-    if (orphans.length < least || !(isOfPile || isMuch($prelude.heapSize() - sizeBefore))) return false;
-    for (const orphan of orphans) orphan.cut();
+  if (senders.length < least) {
+    // What the pile has kept would hide the growth of the next one.
+    if (isOfPile && !pileTimer) $prelude.releaseUnused(true);
+    return (([sizeBefore, leastGrowth] = [sizeBeforeAll(senders), 0]), false);
   }
-  [sizeBefore, leastGrowth] = [Infinity, 0];
-  return senders.length >= least;
+  findWith(collectAll, senders);
+  const orphans = senders.filter(sender => sender.isOrphan);
+  if (orphans.length < least || !(isOfPile || isMuch($prelude.heapSize() - sizeBeforeAll(orphans)))) return false;
+  for (const orphan of orphans) orphan.cut();
+  return (([sizeBefore, leastGrowth] = [Infinity, 0]), true);
 }
 /** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
 function limitSenders(count) {
@@ -779,6 +790,8 @@ class Exchange {
   isPaused;
   isCutShort;
   isOrphan;
+  /** Of the heap, if it sends a stream. Others may be made before the first response comes. */
+  sizeBefore;
   /** Whether it sends a stream or a file, and nothing has asked for the body of its response. */
   isUntouched;
   hasDelayedEnd;
@@ -804,6 +817,7 @@ class Exchange {
     if (!plan) return;
     const { url, fields, load, signal, compression } = (this.plan = plan);
     this.streams = !!load?.source;
+    if (this.streams) this.sizeBefore = $prelude.heapSize();
     if (load?.source || load?.file) this.load = load;
     if (this.streams) load.isRelayed ||= classOfOrigin(load.source) === Download;
     [this.content, plan.load] = [load?.content];
@@ -1294,7 +1308,7 @@ class Exchange {
     this.source.feed = this.source.origin = feed;
     if (this.streams) [feed.source, this.isUntouched] = [this.source, status !== 101];
     else if (this.upload) this.isUntouched = status !== 101;
-    if (this.streams && !this.isSent) noteSender();
+    if (this.streams && !this.isSent) noteSender(this);
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => {
       if (!this.source.isDisturbed) feed.stopDelayingEnd();

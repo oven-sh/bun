@@ -152,6 +152,10 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       "limited-few",
       "limited-after",
       "limited-given",
+      "limited-together",
+      "limited-gathered",
+      "limited-again",
+      "limited-light",
     ])(
       "a stream that is sent behind an early response: %s",
       async kind => {

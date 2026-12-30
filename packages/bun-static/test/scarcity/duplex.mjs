@@ -42,6 +42,17 @@ async function pileUp() {
   for (let n = 0; left > 1 && n < 500; n++) await Bun.sleep(20);
   return Math.max(left - 1, 0);
 }
+let holders = 0;
+const heavy = () => Buffer.alloc(12 * 2 ** 20, 1);
+function hold(rest) {
+  const source = { start: c => (holders++, c.enqueue(new Uint8Array(1))), cancel: () => (rest.fill(0), holders--) };
+  return fetch(url, { method: "POST", body: new ReadableStream(source) });
+}
+async function reportHolders(wrong = 0) {
+  for (let n = 0; holders && n < 500; n++) await Bun.sleep(20);
+  console.log(holders + wrong);
+  process.exit();
+}
 async function crowd(path, use = ignore) {
   const [kept, dropped, aborter] = [[], [], new AbortController()];
   for (let n = 0; n < 1200; n++) {
@@ -232,6 +243,30 @@ const kinds = {
     const upload = await send("", r => void wait(r));
     const left = await pileUp();
     resolve(console.log(left + +!!upload.reasons));
+    process.exit();
+  },
+  /** All the growth comes before the first response. */
+  async "limited-together"() {
+    await Promise.all(Array.from({ length: 4 }, () => hold(heavy()).then(ignore)));
+    await reportHolders();
+  },
+  /** The responses are still wanted when the last of them comes. */
+  async "limited-gathered"() {
+    const responses = await Promise.all(Array.from({ length: 4 }, () => hold(heavy())));
+    await Bun.sleep(1);
+    await reportHolders(4 - holders + responses.splice(0).filter(response => !response.ok).length);
+  },
+  /** A second pile comes slowly. */
+  async "limited-again"() {
+    for (let n = 0; n < 6; n++) await hold(heavy()).then(() => Bun.sleep(n === 2 ? 2000 : 50));
+    await reportHolders();
+  },
+  /** Those that came while the heap was small are not to blame for its growth. */
+  async "limited-light"() {
+    for (let n = 0; n < 4; n++) await hold(Buffer.alloc(1)).then(ignore);
+    const more = Array.from({ length: 6 }, heavy);
+    await Bun.sleep(2500);
+    console.log(4 - holders + more.filter(bytes => !bytes[holders]).length);
     process.exit();
   },
   /** Other responses go first. */

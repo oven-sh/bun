@@ -122,10 +122,7 @@ fn is_javascript_module(path: &[u8]) -> bool {
         return false;
     };
     !log.has_errors()
-        && (ast.uses_module_ref
-            || ast.uses_exports_ref
-            || ast.redirect_import_record_index.is_some()
-            || !ast.export_keyword.is_empty())
+        && (ast.uses_module_ref || ast.uses_exports_ref || !ast.export_keyword.is_empty())
 }
 
 fn is_binary_file(path: &[u8]) -> bool {

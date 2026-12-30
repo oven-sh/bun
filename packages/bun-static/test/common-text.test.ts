@@ -60,6 +60,31 @@ describe.concurrent.skipIf(!hasTier)("a string of the engine that crosses again"
   });
 });
 
+describe.concurrent.skipIf(!hasTier)("a string that the engine keeps each time, among many alike", () => {
+  test.each(MODES)("keeps its characters, %s", flags =>
+    compare("kept-by-engine.cjs", `${flags} --check`, ["2000", "20", "600", "200", "97"], { BUN_STATIC_STRESS: "5" }),
+  );
+  test("also if it is short and wide", () =>
+    compare("kept-by-engine.cjs", "--without=inference --check", ["300", "20", "600", "200", "0x3042"], {
+      BUN_STATIC_STRESS: "5",
+    }));
+  describe.skipIf(isASAN).each(["--without=inference", "--without=parts"])("%s", flags => {
+    test.each([
+      ["a few take turns", "20000 3 50000 Infinity 97"],
+      ["many take turns", "10000 300 50000 Infinity 0x3042"],
+      ["thousands take turns", "1000 2000 400000 Infinity 0x3042"],
+      ["they are short", "1000 3 300000 Infinity 0x3042"],
+      ["each only comes for a while", "10000 4 100000 400 97"],
+    ])("takes no more memory each time if %s", (_, args) =>
+      compare("kept-by-engine.cjs", flags, args.split(" "), { MOST_MEGABYTES: "700" }),
+    );
+    test("or if they were made to have the same hash", () =>
+      compare("same-hash.cjs", flags, [], { MOST_MEGABYTES: "700" }));
+    test("does not make anything stay for each of the others", () =>
+      compare("left-over.cjs", flags, ["repeated"], { MOST_MEGABYTES: "2.5" }));
+  });
+});
+
 test.concurrent.skipIf(!hasTier || isASAN)(
   "strings that grow are not copied where they take half of a limit on data",
   () => compare("kept.cjs", "--without=inference", ["100"], {}, "ulimit -d 900000"),

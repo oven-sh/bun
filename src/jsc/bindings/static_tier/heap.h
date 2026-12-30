@@ -558,15 +558,17 @@ RARE B suspect_build(B is_vital = false), is_room_behind_build(u64 bytes, B atte
 RARE void begin_suspicion(void), end_suspicion(void);
 OUTLINE void review_addresses(void);
 // See addresses.h.
-RARE B gets_pages_from_malloc(u64 bytes), would_exhaust_limit(u64 bytes), has_room_for_copy(u64 size, B is_text);
+RARE B gets_pages_from_malloc(u64 bytes), gets_pages_after_error(u64 bytes), would_exhaust_limit(u64 bytes), has_room_for_copy(u64 size, B is_text);
 OUTLINE void make_room_for_message(void), review_room_before_cell(i64 bytes);
 // Whether the long keys and texts that are copied often stay through the next collection. See "long_without_copy" in bridge.h.
 NO_ROOT B do_keys_stay;
 static B fits_with_error(u64 bytes) { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); }
 RARE B frees_room(u64 bytes) {
   auto fits = [&] { return fits_with_error(bytes); };
+  // It may only be the room for the error that is missing.
+  auto gets_pages = [&] { return gets_pages_from_malloc(bytes) && (fits() || (gets_pages_after_error(bytes + ROOM_FOR_ERROR), true)); };
   return (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || (extend_heap(bytes + ROOM_FOR_ERROR) && fits()) ||
-    (lean.is_on && (gets_pages_from_malloc(bytes) || extend_heap(bytes + ROOM_FOR_ERROR)) && fits());
+    (lean.is_on && (gets_pages() || extend_heap(bytes + ROOM_FOR_ERROR)) && fits());
 }
 RARE B makes_room(u64 bytes) {
   if (lean.is_on) look_at_limits();

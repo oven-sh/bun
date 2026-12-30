@@ -54,14 +54,17 @@ static B crosses_in_common(P s, B is_shared_anyway) {
 }
 // The engine counts the cell once, as it would a copy, and what malloc gives to each string.
 // If it counted it again after letting go, each collection would lead to the next.
-static String common_text(P s, u64 length) {
+INLINE void count_common_text(P s, u64 length) {
   P owner = owner_of_text(s);
-  String text = share_text(s, length);
   u64 size = size_of_cell(P_R(owner)), bytes = SHARING(owner) < REPORTED_CELL ? size : 0;
   if (SHARING(owner) <= REPORTED_CELL) SHARING(owner) = REPORTED_CELL + size / PAGE, BRIDGE.common_pages += size / PAGE;
   if (STRESSING && stress.seed && !stress.below(8)) purge_common_room();
-  if (!bytes) note_spared(text.sizeInBytes());
-  return BRIDGE.realm->vm().heap.reportExtraMemoryAllocated(nullptr, bytes + 512), text;
+  if (!bytes) note_spared(length << IS_WIDE(s));
+  BRIDGE.realm->vm().heap.reportExtraMemoryAllocated(nullptr, bytes + 512);
+}
+static String common_text(P s, u64 length) {
+  String text = share_text(s, length);
+  return count_common_text(s, length), text;
 }
 // The engine has nothing left that points into it. It may be no string.
 static void release_common(P owner) {

@@ -1298,11 +1298,16 @@ static void sweep_long_strings(Marker& m) {
     if (key.string) m.pin(P_V(key.string));
   }
   for (auto& text : BRIDGE.crossed_texts.values()) if (text.string && (m.reason & (MOVING | SHELVING) || m.is_dead(P_V(text.string)))) text.string = nullptr;
+  for (u64 sets = std::exchange(BRIDGE.received_sets, 0); sets; sets &= sets - 1)
+    for (auto& entry : BRIDGE.received_texts->sets[std::countr_zero(sets)]) {
+      if (entry.text && (m.reason & (MOVING | SHELVING) || m.is_dead(entry.text))) entry.text = 0;
+      if (entry.text) BRIDGE.received_sets |= sets & -sets;
+    }
   for (auto& entry : BRIDGE.long_strings) {
     P& string = entry.string;
     String& text = entry.text;
     // A text that shares the characters keeps the string. There is none amid "forget_long", which may call malloc.
-    if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && text.impl()->hasOneRef()))) string = nullptr;
+    if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && !entry.is_used_by_engine()))) string = nullptr;
     if (string) m.pin(P_V(string));
     else if (!is_in_malloc && !entry.is_used_by_engine()) text = {};
   }

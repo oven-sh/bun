@@ -107,20 +107,35 @@ static B unless_in_vain(auto collection) {
   return collection() || (paid_at = std::max(paid_at, start - 1_s) + (MonotonicTime::now() - start) * 10, false);
 }
 
+static B fits_beside_malloc(u64 bytes) { return unmap_free_groups(), look_at_limits(), !lacks_pages_for(bytes); }
+static B fits_after_collecting_both(u64 bytes) { return with_room_to_collect([] { collect_both(); }), fits_beside_malloc(bytes); }
+// As "is_last_chance_to_collect". That never comes if only this heap goes on after the engine's error, since it is refused before it uses any spare room.
+RARE B gets_pages_after_error(u64 bytes) {
+  if (!turn_of_error || is_in_malloc || !is_connected() || has_finished || (u64)__builtin_frame_address(0) >= HEAP) return false;
+  if (bytes >= engine_size() || !is_likely_to_suffice(room_under_limit() + needed_to_collect())) return false;
+  auto fits = [&] { return fits_after_collecting_both(bytes); };
+  // The collections that led up to the error were all in vain, so the first one after it does not wait for those.
+  // It has a share of its own, since a peer can cause one error after another.
+  NO_ROOT u64 last_error;
+  // A second attempt uses the same share as the first, or it would never have to wait.
+  NO_ROOT B is_new_error;
+  if (!is_second_attempt) is_new_error = std::exchange(last_error, turn_of_error) != turn_of_error;
+  return is_new_error ? unless_in_vain([&] { return fits(); }) : unless_in_vain(fits);
+}
 // For this heap, once a collection of its own has not helped.
 RARE B gets_pages_from_malloc(u64 bytes) {
-  auto fits = [&] { return unmap_free_groups(), look_at_limits(), !lacks_pages_for(bytes); };
   if (!lean.is_on || is_in_malloc) return false;
-  if (fits()) return true;
+  if (fits_beside_malloc(bytes)) return true;
   if (!is_connected() || has_finished) return false;
   // As with "collect", not on the engine's stack. That is amid a message, whose cells may have no roots yet. See "program_has_room".
   // This heap has just had what its own part takes.
-  B may_collect = (u64)__builtin_frame_address(0) < HEAP && suffices_to_collect_both(room_under_limit() + needed_to_collect());
-  if (may_collect && unless_in_vain([&] { return with_room_to_collect([] { collect_both(); }), fits(); })) return true;
+  B may_collect = (u64)__builtin_frame_address(0) < HEAP && suffices_to_collect_both(room_under_limit() + needed_to_collect()), has_collected = false;
+  if (may_collect && unless_in_vain([&] { return has_collected = true, fits_after_collecting_both(bytes); })) return true;
   // It may go as far as small cells would, look by look. Otherwise it could not get back what it has vacated for malloc.
   // But it does not grow by both the spare room and the groups of malloc, or the engine could hardly go on after an error.
   u64 for_engine = vacant_bytes ? 0 : i64_min(spare_room(), taken_from_malloc);
-  return !is_beyond_limit(bytes + ROOM_FOR_ERROR, needed_to_collect() + LEAST_LEFT + bytes / 16 + for_engine) && fits_if_needed(bytes);
+  if (!is_beyond_limit(bytes + ROOM_FOR_ERROR, needed_to_collect() + LEAST_LEFT + bytes / 16 + for_engine) && fits_if_needed(bytes)) return true;
+  return !has_collected && gets_pages_after_error(bytes);
 }
 
 // The engine paces itself by its own heap, so a single call may take all the room while most of that is garbage.

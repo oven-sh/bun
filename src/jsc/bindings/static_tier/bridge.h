@@ -176,7 +176,7 @@ struct Bridge {
   // See records.h. The wrapper is only compared.
   struct { JSObject* wrapper; P object; u64 collections; } sent_records[16] {};
   // Parsers pass the same few long strings over and over. The latest is first. See "sweep_long_strings".
-  struct {
+  struct LongString {
     P string { nullptr };
     String text;
     // See "take_back_long".
@@ -184,8 +184,32 @@ struct Bridge {
     // See "shared_string". The first counts from the last use as a key.
     u32 crossings { 0 }, uses_as_key { 0 };
     JSC::Weak<JSC::JSString> latest {};
-    B is_used_by_engine(void) const { return !text.isNull() && !text.impl()->hasOneRef(); }
+    inline B is_used_by_engine(void) const;
   } long_strings[4];
+  // The texts that have lately crossed with pages of their own, by a hash of their samples. An entry keeps nothing alive, and is only a hint.
+  template<typename Text> struct LongTexts {
+    struct Entry {
+      Text text {};
+      u32 hash { 0 };
+      // Many may have the same samples. After a look in vain, so many go without one.
+      u32 pause { 0 };
+      u64 last_use { 0 };
+      B has_paused(void) { return pause && pause--; }
+      B check(B is_same) { return pause = is_same ? 0 : STRESSING ? 1 : 250, is_same; }
+    } sets[64][4];
+    u64 uses { 0 };
+    // And whether it is new. Then it takes the place of the least recent in its set.
+    std::pair<Entry&, B> find_or_add(u32 hash) {
+      auto& set = sets[hash % std::size(sets)];
+      for (auto& entry : set) if (entry.hash == hash) return entry.last_use = ++uses, std::pair<Entry&, B>(entry, false);
+      return { *std::ranges::min_element(set, {}, &Entry::last_use) = { .hash = hash, .last_use = ++uses }, true };
+    }
+  };
+  // See "received_text" and "earlier_text".
+  LongTexts<R>* received_texts { nullptr };
+  LongTexts<JSC::Weak<JSC::JSString>>* sent_texts { nullptr };
+  // A bit for each set of the first that may have a string.
+  u64 received_sets { 0 };
   // The last few long atoms that have crossed. An entry keeps neither side's string. See "known_key".
   struct LongKey {
     P string { nullptr };
@@ -367,6 +391,7 @@ RARE P twin_of(const String&);
 // See common_text.h.
 static B crosses_in_common(P, B is_shared_anyway);
 static String common_text(P, u64 length);
+INLINE void count_common_text(P, u64 length);
 static P string_in_common(StringView);
 static void release_common(P owner);
 RARE void purge_common_room(void);
@@ -734,6 +759,26 @@ static String share_text(P s, u64 length) {
 }
 static String share_text(P s) { return BRIDGE.shared_text_bytes += LEN(s) << IS_WIDE(s), share_text(s, LEN(s)); }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
+// Entries of equal strings may have the same text.
+inline B Bridge::LongString::is_used_by_engine(void) const {
+  return !text.isNull() && !text.impl()->hasOneRef() && text.impl()->refCount() > (u64)std::ranges::count_if(BRIDGE.long_strings, [&](auto& entry) { return entry.text.impl() == text.impl(); });
+}
+// The engine may keep what it gets each time that a string crosses. That would be a copy, or else its collector would take it for one, and hardly run anymore.
+// So this returns the text that it still has for this flat string, or null. Then "place" may be set, for the cell that gets a new one.
+static String earlier_text(P s, B is_shared, JSC::Weak<JSC::JSString>*& place) {
+  if (!may_be_common(LEN(s), IS_WIDE(s))) return {};
+  if (!BRIDGE.sent_texts) BRIDGE.sent_texts = new Bridge::LongTexts<JSC::Weak<JSC::JSString>>;
+  u64 bytes = (u64)LEN(s) << IS_WIDE(s);
+  auto [entry, is_new] = BRIDGE.sent_texts->find_or_add(is_shared ? mix((u64)DATA(s) * 0x85ebca6b + bytes) : hash_of_samples(DATA(s), bytes));
+  // Most cross once, and a weak handle takes time.
+  if (is_new || entry.has_paused()) return {};
+  String text = entry.text ? const_cast<StringImpl*>(entry.text->tryGetValueImpl()) : nullptr;
+  if (!text.isNull()) {
+    B is_alike = !text.impl()->isAtom() && text.impl()->isExternal() == is_shared && text.length() == LEN(s) && IS_WIDE(s) != text.is8Bit();
+    if (entry.check(is_alike && (is_shared ? characters_of(text) == DATA(s) : !memcmp(characters_of(text), DATA(s), bytes)))) return text;
+  }
+  return place = &entry.text, String();
+}
 // The cell may be null.
 static Bridge::LongKey& remember_key(P s, const String& atom, JSC::JSString* cell) {
   auto& all = BRIDGE.long_keys;
@@ -1117,6 +1162,7 @@ struct Message {
       return JSC::jsString(BRIDGE.realm, String(units.first(1024)).impl(), String(units.subspan(1024)).impl());
     auto& all = BRIDGE.long_strings;
     auto* found = std::ranges::find_if(all, [&](auto& entry) { return entry.string == s; });
+    JSC::Weak<JSC::JSString>* place = nullptr;
     if (found == std::end(all)) {
       found--;
       for (auto& entry : all) if (!entry.string && !entry.is_used_by_engine()) forget_long(*(found = &entry));
@@ -1124,10 +1170,47 @@ struct Message {
       B is_whole = !(EXTRA(s) & VIEW) || ((u64)DATA(s) >= HEAP && LEN(s) == LEN(R_P(OWNER(s))) && !(EXTRA(R_P(OWNER(s))) & BUFFER));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && is_whole) || ((u64)DATA(s) >= HEAP && (is_much(LEN(s) << IS_WIDE(s)) || fits_only_once((u64)LEN(s) << IS_WIDE(s))));
       SetForScope borrows(BRIDGE.may_borrow_room, true);
-      forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s) };
+      B is_in_common = may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared);
+      String text;
+      if (!is_in_common && !is_shared)
+        for (auto& entry : all) if (text.isNull() && has_equal_copy(entry, s)) text = WTF::move(entry.text), *(found = &entry) = {};
+      if (text.isNull()) forget_long(*found), text = earlier_text(s, is_in_common || is_shared, place);
+      if (text.isNull()) text = is_in_common ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s);
+      // The crossing counts all the same.
+      else if (is_in_common) count_common_text(s, LEN(s));
+      else if (is_shared) BRIDGE.shared_text_bytes += text.sizeInBytes();
+      *found = { s, WTF::move(text) };
     }
     std::rotate(all, found, found + 1);
-    return all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    auto* cell = all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    if (place) *place = JSC::Weak(cell);
+    return cell;
+  }
+  // An equal string may come from a new address each time, like the copies of one of the engine's. Then it takes over the entry.
+  INLINE B has_equal_copy(auto& entry, P s) {
+    // Where strings of the same length have lately differed.
+    NO_ROOT u64 differences[4];
+    auto* text = entry.text.impl();
+    if (!text || text->length() != LEN(s) || IS_WIDE(s) == text->is8Bit() || text->isExternal()) return false;
+    P own = (P)DATA(s), other = text->is8Bit() ? (P)text->span8().data() : (P)text->span16().data();
+    u64 bytes = (u64)LEN(s) << IS_WIDE(s);
+    typedef u64 __attribute__((aligned(1), may_alias)) Eight;
+    auto differs_at = [&](u64 at) ALWAYS_INLINE_LAMBDA { return at = std::min(at, bytes - 8), *(Eight*)(own + at) != *(Eight*)(other + at); };
+    if (differs_at(0)) return false;
+    for (u64 at : differences) if (differs_at(at)) return false;
+    NO_ROOT u16 debts[61];
+    NO_ROOT u64 displaced[4];
+    // After a collection, another string may have the same address.
+    auto identity = [](P s) { return ~((u64)s + ((u64)collections << 40)); };
+    auto remember = [](auto& latest, u64 x) { std::shift_right(latest, std::end(latest), 1), latest[0] = x; };
+    // In the long run, at most one comparison in 64 is in vain. A string that comes again itself needs an entry of its own.
+    if (u16& debt = debts[LEN(s) % std::size(debts)]; (debt -= !!debt) > 512 || std::ranges::count(displaced, identity(s))) return false;
+    else if (memcmp(own, other, bytes)) {
+      u64 at = 0;
+      while (at < bytes && !differs_at(at)) at += 8;
+      return debt += 64, remember(differences, at), false;
+    }
+    return remember(displaced, identity(entry.string)), true;
   }
   // To use it as a key, the engine compares it with a copy, which then takes its place in that cell.
   // After many such uses it gets the same cell again. That shares nothing, so each time that the count has doubled, it has to use a new one as a key.
@@ -1420,11 +1503,23 @@ static P known_key(const String& text) {
   }
   return nullptr;
 }
+// Shorter texts take the places of the recent ones, and end the looks for them. Each copy of one with pages of its own costs too much for that.
+static P received_text(StringView text, P copy) {
+  if (!may_be_common(text.length(), !text.is8Bit())) return copy;
+  if (!BRIDGE.received_texts) SetForScope(waiting_frame, 0), BRIDGE.received_texts = new Bridge::LongTexts<R>;
+  auto& all = *BRIDGE.received_texts;
+  u32 hash = hash_of_samples((P)text.rawCharacters(), text.sizeInBytes());
+  auto& entry = all.find_or_add(hash).first;
+  P s = R_P(entry.text);
+  if (!entry.has_paused() && s && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit() && !is_rope(s) && entry.check(!memcmp(DATA(s), text.rawCharacters(), text.sizeInBytes()))) return s;
+  s = copy ?: str_of(text);
+  return entry.text = P_R(s), BRIDGE.received_sets |= 1ull << hash % std::size(all.sets), s;
+}
 // The same text may cross any number of times, and be kept each time. See "shared_text" in json_tokens.h.
 // It is either a whole string of the engine, or a copy that has just been made of some pieces.
 static P shared_long_text(StringView text, StringImpl* whole, P copy) {
   NO_ROOT u64 misses;
-  if (!is_worth_a_look(misses)) return copy;
+  if (!is_worth_a_look(misses)) return received_text(text, copy);
   u32 hash = hash_of_samples((P)text.rawCharacters(), text.sizeInBytes());
   // Two that take turns must not evict each other.
   auto pair = [&] { return std::span(recent_texts + (hash % std::size(recent_texts) & -2), 2); };
@@ -1437,7 +1532,7 @@ static P shared_long_text(StringView text, StringImpl* whole, P copy) {
   // Many have the same samples.
   if (!s && pair()[0].hash == hash && pair()[1].hash == hash && text.length() <= HUGE_TEXT) hash = whole ? whole->hash() : text.hash(), s = find();
   if (s) return misses = 0, s;
-  s = copy ?: str_of(text);
+  s = received_text(text, copy) ?: str_of(text);
   return pair()[1] = pair()[0], pair()[0] = { P_R(s), hash }, has_recent_texts = true, s;
 }
 // The collections of a small heap are too short to look at the recent texts.

@@ -16,7 +16,8 @@ async function compare(name: string, flags: string, args: string[] = [], variabl
   const expected = await run(cwd, [bunExe(), entry, ...args]);
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
   const build = [bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "main", ...flags.split(" ")];
-  expect(await run(cwd, build)).toMatchObject({ exitCode: 0 });
+  const inspects = "BUN_STATIC_INSPECT" in variables;
+  expect(await run(cwd, build, inspects ? { BUN_STATIC_INSPECT: "1" } : {})).toMatchObject({ exitCode: 0 });
   // Copies would take many minutes.
   expect(await run(cwd, ["sh", "-c", `ulimit -t 100; ${limit}; exec ./main "$@"`, "sh", ...args], variables)).toEqual(
     expected,
@@ -37,6 +38,26 @@ describe.concurrent.skipIf(!hasTier)("a string that grows", () => {
   test.each(MODES)("keeps its characters, %s", flags => compare("steps.cjs", `${flags} --check`, ["6000"]));
   test("also under stress", () =>
     compare("steps.cjs", "--without=inference --check", ["1000"], { BUN_STATIC_STRESS: "5" }));
+});
+
+describe.concurrent.skipIf(!hasTier)("a string of the engine that crosses again", () => {
+  test.each(MODES)("is not taken for a similar one, %s", flags => compare("similar.cjs", `${flags} --check`, ["3000"]));
+  test("nor under stress", () =>
+    compare("similar.cjs", "--without=inference --check", ["300"], { BUN_STATIC_STRESS: "5" }));
+  test.skipIf(isASAN).each(["--without=inference", "--without=parts"])(
+    "nor for one that has died, has moved or has another width, %s",
+    flags => compare("forms.cjs", flags, ["1", "200"], { BUN_STATIC_INSPECT: "7x20" }),
+  );
+  describe.skipIf(isASAN).each(["--without=inference", "--without=parts"])("%s", flags => {
+    const variables = { MOST_MEGABYTES: "600" };
+    test("is kept only a few times, although many others cross", () => compare("kept-often.cjs", flags, [], variables));
+    test("as is a slice of it", () => compare("kept-slice.cjs", flags, [], variables));
+    test("takes no more memory each time that it goes back", () =>
+      compare("sent-back.cjs", flags, ["5", "20000", "0"], variables));
+    test.each(["30000", "50000"])("nor a few alike of %s characters", length =>
+      compare("alike.cjs", flags, [length, "40000"], variables),
+    );
+  });
 });
 
 test.concurrent.skipIf(!hasTier || isASAN)(

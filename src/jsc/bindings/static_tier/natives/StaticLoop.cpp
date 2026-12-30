@@ -755,8 +755,10 @@ struct Job : std::vector<Argument> {
     bool hasBegun = false;
     // See Pace.
     bool isPaced = false;
-    // Of a call on a file, outside servers.
+    // Of a call on a file. In a server, only if it has found others waiting.
     bool isChange = false;
+    // See passReads.
+    bool wasCompared = false;
     bool isInBacklog = false;
     // See awaitDescriptor.
     bool isStarved = false;
@@ -1089,6 +1091,9 @@ struct Pool {
         size_t own = wereTooMany || bytesAhead + rest > mostMemory ? 0 : Memory::ownBytes();
         return wereTooMany = !own || own + rest > mostMemory;
     }
+    // See passReads.
+    bool changeMayWait = false, hasPasser = false;
+    std::condition_variable changeMayPass;
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
     unsigned threads = 0, starting = 0, idle = 0, paused = 0;
@@ -1106,6 +1111,13 @@ static Pool& pool()
 {
     static NeverDestroyed<Pool> pool;
     return pool;
+}
+static std::atomic<MonotonicTime> lastChange;
+static void finishChanges();
+static void noteChange(MonotonicTime now)
+{
+    if (!lastChange.exchange(now))
+        Bun__atexit(beforeExit = finishChanges);
 }
 // With the lock of the pool.
 static void emptyInbox()
@@ -1156,9 +1168,12 @@ static void addThread()
 }
 
 static bool awaitsTurnToRead();
+static void letChangePass();
 // To wake a thread takes longer than many a job. So one wakes at a time, and wakes the next if there is still work.
 static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 {
+    if (pool().paused)
+        letChangePass();
     if (pool().waiting.empty() || (pool().waiting.front().isPaced ? pool().pace.hasStandby.load() : pool().paused && awaitsTurnToRead()))
         return locker.unlock();
     // Likewise, each starts the next.
@@ -1186,7 +1201,7 @@ static size_t sizeOfFile(const Job& job, const Value& result)
 static bool pauseFor(std::unique_lock<std::mutex>& locker, Seconds time)
 {
     auto end = std::chrono::system_clock::now() + std::chrono::microseconds(time.microsecondsAs<int64_t>());
-    pool().idle++, pool().paused++;
+    pool().idle++, pool().paused++, letChangePass();
     bool isLate = pool().hasCaughtUp.wait_until(locker, end) == std::cv_status::timeout;
     pool().idle--, pool().paused--, pool().isWaking = false;
     return isLate;
@@ -1350,9 +1365,9 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         locker.lock(), pool().idle--;
     }
     // With smaller ones, the pauses cost a third more CPU time.
-    if (size >= 384 << 10 && pool().threads && !isPaced)
+    if (size >= 384 << 10 && isInPool && !isPaced)
         pauseWhileLoopCopies(locker, size);
-    if (pool().threads && !isPaced)
+    if (isInPool && !isPaced)
         pauseWhileMemoryIsShort(locker);
 }
 
@@ -1402,13 +1417,14 @@ static bool mostlyWaits(MonotonicTime now)
     }
     return result;
 }
+static size_t readsThatFit() { return pool().memoryLeft / (5 * lastRead.size + (1 << 20)); }
 // A read takes up to five times the size of its file, and a share of the cores that the loop needs to copy it.
 // So no more are made at once than fit, nor than in Bun, unless they seem to hang, or both time and memory are known to be left.
 static bool awaitsTurnToRead()
 {
     if (!lastRead.size || pool().waiting.empty())
         return false;
-    size_t fitting = pool().memoryLeft / (5 * lastRead.size + (1 << 20));
+    size_t fitting = readsThatFit();
     unsigned most = std::clamp<size_t>(fitting, 2, Bun__StaticTier__threadCount());
     if (pool().running.size() < most)
         return false;
@@ -1422,6 +1438,92 @@ static bool awaitsTurnToRead()
         && (std::ranges::count_if(latest, takesMemory) >= most || std::ranges::count_if(latest, isRecent) >= Bun__StaticTier__threadCount())
         && !(mostlyWaits(now) && pool().memoryLeft != SIZE_MAX && fitting > 2 * Pool::maxThreads);
 }
+
+// One that has waited may only just have begun. The next must not catch up with it.
+static bool isChanging() { return std::ranges::any_of(pool().running | std::views::reverse | std::views::take(pool().threads + 1), &Job::isChange); }
+// In Bun, reads that only wait for memory would be under way, and so would a server's change behind them.
+static std::list<Job>::iterator nextToPassReads()
+{
+    auto& queue = pool().waiting;
+    if (!pool().changeMayWait || lastRead.size < 1 << 20 || std::max<size_t>(readsThatFit(), 2) >= Bun__StaticTier__threadCount())
+        return queue.end();
+    auto next = std::ranges::find_if(queue, [](auto& job) { return !isRead(job) && !isComputation(job); });
+    pool().changeMayWait = next != queue.end() || pool().overflows();
+    if (next == queue.end() || next->isPaced || !next->isChange)
+        return queue.end();
+    // It has not had its moment yet. See finishChanges.
+    lastChange = MonotonicTime::now();
+    // To look at their files must take far less time than to read one.
+    return next->wasCompared || isChanging() || std::cmp_greater(std::distance(queue.begin(), next), lastRead.size >> 17) ? queue.end() : next;
+}
+// A copy of an operand, for use without the lock.
+struct Target {
+    std::string path;
+    int fd;
+    Target(const Argument& file)
+        : path(file.utf8())
+        , fd(file.text.isNull() && !file.bytes.data() ? file.as<int>() : AT_FDCWD)
+    {
+    }
+    // Its mode is 0 if there is no such file.
+    struct statx status(int flags) const
+    {
+        struct statx s {};
+        return syscall(SYS_statx, fd, path.c_str(), flags | AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_INO, &s), s;
+    }
+};
+// Under any name, or through a descriptor.
+static bool maySeeChange(std::span<const Target> reads, std::span<const Target> changed, std::string_view name)
+{
+    bool onlyAdds = changed[0].fd != AT_FDCWD || name.starts_with("write") || name == "appendFile" || name == "open" || name == "mkdir";
+    return std::ranges::any_of(changed, [&](auto& target) {
+        bool keepsNames = onlyAdds && target.status(0).stx_mode;
+        auto file = target.status(keepsNames ? 0 : AT_SYMLINK_NOFOLLOW);
+        // Any path may lead through these.
+        return S_ISLNK(file.stx_mode) || (S_ISDIR(file.stx_mode) && name != "mkdir") || std::ranges::any_of(reads, [&](auto& read) {
+            auto other = read.status(0);
+            return !(keepsNames || S_ISREG(other.stx_mode)) || other.stx_ino == file.stx_ino;
+        });
+    });
+}
+// Makes those changes that no earlier read would notice. A thread of the pool that was woken for them would go on to read too early.
+static void* passReads(void*)
+{
+    auto& queue = pool().waiting;
+    std::list<Job>::iterator job;
+    auto findsOne = [&] { return (job = nextToPassReads()) != queue.end(); };
+    std::unique_lock locker(pool().lock);
+    while (pool().changeMayPass.wait_until(locker, std::chrono::system_clock::now() + std::chrono::milliseconds(20), findsOne)) {
+        std::string name = (*job)[2].utf8();
+        std::vector<Target> reads, changed { (*job)[3] };
+        if (name == "rename" || name == "link" || name == "cp" || name.starts_with("copy"))
+            changed.push_back((*job)[4]);
+        for (auto& read : std::ranges::subrange(queue.begin(), job) | std::views::filter(isRead))
+            reads.push_back(read[3]);
+        for (auto& other : pool().running) {
+            if (other.startedAt)
+                reads.push_back(other[3]);
+        }
+        double id = job->front().number;
+        job->wasCompared = true, locker.unlock();
+        bool mustWait = maySeeChange(reads, changed, name);
+        locker.lock();
+        job = std::ranges::find(queue, id, [](auto& other) { return other[0].number; });
+        if (!mustWait && job != queue.end())
+            queue.splice(queue.begin(), queue, job), runNextJob(locker);
+    }
+    return pool().hasPasser = false, nullptr;
+}
+static void letChangePass()
+{
+    if (nextToPassReads() == pool().waiting.end())
+        return;
+    if (pool().hasPasser)
+        pool().changeMayPass.notify_one();
+    else if (!areThreadsShort)
+        pool().hasPasser = startThread(passReads);
+}
+
 // Whether the caller should take the next job, perhaps after it has stood by. Or else it may sleep.
 static bool findsJob(std::unique_lock<std::mutex>& locker)
 {
@@ -1576,6 +1678,8 @@ static Value addJob(std::list<Job> added)
     auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
     if (job.isPaced)
         pool().pace.lastUse = MonotonicTime::now();
+    else if (!pool().waiting.empty() && isFileJob(job) && isChange(job.call()))
+        job.isChange = pool().changeMayWait = true, noteChange(MonotonicTime::now());
     noteMemoryLeft(job.isPaced ? pacedJobs >= Pace::burst : job.isOfServer && pool().waiting.size() >= 8);
     if (pool().paused && pool().fillsMemory() && !isRead(job))
         pool().hasCaughtUp.notify_one();
@@ -1869,8 +1973,16 @@ static bool makeRoomForChild(bool hasFailed)
     return hasEnded || (hasFailed && endThread(0, true, 200_ms));
 }
 
+// At an exit, nobody gets the results of the reads in front of a server's change. But they may move the position of its descriptor.
+static void hurryChange()
+{
+    auto& queue = pool().waiting;
+    auto job = std::ranges::find_if(queue, [](auto& job) { return job.isChange || (isFileJob(job) && !isRead(job)); });
+    auto hasDescriptor = [&](auto& other) { return isRead(other) && other[3].text.isNull() && areRelated(other, *job); };
+    if (job != queue.end() && !job->isPaced && !isChanging() && std::ranges::none_of(queue.begin(), job, hasDescriptor))
+        queue.splice(queue.begin(), queue, job), pool().hasCaughtUp.notify_one();
+}
 // An exit takes less time than it does to start a thread. So it gives recent changes a moment, or they would be lost or left half done.
-static std::atomic<MonotonicTime> lastChange;
 static void finishChanges()
 {
     auto end = lastChange.load() + 100_ms;
@@ -1878,7 +1990,10 @@ static void finishChanges()
         // After a crash, this thread may have a lock itself.
         std::unique_lock locker(pool().lock, std::defer_lock), inner(pool().pace.inbox.lock, std::defer_lock);
         auto hasChange = [](auto& jobs) { return std::ranges::any_of(jobs, &Job::isChange); };
-        return locker.try_lock() && inner.try_lock() && !hasChange(pool().running) && !hasChange(pool().waiting) && !(pool().overflow && pool().overflow->changes) && !hasChange(pool().pace.inbox.jobs);
+        if (!locker.try_lock())
+            return false;
+        hurryChange();
+        return inner.try_lock() && !hasChange(pool().running) && !hasChange(pool().waiting) && !(pool().overflow && pool().overflow->changes) && !hasChange(pool().pace.inbox.jobs);
     };
     while (MonotonicTime::now() < end && !isDone())
         usleep(100);
@@ -1946,8 +2061,8 @@ static Value awaitOrAdd(std::list<Job> added, int place)
         if (isMade && !job->suspended)
             return std::exchange(helper->result, {});
     }
-    if (changes && !lastChange.exchange(now))
-        Bun__atexit(beforeExit = finishChanges);
+    if (changes)
+        noteChange(now);
     lastUnawaited = id, overlapsUntil = now + 10 * patience;
     if (added.empty())
         return {};

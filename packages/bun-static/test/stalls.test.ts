@@ -292,6 +292,38 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET).each([
   });
 });
 
+describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("a server's change behind large reads", () => {
+  let built: Promise<string> | undefined;
+  /** How many of five runs print that. Nothing is certain if a thread loses its core. */
+  async function countOf(expected: string, script: string) {
+    const output = await (built ??= build("behind.mjs", "--without inference"));
+    const variables = { UV_THREADPOOL_SIZE: "16", BUN_STATIC_MEMORY_MB: "300" };
+    const all: string[] = [];
+    while (all.length < 5) all.push((await run(["sh", "-c", '"$0" ' + script, output], variables)).stdout.trim());
+    return all.filter(it => it === expected).length;
+  }
+
+  test.serial.each(["append", "create", "descriptor", "replace"])("does not wait for them: %s", async name => {
+    expect(await countOf("true", name + " look")).toBeGreaterThan(2);
+  });
+
+  test.serial.each(["same", "hard", "soft", "link", "directory", "over", "truncate"])(
+    "unless they would see it: %s",
+    async name => {
+      expect(await countOf("true", name + " wait")).toBeGreaterThan(2);
+    },
+  );
+
+  test.serial.each([
+    ["append exit", "log"],
+    ["append throw", "log"],
+    ["descriptor exit", "log"],
+    ["same exit", "hard"],
+  ])("is not lost at the end: %s", async (given, file) => {
+    expect(await countOf("a", given + "; tail -c 1 " + file)).toBeGreaterThan(2);
+  });
+});
+
 test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(
   "a busy server leaves its files to threads",
   async () => {

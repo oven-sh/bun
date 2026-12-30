@@ -485,8 +485,10 @@ for (const log of result.logs) {
 
 Type errors in the TypeScript of a package don't stop the build:
 
-- `bun check --aot` prints one warning for each package that has them, and exits with 0. `bun check --aot --all` lists each error.
-- Bun can only check a package whose `strict` options and `lib` fit your own `tsconfig.json`. It reads the package's options from `compilerOptions` in its `package.json`, strict unless they say otherwise, and not from its `tsconfig.json`.
+- `bun check --aot` prints one warning for each package that has them, and exits with 0. `bun check --aot --all` lists them. Both leave out some errors that plain `bun check` reports, such as `TS2304`, `TS7006` and `TS7030`.
+- If an installed package has an [`"aot"` export](/compiler/libraries), Bun reads its options from `compilerOptions` in its `package.json`, strict unless they say otherwise, and not from its `tsconfig.json`. For any other installed package, Bun reads the package's `tsconfig.json`.
+- Bun can only check a package with options of its own if their `strict` options, `exactOptionalPropertyTypes` and `lib` fit your own `tsconfig.json`. If they don't, it lists no type errors for that package.
+- If an installed package has no `"aot"` export, and no `tsconfig.json` or one that extends a missing file, Bun checks it with the `strict` options off. It doesn't list errors such as `TS18047` (possibly `null`).
 - Plain `bun check` lists errors in a package's `.d.ts` files. `--aot` doesn't.
 
 Pass both commands the same `--define` and `--development` flags. The build reports no errors in code that they remove.

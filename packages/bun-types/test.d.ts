@@ -2902,7 +2902,7 @@ declare module "bun:test" {
     /**
      * Ensures that a mock function is called exactly once.
      */
-    toHaveBeenCalledOnce(): void;
+    toHaveBeenCalledOnce(): R;
 
     /**
      * Ensures that a mock function is called an exact number of times.

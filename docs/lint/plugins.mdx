@@ -124,6 +124,8 @@ bun lint --plugin perfectionist --rule 'perfectionist/sort-imports: error'
 
 With an ESLint config, eight plugins run natively: `@typescript-eslint`, `react`, `react-hooks`, `import`, `n`, `prettier`, `json`, and `markdown`. Everything else runs from `node_modules`, including `unicorn`, `jsx-a11y`, `promise`, `jest`, and `vitest`. Bun's built-in versions of those follow oxlint, so Bun only uses them with `bunfig.toml` or an oxlint config.
 
+Most built-in `n` rules also follow oxlint. With an ESLint config, only `n/no-process-exit`, `n/no-unsupported-features/es-syntax`, `n/no-unsupported-features/es-builtins`, and `n/no-unsupported-features/node-builtins` run natively. The other `n` rules run from the installed `eslint-plugin-n`. A rule that follows oxlint says so on its page in the [list of rules](/lint/rules).
+
 `bun lint --doctor` shows which of your rules run natively and which run in JavaScript.
 
 ## Performance

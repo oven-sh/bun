@@ -27,6 +27,8 @@ Off by default. To turn it on:
 "jest/no-large-snapshots" = "error" # or "warn"
 ```
 
+This rule follows oxlint, so `bun lint` doesn't use it with an ESLint config. There, a rule with this name only runs if a plugin in the config has one, and it runs in JavaScript.
+
 Every option, set to its default. The ones that are commented out are unset by default.
 
 ```toml bunfig.toml
@@ -88,7 +90,7 @@ test("loads the user", () => {
 bun lint --ext .snap
 ```
 
-With an ESLint config, list `.snap` files under `files` instead. An oxlint config never lints them. If `.snap` files aren't linted, `maxSize` only sets the default for `inlineMaxSize`, and `allowedSnapshots` has no effect.
+With an ESLint config, the plugin's rule runs, so list `.snap` files under `files` instead. An oxlint config never lints them. If `.snap` files aren't linted, `maxSize` only sets the default for `inlineMaxSize`, and `allowedSnapshots` has no effect.
 
 ```json .oxlintrc.json
 {

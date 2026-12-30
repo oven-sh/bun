@@ -63,7 +63,7 @@ Still needed:   eslint (typescript-eslint needs it)
                 typescript-eslint (eslint.config.js loads it)
 ```
 
-- **Natively**: the rule is built into Bun. That covers ESLint's core rules, typescript-eslint, `react`, `react-hooks`, `import`, 15 rules of `n`, and `prettier/prettier`.
+- **Natively**: the rule is built into Bun. That covers ESLint's core rules, typescript-eslint, `react`, `react-hooks`, `import`, and `prettier/prettier`. Of `n`, it covers `n/no-process-exit`, `n/no-unsupported-features/es-syntax`, `n/no-unsupported-features/es-builtins`, and `n/no-unsupported-features/node-builtins`. The other `n` rules run from `eslint-plugin-n`.
 - **In JavaScript**: Bun loads the plugin and runs it like ESLint does. It works, but it's slower. See [ESLint plugins](/lint/plugins).
 
 The last lines tell you which packages you still need. Bun runs your `eslint.config.js`, so everything that file imports has to stay. Here that's `typescript-eslint`, which needs `eslint`. Packages you no longer need are listed under `You can remove`.
@@ -136,7 +136,7 @@ Pick the ESLint config with `--config`.
 
 If `bun lint` and ESLint 10 disagree about a rule, that's a bug. [Open an issue](https://github.com/oven-sh/bun/issues). These differences are intentional:
 
-- **Built-in rules have a fixed version**, whatever you have installed: ESLint 10.12, typescript-eslint 8.71, eslint-plugin-react 7.37, react-hooks 7.1, import 2.32, n 18.4. [`--no-native-plugin-rules`](/lint/plugins#run-the-installed-package-instead) runs your installed plugins instead.
+- **Built-in rules have a fixed version**, whatever you have installed: ESLint 10.12, typescript-eslint 8.71, eslint-plugin-react 7.37, react-hooks 7.1, import 2.32, n 18.4 (for the `n` rules that run natively). [`--no-native-plugin-rules`](/lint/plugins#run-the-installed-package-instead) runs your installed plugins instead.
 - **Deprecated formatting rules don't run**: `semi`, `quotes`, `indent`, and so on. Use [`bun fmt`](/format) or `@stylistic/eslint-plugin`.
 - **No custom formatters.** `-f` only takes built-in formats such as `stylish`, `json`, `unix`, `junit`, and `sarif`.
 - **No `--inspect-config` or `--mcp`.**

@@ -545,7 +545,11 @@ impl Registry {
         Names {
             modes: Modes {
                 native: self.find_by_any_name(&id).is_some(),
-                eslint: self.find_preferring(&id, false).is_some(),
+                // A config can only name a built-in rule under a prefix that it needn't register, or whose package the
+                // built-in rules replace. `oxc` is neither.
+                eslint: self.find_preferring(&id, false).is_some_and(|it| {
+                    it.meta.plugin.is_always_available() || it.meta.plugin.follows().is_some()
+                }),
                 oxlint: self.find_preferring(&id, true).is_some(),
             },
             aliases: names.collect(),

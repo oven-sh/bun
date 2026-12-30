@@ -25,12 +25,16 @@ async function generate(typesOnly: readonly string[]) {
       `--types-only=${typesOnly.join(",")}`,
     ],
     bunRoot,
-    generatorEnv,
+    // A run that writes its files prints the counts of the table only with VERBOSE.
+    { ...generatorEnv, VERBOSE: "1" },
   );
   return {
     errors: stderr.split("\n").filter(line => line !== "" && !line.startsWith("builtins table:")),
     exitCode,
     ids: exitCode === 0 ? readFileSync(join(String(directory), "aot_builtin_ids.rs"), "utf8") : "",
+    undescribedProperties: Number(
+      /(\d+) properties that native code fills hold a value that is not described/.exec(stderr)?.[1],
+    ),
   };
 }
 
@@ -56,6 +60,19 @@ test.skipIf(generated === undefined)(
     const [withoutAssertions, withAssertions] = await configurations();
     expect(withAssertions.ids).not.toBe("");
     expect(withAssertions.ids === withoutAssertions.ids).toBe(true);
+  },
+  isASAN ? 300_000 : 120_000,
+);
+
+// It goes down with each property that somebody describes, and then so does this number. One that goes up is a property that a program reads as a value nobody knows.
+const mostUndescribedProperties = 140;
+
+test.skipIf(generated === undefined)(
+  "no property that native code fills has been added without its value",
+  async () => {
+    const [{ errors, exitCode, undescribedProperties }] = await configurations();
+    expect({ errors, exitCode }).toEqual({ errors: [], exitCode: 0 });
+    expect(undescribedProperties).toBeLessThanOrEqual(mostUndescribedProperties);
   },
   isASAN ? 300_000 : 120_000,
 );

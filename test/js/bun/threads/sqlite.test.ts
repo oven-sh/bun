@@ -23,6 +23,9 @@ const cases = [
   "a timeout does not replace the outcome of what is over",
   "what becomes of the iterator of an ended thread is told",
   "a statement that sets busy_timeout can run again",
+  "each waiter gets the whole busy_timeout",
+  "closing an iterator after a timeout does not wait again",
+  "undoing a transaction after a timeout does not wait again",
   "an iterator that is refused lets go of the connection",
   "columnTypes counts as a run",
   "only a change of rows makes changes() a thread's own",
@@ -49,8 +52,9 @@ describe.each([
 ])("threads share a Database of bun:sqlite, %s", (_, build) => {
   const command = build("sqlite-fixture.js");
 
-  // These take the default time limit of five seconds.
+  // These have to outlast a time limit, which is too slow to repeat for each schedule.
   test.concurrent.each([
+    "the call that opens an iterator does not use up busy_timeout",
     "a callback that waits for a waiter does not hang",
     "a query has no time limit once the hooks are removed",
   ])("%s", async name => expect(await run([...command(), name])).toEqual(passed), 60_000);

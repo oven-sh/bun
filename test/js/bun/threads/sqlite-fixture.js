@@ -43,6 +43,12 @@ function open(timeout = 600_000, file = ":memory:") {
   return db;
 }
 
+// A wait would take the whole limit on every try, and a busy machine only on some.
+function doesNotWait(measure) {
+  using db = open(200);
+  for (let tries = 1, time; (time = measure(db)) >= 180; tries++) assert(tries < 10, `waited ${time} ms`);
+}
+
 // One thread has the connection, in `keep`, and the others wait for it in `use`.
 function exitWhileKept(keep, use, users = 32) {
   const state = { waiting: 0, never: 0 };
@@ -332,6 +338,85 @@ const cases = {
     using db = open();
     for (const timeout of [20, 600_000, 20]) db.query("pragma busy_timeout = " + timeout).run();
     db.transaction(() => elsewhere(() => timesOut(() => numbers(db))))();
+  },
+
+  "each waiter gets the whole busy_timeout"() {
+    using db = open(100);
+    function wait() {
+      const start = performance.now();
+      timesOut(() => numbers(db));
+      return performance.now() - start;
+    }
+    const meet = barrier(2);
+    const keep = elsewhere(() => db.transaction(() => (meet(), meet())));
+    // The second time, the main thread has timed out behind an earlier transaction.
+    for (let i = 0; i < 2; i++) {
+      const thread = new Thread(keep);
+      meet();
+      const times = [elsewhere(wait), elsewhere(wait), wait()];
+      meet();
+      thread.join();
+      assert(Math.min(...times) >= 80, `waited ${times} ms`);
+    }
+  },
+
+  "the call that opens an iterator does not use up busy_timeout"() {
+    // A waiter looks at the connection every 250 ms, so the limit has to be well above that.
+    using db = open(500);
+    const meet = barrier(2);
+    const thread = new Thread(() => (numbers(db), meet(), meet(), timesOut(() => numbers(db))));
+    meet();
+    let end;
+    const iterator = db.prepare("values ($n), (2)").iterate({
+      get $n() {
+        meet();
+        // The call has to outlast the limit, and script cannot see that the other thread has begun to wait.
+        Atomics.wait({ never: 0 }, "never", 0, 550);
+        end = performance.now();
+        return 1;
+      },
+    });
+    iterator.next();
+    thread.join();
+    const time = performance.now() - end;
+    iterator.return();
+    assert(time >= 450, `waited ${time} ms`);
+  },
+
+  "closing an iterator after a timeout does not wait again"() {
+    doesNotWait(db => {
+      const iterator = db.prepare("values (1), (2)").iterate();
+      iterator.next();
+      return elsewhere(() => {
+        timesOut(() => numbers(db));
+        const start = performance.now();
+        timesOut(() => iterator.return());
+        return performance.now() - start;
+      });
+    });
+  },
+
+  "undoing a transaction after a timeout does not wait again"() {
+    doesNotWait(db => {
+      const meet = barrier(2);
+      const keep = elsewhere(() => db.transaction(() => (meet(), meet())));
+      let thread, start;
+      const transaction = db.transaction(() => {
+        db.run("rollback");
+        thread = new Thread(keep);
+        meet();
+        try {
+          numbers(db);
+        } finally {
+          start = performance.now();
+        }
+      });
+      timesOut(transaction);
+      const time = performance.now() - start;
+      meet();
+      thread.join();
+      return time;
+    });
   },
 
   "an iterator that is refused lets go of the connection"() {

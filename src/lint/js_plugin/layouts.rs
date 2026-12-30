@@ -19,6 +19,7 @@ use crate::utils::sort;
 use bun_core::strings;
 use bun_sort::SharedSort;
 use rustc_hash::FxHashMap;
+use std::sync::LazyLock;
 
 /// A property's content, if it isn't a field. Field numbers are below these.
 const TYPE: u32 = 0xF0;
@@ -362,8 +363,12 @@ fn oxlint_visitor_key_order(mut all: Vec<(&'static [u8], u32)>) -> Vec<(&'static
     all
 }
 
-/// For src/jsc/bindings/LintNodes.cpp.
-///
+/// For src/jsc/bindings/LintNodes.cpp. Each realm requests it once, and it's always the same.
+pub(super) fn write(out: &mut Vec<u8>) {
+    static LAYOUTS: LazyLock<Vec<u8>> = LazyLock::new(layouts);
+    out.extend_from_slice(&LAYOUTS);
+}
+
 /// Words: the number of types, the number of [`STRINGS`], the number of words before the names, the number of layouts,
 /// and the number of words [`visitor_key_order`] takes. Then each type's name, and for each layout: the number of
 /// fields `ast.rs` writes for a node, a bit for each field that's a visitor key, a bit for each field that can be
@@ -372,7 +377,7 @@ fn oxlint_visitor_key_order(mut all: Vec<(&'static [u8], u32)>) -> Vec<(&'static
 /// then with svelte-eslint-parser for typescript-eslint's and espree's, the result of [`visitor_key_order`] prefixed
 /// with its length. Then the names' bytes. A name is its start offset in those bytes `<< 8`, with its length in the
 /// low 8 bits.
-pub(super) fn write(out: &mut Vec<u8>) {
+fn layouts() -> Vec<u8> {
     let mut names = Names::default();
     let mut words = vec![
         NodeType::ALL.len() as u32,
@@ -547,8 +552,10 @@ pub(super) fn write(out: &mut Vec<u8>) {
     words.append(&mut with_svelte);
     words[4] = (words.len() - before) as u32;
     words[2] = words.len() as u32;
-    wire::words(out, &words);
+    let mut out = Vec::new();
+    wire::words(&mut out, &words);
     out.extend_from_slice(&names.bytes);
+    out
 }
 
 /// The nodes of a typescript-estree tree whose properties are in the other order, ascending. These are the nodes for

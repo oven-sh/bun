@@ -248,48 +248,6 @@ struct Contents {
         return value.bytes() ? value.bytes()->size() : 0;
     }
 };
-// The loop copies each file, which that of Bun need not do, and the threads would read on meanwhile. So while they are far ahead, they pause.
-// That is only for twice as long as it has been copying and collecting, and never for a slow program: reads that waited for one would see later changes.
-class Lead {
-public:
-    void add(size_t size) { m_bytes += size; }
-    void pause()
-    {
-        for (Seconds time; isFar() && (time = m_patience.spend());)
-            usleep(time.microsecondsAs<unsigned>());
-    }
-    // These are for the loop.
-    void beginCopy(size_t size) { m_bytes -= size, m_hasCopied = true, m_copyStart = isFar() ? MonotonicTime::now() : MonotonicTime(); }
-    void endCopy()
-    {
-        if (auto start = std::exchange(m_copyStart, {}))
-            noteDelay(start);
-    }
-    // Only the first after a copy counts. Any further ones are for the program's own garbage.
-    void noteCollection(MonotonicTime start)
-    {
-        if (std::exchange(m_hasCopied, false))
-            noteDelay(start);
-    }
-
-private:
-    // A collection may be part of a copy.
-    void noteDelay(MonotonicTime start)
-    {
-        if (!isFar())
-            return;
-        auto now = MonotonicTime::now();
-        m_patience.earn(2 * (now - std::max(start, std::exchange(m_countedUntil, now))));
-    }
-    bool isFar() const { return m_bytes > 8 << 20; }
-    Loop::Patience m_patience { 500_us, 10_ms };
-    // Of the files that the loop has yet to copy.
-    std::atomic<size_t> m_bytes;
-    MonotonicTime m_copyStart, m_countedUntil;
-    bool m_hasCopied = false;
-};
-static constinit Lead lead;
-void noteCollection(MonotonicTime start) { lead.noteCollection(start); }
 static Contents contentsOf(std::string path, const String& encoding)
 {
     struct stat s;
@@ -313,7 +271,7 @@ struct PendingRead {
     JSC::Strong<JSC::JSPromise> promise;
     Contents contents;
 
-    static void run(PendingRead* read) { lead.pause(), read->contents = contentsOf(read->path, read->encoding), lead.add(read->contents.size()); }
+    static void run(PendingRead* read) { read->contents = contentsOf(read->path, read->encoding); }
     static void finish(PendingRead* given)
     {
         std::unique_ptr<PendingRead> read(given);
@@ -342,10 +300,10 @@ static List fileTakeRead(uint64_t id)
 {
     List reply;
     if (auto found = finishedReads().extract(id); !found)
-        lead.endCopy();
+        return reply;
     else if (auto& contents = found.mapped(); contents.value.held.index()) {
         size_t size = contents.size();
-        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), Loop::noteCopyOfResult(size), lead.beginCopy(size);
+        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), Loop::noteCopyOfResult(size);
     } else if (contents.error == -ENOENT)
         reply.emplace_back(contents.error);
     return reply;

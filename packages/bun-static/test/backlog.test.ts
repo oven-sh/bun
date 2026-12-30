@@ -52,11 +52,12 @@ describe.skipIf(!canMeasure)("a burst of reads in a closed server", () => {
     await expectBelow(400e6, async () => (await burst(way, 10000, 100_000, LITTLE)).growth);
   });
 
-  test("does not get far ahead of the copies", async () => {
-    await expectBelow(250e6, async () => (await burst("text", 4000, 200_000)).growth);
+  test("does not hold up the writes behind it", async () => {
+    const output = await build("logged.mjs");
+    await expectBelow(50, async () => parseInt((await run([output], { UV_THREADPOOL_SIZE: "8" })).stdout));
   });
 
-  test("but goes on while the server waits for a later job", async () => {
+  test("goes on while the server waits for a later job", async () => {
     await burst("sleep", 2000, 100_000, TWO_THREADS);
   });
 

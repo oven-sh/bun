@@ -412,8 +412,6 @@ extern "C" int64_t Bun__StaticFiles__read(int fd, LentPath room);
 int openCached(const char* path, size_t& size);
 // Whether it has had just so many bytes at hand. Closes it.
 bool readCached(int fd, Bytes);
-// At the end of one in a closed server.
-void noteCollection(MonotonicTime start);
 }
 namespace Utilities {
 uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed);

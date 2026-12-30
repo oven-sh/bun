@@ -1794,7 +1794,6 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
   if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason, reason & TOURED ? tour.time : 0_s);
   if (served_until) server_meter.note(MonotonicTime::now() - served_until, used_up), BRIDGE.at_collection = { BRIDGE.realm->vm().heap.totalBytesAllocated(), BRIDGE.held_bytes };
-  if (served_until) Natives::Files::noteCollection(served_until);
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);
   Natives::Memory::isCollectingAfterJobs.store(false, std::memory_order_relaxed);

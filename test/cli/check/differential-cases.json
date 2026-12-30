@@ -18961,5 +18961,47 @@
       "c.ts": "import c = a.I;\nnamespace a { export interface I { x: number } }\nimport a = bbbbbbbbbbbb.I;\nlet v: c = { x: \"\" };\nenum E { A = a as any }\nexport {};\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "escaped-words-that-are-names-in-jsdoc-tags": {
+    "files": {
+      "a.js": "class Base {}\n/** @interface */\nclass I {}\n/** @extends {\\u006beyof.Base} */\nexport class A extends Base {}\n/** @implements {re\\u0061donly.I} */\nexport class B {}\n/**\n * @template \\u0074ype\n * @see {\\u0074ype.x}\n * @param {number} \\u0069f\n */\nexport function f(a) {}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[],\"allowJs\":true,\"checkJs\":true}}\n"
+    }
+  },
+  "escaped-keywords-in-jsdoc-types": {
+    "files": {
+      "a.js": "/** @type {number \\u0069f} */\nexport const a = 1;\n/** @type {numbe\\u0072} */\nexport const b = \"\";\n/** @type {\\u0074ype.x} */\nexport const c = 1;\n/** @param {boolean} [d=\\u0074rue] */\nexport function f(d) {}\n",
+      "b.js": "/** @type {\\u0069f} */\nexport const a = 1;\n/** @see {a.\\u0074ype} */\nexport const b = 1;\n/** @this number \\u0069f */\nexport function f() {}\n/** @type {(\\u0074his: number) => void} */\nexport const g = function () {};\n/** @type {\\u0074ypeof a} */\nexport const h = 1;\n/** @typedef {number extends (infer U \\u0065xtends (string) ? 1 : 2) ? 3 : 4} T */\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[],\"allowJs\":true,\"checkJs\":true}}\n"
+    }
+  },
+  "escaped-keyword-after-a-statement-with-a-jsdoc-comment": {
+    "files": {
+      "braces.js": "/** @type {number} */\nexport const a = 1\n\\u0076ar c = \"\";\n",
+      "callback.js": "/** @callback Cb */\nexport const a = 1\n\\u0076ar c = \"\";\n",
+      "word.js": "/** @type number */\nexport const a = 1\n\\u0076ar c = \"\";\n",
+      "typed.ts": "/** @param {number} a */\nexport function f(a: number) { return arguments.length }\n\\u0076ar c = \"\";\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[],\"allowJs\":true}}\n"
+    }
+  },
+  "escaped-keywords-that-the-parser-reads-twice": {
+    "files": {
+      "infer.ts": "export type A<T> = T extends (infer U \\u0065xtends (string) ? 1 : 2) ? 3 : 4;\n",
+      "await.ts": "\\u0076ar f = { \\u0061wait }, g = \\u0061wait;\nexport {};\n",
+      "text.tsx": "declare namespace JSX { interface IntrinsicElements { [k: string]: any } }\nexport const a = <x><b></c>\\u0076ar rest</x>;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[],\"jsx\":\"preserve\"}}\n"
+    }
+  },
+  "escaped-this-parameters-and-const-assertions": {
+    "files": {
+      "a.ts": "declare const o: any;\nexport function f(\\u0074his: any) {}\nexport type F = (\\u0074his: any) => void;\nexport const c1 = o as c\\u006fnst;\nexport const c2 = <c\\u006fnst>o;\nexport const c3 = [1] as c\\u006fnst;\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "escaped-reserved-words-as-parameter-names": {
+    "files": {
+      "a.ts": "function f(\\u0063lass) {}\nfunction g(a, \\u0065num) {}\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
   }
 }

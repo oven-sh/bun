@@ -328,7 +328,9 @@ fn parse_file_as(
         };
         if options.recovers
             && may_follow_first_parse(&options)
-            && bun_core::strings::contains(text, b"await")
+            && (bun_core::strings::contains(text, b"await")
+                // It can be written with an escape.
+                || bun_core::strings::contains(text, b"\\u"))
         {
             let outside_await_context = Options {
                 await_is_a_name: true,

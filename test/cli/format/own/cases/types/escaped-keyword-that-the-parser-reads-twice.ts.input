@@ -1,0 +1,1 @@
+export type A<T> = T extends (infer U \u0065xtends (string) ? 1 : 2) ? 3 : 4;

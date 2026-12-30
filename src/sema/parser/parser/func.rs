@@ -626,7 +626,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if self.s.params.len() > base && self.reports_like_oxc() {
                 oxc::this_after_parameter(&mut self.f.diagnostics, self.lx.start);
             }
-            self.next();
+            // `parseNameOfParameter`
+            self.next_after_keyword_as_name();
             // A modifier or decorator on `this` is a parse error.
             if token.is_modifier() || token == T::At {
                 if self.recovers() {
@@ -1082,9 +1083,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 if !self.first_parse_is_off() && self.token() == T::Await {
                     self.note_await_as_a_name();
                 }
-                self.take_as_name();
                 let name = self.note_identifier(self.lx.atom, self.lx.start);
-                (FnBody::Expr(self.token_expr(ExprKind::Ident(name))), 0)
+                (FnBody::Expr(self.name_expr(name)), 0)
             }
             _ => (FnBody::Expr(self.missing_expression(0)), 0),
         };

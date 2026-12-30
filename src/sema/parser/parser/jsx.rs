@@ -746,7 +746,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             oxc::hyphen_in_jsx_member_name(&mut self.f.diagnostics, at);
         }
         let name = (self.lx.atom, self.pos());
-        self.next();
+        // `parseRightSideOfDot` makes a name of it. oxc's parser reads the keyword.
+        if self.is_for_oxc() {
+            self.leave_keyword();
+        }
+        self.lx.next();
         name
     }
 

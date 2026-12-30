@@ -50,7 +50,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return PatId::NONE;
         }
         let start = self.pos();
-        self.next();
+        self.next_after_non_word();
         let saved = self.enter_context(0, self.disallow_in_if_cleared_by_brackets());
         let base = self.s.pat_elems.len();
         let lists = self.enter_list(ListKind::ArrayBindingElements);
@@ -106,7 +106,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return PatId::NONE;
         }
         let start = self.pos();
-        self.next();
+        self.next_after_non_word();
         let saved = self.enter_context(0, self.disallow_in_if_cleared_by_brackets());
         let base = self.s.pat_props.len();
         let lists = self.enter_list(ListKind::ObjectBindingElements);

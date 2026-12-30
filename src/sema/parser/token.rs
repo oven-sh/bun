@@ -212,6 +212,12 @@ impl T {
         self >= T::Break && self <= T::With
     }
 
+    /// `IsKeyword`
+    #[inline(always)]
+    pub(crate) fn is_keyword(self) -> bool {
+        self >= T::Break
+    }
+
     /// `TokenIsIdentifierOrKeyword`, which is also true for a private name.
     #[inline(always)]
     pub(crate) fn is_identifier_or_keyword(self) -> bool {

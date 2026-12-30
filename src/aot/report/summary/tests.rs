@@ -20,6 +20,7 @@ type File<'f> = (&'f str, [u32; 3]);
 const MAIN: &str = "/p/main.ts";
 const DEPENDENCY: &str = "/p/node_modules/x/index.js";
 const RUNTIME: &str = "node:fs";
+const NOTHING_COUNTED: &str = "The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.\n";
 const MODULE_WITHOUT_TEXT: u32 = testing::RUNTIME + 1;
 const NO_LOCATION: SourceLocation = SourceLocation {
     module: ABSENT_WORD,
@@ -127,9 +128,10 @@ fn program_line_is_last() {
 }
 
 #[test]
-fn dependencies_alone_get_one_line() {
+fn program_without_counted_access_says_so() {
     let expected = [
         "3.1% of property accesses in packages run at full speed (210 of 6,774), not counting those that need no fix.\n",
+        NOTHING_COUNTED,
     ];
     assert_eq!(
         speed_lines(&[(DEPENDENCY, [6564, 0, 210])]),
@@ -139,8 +141,8 @@ fn dependencies_alone_get_one_line() {
 
 #[test]
 fn runtime_modules_are_not_counted() {
-    assert_eq!(speed_lines(&[]), "");
-    assert_eq!(speed_lines(&[(RUNTIME, [1, 2, 3])]), "");
+    assert_eq!(speed_lines(&[]), NOTHING_COUNTED);
+    assert_eq!(speed_lines(&[(RUNTIME, [1, 2, 3])]), NOTHING_COUNTED);
 }
 
 #[test]

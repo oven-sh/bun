@@ -395,6 +395,23 @@ Give the array its final length first, and give each thread its own range of it.
 
 In a compiled executable, a loop that makes no calls can take up to 2,048 iterations to see another thread's write. A stop flag works, but the loop can miss a value that's set and quickly cleared. Such a loop may not notice at all that another thread has overridden a built-in property of a typed array, such as `length`. It does notice a resized or detached buffer.
 
+### Tables that many threads write
+
+Use a `Map`, not a plain object. Threads that write to a plain object with many keys take turns even for different keys, with `Atomics` too, and hold up the threads that read it. In a compiled executable, a word count into one plain object took about three times as long on four threads as on one. With the following `Map` it took about a third as long as on one:
+
+```ts count.ts icon="/icons/typescript.svg"
+const counts = new Map<string, { n: number }>();
+
+function count(word: string) {
+  const entry = counts.get(word) ?? counts.getOrInsert(word, { n: 0 });
+  Atomics.add(entry, "n", 1);
+}
+```
+
+`getOrInsert()` gives every thread the same entry, so no count is lost. Separate calls to `get()` and `set()` can lose some, and so can `object[word]++`. TypeScript needs `"lib": ["ESNext"]` for `getOrInsert()`.
+
+With only a few keys, threads still slow each other down at the entries. Then give each thread its own `Map`, and merge them after `join()`.
+
 ### Operations that pause every thread
 
 A few operations pause all other threads while they run. That's harmless now and then, but doing one for every object or request can make many threads slower than one. In small benchmarks with four busy threads, each pause took 10 to 50 microseconds. Set `BUN_JSC_logGC=1` to print a `one stopped the others` line for each pause.

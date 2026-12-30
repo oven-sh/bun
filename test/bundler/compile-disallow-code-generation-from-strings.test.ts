@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isMacOS, isWindows, tempDir, testsAtOnce } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir, testsAtOnce } from "harness";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { unsupported } from "../aot/harness/commands";
-import { run } from "../aot/harness/run";
+import { built, unsupported } from "../aot/harness/commands";
+import { run as runWithEnv } from "../aot/harness/run";
 import { canTrim } from "./compile-trim-features";
 
 const flag = "--disallow-code-generation-from-strings";
 const refused = "EvalError: Code generation from strings disallowed for this context";
+
+// `bun build` takes the options of BUN_OPTIONS as its own, and an executable lists them in process.execArgv. What this file starts gets none from the host.
+const run = (cmd: string[], cwd: string) => runWithEnv(cmd, cwd, { ...bunEnv, BUN_OPTIONS: undefined });
 
 const program = `
 import vm from "node:vm";
@@ -42,10 +46,58 @@ const everyConstructor = {
   "the constructor of an async generator function": refused,
   "eval of what is no string": "2",
 };
+const withTheFlag = { ...everyConstructor, "node:vm": "2" };
+const withStrict = { ...everyConstructor, "node:vm": refused };
+const withoutTheFlag = {
+  "eval": "2",
+  "indirect eval": "2",
+  "Function": "2",
+  "new Function": "2",
+  "the constructor of a function": "2",
+  "the constructor of an async function": "function",
+  "the constructor of a generator function": "function",
+  "the constructor of an async generator function": "function",
+  "eval of what is no string": "2",
+  "node:vm": "2",
+};
 
 const kinds: [string, string[]][] = [["--compile", []]];
 if (!unsupported && !isWindows) kinds.push(["--compile --aot", ["--aot"]]);
 if (!unsupported && !isWindows && canTrim) kinds.push(["--compile --aot --trim", ["--aot", "--trim"]]);
+
+const says = (seen: Record<string, string>, execArgv: string[]) => ({
+  said: { seen, execArgv },
+  stderr: "",
+  exitCode: 0,
+});
+
+/** What the executable printed stays text where it is no JSON, so that a failure shows it. */
+async function started(folder: string) {
+  const { stdout, stderr, exitCode } = await run([join(folder, "app")], folder);
+  try {
+    return { said: JSON.parse(stdout) as unknown, stderr, exitCode };
+  } catch {
+    return { said: stdout, stderr, exitCode };
+  }
+}
+
+async function startedFromCommandLine(...flags: string[]) {
+  using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
+  built(await run([bunExe(), "build", "--compile", ...flags, "app.ts", "--outfile", "app"], String(dir)));
+  return await started(String(dir));
+}
+
+async function startedFromBunBuild(compile: object) {
+  using dir = tempDir("compile-disallow-code-generation", {
+    "app.ts": program,
+    "build.ts": `
+      const built = await Bun.build({ entrypoints: ["./app.ts"], compile: ${JSON.stringify({ outfile: "./app", ...compile })} });
+      if (!built.success) throw new AggregateError(built.logs);
+    `,
+  });
+  expect(await run([bunExe(), "build.ts"], String(dir))).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  return await started(String(dir));
+}
 
 describe.concurrent("bun build --compile --disallow-code-generation-from-strings", () => {
   // macOS scans new executables one at a time, so the files beside this one wait behind all that it has started.
@@ -53,106 +105,72 @@ describe.concurrent("bun build --compile --disallow-code-generation-from-strings
 
   describe.each(kinds)("%s", (_, more) => {
     // What builds an executable is serial: seven copies of Bun at once held up the files beside this one for half a minute.
-    test.serial.each([
-      [flag, { ...everyConstructor, "node:vm": "2" }],
-      [flag + "=strict", { ...everyConstructor, "node:vm": refused }],
-    ])("%s", async (given, seen) => {
-      using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
-      const built = await run(
-        [bunExe(), "build", "--compile", ...more, given, "app.ts", "--outfile", "app"],
-        String(dir),
-      );
-      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({
-        stderr: expect.not.stringMatching(/^error\b/m),
-        exitCode: 0,
-      });
-      const ran = await run([join(String(dir), "app")], String(dir));
-      expect({ said: JSON.parse(ran.stdout), stderr: ran.stderr, exitCode: ran.exitCode }).toEqual({
-        said: { seen, execArgv: [given] },
-        stderr: "",
-        exitCode: 0,
-      });
-    });
-
-    test.serial("without the flag nothing is refused", async () => {
-      using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
-      const built = await run([bunExe(), "build", "--compile", ...more, "app.ts", "--outfile", "app"], String(dir));
-      expect(built.exitCode).toBe(0);
-      const ran = await run([join(String(dir), "app")], String(dir));
-      expect(Object.values(JSON.parse(ran.stdout).seen).filter(said => String(said).includes("EvalError"))).toEqual([]);
+    test.serial.each<[string, string[], Record<string, string>]>([
+      [flag, [flag], withTheFlag],
+      [flag + "=strict", [flag + "=strict"], withStrict],
+      ["without the flag nothing is refused", [], withoutTheFlag],
+    ])("%s", async (_, given, seen) => {
+      expect(await startedFromCommandLine(...more, ...given)).toEqual(says(seen, given));
     });
   });
 
   test.serial("it stands in front of what --compile-exec-argv gives", async () => {
-    using dir = tempDir("compile-disallow-code-generation", {
-      "app.ts": `console.log(JSON.stringify(process.execArgv));`,
-    });
-    const built = await run(
-      [bunExe(), "build", "--compile", flag, "--compile-exec-argv=--smol", "app.ts", "--outfile", "app"],
-      String(dir),
+    expect(await startedFromCommandLine(flag, "--compile-exec-argv=--smol")).toEqual(
+      says(withTheFlag, [flag, "--smol"]),
     );
-    expect(built.exitCode).toBe(0);
-    expect((await run([join(String(dir), "app")], String(dir))).stdout).toBe(JSON.stringify([flag, "--smol"]) + "\n");
   });
 
   test.serial.each([
-    [true, flag],
-    ["strict", flag + "=strict"],
-  ] as const)("Bun.build({ compile: { disallowCodeGenerationFromStrings: %j } })", async (level, given) => {
-    using dir = tempDir("compile-disallow-code-generation", {
-      "app.ts": program,
-      "build.ts": `
-        const built = await Bun.build({ entrypoints: ["./app.ts"], compile: { outfile: "./app", disallowCodeGenerationFromStrings: ${JSON.stringify(level)} } });
-        if (!built.success) throw new AggregateError(built.logs);
-      `,
-    });
-    const built = await run([bunExe(), "build.ts"], String(dir));
-    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    const said = JSON.parse((await run([join(String(dir), "app")], String(dir))).stdout);
-    expect({ eval: said.seen.eval, execArgv: said.execArgv }).toEqual({ eval: refused, execArgv: [given] });
+    [true, flag, withTheFlag],
+    ["strict", flag + "=strict", withStrict],
+  ] as const)("Bun.build({ compile: { disallowCodeGenerationFromStrings: %j } })", async (level, given, seen) => {
+    expect(await startedFromBunBuild({ disallowCodeGenerationFromStrings: level })).toEqual(says(seen, [given]));
   });
 
   test.serial("in Bun.build too it stands in front of execArgv", async () => {
-    using dir = tempDir("compile-disallow-code-generation", {
-      "app.ts": `console.log(JSON.stringify(process.execArgv));`,
-      "build.ts": `
-        const built = await Bun.build({ entrypoints: ["./app.ts"], compile: { outfile: "./app", execArgv: ["--smol"], disallowCodeGenerationFromStrings: true } });
-        if (!built.success) throw new AggregateError(built.logs);
-      `,
-    });
-    expect((await run([bunExe(), "build.ts"], String(dir))).exitCode).toBe(0);
-    expect((await run([join(String(dir), "app")], String(dir))).stdout).toBe(JSON.stringify([flag, "--smol"]) + "\n");
+    expect(await startedFromBunBuild({ execArgv: ["--smol"], disallowCodeGenerationFromStrings: true })).toEqual(
+      says(withTheFlag, [flag, "--smol"]),
+    );
   });
 
   test("Bun.build refuses another value", async () => {
     using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
-    expect(
+    // Where a build settles late the matcher is a promise. The folder is read behind it.
+    await expect(
       async () =>
         await Bun.build({
           entrypoints: [join(String(dir), "app.ts")],
           compile: { outfile: join(String(dir), "app"), disallowCodeGenerationFromStrings: "strcit" as never },
         }),
-    ).toThrow('disallowCodeGenerationFromStrings must be a boolean or "strict"');
+    ).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        code: "ERR_INVALID_ARG_TYPE",
+        message: 'disallowCodeGenerationFromStrings must be a boolean or "strict"',
+      }),
+    );
+    expect(readdirSync(String(dir))).toEqual(["app.ts"]);
   });
 
   test("it requires --compile", async () => {
     using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
-    const built = await run([bunExe(), "build", flag, "app.ts", "--outdir", "out"], String(dir));
-    expect({ stderr: built.stderr.trim(), isRefused: built.exitCode !== 0 }).toEqual({
-      stderr: `error: ${flag} requires --compile`,
-      isRefused: true,
+    expect(await run([bunExe(), "build", flag, "app.ts", "--outdir", "out"], String(dir))).toEqual({
+      stdout: "",
+      stderr: `error: ${flag} requires --compile\n`,
+      exitCode: 1,
     });
+    expect(readdirSync(String(dir))).toEqual(["app.ts"]);
   });
 
   test("another value is refused", async () => {
     using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
-    const built = await run(
-      [bunExe(), "build", "--compile", flag + "=strcit", "app.ts", "--outfile", "app"],
-      String(dir),
-    );
-    expect({ stderr: built.stderr.trim(), exitCode: built.exitCode }).toEqual({
-      stderr: `error: Invalid value for ${flag}: "strcit". Must be "strict", or no value`,
+    expect(
+      await run([bunExe(), "build", "--compile", flag + "=strcit", "app.ts", "--outfile", "app"], String(dir)),
+    ).toEqual({
+      stdout: "",
+      stderr: `error: Invalid value for ${flag}: "strcit". Must be "strict", or no value\n`,
       exitCode: 1,
     });
+    expect(readdirSync(String(dir))).toEqual(["app.ts"]);
   });
 });

@@ -140,6 +140,56 @@ test.concurrent("--rerun-each reloads the queried module that registers afterEac
   expect(exitCode).toBe(0);
 });
 
+test.concurrent("--rerun-each reloads the queried CommonJS module that registers afterEach", async () => {
+  using dir = tempDir("test-rerun-each-queried-commonjs-after-each", {
+    "cleanup.cjs": `
+      const { afterEach } = require("bun:test");
+      let count = 0;
+      exports.increment = () => ++count;
+      if (__filename.endsWith("?tag=one")) {
+        afterEach(() => {
+          count = 0;
+          console.log("queried cleanup");
+        });
+      } else {
+        console.log("plain initialized");
+      }
+    `,
+    "outer.cjs": `
+      exports.increment = require("./cleanup.cjs?tag=one").increment;
+    `,
+    "counter.test.ts": `
+      import { expect, test } from "bun:test";
+      const plain = require("./cleanup.cjs");
+      const outer = require("./outer.cjs");
+      globalThis.plain ??= plain;
+
+      test("cleans the queried module without reloading its plain sibling", () => {
+        expect(plain).toBe(globalThis.plain);
+        expect(outer.increment()).toBe(1);
+      });
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "counter.test.ts", "--rerun-each=3"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.match(/^(plain initialized|queried cleanup)$/gm)).toEqual([
+    "plain initialized",
+    "queried cleanup",
+    "queried cleanup",
+    "queried cleanup",
+  ]);
+  expect(stderr).toMatch(/3 pass/);
+  expect(exitCode).toBe(0);
+});
+
 test("--rerun-each should report correct file count", async () => {
   using dir = tempDir("test-rerun-each-file-count", {
     "test1.test.ts": `

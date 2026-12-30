@@ -4943,11 +4943,12 @@ extern "C" BunString Bun__afterEachRegistrationModule(Zig::GlobalObject* globalO
             auto* environment = uncheckedDowncast<JSC::JSModuleEnvironment>(callee->scope());
             key = environment->moduleRecord()->moduleKey().string();
         } else {
-            key = url.fileSystemPath();
-            bool evaluating = Bun::isRunningAsCommonJS(globalObject, loader, JSC::Identifier::fromString(vm, key));
+            if (!visitor->callee().isCell())
+                return WTF::IterationStatus::Continue;
+            key = Bun::runningCommonJSModuleKey(globalObject, loader, visitor->callee().asCell());
             if (scope.exception())
                 return WTF::IterationStatus::Done;
-            if (!evaluating)
+            if (key.isNull())
                 return WTF::IterationStatus::Continue;
         }
         if (plugins.testFileOfModule.get(key) == plugins.testFile)

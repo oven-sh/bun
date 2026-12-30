@@ -73,6 +73,7 @@
 #include <JavaScriptCore/FunctionPrototype.h>
 #include "JSCommonJSModule.h"
 #include <wtf/Scope.h>
+#include <wtf/SetForScope.h>
 #include "ModuleGraph.h"
 #include "NodeAsyncHooks.h"
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -229,6 +230,7 @@ struct RunningCommonJSFile {
     JSModuleGraph* graph;
     JSValue filename;
     const RunningCommonJSFile* requirer;
+    JSObject* wrapper { nullptr };
 };
 static thread_local const RunningCommonJSFile* innermostRunningFile = nullptr;
 
@@ -238,7 +240,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     // The file can drop the last reference to its module.
     JSC::EnsureStillAliveScope keepAlive(moduleObject);
     moduleObject->isRunning = true;
-    const RunningCommonJSFile runningFile { globalObject, moduleObject->moduleGraph(), filename, innermostRunningFile };
+    RunningCommonJSFile runningFile { globalObject, moduleObject->moduleGraph(), filename, innermostRunningFile };
     innermostRunningFile = &runningFile;
     auto fileEnds = WTF::makeScopeExit([&] {
         moduleObject->isRunning = false;
@@ -421,8 +423,11 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
     //
     //    fn(exports, require, module, __filename, __dirname) { /* code */ }(exports, require, module, __filename, __dirname)
     //
-    JSC::profiledCall(globalObject, ProfilingReason::API, fn, callData, moduleObject, args);
-    RETURN_IF_EXCEPTION(scope, false);
+    {
+        SetForScope wrapper(runningFile.wrapper, fn);
+        JSC::profiledCall(globalObject, ProfilingReason::API, fn, callData, moduleObject, args);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
     noteModuleLoadedForLint(globalObject, filename, moduleObject);
     RETURN_IF_EXCEPTION(scope, false);
 
@@ -473,6 +478,20 @@ bool isRunningAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader
             return true;
     }
     return false;
+}
+
+String runningCommonJSModuleKey(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const JSCell* wrapper)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSModuleGraph* graph = moduleGraphOfLoader(globalObject, loader);
+    for (auto* file = innermostRunningFile; file; file = file->requirer) {
+        if (file->wrapper != wrapper || file->globalObject != globalObject || file->graph != graph || !file->filename.isString())
+            continue;
+        auto filename = asString(file->filename)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        return filename->get();
+    }
+    return {};
 }
 
 // The files that an import awaited when require() of them threw, by `requireMap`'s keys. The import doesn't run them again.

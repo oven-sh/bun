@@ -1,4 +1,5 @@
 // A lookup goes by the range, so the substring is made on the side that stores it.
+// Flags: --compile-exec-argv=--useJSThreads
 // COUNT: operation:operationAOTSubstring <= 100
 function count(counts, text) {
   for (let i = 0; i + 5 <= text.length; i++) {

@@ -6,14 +6,14 @@ const take = x => vm.runInThisContext("/* bun:jsc */ () => {}")(x);
 let deep = {};
 for (let n = 0; n < 5000; n++) deep = new Proxy(deep, {});
 const [obstacle, heard] = [new Date(), []];
-function cut(x) {
-  obstacle.x = deep;
+function cut(x, at = obstacle) {
+  at.x = deep;
   try {
     take(x);
   } catch {
     heard.push("cut");
   }
-  obstacle.x = 0;
+  at.x = 0;
 }
 const [controller, target] = [new AbortController(), new EventTarget()];
 const fire = () => target.dispatchEvent(new Event("a"));
@@ -51,6 +51,16 @@ const cases = {
     controller.signal.addEventListener("abort", () => cut(signal));
     controller.abort("why");
     await piped.catch(reason => heard.push(reason));
+  },
+  async release() {
+    const signals = Array.from({ length: 20 }, () => AbortSignal.any([controller.signal])).map(signal => {
+      const [target, listener] = [new EventTarget(), new Date()];
+      target.addEventListener("a", listener, { signal });
+      (cut(target, listener), target.removeEventListener("a", listener));
+      return new WeakRef(signal);
+    });
+    for (let n = 0; n < 8; n++) (await new Promise(setImmediate), Bun.gc(true));
+    heard.splice(0, 20, heard.length, signals.filter(signal => signal.deref()).length < 10, controller.signal.aborted);
   },
   handler() {
     const channel = Object.assign(new BroadcastChannel("finishing"), { obstacle });

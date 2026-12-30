@@ -127,10 +127,25 @@ function adoptWhatCrosses(real, o, usual) {
   "use shared";
   "use rare";
   const prototype = $prototypeOf(o);
-  if (!isBuiltin(prototype) && prototype !== usual) tryToMove(() => Object.setPrototypeOf(real, prototype));
-  for (const key of ownKeys(o))
-    tryToMove(() => Reflect.defineProperty(real, key, { __proto__: null, ...describe(o, key) }));
+  // These come last, so that none is tried again.
+  const doubtful = [];
+  const adopt = (isSure, f) => void (isSure ? f() : $push(doubtful, f));
+  if (!isBuiltin(prototype) && prototype !== usual)
+    adopt(crossesAlone(prototype), () => Reflect.setPrototypeOf(real, prototype));
+  for (const key of ownKeys(o)) {
+    const d = { __proto__: null, ...describe(o, key) };
+    const isSure = crossesAlone(d.value) && crossesAlone(d.get) && crossesAlone(d.set);
+    // This keeps its place.
+    if (!isSure) Reflect.defineProperty(real, key, { __proto__: null, configurable: true });
+    adopt(isSure, () => Reflect.defineProperty(real, key, d));
+  }
+  for (let n = 0; n < doubtful.length; n++) tryToMove(doubtful[n]);
 }
+/** Nothing else goes with it, so it only fails for lack of room. */
+const crossesAlone = x =>
+  !$is(x, "object") ||
+  $is(x, "host") ||
+  !(isProxy(x) || $hasOwn(x, "$$makeReal") || $hasOwn(x, "$$boundTarget") || isCopiedKind(x));
 function tryToMove(f, given) {
   "use shared";
   "use rare";

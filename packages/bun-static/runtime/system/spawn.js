@@ -279,7 +279,9 @@ class Subprocess {
     let isStopped = false;
     const stop = () => void (this.killed || ((isStopped = true), $sys.sendSignal(pid, killSignal)));
     // The program can dispatch that event too.
-    const abort = () => void (signal.aborted && stop());
+    // If the move of the signal was cut, the engine may call this twice.
+    let isAborted = false;
+    const abort = () => void (!isAborted && (isAborted = signal.aborted) && stop());
     [this.#pid, this.#slots, this.#killSignal] = [pid, plan.slots, killSignal];
     this.#ends = Array.from(ends, (fd, n) =>
       fd < 0 ? undefined : n > 2 ? fd : n ? new Output(fd, plan, stop) : sinkToChild(fd, SOCKET),

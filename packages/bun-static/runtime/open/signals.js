@@ -30,6 +30,8 @@ function askSources(signal) {
 function listenersChanged(target) {
   "use shared";
   if (target?.$$deadline) return awaitDeadline(target);
+  if (finishCutMove && target?.$$keptSources && !target.$$sources && !target.$$onAbort.size)
+    for (const source of listOnly(target.$$keptSources)) source.$$dependents.delete(target);
   if (!target?.$$sources) return void target?.$$watcher?.listenersChanged();
   if (target.$$real) return;
   const isWanted = !target.$$aborted && (target.$$listeners.length || target.$$onAbort?.size);
@@ -147,11 +149,11 @@ function moveStateOfSignal(signal, real) {
 /** Only at the end of its move, which an abort of one of them has to finish. */
 function leaveSources(signal) {
   if (signal.$$controller) return;
-  if (!finishCutMove || !signal.$$staysWithSources)
+  if (!finishCutMove || !signal.$$keptSources || !signal.$$onAbort.size)
     for (const source of listOnly(signal.$$sources)) source.$$dependents?.delete(signal);
   signal.$$sources = undefined;
 }
-const sourcesOfSignal = signal => signal.$$sources;
+const sourcesOfSignal = signal => signal.$$sources ?? signal.$$keptSources;
 /** For a listener that has failed to move. A signal of "any" is aborted some time before its turn comes to remove it. */
 function keepRemoval(entry, sources) {
   "use reserve";
@@ -162,7 +164,7 @@ function keepRemoval(entry, sources) {
   (signal.$$onAbort.add(entry), listenersChanged(signal));
   if (!sources || !signal.$$real) return;
   // It has moved without the listener, so only its sources can tell it.
-  signal.$$staysWithSources = true;
+  signal.$$keptSources = sources;
   for (const source of listOnly(sources)) (source.$$dependents ??= $any(new Set())).add(signal);
 }
 /** The engine has marked those whose move was cut as aborted, and so takes no more algorithms for them. */

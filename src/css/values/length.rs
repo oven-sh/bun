@@ -524,7 +524,7 @@ impl Length {
 
 // ─── protocol-trait impls for the calc lattice ────────────────────────────
 // These wire `LengthValue`/`Angle` into `DimensionPercentage<D>`'s bound set
-// (`protocol::{Zero,MulF32,TryAdd,TrySign,TryMap,TryOp,PartialCmp,Parse,
+// (`protocol::{MulF32,TryAdd,TrySign,TryMap,TryOp,PartialCmp,Parse,
 // ToCss,IsCompatible}`). All forward to the inherent methods above.
 impl protocol::Zero for LengthValue {
     #[inline]
@@ -615,16 +615,6 @@ impl protocol::IsCompatible for LengthValue {
 }
 
 // Angle protocol impls (needed for `DimensionPercentage<Angle>` = AnglePercentage).
-impl protocol::Zero for Angle {
-    #[inline]
-    fn zero() -> Self {
-        Angle::zero()
-    }
-    #[inline]
-    fn is_zero(&self) -> bool {
-        Angle::is_zero(*self)
-    }
-}
 impl protocol::MulF32 for Angle {
     #[inline]
     fn mul_f32(self, rhs: f32) -> Self {

@@ -388,17 +388,21 @@ static JSC::JSValue toJS(JSC::Structure* structure, DataCell* cells, uint32_t co
     case BunResultMode::Raw: // raw is just array mode with raw values
     case BunResultMode::Values: // values
     {
-        auto* array = JSC::constructEmptyArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), count);
-        RETURN_IF_EXCEPTION(scope, {});
-
+        // The values first, the array once, its storage holding any value from the start: a row
+        // starting untyped changes its storage as it meets each kind of value.
+        MarkedArgumentBuffer args;
+        args.ensureCapacity(count);
         for (uint32_t i = 0; i < count; i++) {
             auto& cell = cells[i];
             JSValue value = toJS(vm, globalObject, cell);
             RETURN_IF_EXCEPTION(scope, {});
-            array->putDirectIndex(globalObject, i, value);
-            RETURN_IF_EXCEPTION(scope, {});
+            args.append(value);
         }
-        return array;
+        if (args.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
+        RELEASE_AND_RETURN(scope, JSC::constructArray(globalObject, globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), args));
     }
 
     default:

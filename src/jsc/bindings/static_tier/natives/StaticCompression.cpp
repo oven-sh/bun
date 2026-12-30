@@ -107,6 +107,19 @@ static void takeOutput(Value* to, uint8_t* bytes, size_t count, size_t, void* ow
 }
 // The end of a gzip stream can claim any length, and room for that may cost a full collection. After a false claim, so many bytes of real output have to pay for the next try.
 static std::atomic<int64_t> untilTrusted;
+static Value gunzipIntoRoom(void* codec, Bytes input, size_t most)
+{
+    size_t size = Bun__StaticCodec__lengthOfGzip(codec, lend(input));
+    // No stream expands by more than that.
+    auto room = size <= std::min(most, 1032 * input.size()) && untilTrusted <= 0 ? Loop::roomForResult(size) : nullptr;
+    if (!room)
+        return {};
+    if (!Bun__StaticCodec__gunzipExactly(lend(input), { room.get(), size }))
+        return untilTrusted += 16 * size, Value();
+    List pair { Value(), 0 };
+    pair[0] = Block { std::move(room), size, Block::Room };
+    return Value(std::move(pair));
+}
 // The output and the input that is left, or nothing if it takes steps. A text has to be in ASCII, or else the result is false.
 // Any number of results may wait for a busy program. With "isForLater", their codecs take no memory meanwhile, and cannot be used again.
 static Value codecWhole(uint64_t id, const Argument& given, size_t most, bool isForLater)
@@ -115,21 +128,12 @@ static Value codecWhole(uint64_t id, const Argument& given, size_t most, bool is
         return false;
     Lent input = given.text.length() ? Lent { given.text.span8().data(), given.text.length() } : lend(given.bytes);
     return withCodec(id, [&](void* codec) {
-        Value result;
         // A try that fails takes twice as much. Under a limit, the heap does not get the addresses that the output has had.
         bool isLongGzip = given.bytes.size() > 18 && given.bytes[0] == 0x1f && given.bytes.back() >= 0x40;
         most = std::min<size_t>(most, Memory::isLimited || isLongGzip ? 1 << 28 : 1 << 30);
-        // No stream expands by more than that.
-        if (size_t size = Bun__StaticCodec__lengthOfGzip(codec, input); size <= std::min(most, 1032 * given.bytes.size()) && untilTrusted <= 0) {
-            auto room = Loop::roomForResult(size);
-            if (room && Bun__StaticCodec__gunzipExactly(input, { room.get(), size })) {
-                List pair { Value(), 0 };
-                pair[0] = Block { std::move(room), size, Block::Room };
-                return Value(std::move(pair));
-            }
-            if (room)
-                untilTrusted += 16 * size;
-        }
+        Value result = gunzipIntoRoom(codec, given.bytes, most);
+        if (result.held.index())
+            return result;
         auto start = ApproximateTime::now();
         Bun__StaticCodec__whole(codec, input, most, isForLater, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
             if (untilTrusted > 0)
@@ -179,27 +183,50 @@ static void moveToRoom(Value& output)
     }
     output = Block { std::move(room), bytes.size(), Block::Room };
 }
-// As "converted" in runtime/spelled/zlib.js. The list begins with the output, or is empty. A text has to be in ASCII.
-static Value codecPlainJob(const Argument& input, uint8_t mode, int windowBits, int level, int memLevel, int strategy, size_t chunk, size_t most)
+// As codecDrain, but it only keeps what fits into "output", and returns the length three times.
+static Value drainInto(void* codec, Bytes input, Bytes output, uint32_t flush, size_t chunk, size_t most)
 {
-    constexpr uint8_t firstOfBrotli = 8;
-    bool isZlib = mode < firstOfBrotli;
-    int parameters[] = { windowBits, level, memLevel, strategy };
-    uint64_t id = codecOpen(mode, { reinterpret_cast<uint8_t*>(parameters), isZlib ? sizeof parameters : 0 }, -1, {});
-    Value result = codecWhole(id, input, most, false);
-    if (!result.held.index()) {
-        codecReset(id);
-        Value output = codecDrain(id, input.text.length() ? spanConstCast<uint8_t>(asBytes(input.text.span8())) : input.bytes, isZlib ? 4 : 2, chunk, most);
-        List reply;
-        if (output.held.index())
-            reply.push_back(std::move(output));
-        result = std::move(reply);
+    Buffer piece;
+    if (!chunk || !piece.tryGrow(chunk))
+        return {};
+    for (size_t total = 0;;) {
+        Outcome step = Bun__StaticCodec__step(codec, flush, lend(input), lend(piece.mutableSpan()));
+        size_t count = chunk - step.outputLeft;
+        if (step.code || (total += count) > most)
+            return {};
+        if (total <= output.size())
+            std::ranges::copy(piece.span().first(count), output.begin() + (total - count));
+        if (input = input.last(step.inputLeft); step.outputLeft)
+            return List { total, total, total };
     }
-    codecClose(id);
-    auto* reply = std::get_if<List>(&result.held);
-    if (!reply || reply->empty())
-        return List();
-    return moveToRoom(reply->front()), std::move(result);
+}
+// As "converted" in runtime/spelled/zlib.js. The list begins with the output, or is empty. A text has to be in ASCII, and is for an encoder.
+// An output that grows takes several times its length. Beyond "mostGrowing", unless gzip says that it is within "mostClaimed", the result is that of drainInto.
+static Value codecPlainJob(const Argument& given, Bytes output, uint8_t mode, int windowBits, int level, int memLevel, int strategy, size_t chunk, size_t most, size_t mostGrowing, size_t mostClaimed)
+{
+    constexpr uint8_t unzip = 7, firstOfBrotli = 8;
+    bool isZlib = mode < firstOfBrotli, isEncoder = mode % 2 && mode != unzip;
+    uint32_t flush = isZlib ? 4 : 2;
+    int parameters[] = { windowBits, level, memLevel, strategy };
+    Bytes input = given.text.length() ? spanConstCast<uint8_t>(asBytes(given.text.span8())) : given.bytes;
+    Value result;
+    auto attempt = [&](bool isWorthIt, auto convert) {
+        if (!isWorthIt || result.held.index())
+            return;
+        uint64_t id = codecOpen(mode, { reinterpret_cast<uint8_t*>(parameters), isZlib ? sizeof parameters : 0 }, -1, {});
+        result = convert(id), codecClose(id);
+    };
+    attempt(mostClaimed > mostGrowing, [&](uint64_t id) { return withCodec(id, [&](void* codec) { return gunzipIntoRoom(codec, input, mostClaimed); }); });
+    attempt(mostGrowing, [&](uint64_t id) { return codecWhole(id, given, mostGrowing, false); });
+    attempt(mostGrowing && (isEncoder || windowBits % 15), [&](uint64_t id) -> Value {
+        List reply;
+        reply.push_back(codecDrain(id, input, flush, chunk, mostGrowing));
+        return reply.front().held.index() ? Value(std::move(reply)) : Value();
+    });
+    if (auto* reply = std::get_if<List>(&result.held))
+        moveToRoom(reply->front());
+    attempt(!isEncoder, [&](uint64_t id) { return withCodec(id, [&](void* codec) { return drainInto(codec, input, output, flush, chunk, most); }); });
+    return std::holds_alternative<List>(result.held) ? std::move(result) : Value(List());
 }
 static Value codecOneShot(bool isGzip, Bytes input, int level)
 {

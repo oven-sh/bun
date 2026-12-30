@@ -301,6 +301,17 @@ static void beforeInputOfPoll(us_poll_t* poll)
 }
 static bool usesFifthOfMemory() { return Memory::level.own > Memory::level.left / 4; }
 static bool hasMuchMemory() { return Memory::level.hasMoreThan(4l << 30); }
+// What is left under the nearest limit of any kind, and what the process has, or 0. To measure each time would put off the checks of the heap.
+static Value roomAndUse()
+{
+    if (!Memory::level.reserve)
+        Memory::measure(16 << 20);
+    int64_t own = Memory::ownBytes();
+    double room = Memory::level.reserve && Memory::level.room() > -Memory::level.reserve ? Memory::level.room() + Memory::level.own - own : 1ll << 50;
+    if (Memory::isLimited)
+        room = std::min<double>(room, Memory::runtime->stillAllowed());
+    return List { std::max(room, 0.0), static_cast<double>(own) };
+}
 // Takes the bytes that the measurement misses.
 static bool isShortOfMemory(int64_t unlisted)
 {
@@ -2431,7 +2442,7 @@ std::span<const Native> all()
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory),
-        STATIC_NATIVE(startPlainComputation) };
+        STATIC_NATIVE(startPlainComputation), STATIC_NATIVE(roomAndUse) };
     return natives;
 }
 

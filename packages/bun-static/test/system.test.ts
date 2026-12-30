@@ -146,6 +146,43 @@ describe.concurrent.skipIf(!hasTier)("a burst of calls to a codec", () => {
     expect(await runBurst(source, ["--without", "parts"], prefix)).toBeLessThan(4);
   });
 
+  const PEAK = `import { readFileSync } from "node:fs";
+    const peak = () => /VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;`;
+  const underLimit = (size: number) => ["sh", "-c", `ulimit -c 0 && ulimit -d ${size * 1024} && exec timeout 60 "$0"`];
+
+  test.skipIf(isASAN).each([3e4, 2e6])("does not keep all new inputs of %d bytes", async size => {
+    const source = `${PEAK} await burst(${6e8 / size}, () => promisify(zlib.gzip)(Buffer.alloc(${size} + process.argv.length, "ab")));
+      console.log(peak());`;
+    expect(await runBurst(source, ["--without", "parts"])).toBeLessThan(200);
+  });
+
+  test.skipIf(isASAN).each([
+    ["data", underLimit(230)],
+    ["memory", ["env", "BUN_STATIC_MEMORY_MB=330"]],
+  ])("has room for long outputs under a limit on %s", async (_, prefix) => {
+    const packed = Buffer.from(Bun.deflateSync(Buffer.alloc(8e7, "ab"))).toBase64();
+    const source = `${PEAK} const packed = Buffer.from("${packed}", "base64");
+      const ends = await Promise.all(Array.from({ length: 8 }, () => new Promise(resolve =>
+        zlib.inflateRaw(packed, (error, bytes) => resolve(bytes.toString("latin1", 8e7 - 2))))));
+      console.log(JSON.stringify([ends.join(""), peak() < 330]));`;
+    expect(await runBurst(source, ["--without", "parts"], prefix)).toEqual(["abababababababab", true]);
+  });
+
+  test("keeps inputs that a stream of bytes takes", async () => {
+    const source = `const inputs = Array.from({ length: 60 }, (_, n) => new Uint8Array((n % 2 ? 2e6 : 2e4) + process.argv.length).fill(n));
+      const outputs = Promise.all(inputs.map(input => new Promise(resolve => zlib.gzip(input, (error, bytes) => resolve(bytes)))));
+      new ReadableStream({ type: "bytes", start(controller) { for (const input of inputs) controller.enqueue(input); } });
+      console.log(JSON.stringify((await outputs).map(output => zlib.gunzipSync(output)[9])));`;
+    expect(await runBurst(source, ["--without", "parts"])).toEqual([...Array(60).keys()]);
+  });
+
+  test("lets a callback transfer its input", async () => {
+    const source = `const inputs = Array.from({ length: 60 }, (_, n) => new Uint8Array((n % 2 ? 6e5 : 3e4) + process.argv.length));
+      const start = input => new Promise(resolve => zlib.gzip(input, () => (input.buffer.transfer(), resolve(input.length))));
+      console.log(Math.max(...(await Promise.all(inputs.map(start)))));`;
+    expect(await runBurst(source, ["--without", "closed,parts"])).toBe(0);
+  });
+
   describe.each(["parts", "closed,parts", "inference,system"])("without %s", without => {
     test("lets the loop go on", async () => {
       const source = `const text = Array.from({ length: 2e5 + process.argv.length }, (_, n) => n ** 3 % 99991).join();

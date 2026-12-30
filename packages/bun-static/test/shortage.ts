@@ -9,3 +9,8 @@ export function spawnWatched(cmd: string[], cwd: string, env: object) {
   const errors = () => readFileSync(log, "utf8");
   return Object.assign(proc, { errors, shortages: () => errors().split("memory is short\n").length - 1 });
 }
+
+type Outcome = { stdout: string; stderr: string; exitCode: number | string | null };
+/** For the first line of a failure. */
+export const inShort = ({ stdout, stderr, exitCode }: Outcome) =>
+  JSON.stringify([exitCode, stdout, /^(panic|fatal|oh no|\w*Error).*/m.exec(stderr)?.[0] ?? stderr.slice(0, 100)]);

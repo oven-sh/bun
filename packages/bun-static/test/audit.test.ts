@@ -19,7 +19,8 @@ async function faultOf(text: string) {
     const [, name, rest] = /^(?:(\w+) = )?(.*)/.exec(line)!;
     const words = rest.split(" ").map(word => names.get(word) ?? word);
     if (name) names.set(name, lines.length);
-    if (words[0] === "Slot") claims.framed.set(lines.length, text.includes("@i") ? 18 : 16);
+    if (words[0] === "Slot")
+      claims.framed.set(lines.length, text.includes("@i") ? 18 : text.includes("length") ? 20 : 16);
     if (words[0] === "need") lines.push(`Branch ${words[1]} ${++block} 1`, `Block ${block}`);
     else lines.push(words.join(" "));
   }
@@ -34,6 +35,8 @@ const IN_FRAME = `
   header = Const i 20; inside = Add o header; slots = LoadSlots o 12 1; isInside = Equal slots inside; need isInside
   Load i inside 88 0`;
 const CLOSURE = IN_FRAME.replace(/o = .*/, "o = Slot 24; info = Const i @i8; word = Trunc info; Store word o 20 2");
+const ARRAY = IN_FRAME.replace(/o = .*/, "o = Slot 48; length = Const w 1; Store length o 4 2");
+const DECLARED = IN_FRAME.replace(/o = .*/, "o = Slot 56; d = Const i @D1; word = Load w d 0 0; Store word o 4 2");
 const CAPTURE = `
   text = Const i @stext; tag = Load8Z text 0 1; wanted = Const w 18; hasTag = Equal tag wanted; need hasTag
   Load i text 24 1`;
@@ -58,6 +61,8 @@ describe.skipIf(!hasTier)("the audit", () => {
     [
       ["a slot that an object in the frame has no room for", IN_FRAME],
       ["a slot of a closure in the frame", CLOSURE],
+      ["a slot of an array in the frame", ARRAY],
+      ["a slot of a declared struct in the frame", DECLARED],
       ["a capture of a string", CAPTURE],
       ["its own function as an array", ITSELF],
       ["the keys of a number", KEYS],
@@ -75,6 +80,10 @@ describe.skipIf(!hasTier)("the audit", () => {
       ["need hasShape", "", "a place in the frame", CLOSURE],
       ["need isInside", "", "a place in the frame", CLOSURE],
       ["Store word o 20 2", "", "a place in the frame", CLOSURE],
+      ["need hasShape", "", "a place in the frame", ARRAY],
+      ["Load w o 4", "Load w o 16", "a place in the frame", ARRAY],
+      ["need hasShape", "", "a place in the frame", DECLARED],
+      ["Load w d 0", "Load w d 4", "a place in the frame", DECLARED],
       ["need hasTag", "", "a slot in place", CAPTURE],
       ["need hasTag", "Branch hasTag 7 8; Block 7; Jump 8; Block 8", "a slot in place", CAPTURE],
       ["Const w 18", "Const w 8", "a slot in place", CAPTURE],

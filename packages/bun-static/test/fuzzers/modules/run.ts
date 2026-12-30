@@ -24,7 +24,7 @@ const FLAGS: Record<string, string[]> = {
   sealed: ["--sealed"],
   profiled: ["--sealed"],
   unbundled: ["--no-bundle", "--sealed"],
-  unbundledProfiled: ["--no-bundle", "--sealed"],
+  unbundledProfiled: ["--no-bundle", "--sealed", "--with", "encapsulation"],
   minified: [],
   front: ["--front"],
   frontLinked: ["--front", "--without", "bundler"],

@@ -92,6 +92,14 @@ function grouped(lines: string[][], names: Map<number, string>) {
 }
 const places = (count: number) => (count === 1 ? "1 place" : `${count} places`);
 
+export const assumesEncapsulation = ({
+  without = [],
+  withEncapsulation = false,
+}: {
+  without?: string[];
+  withEncapsulation?: boolean;
+}) => !without.includes("encapsulation") && (withEncapsulation || without.includes("caution"));
+
 /** The image has that size, and is at the end of the file. Returns the names of the steps that ran out of time, and warnings. */
 export async function prebuild(
   file: string,
@@ -106,10 +114,6 @@ export async function prebuild(
   },
 ) {
   const isCautious = !options.without?.includes("caution");
-  // The runs of a profile have compared the values. A build that verifies has to cover all that one with a profile evaluates.
-  const assumesEncapsulation =
-    !options.without?.includes("encapsulation") &&
-    (!isCautious || !!(options.verify || options.profile || options.withEncapsulation));
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
     try {
@@ -134,7 +138,7 @@ export async function prebuild(
         new Uint32Array([
           +!!options.verify,
           +isCautious,
-          +assumesEncapsulation,
+          +assumesEncapsulation(options),
           ...plan.unsteady,
           0,
           ...plan.declared,
@@ -216,7 +220,7 @@ export async function prebuild(
   const count = groups.reduce((sum, { steps }) => sum + steps.length, 0);
   const caveat = () =>
     `the values of the build may be wrong in ${places(count)}, as where ${groups[0].steps[0]} ${groups[0].why}. ` +
-    (isCautious ? "--without encapsulation leaves those to run time" : "That comes of --without caution") +
+    `That comes of ${isCautious ? "--with encapsulation" : "--without caution"}` +
     ", and --keep lists them in risks.txt" +
     (options.profile ? ". If you change that flag, record the profile again with the new flags" : "");
   return { slow: slow.map(([, step]): string => names.get(+step)), caveats: count ? [caveat()] : [] };

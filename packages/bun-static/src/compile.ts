@@ -54,7 +54,8 @@ import { Ownership } from "./ownership";
 import { showPositions } from "./parts/annotations";
 import { Front, type PartOptions } from "./parts/front";
 import { Linker } from "./parts/link";
-import { prebuild } from "./parts/prebuilt";
+import { assumesEncapsulation, prebuild } from "./parts/prebuilt";
+import type { Summary } from "./parts/profile";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
 import { blursMany, exactReads, passesPattern, reflectiveCalls } from "./reflection";
@@ -226,6 +227,20 @@ const caveatsOfParts = (options: CompileOptions) => [
   ...(refusesSystem(options) ? ["there is no system library"] : []),
   ...(options.rules && !options.sealed ? [IGNORED_RULES] : []),
 ];
+/** A recording compares what its own build evaluates, and does not count that as running. */
+function caveatsOfEncapsulation({ encapsulation }: Summary, isAssumed: boolean) {
+  const advice = "Record it again with the flags of this build";
+  if (isAssumed)
+    return encapsulation === "without"
+      ? [
+          `the profile was recorded without encapsulation, so its runs have not compared all that this build evaluates. ${advice}`,
+        ]
+      : [];
+  if ((encapsulation ?? "with") !== "with") return [];
+  return [
+    `the profile ${encapsulation ? "was" : "may have been"} recorded with encapsulation, so the program may start more slowly and use more memory. ${advice}`,
+  ];
+}
 /** The profile may lose track of these variables, and does not know of new ones. */
 function caveatsOfProfile(unsteady?: string[]) {
   if (!unsteady)
@@ -274,6 +289,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     caveats: [
       ...caveatsOfParts(options),
       ...(prebuilds && front.profile ? caveatsOfProfile(front.profile.unsteady) : []),
+      ...(prebuilds && front.profile ? caveatsOfEncapsulation(front.profile, assumesEncapsulation(options)) : []),
       ...caveats,
     ],
     summary: linker.omittedPatterns

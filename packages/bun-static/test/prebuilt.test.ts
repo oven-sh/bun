@@ -41,7 +41,7 @@ async function left(directory: string) {
   return Object.fromEntries(text.matchAll(/^(\S+) (.*)/gm).map(match => match.slice(1)));
 }
 const WARY = ["--sealed", "--without", "linker"];
-/** As with a profile. Otherwise a store that the build fails to find would hardly show. */
+/** Otherwise a store that the build fails to find would hardly show. */
 const SEALED = [...WARY, "--with", "encapsulation"];
 const CARELESS = ["--sealed", "--without", "linker,caution"];
 /** Its "load" makes a change that a careless build does not find. */
@@ -119,27 +119,55 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
       await agrees(directory);
       expect(await left(directory)).not.toHaveProperty("size");
     });
-    if (name === "an instance")
-      test("is found by verifying, with no profile", async () => {
-        using directory = tempDir("bun-static-prebuilt", files);
-        await build(directory, ...WARY, "--verify-prebuilt");
-        expect(await run([join(`${directory}`, "main")], { COLOR: "red" })).toMatchObject({
-          stderr: "fatal: color had another value during the build\n",
-          exitCode: 70,
-        });
+    if (!/instance|field|prototype/.test(name)) return;
+    test("is read at run time with a profile whose run has not changed it", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      const profile = join(`${directory}`, "profile");
+      await build(directory, ...WARY, "--record", profile);
+      expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+      const warnings = await build(directory, ...WARY, "--profile", profile);
+      await agrees(directory);
+      expect(warnings).toBe("");
+      expect(await left(directory)).not.toHaveProperty("size");
+    });
+    if (name !== "an instance") return;
+    test("is found by verifying, but only with encapsulation", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      await build(directory, ...SEALED, "--verify-prebuilt");
+      expect(await run([join(`${directory}`, "main")], { COLOR: "red" })).toMatchObject({
+        stderr: "fatal: color had another value during the build\n",
+        exitCode: 70,
       });
-    if (name === "an instance")
-      test("is reported with a profile", async () => {
-        using directory = tempDir("bun-static-prebuilt", files);
-        const profile = join(`${directory}`, "profile");
-        await build(directory, ...WARY, "--record", profile);
-        expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
-        expect(await build(directory, ...WARY, "--profile", profile)).toMatch(
-          /color uses owner.*record the profile again/,
-        );
-        await build(directory, "--sealed", "--without", "linker,encapsulation", "--profile", profile);
-        await agrees(directory);
-      });
+      await build(directory, ...WARY, "--verify-prebuilt");
+      await agrees(directory);
+    });
+    test.each([
+      ["with", SEALED, WARY],
+      ["without", WARY, SEALED],
+    ])("has a profile that knows that it was recorded %s encapsulation", async (setting, same, other) => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      const [profile, saved] = [`${directory}/profile`, `${directory}/saved`];
+      await build(directory, ...same, "--record", profile);
+      expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+      const mismatch = `warning: the profile was recorded ${setting} encapsulation`;
+      expect(await build(directory, ...other, "--profile", profile, "--save-profile", saved)).toContain(mismatch);
+      expect(await build(directory, ...other, "--profile", saved)).toContain(mismatch);
+      expect(await build(directory, ...same, "--profile", saved)).toMatch(
+        same === WARY ? /^$/ : /^.*color uses owner.*record the profile again.*\n$/,
+      );
+    });
+    test("has a profile of a build that evaluates nothing, or one that does not say", async () => {
+      using directory = tempDir("bun-static-prebuilt", files);
+      const profile = join(`${directory}`, "profile");
+      await build(directory, "--sealed", "--without", "linker,snapshot", "--record", profile);
+      expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+      expect(await build(directory, ...WARY, "--profile", profile)).toBe("");
+      await Bun.file(profile + ".encapsulation").delete();
+      expect(await build(directory, ...WARY, "--profile", profile)).toContain(
+        "may have been recorded with encapsulation",
+      );
+      await agrees(directory);
+    });
   });
   test("a function, and data from a namespace or a built-in method, that are changed by another name", async () => {
     using directory = tempDir("bun-static-prebuilt", {
@@ -796,7 +824,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
       "names.js": `export const names = "a".split("");`,
       "late.js": `import { names } from "./names.js"; export const keyed = { [names[0]]: 1 };`,
     });
-    await build(directory, ...WARY, "--verify-prebuilt");
+    await build(directory, ...SEALED, "--verify-prebuilt");
     expect(await run([join(`${directory}`, "main")])).toMatchObject({
       stderr: "fatal: keyed had another value during the build\n",
       exitCode: 70,

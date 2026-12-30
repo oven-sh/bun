@@ -928,6 +928,27 @@ impl DevServer {
 }
 
 impl Graphs {
+    /// Imports served from the graph cache never reached `settle_unchanged_files`.
+    /// A page loaded since the last edit can lack their entire dependency tree.
+    pub(crate) fn include_cached_imports(&mut self, gts: &mut GraphTraceState) {
+        let start = self.client.current_chunk_parts.len();
+        for part in &self.client.current_chunk_parts {
+            gts.client_bits.set(part.get() as usize);
+        }
+        for i in 0..start {
+            let part = self.client.current_chunk_parts[i];
+            let mut next = self.client.edge_lists[part.get() as usize].first_import;
+            while let Some(index) = next {
+                let edge = self.client.edges[index.get() as usize];
+                next = edge.next_import;
+                self.trace_imports(edge.imported, gts, TraceImportGoal::FindClientModules);
+            }
+        }
+        self.client
+            .unchanged_files
+            .extend_from_slice(&self.client.current_chunk_parts[start..]);
+    }
+
     // ────────────────────────────────────────────────────────────────────────
     // processChunkDependencies
     // ────────────────────────────────────────────────────────────────────────

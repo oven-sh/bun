@@ -31,6 +31,8 @@ struct ImagePiece {
 
 // Right after a collection.
 struct ImageSearch {
+  // One that may be the last resort cannot count on room for its own.
+  B borrows_bits = false;
   std::span<const ImagePiece> pieces { (ImagePiece*)R_P(program.pieces), program.piece_count };
   // Those that will be cleared unless they are reached. The search ends when there are none.
   B* is_suspect = (B*)Scratch::calloc(pieces.size());
@@ -39,16 +41,19 @@ struct ImageSearch {
   u8* unreached = (u8*)Scratch::calloc(program.data_size / 32 + 1);
   u64 low = first_own(), size = page_top * PAGE - low;
   // Most searches touch little of it.
-  std::span<char> room_of_seen { map_room(size / GRANULE / 8 + 8), size / GRANULE / 8 + 8 };
-  u64* seen = (u64*)room_of_seen.data() - low / GRANULE / 64;
-  ~ImageSearch() { munmap(room_of_seen.data(), room_of_seen.size()); }
+  std::span<char> room_of_seen = borrows_bits ? std::span<char>() : std::span(map_room(size / GRANULE / 8 + 8), size / GRANULE / 8 + 8);
+  u64* seen = borrows_bits ? borrow_bits() : (u64*)room_of_seen.data() - low / GRANULE / 64;
+  ~ImageSearch() { if (!borrows_bits) munmap(room_of_seen.data(), room_of_seen.size()); }
+  // Without parts, nothing reads these between the end of a full collection and the start of the next, which clears them.
+  u64* borrow_bits(void) {
+    RELEASE_ASSERT(!HAS_PARTS && !is_collecting);
+    return clear_sparingly(older_bits + low / GRANULE / 64, older_bits + (low + size) / GRANULE / 64), older_bits;
+  }
   // The long ones come last, since the search makes resident what it reads, and may end without them.
   List<u32> pending, long_pending;
   R* top = (R*)mark_stack;
-  // All that it may map, with the lists of "scan_roots". It may be the last resort, so no long list grows by doubling.
-  static u64 most_bytes(P frame) {
-    return (page_top * PAGE - first_own()) / GRANULE / 8 + 5ul * program.piece_count + program.data_size / 16 + (first_frame - frame) / 4 * (upper_size ? 13 : 5) + (512 << 10);
-  }
+  // With the lists of "scan_roots". It may be the last resort, so no long list grows by doubling.
+  static u64 most_scratch(P frame) { return 5ul * program.piece_count + program.data_size / 16 + (first_frame - frame) / 4 * (upper_size ? 13 : 5) + PAGE; }
 
   void flip(const ImagePiece& piece) {
     for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n = (n | 7) + 1) unreached[n / 8] ^= ((1 << std::min(end - n, 8u)) - 1) << n % 8;
@@ -212,15 +217,14 @@ OUTLINE void clear_dead_pieces(void) {
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32) || (is_pressed && is_feigned(2)));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
   B waits = !is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed || is_relieving_both ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20));
-  u64 spare = UNLIKELY(is_build_suspected) ? spare_count() : 0;
-  if (waits || (UNLIKELY(lean.is_on) && !makes_room_beside_heap((page_top * PAGE - first_own()) / GRANULE / 8))) {
-    if (!is_build_suspected) return;
-    // It may then borrow the last room.
-    for (u64 bytes = ImageSearch::most_bytes((P)__builtin_frame_address(0)); lean.is_on && !makes_room_beside_heap(bytes) && growth.left < bytes;)
-      if (!gives_spare_piece()) return map_spare_pieces(spare);
-  }
+  if (waits && !is_build_suspected) return;
+  u64 spare = 0;
+  // On suspicion, the lists of a large image may borrow the last room.
+  if (u64 bytes = ImageSearch::most_scratch((P)__builtin_frame_address(0)); UNLIKELY(lean.is_on) && bytes > scratch_size)
+    for (bytes += 512 << 10, spare = spare_count(); !makes_room_beside_heap(bytes) && growth.left < bytes;)
+      if (!is_build_suspected || !gives_spare_piece()) return map_spare_pieces(spare);
   {
-    ImageSearch search;
+    ImageSearch search { true };
     has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test) || is_feigned(2);
     has_found_dead_in_build |= has_cleared_pieces;
     fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);

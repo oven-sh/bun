@@ -105,6 +105,23 @@ const WITH_ENGINE = `
     return replace(size => Array.from({ length: size >> 20 }, () => make()).length);
   }
   main(process.argv[2], +process.argv[3]).then(result => console.log(result));`;
+const CRAMPED = `
+  import { readFileSync } from "node:fs";
+  ${COMMON}
+  function fill(store) {
+    while (store.state.list.length < 400) store.state.list.push(new Array(1 << 15).fill(0.5));
+  }
+  async function main(store) {
+    fill(store);
+    await pause();
+    const kilobytes = parseInt(readFileSync("/proc/self/status", "utf8").split("VmData:")[1]);
+    console.log("--pid=" + process.pid + " --data=" + (kilobytes + 256) * 1024);
+    readFileSync(0, "utf8");
+    drop(store);
+    await pause();
+    return new Array(1 << 22).fill(0.5).includes(0.5);
+  }
+  main(stores[process.argv.length]).then(result => console.log(result));`;
 const WAITING = `
   const weak = new WeakRef(globalThis), waiting = [], table = Array.from({ length: 1000 }, (_, n) => ({ n }));
   async function wait(job) {
@@ -168,6 +185,14 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
       const { stdout, ...rest } = await plain("ulimit -d 200000", "refusals 1000");
       expect(parseFloat(stdout)).toBeGreaterThan(4);
       expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    });
+  });
+
+  describe.if(mode !== "sealed" && !!Bun.which("prlimit"))("whose limit is lowered to what it has", () => {
+    const cramped = program(CRAMPED, flag);
+    test("needs no room to look for what it has dropped", async () => {
+      const lower = "< lowered | { { read options; prlimit $options; } 3> lowered; cat; }";
+      expect(await cramped("ulimit -d 220000; mkfifo lowered", lower)).toEqual(SUCCESS);
     });
   });
 

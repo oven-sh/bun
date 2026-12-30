@@ -90,9 +90,7 @@ RARE B makes_room_beside_heap(u64 bytes) {
 RARE B suits_outside(u64 size, u64 step) {
   look_unless_recent(10_ms);
   B is_needed = find_pages(size / PAGE + 1) * PAGE + size + (256 << 20) > HEAP_END;
-  // Without its bits, mortal.h could not free the buffers that a dead piece keeps.
-  u64 margin = (16 << 20) + (program.piece_count ? needed_for_bits() : 0);
-  return (is_needed || state.heap_end - vacant_bytes + growth.share > HEAP_END + step) && makes_room_beside_heap(step + step / 64 + margin);
+  return (is_needed || state.heap_end - vacant_bytes + growth.share > HEAP_END + step) && makes_room_beside_heap(step + step / 64 + (16 << 20));
 }
 
 #include "addresses.h"

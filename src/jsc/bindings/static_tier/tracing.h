@@ -28,7 +28,7 @@
 
 // A bit for each GRANULE. After "settle", the second has the cells that it has reached only once.
 static u64 *live_bits, *lone_bits;
-// During a full collection, the first has the marks from before. In parts, the two have the age of each survivor instead:
+// During a full collection, the first has the marks from before. Otherwise mortal.h may use it. In parts, the two have the age of each survivor instead:
 // only the first until an epoch ends, only the second until the next one does, and both once it is old.
 static u64 *older_bits, *ripe_bits;
 // The cards as the last collection has found them. Those of the image and the build have an age there instead, and never get to 0 again.

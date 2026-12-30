@@ -271,6 +271,25 @@ test.concurrent.each([10_000, 20_000, 40_000])(
   },
 );
 
+// The collection that cancels such code still keeps what it inlines, and with that the target of the registry.
+test.concurrent("a FinalizationRegistry that an inlined function holds up is no deadlock", async () => {
+  const source = `
+    const { promise, resolve } = Promise.withResolvers();
+    globalThis.registry = new FinalizationRegistry(resolve);
+    const letCompilerWork = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    function work() {
+      const strings = new Function("return (s => s)\`a\`");
+      const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
+      registry.register(strings());
+      for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+      for (let i = 0; i < 5; i++) add(400);
+    }
+    const waits = () => new Thread(async () => (await promise, "ok")).join();
+    const thread = new Thread(() => (work(), waits()));
+    console.log(await thread.asyncJoin());`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+});
+
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(
   "the failure that has led to a deadlock is printed first, after %s",
   async main => {

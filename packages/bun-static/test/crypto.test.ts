@@ -108,6 +108,15 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     },
   );
   test("reads a password after its options", () => compare("options.js", [], [{}]));
+  test.skipIf(isASAN).each(["scrypt", "argon2", "long", "many"])("derives keys with little memory: %s", async use => {
+    using directory = tempDir("bun-static-crypto", {});
+    const output = directory + "/main";
+    await build("limited.js", output, []);
+    const result = await run(["sh", "-c", 'ulimit -d 1500000; exec "$@"', "sh", output, use], {
+      UV_THREADPOOL_SIZE: "8",
+    });
+    expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
   test("uses keys that are no longer parsed", () => compare("evicted.js", [], [environments[0]]));
   // With ASAN, the whole heap is smaller than that.
   test.skipIf(isASAN)("takes data and keys of 512 MB", () => compare("huge.js", [], [{}]));

@@ -23,3 +23,13 @@ const detaching = {
   },
 };
 scrypt(words, "salt", 8, Object.create(detaching), (error, key) => console.log(error, key.toString("hex")));
+
+// Only the real size counts.
+const claiming = (size, value) => Object.defineProperty(Buffer.alloc(size, "a"), "byteLength", { value });
+const cheap = { algorithm: "bcrypt", cost: 4 };
+console.log(Bun.password.verifySync(claiming(1, 0), Bun.password.hashSync("a", cheap)));
+try {
+  console.log(await Bun.password.hash(claiming(0, 1), cheap));
+} catch (error) {
+  console.log(error.message);
+}

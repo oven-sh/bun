@@ -6,7 +6,7 @@ const { isBetween, isRecord, nativeFunction, passwordOf, startWithPasswords } = 
 /** In the order of static_tier_crypto.rs. */
 const ALGORITHMS = [undefined, "argon2id", "argon2i", "argon2d", "bcrypt"];
 const MAX_UINT32 = 2 ** 32 - 1;
-const isEmpty = x => !(typeof x === "string" ? x : x?.byteLength);
+const isEmpty = x => !(typeof x === "string" ? x : $prelude.sizeOfView(x));
 
 function checked(result, verb) {
   if (!Array.isArray(result)) return result;

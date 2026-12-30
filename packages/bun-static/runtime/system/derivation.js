@@ -10,11 +10,17 @@ const isLength = x => isBetween(x, 1, 2 ** 26);
 const isInput = x => typeof x === "string" || x?.byteLength <= MAX_INT32;
 const areInputs = (...list) => list.every(isInput);
 
-/** "plan" has the arguments of the native. If it fails, the engine tries again and reports that. */
-function deriveLater(name, args, native, plan, callback) {
+/** "plan" has the arguments of the native. If it fails, the engine tries again with what "restate" makes of them, and reports that. */
+function deriveLater(name, restate, native, plan, callback) {
   if (!plan) return;
-  const deliver = key => (key ? callback(null, key) : $leaveToEngine(`node:crypto.${name}`, ...args));
-  startWithPasswords(deliver, native, plan);
+  function retry() {
+    try {
+      $leaveToEngine(`node:crypto.${name}`, ...restate(...plan), callback);
+    } catch (error) {
+      callback(error);
+    }
+  }
+  startWithPasswords(key => callback(null, key), native, plan, retry);
   return DONE;
 }
 
@@ -27,9 +33,10 @@ function pbkdf2Sync(...args) {
   const plan = planPBKDF2(...args);
   return plan && $sys.deriveWithPBKDF2(...plan);
 }
+const restatePBKDF2 = digest => (password, salt, iterations, length) => [password, salt, iterations, length, digest];
 function pbkdf2(...args) {
   if (typeof args[5] === "function")
-    return deriveLater("pbkdf2", args, $sys.deriveWithPBKDF2, planPBKDF2(...args), args[5]);
+    return deriveLater("pbkdf2", restatePBKDF2(args[4]), $sys.deriveWithPBKDF2, planPBKDF2(...args), args[5]);
 }
 $provide("node:crypto.pbkdf2Sync", cryptoFunction(pbkdf2Sync, 5));
 $provide("node:crypto.pbkdf2", cryptoFunction(pbkdf2, 6));
@@ -48,10 +55,11 @@ function scryptSync(...args) {
   const plan = planScrypt(...args);
   return plan && $sys.deriveWithScrypt(...plan);
 }
+const restateScrypt = (password, salt, length, N, r, p, maxmem) => [password, salt, length, { N, r, p, maxmem }];
 function scrypt(...args) {
   const callback = args.at(-1);
   if (typeof callback === "function" && args.length <= 5)
-    return deriveLater("scrypt", args, $sys.deriveWithScrypt, planScrypt(...args.slice(0, -1)), callback);
+    return deriveLater("scrypt", restateScrypt, $sys.deriveWithScrypt, planScrypt(...args.slice(0, -1)), callback);
 }
 $provide("node:crypto.scryptSync", cryptoFunction(scryptSync, 4));
 $provide("node:crypto.scrypt", cryptoFunction(scrypt, 5));
@@ -74,8 +82,9 @@ function hkdf(digest, key, salt, info, length, callback) {
 $provide("node:crypto.hkdfSync", cryptoFunction(hkdfSync));
 $provide("node:crypto.hkdf", cryptoFunction(hkdf));
 
+const VARIANTS = ["argon2d", "argon2i", "argon2id"];
 function planArgon2(algorithm, parameters) {
-  const variant = ["argon2d", "argon2i", "argon2id"].indexOf(algorithm);
+  const variant = VARIANTS.indexOf(algorithm);
   // Only the engine reads this limit.
   if (variant < 0 || !isRecord(parameters) || process.env.BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT) return;
   const { parallelism, tagLength, memory, passes, message, nonce, secret = "", associatedData = "" } = parameters;
@@ -88,9 +97,12 @@ function argon2Sync(algorithm, parameters) {
   const plan = planArgon2(algorithm, parameters);
   return plan && $sys.deriveWithArgon2(...plan);
 }
+function restateArgon2(variant, message, nonce, secret, associatedData, parallelism, tagLength, memory, passes) {
+  return [VARIANTS[variant], { message, nonce, secret, associatedData, parallelism, tagLength, memory, passes }];
+}
 function argon2(...args) {
   if (typeof args[2] === "function")
-    return deriveLater("argon2", args, $sys.deriveWithArgon2, planArgon2(...args), args[2]);
+    return deriveLater("argon2", restateArgon2, $sys.deriveWithArgon2, planArgon2(...args), args[2]);
 }
 $provide("node:crypto.argon2Sync", cryptoFunction(argon2Sync));
 $provide("node:crypto.argon2", cryptoFunction(argon2, 3));

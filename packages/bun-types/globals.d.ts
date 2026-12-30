@@ -156,6 +156,7 @@ declare var ReadableStream: Bun.__internal.UseLibDomIfAvailable<
       underlyingSource: import("node:stream/web").UnderlyingByteSource,
       strategy?: { highWaterMark?: number },
     ): ReadableStream<R>;
+    from<R = any>(asyncIterable: AsyncIterable<R> | Iterable<R | PromiseLike<R>>): ReadableStream<R>;
   }
 >;
 

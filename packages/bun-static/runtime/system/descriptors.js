@@ -30,8 +30,11 @@ let finalize;
 function noteOpened(finalizeAll) {
   finalize ??= finalizeAll;
   hasHadRoom = false;
+  // There may be neither a turn nor time for a look.
+  if (32 * abandoned.length > limit) (closeFound(), (nextCount = FEW));
   grownAt = $prelude.clock(1);
   if (count + 1 >= nextCount && grownAt >= LOOKS.nextAt) (look(grownAt), ($prelude.hooks.untilSearch = untilSearch));
+  if (count >= nextCheck && dropped >= FEW && $prelude.engineLeads()) keepRoomForEngine();
   count++;
 }
 const noteClosed = () => void count--;
@@ -65,6 +68,8 @@ class Share {
 const ADVANCE = 50;
 /** With many descriptors, a look takes hundreds of system calls. */
 const LOOKS = new Share(200);
+/** If one takes more milliseconds, the thread has waited for a processor. */
+const LONGEST_LOOK = 1;
 
 // A program may be at its limit for good. The descriptors that are found pay for some of the collecting.
 // The rest is paid for by waiting so many times as long, and much longer each time. The first milliseconds of that are left out.
@@ -89,6 +94,9 @@ const AS_PRECAUTION = new Allowance(100);
 const FOR_COMMON_CALLS = new Allowance(32);
 /** For listeners, watchers, databases, lookups and trees. One that keeps failing does not take the searches of the common calls. */
 const FOR_RARE_CALLS = new Allowance(32);
+/** Those of the engine get no second try, so they count as failed when little is left for them. */
+const FOR_ENGINE_CALLS = new Allowance(32);
+const FOR_CALLS = [FOR_COMMON_CALLS, FOR_RARE_CALLS, FOR_ENGINE_CALLS];
 
 /** When the last search has ended, how long it took, and how many in a row have been in vain. */
 let [searchedAt, cost, failures] = [0, 0, 0];
@@ -149,12 +157,15 @@ function search(held, isThorough, isOut, allowance) {
   young.charge(start, endOfYoung);
   if (isThorough) full.charge(endOfYoung, searchedAt);
   // One search may come too early for the owners that another finds, so all that helps a failed call pays for every kind.
-  if (hasFailed) (FOR_COMMON_CALLS.credit(worthOf(found)), FOR_RARE_CALLS.credit(worthOf(found)));
+  if (hasFailed) for (const other of FOR_CALLS) other.credit(worthOf(found));
   else (young.credit(foundYoung / 200), full.credit((found - foundYoung) / 20));
   failures = found < FEW ? failures + 1 : 0;
   failuresAtLimit = failures && failuresAtLimit + +isOut;
   if (!found) allowance.failuresSeen++;
-  if (!failures) ((dropped += found), (FOR_COMMON_CALLS.failuresSeen = FOR_RARE_CALLS.failuresSeen = 0));
+  if (!failures) {
+    dropped += found;
+    for (const other of FOR_CALLS) other.failuresSeen = 0;
+  }
   if (found && hasFailed) relievedAt = searchedAt;
   if (found) noteRelief();
   return found;
@@ -187,12 +198,13 @@ function look(now, allowance = AS_PRECAUTION) {
   const { 0: most, 1: free, 2: files } = $sys.descriptorUse($prelude.engineLeads(), count);
   limit = most;
   const end = $prelude.clock(1);
-  LOOKS.charge(now, end);
-  nextLook = now + Math.max(20, 400 * Math.min(end - now, 1));
+  LOOKS.charge(now, Math.min(end, now + LONGEST_LOOK));
+  nextLook = now + Math.max(20, 400 * Math.min(end - now, LONGEST_LOOK));
   // A program that only awaits promises takes no turn in which these would be closed.
   if (32 * abandoned.length > limit || 2 * abandoned.length > free) return (closeFound(), look(now));
   const held = Math.max(count, files);
   nextCount = count + Math.max(Math.min(free >> 2, limit >> 5), 4);
+  nextCheck = Math.min(nextCheck, count + Math.max(free >> 1, 4));
   if (files - count >= others + FEW) grownAt = now;
   [survivors, others] = [Math.min(survivors, held), Math.max(files - count, 0)];
   const reserve = $prelude.engineLeads() ? FOR_ENGINE : 1;
@@ -247,10 +259,10 @@ function areThereMany(now) {
   return countOfBoth() >= FEW || ((nextSurvey = now + 200 * ($prelude.clock(1) - now)), false);
 }
 /** There are no descriptors left. Returns whether it has closed any. */
-function closeAbandoned(isRareCall) {
+const closeAbandoned = isRareCall => closeWithin(isRareCall ? FOR_RARE_CALLS : FOR_COMMON_CALLS);
+function closeWithin(allowance) {
   if (abandoned.length) return (closeFound(), noteRelief(), true);
   const start = $prelude.clock(1);
-  const allowance = isRareCall ? FOR_RARE_CALLS : FOR_COMMON_CALLS;
   const { young, full, failuresSeen, paidBy, factor } = allowance;
   if (failuresSeen > 1 && paidBy > start + CREDIT && costOfFull > UNNOTICED)
     return start >= nextLook && look(start, allowance) > 0;
@@ -260,6 +272,24 @@ function closeAbandoned(isRareCall) {
   allowance.paidBy = debt < 0 ? 0 : Math.max(paidBy, start) + factor * debt;
   allowance.factor = debt < 0 ? FIRST_FACTOR : 8 * factor;
   return found > 0;
+}
+
+// A program that keeps dropping owners uses up the time for precautions, and so does a busy machine.
+
+const CHECKS = new Share(200);
+/** The next check comes with so many descriptors. So many dropped ones have paid for checks. */
+let [nextCheck, credited] = [FEW, 0];
+function keepRoomForEngine() {
+  (CHECKS.credit((dropped - credited) / 20), (credited = dropped));
+  const start = $prelude.clock(1);
+  if (start < CHECKS.nextAt) return;
+  // The estimate may be twice too high.
+  const free = $sys.descriptorUse(false, count)[1];
+  const isOut = free < 4 * FOR_ENGINE && $sys.countFreeDescriptors(FOR_ENGINE, 1024) < FOR_ENGINE;
+  CHECKS.charge(start, Math.min($prelude.clock(1), start + LONGEST_LOOK));
+  const before = count;
+  if (isOut && closeWithin(FOR_ENGINE_CALLS)) nextCount = FEW;
+  nextCheck = count + Math.max(free >> 2, (7 * (before - count)) >> 3, 4);
 }
 
 // The starts of names. A pattern would change RegExp.$1 of the program.

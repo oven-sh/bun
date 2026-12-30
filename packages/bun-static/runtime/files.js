@@ -407,19 +407,28 @@ for (const [name, [takes, run]] of Object.entries({ ...FILE_FUNCTIONS, ...SYNCHR
     return forward(call, undefined, file, ...rest);
   };
 }
+/** What gets the outcome of each read, by its id. They share a follower: with one each, every collection would search what those lead to. */
+const pendingReads = new Map();
+let lastRead = 0;
+let followerOfReads;
+function finishRead(_, given) {
+  const id = numberOnly(given) | 0;
+  const settled = pendingReads.get(id);
+  (pendingReads.delete(id), settled?.(callNative(Native.fileTakeRead, id)));
+}
 /** For a server. `take` makes the value from the first result of a native. `inEngine` settles the promise if the file is unusual. */
 function readOnThread(promise, path, encoding, take, inEngine) {
-  const offer = isWellFormed(path) && nativeNumber(Native.fileOfferRead, path, encoding);
+  const id = (lastRead = ((lastRead & 0x3fffffff) + 1) | 0);
+  const offer = isWellFormed(path) && nativeNumber(Native.fileOfferRead, path, encoding, id);
   if (!offer) return inEngine();
-  const settled = (_, number) => {
-    if (!number) return void inEngine();
-    const size = callNative(Native.fileTakeRead, numberOnly(number)) ? $c_native_take_number(1) : 0;
-    // A large file must not stay until the engine collects the follower, or until the next call of a native.
-    const release = () =>
-      void (size > 4096 && ((follower.$$onSettled = undefined), callNative(Native.fileTakeRead, 0)));
+  const settled = count => {
+    if (!count) return void inEngine();
+    const size = count > 1 ? $c_native_take_number(1) : 0;
+    // A large file must not stay until the next call of a native.
+    const release = () => void (size > 4096 && callNative(Native.fileTakeRead, 0));
     let value;
     try {
-      if (number === ENOENT) throwFileError(ENOENT, "open", path);
+      if (count === 1) throwFileError(ENOENT, "open", path);
       if (size > HUGE) needRoom(size + 16);
       value = take();
     } catch (error) {
@@ -430,7 +439,8 @@ function readOnThread(promise, path, encoding, take, inEngine) {
     if ((release(), __open)) settleNow(promise, true, value);
     else ($store(promise, "value", value), settleNow(promise, true));
   };
-  const follower = sendFollower(hostOnly(engine("offered", offer)), settled, false);
+  engine("watch", hostOnly(engine("offered", offer)), (followerOfReads ??= newFollower(finishRead)), false);
+  pendingReads.set(id, settled);
   return promise;
 }
 function takeBytesOfFile() {

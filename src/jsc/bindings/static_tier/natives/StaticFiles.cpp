@@ -241,6 +241,12 @@ struct Contents {
     // Undefined if the engine has to read the file.
     Value value;
     int error = 0;
+    size_t size() const
+    {
+        if (auto* text = std::get_if<String>(&value.held))
+            return text->sizeInBytes();
+        return value.bytes() ? value.bytes()->size() : 0;
+    }
 };
 static Contents contentsOf(std::string path, const String& encoding)
 {
@@ -253,7 +259,13 @@ static Contents contentsOf(std::string path, const String& encoding)
     List reply = std::get<List>(fileJob(encoding == "text"_s ? "readPart" : "readFile", { 0, {}, byteCast<uint8_t>(std::span(path)) }, { 0, encoding, {} }, 0, -1, 0, 0).held);
     return { reply.size() == 2 ? std::move(reply[0]) : Value() };
 }
+static auto& finishedReads()
+{
+    static NeverDestroyed<std::map<uint64_t, Contents>> all;
+    return all.get();
+}
 struct PendingRead {
+    uint64_t id;
     std::string path;
     String encoding;
     JSC::Strong<JSC::JSPromise> promise;
@@ -263,32 +275,34 @@ struct PendingRead {
     static void finish(PendingRead* given)
     {
         std::unique_ptr<PendingRead> read(given);
-        double number = read->contents.error == -ENOENT ? -ENOENT : 0;
-        if (read->contents.value.held.index())
-            number = Handles<Contents>::add(std::make_unique<Contents>(std::move(read->contents)));
-        read->promise->fulfill(read->promise->vm(), JSC::jsNumber(number));
+        finishedReads().emplace(read->id, std::move(read->contents));
+        read->promise->fulfill(read->promise->vm(), JSC::jsNumber(read->id));
     }
 };
 extern "C" void Bun__StaticFiles__readInPool(JSC::JSGlobalObject*, PendingRead*, void (*run)(PendingRead*), void (*finish)(PendingRead*));
-// Offers a promise of a number for fileTakeRead, or of -ENOENT. Either number is 0 if the engine has to read the file.
-static uint64_t fileOfferRead(std::string path, StringView encoding)
+// Offers a promise of the id, which is for fileTakeRead. Returns 0 if the engine has to read the file.
+static uint64_t fileOfferRead(std::string path, StringView encoding, uint64_t id)
 {
     if (path.empty() || path.size() >= 1024 || path.contains('\0') || !Bun__StaticFiles__isOnlyOnDisk({ path.data(), path.size() }))
         return 0;
-    return offer([path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
+    return offer([id, path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
         auto* promise = JSC::JSPromise::create(realm->vm(), realm->promiseStructure());
-        auto* read = new PendingRead { std::move(path), std::move(encoding), { realm->vm(), promise }, {} };
+        auto* read = new PendingRead { id, std::move(path), std::move(encoding), { realm->vm(), promise }, {} };
         return Bun__StaticFiles__readInPool(realm, read, PendingRead::run, PendingRead::finish), promise;
     });
 }
-// The text or the bytes, and the room that they take.
-static List fileTakeRead(uint64_t number)
+// The text or the bytes, and the room that they take. Only the error if the file is missing, and nothing if the engine has to read it.
+// It gets 0 once a large one has been copied.
+static List fileTakeRead(uint64_t id)
 {
     List reply;
-    if (auto found = Handles<Contents>::all().extract(number)) {
-        auto& value = reply.emplace_back(std::move(found.mapped()->value));
-        reply.emplace_back(value.bytes() ? value.bytes()->size() : std::get<String>(value.held).sizeInBytes());
-    }
+    if (auto found = finishedReads().extract(id); !found)
+        return reply;
+    else if (auto& contents = found.mapped(); contents.value.held.index()) {
+        size_t size = contents.size();
+        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size);
+    } else if (contents.error == -ENOENT)
+        reply.emplace_back(contents.error);
     return reply;
 }
 

@@ -4177,12 +4177,14 @@ pub mod formatter {
                             *writer.estimated_line_length = 0;
                             writer.write_indent(this.indent);
                         }
+                        // A pending hole run is part of the elided tail, not trailing holes.
+                        let elided_from = empty_start.take().unwrap_or(i);
                         writer.pretty::<C>(
                             "... N more items".len(),
                             format_args!(
                                 "{}... {} more items{}",
                                 pf!("<r><d>"),
-                                len - u64::from(i),
+                                len - u64::from(elided_from),
                                 pf!("<r>")
                             ),
                         );

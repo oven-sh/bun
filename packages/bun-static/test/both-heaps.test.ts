@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { inShort } from "./shortage";
 import { hasTier } from "./tier";
 
 async function run(cwd: string, cmd: string[], variables = {}) {
@@ -22,9 +23,6 @@ function within(cwd: string, limit: string, megabytes: number, name: string, var
   return run(cwd, ["sh", "-c", `ulimit ${limit} ${megabytes << 10}; ulimit -t 200; exec ./main ${name}`], variables);
 }
 const prints = (...results: unknown[]) => ({ stdout: results.join() + "\n", stderr: "", exitCode: 0 });
-/** For the first line of a failure. */
-const inShort = ({ stdout, stderr, exitCode }: Awaited<ReturnType<typeof run>>) =>
-  JSON.stringify([exitCode, stdout, /^(panic|fatal|oh no|\w*Error).*/m.exec(stderr)?.[0] ?? stderr.slice(0, 100)]);
 
 describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=parts"])("%s", flag => {
   let cwd: Awaited<ReturnType<typeof build>>;

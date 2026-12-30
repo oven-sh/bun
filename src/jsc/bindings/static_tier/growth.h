@@ -155,12 +155,14 @@ RARE B is_beyond_limit(u64 bytes, u64 margin) {
   u64 wanted = missing + margin, gained = vacate(wanted, true, true, from, to);
   return wanted > gained && wanted - gained > still_allowed().least() + mi_unmap_free_groups(true) + spare_room();
 }
-RARE B map_pages(u64 from, u64 to) {
+// It leaves about "margin" bytes under the limit.
+RARE B map_pages(u64 from, u64 to, u64 margin) {
   if (!may_grow_to(to)) return false;
   u64 missing = missing_for(from, to);
   if (!missing) return true;
   SetForScope keeps(errno, +errno);
   auto map = [&] {
+    if (margin && !(fit_tables(to * PAGE) && missing_for(from, to) + margin <= still_allowed().least() + spare_room())) return false;
     for (u64 n = from / PER_HUGE_PAGE; n * PER_HUGE_PAGE < to; n++) {
       if (!growth.is_vacant[n]) continue;
       if (!occupy(n * HUGE_PAGE)) return false;
@@ -172,7 +174,7 @@ RARE B map_pages(u64 from, u64 to) {
   if (missing + LEAST_LEFT > growth.share) unmap_free_groups();
   if (2 * missing > growth.share) vacate(2 * missing - growth.share, false, true, from, to);
   B is_mapped = map() || (vacate(UNLIMITED, false, true, from, to) && map()) || (unmap_free_groups() && map());
-  while (!is_mapped && missing < still_allowed().least() + spare_room() && lends_spare_piece()) is_mapped = map();
+  while (!is_mapped && missing + margin < still_allowed().least() + spare_room() && lends_spare_piece()) is_mapped = map();
   look_at_limits(), review_room_of_heap();
   // The last collection may have counted on more.
   if (i64 excess = until_collection - ((i64)(growth.last_end - HEAP) - (i64)(state.used_pages * PAGE)) / 2; excess > 0) until_collection -= excess, allowance -= excess;

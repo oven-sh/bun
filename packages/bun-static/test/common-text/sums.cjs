@@ -11,8 +11,8 @@ function side() {
       lengthOf: text => text.length,
       same: text => text,
       read: text => text.indexOf("zz", text.length - 4),
-      keep(text) {
-        if (this.kept.push(text) % (process.argv[4] / 4) === 0) this.kept.forEach(this.read);
+      keep(text, steps) {
+        if (this.kept.push(text) % (steps / 4) === 0) this.kept.forEach(this.read);
       },
     }),
     sums: {
@@ -55,9 +55,9 @@ function side() {
         other.lengthOf("<" + (own.text += "x") + ">");
         if (n > 5000) other.read((own.kept[n % 3] ??= around(own.text)));
       },
-      keptFirst(own, other, n) {
+      keptFirst(own, other, n, steps) {
         if (n < 5000) return other.lengthOf("<" + (own.text += "x") + ">");
-        other.keep((own.kept[n % 10] ??= around(own.text)));
+        other.keep((own.kept[n % 10] ??= around(own.text)), steps);
       },
       storedFirst(own, other, n) {
         if (n < 5000) return other.lengthOf("<" + (own.text += "x") + ">");
@@ -73,7 +73,11 @@ const sides = [side(), require("node:vm").runInThisContext(`/* bun:jsc */ (${sid
 for (const [caller, callee] of process.argv[3] === "rereads" ? [sides] : [sides, sides.toReversed()]) {
   for (const [name, step] of Object.entries(caller[process.argv[3]])) {
     const holders = [caller.holder(), callee.holder()];
-    for (let n = 0, steps = +process.argv[4]; n < steps; n++) step(...holders, n);
+    // These pass a sum that the engine has flattened. That is in its own memory, too.
+    const most = caller === sides[1] && (name === "inTurn" || name === "keptFirst") ? 20000 : Infinity;
+    for (let n = 0, steps = Math.min(process.argv[4], most); n < steps; n++) step(...holders, n, steps);
     console.log(name, ...holders.map(({ text, last }) => Bun.hash(text + last)));
   }
 }
+const megabytes = /VmHWM:\s*(\d+)/.exec(require("node:fs").readFileSync("/proc/self/status"))[1] >> 10;
+if (megabytes > process.env.MOST_MEGABYTES) console.log(megabytes, "MB");

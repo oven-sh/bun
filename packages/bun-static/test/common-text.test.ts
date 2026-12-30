@@ -62,7 +62,12 @@ describe.concurrent.skipIf(!hasTier)("a sum that is only made to be passed", () 
     compare("sums.cjs", "--without=inference", [String(length), kind, steps], { BUN_STATIC_MEMORY_MB: "1500" }),
   );
   test("is only flattened once if it is read", () =>
-    compare("sums.cjs", "--without=inference", [String(length), "readSums", steps]));
+    compare(
+      "sums.cjs",
+      "--without=inference",
+      [String(length), "readSums", steps],
+      isASAN ? {} : { MOST_MEGABYTES: "2000" },
+    ));
   test.each([...MODES, "--without=inference,ropes"])("keeps its characters, %s", flags =>
     compare("pieces.cjs", `${flags} --check`, ["150"]),
   );

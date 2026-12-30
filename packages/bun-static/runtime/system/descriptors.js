@@ -14,6 +14,8 @@ const abandoned = [];
 const closeOne = () => abandoned.length && (count--, abandoned.pop()());
 /** How many the program has left to the collector so far. */
 let dropped = 0;
+/** How many it has closed since the last check. */
+let closed = 0;
 const abandoner = close => () => (dropped++, abandoned.push(close), $prelude.soon(closeOne));
 /** Returns a token for the owner to keep. "close" must not refer to the owner. */
 function guard(close) {
@@ -23,7 +25,7 @@ function guard(close) {
   return ((token.onlyFrees = true), token);
 }
 /** Returns whether the descriptor was still guarded. It stays open. */
-const unguard = token => !!token.release && ((token.release = undefined), count--, true);
+const unguard = token => !!token.release && ((token.release = undefined), count--, closed++, true);
 
 /** Closes those of finalizers.js. */
 let finalize;
@@ -37,7 +39,7 @@ function noteOpened(finalizeAll) {
   if (count >= nextCheck && dropped >= FEW && $prelude.engineLeads()) keepRoomForEngine();
   count++;
 }
-const noteClosed = () => void count--;
+const noteClosed = () => void (count--, closed++);
 
 /**
  * A peer decides how many owners there are, and when they are dropped. So whatever makes a search seem worthwhile below,
@@ -279,13 +281,21 @@ function closeWithin(allowance) {
 const CHECKS = new Share(200);
 /** The next check comes with so many descriptors. So many dropped ones have paid for checks. */
 let [nextCheck, credited] = [FEW, 0];
+/** It grows while the program drops more than about a fifth of its owners. A few hundred of them make a habit. */
+let neglect = 0;
+const HABIT = 1024;
 function keepRoomForEngine() {
-  (CHECKS.credit((dropped - credited) / 20), (credited = dropped));
+  CHECKS.credit((dropped - credited) / 20);
+  // A search may yet find all that are open, and those count twice.
+  neglect = Math.max(Math.min(neglect + 4 * (dropped - credited) - closed, HABIT + 4 * limit), -8 * count);
+  [credited, closed] = [dropped, 0];
+  // A search should only come a little before that of a failed call. If clients have the descriptors, there would be many more.
+  if (neglect < HABIT || count < Math.min(2 * FOR_ENGINE, limit >> 2)) return;
   const start = $prelude.clock(1);
   if (start < CHECKS.nextAt) return;
   // The estimate may be twice too high.
   const free = $sys.descriptorUse(false, count)[1];
-  const isOut = free < 4 * FOR_ENGINE && $sys.countFreeDescriptors(FOR_ENGINE, 1024) < FOR_ENGINE;
+  const isOut = free < 4 * FOR_ENGINE && $sys.countFreeDescriptors(FOR_ENGINE, Math.min(count, 1024)) < FOR_ENGINE;
   CHECKS.charge(start, Math.min($prelude.clock(1), start + LONGEST_LOOK));
   const before = count;
   if (isOut && closeWithin(FOR_ENGINE_CALLS)) nextCount = FEW;

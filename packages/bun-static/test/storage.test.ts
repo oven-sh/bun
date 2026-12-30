@@ -306,7 +306,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       ["stream", "start", "open", "grow", "open"],
     );
     cases.push(["stream", "grow", "insist"], ["engine", "occupy", "open"]);
-    if (!isASAN) cases.push(["stream", "endure"], ["stream", "age"]);
+    if (!isASAN) cases.push(["stream", "endure"], ["stream", "age"], ["writer", "grow", "approach"]);
     for (const [kind, ...uses] of cases) {
       using cwd = tempDir("bun-static-storage", {});
       const cmd = ["/bin/sh", "-c", 'ulimit -n 200; exec "$@"', "", ...(isASAN ? ["setarch", "-R"] : []), output];

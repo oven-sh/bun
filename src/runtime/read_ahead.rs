@@ -693,6 +693,8 @@ fn transpile(
         return None;
     }
     code.make_thread_shareable();
+    // JSC hashes the source of a module, and this thread has the time.
+    code.ensure_hash();
     Some(Module {
         loader,
         module_type,

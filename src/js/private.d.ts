@@ -895,6 +895,7 @@ declare namespace $Node {
       target?: string;
       experimentalCss?: boolean;
       experimentalHtml?: boolean;
+      define?: Record<string, string>;
     }
     /** `build`: the object that `runSetupFunction` makes. */
     type Setup = (build: object) => void | Promise<void>;

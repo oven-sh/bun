@@ -473,7 +473,7 @@ impl Drop for DevServer {
 // re-exports from memory_cost module already declared at top
 
 impl DevServer {
-    fn transpilers_mut(&mut self) -> impl Iterator<Item = &mut Transpiler<'static>> {
+    pub(super) fn transpilers_mut(&mut self) -> impl Iterator<Item = &mut Transpiler<'static>> {
         [&mut self.server_transpiler, &mut self.client_transpiler]
             .into_iter()
             .chain(&mut self.ssr_transpiler)

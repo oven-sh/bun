@@ -2574,6 +2574,7 @@ pub(crate) mod js_bundler {
             plugin: &Plugin,
             plugins: JSValue,
             bunfig_folder: JSValue,
+            initial_config: JSValue,
         ) -> JSValue;
     }
 
@@ -2664,6 +2665,7 @@ pub(crate) mod js_bundler {
             &self,
             plugins: JSValue,
             bunfig_folder: JSValue,
+            initial_config: JSValue,
         ) -> JSValue;
     }
 
@@ -2749,9 +2751,15 @@ pub(crate) mod js_bundler {
             &self,
             plugins: JSValue,
             bunfig_folder: JSValue,
+            initial_config: JSValue,
         ) -> JSValue {
             jsc::mark_binding();
-            JSBundlerPlugin__loadAndResolvePluginsForServe(self, plugins, bunfig_folder)
+            JSBundlerPlugin__loadAndResolvePluginsForServe(
+                self,
+                plugins,
+                bunfig_folder,
+                initial_config,
+            )
         }
     }
 

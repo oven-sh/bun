@@ -24,6 +24,8 @@ pub(crate) struct UserOptions {
 
     pub(crate) root: ZBox,
     pub(crate) framework: Framework,
+    /// The options have `[serve.static] define` of bunfig.toml. Those of an `app` do not.
+    pub(crate) has_serve_static_define: bool,
 }
 
 impl UserOptions {
@@ -53,6 +55,7 @@ impl UserOptions {
                         framework: Framework::react(),
                         bundler_options,
                         arena,
+                        has_serve_static_define: false,
                     });
                 }
             }
@@ -117,6 +120,7 @@ impl UserOptions {
             framework,
             bundler_options,
             arena,
+            has_serve_static_define: false,
         })
     }
 }

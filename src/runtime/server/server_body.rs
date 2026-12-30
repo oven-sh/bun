@@ -489,10 +489,15 @@ pub(crate) struct ServerInitContext<'a> {
 pub(crate) struct ServePlugins {
     state: RefCell<ServePluginsState>,
     loaded: OnceCell<JSBundler::OwnedPlugin>,
+    /// What the plugins added to or changed in `build.config.define`, as the text of each key and
+    /// value. Every build of the server overlays it on `[serve.static] define`.
+    define: OnceCell<PluginDefine>,
     /// Server whose DevServer is waiting for the plugins to load.
     dev_server: Cell<Option<super::AnyServer>>,
     ref_count: Cell<u32>,
 }
+
+pub(crate) type PluginDefine = Box<[(Box<[u8]>, Box<[u8]>)]>;
 
 // Reference count is incremented while there are other objects waiting on plugin loads.
 enum ServePluginsState {
@@ -502,6 +507,8 @@ enum ServePluginsState {
         plugin: Option<JSBundler::OwnedPlugin>,
         /// Promise may be empty if the plugin load finishes synchronously.
         promise: jsc::JSPromiseStrong,
+        /// The promise is that of `loadAndResolvePluginsForServe`, which resolves with the `define` entries.
+        resolves_with_define: bool,
         html_bundle_routes: Vec<html_bundle::PendingBuild>,
     },
     /// Loaded, or failed. Error information is not stored as it is already reported.
@@ -528,6 +535,7 @@ impl ServePlugins {
             ref_count: Cell::new(1),
             state: RefCell::new(ServePluginsState::Unqueued(plugins)),
             loaded: OnceCell::new(),
+            define: OnceCell::new(),
             dev_server: Cell::new(None),
         })
     }
@@ -546,9 +554,11 @@ impl ServePlugins {
             state: RefCell::new(ServePluginsState::Pending {
                 promise,
                 plugin: Some(plugin),
+                resolves_with_define: false,
                 html_bundle_routes: Vec::new(),
             }),
             loaded: OnceCell::new(),
+            define: OnceCell::new(),
             dev_server: Cell::new(Some(server)),
         });
         setup.then(
@@ -595,17 +605,22 @@ impl ServePlugins {
                 }
             }
             // could jump to any branch if synchronously resolved
-            if let Err(err) = this_ref.load_and_resolve_plugins(global) {
+            if let Err(err) = this_ref.load_and_resolve_plugins(global, server) {
                 this.handle_on_reject(global, global.take_exception(err));
             }
         }
     }
 
     /// After an `Err` the state is `Pending`.
-    fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
+    fn load_and_resolve_plugins(
+        self: &RefPtr<Self>,
+        global: &JSGlobalObject,
+        server: super::AnyServer,
+    ) -> JsResult<()> {
         let unqueued = self.state.replace(ServePluginsState::Pending {
             promise: jsc::JSPromiseStrong::init(global),
             plugin: None,
+            resolves_with_define: true,
             html_bundle_routes: Vec::new(),
         });
         let ServePluginsState::Unqueued(plugin_list) = &unqueued else {
@@ -634,11 +649,36 @@ impl ServePlugins {
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
+        // The plugins see `[serve.static] define` as the initial `build.config.define`, if the
+        // builds of `server` have it: an HTML route does, and so does every dev server but that of an `app`.
+        let cli_args = global.bun_vm().transpiler.get().options.cli_args();
+        let has_serve_static_define =
+            (server.config().bake.as_ref()).is_none_or(|bake| bake.has_serve_static_define);
+        let initial_config = match &cli_args.serve_define {
+            Some(define) if has_serve_static_define && !define.keys.is_empty() => {
+                let define_js = JSValue::create_empty_object_with_null_prototype(global);
+                for (key, value) in define.keys.iter().zip(&define.values) {
+                    define_js.put_may_be_index(
+                        global,
+                        &BunString::clone_utf8(key),
+                        bun_string_jsc::create_utf8_for_js(global, value)?,
+                    )?;
+                }
+                let config = JSValue::create_empty_object(global, 1);
+                config.put(global, b"define", define_js);
+                config
+            }
+            _ => JSValue::UNDEFINED,
+        };
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
             jsc::host_fn::from_js_host_call(global, || {
-                plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
+                plugin.load_and_resolve_plugins_for_serve(
+                    plugin_js_array,
+                    bunfig_folder_bunstr,
+                    initial_config,
+                )
             })?
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {
@@ -675,7 +715,7 @@ impl ServePlugins {
                         return Ok(());
                     }
                     jsc::js_promise::Status::Fulfilled => {
-                        self.handle_on_resolve();
+                        self.settle(global, promise.result(global.vm()));
                         return Ok(());
                     }
                     jsc::js_promise::Status::Rejected => {
@@ -695,6 +735,32 @@ impl ServePlugins {
         Ok(())
     }
 
+    /// `result` is what the pending promise resolved with. The `define` entries are stored before
+    /// anything that waits for the plugins starts a build.
+    fn settle(&self, global: &JSGlobalObject, result: JSValue) {
+        let resolves_with_define = matches!(
+            &*self.state.borrow(),
+            ServePluginsState::Pending {
+                resolves_with_define: true,
+                ..
+            }
+        );
+        if resolves_with_define && !result.is_undefined() {
+            match read_plugin_define(global, result) {
+                Ok(define) => {
+                    bun_output::scoped_log!(Server, "plugins set {} define(s)", define.len());
+                    let _ = self.define.set(define);
+                }
+                Err(err) => return self.handle_on_reject(global, global.take_exception(err)),
+            }
+        }
+        self.handle_on_resolve();
+    }
+
+    pub(crate) fn define(&self) -> &[(Box<[u8]>, Box<[u8]>)] {
+        self.define.get().map_or(&[], |define| define)
+    }
+
     #[inline(never)]
     pub(crate) fn handle_on_resolve(&self) {
         bun_removable_features::removable_definition!(Bundler, Self::handle_on_resolve);
@@ -702,6 +768,7 @@ impl ServePlugins {
             plugin: Some(plugin),
             html_bundle_routes,
             promise,
+            resolves_with_define: _,
         } = self.state.replace(ServePluginsState::Settled)
         else {
             unreachable!()
@@ -728,6 +795,7 @@ impl ServePlugins {
             plugin,
             html_bundle_routes,
             promise,
+            resolves_with_define: _,
         } = self.state.replace(ServePluginsState::Settled)
         else {
             unreachable!()
@@ -767,8 +835,50 @@ impl Drop for ServePlugins {
     }
 }
 
+/// `entries` is the `[key, value, ...]` array of `loadAndResolvePluginsForServe`. An entry that is
+/// not a define fails the load, so that the HTML routes and the dev server report it alike.
+fn read_plugin_define(global: &JSGlobalObject, entries: JSValue) -> JsResult<PluginDefine> {
+    use bun_bundler::defines::{Define, insert_define, parse_define_expr};
+
+    let mut define = Vec::new();
+    let mut errors = Vec::<u8>::new();
+    let mut parsed = Define::default();
+    let arena = bun_alloc::Arena::new();
+    let mut iter = entries.array_iterator(global)?;
+    while let (Some(key), Some(value)) = (iter.next()?, iter.next()?) {
+        let key = key.to_bun_string(global)?.to_owned_slice();
+        let value = value.to_bun_string(global)?.to_owned_slice();
+
+        let log = bun_ast::Log::init();
+        match parse_define_expr(&value, &log, &arena) {
+            Ok(data) => insert_define(&mut parsed, &key, data, &log),
+            Err(_) if log.has_errors() => {}
+            Err(err) => log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{err}")),
+        }
+        // A warning, such as for a key that an object has twice, does not fail a build either.
+        for msg in log.msgs.take() {
+            if msg.kind != bun_ast::Kind::Err {
+                continue;
+            }
+            let _ = write!(
+                errors,
+                "{}build.config.define[{}] = {}: {}",
+                if errors.is_empty() { "" } else { "\n" },
+                bun_fmt::quote(&key),
+                bun_fmt::quote(&value),
+                BStr::new(&msg.data.text),
+            );
+        }
+        define.push((key.into_boxed_slice(), value.into_boxed_slice()));
+    }
+    if !errors.is_empty() {
+        return Err(global.throw_type_error(format_args!("{}", BStr::new(&errors))));
+    }
+    Ok(define.into_boxed_slice())
+}
+
 pub(crate) fn on_resolve_plugins(
-    _: &mut JsScope<'_>,
+    cx: &mut JsScope<'_>,
     plugins_result: JsLocal<'_>,
     context: *mut ServePlugins,
 ) {
@@ -776,8 +886,7 @@ pub(crate) fn on_resolve_plugins(
 
     // SAFETY: `context` is the pointer from `RefPtr::into_raw` that was passed to `.then()`. This adopts that ref.
     let plugins = unsafe { RefPtr::from_raw(context) };
-    plugins_result.to_js().ensure_still_alive();
-    plugins.handle_on_resolve();
+    plugins.settle(cx.global(), plugins_result.to_js());
 }
 
 pub(crate) fn on_reject_plugins(
@@ -1093,6 +1202,11 @@ impl<const SSL: bool> NewServer<SSL> {
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)
+    }
+
+    /// What the `[serve.static]` plugins set in `build.config.define`. Empty until they have loaded.
+    pub(crate) fn plugin_define(&self) -> &[(Box<[u8]>, Box<[u8]>)] {
+        self.plugins.get().map_or(&[], |plugins| plugins.define())
     }
 
     pub(crate) fn subscriber_count(

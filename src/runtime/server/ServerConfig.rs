@@ -628,6 +628,7 @@ impl ServerConfig {
             root: bun_core::ZBox::from_bytes(bun_paths::fs::FileSystem::instance().top_level_dir()),
             framework,
             bundler_options,
+            has_serve_static_define: true,
         };
 
         let o = vm.transpiler.transform_options();

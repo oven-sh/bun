@@ -4623,7 +4623,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             return didThrow();
         if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
             return unlessFetchedMeanwhile(promise);
-        if (result && result.inherits<JSC::JSSourceCode>())
+        if (result && (result.inherits<JSC::JSSourceCode>() || result.inherits<JSC::AbstractModuleRecord>()))
             return unlessFetchedMeanwhile(resolvedInternalPromise(globalObject, result));
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }

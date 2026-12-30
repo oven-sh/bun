@@ -583,6 +583,25 @@ test.concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[true,1]\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent("a synchronous ESM load shares attributed JSON with a pending import", async () => {
+  using dir = tempDir("import-attributes-sync-json", {
+    "entry.cjs": `
+      const pending = import("./state.json");
+      const { default: typed, plain } = require("./middle.mjs");
+      pending.then(ns => console.log(JSON.stringify([typed === plain, typed === ns.default])));
+    `,
+    "middle.mjs": `
+      export { default as plain } from "./state.json";
+      import state from "./state.json" with { type: "json" };
+      export default state;
+    `,
+    "state.json": '{"count":0}',
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[true,true]\n", stderr: "", exitCode: 0 });
+});
+
 describe.concurrent("a type that is stored as UTF-16", () => {
   test.each([
     ["import()", `(await import("./config.txt", { with: { type } })).default`],

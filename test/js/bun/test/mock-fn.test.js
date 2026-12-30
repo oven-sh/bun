@@ -1011,6 +1011,309 @@ describe("resetAllMocks", () => {
   }
 });
 
+// https://github.com/oven-sh/bun/issues/51417
+describe.each([
+  ["jest.fn", jest.fn],
+  ["vi.fn", vi.fn],
+])("a Proxy around a %s()", (_, makeMock) => {
+  test("passes every matcher that the mock passes", async () => {
+    const fn = makeMock(value => value);
+    const wrapped = new Proxy(fn, {});
+    expect(wrapped).not.toHaveBeenCalled();
+    expect(wrapped).toHaveBeenCalledTimes(0);
+    expect(wrapped).not.toHaveReturned();
+
+    expect(wrapped("hello")).toBe("hello");
+    expect(fn).toHaveBeenCalledWith("hello");
+    expect(wrapped).toHaveBeenCalled();
+    expect(wrapped).toHaveBeenCalledOnce();
+    expect(wrapped).toHaveBeenCalledTimes(1);
+    expect(wrapped).toHaveBeenCalledWith("hello");
+    expect(wrapped).not.toHaveBeenCalledWith("bye");
+    expect(wrapped).toHaveBeenCalledExactlyOnceWith("hello");
+    expect(wrapped).toHaveBeenLastCalledWith("hello");
+    expect(wrapped).toHaveBeenNthCalledWith(1, "hello");
+    expect(wrapped).toHaveReturned();
+    expect(wrapped).toHaveReturnedTimes(1);
+    expect(wrapped).toHaveReturnedWith("hello");
+    expect(wrapped).toHaveLastReturnedWith("hello");
+    expect(wrapped).toHaveNthReturnedWith(1, "hello");
+    expect(() => expect(wrapped).toHaveBeenCalledWith("bye")).toThrow(/hello/);
+    expect(() => expect(wrapped).toHaveReturnedWith("bye")).toThrow(/hello/);
+
+    const later = new Proxy(makeMock(), {});
+    later();
+    expect(wrapped).toHaveBeenCalledBefore(later);
+    expect(later).toHaveBeenCalledAfter(wrapped);
+    expect(wrapped).not.toHaveBeenCalledAfter(later);
+
+    const resolved = new Proxy(
+      makeMock(async value => value),
+      {},
+    );
+    expect(resolved).not.toHaveResolved();
+    await resolved("value");
+    expect(resolved).toHaveResolved();
+    expect(resolved).toHaveResolvedTimes(1);
+    expect(resolved).toHaveResolvedWith("value");
+    expect(resolved).toHaveLastResolvedWith("value");
+    expect(resolved).toHaveNthResolvedWith(1, "value");
+    await expect(Promise.resolve(wrapped)).resolves.toHaveBeenCalledWith("hello");
+  });
+
+  test("is a mock function, also around another Proxy and when it is made before the calls", () => {
+    const fn = makeMock();
+    const wrapped = new Proxy(new Proxy(fn, {}), {});
+    expect(vi.isMockFunction(wrapped)).toBe(true);
+    fn(1);
+    wrapped(2);
+    expect(wrapped).toHaveBeenCalledTimes(2);
+    expect(wrapped).toHaveBeenNthCalledWith(2, 2);
+    expect(wrapped.mock).toBe(fn.mock);
+    expect(wrapped.mock.calls).toEqual([[1], [2]]);
+    expect(wrapped.mock.lastCall).toEqual([2]);
+  });
+
+  test("runs the mock methods on the mock", async () => {
+    const fn = makeMock(() => "original");
+    const wrapped = new Proxy(fn, {});
+
+    expect(wrapped.getMockName()).toBe(fn.getMockName());
+    expect(wrapped.mockName("named")).toBe(fn);
+    expect(fn.getMockName()).toBe("named");
+    expect(wrapped.getMockImplementation()).toBe(fn.getMockImplementation());
+
+    expect(wrapped.mockReturnValue(1)).toBe(fn);
+    expect(wrapped.mockReturnValueOnce(2)).toBe(fn);
+    expect([fn(), wrapped()]).toEqual([2, 1]);
+
+    const implementation = () => 3;
+    expect(wrapped.mockImplementation(implementation)).toBe(fn);
+    expect(wrapped.mockImplementationOnce(() => 4)).toBe(fn);
+    expect([fn(), wrapped()]).toEqual([4, 3]);
+    expect(wrapped.getMockImplementation()).toBe(implementation);
+
+    expect(wrapped.mockResolvedValue(5)).toBe(fn);
+    expect(wrapped.mockResolvedValueOnce(6)).toBe(fn);
+    expect([await fn(), await wrapped()]).toEqual([6, 5]);
+
+    expect(wrapped.mockRejectedValue(7)).toBe(fn);
+    expect(wrapped.mockRejectedValueOnce(8)).toBe(fn);
+    expect([await expectRejects(fn()), await expectRejects(wrapped())]).toEqual([8, 7]);
+
+    expect(wrapped.mockReturnThis()).toBe(fn);
+    const receiver = { fn };
+    expect(receiver.fn()).toBe(receiver);
+
+    let during;
+    wrapped.withImplementation(
+      () => 9,
+      () => {
+        during = fn();
+      },
+    );
+    expect(during).toBe(9);
+    expect(receiver.fn()).toBe(receiver);
+
+    expect(fn.mock.calls.length).toBe(11);
+    expect(wrapped.mockClear()).toBe(fn);
+    expect(fn.mock.calls).toEqual([]);
+    expect(receiver.fn()).toBe(receiver);
+    expect(wrapped.mockReset()).toBe(fn);
+    expect(fn.mock.calls).toEqual([]);
+    expect(wrapped.getMockImplementation()).toBe(fn.getMockImplementation());
+  });
+
+  test("is restored by mockRestore() and by `using`", () => {
+    const method = () => "original";
+    const object = { method };
+    const spyOn = makeMock === vi.fn ? vi.spyOn : jest.spyOn;
+    {
+      using wrapped = new Proxy(spyOn(object, "method").mockReturnValue("mocked"), {});
+      expect(object.method()).toBe("mocked");
+      expect(wrapped).toHaveBeenCalledTimes(1);
+    }
+    expect(object.method).toBe(method);
+
+    const wrapped = new Proxy(spyOn(object, "method"), {});
+    expect(object.method).not.toBe(method);
+    wrapped.mockRestore();
+    expect(object.method).toBe(method);
+  });
+
+  test("is what spyOn() finds and returns", () => {
+    const fn = makeMock();
+    const wrapped = new Proxy(fn, {});
+    const object = {
+      method: wrapped,
+      get fromGetter() {
+        return wrapped;
+      },
+    };
+    object.method("before");
+    const spyOn = makeMock === vi.fn ? vi.spyOn : jest.spyOn;
+    expect(spyOn(object, "method")).toBe(wrapped);
+    expect(spyOn(object, "fromGetter")).toBe(wrapped);
+    expect(object.method).toBe(wrapped);
+    object.method("after");
+    expect(fn.mock.calls).toEqual([["before"], ["after"]]);
+    if (makeMock === vi.fn) expect(vi.fn(wrapped)).toBe(wrapped);
+  });
+
+  test("is printed like the mock", () => {
+    const fn = makeMock(() => 1).mockName("named");
+    fn("hello");
+    const wrapped = new Proxy(fn, {});
+    // A snapshot asks the mock for its name and its calls.
+    expect({ wrapped }).toMatchInlineSnapshot(`
+      {
+        "wrapped": [MockFunction named] {
+          "calls": [
+            [
+              "hello",
+            ],
+          ],
+          "results": [
+            {
+              "type": "return",
+              "value": 1,
+            },
+          ],
+        },
+      }
+    `);
+  });
+
+  test("with a `get` trap that reads the target", () => {
+    const fn = makeMock(() => 1);
+    for (const get of [(target, key, receiver) => Reflect.get(target, key, receiver), (target, key) => target[key]]) {
+      const wrapped = new Proxy(fn, { get });
+      fn.mockClear();
+      wrapped("hello");
+      expect(vi.isMockFunction(wrapped)).toBe(true);
+      expect(wrapped).toHaveBeenCalledWith("hello");
+      expect(wrapped).toHaveReturnedWith(1);
+      expect(wrapped.mock.calls).toEqual([["hello"]]);
+      expect(wrapped.getMockName()).toBe(fn.getMockName());
+    }
+  });
+
+  test("throws what its `get` trap throws", () => {
+    const error = new Error("from the trap");
+    const throws = new Proxy(makeMock(), {
+      get() {
+        throw error;
+      },
+    });
+    const spyOn = makeMock === vi.fn ? vi.spyOn : jest.spyOn;
+    expect(() => vi.isMockFunction(throws)).toThrow(error);
+    expect(() => expect(throws).toHaveBeenCalled()).toThrow(error);
+    expect(() => spyOn({ method: throws }, "method")).toThrow(error);
+    if (makeMock === vi.fn) expect(() => vi.fn(throws)).toThrow(error);
+  });
+
+  if (isBun) {
+    test("is a receiver for every member of the prototype of a mock", () => {
+      const implementation = () => 1;
+      const fn = makeMock(implementation);
+      const wrapped = new Proxy(fn, {});
+      const prototype = Object.getPrototypeOf(fn);
+      const keys = Reflect.ownKeys(prototype);
+      expect(keys).toContain("mockThrowOnce");
+      for (const key of keys) {
+        const { value } = Object.getOwnPropertyDescriptor(prototype, key);
+        let error;
+        try {
+          if (typeof value === "function") value.call(wrapped, implementation, () => {});
+          else Reflect.get(prototype, key, wrapped);
+        } catch (e) {
+          // Some of them refuse these arguments. None refuses the receiver.
+          error = e;
+        }
+        expect({ key, code: error?.code }).toEqual({ key, code: undefined });
+      }
+      expect(new Proxy(makeMock(implementation), {})._protoImpl).toBe(implementation);
+      expect(new Proxy(makeMock(), {})._protoImpl).toBeUndefined();
+      const getter = Object.getOwnPropertyDescriptor(prototype, "mock").get;
+      expect(getter.call(wrapped)).toBe(fn.mock);
+      expect(() => getter.call(1)).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
+    });
+
+    // Jest and Vitest read each member through the trap. Here the methods and the matchers are native,
+    // and they take the Proxy for its target only while its `mock` is the target's.
+    test("is not the mock when a `get` trap gives another `mock`", () => {
+      const fn = makeMock();
+      const other = makeMock();
+      const apply = (_, thisValue, args) => Reflect.apply(other, thisValue, args);
+      for (const get of [
+        (_, key) => Reflect.get(other, key),
+        (target, key, receiver) => (key === "mock" ? undefined : Reflect.get(target, key, receiver)),
+      ]) {
+        const wrapped = new Proxy(fn, { get, apply });
+        wrapped("hello");
+        expect(vi.isMockFunction(wrapped)).toBe(false);
+        expect(() => expect(wrapped).toHaveBeenCalledTimes(0)).toThrow("mock function");
+        expect(() => expect(wrapped).not.toHaveBeenCalled()).toThrow("mock function");
+        expect(() => expect(wrapped).toHaveReturnedTimes(0)).toThrow("mock function");
+        expect(() => expect(wrapped).toHaveResolvedTimes(0)).toThrow("mock function");
+        expect(() => expect(other).toHaveBeenCalledAfter(wrapped)).toThrow("mock function");
+        expect(() => wrapped.mockClear()).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
+      }
+      expect(other).toHaveBeenCalledTimes(2);
+      expect(fn).not.toHaveBeenCalled();
+
+      const error = new Error("from the trap");
+      const throws = new Proxy(fn, {
+        get() {
+          throw error;
+        },
+      });
+      expect(() => fn.mockClear.call(throws)).toThrow(error);
+    });
+
+    test("is not a mock function once it is revoked", () => {
+      const fn = makeMock();
+      fn();
+      const { proxy, revoke } = Proxy.revocable(fn, {});
+      expect(vi.isMockFunction(proxy)).toBe(true);
+      expect(proxy).toHaveBeenCalledTimes(1);
+      revoke();
+      expect(vi.isMockFunction(proxy)).toBe(false);
+      expect(() => expect(proxy).toHaveBeenCalledTimes(1)).toThrow("mock function");
+      expect(() => expect(proxy).toHaveReturnedTimes(1)).toThrow("mock function");
+      expect(() => expect(fn).toHaveBeenCalledBefore(proxy)).toThrow("mock function");
+      expect(() => fn.mockClear.call(proxy)).toThrow(expect.objectContaining({ code: "ERR_INVALID_THIS" }));
+      expect(fn).toHaveBeenCalledTimes(1);
+    });
+  }
+});
+
+if (isBun) {
+  test("a mock() behind a Proxy becomes a Jest mock in jest.spyOn(), as a mock() does", () => {
+    const found = mock();
+    const behind = mock();
+    jest.spyOn({ method: found }, "method");
+    jest.spyOn({ method: new Proxy(behind, {}) }, "method");
+    expect(found.getMockName()).toBe("jest.fn()");
+    expect(behind.getMockName()).toBe("jest.fn()");
+  });
+
+  test("a Proxy around another function is not a mock function", () => {
+    const fn = jest.fn();
+    const wrapped = new Proxy(() => {}, {});
+    const invalidThis = expect.objectContaining({ code: "ERR_INVALID_THIS" });
+    expect(vi.isMockFunction(wrapped)).toBe(false);
+    expect(() => expect(wrapped).toHaveBeenCalled()).toThrow("mock function");
+    expect(() => expect(wrapped).toHaveReturned()).toThrow("mock function");
+    expect(() => expect(wrapped).toHaveResolved()).toThrow("mock function");
+    expect(() => expect(fn).toHaveBeenCalledBefore(wrapped)).toThrow("mock function");
+    expect(() => fn.mockClear.call(wrapped)).toThrow(invalidThis);
+    expect(() => Reflect.get(fn, "mock", wrapped)).toThrow(invalidThis);
+    expect(() => Object.create(fn).mock).toThrow(invalidThis);
+    expect(() => Object.create(fn)._protoImpl).toThrow(invalidThis);
+  });
+}
+
 describe("spyOn", () => {
   test("works on functions", () => {
     var obj = {

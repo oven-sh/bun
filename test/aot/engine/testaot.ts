@@ -8,13 +8,13 @@
 //   testaot run <file or folder>.. --show-output      IR tests: a .ir file says what is run on it and what must be printed
 //   testaot native <part of a name>                   tests written in C++
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isCI, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isCI, isDebug, isWindows, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { declare } from "../harness/capabilities";
-import { slot, slots } from "../harness/commands";
+import { slot, slots, withEverySlot } from "../harness/commands";
 import { unsupported } from "../harness/compiler";
-import { afterAll, test } from "../harness/default-timeout";
+import { afterAll, givenToThisFile, test } from "../harness/default-timeout";
 import { sharedSlot } from "../harness/shared-slots";
 import { findTool } from "../shell/find-tools";
 
@@ -104,7 +104,14 @@ export const whyNoShell =
   (existsSync(join(dirname(testaot!), "jsc" + suffix)) ? undefined : `there is no jsc next to ${testaot}`);
 export const whyNoNativeTests = whyNoEngineTests ?? whyNoShell;
 
-export async function runTool(cmd: string[], cwd?: string, env: Record<string, string | undefined> = {}) {
+/** `limit`: the milliseconds after which the command is ended. bun:test ends what a case started when the time of the case is up, but not where cases run beside one another. */
+export async function runTool(
+  cmd: string[],
+  cwd?: string,
+  env: Record<string, string | undefined> = {},
+  limit?: number,
+) {
+  const start = performance.now();
   await using child = Bun.spawn({
     cmd,
     cwd,
@@ -112,14 +119,20 @@ export async function runTool(cmd: string[], cwd?: string, env: Record<string, s
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    ...(limit !== undefined && { timeout: limit, killSignal: "SIGKILL" }),
   });
   const [stdout, written, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   const everyLine = stdout.split(/\r?\n/);
   // A command that rejects its arguments prints that as its first line, does nothing else, and exits with 0.
   if (exitCode === 0 && /^(error: )?(bad|missing) argument\b/.test(everyLine[0]))
     throw new Error(`${cmd.join(" ")}: ${everyLine[0]}`);
-  const stderr =
-    child.signalCode && !written.trim() ? await describeSilentCrash(cmd, cwd, { ...toolEnv, ...env }) : written;
+  // Under the debugger it would run as long again.
+  const endedAtItsLimit = limit !== undefined && child.signalCode === "SIGKILL" && performance.now() - start >= limit;
+  const stderr = endedAtItsLimit
+    ? `ended at its limit of ${Math.round(limit / 1000)} seconds\n${written}`.trimEnd()
+    : child.signalCode && !written.trim()
+      ? await describeSilentCrash(cmd, cwd, { ...toolEnv, ...env })
+      : written;
   return { lines: everyLine.filter(line => line !== ""), everyLine, stderr, exitCode };
 }
 // These run tests. Some of their child processes crash on purpose, and the tests check the signal.
@@ -152,9 +165,17 @@ async function printOutputOfFailedTests(lines: string[], cwd?: string) {
 // Each is what a FAIL line has between "FAIL " and ": ", with forward slashes, under a TODO that says what it waits for.
 const failsToday: string[] = [];
 
-/** How many were run: those that passed, and those that fail under a `# TODO:`. ./what-a-todo-of-an-ir-test-stands-for.test.ts shows what such a line stands for. */
-export async function expectEveryTestPasses(args: string[], cwd?: string, env?: Record<string, string>) {
-  const { lines, stderr, exitCode } = await runTool([testaot!, ...args], cwd, env);
+/**
+ * How many were run: those that passed, those that fail under a `# TODO:`, and those that `failsToday` lets fail.
+ * ./what-a-todo-of-an-ir-test-stands-for.test.ts shows what such a line stands for. `limit`: as for `runTool`.
+ */
+export async function expectEveryTestPasses(
+  args: string[],
+  cwd?: string,
+  env?: Record<string, string>,
+  limit?: number,
+) {
+  const { lines, stderr, exitCode } = await runTool([testaot!, ...args], cwd, env, limit);
   await printOutputOfFailedTests(lines, cwd);
   const failed = lines.filter(
     line =>
@@ -181,7 +202,7 @@ export async function expectEveryTestPasses(args: string[], cwd?: string, env?: 
     .filter(line => !(asksForCheck && line.startsWith("NOT RUN, not as users build here: the command line asks for a check: ")));
   expect(notRun).toEqual([]);
   const [, passed, todo] = /^(\d+) passed, \d+ failed, (\d+) todo$/.exec(lines.at(-1)!)!;
-  return Number(passed) + Number(todo);
+  return Number(passed) + Number(todo) + listed;
 }
 
 export const skipOrFail = (why: string) =>
@@ -207,33 +228,61 @@ function inCommandLines(paths: string[]) {
   return lists.filter(list => list.length);
 }
 
-// Each takes as long as two hundred others, and `testaot run` ends a process of sixteen that has printed nothing for 300 seconds. The n-th has ir-alone-n.test.ts.
+// `testaot run` gives sixteen files to a process, which runs them one after another, and ends a process that has printed nothing for 300 seconds.
+// Each of these takes 3 to 8 minutes in a debug build, and 15 to 35 seconds with a sanitizer, where sixteen others take 10. So each has a
+// `testaot run` to itself, beside the others of its part: the fifteen do not wait for it, and a run of one file has no such limit.
 const alone = [
+  "answers/anchored-pattern-of-run-time-begins-with-its-attempt-in-a-text-of-middling-length.ir",
+  "answers/structure-of-a-learned-name-lives-through-an-allocation.ir",
   "link/regexp-texts/a-chain-of-prototypes-is-paid-for-by-its-length.ir",
   "link/regexp-texts/a-name-that-a-long-chain-lacks-is-paid-for.ir",
+  "link/regexp-texts/a-written-list-pays-for-its-places.ir",
+  "link/regexp-texts/built-in-that-works-long-uses-up-the-allowance.ir",
 ];
-
-export function irTestAlone(nth: number) {
-  if (whyNoEngineTests) return void skipOrFail(whyNoEngineTests);
-  test(alone[nth - 1]!, async () => void (await expectEveryTestPasses(["run", alone[nth - 1]!], engineTests)), 600_000);
-}
 
 /** Every `parts`-th IR test of each folder, from the `part`-th on. A new test needs no list: it is in one of the parts. */
 export function irTests(part: number, parts: number) {
   if (whyNoEngineTests) return void skipOrFail(whyNoEngineTests);
-  expect(alone.filter((_, at) => !existsSync(join(import.meta.dir, `ir-alone-${at + 1}.test.ts`)))).toEqual([]);
-  for (const [folder, whose] of [
+  const isOfPart = (_: string, index: number) => index % parts === part - 1;
+  const mineAlone = alone.filter(isOfPart);
+  // What `test` makes of 600_000. The cases of a part run beside one another, so each `testaot run` is ended at the limit of its case here.
+  const limit = Math.max(600_000, givenToThisFile);
+  // Where the tests of `alone` take long, each has a processor to itself. `--jobs=1` is another command: it starts a process for every file.
+  const forTheRest = slots - mineAlone.length;
+  const jobs = (isASAN || isDebug) && mineAlone.length && forTheRest > 1 ? [`--jobs=${forTheRest}`] : [];
+  const folders = [
     [engineTests!, "the engine"],
     [engineTestsOfBun, "Bun"],
-  ] as const) {
+  ] as const;
+  for (const [before, [folder, whose]] of folders.entries()) {
+    const isAlone = (path: string) => folder === engineTests && alone.includes(path.replaceAll("\\", "/"));
     const mine = readdirSync(folder, { recursive: true, encoding: "utf8" })
-      .filter(path => path.endsWith(".ir") && !alone.includes(path.replaceAll("\\", "/")))
+      .filter(path => path.endsWith(".ir") && !isAlone(path))
       .sort()
-      .filter((_, index) => index % parts === part - 1);
-    test(`${mine.length} IR tests of ${whose}`, async () => {
-      for (const paths of inCommandLines(mine)) await expectEveryTestPasses(["run", ...paths], folder);
-    }, 600_000);
+      .filter(isOfPart);
+    // A run of many files keeps its processors busy. So the two of a part take turns, and the limit of the second holds the first too.
+    test.concurrent(
+      `${mine.length} IR tests of ${whose}`,
+      () =>
+        withEverySlot(0, async () => {
+          const end = performance.now() + limit;
+          let ran = 0;
+          for (const paths of inCommandLines(mine)) {
+            const left = Math.max(1, Math.round(end - performance.now()));
+            ran += await expectEveryTestPasses(["run", ...jobs, ...paths], folder, undefined, left);
+          }
+          // A file that `testaot run` did not count was not run.
+          expect(ran).toBe(mine.length);
+        }),
+      limit * (before + 1),
+    );
   }
+  for (const path of mineAlone)
+    test.concurrent(
+      path,
+      async () => expect(await expectEveryTestPasses(["run", path], engineTests, undefined, limit)).toBe(1),
+      limit,
+    );
 }
 
 // `testaot native` runs one test at a time, and one test takes a hundred times as long as another. So a file has many small shares, and

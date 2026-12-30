@@ -1635,7 +1635,13 @@ export class Inference {
             ? this.fail("changing a prototype at run time", arm)
             : this.#refuse(arm, "storePrototype");
         else if (isInherited && (d?.set || (d && !d.writable && this.snapshot.mixed)) && this.#mayHide(c, key!))
-          this.call(arm, this.typeOf(this.snapshot.prelude("hidingSetter")(d, key, !!isQuiet(i))), type, [value], c);
+          this.call(
+            arm,
+            this.typeOf(this.snapshot.prelude("hidingSetter")(d, this.snapshot.keyInRealm(key), !!isQuiet(i))),
+            type,
+            [value],
+            c,
+          );
         else if (d?.set && !i.x) this.call(arm, this.typeOf(d.set), type, [value], c);
         else if (d && !d.writable && !i.x && this.snapshot.mixed && !c.fields.get(key!)?.defined && !c.unsure.has(key!))
           this.#refuse(arm);
@@ -2111,7 +2117,7 @@ export class Inference {
             const key = i.op === "get" && i.args[1].op === "const" && i.args[1].x;
             const helper =
               typeof key === "string" || typeof key === "symbol"
-                ? this.snapshot.prelude("getThrough")(key)
+                ? this.snapshot.prelude("getThrough")(this.snapshot.keyInRealm(key))
                 : this.snapshot.prelude("THROUGH")[i.op === "copy" && i.x ? "spread" : isQuiet(i) ? "assign" : i.op];
             const callee = [helper, undefined].map(x => new Instr("const", [], x, b, i.site, i.node));
             for (const v of callee) v.type = this.typeOf(v.x);

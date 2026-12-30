@@ -1893,6 +1893,10 @@ export class Snapshot {
   inRealm(text: string) {
     return this.#prefix === HIDDEN ? text : text.replace(SLOT_PREFIXES, this.#prefix);
   }
+  /** For a key that a function of the prelude is going to capture. */
+  keyInRealm<T>(key: T) {
+    return typeof key === "string" && isHidden(key) ? this.#prefix + key.slice(HIDDEN.length) : key;
+  }
   #withoutHash<T>(x: T) {
     return typeof x === "string" && x.startsWith(this.#prefix) ? HIDDEN + x.slice(this.#prefix.length) : x;
   }

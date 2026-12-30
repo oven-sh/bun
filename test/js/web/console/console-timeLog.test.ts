@@ -75,6 +75,27 @@ it.concurrent("count, timeLog and timeEnd do not wait for a Worker that is forma
   expect(proc.signalCode).toBeNull();
 });
 
+it.concurrent("console.error() without arguments does not wait for a Worker's console.log()", async () => {
+  using dir = tempDir("console-empty-worker", {
+    "index.js": `
+      if (Bun.isMainThread) {
+        new Worker(import.meta.url).onmessage = ({ data }) => {
+          console.error();
+          console.warn();
+          Atomics.store(data, 0, 1);
+          Atomics.notify(data, 0);
+        };
+      } else {
+        const isDone = new Int32Array(new SharedArrayBuffer(4));
+        console.log({ [Bun.inspect.custom]: () => (postMessage(isDone), Atomics.wait(isDone, 0, 0), "done") });
+      }`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "\n\ndone\n", stderr: "", exitCode: 0 });
+  expect(proc.signalCode).toBeNull();
+});
+
 it.concurrent("nothing that is written while timeLog formats its arguments gets into its line", async () => {
   const script = `
     console.time("timed");

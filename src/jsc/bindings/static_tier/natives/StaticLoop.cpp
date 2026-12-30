@@ -1069,8 +1069,12 @@ struct Pool {
         if (!isFarAhead() || bytesAhead <= memoryLeft / 2)
             return false;
         size_t jobs = running.size() + waiting.size() + (overflow ? overflow->calls.size() : 0);
+        size_t each = recentBytes / recentJobs, rest = jobs * each;
+        // Later calls may have much smaller results, so this does not look far. But a server needs the room for its clients.
+        if (!waiting.empty() && waiting.front().isPaced)
+            rest = std::min(rest, std::max(mostMemory / 8, 2 * threads * std::max<size_t>(each, lastRead.size)));
         // The heap also needs room for some copies.
-        size_t each = recentBytes / recentJobs, rest = jobs * each + std::min<size_t>(12 * each, 24 << 20);
+        rest += std::min<size_t>(12 * each, 24 << 20);
         size_t own = wereTooMany || bytesAhead + rest > mostMemory ? 0 : Memory::ownBytes();
         return wereTooMany = !own || own + rest > mostMemory;
     }

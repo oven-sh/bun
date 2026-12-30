@@ -247,6 +247,11 @@ describe.skipIf(!canHold || isASAN || !!process.env.BUN_STATIC_TARGET)("the read
     expect(await runInGroup([hold, "0"], [await server(), "soft", "1500", "200000", "50"])).toEqual(printed("1500"));
   });
 
+  test("nor if many small calls follow them", async () => {
+    const output = await build("slow-alone.mjs", "--without inference");
+    expect(await runInGroup([], [output, "soft", "1250", "200000", "50", "3000"])).toEqual(printed("1250"));
+  });
+
   test.each(["parts", "inference"])("wait if the files would not fit, without %s and a server", async without => {
     const output = await build("slow-alone.mjs", "--without " + without);
     // Without a filter, the first reads take no thread.

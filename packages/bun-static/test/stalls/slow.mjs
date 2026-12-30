@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 
 function spin(time) {
   for (const start = performance.now(); performance.now() < start + time;);
@@ -42,6 +42,7 @@ function take(text) {
 export async function readAll() {
   const reads = [];
   for (let n = 0; n < count; n++) reads.push(readFile("all/file", "utf8").then(take, () => {}));
+  for (let n = +(process.argv[6] ?? 0); n; n--) stat(".");
   await Promise.all(reads);
   (closeSync(fd), console.log(whole));
   if (name === "memory")

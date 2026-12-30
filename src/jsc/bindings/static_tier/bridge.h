@@ -1705,7 +1705,7 @@ INLINE B only_constructs(const JSC::ArgList& values) {
   for (u64 n = 2; n < values.size(); n++) if (JSObject* o = values.at(n).getObject(); o && (handler_of(o) || is_near_limit())) return false;
   return true;
 }
-static JSValue perform(Bridge::Constant& operation, B is_question) {
+static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedArgumentBuffer& values) {
   Word word = operation.word;
   P last = BRIDGE.outgoing.last().pointer;
   auto* realm = BRIDGE.realm;
@@ -1713,7 +1713,6 @@ static JSValue perform(Bridge::Constant& operation, B is_question) {
   std::optional<JSC::DeferTerminationForAWhile> whole;
   if (P name = BRIDGE.outgoing[BRIDGE.start].pointer; BRIDGE.has_realms && std::string_view((char*)DATA(name), LEN(name)).ends_with("Timer")) whole.emplace(realm->vm());
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
-  JSC::MarkedArgumentBuffer values;
   take_message(values);
   RETURN_IF_EXCEPTION(scope, {});
   JSObject* o = BRIDGE.is_tracing ? nullptr : values.at(1).getObject();
@@ -1744,6 +1743,7 @@ static JSValue perform(Bridge::Constant& operation, B is_question) {
   return is_question || BRIDGE.is_tracing ? call_part(is_question ? PART(Answer) : PART(Serve), values) : call_operation(operation, values);
 }
 #include "changes.h"
+#include "owed_error.h"
 // A request runs below the call of `request` that the engine waits in, and a reply ends that call. Returns the stack to go on with.
 static void* serve(void) {
   void* waiting = engineStack;
@@ -1754,7 +1754,12 @@ static void* serve(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   B is_question = BRIDGE.is_answering = BRIDGE.flags & IS_QUESTION;
   u64 lent = BRIDGE.lent, loans = BRIDGE.loans.size();
-  JSValue result = perform(operation, is_question);
+  JSValue result;
+  {
+    JSC::MarkedArgumentBuffer values;
+    result = perform(operation, is_question, values);
+    if (UNLIKELY(lean.is_on) && is_error_owed()) settle_owed_error(word, values, !is_question && !scope.exception());
+  }
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();
   // A script of node:vm has timed out. The static frames above it cannot be skipped, so each request throws until they have returned.
@@ -1836,6 +1841,7 @@ BINDING(connect) {
   BRIDGE.hosts.connect(realm), BRIDGE.held.connect(vm), BRIDGE.members.grow(512);
   Bun__StaticTier__joinTinyChunks();
   new EarlyFrames(vm);
+  if (UNLIKELY(lean.is_on)) watch_last_reserve();
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
   Natives::Loop::followEngine();

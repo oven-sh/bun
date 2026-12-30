@@ -88,5 +88,7 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("and again, beside many cells that stay", "textsBesideCells", Array(6).fill(["RangeError", true]), 700);
     for (const kind of ["list", "map", "weak"])
       check(`and beside too many to mark, ${kind}`, `textsBesideWide ${kind}`, ["RangeError", "RangeError", 1], 500);
+    // Under the other limit, malloc runs out at the same time.
+    if (limit === "-v") check("and once no small cell fits", "tooManyCells", Array(4).fill(["RangeError", true]), 300);
   });
 });

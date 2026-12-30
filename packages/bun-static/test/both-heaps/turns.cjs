@@ -35,6 +35,9 @@ function side() {
         else wide.set(kind === "map" ? n : (kept.chain = { chain: kept.chain }), { n });
       }
     },
+    keepCells: function () {
+      for (let n = 0; n < 500; n++) kept[0] = { n, chain: kept[0] };
+    },
     catchAndDrop(size) {
       try {
         for (;;) kept.push(new Uint8Array(size));
@@ -196,6 +199,26 @@ const cases = {
       }
     }
     return [...results, engine.measure("a")];
+  },
+  tooManyCells() {
+    "use strict";
+    const results = [];
+    Object.defineProperty(engine, "cells", { get: engine.keepCells, set: engine.keepCells });
+    for (const how of ["call", "new", "load", "store"]) {
+      try {
+        for (;;)
+          if (how === "call") engine.keepCells();
+          else if (how === "new") new engine.keepCells();
+          else if (how === "load") engine.cells;
+          else engine.cells = 0;
+      } catch (error) {
+        // That one is told early, and has room to handle it.
+        if (how === "new") for (let n = 0; n < 40; n++) engine.keepCells();
+        engine.drop();
+        results.push(error.name, program.work() === engine.work());
+      }
+    }
+    return results;
   },
   sliceFitsOnce: () => [engine.read(program.text(600).slice(1))],
   textFitsTwice: () => [program.read(engine.text(400))],

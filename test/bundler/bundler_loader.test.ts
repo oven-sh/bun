@@ -658,6 +658,137 @@ describe("bundler", async () => {
     run: { stdout: "[true,true,true]" },
   });
 
+  // A module cannot declare `await`, and strict code cannot declare `eval` or `arguments`.
+  // The export keeps the name of the key, and its variable gets another one.
+  for (const [extension, contents] of Object.entries({
+    json: `{"await": 1, "eval": 2, "arguments": 3}`,
+    jsonc: `{"await": 1, /* comment */ "eval": 2, "arguments": 3}`,
+    json5: `{await: 1, eval: 2, arguments: 3}`,
+    toml: `await = 1\neval = 2\narguments = 3\n`,
+    yaml: `await: 1\neval: 2\narguments: 3\n`,
+  })) {
+    itBundled(`bun/loader-${extension}-key-that-a-module-cannot-declare`, {
+      target: "bun",
+      files: {
+        "/entry.js": /* js */ `
+          import * as ns from "./data.${extension}";
+          import data, { await as a, eval as e, arguments as g } from "./data.${extension}";
+          console.write(JSON.stringify([a, e, g, ns.await, ns.eval, ns.arguments, data, Object.keys(ns).sort()]));
+        `,
+        [`/data.${extension}`]: contents,
+      },
+      run: {
+        stdout: `[1,2,3,1,2,3,{"await":1,"eval":2,"arguments":3},["arguments","await","default","eval"]]`,
+      },
+    });
+  }
+
+  itBundled("bun/loader-xml-root-that-a-module-cannot-declare", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { await as a } from "./await.xml";
+        import { eval as e } from "./eval.xml";
+        import { arguments as g } from "./arguments.xml";
+        console.write(JSON.stringify([a, e, g]));
+      `,
+      "/await.xml": `<await>1</await>`,
+      "/eval.xml": `<eval>2</eval>`,
+      "/arguments.xml": `<arguments>3</arguments>`,
+    },
+    run: { stdout: `["1","2","3"]` },
+  });
+
+  itBundled("bun/loader-object-export-that-a-module-cannot-declare", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { await as a, eval as e, arguments as g } from "./data.object";
+        console.write(JSON.stringify([a, e, g]));
+      `,
+      "/data.object": "",
+    },
+    plugins(build) {
+      build.onLoad({ filter: /\.object$/ }, () => ({
+        loader: "object",
+        exports: { await: 1, eval: 2, arguments: 3 },
+      }));
+    },
+    run: { stdout: "[1,2,3]" },
+  });
+
+  // The output is a script here. The directive of the entry point makes it strict.
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`bun/loader-json-key-that-strict-code-cannot-declare-${format}`, {
+      format,
+      files: {
+        "/entry.js": /* js */ `
+          "use strict";
+          import { await as a, eval as e, arguments as g } from "./data.json";
+          (async () => a)().then(value => console.log(JSON.stringify([value, e, g])));
+        `,
+        "/data.json": `{"await": 1, "eval": 2, "arguments": 3}`,
+      },
+      run: { runtime: "node", stdout: "[1,2,3]" },
+    });
+  }
+
+  // In sloppy code these variables parse. But a function reads its own `arguments`,
+  // and in an async function `await[0]` waits for `[0]`.
+  itBundled("bun/loader-json-key-that-means-something-else-in-a-function", {
+    format: "cjs",
+    files: {
+      "/entry.js": /* js */ `
+        import { await as a, eval as e, arguments as g } from "./data.json";
+        function read() {
+          return [e, g];
+        }
+        async function later() {
+          return a[0];
+        }
+        later().then(value => console.log(JSON.stringify([value, ...read()])));
+      `,
+      "/data.json": `{"await": [10], "eval": 2, "arguments": 3}`,
+    },
+    run: { runtime: "node", stdout: "[10,2,3]" },
+  });
+
+  // The names cross chunks: one file is in a shared chunk, the other is a chunk of its own.
+  itBundled("bun/loader-json-key-that-a-module-cannot-declare-splitting", {
+    target: "bun",
+    files: {
+      "/a.js": /* js */ `
+        import { await as a, eval as e, arguments as g } from "./shared.json";
+        const lazy = await import("./lazy.json");
+        console.log(JSON.stringify([a, e, g, lazy.await, lazy.eval, lazy.arguments, lazy.default]));
+        await import("./b.js");
+      `,
+      "/b.js": /* js */ `
+        import { await as a, eval as e, arguments as g } from "./shared.json";
+        console.log(JSON.stringify([a, e, g]));
+      `,
+      "/shared.json": `{"await": 1, "eval": 2, "arguments": 3}`,
+      "/lazy.json": `{"await": 4, "eval": 5, "arguments": 6}`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/a.js", stdout: `[1,2,3,4,5,6,{"await":4,"eval":5,"arguments":6}]\n[1,2,3]` },
+  });
+
+  itBundled("bun/loader-json-key-next-to-a-variable-with-the-name-of-its-variable", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { await as a, eval as e, arguments as g } from "./data.json";
+        const await2 = "a", _eval = "e", _arguments = "g";
+        console.write(JSON.stringify([a, e, g, await2, _eval, _arguments]));
+      `,
+      "/data.json": `{"await": 1, "eval": 2, "arguments": 3}`,
+    },
+    run: { stdout: `[1,2,3,"a","e","g"]` },
+  });
+
   itBundled("bun/wasm-is-copied-to-outdir", {
     target: "bun",
     outdir: "/out",

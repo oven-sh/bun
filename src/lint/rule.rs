@@ -191,6 +191,15 @@ plugins! {
     Markdown: ["markdown"], Languages("@eslint/markdown", "8.0.3"), Whole;
 }
 
+/// [`Plugin::replaces_package`]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Replacement {
+    BuiltIn,
+    /// The prefix is this plugin's usual one, but the config has a different package there. Its own rules run.
+    OtherPackage(Plugin),
+    NotBuiltIn,
+}
+
 impl Plugin {
     /// The part before the `/` in the name that a rule is reported under. Empty for ESLint's own rules.
     pub const fn prefix(self) -> &'static str {
@@ -249,27 +258,35 @@ impl Plugin {
             .map(Plugin::in_oxlint)
     }
 
-    /// True if the built-in rules replace the package's for the plugin that an ESLint config registers as `prefix`.
+    /// Whether the built-in rules replace the package's for the plugin that an ESLint config registers as `prefix`.
     /// That requires the plugin's usual prefix and the matching package. `package` is the name the plugin reports for
     /// itself, if any.
-    pub(crate) fn replaces_package(prefix: &[u8], package: Option<&[u8]>) -> bool {
-        Plugin::ALL.iter().any(|it| match it.names().under_eslint {
-            UnderEslint::Replaces(usual, _) => {
-                it.prefix().as_bytes() == prefix
-                    && (usual.zip(package))
-                        .is_none_or(|(usual, package)| usual.as_bytes() == package)
-            }
+    pub(crate) fn replaces_package(prefix: &[u8], package: Option<&[u8]>) -> Replacement {
+        let mut all = Plugin::ALL.iter().copied();
+        let Some(plugin) = all.find(|it| it.prefix().as_bytes() == prefix) else {
+            return Replacement::NotBuiltIn;
+        };
+        match plugin.names().under_eslint {
+            UnderEslint::Replaces(usual, _) => match usual.zip(package) {
+                Some((usual, package)) if usual.as_bytes() != package => {
+                    Replacement::OtherPackage(plugin)
+                }
+                _ => Replacement::BuiltIn,
+            },
             // The prefix alone isn't enough: `json` is also the prefix that ESLint derives from eslint-plugin-json.
-            UnderEslint::Languages(usual, _) => {
-                it.prefix().as_bytes() == prefix && package == Some(usual.as_bytes())
+            UnderEslint::Languages(usual, _) if package == Some(usual.as_bytes()) => {
+                Replacement::BuiltIn
             }
-            UnderEslint::Always | UnderEslint::Here | UnderEslint::Package => false,
-        })
+            UnderEslint::Languages(..)
+            | UnderEslint::Always
+            | UnderEslint::Here
+            | UnderEslint::Package => Replacement::NotBuiltIn,
+        }
     }
 
     /// True if, with an ESLint config, the built-in rules run for the plugin usually called `prefix`.
     pub fn is_native_under_eslint(prefix: &[u8]) -> bool {
-        Plugin::replaces_package(prefix, None)
+        Plugin::replaces_package(prefix, None) == Replacement::BuiltIn
     }
 
     /// The package version that the built-in rules match, if they replace a package.

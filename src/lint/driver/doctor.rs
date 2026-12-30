@@ -330,6 +330,58 @@ fn package_of_prefix(location: &Json, loaded: &[Vec<u8>]) -> Option<Vec<u8>> {
     named.next().cloned()
 }
 
+/// Notes that say why a plugin with a built-in plugin's prefix runs in JavaScript: it's another package. `rules` are
+/// the JavaScript rules that are on. `sources` has the plugins with what the report calls each.
+fn other_package_notes(
+    rules: &[Arc<js_plugin::Rule>],
+    sources: &[(&Arc<js_plugin::Plugin>, Vec<u8>)],
+    all_loaded: &[&Arc<Loaded>],
+) -> Vec<Vec<u8>> {
+    let mut notes: Vec<Vec<u8>> = Vec::new();
+    for (plugin, source) in sources {
+        let has_rule_on =
+            |rule: &Arc<js_plugin::Rule>| rules.iter().any(|it| Arc::ptr_eq(it, rule));
+        let mut configs = all_loaded.iter().map(|it| &it.config);
+        let Some(other) = configs.find_map(|it| it.other_package(plugin)) else {
+            continue;
+        };
+        if !plugin.rules.iter().any(has_rule_on) {
+            continue;
+        }
+        let prefix = other.instead_of.prefix().as_bytes();
+        let mut note = [b"The plugin registered as \"", prefix].concat();
+        match other.name() {
+            Some((package, version)) => {
+                note.extend_from_slice(&[b"\" is ", package].concat());
+                if let Some(version) = version.filter(|it| !it.is_empty()) {
+                    note.extend_from_slice(&[b" ", version].concat());
+                }
+            }
+            None => note.extend_from_slice(&[b"\" comes from ", &source[..]].concat()),
+        }
+        note.extend_from_slice(b", so its rules run in JavaScript");
+        if let (Some(usual), Some(follows)) =
+            (other.instead_of.package(), other.instead_of.follows())
+        {
+            note.extend_from_slice(
+                &[
+                    b"\n  bun lint's built-in \"",
+                    prefix,
+                    b"\" rules match ",
+                    usual.as_bytes(),
+                    b" ",
+                    follows.as_bytes(),
+                ]
+                .concat(),
+            );
+        }
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    notes
+}
+
 fn kind_of(flavor: Flavor) -> (&'static [u8], &'static str) {
     match flavor {
         Flavor::Eslint => (b"eslint", "ESLint flat config"),
@@ -456,6 +508,11 @@ pub(crate) fn lint(
     });
     let mut notes = std::mem::take(&mut *loader.warnings.lock());
     notes.append(&mut *loader.advice.lock());
+    notes.extend(other_package_notes(
+        &rules.javascript,
+        &sources,
+        &all_loaded,
+    ));
 
     let ignored = loader.ignored_eslint_config().map(|it| &it.0[..]);
 

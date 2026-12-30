@@ -1245,6 +1245,7 @@ impl Config {
                 named: 0,
                 has_unknown_resolver: false,
                 plugins_handing_back: Vec::new(),
+                other_packages: Vec::new(),
             },
             load,
             load_plugin,

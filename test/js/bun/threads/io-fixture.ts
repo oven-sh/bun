@@ -938,8 +938,12 @@ scenarios["unread body"] = async () => {
   await new Promise(setImmediate);
   const before = extra();
   tell("large", "large", "large");
-  await get(state.control + "nothing");
-  const isCounted = extra() - before >= 3 * filler.length;
+  // With small socket buffers they take many round trips.
+  let isCounted = false;
+  for (let i = 0; i < 100 && !isCounted; i++) {
+    await Bun.sleep(30);
+    isCounted = extra() - before >= 3 * filler.length;
+  }
   tell("last");
   const text = await response.text();
   await stop();

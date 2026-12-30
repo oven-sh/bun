@@ -314,6 +314,14 @@ describe("Bun.markdown.render", () => {
     expect(result).toBe("HELLO WORLD");
   });
 
+  test("text callback does not get the spaces before a soft line break", () => {
+    const texts: string[] = [];
+    const text = (it: string) => (texts.push(it), it);
+    expect(Markdown.render("foo \nbar\n", { text })).toBe("foo\nbar");
+    expect(Markdown.render("*foo* \nbar\n", { text })).toBe("foo\nbar");
+    expect(texts).toEqual(["foo", "bar", "foo", "bar"]);
+  });
+
   test("returning null omits element", () => {
     const result = Markdown.render("# Title\n\n![logo](img.png)\n\nHello\n", {
       image: () => null,

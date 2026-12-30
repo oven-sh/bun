@@ -234,18 +234,19 @@ function normalizeHtml(html: string): string {
   return output.trim();
 }
 
+// `exact`: the output is the expected HTML byte for byte. The others are only the same once normalized.
 const specFiles = [
-  { name: "CommonMark", file: "spec.txt" },
-  { name: "GFM Tables", file: "spec-tables.txt" },
-  { name: "GFM Strikethrough", file: "spec-strikethrough.txt" },
-  { name: "GFM Tasklists", file: "spec-tasklists.txt" },
-  { name: "Permissive Autolinks", file: "spec-permissive-autolinks.txt" },
-  { name: "GFM", file: "spec-gfm.txt" },
-  { name: "Coverage", file: "coverage.txt" },
-  { name: "Regressions", file: "regressions.txt" },
+  { name: "CommonMark", file: "spec.txt", exact: true },
+  { name: "GFM Tables", file: "spec-tables.txt", exact: true },
+  { name: "GFM Strikethrough", file: "spec-strikethrough.txt", exact: true },
+  { name: "GFM Tasklists", file: "spec-tasklists.txt", exact: false },
+  { name: "Permissive Autolinks", file: "spec-permissive-autolinks.txt", exact: true },
+  { name: "GFM", file: "spec-gfm.txt", exact: true },
+  { name: "Coverage", file: "coverage.txt", exact: false },
+  { name: "Regressions", file: "regressions.txt", exact: false },
 ];
 
-for (const { name, file } of specFiles) {
+for (const { name, file, exact } of specFiles) {
   const specPath = join(SPEC_DIR, file);
   let examples: SpecExample[];
   try {
@@ -260,7 +261,8 @@ for (const { name, file } of specFiles) {
       const ex = examples[i];
       test(`example ${i + 1} (line ${ex.line}): ${ex.section}`, () => {
         const actual = renderMarkdown(ex.markdown, ex.flags.length > 0 ? ex.flags : undefined);
-        expect(normalizeHtml(actual)).toBe(normalizeHtml(ex.expected));
+        if (exact) expect(actual).toBe(ex.expected && `${ex.expected}\n`);
+        else expect(normalizeHtml(actual)).toBe(normalizeHtml(ex.expected));
       });
     }
   });

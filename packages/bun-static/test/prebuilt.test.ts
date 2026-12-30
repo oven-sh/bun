@@ -134,7 +134,9 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         const profile = join(`${directory}`, "profile");
         await build(directory, ...WARY, "--record", profile);
         expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
-        expect(await build(directory, ...WARY, "--profile", profile)).toContain("color uses owner");
+        expect(await build(directory, ...WARY, "--profile", profile)).toMatch(
+          /color uses owner.*record the profile again/,
+        );
         await build(directory, "--sealed", "--without", "linker,encapsulation", "--profile", profile);
         await agrees(directory);
       });
@@ -165,7 +167,23 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     expect(await left(directory)).not.toContainAnyKeys(["sizes", "name"]);
     expect(await build(directory, ...SEALED)).toContain("may be wrong");
     expect(await Bun.file(join(`${directory}`, "kept/risks.txt")).text()).toMatch(
-      /^a uses app.*\nb uses config.*\nc uses theme/m,
+      /^uses app.*\n  a\nuses config.*\n  b\nuses theme.*\n  c$/m,
+    );
+  });
+  test("risks are listed by the object, and the most used one comes first", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `import("./user.js").then(user => console.log(user.show()));`,
+      "owner.js": `export const rare = { n: 1, read() { return this.n; } }, common = { n: 2, read() { return this.n; } };`,
+      "user.js": `import { common, rare } from "./owner.js";
+        const a = rare.read(), b = common.read(), c = common.read();
+        export const show = () => [a, b, c].join();`,
+    });
+    const warning = await build(directory, ...SEALED);
+    expect(warning).toContain("in 3 places, as where b uses common");
+    expect(warning).not.toContain("profile");
+    const why = "which a method or a callback may change";
+    expect(await Bun.file(join(`${directory}`, "kept/risks.txt")).text()).toBe(
+      `uses common, ${why} (2 places):\n  b\n  c\nuses rare, ${why} (1 place):\n  a\n`,
     );
   });
   test("a direct eval in another file leaves no namespace", async () => {

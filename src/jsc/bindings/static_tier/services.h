@@ -49,6 +49,13 @@ static f64 native_take_number(u64 n) {
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
 static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
+// The last argument of "hand_over" for a result. With hardly any memory left, what a burst of reads leaves behind in malloc matters as much as a huge one.
+INLINE u64 bytes_of_burst(void) { return (UNLIKELY(has_little_memory) && std::abs(known_level.left) < 32 << 20) || STRESSING ? UINT64_MAX : 0; }
+// Of a file that a thread of the engine has read.
+static P native_take_read_text(void) {
+  auto* text = native_result<String>(0);
+  return text && text->sizeInBytes() > MAX_SMALL && bytes_of_burst() ? str_of_spent(WTF::move(*text), bytes_of_burst()) : native_take_text(0);
+}
 // These take the first result, which may be a room. The text is null if it is bytes, or if there is no memory to decode it.
 static B native_has_room(void) { return native_result<Natives::Block>(0) && native_result<Natives::Block>(0)->kind == Natives::Block::Room; }
 static void native_take_room(P to) {
@@ -68,13 +75,15 @@ static void native_take_status(void) {
   if (auto x = native_result_bytes(0); x && x->size() == sizeof s) memcpy(&s, x->data(), sizeof s);
   keep_status(s);
 }
-static void native_take_bytes(u64 n, P to) {
+INLINE void take_result_bytes(u64 n, P to, u64 all) {
   auto x = native_result_bytes(n);
   if (!x) return;
-  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size());
+  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size(), all);
   else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
   native_state().results[n] = Natives::Buffer();
 }
+static void native_take_bytes(u64 n, P to) { take_result_bytes(n, to, 0); }
+static void native_take_read_bytes(P to) { take_result_bytes(0, to, bytes_of_burst()); }
 
 // As Buffer.prototype.write, with a BufferEncodingType.
 static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding) {

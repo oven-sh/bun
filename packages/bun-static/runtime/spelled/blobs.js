@@ -103,7 +103,7 @@ const reader = (convert, convertText) =>
     const bytes =
       typeof file !== "string" ? undefined : mustNotWait ? readCached(file) : readSmall(file, !!convertText);
     const take = endCopy => {
-      const text = $c_native_take_text(0);
+      const text = $c_native_take_read_text();
       if (convertText && text) return (endCopy(), convertText(text));
       const copy = takeBytesOfFile();
       return (endCopy(), convert(copy));

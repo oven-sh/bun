@@ -340,23 +340,26 @@ static P str_of(StringView text) {
   return s;
 }
 INLINE P characters_of(const String& text) { return text.is8Bit() ? (P)text.span8().data() : (P)text.span16().data(); }
+INLINE const String& whole_of(StringImpl& part) { return *(String*)((P)&part + StringImpl::headerSize<StringImpl*>()); }
 // Some only point at memory that is not theirs.
 static B keeps_characters(const String& text) {
   auto* impl = text.impl();
-  if (impl->isSubString()) return keeps_characters(*(StringImpl**)((P)impl + StringImpl::headerSize<StringImpl*>()));
+  if (impl->isSubString()) return keeps_characters(whole_of(*impl));
   return impl->bufferOwnership() != StringImpl::BufferInternal || (u64)(characters_of(text) - (P)impl) <= sizeof *impl;
 }
 INLINE B is_last_owner(const String& text) {
   auto& impl = *text.impl();
   return impl.hasOneRef() && !impl.isExternal() && !impl.isSubString() && !impl.isAtom() && keeps_characters(text);
 }
+// As the ASCII of a file, which is read into a longer string.
+INLINE B is_last_part(const String& text) { return text.impl()->hasOneRef() && text.impl()->isSubString() && !text.impl()->isAtom() && is_last_owner(whole_of(*text.impl())); }
 // Of what a native has made. Nothing may read that afterwards.
-RARE P str_of_spent(String&& given) {
+RARE P str_of_spent(String&& given, u64 all = 0) {
   String text = WTF::move(given);
   P from = characters_of(text);
-  if (!is_last_owner(text) || !mi_is_in_heap_region(from)) return str_of(text);
+  if (!(is_last_owner(text) || (all && is_last_part(text))) || !mi_is_in_heap_region(from)) return str_of(text);
   P s = str_new(text.length(), !text.is8Bit());
-  return hand_over(DATA(s), from, text.sizeInBytes()), s;
+  return hand_over(DATA(s), from, text.sizeInBytes(), all), s;
 }
 INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? str_of_spent(WTF::move(text)) : str_of(text); }
 INLINE B copies_form_entry(void) { return LIKELY(BRIDGE.form_entries <= BRIDGE.most_form_entries) || sure_page_limit() > state.used_pages + 2 * LOWER_PAGES; }

@@ -448,11 +448,11 @@ function readOnThread(promise, path, encoding, take, inEngine) {
 }
 function takeBytesOfFile() {
   const bytes = $typed("Buffer", $c_native_take_number(1) >>> 0);
-  return ($c_native_take_bytes(0, bytes), bytes);
+  return ($c_native_take_read_bytes(bytes), bytes);
 }
 function readForServer(readFile, path, encoding) {
   const promise = newPromise();
-  const take = () => (encoding == null ? takeBytesOfFile() : textOnly($c_native_take_text(0)));
+  const take = () => (encoding == null ? takeBytesOfFile() : textOnly($c_native_take_read_text()));
   const narrow = x => (encoding == null ? ownBytes(x) : textOnly(x));
   const inEngine = () => followInEngine(promise, hostOnly(forward(readFile, undefined, path, encoding)), narrow, false);
   return readOnThread(promise, path, encoding == null ? "buffer" : textOnly(encoding), take, inEngine);

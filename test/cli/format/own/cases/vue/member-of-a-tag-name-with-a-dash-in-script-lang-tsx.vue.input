@@ -1,0 +1,3 @@
+<script lang="tsx">
+const x = <a-b.c   d="1" />;
+</script>

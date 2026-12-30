@@ -1,0 +1,4 @@
+// @flow
+x = <a-b.c   d="1" />;
+y = <a-b.c>
+  text</a-b.c>;

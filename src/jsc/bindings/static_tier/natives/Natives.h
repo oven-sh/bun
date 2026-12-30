@@ -273,6 +273,8 @@ inline pthread_t threadOfProgram;
 inline std::atomic<bool> hasServed;
 // Other threads may let the process grow to this many bytes without asking.
 inline std::atomic<int64_t> granted;
+// Whether that goes by a limit. At first, none has been looked for.
+inline std::atomic<bool> isGrantMeasured;
 void renewCreditOfThread(int64_t coming);
 // See pressure.h.
 inline const struct Runtime {
@@ -320,6 +322,37 @@ inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_o
 void finishReadsBefore(Arguments call);
 // Whether a server may read so much from the caches before it deals with any of it.
 bool hasRoomForBurst(size_t);
+// How long the engine's threads may still pause for the loop, which they do together. That has to be earned first, so they go on even if the loop waits for them.
+class Patience {
+public:
+    constexpr Patience(Seconds step, Seconds most)
+        : m_step(step)
+        , m_most(most)
+    {
+    }
+    void earn(Seconds time)
+    {
+        for (Seconds left = m_left; !m_left.compare_exchange_weak(left, std::min(left + time, m_most));) {
+        }
+    }
+    // The rest of the pause, which this may begin. It is 0 if too little is left for one.
+    Seconds spend()
+    {
+        MonotonicTime now = MonotonicTime::now(), end = m_end;
+        if (now < end)
+            return end - now;
+        if (m_left.load() < m_step)
+            return 0_s;
+        if (m_end.compare_exchange_strong(end, now + m_step))
+            earn(-m_step);
+        return m_step;
+    }
+
+private:
+    const Seconds m_step, m_most;
+    std::atomic<Seconds> m_left;
+    std::atomic<MonotonicTime> m_end;
+};
 // Before a file that is not small is read.
 void noteRead(size_t);
 // For a job that is about to read a large file. Null unless the loop answers soon.

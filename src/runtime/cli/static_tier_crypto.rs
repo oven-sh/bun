@@ -41,6 +41,12 @@ extern "C" fn Bun__StaticTier__threadCount() -> u32 {
     bun_core::get_thread_count().into()
 }
 
+/// The allocator calls this, so it must not allocate.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__isInPoolOfEngine() -> bool {
+    !bun_threading::thread_pool::Thread::current().is_null()
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__hasherNamed(name: FfiSlice<'_>, answer: &Answer) {
     if let Some(algorithm) = evp::lookup_ignore_case(name.as_slice()) {

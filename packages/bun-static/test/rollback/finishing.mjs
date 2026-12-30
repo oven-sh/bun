@@ -29,9 +29,10 @@ function removeInTurn(pick) {
   (cut(pick(signal)), controller.abort(), fire());
 }
 const cases = {
-  owner() {
+  itself: () => cases.owner(target),
+  owner(listener = () => heard.push("a")) {
     Object.assign(target, { obstacle, controller });
-    target.addEventListener("a", () => heard.push("a"), { signal: controller.signal });
+    target.addEventListener("a", listener, { signal: controller.signal });
     controller.signal.addEventListener("abort", () => heard.push("aborted"));
     (cut(target), controller.abort(), fire());
   },

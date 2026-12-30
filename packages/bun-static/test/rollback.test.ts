@@ -141,6 +141,7 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("a message that is cut", () =
   });
   check("leaves a move that fails no other object", "finishing", [OPEN, PARTS], {
     owner: ["cut,aborted"],
+    itself: ["cut,aborted"],
     list: ["cut,20000"],
   });
   check("leaves a move that the system library finishes in time", "finishing", [PARTS], {

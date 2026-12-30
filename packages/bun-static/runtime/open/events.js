@@ -596,7 +596,7 @@ function dropLostTargets(signal) {
 }
 function announceAbort(signal) {
   removeDependents(signal);
-  if (!signal.$$listeners.length) return;
+  if (!signal.$$listeners.length && !signal.$$real) return;
   const event = new Event("abort");
   event.$$event.isTrusted = true;
   dispatch(signal, event);

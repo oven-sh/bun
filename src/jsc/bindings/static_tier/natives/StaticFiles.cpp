@@ -248,6 +248,41 @@ struct Contents {
         return value.bytes() ? value.bytes()->size() : 0;
     }
 };
+// The loop copies each file, which that of Bun need not do, and the threads would read on meanwhile. So while they are far ahead, they pause.
+// That is only for twice as long as it has been copying and collecting, and never for a slow program: reads that waited for one would see later changes.
+class Lead {
+public:
+    void add(size_t size) { m_bytes += size; }
+    void pause()
+    {
+        for (Seconds time; isFar() && (time = m_patience.spend());)
+            usleep(time.microsecondsAs<unsigned>());
+    }
+    // These are for the loop.
+    void beginCopy(size_t size) { m_bytes -= size, m_copyStart = isFar() ? MonotonicTime::now() : MonotonicTime(); }
+    void endCopy()
+    {
+        if (auto start = std::exchange(m_copyStart, {}))
+            noteDelay(start);
+    }
+    // A collection may be part of a copy.
+    void noteDelay(MonotonicTime start)
+    {
+        if (!isFar())
+            return;
+        auto now = MonotonicTime::now();
+        m_patience.earn(2 * (now - std::max(start, std::exchange(m_countedUntil, now))));
+    }
+
+private:
+    bool isFar() const { return m_bytes > 8 << 20; }
+    Loop::Patience m_patience { 500_us, 10_ms };
+    // Of the files that the loop has yet to copy.
+    std::atomic<size_t> m_bytes;
+    MonotonicTime m_copyStart, m_countedUntil;
+};
+static constinit Lead lead;
+void noteCollection(MonotonicTime start) { lead.noteDelay(start); }
 static Contents contentsOf(std::string path, const String& encoding)
 {
     struct stat s;
@@ -271,7 +306,7 @@ struct PendingRead {
     JSC::Strong<JSC::JSPromise> promise;
     Contents contents;
 
-    static void run(PendingRead* read) { read->contents = contentsOf(read->path, read->encoding); }
+    static void run(PendingRead* read) { lead.pause(), read->contents = contentsOf(read->path, read->encoding), lead.add(read->contents.size()); }
     static void finish(PendingRead* given)
     {
         std::unique_ptr<PendingRead> read(given);
@@ -285,6 +320,9 @@ static uint64_t fileOfferRead(std::string path, StringView encoding, uint64_t id
 {
     if (path.empty() || path.size() >= 1024 || path.contains('\0') || !Bun__StaticFiles__isOnlyOnDisk({ path.data(), path.size() }))
         return 0;
+    // The loop would only notice once it has taken all the files of a first request.
+    if (!Memory::hasServed && Loop::isServing())
+        Memory::hasServed = true;
     return offer([id, path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
         auto* promise = JSC::JSPromise::create(realm->vm(), realm->promiseStructure());
         auto* read = new PendingRead { id, std::move(path), std::move(encoding), { realm->vm(), promise }, {} };
@@ -297,10 +335,10 @@ static List fileTakeRead(uint64_t id)
 {
     List reply;
     if (auto found = finishedReads().extract(id); !found)
-        return reply;
+        lead.endCopy();
     else if (auto& contents = found.mapped(); contents.value.held.index()) {
         size_t size = contents.size();
-        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size);
+        reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), lead.beginCopy(size);
     } else if (contents.error == -ENOENT)
         reply.emplace_back(contents.error);
     return reply;

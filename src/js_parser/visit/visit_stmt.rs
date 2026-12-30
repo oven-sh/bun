@@ -1007,7 +1007,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if !mark_as_dead || was_export_inside_namespace {
             match lowering {
-                Some(lowering) => lowering.finish_stmt(p, *stmt, stmts),
+                Some(lowering) => {
+                    lowering.finish_stmt(p, *stmt, stmts);
+                    if p.options.repl_mode {
+                        let class_name = data.class.class_name.expect("infallible: name checked");
+                        p.repl_report_class_declaration(stmts, class_name, stmt.loc);
+                    }
+                }
                 None => stmts.push(*stmt),
             }
         } else {

@@ -1984,7 +1984,7 @@ impl<'a> Repl<'a> {
         opts.features.top_level_await = true; // Enable top-level await in REPL
         // Keep `lower_using` at its default (true) here even though JavaScriptCore
         // supports `using` / `await using` natively. The REPL transform in
-        // `js_parser/repl_transforms.rs` rewrites every top-level `s_local` into a
+        // `js_parser/repl_transforms.rs` rewrites a top-level `s_local` of the input into a
         // hoisted `var` + assignment for cross-input persistence, which would
         // silently discard disposal semantics if `using` declarations survived
         // until that pass. Lowering wraps the declaration in `try/finally` first,

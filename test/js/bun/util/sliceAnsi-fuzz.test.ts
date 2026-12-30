@@ -1,6 +1,7 @@
 // Fuzz/robustness tests for Bun.sliceAnsi.
 // These complement sliceAnsi.test.ts with property-based and adversarial cases.
 
+import { jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { isASAN, isDebug } from "harness";
 
@@ -36,9 +37,10 @@ describe("sliceAnsi invariants", () => {
       const b = a + Math.floor(rng() * (w + 5));
       const out = Bun.sliceAnsi(s, a, b);
       // +1 tolerance: a wide cluster (width 2) whose START is inside the range
-      // is emitted in full even if it extends 1 col past `end`. This matches
-      // upstream slice-ansi semantics (clusters are atomic; a wide char at
-      // the cut boundary either goes in whole or not at all).
+      // is emitted in full even if it extends 1 col past `end`. This is the
+      // slice-ansi <= 8 rule for a plain slice (clusters are atomic; a wide
+      // char at the cut boundary either goes in whole or not at all).
+      // slice-ansi 9 drops that cluster; only the ellipsis path does so here.
       expect(visibleWidth(out)).toBeLessThanOrEqual(Math.max(0, b - a) + 1);
     }
   });
@@ -136,14 +138,69 @@ describe("sliceAnsi invariants", () => {
       const n = Math.floor(rng() * 40) + 1;
       const e = ellipses[Math.floor(rng() * ellipses.length)];
       const out = Bun.sliceAnsi(s, 0, n, e);
-      // +1 tolerance for wide cluster at the cut boundary (same as above).
-      // Also: if ellipsis itself is wider than n (degenerate), it's returned
-      // as-is — output may exceed n by up to ellipsisWidth-1.
+      // The ellipsis is counted against the range: a wide cluster that does
+      // not fit beside it is dropped, so there is no +1 here. An ellipsis
+      // of width 0 is a plain slice and keeps the +1 from above. If the
+      // ellipsis itself is wider than n (degenerate), it's returned as-is.
       const ew = visibleWidth(e);
-      const tolerance = Math.max(1, ew > n ? ew - n : 0);
+      const tolerance = ew === 0 ? 1 : Math.max(0, ew - n);
       expect(visibleWidth(out)).toBeLessThanOrEqual(n + tolerance);
     }
   });
+
+  test("ellipsis output width respects budget for any range", () => {
+    const rng = makeRng(0xe112);
+    const ellipses = ["…", "...", ">>", "漢"];
+    for (let i = 0; i < 300; i++) {
+      const s = randomWideString(rng, 2, 24);
+      const w = Bun.stringWidth(s);
+      const e = ellipses[Math.floor(rng() * ellipses.length)];
+      const ew = Bun.stringWidth(e);
+      // A range of at least ew + 1 columns of the string, so the ellipsis fits.
+      if (w < ew + 1) continue;
+      const a = Math.floor(rng() * (w - ew));
+      const b = a + ew + 1 + Math.floor(rng() * (w - a - ew + 1));
+      const budget = Math.min(b, w) - a;
+      expect(Bun.stringWidth(Bun.sliceAnsi(s, a, b, e))).toBeLessThanOrEqual(budget);
+      // Negative indices resolve the same range through the pre-pass.
+      if (b < w) expect(Bun.stringWidth(Bun.sliceAnsi(s, a - w, b - w, e))).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  // From column 0 the kept text is the longest prefix of whole clusters that fits beside the ellipsis. A non-negative
+  // end finds the cut during the walk and a negative end knows of it from the pre-pass: both return that text.
+  test.each([false, true])(
+    "ellipsis: keeps the longest prefix that fits (codes inside clusters: %p)",
+    insideCluster => {
+      const rng = makeRng(0xe114);
+      let cuts = 0;
+      for (let i = 0; i < 100; i++) {
+        const pieces = randomWidePieces(rng, 2, 24, insideCluster);
+        const s = pieces.join("");
+        const w = Bun.stringWidth(s);
+        // prefixes[k]: the columns and the visible text of the first k pieces
+        const prefixes: [number, string][] = [[0, ""]];
+        for (const piece of pieces) {
+          const [columns, text] = prefixes[prefixes.length - 1];
+          prefixes.push([columns + Bun.stringWidth(piece), text + Bun.stripANSI(piece)]);
+        }
+        const wrong: unknown[] = [];
+        for (const e of ["…", ">>", "..."]) {
+          const ew = Bun.stringWidth(e);
+          for (let n = ew + 1; n < w; n++) {
+            const want = prefixes.findLast(([columns]) => columns <= n - ew)![1] + e;
+            for (const end of [n, n - w]) {
+              cuts++;
+              const out = Bun.stripANSI(Bun.sliceAnsi(s, 0, end, e));
+              if (out !== want) wrong.push({ s, end, e, out, want });
+            }
+          }
+        }
+        expect(wrong).toEqual([]);
+      }
+      expect(cuts).toBeGreaterThan(1000);
+    },
+  );
 });
 
 // ============================================================================
@@ -475,6 +532,56 @@ function randomAnsiAscii(rng: () => number, minLen: number, maxLen: number): str
   return pieces.join("");
 }
 
+// Dense in wide clusters (CJK, emoji, ZWJ sequence, flag, skin tone, a width-3
+// conjunct) with some ASCII and SGR / OSC 8 codes between them, so most cut
+// columns land inside a cluster. Lengths are in pieces, not columns.
+function randomWideString(rng: () => number, minLen: number, maxLen: number): string {
+  return randomWidePieces(rng, minLen, maxLen).join("");
+}
+
+// The pieces of randomWideString: each is one cluster or one code. With `insideCluster`, half of the
+// clusters of several codepoints also have a code between two of their codepoints.
+function randomWidePieces(rng: () => number, minLen: number, maxLen: number, insideCluster = false): string[] {
+  const clusters = [
+    "\u{1F469}\u200D\u{1F4BB}",
+    "\u{1F1FA}\u{1F1F8}",
+    "\u{1F44D}\u{1F3FF}",
+    "\u0915\u094D\u0937\u094D\u092E",
+    "1\uFE0F\u20E3", // keycap: a wide cluster that starts with an ASCII codepoint
+    "\u2600\uFE0F", // a narrow base that VS16 makes wide
+    "\u1100\u1161\u11A8", // Hangul L + V + T
+    "\u0E01\u0E33", // Thai SARA AM
+    "\u{1F3F4}\u{E0067}\u{E0062}\u{E007F}", // tag sequence
+    "\u3042\u3099", // kana + combining dakuten
+  ];
+  const len = minLen + Math.floor(rng() * (maxLen - minLen + 1));
+  const pieces: string[] = [];
+  for (let i = 0; i < len; i++) {
+    const r = rng();
+    if (r < 0.3) pieces.push(String.fromCharCode(0x21 + Math.floor(rng() * 94)));
+    else if (r < 0.55) pieces.push(String.fromCodePoint(0x4e00 + Math.floor(rng() * 0x5000)));
+    else if (r < 0.65) pieces.push(String.fromCodePoint(0x1f600 + Math.floor(rng() * 50)));
+    else if (r < 0.8) {
+      let cluster = clusters[Math.floor(rng() * clusters.length)];
+      if (insideCluster && rng() < 0.5) {
+        const codepoints = [...cluster];
+        const at = 1 + Math.floor(rng() * (codepoints.length - 1));
+        const code =
+          rng() < 0.5
+            ? `\x1b[${30 + Math.floor(rng() * 10)}m`
+            : rng() < 0.5
+              ? `\x1b]8;;http://e.x/${Math.floor(rng() * 10)}\x07`
+              : "\x1b]8;;\x07";
+        cluster = codepoints.slice(0, at).join("") + code + codepoints.slice(at).join("");
+      }
+      pieces.push(cluster);
+    } else if (r < 0.9) pieces.push(`\x1b[${30 + Math.floor(rng() * 10)}m`);
+    else if (r < 0.95) pieces.push(`\x1b]8;;http://e.x/${Math.floor(rng() * 10)}\x07`);
+    else pieces.push("\x1b]8;;\x07");
+  }
+  return pieces;
+}
+
 // ============================================================================
 // Negative-index / computeTotalWidth property tests
 // ============================================================================
@@ -519,8 +626,8 @@ describe("sliceAnsi negative indices", () => {
       const w = Bun.stringWidth(Bun.stripANSI(s));
       // [0, -5) with ellipsis — cutEnd is KNOWN (negative end forces pre-pass).
       const out = Bun.sliceAnsi(s, 0, -5, "\u2026");
-      // Should be at most w-5+1 cols (+1 for wide-at-boundary).
-      expect(visibleWidth(out)).toBeLessThanOrEqual(Math.max(0, w - 5) + 1);
+      // Should be at most w-5 cols: the ellipsis is counted against the range.
+      expect(visibleWidth(out)).toBeLessThanOrEqual(Math.max(0, w - 5));
     }
   });
 });
@@ -592,6 +699,20 @@ describe("sliceAnsi encoding equivalence", () => {
         expect(Bun.sliceAnsi(s16, a, b)).toBe(Bun.sliceAnsi(s8, a, b));
       }
     }
+  });
+
+  test("a wide Latin-1 cluster cut beside an ellipsis, in both encodings", () => {
+    // With ambiguousIsNarrow: false, § ± é are 2 columns and so is "…". An ellipsis that is not Latin-1
+    // makes the result of an 8-bit input 16-bit: at the start before the dropped cluster, at the end after it.
+    const opt = { ambiguousIsNarrow: false };
+    const E = "\u2026";
+    expect(Bun.stringWidth(E, opt)).toBe(2);
+    expect(jscDescribe("a\u00A7\u00A7\u00A7")).toContain("8Bit:(1)");
+    expect(Bun.sliceAnsi("a\u00A7\u00A7\u00A7", 0, 4, { ellipsis: E, ...opt })).toBe("a" + E);
+    expect(Bun.sliceAnsi("abc\u00A7xyzw", 0, 6, { ellipsis: E, ...opt })).toBe("abc" + E);
+    expect(Bun.sliceAnsi("xa\u00A7\u00A7\u00A7", 1, 4, { ellipsis: "\u203A", ...opt })).toBe("\u203A\u203A");
+    expect(Bun.sliceAnsi("xyab\u00A7\u00A7cd", 1, 6, { ellipsis: "\u203A", ...opt })).toBe("\u203Aab\u203A");
+    expect(Bun.sliceAnsi("xyab\u00A7\u00A7cd", 1, -4, { ellipsis: "\u203A", ...opt })).toBe("\u203Aab\u203A");
   });
 });
 
@@ -677,8 +798,8 @@ describe("sliceAnsi speculative zone", () => {
 
   test("spec zone fuzz: lazy cutEnd never produces invalid width", () => {
     // Property: for random strings with ellipsis and non-negative indices,
-    // width of output is ALWAYS ≤ budget + 1 (atomic wide cluster). The lazy
-    // cutEnd path must never leak spec-zone content into the result.
+    // width of output is ALWAYS ≤ budget. The lazy cutEnd path must never
+    // leak spec-zone content into the result.
     const rng = makeRng(0x5bec);
     for (let i = 0; i < 300; i++) {
       const s = randomAnsiAscii(rng, 5, 80);
@@ -686,7 +807,7 @@ describe("sliceAnsi speculative zone", () => {
       const e = rng() < 0.5 ? "\u2026" : "...";
       const out = Bun.sliceAnsi(s, 0, n, e);
       const ow = Bun.stringWidth(Bun.stripANSI(out));
-      expect(ow).toBeLessThanOrEqual(n + 1);
+      expect(ow).toBeLessThanOrEqual(n);
       // And the output is well-formed ANSI (stripANSI doesn't throw).
       expect(typeof Bun.stripANSI(out)).toBe("string");
     }

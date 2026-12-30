@@ -1,6 +1,7 @@
 // The audit on lines that wrong profiles have led to. Each is accepted with its guards, and refused if one is missing or can be passed.
 
 import { describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isASAN } from "../../../test/harness";
 import { run, scratch } from "./fuzzers/parts/batch";
@@ -115,5 +116,26 @@ describe.skipIf(!hasTier)("the audit", () => {
     }
     const { out } = await run([process.execPath, source, "grow"]);
     expect(await run([exe, "grow"], {}, 600)).toMatchObject({ out, errors: "", code: 0 });
+  });
+
+  test.concurrent.each([
+    ["an owned object at a call whose guessed callee would keep it", "misguessed.js"],
+  ])("accepts %s", async (_, name) => {
+    using directory = scratch();
+    const [source, exe, recording, saved] = [name, "exe", "recording", "saved"].map(directory.file);
+    async function check(args: string[], ...flags: string[]) {
+      const command = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, "--sealed", ...flags];
+      const { errors, code } = await run(command, { BUN_STATIC_AUDIT: "1" }, 600);
+      expect(code, errors).toBe(0);
+      const { out } = await run([process.execPath, source, ...args]);
+      expect(await run([exe, ...args], {}, 600)).toMatchObject({ out, errors: "", code: 0 });
+    }
+    const text = readFileSync(join(import.meta.dir, "parts", name), "utf8");
+    writeFileSync(source, text.replace("IS_OLD = false", "IS_OLD = true"));
+    await check([], "--record", recording);
+    await check([], "--profile", recording, "--save-profile", saved);
+    writeFileSync(source, text);
+    await check(["other"], "--profile", saved);
+    await check(["other"], "--without", "inference");
   });
 });

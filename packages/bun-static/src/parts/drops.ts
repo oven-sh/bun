@@ -46,8 +46,8 @@ export class Ledger {
   numbers = new Set<Line>();
   /** And these one that it has found to be a string. */
   strings = new Set<Line>();
-  /** The ids of those that are inlined behind a test of the receiver, which an owned object should fail. */
-  getters = new Set<number>();
+  /** The lines for a callee that is only guessed. A proof is of the callees that its object does get, so it fails the test for any other. */
+  guesses: [start: Line, end: Line, onlyOperand?: Line][] = [];
   /** By the line of a slot, the bounds of the notes of the calls during which it is a root. One that is not confirmed is taken out. */
   lifetimes = new Map<Line, number[]>();
   open(id: number, start: Line, plan: Plan, outer?: Copy): Copy {
@@ -63,7 +63,7 @@ export class Ledger {
 /** Returns what is wrong. */
 export function checkDrops(
   lines: string[],
-  { copies, made, hasSlots, numbers, strings, getters, lifetimes }: Ledger,
+  { copies, made, hasSlots, numbers, strings, guesses, lifetimes }: Ledger,
   depth: Depth,
   planOf: (id: number, depth: Depth) => Plan,
   linkAt: (spelling: string) => string,
@@ -86,8 +86,6 @@ export function checkDrops(
     return { site: site?.index === i?.index ? site : undefined, end: steps[low]?.[0] };
   }
 
-  const isInGetter = (n: Line) => copies.some(({ id, start, end }) => getters.has(id) && start <= n && n < end);
-
   let code: Code | undefined;
   for (const [line, what] of made) {
     let copy = copies.findLast(({ start, end }) => start <= line && line < end)!;
@@ -109,20 +107,19 @@ export function checkDrops(
             : NAMES[+what] === ownedStub(site!, NAMES[+what].replace(OWNED, ""))));
     const isOfOther = (n: Line) =>
       numbers.has(n) || (strings.has(n) && site!.kind !== "string" && site!.kind !== "other");
-    const fault = !isPlanned
-      ? "has no proof"
-      : home !== "coroutine" &&
-        !isVariant &&
-        (code ??= new Code(lines, hasSlots, linkAt, lifetimes)).follow(
-          line,
-          end,
-          isFramed,
-          copy,
-          home === "caller",
-          isOfOther,
-        );
-    if (fault && isPlanned && (isPruned || fault === UNDECIDED || code!.readers.some(isInGetter))) return UNDECIDED;
-    if (fault) return `the ${NAMES[+what] ?? what} of line ${line} ${fault}`;
+    const isBehindGuess = (n: Line, holder: Holder) =>
+      guesses.some(
+        ([from, to, only = holder]) => only === holder && from <= n && n < to && (line < from || line >= to),
+      );
+    const follow = (skips: (n: Line, holder: Holder) => boolean) => {
+      code ??= new Code(lines, hasSlots, linkAt, lifetimes);
+      return code.follow(line, end, isFramed, copy, home === "caller", skips);
+    };
+    let fault = !isPlanned ? "has no proof" : home !== "coroutine" && !isVariant && follow(isOfOther);
+    if (!fault) continue;
+    // The function fails either way. This only tells whether that is a mistake.
+    if (isPlanned) fault = (!isPruned && follow((n, holder) => isOfOther(n) || isBehindGuess(n, holder))) || UNDECIDED;
+    return fault === UNDECIDED ? fault : `the ${NAMES[+what] ?? what} of line ${line} ${fault}`;
   }
 }
 
@@ -152,8 +149,6 @@ class Code {
   #drops = new Map<Line, Holder>();
   #tops: Set<Holder>;
   #steps: number;
-  /** Of the object that was followed last. */
-  readers: Line[] = [];
 
   constructor(
     lines: string[],
@@ -222,7 +217,7 @@ class Code {
     isFramed: boolean,
     owner: Copy,
     isForCaller: boolean,
-    isOfOther: (n: Line) => boolean,
+    isOfOther: (n: Line, holder: Holder) => boolean,
   ) {
     const [queue, seen] = [[] as [Holder, Line, state: number, above: number][], new Set<number>()];
     // A bit for each top that has been noted again since, and so lies above the object.
@@ -236,7 +231,6 @@ class Code {
       for (const to of holder === n ? succs.slice(0, 1) : succs)
         if (this.#liveAt(holder).has(to)) go(holder, to, state);
     };
-    this.readers = [];
     const bounds = this.lifetimes.get(maker);
     const isSkippedAt = (note: number) => bounds!.findLastIndex(bound => bound <= note) % 2 !== 0;
     goBehind(maker, maker, FRESH);
@@ -251,8 +245,7 @@ class Code {
         if (isFramed ? n === maker : top && !(above & bits?.get(top)!) && this.#isInScope(top, maker)) state = DROPPED;
         if (owner.outer && (n < owner.start || n >= owner.end)) state = DROPPED;
         if (bounds && op === "Invoke" && state < SKIPPED && isSkippedAt(+this.#words[n][3])) state = SKIPPED;
-        if (reads.includes(holder) && stub !== "drop_framed" && !isOfOther(n)) {
-          this.readers.push(n);
+        if (reads.includes(holder) && stub !== "drop_framed" && !isOfOther(n, holder)) {
           // The address of a record is the low half of its value.
           const isHalf = state !== FRESH && (op === "Trunc" || op === "ZExt32");
           const isCopy = op === "Get" || op === "Set" || op === "Add" || isHalf;

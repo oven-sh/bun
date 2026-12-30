@@ -706,6 +706,7 @@ impl Resolver<'_, '_> {
         }
         self.mention_members_read_under_written_keys(expr);
         let mention_use = self.classify_use(expr);
+        self.output.may_make_key_of_metadata |= self.may_hand_out_key_of_metadata(id, &mention_use);
         let changes_member = self.is_stored_to_member(expr)
             && !table::has_flag(table::canonical_id(id), BuiltinFlags::IS_GLOBAL_OBJECT);
         if matches!(mention_use, MentionUse::Exposed) || self.is_stored_to(expr) || changes_member {

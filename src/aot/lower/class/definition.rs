@@ -96,8 +96,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let node = hir[class];
         let plan = self.file.class_plan(class);
         let has_class_decorators = self.file.has_standard_class_decorators(class);
-        let class_decorators =
-            has_class_decorators.then(|| self.emit_decorator_array(node.modifiers));
+        let class_decorators = has_class_decorators.then(|| self.emit_decorators(node.modifiers));
 
         let inner = bound.inner_class_symbol(class).some();
         let scopes = self.enter_class_scopes(class);
@@ -146,6 +145,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             class_decorators,
             member_decorators: values.decorators,
             member_names: values.names,
+            accessor_functions: values.accessor_functions,
             unconverted_keys: values.unconverted_keys,
         };
         let decoration = match plan.transform {
@@ -231,7 +231,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     self.emit_initializer_run(initializers, value);
                 }
                 if plan.initializer_list_count > 0 {
-                    self.drop_empty_initializer_lists(evaluation.class);
+                    let count = plan.initializer_list_count;
+                    self.drop_empty_initializer_lists(evaluation.class, count);
                 }
                 value
             }

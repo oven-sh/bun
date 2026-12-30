@@ -469,6 +469,7 @@ impl Resolver<'_, '_> {
     }
 
     fn note_text_read(&mut self, name: Atom) {
+        self.output.may_make_key_of_metadata |= self.input.atoms.bytes(name) == b"for";
         self.output.reads_name_leading_to_hook_of_instanceof |=
             self.input.names.leads_to_hook_of_instanceof(name);
         if let Some(name) = self.input.names.find_name_of_language_member(name) {
@@ -866,23 +867,39 @@ impl Resolver<'_, '_> {
     }
 
     pub(super) fn asks_for_symbol_that_host_ignores(&self, call: ExprId, id: BuiltinId) -> bool {
-        let input = self.input;
-        if table::canonical_id(id) != BuiltinId::SymbolFor {
-            return false;
+        table::canonical_id(id) == BuiltinId::SymbolFor
+            && self
+                .constant_text_of_symbol(call)
+                .is_some_and(|text| !self.input.names.is_text_of_symbol_that_host_looks_for(text))
+    }
+
+    pub(super) fn may_hand_out_key_of_metadata(
+        &self,
+        id: BuiltinId,
+        mention_use: &MentionUse,
+    ) -> bool {
+        match (table::canonical_id(id), mention_use) {
+            (BuiltinId::SymbolFor, MentionUse::Called(call)) => self
+                .constant_text_of_symbol(*call)
+                .is_none_or(|text| self.input.atoms.bytes(text) == b"Symbol.metadata"),
+            (BuiltinId::SymbolFor, MentionUse::Inspected) => false,
+            (BuiltinId::SymbolFor, _) => true,
+            _ => false,
         }
+    }
+
+    /// The text that a call of `Symbol.for` is handed.
+    fn constant_text_of_symbol(&self, call: ExprId) -> Option<Atom> {
+        let input = self.input;
         let ExprKind::Call(call) = input.hir[call].kind else {
-            return false;
+            return None;
         };
-        let Some(operand) = input.hir.ids(input.hir[call].args).next() else {
-            return false;
-        };
+        let operand = input.hir.ids(input.hir[call].args).next()?;
         let operand = input.hir.skip_type_assertions(operand);
         match input.decisions.constant(input.hir, operand) {
             FoldedValue::Constant(Constant::String(text))
-            | FoldedValue::ConstantOutsideDeadZone(Constant::String(text)) => {
-                !input.names.is_text_of_symbol_that_host_looks_for(text)
-            }
-            _ => false,
+            | FoldedValue::ConstantOutsideDeadZone(Constant::String(text)) => Some(text),
+            _ => None,
         }
     }
 

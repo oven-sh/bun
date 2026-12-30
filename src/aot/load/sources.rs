@@ -217,6 +217,24 @@ pub(crate) fn may_replace_evaluators(files: &Files<'_>, can_load_code_at_run_tim
             }))
 }
 
+/// Whether a class of the program may hold a member of its own under the key of the metadata, and not only the field that decorators lay.
+pub(crate) fn may_make_key_of_metadata(files: &Files<'_>) -> bool {
+    files.compiled_files().iter().any(|&file| {
+        parsed_source(files, file).is_some_and(|source| source.builtins.may_make_key_of_metadata())
+    })
+}
+
+/// Whether the program sets `Symbol.metadata`, or runs code that the compiler does not read and that can.
+pub(crate) fn may_set_symbol_metadata(files: &Files<'_>, can_load_code_at_run_time: bool) -> bool {
+    let mut compiled = files.compiled_files().iter().copied();
+    can_load_code_at_run_time
+        || may_evaluate_text(files)
+        || compiled.any(|file| {
+            parsed_source(files, file)
+                .is_some_and(|source| source.builtins.may_set_symbol_metadata())
+        })
+}
+
 pub(crate) fn parsed_source_in<'f>(
     files: &'f dyn CodeView<'_>,
     file: FileId,

@@ -4,9 +4,9 @@
 // CHECK: = Call {{*}}, -, [[nothing]] calleeName="note"
 // CHECK: [[class]] = FinishClass
 // CHECK-NEXT: PutModuleVariable [[class]] variable=[[own]] @
-// CHECK: [[apply]] = Builtin builtin=CompilerHelpersApplyClassDecorators
-// CHECK-NEXT: [[decorated]] = Call [[apply]], -, {{*}}, [[class]],
-// CHECK-NEXT: PutModuleVariable [[decorated]] variable=[[read]] @
+// CHECK: = Call {{*}}, -, [[class]], {{*}} @
+// CHECK: PropDefine [[class]], {{*}} key=Symbol.for("Symbol.metadata")
+// CHECK: PutModuleVariable [[decorated]] variable=[[read]] @
 // CHECK-LABEL: function {{*}}name="poke"
 // CHECK: [[held]] = GetModuleVariable variable=[[own]] @
 // CHECK-NEXT: = CheckInitialized [[held]] name="C"

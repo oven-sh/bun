@@ -1118,6 +1118,13 @@ impl FileLowering<'_, '_, '_, '_> {
                 });
             }
         }
+        if self.defines_decorator_metadata(class.class) {
+            let key = self.decorator_metadata_key();
+            if keys.insert(key) {
+                let variable = self.ensure_variable(VariableKey::DecoratorMetadata(class));
+                static_fields.push(StaticField { key, variable });
+            }
+        }
         static_fields
     }
 
@@ -1380,7 +1387,7 @@ mod tests {
 
     use crate::compile::testing::lower_program_without;
     use crate::ir::FunctionId;
-    use crate::ir::generated::LayoutFlags;
+    use crate::ir::generated::{LayoutFlags, LayoutKind};
     use crate::lower::LeftOutDeclarations;
 
     const PROGRAM: &str = "export function Kept(x) { this.x = x; }
@@ -1422,6 +1429,30 @@ exports.origin = new point();
         let of_functions =
             layouts.filter(|layout| layout.flags.contains(LayoutFlags::IS_CONSTRUCTOR_FUNCTION));
         assert_eq!(of_functions.count(), 4);
+    }
+
+    #[test]
+    fn class_over_a_call_that_hands_back_its_argument_has_that_argument_as_base() {
+        const PROGRAM: &str = "class Base { id = 1; }
+function over(base, ...mixins) { if (mixins.length === 0) return base; return base; }
+function pick(base, other) { if (other) return other; return base; }
+export class Over extends over(Base, Object) { a = 1; }
+export class Twice extends over(over(Base), Object) { b = 1; }
+export class Picked extends pick(Base, globalThis.other) { c = 1; }
+";
+        let lowered =
+            lower_program_without(&[("a.mjs", PROGRAM)], |_| LeftOutDeclarations::default());
+        let fragment = &lowered[0].1.fragment;
+        let mut classes: Vec<_> = (fragment.layouts.iter())
+            .filter(|(_, layout)| layout.kind == LayoutKind::Instance)
+            .collect();
+        classes.sort_by_key(|(_, layout)| layout.position);
+        let [(base, _), over, twice, picked] = classes.as_slice() else {
+            panic!("four classes have a layout: {}", classes.len());
+        };
+        assert_eq!(over.1.base, Some(*base));
+        assert_eq!(twice.1.base, Some(*base));
+        assert_eq!(picked.1.base, None);
     }
 
     #[test]

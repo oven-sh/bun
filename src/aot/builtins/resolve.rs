@@ -336,6 +336,8 @@ pub struct ResolvedBuiltins {
     hands_mock_on: bool,
     resets_modules: bool,
     stores_loader_functions: bool,
+    may_set_symbol_metadata: bool,
+    may_make_key_of_metadata: bool,
     process_reaches_code_on_its_prototypes: bool,
     inspects_prototype_chain_of_process: bool,
     method_that_hands_out_global_object_may_come_out: bool,
@@ -560,6 +562,16 @@ impl ResolvedBuiltins {
 
     pub fn method_that_hands_out_global_object_may_come_out(&self) -> bool {
         self.method_that_hands_out_global_object_may_come_out
+    }
+
+    /// The file stores `Symbol.metadata`, or hands `Symbol` or the global object to code that can.
+    pub fn may_set_symbol_metadata(&self) -> bool {
+        self.may_set_symbol_metadata
+    }
+
+    /// The file calls `Symbol.for` with a text that is `Symbol.metadata` or that nobody knows, or lets the function out of sight.
+    pub fn may_make_key_of_metadata(&self) -> bool {
+        self.may_make_key_of_metadata
     }
 
     pub fn stores_loader_functions(&self) -> bool {

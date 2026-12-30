@@ -96,7 +96,9 @@ impl FileLowering<'_, '_, '_, '_> {
                     | FunctionKey::ModuleRequest { .. }
                     | FunctionKey::CopiedGetter { .. }
                     | FunctionKey::PrototypeMaker(_)
-                    | FunctionKey::ExportSetter { .. }) => return Some(enclosing),
+                    | FunctionKey::ExportSetter { .. }
+                    | FunctionKey::InitializerAdder(_)
+                    | FunctionKey::DecoratorAccess { .. }) => return Some(enclosing),
                 },
                 CodeUnit::FieldInitializer(member) => bound.member_class(member)?,
             };

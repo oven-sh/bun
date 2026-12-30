@@ -5,7 +5,7 @@
 // CHECK: = String string="m"
 // CHECK: = String string="sf"
 // CHECK: = String string="f"
-// CHECK: builtin=CompilerHelpersSetDecoratorMetadata
+// CHECK: PropDefine {{*}} key=Symbol.for("Symbol.metadata")
 
 declare const d: any;
 

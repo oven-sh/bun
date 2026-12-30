@@ -305,6 +305,7 @@ struct WritesFound {
     resets_modules: bool,
     stores_loader_functions: bool,
     replaces_promise: bool,
+    sets_symbol_metadata: bool,
     followed: Vec<ExprId>,
     runner_objects_out_of_sight: Vec<BuiltinId>,
 }
@@ -319,6 +320,7 @@ impl WritesFound {
     }
 
     fn open(&mut self, holder: BuiltinId) {
+        self.sets_symbol_metadata |= holder == BuiltinId::Symbol;
         self.stores_loader_functions |= table::members(holder)
             .iter()
             .any(|&member| is_function_that_loader_calls(member));
@@ -1451,6 +1453,8 @@ impl Resolver<'_, '_> {
             WrittenKey::Text(text) => (Some(text), self.input.names.get(text)),
             WrittenKey::Symbol(name) => (None, Some(name)),
         };
+        found.sets_symbol_metadata |= holder == BuiltinId::Symbol
+            && text.is_some_and(|text| self.input.atoms.bytes(text) == b"metadata");
         let is_added = match name.map(|name| table::member(holder, name)) {
             Some(MemberLookup::Found(member)) => {
                 found.stores_loader_functions |= is_function_that_loader_calls(member);
@@ -1932,6 +1936,7 @@ impl Resolver<'_, '_> {
         output.hands_mock_on = found.hands_mock_on;
         output.resets_modules = found.resets_modules;
         output.stores_loader_functions = found.stores_loader_functions;
+        output.sets_symbol_metadata = found.sets_symbol_metadata;
     }
 
     /// `(root => { root.Promise = other })(globalThis)`
@@ -2011,7 +2016,13 @@ impl Resolver<'_, '_> {
         let mut found = WritesFound::default();
         self.look_at_stores_to_globals(&mut found);
         let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
-        if holders.any(|it| it == BuiltinId::GlobalThis || takes_names_that_a_file_spells(it)) {
+        // `Symbol` is looked at for a store of `metadata` alone, in a program that spells the name.
+        let spells_metadata = self.input.atoms.lookup(b"metadata").is_some();
+        if holders.any(|it| {
+            it == BuiltinId::GlobalThis
+                || (it == BuiltinId::Symbol && spells_metadata)
+                || takes_names_that_a_file_spells(it)
+        }) {
             for &call in self.evaluated_calls() {
                 self.look_at_call_of_writer(call, &mut found);
             }
@@ -2024,6 +2035,7 @@ impl Resolver<'_, '_> {
             }
         }
         self.output.replaces_promise = found.replaces_promise;
+        self.output.sets_symbol_metadata = found.sets_symbol_metadata;
         let names = self.input.names;
         found.names.retain(|&(holder, name)| {
             let member = names.get(name).map(|name| table::member(holder, name));

@@ -324,16 +324,10 @@ fn is_result_of_decorators(origin: &TypeOriginRecord) -> bool {
     matches!(
         builtin_of(origin.builtin),
         Some(
-            BuiltinId::CompilerHelpersApplyAccessorDecorators
-                | BuiltinId::CompilerHelpersApplyClassDecorators
-                | BuiltinId::CompilerHelpersApplyFieldDecorators
-                | BuiltinId::CompilerHelpersApplyMethodDecorators
-                | BuiltinId::CompilerHelpersApplyPrivateAccessorDecorators
-                | BuiltinId::CompilerHelpersApplyPrivateFieldDecorators
-                | BuiltinId::CompilerHelpersApplyPrivateMethodDecorators
+            BuiltinId::CompilerHelpersApplyMethodDecorators
                 | BuiltinId::CompilerHelpersDecorateClass
-                | BuiltinId::CompilerHelpersKeepInitializerLists
-                | BuiltinId::CompilerHelpersRunValueInitializers
+                | BuiltinId::CompilerHelpersNameDecorated
+                | BuiltinId::CompilerHelpersSetDecoratorMetadata
         )
     )
 }

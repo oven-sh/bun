@@ -166,6 +166,8 @@ pub struct LoweringInputs<'a> {
     pub reads_source_paths: bool,
     pub may_have_plugins: bool,
     pub may_replace_evaluators: bool,
+    pub may_set_symbol_metadata: bool,
+    pub may_make_key_of_metadata: bool,
     pub replaced_builtins: &'a [u32],
     pub fixed_builtins: &'a FixedBuiltins,
     pub names_added_to_builtins: &'a [(BuiltinId, Atom)],

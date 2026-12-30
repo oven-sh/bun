@@ -311,6 +311,40 @@ fn value_of_named_function_with_one_return() {
 }
 
 #[test]
+fn value_of_function_whose_returns_all_name_one_parameter() {
+    const FOUND: &[&str] = &[
+        "function f() {} function pass(it, ...rest) { if (rest.length === 0) return it; return it; } const g = pass(f, 1); g;",
+        "function f() {} function pass(it, other) { if (other) { return (0, it); } if (x) throw new Error(); return it; } const g = pass(f, 1); g;",
+        "function f() {} function pass(it) { if (x) return it; return it; } const g = pass(pass(f)); g;",
+    ];
+    for &text in FOUND {
+        with_program(&[("a.mjs", text)], |program| {
+            let found = program.resolve();
+            assert_eq!(
+                (found.referent, found.certainty),
+                (program.function(0, "f"), Expected),
+                "{text}"
+            );
+        });
+    }
+    const NOT_A_REFERENCE: &[&str] = &[
+        "function f() {} function pick(it, other) { if (x) return other; return it; } const g = pick(f, f); g;",
+        "function f() {} function pick(it) { if (x) return it; } const g = pick(f); g;",
+        "function f() {} function pick(it) { if (x) return; return it; } const g = pick(f); g;",
+        "function f() {} function pick(it) { if (x) { return it; } else { return it; } } const g = pick(f); g;",
+        "function f() {} function pick(it) { if (x) it = 1; if (x) return it; return it; } const g = pick(f); g;",
+        "function f() {} function pick(it = 1) { if (x) return it; return it; } const g = pick(f); g;",
+        "function f() {} function pick(...it) { if (x) return it; return it; } const g = pick(f); g;",
+        "function f() {} function pick({ it }) { if (x) return it; return it; } const g = pick(f); g;",
+        "function f() {} function pick(a, it) { if (x) return it; return it; } const g = pick(...[1], f); g;",
+        "function f() {} async function pick(it) { if (x) return it; return it; } const g = pick(f); g;",
+    ];
+    for &text in NOT_A_REFERENCE {
+        assert_unknown("a.mjs", text, UnknownReferent::NotAReference);
+    }
+}
+
+#[test]
 fn variable_without_a_value_that_is_stored_once() {
     const FOUND: &[&str] = &[
         "var g; g = function f() {}; g;",

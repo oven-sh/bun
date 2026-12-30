@@ -250,6 +250,12 @@ impl FileLowering<'_, '_, '_, '_> {
             FunctionKey::PrototypeMaker(_) | FunctionKey::ExportSetter { .. } => {
                 self.lower_function_that_does_nothing(function);
             }
+            FunctionKey::InitializerAdder(class) => {
+                self.lower_initializer_adder(function, class.class);
+            }
+            FunctionKey::DecoratorAccess { member, part, .. } => {
+                self.lower_decorator_access(function, member, part);
+            }
         }
     }
 }

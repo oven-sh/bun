@@ -22,7 +22,7 @@ use smallvec::SmallVec;
 use super::FileLowering;
 use super::decorators::Decoration;
 use super::member::PropertyName;
-use crate::ir::{ClassSlot, LayoutId, LayoutKey, PropertyKeyId, StringId, ValueId};
+use crate::ir::{ClassSlot, LayoutId, LayoutKey, PropertyKey, PropertyKeyId, StringId, ValueId};
 
 pub(in crate::lower) use self::accessors::{AccessorFunction, declare_accessor_function};
 pub(in crate::lower) use self::constructor::declare_constructor_of_class;
@@ -177,9 +177,10 @@ pub(in crate::lower) struct ClassEvaluation {
     pub(in crate::lower) class_object: ValueId,
     pub(in crate::lower) heritage: Option<ValueId>,
     pub(in crate::lower) name: StringId,
-    pub(in crate::lower) class_decorators: Option<ValueId>,
-    pub(in crate::lower) member_decorators: SmallVec<[(MemberId, ValueId); 4]>,
+    pub(in crate::lower) class_decorators: Option<SmallVec<[ValueId; 4]>>,
+    pub(in crate::lower) member_decorators: SmallVec<[(MemberId, SmallVec<[ValueId; 4]>); 4]>,
     pub(in crate::lower) member_names: SmallVec<[(MemberId, PropertyName); 4]>,
+    pub(in crate::lower) accessor_functions: SmallVec<[(MemberId, ValueId); 4]>,
     pub(in crate::lower) unconverted_keys: SmallVec<[(MemberId, ValueId); 4]>,
 }
 
@@ -271,6 +272,19 @@ impl<'s> FileLowering<'_, '_, '_, 's> {
     pub(in crate::lower) fn has_standard_class_decorators(&mut self, class: ClassId) -> bool {
         has_decorators(self.hir, self.hir[class].modifiers)
             && self.class_plan(class).transform == ClassTransform::Standard
+    }
+
+    /// Whether the class gets `Symbol.metadata` under a key that is known here.
+    pub(in crate::lower) fn defines_decorator_metadata(&mut self, class: ClassId) -> bool {
+        let plan = self.class_plan(class);
+        plan.transform == ClassTransform::Standard
+            && (!plan.decorations.is_empty() || has_decorators(self.hir, self.hir[class].modifiers))
+    }
+
+    pub(in crate::lower) fn decorator_metadata_key(&mut self) -> PropertyKeyId {
+        let text = self.intern_bytes(b"Symbol.metadata");
+        let key = PropertyKey::from_registered_symbol(text);
+        self.fragment.property_keys.intern(key)
     }
 
     pub(in crate::lower) fn is_class_named_by_its_declaration(&mut self, value: ExprId) -> bool {

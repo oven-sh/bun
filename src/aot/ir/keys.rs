@@ -48,6 +48,21 @@ pub enum FunctionKey {
         file: FileId,
         call: ExprId,
     },
+    /// `addInitializer` of the contexts that the decorators of a class and of its members get.
+    InitializerAdder(ClassRef),
+    /// A function of `access` in the contexts that the decorators of a member get.
+    DecoratorAccess {
+        file: FileId,
+        member: MemberId,
+        part: AccessPart,
+    },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum AccessPart {
+    Has,
+    Get,
+    Set,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -133,6 +148,8 @@ pub enum VariableKey {
     /// A static field that assignments add to a class: `C.name = value`.
     AddedStatic(Sym),
     PrototypeMaker(Sym),
+    /// The static field that holds `Symbol.metadata` of a class with decorators.
+    DecoratorMetadata(ClassRef),
 }
 
 impl FunctionKey {
@@ -146,6 +163,7 @@ impl FunctionKey {
             | FunctionKey::AccessorGetter { file, .. }
             | FunctionKey::AccessorSetter { file, .. }
             | FunctionKey::PrivateNameTest { file, .. }
+            | FunctionKey::DecoratorAccess { file, .. }
             | FunctionKey::ModuleRequest { file, .. }
             | FunctionKey::CopiedGetter { file, .. }
             | FunctionKey::ExportSetter { file, .. } => file,
@@ -154,7 +172,8 @@ impl FunctionKey {
             FunctionKey::ClassSignature(class)
             | FunctionKey::ImplicitConstructor(class)
             | FunctionKey::InstanceInitializer(class)
-            | FunctionKey::StaticInitializer(class) => class.file,
+            | FunctionKey::StaticInitializer(class)
+            | FunctionKey::InitializerAdder(class) => class.file,
         }
     }
 }
@@ -222,7 +241,9 @@ impl VariableKey {
     pub fn home_file(&self) -> Option<FileId> {
         match *self {
             VariableKey::Symbol(symbol) => Some(symbol.file),
-            VariableKey::ClassSlot { class, .. } => Some(class.file),
+            VariableKey::ClassSlot { class, .. } | VariableKey::DecoratorMetadata(class) => {
+                Some(class.file)
+            }
             VariableKey::ModuleExports(file)
             | VariableKey::ModulePath { file, .. }
             | VariableKey::MockOf(file)

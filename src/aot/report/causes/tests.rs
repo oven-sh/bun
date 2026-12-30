@@ -1156,7 +1156,7 @@ fn what_decorators_return_shares_their_entry() {
     let [class, decorator, method, this, argument, read] = program.places[..] else {
         panic!("six places");
     };
-    let helper = BuiltinId::CompilerHelpersApplyClassDecorators;
+    let helper = BuiltinId::CompilerHelpersSetDecoratorMetadata;
     let origins = [
         result_of(helper, location(PROGRAM, class)),
         origin_at(TypeOriginReason::OutsideCaller, location(PROGRAM, method)),

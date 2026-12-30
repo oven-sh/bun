@@ -44,7 +44,7 @@ pub(in crate::lower) fn plan_decorations(
     lists
 }
 
-fn create_decoration(hir: &hir::File<'_>, member: MemberId) -> Option<Decoration> {
+pub(super) fn create_decoration(hir: &hir::File<'_>, member: MemberId) -> Option<Decoration> {
     let node = hir[member];
     if !has_decorators(hir, node.modifiers) {
         return None;

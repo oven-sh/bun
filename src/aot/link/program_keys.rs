@@ -321,6 +321,10 @@ impl OrderedKey for ProgramFunctionKey {
             } => return join_rank(self.project, 15, [file.0, helper.0, getter.0]),
             FunctionKey::PrototypeMaker(it) => (16, it.file, it.id.0),
             FunctionKey::ExportSetter { file, call } => (17, file, call.0),
+            FunctionKey::InitializerAdder(it) => (18, it.file, it.class.0),
+            FunctionKey::DecoratorAccess { file, member, part } => {
+                return join_rank(self.project, 19, [file.0, member.0, part as u32]);
+            }
         };
         join_rank(self.project, variant, [file.0, second, 0])
     }
@@ -399,6 +403,7 @@ impl OrderedKey for ProgramVariableKey {
             VariableKey::EvaluationMark(file) => (20, file.0, 0),
             VariableKey::AddedStatic(it) => (21, it.file.0, it.id.0),
             VariableKey::PrototypeMaker(it) => (22, it.file.0, it.id.0),
+            VariableKey::DecoratorMetadata(class) => (23, class.file.0, class.class.0),
         };
         join_rank(declared.project, variant, [first, second, 0])
     }

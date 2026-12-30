@@ -525,6 +525,64 @@ test.concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
 });
 
+test.concurrent.each(["plain", "attributed"])(
+  "the first %s JSON import sees a late loader hook",
+  async firstWithHook => {
+    const attribute = ', { with: { type: "json" } }';
+    using dir = tempDir("import-attributes-late-hook", {
+      "entry.js": `
+      const first = await import("./state.json"${firstWithHook === "plain" ? attribute : ""});
+      let calls = 0;
+      Bun.plugin({
+        name: "late-json-loader",
+        setup(build) {
+          build.onLoad({ filter: /state\\.json$/ }, () => {
+            ++calls;
+            return { loader: "text", contents: "override" };
+          });
+        },
+      });
+      const next = await import("./state.json"${firstWithHook === "attributed" ? attribute : ""});
+      console.log(JSON.stringify([first.default, next.default, calls]));
+    `,
+      "state.json": '{"count":0}',
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: '[{"count":0},"override",1]\n', stderr: "", exitCode: 0 });
+  },
+);
+
+test.concurrent.each([
+  ["nonmatching onLoad", 'build.onLoad({ filter: /other\\.json$/ }, () => ({ loader: "text", contents: "other" }));'],
+  ["declining onLoad", "build.onLoad({ filter: /state\\.json$/ }, () => undefined);"],
+  ["async declining onLoad", "build.onLoad({ filter: /state\\.json$/ }, async () => { await 0; });"],
+  ["unrelated virtual module", 'build.module("unused:module", () => ({ loader: "object", exports: {} }));'],
+  ["empty clearAll", ""],
+])("JSON re-exports share the disk module after %s", async (_, setup) => {
+  using dir = tempDir("import-attributes-plugin-fallback", {
+    "preload.js": setup
+      ? `Bun.plugin({ name: "json-fallback", setup(build) { ${setup} } });`
+      : "Bun.plugin.clearAll();",
+    "entry.js": `
+      import direct from "./state.json" with { type: "json" };
+      export { default as fromExport } from "./state.json" with { type: "json" };
+      import { fromExport } from "./entry.js";
+      direct.count++;
+      console.log(JSON.stringify([direct === fromExport, fromExport.count]));
+    `,
+    "state.json": '{"count":0}',
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--preload", "./preload.js", "entry.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[true,1]\n", stderr: "", exitCode: 0 });
+});
+
 describe.concurrent("a type that is stored as UTF-16", () => {
   test.each([
     ["import()", `(await import("./config.txt", { with: { type } })).default`],

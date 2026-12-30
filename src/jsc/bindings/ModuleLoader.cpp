@@ -39,6 +39,7 @@
 #include "../modules/ObjectModule.h"
 #include "JSCommonJSModule.h"
 #include "BunCompiledModules.h"
+#include "BunClientData.h"
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
@@ -55,6 +56,7 @@ using namespace Zig;
 using namespace WebCore;
 
 extern "C" BunLoaderType Bun__getDefaultLoader(JSC::JSGlobalObject*, const BunString* specifier, const BunString* typeAttribute);
+extern "C" bool Bun__hasDefaultJSONLoader(JSC::JSGlobalObject*, const BunString*);
 
 JSC::JSObject* createAsyncModuleRequiredError(JSC::JSGlobalObject* globalObject, const WTF::String& specifier)
 {
@@ -243,6 +245,7 @@ struct ModuleFetch {
     JSC::JSString* specifierJS;
     BunString* typeAttribute;
     BunPlugin::OnLoad::Matches& onLoad;
+    bool sourcePhase { false };
 };
 
 template<bool allowPromise>
@@ -255,7 +258,8 @@ static JSValue fetchESMSourceCode(
     BunString* referrer,
     BunString* typeAttribute,
     bool onLoadDeclined = false,
-    const CodeString* pluginContents = nullptr);
+    const CodeString* pluginContents = nullptr,
+    bool sourcePhase = false);
 
 static void waitForOnLoad(Zig::GlobalObject* globalObject, PendingVirtualModuleResult* pendingModule, JSC::JSPromise* promise, const BunPlugin::OnLoad::Matches& matches)
 {
@@ -575,6 +579,7 @@ static JSValue handleVirtualModuleResult(
         auto specifierString = specifier->toWTFString(BunString::ZeroCopy);
         auto referrerString = referrer->toWTFString(BunString::ZeroCopy);
         PendingVirtualModuleResult* pendingModule = PendingVirtualModuleResult::create(globalObject, specifierString, referrerString);
+        pendingModule->sourcePhase = fetch.sourcePhase;
         JSC::JSPromise* internalPromise = pendingModule->internalPromise();
         if (moduleMock)
             pendingModule->internalField(PendingVirtualModuleResult::ModuleMock).set(vm, pendingModule, moduleMock);
@@ -1305,6 +1310,49 @@ static bool waitsForOtherImports(Zig::GlobalObject* globalObject, const BunStrin
     return !globalObject->hasOverriddenModuleWrapper && !globalObject->onLoadPlugins.hasVirtualModules() && !Bun::hasCompiledModules() && Bun__waitsForOtherImports(globalObject->bunVM(), &key);
 }
 
+static JSValue diskJSONModule(
+    Zig::GlobalObject* globalObject, JSModuleGraph* graph, const Identifier& key,
+    ScriptFetchParameters::Type type, JSSourceCode* source)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* loader = moduleLoaderOf(globalObject, scope, graph);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    using Type = ScriptFetchParameters::Type;
+    auto* entry = loader->getRegisteredMayBeNull(key, type);
+    if (entry && entry->isRequestedAtSourcePhaseOnly())
+        return source;
+
+    auto& modules = WebCore::clientData(vm)->diskJSONModules;
+    const auto find = [&](ModuleRegistryEntry* candidate) -> AbstractModuleRecord* {
+        if (!candidate)
+            return nullptr;
+        auto it = modules.find(candidate);
+        if (it == modules.end() || it->value.entry.get() != candidate)
+            return nullptr;
+        auto* record = it->value.record.get();
+        return !candidate->record() || candidate->record() == record ? record : nullptr;
+    };
+
+    auto* record = find(entry);
+    if (!record)
+        record = find(loader->getRegisteredMayBeNull(key, type == Type::JSON ? Type::JavaScript : Type::JSON));
+    if (!record) {
+        auto* made = loader->makeModule(globalObject, key, source);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (made->status() != JSPromise::Status::Fulfilled)
+            return made;
+        record = uncheckedDowncast<AbstractModuleRecord>(made->result());
+    }
+    if (!entry) {
+        entry = loader->ensureRegistered(globalObject, key, type);
+        entry->provideModule(vm, record);
+    }
+    modules.set(entry, WebCore::JSVMClientData::DiskJSONModule { Weak { entry }, Weak { record } });
+    return record;
+}
+
 static JSC::JSPromise* holdCommonJSFile(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, JSString* key, Ref<JSC::SourceProvider>&& provider, bool ignoreESModuleAnnotation)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -1324,7 +1372,8 @@ static JSValue fetchESMSourceCode(
     BunString* referrer,
     BunString* typeAttribute,
     bool onLoadDeclined,
-    const CodeString* pluginContents)
+    const CodeString* pluginContents,
+    bool sourcePhase)
 {
     void* bunVM = globalObject->bunVM();
     auto& vm = JSC::getVM(globalObject);
@@ -1361,7 +1410,7 @@ static JSValue fetchESMSourceCode(
 
     bool wasModuleMock = false;
     BunPlugin::OnLoad::Matches onLoad;
-    const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad };
+    const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad, sourcePhase };
     const bool asksPlugins = !onLoadDeclined && !pluginContents;
     if (asksPlugins && !typeAttribute && (!globalObject->onLoadPlugins.isEmpty() || globalObject->onLoadPlugins.hasVirtualModules())) [[unlikely]] {
         onLoad.loader = Bun::moduleLoaderOf(globalObject, scope, graph);
@@ -1594,7 +1643,23 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueModuleSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
+        auto key = specifier->toWTFString(BunString::ZeroCopy);
+        auto* source = createJSValueModuleSourceCode(vm, value, key);
+        const bool typedJSON = typeAttribute && typeAttribute->toWTFString(BunString::ZeroCopy) == "json"_s;
+        if ((!typeAttribute || typedJSON) && !sourcePhase && !pluginContents && !Bun::hasCompiledModules()
+            && !Bun::isFileInExecutable(key) && Bun__hasDefaultJSONLoader(globalObject, specifier)) {
+            auto type = typedJSON ? ScriptFetchParameters::Type::JSON : ScriptFetchParameters::Type::JavaScript;
+            JSValue module = diskJSONModule(globalObject, graph, Identifier::fromString(vm, key), type, source);
+            if (auto* failed = dynamicDowncast<JSPromise>(module)) {
+                if constexpr (allowPromise) {
+                    RELEASE_AND_RETURN(scope, failed);
+                } else {
+                    RELEASE_AND_RETURN(scope, reject(failed->result()));
+                }
+            }
+            RELEASE_AND_RETURN(scope, rejectOrResolve(module));
+        }
+        RELEASE_AND_RETURN(scope, rejectOrResolve(source));
     }
     // TOML and JSONC may go through here
     else if (res->result.value.tag == SyntheticModuleType::ExportsObject) {
@@ -1638,7 +1703,8 @@ JSValue fetchESMSourceCodeSync(
     BunString* referrer,
     BunString* typeAttribute)
 {
-    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+    return fetchESMSourceCode<false>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute,
+        false, nullptr, WebCore::clientData(globalObject->vm())->isLoadingModuleSource);
 }
 
 JSValue fetchESMSourceCodeAsync(
@@ -1650,7 +1716,8 @@ JSValue fetchESMSourceCodeAsync(
     BunString* referrer,
     BunString* typeAttribute)
 {
-    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute);
+    return fetchESMSourceCode<true>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute,
+        false, nullptr, WebCore::clientData(globalObject->vm())->isLoadingModuleSource);
 }
 
 // Returns the JSSourceCode or a promise for it. Empty without an exception means it's waiting on the next onLoad callback's promise.
@@ -1721,11 +1788,11 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
     }
     BunString typeAttribute = Bun::toString(typeAttributeWtf);
     JSValue graph = pendingModule->internalField(PendingVirtualModuleResult::ModuleGraph).get();
-    const ModuleFetch fetch { graph ? uncheckedDowncast<Bun::JSModuleGraph>(graph) : nullptr, specifierJS, typeAttributeWtf.isNull() ? nullptr : &typeAttribute, matches };
+    const ModuleFetch fetch { graph ? uncheckedDowncast<Bun::JSModuleGraph>(graph) : nullptr, specifierJS, typeAttributeWtf.isNull() ? nullptr : &typeAttribute, matches, pendingModule->sourcePhase };
     ErrorableResolvedSource res;
 
     if (!value)
-        RELEASE_AND_RETURN(scope, fetchESMSourceCode<true>(globalObject, fetch.graph, specifierJS, &res, &specifier, &referrer, fetch.typeAttribute, !fetchesAgain));
+        RELEASE_AND_RETURN(scope, fetchESMSourceCode<true>(globalObject, fetch.graph, specifierJS, &res, &specifier, &referrer, fetch.typeAttribute, !fetchesAgain, nullptr, fetch.sourcePhase));
 
     JSValue result = handleVirtualModuleResult<false>(globalObject, value, &res, &specifier, &referrer, fetch, !!moduleMock);
     RETURN_IF_EXCEPTION(scope, {});

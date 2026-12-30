@@ -287,6 +287,7 @@ void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::Collection
     clearIfDead(m_requestHeadersStructures.ofObjectPrototype);
     for (auto& entry : m_requestHeadersStructures.entries)
         clearIfDead(entry.structure);
+    diskJSONModules.removeIf([](auto& entry) { return !entry.value.entry || !entry.value.record; });
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

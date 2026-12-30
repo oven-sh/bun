@@ -81,6 +81,7 @@ public:
     static Structure* createStructure(VM&, JSGlobalObject*, JSValue);
 
     JSC::JSPromise* internalPromise();
+    bool sourcePhase { false };
 
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;

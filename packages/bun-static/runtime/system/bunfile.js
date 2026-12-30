@@ -269,19 +269,16 @@ class Range {
   }
 }
 
-/** For fileTry. Bun reads the pieces of a stream on the loop too. */
-const EVEN_IN_SERVERS = 64;
 const closer = fd => () => $sys.fileCall("close", fd);
 /** The pieces of a regular file, from a descriptor that it closes. */
 function piecesOfFile(fd, size, at, limit) {
   const descriptors = require("./descriptors");
   const guard = descriptors.guard(closer(fd));
   let reading, undelivered;
-  const release = () => void (descriptors.unguard(guard) && $sys.fileCall("close", fd));
   function close() {
-    // Most reads are done at once, and only delivered later. By then a server may have dropped thousands of such streams.
-    if (!$prelude.hooks.someJobHas?.(x => x === fd, 256)) (release(), $sys.freeBytes(undelivered));
-    return Promise.allSettled([reading]).then(release);
+    if (descriptors.unguard(guard)) $sys.fileCall("close", fd);
+    // A piece is read at once, and only delivered later. By then a server may have dropped thousands of such streams.
+    $sys.freeBytes(undelivered);
   }
   /** Bun sees the end along with the last piece, so what is appended because of that piece is not read. */
   const isAtEnd = count => count && count < CHUNK && at === size && binding.fstatSync(fd).size === size;
@@ -289,8 +286,8 @@ function piecesOfFile(fd, size, at, limit) {
     const wanted = Math.min(Math.max(size - at, 4096), CHUNK, limit);
     const bytes = (undelivered = $sys.roomFor(wanted) ?? Buffer.allocUnsafe(wanted));
     const call = OPERATIONS.read(fd, bytes, 0, bytes.length, at);
-    call.use |= EVEN_IN_SERVERS;
-    // As in Bun, a stream goes on until its reader waits. If many took turns, each would have pieces under way.
+    // As in Bun, a stream goes on until its reader waits, and holds back the events that would start others.
+    // If a thread took over from a slow read, each message or request that has come would have a piece under way.
     call.isPrompt = true;
     reading = new Promise((resolve, reject) => start("read", call, resolve, reject, "read")).then(
       count => {
@@ -298,7 +295,8 @@ function piecesOfFile(fd, size, at, limit) {
         if (!guard.release) return callback(null);
         at += count;
         limit = isAtEnd(count) ? 0 : limit - count;
-        callback(!count ? (close(), null) : count < wanted ? $sys.copyOfBytes(bytes, 0, count) : bytes);
+        if (!count) return (close(), callback(null));
+        callback(count < wanted ? ($sys.copyOfBytes(bytes, 0, count) ?? bytes.subarray(0, count)) : bytes);
       },
       error => (close(), callback(null, error)),
     );
@@ -412,7 +410,7 @@ class FileFeed {
     const pieces = this.#pieces();
     if (!pieces) return this.useReader(source).start();
     source.limit = 0;
-    source.onCancel = async () => void (await pieces.close());
+    source.onCancel = pieces.close;
     source.onCancel.statusOfFile = pieces.status;
     if (pieces.tryToRead) source.origin = new OpenFile(source, pieces);
     source.onPull = () =>

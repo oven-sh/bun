@@ -350,13 +350,17 @@ function endJob(job) {
   job.reply = listOf(job.name, job.reply);
   job.callback(job);
 }
-/** Calls back with the reply. That is in a later turn, unless the call is prompt and needs no thread. */
+/** Calls back with the reply. That is in a later turn, unless the call is prompt. Such a one is made at once, however long it takes. */
 const request = (name, call, callback) => submit(newJob(name, call, job => callback(job.reply)));
 function submit(job) {
   const { name, call, callback } = job;
   // A thread would hardly get there before what a FileSink has kept.
   $flushFileSinks?.();
   const { use, file, other, a, b, c, d } = call;
+  if (call.isPrompt) {
+    job.reply = $sys.fileCall(name, file, other, a, b, c, d);
+    return queueMicrotask(() => callback(job));
+  }
   // A second try would come after whatever the program does next. The check takes a descriptor, which a thread could miss.
   if (!pending && typeof file !== "number") $prelude.hooks.makeRoomFor?.(name);
   areInline ??= $sys.filesAreInline();

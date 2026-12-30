@@ -156,6 +156,7 @@ keepImport open/host.js open/parts.js
 keepMatch open/parts.js regexp.js
 keepOriginal open/host.js open/replaced.js
 keepRejectionContext open/host.js open/parts.js
+keepRemoval open/events.js open/signals.js
 keepRequests open/generators.js open/parts.js
 keepsImmediates loop.js open/system.js
 keepsInputOfHashes crypto.js open/node.js open/parts.js
@@ -168,6 +169,7 @@ lastExactStatus files.js open/parts.js
 laterSteps collections.js open/parts.js
 latestMatch open/parts.js regexp.js
 leastSweep host.js open/parts.js
+leaveSources open/events.js open/signals.js
 lengthOfAny open/arrays.js prelude.js
 lifted open/parts.js prelude.js
 link open/webassembly.js prelude.js
@@ -185,6 +187,7 @@ memberForCaller open/replaced.js prelude.js
 memberForEngine open/host.js open/streamed-hashes.js open/system.js
 monitorError node.js open/events.js
 moveHandler open/events.js open/signals.js
+moveStateOfSignal open/events.js open/signals.js
 namesInText evaluator/entry.js open/host.js
 namesOf open/objects.js prelude.js
 namesOfOwnModules open/host.js open/system.js
@@ -274,6 +277,7 @@ showTo host.js open/host.js
 slotsOfTable open/parts.js prelude.js
 soon loop.js open/system.js
 sourceInImage open/parts.js open/utilities.js
+sourcesOfSignal open/events.js open/signals.js
 spelledModule library.js open/host.js open/system.js
 spreadable open/arrays.js prelude.js
 spreadsByIndex open/library.js prelude.js

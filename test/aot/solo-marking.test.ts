@@ -128,4 +128,42 @@ describe.skipIf(!without("locked environment"))("a thread that marks alone", () 
     expect(waiting.length).toBeGreaterThan(1);
     expect(Math.max(...waiting.map((count, i) => count - (waiting[i - 1] ?? 0)))).toBeLessThan(4 * length);
   });
+
+  // It would visit a large table that keeps changing in more rounds, and take longer in all.
+  test.skipIf(isASAN || isDebug)("leaves a collection that takes many rounds to the usual marker", async () => {
+    using dir = tempDir("aot-solo-marking-rounds", {
+      "map.js": `
+        const map = new Map();
+        for (let i = 0; i < 1e6; i++) map.set(i, { i });
+        for (let i = 0; i < 5e5; i++) map.set((i * 7919) % 5e4, { a: { i }, b: { i } });
+        console.log(map.size);`,
+    });
+    const command = [bunExe(), "compile", "map.js", "--outfile", executable("map")];
+    expect(await run(command, String(dir), { ...bunEnv, BUN_DEBUG_TEST_AOT_THREADS: undefined })).toMatchObject({
+      exitCode: 0,
+    });
+    const env = {
+      ...bunEnv,
+      BUN_JSC_logGC: "1",
+      BUN_JSC_verifySoloMarking: "1",
+      BUN_JSC_gcMaxHeapSize: String(16 << 20),
+      BUN_JSC_numberOfGCMarkers: "1",
+      BUN_JSC_useStochasticMutatorScheduler: "0",
+    };
+    // On a busy machine, a run can do without a collection that takes many.
+    let collections: string[][], stdout: string, exitCode: number | null;
+    let attempts = 0;
+    do {
+      let stderr: string;
+      ({ stdout, stderr, exitCode } = await run([executable("map")], String(dir), env));
+      collections = stderr.split(": START ").map(log => log.split("i#17:"));
+    } while (exitCode === 0 && !collections.some(rounds => rounds.length > 1) && ++attempts < 20);
+    expect({
+      stdout,
+      hasManyRounds: collections.some(rounds => rounds.length > 1),
+      marksAlone: collections.some(([early]) => early.includes(" solo=")),
+      marksAloneForLong: collections.some(([, late]) => late?.includes(" solo=")),
+      exitCode,
+    }).toEqual({ stdout: "1000000\n", hasManyRounds: true, marksAlone: true, marksAloneForLong: false, exitCode: 0 });
+  });
 });

@@ -1,25 +1,114 @@
+use std::borrow::Cow;
+
 use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
 use super::matcher::{EXPECTED, This, Verdict, fail};
 use super::{Expect, JSValueTestExt as _};
 
-/// Unlike `u8::is_ascii_whitespace`, a vertical tab is whitespace.
-fn without_whitespace(text: &[u8]) -> impl Iterator<Item = &u8> {
-    text.iter().filter(|byte| !matches!(byte, b' ' | b'\t'..=b'\r'))
+/// The code units of a string, which `includes()`, `startsWith()`, `endsWith()` and `===` compare. Its UTF-8 would turn
+/// every lone surrogate into U+FFFD.
+#[derive(Copy, Clone)]
+pub(super) enum Units<'a> {
+    Latin1(&'a [u8]),
+    Utf16(&'a [u16]),
+}
+
+impl<'a> Units<'a> {
+    /// `BunString__fromJS` makes a `WTFStringImpl` or `Empty`, never UTF-8, so an 8-bit string is Latin-1.
+    pub(super) fn of(string: &'a bun_core::String) -> Self {
+        debug_assert!(!string.is_utf8());
+        if string.is_utf16() { Units::Utf16(string.utf16()) } else { Units::Latin1(string.latin1()) }
+    }
+
+    pub(super) fn to_utf16(self) -> Cow<'a, [u16]> {
+        match self {
+            Units::Latin1(units) => Cow::Owned(units.iter().map(|&unit| u16::from(unit)).collect()),
+            Units::Utf16(units) => Cow::Borrowed(units),
+        }
+    }
+
+    /// `latin1` when both are 8-bit, else `utf16`, widening only an 8-bit side.
+    pub(super) fn compare<R>(
+        self,
+        other: Units<'_>,
+        latin1: fn(&[u8], &[u8]) -> R,
+        utf16: fn(&[u16], &[u16]) -> R,
+    ) -> R {
+        match (self, other) {
+            (Units::Latin1(a), Units::Latin1(b)) => latin1(a, b),
+            (Units::Utf16(a), Units::Utf16(b)) => utf16(a, b),
+            (a, b) => utf16(&a.to_utf16(), &b.to_utf16()),
+        }
+    }
+}
+
+/// Both converted to strings, compared by `latin1` or `utf16`.
+pub(super) fn compare_strings<R>(
+    global: &JSGlobalObject,
+    text: JSValue,
+    other: JSValue,
+    latin1: fn(&[u8], &[u8]) -> R,
+    utf16: fn(&[u16], &[u16]) -> R,
+) -> JsResult<R> {
+    let (text, other) = (text.to_bun_string(global)?, other.to_bun_string(global)?);
+    Ok(Units::of(&text).compare(Units::of(&other), latin1, utf16))
+}
+
+pub(super) fn contains_latin1(text: &[u8], substring: &[u8]) -> bool {
+    substring.is_empty() || strings::contains(text, substring)
+}
+
+pub(super) fn contains_utf16(text: &[u16], substring: &[u16]) -> bool {
+    strings::index_of_utf16(text, substring).is_some()
+}
+
+/// `text.includes(substring)`, with both converted to strings.
+pub(super) fn includes(global: &JSGlobalObject, text: JSValue, substring: JSValue) -> JsResult<bool> {
+    compare_strings(global, text, substring, contains_latin1, contains_utf16)
+}
+
+/// How often `needle` occurs in `text` without overlapping.
+fn occurrences_utf16(text: &[u16], needle: &[u16]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    let (mut total, mut rest) = (0, text);
+    while let Some(at) = strings::index_of_utf16(rest, needle) {
+        total += 1;
+        rest = &rest[at + needle.len()..];
+    }
+    total
+}
+
+/// ASCII whitespace, vertical tab included.
+fn is_whitespace(unit: u16) -> bool {
+    matches!(unit, 0x20 | 0x09..=0x0D)
+}
+
+fn equal_ignoring_whitespace<T: Copy + Into<u16> + PartialEq>(a: &[T], b: &[T]) -> bool {
+    fn without<T: Copy + Into<u16>>(text: &[T]) -> impl Iterator<Item = &T> {
+        text.iter().filter(|&&unit| !is_whitespace(unit.into()))
+    }
+    without(a).eq(without(b))
 }
 
 impl Expect {
     pub(crate) fn to_start_with(&self, this: This<'_>, cx: &mut JsScope<'_>, expected: JsLocal<'_>) -> Verdict {
-        Self::to_have_substring(this, cx, expected, "toStartWith", "start with", strings::starts_with)
+        Self::to_have_substring(this, cx, expected, "toStartWith", "start with", |global, text, prefix| {
+            compare_strings(global, text, prefix, <[u8]>::starts_with, <[u16]>::starts_with)
+        })
     }
 
     pub(crate) fn to_end_with(&self, this: This<'_>, cx: &mut JsScope<'_>, expected: JsLocal<'_>) -> Verdict {
-        Self::to_have_substring(this, cx, expected, "toEndWith", "end with", strings::ends_with)
+        Self::to_have_substring(this, cx, expected, "toEndWith", "end with", |global, text, suffix| {
+            compare_strings(global, text, suffix, <[u8]>::ends_with, <[u16]>::ends_with)
+        })
     }
 
     pub(crate) fn to_include(&self, this: This<'_>, cx: &mut JsScope<'_>, expected: JsLocal<'_>) -> Verdict {
-        Self::to_have_substring(this, cx, expected, "toInclude", "include", strings::contains)
+        Self::to_have_substring(this, cx, expected, "toInclude", "include", includes)
     }
 
     #[optimize(size)]
@@ -29,17 +118,14 @@ impl Expect {
         expected: JsLocal<'_>,
         name: &'static str,
         verb: &'static str,
-        has: fn(&[u8], &[u8]) -> bool,
+        has: fn(&JSGlobalObject, JSValue, JSValue) -> JsResult<bool>,
     ) -> Verdict {
         let expected = expected.to_js();
         if !expected.is_string() {
             return Err(cx.global().throw(format_args!("{name}() requires the first argument to be a string")));
         }
         let (m, received) = this.start(cx, name, EXPECTED)?;
-        let matched = received.is_string() && {
-            let (text, substring) = (received.to_utf8(m.global)?, expected.to_utf8(m.global)?);
-            substring.is_empty() || has(&text, &substring)
-        };
+        let matched = received.is_string() && has(m.global, received, expected)?;
         if m.passes(matched) { m.pass() } else { m.fail_expected_to(verb, expected, received) }
     }
 
@@ -65,7 +151,7 @@ impl Expect {
         if !received.is_string() {
             return Err(m.global.throw(format_args!("toIncludeRepeated() requires the expect(value) to be a string")));
         }
-        let (text, needle) = (received.to_utf8(m.global)?, substring.to_utf8(m.global)?);
+        let (text, needle) = (received.to_bun_string(m.global)?, substring.to_bun_string(m.global)?);
         if needle.is_empty() {
             return Err(m
                 .global
@@ -73,7 +159,8 @@ impl Expect {
         }
 
         let times = count.to_u32();
-        if m.passes(strings::count(&text, &needle) == times as usize) {
+        let found = Units::of(&text).compare(Units::of(&needle), strings::count, occurrences_utf16);
+        if m.passes(found == times as usize) {
             return m.pass();
         }
         let verb = match (m.not(), times) {
@@ -142,10 +229,14 @@ impl Expect {
         if !expected.is_string() {
             return Err(m.global.throw(format_args!("toEqualIgnoringWhitespace() requires argument to be a string")));
         }
-        let matched = received.is_string() && {
-            let (received, expected) = (received.to_utf8(m.global)?, expected.to_utf8(m.global)?);
-            without_whitespace(&received).eq(without_whitespace(&expected))
-        };
+        let matched = received.is_string()
+            && compare_strings(
+                m.global,
+                received,
+                expected,
+                equal_ignoring_whitespace::<u8>,
+                equal_ignoring_whitespace::<u16>,
+            )?;
         if m.passes(matched) { m.pass() } else { m.fail_expected(expected, received) }
     }
 }

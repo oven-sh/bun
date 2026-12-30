@@ -1,8 +1,8 @@
-use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{BuiltinName, JSGlobalObject, JSValue, JsResult};
 
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
+use super::text::includes;
 use super::{Expect, ExpectAny, JSValueTestExt as _, Promise, Received};
 use crate::generated_bindgen::expect::js_ExpectAny;
 
@@ -26,10 +26,7 @@ impl Text {
     /// `None` for a RegExp without `test`.
     fn matches(self, global: &JSGlobalObject, expected: JSValue, message: JSValue) -> JsResult<Option<bool>> {
         Ok(Some(match self {
-            Text::Substring => {
-                let (substring, message) = (expected.to_utf8(global)?, message.to_utf8(global)?);
-                strings::contains(&message, &substring)
-            }
+            Text::Substring => includes(global, message, expected)?,
             // TODO: REMOVE THIS GETTER! Expose a binding to call .test on the RegExp object directly.
             Text::Pattern => match expected.get(global, "test")? {
                 Some(test) => test.call(global, expected, &[message])?.to_boolean(),

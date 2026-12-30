@@ -1,9 +1,9 @@
-use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsError, JsResult};
 
 use super::expect_deferred::{Asked, Pass, Question};
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
+use super::text::{Units, contains_latin1, contains_utf16, includes};
 use super::{Expect, show};
 
 fn any_item(
@@ -190,8 +190,7 @@ impl Expect {
             any_item(global, received, |item| item.is_strict_equal(expected, global))?
         } else if received.is_string_literal() && (expected.is_string_literal() || self.is_vitest()) {
             // Vitest searches with `indexOf()`, which converts `expected` to a string. Jest refuses a non-string.
-            let (text, substring) = (received.to_utf8(global)?, expected.to_utf8(global)?);
-            substring.is_empty() || strings::contains(&text, &substring)
+            includes(global, received, expected)?
         } else if self.is_vitest() && is_dom_node(global, received)? {
             if !is_dom_node(global, expected)? {
                 return Err(global.throw_type_error(format_args!(
@@ -219,12 +218,19 @@ impl Expect {
         } else if received.is_string_literal() && expected.js_type().is_string_object_like() {
             false
         } else if received.is_string() && expected.is_string() {
-            // Jest spreads the string into an array, so only one code point can be in it.
-            let (text, character) = (received.to_utf8(global)?, expected.to_utf8(global)?);
-            let code_points = strings::CodepointIterator::init(&character);
-            let mut cursor = strings::Cursor::default();
-            let _ = code_points.next(&mut cursor);
-            !code_points.next(&mut cursor) && strings::contains(&text, &character)
+            // Jest spreads the string into an array of code points, a lone surrogate being one, and compares each.
+            let (text, character) = (received.to_bun_string(global)?, expected.to_bun_string(global)?);
+            let character_units = Units::of(&character).to_utf16();
+            let mut code_points = char::decode_utf16(character_units.iter().copied());
+            match (code_points.next(), code_points.next()) {
+                // A whole code point can't start or end inside another one.
+                (Some(Ok(_)), None) => Units::of(&text).compare(Units::of(&character), contains_latin1, contains_utf16),
+                (Some(Err(lone)), None) => match Units::of(&text) {
+                    Units::Utf16(text) => has_lone_surrogate(text, lone.unpaired_surrogate()),
+                    Units::Latin1(_) => false,
+                },
+                _ => false,
+            }
         } else if received.is_iterable(global)? {
             any_item_equals(global, items_of(global, received)?, expected)?
         } else {
@@ -238,6 +244,19 @@ impl Expect {
         }
         m.fail_expected_to("contain", expected, received)
     }
+}
+
+/// True if `surrogate` is in `text` and not half of a pair there.
+fn has_lone_surrogate(text: &[u16], surrogate: u16) -> bool {
+    let is_high = |unit: u16| (0xD800..=0xDBFF).contains(&unit);
+    let is_low = |unit: u16| (0xDC00..=0xDFFF).contains(&unit);
+    (0..text.len()).filter(|&at| text[at] == surrogate).any(|at| {
+        if is_high(surrogate) {
+            !text.get(at + 1).is_some_and(|&next| is_low(next))
+        } else {
+            at == 0 || !is_high(text[at - 1])
+        }
+    })
 }
 
 fn array_argument(m: &Matcher<'_>, expected: JsLocal<'_>) -> JsResult<JSValue> {

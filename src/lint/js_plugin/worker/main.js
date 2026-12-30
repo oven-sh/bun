@@ -89,6 +89,7 @@ const LOAD_SETTINGS = 3;
 const DONE = "0";
 const FAILED = "1";
 const NEEDS_PLUGINS = "2";
+const NOT_INSTALLED = "5";
 const NEEDS_SETTINGS = "6";
 
 // The content of the message that is being handled.
@@ -1062,6 +1063,20 @@ let groups = [];
 let currentRule = null;
 let currentNode = null;
 let currentListening = null;
+// When ESLint calls a listener: `ReportedOn` in `eslint.js`.
+const ENTERING = 0;
+const LEAVING = 1;
+const LEAVING_CODE_PATH = 2;
+// The code path events that ESLint calls with the node last, and when.
+const CODE_PATH_EVENTS = new Map([
+  ["onCodePathStart", ENTERING],
+  ["onCodePathEnd", LEAVING_CODE_PATH],
+  ["onCodePathSegmentStart", ENTERING],
+  ["onCodePathSegmentEnd", LEAVING],
+  ["onCodePathSegmentLoop", ENTERING],
+  ["onUnreachableCodePathSegmentStart", ENTERING],
+  ["onUnreachableCodePathSegmentEnd", LEAVING],
+]);
 let fileIsSvelte = false;
 // `currentRule.rule.create()` is being called.
 let isCreating = false;
@@ -1360,6 +1375,7 @@ function lint() {
   const fileContext = fileSettings.freezes ? oxlintFileContext : new FileContext();
   // Only a rule that gets types can read too much from them.
   const asked = (flags & 512) !== 0 ? (typed ??= readTypes()).asked : null;
+  const { reportContext } = fileIsSvelte ? lazyPart("eslint") : {};
   for (let position = 0; position < count; position++) {
     const entry = entries[position];
     entry.position = entry.reporter.position = position;
@@ -1520,6 +1536,7 @@ function describeLoadError(error) {
 const lacksSomething =
   / is not (?:a |an |defined|iterable)|Cannot (?:access|destructure|find|read|set) |Can't find variable/;
 
+const LINT_WITH_ESLINT = 20;
 const COMPILE_SVELTE = 31;
 
 // By name: what the parts of the program return that few projects need. To parse one costs millions of instructions, so a realm does
@@ -1533,18 +1550,29 @@ function lazyPart(name) {
   if (part === undefined) {
     // What the parts use of the program. `cwd` doesn't change anymore.
     const shared = {
+      CODE_PATH_EVENTS,
       DONE,
+      ENTERING,
       FAILED,
+      LEAVING,
+      LINT_WITH_ESLINT,
+      MESSAGE,
       NOT_INSTALLED,
+      askForJson,
       countLoadingSince,
       createRequire,
       cwd,
+      importAll,
+      load,
+      locatedPlugin,
       messageOf,
       messageText,
       messageWords,
       nodePath,
+      pathToFileURL,
       program,
       require,
+      ruleAt,
     };
     const source = `(function (${Object.keys(shared)}) {"use strict";${native.askText(LAZY_PART, name)}\n})\n//# sourceURL=bun-lint-plugins.js`;
     part = evaluate(source)(...Object.values(shared));
@@ -1568,7 +1596,7 @@ function handle(kind) {
 function respond(kind) {
   if (kind >= COMPILE_SVELTE) return lazyPart("svelte").handleForSvelte();
   if (kind >= FORMAT_WITH_PRETTIER) return handleForPrettier();
-  if (kind >= LINT_WITH_ESLINT) return handleForEslint(kind);
+  if (kind >= LINT_WITH_ESLINT) return lazyPart("eslint").handleForEslint(kind);
   if (kind >= PREPROCESS) return handleForProcessor(kind);
   if (kind === LOAD_SETTINGS) {
     return loadSettings(askForJson(MESSAGE)).catch(error => FAILED + describeLoadError(error));

@@ -454,6 +454,7 @@ function emitCompressedEmbeds(ctx: Ctx): void {
       "src/lint/plugins/n/es_syntax_names.txt",
       "src/sema/messages.txt",
       "src/lint/js_plugin/worker/eslint_patch.js",
+      "src/lint/js_plugin/worker/eslint.js",
       "src/lint/js_plugin/worker/svelte.js",
       "src/aot/prelude/array-search.ts",
       "src/aot/prelude/array-sort.ts",
@@ -476,15 +477,9 @@ function emitCompressedEmbeds(ctx: Ctx): void {
     // Files that are read together share a frame. The Rust side relies on the order.
     {
       name: "lint/plugin-host.js",
-      inputs: [
-        "paths.js",
-        "ast.js",
-        "scope.js",
-        "processor.js",
-        "eslint.js",
-        "prettier.js",
-        "main.js",
-      ].map(file => resolve(cfg.cwd, "src/lint/js_plugin/worker", file)),
+      inputs: ["paths.js", "ast.js", "scope.js", "processor.js", "prettier.js", "main.js"].map(file =>
+        resolve(cfg.cwd, "src/lint/js_plugin/worker", file),
+      ),
     },
     {
       name: "lint/config-scripts.js",

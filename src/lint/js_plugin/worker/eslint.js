@@ -4,12 +4,10 @@
 // by the `Linter` of the `eslint` that the project has installed. It is given a configuration that is made here, of what the other
 // side has found to be configured for the file and of the few objects that this takes: the parser, the plugin that has the
 // language, the rules that are on. The configuration file is not run.
-
-const LINT_WITH_ESLINT = 20;
-const CONFIGURE_ESLINT = 21;
+//
+// The program only loads this part for such a file or a component: `lazyPart` in `main.js`.
 
 const NEEDS_ESLINT_CONFIGURATION = "4";
-const NOT_INSTALLED = "5";
 // What ESLint throws while the rules that only it runs lint a file for the other side, when the rules are traced: the
 // id of the rule it was setting up, or nothing once every rule is set up, then a line break, then the message.
 const THROWN_BY_RULES = "8";
@@ -40,7 +38,7 @@ function eslintFrom(directory) {
       found.traverses = hookTraversal(traverser?.prototype);
     } catch {}
   }
-  loadingTime += performance.now() - started;
+  countLoadingSince(started);
   eslintPackages.set(directory, found);
   return found;
 }
@@ -255,22 +253,9 @@ let settingUp = null;
 // before it; the listener's key, whose specificity and then text order the listeners of one node (`null` for a code
 // path event, which has none); and the listener's position among those called on entering or leaving the node: a code
 // path event's (0) before a selector's (1), unless the event ends the node's code path (2).
-const ENTERING = 0;
-const LEAVING = 1;
-const LEAVING_CODE_PATH = 2;
+// The first three are in `main.js`.
 const AT_THE_END = 3;
 const AFTER_THE_END = 4;
-
-// The code path events that ESLint calls with the node last, and when.
-const CODE_PATH_EVENTS = new Map([
-  ["onCodePathStart", ENTERING],
-  ["onCodePathEnd", LEAVING_CODE_PATH],
-  ["onCodePathSegmentStart", ENTERING],
-  ["onCodePathSegmentEnd", LEAVING],
-  ["onCodePathSegmentLoop", ENTERING],
-  ["onUnreachableCodePathSegmentStart", ENTERING],
-  ["onUnreachableCodePathSegmentEnd", LEAVING],
-]);
 
 const EVENT = 0;
 const SELECTOR = 1;
@@ -531,7 +516,7 @@ async function configureEslint([id, run, built]) {
   if (eslint === null) return NOT_INSTALLED;
   const started = performance.now();
   const configs = await (built === null ? wholeConfiguration(eslint, run) : builtConfiguration(eslint, run, built));
-  loadingTime += performance.now() - started;
+  countLoadingSince(started);
   const options = { ...run, aboutLayout: new Set(run.aboutLayout) };
   const linter = new eslint.Linter({ cwd, configType: "flat" });
   eslintConfigurations.set(id, { linter, configs, options, traverses: eslint.traverses });
@@ -690,3 +675,5 @@ function handleForEslint(kind) {
     return failed(error);
   }
 }
+
+return { handleForEslint, reportContext };

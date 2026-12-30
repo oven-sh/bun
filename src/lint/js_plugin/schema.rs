@@ -25,8 +25,6 @@ pub fn program() -> impl Iterator<Item = &'static [u8]> {
             "\0",
             include_str!("worker/processor.js"),
             "\0",
-            include_str!("worker/eslint.js"),
-            "\0",
             include_str!("worker/prettier.js"),
             "\0",
             include_str!("worker/main.js"),
@@ -39,6 +37,10 @@ pub fn program() -> impl Iterator<Item = &'static [u8]> {
 /// The part of the program called `name`, which a realm requests when it first needs it: `lazyPart` in `worker/main.js`.
 pub(super) fn lazy_part(name: &[u8]) -> &'static [u8] {
     match name {
+        b"eslint" => bun_zstd::embed_compressed!(
+            "src/lint/js_plugin/worker/eslint.js",
+            include_bytes!("worker/eslint.js")
+        ),
         b"svelte" => bun_zstd::embed_compressed!(
             "src/lint/js_plugin/worker/svelte.js",
             include_bytes!("worker/svelte.js")

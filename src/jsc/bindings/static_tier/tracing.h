@@ -1302,7 +1302,7 @@ static void sweep_long_strings(Marker& m) {
     P& string = entry.string;
     String& text = entry.text;
     // A text that shares the characters keeps the string. There is none amid "forget_long", which may call malloc.
-    if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && text.impl()->hasOneRef()))) string = nullptr;
+    if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && !entry.is_used_by_engine()))) string = nullptr;
     if (string) m.pin(P_V(string));
     else if (!is_in_malloc && !entry.is_used_by_engine()) text = {};
   }

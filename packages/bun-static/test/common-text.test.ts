@@ -39,6 +39,18 @@ describe.concurrent.skipIf(!hasTier)("a string that grows", () => {
     compare("steps.cjs", "--without=inference --check", ["1000"], { BUN_STATIC_STRESS: "5" }));
 });
 
+describe.concurrent.skipIf(!hasTier)("a string of the engine that crosses again", () => {
+  test.each(MODES)("is not taken for a similar one, %s", flags => compare("similar.cjs", `${flags} --check`, ["3000"]));
+  test("nor under stress", () =>
+    compare("similar.cjs", "--without=inference --check", ["300"], { BUN_STATIC_STRESS: "5" }));
+  describe.skipIf(isASAN).each(["--without=inference", "--without=parts"])("%s", flags => {
+    const variables = { MOST_MEGABYTES: "600" };
+    test("is kept only a few times, although many others cross", () => compare("kept-often.cjs", flags, [], variables));
+    test("takes no more memory each time that it goes back", () =>
+      compare("sent-back.cjs", flags, ["5", "20000", "0"], variables));
+  });
+});
+
 test.concurrent.skipIf(!hasTier || isASAN)(
   "strings that grow are not copied where they take half of a limit on data",
   () => compare("kept.cjs", "--without=inference", ["100"], {}, "ulimit -d 900000"),

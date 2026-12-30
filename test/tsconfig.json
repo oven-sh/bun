@@ -51,6 +51,7 @@
     "integration/bun-types/fixture", // declares globals, bun-types.test.ts checks it with its own tsconfig.json
     "aot/programs", // many declare globals, and the folder has its own tsconfig.json
     "aot/parallel", // many declare globals, run-parallel.ts builds each under the nearest tsconfig.json
+    "aot/parallel-test-runs", // harness/test-runs-in-folders.ts runs a copy of each project. Packages lie in "installed", and some files have syntax errors on purpose: one stops the type check of every file
     "aot/fixtures", // what the programs of aot/parallel import
     "aot/answers", // programs whose one free name is report(): engine/answers.ts makes a test of each
     "aot/ir", // texts that the compiler is asked about: some declare globals, and each folder has its own tsconfig.json

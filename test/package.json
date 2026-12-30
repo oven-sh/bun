@@ -117,7 +117,7 @@
   },
   "private": true,
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun check",
     "bd:v": "(bun run --silent --cwd=../ build:debug &> /tmp/bun.debug.build.log || (cat /tmp/bun.debug.build.log && rm -rf /tmp/bun.debug.build.log && exit 1)) && rm -f /tmp/bun.debug.build.log && ../build/debug/bun-debug",
     "bd": "BUN_DEBUG_QUIET_LOGS=1 bun --silent bd:v"
   },

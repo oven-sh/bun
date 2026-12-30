@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
 import { join } from "node:path";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { names } from "./natives-fixture.js";
 
 const fixture = join(import.meta.dir, "natives-fixture.js");
@@ -45,16 +46,23 @@ describe("bun --useJSThreads", () => {
         while (!Atomics.load(state, "isDone")) list.check("11.0.0.1"), Atomics.add(state, "checks", 1);
       });
       while (!Atomics.load(state, "checks"));
-      let count = 0;
-      for (let i = 0; i < 100; i++) count += list.rules.length;
+      let count = 0, longest = 0;
+      for (let i = 0; i < 100; i++) {
+        const start = performance.now();
+        count += list.rules.length;
+        longest = Math.max(longest, performance.now() - start);
+      }
       Atomics.store(state, "isDone", true);
       thread.join();
-      console.log(count);`;
+      console.log(count, longest);`;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--useJSThreads", "-e", script],
       env: { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "50" },
     });
-    expect(await proc.stdout.text()).toBe("100000\n");
+    const [count, longest] = (await proc.stdout.text()).split(" ").map(Number);
+    expect(count).toBe(100000);
+    // A wait for the collector gives up after three seconds.
+    expect(longest, dependsOnLoad).toBeLessThan(2900);
     expect(await proc.exited).toBe(0);
   });
 

@@ -196,6 +196,7 @@ export const Expect = b.class({
     assertions: { args: { expected: b.any }, ...js },
     closeTo: asymmetricMatchers.closeTo,
     extend: { args: { matchers: b.any }, ...js },
+    fail: { args: { message: b.any }, ...js, rustName: "static_fail" },
     getState: { returns: b.any.returning("object"), ...js },
     hasAssertions: { ...js, length: 1 },
     not: { getter: ExpectStatic, capability: "heap", rustName: "static_not" },

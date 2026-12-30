@@ -1590,6 +1590,32 @@ declare module "bun:test" {
     unreachable(msg?: string | Error): never;
 
     /**
+     * Throws an `Error` named `AssertionError`, like `expect.fail(message)` in Vitest.
+     * Chai's `expect.fail(actual, expected, message)` form isn't supported: the first argument is the message.
+     *
+     * It doesn't count as an assertion for `expect.assertions()` and `expect.hasAssertions()`.
+     * The matcher `expect(value).fail()` is a different function.
+     *
+     * @param message the message of the error. Defaults to `"expect.fail()"`
+     *
+     * @example
+     * ```ts
+     * import { expect, test } from "bun:test";
+     *
+     * test("parse rejects an empty string", () => {
+     *   try {
+     *     parse("");
+     *   } catch (e: any) {
+     *     expect(e.code).toBe("EMPTY");
+     *     return;
+     *   }
+     *   expect.fail("parse did not throw");
+     * });
+     * ```
+     */
+    fail(message?: string): never;
+
+    /**
      * Like `expect()`, but doesn't throw when a matcher fails. The failure is reported, the test keeps running,
      * and it's marked as failed at the end.
      *

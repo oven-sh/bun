@@ -406,13 +406,22 @@ declare module "vitest" {
   /** The type of {@link expect}. */
   export interface ExpectStatic
     extends
-      Omit<Expect, "soft" | "poll" | "extend" | "not" | keyof AsymmetricMatchersBuiltin>,
+      Omit<Expect, "soft" | "poll" | "extend" | "not" | "fail" | keyof AsymmetricMatchersBuiltin>,
       AsymmetricMatchersContaining {
     /**
      * @param actual the value to check
      * @param message printed before the failure if the matcher fails
      */
     <T>(actual: T, message?: string): Assertion<void, T>;
+    /**
+     * Throws an `Error` named `AssertionError`. It doesn't count as an assertion for `expect.assertions()` and
+     * `expect.hasAssertions()`.
+     *
+     * Chai's `expect.fail(actual, expected, message)` form isn't supported: the first argument is the message.
+     *
+     * @param message the message of the error. Defaults to `"expect.fail()"`
+     */
+    fail(message?: string): never;
     /**
      * Like `expect()`, but doesn't throw when a matcher fails. The failure is reported, the test keeps running, and it's
      * marked as failed at the end.

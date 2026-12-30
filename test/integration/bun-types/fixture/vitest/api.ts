@@ -282,6 +282,10 @@ test("expect", async () => {
   expectTypeOf(expect.getState().currentTestName).toEqualTypeOf<string | undefined>();
   expect.setState({ assertionCalls: 0 });
   if (Math.random() > 2) expect.unreachable("never");
+  expectTypeOf(expect.fail).toEqualTypeOf<(message?: string) => never>();
+  if (Math.random() > 2) expect.fail("never");
+  // @ts-expect-error
+  if (Math.random() > 2) expect.fail(1, 2);
 });
 
 // test, describe and hooks

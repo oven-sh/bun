@@ -610,6 +610,28 @@ test("the queue drains", async () => {
 - `interval` and `timeout` are measured in real time, even with [fake timers](/test/dates-times). Each attempt also advances the fake clock by `interval`.
 - `expect.poll()` doesn't support `.resolves`, `.rejects`, `toThrow()`, or the snapshot matchers. Use `vi.waitFor()` for those.
 
+## Failing a Test
+
+`expect.fail()` throws an error named `AssertionError`. Call it on a line the test must not reach:
+
+```ts title="example.test.ts" icon="/icons/typescript.svg"
+test("parse rejects an empty string", () => {
+  try {
+    parse("");
+  } catch (error) {
+    expect(error.code).toBe("EMPTY");
+    return;
+  }
+  expect.fail("parse did not throw");
+});
+```
+
+- The message is optional. The default is `"expect.fail()"`.
+- `expect.fail()` reads only its first argument. Chai's `expect.fail(actual, expected, message)` form isn't supported.
+- `expect.fail()` doesn't count as an assertion for `expect.assertions()` and `expect.hasAssertions()`.
+- `expect.unreachable()` throws an error named `UnreachableError` in the same way.
+- The matcher `expect(value).fail()` is a different function.
+
 ## Assertion Counting
 
 Bun supports verifying that a specific number of assertions were called during a test:
@@ -851,6 +873,8 @@ Bun implements the following matchers. Full Jest compatibility is planned; see t
 | ✅     | `.getState()`              |
 | ✅     | `.setState()`              |
 | ✅     | `.addSnapshotSerializer()` |
+| ✅     | `.fail()`                  |
+| ✅     | `.unreachable()`           |
 
 `expect.toSatisfy(predicate)` stands in for a value, like `expect.any()`. It matches any value that `predicate` returns a truthy value for:
 

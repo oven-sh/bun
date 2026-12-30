@@ -1,10 +1,12 @@
 use core::mem::size_of;
 use core::ops::Range;
 
-use bun_sys::elf::PT_LOAD;
+use bun_sys::elf::{PT_INTERP, PT_LOAD};
 
 pub(crate) use crate::elf::PF_W;
-use crate::elf::{Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr, SHN_LORESERVE, read_ehdr, validate_elf64_le};
+use crate::elf::{
+    Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr, SHN_LORESERVE, SHT_NOBITS, read_ehdr, validate_elf64_le,
+};
 use crate::image::ImageError;
 use crate::{read_struct, write_struct};
 
@@ -19,6 +21,14 @@ pub(crate) const PT_PHDR: u32 = 6;
 const MAX_TABLE_END_OFFSET: u64 = 4096;
 // Linux refuses a table that is larger than a page (binfmt_elf.c, load_elf_phdrs).
 const MAX_TABLE_SIZE: u64 = 4096;
+// A tool that gives the file a longer path of the loader (patchelf --set-interpreter) puts a segment of its own at the start of
+// the file: the ELF header, the table, and the path behind it. Up to this offset the table can then grow where it is.
+// It is not the page size: `self_interp_is_nix_store` reads as many bytes for the table and the path on every machine.
+const FRONT_SIZE: u64 = 4096;
+const PATH_ALIGNMENT: u64 = 8;
+const EHDR_SIZE: u64 = size_of::<Elf64_Ehdr>() as u64;
+const SECTION_HEADER_SIZE: usize = size_of::<Elf64_Shdr>();
+const SHT_NULL: u32 = 0;
 const EI_OSABI: usize = 7;
 const ELFOSABI_FREEBSD: u8 = 9;
 // Type of the note named "Bun\0" whose descriptor is room for the program header table.
@@ -136,6 +146,208 @@ struct TableLocation {
     file_offset: u64,
     capacity: usize,
     address: Option<u64>,
+    front: Option<Front>,
+}
+
+/// The path of the loader, which lies behind the table, and where it goes so that the table can grow up to it.
+#[derive(Copy, Clone)]
+struct MovedPath {
+    from: u64,
+    to: u64,
+    size: u64,
+    /// The section header that names the same bytes (`.interp`).
+    section: Option<usize>,
+}
+
+/// A segment at the start of the file in which nothing follows the table but the path of the loader.
+#[derive(Copy, Clone)]
+struct Front {
+    address: u64,
+    path: Option<MovedPath>,
+}
+
+impl MovedPath {
+    fn resolve_section(&self, front_address: u64, section: Elf64_Shdr) -> Elf64_Shdr {
+        Elf64_Shdr {
+            sh_addr: front_address.wrapping_add(self.to),
+            sh_offset: self.to,
+            sh_size: self.size,
+            ..section
+        }
+    }
+}
+
+impl Front {
+    fn is_segment(&self, header: &Elf64_Phdr) -> bool {
+        header.p_type == PT_LOAD && header.p_offset == 0 && header.p_vaddr == self.address
+    }
+
+    /// `header` as `ProgramHeaderTable::write` leaves it.
+    fn resolve(&self, header: Elf64_Phdr) -> Elf64_Phdr {
+        match self.path {
+            _ if self.is_segment(&header) => Elf64_Phdr {
+                p_filesz: header.p_filesz.max(FRONT_SIZE),
+                p_memsz: header.p_memsz.max(FRONT_SIZE),
+                ..header
+            },
+            Some(path) if header.p_type == PT_INTERP && header.p_offset == path.from => {
+                Elf64_Phdr {
+                    p_offset: path.to,
+                    p_vaddr: self.address.wrapping_add(path.to),
+                    p_paddr: self.address.wrapping_add(path.to),
+                    ..header
+                }
+            }
+            _ => header,
+        }
+    }
+
+    fn section_entry_offset(&self, ehdr: &Elf64_Ehdr) -> Option<u64> {
+        let index = self.path?.section? as u64;
+        ehdr.e_shoff
+            .checked_add(index.checked_mul(SECTION_HEADER_SIZE as u64)?)
+    }
+
+    fn is_in_file(&self, elf: &[u8], ehdr: &Elf64_Ehdr) -> bool {
+        let has_section = self.path.is_none_or(|path| path.section.is_none())
+            || self
+                .section_entry_offset(ehdr)
+                .is_some_and(|offset| bytes_at(elf, offset, SECTION_HEADER_SIZE as u64).is_some());
+        has_section && bytes_at(elf, 0, FRONT_SIZE).is_some()
+    }
+
+    /// Moves the path and says so in its section header. `is_in_file` holds.
+    fn move_path(&self, elf: &mut [u8], ehdr: &Elf64_Ehdr) {
+        let Some(path) = self.path else {
+            return;
+        };
+        let (from, to, size) = (path.from as usize, path.to as usize, path.size as usize);
+        elf.copy_within(from..from + size, to);
+        elf[from..to.min(from + size)].fill(0);
+        let entry = self
+            .section_entry_offset(ehdr)
+            .and_then(|offset| bytes_at_mut(elf, offset, SECTION_HEADER_SIZE as u64));
+        if let Some(entry) = entry {
+            let section = path.resolve_section(self.address, read_struct(entry));
+            write_struct(entry, &section);
+        }
+    }
+}
+
+fn intersects(offset: u64, size: u64, window: &Range<u64>) -> bool {
+    size > 0 && offset < window.end && offset.saturating_add(size) > window.start
+}
+
+fn load_segments(headers: &[Elf64_Phdr]) -> impl Iterator<Item = Elf64_Phdr> {
+    let loads = headers.iter().filter(|load| load.p_type == PT_LOAD);
+    loads.copied()
+}
+
+/// Where the table can grow without leaving offset 64. patchelf takes it to be there: what it makes longer it writes
+/// behind the ELF header wherever the file has free bytes, and then the table where the file says the table is. A table
+/// that has moved behind free bytes is overwritten so. `None` unless the file says of every byte behind the table what it is.
+fn find_front(elf: &[u8], ehdr: &Elf64_Ehdr, headers: &[Elf64_Phdr]) -> Option<TableLocation> {
+    let table_end = EHDR_SIZE + table_size(headers.len());
+    if ehdr.e_phoff != EHDR_SIZE || table_end > FRONT_SIZE {
+        return None;
+    }
+    let window = table_end..FRONT_SIZE;
+    // Linux before 5.18 takes the first segment for the whole file, Linux since 5.18 the last that holds the table.
+    let load = headers.iter().find(|header| header.p_type == PT_LOAD)?;
+    if load.p_offset != 0 || load.p_filesz < table_end {
+        return None;
+    }
+    let bytes = bytes_at(elf, window.start, window.end - window.start)?;
+
+    let mut path_segment: Option<&Elf64_Phdr> = None;
+    for header in headers
+        .iter()
+        .filter(|header| !core::ptr::eq(*header, load))
+    {
+        if header.p_type == PT_LOAD && header.p_offset < FRONT_SIZE {
+            return None;
+        }
+        if !intersects(header.p_offset, header.p_filesz, &window) {
+            continue;
+        }
+        let is_inside =
+            header.p_offset >= window.start && header.p_filesz <= window.end - header.p_offset;
+        if header.p_type != PT_INTERP || !is_inside || path_segment.is_some() {
+            return None;
+        }
+        path_segment = Some(header);
+    }
+    // Without section headers nothing says that no section lies there.
+    let section_table_size = u64::from(ehdr.e_shnum) * SECTION_HEADER_SIZE as u64;
+    let sections = bytes_at(elf, ehdr.e_shoff, section_table_size).filter(|_| ehdr.e_shnum > 0)?;
+    let mut path_section = None;
+    for (index, entry) in sections
+        .as_chunks::<SECTION_HEADER_SIZE>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let section: Elf64_Shdr = read_struct(entry);
+        let has_no_bytes = matches!(section.sh_type, SHT_NULL | SHT_NOBITS);
+        if has_no_bytes || !intersects(section.sh_offset, section.sh_size, &window) {
+            continue;
+        }
+        let names_path = path_segment.is_some_and(|path| {
+            section.sh_offset == path.p_offset && section.sh_size <= window.end - path.p_offset
+        });
+        if !names_path || path_section.is_some() {
+            return None;
+        }
+        path_section = Some(index);
+    }
+    // Bytes that nothing names are not free: patchelf leaves a section header where it was, and fills what a path left.
+    let path_bytes = path_segment.map_or(window.end..window.end, |path| {
+        path.p_offset..path.p_offset + path.p_filesz
+    });
+    let is_zero = |range: Range<u64>| {
+        let range = (range.start - window.start) as usize..(range.end - window.start) as usize;
+        bytes[range].iter().all(|byte| *byte == 0)
+    };
+    if !is_zero(window.start..path_bytes.start) || !is_zero(path_bytes.end..window.end) {
+        return None;
+    }
+    // Where the segment is shorter, it grows over zeros that no other segment may map.
+    let front_end = load.p_vaddr.checked_add(FRONT_SIZE)?;
+    let is_in_the_way = |other: &Elf64_Phdr| {
+        other.p_type == PT_LOAD
+            && !core::ptr::eq(other, load)
+            && other.p_vaddr < front_end
+            && other.p_vaddr.saturating_add(other.p_memsz) > load.p_vaddr
+    };
+    if load.p_memsz < FRONT_SIZE && headers.iter().any(is_in_the_way) {
+        return None;
+    }
+
+    let path = path_segment.map(|path| MovedPath {
+        from: path.p_offset,
+        to: path
+            .p_offset
+            .max((FRONT_SIZE - path.p_filesz) & !(PATH_ALIGNMENT - 1)),
+        size: path.p_filesz,
+        section: path_section,
+    });
+    let front = Front {
+        address: load.p_vaddr,
+        path: path.filter(|path| path.to != path.from),
+    };
+    let table_end = path.map_or(FRONT_SIZE, |path| path.to);
+    let capacity = ((table_end - EHDR_SIZE) / PROGRAM_HEADER_SIZE as u64) as usize;
+    let table = FileExtent {
+        offset: EHDR_SIZE,
+        size: table_size(capacity),
+    };
+    let loads = load_segments(headers).map(|load| front.resolve(load));
+    Some(TableLocation {
+        file_offset: EHDR_SIZE,
+        capacity,
+        address: Some(find_table_address(loads, table)?),
+        front: Some(front),
+    })
 }
 
 pub(crate) fn note_alignment(segment_alignment: u64) -> usize {
@@ -181,11 +393,13 @@ fn find_room_descriptor(elf: &[u8], segment: &Elf64_Phdr) -> Option<FileExtent> 
 }
 
 // Linux before 5.18 computes AT_PHDR as the first segment's p_vaddr - p_offset + e_phoff.
-fn find_table_address(headers: &[Elf64_Phdr], table: FileExtent) -> Option<u64> {
+fn find_table_address(
+    mut loads: impl Iterator<Item = Elf64_Phdr>,
+    table: FileExtent,
+) -> Option<u64> {
     let table_end = table.offset.checked_add(table.size)?;
-    headers
-        .iter()
-        .find(|load| load.p_type == PT_LOAD && load.p_offset == 0 && table_end <= load.p_filesz)
+    loads
+        .find(|load| load.p_offset == 0 && table_end <= load.p_filesz)
         .and_then(|load| load.p_vaddr.checked_add(table.offset))
 }
 
@@ -205,11 +419,12 @@ fn find_room(elf: &[u8], headers: &[Elf64_Phdr]) -> Option<TableLocation> {
     if !room.offset.is_multiple_of(PROGRAM_HEADER_ALIGNMENT) {
         return None;
     }
-    let address = find_table_address(headers, room)?;
+    let address = find_table_address(load_segments(headers), room)?;
     Some(TableLocation {
         file_offset: room.offset,
         capacity: compute_room_capacity(room, *elf.get(EI_OSABI)?),
         address: Some(address),
+        front: None,
     })
 }
 
@@ -218,6 +433,7 @@ pub(crate) struct ProgramHeaderTable {
     capacity: usize,
     file_offset: u64,
     address: Option<u64>,
+    front: Option<Front>,
     previous_file_offset: u64,
     previous_count: usize,
 }
@@ -238,16 +454,19 @@ impl ProgramHeaderTable {
             .collect();
         let location = find_room(elf, &headers)
             .filter(|room| room.capacity >= count)
+            .or_else(|| find_front(elf, ehdr, &headers))
             .unwrap_or_else(|| TableLocation {
                 file_offset: current.offset,
                 capacity: count,
-                address: find_table_address(&headers, current),
+                address: find_table_address(load_segments(&headers), current),
+                front: None,
             });
         Ok(ProgramHeaderTable {
             headers,
             capacity: location.capacity,
             file_offset: location.file_offset,
             address: location.address,
+            front: location.front,
             previous_file_offset: current.offset,
             previous_count: count,
         })
@@ -276,7 +495,8 @@ impl ProgramHeaderTable {
         self.headers.insert(index, header);
     }
 
-    pub(crate) fn write(&self, elf: &mut [u8]) -> Result<(), ImageError> {
+    /// Nothing is written if it fails.
+    pub(crate) fn write(&mut self, elf: &mut [u8]) -> Result<(), ImageError> {
         if self.headers.len() > self.capacity {
             return Err(ImageError::HeaderRoomExhausted);
         }
@@ -287,18 +507,40 @@ impl ProgramHeaderTable {
             u16::try_from(self.headers.len()).map_err(|_| ImageError::HeaderRoomExhausted)?;
 
         let previous_size = table_size(self.previous_count);
-        bytes_at_mut(elf, self.previous_file_offset, previous_size)
-            .ok_or(ImageError::MalformedHeaders)?
-            .fill(0);
-        let table = bytes_at_mut(elf, self.file_offset, table_size(self.capacity))
-            .ok_or(ImageError::MalformedHeaders)?;
+        let new_size = table_size(self.capacity);
+        let is_in_file = bytes_at(elf, self.previous_file_offset, previous_size).is_some()
+            && bytes_at(elf, self.file_offset, new_size).is_some()
+            && self.front.is_none_or(|front| front.is_in_file(elf, &ehdr));
+        if !is_in_file {
+            return Err(ImageError::MalformedHeaders);
+        }
+        // Once: a second call finds the path where this one puts it.
+        if let Some(front) = self.front.take() {
+            front.move_path(elf, &ehdr);
+            for header in &mut self.headers {
+                *header = front.resolve(*header);
+            }
+        }
+        elf[self.previous_file_offset as usize..][..previous_size as usize].fill(0);
+        let table = &mut elf[self.file_offset as usize..][..new_size as usize];
         table.fill(0);
         let entries = table.as_chunks_mut::<PROGRAM_HEADER_SIZE>().0.iter_mut();
         for (entry, header) in entries.zip(&self.headers) {
             write_struct(entry, &self.resolve_table_segment(*header));
         }
         write_struct(elf, &ehdr);
+        (self.previous_file_offset, self.previous_count) = (self.file_offset, self.headers.len());
         Ok(())
+    }
+
+    /// `sections` as they are once `write` has moved the path of the loader. For a caller that writes them afterwards.
+    pub(crate) fn resolve_sections(&self, sections: &mut [Elf64_Shdr]) {
+        let Some((front, path)) = self.front.and_then(|front| Some((front, front.path?))) else {
+            return;
+        };
+        if let Some(section) = path.section.and_then(|index| sections.get_mut(index)) {
+            *section = path.resolve_section(front.address, *section);
+        }
     }
 
     fn resolve_table_segment(&self, header: Elf64_Phdr) -> Elf64_Phdr {
@@ -558,6 +800,151 @@ pub(crate) mod tests {
         toy.finish(e_machine, text.sh_addr, &segments)
     }
 
+    /// How `patchelf --set-interpreter` lays out its segment in front of the file.
+    #[derive(Copy, Clone, Debug)]
+    pub(crate) enum SegmentInFront {
+        /// patchelf 0.15: one page, and a segment for all of it.
+        WholePage,
+        /// patchelf 0.18: two pages, a segment that ends behind the path, and the first segment of the linker begins at its notes.
+        TableAndPath,
+        /// patchelf 0.19: the same in one page.
+        TableAndPathInOnePage,
+    }
+
+    impl SegmentInFront {
+        pub(crate) const ALL: [SegmentInFront; 3] = [
+            SegmentInFront::WholePage,
+            SegmentInFront::TableAndPath,
+            SegmentInFront::TableAndPathInOnePage,
+        ];
+    }
+
+    /// The segments of the toy, the segment in front, and the path of the loader.
+    pub(crate) const FRONT_SEGMENT_COUNT: u64 = TOY_SEGMENT_COUNT + 2;
+    pub(crate) const FRONT_TABLE_END: u64 = EHDR_SIZE + FRONT_SEGMENT_COUNT * PHDR_SIZE;
+    pub(crate) const LOADER_PATH: &[u8] =
+        b"/nix/store/0123456789abcdfghijklmnpqrsvwxyz-glibc-2.40-66/lib/ld-linux-x86-64.so.2\0";
+    /// Where the table leaves that path when it grows in place, and how many headers it holds then.
+    pub(crate) const PATH_OFFSET_IN_PLACE: u64 = (FRONT_SIZE - LOADER_PATH.len() as u64) & !7;
+    pub(crate) const CAPACITY_IN_PLACE: usize =
+        ((PATH_OFFSET_IN_PLACE - EHDR_SIZE) / PHDR_SIZE) as usize;
+
+    /// The toy after `patchelf --set-interpreter`, and by how many bytes its contents moved.
+    pub(crate) fn with_segment_in_front(original: &[u8], shape: SegmentInFront) -> (Vec<u8>, u64) {
+        with_path_in_front(original, shape, LOADER_PATH)
+    }
+
+    pub(crate) fn with_path_in_front(
+        original: &[u8],
+        shape: SegmentInFront,
+        path: &[u8],
+    ) -> (Vec<u8>, u64) {
+        let ehdr = read_ehdr(original);
+        let mut segments = read_table(original).headers;
+        let first_load = segments
+            .iter()
+            .position(|segment| segment.p_type == PT_LOAD)
+            .unwrap();
+        let page_size = segments[first_load].p_align;
+        let path_offset = EHDR_SIZE + table_size(segments.len() + 2);
+        let path_size = path.len() as u64;
+        let (shift, front_size, skipped) = match shape {
+            SegmentInFront::WholePage => (page_size, page_size, 0),
+            SegmentInFront::TableAndPath => (2 * page_size, path_offset + path_size, NOTES_OFFSET),
+            SegmentInFront::TableAndPathInOnePage => {
+                (page_size, path_offset + path_size, NOTES_OFFSET)
+            }
+        };
+        for segment in &mut segments {
+            segment.p_offset += shift;
+        }
+        let first = &mut segments[first_load];
+        let front_address = first.p_vaddr - shift;
+        first.p_offset += skipped;
+        first.p_vaddr += skipped;
+        first.p_paddr += skipped;
+        first.p_filesz -= skipped;
+        first.p_memsz -= skipped;
+        let front = Elf64_Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_W,
+            p_offset: 0,
+            p_vaddr: front_address,
+            p_paddr: front_address,
+            p_filesz: front_size,
+            p_memsz: front_size,
+            p_align: page_size,
+        };
+        let path_segment = Elf64_Phdr {
+            p_type: PT_INTERP,
+            p_flags: PF_R,
+            p_offset: path_offset,
+            p_vaddr: front_address + path_offset,
+            p_paddr: front_address + path_offset,
+            p_filesz: path_size,
+            p_memsz: path_size,
+            p_align: 1,
+        };
+        segments.splice(first_load..first_load, [front, path_segment]);
+        for segment in &mut segments {
+            if segment.p_type == PT_PHDR {
+                segment.p_offset = EHDR_SIZE;
+                segment.p_vaddr = front_address + EHDR_SIZE;
+                segment.p_paddr = front_address + EHDR_SIZE;
+                segment.p_filesz = path_offset - EHDR_SIZE;
+                segment.p_memsz = path_offset - EHDR_SIZE;
+            }
+        }
+
+        let mut elf = vec![0; shift as usize];
+        elf.extend_from_slice(original);
+        let entries = elf[EHDR_SIZE as usize..path_offset as usize]
+            .as_chunks_mut::<PROGRAM_HEADER_SIZE>()
+            .0
+            .iter_mut();
+        for (entry, segment) in entries.zip(&segments) {
+            write_struct(entry, segment);
+        }
+        write_bytes(&mut elf, path_offset, path);
+        let e_shoff = ehdr.e_shoff + shift;
+        let entries = elf[e_shoff as usize..]
+            .as_chunks_mut::<SHDR_SIZE>()
+            .0
+            .iter_mut();
+        for entry in entries.skip(1) {
+            let mut section: Elf64_Shdr = read_struct(entry);
+            section.sh_offset += shift;
+            write_struct(entry, &section);
+        }
+        // patchelf moves `.interp` with the path. The toy has no such section: this one has no name.
+        let path_section = Elf64_Shdr {
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC,
+            sh_addr: front_address + path_offset,
+            sh_offset: path_offset,
+            sh_size: path_size,
+            sh_addralign: 1,
+            ..create_null_section_header()
+        };
+        elf.extend_from_slice(&[0; SHDR_SIZE]);
+        write_struct(&mut elf[original.len() + shift as usize..], &path_section);
+        let moved_header = Elf64_Ehdr {
+            e_phoff: EHDR_SIZE,
+            e_phnum: segments.len() as u16,
+            e_shoff,
+            e_shnum: ehdr.e_shnum + 1,
+            ..ehdr
+        };
+        write_struct(&mut elf, &moved_header);
+        (elf, shift)
+    }
+
+    pub(crate) fn path_section(elf: &[u8]) -> Elf64_Shdr {
+        let ehdr = read_ehdr(elf);
+        let last = ehdr.e_shoff as usize + (usize::from(ehdr.e_shnum) - 1) * SHDR_SIZE;
+        read_struct(&elf[last..])
+    }
+
     fn toy() -> Vec<u8> {
         toy_elf(Architecture::X86_64, true)
     }
@@ -679,12 +1066,317 @@ pub(crate) mod tests {
             edited(&toy, move_room_past_first_page),
             with_segment(NOTE_INDEX, |segment| segment.p_offset = u64::MAX),
             with_segment(READ_ONLY_INDEX, |segment| segment.p_filesz = ROOM_OFFSET),
+            with_segment(READ_ONLY_INDEX, |segment| {
+                segment.p_filesz = ROOM_OFFSET + PHDR_SIZE
+            }),
+            with_segment(READ_ONLY_INDEX, |segment| {
+                segment.p_vaddr = u64::MAX - ROOM_OFFSET + 1
+            }),
         ];
         for elf in &unusable {
             let table = read_table(elf);
             assert_eq!(table.capacity(), TOY_SEGMENT_COUNT as usize);
             assert_eq!(table.end_file_offset(), NOTES_OFFSET);
         }
+    }
+
+    fn table_segment(elf: &[u8]) -> Elf64_Phdr {
+        segments_of_type(elf, PT_PHDR)[0]
+    }
+
+    fn for_each_front(check: impl Fn(Vec<u8>, u64, &str)) {
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            for shape in SegmentInFront::ALL {
+                let (elf, shift) = with_segment_in_front(&toy_elf(architecture, true), shape);
+                check(elf, shift, &format!("{architecture:?} {shape:?}"));
+            }
+        }
+    }
+
+    fn assert_stays(elf: &[u8]) {
+        let table = read_table(elf);
+        let ehdr = read_ehdr(elf);
+        let count = u64::from(ehdr.e_phnum);
+        assert_eq!(table.capacity() as u64, count);
+        assert_eq!(table.end_file_offset(), ehdr.e_phoff + count * PHDR_SIZE);
+    }
+
+    /// The table as `write` leaves it, and twice as well.
+    fn write_table(elf: &mut [u8]) {
+        let mut table = read_table(elf);
+        table.write(elf).unwrap();
+        let written = elf.to_vec();
+        table.write(elf).unwrap();
+        assert!(elf == written);
+        read_table(elf).write(elf).unwrap();
+        assert!(elf == written);
+    }
+
+    #[test]
+    fn table_grows_in_place_in_a_free_segment_in_front() {
+        for_each_front(|mut elf, shift, shape| {
+            let original = elf.clone();
+            let count = FRONT_SEGMENT_COUNT as usize;
+            let front_address = BASE_ADDRESS - shift;
+            let table = read_table(&elf);
+            assert_eq!(table.capacity(), CAPACITY_IN_PLACE, "{shape}");
+            assert_eq!(
+                table.end_file_offset(),
+                EHDR_SIZE + table_size(CAPACITY_IN_PLACE)
+            );
+            write_table(&mut elf);
+
+            assert_eq!(read_ehdr(&elf).e_phoff, EHDR_SIZE);
+            let table_segment = table_segment(&elf);
+            assert_eq!(table_segment.p_offset, EHDR_SIZE);
+            assert_eq!(table_segment.p_vaddr, front_address + EHDR_SIZE);
+            assert_eq!(table_segment.p_filesz, table_size(count));
+            // The path lies at the end of the first 4096 bytes, and its segment and its section say so.
+            let path = segments_of_type(&elf, PT_INTERP)[0];
+            let section = path_section(&elf);
+            assert_eq!(path.p_offset, PATH_OFFSET_IN_PLACE, "{shape}");
+            assert_eq!(path.p_vaddr, front_address + PATH_OFFSET_IN_PLACE);
+            assert_eq!(path.p_paddr, path.p_vaddr);
+            assert_eq!(
+                bytes_at(&elf, path.p_offset, path.p_filesz),
+                Some(LOADER_PATH)
+            );
+            assert_eq!(
+                (section.sh_offset, section.sh_addr, section.sh_size),
+                (path.p_offset, path.p_vaddr, path.p_filesz)
+            );
+            let unused = PATH_OFFSET_IN_PLACE - FRONT_TABLE_END;
+            assert!(is_zero_at(&elf, FRONT_TABLE_END, unused));
+            let path_end = PATH_OFFSET_IN_PLACE + LOADER_PATH.len() as u64;
+            assert!(is_zero_at(&elf, path_end, FRONT_SIZE - path_end));
+            // The segment in front maps all that the table can grow to, and the path.
+            let front = segments_of_type(&elf, PT_LOAD)[0];
+            let front_before = segments_of_type(&original, PT_LOAD)[0];
+            assert_eq!((front.p_offset, front.p_vaddr), (0, front_address));
+            assert_eq!(front.p_filesz, front_before.p_filesz.max(FRONT_SIZE));
+            assert_eq!(front.p_memsz, front.p_filesz);
+            let behind_front = FRONT_SIZE as usize..elf.len() - SHDR_SIZE;
+            assert!(elf[behind_front.clone()] == original[behind_front]);
+            assert_eq!(read_table(&elf).capacity(), CAPACITY_IN_PLACE, "{shape}");
+
+            let mut full = read_table(&elf);
+            full.headers.resize(CAPACITY_IN_PLACE, Elf64_Phdr::ZEROED);
+            full.write(&mut elf).unwrap();
+            assert_eq!(read_table(&elf).headers.len(), CAPACITY_IN_PLACE);
+            assert_eq!(
+                bytes_at(&elf, path.p_offset, path.p_filesz),
+                Some(LOADER_PATH)
+            );
+            full.headers.push(Elf64_Phdr::ZEROED);
+            let before = elf.clone();
+            assert_eq!(full.write(&mut elf), Err(ImageError::HeaderRoomExhausted));
+            assert!(elf == before);
+        });
+    }
+
+    #[test]
+    fn table_in_place_grows_when_the_path_gets_shorter() {
+        for_each_front(|mut elf, _, shape| {
+            write_table(&mut elf);
+            // `normalize_interpreter` writes a shorter path where the longer one was.
+            let shorter = b"/lib64/ld-linux-x86-64.so.2\0";
+            let removed = (LOADER_PATH.len() - shorter.len()) as u64;
+            let index = read_table(&elf)
+                .headers
+                .iter()
+                .position(|segment| segment.p_type == PT_INTERP)
+                .unwrap();
+            write_bytes(&mut elf, PATH_OFFSET_IN_PLACE, &[0; LOADER_PATH.len()]);
+            write_bytes(&mut elf, PATH_OFFSET_IN_PLACE, shorter);
+            edit_segment(&mut elf, index, |path| {
+                path.p_filesz -= removed;
+                path.p_memsz -= removed;
+            });
+
+            let capacity = read_table(&elf).capacity();
+            assert!(capacity > CAPACITY_IN_PLACE, "{shape}");
+            write_table(&mut elf);
+            let path = segments_of_type(&elf, PT_INTERP)[0];
+            assert_eq!(
+                bytes_at(&elf, path.p_offset, path.p_filesz),
+                Some(&shorter[..])
+            );
+            assert_eq!(path_section(&elf).sh_offset, path.p_offset);
+            assert_eq!(read_table(&elf).capacity(), capacity);
+        });
+    }
+
+    fn edit_section(elf: &mut [u8], index: usize, edit: impl FnOnce(&mut Elf64_Shdr)) {
+        let at = read_ehdr(elf).e_shoff as usize + index * SHDR_SIZE;
+        let mut section: Elf64_Shdr = read_struct(&elf[at..]);
+        edit(&mut section);
+        write_struct(&mut elf[at..], &section);
+    }
+
+    // The indexes of `with_segment_in_front`: two segments lie before the first of the toy.
+    const FRONT_INDEX: usize = READ_ONLY_INDEX;
+    const PATH_INDEX: usize = READ_ONLY_INDEX + 1;
+    const FIRST_OF_LINKER_INDEX: usize = READ_ONLY_INDEX + 2;
+    const FRONT_STACK_INDEX: usize = STACK_INDEX + 2;
+    const BEHIND_PATH: u64 = (FRONT_TABLE_END + LOADER_PATH.len() as u64 + 7) & !7;
+
+    /// The table never leaves offset 64 for Bun's room behind the segment in front: a later patchelf writes what it
+    /// makes longer into the free bytes of that segment, and then the table over it.
+    #[test]
+    fn table_stays_where_the_file_does_not_say_that_the_segment_in_front_is_free() {
+        let comment_index = |elf: &[u8]| usize::from(read_ehdr(elf).e_shnum) - 3;
+        let path_section_index = |elf: &[u8]| usize::from(read_ehdr(elf).e_shnum) - 1;
+        let edits: [(&str, &dyn Fn(&mut Vec<u8>)); 12] = [
+            // What `patchelf --set-rpath` makes longer lies behind the path, and a segment or a section names it.
+            ("segment behind the path", &|elf| {
+                edit_segment(elf, FRONT_STACK_INDEX, |segment| {
+                    (segment.p_offset, segment.p_filesz) = (BEHIND_PATH, 8);
+                })
+            }),
+            ("section behind the path", &|elf| {
+                let index = comment_index(elf);
+                edit_section(elf, index, |section| {
+                    (section.sh_offset, section.sh_size) = (FRONT_SIZE - 16, 8);
+                })
+            }),
+            // A second, shorter path: patchelf fills what the first one left, and nothing names that.
+            ("bytes that nothing names", &|elf| {
+                write_bytes(elf, BEHIND_PATH, b"ZZZZZZZZ")
+            }),
+            ("no section headers", &|elf| {
+                edit_header(elf, |ehdr| (ehdr.e_shoff, ehdr.e_shnum) = (0, 0))
+            }),
+            ("table elsewhere", &|elf| {
+                let table = EHDR_SIZE as usize..FRONT_TABLE_END as usize;
+                elf.copy_within(table, FRONT_SIZE as usize - 1024);
+                edit_header(elf, |ehdr| ehdr.e_phoff = FRONT_SIZE - 1024);
+            }),
+            // Linux before 5.18 finds the table by the first segment.
+            ("another first segment", &|elf| {
+                let at = |index: usize| EHDR_SIZE as usize + index * PROGRAM_HEADER_SIZE;
+                let front: [u8; PROGRAM_HEADER_SIZE] =
+                    *elf[at(FRONT_INDEX)..].first_chunk().unwrap();
+                elf.copy_within(
+                    at(FIRST_OF_LINKER_INDEX)..at(FIRST_OF_LINKER_INDEX + 1),
+                    at(FRONT_INDEX),
+                );
+                elf[at(FIRST_OF_LINKER_INDEX)..][..PROGRAM_HEADER_SIZE].copy_from_slice(&front);
+            }),
+            ("second segment at the start of the file", &|elf| {
+                let front = segments_of_type(elf, PT_LOAD)[0];
+                edit_segment(elf, FRONT_STACK_INDEX, |segment| {
+                    *segment = Elf64_Phdr {
+                        p_filesz: 0,
+                        p_memsz: 0,
+                        ..front
+                    }
+                })
+            }),
+            ("path past the first 4096 bytes", &|elf| {
+                edit_segment(elf, PATH_INDEX, |path| path.p_offset = FRONT_SIZE - 8)
+            }),
+            ("path of no end", &|elf| {
+                edit_segment(elf, PATH_INDEX, |path| path.p_filesz = u64::MAX)
+            }),
+            ("path that wraps", &|elf| {
+                edit_segment(elf, PATH_INDEX, |path| {
+                    (path.p_offset, path.p_filesz) = (u64::MAX - 8, 64)
+                })
+            }),
+            ("two paths", &|elf| {
+                edit_segment(elf, FRONT_STACK_INDEX, |segment| {
+                    (segment.p_type, segment.p_offset, segment.p_filesz) =
+                        (PT_INTERP, FRONT_SIZE - 64, 8);
+                })
+            }),
+            ("two sections for the path", &|elf| {
+                let (from, to) = (path_section_index(elf), comment_index(elf));
+                let at = |index: usize| read_ehdr(elf).e_shoff as usize + index * SHDR_SIZE;
+                let (from, to) = (at(from), at(to));
+                elf.copy_within(from..from + SHDR_SIZE, to);
+            }),
+        ];
+        for (name, edit) in edits {
+            for_each_front(|mut elf, _, shape| {
+                edit(&mut elf);
+                assert_stays(&elf);
+                let before = elf.clone();
+                write_table(&mut elf);
+                assert_stays(&elf);
+                // There `write` says in PT_PHDR where the table is.
+                assert!(elf == before || name == "table elsewhere", "{name} {shape}");
+                assert_eq!(read_ehdr(&elf).e_phoff, read_ehdr(&before).e_phoff);
+            });
+        }
+    }
+
+    #[test]
+    fn table_stays_where_the_segment_in_front_cannot_hold_more() {
+        for_each_front(|elf, _, _| {
+            // A later segment would map the zeros that the segment in front grows over.
+            let front = segments_of_type(&elf, PT_LOAD)[0];
+            if front.p_memsz < FRONT_SIZE {
+                let overlapping = edited(&elf, |elf| {
+                    edit_segment(elf, FIRST_OF_LINKER_INDEX, |next| {
+                        next.p_vaddr = front.p_vaddr + FRONT_SIZE - 8
+                    })
+                });
+                assert_stays(&overlapping);
+            }
+            let at_the_end_of_addresses = edited(&elf, |elf| {
+                edit_segment(elf, FRONT_INDEX, |front| front.p_vaddr = u64::MAX - 64)
+            });
+            assert_stays(&at_the_end_of_addresses);
+            // A table that fills the first 4096 bytes, or more.
+            for count in [72u16, 73, 200] {
+                let mut many = elf.clone();
+                let moved = many.len() as u64;
+                many.resize(many.len() + usize::from(count) * PROGRAM_HEADER_SIZE, 0);
+                many.copy_within(EHDR_SIZE as usize..FRONT_TABLE_END as usize, moved as usize);
+                many.copy_within(moved as usize.., EHDR_SIZE as usize);
+                edit_header(&mut many, |ehdr| ehdr.e_phnum = count);
+                assert_eq!(read_table(&many).capacity(), usize::from(count));
+            }
+        });
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            // A path that leaves no header free: the table is full, and the path goes to the end all the same.
+            let path = vec![b'p'; (FRONT_SIZE - FRONT_TABLE_END - 8) as usize];
+            let toy = toy_elf(architecture, true);
+            let (mut full, _) = with_path_in_front(&toy, SegmentInFront::WholePage, &path);
+            assert_stays(&full);
+            write_table(&mut full);
+            assert_stays(&full);
+            let moved = segments_of_type(&full, PT_INTERP)[0];
+            assert_eq!(
+                bytes_at(&full, moved.p_offset, moved.p_filesz),
+                Some(&path[..])
+            );
+        }
+    }
+
+    #[test]
+    fn write_changes_nothing_in_a_file_that_is_too_short() {
+        for_each_front(|elf, _, shape| {
+            let mut table = read_table(&elf);
+            assert_eq!(table.capacity(), CAPACITY_IN_PLACE);
+            for length in [FRONT_SIZE as usize - 1, elf.len() - 1] {
+                let mut shorter = elf[..length].to_vec();
+                assert_eq!(
+                    table.write(&mut shorter),
+                    Err(ImageError::MalformedHeaders),
+                    "{shape}"
+                );
+                assert!(shorter == elf[..length]);
+            }
+        });
+    }
+
+    #[test]
+    fn freebsd_finds_the_table_in_the_segment_in_front() {
+        for_each_front(|mut elf, _, shape| {
+            elf[EI_OSABI] = ELFOSABI_FREEBSD;
+            assert_eq!(read_table(&elf).capacity(), CAPACITY_IN_PLACE, "{shape}");
+        });
     }
 
     #[test]
@@ -741,7 +1433,7 @@ pub(crate) mod tests {
             &create_room_note_header(room_size),
         );
 
-        let table = read_table(&elf);
+        let mut table = read_table(&elf);
         assert_eq!(table.capacity(), ROOM_CAPACITY - 1);
         table.write(&mut elf).unwrap();
         assert_eq!(read_ehdr(&elf).e_phoff, room_note_offset + NOTE_HEADER_SIZE);

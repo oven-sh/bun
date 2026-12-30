@@ -4,11 +4,14 @@ use super::*;
 use crate::cut_model::{Contents, RemovableBytes};
 pub(crate) use crate::elf_program_headers::tests::toy_elf;
 use crate::elf_program_headers::tests::{
-    BASE_ADDRESS, BUILD_ID_NOTE_SIZE, DATA_INDEX, DYNAMIC_INDEX, EHDR_SIZE, NOTE_HEADER_SIZE,
-    NOTES_OFFSET, PHDR_SIZE, PT_DYNAMIC, RODATA_OFFSET, ROOM_CAPACITY, ROOM_OFFSET, STACK_INDEX,
-    TEXT_INDEX, TOY_SEGMENT_COUNT, edit_header, edit_segment, edited, is_zero_at, segments_of_type,
+    BASE_ADDRESS, BUILD_ID_NOTE_SIZE, CAPACITY_IN_PLACE, DATA_INDEX, DYNAMIC_INDEX, EHDR_SIZE,
+    LOADER_PATH, NOTE_HEADER_SIZE, NOTES_OFFSET, PATH_OFFSET_IN_PLACE, PHDR_SIZE, PT_DYNAMIC,
+    RODATA_OFFSET, ROOM_CAPACITY, ROOM_OFFSET, STACK_INDEX, SegmentInFront, TEXT_INDEX,
+    TOY_SEGMENT_COUNT, edit_header, edit_segment, edited, is_zero_at, segments_of_type,
+    with_segment_in_front,
 };
 use crate::elf_program_headers::{PAYLOAD_SEGMENT_COUNT, PT_NOTE, find_reserved_segment};
+use bun_sys::elf::PT_INTERP;
 
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 const SHT_DYNSYM: u32 = 11;
@@ -248,6 +251,42 @@ fn assert_table_at(elf: &[u8], file_offset: u64) {
     assert_eq!(table_segment.p_memsz, size);
 }
 
+/// `shift`: what `with_segment_in_front` put in front of the file.
+fn assert_table_in_front(elf: &[u8], shift: u64) {
+    let ehdr = read_header(elf).unwrap();
+    let size = u64::from(ehdr.e_phnum) * PHDR_SIZE;
+    let front_address = BASE_ADDRESS - shift;
+    let table_segment = segments_of_type(elf, PT_PHDR)[0];
+    assert_eq!(ehdr.e_phoff, EHDR_SIZE);
+    assert_eq!(table_segment.p_offset, EHDR_SIZE);
+    assert_eq!(table_segment.p_vaddr, front_address + EHDR_SIZE);
+    assert_eq!(table_segment.p_paddr, front_address + EHDR_SIZE);
+    assert_eq!(table_segment.p_filesz, size);
+    assert_eq!(table_segment.p_memsz, size);
+
+    let front = segments_of_type(elf, PT_LOAD)[0];
+    let path = segments_of_type(elf, PT_INTERP)[0];
+    assert_eq!((front.p_offset, front.p_vaddr), (0, front_address));
+    assert!(path.p_offset + path.p_filesz <= front.p_filesz);
+    assert_eq!(path.p_offset, PATH_OFFSET_IN_PLACE);
+    assert_eq!(path.p_vaddr, front_address + PATH_OFFSET_IN_PLACE);
+    assert_eq!(
+        bytes_at(elf, path.p_offset, path.p_filesz),
+        Some(LOADER_PATH)
+    );
+    let named_by_section = |section: &Elf64_Shdr| {
+        (section.sh_offset, section.sh_addr, section.sh_size)
+            == (path.p_offset, path.p_vaddr, path.p_filesz)
+    };
+    assert_eq!(
+        sections(elf)
+            .iter()
+            .filter(|it| named_by_section(it))
+            .count(),
+        1
+    );
+}
+
 fn remove_and_verify(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
     assert!(cuts.iter().all(|cut| is_cuttable(original, *cut)));
     let mut trimmed = original.to_vec();
@@ -412,6 +451,82 @@ fn reserves_payload_segments_without_cuts() {
         assert_eq!(reserve_payload_segments(&mut reserved), Ok(true));
         assert!(reserved == once);
     });
+}
+
+#[test]
+fn template_with_a_segment_in_front_takes_payload_segments_and_cuts() {
+    for_each_toy(|linked| {
+        for shape in SegmentInFront::ALL {
+            let (original, shift) = with_segment_in_front(linked, shape);
+            assert_eq!(
+                cut_model(&original).max_cuts() + ROOM_CAPACITY + 2,
+                cut_model(linked).max_cuts() + CAPACITY_IN_PLACE,
+                "{shape:?}"
+            );
+
+            let mut reserved = original.clone();
+            assert_eq!(reserve_payload_segments(&mut reserved), Ok(true));
+            assert_eq!(reserved.len(), original.len());
+            assert_retained_bytes(&original, &reserved, &[]);
+            assert_load_segments(&reserved);
+            assert_reserved_segment(&reserved, &[]);
+            assert_table_in_front(&reserved, shift);
+            let once = reserved.clone();
+            assert_eq!(reserve_payload_segments(&mut reserved), Ok(true));
+            assert!(reserved == once);
+
+            let cuts = [
+                whole_pages(linked, ".rodata", 1..2),
+                text_pages(linked, 1..4),
+            ];
+            let trimmed = remove_and_verify(&original, &cuts);
+            assert_table_in_front(&trimmed, shift);
+
+            let again = remove_and_verify(&trimmed, &[text_pages(linked, 5..6)]);
+            assert_table_in_front(&again, shift);
+            let reserved_address = |elf: &[u8]| find_reserved_segment(elf).unwrap().address;
+            assert_eq!(reserved_address(&again), reserved_address(&trimmed));
+        }
+    });
+}
+
+#[test]
+fn template_with_an_occupied_segment_in_front_has_no_cuts() {
+    for_each_toy(|linked| {
+        let alignment = cut_model(linked).alignment;
+        for shape in SegmentInFront::ALL {
+            let (free, _) = with_segment_in_front(linked, shape);
+            let mut original = free.clone();
+            original[4096 - 8] = b'Z';
+            let cut = text_pages(linked, 2..4);
+            assert_no_cuts(&original, alignment, NoCutReason::HeaderRoomExhausted);
+            assert_remove_error(&original, &[cut], ImageError::HeaderRoomExhausted);
+            let mut reserved = original.clone();
+            assert_eq!(reserve_payload_segments(&mut reserved), Ok(false));
+            assert!(reserved == original);
+
+            // The table grows in the first 4096 bytes on every page size: what lies behind them is not in its way.
+            let mut behind = free.clone();
+            behind[4096] = b'Z';
+            assert_eq!(cut_model(&behind).max_cuts(), cut_model(&free).max_cuts());
+        }
+    });
+}
+
+#[test]
+fn table_that_was_in_the_room_stays_in_the_segment_in_front() {
+    let linked = toy();
+    let before = remove_and_verify(&linked, &[text_pages(&linked, 1..2)]);
+    let (original, shift) = with_segment_in_front(&before, SegmentInFront::WholePage);
+    assert_eq!(read_ehdr(&original).e_phoff, EHDR_SIZE);
+    assert!(!is_zero_at(&original, shift + ROOM_OFFSET, PHDR_SIZE));
+
+    let trimmed = remove_and_verify(&original, &[text_pages(&linked, 3..6)]);
+    assert_table_in_front(&trimmed, shift);
+    assert_eq!(
+        find_reserved_segment(&trimmed).unwrap().address,
+        find_reserved_segment(&before).unwrap().address
+    );
 }
 
 #[test]

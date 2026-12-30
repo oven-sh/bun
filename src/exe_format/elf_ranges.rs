@@ -105,7 +105,8 @@ pub(crate) fn remove_ranges(
     for _ in 0..reserved_count {
         table.insert_by_address(create_reserved_header(image_end, removal.alignment)?);
     }
-    let section_table = removal.plan_section_table(elf, &ehdr)?;
+    let mut section_table = removal.plan_section_table(elf, &ehdr)?;
+    table.resolve_sections(&mut section_table.headers);
 
     // patchelf leaves the previous table after the cuts, so it is cleared before bytes move.
     table.write(elf)?;

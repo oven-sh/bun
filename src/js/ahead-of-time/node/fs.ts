@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3c2a43d31003f13f8089d9913ece2e0f0540e0813ac6a62671195eae440e810e.
+// Written against that file with the SHA-256 754469f9a17e841ae29a85ad83687744dfd35acb1bf15af85a7ac43deb9ada94.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1338,7 +1338,10 @@ function globSync(pattern: string | string[], options?) {
 // an assignment, replaces the accessor with a data property. Once user code has sealed or frozen `exports` the accessor
 // is not configurable: Reflect.defineProperty returns false instead of throwing and the accessor stays in place.
 function materializeStream<T>(name: string, value: T): T {
-  Reflect.defineProperty(exports, name, { value, writable: true, configurable: true });
+  // With the second branch in sight, the compiler keeps the accessors out of slots, where a first read would stop all threads.
+  if (USES_THREADS && Reflect.getOwnPropertyDescriptor(exports, name)?.configurable !== false)
+    $defineIfStillLazy(exports, name, { value, writable: true, configurable: true }, null);
+  else Reflect.defineProperty(exports, name, { value, writable: true, configurable: true });
   return value;
 }
 

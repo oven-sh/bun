@@ -98,6 +98,22 @@ function checkValueOutlastsFirstRead(exports, key, change) {
   );
 }
 
+function checkDefinitionOutlastsStore(exports, key) {
+  const lazy = getOwnPropertyDescriptor(exports, key);
+  const define = it => changes["a definition"](it, key);
+  // What an assignment does that has found the setter just before.
+  lazy.set.call(exports, "first");
+  lazy.set.call(exports, "second");
+  same(exports[key], "second");
+  elsewhere(() => define(exports));
+  lazy.set.call(exports, "mine");
+  same(exports[key], "theirs");
+
+  const make = () => defineProperty(exports, key, lazy);
+  const assign = it => Reflect.set(it, key, "mine");
+  same([key, countRaces(make, assign, define, it => it[key] !== "theirs", STEPS * 4)], [key, 0]);
+}
+
 function makeMessage() {
   const message = new (require("node:http").IncomingMessage)();
   message._addHeaderLines(["a", "1", "b", "2"], 4);
@@ -150,6 +166,10 @@ const cases = {
 
   "https.Server is assigned at its first read": () =>
     checkValueOutlastsFirstRead(require("node:https"), "Server", changes["a store"]),
+
+  "fs.ReadStream is defined while it is assigned": () => checkDefinitionOutlastsStore(fs, "ReadStream"),
+
+  "https.Server is defined while it is assigned": () => checkDefinitionOutlastsStore(require("node:https"), "Server"),
 
   "zlib.ZipFile is defined at its first read": () =>
     checkValueOutlastsFirstRead(require("node:zlib"), "ZipFile", changes["a definition"]),

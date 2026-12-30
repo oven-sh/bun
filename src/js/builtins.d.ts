@@ -80,8 +80,11 @@ declare function $lockForLibrary(object: unknown): void;
 declare function $unlockForLibrary(object: unknown): void;
 /** Behind `USES_THREADS`. Changes with the value or the accessors of an own property, so a getter can tell whether it was replaced while it ran. */
 declare function $hashOfProperty(object: object, key: string): number;
-/** `Reflect.defineProperty()`, unless the property is a value or has another hash by now. The test and the definition are one step. */
-declare function $defineIfStillLazy(object: object, key: string, descriptor: object, hash: number): void;
+/**
+ * `Reflect.defineProperty()`, unless the property is a value or has another hash by now. The test and the definition are one step.
+ * A setter passes `null`, and replaces anything but a read-only value.
+ */
+declare function $defineIfStillLazy(object: object, key: string, descriptor: object, hash: number | null): void;
 
 /**
  * True only if looking up `name` on `object` finds nothing, on the object or on its prototype chain.

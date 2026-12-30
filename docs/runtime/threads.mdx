@@ -1276,13 +1276,19 @@ To run all JavaScript in the interpreter, set `BUN_JSC_useJSThreadsJIT=0`. That 
 
 If you start more busy threads than there are cores, Bun can queue them and run about one per core. That's faster and uses less memory than warming up a native thread for each. Bun doesn't queue them while input arrives steadily, from about 10 times a second. Threads that you start right after input or in a timer can pass the queue.
 
-Some threads wait longer because of this:
+Input is data from a socket, a streamed pipe or a terminal. A signal or an event from `fs.watch()` or `fs.watchFile()` also counts, if there was none in the second before.
 
-- **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second. One that starts dozens can wait several.
-- **Threads that spin or never end.** Starting 64 of them takes about 2 seconds on one core, or 7 if short threads keep starting too. Threads that spin until queued ones have run can make those over 10 times slower. To wait for another thread, use `Atomics.wait()` or a [`Condition`](#condition) instead of a loop.
-- **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. That can take seconds.
+Some threads wait longer because of the queue:
 
-Input also makes the queue less effective. On one core, a build with a thread for each file can take twice the time and memory if input arrives every 300 ms.
+- **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second.
+- **Requests that start dozens of threads.** Behind a batch on one core, a request that starts 64 takes 1 second instead of 0.1. On an overloaded server it can take several seconds, in the first seconds of load and now and then after that.
+- **Threads that spin.** If 64 threads spin until queued ones have run, 2 seconds of work take 30 on one core, and 0.6 take 3.4 on four. If 32 spin for each other in a batch with 32 short ones, they meet after 8 seconds instead of 0.8 on one core. Wait with `Atomics.wait()` instead of a loop, which avoids both delays.
+- **Threads that never end.** Starting 64 of them takes about 2 seconds on one core, or 7 if short threads keep starting too. A race that the last thread wins takes at least that long.
+- **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. That can take several seconds. It applies to a thread that you start for the output of a child process, after a `--hot` reload, or for a file change while other watched files keep changing, even ignored ones. To let it pass the queue, `await Bun.sleep(1)` right before you start it.
+
+Input also makes the queue less effective. On one core, a build with a thread for each file can take twice the time and memory if input arrives every 300 ms, and 30% more time if it arrives about once a second.
+
+For a big batch on few cores, use [a thread pool](#a-thread-pool) with one thread per core instead of a thread for each job. It's faster, uses less memory, and leaves no queue for other threads to wait behind.
 
 On an overloaded server, short requests can wait longer behind jobs that take just under 100 ms than behind slower jobs. To keep latency low, [limit how many jobs run at once](#run-many-jobs).
 

@@ -9,7 +9,7 @@ Args: `[N] [#channel]` — both optional. `N` defaults to 500. If `#channel` is 
 
 ## 1. Gather the data
 
-Run the script. With no build number it auto-picks the most recent finished build from a merged PR.
+Run the script. With no build number it walks the 20 newest merged PRs and takes the first finished build in which every `test-bun` job started. It exits 1 when there is none.
 
 ```bash
 bun run ci:slowest                 # top 500 from a recent merged-PR build → TSV on stdout
@@ -19,14 +19,16 @@ bun run ci:slowest --json > /tmp/slow.json
 
 The script (`scripts/ci-slowest-tests.ts`) does the heavy lifting:
 
-- Lists `test-bun` jobs from `bk build view <N>`, skipping `retried: true`.
+- Lists the `test-bun` jobs of the build (from `bk build view <N>`, or from the `bk build list` of the auto-pick), skipping `retried: true` and jobs that never started (no `started_at`: their log is empty).
 - Fetches each job's `raw_log_url` directly with `Authorization: Bearer $BUILDKITE_TOKEN`. **Do not use `bk job log` — it hangs indefinitely on some Windows/alpine jobs.**
 - Caches logs to `$TMPDIR/bun-ci-logs-<build>/` so re-runs are instant.
 - Parses `_bk;t=<ms> ... --- [N/TOTAL] <file>` group headers, normalising backslashes to `/` and stripping `[attempt #N]` retries.
 - Aggregates each file's duration as the **max across all platforms** (a file appears once per platform; shards within a platform are disjoint).
 - Drops `package.json` / non-JS entries — those are setup steps, not tests.
 
-If the script can't find a build automatically (rare — it walks the last 10 merged PRs), pick one yourself: `gh pr list --state merged --limit 10 --json number,headRefName`, then `bk build list --branch <headRefName>` and pass the first build with a `finished_at`. Merged-PR builds usually report `state: failed` because of flaky tests — that's fine, the timing data is still valid.
+If the script can't find a build automatically (rare: it walks the last 20 merged PRs), look further back yourself: `gh pr list --state merged --limit 40 --json number,headRefName`, then `bk build list --branch <headRefName>` for the PRs after the 20th, and pass the first finished build in which every `test-bun` job has a `started_at` (a docs-only PR has a finished build with no `test-bun` job, and a failed compile leaves them never started). A build with `state: failed` is fine: a failed `test-bun` job still ran, so its timing data is valid.
+
+With a build number, the script reports from the jobs that started. If stderr says `(N never started)`, say so where you post the table: it has no timings from those jobs and can lack a whole platform. A build with no test timings gives `error: build #N ... has no test timings` and exit 1.
 
 ## 2. Post to Slack (only if a channel was given)
 

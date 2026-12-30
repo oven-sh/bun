@@ -41,8 +41,8 @@ describe.concurrent.skipIf(!hasTier || isASAN || targetsASAN)("ebbs", () => {
     expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
     return stdout;
   }
-  const build = (file: string, to: string, without: string) =>
-    run(bunExe(), join(import.meta.dir, "../cli.ts"), file, "-o", to, "--without", without);
+  const build = (file: string, to: string, ...flags: string[]) =>
+    run(bunExe(), join(import.meta.dir, "../cli.ts"), file, "-o", to, "--without", "inference", ...flags);
   beforeAll(async () => {
     cwd = tempDir("bun-static-ebbs", {
       "main.mjs": PROGRAM,
@@ -59,7 +59,7 @@ for (let n = 0; n < 10; n++) {
 clearInterval(animation);
 console.log(drops);`,
     });
-    await Promise.all([build("main.mjs", "main", "inference"), build("main.mjs", "without", "inference,ebbs")]);
+    await Promise.all([build("main.mjs", "main", "--with", "ebbs"), build("main.mjs", "without")]);
   }, 300_000);
   afterAll(() => cwd?.[Symbol.dispose]());
 
@@ -73,7 +73,7 @@ console.log(drops);`,
   );
 
   test("pages that are needed again and again mostly stay", async () => {
-    await build("waves.mjs", "waves", "inference");
+    await build("waves.mjs", "waves", "--with", "ebbs");
     expect(+(await run("./waves"))).toBeLessThan(5);
   }, 300_000);
 });

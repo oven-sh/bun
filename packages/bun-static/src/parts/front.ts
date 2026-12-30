@@ -76,6 +76,8 @@ export interface PartOptions {
   withSqueezing?: boolean;
   /** A rest also compresses strings of several megabytes, which makes their next few reads slower. See cold.h. */
   withTomes?: boolean;
+  /** The memory of a surge goes back within seconds, at the price of some time. See ebbs.h. */
+  withEbbs?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */

@@ -804,7 +804,7 @@ export class Linker {
         sleep_rules,
         squeezes: +!!this.front.options.withSqueezing,
         compresses_tomes: +!!this.front.options.withTomes,
-        ebbs: +!this.front.options.without?.some(name => name === "ebbs" || name === "trimming"),
+        ebbs: +(!!this.front.options.withEbbs && !this.front.options.without?.includes("trimming")),
         tours: +!!this.front.options.withTours,
         unmaps: +!!options.withUnmapping,
         inlines_files: +!!options.inlinesFiles,

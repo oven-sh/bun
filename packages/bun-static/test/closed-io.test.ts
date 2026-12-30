@@ -30,8 +30,8 @@ async function compare(name: string, output: string, args: string[] = [], variab
   return result.stderr;
 }
 /** Of a server that prints its URL. */
-async function answerOf(output: string, variables = {}) {
-  await using server = Bun.spawn({ cmd: [output], env: { ...bunEnv, ...variables } });
+async function answerOf(output: string) {
+  await using server = Bun.spawn({ cmd: [output], env: bunEnv });
   const { value } = await server.stdout.getReader().read();
   return parseFloat(await (await fetch(Buffer.from(value!).toString().trim())).text());
 }
@@ -84,13 +84,26 @@ describe.concurrent.skipIf(!hasTier)("a closed program whose I/O the engine does
     expect(requests.match(/(?<=^request: )(JSON|respondWithText|new\w*) /gm)).toEqual(["respondWithText ", "new "]);
   });
 
-  test.skipIf(isASAN)("a busy server collects less often, unless it has little memory", async () => {
-    using directory = tempDir("bun-static-closed-io", {});
-    const output = join(String(directory), "main");
-    await build("small-limit.js", output);
-    const megabytesWith = (limit: string) => answerOf(output, { BUN_STATIC_MEMORY_MB: limit });
-    expect((await megabytesWith("1000")) - (await megabytesWith("8"))).toBeWithin(0.25, 10);
-  });
+  test.skipIf(isASAN || !Bun.which("cc"))(
+    "a busy server collects less often, unless it has little memory",
+    async () => {
+      using directory = tempDir("bun-static-closed-io", {});
+      const [output, LD_PRELOAD] = [join(String(directory), "main"), join(String(directory), "leaping.so")];
+      await build("small-limit.js", output);
+      const compiled = await run(["cc", "-shared", "-fPIC", source("leaping.c"), "-o", LD_PRELOAD]);
+      expect(compiled).toMatchObject({ exitCode: 0 });
+      async function megabytesWith(limit: number) {
+        const { stdout, ...rest } = await run([output], { LD_PRELOAD, BUN_STATIC_MEMORY_MB: `${limit}` });
+        expect(rest).toEqual({ stderr: "", exitCode: 0 });
+        return JSON.parse(stdout);
+      }
+      // By that clock, collections take too much of the time however seldom they come.
+      // So the garbage grows to its bound: 8 MB, or an eighth of the memory that is left.
+      const plenty = await megabytesWith(1000);
+      expect(plenty.heap).toBeWithin(7, 13);
+      expect((await megabytesWith(Math.ceil(plenty.rest) + 16)).heap).toBeLessThan(5);
+    },
+  );
 
   test.skipIf(isASAN)("dead handles do not pile up in a server whose heap has been large", async () => {
     using directory = tempDir("bun-static-closed-io", {});

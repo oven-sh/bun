@@ -1,18 +1,31 @@
-// Collections take much of the time of this server. It answers with the most megabytes that it has had.
+// A server that makes nothing but garbage. It prints the megabytes that its heap has come to, and those of the rest.
 const { readFileSync } = require("node:fs");
-const megabytes = () => readFileSync("/proc/self/status", "latin1").match(/RssAnon:\s*(\d+)/)[1] / 1024;
-let [latest, most] = [undefined, 0];
+function megabytes() {
+  const sums = { heap: 0, rest: 0 };
+  const mappings = readFileSync("/proc/self/smaps", "latin1").matchAll(/^(\w+)-.*?^Anonymous: *(\d+)/gms);
+  for (const [, start, kilobytes] of mappings)
+    if (/^[4-9a-f].{7}$/.test(start)) sums.heap += kilobytes / 1024;
+    else sums.rest += kilobytes / 1024;
+  return sums;
+}
+let latest;
+function work() {
+  for (let id = 0; id < 30000; id++) {
+    latest = { next: null, values: new Array(2000).fill(id) };
+    latest.next = latest;
+  }
+  console.log(JSON.stringify(megabytes()));
+  return latest.next.values[0];
+}
 const server = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  async fetch() {
-    await new Promise(resolve => setTimeout(resolve, 20));
-    for (let id = 0; id < 500000; id++) {
-      latest = { next: null, values: new Array(2000).fill(id) };
-      latest.next = latest;
-      if (id % 1000 === 0) most = Math.max(most, megabytes());
-    }
-    return new Response(most + " " + latest.next.values[0]);
-  },
+  idleTimeout: 0,
+  fetch: ({ method }) => new Response(method === "POST" ? "" + work() : ""),
 });
-console.log(server.url.href);
+async function main() {
+  // It only counts as a server from the turn after its first request.
+  for (const method of ["GET", "POST"]) await fetch(server.url, { method });
+  server.stop(true);
+}
+main();

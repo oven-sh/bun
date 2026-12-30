@@ -231,6 +231,27 @@ Not checked:    other tools' configs, CI files, Git hooks
     timeout,
   );
 
+  test("lists a rule from bunfig.toml whose plugin the oxlint config leaves off", async () => {
+    const files = {
+      ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-debugger": "error" } }),
+      "bunfig.toml": `[lint.rules]\n"vitest/no-restricted-vi-methods" = "error"\n"unicorn/no-such-rule" = "error"\n`,
+      "a.js": "",
+    };
+    const [text, json] = await Promise.all([doctor(files), doctor(files, ["-f", "json"])]);
+    expect(text.stdout).toContain(`
+    1 rule runs natively
+    0 rules run in JavaScript
+    2 rules do not run
+        1 is not supported: unicorn/no-such-rule
+        1 has its plugin off, add the plugin to plugins in [lint]: vitest/no-restricted-vi-methods
+`);
+    expect(JSON.parse(json.stdout).rules.not_run).toEqual([
+      { rule: "unicorn/no-such-rule", reason: "not_supported" },
+      { rule: "vitest/no-restricted-vi-methods", reason: "plugin_off" },
+    ]);
+    expect(text.exitCode).toBe(0);
+  });
+
   test("lists every unsupported rule, but only the first few formatting rules", async () => {
     const files = {
       "eslint.config.js": `export default [{ rules: { indent: 2, semi: 2, quotes: 2, "comma-dangle": 2, "no-such-rule": 2, "nor-this": 2, "nor-that": 2, "nor-any": 2 } }];`,

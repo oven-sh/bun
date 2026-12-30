@@ -18,6 +18,7 @@
 //! one exception: `--no-eslintrc`, `--env` and `--rulesdir` only exist in ESLint 8, so without a config file they mean
 //! an ESLint 8 run.
 
+use crate::bunfig::BunfigRule;
 use crate::cli::{Options, Override, Wildcard, merge};
 use crate::embedded::Framework;
 use crate::eslintrc::ConfigFiles;
@@ -34,10 +35,10 @@ use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
 use bun_lint::linter::config::json_for_oxlint;
 use bun_lint::linter::{
-    Config, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry, ResolvedConfig,
-    ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules, is_oxlint_plugin,
-    oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key, oxlint_written_name,
-    parse_rule_id,
+    AddedOverride, AddedRule, Config, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Origin,
+    Registry, ResolvedConfig, ShadowedBuiltinPlugin, Unapplied, UnappliedRule,
+    canonical_oxlint_plugin, formatting_rules, is_oxlint_plugin, oxlint_category_of_key,
+    oxlint_filter_keys, oxlint_rule_key, oxlint_written_name, parse_rule_id,
 };
 use bun_lint::options::Json;
 use bun_lint::paths::PathKind;
@@ -589,9 +590,7 @@ enum Shape {
     Flat,
     /// The same, in Bun's built-in config. It can have [`native::WILDCARDS`].
     Native,
-    /// An entry of `overrides` in an `.oxlintrc.json`.
-    Oxlint,
-    /// The same in an `.eslintrc.json`.
+    /// An entry of `overrides` in an `.eslintrc.json`.
     Legacy,
 }
 
@@ -1068,7 +1067,6 @@ impl<'l> Loader<'l> {
             if !it.excluded.is_empty() {
                 let key: &[u8] = match shape {
                     Shape::Flat | Shape::Native => b"ignores",
-                    Shape::Oxlint => b"excludeFiles",
                     Shape::Legacy => b"excludedFiles",
                 };
                 entries.push((key, strings_of(&it.excluded)));
@@ -1078,20 +1076,14 @@ impl<'l> Loader<'l> {
             match shape {
                 _ if base_path == start => {}
                 Shape::Flat | Shape::Native => entries.push((b"basePath", text(&start))),
-                Shape::Oxlint => entries.push((b"$basePath", text(&start))),
                 // See `legacy_config`.
                 Shape::Legacy => {}
             }
             if !it.rules.is_empty() {
-                let tool = if shape == Shape::Oxlint {
-                    Tool::Oxlint
-                } else {
-                    Tool::Eslint
-                };
                 let rules = (self.options).rebase_rule_paths(
                     &it.rules,
                     &it.rule_locations,
-                    tool,
+                    Tool::Eslint,
                     self.cwd(),
                 );
                 entries.push((b"rules", Json::Object(rules)));
@@ -1111,17 +1103,7 @@ impl<'l> Loader<'l> {
             }
             object(entries)
         };
-        let from_args = self.options.command_line_options.as_deref();
-        let last = from_args.map(|from_args| Override {
-            files: vec![b"**/*".to_vec()],
-            rules: rules_of(from_args, self.cwd()),
-            wildcards: from_args.wildcards.clone(),
-            globals: (globals_of(from_args).and_then(Json::into_object)).unwrap_or_default(),
-            ..Override::default()
-        });
-        let is_empty =
-            |it: &Override| it.rules.is_empty() && it.globals.is_empty() && it.wildcards.is_empty();
-        let last = last.filter(|it| !is_empty(it));
+        let last = self.command_line_override();
         let all = self.options.overrides.iter().chain(&last);
         let mut override_objects: Vec<Json> = all.map(write).collect();
         // The last one matches every file, even outside bunfig.toml's directory. The built-in config's base path is
@@ -1133,6 +1115,101 @@ impl<'l> Loader<'l> {
             entries.retain(|it| it.0 != b"basePath");
         }
         override_objects
+    }
+
+    /// The command line's rules and globals as an override that matches every file. It goes after
+    /// `[[lint.overrides]]`.
+    fn command_line_override(&self) -> Option<Override> {
+        let from_args = self.options.command_line_options.as_deref()?;
+        let last = Override {
+            files: vec![b"**/*".to_vec()],
+            rules: rules_of(from_args, self.cwd()),
+            wildcards: from_args.wildcards.clone(),
+            globals: (globals_of(from_args).and_then(Json::into_object)).unwrap_or_default(),
+            ..Override::default()
+        };
+        let is_empty =
+            last.rules.is_empty() && last.globals.is_empty() && last.wildcards.is_empty();
+        (!is_empty).then_some(last)
+    }
+
+    /// `rules` with where each was written. The first `locations.len()` are bunfig.toml's, unless `--rule` replaced
+    /// them. Of the others, `from_flag` has the ones `--rule` set. The rest are oxlint's `-A`, `-W` and `-D`.
+    fn added_rules(
+        &self,
+        rules: &[(Vec<u8>, Json)],
+        locations: &[BunfigRule],
+        from_flag: &[(Vec<u8>, Json)],
+    ) -> Vec<AddedRule> {
+        let origin_of = |at: usize, (id, setting): &(Vec<u8>, Json)| {
+            let location = locations.get(at);
+            match location.filter(|it| it.setting.as_ref() == Some(setting)) {
+                Some(location) => Some(Origin::Bunfig {
+                    key_at: location.key_at,
+                }),
+                None => (from_flag.iter().any(|it| it.0 == *id)).then_some(Origin::Flag),
+            }
+        };
+        let origins: Vec<Option<Origin>> = (rules.iter().enumerate())
+            .map(|(at, rule)| origin_of(at, rule))
+            .collect();
+        let rebased = (self.options).rebase_rule_paths(rules, locations, Tool::Oxlint, self.cwd());
+        let rules = rebased.into_iter().zip(origins);
+        rules
+            .map(|((id, setting), origin)| AddedRule {
+                id,
+                setting,
+                origin,
+            })
+            .collect()
+    }
+
+    /// What bunfig.toml and the command line add to the oxlint config in `directory`: their rules, globals, parser
+    /// options and settings for every file, then `[[lint.overrides]]` with [`Loader::command_line_override`] after
+    /// them.
+    fn added_to_oxlint(&self, directory: &[u8]) -> Vec<AddedOverride> {
+        let options = self.options;
+        let off_plugins = |wildcards: &[Wildcard]| -> Vec<Vec<u8>> {
+            let of_bunfig = wildcards.iter().filter(|it| it.key_at.is_some());
+            of_bunfig.map(|it| it.plugin().to_vec()).collect()
+        };
+        let mut added = Vec::new();
+        let first = AddedOverride {
+            files: vec![b"**/*".to_vec()],
+            rules: self.added_rules(&options.rule, &options.bunfig_rules, &options.rule),
+            off_plugins: off_plugins(&options.wildcards),
+            globals: (globals_of(options).and_then(Json::into_object)).unwrap_or_default(),
+            parser_options: options.parser_options.clone(),
+            settings: options.settings.clone(),
+            ..AddedOverride::default()
+        };
+        let is_empty = first.rules.is_empty()
+            && first.globals.is_empty()
+            && first.parser_options.is_empty()
+            && first.settings.is_empty();
+        if !is_empty {
+            added.push(first);
+        }
+        if options.overrides.is_empty() {
+            return added;
+        }
+        let start = self.bunfig_base_directory();
+        let from_flag = options.command_line_options.as_deref();
+        let from_flag = from_flag.map_or(&[][..], |it| &it.rule[..]);
+        let last = self.command_line_override();
+        for it in options.overrides.iter().chain(&last) {
+            added.push(AddedOverride {
+                files: it.files.clone(),
+                excluded: it.excluded.clone(),
+                base_path: (directory != start).then(|| start.clone()),
+                rules: self.added_rules(&it.rules, &it.rule_locations, from_flag),
+                off_plugins: off_plugins(&it.wildcards),
+                globals: it.globals.clone(),
+                parser_options: Vec::new(),
+                settings: it.settings.clone(),
+            });
+        }
+        added
     }
 
     /// ESLint's `overrideConfig`, as `translateOptions` builds it from the command line. `shape` is [`Shape::Flat`] or
@@ -1357,46 +1434,6 @@ impl<'l> Loader<'l> {
             extended_rules(&json, paths::dirname(path), &mut load, &mut inherited);
         }
         if let Json::Object(entries) = &mut json {
-            let mut put =
-                |key: &[u8], add: Vec<Json>| match entries.iter_mut().find(|it| it.0 == key) {
-                    Some((_, Json::Array(items))) => items.extend(add),
-                    Some((_, other)) => {
-                        let first = std::mem::replace(other, Json::Null);
-                        *other = Json::Array(std::iter::once(first).chain(add).collect());
-                    }
-                    None => entries.push((key.to_vec(), Json::Array(add))),
-                };
-            let mut last = vec![(
-                &b"files"[..],
-                Json::Array(vec![Json::String(b"**/*".to_vec())]),
-            )];
-            if !options.rule.is_empty() {
-                let locations = &options.bunfig_rules;
-                let rules =
-                    options.rebase_rule_paths(&options.rule, locations, Tool::Oxlint, self.cwd());
-                last.push((b"rules", Json::Object(rules)));
-            }
-            if let Some(globals) = globals_of(options) {
-                last.push((b"globals", globals));
-            }
-            if !options.parser_options.is_empty() {
-                last.push((
-                    b"parserOptions",
-                    Json::Object(options.parser_options.clone()),
-                ));
-            }
-            if !options.settings.is_empty() {
-                last.push((b"settings", Json::Object(options.settings.clone())));
-            }
-            if last.len() > 1 {
-                put(b"overrides", vec![object(last)]);
-            }
-            if !options.overrides.is_empty() {
-                put(
-                    b"overrides",
-                    self.overrides(Shape::Oxlint, paths::dirname(path)),
-                );
-            }
             apply_filters(entries, &options.filters, &inherited);
             let turned_on = self
                 .built_in_plugins(Flavor::Oxlint)
@@ -1486,6 +1523,7 @@ impl<'l> Loader<'l> {
             self.linter.registry(),
             paths::dirname(path),
             &json,
+            &self.added_to_oxlint(paths::dirname(path)),
             &mut load,
             &mut load_plugin,
         )
@@ -1503,6 +1541,223 @@ impl<'l> Loader<'l> {
         self.advise_about_js_plugins(&config, &sources);
         config.infer_globals(self.infers_globals_besides());
         Ok(config)
+    }
+
+    /// False if the command line says that `rule` should be off: with `-A` and its name, with
+    /// `--disable-unicorn-plugin`, or with `--rule 'unicorn/*: off'` for a rule from bunfig.toml.
+    pub(crate) fn reports_unapplied(&self, rule: &UnappliedRule) -> bool {
+        let options = self.options;
+        // Without `[[lint.overrides]]`, `-A` is applied before bunfig.toml's rules, so the config still has the rule on.
+        let names_rule = |it: &&(Severity, Vec<u8>)| {
+            oxlint_filter_keys(&it.1).contains(&oxlint_rule_key(&rule.id))
+        };
+        let filter = options.filters.iter().rev().find(names_rule);
+        if filter.is_some_and(|it| it.0 == Severity::Off) {
+            return false;
+        }
+        let Some(plugin) = rule.plugin else {
+            return true;
+        };
+        let is_disabled =
+            |it: &(&[u8], bool)| !it.1 && Plugin::from_oxlint_prefix(it.0) == Some(plugin);
+        let is_off = |it: &Wildcard| it.key_at.is_none() && rule.is_in_wildcard(it.plugin());
+        let is_from_bunfig = matches!(rule.origin, Origin::Bunfig { .. });
+        !options.plugins.iter().any(is_disabled)
+            && !(is_from_bunfig && options.wildcards.iter().any(is_off))
+    }
+
+    /// Adds the [`ResolvedConfig::unapplied_rules`] of the linted files to [`Loader::unsupported`]. `linted` has each
+    /// config that has any, with the path of one of its files.
+    pub(crate) fn add_unapplied_rules(&self, linted: &[(Vec<u8>, &ResolvedConfig)]) {
+        let cwd = self.cwd();
+        let mut unapplied = Vec::new();
+        for (path, config) in linted {
+            let directory = match paths::is_absolute(path) {
+                true => paths::dirname(path),
+                false => cwd,
+            };
+            let loaded = self.for_directory(directory).ok();
+            let file = loaded.and_then(|it| Some(paths::relative(cwd, it.file.as_ref()?)));
+            let rules = config.unapplied_rules.iter();
+            unapplied.extend(rules.map(|it| (file.clone(), it)));
+        }
+        // The files come in the order in which the threads finished them.
+        bun_lint::utils::sort::sort_by(&mut unapplied, |a, b| {
+            (&a.0, a.1.origin, &a.1.id).cmp(&(&b.0, b.1.origin, &b.1.id))
+        });
+        self.report_unapplied(&unapplied);
+    }
+
+    /// Adds [`Config::unknown_added_rules`] to [`Loader::unsupported`]. It's for a run that linted no file with the
+    /// working directory's config, `cwd_config`: a name that isn't a rule is wrong whatever files there are.
+    pub(crate) fn add_unknown_rules(&self, cwd_config: &Loaded) {
+        let file = cwd_config.file.as_ref();
+        let file = file.map(|it| paths::relative(self.cwd(), it));
+        let unknown = cwd_config.config.unknown_added_rules().iter();
+        self.report_unapplied(&unknown.map(|it| (file.clone(), it)).collect::<Vec<_>>());
+    }
+
+    /// Adds `rules` to [`Loader::unsupported`], one line for those that need the same change. Each one comes with its
+    /// oxlint config file, relative to the working directory. That's `None` for oxlint's defaults.
+    fn report_unapplied(&self, rules: &[(Option<Vec<u8>>, &UnappliedRule)]) {
+        /// What the rules of one line have in common.
+        #[derive(PartialEq, Eq)]
+        enum Group<'f> {
+            /// The oxlint configs that leave the rules' plugins off.
+            PluginOff(Vec<Option<&'f [u8]>>),
+            /// oxlint has no plugin for the rules.
+            NoPlugin,
+            /// The plugin that has no built-in rules, if that's why the rules don't exist.
+            Unknown(Option<Plugin>),
+        }
+        let cwd = self.cwd();
+        let mut groups: Vec<(Group, Vec<&UnappliedRule>)> = Vec::new();
+        for (file, rule) in rules.iter().filter(|it| self.reports_unapplied(it.1)) {
+            let group = match (rule.why, rule.oxlint_plugin()) {
+                (Unapplied::PluginOff, Some(_)) => Group::PluginOff(vec![file.as_deref()]),
+                (Unapplied::PluginOff, None) => Group::NoPlugin,
+                (Unapplied::Unknown, _) => {
+                    Group::Unknown(rule.plugin.filter(|it| it.has_no_rules()))
+                }
+            };
+            let is_same = |it: &&UnappliedRule| it.origin == rule.origin && it.id == rule.id;
+            match groups.iter_mut().find(|it| it.0 == group) {
+                Some((_, rules)) if rules.iter().any(is_same) => {}
+                Some((_, rules)) => rules.push(rule),
+                None => groups.push((group, vec![rule])),
+            }
+        }
+        if groups.is_empty() {
+            return;
+        }
+        // The configs of a monorepo's packages usually leave the same plugins off.
+        let mut by_config = std::mem::take(&mut groups).into_iter();
+        while let Some((group, rules)) = by_config.next() {
+            let is_same = |known: &[&UnappliedRule]| {
+                let pairs = known.iter().zip(&rules);
+                known.len() == rules.len()
+                    && pairs
+                        .clone()
+                        .all(|(a, b)| a.origin == b.origin && a.id == b.id)
+            };
+            match group {
+                Group::PluginOff(files) => {
+                    let known = groups.iter_mut().find_map(|it| match &mut it.0 {
+                        Group::PluginOff(known) if is_same(&it.1) => Some(known),
+                        _ => None,
+                    });
+                    match known {
+                        Some(known) => known.extend(files),
+                        None => groups.push((Group::PluginOff(files), rules)),
+                    }
+                }
+                group => groups.push((group, rules)),
+            }
+        }
+        let bunfig = &self.options.bunfig[..];
+        let is_from_bunfig = |it: &&UnappliedRule| matches!(it.origin, Origin::Bunfig { .. });
+        let bunfig_text = match groups.iter().flat_map(|it| &it.1).any(is_from_bunfig) {
+            true => fs::read(&paths::resolve(cwd, bunfig)).unwrap_or_default(),
+            false => Vec::new(),
+        };
+        let written = |rule: &UnappliedRule| {
+            let position = match rule.origin {
+                Origin::Bunfig { key_at } => native::position_in(&bunfig_text, key_at),
+                Origin::Flag => None,
+            };
+            let source = match (rule.origin, position) {
+                (Origin::Flag, _) => b"--rule".to_vec(),
+                (Origin::Bunfig { .. }, None) => bunfig.to_vec(),
+                (Origin::Bunfig { .. }, Some(position)) => {
+                    let (line, column) = (position.line, position.column);
+                    [bunfig, format!(":{line}:{column}").as_bytes()].concat()
+                }
+            };
+            [&rule.id[..], b" (", &source, b")"].concat()
+        };
+        for (group, rules) in &groups {
+            let is_single = rules.len() == 1;
+            let count = match is_single {
+                true => b"1 rule".to_vec(),
+                false => format!("{} rules", rules.len()).into_bytes(),
+            };
+            let (it, its, their): (&[u8], &[u8], &[u8]) = match is_single {
+                true => (b"it", b"its plugin", b"it"),
+                false => (b"them", b"their plugins", b"them"),
+            };
+            let list = rules.iter().map(|it| written(it)).collect::<Vec<_>>();
+            let list = list.join(&b", "[..]);
+            match group {
+                Group::PluginOff(files) => {
+                    let mut plugins: Vec<&[u8]> = Vec::new();
+                    for plugin in rules.iter().filter_map(|it| it.oxlint_plugin()) {
+                        if !plugins.contains(&plugin) {
+                            plugins.push(plugin);
+                        }
+                    }
+                    let turn_on: &[u8] = match plugins.len() {
+                        1 => b"\n  Turn it on ",
+                        _ => b"\n  Turn them on ",
+                    };
+                    let is_from_flags = rules.iter().all(|it| it.origin == Origin::Flag);
+                    let how = match is_from_flags {
+                        true => [b"with --plugin ", &plugins.join(&b" --plugin "[..])[..]].concat(),
+                        false => [
+                            b"in [lint]: plugins = [\"",
+                            &plugins.join(&b"\", \""[..])[..],
+                            b"\"]",
+                        ]
+                        .concat(),
+                    };
+                    let configs = files.iter().take(3);
+                    let configs: Vec<&[u8]> = configs
+                        .map(|it| it.unwrap_or(b"oxlint's defaults"))
+                        .collect();
+                    let leaves: &[u8] = match files[..] {
+                        [Some(_)] => b" leaves ",
+                        [_, _, _, _, ..] => b", .. leave ",
+                        _ => b" leave ",
+                    };
+                    self.add_unsupported(&[
+                        &count,
+                        b" did not run because ",
+                        &configs.join(&b", "[..]),
+                        leaves,
+                        its,
+                        b" off: ",
+                        &list,
+                        turn_on,
+                        &how,
+                    ]);
+                }
+                Group::NoPlugin => self.add_unsupported(&[
+                    &count,
+                    b" did not run because oxlint has no built-in plugin for ",
+                    their,
+                    b": ",
+                    &list,
+                ]),
+                Group::Unknown(without_rules) => {
+                    let hint = without_rules.map_or_else(Vec::new, |plugin| {
+                        [
+                            b"\n  bun lint has no \"",
+                            plugin.prefix().as_bytes(),
+                            b"\" rules. Turn ",
+                            it,
+                            b" off or remove ",
+                            it,
+                            b".",
+                        ]
+                        .concat()
+                    });
+                    let is: &[u8] = match is_single {
+                        true => b" is",
+                        false => b" are",
+                    };
+                    self.add_unsupported(&[&count, is, b" not supported: ", &list, &hint]);
+                }
+            }
+        }
     }
 
     /// Loads the plugins listed in bunfig.toml's `plugins` and in `--plugin`. They're added to whatever configuration

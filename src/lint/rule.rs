@@ -309,6 +309,15 @@ impl Plugin {
         Plugin::ALL.iter().copied().filter(has)
     }
 
+    /// True if the wildcard `prefix/*` is for this plugin's rules. `react/rules-of-hooks` is accepted as a name for the
+    /// react-hooks rule, but `react/*` covers only eslint-plugin-react.
+    pub fn is_in_wildcard(self, prefix: &[u8]) -> bool {
+        match Plugin::spelled(prefix).find(|it| it.prefix().as_bytes() == prefix) {
+            Some(own) => self == own,
+            None => Plugin::spelled(prefix).any(|it| it == self),
+        }
+    }
+
     /// The framework or test runner this plugin's rules target. Empty for general-purpose plugins.
     pub const fn framework(self) -> Frameworks {
         match self {

@@ -1116,6 +1116,7 @@ impl Reader<'_> {
             notes: self.notes,
             advice: self.advice,
             unknown_rules: self.unknown_rules,
+            unknown_added_rules: Vec::new(),
             js_plugins: self.js_plugins,
             js_plugin_location_indices: self.js_plugin_location_indices,
             has_twins: (self.js_locations.iter()).any(|it| it.1.get(b"twin").is_some()),

@@ -282,7 +282,156 @@ fn is_in_oxlint(plugin: &[u8], name: &[u8], key: &[u8]) -> bool {
 pub type LoadPlugin<'l> =
     dyn FnMut(&[u8], &[u8], Option<&[u8]>) -> Result<Arc<js_plugin::Plugin>, Vec<u8>> + 'l;
 
-struct Rc<'r, 'l> {
+/// Where a rule setting that isn't in the config file is written. They sort in the order of bunfig.toml, then the
+/// flag's.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// `[lint.rules]` or the `rules` of `[[lint.overrides]]`. `key_at` is the byte offset of the rule's name in
+    /// bunfig.toml.
+    Bunfig { key_at: usize },
+    /// `--rule`
+    Flag,
+}
+
+/// A rule setting of an [`AddedOverride`].
+pub struct AddedRule {
+    pub id: Vec<u8>,
+    pub setting: Json,
+    /// `None` for oxlint's own `-A`, `-W` and `-D`, which behave as in oxlint.
+    pub origin: Option<Origin>,
+}
+
+/// An override that bunfig.toml or the command line adds after those of an `.oxlintrc.json`. Its patterns are Bun's
+/// globs, not oxlint's.
+#[derive(Default)]
+pub struct AddedOverride {
+    pub files: Vec<Vec<u8>>,
+    pub excluded: Vec<Vec<u8>>,
+    /// The directory that the patterns are relative to, if it isn't the config file's.
+    pub base_path: Option<Vec<u8>>,
+    pub rules: Vec<AddedRule>,
+    /// The plugins of bunfig.toml's `plugin/*` wildcards, as written. They come before `rules`. oxlint has no
+    /// wildcards, so one only takes back the [`UnappliedRule`]s that [it covers](UnappliedRule::is_in_wildcard).
+    pub off_plugins: Vec<Vec<u8>>,
+    pub globals: Vec<(Vec<u8>, Json)>,
+    pub parser_options: Vec<(Vec<u8>, Json)>,
+    pub settings: Vec<(Vec<u8>, Json)>,
+}
+
+impl AddedOverride {
+    /// The override as the file would write it in `overrides`.
+    fn as_item(&self) -> Json {
+        let texts = |all: &[Vec<u8>]| Json::Array(all.iter().cloned().map(Json::String).collect());
+        let mut entries = vec![(b"files".to_vec(), texts(&self.files))];
+        if !self.excluded.is_empty() {
+            entries.push((b"excludeFiles".to_vec(), texts(&self.excluded)));
+        }
+        if !self.rules.is_empty() {
+            let rules = self.rules.iter();
+            let rules = rules.map(|it| (it.id.clone(), it.setting.clone()));
+            entries.push((b"rules".to_vec(), Json::Object(rules.collect())));
+        }
+        for (key, value) in [
+            (&b"globals"[..], &self.globals),
+            (b"parserOptions", &self.parser_options),
+            (b"settings", &self.settings),
+        ] {
+            if !value.is_empty() {
+                entries.push((key.to_vec(), Json::Object(value.clone())));
+            }
+        }
+        Json::Object(entries)
+    }
+}
+
+/// Why an [`UnappliedRule`] doesn't run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Unapplied {
+    /// The config leaves the rule's built-in plugin off.
+    PluginOff,
+    /// Bun has no such rule. A name is wrong wherever it's written, so every file of the config has these, unless a
+    /// later entry turns the rule off for the file.
+    Unknown,
+}
+
+/// A rule that bunfig.toml or `--rule` turns on and that an oxlint config doesn't run. oxlint skips such a setting of
+/// its own config without a word. The user wrote this one for Bun, so the run reports it.
+#[derive(Clone, Debug)]
+pub struct UnappliedRule {
+    pub origin: Origin,
+    /// As written.
+    pub id: Box<[u8]>,
+    /// The built-in plugin that the name belongs to.
+    pub plugin: Option<Plugin>,
+    /// The plugin of the rule that the name is for with Bun's own config, which is what a wildcard goes by. There,
+    /// `react/jsx-key` and `react-hooks/rules-of-hooks` are rules of two plugins. For oxlint, `plugin` is one.
+    own_plugin: Option<Plugin>,
+    pub why: Unapplied,
+    /// [`RuleSetting::id`]
+    key: Box<[u8]>,
+    /// The position of its entry among the `rules` of all [`AddedOverride`]s, which apply in that order.
+    entry: u32,
+}
+
+impl UnappliedRule {
+    /// The name that oxlint's `plugins` has for the rule's plugin. `None` if oxlint has no such plugin, as for
+    /// Prettier's.
+    pub fn oxlint_plugin(&self) -> Option<&'static [u8]> {
+        let is_it = |name: &&&[u8]| Plugin::from_oxlint_prefix(name) == self.plugin;
+        PRINTED_PLUGINS.iter().find(is_it).copied()
+    }
+
+    /// True if the wildcard `prefix/*` turns the rule off with Bun's own config.
+    pub fn is_in_wildcard(&self, prefix: &[u8]) -> bool {
+        self.own_plugin.is_some_and(|it| it.is_in_wildcard(prefix))
+    }
+}
+
+/// What an [`AddedOverride`] changes about the [`UnappliedRule`]s of the files it matches.
+#[derive(Clone)]
+pub(crate) enum UnappliedChange {
+    Add(UnappliedRule),
+    /// The override turns the rule with this [`RuleSetting::id`] off, in the entry at this
+    /// [position](UnappliedRule::entry). That doesn't take back what a later entry says: every file starts with the
+    /// [`Unapplied::Unknown`] rules of all entries.
+    Remove(Box<[u8]>, u32),
+    /// One of [`AddedOverride::off_plugins`].
+    RemoveAllOf(Box<[u8]>),
+}
+
+impl UnappliedChange {
+    pub(crate) fn apply(&self, rules: &mut Vec<UnappliedRule>) {
+        match self {
+            UnappliedChange::Add(rule) => {
+                rules.retain(|it| it.key != rule.key);
+                rules.push(rule.clone());
+            }
+            UnappliedChange::Remove(key, entry) => {
+                rules.retain(|it| it.key != *key || it.entry > *entry);
+            }
+            UnappliedChange::RemoveAllOf(prefix) => rules.retain(|it| !it.is_in_wildcard(prefix)),
+        }
+    }
+}
+
+/// Where the settings of an [`AddedOverride`] come from.
+struct AddedSource<'a> {
+    from: &'a AddedOverride,
+    /// For each of the object's `rules`: the index of its entry in [`AddedOverride::rules`], and whether Bun has no
+    /// such rule.
+    entries: Vec<(u32, bool)>,
+    /// The [position](UnappliedRule::entry) of the first entry.
+    first_entry: u32,
+}
+
+/// An override that [`Rc::take_overrides`] has yet to apply the plugins to.
+struct PendingOverride<'a> {
+    object: ConfigObject,
+    plugins: Option<Vec<Vec<u8>>>,
+    added: Option<AddedSource<'a>>,
+}
+
+struct Rc<'r, 'l, 'a> {
     reader: Reader<'r>,
     /// Reads a file listed in `extends`, relative to the directory in the first argument.
     load: &'l mut dyn FnMut(&[u8], &[u8]) -> Option<Json>,
@@ -295,7 +444,14 @@ struct Rc<'r, 'l> {
     /// The `plugins` of all files and overrides. A file without `plugins` counts as typescript, unicorn and oxc.
     plugins: Vec<Vec<u8>>,
     /// In oxlint, all files' overrides come after all files' rules. Each is stored with its `plugins`.
-    overrides: Vec<(ConfigObject, Option<Vec<Vec<u8>>>)>,
+    overrides: Vec<PendingOverride<'a>>,
+    /// What bunfig.toml and the command line add after the root file's overrides, each with its
+    /// [`AddedOverride::as_item`].
+    added: &'a [(&'a AddedOverride, Json)],
+    /// The [`Unapplied::Unknown`] rules of all [`AddedOverride`]s.
+    unknown_added: Vec<UnappliedRule>,
+    /// How many `rules` the [`AddedOverride`]s that were read so far have.
+    added_entry_count: u32,
     /// [`Config::oxlintrc_option`]
     options: Vec<(Vec<u8>, Json)>,
     /// The `plugins` of all files, without those of overrides.
@@ -500,7 +656,7 @@ enum FileRole {
     Extended,
 }
 
-impl Rc<'_, '_> {
+impl<'a> Rc<'_, '_, 'a> {
     /// Builds `languageOptions` from `env`, `globals`, `parser` and `parserOptions`.
     fn language_options(&self, json: &Json) -> Json {
         let mut entries = Vec::new();
@@ -580,9 +736,14 @@ impl Rc<'_, '_> {
     }
 
     fn rules(&mut self, json: &Json) -> Result<Vec<RuleSetting>, ConfigError> {
-        let Some(rules) = json.get(b"rules") else {
-            return Ok(Vec::new());
-        };
+        match json.get(b"rules") {
+            Some(rules) => self.read_rules(rules),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Reads the value of a `rules` key.
+    fn read_rules(&mut self, rules: &Json) -> Result<Vec<RuleSetting>, ConfigError> {
         let mut rules = with_eslint_severities(rules);
         // All of a rule's names refer to one rule, so the file's last entry for it wins.
         if let Json::Object(entries) = &mut rules {
@@ -851,35 +1012,12 @@ impl Rc<'_, '_> {
             .and_then(Json::as_array)
             .unwrap_or_default()
         {
-            let item = shape::override_with_keys(item);
-            let item = &*item;
-            let files = strings_of(item.get(b"files"));
-            let excluded = strings_of(item.get(b"excludeFiles"));
-            let plugins = self.plugin_names(item)?;
-            (self.plugins).extend_from_slice(plugins.as_deref().unwrap_or_default());
-            self.override_rules.push((
-                (item.get(b"rules").and_then(Json::as_object))
-                    .unwrap_or_default()
-                    .to_vec(),
-                plugins.clone().unwrap_or_default(),
-            ));
-            // Overrides from bunfig.toml are marked with `$globsOfBun`. `$basePath` is bunfig.toml's directory.
-            let base_path = item.get(b"$basePath").and_then(Json::as_str);
-            let pattern = match item.get(b"$globsOfBun") {
-                Some(_) => Pattern::of_bunfig,
-                None => Pattern::of_oxlint,
-            };
-            let object = ConfigObject {
-                base_path: base_path.map(<[u8]>::to_vec),
-                files: Some(files.iter().map(|it| vec![pattern(it)]).collect()),
-                ignores: (!excluded.is_empty())
-                    .then(|| excluded.iter().map(|it| pattern(it)).collect()),
-                language_options: self.language_options(item),
-                settings: (item.get(b"settings").cloned()).and_then(ConfigObject::settings_of),
-                rules: self.rules(item)?,
-                ..ConfigObject::default()
-            };
-            self.overrides.push((object, plugins));
+            self.add_override(&shape::override_with_keys(item), None)?;
+        }
+        if role == FileRole::Root {
+            for (added, item) in self.added {
+                self.add_override(item, Some(*added))?;
+            }
         }
         // One override at a time, starting with those of the extended files.
         if role == FileRole::Root {
@@ -892,6 +1030,95 @@ impl Rc<'_, '_> {
             }
         }
         Ok(rules)
+    }
+
+    /// Reads `item` of `overrides`. `added` is set if bunfig.toml or the command line adds it.
+    fn add_override(
+        &mut self,
+        item: &Json,
+        added: Option<&'a AddedOverride>,
+    ) -> Result<(), ConfigError> {
+        let files = strings_of(item.get(b"files"));
+        let excluded = strings_of(item.get(b"excludeFiles"));
+        let plugins = self.plugin_names(item)?;
+        (self.plugins).extend_from_slice(plugins.as_deref().unwrap_or_default());
+        self.override_rules.push((
+            (item.get(b"rules").and_then(Json::as_object))
+                .unwrap_or_default()
+                .to_vec(),
+            plugins.clone().unwrap_or_default(),
+        ));
+        let pattern = match added {
+            Some(_) => Pattern::of_bunfig,
+            None => Pattern::of_oxlint,
+        };
+        let (rules, added) = match added {
+            Some(from) => {
+                let first_entry = self.added_entry_count;
+                let (rules, entries) = self.added_rules(from)?;
+                let source = AddedSource {
+                    from,
+                    entries,
+                    first_entry,
+                };
+                (rules, Some(source))
+            }
+            None => (self.rules(item)?, None),
+        };
+        let object = ConfigObject {
+            base_path: added.as_ref().and_then(|it| it.from.base_path.clone()),
+            files: Some(files.iter().map(|it| vec![pattern(it)]).collect()),
+            ignores: (!excluded.is_empty())
+                .then(|| excluded.iter().map(|it| pattern(it)).collect()),
+            language_options: self.language_options(item),
+            settings: (item.get(b"settings").cloned()).and_then(ConfigObject::settings_of),
+            rules,
+            ..ConfigObject::default()
+        };
+        self.overrides.push(PendingOverride {
+            object,
+            plugins,
+            added,
+        });
+        Ok(())
+    }
+
+    /// The settings for the rules of `added`, with [`AddedSource::entries`]. Each entry is read on its own, because a
+    /// setting doesn't say which entry it came from.
+    fn added_rules(
+        &mut self,
+        added: &AddedOverride,
+    ) -> Result<(Vec<RuleSetting>, Vec<(u32, bool)>), ConfigError> {
+        let (mut settings, mut entries) = (Vec::new(), Vec::new());
+        for (at, rule) in added.rules.iter().enumerate() {
+            let known = self.reader.unknown_rules.len();
+            let entry = Json::Object(vec![(rule.id.clone(), rule.setting.clone())]);
+            let read = self.read_rules(&entry)?;
+            let unknown_rules = &mut self.reader.unknown_rules;
+            let unknown = read.iter().find(|setting| {
+                setting.severity != Severity::Off
+                    && unknown_rules.iter().any(|it| **it == *setting.id)
+            });
+            let unknown = unknown.zip(rule.origin);
+            // It's reported with where it's written, not as a rule of the config file.
+            if let Some((setting, origin)) = unknown {
+                unknown_rules.truncate(known);
+                self.unknown_added.push(UnappliedRule {
+                    origin,
+                    id: rule.id[..].into(),
+                    plugin: setting.builtin_plugin,
+                    own_plugin: None,
+                    why: Unapplied::Unknown,
+                    key: setting.id.clone(),
+                    entry: self.added_entry_count,
+                });
+            }
+            self.added_entry_count += 1;
+            let is_unknown = unknown.is_some();
+            entries.extend(read.iter().map(|_| (at as u32, is_unknown)));
+            settings.extend(read);
+        }
+        Ok((settings, entries))
     }
 
     /// The `plugins` of `json`. oxlint rejects a name it doesn't know.
@@ -990,18 +1217,65 @@ impl Rc<'_, '_> {
     /// list those plugins' rules, which the `rules` of the files and of other overrides can't. Where it applies,
     /// `categories` turns on its plugins' rules, unless an earlier override already has. The command line's category
     /// flags don't count for that, but see [`ConfigObject::override_plugin_sets`].
+    ///
+    /// A setting of an [`AddedOverride`] that doesn't apply leaves an [`UnappliedChange`] on its object.
     fn take_overrides(&mut self) -> Vec<ConfigObject> {
         let overrides = std::mem::take(&mut self.overrides);
         let file_plugin_bits = plugin_bits(&self.file_plugins);
-        let objects = overrides.into_iter().map(|(mut object, plugins)| {
+        // Nothing is taken back before the first `UnappliedRule`.
+        let mut has_unapplied = !self.unknown_added.is_empty();
+        let objects = overrides.into_iter().map(|pending| {
+            let (mut object, plugins) = (pending.object, pending.plugins);
             object.override_plugin_sets = plugins
                 .as_deref()
                 .map(|it| (plugin_bits(it), file_plugin_bits));
             let plugins = plugins.unwrap_or_default();
             let is_own = |it: Plugin| !self.has_plugin(it) && is_among(it, &plugins);
-            (object.rules).retain(|it| {
+            let is_on = |it: &RuleSetting| {
                 (it.builtin_plugin).is_none_or(|it| self.has_plugin(it) || is_own(it))
-            });
+            };
+            match pending.added {
+                None => object.rules.retain(is_on),
+                Some(added) => {
+                    let off_plugins = added.from.off_plugins.iter();
+                    let off_plugins = off_plugins.filter(|_| has_unapplied);
+                    let mut changes: Vec<UnappliedChange> = off_plugins
+                        .map(|it| UnappliedChange::RemoveAllOf(it[..].into()))
+                        .collect();
+                    let mut entries = added.entries.iter();
+                    object.rules.retain(|setting| {
+                        let is_on = is_on(setting);
+                        let entry = entries.next();
+                        let written = entry.and_then(|it| added.from.rules.get(it.0 as usize));
+                        let is_unknown = entry.is_some_and(|it| it.1);
+                        let position = added.first_entry + entry.map_or(0, |it| it.0);
+                        if setting.severity == Severity::Off {
+                            if has_unapplied {
+                                let key = setting.id.clone();
+                                changes.push(UnappliedChange::Remove(key, position));
+                            }
+                        } else if !is_on
+                            && !is_unknown
+                            && let Some(written) = written
+                            && let Some(origin) = written.origin
+                        {
+                            has_unapplied = true;
+                            let own = self.reader.registry.find_by_any_name(&written.id);
+                            changes.push(UnappliedChange::Add(UnappliedRule {
+                                origin,
+                                id: written.id[..].into(),
+                                plugin: setting.builtin_plugin,
+                                own_plugin: own.map(|it| it.meta.plugin),
+                                why: Unapplied::PluginOff,
+                                key: setting.id.clone(),
+                                entry: position,
+                            }));
+                        }
+                        is_on
+                    });
+                    object.unapplied = changes;
+                }
+            }
             if !plugins.is_empty() {
                 let mut rules = self.category_rules(&self.file_categories, &is_own);
                 rules.iter_mut().for_each(|it| it.yields = true);
@@ -1019,7 +1293,7 @@ impl Rc<'_, '_> {
     fn missing_category_rules(&self) -> Vec<Vec<u8>> {
         let is_named = |key: &[u8]| {
             let objects = self.reader.objects.iter();
-            let objects = objects.chain(self.overrides.iter().map(|it| &it.0));
+            let objects = objects.chain(self.overrides.iter().map(|it| &it.object));
             objects.flat_map(|it| &it.rules).any(|it| *it.id == *key)
         };
         let mut lacking = Vec::new();
@@ -1108,7 +1382,9 @@ impl Rc<'_, '_> {
             }
         }
         let overrides = json.get(b"overrides").and_then(Json::as_array);
-        let overrides = overrides.unwrap_or_default().iter().map(|item| {
+        let overrides = overrides.unwrap_or_default().iter();
+        let overrides = overrides.chain(self.added.iter().map(|it| &it.1));
+        let overrides = overrides.map(|item| {
             let or_null = |it: Option<Json>| it.unwrap_or(Json::Null);
             let entries = [
                 (&b"files"[..], printed_patterns(item, b"files")),
@@ -1205,27 +1481,32 @@ impl Config {
         json: &Json,
         load: &mut dyn FnMut(&[u8], &[u8]) -> Option<Json>,
     ) -> Result<Config, ConfigError> {
-        Self::from_rc(registry, base_path, json, load, None)
+        Self::from_rc(registry, base_path, json, &[], load, None)
     }
 
-    /// Like [`Config::from_rc_json`], but loads the plugins listed in `jsPlugins`.
+    /// Like [`Config::from_rc_json`], but loads the plugins listed in `jsPlugins`, and applies `added` after the file's
+    /// `overrides`. See [`ResolvedConfig::unapplied_rules`](crate::linter::ResolvedConfig::unapplied_rules).
     pub fn from_rc_json_with_plugins(
         registry: &Registry,
         base_path: &[u8],
         json: &Json,
+        added: &[AddedOverride],
         load: &mut dyn FnMut(&[u8], &[u8]) -> Option<Json>,
         load_plugin: &mut LoadPlugin<'_>,
     ) -> Result<Config, ConfigError> {
-        Self::from_rc(registry, base_path, json, load, Some(load_plugin))
+        Self::from_rc(registry, base_path, json, added, load, Some(load_plugin))
     }
 
     fn from_rc<'l>(
         registry: &Registry,
         base_path: &[u8],
         json: &Json,
+        added: &[AddedOverride],
         load: &'l mut dyn FnMut(&[u8], &[u8]) -> Option<Json>,
         load_plugin: Option<&'l mut LoadPlugin<'l>>,
     ) -> Result<Config, ConfigError> {
+        let added: Vec<(&AddedOverride, Json)> =
+            added.iter().map(|it| (it, it.as_item())).collect();
         let base_path = paths::absolute(base_path);
         let categories = vec![(b"correctness".to_vec(), Severity::Warn)];
         let mut rc = Rc {
@@ -1252,6 +1533,9 @@ impl Config {
             file_categories: categories,
             plugins: Vec::new(),
             overrides: Vec::new(),
+            added: &added,
+            unknown_added: Vec::new(),
+            added_entry_count: 0,
             options: Vec::new(),
             file_plugins: Vec::new(),
             override_rules: Vec::new(),
@@ -1324,11 +1608,13 @@ impl Config {
         let mut by_kind_of_file = rc.rules_by_file_kind();
         rc.reader.objects.append(&mut by_kind_of_file);
         let oxlintrc_options = std::mem::take(&mut rc.options);
+        let unknown_added_rules = std::mem::take(&mut rc.unknown_added);
         Ok(Config {
             // `oxc/no-barrel-file` depends on this.
             without_modules: !rc.has_plugin(Plugin::Import),
             oxlintrc_options,
             oxlint_print_config,
+            unknown_added_rules,
             ..rc.reader.finish()
         })
     }

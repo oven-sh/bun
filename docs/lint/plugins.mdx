@@ -114,6 +114,40 @@ plugins = [{ name = "sort", specifier = "eslint-plugin-perfectionist" }]
 
 You don't load the plugins that are built in, such as `react`, `import`, or `unicorn`. Their [rules](/lint/rules) work without it. Next to an ESLint or oxlint config, naming one turns it on, as `plugins` in that file does.
 
+oxlint only has `typescript`, `unicorn`, and `oxc` on by default, and it skips a rule of a plugin that is off. If `[lint.rules]`, `[[lint.overrides]]`, or `--rule` turns on such a rule for a file that an oxlint config applies to, Bun lints everything else and then fails:
+
+```txt
+error: 1 rule did not run because .oxlintrc.json leaves its plugin off: vitest/no-restricted-vi-methods (bunfig.toml:2:1)
+  Turn it on in [lint]: plugins = ["vitest"]
+  Everything else was linted. Use --allow-unsupported to make this a warning.
+```
+
+To run the rule, turn the plugin on:
+
+```toml bunfig.toml icon="settings"
+[lint]
+plugins = ["vitest"]
+
+[lint.rules]
+"vitest/no-restricted-vi-methods" = ["error", { mock = "Avoid vi.mock" }]
+```
+
+That turns the plugin on for every file. oxlint's `categories` then also apply to the plugin's rules. To turn it on for some files only, put the plugin and the rule in an override of the oxlint config:
+
+```json .oxlintrc.json icon="file-json"
+{
+  "overrides": [
+    {
+      "files": ["*.spec.ts"],
+      "plugins": ["vitest"],
+      "rules": { "vitest/no-restricted-vi-methods": ["error", { "mock": "Avoid vi.mock" }] }
+    }
+  ]
+}
+```
+
+A name that isn't a rule fails the run the same way. A rule that the oxlint config itself sets stays silent when its plugin is off, as in oxlint. So does a rule that needs types when the run has none.
+
 A config file can't use the processors or languages of a plugin that is loaded this way. For those, import the plugin in the config file.
 
 For one run, use `--plugin`. Next to an ESLint config its prefix is the name you give the flag, as in ESLint:

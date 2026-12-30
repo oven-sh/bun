@@ -31,7 +31,7 @@ async function main(name) {
     const reads = [];
     for (let n = 0; n < 300; n++) reads.push(readFile("large", "utf8").then(text => void (sum += text.length)));
     for (const one of reads) await one;
-    console.log(sum, status("VmHWM") - before < 480_000);
+    console.log(sum, status("VmHWM") - before < 360_000);
   } else {
     writeFileSync("larger", "a".repeat(1e5));
     // Only a read in a later tick of the clock is the last that stores its time.

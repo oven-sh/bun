@@ -39,6 +39,7 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 // While there are any, a destructor leaves its statement to the connection, which may be in the middle of anything.
 inline thread_local unsigned numberOfThreadsParkedInSqlite = 0;
 int pollDuringSqliteQuery(void*);
+void removeBusyHandlersOfNodeSqlite(JSC::VM&);
 
 inline void letOtherThreadsRunDuringQueries(sqlite3* db)
 {

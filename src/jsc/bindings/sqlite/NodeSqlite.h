@@ -138,6 +138,7 @@ public:
     void closeInternal(bool mayCallScript = true);
 
     sqlite3* connection() const { return m_db.get(); }
+    sqlite3* connectionEvenIfClosing() const { return m_db ? m_db.get() : m_deferredClose.get(); }
     bool isOpen() const { return !!m_db; }
 
     // close() and deserialize() finalize the StatementSyncs of this connection, as Node does. Not

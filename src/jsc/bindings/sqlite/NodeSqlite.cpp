@@ -578,6 +578,15 @@ static void unregisterOpenDatabase(JSDatabaseSync* db)
     openDatabases().remove(db);
 }
 
+void removeBusyHandlersOfNodeSqlite(JSC::VM& vm)
+{
+    WTF::Locker locker { openDatabasesLock };
+    for (auto& [db, owner] : openDatabases()) {
+        if (sqlite3* handle = owner.vm == &vm ? db->connectionEvenIfClosing() : nullptr)
+            sqlite3_busy_timeout(handle, 0);
+    }
+}
+
 JSDatabaseSync::~JSDatabaseSync()
 {
     // Reachable with a BusyScope still on the stack only when process.exit()

@@ -609,8 +609,6 @@ pub(crate) struct BunTest {
     pub(crate) reporter: &'static CommandLineReporter,
     pub(crate) timer: OwnedTimer,
     result_queue: Cell<VecDeque<RefDataValue>>,
-    /// Whether tests in this file should default to concurrent execution
-    pub(crate) default_concurrent: bool,
     pub(crate) first_last: FirstLast,
     preload: Rc<Preload>,
     scopes: SmallLocalVec<DescribeScope>,
@@ -659,7 +657,11 @@ impl BunTest {
     ) -> Self {
         let _g = group_begin!();
 
-        let root = BaseScope::init(BaseScopeCfg::default(), None, Some(&preload.scope), false);
+        let root_cfg = BaseScopeCfg {
+            self_concurrent: if default_concurrent { ConcurrentMode::Yes } else { ConcurrentMode::Inherit },
+            ..Default::default()
+        };
+        let root = BaseScope::init(root_cfg, None, Some(&preload.scope), false);
         root.only.set(if reporter.jest.only { Only::Contains } else { Only::No });
         let scopes = SmallLocalVec::new();
         scopes.push(DescribeScope::create(ScopeId::ROOT, root, Default::default()));
@@ -673,7 +675,6 @@ impl BunTest {
             execution: Execution::Execution::init(),
             reporter,
             result_queue: Cell::default(),
-            default_concurrent,
             first_last,
             preload,
             scopes,

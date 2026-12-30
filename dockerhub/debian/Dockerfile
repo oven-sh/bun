@@ -5,6 +5,7 @@ ARG BUN_VERSION=latest
 
 # The signing key is inlined so that a keyserver outage cannot fail the build.
 # --assert-signer fails if --output is the signature's name without ".asc", hence ".verified.txt".
+# --http1.1 makes curl retry on a new connection. Over HTTP/2, curl 8.14 sends the retry into the connection that stalled.
 
 # Node.js includes python3 for node-gyp, see https://github.com/oven-sh/bun/issues/9807
 # Though, not on slim and alpine images.
@@ -37,7 +38,12 @@ RUN apt-get update -qq \
     && curl "https://github.com/oven-sh/bun/releases/$release/bun-linux-$build.zip" \
       -fsSLO \
       --compressed \
+      --http1.1 \
+      --connect-timeout 10 \
+      --speed-limit 1 \
+      --speed-time 30 \
       --retry 5 \
+      --retry-connrefused \
       || (echo "error: failed to download: $tag" && exit 1) \
     && printf '%s\n' \
       '-----BEGIN PGP PUBLIC KEY BLOCK-----' \
@@ -57,6 +63,10 @@ RUN apt-get update -qq \
     && curl "https://github.com/oven-sh/bun/releases/$release/SHASUMS256.txt.asc" \
       -fsSLO \
       --compressed \
+      --http1.1 \
+      --connect-timeout 10 \
+      --speed-limit 1 \
+      --speed-time 30 \
       --retry 5 \
       --retry-all-errors \
     && gpg --batch --assert-signer F3DCC08A8572C0749B3E18888EAB4D40A7B22B59 \

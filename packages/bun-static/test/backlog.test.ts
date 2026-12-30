@@ -3,7 +3,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "../../../test/harness";
 import { hasTier } from "./tier";
 
 const outputs = tempDir("bun-static-backlog", {});
@@ -28,6 +28,15 @@ async function build(name: string, flags = "--without parts") {
   if (!flags.includes("closed")) expect(built.stdout + built.stderr).not.toContain("objects are dynamic");
   expect(built).toMatchObject({ exitCode: 0 });
   return output;
+}
+/** Where transparent huge pages are set to "always", as on Debian, the heap ends in one, of which up to 2 MB are unused. */
+function withoutHugePages(...cmd: string[]) {
+  const code = `import { dlopen } from "bun:ffi";
+const PR_SET_THP_DISABLE = 41, [libc, ...cmd] = process.argv.slice(1);
+const { prctl } = dlopen(libc, { prctl: { args: ["int", "u64", "u64", "u64", "u64"], returns: "int" } }).symbols;
+prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+process.execve(cmd[0], cmd, process.env);`;
+  return [bunExe(), "-e", code, libcPathForDlopen(), ...cmd];
 }
 /** In one of five runs. Threads do not wait long for a loop whose processor other tests have. */
 async function expectBelow(limit: number, measure: () => Promise<number>) {
@@ -68,7 +77,8 @@ describe.skipIf(!canMeasure)("a burst of reads in a closed server", () => {
 
   test.each(["text", "bytes"])("leaves little behind if the files fill the memory: %s", async kind => {
     const [output, variables] = [await build("kept.mjs"), { BUN_STATIC_MEMORY_MB: "36", ...TWO_THREADS }];
-    await expectBelow(2.6e6, async () => parseInt((await run([output, kind], variables)).stdout));
+    const cmd = withoutHugePages(output, kind);
+    await expectBelow(2.6e6, async () => parseInt((await run(cmd, variables)).stdout));
   });
 
   test("takes little memory for each that is pending", async () => {

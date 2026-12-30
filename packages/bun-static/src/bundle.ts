@@ -46,6 +46,7 @@ import {
   IMPORTS_MACRO,
   isTarget,
   isUnfinished,
+  loaderFor,
   loaderOf,
   MAX_BLANK_DATA,
   MODE,
@@ -83,6 +84,7 @@ import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
 import { bareNamesOf, isFollowedData, mayBeGivenPackage } from "./modules/subpaths";
+import { behindVariables, leftByBranches } from "./modules/unreached";
 import { bundleWithoutUnread } from "./modules/unread";
 import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
@@ -120,6 +122,8 @@ export interface Bundle {
   inputs?: string[];
   /** Where its modules will differ from Bun's. */
   warnings?: string[];
+  /** The warnings that only hold if the executable has one of these texts. */
+  evidence?: Map<string, string[]>;
   /** Those that no file names. They are loaded by their paths. */
   addons?: string[];
   /** The shared libraries that addons may need. */
@@ -1144,7 +1148,7 @@ async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOp
 }
 const modulesIn = (made: ReturnType<typeof load>) => made.inputs ?? Array.from(filesIn(made), name => resolve(name));
 /** AOT also follows NODE_ENV through imports, variables and control flow. This names the files that it leaves out that way. */
-async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, contents }: Lessons) {
+async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, contents }: Lessons, bundled?: Bundle) {
   const modules = modulesIn(made);
   const own = [...new Set([...modules, ...made.workers, ...(made.data?.keys() ?? [])])].filter(
     path => path[0] === "/" && !homeOf(path) && !entries.includes(path),
@@ -1166,6 +1170,20 @@ async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, cont
     (made.warnings ??= []).push(
       `data of "${relative("", path)}" may be in the executable although the branch that reads it never runs. If that is for development, have it test process.env.NODE_ENV itself`,
     );
+  const scripts = [...shared].filter(path => loaderFor(path) === "code").sort();
+  if (!scripts.length) return made;
+  const unreached = Map.groupBy(
+    [...(bundled ? behindVariables(bundled) : []), ...(needed ? leftByBranches(scripts, made.origins, needed) : [])],
+    ({ path }) => path,
+  );
+  for (const path of scripts.filter(path => unreached.has(path))) {
+    const warning = `values of "${relative("", path)}" may be in the executable although the branch that reads them never runs. If that is for development, have it test process.env.NODE_ENV itself and load the file with require or import()`;
+    (made.warnings ??= []).push(warning);
+    (made.evidence ??= new Map()).set(
+      warning,
+      unreached.get(path)!.map(({ text }) => text),
+    );
+  }
   return made;
 }
 /** The build cannot tell which of these the program is going to read. */
@@ -1214,7 +1232,7 @@ async function combine(entry: string, options: FlattenOptions) {
     return { ...loaded, warnings: warningsIf(false) };
   }
   const finish = (chosen: ReturnType<typeof load>) =>
-    withWarningsOfMode(withWarningsOfMatches(chosen, lessons), lessons);
+    withWarningsOfMode(withWarningsOfMatches(chosen, lessons), lessons, made);
   if (made && (assignsToEnum(made.source) || lessons.takesNameOfWrapper)) return choose().then(finish);
   // The bundler lets a bad pattern through.
   return choose(made)

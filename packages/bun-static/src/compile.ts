@@ -44,6 +44,7 @@ import { Inference } from "./infer";
 import { runsText, withCompiledModules } from "./library";
 import { FOLDS_NO_METHOD, homeOf, virtualPath } from "./loader";
 import { resolveName } from "./modules/graph";
+import { mayHave } from "./modules/unreached";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
@@ -1074,7 +1075,12 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       progress("evaluated the declarations");
     }
     if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));
-    result.caveats.push(...(result.warnings ?? []), ...caveatsOfListings(result, given.assets));
+    // Unless it is closed, a program has all of its source. That cannot be searched, nor can the modules that run in AOT.
+    const isPacked =
+      result.reason !== undefined || startsItself || result.workers.length || forked?.length || others.size;
+    const searched = [...result.image, Buffer.from(result.engine ?? "")];
+    const warnings = result.warnings?.filter(text => isPacked || mayHave(searched, result.evidence?.get(text))) ?? [];
+    result.caveats.push(...warnings, ...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);
     const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;

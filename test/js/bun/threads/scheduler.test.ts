@@ -14,6 +14,7 @@ import {
 } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
 const fixture = join(import.meta.dir, "scheduler-fixture.js");
@@ -1437,11 +1438,15 @@ test.concurrent.skipIf(!canPreload || isMusl)(
   },
 );
 
-test.skipIf(!isLinux)("the monitor seldom wakes while a Thread computes and none waits", async () => {
+test.skipIf(!isLinux).each([
+  ["computes and none waits", `() => { while (!Atomics.load(state, "done")); }`],
+  ["keeps sleeping", `() => { while (!Atomics.load(state, "done")) Bun.sleepSync(2); }`],
+  ["keeps awaiting a timer", `async () => { while (!Atomics.load(state, "done")) await Bun.sleep(2); }`],
+])("the monitor seldom wakes while a Thread %s", async (_, body) => {
   const script = `
     import { readdirSync, readFileSync } from "node:fs";
     const state = { done: 0 };
-    const thread = new Thread(() => { while (!Atomics.load(state, "done")); });
+    const thread = new Thread(${body});
     function countSleeps() {
       for (const task of readdirSync("/proc/self/task")) {
         let status = "";
@@ -1464,15 +1469,57 @@ test.skipIf(!isLinux)("the monitor seldom wakes while a Thread computes and none
   expect(result).toEqual({ stdout: "seldom\n", stderr: "", exitCode: 0 });
 });
 
+// Its next look is over 30 ms away.
+test.each([
+  ["Bun.sleepSync()", "Bun.sleepSync(2);"],
+  ["a timer", "await Bun.sleep(2);"],
+  ["Atomics.wait()", `Atomics.wait(state, "value", 0, 2);`],
+  ["a new Thread", `new Thread(() => Atomics.store(state, "value", 1)); while (!Atomics.exchange(state, "value", 0));`],
+])("%s does not wait for the next look of a monitor that dozes", async (_, step) => {
+  const script = `
+    console.log(await new Thread(async () => {
+      const state = { value: 0 }, times = [];
+      for (let i = 0; i < 9; i++) {
+        // Or its core would count as free after a while.
+        Bun.sleepSync(1);
+        for (const end = performance.now() + 18; performance.now() < end;);
+        const start = performance.now();
+        ${step}
+        times.push(performance.now() - start);
+      }
+      return times.sort((a, b) => a - b)[2];
+    }).asyncJoin());`;
+  const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script], {
+    WTF_numberOfProcessorCores: "1",
+  });
+  expect(result).toEqual({ stdout: expect.stringMatching(/^[\d.]+\n$/), stderr: "", exitCode: 0 });
+  expect(Number(result.stdout), dependsOnLoad).toBeLessThan(22);
+});
+
+test("a Thread with only an unref'd timer left does not keep the process until the next look of the monitor", async () => {
+  const script = `
+    const state = { end: 0 };
+    process.on("exit", () => console.log(Math.round(performance.now() - state.end)));
+    new Thread(() => {
+      setTimeout(() => {}, 1e6).unref();
+      for (const end = performance.now() + 125; performance.now() < end;);
+      state.end = performance.now();
+      return new Promise(() => {});
+    });`;
+  const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script]);
+  expect(result).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
+  expect(Number(result.stdout), dependsOnLoad).toBeLessThan(60);
+});
+
 test.skipIf(!isLinux)("the monitor wakes for a joiner that becomes ready after a long run", async () => {
-  // The monitor looks by itself after 100 and 200 ms, so the second part runs between two looks.
+  // The monitor also looks by itself, but not during the second part of all three.
   const script = `
     const spin = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
     await new Thread(() => {
-      for (let i = 0; i < 2; i++) new Thread(async () => { spin(125); await 0; spin(40); }).join();
+      for (let i = 0; i < 3; i++) new Thread(async () => { spin(125 + 20 * i); await 0; spin(15); }).join();
     }).asyncJoin();`;
   const cmd = [bunExe(), "--no-warnings", "--useJSThreads", "-e", script];
-  const preempted = / [1-9]\d* preempted/;
+  const preempted = / ([3-9]|\d{2,}) preempted/;
   let result;
   // Another carrier can take the Thread before it is joined, and the monitor can be left without a core.
   for (let tries = 0; tries < 8 && !preempted.test(result?.stderr ?? ""); tries++)

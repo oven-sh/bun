@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::mem::size_of;
-use std::collections::VecDeque;
+use std::collections::{TryReserveError, VecDeque};
 
 use bun_jsc::JsCell;
 use bun_ptr::{Attached, CellExt as _, Detach, OptionCellExt as _, RefPtr};
@@ -92,6 +92,8 @@ pub(crate) struct MessageBuffer {
     may_hold_secret: bool,
     /// The longest that `list` was when bytes were taken out. They stay in its allocation.
     used: usize,
+    /// A refusal is slow, so it is not risked again until `list` is full.
+    hint_was_refused: bool,
 }
 
 impl MessageBuffer {
@@ -102,6 +104,7 @@ impl MessageBuffer {
             cursor: 0,
             may_hold_secret: true,
             used: 0,
+            hint_was_refused: false,
         }
     }
 
@@ -109,15 +112,21 @@ impl MessageBuffer {
         &self.list[self.cursor..]
     }
 
+    fn try_grow(&mut self, capacity: usize) -> Result<(), TryReserveError> {
+        let mut larger = Vec::new();
+        larger.try_reserve_exact(capacity)?;
+        larger.extend_from_slice(&self.list);
+        self.zero();
+        self.list = larger;
+        Ok(())
+    }
+
     fn reserve(&mut self, additional: usize) {
         let (needed, capacity) = (self.list.len() + additional, self.list.capacity());
         if !self.may_hold_secret || needed <= capacity {
             return self.list.reserve(additional);
         }
-        let mut larger = Vec::with_capacity(needed.max(2 * capacity));
-        larger.extend_from_slice(&self.list);
-        self.zero();
-        self.list = larger;
+        bun_core::handle_oom(self.try_grow(needed.max(2 * capacity)));
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -128,16 +137,22 @@ impl MessageBuffer {
     /// Grows in few steps, because each is a copy. The length in the header is only a hint.
     fn write_incoming(&mut self, bytes: &[u8]) {
         const MAX_GROWTH: usize = 16;
-        let needed = self.list.len() + bytes.len();
+        let (needed, capacity) = (self.list.len() + bytes.len(), self.list.capacity());
         if let Some((_, len)) = advanced::read_header(self.slice())
-            && len as usize > self.list.capacity()
+            && len as usize > capacity
+            && (needed > capacity || !self.hint_was_refused)
         {
             // With room for the start of the next message.
-            let mut capacity = len as usize + len as usize / 8;
-            while capacity / MAX_GROWTH >= needed {
-                capacity /= MAX_GROWTH;
+            let mut hint = len as usize + len as usize / 8;
+            while hint / MAX_GROWTH >= needed {
+                hint /= MAX_GROWTH;
             }
-            self.reserve(capacity.max(needed) - self.list.len());
+            self.hint_was_refused =
+                hint > capacity && self.try_grow(hint.max(needed).max(2 * capacity)).is_err();
+            if needed > self.list.capacity() {
+                let end = advanced::HEADER_LENGTH + len as usize;
+                bun_core::handle_oom(self.try_grow(needed.max(end.min(2 * capacity))));
+            }
         }
         self.write(bytes);
     }
@@ -282,7 +297,7 @@ mod advanced {
     use super::*;
     use crate::removed_feature::throw_for_removed_feature;
 
-    const HEADER_LENGTH: usize = size_of::<IPCMessageType>() + size_of::<u32>();
+    pub(super) const HEADER_LENGTH: usize = size_of::<IPCMessageType>() + size_of::<u32>();
     // HEADER_LENGTH is a 5-byte compile-time constant; narrowing to u32 is provably safe.
     const HEADER_LENGTH_U32: u32 = HEADER_LENGTH as u32;
 

@@ -194,12 +194,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
     }
     /// `CompiledProgram::root_beside_executable`
     fn root_beside_executable(&self) -> Option<Vec<u8>> {
-        let program = self.compiled_program()?;
-        if let Some(file) = crate::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
-            return program.root_beside_executable(file.path.as_bytes());
-        }
-        let executable = bun_core::self_exe_path().ok()?;
-        program.root_beside_executable(executable.as_bytes())
+        self.compiled_program()?.root_beside_executable()
     }
     fn root_on_disk(&self) -> Option<Vec<u8>> {
         let program = self.compiled_program()?;
@@ -286,6 +281,12 @@ mod tests {
         FakeGraph {
             program: Some(program),
         }
+    }
+
+    #[test]
+    fn missing_executable_relative_root_skips_host_lookup() {
+        let graph = graph_with_compiled_program();
+        assert_eq!(graph.root_beside_executable(), None);
     }
 
     fn resolve_module(graph: &FakeGraph, specifier: &[u8]) -> Option<&'static [u8]> {

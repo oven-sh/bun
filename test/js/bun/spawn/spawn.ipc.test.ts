@@ -1,7 +1,18 @@
 import { spawn } from "bun";
 import { dlopen } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, gcTick, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  gcTick,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+} from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
@@ -256,6 +267,28 @@ describe("ipc mode json", () => {
 });
 
 describe("ipc mode advanced", () => {
+  // Only ASAN can be told to refuse an allocation.
+  it.concurrent.skipIf(!isASAN || isWindows)("delivers a message that there is only just memory for", async () => {
+    const message = `Buffer.alloc(5.5 * 2 ** 20, "abcdefg")`;
+    const limit = "allocator_may_return_null=1:max_allocation_size_mb=6:detect_leaks=0";
+    const { stdout, stderr, exitCode } = await runPair(
+      `spawnChild({
+         serialization: "advanced",
+         env: { ...process.env, ASAN_OPTIONS: process.env.ASAN_OPTIONS + ":max_allocation_size_mb=0" },
+         ipc(message, child) {
+           console.log(${message}.equals(message));
+           child.disconnect();
+         },
+       });`,
+      `process.on("message", () => {}).send(${message});`,
+      { ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, limit].filter(Boolean).join(":") },
+    );
+    expect(stdout).toEqual(["true"]);
+    // Once each time that the buffer doubles, not once for each read.
+    expect(stderr.match(/failed to allocate/g)?.length).toBeWithin(1, 6);
+    expect(exitCode).toBe(0);
+  });
+
   it("unwraps the Buffer envelope before cmd dispatch", async () => {
     // A cmd-bearing message whose payload holds a Buffer travels as the
     // [message, buffers] envelope. The receiver's cmd fast-path reads

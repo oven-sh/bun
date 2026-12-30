@@ -31,6 +31,9 @@ public:
     using unique_ptr::unique_ptr;
 };
 
+// As constructFromEncoding(), which narrows 16-bit base64 into memory that it does not zero.
+JSC::EncodedJSValue decodeKeyString(JSGlobalObject*, WTF::StringView, WebCore::BufferEncodingType);
+
 enum class DSASigEnc {
     DER,
     P1363,

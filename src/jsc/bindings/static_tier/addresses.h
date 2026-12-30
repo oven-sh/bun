@@ -57,8 +57,8 @@ static i64 most_for_marking_engine(void) {
 // It seldom needs much unless there are wide lists or maps. This samples the long cells for references, those of dead ones too.
 RARE i64 likely_for_marking_engine(void) {
   auto& heap = *BRIDGE.held.heap;
-  // Its lists may be changing.
-  if (is_in_malloc || !heap.hasAccess() || heap.mutatorState() != JSC::MutatorState::Running) return most_for_marking_engine();
+  // Its lists may be changing. With that set, it calls malloc before it has noted where a cell has moved.
+  if (is_in_malloc || has_finished || !heap.hasAccess() || heap.mutatorState() != JSC::MutatorState::Running || heap.objectSpace().preciseAllocationSet()) return most_for_marking_engine();
   using Cage = JSC::MarkedBlockCage;
   auto is_narrow_reference = [&](u32 index) { return index >= Cage::minIndex && heap.objectSpace().blocks().set().contains(JSC::MarkedBlock::blockFor(Cage::decode(heap.cage().base(), index))); };
   // Whole entries of a map or a set.
@@ -173,9 +173,10 @@ RARE void start_urging(void) {
 }
 RARE void halt_urged_engine(void) { urging->did_begin_marking(); }
 // Before the program's thread takes a spare piece for malloc. If the rest may not do for a collection, that waits for the last chance.
+// Even that is not taken if the rest is unlikely to hold the mark stack. The program may well do with it.
 static void urge_engine(void) {
   if (!urging || !spare_count() || !has_few_cells()) return;
-  if (spare_count() <= std::size(spare_pieces) / 2 || spare_room() > most_for_marking_engine() + (3 << 20)) urging->ask();
+  if (spare_room() > most_for_marking_engine() + (3 << 20) || (spare_count() <= std::size(spare_pieces) / 2 && spare_room() > likely_for_marking_engine())) urging->ask();
 }
 
 static void vacate_for_malloc(size_t bytes, B collects) {

@@ -8,8 +8,8 @@ use bun_tar::{Dialect, MemoryDecoder};
 use bun_zip::EntryKind;
 
 use super::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity, is_excluded,
-    most_contents_of, path_for, selects, with_path,
+    Budget, DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, destination_of, identity,
+    is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::Result;
 use crate::{Failure, ReadDataError, WriteStrategy, display_path, open_memory, read_data_into};
@@ -180,13 +180,14 @@ fn write(
     })
 }
 
-/// Returns how many files, directories and symlinks there are now.
+/// Returns how many files, directories and symlinks there are now. `budget` is for the contents of the files. The file that would take too much is not made, and those in front of it stay.
 #[optimize(size)]
 pub fn tarball(
     data: &[u8],
     root: &[u8],
     filter: Option<Filter<'_>>,
     restores_times: bool,
+    mut budget: Option<Budget>,
 ) -> Result<u32> {
     let mut reader = open_memory(data, Dialect::General)?;
     let disk = Destination::make(root).map_err(Failure::Write)?;
@@ -236,6 +237,12 @@ pub fn tarball(
         if kind == EntryKind::File && name.ends_with(b"/") {
             let err = bun_sys::Error::from_code(E::EISDIR, Tag::open);
             return Err(Failure::Write(with_path(&err, &path)));
+        }
+        // No more of it is written than its header says.
+        if kind == EntryKind::File
+            && let Some(budget) = &mut budget
+        {
+            budget.spend(entry.size().max(0).unsigned_abs())?;
         }
         directories.make_folder_of(&disk, &path)?;
         count += 1;

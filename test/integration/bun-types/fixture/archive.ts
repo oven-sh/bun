@@ -56,11 +56,42 @@ Bun.Archive.write("out.zip", files, { password: "secret" });
 
 // @ts-expect-error
 new Bun.Archive(Bun.file("in.zip"), { encoding: "ibm949" });
+
+new Bun.Archive(Bun.file("in.tar.gz"), { maxExtractedSize: 1024 });
+new Bun.Archive(new Uint8Array(), { format: "tar", maxExtractedSize: 1024 });
+new Bun.Archive(new Blob([]), { compress: "gzip", level: 9, maxExtractedSize: 1024 });
+new Bun.Archive(new ArrayBuffer(0), { format: "zip", password: "secret", maxExtractedSize: 1024 });
+new Bun.Archive(new Blob([]), { maxExtractedSize: undefined } satisfies Bun.ZipArchiveReadOptions);
+new Bun.Archive(new Blob([]), { maxExtractedSize: 1024 } satisfies Bun.ArchiveReadOptions);
+declare const isZip: boolean;
+declare const maybeLimit: number | undefined;
+new Bun.Archive(new Blob([]), { format: isZip ? "zip" : "tar", maxExtractedSize: 1024 });
+new Bun.Archive(new Blob([]), { format: isZip ? "zip" : undefined, maxExtractedSize: maybeLimit });
+new Bun.Archive(new Blob([]), isZip ? { format: "zip", password: "secret" } : { format: "tar", maxExtractedSize: 1024 });
+new Bun.Archive(new Blob([]), maybeLimit === undefined ? undefined : { maxExtractedSize: maybeLimit });
+// @ts-expect-error
+new Bun.Archive(new Blob([]), { format: "zip", compress: "store", maxExtractedSize: 1024 });
+// @ts-expect-error
+new Bun.Archive(Bun.file("in.zip"), { maxExtractedSize: "1024" });
+// @ts-expect-error
+new Bun.Archive(files, { maxExtractedSize: 1024 });
+// @ts-expect-error
+new Bun.Archive(files, { format: "zip", maxExtractedSize: 1024 });
+// @ts-expect-error
+new Bun.Archive(Bun.file("in.tar"), { format: "tar", maxExtractedSize: 1024, password: "secret" });
+// @ts-expect-error
+Bun.Archive.write("out.tar", files, { maxExtractedSize: 1024 });
+// @ts-expect-error
+new Bun.Archive(new Blob([])).extract("out", { maxExtractedSize: 1024 });
 [files, { format: "zip" }] satisfies ConstructorParameters<typeof Bun.Archive>;
 
 interface NamedOptions extends Bun.ArchiveOptions {
   name: string;
 }
+interface LeveledReadOptions extends Bun.ZipArchiveReadOptions {
+  level?: number;
+}
+new Bun.Archive(new Blob([]), { format: "zip", level: 6, password: "secret" } as LeveledReadOptions);
 new Bun.Archive(files, { name: "a", compress: "gzip" } as NamedOptions);
 
 expectType(Bun.Archive.write("out.zip", files, { format: "zip" })).is<Promise<void>>();

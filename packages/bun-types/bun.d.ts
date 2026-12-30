@@ -11425,6 +11425,44 @@ declare module "bun" {
   }
 
   /**
+   * Options for existing archive data that is a tarball, or whose format Bun is to detect.
+   * For a zip archive, see {@link ZipArchiveReadOptions}.
+   *
+   * @example
+   * ```ts
+   * const archive = new Bun.Archive(await response.blob(), { maxExtractedSize: 50 * 1024 * 1024 });
+   * await archive.extract("./output");
+   * ```
+   */
+  interface ArchiveReadOptions extends ArchiveOptions {
+    /**
+     * The most bytes of file contents that one call of {@link Archive.files} or {@link Archive.extract} takes out of
+     * the archive. Set it for an archive that you do not trust: a small archive can decompress to a lot of data.
+     *
+     * It counts the contents of the regular files that the call selects, and the holes of sparse files. Directories,
+     * symlinks and empty files do not count. Each call counts from zero.
+     *
+     * The `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"`. Bun goes by the sizes in the headers. For a zip archive,
+     * it adds them up and rejects before it creates a file. Of a tarball, it does not create the file that goes past
+     * the limit, and the files in front of it stay.
+     *
+     * When the option is lower than the limit that Bun has without it, Bun reads no more of a file than its header
+     * says. A file of 4 GiB or more in a zip archive without Zip64 is longer than that, and then rejects with the
+     * same `code` as Bun reads it.
+     *
+     * The option can only lower what Bun reads: the limits that Bun has without it stay, with their own errors.
+     * It is not the `maxSize` of `ZipFile` in `node:zlib`, which applies to one entry.
+     *
+     * The constructor throws unless the value is an integer from 0 to `Number.MAX_SAFE_INTEGER`.
+     */
+    maxExtractedSize?: number | undefined;
+    /** For a zip archive: see {@link ZipArchiveReadOptions}. */
+    password?: never;
+    /** For a zip archive: see {@link ZipArchiveReadOptions}. */
+    encoding?: never;
+  }
+
+  /**
    * Options for reading an existing zip archive with {@link Archive.files} and {@link Archive.extract}.
    *
    * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password` or `encoding` and the data
@@ -11438,7 +11476,7 @@ declare module "bun" {
    * });
    * ```
    */
-  interface ZipArchiveReadOptions {
+  interface ZipArchiveReadOptions extends Pick<ArchiveReadOptions, "maxExtractedSize"> {
     /**
      * Bun detects the format. If you set this option anyway, every method rejects when the data is not a zip archive.
      */
@@ -11598,18 +11636,28 @@ declare module "bun" {
    */
   export class Archive {
     /**
-     * Wrap an existing zip archive, with what it takes to read it.
+     * Wrap existing archive data, with what it takes to read it.
      *
-     * @param data - The zip archive
-     * @param options - The password and the encoding of paths
+     * @param data - The tarball or zip archive
+     * @param options - The limit on what {@link Archive.files} and {@link Archive.extract} take out of it. For a zip
+     *   archive, also the password and the encoding of paths
      *
      * @example
      * ```ts
      * const archive = new Bun.Archive(Bun.file("secret.zip"), { password: process.env.ZIP_PASSWORD });
      * await archive.extract("./output");
      * ```
+     *
+     * @example
+     * ```ts
+     * const archive = new Bun.Archive(await response.blob(), { maxExtractedSize: 50 * 1024 * 1024 });
+     * await archive.extract("./output");
+     * ```
      */
-    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
+    constructor(
+      data: Blob | ArrayBufferView | ArrayBufferLike,
+      options: ArchiveReadOptions | ZipArchiveReadOptions | undefined,
+    );
     /**
      * Create an `Archive` instance from input data.
      *
@@ -11622,6 +11670,7 @@ declare module "bun" {
      *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz or zip). `files()` and `extract()`
      *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
      *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
+     *     {@link ArchiveReadOptions.maxExtractedSize} sets a lower limit.
      * @param options - Archive options, including format and compression settings
      *
      * @example
@@ -11720,6 +11769,9 @@ declare module "bun" {
      * `"ERR_ZIP_ENTRY_CORRUPT"`, `"ERR_ZIP_ARCHIVE_TOO_LARGE"`, `"ERR_ZIP_MISSING_PASSWORD"` or
      * `"ERR_ZIP_INVALID_PASSWORD"`.
      *
+     * With {@link ArchiveReadOptions.maxExtractedSize}, the `code` is `"ERR_ARCHIVE_TOO_LARGE"` when the selected files
+     * hold more than that.
+     *
      * @param path - The directory path to extract to
      * @param options - Optional extraction options
      * @param options.glob - Glob pattern(s) to filter entries (positive patterns include, negative patterns starting with `!` exclude)
@@ -11814,6 +11866,9 @@ declare module "bun" {
      * File contents are loaded into memory, so for large archives consider using `extract()` instead.
      * The promise rejects once the holes read from the archive's sparse files add up to more than 1,024 times
      * the size of the archive. Up to 64 MiB are always read, and never more than 1 GiB.
+     *
+     * With {@link ArchiveReadOptions.maxExtractedSize}, the `code` of the error is `"ERR_ARCHIVE_TOO_LARGE"` when
+     * the selected files hold more than that.
      *
      * @param glob - Optional glob pattern(s) to filter files. Supports the same syntax as {@link Bun.Glob},
      *   including negation patterns (prefixed with `!`). Patterns are matched against paths normalized

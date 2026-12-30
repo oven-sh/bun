@@ -19,8 +19,8 @@ use bun_zip::{
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
-    folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
+    Budget, DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH,
+    destination_of, folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::{Input, Result, SharedBytes, View};
 
@@ -31,6 +31,8 @@ pub struct ReadOptions<'a> {
     pub password: Option<SharedBytes>,
     /// For the names that the archive does not have in Unicode
     pub encoding: Option<Decode<'a>>,
+    /// The most bytes that the selected files decompress to, when that is less than [`most_contents_of`] the archive. Directories and symlinks do not count.
+    pub max_contents: Option<u64>,
 }
 
 fn reader_with(password: Option<&SharedBytes>) -> Reader<'_> {
@@ -93,6 +95,8 @@ struct Target {
     /// In `Extraction::lanes`, of which a directory has a few.
     lane: u8,
     is_left_out: bool,
+    /// Its header could be short of its size by [`Contents::size_step`], and a limit of the caller holds it to the header.
+    is_held_to_header: bool,
 }
 
 impl Target {
@@ -104,6 +108,7 @@ impl Target {
             modified: None,
             lane: 0,
             is_left_out: false,
+            is_held_to_header: false,
         }
     }
 
@@ -509,6 +514,21 @@ fn choose(
     Ok((chosen, passed_over))
 }
 
+/// Takes what the headers of `files` say from [`ReadOptions::max_contents`], and lets none of them be longer than that. Below [`most_contents_of`], not even DEFLATE keeps to a limit by itself.
+fn hold_to_limit(files: &mut [Chosen], input: View<'_>, options: &ReadOptions<'_>) -> Result<()> {
+    let limit = most_contents_of(input.size());
+    let Some(max) = options.max_contents.filter(|max| *max < limit) else {
+        return Ok(());
+    };
+    let mut budget = Budget::new(max);
+    for file in files.iter_mut().filter(|it| it.kind == EntryKind::File) {
+        budget.spend(file.contents.size)?;
+        file.with.is_held_to_header = file.contents.size_step != 0;
+        file.contents.size_step = 0;
+    }
+    Ok(())
+}
+
 #[optimize(size)]
 fn with_name(error: Failure, archive: &Archive, index: usize) -> Failure {
     match (error, archive.entry(index)) {
@@ -569,6 +589,36 @@ impl Queue {
         self.batches.len().saturating_sub(1)
     }
 
+    /// The reader takes an encrypted file that goes on behind its size for one with another password. Another look tells them apart: with another password, it comes to an end long before.
+    #[cold]
+    #[optimize(size)]
+    fn past_header(&self, file: &Chosen, error: Failure) -> Failure {
+        let is_either = |error: &Failure| match error {
+            Failure::Zip(error) => matches!(error.problem, Problem::DamagedOrWrongPassword),
+            _ => false,
+        };
+        if !file.with.is_held_to_header || !is_either(&error) {
+            return error;
+        }
+        let (mut reader, input) = (self.reader(), self.input.view());
+        let (mut piece, mut produced) = (Vec::new(), 0);
+        if reader.start(file.contents, Checksum::Verify).is_err() {
+            return error;
+        }
+        loop {
+            piece.clear();
+            let read = reader.read(&input, &mut piece, PIECE_LEN);
+            produced += piece.len() as u64;
+            match read {
+                Ok(Progress::More) => {}
+                Err(_) if produced > file.contents.size => {
+                    return Problem::InflatesBeyond(file.contents.size).into();
+                }
+                Ok(Progress::Done) | Err(_) => return error,
+            }
+        }
+    }
+
     /// `read` gets a place in `files`.
     #[optimize(size)]
     fn work_off(&self, shift: &Shift<'_>, read: &mut dyn FnMut(usize) -> Result<()>) {
@@ -582,6 +632,7 @@ impl Queue {
                     continue;
                 }
                 if let Err(error) = read(at) {
+                    let error = self.past_header(&self.files[at], error);
                     let mut failure = self.failure.lock();
                     if index < self.first_failure.fetch_min(index, Ordering::Relaxed) {
                         *failure = Some(error);
@@ -593,9 +644,19 @@ impl Queue {
 
     #[optimize(size)]
     fn finish(mut self, archive: &Archive) -> Result<Vec<Chosen>> {
-        match self.failure.get_mut().take() {
-            Some(error) => Err(with_name(error, archive, self.first_failure.into_inner())),
-            None => Ok(self.files),
+        let Some(error) = self.failure.get_mut().take() else {
+            return Ok(self.files);
+        };
+        let index = self.first_failure.into_inner();
+        let mut failed = self.files.iter().filter(|it| it.index == index);
+        match with_name(error, archive, index) {
+            Failure::Zip(bun_zip::Error {
+                problem: Problem::InflatesBeyond(size),
+                entry: Some(name),
+            }) if failed.any(|it| it.with.is_held_to_header) => {
+                Err(Failure::LongerThanHeader(name, size))
+            }
+            error => Err(error),
         }
     }
 }
@@ -623,8 +684,9 @@ impl Extraction {
             reader.read(&input, buffer, PIECE_LEN)
         };
         let mut progress = read(reader, buffer)?;
-        // Only the end tells for sure that it is the right password.
-        if progress == Progress::More && file.contents.encryption.is_some() && self.disk.has(path) {
+        // Only the end tells for sure that it is the right password, or that the file is not longer than its header says.
+        let is_in_doubt = file.contents.encryption.is_some() || file.with.is_held_to_header;
+        if progress == Progress::More && is_in_doubt && self.disk.has(path) {
             while read(reader, buffer)? == Progress::More {}
             reader.start(file.contents, Checksum::Verify)?;
             progress = read(reader, buffer)?;
@@ -859,12 +921,22 @@ pub fn extract(
         }
     }
 
+    // Symlinks leave a file out only for a filter, and only in a destination that is there. Otherwise too much is known to be that before the destination is made.
+    let is_settled = cfg!(not(unix))
+        || filter.is_none()
+        || (options.max_contents.is_some() && !bun_sys::exists(root));
+    if is_settled {
+        hold_to_limit(&mut chosen, input.view(), &options)?;
+    }
     let disk = Destination::make(root).map_err(Failure::Write)?;
     let has_links = chosen.iter().any(|it| it.kind == EntryKind::Symlink);
     let has_followed = cfg!(unix)
         && (has_links || filter.is_some())
         && !disk.is_empty()
         && follow_symlinks(&mut chosen, &mut others, &paths, &disk, filter)?;
+    if !is_settled {
+        hold_to_limit(&mut chosen, input.view(), &options)?;
+    }
 
     // Otherwise a directory that is listed behind what it contains would not get its permissions.
     sort_by_key(&mut chosen, |entry| match entry.kind {
@@ -1029,6 +1101,7 @@ pub fn read_files(
     };
     let (mut files, _) = choose(&mut archive, input.view(), filter, &options, &mut pick)?;
     files.retain(|it| it.kind == EntryKind::File);
+    hold_to_limit(&mut files, input.view(), &options)?;
     let data = gathered(files.iter().map(|_| OnceLock::new()))?;
     let queue = Queue::new(input, options.password, files)?;
     let helpers = queue.helpers();

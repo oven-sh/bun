@@ -1,6 +1,7 @@
 // Shared code finds its VM in another way on each system, and the engine leaves the JIT off if that fails. WebKit's CI only tests Linux.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { interpreted, run } from "./schedules";
 
@@ -77,23 +78,36 @@ test.concurrent("Error.captureStackTrace() keeps the code of async callers while
   });
 });
 
+// The replacement comes during the search, which does not poll.
+const readsConstant = `
+  export function read(state, text) {
+    state.found = text.indexOf("b");
+    return state.isReplaced ? constant : null;
+  }`;
+const importsConstant = `
+  import * as namespace from "./constant.js";
+  import { constant } from "./constant.js";
+  ${readsConstant}`;
+const hasConstantInContext = `
+  import vm from "node:vm";
+  const source = ${JSON.stringify(`export const constant = () => {}; ${readsConstant}`)};
+  const record = new vm.SourceTextModule(source, { context: vm.createContext() });
+  await record.link(() => {});
+  await record.evaluate();
+  const { namespace } = record, { constant, read } = namespace;`;
+
 test.concurrent.each([
-  ["mock.module()", `mock.module("./constant.js", () => ({ constant() {} }))`],
-  ["spyOn()", `spyOn(namespace, "constant")`],
-])("optimized code of a Thread sees a constant that %s has replaced", async (_, replace) => {
+  ["mock.module()", importsConstant, `mock.module("./constant.js", () => ({ constant() {} }))`],
+  ["spyOn()", importsConstant, `spyOn(namespace, "constant")`],
+  ["spyOn() of a vm module", hasConstantInContext, `spyOn(namespace, "constant")`],
+])("optimized code of a Thread sees a constant that %s has replaced", async (_, define, replace) => {
   using dir = tempDir("threads-jit-constant", {
     "constant.js": `export const constant = () => {};`,
     "main.js": `
       import { noInline, numberOfDFGCompiles } from "bun:jsc";
       import { mock, spyOn } from "bun:test";
-      import * as namespace from "./constant.js";
-      import { constant } from "./constant.js";
+      ${define}
       const original = constant, state = { calls: 0, found: 0, isReplaced: false };
-      // The replacement comes during the search, which does not poll.
-      function read(state, text) {
-        state.found = text.indexOf("b");
-        return state.isReplaced ? constant : null;
-      }
       noInline(read);
       const reader = new Thread(() => {
         for (let i = 0; !numberOfDFGCompiles(read); i++) read({ calls: 0, found: 0, isReplaced: !(i & 1) }, "ab");
@@ -110,6 +124,50 @@ test.concurrent.each([
   const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0" };
   const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(isWindows)("mock.module() does not wait for a Thread that is reading a pipe", async () => {
+  using dir = tempDir("threads-jit-mock", {
+    "main.js": `
+      import { mock } from "bun:test";
+      import fs from "node:fs";
+      const path = import.meta.dir + "/fifo";
+      const reader = new Thread(() => {
+        const form = new FormData();
+        form.append("file", Bun.file(path));
+        new Response(form);
+        return "read";
+      });
+      // Returns once the Thread has opened the pipe, which it reads until it is closed.
+      const fd = fs.openSync(path, "w");
+      mock.module("never-loaded", () => ({}));
+      fs.closeSync(fd);
+      console.log(reader.join());`,
+  });
+  mkfifo(`${dir}/fifo`, 0o600);
+  const env = { BUN_JSC_useJSThreadsJIT: "1" };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "read\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a Worker exits while code of its Thread is being compiled", async () => {
+  using dir = tempDir("threads-jit-worker", {
+    "worker.js": `
+      import { numberOfDFGCompiles } from "bun:jsc";
+      const factor = 3, body = Array(60).fill("x = x * factor + 1 | 0;").join("");
+      const functions = Array.from({ length: 40 }, (_, n) => eval("x => {" + body + "return x + " + n + "}"));
+      await new Thread(() => {
+        for (let i = 0; !numberOfDFGCompiles(functions[0]); i++) for (const f of functions) f(i);
+      }).asyncJoin();`,
+    "main.js": `
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+      const exits = Array.from({ length: 4 }, () => once(new Worker(import.meta.dir + "/worker.js"), "exit"));
+      console.log((await Promise.all(exits)).join());`,
+  });
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_validateDoesGC: "0" };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
 });
 
 // One at a time: a Thread that gets no core for too long is taken for stuck.

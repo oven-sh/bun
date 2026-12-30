@@ -258,15 +258,9 @@ impl NodeModulesFolder {
         &self,
         root_node_modules_dir: &Dir,
         file_path: &ZStr,
-    ) -> crate::Result<bun_sys::file::ReadToEndResult> {
+    ) -> crate::Result<Vec<u8>> {
         let file = self.open_file(root_node_modules_dir, file_path)?;
-        Ok(match file.read_to_end_small() {
-            Ok(bytes) => bun_sys::file::ReadToEndResult { bytes, err: None },
-            Err(e) => bun_sys::file::ReadToEndResult {
-                bytes: Vec::new(),
-                err: Some(e),
-            },
-        })
+        Ok(file.read_to_end_small()?)
     }
 
     pub(crate) fn open_file(

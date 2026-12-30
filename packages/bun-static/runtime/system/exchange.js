@@ -387,42 +387,75 @@ function watchMemory() {
 const [LEAST_PILE, ROOM_PER_BYTE] = [3, 8];
 /** That lasts until the timer has taken the rest of the pile. */
 let [arrivals, sizeBefore, leastGrowth, pileTimer] = [0, Infinity, 0];
-/** Of uploads that began together, the program may only keep the responses until the last has come. */
-let retryTimer;
+/** Before those that were still too few at the latest look. */
+let sizeBeforeFew = Infinity;
 const collectAll = () => ($prelude.engineLeads() && $prelude.engine("collect"), $prelude.releaseUnused(true));
 const isMuch = growth => growth > LEAST_STUCK && $sys.isShortOfMemory(ROOM_PER_BYTE * growth);
-const sizeBeforeAll = senders => senders.reduce((least, sender) => Math.min(least, sender.sizeBefore), Infinity);
+const leastOf = (senders, sizeOf) => senders.reduce((least, sender) => Math.min(least, sizeOf(sender)), Infinity);
+const [atStart, atHead] = [sender => sender.sizeAtStart, sender => sender.sizeAtHead];
 /** An upload goes on behind the head of its response. */
 function noteSender(sender) {
-  const size = $prelude.heapSize();
-  const early = size - sender.sizeBefore;
-  if (retryTimer) retryTimer.refresh();
-  else if (early > sender.sizeBefore / 8 && isMuch(early)) retryTimer = inBackground(retry, FAST_TICK);
-  sizeBefore = Math.min(sizeBefore, (sender.sizeBefore = Math.min(sender.sizeBefore, size)));
-  const growth = size - sizeBefore;
-  if (++arrivals < LEAST_PILE || growth <= Math.max(leastGrowth, LEAST_STUCK, sizeBefore / 8)) return;
+  const size = (sender.sizeAtHead = $prelude.heapSize());
+  noteBatch(sender);
+  const before = Math.min((sizeBefore = Math.min(sizeBefore, size)), sizeBeforeFew);
+  const growth = size - before;
+  if (++arrivals < LEAST_PILE || growth <= Math.max(leastGrowth, LEAST_STUCK, before / 8)) return;
   leastGrowth = 1.5 * growth;
-  if (pileTimer || isMuch(growth)) $prelude.soon(lookForPile);
+  if (pileTimer || isMuch(growth)) $prelude.soon(() => endOrphans(!!pileTimer, atHead) && awaitRest());
 }
-const lookForPile = () => endOrphans(!!pileTimer) && awaitRest();
-const retry = () => ((retryTimer = undefined), lookForPile());
 function awaitRest() {
   clearTimeout(pileTimer);
-  pileTimer = inBackground(() => ((pileTimer = undefined), endOrphans(true)), FAST_TICK);
+  pileTimer = inBackground(() => ((pileTimer = undefined), endOrphans(true, atHead)), FAST_TICK);
 }
 /** Returns whether it has ended any. */
-function endOrphans(isOfPile) {
+function endOrphans(isOfPile, sizeOf) {
   const [senders, least] = [usersWhere(user => user.mayBeOrphan), isOfPile ? 1 : LEAST_PILE];
   if (senders.length < least) {
     // What the pile has kept would hide the growth of the next one.
     if (isOfPile && !pileTimer) $prelude.releaseUnused(true);
-    return (([sizeBefore, leastGrowth] = [sizeBeforeAll(senders), 0]), false);
+    return (([sizeBefore, sizeBeforeFew, leastGrowth] = [Infinity, leastOf(senders, atHead), 0]), false);
   }
+  const size = $prelude.heapSize();
   findWith(collectAll, senders);
   const orphans = senders.filter(sender => sender.isOrphan);
-  if (orphans.length < least || !(isOfPile || isMuch($prelude.heapSize() - sizeBeforeAll(orphans)))) return false;
+  const growth = $prelude.heapSize() - Math.min(sizeBefore, leastOf(orphans, sizeOf));
+  if (orphans.length < least || !(isOfPile || isMuch(growth))) {
+    // An old one that is wanted must not put off the next look.
+    sizeBeforeFew = Math.max(sizeBeforeFew, leastOf(orphans, atHead));
+    return ((leastGrowth = Math.min(leastGrowth, 1.5 * (size - Math.min(sizeBefore, sizeBeforeFew)))), false);
+  }
   for (const orphan of orphans) orphan.cut();
-  return (([sizeBefore, leastGrowth] = [Infinity, 0]), true);
+  return (([sizeBefore, sizeBeforeFew, leastGrowth] = [Infinity, Infinity, 0]), true);
+}
+// Uploads that begin together are a batch, whose growth comes before the first response. They get a tick to finish, as with AOT.
+const [BATCH_TICK, COUNT_TIME] = [10, 100];
+let [starts, latestSize, lastOfBatch, batchPaidAt, batch] = [0, 0, 0, 0];
+function noteBatch(sender) {
+  const { sizeAtStart, sizeAtHead, number } = sender;
+  const growth = latestSize - sizeAtStart;
+  if (growth > sizeAtStart / 8 && isMuch(growth)) lastOfBatch = starts;
+  if (number > lastOfBatch) return void (sender.sizeAtStart = sizeAtHead);
+  if (!batch) ((batch = { size: sizeAtHead, growth, countAt: 0, dueAt: 0 }), inBackground(watchBatch, BATCH_TICK));
+  // The program may keep the responses until the last has come.
+  const now = $prelude.clock(1);
+  [batch.growth, batch.countAt, batch.dueAt] = [Math.max(batch.growth, growth), now + COUNT_TIME, now + FAST_TICK];
+}
+function watchBatch() {
+  if (isDoneWithBatch($prelude.clock(1), $prelude.heapSize())) batch = undefined;
+  else inBackground(watchBatch, Math.max(BATCH_TICK, batchPaidAt - $prelude.clock(1)));
+}
+function isDoneWithBatch(now, size) {
+  const [isDue, needsRoom] = [now >= batch.dueAt, isMuch((size - batch.size) / 2)];
+  if (now < batchPaidAt || !(isDue || needsRoom || now >= batch.countAt)) return false;
+  const senders = usersWhere(user => user.mayBeOrphan);
+  if (senders.length < LEAST_PILE) return true;
+  batch.countAt = now + COUNT_TIME;
+  // Sudden growth would come between two ticks. So a large batch waits no longer, if a collection is cheap.
+  const isLarge = batch.growth / 4 > size - $prelude.sizeOfBuffers() && isMuch(batch.growth / 4);
+  if (!isDue && !needsRoom && !isLarge && !pileTimer) return false;
+  if (endOrphans(false, atStart)) return (awaitRest(), true);
+  [batch.size, batch.growth, batchPaidAt] = [size, 0, now + 50 * ($prelude.clock(1) - now)];
+  return isDue;
 }
 /** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
 function limitSenders(count) {
@@ -790,8 +823,10 @@ class Exchange {
   isPaused;
   isCutShort;
   isOrphan;
-  /** Of the heap, if it sends a stream. Others may be made before the first response comes. */
-  sizeBefore;
+  /** Among those that send a stream. The sizes are of the heap. */
+  number;
+  sizeAtStart;
+  sizeAtHead;
   /** Whether it sends a stream or a file, and nothing has asked for the body of its response. */
   isUntouched;
   hasDelayedEnd;
@@ -817,7 +852,7 @@ class Exchange {
     if (!plan) return;
     const { url, fields, load, signal, compression } = (this.plan = plan);
     this.streams = !!load?.source;
-    if (this.streams) this.sizeBefore = $prelude.heapSize();
+    if (this.streams) [this.number, this.sizeAtStart] = [++starts, (latestSize = $prelude.heapSize())];
     if (load?.source || load?.file) this.load = load;
     if (this.streams) load.isRelayed ||= classOfOrigin(load.source) === Download;
     [this.content, plan.load] = [load?.content];

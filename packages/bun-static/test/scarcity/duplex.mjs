@@ -269,6 +269,43 @@ const kinds = {
     console.log(4 - holders + more.filter(bytes => !bytes[holders]).length);
     process.exit();
   },
+  /** A batch has time to finish. */
+  async "limited-brief"() {
+    await Promise.all(Array.from({ length: 3 }, () => hold(heavy()).then(ignore)));
+    await Bun.sleep(20);
+    console.log(3 - holders);
+    process.exit();
+  },
+  /** Something else grows while they wait for their responses. */
+  async "limited-meanwhile"() {
+    const heads = Array.from({ length: 4 }, () => hold(Buffer.alloc(1)).then(ignore));
+    const more = Array.from({ length: 4 }, heavy);
+    await Promise.all(heads);
+    await Bun.sleep(2500);
+    console.log(4 - holders + more.filter(bytes => !bytes[holders]).length);
+    process.exit();
+  },
+  /** Later uploads do not put off the end of a batch. */
+  async "limited-followed"() {
+    const responses = await Promise.all(Array.from({ length: 4 }, () => hold(heavy())));
+    await Bun.sleep(300);
+    responses.length = 0;
+    for (let n = 0; holders && n < 50; n++) {
+      const { controller, text } = await send("", KEEPERS[0]);
+      (controller.close(), await text(), await Bun.sleep(200));
+    }
+    console.log(holders);
+    process.exit();
+  },
+  /** Those of a batch that are wanted go on. */
+  async "limited-among"() {
+    const wanted = Promise.all(KEEPERS.map(keep => send("", keep)));
+    await Promise.all(Array.from({ length: 4 }, () => hold(heavy()).then(ignore)));
+    await Bun.sleep(2500);
+    let wrong = 0;
+    for (const { controller, text } of await wanted) (controller.close(), (wrong += +(await text()) !== 1));
+    await reportHolders(wrong);
+  },
   /** Other responses go first. */
   async mixed() {
     const uploads = [];

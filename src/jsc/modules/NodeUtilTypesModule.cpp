@@ -446,8 +446,11 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
             RETURN_IF_EXCEPTION(scope, false);
             if (!actualElement || !expectedElement)
                 return sparseArraySubsequence(globalObject, gcBuffer, cycles, scope, actualObject, actualPos, expectedObject, i);
-            bool equal = actualElement == expectedElement || compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
-            RETURN_IF_EXCEPTION(scope, false);
+            bool equal = actualElement == expectedElement;
+            if (!equal && !(actualElement.isInt32() && expectedElement.isInt32())) {
+                equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualElement, expectedElement);
+                RETURN_IF_EXCEPTION(scope, false);
+            }
             actualPos++;
             if (equal) {
                 matched = true;

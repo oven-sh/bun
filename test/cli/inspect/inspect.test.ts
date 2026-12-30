@@ -798,6 +798,137 @@ test("a client that leaves before the busy main thread accepts it does not end t
   expect({ stdout, exitCode }).toEqual({ stdout: "timer fired\n", exitCode: 0 });
 });
 
+// On each transport the debugger's connection holds a pause, and the pause ends when the debugger closes that
+// connection without a resume.
+test.concurrent.each(["--inspect=ws://", "BUN_INSPECT=tcp://", "BUN_INSPECT_CONNECT_TO=tcp://"])(
+  "%s: the debugger holds a pause, which ends when it closes its connection",
+  async transport => {
+    using dir = tempDir("inspect-pause-close", {
+      "inspectee.mjs": `
+        console.log("ready");
+        process.stdin.once("data", () => {
+          const hit = new Function("const local = 41; debugger; return local + 1;");
+          console.log("continued " + hit());
+          process.exit(0);
+        });
+      `,
+    });
+
+    const failed = Promise.withResolvers<never>();
+    failed.promise.catch(() => {});
+    const orFail = <T>(promise: Promise<T>) => Promise.race([promise, failed.promise]);
+    const paused = Promise.withResolvers<any>();
+    const replies = new Map<number, (message: any) => void>();
+    function onMessage(text: string) {
+      const message = JSON.parse(text);
+      if (typeof message.id === "number") replies.get(message.id)?.(message);
+      else if (message.method === "Debugger.paused") paused.resolve(message.params);
+    }
+    let write!: (text: string) => void;
+    let close!: () => void;
+    let nextId = 1;
+    function send(method: string, params: object = {}) {
+      const reply = Promise.withResolvers<any>();
+      replies.set(nextId, reply.resolve);
+      write(JSON.stringify({ id: nextId++, method, params }));
+      return orFail(reply.promise);
+    }
+
+    // With a tcp:// URL the inspectee dials the debugger.
+    const dialed = Promise.withResolvers<void>();
+    using listener =
+      transport === "--inspect=ws://"
+        ? undefined
+        : Bun.listen<{ framer: SocketFramer }>({
+            hostname: "127.0.0.1",
+            port: 0,
+            socket: {
+              open(socket) {
+                socket.data = { framer: new SocketFramer(onMessage) };
+                write = text => socket.data.framer.send(socket, text);
+                close = () => socket.end();
+                dialed.resolve();
+              },
+              data: (socket, bytes) => socket.data.framer.onData(socket, bytes),
+              error: (_, error) => failed.reject(error),
+            },
+          });
+    const env: Record<string, string | undefined> = { ...bunEnv };
+    if (transport === "BUN_INSPECT=tcp://") env.BUN_INSPECT = `tcp://127.0.0.1:${listener!.port}`;
+    if (transport === "BUN_INSPECT_CONNECT_TO=tcp://") env.BUN_INSPECT_CONNECT_TO = `tcp://127.0.0.1:${listener!.port}`;
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...(listener ? [] : ["--inspect=ws://127.0.0.1:0/"]), "inspectee.mjs"],
+      env,
+      cwd: String(dir),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    let stdout = "";
+    let stderr = "";
+    const ready = Promise.withResolvers<void>();
+    const listening = Promise.withResolvers<string>();
+    const drained = Promise.all([
+      (async () => {
+        for await (const chunk of proc.stdout) {
+          stdout += Buffer.from(chunk).toString();
+          if (stdout.includes("ready\n")) ready.resolve();
+        }
+      })(),
+      (async () => {
+        for await (const chunk of proc.stderr) {
+          stderr += Buffer.from(chunk).toString();
+          const url = stderr.match(/^\s*(ws:\/\/\S+)\s*$/m)?.[1];
+          if (url) listening.resolve(url);
+        }
+      })(),
+    ]);
+    proc.exited.then(code => failed.reject(new Error(`the inspectee exited (${code}); stderr: ${stderr}`)));
+
+    if (listener) {
+      await orFail(dialed.promise);
+    } else {
+      const ws = new WebSocket(await orFail(listening.promise));
+      const opened = Promise.withResolvers<void>();
+      ws.onopen = () => opened.resolve();
+      ws.onmessage = ({ data }) => onMessage(String(data));
+      ws.onerror = () => failed.reject(new Error("the inspector socket failed"));
+      ws.onclose = () => failed.reject(new Error("the inspector socket closed"));
+      write = text => ws.send(text);
+      close = () => ws.close();
+      await orFail(opened.promise);
+    }
+
+    await send("Inspector.enable");
+    await send("Debugger.enable");
+    await send("Debugger.setBreakpointsActive", { active: true });
+    await send("Debugger.setPauseOnDebuggerStatements", { enabled: true });
+    await send("Inspector.initialized");
+    await orFail(ready.promise);
+    proc.stdin.write("pause\n");
+    proc.stdin.flush();
+
+    const { callFrames } = await orFail(paused.promise);
+    // Only a thread that is still paused has this frame.
+    const local = await send("Debugger.evaluateOnCallFrame", {
+      callFrameId: callFrames[0].callFrameId,
+      expression: "local",
+    });
+    expect(local.result).toEqual({ result: { type: "number", value: 41, description: "41" }, wasThrown: false });
+
+    close();
+    const exitCode = await proc.exited;
+    await drained;
+    expect({ stdout, stderrIfFailed: exitCode === 0 ? "" : stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: "ready\ncontinued 42\n",
+      stderrIfFailed: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  },
+);
+
 test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv isn't an array", async () => {
   await using child = spawn({
     cmd: [bunExe(), "--inspect=ws://127.0.0.1:0/", "-e", "setInterval(() => {}, 1000);"],

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import inspector from "node:inspector";
+import { join } from "node:path";
 
 test("inspector.url()", () => {
   expect(inspector.url()).toBeUndefined();
@@ -1090,6 +1091,259 @@ export { after };
   expect(JSON.parse(stdoutText.trim().split("\n").at(-1)!)).toEqual({ after: 1, beforeOpen: 1 });
   expect(await proc.exited).toBe(0);
 });
+
+// inspector.Session forwards its Debugger commands to the inspector server and
+// reads nothing back, so it can arm a pause and cannot end one. As in Node, a
+// pause waits only for a connection that has a debugger client behind it.
+function sessionPauseFixture(arm: string, trigger: string) {
+  return {
+    "fixture.mjs": `
+      import inspector from "node:inspector";
+      import { existsSync } from "node:fs";
+
+      inspector.open(0, "127.0.0.1", process.argv.includes("wait"));
+      const session = new inspector.Session();
+      session.connect();
+      session.post("Debugger.enable");
+      ${arm}
+      // post() answers before the commands are in effect, and the server can answer the first
+      // request on a connection before it forwards them. Its second answer comes after both.
+      const version = "http://" + new URL(inspector.url()).host + "/json/version";
+      await fetch(version);
+      await fetch(version);
+
+      function continued() {
+        console.log("continued");
+        inspector.close();
+        process.exit(0);
+      }
+      ${trigger}
+    `,
+    "debugger-statement.mjs": `debugger;\nexport function local() {\n  return "read while paused";\n}\n`,
+    "breakpoint.mjs": `export const loaded = true;\n`,
+  };
+}
+const atDebuggerStatement = `await import("./debugger-statement.mjs"); continued();`;
+const atUncaughtThrow = `process.on("uncaughtException", continued); setImmediate(() => { throw new Error("not caught"); });`;
+const pauseOnExceptions = (state: string) => `session.post("Debugger.setPauseOnExceptions", { state: "${state}" });`;
+// Until the pinned WebKit has oven-sh/WebKit#1124: JavaScriptCore's validation of exception checks stops the
+// process at every throw while an exception breakpoint is set (Debugger::pauseIfNeeded), with or without a pause.
+const withoutExceptionValidation = {
+  ...bunEnv,
+  BUN_JSC_validateExceptionChecks: undefined,
+  BUN_JSC_dumpSimulatedThrows: undefined,
+};
+
+test.concurrent.each([
+  ["a debugger statement", "", atDebuggerStatement, bunEnv, "continued\n"],
+  // Only a breakpoint that the Session set runs this condition.
+  [
+    "a breakpoint",
+    `session.post("Debugger.setBreakpointByUrl", {
+      lineNumber: 0,
+      url: import.meta.resolve("./breakpoint.mjs"),
+      condition: "globalThis.hits = (globalThis.hits ?? 0) + 1",
+    });`,
+    `await import("./breakpoint.mjs"); console.log(hits); continued();`,
+    bunEnv,
+    "1\ncontinued\n",
+  ],
+  [
+    "a throw that nothing catches",
+    pauseOnExceptions("uncaught"),
+    atUncaughtThrow,
+    withoutExceptionValidation,
+    "continued\n",
+  ],
+  [
+    "a rejection that nothing handles",
+    pauseOnExceptions("uncaught"),
+    `process.on("unhandledRejection", continued); (async () => { await null; throw new Error("not handled"); })();`,
+    withoutExceptionValidation,
+    "continued\n",
+  ],
+  // The engine decides at the throw, before catch() is attached.
+  [
+    "a rejection that catch() handles",
+    pauseOnExceptions("uncaught"),
+    `(async () => { throw new Error("handled"); })().catch(continued);`,
+    withoutExceptionValidation,
+    "continued\n",
+  ],
+  [
+    "a throw that a promise job catches, with every exception armed",
+    pauseOnExceptions("all"),
+    `(async () => { await null; try { throw new Error("caught"); } catch {} continued(); })();`,
+    withoutExceptionValidation,
+    "continued\n",
+  ],
+])("inspector.Session with no client attached continues past %s", async (_, arm, trigger, env, expected) => {
+  using dir = tempDir("inspector-session-pause", sessionPauseFixture(arm, trigger));
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.mjs"],
+    env,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderrIfFailed: exitCode === 0 ? "" : stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+    stdout: expected,
+    stderrIfFailed: "",
+    exitCode: 0,
+    signalCode: null,
+  });
+});
+
+// The child of the fixture above, and a debugger client for it. A wait ends with an error when the child or the socket ends.
+function sessionPauseChild(proc: Bun.Subprocess<"ignore", "pipe", "pipe">) {
+  const failed = Promise.withResolvers<never>();
+  failed.promise.catch(() => {});
+  const orFail = <T>(promise: Promise<T>) => Promise.race([promise, failed.promise]);
+  let stdout = "";
+  let stderr = "";
+  const listening = Promise.withResolvers<string>();
+  const ready = Promise.withResolvers<void>();
+  const drained = Promise.all([
+    (async () => {
+      for await (const chunk of proc.stdout) {
+        stdout += Buffer.from(chunk).toString();
+        if (stdout.includes("ready\n")) ready.resolve();
+      }
+    })(),
+    (async () => {
+      for await (const chunk of proc.stderr) {
+        stderr += Buffer.from(chunk).toString();
+        const wsUrl = stderr.match(/Debugger listening on (ws:\S+)/)?.[1];
+        if (wsUrl) listening.resolve(wsUrl);
+      }
+    })(),
+  ]);
+  proc.exited.then(code => failed.reject(new Error(`the child exited (${code}); stderr: ${stderr}`)));
+  return {
+    ready: () => orFail(ready.promise),
+    async connect(...onOpen: string[]) {
+      const wsUrl = await orFail(listening.promise);
+      const ws = new WebSocket(wsUrl);
+      const opened = Promise.withResolvers<void>();
+      const paused = Promise.withResolvers<any>();
+      const replies = new Map<number, (message: any) => void>();
+      let nextId = 1;
+      function send(method: string, params?: object) {
+        const reply = Promise.withResolvers<any>();
+        replies.set(nextId, reply.resolve);
+        ws.send(JSON.stringify({ id: nextId++, method, params }));
+        return reply.promise;
+      }
+      const sent: Promise<any>[] = [];
+      ws.onopen = () => {
+        for (const method of onOpen) sent.push(send(method));
+        opened.resolve();
+      };
+      ws.onerror = () => failed.reject(new Error("the inspector socket failed"));
+      ws.onclose = () => failed.reject(new Error("the inspector socket closed"));
+      ws.onmessage = ({ data }) => {
+        const message = JSON.parse(data);
+        if (message.method === "Debugger.paused") paused.resolve(message.params);
+        replies.get(message.id)?.(message);
+      };
+      await orFail(opened.promise);
+      return {
+        httpUrl: "http://" + new URL(wsUrl).host,
+        /** The replies to what was sent when the socket opened. */
+        sent: () => orFail(Promise.all(sent)),
+        paused: () => orFail(paused.promise),
+        send: (method: string, params?: object) => orFail(send(method, params)),
+        resume: () => void send("Debugger.resume"),
+        close: () => ws.close(),
+      };
+    },
+    async finished() {
+      const exitCode = await proc.exited;
+      await drained;
+      return { stdout, stderrIfFailed: exitCode === 0 ? "" : stderr, exitCode, signalCode: proc.signalCode };
+    },
+  };
+}
+const ranToTheEnd = { stdout: "continued\n", stderrIfFailed: "", exitCode: 0, signalCode: null };
+
+// The client that open() waited for, as a debugger is for vitest --inspect-brk.
+test.concurrent("a pause that inspector.Session armed is held until the client resumes", async () => {
+  using dir = tempDir("inspector-session-pause-held", sessionPauseFixture("", atDebuggerStatement));
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.mjs", "wait"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const child = sessionPauseChild(proc);
+  const client = await child.connect("Debugger.enable", "Runtime.runIfWaitingForDebugger");
+
+  const { callFrames } = await client.paused();
+  // Only a thread that is still paused has this frame.
+  const { result } = await client.send("Debugger.evaluateOnCallFrame", {
+    callFrameId: callFrames[0].callFrameId,
+    expression: "local()",
+  });
+  expect(result).toEqual({ result: { type: "string", value: "read while paused" } });
+  client.resume();
+  expect(await child.finished()).toEqual(ranToTheEnd);
+});
+
+test.concurrent("a pause that inspector.Session armed ends when the client closes its socket", async () => {
+  using dir = tempDir(
+    "inspector-session-pause-left",
+    sessionPauseFixture(pauseOnExceptions("uncaught"), atUncaughtThrow),
+  );
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.mjs", "wait"],
+    env: withoutExceptionValidation,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const child = sessionPauseChild(proc);
+  const client = await child.connect("Debugger.enable", "Runtime.runIfWaitingForDebugger");
+
+  // The client set no exception breakpoint: this pause is the one that the Session armed.
+  expect((await client.paused()).reason).toBe("exception");
+  client.close();
+  expect(await child.finished()).toEqual(ranToTheEnd);
+});
+
+// The thread is busy from before the client attaches until the pause, so it connects that client inside the pause.
+test.concurrent(
+  "a pause waits for a client that attached just before it, until that client closes its socket",
+  async () => {
+    using dir = tempDir(
+      "inspector-session-pause-pending",
+      sessionPauseFixture(
+        "",
+        `console.log("ready"); while (!existsSync("attached")) {} new Function("debugger;")(); continued();`,
+      ),
+    );
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const child = sessionPauseChild(proc);
+    await child.ready();
+    const client = await child.connect("Debugger.enable");
+    // The server made the connection of the client before it answers this.
+    await fetch(client.httpUrl + "/json/version");
+    await Bun.write(join(String(dir), "attached"), "");
+
+    // The child exits right after the pause, so only a pause that waits for this client answers a second time.
+    await client.sent();
+    const { result } = await client.send("Runtime.evaluate", { expression: "6 * 7" });
+    expect(result.result.value).toBe(42);
+    client.close();
+    expect(await child.finished()).toEqual({ ...ranToTheEnd, stdout: "ready\ncontinued\n" });
+  },
+);
 
 // JSC's Debugger.scriptParsed classifies a script with scriptType ("program",
 // "module" or "webassembly"); V8 clients read isModule and scriptLanguage. The

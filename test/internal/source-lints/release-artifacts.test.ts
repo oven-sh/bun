@@ -8,11 +8,12 @@
  * - .buildkite/scripts/upload-release.ts fetches them by name and puts them into the release.
  * - packages/bun-release/src/platform.ts names the zip that each package on npm is made of.
  *
- * The last tests are of the name that .github/workflows/release.yml gives the release on Sentry.
+ * The last tests are of the name that .github/workflows/release.yml gives the release on Sentry, and of the release
+ * that a Dockerfile of dockerhub/ downloads.
  */
 import { expect, test } from "bun:test";
 import { isWindows, tempDir } from "harness";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { artifacts, getBaselineAlias } from "../../../.buildkite/scripts/upload-release.ts";
@@ -220,3 +221,41 @@ test.skipIf(isWindows)("release.yml gives Sentry the name that the crashes of a 
   expect(inputs("canary")).toBe("There is no tag bun-vcanary");
   expect(inputs("1.4.9", "owner/unreachable")).toMatch(/^fatal: (?![^]*There is no tag)/);
 });
+
+const dockerfiles = readdirSync(join(repoRoot, "dockerhub"), { withFileTypes: true })
+  .filter(entry => entry.isDirectory())
+  .map(entry => entry.name);
+if (dockerfiles.length === 0) throw new Error("no Dockerfile was found in dockerhub/");
+
+// No test builds the default BUN_VERSION: the newest release is published minutes before its signature. The step is sh.
+test.skipIf(isWindows).each(dockerfiles)(
+  "dockerhub/%s/Dockerfile downloads the zip and the signature of the release that BUN_VERSION names",
+  flavor => {
+    const dockerfile = readFileSync(join(repoRoot, "dockerhub", flavor, "Dockerfile"), "utf8");
+    const naming = /version="\$BUN_VERSION"[^]*?(?=&& curl )/.exec(dockerfile)?.[0];
+    if (naming === undefined) throw new Error(`what names the release was not found in dockerhub/${flavor}/Dockerfile`);
+    const urls = Array.from(dockerfile.matchAll(/curl ("https:[^"]+")/g), match => match[1]);
+    const downloads = (BUN_VERSION: string) =>
+      Bun.spawnSync(["sh", "-e", "-c", `build=x64 && ${naming}&& printf '%s\\n' ${urls.join(" ")}`], {
+        env: { PATH: process.env.PATH, BUN_VERSION },
+      })
+        .stdout.toString()
+        .trim()
+        .split("\n");
+    const of = (release: string) =>
+      ["bun-linux-x64.zip", "SHASUMS256.txt.asc"].map(
+        file => `https://github.com/oven-sh/bun/releases/${release}/${file}`,
+      );
+
+    expect(dockerfile).toContain("\nARG BUN_VERSION=latest\n");
+    expect(
+      Object.fromEntries(["latest", "canary", "bun-v1.2.3", "v1.2.3", "1.2.3"].map(it => [it, downloads(it)])),
+    ).toEqual({
+      "latest": of("latest/download"),
+      "canary": of("download/canary"),
+      "bun-v1.2.3": of("download/bun-v1.2.3"),
+      "v1.2.3": of("download/bun-v1.2.3"),
+      "1.2.3": of("download/bun-v1.2.3"),
+    });
+  },
+);

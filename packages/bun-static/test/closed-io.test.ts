@@ -134,6 +134,13 @@ describe.concurrent.skipIf(!hasTier)("a closed program whose I/O the engine does
     expect(await answerOf(output)).toBeLessThan(100000);
   });
 
+  test.skipIf(isASAN)("most collections for a server's handles stay young once a large heap has died", async () => {
+    using directory = tempDir("bun-static-closed-io", {});
+    const output = join(String(directory), "main");
+    await build("small-after-peak.js", output);
+    expect(await answerOf(output)).toBeLessThan(40);
+  });
+
   test("a pattern that is alive is not compiled again", async () => {
     using directory = tempDir("bun-static-closed-io", {});
     const output = join(String(directory), "main");

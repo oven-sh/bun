@@ -23,10 +23,13 @@ void Meter::note(Seconds took, i64 used_up) {
 }
 // A small heap gets no more than Bun would leave in its own. See "largeHeapSize" in ZigGlobalObject.cpp.
 i64 Meter::least_garbage(void) const { return std::min({ paying, (i64)rationed(i64_max(8 << 20, marked_bytes / 8)), 2 * room_for_pairs() }); }
+NO_ROOT i64 young_since_full;
 static B is_full_due(u32 reason) {
   if (is_room_short) return true;
   // One for the handles may come when next to nothing of a large allowance has been spent.
   i64 paid = reason & FOR_OWNERS ? allowance - i64_max(until_collection - (12 << 20), 0) : allowance;
+  // In a server, that is every few dozen requests. So several have to pay for a full one together.
+  if (reason & FOR_OWNERS && is_closed_server()) paid = i64_min(paid, young_since_full + allowance - until_collection + (1 << 20));
   // A tiny heap is marked faster than its cards are read, and then has no old garbage.
   if (full_work + (program.realm ? (memo_masks[READS] + memo_masks[STORES]) / 8 : 0) < paid / 6) return true;
   // If most of what is young survives, marking only that gains nothing.
@@ -44,6 +47,7 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   if (has_many_dirty_pages()) held = 0;
   peak_bytes = i64_max(peak_bytes, before + i64_min(young, given)) - ((held -= young) < 0) * young / 64;
   peak_live -= young / 256;
+  young_since_full = m.is_young() ? young_since_full + young : 0;
   if (forgets_peak) peak_bytes = peak_live = top_live = held = 0;
   if (m.is_young()) rate = 256 * (live - before) / i64_max(young, step);
   else {

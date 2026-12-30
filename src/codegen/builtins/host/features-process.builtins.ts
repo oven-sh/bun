@@ -77,6 +77,7 @@ export default b.declarations(
       "channelIgnoreOneDisconnectEventListener",
       "onInternalMessageChild",
       "onInternalMessagePrimary",
+      "releaseChannelEvents",
       "setRef",
     ),
     "Bun.spawn",

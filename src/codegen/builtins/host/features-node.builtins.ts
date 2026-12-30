@@ -150,6 +150,7 @@ export default b.declarations(
       "clusterValidateFd",
       "onInternalMessageChild",
       "onInternalMessagePrimary",
+      "releaseChannelEvents",
       "setRef",
     ),
     ...nativeBindings("Bindgen", "node_cluster_binding.bind.ts", "clusterRawBind", "sendHelperPrimary"),

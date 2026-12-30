@@ -170,6 +170,7 @@ pub(crate) mod entry_point_list {
             const CSS = 1 << 3;
             /// The html file of a route. When this is set, also set CLIENT
             const HTML = 1 << 4;
+            const REBUILD = bun_bundler::bake_types::EntryPointFlags::REBUILD;
         }
     }
 }
@@ -193,7 +194,9 @@ impl EntryPointList {
     pub(crate) fn append_css(&mut self, abs_path: &[u8]) {
         self.append(
             abs_path,
-            entry_point_list::Flags::CLIENT | entry_point_list::Flags::CSS,
+            entry_point_list::Flags::CLIENT
+                | entry_point_list::Flags::CSS
+                | entry_point_list::Flags::REBUILD,
         )
     }
 

@@ -485,6 +485,8 @@ pub mod bv2_impl {
             pub(crate) const CSS: u8 = 1 << 3;
             /// The html file of a route. When set, `.CLIENT` is also set.
             pub(crate) const HTML: u8 = 1 << 4;
+            /// The input already keys a file in Bake's incremental graph.
+            pub const REBUILD: u8 = 1 << 5;
             #[inline]
             pub(crate) fn client(self) -> bool {
                 self.0 & Self::CLIENT != 0
@@ -504,6 +506,10 @@ pub mod bv2_impl {
             #[inline]
             pub(crate) fn html(self) -> bool {
                 self.0 & Self::HTML != 0
+            }
+            #[inline]
+            pub(crate) fn rebuild(self) -> bool {
+                self.0 & Self::REBUILD != 0
             }
         }
 
@@ -1102,6 +1108,7 @@ pub mod bv2_impl {
                 pub original_target: Target,
                 /// Set for the html file of a dev server route, see `BundleV2::requested_file_loader`.
                 pub(crate) loader: Option<Loader>,
+                pub(crate) rebuild: bool,
             }
 
             /// Mirrors `JSBundler.Resolve.Value.success` payload.
@@ -2699,6 +2706,7 @@ pub mod bv2_impl {
                 return Ok(());
             }
             let dot_slash = OnceCell::new();
+            // Relative imports must see the invalidated cache for the physical directory.
             let result = match self
                 .transpiler_for_target(target)
                 .resolve_entry_point(path_slice, &dot_slash)
@@ -3087,6 +3095,7 @@ pub mod bv2_impl {
                     self.transpiler.options.target,
                     None,
                     Some(self.graph.entry_points.len()),
+                    false,
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
                     let slot = self.graph.entry_points.len();
@@ -3118,6 +3127,7 @@ pub mod bv2_impl {
                         self.transpiler.options.target,
                         None,
                         Some(slot as usize),
+                        false,
                     ) {
                         self.enqueue_declined_entry_point(file, slot);
                     }
@@ -3361,6 +3371,7 @@ pub mod bv2_impl {
                             target_info.target,
                             target_info.loader,
                             None,
+                            flags.rebuild(),
                         ) {
                             any_plugin_matched = true;
                         }
@@ -3379,7 +3390,12 @@ pub mod bv2_impl {
                 } else {
                     &mut *self.transpiler
                 };
-                let resolved = match transpiler.resolve_entry_point(abs_path, &dot_slash) {
+                let resolved = match resolve_bake_entry_point(
+                    transpiler,
+                    abs_path,
+                    &dot_slash,
+                    flags.rebuild(),
+                ) {
                     Ok(r) => r,
                     Err(err) => {
                         let log = transpiler.log();
@@ -3462,9 +3478,9 @@ pub mod bv2_impl {
                     bake::Side::Server => self.transpiler.options.target,
                 };
 
-                if self
-                    .enqueue_entry_point_on_resolve_plugin_if_needed(abs_path, target, None, None)
-                {
+                if self.enqueue_entry_point_on_resolve_plugin_if_needed(
+                    abs_path, target, None, None, false,
+                ) {
                     continue;
                 }
 
@@ -4881,10 +4897,12 @@ pub mod bv2_impl {
 
                         let target = resolve.import_record.original_target;
                         let dot_slash = OnceCell::new();
-                        let Ok(resolved) = this
-                            .transpiler_for_target(target)
-                            .resolve_entry_point(resolve.import_record.specifier, &dot_slash)
-                        else {
+                        let Ok(resolved) = resolve_bake_entry_point(
+                            this.transpiler_for_target(target),
+                            resolve.import_record.specifier,
+                            &dot_slash,
+                            resolve.import_record.rebuild,
+                        ) else {
                             return;
                         };
                         let Ok(source_index) = this.enqueue_entry_item(
@@ -5641,6 +5659,7 @@ pub mod bv2_impl {
                         range: import_record.range,
                         original_target,
                         loader: None,
+                        rebuild: false,
                     });
                     return true;
                 }
@@ -5657,6 +5676,7 @@ pub mod bv2_impl {
             target: options::Target,
             loader: Option<Loader>,
             slot: Option<usize>,
+            rebuild: bool,
         ) -> bool {
             if let Some(plugins) = self.plugins() {
                 let importer_namespace = jsc_api::JSBundler::ENTRY_POINT_IMPORTER_NAMESPACE;
@@ -5682,6 +5702,7 @@ pub mod bv2_impl {
                         range: bun_ast::Range::NONE,
                         original_target: target,
                         loader,
+                        rebuild,
                     });
                     return true;
                 }
@@ -5938,6 +5959,27 @@ pub mod bv2_impl {
     }
 
     const DEV_SERVER_HTML_IMPORT_ERROR: &str = "Browser builds cannot import HTML files.";
+
+    fn resolve_bake_entry_point<'e>(
+        transpiler: &mut Transpiler<'_>,
+        entry_point: &'e [u8],
+        dot_slash: &'e OnceCell<Vec<u8>>,
+        rebuild: bool,
+    ) -> Result<_resolver::Result<'e>, Error> {
+        let mut result = transpiler.resolve_entry_point(entry_point, dot_slash)?;
+        if rebuild
+            && let Some(path) = result.path()
+            && path.is_file()
+            && path.is_symlink
+            && (path.pretty == entry_point
+                || **bun_paths::Path::resolve(&[path.pretty])
+                    == **bun_paths::Path::resolve(&[entry_point]))
+        {
+            // An onResolve path can key the graph under the original symlink spelling.
+            *path = Fs::Path::init(entry_point);
+        }
+        Ok(result)
+    }
 
     /// Who named the path of an entry point.
     #[derive(Clone, Copy, PartialEq, Eq)]

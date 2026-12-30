@@ -783,31 +783,20 @@ var cjs_exports: UtilModule = {
   get format() {
     return require("internal/util/inspect").format;
   },
-  // In a compiled program, $defineIfStillLazy() would bring in every export, which is 2 MB.
   set format(value) {
-    if (USES_THREADS && !IS_COMPILED_AHEAD_OF_TIME)
-      $defineIfStillLazy(cjs_exports, "format", { value, writable: true, enumerable: true, configurable: true }, true);
-    else Object.defineProperty(cjs_exports, "format", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(cjs_exports, "format", { value, writable: true, enumerable: true, configurable: true });
   },
   styleText,
   get formatWithOptions() {
     return require("internal/util/inspect").formatWithOptions;
   },
   set formatWithOptions(value) {
-    if (USES_THREADS && !IS_COMPILED_AHEAD_OF_TIME)
-      $defineIfStillLazy(
-        cjs_exports,
-        "formatWithOptions",
-        { value, writable: true, enumerable: true, configurable: true },
-        true,
-      );
-    else
-      Object.defineProperty(cjs_exports, "formatWithOptions", {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+    Object.defineProperty(cjs_exports, "formatWithOptions", {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   },
   getCallSites,
   getSystemErrorMap,
@@ -818,9 +807,7 @@ var cjs_exports: UtilModule = {
     return require("internal/util/inspect").inspect;
   },
   set inspect(value) {
-    if (USES_THREADS && !IS_COMPILED_AHEAD_OF_TIME)
-      $defineIfStillLazy(cjs_exports, "inspect", { value, writable: true, enumerable: true, configurable: true }, true);
-    else Object.defineProperty(cjs_exports, "inspect", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(cjs_exports, "inspect", { value, writable: true, enumerable: true, configurable: true });
   },
   isDeepStrictEqual,
   promisify,
@@ -829,20 +816,12 @@ var cjs_exports: UtilModule = {
     return require("internal/util/inspect").stripVTControlCharacters;
   },
   set stripVTControlCharacters(value) {
-    if (USES_THREADS && !IS_COMPILED_AHEAD_OF_TIME)
-      $defineIfStillLazy(
-        cjs_exports,
-        "stripVTControlCharacters",
-        { value, writable: true, enumerable: true, configurable: true },
-        true,
-      );
-    else
-      Object.defineProperty(cjs_exports, "stripVTControlCharacters", {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+    Object.defineProperty(cjs_exports, "stripVTControlCharacters", {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   },
   toUSVString,
   // transferableAbortSignal,

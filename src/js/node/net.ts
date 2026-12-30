@@ -4322,34 +4322,13 @@ const netExports = {
     return lazyBlockList();
   },
   set BlockList(value) {
-    if (USES_THREADS)
-      $defineIfStillLazy(
-        netExports,
-        "BlockList",
-        { value, writable: true, enumerable: true, configurable: true },
-        true,
-      );
-    else
-      Object.defineProperty(netExports, "BlockList", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(netExports, "BlockList", { value, writable: true, enumerable: true, configurable: true });
   },
   get SocketAddress() {
     return (SocketAddress ??= $bindgen("SocketAddress.bind.ts", "SocketAddress"));
   },
   set SocketAddress(value) {
-    if (USES_THREADS)
-      $defineIfStillLazy(
-        netExports,
-        "SocketAddress",
-        { value, writable: true, enumerable: true, configurable: true },
-        true,
-      );
-    else
-      Object.defineProperty(netExports, "SocketAddress", {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+    Object.defineProperty(netExports, "SocketAddress", { value, writable: true, enumerable: true, configurable: true });
   },
   // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/net.js#L2456
   Stream: Socket,

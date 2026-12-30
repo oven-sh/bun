@@ -73,27 +73,20 @@ JSC_DEFINE_HOST_FUNCTION(jsHashOfProperty, (JSGlobalObject * globalObject, CallF
     return JSValue::encode(jsNumber(hashOfProperty(object->getDirect(vm, name))));
 }
 
-static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, JSValue hash)
+static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, unsigned hash)
 {
     auto& vm = globalObject->vm();
     CellLocker locker { object };
-    unsigned attributes = 0;
-    JSValue current = object->getDirect(vm, name, attributes);
-    // A value can have come since the lookup of the accessor, and before its hash.
-    bool isValue = current && !current.isGetterSetter();
-    if (hash.isNumber() && (isValue || hashOfProperty(current) != hash.asNumber()))
+    JSValue current = object->getDirect(vm, name);
+    // A value can have come between the lookup of the getter and its hash.
+    if ((current && !current.isGetterSetter()) || hashOfProperty(current) != hash)
         return;
-    if (isValue) {
-        PutPropertySlot slot(object, hash.isTrue() && attributes & PropertyAttribute::DontDelete);
-        object->methodTable()->put(object, globalObject, name, descriptor.value(), slot);
-        return;
-    }
 #if ENABLE(AOT)
     // A stop lets go of the lock, so the test has to be inside it.
     if (AOT::replacingAccessorStopsOtherThreads(vm, object, name))
         return vm.group()->runWithOtherThreadsStopped(vm, [&] { replaceAccessor(globalObject, object, name, descriptor, hash); });
 #endif
-    object->methodTable()->defineOwnProperty(object, globalObject, name, descriptor, hash.isTrue());
+    object->methodTable()->defineOwnProperty(object, globalObject, name, descriptor, false);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsDefineIfStillLazy, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -106,7 +99,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDefineIfStillLazy, (JSGlobalObject * globalObject, Ca
     toPropertyDescriptor(globalObject, callFrame->argument(2), descriptor);
     RETURN_IF_EXCEPTION(scope, {});
     scope.release();
-    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3));
+    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3).asNumber());
     return encodedJSUndefined();
 }
 

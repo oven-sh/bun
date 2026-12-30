@@ -236,9 +236,7 @@ Object.defineProperty(assert, "AssertionError", {
     return AssertionError;
   },
   set(value) {
-    if (USES_THREADS && (this === assert || this === strict))
-      $defineIfStillLazy(this, "AssertionError", { value, writable: true, enumerable: true, configurable: true }, true);
-    else Object.defineProperty(this, "AssertionError", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(this, "AssertionError", { value, writable: true, enumerable: true, configurable: true });
   },
   configurable: true,
   enumerable: true,
@@ -956,9 +954,7 @@ Object.defineProperty(assert, "CallTracker", {
     return CallTracker;
   },
   set(value) {
-    if (USES_THREADS && (this === assert || this === strict))
-      $defineIfStillLazy(this, "CallTracker", { value, writable: true, enumerable: true, configurable: true }, true);
-    else Object.defineProperty(this, "CallTracker", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(this, "CallTracker", { value, writable: true, enumerable: true, configurable: true });
   },
   configurable: true,
   enumerable: true,

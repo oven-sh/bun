@@ -599,10 +599,6 @@ Object.defineProperty(__node_module__.exports, "promises", {
     return (promises ??= require("node:readline/promises"));
   },
   set(value) {
-    if (USES_THREADS) {
-      $defineIfStillLazy(__node_module__.exports, "promises", { value, writable: true, enumerable: true, configurable: true }, true);
-      return;
-    }
     Object.defineProperty(__node_module__.exports, "promises", {
       value,
       writable: true,

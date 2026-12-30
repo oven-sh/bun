@@ -350,10 +350,6 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
       "a-test-that-replaced-built-in-functions-sees-the-same-calls-while-a-module-loads.test.ts",
     ],
   ],
-  "node/util.ts": Array(4).fill([
-    "if (USES_THREADS && !IS_COMPILED_AHEAD_OF_TIME)",
-    "../js/bun/threads/lazy-properties.test.ts",
-  ]),
   "node/diagnostics_channel.ts": [
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkHook(name, createConsoleHook);", unpublishedChannels],
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleRequire();", unpublishedChannels],

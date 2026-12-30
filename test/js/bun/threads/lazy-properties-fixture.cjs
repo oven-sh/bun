@@ -98,22 +98,6 @@ function checkValueOutlastsFirstRead(exports, key, change) {
   );
 }
 
-function checkDefinitionOutlastsStore(exports, key) {
-  const lazy = getOwnPropertyDescriptor(exports, key);
-  const define = it => changes["a definition"](it, key);
-  // What an assignment does that has found the setter just before.
-  lazy.set.call(exports, "first");
-  lazy.set.call(exports, "second");
-  same(exports[key], "second");
-  elsewhere(() => define(exports));
-  lazy.set.call(exports, "mine");
-  same(exports[key], "theirs");
-
-  const make = () => defineProperty(exports, key, lazy);
-  const assign = it => Reflect.set(it, key, "mine");
-  same([key, countRaces(make, assign, define, it => it[key] !== "theirs", STEPS * 4)], [key, 0]);
-}
-
 const exportsThatStayLazy = () => [
   [require("node:util"), ["format", "formatWithOptions", "inspect", "stripVTControlCharacters"]],
   [require("node:net"), ["BlockList", "SocketAddress"]],
@@ -175,15 +159,17 @@ const cases = {
   "https.Server is assigned at its first read": () =>
     checkValueOutlastsFirstRead(require("node:https"), "Server", changes["a store"]),
 
-  "fs.ReadStream is defined while it is assigned": () => checkDefinitionOutlastsStore(fs, "ReadStream"),
-
-  "https.Server is defined while it is assigned": () => checkDefinitionOutlastsStore(require("node:https"), "Server"),
-
-  "the exports of util, net, readline and assert are defined while they are assigned"() {
-    for (const [exports, keys] of exportsThatStayLazy()) {
-      // Its setters still race there: see src/js/node/util.ts.
-      if (Bun.isStandaloneExecutable && exports === require("node:util")) continue;
-      for (const key of keys) checkDefinitionOutlastsStore(exports, key);
+  "the setter of an export that was saved earlier replaces a read-only value"() {
+    const all = [...exportsThatStayLazy(), [require("node:https"), ["Server"]], [fs, ["ReadStream"]]];
+    for (const [exports, keys] of all) {
+      for (const key of keys) {
+        const lazy = getOwnPropertyDescriptor(exports, key);
+        changes["a definition"](exports, key);
+        lazy.set.call(exports, "mine");
+        const value = exports[key];
+        defineProperty(exports, key, lazy);
+        same([key, value], [key, "mine"]);
+      }
     }
   },
 
@@ -194,18 +180,6 @@ const cases = {
         require("node:assert").throws(() => Reflect.set(exports, key, 1), TypeError);
       }
     }
-  },
-
-  "a setter that comes after a definition acts as an assignment"() {
-    const net = require("node:net"),
-      { throws } = require("node:assert");
-    const { set } = getOwnPropertyDescriptor(net, "BlockList");
-    const attributes = { writable: true, enumerable: false, configurable: false };
-    defineProperty(net, "BlockList", { value: 1, ...attributes });
-    set.call(net, 2);
-    same(getOwnPropertyDescriptor(net, "BlockList"), { value: 2, ...attributes });
-    defineProperty(net, "BlockList", { writable: false });
-    throws(() => set.call(net, 3), TypeError);
   },
 
   "the setters of assert take any receiver"() {

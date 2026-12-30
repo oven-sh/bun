@@ -63,6 +63,12 @@ const PROGRAMS: Record<string, string> = {
     map[${unspelled(KEYS[1])}] = [3];
     show(o), show(map), console.log(...map.keys());`,
   "a key that the build reads": `const types = [typeof new Map().${HIDDEN}find, typeof new Map()[${unspelled(HIDDEN + "insert")}]]; show(types);`,
+  "the keys that the build lists": `
+    const listers = [Reflect.ownKeys, Object.getOwnPropertyNames, o => Object.keys(Object.getOwnPropertyDescriptors(o))];
+    const lists = [Map.prototype, Set.prototype, new TextDecoder(), (() => {}).bind()].flatMap(o =>
+      listers.map(list => list(o).map(String).sort().join()));
+    const { name, length } = Reflect.ownKeys, isNative = String(Reflect.ownKeys).includes("[native code]");
+    console.log(lists.join("; "), name, length, isNative);`,
   "a bound receiver": `const f = function () { show({ [this]: 1 }); }.bind("${KEYS[2]}"); ${START} f();`,
   "a registered symbol": `
     const key = Symbol.for("${PRIVATE}1_a"), o = { [key]: 1 };

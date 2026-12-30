@@ -340,6 +340,28 @@ export const mentionsOf = (text: ProgramText, smallSource = ""): Record<string, 
 export const MAKER = HIDDEN + "maker";
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
 const SLOT_PREFIXES = new RegExp(`(?!${PRIVATE}\\d)${HIDDEN}`, "g");
+/** During the build, internal slots are properties. These would list them. */
+const WATCH_KEYS = `__build_hide => {
+  "use strict";
+  for (const [holder, name] of [[Reflect, "ownKeys"], [Object, "getOwnPropertyNames"], [Object, "getOwnPropertyDescriptors"]]) {
+    const original = holder[name];
+    holder[name] = { [name](o) {
+      return typeof o === "function" || (o && typeof o === "object") ? __build_hide(original(o)) : original(o);
+    } }[name];
+  }
+}`;
+function withoutKeys(listed: any, prefix: string) {
+  if (!Array.isArray(listed)) {
+    for (const key of Object.keys(listed)) if (key.startsWith(prefix)) delete listed[key];
+    return listed;
+  }
+  // The program may have replaced the methods of its arrays.
+  let length = 0;
+  for (let n = 0; n < listed.length; n++)
+    if (typeof listed[n] !== "string" || !listed[n].startsWith(prefix)) listed[length++] = listed[n];
+  listed.length = length;
+  return listed;
+}
 
 /** Data of the host that is the same in every process. */
 const CONSTANTS =
@@ -1221,6 +1243,9 @@ export class Snapshot {
       return stopping && originalEval(stopping);
     };
     vm.runInContext(WATCH_JOBS, context)(never, remakeWithStops);
+    let isInProgram = false;
+    if (!this.parts)
+      vm.runInContext(WATCH_KEYS, context)((all: object) => (isInProgram ? withoutKeys(all, this.#prefix) : all));
     if (!this.parts && MARKS_NAMESPACES.test(program)) {
       const refusal = (d: object, value: unknown) => this.prelude("refusedExport")(d, value);
       vm.runInContext(WATCH_NAMESPACES, context)(this.#exportRules, refusal);
@@ -1710,6 +1735,7 @@ export class Snapshot {
       [this.#script, this.#mender] = [program, undefined];
       // For the text of an `eval`, which is not instrumented.
       const importModuleDynamically = () => Promise.try(outside).catch(() => new Promise<never>(() => {}));
+      isInProgram = true;
       vm.runInContext(program, context, { timeout, filename: BUILD_SCRIPT, importModuleDynamically });
       if (realm.__mentions.lastMatch) this.prelude("keepLastMatch")();
     } catch (error: any) {
@@ -1717,6 +1743,7 @@ export class Snapshot {
       if (HOME.compiler) throw new ToolFailure("the program needs a JIT");
       clock.hasRunOut = true;
     }
+    isInProgram = false;
     if (timeout) patience = Math.max(1, patience - (performance.now() - started));
     return reached;
   }

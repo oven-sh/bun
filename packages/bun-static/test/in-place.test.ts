@@ -14,6 +14,7 @@ async function run(cmd: string[], variables = {}) {
 
 const PARTS = ["--without", "inference"];
 const STARTS_ENGINE = {
+  hashes: true,
   ticks: true,
   reads: true,
   atomics: false,

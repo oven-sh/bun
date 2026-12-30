@@ -72,7 +72,7 @@ import { canRunInLoop, closesSteps, hasCleanup, IS_MADE, startsLoop } from "./ge
 import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
 import { GRADE, HEAT_LOG } from "./heat";
 import { replacesWith, spreadOf, testOf } from "./idioms";
-import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
+import { costOf, isFormula, isLongFormula, isLoopHead, type Cost } from "./inlining";
 import type { IrInstr } from "./ir";
 import { flagsOf, IS_ASYNC, IS_GENERATOR, IS_ROOT } from "./ir";
 import type { Scan } from "./loops";
@@ -1974,6 +1974,7 @@ export class PartEmitter {
       this.lines.push(...(kind === "v" ? [] : [`Set ${value} ${result}`]), `Jump ${done}`, `Block ${next}`);
     finish(usual, other);
     if (isRare) this.#weigh(0);
+    if (isRare && this.#block && this.#usesIn(this.#block)?.detours.has(this.#instr)) this.#hints.detours.push(other);
     const isSure = isRare && this.#hasAlwaysHeld;
     this.#notTaken += +isSure;
     this.#rarely += +isRare;
@@ -2541,10 +2542,10 @@ export class PartEmitter {
 
   /** Unless the block is hot for no better reason than its shape. Then the function may not be optimized. */
   #usesIn(b: Block) {
-    const { isHot, without, viewsNear } = this.around;
+    const { isHot, without, viewsNear, otherFunction } = this.around;
     const isWarm = isHot || this.#isOnFloor(b) || this.#body.counts?.[b.id]! >= WARM;
     const pays = isWarm && !without.includes("hunches") && this.#heat(b);
-    return pays ? numbersOf(this.flow, viewsNear) : undefined;
+    return pays ? numbersOf(this.flow, viewsNear, otherFunction) : undefined;
   }
   /** If the current block mostly computes. */
   get #numbers() {
@@ -4473,6 +4474,16 @@ export class PartEmitter {
       scalars: this.#body.result,
     };
   }
+  /** For a long formula. A cold way calls the function, which starts afresh. */
+  #inlineUnlessCold(flow: Flow, operands: Value[], call: () => Value): Value {
+    const type = flow.types[flow.blocks[0].instrs.at(-1)!.args[0]] || ANY;
+    const rep = this.#repOf(type);
+    const copy = (need: Need) => {
+      (this.#hints.extras.push(this.#currentLabel), need(this.#word(1)));
+      return this.#as(this.#inline(flow, operands), rep);
+    };
+    return { type, rep, line: this.#either(KINDS[rep], copy, () => this.#as({ ...call(), type }, rep)) };
+  }
   #inline(
     flow: Flow,
     operands: Value[],
@@ -4667,9 +4678,11 @@ export class PartEmitter {
         this.#count >= HOT && [f, ...args].some(v => v.unmade)
           ? this.#inlinable(known, args.length, this.#count, 2 * MEDIUM, 0.05)
           : this.#inlinable(known, args.length);
-      return flow
-        ? this.#inline(flow, [f, self, ...args])
-        : this.#made(this.#callFunction(known, f, self, args, i.x.known));
+      const call = () => this.#made(this.#callFunction(known, f, self, args, i.x.known));
+      if (!flow) return call();
+      const operands = [f, self, ...args];
+      const mayCall = isLongFormula(flow) && !this.#body.result && operands.every(v => !v.unmade);
+      return mayCall ? this.#inlineUnlessCold(flow, operands, call) : this.#inline(flow, operands);
     }
     const code = f.constant?.name?.[0] === "p" && f.constant.name.slice(1);
     const helper = SHORTCUTS.get(code);

@@ -1083,7 +1083,7 @@ declare namespace $Bindgen {
     /** 0: objects, 1: values, 2: raw. */
     setMode(mode: number): void;
     setPendingValue(result: object): void;
-    describeResult(result: object): object | null;
+    describeResult(number: number): object | null;
   }
   interface PostgresSQLQuery extends MySQLQuery {
     run(connection: PostgresSQLConnection, query: object): void;

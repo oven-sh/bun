@@ -4,7 +4,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
-import { compiled, run } from "./schedules";
+import { compiled, interpreted, run } from "./schedules";
 
 const fixture = join(import.meta.dir, "freeze-fixture.cjs");
 const done = { stdout: "done\n", stderr: "", exitCode: 0 };
@@ -54,6 +54,10 @@ describe("another thread acts at a given step", () => {
     ["a native value changes while a store reads it", "direct", "accessor"],
     ["a native value changes while a store reads it", "direct", "readOnly"],
     ["a native value changes while a store reads it", "proxy", "delete"],
+    ["a setter appears while a store through a Proxy reads a native value", "store", "define"],
+    ["a setter appears while a store through a Proxy reads a native value", "store", "delete"],
+    ["a setter appears while a store through a Proxy reads a native value", "assign", "define"],
+    ["a setter appears while a store through a Proxy reads a native value", "assign", "delete"],
     ["a later property changes while the getter of a native value runs", "seal", "delete"],
     ["a context leaves out no key of an overlay", "freeze", "delete"],
     ["a context leaves out no key of an overlay", "seal", "delete"],
@@ -154,6 +158,9 @@ describe("a store to a field of a compiled object", () => {
     "a Proxy": ["delete", "readOnly", "accessor", "setter", "uncover", "trap"],
     "a Proxy of a closed object": ["setter"],
     "a receiver": ["delete", "readOnly", "accessor"],
+    "a Proxy of a prototype": ["delete", "readOnly", "accessor", "setter", "uncover"],
+    "a receiver that is a prototype": ["delete", "readOnly", "accessor"],
+    "a receiver that is a typed array": ["readOnly", "accessor"],
     "two Proxies": ["setter"],
     "the target": ["readOnly"],
     "the target of a Proxy": ["readOnly", "setter"],
@@ -191,5 +198,35 @@ describe("a store to a compiled class as the receiver", () => {
       expect(await run([...command(), key, change])).toEqual(done);
     },
     120_000,
+  );
+});
+
+describe("a store that passes a compiled prototype while another thread assigns through super", () => {
+  const command = compiled("store-super-fixture.js");
+
+  for (const kind of ["an object", "a function"]) {
+    test.each([
+      ["a Proxy", "setter"],
+      ["the target", "mtime"],
+    ])(
+      `${kind}, through %s: %s`,
+      async (way, key) => {
+        expect(await run([...command(), kind, way, key])).toEqual(done);
+      },
+      120_000,
+    );
+  }
+});
+
+describe("a trap that lies to a store has the same effect compiled", () => {
+  const commands = [interpreted("store-lying-trap-fixture.ts"), compiled("store-lying-trap-fixture.ts")];
+
+  test.each(["a read-only field", "an accessor", "a static accessor", "a missing static", "a hidden static"])(
+    "%s",
+    async kind => {
+      const [expected, actual] = await Promise.all(commands.map(command => run([...command(), kind])));
+      expect(expected).toEqual({ ...done, stdout: expect.stringMatching(/^true {"value":1.5,/) });
+      expect(actual).toEqual(expected);
+    },
   );
 });

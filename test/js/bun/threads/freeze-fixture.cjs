@@ -127,6 +127,20 @@ const cases = {
     action in stores ? storeToConsole(stores[action]) : changeConsole("_stdout"),
   "a later property changes while the getter of a native value runs": () => changeConsole("_stderr"),
 
+  "a setter appears while a store through a Proxy reads a native value"() {
+    const proxy = new Proxy(console, {});
+    const calls = [];
+    function set(value) {
+      calls.push([this === proxy, value]);
+    }
+    if (change === "delete") Object.setPrototypeOf(console, Object.create(null, { _stdout: { set } }));
+    const meanwhile = makeChange ?? ((object, key) => Reflect.defineProperty(object, key, { set }));
+    inGetterOfStdout(() => started(() => meanwhile(console, "_stdout")).join());
+    if (action === "assign") Object.assign(proxy, { _stdout: "other" });
+    else same(Reflect.set(proxy, "_stdout", "other"), true);
+    same([calls, Object.hasOwn(console, "_stdout")], [[[true, "other"]], change !== "delete"]);
+  },
+
   // A mocked module describes the receiver's property before it stores to it.
   async "a native value changes while a store reads it"() {
     const namespace = await namespaceOf({});

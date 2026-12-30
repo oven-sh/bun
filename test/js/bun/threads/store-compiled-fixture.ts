@@ -10,8 +10,8 @@ class Task {
   cost: number = 2;
 }
 
-// Hidden from the compiler.
-const key = JSON.parse('"owner"');
+// Hidden from the compiler. To add `length` to a typed array stops the other threads too.
+const key = JSON.parse(way.includes("typed array") ? '"length"' : '"owner"');
 const value = JSON.parse("1.5");
 
 // The store's result and the field's state, if the store is first and if it is second.
@@ -24,17 +24,22 @@ const outcomes = {
   trap: ["true writable 1.5", "true writable 1.5, trapped"],
 }[change]!;
 
+const definition: PropertyDescriptor = change === "readOnly" ? { value: 7, writable: false } : { get: () => 7 };
+definition.configurable = true;
+
 let called = "";
 if (change === "uncover")
   Object.defineProperty(Task.prototype, key, { set: () => void (called = ", set on a prototype") });
 
 function race(spins: number) {
-  const task = new Task();
+  const task = way.includes("typed array") ? new Uint8Array(1) : new Task();
+  // With an heir, every round has the stop.
+  if (way.includes("prototype") && !(key in Object.create(task))) throw new Error("no heir");
   called = "";
   if (way.includes("closed")) Object.preventExtensions(task);
   const handler = change === "trap" ? Object.create(null) : {};
   const proxy = way === "two Proxies" ? new Proxy(new Proxy(task, {}), Object.create(null)) : new Proxy(task, handler);
-  const target = way === "a receiver" ? {} : way.startsWith("the target") ? task : proxy;
+  const target = way.startsWith("a receiver") ? {} : way.startsWith("the target") ? task : proxy;
   const receiver = way.includes("Prox") ? proxy : task;
   let shown: unknown = 7;
   function set(this: unknown) {
@@ -58,7 +63,7 @@ function race(spins: number) {
       Atomics.store(step, 0, 4);
     } else if (change === "delete" || change === "uncover") Reflect.deleteProperty(task, key);
     else if (change === "setter") Reflect.defineProperty(task, key, { get: () => shown, set });
-    else Reflect.defineProperty(task, key, change === "readOnly" ? { value: 7, writable: false } : { get: () => 7 });
+    else Reflect.defineProperty(task, key, definition);
   });
   while (!Atomics.load(step, 0));
   Atomics.store(step, 0, 2);

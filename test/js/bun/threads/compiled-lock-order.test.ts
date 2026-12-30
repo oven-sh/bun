@@ -59,6 +59,16 @@ test.concurrent.each([
   ["classes are defined and instances get prototypes", classes, "111111\n223333\n"],
   ["lazy classes are initialized", lazyClasses, "true,true,true,object,true\n"],
   ["lazy exports are made", lazyExports, "object,object,object\n"],
+  [
+    "__esModule is stored through a Proxy of a namespace",
+    `import * as namespace from "./main.mjs";
+    export const a = 1;
+    const proxy = new Proxy(namespace, {});
+    console.log(new Thread(() => proxy.a).join());
+    proxy.__esModule = true;
+    console.log(Reflect.set(proxy, "__esModule", true), Reflect.set(namespace, "__esModule", true));`,
+    "1\ntrue true\n",
+  ],
 ])(
   "%s in the order of the locks",
   async (_, program, stdout) => {

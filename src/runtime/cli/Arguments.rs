@@ -2036,6 +2036,29 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         .filter(|_| !ctx.bundler_options.jsx_preserve);
     opts.jsx_side_effects = args.flag(b"--jsx-side-effects");
 
+    for (flag, option, value) in [
+        (
+            "--jsx-factory",
+            options::jsx::MemberListOption::Factory,
+            jsx_factory,
+        ),
+        (
+            "--jsx-fragment",
+            options::jsx::MemberListOption::Fragment,
+            jsx_fragment,
+        ),
+    ] {
+        if let Some(value) = value
+            && let Err(error) = option.check(value)
+        {
+            Output::err_generic(
+                "Invalid value for {}: {}. {}",
+                (flag, bun_core::fmt::quote(value), error),
+            );
+            Global::exit(1);
+        }
+    }
+
     if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // "run.silent" in bunfig.toml
         if args.flag(b"--silent") {

@@ -9,6 +9,7 @@
 //! crate's `schema` module — so the type sits cleanly at this tier.
 
 use crate::schema::api;
+use bun_core::identifier::is_identifier;
 use bun_core::strings;
 use std::borrow::Cow;
 
@@ -305,6 +306,69 @@ impl Pragma {
             self.set_import_source();
             self.classic_import_source = self.package_name.clone();
         }
+    }
+}
+
+/// The member list that a `Bun.build` option, a CLI flag or a bunfig.toml key sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberListOption {
+    Factory,
+    Fragment,
+}
+
+/// Why `MemberListOption::check` refused a text. The message says what the option takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MemberListError {
+    #[error(
+        "Must be an identifier or a dotted chain of identifiers, for example \"h\" or \"React.createElement\""
+    )]
+    NotMemberExpression,
+    #[error(
+        "Must be an identifier, a dotted chain of identifiers or a constant, for example \"Fragment\", \"React.Fragment\" or \"'['\""
+    )]
+    NotMemberExpressionOrConstant,
+}
+
+impl MemberListOption {
+    /// Empty text means unset.
+    pub fn check(self, text: &[u8]) -> Result<(), MemberListError> {
+        if text.is_empty() || is_member_expression(text) {
+            return Ok(());
+        }
+        match self {
+            MemberListOption::Factory => Err(MemberListError::NotMemberExpression),
+            MemberListOption::Fragment if is_verbatim_constant(text) => Ok(()),
+            MemberListOption::Fragment => Err(MemberListError::NotMemberExpressionOrConstant),
+        }
+    }
+}
+
+fn is_member_expression(text: &[u8]) -> bool {
+    use bun_ast::lexer_tables::{T, keyword};
+
+    let mut members = strings::tokenize(text, b".").peekable();
+    let Some(first) = members.next() else {
+        return false;
+    };
+    // `first` is looked up as a variable. The exceptions are esbuild's (`ParseDefineExprOrJSON`).
+    let first_is_reserved = match keyword(first) {
+        None | Some(T::TNull | T::TThis) => false,
+        Some(T::TImport) => members.peek() != Some(&b"meta".as_slice()),
+        Some(_) => true,
+    };
+    !first_is_reserved && is_identifier(first) && members.all(is_identifier)
+}
+
+/// A JSON scalar (esbuild takes one for the fragment) that can be split on `.` and printed verbatim: no `.`, no `\` escape.
+fn is_verbatim_constant(text: &[u8]) -> bool {
+    match text {
+        b"true" | b"false" | [b'0'] => true,
+        [b'1'..=b'9', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        [quote @ (b'"' | b'\''), body @ .., end] => {
+            quote == end
+                && strings::index_of_any(body, &[*quote, b'\\', b'\r', b'\n', b'.']).is_none()
+        }
+        _ => false,
     }
 }
 

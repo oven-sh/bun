@@ -604,6 +604,7 @@ impl StatWatcher {
         let current_jsvalue =
             stat_to_js_stats(global_this, &self.get_last_stat(), self.stats_kind)?;
         js::prev_stat_set_cached(js_this, global_this, current_jsvalue);
+        bun_core::js_threads::FILE_CHANGES.did_receive();
 
         // Propagate to the dispatcher: `report_error_or_terminate` reports a
         // regular throw as uncaught and stops the tick loop on termination.

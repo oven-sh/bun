@@ -765,7 +765,7 @@ impl Listener {
 
         let allow_half_open = socket_config.allow_half_open;
         let pause_on_connect = socket_config.pause_on_connect;
-        let fd_is_write_only = socket_config.fd_is_write_only;
+        let fd_pipe = socket_config.fd_pipe;
         let mut ssl_taken = socket_config.ssl.take();
 
         let promise = jsc::JSPromise::create(cx.global());
@@ -789,7 +789,7 @@ impl Listener {
                 default_data,
                 allow_half_open,
                 pause_on_connect,
-                fd_is_write_only,
+                fd_pipe,
                 port,
                 promise_value,
             )
@@ -808,7 +808,7 @@ impl Listener {
                 default_data,
                 allow_half_open,
                 pause_on_connect,
-                fd_is_write_only,
+                fd_pipe,
                 port,
                 promise_value,
             )
@@ -881,7 +881,7 @@ fn connect_finish<const IS_SSL: bool>(
     default_data: JSValue,
     allow_half_open: bool,
     pause_on_connect: bool,
-    fd_is_write_only: bool,
+    fd_pipe: Option<super::fd_pipe::Mode>,
     port: Option<u16>,
     promise_value: JSValue,
 ) -> JsResult<JSValue> {
@@ -925,7 +925,14 @@ fn connect_finish<const IS_SSL: bool>(
     socket_ref.update_flags(|f| {
         f.set(SocketFlags::ENDS_ON_PEER_FIN, !allow_half_open);
         f.set(SocketFlags::PAUSE_ON_CONNECT, pause_on_connect);
-        f.set(SocketFlags::WRITE_ONLY_FD, fd_is_write_only);
+        f.set(
+            SocketFlags::WRITE_ONLY_FD,
+            fd_pipe == Some(super::fd_pipe::Mode::WriteOnly),
+        );
+        f.set(
+            SocketFlags::READ_PIPE_FD,
+            fd_pipe == Some(super::fd_pipe::Mode::Reads),
+        );
     });
     // Held for the connect attempt regardless of `ref_pollref_on_connect`; `on_open` applies that.
     socket_ref.poll_ref.ref_(bun_io::js_vm_ctx());

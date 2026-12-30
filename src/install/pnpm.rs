@@ -321,15 +321,6 @@ pub enum MigratePnpmLockfileError {
 
 bun_core::oom_from_alloc!(MigratePnpmLockfileError);
 
-impl From<crate::Error> for MigratePnpmLockfileError {
-    fn from(e: crate::Error) -> Self {
-        match e {
-            crate::Error::Alloc(bun_alloc::AllocError) => Self::OutOfMemory,
-            _ => Self::InvalidPnpmLockfile,
-        }
-    }
-}
-
 impl From<crate::lockfile_real::tree::SubtreeError> for MigratePnpmLockfileError {
     fn from(e: crate::lockfile_real::tree::SubtreeError) -> Self {
         use crate::lockfile_real::tree::SubtreeError as E;
@@ -352,7 +343,6 @@ impl From<crate::lockfile_real::catalog_map::FromPnpmLockfileError> for MigrateP
     fn from(e: crate::lockfile_real::catalog_map::FromPnpmLockfileError) -> Self {
         use crate::lockfile_real::catalog_map::FromPnpmLockfileError as E;
         match e {
-            E::OutOfMemory => Self::OutOfMemory,
             E::InvalidPnpmLockfile => Self::InvalidPnpmLockfile,
         }
     }

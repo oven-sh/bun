@@ -63,23 +63,15 @@ use enum_map::{Enum, EnumMap};
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum HostedGitInfoError {
-    #[error("OutOfMemory")]
-    OutOfMemory,
     #[error("InvalidURL")]
     InvalidURL,
 }
-
-bun_core::oom_from_alloc!(HostedGitInfoError);
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum ParseUrlError {
     #[error("InvalidGitUrl")]
     InvalidGitUrl,
-    #[error("OutOfMemory")]
-    OutOfMemory,
 }
-
-bun_core::oom_from_alloc!(ParseUrlError);
 
 // ──────────────────────────────────────────────────────────────────────────
 // Representation

@@ -53,8 +53,6 @@ pub enum MachoError {
     OverlappingSegments,
     #[error("MissingRequiredSegment")]
     MissingRequiredSegment,
-    #[error("OutOfMemory")]
-    OutOfMemory,
     /// A shifted `__LINKEDIT` load command offset no longer fits the u32 Mach-O stores.
     #[error("executable would exceed 4 GiB (Mach-O load commands store 32-bit file offsets)")]
     ExecutableTooLarge,
@@ -63,7 +61,6 @@ pub enum MachoError {
     #[error(transparent)]
     Image(#[from] ImageError),
 }
-bun_core::oom_from_alloc!(MachoError);
 
 pub struct MachoFile {
     pub(crate) header: macho::mach_header_64,

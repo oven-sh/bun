@@ -154,8 +154,6 @@ impl StringifyError {
     }
 }
 
-bun_core::oom_from_alloc!(StringifyError);
-
 impl<'a> Stringifier<'a> {
     fn init(
         global: &JSGlobalObject,
@@ -1121,8 +1119,6 @@ impl From<JsError> for ToJsError {
         }
     }
 }
-
-bun_core::oom_from_alloc!(ToJsError);
 
 impl From<bun_ast::ToJSError> for ToJsError {
     fn from(e: bun_ast::ToJSError) -> Self {

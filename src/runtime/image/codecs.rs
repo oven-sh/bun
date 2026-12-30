@@ -242,8 +242,6 @@ pub enum Error {
     OutOfMemory,
 }
 
-bun_core::oom_from_alloc!(Error);
-
 /// Sharp's default: 0x3FFF * 0x3FFF ≈ 268 MP. A single RGBA8 frame at this
 /// cap is ~1 GiB, which is already past where you'd want to be.
 pub(crate) const DEFAULT_MAX_PIXELS: u64 = 0x3FFF * 0x3FFF;

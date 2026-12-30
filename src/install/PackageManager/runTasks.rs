@@ -321,9 +321,7 @@ pub(crate) fn run_tasks(
             let Some(entry_id) = installer.pending_lifecycle_scripts.pop_front() else {
                 break;
             };
-            let optional = (installer.store.dep_id(entry_id)).is_some_and(|dep_id| {
-                !manager.is_package_required(dep_id, installer.store.pkg_id(entry_id))
-            });
+            let optional = !installer.is_required(entry_id);
             let list_val = (installer.tasks[entry_id.index()].scripts.as_deref())
                 .expect("a queued entry has a scripts list")
                 .clone();

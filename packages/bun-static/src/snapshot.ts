@@ -1910,6 +1910,11 @@ export class Snapshot {
       this.refuse("a key made during the build that is like those of the compiler");
     return this.#withoutHash(x);
   }
+  /** The program may have replaced the global of that name. */
+  #lacksPrototype(o: object, name: string) {
+    while ((o = Object.getPrototypeOf(o))) if (`${this.paths.get(o)}` === `${name},value,prototype`) return false;
+    return true;
+  }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);
     if (out) return out;
@@ -1939,6 +1944,8 @@ export class Snapshot {
       this.refuse("an iterator made during the build");
     const buffer = ArrayBuffer.isView(o) ? o.buffer : o;
     if (types.isArrayBuffer(buffer) && buffer.detached) this.refuse("a buffer that the build has detached");
+    const kind = types.isMap(o) ? "Map" : types.isSet(o) ? "Set" : !this.open && types.isRegExp(o) && "RegExp";
+    if (kind && this.#lacksPrototype(o, kind)) this.refuse(`a ${kind} that does not inherit from ${kind}.prototype`);
     const fields = {};
     for (const read of this.#privateFields) read(Object(o), fields);
     const hidden = [

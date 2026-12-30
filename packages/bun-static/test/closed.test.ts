@@ -366,3 +366,28 @@ test.concurrent.skipIf(!hasTier)("the code for a long list of calls that may thr
   }
   expect(sizes[1] / sizes[0]).toBeLessThan(2);
 });
+
+describe.concurrent.skipIf(!hasTier).each([
+  ["Map", "[[1, 2]]", "o.set(3, n).get(3), o.size, [...o], o.delete(1), o.has(1)"],
+  ["Set", "[1]", "o.add(n).has(n), o.size, [...o], o.delete(1), o.has(1)"],
+  ["Date", "5", "o.getTime(), o.toISOString()"],
+  ["RegExp", '"a+"', 'o.test("b"), o.exec("baa"), o.source'],
+])("a subclass of %s", (base, argument, uses) => {
+  const subclass = `class Safe extends ${base} { constructor(x) { super(x); } }`;
+  const detach = `for (const key of Reflect.ownKeys(${base}.prototype))
+      if (key !== "constructor")
+        Object.defineProperty(Safe.prototype, key, Object.getOwnPropertyDescriptor(${base}.prototype, key));
+    Object.setPrototypeOf(Safe.prototype, null);`;
+  const [make, use] = [`const o = new Safe(${argument});`, `show(${uses}, o instanceof ${base});`];
+
+  test("may have copies of the methods in place of their prototype", async () => {
+    await agrees(make + use, "", subclass + detach);
+  });
+  test("may have such an instance from the build", async () => {
+    await agrees(use, "", subclass + detach + make);
+  });
+  if (base !== "RegExp")
+    test("stays closed with that prototype", async () => {
+      expect((await agrees(`${use} { ${make + use} }`, "", subclass + make)).isClosed).toBe(true);
+    });
+});

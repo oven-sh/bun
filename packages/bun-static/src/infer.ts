@@ -1926,6 +1926,8 @@ export class Inference {
       i.arms.push(arm);
       if (i.x.super && code && hasDirective(code.fn, "use factory") && f.only !== this.snapshot.realm.Object)
         return this.fail(`extending ${name}`, arm);
+      if (i.x.super && this.#missesInstance(f.only, self))
+        return this.fail(`a subclass that does not inherit from ${f.only.name}.prototype`, arm);
       if (
         code &&
         this.snapshot.paths.has(f.only) &&
@@ -1965,6 +1967,13 @@ export class Inference {
       }
     }
     return i.x.super && result.cls.length ? this.fail("a base constructor that returns an object") : result;
+  }
+  /** In a closed program, these built-ins know their instances by the prototype. */
+  #missesInstance(base: any, self: Type) {
+    const { open, paths } = this.snapshot;
+    return (
+      !open && /^(Map|Set|Date)$/.test(`${paths.get(base)}`) && self.cls.some(c => !this.inherits(c, base.prototype))
+    );
   }
   /** Transpiled classes take `Error.call(this) || this` and give it their prototype. A closed program can only do that to `this`. */
   #restoresPrototype({ node }: Instr) {

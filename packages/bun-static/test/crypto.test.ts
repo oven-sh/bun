@@ -73,6 +73,7 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
   test("reads the members of a JWK as they are", () => compare("webkeys.js", [], [environments[0]]));
   test("wraps and unwraps a JWK whatever objects inherit", () => compare("wrapped.js", [], [environments[0]]));
   test("the same with unusual members", () => compare("wrapped.js", [], [{}], ["unusual"]));
+  test("verifies a password while another thread writes its hash", () => compare("shared-hash.js", [], [{}]));
   // With ASAN, there are too many addresses to search.
   test.skipIf(isASAN)("wipes its copies of a key", async () => {
     using directory = tempDir("bun-static-crypto", {});

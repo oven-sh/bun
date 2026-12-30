@@ -59,6 +59,8 @@ function planVerify(password, hashed, algorithm) {
 }
 function verifySync(...args) {
   const plan = planVerify(...args);
+  // The hash is checked first, and then parsed.
+  if (plan && $isObject(plan[2])) plan[2] = $steadyBytes(plan[2]);
   return plan && checked($sys.passwordVerify(...plan), "verification");
 }
 function verify(...args) {

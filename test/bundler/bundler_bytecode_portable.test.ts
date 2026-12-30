@@ -620,7 +620,7 @@ describe("bytecode cache portability", () => {
         import vm from "node:vm";
         for (let i = 0; i < 1000; i++) Symbol("s" + i); // symbol hash counter
         const wide = s => (s + "\u1234").slice(0, -1).split("\u1234").join("");
-        globalThis.o = { [wide("classify")]: 1, [wide("literals")]: 2, [wide("ab")]: 3 }; // 16-bit atoms for corpus names
+        globalThis.o = { [wide("classify")]: 1, [wide("literals")]: 2, [wide("ab")]: 3 }; // corpus names, first met as 16-bit strings
         const [entry, outdir, source] = process.argv.slice(2);
         const script = new vm.Script(readFileSync(source, "utf8"), { filename: "features.js" });
         script.runInNewContext({ console: { log() {} } }); // the corpus itself, parsed and run in this VM first

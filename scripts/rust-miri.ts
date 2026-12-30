@@ -73,7 +73,7 @@ const MIRI_CRATES = [
 const MIRI_UNIT_TESTS: Record<string, string[]> = {
   bun_alloc: ["baby_vec"],
   bun_aot: ["ir::parallel"],
-  bun_core: ["c_str_list", "scoped::tests", "util::tests"],
+  bun_core: ["c_str_list", "scoped::tests", "text_for_json_parse", "util::tests"],
   bun_io: ["fd_wait", "max_buf"],
 };
 

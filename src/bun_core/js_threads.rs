@@ -3,7 +3,7 @@
 
 use core::cell::Cell;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 /// Relaxed: set from the command line, before any thread that reads it is started.
@@ -37,6 +37,30 @@ pub fn is_refused() -> bool {
 #[inline(always)]
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Odd if input has come since a scheduler last asked, so that most input only loads it. Relaxed: it is a hint.
+/// `loop.c` of uSockets has its own [`did_receive_input`], to save a call for each read.
+#[unsafe(export_name = "Bun__JSThreads__stateOfInput")]
+static VERSION_OF_INPUT: AtomicU32 = AtomicU32::new(0);
+
+/// From a socket, pipe or terminal, so somebody outside may be about to wait for a Thread.
+#[inline]
+pub fn did_receive_input() {
+    if VERSION_OF_INPUT.load(Ordering::Relaxed) & 1 == 0 {
+        VERSION_OF_INPUT.fetch_or(1, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(export_name = "Bun__JSThreads__versionOfInput")]
+pub extern "C" fn version_of_input() -> u32 {
+    let old = VERSION_OF_INPUT.load(Ordering::Relaxed);
+    let even = old.wrapping_add(old & 1);
+    if even != old {
+        // It only fails if another caller has done the same.
+        let _ = VERSION_OF_INPUT.compare_exchange(old, even, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    even
 }
 
 /// What [`enabled`] will be for a program that runs from source.

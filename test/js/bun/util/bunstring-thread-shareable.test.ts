@@ -26,6 +26,8 @@ test("a string that is shared in place stays thread-shareable when a property ke
   for (let i = 0; i < 8; i++) {
     expect(BunString_makeThreadShareableThenAtomize()).toEqual({
       sharedInPlace: true,
+      // Sharing takes the same time for a string of any length.
+      wasHashed: false,
       wasAtom: false,
       wasThreadShareable: true,
       atomizedInPlace: true,

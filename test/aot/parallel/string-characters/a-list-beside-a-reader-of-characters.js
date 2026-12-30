@@ -1,4 +1,5 @@
 // A loop indexes a value that it may also hand to a reader of characters. It keeps its versions for lists and bytes.
+// Flags: --compile-exec-argv=--useJSThreads
 // STATISTIC: ArrayOrUint8ArrayLoopsVersioned >= 1
 function skipBlanks(text, i) {
   while (i < text.length && text.charCodeAt(i) === 32) i++;

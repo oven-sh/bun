@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-scanned-token-does-not-keep-its-text-alive.test.ts": {
+    "default": 4700,
+    "asan": 18800
+  },
   "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
     "default": 1500,
     "asan": 6000

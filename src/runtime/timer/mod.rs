@@ -280,6 +280,13 @@ pub(crate) struct All {
     ids: TimerIds,
     pub(crate) date_header_timer: DateHeaderTimer,
     pub(crate) wtf_timers: Guarded<TimerHeap>,
+    is_firing: Cell<bool>,
+}
+
+/// A hint for the scheduler of Threads.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__isInTimer() -> bool {
+    crate::jsc_hooks::timer_all().is_firing.get()
 }
 
 /// Those of [`All`] while another Thread has the VM.
@@ -292,6 +299,7 @@ pub(crate) struct TimersOfThread {
     zero_delay_is_due_when_idle: Cell<bool>,
     enabled_intervals: Cell<Vec<EnabledInterval>>,
     embedded: [Cell<EmbeddedTimer>; 2],
+    is_firing: Cell<bool>,
 }
 
 /// The state of a timer whose node is a field of [`All`], while another Thread uses that node.
@@ -345,6 +353,7 @@ impl All {
         self.active_timer_count.swap(&other.active_timer_count);
         self.immediate_ref_count.swap(&other.immediate_ref_count);
         self.delayed_at_ms.swap(&other.delayed_at_ms);
+        self.is_firing.swap(&other.is_firing);
         (self.zero_delay_is_due_when_idle).swap(&other.zero_delay_is_due_when_idle);
     }
 
@@ -377,6 +386,7 @@ impl All {
             ids: TimerIds::new(),
             date_header_timer: DateHeaderTimer::default(),
             wtf_timers: Guarded::init(TimerHeap::default()),
+            is_firing: Cell::new(false),
         }
     }
 
@@ -640,8 +650,10 @@ impl All {
             is_past_delay: false,
         };
         while let Some(t) = self.next(&mut drain) {
+            self.is_firing.set(true);
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
+            self.is_firing.set(false);
             if fold_timer(vm, fired).is_err() {
                 break;
             }

@@ -630,6 +630,26 @@ test.concurrent("what alert, confirm and prompt print, and when prompt converts 
   });
 });
 
+// With threads, questions take turns.
+test.skipIf(bunEnv.BUN_JSC_useJSThreads === "1").concurrent.each(["alert", "confirm"])(
+  "prompt returns a line that it has already read while a Worker waits in %s",
+  async name => {
+    const script = `prompt();
+      new Worker("data:text/javascript,${name}('waiting')");
+      process.once("message", () => process.send(prompt()));`;
+    const answer = Promise.withResolvers();
+    await using proc = spawn({ cmd: [bunExe(), "-e", script], stdin: "pipe", env: bunEnv, ipc: answer.resolve });
+    proc.stdin.write("a\nb\n");
+    await proc.stdin.flush();
+    let stdout = "";
+    for await (const chunk of proc.stdout.values({ preventCancel: true })) {
+      if ((stdout += Buffer.from(chunk)).includes("waiting [")) break;
+    }
+    proc.send("ask");
+    expect(await Promise.race([answer.promise, proc.exited])).toBe("b");
+  },
+);
+
 // The child's end of an extra pipe is overlapped. `ReadFile` waits for the signal of such a handle, which the end of any request on it sets.
 test.skipIf(!isWindows)("prompt waits on an overlapped stdin that another process writes to", async () => {
   const sharesItsPipe = `

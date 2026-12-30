@@ -224,13 +224,13 @@ impl Stopped {
     }
 }
 
-/// Keeps the event loop of this thread's VM alive while it is active.
+/// Keeps the event loop of this thread's VM alive while it is active. It holds that loop's [`SeatId`], or 0.
 #[derive(Default)]
-pub struct EventLoopKeepAlive(Cell<Option<SeatId>>, PhantomData<*const ()>);
+pub struct EventLoopKeepAlive(Cell<u32>, PhantomData<*const ()>);
 
 impl EventLoopKeepAlive {
     pub fn is_active(&self) -> bool {
-        self.0.get().is_some()
+        self.0.get() != 0
     }
 
     pub fn set_active(&self, is_active: bool) {
@@ -238,9 +238,11 @@ impl EventLoopKeepAlive {
             return;
         }
         let event_loop = VirtualMachine::get().event_loop();
-        match self.0.replace(is_active.then(SeatId::current)) {
-            None => event_loop.ref_keep_alive(),
-            Some(seat) => seat.visit(move || event_loop.unref_keep_alive()),
+        if is_active {
+            self.0.set(SeatId::current().0);
+            event_loop.ref_keep_alive();
+        } else {
+            SeatId(self.0.take()).visit(move || event_loop.unref_keep_alive());
         }
     }
 

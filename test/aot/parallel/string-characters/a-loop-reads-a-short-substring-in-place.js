@@ -1,4 +1,5 @@
 // A loop that only reads code units does not resolve a substring of 17 to 48.
+// Flags: --compile-exec-argv=--useJSThreads
 // COUNT: operation:operationAOTFlatten <= 600
 function hashOf(text) {
   let hash = text.length;

@@ -126,6 +126,7 @@ describe.each([
       "oneThreadWinsEachKey",
       "orderFollowsWhatThreadsHaveSeen",
       "sizeIsOfOneMoment",
+      "copiesAreSmall",
       "iterationsGoOn",
       "everyOtherUseSeesTheEntries",
       "stripedInsideOfCallback",

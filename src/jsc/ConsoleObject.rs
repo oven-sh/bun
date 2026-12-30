@@ -680,8 +680,7 @@ fn print_message(
     if print_length > 0 {
         format2(level, global, &vals[..print_length], writer, print_options)?;
     } else if message_type == MessageType::Log {
-        drop(message);
-        let mut message = console.begin_message(Destination::Stdout);
+        let mut message = console.begin_message_beside_workers(Destination::Stdout);
         let w = message.writer();
         let _ = w.write_all(b"\n");
         let _ = w.flush();

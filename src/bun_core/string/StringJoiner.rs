@@ -16,8 +16,7 @@ pub struct StringJoiner<'a> {
     /// `Box<Node>` allocations and N pointer-chasing dereferences on drain.
     nodes: Vec<Node<'a>>,
 
-    /// Avoid an extra pass over the list when joining
-    pub watcher: Watcher<'a>,
+    needs_newline: bool,
 }
 
 enum Node<'a> {
@@ -37,13 +36,6 @@ impl Node<'_> {
             Node::Owned(boxed) => boxed,
         }
     }
-}
-
-#[derive(Default)]
-pub struct Watcher<'a> {
-    pub input: &'a [u8],
-    pub estimated_count: u32,
-    pub needs_newline: bool,
 }
 
 impl<'a> StringJoiner<'a> {
@@ -87,10 +79,7 @@ impl<'a> StringJoiner<'a> {
         debug_assert!(!data_slice.is_empty());
         self.len += data_slice.len();
 
-        self.watcher.estimated_count += (self.watcher.input.len() > 0
-            && strings::index_of(data_slice, self.watcher.input).is_some())
-            as u32;
-        self.watcher.needs_newline = data_slice[data_slice.len() - 1] != b'\n';
+        self.needs_newline = data_slice[data_slice.len() - 1] != b'\n';
 
         self.nodes.push(node);
     }
@@ -152,8 +141,8 @@ impl<'a> StringJoiner<'a> {
     }
 
     pub fn ensure_newline_at_end(&mut self) {
-        if self.watcher.needs_newline {
-            self.watcher.needs_newline = false;
+        if self.needs_newline {
+            self.needs_newline = false;
             self.push_static(b"\n");
         }
     }
@@ -226,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_newline_at_end_tracks_watcher() {
+    fn ensure_newline_at_end_tracks_last_push() {
         let mut j = StringJoiner::default();
         j.push(b"no newline");
         j.ensure_newline_at_end();
@@ -237,20 +226,5 @@ mod tests {
         j.push(b"has newline\n");
         j.ensure_newline_at_end();
         assert_eq!(&*j.done(), b"has newline\n");
-    }
-
-    #[test]
-    fn watcher_estimates_unique_key_occurrences() {
-        let mut j = StringJoiner {
-            watcher: Watcher {
-                input: b"KEY",
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        j.push(b"prefix KEY suffix");
-        j.push(b"no match");
-        j.push_cloned(b"another KEY");
-        assert_eq!(j.watcher.estimated_count, 2);
     }
 }

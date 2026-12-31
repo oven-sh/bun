@@ -1,9 +1,34 @@
-use core::sync::atomic::{AtomicU32, Ordering};
-use std::cell::Cell;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::ImportItemStatus;
 use crate::base::Ref;
 use crate::g as G;
+
+/// Relaxed: threads that share a table only shorten chains, so an old value still leads to the same root.
+pub struct Link(AtomicU64);
+
+impl Link {
+    #[inline]
+    pub fn new(ref_: Ref) -> Self {
+        Self(AtomicU64::new(ref_.to_raw_bits()))
+    }
+
+    #[inline]
+    pub fn get(&self) -> Ref {
+        crate::Ref(self.0.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set(&self, ref_: Ref) {
+        self.0.store(ref_.to_raw_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Clone for Link {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
 
 pub struct Symbol<'a> {
     /// This is the name that came from the parser. Printed names may be renamed
@@ -23,20 +48,14 @@ pub struct Symbol<'a> {
     /// symbols from other files that end up at this symbol must be able to tell
     /// if it has a namespace alias.
     ///
-    /// Boxed: this is `None` for the overwhelming majority of symbols, so we
-    /// pay 8 bytes inline instead of ~32. `AstBox` so the header lives in the
-    /// same spill heap as the rest of the per-file AST and is reclaimed on
-    /// reset (`Symbol` is held in `ArenaVec<'a, Symbol>`; `Drop` is not
-    /// guaranteed to run).
-    pub namespace_alias: Option<bun_alloc::AstBox<G::NamespaceAlias>>,
+    /// In the arena: this is `None` for the overwhelming majority of symbols, so we
+    /// pay 8 bytes inline instead of ~32.
+    pub namespace_alias: Option<&'a G::NamespaceAlias>,
 
     /// Used by the parser for single pass parsing.
     ///
-    /// `Cell` because union-find (`merge`/`follow`) mutates this through
-    /// `&Symbol` while other shared refs to the same table are live. `Ref` is
-    /// `Copy`, so `Cell<Ref>` is zero-cost and lets those algorithms run
-    /// without raw-pointer writes.
-    pub link: Cell<Ref>,
+    /// Atomic because `follow` writes it through `&Symbol`, which the linker's threads share.
+    pub link: Link,
 
     /// An estimate of the number of uses of this symbol. This is used to detect
     /// whether a symbol is used or not. For example, TypeScript imports that are
@@ -51,14 +70,14 @@ pub struct Symbol<'a> {
     ///
     /// `AtomicU32` (not plain `u32`) because [`Map::assign_chunk_index`] is
     /// invoked from worker threads in
-    /// `compute_cross_chunk_dependencies::walk()` while other threads hold a
+    /// `compute_cross_chunk_dependencies::walk_files()` while other threads hold a
     /// shared `&LinkerGraph` (and thus `&Symbol`). The linker invariant is
     /// that all declarations of a given top-level symbol are placed in a
-    /// single chunk, so cross-thread writes target disjoint slots — but the
+    /// single file, so cross-thread writes target disjoint slots — but the
     /// invariant is data-dependent, not type-checked, and a plain `u32` write
     /// through a slot reachable from `&` is UB regardless. Relaxed ordering
     /// is sufficient: the worker-pool join supplies the happens-before edge
-    /// to the post-pass reader (`compute_cross_chunk_dependencies_with_chunk_metas`).
+    /// to the passes that read it.
     pub chunk_index: AtomicU32,
 
     /// This is used for minification. Symbols that are declared in sibling scopes
@@ -192,7 +211,7 @@ symbol_flag_accessors! {
     starts_dotted_type, set_starts_dotted_type => STARTS_DOTTED_TYPE;
 }
 
-const _: () = assert!(core::mem::size_of::<Option<bun_alloc::AstBox<G::NamespaceAlias>>>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<&G::NamespaceAlias>>() == 8);
 const _: () = assert!(core::mem::size_of::<Symbol<'_>>() <= 48);
 
 const INVALID_CHUNK_INDEX: u32 = u32::MAX;
@@ -203,7 +222,7 @@ impl Default for Symbol<'_> {
         Self {
             original_name: b"",
             namespace_alias: None,
-            link: Cell::new(Ref::NONE),
+            link: Link::new(Ref::NONE),
             use_count_estimate: 0,
             chunk_index: AtomicU32::new(INVALID_CHUNK_INDEX),
             nested_scope_slot: INVALID_NESTED_SCOPE_SLOT,
@@ -486,7 +505,9 @@ pub fn follow_symbols(symbols: &[Symbol], ref_: Ref) -> Ref {
     }
     let mut current = ref_;
     while current != root {
-        current = symbols[current.inner_index() as usize].link.replace(root);
+        let link = &symbols[current.inner_index() as usize].link;
+        current = link.get();
+        link.set(root);
     }
     root
 }
@@ -532,12 +553,12 @@ impl<'a> Map<'a> {
     }
 
     // Takes `&self` (not `&mut self`) — the only caller
-    // (`computeCrossChunkDependencies::walk`) runs concurrently across worker
+    // (`computeCrossChunkDependencies::walk_files`) runs concurrently across worker
     // threads. `Symbol.chunk_index` is `AtomicU32`, so the per-slot write is a
     // sound interior mutation through `&Symbol`; no raw-pointer or `&mut Map`
     // escape is needed. Relaxed ordering: see the field doc — the worker-pool
     // join is the only required happens-before edge, and the linker invariant
-    // places all declarations of a given symbol in a single chunk (same
+    // places all declarations of a given symbol in a single file (same
     // worker), so cross-thread writes target disjoint slots. A
     // `debug_assert!` documents that invariant.
     pub fn assign_chunk_index(&self, decls_: &crate::DeclaredSymbolList, chunk_index: u32) {
@@ -554,7 +575,7 @@ impl<'a> Map<'a> {
                 // declarations are all assigned to one chunk, so any prior
                 // value is either INVALID or this same chunk (overwrite from a
                 // sibling `var` decl in the same chunk — see esbuild comment in
-                // `walk`). If this fires, two chunks raced on one symbol.
+                // `walk_files`). If this fires, two chunks raced on one symbol.
                 debug_assert!(
                     {
                         let prev = symbol.chunk_index.load(Ordering::Relaxed);
@@ -582,7 +603,7 @@ impl<'a> Map<'a> {
             return new;
         }
 
-        // Union-find with path compression. `link` is `Cell<Ref>`, so all link
+        // Union-find with path compression. `link` is atomic, so all link
         // reads/writes go through safe shared access (`get_const`). Backing
         // storage is never reallocated during merge, so re-looking-up after the
         // recursive call is cheap and the borrow ends before the `&mut self`
@@ -670,14 +691,21 @@ impl<'a> Map<'a> {
         self.symbols_for_source.get_mut(src)?.get_mut(idx)
     }
 
-    pub fn follow_all(&mut self) {
+    /// Whether `follow_all` has anything to do for the file. Unlike `follow`, this only reads.
+    pub fn has_link_to_link(&self, source_index: u32) -> bool {
+        self.symbols_for_source[source_index as usize]
+            .iter()
+            .any(|it| it.has_link() && self.get_const(it.link.get()).is_some_and(Symbol::has_link))
+    }
+
+    pub fn follow_all(&mut self, source_indices: impl Iterator<Item = u32>) {
         // The returned `Ctx` is RAII and ends the span on drop.
         let _trace = bun_perf::trace(bun_perf::PerfEvent::SymbolsFollowAll);
-        // `link` is `Cell<Ref>`, so we can iterate the table by shared ref and
+        // `link` is atomic, so we can iterate the table by shared ref and
         // mutate `link` in place; `follow()` only takes `&self` and only touches
         // `link`, so the nested shared borrows coexist.
-        for symbols in self.symbols_for_source.iter() {
-            for symbol in symbols.iter() {
+        for source_index in source_indices {
+            for symbol in &self.symbols_for_source[source_index as usize] {
                 if !symbol.has_link() {
                     continue;
                 }
@@ -751,7 +779,7 @@ impl<'a> Map<'a> {
         // Phase 2: path compression. Rewrite `link` on the entry node and every
         // intermediate node to point directly at `root`. The `!=` gate avoids
         // a redundant store when the chain was already length-1. `link` is
-        // `Cell<Ref>`, so writes go through `&Symbol` safely.
+        // atomic, so writes go through `&Symbol` safely.
         if !link.eql(root) {
             symbol.link.set(root);
             loop {

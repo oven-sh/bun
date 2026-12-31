@@ -15,11 +15,7 @@ use bun_ast::{self as js_ast, B, Binding, E, Expr, G, Part, Ref, S, Scope, Stmt,
 use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag};
 use bun_collections::VecExt;
 use bun_core::perf;
-use bun_core::{
-    MutableString,
-    string_joiner::{StringJoiner, Watcher},
-    strings,
-};
+use bun_core::{MutableString, string_joiner::StringJoiner, strings};
 use bun_js_printer::{self as js_printer, PrintResult};
 use bun_sort::SharedSort;
 use bun_sourcemap as SourceMap;
@@ -515,10 +511,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     output.module_info = module_info;
 
     let mut j = StringJoiner::default();
-    j.watcher = Watcher {
-        input: chunk.unique_key,
-        ..Default::default()
-    };
+
     // errdefer j.deinit() — deleted; StringJoiner has Drop
     let output_format = c.options.output_format;
 

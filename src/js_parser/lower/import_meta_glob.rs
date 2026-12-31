@@ -1251,7 +1251,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             self.is_import_item.insert(ref_);
             if self.options.features.hot_module_reloading {
                 self.symbols[ref_.inner_index() as usize].namespace_alias =
-                    Some(bun_alloc::ast_box(G::NamespaceAlias {
+                    Some(self.arena.alloc(G::NamespaceAlias {
                         namespace_ref,
                         alias: js_ast::StoreStr::new(name),
                         import_record_index,

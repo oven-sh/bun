@@ -592,8 +592,6 @@ fn take_symbols<'a>(ast: &mut bun_ast::Ast<'a>) -> Symbols<'a> {
 
 fn copy_symbol<'a>(symbol: &Symbol<'a>) -> Symbol<'a> {
     Symbol {
-        namespace_alias: (symbol.namespace_alias.as_deref())
-            .map(|alias| bun_alloc::ast_box(bun_ast::G::NamespaceAlias { ..*alias })),
         link: symbol.link.clone(),
         chunk_index: Symbol::default().chunk_index,
         ..*symbol

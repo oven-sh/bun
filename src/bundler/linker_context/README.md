@@ -36,7 +36,7 @@ The LinkerContext operates in several main phases:
 
 **What it does**:
 
-1. Computes source map data if needed
+1. Computes source map data if needed (with more than 32 files: only the line offsets of large files, and the rest after tree shaking, for live files and stylesheets only)
 2. **Phase 1**: `scanImportsAndExports()` - Analyzes all imports/exports across modules
 3. **Phase 2**: `treeShakingAndCodeSplitting()` - Eliminates dead code and determines chunk boundaries
 4. **Phase 3**: `computeChunks()` - Creates the final chunk structure
@@ -72,6 +72,20 @@ The LinkerContext operates in several main phases:
 - Final code generation
 - Source map finalization
 - File output management
+
+## Parallel passes
+
+A pass over every file is mostly cache misses, so it is split in two (`batches.rs`). What depends on one file alone runs on the pool. What depends on the order of the files then runs on one thread, in that order.
+
+| Pass                | In parallel                                                        | In order                                                        |
+| ------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Matching imports    | Each file's imports, up to the first that may log or mark a symbol | The remaining imports, `ns.a` accesses, wrappers                |
+| Binding imports     | The dependencies of each file's parts                              | Merging symbols, adding parts, entry points, dynamic `export *` |
+| Laying out chunks   | The edges and printed parts of each file                           | Each entry point's walk                                         |
+| Cross-chunk imports | The symbols that each batch uses                                   | Joining the batches, rewriting `import()`                       |
+| Renaming            | Reserved names, use counts, top-level symbols                      | Each chunk's names                                              |
+
+The size of a batch depends on the number of threads, so where a batch ends must not reach the output.
 
 ## Linking Pipeline Files
 
@@ -702,7 +716,6 @@ symbol_table[source_index][inner_index] = Symbol {
 - **Pre-allocated Collections**: Uses capacity hints to avoid dynamic growth
 - **Stable Sorting**: Ensures deterministic output across builds
 - **Memory Pool Reuse**: Resets temporary allocators between operations
-- **Parallel-Safe Design**: Prepares data structures for potential future parallelization
 
 **Integration with Other Phases**:
 This function runs after chunk computation but before final code generation, ensuring that:

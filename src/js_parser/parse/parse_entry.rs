@@ -2812,7 +2812,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         if !before.is_empty() || !after.is_empty() {
             // Single up-front reserve; the inner
             // reserve() calls in prepend_from / append become no-ops.
-            parts.reserve(before.len() + after.len());
+            parts.reserve_exact(before.len() + after.len());
             parts.prepend_from(&mut before);
             parts.append(&mut after);
         }

@@ -8,7 +8,7 @@ use bun_ast::symbol;
 use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, DependencyTarget, Symbol};
 use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
 use bun_hash::FxHashSet;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{ImportTracker, Index, JSAst, Part, Ref, UseDirective, import_record, index, part};
 // `items_<field>()` column accessors — bring the `*ListExt` traits into scope.
@@ -287,12 +287,6 @@ impl Drop for LinkerGraph<'_> {
 //   `ast.get()`, and each task writes only the rows of its own file or chunk. The gap:
 //   a file in two `internal_bake_dev` chunks has its import records written by both.
 //   Nothing writes the `module_scope` or `symbols` column of `ast` while workers run.
-// - `Symbol.link`, a `Cell` that `follow()` writes only to shorten a chain.
-//   `LinkerContext::link()` shortens them all with `follow_all()`. In step 5, which is
-//   ahead of that, and in the dev server, which skips `link()`, chains come from the parser
-//   and stay within one file, and tasks that run at the same time work on different files.
-//   The link from `process_html_import_files` leaves its file. It ends at an export of the
-//   runtime, whose own `link` is empty, so there is nothing to shorten and no task writes it.
 // Only the bundle thread allocates from the arena; workers use `worker.arena()`.
 unsafe impl Sync for LinkerGraph<'_> {}
 
@@ -329,7 +323,7 @@ impl<'a> LinkerGraph<'a> {
 // Symbol/part graph mutation surface needed by
 // `linker_context/scanImportsAndExports.rs` and `LinkerContext::do_step5`.
 //
-// Expressed over individual SoA column slices so callers that
+// The free functions take individual SoA column slices so callers that
 // already hold a `BundledAstColumnsMut` / `JSMetaColumnsMut` split-borrow
 // can hand in just the columns these touch without re-borrowing
 // `&mut LinkerGraph` (RUST_IDIOMS_AUDIT.md §3). The `&mut self` methods are
@@ -375,13 +369,10 @@ pub(crate) fn top_level_symbol_to_parts<'a>(
     id: u32,
     ref_: Ref,
 ) -> &'a [u32] {
-    if let Some(overlay) = top_level_symbol_to_parts_overlay[id as usize].get(&ref_) {
-        return overlay.slice();
-    }
-    if let Some(list) = top_level_symbols_to_parts[id as usize].get(&ref_) {
-        return list.slice();
-    }
-    &[]
+    top_level_symbol_to_parts_overlay[id as usize]
+        .get(ref_)
+        .or_else(|| top_level_symbols_to_parts[id as usize].get(ref_))
+        .unwrap_or_default()
 }
 
 pub(crate) fn add_part_to_file(
@@ -415,39 +406,62 @@ pub(crate) fn add_part_to_file(
     DeclaredSymbol::for_each_top_level_symbol(declared_symbols, &mut ctx, |ctx, ref_| {
         let id = ctx.id;
         let part_id = ctx.part_id;
-        let slot = ctx.overlay[id as usize].entry(ref_).or_insert_with(|| {
-            if let Some(original_parts) = ctx.ast_tlsp[id as usize].get(&ref_) {
-                original_parts.clone()
-            } else {
-                bun_alloc::AstAlloc::vec()
+        let overlay = &mut ctx.overlay[id as usize];
+        if overlay.get(ref_).is_none() {
+            for &part in ctx.ast_tlsp[id as usize].get(ref_).unwrap_or_default() {
+                overlay.push(ref_, part);
             }
-        });
-        slot.push(part_id);
+        }
+        overlay.push(ref_, part_id);
     });
 
     part_id
 }
 
-/// The columns that say which part declares and which part uses a symbol.
-pub(crate) struct SymbolUseColumns<'s, 'a> {
-    pub(crate) parts: &'s mut [part::List<'a>],
-    pub(crate) ast_flags: &'s mut [bundled_ast::Flags],
-    pub(crate) exports_ref: &'s [Ref],
-    pub(crate) module_ref: &'s [Ref],
-    pub(crate) named_exports: &'s [bundled_ast::NamedExports],
-    pub(crate) top_level_symbols_to_parts: &'s [bundled_ast::TopLevelSymbolToParts],
-    pub(crate) top_level_symbol_to_parts_overlay: &'s mut [TopLevelSymbolToParts],
-    pub(crate) imports_to_bind: &'s mut [RefImportData],
+/// What one file uses, moved out of the graph so that a thread can add to it while others read the rest.
+#[must_use = "the graph lacks these rows until `put_back`"]
+pub(crate) struct FileUses<'a> {
+    pub(crate) source_index: u32,
+    pub(crate) ast_flags: bundled_ast::Flags,
+    pub(crate) parts: part::List<'a>,
+    pub(crate) import_records: import_record::List<'a>,
+    pub(crate) imports_to_bind: RefImportData,
 }
 
-impl SymbolUseColumns<'_, '_> {
-    pub(crate) fn runtime_function(&self, name: &[u8]) -> Ref {
-        runtime_function(self.named_exports, name)
+impl<'a> FileUses<'a> {
+    pub(crate) fn take(graph: &mut LinkerGraph<'a>, source_index: u32) -> Self {
+        let id = source_index as usize;
+        let ast = graph.ast.split_mut();
+        Self {
+            source_index,
+            ast_flags: ast.flags[id],
+            parts: core::mem::replace(&mut ast.parts[id], part::List::new_in(graph.bump)),
+            import_records: core::mem::replace(
+                &mut ast.import_records[id],
+                import_record::List::new_in(graph.bump),
+            ),
+            imports_to_bind: core::mem::take(&mut graph.meta.items_imports_to_bind_mut()[id]),
+        }
+    }
+
+    /// A thread allocates only from its own arena.
+    pub(crate) fn grow_in(&mut self, arena: &'a Arena) {
+        bun_alloc::transfer_arena(&mut self.parts, arena);
+        bun_alloc::transfer_arena(&mut self.import_records, arena);
+    }
+
+    pub(crate) fn put_back(self, graph: &mut LinkerGraph<'a>) {
+        let id = self.source_index as usize;
+        let ast = graph.ast.split_mut();
+        ast.flags[id] = self.ast_flags;
+        ast.parts[id] = self.parts;
+        ast.import_records[id] = self.import_records;
+        graph.meta.items_imports_to_bind_mut()[id] = self.imports_to_bind;
     }
 
     pub(crate) fn generate_runtime_symbol_import_and_use(
         &mut self,
-        source_index: index::Int,
+        graph: &LinkerGraph,
         entry_point_part_index: Index,
         name: &[u8],
         count: u32,
@@ -459,12 +473,12 @@ impl SymbolUseColumns<'_, '_> {
             LinkerGraph,
             "generateRuntimeSymbolImportAndUse({}) for {}",
             bstr::BStr::new(name),
-            source_index
+            self.source_index
         );
 
-        let ref_ = self.runtime_function(name);
+        let ref_ = graph.runtime_function(name);
         self.generate_symbol_import_and_use(
-            source_index,
+            graph,
             entry_point_part_index.get(),
             ref_,
             count,
@@ -474,7 +488,7 @@ impl SymbolUseColumns<'_, '_> {
 
     pub(crate) fn generate_symbol_import_and_use(
         &mut self,
-        source_index: u32,
+        graph: &LinkerGraph,
         part_index: u32,
         ref_: Ref,
         use_count: u32,
@@ -484,13 +498,12 @@ impl SymbolUseColumns<'_, '_> {
             return;
         }
 
-        let exports_ref_v = self.exports_ref[source_index as usize];
-        let module_ref_v = self.module_ref[source_index as usize];
+        let exports_ref_v = graph.ast.items_exports_ref()[self.source_index as usize];
+        let module_ref_v = graph.ast.items_module_ref()[self.source_index as usize];
 
         // Mark this symbol as used by this part
         {
-            let part: &mut Part =
-                &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize];
+            let part: &mut Part = &mut self.parts.as_mut_slice()[part_index as usize];
             let uses_entry = part.symbol_uses.get_or_put(ref_);
             if !uses_entry.found_existing {
                 *uses_entry.value_ptr = symbol::Use::unscoped(use_count);
@@ -500,19 +513,19 @@ impl SymbolUseColumns<'_, '_> {
         }
 
         if !exports_ref_v.is_empty() && ref_.eql(exports_ref_v) {
-            self.ast_flags[source_index as usize].insert(bundled_ast::Flags::USES_EXPORTS_REF);
+            self.ast_flags.insert(bundled_ast::Flags::USES_EXPORTS_REF);
         }
 
         if !module_ref_v.is_empty() && ref_.eql(module_ref_v) {
-            self.ast_flags[source_index as usize].insert(bundled_ast::Flags::USES_MODULE_REF);
+            self.ast_flags.insert(bundled_ast::Flags::USES_MODULE_REF);
         }
 
         // null ref shouldn't be there.
         debug_assert!(!ref_.is_empty());
 
         // Track that this specific symbol was imported
-        if source_index_to_import_from.get() != source_index {
-            self.imports_to_bind[source_index as usize].put(
+        if source_index_to_import_from.get() != self.source_index {
+            self.imports_to_bind.put(
                 ref_,
                 js_meta::ImportToBind {
                     data: ImportTracker {
@@ -526,14 +539,8 @@ impl SymbolUseColumns<'_, '_> {
         }
 
         // Pull in all parts that declare this symbol
-        let part_ids = top_level_symbol_to_parts(
-            self.top_level_symbol_to_parts_overlay,
-            self.top_level_symbols_to_parts,
-            source_index_to_import_from.get(),
-            ref_,
-        );
-        let dependencies =
-            &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize].dependencies;
+        let part_ids = graph.top_level_symbol_to_parts(source_index_to_import_from.get(), ref_);
+        let dependencies = &mut self.parts.as_mut_slice()[part_index as usize].dependencies;
         dependencies.extend(Dependency::on_symbol(
             source_index_to_import_from.get(),
             ref_,
@@ -591,21 +598,6 @@ impl<'a> LinkerGraph<'a> {
         )
     }
 
-    fn symbol_use_columns(&mut self) -> SymbolUseColumns<'_, 'a> {
-        let ast = self.ast.split_mut();
-        let meta = self.meta.split_mut();
-        SymbolUseColumns {
-            parts: ast.parts,
-            ast_flags: ast.flags,
-            exports_ref: ast.exports_ref,
-            module_ref: ast.module_ref,
-            named_exports: ast.named_exports,
-            top_level_symbols_to_parts: ast.top_level_symbols_to_parts,
-            top_level_symbol_to_parts_overlay: meta.top_level_symbol_to_parts_overlay,
-            imports_to_bind: meta.imports_to_bind,
-        }
-    }
-
     pub(crate) fn generate_runtime_symbol_import_and_use(
         &mut self,
         source_index: index::Int,
@@ -613,13 +605,9 @@ impl<'a> LinkerGraph<'a> {
         name: &[u8],
         count: u32,
     ) {
-        self.symbol_use_columns()
-            .generate_runtime_symbol_import_and_use(
-                source_index,
-                entry_point_part_index,
-                name,
-                count,
-            )
+        let mut uses = FileUses::take(self, source_index);
+        uses.generate_runtime_symbol_import_and_use(self, entry_point_part_index, name, count);
+        uses.put_back(self);
     }
 
     pub(crate) fn add_part_to_file(&mut self, id: u32, part: Part) -> u32 {
@@ -641,13 +629,15 @@ impl<'a> LinkerGraph<'a> {
         use_count: u32,
         source_index_to_import_from: Index,
     ) {
-        self.symbol_use_columns().generate_symbol_import_and_use(
-            source_index,
+        let mut uses = FileUses::take(self, source_index);
+        uses.generate_symbol_import_and_use(
+            self,
             part_index,
             ref_,
             use_count,
             source_index_to_import_from,
-        )
+        );
+        uses.put_back(self);
     }
 
     pub(crate) fn top_level_symbol_to_parts(&self, id: u32, ref_: Ref) -> &[u32] {
@@ -825,24 +815,6 @@ impl<'a> LinkerGraph<'a> {
             self.stable_source_indices = stable_source_indices.iter().map(|i| i.get()).collect();
         }
 
-        {
-            // `Symbol` is not `Clone`, so the bitwise copy is spelled out.
-            let src_symbols: &[symbol::List] = self.ast.items_symbols();
-            let mut symbols: symbol::NestedList = Vec::with_capacity(src_symbols.len());
-            for src in src_symbols {
-                let n = src.len();
-                let mut dest: Vec<symbol::Symbol> = Vec::with_capacity(n);
-                // SAFETY: `dest` has capacity `n`; `src` is `n` initialized
-                // `Symbol`s; `Symbol` is bitwise-copyable (no `Drop`).
-                unsafe {
-                    core::ptr::copy_nonoverlapping(src.as_ptr(), dest.as_mut_ptr(), n);
-                    dest.set_len(n);
-                }
-                symbols.push(dest);
-            }
-            self.symbols = symbol::Map::init_list(symbols);
-        }
-
         for const_values in self.ast.items_const_values() {
             for (&ref_, &value) in const_values.keys().iter().zip(const_values.values()) {
                 self.const_values.put(ref_, value);
@@ -867,33 +839,41 @@ impl<'a> LinkerGraph<'a> {
             }
         }
 
-        let src_named_exports: &[bundled_ast::NamedExports] = self.ast.items_named_exports();
-        let dest_resolved_exports: &mut [ResolvedExports] = self.meta.items_resolved_exports_mut();
-        debug_assert_eq!(src_named_exports.len(), dest_resolved_exports.len());
-        for (source_index, (src, dest)) in src_named_exports
-            .iter()
-            .zip(dest_resolved_exports.iter_mut())
-            .enumerate()
-        {
-            let mut resolved = ResolvedExports::default();
-            resolved.ensure_total_capacity(src.count());
-            debug_assert_eq!(src.keys().len(), src.values().len());
-            for (key, value) in src.keys().iter().zip(src.values().iter()) {
-                resolved.put_assume_capacity(
-                    key,
-                    js_meta::ResolvedExport {
-                        data: ImportTracker {
-                            import_ref: value.ref_,
-                            name_loc: value.alias_loc,
-                            source_index: Index::source(source_index as u32),
-                        },
-                        ..Default::default()
-                    },
-                );
-            }
-            *dest = resolved;
-        }
         Ok(())
+    }
+
+    /// The file's row of `symbols`.
+    pub(crate) fn copy_symbols_of(&self, source_index: u32) -> Vec<Symbol<'a>> {
+        self.ast.items_symbols()[source_index as usize]
+            .iter()
+            .map(|symbol| Symbol {
+                link: symbol.link.clone(),
+                chunk_index: symbol.chunk_index.load(Ordering::Relaxed).into(),
+                ..*symbol
+            })
+            .collect()
+    }
+
+    /// The file's `resolved_exports`, before `export *` adds to them.
+    pub(crate) fn own_exports_of(&self, source_index: u32) -> ResolvedExports {
+        let src = &self.ast.items_named_exports()[source_index as usize];
+        let mut resolved = ResolvedExports::default();
+        resolved.ensure_total_capacity(src.count());
+        debug_assert_eq!(src.keys().len(), src.values().len());
+        for (key, value) in src.keys().iter().zip(src.values().iter()) {
+            resolved.put_assume_capacity(
+                key,
+                js_meta::ResolvedExport {
+                    data: ImportTracker {
+                        import_ref: value.ref_,
+                        name_loc: value.alias_loc,
+                        source_index: Index::source(source_index),
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        resolved
     }
 
     /// `create_linker_graph` left each

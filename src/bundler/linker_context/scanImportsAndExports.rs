@@ -18,9 +18,7 @@ use bun_ast::{B, Binding, DeclaredSymbol, E, Expr, G, S, Stmt, StmtData};
 use bun_ast::{Dependency, ExportsKind, Ref};
 
 use crate::linker_context_mod::LinkerCtx;
-use crate::linker_graph::{
-    SymbolUseColumns, add_part_to_file, is_external_dynamic_import, top_level_symbol_to_parts,
-};
+use crate::linker_graph::{FileUses, is_external_dynamic_import};
 
 type AstFlags = bundled_ast::Flags;
 type ImportRecordList<'a> = import_record::List<'a>;
@@ -565,7 +563,9 @@ pub(crate) fn scan_imports_and_exports(
             let _trace = perf::trace("Bundler.MatchImportsWithExports");
             let mut member_resolutions =
                 crate::linker_context_mod::ImportMemberResolutions::default();
-            for source_index_ in &reachable {
+            reserve_wrapper_parts(this, &reachable);
+            let early_matches = this.match_imports_early(&reachable);
+            for (source_index_, early) in reachable.iter().zip(early_matches) {
                 let source_index = source_index_.get() as usize;
 
                 // not a JS ast or empty
@@ -583,6 +583,7 @@ pub(crate) fn scan_imports_and_exports(
                         log,
                         &mut cycle_detector,
                         source_index_.get(),
+                        early,
                         &mut member_resolutions,
                     );
 
@@ -729,796 +730,751 @@ pub(crate) fn scan_imports_and_exports(
     // Step 6: Bind imports to exports. This adds non-local dependencies on the
     // parts that declare the export to all parts that use the import. Also
     // generate wrapper parts for wrapped files.
-    {
-        let _trace = perf::trace("Bundler.BindImportsToExports");
-        // const needs_export_symbol_from_runtime: []const bool = this.graph.meta.items().needs_export_symbol_from_runtime;
+    bind_imports_to_exports(this, &reachable);
 
-        let mut runtime_export_symbol_ref: Ref = Ref::NONE;
-        let mut runtime_export_cjs_symbol_ref: Ref = Ref::NONE;
-        let mut ident_scratch: Vec<u8> = Vec::new();
-        let mut empty_part_of_file: HashMap<IndexInt, u32> = HashMap::default();
-        let module_preload = this.module_preload();
-        let export_runtime_function = this.export_runtime_function();
-        let (arena, code_splitting) = (this.graph.arena(), this.graph.code_splitting);
-        this.entry_point_part_indices = vec![u32::MAX; this.graph.ast.len()];
+    Ok(())
+}
 
-        let ast = this.graph.ast.split_mut();
-        let meta = this.graph.meta.split_mut();
-        let entry_point_kinds = this.graph.files.items_entry_point_kind();
-        let (exports_refs, module_refs) = (&*ast.exports_ref, &*ast.module_ref);
-        let mut uses = SymbolUseColumns {
-            parts: ast.parts,
-            ast_flags: ast.flags,
-            exports_ref: exports_refs,
-            module_ref: module_refs,
-            named_exports: ast.named_exports,
-            top_level_symbols_to_parts: ast.top_level_symbols_to_parts,
-            top_level_symbol_to_parts_overlay: meta.top_level_symbol_to_parts_overlay,
-            imports_to_bind: meta.imports_to_bind,
+/// Adding the part of a wrapper can copy all the other parts of the file.
+fn reserve_wrapper_parts(this: &mut LinkerContext, reachable: &[Index]) {
+    let mut files = reachable.to_vec();
+    files.retain(|file| this.graph.meta.items_flags()[file.get() as usize].wrap != WrapKind::None);
+    this.map_file_uses(&files, |_, uses, _| uses.parts.reserve_exact(1));
+}
+
+/// What binding one file changes in other files or in `symbols`, which is done in the order of the files.
+struct PendingBinding<'a> {
+    /// New `original_name`s.
+    names: [Option<(Ref, &'a [u8])>; 3],
+    /// The (part, dependency) indices of each dependency on a file alone, whose empty part may not exist yet.
+    file_dependencies: Vec<(u32, u32)>,
+    /// Each import with its export.
+    merges: Vec<(Ref, Ref)>,
+    /// `depend_on_import_records` has to see the parts that the file gets until its turn.
+    has_records_left: bool,
+}
+
+fn bind_imports_to_exports(this: &mut LinkerContext, reachable: &[Index]) {
+    let _trace = perf::trace("Bundler.BindImportsToExports");
+    let pending = this.map_file_uses(reachable, bind_file);
+
+    let mut empty_part_of_file: HashMap<IndexInt, u32> = HashMap::default();
+    this.entry_point_part_indices = vec![u32::MAX; this.graph.ast.len()];
+    for (file, pending) in reachable.iter().zip(pending.iter().flatten()) {
+        let (source_index, id) = (file.get(), file.get() as usize);
+        let is_entry_point = this.graph.files.items_entry_point_kind()[id].is_entry_point();
+        if is_entry_point && this.options.output_format == Format::Esm {
+            generate_cjs_export_copies(&mut this.graph, source_index);
+        }
+
+        for &(r#ref, name) in pending.names.iter().flatten() {
+            if let Some(symbol) = this.graph.symbols.get_mut(r#ref) {
+                symbol.original_name = name;
+            }
+        }
+
+        let parts = this.graph.ast.items_parts_mut();
+        for &(part_index, at) in &pending.file_dependencies {
+            let other = parts[id][part_index as usize].dependencies[at as usize].source_index;
+            let empty_part = *empty_part_of_file.entry(other.get()).or_insert_with(|| {
+                let parts = &mut parts[other.get() as usize];
+                parts.push(Part {
+                    can_be_removed_if_unused: true,
+                    ..Default::default()
+                });
+                parts.len() as u32 - 1
+            });
+            parts[id][part_index as usize].dependencies[at as usize] =
+                Dependency::on_part(other, empty_part);
+        }
+
+        for &(import, export) in &pending.merges {
+            let _ = this.graph.symbols.merge(import, export);
+        }
+
+        if is_entry_point {
+            add_entry_point_part(this, source_index);
+        }
+        if pending.has_records_left {
+            let mut uses = FileUses::take(&mut this.graph, source_index);
+            depend_on_import_records(this, &mut uses, this.arena());
+            uses.put_back(&mut this.graph);
+        }
+    }
+}
+
+fn bind_file<'a>(
+    c: &LinkerContext<'_, 'a>,
+    uses: &mut FileUses<'a>,
+    arena: &'a bun_alloc::Arena,
+) -> PendingBinding<'a> {
+    let (graph, id) = (&c.graph, uses.source_index as usize);
+
+    // Include the "__export" symbol from the runtime if it was used in the
+    // previous step, during which other files read this one's "importsToBind" map.
+    if graph.meta.items_flags()[id].needs_export_symbol_from_runtime {
+        let name = match graph.meta.items_lifted_setter_param()[id].is_valid() {
+            true => b"__exportCjs",
+            false => c.export_runtime_function(),
         };
+        let part_index = Index::part(bun_ast::NAMESPACE_EXPORT_PART_INDEX);
+        uses.generate_runtime_symbol_import_and_use(graph, part_index, name, 1);
+    }
 
-        for source_index_ in &reachable {
-            let source_index = source_index_.get();
-            let id = source_index as usize;
+    let mut file_dependencies = Vec::new();
+    let mut merges = Vec::with_capacity(uses.imports_to_bind.count());
+    for (&r#ref, import) in uses.imports_to_bind.iter() {
+        let (other, import_ref) = (import.data.source_index, import.data.import_ref);
+        merges.push((r#ref, import_ref));
+        let Some(named_import) = graph.ast.items_named_imports()[id].get(&r#ref) else {
+            continue;
+        };
+        if named_import.local_parts_with_uses.is_empty() {
+            continue;
+        }
+        let parts_declaring_symbol = graph.top_level_symbol_to_parts(other.get(), import_ref);
+        let dependency = Dependency::on_symbol(other.get(), import_ref, parts_declaring_symbol);
+        let re_exports: &[Dependency] = import.re_exports.slice();
+        for &part_index in named_import.local_parts_with_uses.slice() {
+            let part = &mut uses.parts[part_index as usize];
+            part.dependencies
+                .ensure_unused_capacity(1 + re_exports.len());
 
-            let is_entry_point = entry_point_kinds[id].is_entry_point();
-            let aliases = &meta.sorted_and_filtered_export_aliases[id];
-            let flag = meta.flags[id];
-            let wrap = flag.wrap;
-            let export_kind = ast.exports_kind[id];
-            let source: &Source = &input_files[id];
-
-            let exports_ref = exports_refs[id];
-            let module_ref = module_refs[id];
-
-            // Format the source identifier once into a reusable scratch so the
-            // per-file `init_/exports_/module_` writes below are plain memcpys
-            // instead of three trips through `core::fmt::write`.
-            ident_scratch.clear();
-            core::fmt::Write::write_fmt(
-                &mut bun_core::fmt::VecWriter(&mut ident_scratch),
-                format_args!("{}", source.fmt_identifier()),
-            )
-            .expect("infallible: VecWriter never errors");
-            let ident: &[u8] = &ident_scratch;
-
-            let string_buffer_len: usize = 'brk: {
-                let mut count: usize = 0;
-                if is_entry_point && output_format == Format::Esm {
-                    for alias in aliases.iter() {
-                        count += bun_core::fmt::count(format_args!(
-                            "export_{}",
-                            bun_core::fmt::fmt_identifier(alias)
-                        ));
-                    }
-                }
-
-                let ident_fmt_len = ident.len();
-
-                if wrap == WrapKind::Esm && ast.wrapper_ref[id].is_valid() {
-                    count += "init_".len() + ident_fmt_len;
-                }
-
-                if wrap != WrapKind::Cjs
-                    && export_kind != ExportsKind::Cjs
-                    && output_format != Format::InternalBakeDev
-                {
-                    count += "exports_".len() + ident_fmt_len;
-                    count += "module_".len() + ident_fmt_len;
-                }
-
-                break 'brk count;
-            };
-
-            let mut remaining: &mut [u8] = arena.alloc_slice_fill_default(string_buffer_len);
-
-            // Pre-generate symbols for re-exports CommonJS symbols in case they
-            // are necessary later. This is done now because the symbols map cannot be
-            // mutated later due to parallelism.
-            if is_entry_point && output_format == Format::Esm {
-                let mut copies: bun_alloc::AstVec<Ref> =
-                    bun_alloc::AstAlloc::vec_with_capacity(aliases.len());
-                copies.resize(aliases.len(), Ref::NONE);
-
-                debug_assert_eq!(aliases.len(), copies.len());
-                for (alias, copy) in aliases.iter().zip(copies.iter_mut()) {
-                    let len = bun_core::fmt::buf_print_len(
-                        remaining,
-                        format_args!("export_{}", bun_core::fmt::fmt_identifier(alias)),
-                    );
-                    let original_name = remaining
-                        .split_off_mut(..len.expect("unreachable"))
-                        .unwrap();
-                    *copy = crate::linker_graph::generate_new_symbol(
-                        &mut this.graph.symbols,
-                        ast.module_scope,
-                        source_index,
-                        SymbolKind::Other,
-                        original_name,
-                    );
-                }
-                meta.cjs_export_copies[id] = copies;
+            // An inlined import does not keep its declaration. Unlike in esbuild it
+            // keeps the files, so that minifying does not change which ones run.
+            if c.options.minify_syntax && !part.symbol_uses.contains(&r#ref) {
+                file_dependencies.push((part_index, part.dependencies.len() as u32));
+                part.dependencies.push(Dependency::on_part(other, u32::MAX));
+            } else {
+                // Depend on the file containing the imported symbol
+                part.dependencies.extend(dependency);
             }
 
-            let mut prefixed_ident = |prefix: &[u8]| {
-                let name = remaining
-                    .split_off_mut(..prefix.len() + ident.len())
-                    .unwrap();
-                &*bun_core::concat_into(name, &[prefix, ident])
-            };
-
-            // Use "init_*" for ESM wrappers instead of "require_*"
-            if wrap == WrapKind::Esm {
-                let r#ref = ast.wrapper_ref[id];
-                if r#ref.is_valid() {
-                    this.graph.symbols.get_mut(r#ref).unwrap().original_name =
-                        prefixed_ident(b"init_");
-                }
-            }
-
-            // If this isn't CommonJS, then rename the unused "exports" and "module"
-            // variables to avoid them causing the identically-named variables in
-            // actual CommonJS files from being renamed. This is purely about
-            // aesthetics and is not about correctness. This is done here because by
-            // this point, we know the CommonJS status will not change further.
-            if wrap != WrapKind::Cjs
-                && export_kind != ExportsKind::Cjs
-                && output_format != Format::InternalBakeDev
-            {
-                let exports_name = prefixed_ident(b"exports_");
-                let module_name = prefixed_ident(b"module_");
-
-                if exports_ref.is_valid() {
-                    if let Some(s) = this.graph.symbols.get_mut(exports_ref) {
-                        s.original_name = exports_name;
-                    }
-                }
-                if module_ref.is_valid() {
-                    if let Some(s) = this.graph.symbols.get_mut(module_ref) {
-                        s.original_name = module_name;
-                    }
-                }
-            }
-
-            // End-of-scope assert; relies on there being no
-            // early returns inside this block.
-            debug_assert!(remaining.is_empty());
-
-            // Include the "__export" symbol from the runtime if it was used in the
-            // previous step. The previous step can't do this because it's running in
-            // parallel and can't safely mutate the "importsToBind" map of another file.
-            if flag.needs_export_symbol_from_runtime {
-                let export_symbol_ref = if meta.lifted_setter_param[id].is_valid() {
-                    if !runtime_export_cjs_symbol_ref.is_valid() {
-                        runtime_export_cjs_symbol_ref = uses.runtime_function(b"__exportCjs");
-                    }
-                    runtime_export_cjs_symbol_ref
-                } else {
-                    if !runtime_export_symbol_ref.is_valid() {
-                        runtime_export_symbol_ref = uses.runtime_function(export_runtime_function);
-                    }
-                    runtime_export_symbol_ref
-                };
-
-                debug_assert!(export_symbol_ref.is_valid());
-
-                uses.generate_symbol_import_and_use(
-                    source_index,
-                    bun_ast::NAMESPACE_EXPORT_PART_INDEX,
-                    export_symbol_ref,
-                    1,
-                    Index::RUNTIME,
-                );
-            }
-
-            {
-                let imports_to_bind = &uses.imports_to_bind[id];
-                debug_assert_eq!(imports_to_bind.keys().len(), imports_to_bind.values().len());
-                for (&r#ref, import) in imports_to_bind.keys().iter().zip(imports_to_bind.values())
-                {
-                    let import_source_index = import.data.source_index.get();
-                    let import_ref = import.data.import_ref;
-                    let re_exports: &[Dependency] = import.re_exports.slice();
-
-                    if let Some(named_import) = ast.named_imports[id].get(&r#ref) {
-                        let parts_declaring_symbol = top_level_symbol_to_parts(
-                            uses.top_level_symbol_to_parts_overlay,
-                            uses.top_level_symbols_to_parts,
-                            import_source_index,
-                            import_ref,
-                        );
-                        let dependency = Dependency::on_symbol(
-                            import_source_index,
-                            import_ref,
-                            parts_declaring_symbol,
-                        );
-                        for &part_index in named_import.local_parts_with_uses.slice() {
-                            // An inlined import does not keep its declaration. Unlike in esbuild it
-                            // keeps the files, so that minifying does not change which ones run.
-                            let mut dependency = dependency;
-                            let symbol_uses = &uses.parts[id][part_index as usize].symbol_uses;
-                            if this.options.minify_syntax && !symbol_uses.contains(&r#ref) {
-                                let parts = &mut uses.parts[import_source_index as usize];
-                                let empty_part = (empty_part_of_file.entry(import_source_index))
-                                    .or_insert_with(|| {
-                                        parts.push(Part {
-                                            can_be_removed_if_unused: true,
-                                            ..Default::default()
-                                        });
-                                        parts.len() as u32 - 1
-                                    });
-                                dependency = Some(Dependency::on_part(
-                                    import.data.source_index,
-                                    *empty_part,
-                                ));
-                            }
-
-                            let part: &mut Part =
-                                &mut uses.parts[id].as_mut_slice()[part_index as usize];
-                            part.dependencies
-                                .ensure_unused_capacity(1 + re_exports.len());
-
-                            // Depend on the file containing the imported symbol
-                            part.dependencies.extend(dependency);
-
-                            // Also depend on any files that re-exported this symbol in between the
-                            // file containing the import and the file containing the imported symbol
-                            part.dependencies.append_slice_assume_capacity(re_exports);
-                        }
-                    }
-
-                    let _ = this.graph.symbols.merge(r#ref, import_ref);
-                }
-            }
-
-            // If this is an entry point, depend on all exports so they are included
-            if is_entry_point {
-                let force_include_exports = flag.force_include_exports_for_entry_point;
-                let include_namespace = force_include_exports
-                    || LinkerContext::chunk_default_export_is_namespace(flag, uses.ast_flags[id]);
-                let add_wrapper = wrap != WrapKind::None;
-
-                let extra_count = (include_namespace as usize) + (add_wrapper as usize);
-
-                let mut dependencies =
-                    bun_ast::DependencyList::with_capacity_in(extra_count, bun_alloc::AstAlloc);
-
-                for alias in meta.sorted_and_filtered_export_aliases[id].iter() {
-                    let exp = meta.resolved_exports[id].get(alias).unwrap();
-                    let mut target_source_index = exp.data.source_index;
-                    let mut target_ref = exp.data.import_ref;
-                    dependencies.extend(exp.initialized_by);
-
-                    // If this is an import, then target what the import points to
-                    if let Some(import_data) =
-                        uses.imports_to_bind[target_source_index.get() as usize].get(&target_ref)
-                    {
-                        target_source_index = import_data.data.source_index;
-                        target_ref = import_data.data.import_ref;
-
-                        for dep in import_data.re_exports.slice() {
-                            dependencies.push(*dep);
-                        }
-                    }
-
-                    // Pull in all declarations of this symbol
-                    let top_to_parts = top_level_symbol_to_parts(
-                        uses.top_level_symbol_to_parts_overlay,
-                        uses.top_level_symbols_to_parts,
-                        target_source_index.get(),
-                        target_ref,
-                    );
-                    dependencies.extend(Dependency::on_symbol(
-                        target_source_index.get(),
-                        target_ref,
-                        top_to_parts,
-                    ));
-                }
-
-                dependencies.reserve(extra_count);
-
-                // Ensure "exports" is included if the current output format needs it
-                if include_namespace {
-                    dependencies.push(Dependency::on_part(
-                        *source_index_,
-                        bun_ast::NAMESPACE_EXPORT_PART_INDEX,
-                    ));
-                }
-
-                // Include the wrapper if present
-                if add_wrapper {
-                    dependencies.push(Dependency::on_part(
-                        *source_index_,
-                        meta.wrapper_part_index[id].get(),
-                    ));
-                }
-
-                // Represent these constraints with a dummy part
-                let entry_point_part_index = add_part_to_file(
-                    uses.parts,
-                    uses.top_level_symbol_to_parts_overlay,
-                    uses.top_level_symbols_to_parts,
-                    source_index,
-                    Part {
-                        dependencies,
-                        can_be_removed_if_unused: false,
-                        ..Default::default()
-                    },
-                );
-
-                // Pull in the "__toCommonJS" symbol if we need it due to being an entry point
-                if force_include_exports && output_format != Format::InternalBakeDev {
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(entry_point_part_index),
-                        b"__toCommonJS",
-                        1,
-                    );
-                }
-
-                this.entry_point_part_indices[id] = entry_point_part_index;
-            }
-
-            // Encode import-specific constraints in the dependency graph
-            bun_core::scoped_log!(
-                LinkerCtx,
-                "Binding {} imports for file {} (#{})",
-                ast.import_records[id].len(),
-                bstr::BStr::new(&source.path.text),
-                id
-            );
-
-            // Several of them are awaited together. A file with a wrapper has the use in its part.
-            let is_call_of_wrapper = |record: &ImportRecord, is_async: bool| {
-                let other = record.source_index;
-                record.kind == ImportKind::Stmt && other.is_valid() && {
-                    let other_flags = meta.flags[other.get() as usize];
-                    other_flags.wrap == WrapKind::Esm
-                        && other_flags.is_async_or_has_async_dependency == is_async
-                }
-            };
-            let records = ast.import_records[id].as_slice();
-            let mut async_dependencies = records.iter().filter(|it| is_call_of_wrapper(it, true));
-            let mut stars = ast.export_star_import_records[id].iter();
-            let waits_for_several = wrap == WrapKind::None
-                && async_dependencies.next().is_some()
-                && (async_dependencies.next().is_some()
-                    || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
-
-            let parts_len = uses.parts[id].len() as usize;
-            for part_index in 0..parts_len {
-                let mut to_esm_uses: u32 = 0;
-                let mut promise_all_uses: u32 = 0;
-                let mut import_once_uses: u32 = 0;
-                let mut to_common_js_uses: u32 = 0;
-                let mut runtime_require_uses: u32 = 0;
-                let mut preload_uses: u32 = 0;
-
-                // Imports of wrapped files must depend on the wrapper
-                // By index, because the body writes to `uses.parts`.
-                let import_record_indices_len = uses.parts[id].as_slice()[part_index]
-                    .import_record_indices
-                    .len() as usize;
-                for iri in 0..import_record_indices_len {
-                    let import_record_index = uses.parts[id].as_slice()[part_index]
-                        .import_record_indices
-                        .slice()[iri];
-                    let (kind, rec_source_index, rec_flags) = {
-                        let record =
-                            &ast.import_records[id].as_slice()[import_record_index as usize];
-                        (record.kind, record.source_index, record.flags)
-                    };
-                    let other_id = rec_source_index.value() as usize;
-
-                    // Don't follow external imports (this includes import() expressions)
-                    // Short-circuit: `is_external_dynamic_import` indexes by
-                    // `record.source_index`, so it must only run when that index is valid.
-                    let is_external_dyn = rec_source_index.is_valid() && {
-                        let record =
-                            &ast.import_records[id].as_slice()[import_record_index as usize];
-                        is_external_dynamic_import(
-                            code_splitting,
-                            entry_point_kinds,
-                            record,
-                            source_index,
-                        )
-                    };
-                    if !rec_source_index.is_valid() || is_external_dyn {
-                        if output_format == Format::InternalBakeDev {
-                            continue;
-                        }
-                        if module_preload && is_external_dyn && kind == ImportKind::Dynamic {
-                            preload_uses += 1;
-                        }
-
-                        // This is an external import. Check if it will be a "require()" call.
-                        if kind == ImportKind::Require
-                            || !output_format.keep_es6_import_export_syntax()
-                            || kind == ImportKind::Dynamic
-                        {
-                            // We should use "__require" instead of "require" if we're not
-                            // generating a CommonJS output file, since it won't exist otherwise.
-                            // An `import()` is printed as-is and never becomes `__require()`,
-                            // nor does a split `require()` (`import.meta.require`).
-                            if kind != ImportKind::Dynamic
-                                && !is_external_dyn
-                                && should_call_runtime_require(output_format)
-                            {
-                                runtime_require_uses += 1;
-                            }
-
-                            let record = &mut ast.import_records[id].as_mut_slice()
-                                [import_record_index as usize];
-                            if kind == ImportKind::Stmt && record.path.text == record.original_path
-                            {
-                                record.path.text = specifier_for_require(record.path.text, arena);
-                            }
-
-                            // A split `require()` whose target is CommonJS at link
-                            // time (for example a lifted `module.exports = require()`
-                            // file the linker wrapped again): the chunk exports only
-                            // `default: module.exports`, so the printed call reads
-                            // `.default` to return `module.exports`, the same value
-                            // an unsplit `require()` returns.
-                            if kind == ImportKind::Require
-                                && is_external_dyn
-                                && rec_source_index.is_valid()
-                                && ast.exports_kind[rec_source_index.get() as usize]
-                                    == ExportsKind::Cjs
-                            {
-                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                    .flags
-                                    .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
-                            }
-                            if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
-                                let flags = &mut ast.import_records[id].as_mut_slice()
-                                    [import_record_index as usize]
-                                    .flags;
-                                if kind != ImportKind::Require {
-                                    flags.insert(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT);
-                                } else if !meta.resolved_exports[other_id]
-                                    .contains(b"module.exports")
-                                {
-                                    flags.insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
-                                    to_common_js_uses += 1;
-                                }
-                            }
-
-                            // If this wasn't originally a "require()" call, then we may need
-                            // to wrap this in a call to the "__toESM" wrapper to convert from
-                            // CommonJS semantics to ESM semantics.
-                            //
-                            // Unfortunately this adds some additional code since the conversion
-                            // is somewhat complex. As an optimization, we can avoid this if the
-                            // following things are true:
-                            //
-                            // - The import is an ES module statement (e.g. not an "import()" expression)
-                            // - The ES module namespace object must not be captured
-                            // - The "default" and "__esModule" exports must not be accessed
-                            //
-                            if kind != ImportKind::Require
-                                && (kind != ImportKind::Stmt
-                                    || rec_flags.contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
-                                    || rec_flags
-                                        .contains(ImportRecordFlags::CONTAINS_DEFAULT_ALIAS)
-                                    || rec_flags
-                                        .contains(ImportRecordFlags::CONTAINS_ES_MODULE_ALIAS))
-                            {
-                                // For dynamic imports to cross-chunk CJS modules, we need extra
-                                // unwrapping in js_printer (.then((m)=>__toESM(m.default))).
-                                // For other cases (static imports, truly external), use standard wrapping.
-                                if rec_source_index.is_valid()
-                                    && is_external_dyn
-                                    && ast.exports_kind[rec_source_index.get() as usize]
-                                        == ExportsKind::Cjs
-                                {
-                                    // Cross-chunk dynamic import to CJS - needs special handling in printer
-                                    ast.import_records[id].as_mut_slice()
-                                        [import_record_index as usize]
-                                        .flags
-                                        .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
-                                    to_esm_uses += 1;
-                                } else if kind != ImportKind::Dynamic {
-                                    // Static imports to external CJS modules need __toESM wrapping
-                                    ast.import_records[id].as_mut_slice()
-                                        [import_record_index as usize]
-                                        .flags
-                                        .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
-                                    to_esm_uses += 1;
-                                }
-                                // Dynamic imports of an ES module chunk or a truly external module: no wrapping
-                            }
-                        }
-                        continue;
-                    }
-
-                    debug_assert!(other_id < meta.flags.len());
-                    let other_flags = meta.flags[other_id];
-                    let other_export_kind = ast.exports_kind[other_id];
-                    let other_source_index = other_id as u32;
-
-                    if waits_for_several
-                        && kind == ImportKind::Stmt
-                        && other_flags.wrap == WrapKind::Esm
-                        && other_flags.is_async_or_has_async_dependency
-                    {
-                        promise_all_uses += 1;
-                    }
-
-                    if other_flags.wrap != WrapKind::None {
-                        // Depend on the automatically-generated require wrapper symbol
-                        let wrapper_ref = ast.wrapper_ref[other_id];
-                        if wrapper_ref.is_valid() {
-                            uses.generate_symbol_import_and_use(
-                                source_index,
-                                part_index as u32,
-                                wrapper_ref,
-                                1,
-                                Index::source(other_source_index),
-                            );
-                        }
-
-                        // This is an ES6 import of a CommonJS module, so it needs the
-                        // "__toESM" wrapper as long as it's not a bare "require()".
-                        // A same-chunk `import()` of a lifted CommonJS module needs it
-                        // too, so that `default` is `module.exports` (the namespace).
-                        if kind != ImportKind::Require
-                            && (other_export_kind == ExportsKind::Cjs
-                                || (kind == ImportKind::Dynamic
-                                    && other_flags.wrap == WrapKind::Esm
-                                    && uses.ast_flags[other_id]
-                                        .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)))
-                            && output_format != Format::InternalBakeDev
-                            && input_files[other_id].path.namespace
-                                != crate::resolve_import::DISABLED_NAMESPACE
-                        {
-                            ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                .flags
-                                .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
-                            to_esm_uses += 1;
-                            if kind == ImportKind::Dynamic
-                                && other_flags.wrap == WrapKind::Cjs
-                                && other_flags.is_required_in_try
-                            {
-                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                    .flags
-                                    .insert(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS);
-                                import_once_uses += 1;
-                            }
-                        }
-
-                        // If this is an ESM wrapper, also depend on the exports object
-                        // since the final code will contain an inline reference to it.
-                        // This must be done for "require()" and "import()" expressions
-                        // but does not need to be done for "import" statements since
-                        // those just cause us to reference the exports directly.
-                        if other_flags.wrap == WrapKind::Esm
-                            && kind != ImportKind::Stmt
-                            && !rec_flags.contains(ImportRecordFlags::NAMESPACE_UNUSED)
-                        {
-                            uses.generate_symbol_import_and_use(
-                                source_index,
-                                part_index as u32,
-                                exports_refs[other_id],
-                                1,
-                                Index::source(other_source_index),
-                            );
-
-                            // If this is a "require()" call, then we should add the
-                            // "__esModule" marker to behave as if the module was converted
-                            // from ESM to CommonJS. This is done via a wrapper instead of
-                            // by modifying the exports object itself because the same ES
-                            // module may be simultaneously imported and required, and the
-                            // importing code should not see "__esModule" while the requiring
-                            // code should see "__esModule". This is an extremely complex
-                            // and subtle set of transpiler interop issues. See for example
-                            // https://github.com/evanw/esbuild/issues/1591.
-                            if kind == ImportKind::Require {
-                                let returns_module_exports =
-                                    meta.resolved_exports[other_id].contains(b"module.exports");
-                                let flag = if returns_module_exports {
-                                    ImportRecordFlags::RETURNS_MODULE_EXPORTS
-                                } else {
-                                    to_common_js_uses += 1;
-                                    ImportRecordFlags::WRAP_WITH_TO_COMMONJS
-                                };
-                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                    .flags
-                                    .insert(flag);
-                            }
-                        }
-                    }
-
-                    if kind == ImportKind::Stmt
-                        && other_export_kind == ExportsKind::EsmWithDynamicFallback
-                        && ast.named_imports[id].iter().any(|(&import_ref, import)| {
-                            import.import_record_index == import_record_index
-                                && match import.alias_is_star {
-                                    true => (this.graph.symbols.get_const(import_ref))
-                                        .is_some_and(|it| it.starts_dotted_type()),
-                                    false => import.alias.is_some_and(|alias| {
-                                        !meta.resolved_exports[other_id].contains(alias.slice())
-                                    }),
-                                }
-                        })
-                    {
-                        // This reads a name from the dynamic export fallback object. Unlike
-                        // esbuild, other imports do not depend on it: it keeps every export alive.
-                        uses.generate_symbol_import_and_use(
-                            source_index,
-                            part_index as u32,
-                            exports_refs[other_id],
-                            1,
-                            Index::source(other_source_index),
-                        );
-                    }
-                }
-
-                // If there's an ES6 export star statement of a non-ES6 module, then we're
-                // going to need the "__reExport" symbol from the runtime
-                let mut re_export_uses: u32 = 0;
-
-                for &import_record_index in ast.export_star_import_records[id].iter() {
-                    let rec_source_index = ast.import_records[id].as_slice()
-                        [import_record_index as usize]
-                        .source_index;
-
-                    // `convert_stmts_for_chunk` prints a wrapped lifted file's export star as
-                    // `module.exports = <value>`: the part needs `module` and that value.
-                    if wrap == WrapKind::Cjs
-                        && uses.ast_flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-                        && !(rec_source_index.is_valid() && rec_source_index.get() == source_index)
-                    {
-                        if rec_source_index.is_valid() {
-                            let other_id = rec_source_index.get() as usize;
-                            if ast.exports_kind[other_id] != ExportsKind::Cjs {
-                                uses.generate_symbol_import_and_use(
-                                    source_index,
-                                    part_index as u32,
-                                    exports_refs[other_id],
-                                    1,
-                                    Index::source(rec_source_index.get()),
-                                );
-                            }
-                        } else if output_format.keep_es6_import_export_syntax() {
-                            ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                .flags
-                                .insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
-                        }
-                        uses.generate_symbol_import_and_use(
-                            source_index,
-                            part_index as u32,
-                            module_refs[id],
-                            1,
-                            Index::source(source_index),
-                        );
-                        continue;
-                    }
-
-                    // Such a "__reExport" runs no file, so only the namespace object needs it.
-                    // Unlike in esbuild, it is left out with that object.
-                    if part_index as u32 != bun_ast::NAMESPACE_EXPORT_PART_INDEX
-                        && output_format == Format::Esm
-                        && export_kind == ExportsKind::EsmWithDynamicFallback
-                        && (rec_source_index.is_invalid()
-                            || ast.exports_kind[rec_source_index.get() as usize] == export_kind)
-                    {
-                        continue;
-                    }
-
-                    let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (flag.is_imported
-                            || flag.default_export_is_namespace
-                            || !output_format.keep_es6_import_export_syntax());
-                    if rec_source_index.is_valid() {
-                        let other_source_index = rec_source_index.get();
-                        let other_id = other_source_index as usize;
-                        debug_assert!(other_id < meta.flags.len());
-                        let other_export_kind = ast.exports_kind[other_id];
-                        if other_source_index != source_index && other_export_kind.is_dynamic() {
-                            happens_at_runtime = true;
-                        }
-
-                        if other_export_kind.is_esm_with_dynamic_fallback() {
-                            // This looks like "__reExport(exports_a, exports_b)". Make sure to
-                            // pull in the "exports_b" symbol into this export star. This matters
-                            // in code splitting situations where the "export_b" symbol might live
-                            // in a different chunk than this export star.
-                            uses.generate_symbol_import_and_use(
-                                source_index,
-                                part_index as u32,
-                                exports_refs[other_id],
-                                1,
-                                Index::source(other_source_index),
-                            );
-                        }
-                    }
-
-                    if happens_at_runtime {
-                        // Depend on this file's "exports" object for the first argument to "__reExport"
-                        uses.generate_symbol_import_and_use(
-                            source_index,
-                            part_index as u32,
-                            exports_refs[id],
-                            1,
-                            Index::source(source_index),
-                        );
-                        uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
-                        let record_flags = &mut ast.import_records[id].as_mut_slice()
-                            [import_record_index as usize]
-                            .flags;
-                        record_flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
-                        // "import * as ns from 'path'; __reExport(exports, ns)"
-                        if rec_source_index.is_invalid()
-                            && output_format.keep_es6_import_export_syntax()
-                        {
-                            record_flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
-                        }
-                        re_export_uses += 1;
-                    }
-                }
-
-                if output_format != Format::InternalBakeDev {
-                    // If there's an ES6 import of a CommonJS module, then we're going to need the
-                    // "__toESM" symbol from the runtime to wrap the result of "require()"
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__toESM",
-                        to_esm_uses,
-                    );
-
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__importOnce",
-                        import_once_uses,
-                    );
-
-                    // If there's a CommonJS require of an ES6 module, then we're going to need the
-                    // "__toCommonJS" symbol from the runtime to wrap the exports object
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__toCommonJS",
-                        to_common_js_uses,
-                    );
-
-                    // If there are unbundled calls to "require()" and we're not generating
-                    // code for node, then substitute a "__require" wrapper for "require".
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__require",
-                        runtime_require_uses,
-                    );
-
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__reExport",
-                        re_export_uses,
-                    );
-
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__preload",
-                        preload_uses,
-                    );
-
-                    uses.generate_runtime_symbol_import_and_use(
-                        source_index,
-                        Index::part(part_index as u32),
-                        b"__promiseAll",
-                        promise_all_uses,
-                    );
-                }
-            }
+            // Also depend on any files that re-exported this symbol in between the
+            // file containing the import and the file containing the imported symbol
+            part.dependencies.append_slice_assume_capacity(re_exports);
         }
     }
 
-    Ok(())
+    let has_records_left = graph.files.items_entry_point_kind()[id].is_entry_point()
+        || dynamic_export_stars(graph, uses).next().is_some();
+    if !has_records_left {
+        depend_on_import_records(c, uses, arena);
+    }
+
+    PendingBinding {
+        names: names_after_file(c, uses.source_index, arena),
+        file_dependencies,
+        merges,
+        has_records_left,
+    }
+}
+
+fn names_after_file<'a>(
+    c: &LinkerContext,
+    source_index: IndexInt,
+    arena: &'a bun_alloc::Arena,
+) -> [Option<(Ref, &'a [u8])>; 3] {
+    let (ast, id) = (&c.graph.ast, source_index as usize);
+    let wrap = c.graph.meta.items_flags()[id].wrap;
+    let ident = c.get_source(source_index).fmt_identifier().to_string();
+    let name = |is_renamed: bool, r#ref: Ref, prefix: &[u8]| {
+        (is_renamed && r#ref.is_valid()).then(|| {
+            let name = arena.alloc_slice_fill_default(prefix.len() + ident.len());
+            (
+                r#ref,
+                &*bun_core::concat_into(name, &[prefix, ident.as_bytes()]),
+            )
+        })
+    };
+
+    // If this isn't CommonJS, then rename the unused "exports" and "module"
+    // variables to avoid them causing the identically-named variables in
+    // actual CommonJS files from being renamed. This is purely about
+    // aesthetics and is not about correctness. This is done here because by
+    // this point, we know the CommonJS status will not change further.
+    let is_esm = wrap != WrapKind::Cjs
+        && ast.items_exports_kind()[id] != ExportsKind::Cjs
+        && c.options.output_format != Format::InternalBakeDev;
+    [
+        // Use "init_*" for ESM wrappers instead of "require_*"
+        name(wrap == WrapKind::Esm, ast.items_wrapper_ref()[id], b"init_"),
+        name(is_esm, ast.items_exports_ref()[id], b"exports_"),
+        name(is_esm, ast.items_module_ref()[id], b"module_"),
+    ]
+}
+
+/// Pre-generate symbols for re-exports CommonJS symbols in case they
+/// are necessary later. This is done now because the symbols map cannot be
+/// mutated later due to parallelism.
+fn generate_cjs_export_copies(graph: &mut LinkerGraph, source_index: IndexInt) {
+    let (id, arena) = (source_index as usize, graph.arena());
+    let aliases = &graph.meta.items_sorted_and_filtered_export_aliases()[id];
+    let copies = bun_alloc::AstAlloc::vec_from_iter(aliases.iter().map(|alias| {
+        let name =
+            bun_alloc::arena_format!(in arena, "export_{}", bun_core::fmt::fmt_identifier(alias));
+        crate::linker_graph::generate_new_symbol(
+            &mut graph.symbols,
+            graph.ast.items_module_scope_mut(),
+            source_index,
+            SymbolKind::Other,
+            name.into_bump_str().as_bytes(),
+        )
+    }));
+    graph.meta.items_cjs_export_copies_mut()[id] = copies;
+}
+
+/// An entry point depends on all exports so they are included.
+fn add_entry_point_part(this: &mut LinkerContext, source_index: IndexInt) {
+    let (graph, id) = (&mut this.graph, source_index as usize);
+    let (flag, output_format) = (graph.meta.items_flags()[id], this.options.output_format);
+    let force_include_exports = flag.force_include_exports_for_entry_point;
+    let include_namespace = force_include_exports
+        || LinkerContext::chunk_default_export_is_namespace(flag, graph.ast.items_flags()[id]);
+    let add_wrapper = flag.wrap != WrapKind::None;
+
+    let extra_count = (include_namespace as usize) + (add_wrapper as usize);
+
+    let mut dependencies =
+        bun_ast::DependencyList::with_capacity_in(extra_count, bun_alloc::AstAlloc);
+
+    for alias in graph.meta.items_sorted_and_filtered_export_aliases()[id].iter() {
+        let exp = graph.meta.items_resolved_exports()[id].get(alias).unwrap();
+        let mut target_source_index = exp.data.source_index;
+        let mut target_ref = exp.data.import_ref;
+        dependencies.extend(exp.initialized_by);
+
+        // If this is an import, then target what the import points to
+        if let Some(import_data) =
+            graph.meta.items_imports_to_bind()[target_source_index.get() as usize].get(&target_ref)
+        {
+            target_source_index = import_data.data.source_index;
+            target_ref = import_data.data.import_ref;
+
+            for dep in import_data.re_exports.slice() {
+                dependencies.push(*dep);
+            }
+        }
+
+        // Pull in all declarations of this symbol
+        let top_to_parts = graph.top_level_symbol_to_parts(target_source_index.get(), target_ref);
+        dependencies.extend(Dependency::on_symbol(
+            target_source_index.get(),
+            target_ref,
+            top_to_parts,
+        ));
+    }
+
+    dependencies.reserve(extra_count);
+
+    // Ensure "exports" is included if the current output format needs it
+    if include_namespace {
+        dependencies.push(Dependency::on_part(
+            Index::source(source_index),
+            bun_ast::NAMESPACE_EXPORT_PART_INDEX,
+        ));
+    }
+
+    // Include the wrapper if present
+    if add_wrapper {
+        dependencies.push(Dependency::on_part(
+            Index::source(source_index),
+            graph.meta.items_wrapper_part_index()[id].get(),
+        ));
+    }
+
+    // Represent these constraints with a dummy part
+    let entry_point_part_index = graph.add_part_to_file(
+        source_index,
+        Part {
+            dependencies,
+            can_be_removed_if_unused: false,
+            ..Default::default()
+        },
+    );
+
+    // Pull in the "__toCommonJS" symbol if we need it due to being an entry point
+    if force_include_exports && output_format != Format::InternalBakeDev {
+        graph.generate_runtime_symbol_import_and_use(
+            source_index,
+            Index::part(entry_point_part_index),
+            b"__toCommonJS",
+            1,
+        );
+    }
+
+    this.entry_point_part_indices[id] = entry_point_part_index;
+}
+
+/// The import records of the file's `export *` statements that may leave code behind.
+fn dynamic_export_stars(graph: &LinkerGraph, uses: &FileUses) -> impl Iterator<Item = u32> {
+    let stars = &graph.ast.items_export_star_import_records()[uses.source_index as usize];
+    stars.iter().copied().filter(|&star| {
+        let other = uses.import_records[star as usize].source_index;
+        uses.ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+            || !other.is_valid()
+            || graph.ast.items_exports_kind()[other.get() as usize].is_dynamic()
+    })
+}
+
+/// Encode import-specific constraints in the dependency graph
+fn depend_on_import_records<'a>(
+    c: &LinkerContext<'_, 'a>,
+    uses: &mut FileUses<'a>,
+    arena: &'a bun_alloc::Arena,
+) {
+    let (graph, ast, meta) = (&c.graph, &c.graph.ast, &c.graph.meta);
+    let (source_index, id) = (uses.source_index, uses.source_index as usize);
+    let (output_format, code_splitting) = (c.options.output_format, graph.code_splitting);
+    let module_preload = c.module_preload();
+    let input_files = c.parse_graph().input_files.items_source();
+    let entry_point_kinds = graph.files.items_entry_point_kind();
+    let (exports_refs, module_refs) = (ast.items_exports_ref(), ast.items_module_ref());
+    let flag = meta.items_flags()[id];
+    let (wrap, export_kind) = (flag.wrap, ast.items_exports_kind()[id]);
+
+    bun_core::scoped_log!(
+        LinkerCtx,
+        "Binding {} imports for file {} (#{})",
+        uses.import_records.len(),
+        bstr::BStr::new(&input_files[id].path.text),
+        id
+    );
+
+    // Several of them are awaited together. A file with a wrapper has the use in its part.
+    let is_call_of_wrapper = |record: &ImportRecord, is_async: bool| {
+        let other = record.source_index;
+        record.kind == ImportKind::Stmt && other.is_valid() && {
+            let other_flags = meta.items_flags()[other.get() as usize];
+            other_flags.wrap == WrapKind::Esm
+                && other_flags.is_async_or_has_async_dependency == is_async
+        }
+    };
+    let records = uses.import_records.as_slice();
+    let mut async_dependencies = records.iter().filter(|it| is_call_of_wrapper(it, true));
+    let mut stars = ast.items_export_star_import_records()[id].iter();
+    let waits_for_several = wrap == WrapKind::None
+        && async_dependencies.next().is_some()
+        && (async_dependencies.next().is_some()
+            || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
+
+    let dynamic_stars: Vec<u32> = dynamic_export_stars(graph, uses).collect();
+    let parts_len = uses.parts.len() as usize;
+    for part_index in 0..parts_len {
+        let mut to_esm_uses: u32 = 0;
+        let mut promise_all_uses: u32 = 0;
+        let mut import_once_uses: u32 = 0;
+        let mut to_common_js_uses: u32 = 0;
+        let mut runtime_require_uses: u32 = 0;
+        let mut preload_uses: u32 = 0;
+
+        // Imports of wrapped files must depend on the wrapper
+        // By index, because the body writes to `uses.parts`.
+        let import_record_indices_len = uses.parts.as_slice()[part_index]
+            .import_record_indices
+            .len() as usize;
+        for iri in 0..import_record_indices_len {
+            let import_record_index = uses.parts.as_slice()[part_index]
+                .import_record_indices
+                .slice()[iri];
+            let (kind, rec_source_index, rec_flags) = {
+                let record = &uses.import_records.as_slice()[import_record_index as usize];
+                (record.kind, record.source_index, record.flags)
+            };
+            let other_id = rec_source_index.value() as usize;
+
+            // Don't follow external imports (this includes import() expressions)
+            // Short-circuit: `is_external_dynamic_import` indexes by
+            // `record.source_index`, so it must only run when that index is valid.
+            let is_external_dyn = rec_source_index.is_valid() && {
+                let record = &uses.import_records.as_slice()[import_record_index as usize];
+                is_external_dynamic_import(code_splitting, entry_point_kinds, record, source_index)
+            };
+            if !rec_source_index.is_valid() || is_external_dyn {
+                if output_format == Format::InternalBakeDev {
+                    continue;
+                }
+                if module_preload && is_external_dyn && kind == ImportKind::Dynamic {
+                    preload_uses += 1;
+                }
+
+                // This is an external import. Check if it will be a "require()" call.
+                if kind == ImportKind::Require
+                    || !output_format.keep_es6_import_export_syntax()
+                    || kind == ImportKind::Dynamic
+                {
+                    // We should use "__require" instead of "require" if we're not
+                    // generating a CommonJS output file, since it won't exist otherwise.
+                    // An `import()` is printed as-is and never becomes `__require()`,
+                    // nor does a split `require()` (`import.meta.require`).
+                    if kind != ImportKind::Dynamic
+                        && !is_external_dyn
+                        && should_call_runtime_require(output_format)
+                    {
+                        runtime_require_uses += 1;
+                    }
+
+                    let record =
+                        &mut uses.import_records.as_mut_slice()[import_record_index as usize];
+                    if kind == ImportKind::Stmt && record.path.text == record.original_path {
+                        record.path.text = specifier_for_require(record.path.text, arena);
+                    }
+
+                    // A split `require()` whose target is CommonJS at link
+                    // time (for example a lifted `module.exports = require()`
+                    // file the linker wrapped again): the chunk exports only
+                    // `default: module.exports`, so the printed call reads
+                    // `.default` to return `module.exports`, the same value
+                    // an unsplit `require()` returns.
+                    if kind == ImportKind::Require
+                        && is_external_dyn
+                        && rec_source_index.is_valid()
+                        && ast.items_exports_kind()[rec_source_index.get() as usize]
+                            == ExportsKind::Cjs
+                    {
+                        uses.import_records.as_mut_slice()[import_record_index as usize]
+                            .flags
+                            .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
+                    }
+                    if is_external_dyn && meta.items_flags()[other_id].default_export_is_namespace {
+                        let flags = &mut uses.import_records.as_mut_slice()
+                            [import_record_index as usize]
+                            .flags;
+                        if kind != ImportKind::Require {
+                            flags.insert(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT);
+                        } else if !meta.items_resolved_exports()[other_id]
+                            .contains(b"module.exports")
+                        {
+                            flags.insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
+                            to_common_js_uses += 1;
+                        }
+                    }
+
+                    // If this wasn't originally a "require()" call, then we may need
+                    // to wrap this in a call to the "__toESM" wrapper to convert from
+                    // CommonJS semantics to ESM semantics.
+                    //
+                    // Unfortunately this adds some additional code since the conversion
+                    // is somewhat complex. As an optimization, we can avoid this if the
+                    // following things are true:
+                    //
+                    // - The import is an ES module statement (e.g. not an "import()" expression)
+                    // - The ES module namespace object must not be captured
+                    // - The "default" and "__esModule" exports must not be accessed
+                    //
+                    if kind != ImportKind::Require
+                        && (kind != ImportKind::Stmt
+                            || rec_flags.contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
+                            || rec_flags.contains(ImportRecordFlags::CONTAINS_DEFAULT_ALIAS)
+                            || rec_flags.contains(ImportRecordFlags::CONTAINS_ES_MODULE_ALIAS))
+                    {
+                        // For dynamic imports to cross-chunk CJS modules, we need extra
+                        // unwrapping in js_printer (.then((m)=>__toESM(m.default))).
+                        // For other cases (static imports, truly external), use standard wrapping.
+                        if rec_source_index.is_valid()
+                            && is_external_dyn
+                            && ast.items_exports_kind()[rec_source_index.get() as usize]
+                                == ExportsKind::Cjs
+                        {
+                            // Cross-chunk dynamic import to CJS - needs special handling in printer
+                            uses.import_records.as_mut_slice()[import_record_index as usize]
+                                .flags
+                                .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
+                            to_esm_uses += 1;
+                        } else if kind != ImportKind::Dynamic {
+                            // Static imports to external CJS modules need __toESM wrapping
+                            uses.import_records.as_mut_slice()[import_record_index as usize]
+                                .flags
+                                .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
+                            to_esm_uses += 1;
+                        }
+                        // Dynamic imports of an ES module chunk or a truly external module: no wrapping
+                    }
+                }
+                continue;
+            }
+
+            debug_assert!(other_id < meta.len());
+            let other_flags = meta.items_flags()[other_id];
+            let other_export_kind = ast.items_exports_kind()[other_id];
+            let other_source_index = other_id as u32;
+
+            if waits_for_several
+                && kind == ImportKind::Stmt
+                && other_flags.wrap == WrapKind::Esm
+                && other_flags.is_async_or_has_async_dependency
+            {
+                promise_all_uses += 1;
+            }
+
+            if other_flags.wrap != WrapKind::None {
+                // Depend on the automatically-generated require wrapper symbol
+                let wrapper_ref = ast.items_wrapper_ref()[other_id];
+                if wrapper_ref.is_valid() {
+                    uses.generate_symbol_import_and_use(
+                        graph,
+                        part_index as u32,
+                        wrapper_ref,
+                        1,
+                        Index::source(other_source_index),
+                    );
+                }
+
+                // This is an ES6 import of a CommonJS module, so it needs the
+                // "__toESM" wrapper as long as it's not a bare "require()".
+                // A same-chunk `import()` of a lifted CommonJS module needs it
+                // too, so that `default` is `module.exports` (the namespace).
+                if kind != ImportKind::Require
+                    && (other_export_kind == ExportsKind::Cjs
+                        || (kind == ImportKind::Dynamic
+                            && other_flags.wrap == WrapKind::Esm
+                            && ast.items_flags()[other_id]
+                                .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)))
+                    && output_format != Format::InternalBakeDev
+                    && input_files[other_id].path.namespace
+                        != crate::resolve_import::DISABLED_NAMESPACE
+                {
+                    uses.import_records.as_mut_slice()[import_record_index as usize]
+                        .flags
+                        .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
+                    to_esm_uses += 1;
+                    if kind == ImportKind::Dynamic
+                        && other_flags.wrap == WrapKind::Cjs
+                        && other_flags.is_required_in_try
+                    {
+                        uses.import_records.as_mut_slice()[import_record_index as usize]
+                            .flags
+                            .insert(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS);
+                        import_once_uses += 1;
+                    }
+                }
+
+                // If this is an ESM wrapper, also depend on the exports object
+                // since the final code will contain an inline reference to it.
+                // This must be done for "require()" and "import()" expressions
+                // but does not need to be done for "import" statements since
+                // those just cause us to reference the exports directly.
+                if other_flags.wrap == WrapKind::Esm
+                    && kind != ImportKind::Stmt
+                    && !rec_flags.contains(ImportRecordFlags::NAMESPACE_UNUSED)
+                {
+                    uses.generate_symbol_import_and_use(
+                        graph,
+                        part_index as u32,
+                        exports_refs[other_id],
+                        1,
+                        Index::source(other_source_index),
+                    );
+
+                    // If this is a "require()" call, then we should add the
+                    // "__esModule" marker to behave as if the module was converted
+                    // from ESM to CommonJS. This is done via a wrapper instead of
+                    // by modifying the exports object itself because the same ES
+                    // module may be simultaneously imported and required, and the
+                    // importing code should not see "__esModule" while the requiring
+                    // code should see "__esModule". This is an extremely complex
+                    // and subtle set of transpiler interop issues. See for example
+                    // https://github.com/evanw/esbuild/issues/1591.
+                    if kind == ImportKind::Require {
+                        let returns_module_exports =
+                            meta.items_resolved_exports()[other_id].contains(b"module.exports");
+                        let flag = if returns_module_exports {
+                            ImportRecordFlags::RETURNS_MODULE_EXPORTS
+                        } else {
+                            to_common_js_uses += 1;
+                            ImportRecordFlags::WRAP_WITH_TO_COMMONJS
+                        };
+                        uses.import_records.as_mut_slice()[import_record_index as usize]
+                            .flags
+                            .insert(flag);
+                    }
+                }
+            }
+
+            if kind == ImportKind::Stmt
+                && other_export_kind == ExportsKind::EsmWithDynamicFallback
+                && ast.items_named_imports()[id]
+                    .iter()
+                    .any(|(&import_ref, import)| {
+                        import.import_record_index == import_record_index
+                            && match import.alias_is_star {
+                                true => (graph.symbols.get_const(import_ref))
+                                    .is_some_and(|it| it.starts_dotted_type()),
+                                false => import.alias.is_some_and(|alias| {
+                                    !meta.items_resolved_exports()[other_id].contains(alias.slice())
+                                }),
+                            }
+                    })
+            {
+                // This reads a name from the dynamic export fallback object. Unlike
+                // esbuild, other imports do not depend on it: it keeps every export alive.
+                uses.generate_symbol_import_and_use(
+                    graph,
+                    part_index as u32,
+                    exports_refs[other_id],
+                    1,
+                    Index::source(other_source_index),
+                );
+            }
+        }
+
+        // If there's an ES6 export star statement of a non-ES6 module, then we're
+        // going to need the "__reExport" symbol from the runtime
+        let mut re_export_uses: u32 = 0;
+
+        for &import_record_index in &dynamic_stars {
+            let rec_source_index =
+                uses.import_records.as_slice()[import_record_index as usize].source_index;
+
+            // `convert_stmts_for_chunk` prints a wrapped lifted file's export star as
+            // `module.exports = <value>`: the part needs `module` and that value.
+            if wrap == WrapKind::Cjs
+                && uses.ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                && !(rec_source_index.is_valid() && rec_source_index.get() == source_index)
+            {
+                if rec_source_index.is_valid() {
+                    let other_id = rec_source_index.get() as usize;
+                    if ast.items_exports_kind()[other_id] != ExportsKind::Cjs {
+                        uses.generate_symbol_import_and_use(
+                            graph,
+                            part_index as u32,
+                            exports_refs[other_id],
+                            1,
+                            Index::source(rec_source_index.get()),
+                        );
+                    }
+                } else if output_format.keep_es6_import_export_syntax() {
+                    uses.import_records.as_mut_slice()[import_record_index as usize]
+                        .flags
+                        .insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                }
+                uses.generate_symbol_import_and_use(
+                    graph,
+                    part_index as u32,
+                    module_refs[id],
+                    1,
+                    Index::source(source_index),
+                );
+                continue;
+            }
+
+            // Such a "__reExport" runs no file, so only the namespace object needs it.
+            // Unlike in esbuild, it is left out with that object.
+            if part_index as u32 != bun_ast::NAMESPACE_EXPORT_PART_INDEX
+                && output_format == Format::Esm
+                && export_kind == ExportsKind::EsmWithDynamicFallback
+                && (rec_source_index.is_invalid()
+                    || ast.items_exports_kind()[rec_source_index.get() as usize] == export_kind)
+            {
+                continue;
+            }
+
+            let mut happens_at_runtime = rec_source_index.is_invalid()
+                && (flag.is_imported
+                    || flag.default_export_is_namespace
+                    || !output_format.keep_es6_import_export_syntax());
+            if rec_source_index.is_valid() {
+                let other_source_index = rec_source_index.get();
+                let other_id = other_source_index as usize;
+                debug_assert!(other_id < meta.len());
+                let other_export_kind = ast.items_exports_kind()[other_id];
+                if other_source_index != source_index && other_export_kind.is_dynamic() {
+                    happens_at_runtime = true;
+                }
+
+                if other_export_kind.is_esm_with_dynamic_fallback() {
+                    // This looks like "__reExport(exports_a, exports_b)". Make sure to
+                    // pull in the "exports_b" symbol into this export star. This matters
+                    // in code splitting situations where the "export_b" symbol might live
+                    // in a different chunk than this export star.
+                    uses.generate_symbol_import_and_use(
+                        graph,
+                        part_index as u32,
+                        exports_refs[other_id],
+                        1,
+                        Index::source(other_source_index),
+                    );
+                }
+            }
+
+            if happens_at_runtime {
+                // Depend on this file's "exports" object for the first argument to "__reExport"
+                uses.generate_symbol_import_and_use(
+                    graph,
+                    part_index as u32,
+                    exports_refs[id],
+                    1,
+                    Index::source(source_index),
+                );
+                uses.ast_flags.insert(AstFlags::USES_EXPORTS_REF);
+                let record_flags =
+                    &mut uses.import_records.as_mut_slice()[import_record_index as usize].flags;
+                record_flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                // "import * as ns from 'path'; __reExport(exports, ns)"
+                if rec_source_index.is_invalid() && output_format.keep_es6_import_export_syntax() {
+                    record_flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                }
+                re_export_uses += 1;
+            }
+        }
+
+        if output_format != Format::InternalBakeDev {
+            // If there's an ES6 import of a CommonJS module, then we're going to need the
+            // "__toESM" symbol from the runtime to wrap the result of "require()"
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__toESM",
+                to_esm_uses,
+            );
+
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__importOnce",
+                import_once_uses,
+            );
+
+            // If there's a CommonJS require of an ES6 module, then we're going to need the
+            // "__toCommonJS" symbol from the runtime to wrap the exports object
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__toCommonJS",
+                to_common_js_uses,
+            );
+
+            // If there are unbundled calls to "require()" and we're not generating
+            // code for node, then substitute a "__require" wrapper for "require".
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__require",
+                runtime_require_uses,
+            );
+
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__reExport",
+                re_export_uses,
+            );
+
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__preload",
+                preload_uses,
+            );
+
+            uses.generate_runtime_symbol_import_and_use(
+                graph,
+                Index::part(part_index as u32),
+                b"__promiseAll",
+                promise_all_uses,
+            );
+        }
+    }
 }
 
 /// Not in esbuild, which moves no initializer out of a wrapper, so a cycle cannot see one too early.

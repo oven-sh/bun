@@ -129,7 +129,34 @@ impl LineOffsetTable {
         let base = contents.as_ptr() as usize;
 
         let mut remaining = contents;
+        // Where `\n` is the only line break in ASCII, all lines up to the next other character take one search.
+        let mut left_at_next_search = match strings::contains_char(contents, b'\r') {
+            true => 0,
+            false => contents.len(),
+        };
         while !remaining.is_empty() {
+            if remaining.len() <= left_at_next_search && column == 0 {
+                // A search allocates, so there is not one for each of many non-ASCII lines.
+                const MIN_BYTES_PER_SEARCH: usize = 1024;
+                left_at_next_search = remaining.len().saturating_sub(MIN_BYTES_PER_SEARCH);
+                let ascii_len =
+                    strings::first_non_ascii(remaining).map_or(remaining.len(), |it| it as usize);
+                let offset = (contents.len() - remaining.len()) as u32;
+                let mut starts = strings::line_starts(&remaining[..ascii_len]);
+                let unfinished_line = starts.pop().unwrap_or(0);
+                for start in starts {
+                    list.append(LineOffsetTable {
+                        byte_offset_to_start_of_line: offset + start,
+                        byte_offset_to_first_non_ascii: i32::MAX as u32,
+                        columns_for_non_ascii: empty_box(),
+                    })?;
+                }
+                remaining = &remaining[unfinished_line as usize..];
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+
             let b0 = remaining[0];
             let len_ = strings::wtf8_byte_sequence_length_with_invalid(b0);
             // After the SIMD skip below lands, the loop head

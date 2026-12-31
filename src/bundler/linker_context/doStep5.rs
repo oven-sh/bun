@@ -189,17 +189,13 @@ impl LinkerContext<'_, '_> {
         // Lets the inner loop skip the lookup for files with no imports (≈ all leaf modules).
         let named_imports_is_empty = named_imports.is_empty();
 
-        // PERF: hoist this file's two `top_level_symbols_to_parts`
-        // sub-maps rather than going through
-        // `c.topLevelSymbolsToParts(id, ref)` per symbol-use — that is fine
-        // when the underlying ArrayHashMap has its index_header (O(1) get),
-        // but perf showed `find_hash` falling through to the linear
-        // scan branch here (≈87% of step5 self-time on three.js), so we (a)
-        // hoist the per-file column pointer math out of the J×K inner loop
-        // and (b) ensure the accelerator index is built on the large
-        // `top_level_symbols_to_parts[id]` map before probing it J times.
         let tlsp_overlay = &c.graph.meta.items_top_level_symbol_to_parts_overlay()[id as usize];
         let tlsp_ast = &c.graph.ast.items_top_level_symbols_to_parts()[id as usize];
+
+        bun_ast::prefetch_list(&c.graph.symbols.symbols_for_source[id as usize]);
+        for part in parts.iter() {
+            bun_ast::prefetch_list(part.symbol_uses.keys());
+        }
 
         // No longer uses, but they still decide which files run (step 6).
         let mut inlined_imports: Vec<Ref> = Vec::new();
@@ -343,13 +339,10 @@ impl LinkerContext<'_, '_> {
                 // Inlined `c.top_level_symbols_to_parts(id, declared)` against the
                 // hoisted per-file maps so the column pointer math (and the
                 // `&LinkerContext` deref) is out of the inner loop.
-                let other_parts: &[u32] = if let Some(overlay) = tlsp_overlay.get(&declared) {
-                    overlay.as_slice()
-                } else if let Some(list) = tlsp_ast.get(&declared) {
-                    list.as_slice()
-                } else {
-                    &[]
-                };
+                let other_parts = tlsp_overlay
+                    .get(declared)
+                    .or_else(|| tlsp_ast.get(declared))
+                    .unwrap_or_default();
 
                 if let Some(dependency) = Dependency::on_symbol(id, declared, other_parts)
                     && local_dependencies.insert(dependency.target, part_index_u32)

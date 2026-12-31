@@ -18,7 +18,59 @@ use crate::part::List as PartList;
 use crate::symbol::List as SymbolList;
 type ImportRecordList<'a> = crate::import_record::List<'a>;
 
-pub type TopLevelSymbolToParts = ArrayHashMap<Ref, AstVec<u32>, AutoContext, AstAlloc>;
+/// The parts of a file that declare each of its top-level symbols.
+#[derive(Default)]
+pub struct TopLevelSymbolToParts(
+    bun_collections::hashbrown::HashTable<(Ref, DeclaringParts), AstAlloc>,
+);
+
+enum DeclaringParts {
+    One(u32),
+    Many(bun_alloc::AstBox<AstVec<u32>>),
+}
+
+impl TopLevelSymbolToParts {
+    pub fn with_capacity(symbols: usize) -> Self {
+        Self(bun_collections::hashbrown::HashTable::with_capacity_in(
+            symbols, AstAlloc,
+        ))
+    }
+
+    #[inline]
+    fn hash(symbol: Ref) -> u64 {
+        let product = u64::from(symbol.inner_index()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        product ^ (product >> 32)
+    }
+
+    #[inline]
+    pub fn get(&self, symbol: Ref) -> Option<&[u32]> {
+        Some(
+            match &self.0.find(Self::hash(symbol), |it| it.0 == symbol)?.1 {
+                DeclaringParts::One(part) => core::slice::from_ref(part),
+                DeclaringParts::Many(parts) => parts,
+            },
+        )
+    }
+
+    pub fn push(&mut self, symbol: Ref, part: u32) {
+        let hash = Self::hash(symbol);
+        let Some((_, parts)) = self.0.find_mut(hash, |it| it.0 == symbol) else {
+            self.0
+                .insert_unique(hash, (symbol, DeclaringParts::One(part)), |it| {
+                    Self::hash(it.0)
+                });
+            return;
+        };
+        match parts {
+            DeclaringParts::One(first) => {
+                *parts = DeclaringParts::Many(bun_alloc::ast_box(AstAlloc::vec_from_slice(&[
+                    *first, part,
+                ])))
+            }
+            DeclaringParts::Many(parts) => parts.push(part),
+        }
+    }
+}
 
 pub struct Ast<'a> {
     pub approximate_newline_count: usize,

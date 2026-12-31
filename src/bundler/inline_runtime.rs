@@ -110,7 +110,7 @@ fn print_helpers(
         if symbol.kind == Kind::Unbound && !globals.iter().any(|it| **it == *symbol.original_name) {
             globals.push(symbol.original_name.into());
         }
-        let parts = runtime.top_level_symbols_to_parts.get(&ref_);
+        let parts = runtime.top_level_symbols_to_parts.get(ref_);
         for index in parts.into_iter().flatten().map(|&index| index as usize) {
             if !is_live.is_set(index) {
                 is_live.set(index);

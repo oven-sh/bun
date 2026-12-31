@@ -1,5 +1,5 @@
 #![feature(inherent_associated_types)]
-#![feature(adt_const_params, thread_local)]
+#![feature(adt_const_params, hint_prefetch, thread_local)]
 #![cfg_attr(any(test, feature = "test_support"), feature(linkage))]
 #![allow(incomplete_features)] // inherent_associated_types — used only for the ThreadPool::Worker path
 #![allow(non_snake_case, non_upper_case_globals)]
@@ -170,6 +170,7 @@ pub mod plugin_data;
 pub mod prelinked_module_graph;
 mod resolve_for_plugin;
 mod resolve_import;
+mod resolved_specifiers;
 mod scanned_imports;
 pub(crate) mod source_map;
 pub use bundled_ast::BundledAst;
@@ -216,6 +217,8 @@ pub mod linker_context {
 
     #[path = "convertStmtsForChunkForDevServer.rs"]
     pub mod convert_stmts_for_chunk_for_dev_server;
+
+    pub(crate) mod batches;
 
     #[path = "doStep5.rs"]
     pub mod do_step5;

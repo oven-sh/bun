@@ -1,4 +1,4 @@
-use bun_core::string_joiner::{StringJoiner, Watcher};
+use bun_core::string_joiner::StringJoiner;
 
 use crate::chunk::ChunkOutput;
 use crate::{Chunk, LinkerContext};
@@ -10,12 +10,7 @@ pub(crate) fn post_process_html_chunk<'r, 'a: 'r>(
     output: &mut ChunkOutput<'r, '_>,
 ) {
     // This is where we split output into pieces
-    // E0509: StringJoiner has Drop, so FRU `..Default::default()` is illegal — assign field instead.
     let mut j = StringJoiner::default();
-    j.watcher = Watcher {
-        input: chunk.unique_key,
-        ..Default::default()
-    };
 
     for compile_result in output.compile_results {
         j.push_static(compile_result.code());

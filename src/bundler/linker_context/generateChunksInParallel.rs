@@ -1,5 +1,6 @@
 use crate::mal_prelude::*;
 use bun_sort::{SharedSort, SortByNumber};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::borrow::Cow;
 use std::io::Write as _;
 
@@ -64,10 +65,14 @@ pub(crate) fn generate_compile_results<'a>(
             c.renamer_rows =
                 crate::linker_context::rename_symbols_in_chunk::renamer_rows(c, chunks);
         }
-        c.worker_pool().each_ptr(
-            (&*c, &*chunks),
-            |&(c, chunks), output, i| c.generate_js_renamer(&chunks[i], output),
-            outputs,
+        let symbols = crate::linker_context::rename_symbols_in_chunk::collect_symbols(c, chunks);
+        c.worker_pool().each_iter(
+            &*c,
+            |c, ((chunk, output), batches)| {
+                c.generate_js_renamer(chunk, &core::mem::take(batches), output)
+            },
+            outputs.len(),
+            chunks.iter().zip(outputs.iter_mut()).zip(symbols).rev(),
         );
         if !c.options.minify_identifiers {
             // Top-level names are final; name each file's nested scopes in
@@ -111,10 +116,11 @@ pub(crate) fn generate_compile_results<'a>(
         c.finish_loading_input_source_maps(log);
     }
 
-    if !c.source_maps.line_offsets.is_empty() {
+    if !c.source_maps.line_offsets.is_empty() || !c.source_maps.slow_line_offsets.is_empty() {
         debug!(" START {} source maps (line offset)", chunks.len());
         let column = c.graph.files.items_line_offset_table_mut();
         c.source_maps.line_offsets.finish(column);
+        c.source_maps.slow_line_offsets.finish(column);
         debug!("  DONE {} source maps (line offset)", chunks.len());
     }
 
@@ -131,25 +137,34 @@ pub(crate) fn generate_compile_results<'a>(
         (0..total_count).map(|_| CompileResult::default()).collect();
 
     debug!(" START {} compiling part ranges", total_count);
+    let mut tasks: Vec<_> = split_compile_results(chunks, &mut compile_results)
+        .enumerate()
+        .flat_map(|(chunk_index, mut rest)| {
+            let (c, chunk, len) = (&*c, &chunks[chunk_index], rest.len());
+            core::iter::from_fn(move || {
+                let first = len - rest.len();
+                let mut files = (first..len).map_while(|i| file_of_compile_result(chunk, i));
+                let count = c.files_in_task(total_count, &mut files);
+                Some(CompileTask {
+                    chunk_index,
+                    first,
+                    results: rest.split_off_mut(..count)?,
+                })
+            })
+        })
+        .collect();
+    let large = LargeTasks::take_from(c, chunks, &mut tasks);
     c.worker_pool().each_iter(
-        (&*c, &*chunks, &*outputs),
-        |&(c, chunks, outputs), (chunk_index, first, results)| {
-            for (i, result) in results.iter_mut().enumerate() {
-                *result = generate_compile_result(c, chunks, outputs, *chunk_index, *first + i);
+        (&*c, &*chunks, &*outputs, large),
+        |(c, chunks, outputs, large), own| {
+            for task in core::iter::from_fn(|| large.pop()).chain([core::mem::take(own)]) {
+                for (i, result) in (task.first..).zip(task.results) {
+                    *result = generate_compile_result(c, chunks, outputs, task.chunk_index, i);
+                }
             }
         },
-        total_count,
-        split_compile_results(chunks, &mut compile_results)
-            .enumerate()
-            .flat_map(|(chunk_index, mut rest)| {
-                let (c, chunk, len) = (&*c, &chunks[chunk_index], rest.len());
-                core::iter::from_fn(move || {
-                    let first = len - rest.len();
-                    let mut files = (first..len).map_while(|i| file_of_compile_result(chunk, i));
-                    let count = c.files_in_task(total_count, &mut files);
-                    Some((chunk_index, first, rest.split_off_mut(..count)?))
-                })
-            }),
+        tasks.len(),
+        tasks.into_iter(),
     );
     debug!("  DONE {} compiling part ranges", total_count);
 
@@ -162,6 +177,55 @@ pub(crate) fn generate_compile_results<'a>(
     }
 
     compile_results
+}
+
+/// Some consecutive compile results of a chunk.
+#[derive(Default)]
+struct CompileTask<'r> {
+    chunk_index: usize,
+    first: usize,
+    results: &'r mut [CompileResult],
+}
+
+/// A wrapped file is one task however large it is. If that starts last, every other thread waits for it.
+struct LargeTasks<'r> {
+    by_size: bun_threading::Guarded<Vec<(usize, CompileTask<'r>)>>,
+    /// Keeps thousands of tiny tasks from queueing on the lock.
+    is_drained: AtomicBool,
+}
+
+impl<'r> LargeTasks<'r> {
+    /// Leaves an empty task in the place of each, so that as many threads start.
+    fn take_from(c: &LinkerContext, chunks: &[Chunk], tasks: &mut [CompileTask<'r>]) -> Self {
+        const MIN_SIZE: usize = 128 * 1024;
+        let file_of = |it: &CompileTask| file_of_compile_result(&chunks[it.chunk_index], it.first);
+        let mut by_size = Vec::new();
+        for tasks_of_file in
+            tasks.chunk_by_mut(|a, b| a.chunk_index == b.chunk_index && file_of(a) == file_of(b))
+        {
+            let size = file_of(&tasks_of_file[0]).map_or(0, |file| {
+                c.get_source(file.get()).contents.len() / tasks_of_file.len()
+            });
+            if size >= MIN_SIZE {
+                by_size.extend((tasks_of_file.iter_mut()).map(|it| (size, core::mem::take(it))));
+            }
+        }
+        by_size.shared_sort_by_key(|it| it.0);
+        Self {
+            is_drained: AtomicBool::new(by_size.is_empty()),
+            by_size: bun_threading::Guarded::new(by_size),
+        }
+    }
+
+    fn pop(&self) -> Option<CompileTask<'r>> {
+        if self.is_drained.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut by_size = self.by_size.lock();
+        let (_, task) = by_size.pop()?;
+        self.is_drained.store(by_size.is_empty(), Ordering::SeqCst);
+        Some(task)
+    }
 }
 
 /// For the dev server: `outputs[0]` belongs to its JavaScript chunk, and the others to CSS chunks.

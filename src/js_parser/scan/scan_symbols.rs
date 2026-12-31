@@ -95,7 +95,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 );
                                 ts.property_accesses.insert(name, new_ref);
                                 self.symbols[new_ref.inner_index() as usize].namespace_alias =
-                                    Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                                    Some(self.arena.alloc(js_ast::NamespaceAlias {
                                         namespace_ref: ts.arg_ref,
                                         alias: js_ast::StoreStr::new(name),
                                         ..Default::default()

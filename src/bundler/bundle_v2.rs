@@ -90,6 +90,11 @@ pub struct BundleV2<'a> {
 
     /// The queue of `resolve_records_of_parsed_file`, kept for its capacity.
     pub(crate) late_resolve_queue: ResolveQueue<'a>,
+    /// The files that `resolve_import_records` has had `only_records` for.
+    pub(crate) files_resolved_late: bun_hash::FxHashSet<u32>,
+    pub(crate) resolved_specifiers: crate::resolved_specifiers::ResolvedSpecifiers<'a>,
+    /// Per barrel: the sorted (import record, `named_imports`) index pairs.
+    pub(crate) barrel_imports_by_record: bun_hash::FxHashMap<u32, Vec<(u32, u32)>>,
 
     /// The files that have import records at the onResolve plugins, by source index.
     pub(crate) records_at_plugins: ArrayHashMap<IndexInt, RecordsAtPlugins>,
@@ -132,6 +137,8 @@ pub struct BundleV2<'a> {
     /// dense and this is probed once per import in `on_parse_task_complete`
     /// (the main-thread parse-phase throughput limiter).
     pub(crate) requested_exports: Vec<Option<RequestedExports>>,
+    /// Files whose every `export *` leads to a file that has nothing left to be asked for.
+    pub(crate) settled_export_stars: bun_collections::ArrayHashMap<u32, ()>,
 }
 
 /// For the files whose target is not the one of `BundleV2::transpiler`.
@@ -2397,6 +2404,8 @@ pub mod bv2_impl {
 
         pub(crate) fn wait_for_parse(&mut self) {
             let any_loop = self.r#loop;
+            // Elsewhere a sleep can take many times as long as asked for.
+            let mut has_precise_sleep = cfg!(target_os = "linux");
             while !self.is_done() {
                 let graph = &self.graph;
                 if graph.plugin_requests == graph.pending_items + graph.deferred_pending
@@ -2407,8 +2416,11 @@ pub mod bv2_impl {
                     completion.wait_for_plugins(|| mini.wait_for_tasks());
                     continue;
                 }
+                self.let_results_accumulate(&mut has_precise_sleep);
                 any_loop.tick(core::ptr::from_mut(self).cast());
             }
+            // What follows may point import records at other files.
+            self.settled_export_stars.clear();
             bun_core::scoped_log!(
                 Bundle,
                 "Parsed {} files, producing {} ASTs",
@@ -2420,6 +2432,32 @@ pub mod bv2_impl {
                 .entry_points
                 .retain(|entry_point| entry_point.is_valid());
             self.report_conflicting_attributes();
+        }
+
+        /// With few cores, waking up for each parsed file takes a core from a worker each time.
+        fn let_results_accumulate(&self, has_precise_sleep: &mut bool) {
+            /// With more, the workers wait for this thread.
+            const MAX_THREADS: usize = 4;
+            /// Even the smallest files keep a worker busy for longer than `PAUSE`.
+            const MIN_FILES_PER_THREAD: usize = 64;
+            const PAUSE: core::time::Duration = core::time::Duration::from_micros(300);
+
+            let pending = self.graph.pending_items as usize;
+            let pool = self.graph.pool().worker_pool();
+            if *has_precise_sleep
+                && pending > MIN_FILES_PER_THREAD
+                && self.plugins.is_none()
+                && let threads @ ..=MAX_THREADS = pool.allowed_threads()
+                && pending > MIN_FILES_PER_THREAD * threads
+                && let bun_event_loop::AnyEventLoop::Mini(mini) = self.r#loop
+                && !mini.has_tasks()
+            {
+                std::thread::sleep(PAUSE);
+                // With a large timer slack, the workers have run out of files by now.
+                if mini.has_tasks() && pool.available_threads() >= threads {
+                    *has_precise_sleep = false;
+                }
+            }
         }
 
         /// Callers require an entry point, so none after parsing means one was dropped without an error.
@@ -2923,6 +2961,9 @@ pub mod bv2_impl {
                 source_code_length: 0,
                 thread_lock: bun_core::ThreadLock::init_locked(),
                 late_resolve_queue: ResolveQueue::default(),
+                files_resolved_late: Default::default(),
+                resolved_specifiers: Default::default(),
+                barrel_imports_by_record: Default::default(),
                 records_at_plugins: ArrayHashMap::new(),
                 resolve_dirs_from_plugins: ArrayHashMap::new(),
                 globs_at_plugins: Vec::new(),
@@ -2936,6 +2977,7 @@ pub mod bv2_impl {
                 drain_defer_task: DeferredBatchTask::default(),
                 has_any_top_level_await_modules: false,
                 requested_exports: Vec::new(),
+                settled_export_stars: Default::default(),
             });
             if let Some(bo) = bake_options {
                 debug_assert_eq!(
@@ -4458,7 +4500,9 @@ pub mod bv2_impl {
             }
         }
 
-        fn answer_taken(&self) {
+        fn answer_taken(&mut self) {
+            // The plugin may have written files.
+            self.resolved_specifiers.forget();
             if let Some(completion) = self.completion {
                 completion.turn.answer_taken();
             }
@@ -5467,7 +5511,7 @@ pub mod bv2_impl {
                     debug_assert!(self.graph.ast.items_parts()[idx.get() as usize].len() != 0); // will create a memory leak
                 }
             }
-            linker.compute_data_for_source_map();
+            linker.compute_data_for_source_map(linker.graph.reachable_files.clone());
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
@@ -6004,8 +6048,25 @@ pub mod bv2_impl {
             let source_dir = plugin_resolve_dir.unwrap_or_else(|| source.path.source_dir());
             let only_records = ctx.only_records;
             debug_assert!(only_records.is_none_or(<[u32]>::is_sorted));
+            let span = match only_records {
+                Some(&[only]) => only as usize..only as usize + 1,
+                _ => 0..ctx.import_records.len(),
+            };
+            // The first late pass undoes what `patch_import_record_source_indices` did to unused records.
+            let records_to_reset = if only_records.is_none()
+                || self.dev_server.is_some()
+                || self.files_resolved_late.insert(source.index.get())
+            {
+                &mut *ctx.import_records
+            } else {
+                &mut ctx.import_records[span.clone()]
+            };
             let mut estimated_resolve_queue_count: usize = 0;
-            for import_record in ctx.import_records.iter_mut() {
+            for import_record in records_to_reset {
+                core::hint::prefetch_read(
+                    import_record.path.text.as_ptr(),
+                    core::hint::Locality::L1,
+                );
                 if import_record
                     .flags
                     .contains(bun_ast::ImportRecordFlags::IS_INTERNAL)
@@ -6027,6 +6088,11 @@ pub mod bv2_impl {
                     import_record.source_index = Index::INVALID;
                 }
 
+                // The macro may have written files.
+                if import_record.path.namespace == bun_js_parser::Macro::NAMESPACE {
+                    self.resolved_specifiers.forget();
+                }
+
                 estimated_resolve_queue_count += (!(import_record
                     .flags
                     .contains(bun_ast::ImportRecordFlags::IS_INTERNAL)
@@ -6044,7 +6110,14 @@ pub mod bv2_impl {
             let mut last_error: Option<Error> = None;
             let for_dev_server = self.dev_server.is_some();
 
-            'outer: for (i, import_record) in ctx.import_records.iter_mut().enumerate() {
+            let directory = (!for_dev_server
+                && self.bun_watcher.is_none()
+                && matches!(ctx.plugin_answer, PluginAnswer::NotAsked)
+                // These may write files too, and a parse result does not say whether one ran.
+                && !self.plugins().is_some_and(|it| it.has_on_before_parse_plugins()))
+            .then(|| self.resolved_specifiers.directory(source_dir, ctx.target));
+
+            'outer: for (i, import_record) in span.clone().zip(&mut ctx.import_records[span]) {
                 if !only_selected_record(only_records, i) {
                     continue;
                 }
@@ -6328,6 +6401,18 @@ pub mod bv2_impl {
                         continue;
                     }
                 }
+
+                let specifier = directory.and_then(|it| it.specifier(import_record));
+                if last_error.is_none()
+                    && let Some((path, loader)) =
+                        specifier.and_then(|it| self.resolved_specifiers.get(it))
+                    && let Some(id) = self.path_to_source_index_map(target).get(path)
+                {
+                    import_record.loader = Some(loader);
+                    import_record.source_index = Index::init(id);
+                    continue;
+                }
+                let message_count = self.transpiler_for_target(target).resolver.log.msgs.len();
 
                 let mut had_busted_dir_cache = false;
                 let bust_count = _resolver::Resolver::dir_cache_bust_count();
@@ -6680,6 +6765,16 @@ pub mod bv2_impl {
                 let path_loader = path
                     .loader(&self.transpiler_for_target(target).options.loaders)
                     .unwrap_or(Loader::File);
+                if let Some(specifier) = specifier
+                    && import_record.loader.is_none()
+                    && path.is_file()
+                    && path.ignored_suffix().is_empty()
+                    // What the resolver logs, it logs for every import.
+                    && self.transpiler_for_target(target).resolver.log.msgs.len() == message_count
+                {
+                    self.resolved_specifiers
+                        .put(specifier, path.text, path_loader);
+                }
                 let import_record_loader = 'brk: {
                     let resolved_loader = path_loader.overridden_by(import_record.loader);
                     // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
@@ -7580,6 +7675,15 @@ pub mod bv2_impl {
                     };
 
                     this.graph.ast.set(result_source_index, result.ast);
+                    debug_assert!(
+                        !this
+                            .settled_export_stars
+                            .contains(&(result_source_index as u32))
+                    );
+                    this.graph.input_files.items_flags_mut()[result_source_index].set(
+                        crate::Graph::InputFileFlags::ENDS_EXPORT_REQUESTS,
+                        !result.has_re_exports,
+                    );
 
                     // Barrel optimization: eagerly record import requests and
                     // un-defer barrel records that are now needed.

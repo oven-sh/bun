@@ -41,8 +41,26 @@ impl CharFreq {
         if text.len() < SCAN_BIG_CHUNK_SIZE {
             scan_small(&mut self.freqs, text, delta);
         } else {
-            scan_big(&mut self.freqs, text, delta);
+            scan_big(&mut self.freqs, core::iter::once(text), delta);
         }
+    }
+
+    /// Adds `text` and subtracts each of `ranges` of it, mostly by not reading them.
+    pub fn scan_except(&mut self, text: &[u8], ranges: &[crate::Range]) {
+        if text.len() < SCAN_BIG_CHUNK_SIZE || !ranges.is_sorted_by(|a, b| a.end_i() <= b.loc.i()) {
+            self.scan(text, 1);
+            for range in ranges {
+                self.scan(&text[range.loc.i()..range.end_i()], -1);
+            }
+            return;
+        }
+        let starts = core::iter::once(0).chain(ranges.iter().map(|it| it.end_i()));
+        let ends = ranges.iter().map(|it| it.loc.i()).chain([text.len()]);
+        scan_big(
+            &mut self.freqs,
+            starts.zip(ends).map(|(start, end)| &text[start..end]),
+            1,
+        );
     }
 
     pub fn include(&mut self, other: &CharFreq) {
@@ -100,23 +118,25 @@ impl CharFreq {
     }
 }
 
-fn scan_big(out: &mut Buffer, text: &[u8], delta: i32) {
+fn scan_big<'t>(out: &mut Buffer, texts: impl Iterator<Item = &'t [u8]>, delta: i32) {
     // Four count tables fed round-robin so a run of the same byte does not
     // serialize on one counter's store-to-load latency; summed at the end.
     let mut counts = [[0u32; 256]; 4];
-    let (words, tail) = text.as_chunks::<8>();
-    for word in words {
-        counts[0][word[0] as usize] += 1;
-        counts[1][word[1] as usize] += 1;
-        counts[2][word[2] as usize] += 1;
-        counts[3][word[3] as usize] += 1;
-        counts[0][word[4] as usize] += 1;
-        counts[1][word[5] as usize] += 1;
-        counts[2][word[6] as usize] += 1;
-        counts[3][word[7] as usize] += 1;
-    }
-    for &c in tail {
-        counts[0][c as usize] += 1;
+    for text in texts {
+        let (words, tail) = text.as_chunks::<8>();
+        for word in words {
+            counts[0][word[0] as usize] += 1;
+            counts[1][word[1] as usize] += 1;
+            counts[2][word[2] as usize] += 1;
+            counts[3][word[3] as usize] += 1;
+            counts[0][word[4] as usize] += 1;
+            counts[1][word[5] as usize] += 1;
+            counts[2][word[6] as usize] += 1;
+            counts[3][word[7] as usize] += 1;
+        }
+        for &c in tail {
+            counts[0][c as usize] += 1;
+        }
     }
     let total = |c: u8| -> i32 {
         let c = c as usize;

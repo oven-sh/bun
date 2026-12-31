@@ -751,7 +751,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                         needs_decode = true;
                     } else if (QUOTE == 0x22 || QUOTE == 0x27) && Environment::IS_NATIVE {
                         let remainder = &contents[self.current..];
-                        if remainder.len() >= 4096 {
+                        if !remainder.is_empty() {
                             match index_of_interesting_character_in_string_literal(
                                 remainder,
                                 QUOTE as u8,

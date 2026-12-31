@@ -1,4 +1,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+// With less, `Result<Expr, Error>` is copied in odd pieces, which stalls the loads that follow.
+#[repr(align(4))]
 pub enum Error {
     #[error("SyntaxError")]
     SyntaxError,

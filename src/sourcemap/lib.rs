@@ -767,7 +767,8 @@ impl SourceMapPieces {
         j.push_static(&self.prefix);
         let mappings = &self.mappings;
 
-        while current < mappings.len() {
+        // Mappings are relative, so those after the last shift stay as they are.
+        while current < mappings.len() && shifts.len() > 1 {
             if mappings[current] == b';' {
                 generated.lines = generated.lines.add_scalar(1);
                 generated.columns = Ordinal::START;

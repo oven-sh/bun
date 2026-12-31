@@ -86,6 +86,27 @@ describe.concurrent.skipIf(!hasTier)("a closed program whose I/O the engine does
     });
   });
 
+  test("the bytes of long JSON are gone before it is parsed, even if another route streams its body", async () => {
+    using directory = tempDir("bun-static-closed-io", {});
+    const output = join(String(directory), "main");
+    expect(await build("long-json.js", output, ["--explain"])).toMatch(/^ +\.fromJSON \[\w+\] f64$/m);
+    const env = { ...bunEnv, BUN_STATIC_STATS: "requests" };
+    await using server = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", output] : [output], env, stderr: "pipe" });
+    const { value } = await server.stdout.getReader().read();
+    const url = Buffer.from(value!).toString().trim();
+    const post = async (path: string, body: string) =>
+      (await (await fetch(url + path, { method: "POST", body })).text()).split(" ");
+    expect((await post("stream", "abc"))[0]).toBe("3");
+    const [, before] = await post("json", '{"x":1}');
+    // The bytes, their text and the result have 64 MB each.
+    const [result, after] = await post("json", JSON.stringify({ x: 3, y: Array(65536).fill("\n".padEnd(1000)) }));
+    expect(result).toBe('{"fromJSON":9}');
+    expect(+after - +before).toBeLessThan(isASAN ? Infinity : 2.5 * 64);
+    // The next body would find the engine's buffer still there.
+    server.kill();
+    expect((await server.stderr.text()).match(/^request: freeBody/gm)).toHaveLength(1);
+  });
+
   test("a response with options takes one message, and no reflection", async () => {
     using directory = tempDir("bun-static-closed-io", {});
     const output = join(String(directory), "main");
@@ -162,6 +183,12 @@ describe("the request of a server", () => {
     within("const { url, method } = r; r.headers.get(url); s.upgrade(r); s.requestIP(r)"),
     within("if (r.headers.get('upgrade') || other === 'upgrade') s.upgrade(r, { headers: { upgrade: 'a' } })"),
     within("other.timeout = setTimeout(other); fetch(other); switch (other) { case 'fetch': }"),
+    within("if (other) return new Response(r.body)"),
+    within("if (other) { for await (const chunk of r.body) other(chunk); return other; }"),
+    within("switch (other) { case 1: const { body } = r; return other(body); }"),
+    within("if (other) return pipe(r)") + "; function pipe(request) { return new Response(request.body); }",
+    "Bun.serve({ fetch: r => (other ? r.json() : other(r.body)) })",
+    "Bun.serve({ fetch(r) { if (other) other(r.body); else if (another) other(r.json()); } })",
     "Bun.serve({ 'fetch': r => r.json() })",
     within("check(r)") + "; function check(request) { return request.url && check(request); }",
     "Bun.serve({ routes: { '/a': r => r.bytes() } })",
@@ -182,6 +209,14 @@ describe("the request of a server", () => {
       "for (r.json of other);",
       "r[key]",
       "r.body",
+      "if (other) other(r.body)",
+      "if (r.body) return other",
+      "try { return other(r.body); } catch {}",
+      "try { if (other) return other(r.body); } catch {}",
+      "out: { other(r.body); if (other) break out; return; }",
+      "for (const x of other) { other(r.body); if (x) continue; return; }",
+      "other(() => { return r.body; })",
+      "if (other) { function take() { return r.body; } return; }",
       "r.clone()",
       "const { body } = r",
       "const { ...rest } = r",
@@ -210,6 +245,12 @@ describe("the request of a server", () => {
     ].map(within),
     within("change(r)") + "; function change(request) { request.json = other; }",
     within("change(r)") + "; function change(...all) {}",
+    within("pipe(r)") + "; function pipe(request) { return new Response(request.body); }",
+    "Bun.serve({ fetch(r) { switch (other) { default: return r.json(); case r.body: } } })",
+    "Bun.serve({ fetch(r) { for (const x of other) x ? r.json() : r.body; } })",
+    "Bun.serve({ fetch: r => other(class { field = other() ? r.json() : r.body; }) })",
+    "const read = (r, x) => (x ? r.json() : r.body); Bun.serve({ fetch: r => read(r, 0) && read(r, 1) })",
+    "const read = (r, x) => (x ? r.json() : r.body); Bun.serve({ fetch: r => other.map(x => read(r, x)) })",
     "const read = r => r.json(); Bun.serve({ fetch: r => read(r) }); read(other)",
     "const read = r => r.json(); Bun.serve({ fetch: r => read(r) }); list.map(read)",
     "const read = (a, r) => r.json(); Bun.serve({ fetch: r => read(...list, r) })",

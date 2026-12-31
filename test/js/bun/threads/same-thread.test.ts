@@ -271,7 +271,7 @@ test.concurrent.each([10_000, 20_000, 40_000])(
   },
 );
 
-const workThatHoldsUpRegistry: [name: string, work: string][] = [
+const workWithShortCompilations: [name: string, work: string][] = [
   [
     "an inlined function",
     `const strings = new Function("return (s => s)\`a\`");
@@ -301,6 +301,8 @@ const workThatHoldsUpRegistry: [name: string, work: string][] = [
     `const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
      registry.register(strings());`,
   ],
+];
+const workWithLongCompilations: [name: string, work: string][] = [
   [
     "a function that takes long to compile",
     `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
@@ -331,7 +333,7 @@ function waitForRegistry(work: string) {
 }
 
 // Until the blocked Thread has installed such code, it keeps more than its weak references, and with that the target of the registry.
-test.concurrent.each(workThatHoldsUpRegistry)(
+test.concurrent.each([...workWithShortCompilations, ...workWithLongCompilations])(
   "a FinalizationRegistry that %s holds up is no deadlock",
   async (_, work) => {
     expect(await runProgram({ "main.mjs": waitForRegistry(work) }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
@@ -341,7 +343,7 @@ test.concurrent.each(workThatHoldsUpRegistry)(
 // As on a machine that gives a Thread no processor for longer than one look for a deadlock waits for it.
 const installingLate = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_jsThreadCollectionsBeforeInstalling: "2" };
 
-test.concurrent.each(workThatHoldsUpRegistry.filter(([name]) => /inline|new Baseline/.test(name)))(
+test.concurrent.each(workWithShortCompilations)(
   "a FinalizationRegistry that %s holds up is no deadlock while its Thread is slow to install that",
   async (_, work) => {
     // One can install its code before it blocks.

@@ -1147,31 +1147,43 @@ describe("HTMLRewriter", () => {
     // A rejection from a Promise a handler creates but neither returns nor
     // awaits is the user's to handle: it reaches the process-global
     // unhandledRejection path.
-    it("a detached rejection inside a handler reaches unhandledRejection", async () => {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `const r = new HTMLRewriter()
-             .on("p", { async element(e) {
-               (async () => { throw new Error("detached"); })();
-               await Bun.sleep(5);
-               e.setInnerContent("ok");
-             } })
-             .transform(new Response("<p>x</p>"));
-           console.log("BODY:" + (await r.text()));`,
-        ],
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
+    describe("a detached rejection inside a handler reaches unhandledRejection", () => {
+      async function run(setup) {
+        await using proc = Bun.spawn({
+          cmd: [
+            bunExe(),
+            "-e",
+            `${setup}
+             const r = new HTMLRewriter()
+               .on("p", { async element(e) {
+                 (async () => { throw new Error("detached"); })();
+                 await Bun.sleep(5);
+                 e.setInnerContent("ok");
+               } })
+               .transform(new Response("<p>x</p>"));
+             console.log("BODY:" + (await r.text()));`,
+          ],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), reported: stderr.includes("detached"), exitCode };
+      }
+
+      // It ends the process at once, as in Node, so the top-level await does not go on.
+      it("and ends the process without a listener", async () => {
+        expect(await run("")).toEqual({ stdout: "", reported: true, exitCode: 1 });
       });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      // The rewrite itself succeeds; the detached rejection is reported and
-      // takes the process down.
-      expect({ stdout: stdout.trim(), reported: stderr.includes("detached"), exitCode }).toEqual({
-        stdout: "BODY:<p>ok</p>",
-        reported: true,
-        exitCode: 1,
+
+      // The listener gets it, not transform(): the rewrite itself succeeds.
+      it("and the rewrite succeeds with one", async () => {
+        const listener = `process.on("unhandledRejection", e => console.log("UNHANDLED:" + e.message));`;
+        expect(await run(listener)).toEqual({
+          stdout: "UNHANDLED:detached\nBODY:<p>ok</p>",
+          reported: false,
+          exitCode: 0,
+        });
       });
     });
 

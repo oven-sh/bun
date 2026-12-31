@@ -1505,11 +1505,17 @@ impl Run<'_> {
             Some(Err(err)) => entry_point_load_failed(vm, &err.into()),
         }
 
+        // An uncaught error during a top-level await ends the process. Every further turn would let the module go on.
+        let is_cut_short = vm.unhandled_error_counter.get() > 0
+            && (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+
         // Drop what transpiling and linking the entry graph left behind before settling into the event loop. A
         // standalone executable has no transpiler garbage, and its unlinked code blocks came from the embedded bytecode
         // cache — deleting them here only means decoding them again on first call — so leave its heap to the collector.
         if vm.standalone_module_graph.is_none()
             && !ctx.runtime_options.eval.reads_configuration
+            && !is_cut_short
             && (vm.is_event_loop_alive() || vm.event_loop().tick_concurrent_with_count() > 0)
         {
             global.vm().release_weak_refs();
@@ -1545,7 +1551,7 @@ impl Run<'_> {
                 vm.event_loop().tick_possibly_forever();
             }
         } else {
-            while vm.is_event_loop_alive() {
+            while !is_cut_short && vm.is_event_loop_alive() {
                 vm.tick();
                 vm.auto_tick_active();
             }

@@ -186,6 +186,9 @@ const modulesThatDoNotValidate = `
   const said = error => (error.constructor === WebAssembly.CompileError ? "CompileError" : error.name) + ": " + error.message.replace(/ \\(evaluating .*/, "");
 `;
 
+// The address for a client of Node's protocol follows the banner.
+const nodeInspectorAddress = expect.stringMatching(/^Debugger listening on ws:\S+\nFor help, see: \S+\n$/);
+
 describe.concurrent("WebKit 21abe01638 upgrade", () => {
   // The fast path of JSON.stringify() takes an object whose prototype is Object.prototype for a plain one, and wrote
   // a BigInt object with that prototype as {}. It leaves a BigInt object to the general path now, which throws. A
@@ -1259,7 +1262,7 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
         ["number", "0"],
       ]);
     });
-    expect(ended).toEqual({ stderr: "", exit: 0 });
+    expect(ended).toEqual({ stderr: nodeInspectorAddress, exit: 0 });
   });
 
   // For a debugger client, the inspector previewed every object in a row of console.table() as a row again, to any
@@ -1294,7 +1297,7 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
         await rows(`(() => { const row = { name: "row" }; row.wrapper = { row }; console.table([row]); })()`),
       ).toEqual(["name: row | wrapper: Object"]);
     });
-    expect(ended).toEqual({ stderr: "", exit: 0 });
+    expect(ended).toEqual({ stderr: nodeInspectorAddress, exit: 0 });
   });
 
   // The strings that name properties are in one table for all threads now, and the keys of Symbol.for() are in one

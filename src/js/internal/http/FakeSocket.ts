@@ -117,7 +117,7 @@ var FakeSocket = class Socket extends Duplex {
   }
 };
 
-Object.defineProperty(FakeSocket, "name", { value: "Socket" });
+Object.defineProperty(FakeSocket, "name", { __proto__: null, value: "Socket" });
 
 export default {
   FakeSocket,

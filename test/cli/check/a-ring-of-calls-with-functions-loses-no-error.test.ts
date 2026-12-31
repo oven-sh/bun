@@ -3,6 +3,7 @@
 // In a larger ring it also gave up when it had gone around too many times, and said that it ran out of stack.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isGlibc, tempDir } from "harness";
+import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 import { run } from "../../aot/harness/run";
 
 const util = `
@@ -58,7 +59,9 @@ test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads",
 
 // The smaller stack doesn't answer it, and nothing said so.
 test.skipIf(!isRead)("1,400 functions with two calls each in little address space", async () => {
-  const { isTold, exitCode } = await check(ringOfCalls(1400), 1, 2_000_000);
+  // SafeStack doubles the stack of 512 MB, and the hardened allocator leaves a part of the limit unused.
+  const addressSpace = hasHardenedMalloc ? 2_250_000 : 2_000_000;
+  const { isTold, exitCode } = await check(ringOfCalls(1400), 1, addressSpace);
   expect({ isTold, exitCode }).toEqual({ isTold: true, exitCode: 1 });
 });
 

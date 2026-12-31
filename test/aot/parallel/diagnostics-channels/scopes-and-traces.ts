@@ -51,4 +51,4 @@ dc.subscribe("nobody holds it", message => console.log(message));
 await new Promise(resolve => setImmediate(resolve));
 Bun.gc(true);
 dc.channel("nobody holds it").publish("heard");
-console.log((null as any) instanceof dc.Channel, dc.channel("a") instanceof dc.Channel);
+console.log((1 as any) instanceof dc.Channel, dc.channel("a") instanceof dc.Channel);

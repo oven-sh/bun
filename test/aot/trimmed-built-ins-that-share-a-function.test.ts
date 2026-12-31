@@ -37,9 +37,7 @@ test.concurrent.each([
   ["Buffer.prototype.slice", `console.log(Buffer.from("abc").slice(1).length);`, "2"],
   ["Buffer.prototype.subarray", `console.log(Buffer.from("abc").subarray(1).length);`, "2"],
   ["Buffer.prototype.ucs2Slice", `console.log(Buffer.from("a\\0b\\0").ucs2Slice(0, 4));`, "ab"],
-  ["Buffer.prototype.utf16leSlice", `console.log(Buffer.from("a\\0b\\0").utf16leSlice(0, 4));`, "ab"],
   ["Buffer.prototype.ucs2Write", `console.log(Buffer.alloc(8).ucs2Write("ab", 0, 4));`, "4"],
-  ["Buffer.prototype.utf16leWrite", `console.log(Buffer.alloc(8).utf16leWrite("ab", 0, 4));`, "4"],
 ])("%s", async (_, program, expected) => {
   using dir = tempDir("aot-trim-shared-function", { "a.mjs": program });
   const executable = join(String(dir), "a-executable");

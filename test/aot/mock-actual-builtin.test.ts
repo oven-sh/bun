@@ -70,7 +70,13 @@ test("the parameter of a factory", () => {
   "setters.test.mjs": `import { jest, test } from "bun:test";
 test("every member is stored back, the ones with a setter too", () => {
   const modules = [jest.requireActual("node:util"), jest.requireActual("node:timers"), jest.requireActual("node:net"), jest.requireActual("node:http")];
-  for (const module of modules) Object.assign(module, { ...module });
+  for (const module of modules) {
+    const members = { ...module };
+    // As in Node.js these two of node:util have a getter alone.
+    delete members.debounce;
+    delete members.throttle;
+    Object.assign(module, members);
+  }
   console.log("OUT", modules.map(module => Object.keys(module).length > 3).join(), require("node:util").format("%s", 1));
 });`,
   "setters.test.cjs": `test("a store under each key of the module", () => {

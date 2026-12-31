@@ -528,10 +528,6 @@ export abstract class Type {
   cppConvert(value: string, ctx: string): string {
     return `Bun::convertIDL<${this.idlType}>(*globalObject, ${value}, ${ctx})`;
   }
-  /** A C++ expression for what is converted in place of the argument `value`. Those of all arguments are evaluated first, in the order of the arguments. */
-  cppPrepare(value: string): string | null {
-    return null;
-  }
   /** C++ lines for once every argument is converted. They read into `target`, converted from `value`, what converting a later argument could have changed. */
   cppReadLast(target: string, value: string): string[] {
     return [];
@@ -1032,6 +1028,11 @@ export class StringType extends Type {
     assert(this.idlType === "Bun::Bindgen::IDLStrictString", ".usv follows b.string");
     return new StringType("WebCore::IDLUSVString", "any");
   }
+  /** Only a string, with U+FFFD for each unpaired surrogate. */
+  get wellFormed(): StringType {
+    assert(this.idlType === "Bun::Bindgen::IDLStrictString", ".wellFormed follows b.string");
+    return new StringType("Bun::Bindgen::IDLStrictUSVString");
+  }
   /** Also takes a `String` object, as `.utf8` does. */
   get allowStringObject(): StringType {
     assert(this.valueKinds !== "any", ".loose already takes a String object");
@@ -1058,7 +1059,8 @@ export class StringType extends Type {
   get local(): LocalStringType {
     if (this.valueKinds === "any")
       return new ConvertedLocalStringType(this.idlType === "WebCore::IDLUSVString" ? "USV" : "Loose");
-    return new LocalStringType(this.valueKinds.includes("stringObject"));
+    assert(!this.valueKinds.includes("stringObject"), ".local does not follow .allowStringObject");
+    return new LocalStringType();
   }
   /** As `.loose.local`, and the characters are those of an atom: a `JsLocal<'a, JSAtomString>`. */
   get atom(): ConvertedLocalStringType {
@@ -1183,6 +1185,9 @@ export class OwnedStringType extends StringType {
   get usv(): never {
     throw new TypeError("write b.string.usv.owned");
   }
+  get wellFormed(): never {
+    throw new TypeError("write b.string.wellFormed.owned");
+  }
   get allowStringObject(): never {
     throw new TypeError("write b.string.allowStringObject.owned");
   }
@@ -1259,19 +1264,15 @@ export class OwnedUtf8Type extends StringType {
   }
 }
 
-const cppStringOfStringObject = (value: string) => `Bun::Bindgen::stringOfStringObject(*globalObject, ${value})`;
-
 /** The `JSString` cell. */
 export class LocalStringType extends Type {
+  get refusingSymbolAsNode(): LocalStringType {
+    throw new TypeError(".refusingSymbolAsNode is for a string that is converted, such as b.string.loose.local");
+  }
   readonly idlType: string = "Bun::Bindgen::IDLRawString";
   readonly tsType: string = "string";
-  readonly #allowStringObject: boolean;
-  constructor(allowStringObject: boolean) {
-    super();
-    this.#allowStringObject = allowStringObject;
-  }
   get valueKinds(): ValueKinds {
-    return this.#allowStringObject ? ["string", "stringObject"] : ["string"];
+    return ["string"];
   }
   get parameterType(): ParameterType {
     return stringParameterType(this.valueKinds);
@@ -1290,9 +1291,6 @@ export class LocalStringType extends Type {
   }
   get nullRepresentation() {
     return "pointer" as const;
-  }
-  cppPrepare(value: string): string | null {
-    return this.#allowStringObject ? cppStringOfStringObject(value) : null;
   }
   layout(): Layout {
     return { size: 8, align: 8 };
@@ -1317,7 +1315,7 @@ export class ConvertedLocalStringType extends LocalStringType {
   readonly tsType = "any";
   readonly #conversion: "Loose" | "USV" | "Atom";
   constructor(conversion: "Loose" | "USV" | "Atom", refusesSymbolAsNode = false) {
-    super(false);
+    super();
     const idlType = `Bun::Bindgen::IDLRaw${conversion}String`;
     this.idlType = refusesSymbolAsNode ? `Bun::Bindgen::IDLRefusingSymbolAsNode<${idlType}>` : idlType;
     this.#conversion = conversion;
@@ -1741,22 +1739,16 @@ export const callableType = new LocalType(
 export class AnyType extends Type {
   readonly idlType = "Bun::Bindgen::IDLRawAny";
   readonly tsType = "any";
-  readonly #stringObjectAsString: boolean;
   readonly #orAbsent: boolean;
   readonly #declared: readonly DeclaredResult[] | null;
-  constructor(stringObjectAsString = false, orAbsent = false, declared: readonly DeclaredResult[] | null = null) {
+  constructor(orAbsent = false, declared: readonly DeclaredResult[] | null = null) {
     super();
-    this.#stringObjectAsString = stringObjectAsString;
     this.#orAbsent = orAbsent;
     this.#declared = declared;
   }
   /** This argument and every one after it. Only for the last argument. */
   get variadic(): VariadicType {
     return new VariadicType();
-  }
-  /** A `String` object arrives as what `ToString` gives for it, for a body that tells a string from anything else itself. */
-  get stringObjectAsString(): AnyType {
-    return new AnyType(true, this.#orAbsent, this.#declared);
   }
   /** For a result that the body makes itself: what it is. */
   returning(...alternatives: readonly DeclaredResult[]): AnyType {
@@ -1766,7 +1758,7 @@ export class AnyType extends Type {
       "of .returning",
     );
     for (const alternative of alternatives) if (typeof alternative === "string") parseDeclaredAlternative(alternative);
-    return new AnyType(this.#stringObjectAsString, this.#orAbsent, alternatives);
+    return new AnyType(this.#orAbsent, alternatives);
   }
   /** The words of `.returning`, if it was given words alone: what the generated C++ holds the result to. */
   get checkedResult(): readonly string[] | null {
@@ -1782,17 +1774,14 @@ export class AnyType extends Type {
   }
   /** An `Option<JsLocal<'a>>`, for an argument that a caller may leave out. */
   get orAbsent(): AnyType {
-    return new AnyType(this.#stringObjectAsString, true, this.#declared);
-  }
-  cppPrepare(value: string): string | null {
-    return this.#stringObjectAsString ? cppStringOfStringObject(value) : null;
+    return new AnyType(true, this.#declared);
   }
   get parameterType(): ParameterType {
     return { ...strictType({ type: "Anything" }), mode: this.#orAbsent ? "Optional" : "Required" };
   }
   get directForm(): DirectForm {
-    const type: TypeSpec = this.#stringObjectAsString ? stringType : { type: "Anything" };
-    return { value: this.#orAbsent ? "ValueOrEmpty" : "Value", cppType: "JSC::EncodedJSValue", type };
+    const value = this.#orAbsent ? "ValueOrEmpty" : "Value";
+    return { value, cppType: "JSC::EncodedJSValue", type: { type: "Anything" } };
   }
   get isOptional(): boolean {
     return this.#orAbsent;
@@ -2091,9 +2080,6 @@ export class OptionalType extends Type {
   get passesValue(): boolean {
     return this.inner.passesValue;
   }
-  cppPrepare(value: string): string | null {
-    return this.inner.cppPrepare(value);
-  }
   cppReadLast(target: string, value: string): string[] {
     return this.inner.cppReadLast(target, value);
   }
@@ -2309,9 +2295,6 @@ export class DefaultType extends Type {
     if (this.inner.valueKinds === "any") return "any";
     return [...this.inner.valueKinds, "undefined", ...(this.onNull ? (["null"] as const) : [])];
   }
-  cppPrepare(value: string): string | null {
-    return this.inner.cppPrepare(value);
-  }
   private cppIsAbsent(value: string): string {
     return `${value}.${this.onNull ? "isUndefinedOrNull" : "isUndefined"}()`;
   }
@@ -2348,13 +2331,12 @@ ${indent(this.inner.cppConvertInto(target, value, ctx, name, failure), 4)}
 
 /** Every argument from its position on: `&'a [T]`, where they are in the frame of the caller. */
 export class RestType extends Type {
-  readonly element: LocalStringType | AnyType;
+  readonly element: LocalStringType;
   constructor(element: Type) {
     super();
     assert(
-      (element instanceof LocalStringType && !(element instanceof ConvertedLocalStringType)) ||
-        element instanceof AnyType,
-      "b.rest takes what is passed as the JS value itself: b.any or b.string.local",
+      element instanceof LocalStringType && !(element instanceof ConvertedLocalStringType),
+      "b.rest takes b.string.local. For any value, use b.any.variadic",
     );
     this.element = element;
   }
@@ -2396,8 +2378,7 @@ export class RestType extends Type {
     return `&'a [${this.element.rustType()}]`;
   }
   rustFromExtern(expr: string): string {
-    const known = this.element instanceof LocalStringType ? "bun_jsc::JSString" : "JSValue";
-    return `bindgen::rest_from_extern::<${known}>(${expr}, ${expr}_count, heap)`;
+    return `bindgen::rest_from_extern::<bun_jsc::JSString>(${expr}, ${expr}_count, heap)`;
   }
 }
 
@@ -3038,15 +3019,13 @@ export interface SignatureOptions extends SignatureColumns, EntryColumns {
   length?: number;
   /** Node's `ERR_INVALID_ARG_TYPE` for a wrong type: a list is its `(name, expected, actual)`, a string the whole message. */
   expected?: Record<string, readonly string[] | string>;
-  /** An argument named here throws what src/runtime/node/util/validators.rs does for a value of the wrong type: `The "name" property must be of type string, got number`. */
-  validatorExpects?: Record<string, string>;
   /** These arguments are converted before the others, in this order. */
   convertedFirst?: readonly string[];
   /** The JS function's `name`. Defaults to what it is exported as. */
   name?: string;
-  /** Its own `name` property says `bound join` where it prints and is traced as `join`, as a bound function does. */
-  namedAsBound?: boolean;
   replacesBoundFunction?: boolean;
+  /** The function that `$bindgen` answers has no frame in `error.stack`. */
+  hiddenInStackTraces?: boolean;
 }
 
 /** What `b.fn` takes. */
@@ -3069,13 +3048,12 @@ export class Signature {
     name: string;
     type: Type;
     expected?: readonly string[] | string;
-    validatorExpects?: string;
   }[];
   /** Indices into `args`. */
   readonly conversionOrder: readonly number[];
   readonly givenName: string | undefined;
-  readonly namedAsBound: boolean;
   readonly replacesBoundFunction: boolean;
+  readonly hiddenInStackTraces: boolean;
   readonly returns: Type;
   readonly capability: Capability;
   readonly throws: boolean;
@@ -3111,17 +3089,17 @@ export class Signature {
       "cppInlineBody",
       "length",
       "expected",
-      "validatorExpects",
       "convertedFirst",
       "name",
-      "namedAsBound",
       "replacesBoundFunction",
+      "hiddenInStackTraces",
       "mutates",
       "passThis",
       "answersThis",
       "invalidThis",
       "standInForThis",
       "privateSymbol",
+      "alsoUnderPrivateSymbol",
       "rustName",
       "enumerable",
       "configurable",
@@ -3133,28 +3111,24 @@ export class Signature {
     ]);
     this.length = options.length;
     this.givenName = options.name;
-    this.namedAsBound = options.namedAsBound ?? false;
     this.replacesBoundFunction = options.replacesBoundFunction ?? false;
+    this.hiddenInStackTraces = options.hiddenInStackTraces ?? false;
     this.rejects = options.rejects ?? false;
     this.requiredArguments = options.requiredArguments ?? 0;
     this.webIDL = options.webIDL ?? false;
     this.checksTermination = options.checksTermination ?? this.webIDL;
-    const { args = {}, expected = {}, validatorExpects = {}, convertedFirst = [] } = options;
+    const { args = {}, expected = {}, convertedFirst = [] } = options;
     this.args = Object.entries(args).map(([name, type]) => ({
       name,
       type,
       expected: Object.hasOwn(expected, name) ? expected[name] : undefined,
-      validatorExpects: Object.hasOwn(validatorExpects, name) ? validatorExpects[name] : undefined,
     }));
     for (const [name, types] of Object.entries(expected)) {
       assert(name in args, `expected: ${name} is not an argument`);
       refuseExpectedOfRange(name, args[name]);
       assert(types.length > 0, `expected: ${name} expects nothing`);
-      assert(!(name in validatorExpects), `${name}: expected or validatorExpects, not both`);
     }
-    for (const name of [...Object.keys(validatorExpects), ...convertedFirst]) {
-      assert(name in args, `${name} is not an argument`);
-    }
+    for (const name of convertedFirst) assert(name in args, `${name} is not an argument`);
     assertDistinct(convertedFirst, "of convertedFirst");
     const positions = this.args.map((_, index) => index);
     const isFirst = (index: number) => convertedFirst.includes(this.args[index].name);
@@ -3422,9 +3396,10 @@ export class FunctionDefinition {
   get jsName(): string {
     return this.signatures.find(signature => signature.givenName !== undefined)?.givenName ?? this.name;
   }
-  get namedAsBound(): boolean {
-    return this.signatures.some(signature => signature.namedAsBound);
+  get hiddenInStackTraces(): boolean {
+    return this.signatures.some(signature => signature.hiddenInStackTraces);
   }
+
   get replacesBoundFunction(): boolean {
     return this.signatures.some(signature => signature.replacesBoundFunction);
   }
@@ -3444,8 +3419,8 @@ export interface FunctionField extends Omit<SignatureOptions, "rustPath" | "cppS
   passThis?: boolean;
   /** It returns its receiver: every arm of the Rust function hands back the wrapper that `passThis` passes. The thunk hands that on and holds it to nothing. */
   answersThis?: boolean;
-  /** When `this` is not an instance: `"throw"` (the default) throws `ERR_INVALID_THIS`, `"throwAsNode"` does with Node's message, `"undefined"` returns `undefined`. With `"accept"` Rust gets `this_value: JsLocal<'a>`, whatever it is, in place of `&self`. */
-  invalidThis?: "throw" | "throwAsNode" | "undefined" | "accept";
+  /** When `this` is not an instance: `"throw"` (the default) throws `ERR_INVALID_THIS`, `"throwAsNode"` does with Node's message, `"illegalInvocation"` throws what a native method of Node throws, `"undefined"` returns `undefined`. With `"accept"` Rust gets `this_value: JsLocal<'a>`, whatever it is, in place of `&self`. */
+  invalidThis?: "throw" | "throwAsNode" | "illegalInvocation" | "undefined" | "accept";
   /** Before that, this Rust function is asked for an instance to take the place of `this`: `fn(&JsHeap<'a>, JsLocal<'a>) -> Option<JsWrapper<'a, Self>>`. */
   standInForThis?: string;
   /** Defaults to the class's. */
@@ -3456,6 +3431,8 @@ export interface FunctionField extends Omit<SignatureOptions, "rustPath" | "cppS
   writable?: boolean;
   /** Key the function by this private builtin name (`$name` in src/js) instead of a string. */
   privateSymbol?: string;
+  /** For an `@@` key: the same function lies under this private name of `src/js` too. */
+  alsoUnderPrivateSymbol?: string;
   /** The Rust function. Defaults to the property's name in snake_case. */
   rustName?: string;
   /** Overrides the function's `name`. Only for an `@@` key, where it defaults to `[Symbol.x]`. */
@@ -3540,6 +3517,10 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   invalidThis?: "throwAsFunction" | "undefined";
   /** Without a setter: assigning does nothing in strict mode either. */
   ignoresAssignment?: true;
+  /** For a getter of `own` that returns `b.bool`: the prototype has it too, behind its other accessors. It returns `false` for what is no instance. */
+  alsoOnPrototype?: boolean;
+  /** In a class with `privateMember`: the one that this getter reads first, or `"method"` if it calls a private method first. */
+  privateMember?: `#${string}` | "method";
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3613,6 +3594,7 @@ export interface ConstructOptions extends Omit<SignatureOptions, "rustPath" | "r
 /** Which cells have each. */
 const cellsOfJSType = {
   "JSC::ObjectType": "any",
+  "JSC::ErrorInstanceType": "any",
   "WebCore::JSAsJSONType": "destructible",
   "WebCore::JSDOMWrapperType": "destructible",
   "WebCore::JSEventType": "ofOneClass",
@@ -3632,6 +3614,8 @@ export interface ClassOptions extends ClassTableColumns {
   jsType?: JSTypeOfInstances;
   /** What `Symbol.toStringTag` and the engine's messages call the class. Defaults to what it is exported as. */
   className?: string;
+  /** With `webIDL`: the instances, and those of its subclasses, are `JSC::ErrorInstance`s. See "errorData" in the docs. */
+  errorData?: boolean;
   /** With `webIDL`: the `code` of the error that calling the constructor throws. Defaults to `ERR_ILLEGAL_CONSTRUCTOR`. */
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
@@ -3650,6 +3634,12 @@ export interface ClassOptions extends ClassTableColumns {
   final?: boolean;
   /** `impl bun_jsc::JsClass` is not generated: write it by hand, calling `js_Name::to_js` and `js_Name::from_js`. With `refCounted`. */
   overridesToJS?: boolean;
+  /** For what is no instance, every function and getter throws the `ERR_INVALID_THIS` of Node.js, or with `"illegalInvocation"` what a native class of Node throws. */
+  nodeInvalidThis?: boolean | "illegalInvocation";
+  /** With `webIDL`, for a class that Node.js writes with private names: for what is no instance, an accessor throws that it cannot read this one. */
+  privateMember?: `#${string}`;
+  /** The properties of `static` come after `prototype`, as those of a class in JavaScript and of a `webIDL` class do. */
+  staticAfterPrototype?: boolean;
   /** JavaScript only sees a function bound to the instance. Members are called with that function as `this` and get its `boundThis`. */
   forBind?: boolean;
   /** The struct's method that calls every native function of `proto`. It receives a pointer to the function. */
@@ -3739,12 +3729,13 @@ export class Method extends Signature {
   readonly receiver: Receiver;
   readonly passThis: boolean;
   readonly answersThis: boolean;
-  readonly invalidThis: "throw" | "throwAsNode" | "undefined" | "accept";
+  readonly invalidThis: NonNullable<FunctionField["invalidThis"]>;
   readonly standInForThis: string | undefined;
   readonly enumerable: boolean | undefined;
   readonly configurable: boolean | undefined;
   readonly writable: boolean | undefined;
   readonly privateSymbol: string | undefined;
+  readonly alsoUnderPrivateSymbol: string | undefined;
   readonly functionName: string | undefined;
   readonly calledFromCpp: boolean;
   /** A property of the prototype or the constructor, so JS can call it. */
@@ -3799,6 +3790,11 @@ export class Method extends Signature {
     this.writable = options.writable;
     this.privateSymbol = options.privateSymbol;
     assert(!(this.privateSymbol && wellKnownSymbol(name)), `${name}: an @@ key has no privateSymbol`);
+    this.alsoUnderPrivateSymbol = options.alsoUnderPrivateSymbol;
+    assert(
+      this.alsoUnderPrivateSymbol === undefined || wellKnownSymbol(name),
+      `${name}: alsoUnderPrivateSymbol is only for an @@ key`,
+    );
     this.functionName = options.name;
     assert(this.functionName === undefined || wellKnownSymbol(name), `${name}: name is only for an @@ key`);
   }
@@ -3871,6 +3867,8 @@ export class Getter {
   readonly looksLikeData: boolean;
   readonly invalidThis: "throwAsFunction" | "undefined" | undefined;
   readonly ignoresAssignment: boolean;
+  readonly alsoOnPrototype: boolean;
+  readonly privateMember: GetterField["privateMember"];
   readonly columns: SignatureColumns & EntryColumns;
   readonly enumerable: boolean | undefined;
   constructor(name: string, options: GetterField, isStatic = false, sharedThis = false) {
@@ -3889,7 +3887,11 @@ export class Getter {
       "looksLikeData",
       "invalidThis",
       "ignoresAssignment",
+      "alsoOnPrototype",
+      "privateMember",
     ]);
+    this.alsoOnPrototype = options.alsoOnPrototype ?? false;
+    this.privateMember = options.privateMember;
     this.name = name;
     this.isStatic = isStatic;
     this.looksLikeData = options.looksLikeData ?? false;
@@ -4065,6 +4067,7 @@ export class ClassType extends NamedType {
   readonly structForCppSubclass: string | undefined;
   readonly jsType: JSTypeOfInstances;
   readonly #className: string | undefined;
+  readonly errorData: boolean;
   readonly errorCodeIfCalled: string | undefined;
   readonly immutablePrototype: boolean;
   readonly outlivesFeature: boolean;
@@ -4086,6 +4089,9 @@ export class ClassType extends NamedType {
   readonly final: boolean;
   readonly rustTraits: readonly string[];
   readonly rustTarget: string;
+  readonly nodeInvalidThis: boolean | "illegalInvocation";
+  readonly privateMember: string | undefined;
+  readonly staticAfterPrototype: boolean;
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
   readonly illegalConstructor: boolean;
@@ -4126,6 +4132,7 @@ export class ClassType extends NamedType {
       "structForCppSubclass",
       "jsType",
       "className",
+      "errorData",
       "errorCodeIfCalled",
       "immutablePrototype",
       "outlivesFeature",
@@ -4135,6 +4142,9 @@ export class ClassType extends NamedType {
       "thisValue",
       "final",
       "overridesToJS",
+      "nodeInvalidThis",
+      "staticAfterPrototype",
+      "privateMember",
       "forBind",
       "protoCaller",
       "rustTraits",
@@ -4200,7 +4210,7 @@ export class ClassType extends NamedType {
     }
     for (const key of this.webIDL
       ? (["refCounted", "forBind", "protoCaller", "call", "callInstance"] as const)
-      : (["errorCodeIfCalled", "immutablePrototype"] as const))
+      : (["errorData", "privateMember", "errorCodeIfCalled", "immutablePrototype"] as const))
       assert(
         options[key] === undefined,
         `${key}: ${this.webIDL ? "a webIDL class does not have it yet" : "for webIDL"}`,
@@ -4216,13 +4226,17 @@ export class ClassType extends NamedType {
     );
     assert(!options.structForCppSubclass || this.structSize !== undefined, "structForCppSubclass takes a structSize");
     this.structForCppSubclass = options.structForCppSubclass && memberRustName(options.structForCppSubclass);
+    assert(!options.errorData || (!this.base && !options.jsType), "errorData: the class has no extends and no jsType");
+    this.errorData = options.errorData ?? this.base?.errorData ?? false;
+    const webIDLDefaultType = this.errorData ? "JSC::ErrorInstanceType" : "JSC::ObjectType";
     this.jsType =
-      options.jsType ?? this.base?.jsType ?? (this.webIDL ? "JSC::ObjectType" : "WebCore::JSDOMWrapperType");
+      options.jsType ?? this.base?.jsType ?? (this.webIDL ? webIDLDefaultType : "WebCore::JSDOMWrapperType");
     assert(this.jsType in cellsOfJSType, `jsType: one of ${Object.keys(cellsOfJSType).join(", ")}`);
     assert(
       options.jsType !== "WebCore::JSEventType" || options.rustPath === "crate::webcore::Event",
       "jsType: WebCore::JSEventType is that of Event",
     );
+    assert(options.jsType !== "JSC::ErrorInstanceType", "jsType: JSC::ErrorInstanceType comes with errorData");
     this.#className = options.className;
     this.errorCodeIfCalled = options.errorCodeIfCalled;
     this.immutablePrototype = options.immutablePrototype ?? false;
@@ -4293,6 +4307,13 @@ export class ClassType extends NamedType {
     this.final = options.final ?? true;
     this.rustTraits = options.rustTraits ?? [];
     this.rustTarget = options.rustTarget ?? this.rustPath;
+    this.nodeInvalidThis = options.nodeInvalidThis ?? false;
+    this.staticAfterPrototype = options.staticAfterPrototype ?? false;
+    assert(
+      !this.staticAfterPrototype || (!this.webIDL && options.construct && Object.keys(options.static ?? {}).length > 0),
+      "staticAfterPrototype: for a class with construct and something in static, and without webIDL",
+    );
+    this.privateMember = options.privateMember;
     this.forBind = options.forBind ?? false;
     assert(
       !(this.forBind && options.prototypeBase),
@@ -4392,6 +4413,11 @@ export class ClassType extends NamedType {
     this.ownGetters = Object.entries(options.own ?? {}).map(
       ([name, field]) => new Getter(name, { ...field, configurable: false }, false, this.sharedThis),
     );
+    assert(
+      !this.protoMembers.some(member => member instanceof Getter && member.alsoOnPrototype) &&
+        (this.nodeInvalidThis || !this.ownGetters.some(getter => getter.alsoOnPrototype)),
+      "alsoOnPrototype: for a getter of own, with nodeInvalidThis",
+    );
     this.ownClocks = (options.ownClocks ?? []).map(
       name => new Method(name, { returns: new DoubleType() }, true, this.sharedThis, false),
     );
@@ -4400,9 +4426,15 @@ export class ClassType extends NamedType {
       'ownClocks: with extends, a rustPath and construct: "illegal"',
     );
     this.getters = [...this.protoMembers.filter(member => member instanceof Getter), ...this.ownGetters];
-    for (const { name, invalidThis } of this.getters)
+    for (const { name, invalidThis, privateMember } of this.getters) {
       assert(!(this.forBind && invalidThis), `${name}: a getter of a forBind class has no invalidThis`);
+      assert(this.privateMember || !privateMember, `${name}: privateMember is for a getter of a class that has one`);
+    }
     this.internalFieldAccessors = this.protoMembers.filter(member => member instanceof InternalFieldAccessor);
+    assert(
+      !this.privateMember || (!this.nodeInvalidThis && this.internalFieldAccessors.length === 0),
+      "privateMember: the class has no nodeInvalidThis and no internalField accessor",
+    );
     this.builtins = this.protoMembers.filter(member => member instanceof Builtin);
     this.constants = this.protoMembers.filter(member => member instanceof Constant);
     this.aliases = this.protoMembers.filter(member => member instanceof Alias);

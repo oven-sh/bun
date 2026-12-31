@@ -1608,6 +1608,13 @@ mod draft {
         info: &libc::siginfo_t,
         ctx: *mut c_void,
     ) {
+        // The report may fault too. Where the signal is blocked, Linux ends the process and macOS retries the
+        // instruction forever (`threadsignal` in xnu).
+        if cfg!(target_os = "macos") {
+            (bun_core::CRASH_HANDLER_SIGNALS.iter())
+                .for_each(|sig| bun_core::signal::unblock(*sig));
+        }
+
         // SAFETY: fn contract; `si_addr` reads the per-platform sigfault address field.
         let addr: usize = unsafe { info.si_addr() as usize };
         // SAFETY: fn contract.
@@ -1691,6 +1698,14 @@ mod draft {
     #[unsafe(no_mangle)]
     extern "C" fn CrashHandler__isCrashSignal(signal: c_int) -> bool {
         bun_core::CRASH_HANDLER_SIGNALS.contains(&signal)
+    }
+
+    /// # Safety
+    /// `frames` must be valid for `len` writes.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn CrashHandler__captureStackTrace(frames: *mut usize, len: usize) -> usize {
+        // SAFETY: caller contract.
+        bun_core::capture_stack_trace(0, unsafe { core::slice::from_raw_parts_mut(frames, len) })
     }
 
     static IS_RELOADING_PROCESS: AtomicBool = AtomicBool::new(false);

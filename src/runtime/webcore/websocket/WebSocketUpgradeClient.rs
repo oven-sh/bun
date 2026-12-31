@@ -257,6 +257,7 @@ where
                 request.port.to_string().as_bytes(),
                 proxy.authorization.as_deref(),
                 Some(&proxy.headers),
+                false,
             );
 
             // Duplicate target_host (needed for SNI during TLS handshake).
@@ -329,8 +330,11 @@ where
             }
         }
         let ssl_ctx = SSL.then(|| {
-            (secure.clone()).unwrap_or_else(|| crate::jsc_hooks::default_client_ssl_ctx(vm))
+            (secure.clone())
+                .or_else(|| crate::jsc_hooks::default_client_ssl_ctx(vm))
+                .ok_or(BunString::EMPTY)
         });
+        let ssl_ctx = ssl_ctx.transpose()?;
 
         let poll_ref = KeepAlive::init();
         poll_ref.r#ref(vm.loop_ctx());

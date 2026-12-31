@@ -43,6 +43,17 @@ describe("BUN_OPTIONS environment variable", () => {
     expect(result.stdout.toString()).toContain("QUOTED OPTIONS");
   });
 
+  test.each([
+    [`--smol '--disallow-code-generation-from-strings'`, `try { eval("1") } catch (e) { e.name }`, "EvalError"],
+    [`--smol  "--disallow-code-generation-from-strings"`, `try { eval("1") } catch (e) { e.name }`, "EvalError"],
+    [`--title "a b" --smol`, `process.title`, "a b"],
+  ])("a quoted word is not a part of the flag before it: %s", (BUN_OPTIONS, script, expected) => {
+    const result = spawnSync({ cmd: [bunExe(), "-p", script], env: { ...bunEnv, BUN_OPTIONS } });
+
+    expect(result.stdout.toString()).toBe(expected + "\n");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("priority - environment options go before command line options", () => {
     // First BUN_OPTIONS arg should be inserted before command line args
     const result = spawnSync({

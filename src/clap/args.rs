@@ -42,21 +42,21 @@ impl<'a> ArgIter<'a> for SliceIterator<'a> {
 /// On windows, this iterator allocates.
 pub struct OsIterator {
     // `remain` borrows the process-global argv, so nothing is allocated per-call.
-    remain: &'static [&'static ZStr],
+    pub(crate) remain: &'static [&'static ZStr],
+    preset: &'static [&'static [u8]],
 }
 
 impl OsIterator {
-    pub(crate) fn init() -> OsIterator {
-        let mut res = OsIterator {
-            remain: bun_core::argv().as_slice(),
-        };
+    pub(crate) fn init(preset: &'static [&'static [u8]]) -> OsIterator {
+        let mut remain = bun_core::argv().as_slice();
         // Consume argv[0] (the executable path).
-        let _ = res.next();
-        res
+        let _ = remain.split_off_first();
+        OsIterator { remain, preset }
     }
 
     pub(crate) fn next(&mut self) -> Option<&'static [u8]> {
-        Some(self.remain.split_off_first()?.as_bytes())
+        (self.preset.split_off_first().copied())
+            .or_else(|| Some(self.remain.split_off_first()?.as_bytes()))
     }
 }
 

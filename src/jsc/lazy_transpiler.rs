@@ -146,7 +146,10 @@ impl LazyTranspiler {
         {
             return false;
         }
-        let Ok(loaded_files) = env.load_from_cwd(&deferred.options.env_files, skips_files) else {
+        let options = &deferred.options;
+        let replaces_defaults = !options.env_files.is_empty() && !options.env_files_extend_defaults;
+        let skips_defaults = skips_files || replaces_defaults;
+        let Ok(loaded_files) = env.load_from_cwd(&options.env_files, skips_defaults) else {
             return false;
         };
         deferred.loaded_env_files.set(loaded_files);

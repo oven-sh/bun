@@ -2,7 +2,6 @@
 'use strict';
 
 const common = require('../common');
-if ('Bun' in globalThis) common.skip("BUN: we don't want to emit this warning");
 const vm = require('vm');
 const assert = require('assert');
 

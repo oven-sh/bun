@@ -712,6 +712,23 @@ describe("EventEmitter error handling", () => {
     }).toThrow("Unhandled error.");
   });
 
+  test("unhandled error event throws the emitted error when Error.prepareStackTrace throws", () => {
+    const error = new Error("emitted");
+    const { prepareStackTrace } = Error;
+    let thrown: unknown;
+    Error.prepareStackTrace = () => {
+      throw "from the hook";
+    };
+    try {
+      new EventEmitter().emit("error", error);
+    } catch (e) {
+      thrown = e;
+    } finally {
+      Error.prepareStackTrace = prepareStackTrace;
+    }
+    expect(thrown).toBe(error);
+  });
+
   test("handled error event", () => {
     const myEmitter = new EventEmitter();
 

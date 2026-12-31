@@ -2,20 +2,19 @@
 
 use bun_alloc::AllocError;
 use bun_webcrypto::{
-    self as webcrypto, Cause, Cipher, Derivation, Digest, ErrorKind, Hash, Secret, Signing,
-    Verification,
+    self as webcrypto, Cipher, Derivation, Digest, ErrorKind, Hash, Secret, Signing, Verification,
+    Xof,
 };
 
 use super::Import;
 use super::convert::array_buffer;
-use crate::bindgen::{self, JsLocal, JsScope};
+use crate::bindgen::{self, JsHeap, JsLocal, JsScope};
 use crate::job::{Completion, Job, JobContext, JsThread};
 use crate::js_array_buffer::UnexposedBuffer;
 use crate::js_object::Enumerable;
 use crate::webcore::WeakDomContext;
 use crate::{
-    BuiltinName, DOMExceptionCode, ErrorCode, JSObject, JSPromise, JSValue, JsError, JsResult,
-    js_promise,
+    BuiltinName, DOMExceptionCode, JSObject, JSPromise, JSValue, JsError, JsResult, js_promise,
 };
 
 pub(super) enum Failure<'a> {
@@ -52,6 +51,26 @@ pub(super) fn discard(cx: &mut JsScope<'_>, error: JsError) -> JsResult<()> {
     }
 }
 
+/// `catch (error)`, which leaves a termination to unwind.
+pub(super) fn take<'a>(cx: &mut JsScope<'a>, error: bindgen::Error<'a>) -> JsResult<JsLocal<'a>> {
+    let error = error.into_js_error(cx.global());
+    let thrown = cx.global().take_error(error);
+    if thrown.is_termination_exception() {
+        return Err(error);
+    }
+    Ok(JsLocal::new(&cx.heap, thrown))
+}
+
+pub(super) fn define_cause<'a>(
+    heap: &JsHeap<'a>,
+    exception: JsLocal<'a>,
+    cause: Option<JsLocal<'a>>,
+) {
+    if let (Some(exception), Some(cause)) = (exception.downcast::<JSObject>(), cause) {
+        exception.define(heap, BuiltinName::cause, cause, Enumerable::No);
+    }
+}
+
 /// If it has no message, it gets the usual one of a `DOMException`.
 #[cold]
 pub(super) fn error_to_js<'a>(
@@ -65,27 +84,16 @@ pub(super) fn error_to_js<'a>(
         ErrorKind::NotSupported => DOMExceptionCode::NotSupportedError,
         ErrorKind::Operation => DOMExceptionCode::OperationError,
         ErrorKind::Syntax => DOMExceptionCode::SyntaxError,
-        ErrorKind::Type => {
-            let error = cx.global().create_type_error_instance(message);
-            return Ok(JsLocal::new(&cx.heap, error));
-        }
     };
     let cause = match error.cause {
         None => None,
-        Some(Cause::ContextTooLong) => {
-            let message = format_args!("context string must be at most 255 bytes");
-            let cause = ErrorCode::ERR_OUT_OF_RANGE.fmt(cx.global(), message);
-            Some(JsLocal::new(&cx.heap, cause))
-        }
-        Some(Cause::BoringSsl(code)) => Some(match cx.create_crypto_error(code) {
+        Some(code) => Some(match cx.create_crypto_error(code) {
             Ok(cause) => cause,
             Err(error) => discard(cx, error).map(|()| JsLocal::UNDEFINED)?,
         }),
     };
     let exception = cx.heap.create_dom_exception(code, message);
-    if let (Some(exception), Some(cause)) = (exception.downcast::<JSObject>(), cause) {
-        exception.define(&cx.heap, BuiltinName::cause, cause, Enumerable::Yes);
-    }
+    define_cause(&cx.heap, exception, cause);
     Ok(exception)
 }
 
@@ -96,7 +104,6 @@ fn usual_message(kind: ErrorKind) -> &'static str {
         ErrorKind::NotSupported => "The algorithm is not supported",
         ErrorKind::Operation => "The operation failed for an operation-specific reason",
         ErrorKind::Syntax => "A required parameter was missing or out-of-range",
-        ErrorKind::Type => "Type error",
     }
 }
 
@@ -107,9 +114,10 @@ pub(super) enum Outcome<'a> {
     Later(Work, Option<Import>),
 }
 
-/// A buffer that is `None` could not be had, which is reported when any failure of the cipher is.
+/// A buffer that is `None` is too long or could not be had, which is reported when any failure of the cipher is.
 pub(super) enum Work {
     Digest(Hash, Vec<u8>),
+    Xof(Xof, Vec<u8>),
     Cipher(Cipher, Option<UnexposedBuffer>),
     /// Its buffer never becomes an `ArrayBuffer`.
     CipherOfKey(Cipher, Option<Secret>),
@@ -131,6 +139,7 @@ impl Work {
     fn run(self) -> webcrypto::Result<Output> {
         match self {
             Self::Digest(hash, message) => hash.digest(&message).map(Output::Digest),
+            Self::Xof(xof, message) => xof.digest(&message).map(Output::Bytes),
             Self::Cipher(cipher, Some(mut it)) => {
                 cipher.run(it.bytes()).map(|len| Output::Buffer(it, len))
             }
@@ -155,7 +164,7 @@ impl Work {
             return Err(Failure::Crypto(ErrorKind::Operation.into()));
         };
         Ok(match (output?, import) {
-            (Output::Bytes(bytes), Some(import)) => import.finish(cx, &bytes)?,
+            (Output::Bytes(bytes), Some(import)) => import.finish(cx, bytes)?,
             (Output::Bytes(bytes), None) => array_buffer(&cx.heap, &bytes)?,
             (Output::Digest(digest), _) => array_buffer(&cx.heap, &digest)?,
             (Output::Boolean(it), _) => JsLocal::boolean(it),
@@ -193,17 +202,12 @@ impl JobContext for Pending {
             let Some(cx) = promise.and_then(|it| cx.in_realm_of(it)) else {
                 return Ok(());
             };
-            // The conversion of a JWK can throw, and `bun test --isolate` may be done with the realm.
+            // Making a `cause` can call setters, and `bun test --isolate` may be done with the realm.
             if WeakDomContext::of_realm(&cx.heap).is_js_execution_forbidden() {
                 return Ok(());
             }
-            match work.into_js(cx, this.import.as_ref()) {
-                // With no promise to reject, what the conversion of a JWK throws is uncaught.
-                Err(Failure::Js(error)) if this.import.is_some() && this.caller.is_stopped() => {
-                    Err(error.into_js_error(cx.global()))
-                }
-                result => settle(cx, this.promise.value(), &this.caller, result),
-            }
+            let result = work.into_js(cx, this.import.as_ref());
+            settle(cx, this.promise.value(), &this.caller, result)
         })
     }
 }
@@ -220,15 +224,8 @@ fn settle<'a>(
         return ignore(cx, result).map(drop);
     };
     let reason = match result {
-        Ok(value) => return promise.resolve_for_running_script(cx.global(), value.to_js()),
-        Err(Failure::Js(error)) => {
-            let error = error.into_js_error(cx.global());
-            let thrown = cx.global().take_error(error);
-            if thrown.is_termination_exception() {
-                return Err(error);
-            }
-            thrown
-        }
+        Ok(value) => return promise.fulfill_for_running_script(cx.global(), value.to_js()),
+        Err(Failure::Js(error)) => take(cx, error)?.to_js(),
         Err(Failure::Crypto(mut error)) => {
             if error.message.is_empty() {
                 error.message = usual_message(error.kind).into();

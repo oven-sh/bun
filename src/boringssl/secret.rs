@@ -39,8 +39,13 @@ impl Secret {
         Some(secret)
     }
 
+    /// What is cut off is zeroed now: the rest can become a key, and live long.
     #[must_use]
     pub fn truncated(mut self, len: usize) -> Self {
+        if let Some(rest @ [_, ..]) = self.0.get_mut(len..) {
+            // SAFETY: a slice.
+            unsafe { OPENSSL_cleanse(rest.as_mut_ptr(), rest.len()) }
+        }
         self.0.truncate(len);
         self
     }

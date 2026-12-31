@@ -7,12 +7,11 @@ pub trait PathChar: strings::PathByte + Ord {
     /// `true` iff `Self == u16` (WTF-16).
     const IS_U16: bool;
 
+    #[cfg(test)]
     const DOT: &'static [Self];
     const DOT_DOT: &'static [Self];
-    const DOT_SLASH: &'static [Self];
-    const SLASH: &'static [Self];
+    #[cfg(test)]
     const SLASH_SLASH: &'static [Self];
-    const BACKSLASH: &'static [Self];
     const UNC: &'static [Self];
 
     // `from_u8` inherited from `PathByte`.
@@ -46,12 +45,11 @@ pub trait PathChar: strings::PathByte + Ord {
 
 impl PathChar for u8 {
     const IS_U16: bool = false;
+    #[cfg(test)]
     const DOT: &'static [u8] = b".";
     const DOT_DOT: &'static [u8] = b"..";
-    const DOT_SLASH: &'static [u8] = b"./";
-    const SLASH: &'static [u8] = b"/";
+    #[cfg(test)]
     const SLASH_SLASH: &'static [u8] = b"//";
-    const BACKSLASH: &'static [u8] = b"\\";
     const UNC: &'static [u8] = b"UNC";
     #[inline(always)]
     fn as_u32(self) -> u32 {
@@ -73,12 +71,11 @@ impl PathChar for u8 {
 
 impl PathChar for u16 {
     const IS_U16: bool = true;
+    #[cfg(test)]
     const DOT: &'static [u16] = w!(".");
     const DOT_DOT: &'static [u16] = w!("..");
-    const DOT_SLASH: &'static [u16] = w!("./");
-    const SLASH: &'static [u16] = w!("/");
+    #[cfg(test)]
     const SLASH_SLASH: &'static [u16] = w!("//");
-    const BACKSLASH: &'static [u16] = w!("\\");
     const UNC: &'static [u16] = w!("UNC");
     #[inline(always)]
     fn as_u32(self) -> u32 {

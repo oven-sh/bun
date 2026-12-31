@@ -64,6 +64,97 @@ pub fn openat(dir: Fd, path: &ZStr, flags: i32, mode: Mode, symlinks: Symlinks) 
         .map_err(|e| e.with_path(path.as_bytes()))
 }
 
+/// Twins of the calls of this crate for a path that `realpath` has returned. None follows a symlink that has appeared in
+/// it since: one in front of the last name is `ELOOP` or `ENOTDIR`.
+pub mod real_path {
+    use bun_core::{ZStr, zstr};
+
+    use super::{SEARCH, z};
+    use crate::{Dir, E, Fd, Maybe, Mode, Stat, Tag, TimeLike};
+
+    pub fn open(path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
+        let below = bun_core::strings::trim_left(path.as_bytes(), b"/");
+        super::refuse_absolute_and_dot_dot(below, Tag::open)?;
+        #[cfg(target_os = "macos")]
+        let opened = super::open_without_symlinks(Fd::cwd(), path, flags, mode);
+        #[cfg(not(target_os = "macos"))]
+        let opened = {
+            // `openat2` takes a mode only for what it creates.
+            let mode = if flags & crate::O::CREAT != 0 {
+                mode
+            } else {
+                0
+            };
+            super::openat_by_kernel(Fd::cwd(), path, flags, mode, super::Symlinks::Refuse)
+                .unwrap_or_else(|| {
+                    let root = Dir::from_fd(crate::open(zstr!("/"), SEARCH, 0)?);
+                    let below = match path.len() {
+                        0 | 1 => zstr!("."),
+                        _ => path.substring(1),
+                    };
+                    super::open_component_by_component(root.fd(), below, flags, mode)
+                })
+        };
+        // What is missing stays `ENOENT` behind a link too, which is also how an embedded file is found.
+        opened.map_err(|err| match err.get_errno() {
+            E::ELOOP | E::ENOTDIR | E::EMLINK => crate::stat(path)
+                .err()
+                .filter(|missing| missing.get_errno() == E::ENOENT)
+                .unwrap_or(err),
+            _ => err,
+        })
+    }
+
+    fn in_parent<T>(path: &ZStr, f: impl FnOnce(Fd, &ZStr) -> Maybe<T>) -> Maybe<T> {
+        let parent = z(bun_paths::dirname_or_root(path.as_bytes()), Tag::open)?;
+        let parent = Dir::from_fd(open(&parent, SEARCH, 0)?);
+        match bun_paths::basename(path.as_bytes()) {
+            b"" => f(parent.fd(), zstr!(".")),
+            name => f(parent.fd(), &z(name, Tag::open)?),
+        }
+    }
+
+    pub fn link(from: &ZStr, to: &ZStr) -> Maybe<()> {
+        in_parent(from, |from_dir, from| {
+            in_parent(to, |to_dir, to| crate::linkat(from_dir, from, to_dir, to))
+        })
+    }
+
+    pub fn lstat(path: &ZStr) -> Maybe<Stat> {
+        in_parent(path, crate::lstatat)
+    }
+
+    pub fn mkdir(path: &ZStr, mode: Mode) -> Maybe<()> {
+        in_parent(path, |dir, name| crate::mkdirat(dir, name, mode))
+    }
+
+    pub fn readlink(path: &ZStr, buf: &mut [u8]) -> Maybe<usize> {
+        in_parent(path, |dir, name| crate::readlinkat(dir, name, buf))
+    }
+
+    pub fn rename(from: &ZStr, to: &ZStr) -> Maybe<()> {
+        in_parent(from, |from_dir, from| {
+            in_parent(to, |to_dir, to| crate::renameat(from_dir, from, to_dir, to))
+        })
+    }
+
+    pub fn rmdir(path: &ZStr) -> Maybe<()> {
+        in_parent(path, crate::rmdirat)
+    }
+
+    pub fn symlink(target: &ZStr, path: &ZStr) -> Maybe<()> {
+        in_parent(path, |dir, name| crate::symlinkat(target, dir, name))
+    }
+
+    pub fn unlink(path: &ZStr) -> Maybe<()> {
+        in_parent(path, crate::unlinkat)
+    }
+
+    pub fn utimens(path: &ZStr, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
+        in_parent(path, |dir, name| crate::lutimensat(dir, name, atime, mtime))
+    }
+}
+
 fn open_without_symlinks(dir: Fd, path: &ZStr, flags: i32, mode: Mode) -> Maybe<Fd> {
     #[cfg(target_os = "macos")]
     return crate::openat(dir, path, flags | O::NOFOLLOW_ANY, mode);
@@ -85,6 +176,8 @@ fn openat_by_kernel(
         let resolve = ResolveFlags::NO_MAGICLINKS
             | match symlinks {
                 Symlinks::FollowAsRoot => ResolveFlags::IN_ROOT,
+                // `openat` has refused it. `real_path` has not.
+                Symlinks::Refuse if path.as_bytes().starts_with(b"/") => ResolveFlags::NO_SYMLINKS,
                 Symlinks::Refuse => ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
                 _ => ResolveFlags::BENEATH,
             };

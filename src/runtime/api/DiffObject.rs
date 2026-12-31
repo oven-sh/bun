@@ -294,7 +294,7 @@ impl<'a> Source<'a, '_> {
                     Some(whole) => whole,
                     None => *self.whole.insert(heap.create_string(self.text.clone())?),
                 };
-                Ok(whole.flat_substring(heap, range.start, range.end))
+                Ok(whole.characters(heap)?.substring(heap, range))
             }
         }
     }

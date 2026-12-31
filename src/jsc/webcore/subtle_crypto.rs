@@ -92,16 +92,19 @@ mod support;
 use std::sync::Arc;
 
 use bun_core::{EncodedSlice, WTFStringImplExt as _};
-use bun_webcrypto::ErrorKind::{InvalidAccess, Type};
+use bun_webcrypto::ErrorKind::{InvalidAccess, Operation};
 use bun_webcrypto::{
-    self as webcrypto, Algorithm, Attributes, Cipher, CipherParams, Derivation, DeriveParams,
-    Direction, Exported, Format, Generated, ImportParams, Key, KeyData, Secret, Signing, Usages,
+    self as webcrypto, Algorithm, Attributes, Cipher, CipherMode, Derivation, Direction, Exported,
+    Format, Generated, ImportParams, Key, KeyData, LengthParams, Secret, Signing, Usages,
     Verification,
 };
 
-use self::convert::{Buffer, Convert as _, Member, Refusal, array_buffer, object};
+use self::convert::{
+    AnyBuffer, Buffer, Convert, Extent, Member, Place, TOO_LARGE, array_buffer, invalid_this,
+    object,
+};
 pub use self::key::CryptoKey;
-use self::normalize::Identifier;
+use self::normalize::{DigestParams, Identifier};
 use self::settle::{Fallible, Outcome, Output, Work};
 pub(crate) use self::support::supports;
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, Result};
@@ -155,7 +158,7 @@ struct Call<'a> {
 #[derive(Clone, Copy)]
 struct Argument<'a> {
     value: JsLocal<'a>,
-    position: usize,
+    position: u8,
 }
 
 type Started<'a> = Fallible<'a, Outcome<'a>>;
@@ -170,14 +173,7 @@ impl<'a> Call<'a> {
     ) -> JsResult<JSValue> {
         settle::promise(cx, |cx| {
             if this.as_wrapper::<SubtleCrypto>().is_none() {
-                let method = self.method;
-                let message = format_args!(
-                    "Can only call SubtleCrypto.{method} on instances of SubtleCrypto"
-                );
-                return Err(cx
-                    .heap
-                    .error_with_code(ErrorCode::ERR_INVALID_THIS, message)
-                    .into());
+                return Err(invalid_this(&cx.heap, "SubtleCrypto").into());
             }
             body(cx, self)
         })
@@ -188,8 +184,35 @@ impl<'a> Call<'a> {
             (self.arguments.first_chunk()).ok_or_else(|| cx.heap.not_enough_arguments())?;
         Ok(core::array::from_fn(|index| Argument {
             value: values[index],
-            position: index + 1,
+            position: index as u8 + 1,
         }))
+    }
+
+    fn place(&self, Argument { position, .. }: Argument<'a>) -> Place {
+        Place::Argument {
+            method: self.method,
+            position,
+        }
+    }
+
+    fn convert<T: Convert<'a>>(
+        &self,
+        cx: &mut JsScope<'a>,
+        argument: Argument<'a>,
+    ) -> Result<'a, T> {
+        T::convert(cx, argument.value, self.place(argument))
+    }
+
+    fn new_key(
+        &self,
+        cx: &mut JsScope<'a>,
+        [algorithm, extractable, usages]: [Argument<'a>; 3],
+    ) -> Result<'a, NewKey<'a>> {
+        Ok(NewKey {
+            algorithm: Identifier::new(cx, algorithm.value)?,
+            is_extractable: extractable.value.to_boolean(),
+            usages: convert::usages(cx, usages.value, self.place(usages))?,
+        })
     }
 
     fn key(&self, cx: &JsScope<'a>, argument: Argument<'a>, name: &str) -> Result<'a, Arc<Key>> {
@@ -275,21 +298,6 @@ struct NewKey<'a> {
 }
 
 impl<'a> NewKey<'a> {
-    fn convert(
-        cx: &mut JsScope<'a>,
-        [algorithm, extractable, usages]: [JsLocal<'a>; 3],
-    ) -> Result<'a, Self> {
-        Ok(Self {
-            algorithm: Identifier::convert(cx, algorithm)?,
-            is_extractable: extractable.to_boolean(),
-            usages: convert::usages(cx, usages)?,
-        })
-    }
-
-    fn of(cx: &mut JsScope<'a>, arguments: [Argument<'a>; 3]) -> Result<'a, Self> {
-        Self::convert(cx, arguments.map(|it| it.value))
-    }
-
     fn attributes(self, algorithm: Algorithm) -> Attributes {
         Attributes {
             algorithm,
@@ -316,19 +324,14 @@ struct Import {
 }
 
 impl Import {
-    fn in_format(mut self, format: Format) -> webcrypto::Result<Self> {
-        self.format = self.attributes.algorithm.import_format(format)?;
-        Ok(self)
-    }
-
     fn key(&self, data: KeyData<'_>) -> webcrypto::Result<Key> {
-        Key::import(self.attributes, &self.params, data)
+        Key::import(self.attributes, self.params, data)
     }
 
     /// With bytes that were derived, unwrapped or decapsulated.
-    fn finish<'a>(&self, cx: &mut JsScope<'a>, bytes: &Secret) -> Fallible<'a, JsLocal<'a>> {
+    fn finish<'a>(&self, cx: &mut JsScope<'a>, bytes: Secret) -> Fallible<'a, JsLocal<'a>> {
         let key = match self.format {
-            Format::Jwk => self.key(KeyData::Jwk(&json_web_key::parse(cx, bytes)?)),
+            Format::Jwk => self.key(KeyData::Jwk(&json_web_key::parse(cx, &bytes)?)),
             format => self.key(KeyData::Bytes(format, bytes)),
         };
         Ok(CryptoKey::create(&cx.heap, key?))
@@ -350,16 +353,19 @@ fn apply_cipher<'a>(
     usage: Usages,
 ) -> Started<'a> {
     let [algorithm, key, data] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "key")?;
-    let data = Buffer::convert(cx, data.value)?;
+    let data: Buffer<'a> = call.convert(cx, data)?;
 
-    let (algorithm, params) = algorithm.for_cipher(cx)?;
+    let (algorithm, params) = algorithm.for_cipher(cx, Extent::All)?;
     data.check_len()?;
     call.authorize(&key, algorithm, usage)?;
+    let mode = params.check(algorithm)?;
     let work = data.with_bytes(&cx.heap, |data| {
-        let cipher = Cipher::new(key, direction, params, data.len())?;
-        let buffer = (cipher.buffer_len()).and_then(|len| UnexposedBuffer::try_padded(data, len));
+        let cipher = Cipher::new(key, direction, mode, data.len())?;
+        let copy =
+            |len| UnexposedBuffer::try_padded(data, len).ok_or_else(|| Operation.with(TOO_LARGE));
+        let buffer = cipher.buffer_len().map(copy).transpose()?;
         webcrypto::Result::Ok(Work::Cipher(cipher, buffer))
     });
     Ok(Outcome::Later(work?, None))
@@ -367,12 +373,12 @@ fn apply_cipher<'a>(
 
 fn sign<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key, data] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "key")?;
-    let data = Buffer::convert(cx, data.value)?;
+    let data: Buffer<'a> = call.convert(cx, data)?;
 
-    let (algorithm, params) = algorithm.for_signature(cx)?;
-    data.check_len()?;
+    let (algorithm, params) = algorithm.for_signature(cx, Extent::All)?;
+    let data = data.copy(Extent::All)?;
     call.authorize(&key, algorithm, Usages::SIGN)?;
     Ok(Outcome::Later(
         Work::Sign(Signing::new(key, params, data)?),
@@ -382,14 +388,13 @@ fn sign<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 
 fn verify<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key, signature, data] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "key")?;
-    let signature = Buffer::convert(cx, signature.value)?;
-    let data = Buffer::convert(cx, data.value)?;
+    let signature: Buffer<'a> = call.convert(cx, signature)?;
+    let data: Buffer<'a> = call.convert(cx, data)?;
 
-    let (algorithm, params) = algorithm.for_signature(cx)?;
-    signature.check_len()?;
-    data.check_len()?;
+    let (algorithm, params) = algorithm.for_signature(cx, Extent::All)?;
+    let (signature, data) = (signature.copy(Extent::All)?, data.copy(Extent::All)?);
     call.authorize(&key, algorithm, Usages::VERIFY)?;
     let verification = Verification::new(key, params, signature, data)?;
     Ok(Outcome::Later(Work::Verify(verification), None))
@@ -397,27 +402,26 @@ fn verify<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 
 fn digest<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, data] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
-    let Ok(data) = Buffer::classify(data.value) else {
-        let expected = c"ArrayBuffer, Buffer, TypedArray, or DataView";
-        return Err(cx
-            .throw_invalid_arg_type(c"data", expected, data.value)
-            .into());
-    };
+    let algorithm = Identifier::new(cx, algorithm.value)?;
+    let data: Buffer<'a> = call.convert(cx, data)?;
 
-    let hash = algorithm.for_digest(cx)?;
-    data.check_len()?;
-    let work = if data.len() < MIN_MESSAGE_LEN_FOR_POOL {
-        Work::Done(data.with_bytes(&cx.heap, |it| hash.digest(it).map(Output::Digest)))
-    } else {
-        Work::Digest(hash, webcrypto::Source::copy(data)?)
+    let work = match algorithm.for_digest(cx, Extent::All)? {
+        DigestParams::Hash(hash) if data.len() < MIN_MESSAGE_LEN_FOR_POOL => {
+            Work::Done(data.with_bytes(&cx.heap, |it| hash.digest(it).map(Output::Digest)))
+        }
+        DigestParams::Hash(hash) => Work::Digest(hash, data.copy(Extent::All)?),
+        DigestParams::Xof(xof) => {
+            let message = data.copy(Extent::All)?;
+            xof.check()?;
+            Work::Xof(xof, message)
+        }
     };
     Ok(Outcome::Later(work, None))
 }
 
 fn generate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let arguments = call.required(cx)?;
-    let new_key = NewKey::of(cx, arguments)?;
+    let new_key = call.new_key(cx, arguments)?;
 
     let (algorithm, params) = new_key.algorithm.for_generation(cx)?;
     let wrap = |key| CryptoKey::create(&cx.heap, key);
@@ -435,78 +439,72 @@ fn generate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     ))
 }
 
-fn derivation(
-    key: Arc<Key>,
-    params: DeriveParams<Buffer<'_>>,
-    bits: Option<u32>,
-) -> webcrypto::Result<Work> {
-    Derivation::new(key, params, bits).map(Work::Derive)
-}
-
 fn derive_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key, new_key @ ..] = call.required::<5>(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "baseKey")?;
-    let new_key = NewKey::of(cx, new_key)?;
+    let new_key = call.new_key(cx, new_key)?;
 
-    let (algorithm, params) = algorithm.for_derivation(cx)?;
+    let (algorithm, params) = algorithm.for_derivation(cx, Extent::All)?;
     let import = new_key.normalize(cx)?;
     let length = new_key.algorithm.for_key_length(cx)?;
     call.authorize_derivation(&key, algorithm, Usages::DERIVE_KEY)?;
-    Ok(Outcome::Later(
-        derivation(key, params, length.bits()?)?,
-        Some(import),
-    ))
+    if let LengthParams::Hmac {
+        length: Some(0), ..
+    } = length
+    {
+        let message = format_args!("The property 'algorithm.length' must not be zero. Received 0");
+        return Err((cx.heap)
+            .error_with_code(ErrorCode::ERR_INVALID_ARG_VALUE, message)
+            .into());
+    }
+    let derivation = Derivation::new(key, params, length.bits()?)?;
+    Ok(Outcome::Later(Work::Derive(derivation), Some(import)))
 }
 
 fn derive_bits<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "baseKey")?;
     let length = call
         .arguments
         .get(2)
         .filter(|it| !it.is_undefined_or_null());
-    let length = length.map(|&it| u32::convert(cx, it)).transpose()?;
+    let length =
+        (length.map(|&value| call.convert(cx, Argument { value, position: 3 }))).transpose()?;
 
-    let (algorithm, params) = algorithm.for_derivation(cx)?;
+    let (algorithm, params) = algorithm.for_derivation(cx, Extent::All)?;
     call.authorize_derivation(&key, algorithm, Usages::DERIVE_BITS)?;
-    Ok(Outcome::Later(derivation(key, params, length)?, None))
+    let derivation = Derivation::new(key, params, length)?;
+    Ok(Outcome::Later(Work::Derive(derivation), None))
 }
 
 fn import_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [format, data, new_key @ ..] = call.required::<5>(cx)?;
     let format = call.format(cx, format)?;
-    let key = if format == Format::Jwk {
-        let jwk = match Buffer::in_union(&cx.heap, data.value)? {
-            Some(_) => None,
-            None => Some(json_web_key::convert(cx, data.value)?),
-        };
-        let import = NewKey::of(cx, new_key)?.normalize(cx)?;
-        import.key(KeyData::Jwk(&jwk.ok_or_else(|| Type.with("Type error"))?))
+    // The value says which of the two it is, whatever the format.
+    let (mut buffer, mut jwk) = (None, None);
+    if AnyBuffer::of(data.value).is_some_and(|it| it.is_view || !it.is_shared) {
+        buffer = Some(call.convert::<Buffer<'a>>(cx, data)?);
+    } else if data.value.to_js().is_object() || data.value.is_undefined_or_null() {
+        jwk = Some(json_web_key::convert(cx, data.value)?);
     } else {
-        if matches!(Buffer::classify(data.value), Err(Refusal::NoBuffer)) {
-            let message = format_args!(
-                "Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView."
-            );
-            return Err(cx
-                .heap
-                .error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message)
-                .into());
-        }
-        let data = Buffer::convert(cx, data.value)?;
-        let import = NewKey::of(cx, new_key)?.normalize(cx)?;
-        data.check_len()?;
-        let import = import.in_format(format)?;
-        let key_of = |bytes: &[u8]| import.key(KeyData::Bytes(import.format, bytes));
-        // A secret key is not parsed, only copied.
-        if import.attributes.algorithm.has_key_pairs() {
-            key_of(&Secret::from(webcrypto::Source::copy(data)?))
-        } else {
-            data.with_bytes(&cx.heap, key_of)
-        }
+        let problem = "cannot be converted to a dictionary";
+        return Err(call.place(data).invalid_type(&cx.heap, problem).into());
+    }
+    let import = call.new_key(cx, new_key)?.normalize(cx)?;
+
+    let mismatch = |expected| {
+        let message = format_args!("The \"keyData\" argument must be an instance of {expected}.");
+        (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message)
     };
-    Ok(Outcome::Now(CryptoKey::create(&cx.heap, key?)))
+    let data = if format == Format::Jwk {
+        KeyData::Jwk(jwk.as_ref().ok_or_else(|| mismatch("JsonWebKey"))?)
+    } else {
+        let buffer = buffer.ok_or_else(|| mismatch("BufferSource"))?;
+        KeyData::Bytes(format, buffer.copy(Extent::All)?.into())
+    };
+    Ok(Outcome::Now(CryptoKey::create(&cx.heap, import.key(data)?)))
 }
 
 fn export_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
@@ -523,10 +521,10 @@ fn export_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 fn cipher_of_key(
     key: Arc<Key>,
     direction: Direction,
-    params: CipherParams<Buffer<'_>>,
+    mode: CipherMode,
     data: &[u8],
 ) -> webcrypto::Result<Work> {
-    let cipher = Cipher::new(key, direction, params, data.len())?;
+    let cipher = Cipher::new(key, direction, mode, data.len())?;
     let buffer = (cipher.buffer_len()).and_then(|len| Secret::try_padded(&[data], 0, len));
     Ok(Work::CipherOfKey(cipher, buffer))
 }
@@ -536,51 +534,55 @@ fn wrap_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let format = call.format(cx, format)?;
     let key = call.key(cx, key, "key")?;
     let wrapping_key = call.key(cx, wrapping_key, "wrappingKey")?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
 
     let (algorithm, params) = algorithm.for_wrapping(cx)?;
     call.authorize(&wrapping_key, algorithm, Usages::WRAP_KEY)?;
+    key.check_export(format)?;
+    let mode = params.map(|it| it.check(algorithm)).transpose()?;
     let bytes = match key.export(format)? {
         Exported::Bytes(bytes) => bytes,
         // RFC 3394 wraps blocks of 8 bytes.
         Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => json_web_key::stringify(&jwk, 8)?,
         Exported::Jwk(jwk) => json_web_key::stringify(&jwk, 1)?,
     };
-    let Some(params) = params else {
+    let Some(mode) = mode else {
         let wrapped = webcrypto::key_wrap(&wrapping_key, Direction::Encrypt, &bytes)?;
         return Ok(Outcome::Now(array_buffer(&cx.heap, &wrapped)?));
     };
-    let work = cipher_of_key(wrapping_key, Direction::Encrypt, params, &bytes)?;
+    let work = cipher_of_key(wrapping_key, Direction::Encrypt, mode, &bytes)?;
     Ok(Outcome::Later(work, None))
 }
 
 fn unwrap_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [format, wrapped, key, algorithm, new_key @ ..] = call.required::<7>(cx)?;
     let format = call.format(cx, format)?;
-    let wrapped = Buffer::convert(cx, wrapped.value)?;
+    let wrapped: Buffer<'a> = call.convert(cx, wrapped)?;
     let key = call.key(cx, key, "unwrappingKey")?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
-    let new_key = NewKey::of(cx, new_key)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
+    let new_key = call.new_key(cx, new_key)?;
 
     // The one buffer that is read before the algorithms are.
-    wrapped.check_len()?;
-    let wrapped = webcrypto::Source::copy(wrapped)?;
+    let wrapped = wrapped.copy(Extent::All)?;
     let (algorithm, params) = algorithm.for_wrapping(cx)?;
-    let import = new_key.normalize(cx)?;
-    call.authorize(&key, algorithm, Usages::UNWRAP_KEY)?;
-    let import = import.in_format(format)?;
-    let Some(params) = params else {
-        let bytes = webcrypto::key_wrap(&key, Direction::Decrypt, &wrapped)?;
-        return import.finish(cx, &bytes).map(Outcome::Now);
+    let import = Import {
+        format,
+        ..new_key.normalize(cx)?
     };
-    let work = cipher_of_key(key, Direction::Decrypt, params, &wrapped)?;
+    call.authorize(&key, algorithm, Usages::UNWRAP_KEY)?;
+    let mode = params.map(|it| it.check(algorithm)).transpose()?;
+    let Some(mode) = mode else {
+        let bytes = webcrypto::key_wrap(&key, Direction::Decrypt, &wrapped)?;
+        return import.finish(cx, bytes).map(Outcome::Now);
+    };
+    let work = cipher_of_key(key, Direction::Decrypt, mode, &wrapped)?;
     Ok(Outcome::Later(work, Some(import)))
 }
 
 fn get_public_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [key, usages] = call.required(cx)?;
     let key = call.key(cx, key, "key")?;
-    let usages = convert::usages(cx, usages.value)?;
+    let usages = convert::usages(cx, usages.value, call.place(usages))?;
 
     Ok(Outcome::Now(CryptoKey::create(
         &cx.heap,
@@ -590,7 +592,7 @@ fn get_public_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 
 fn encapsulate_bits<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "encapsulationKey")?;
 
     let algorithm = algorithm.for_kem(cx)?;
@@ -610,9 +612,9 @@ fn encapsulate_bits<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 
 fn encapsulate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key, new_key @ ..] = call.required::<5>(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "encapsulationKey")?;
-    let new_key = NewKey::of(cx, new_key)?;
+    let new_key = call.new_key(cx, new_key)?;
 
     let algorithm = algorithm.for_kem(cx)?;
     let import = new_key.normalize(cx)?;
@@ -621,40 +623,40 @@ fn encapsulate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     // Not in the order of `encapsulateBits`, as in Node.js.
     let members = [
         (Member::Ciphertext, array_buffer(&cx.heap, &it.ciphertext)?),
-        (Member::SharedKey, import.finish(cx, &it.shared_key)?),
+        (Member::SharedKey, import.finish(cx, it.shared_key)?),
     ];
     Ok(Outcome::Now(object(&cx.heap, &members)?.as_value()))
 }
 
 fn decapsulate_bits<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key, ciphertext] = call.required(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "decapsulationKey")?;
-    let ciphertext = Buffer::convert(cx, ciphertext.value)?;
+    let ciphertext: Buffer<'a> = call.convert(cx, ciphertext)?;
 
     let algorithm = algorithm.for_kem(cx)?;
-    ciphertext.check_len()?;
+    let ciphertext = ciphertext.copy(Extent::All)?;
     call.authorize_kem(
         "decapsulationKey",
         &key,
         algorithm,
         Usages::DECAPSULATE_BITS,
     )?;
-    let shared_key = webcrypto::decapsulate(&key, ciphertext)?;
+    let shared_key = webcrypto::decapsulate(&key, &ciphertext)?;
     Ok(Outcome::Now(array_buffer(&cx.heap, &shared_key)?))
 }
 
 fn decapsulate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, key, ciphertext, new_key @ ..] = call.required::<6>(cx)?;
-    let algorithm = Identifier::convert(cx, algorithm.value)?;
+    let algorithm = Identifier::new(cx, algorithm.value)?;
     let key = call.key(cx, key, "decapsulationKey")?;
-    let ciphertext = Buffer::convert(cx, ciphertext.value)?;
-    let new_key = NewKey::of(cx, new_key)?;
+    let ciphertext: Buffer<'a> = call.convert(cx, ciphertext)?;
+    let new_key = call.new_key(cx, new_key)?;
 
     let algorithm = algorithm.for_kem(cx)?;
     let import = new_key.normalize(cx)?;
-    ciphertext.check_len()?;
+    let ciphertext = ciphertext.copy(Extent::All)?;
     call.authorize_kem("decapsulationKey", &key, algorithm, Usages::DECAPSULATE_KEY)?;
-    let shared_key = webcrypto::decapsulate(&key, ciphertext)?;
-    import.finish(cx, &shared_key).map(Outcome::Now)
+    let shared_key = webcrypto::decapsulate(&key, &ciphertext)?;
+    import.finish(cx, shared_key).map(Outcome::Now)
 }

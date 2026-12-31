@@ -122,6 +122,8 @@ pub(crate) fn do_send(
     }
 
     let original_message = message;
+    let mut bound_fd = JSValue::UNDEFINED;
+    let mut transfers_bound_fd = false;
     if !handle.is_undefined_or_null() {
         let serialized_array: JSValue =
             IPC::ipc_serialize(global_object, message, handle, options_)?;
@@ -130,6 +132,8 @@ pub(crate) fn do_send(
         } else {
             let serialized_handle = serialized_array.get_index(global_object, 0)?;
             let serialized_message = serialized_array.get_index(global_object, 1)?;
+            bound_fd = serialized_array.get_index(global_object, 2)?;
+            transfers_bound_fd = serialized_array.get_index(global_object, 3)? == JSValue::TRUE;
             handle = serialized_handle;
             message = serialized_message;
         }
@@ -179,6 +183,23 @@ pub(crate) fn do_send(
                 #[cfg(windows)]
                 {
                     zig_handle = Handle::init_export(fd, peer_pid, handle, !keep_open);
+                }
+            }
+        } else if let Some(bound_fd) = bound_fd.get_number() {
+            if bound_fd >= 0.0 {
+                let fd = bun_sys::Fd::from_native(bound_fd as _);
+                if transfers_bound_fd {
+                    pause_target = handle;
+                }
+                #[cfg(not(windows))]
+                match Handle::init_dup(fd, handle, transfers_bound_fd) {
+                    Ok(h) => zig_handle = Some(h),
+                    Err(e) => dup_err = Some(e),
+                }
+                #[cfg(windows)]
+                {
+                    bun_uws::socket_transfer::bsd_socket_listen_before_export(fd.native() as _);
+                    zig_handle = Handle::init_export(fd, peer_pid, handle, transfers_bound_fd);
                 }
             }
         } else if let Some(udp) = handle.as_class_ref::<crate::socket::UDPSocket>() {
@@ -257,6 +278,25 @@ pub(crate) fn do_send(
 
     // in the success or backoff case, serializeAndSend will handle calling the callback
     Ok(status == SerializeAndSendResult::Success)
+}
+
+pub(crate) fn duplicate_socket<'a>(_cx: &mut JsScope<'a>, handle: JsLocal<'a>) -> f64 {
+    let handle = handle.to_js();
+    let fd = if let Some(listener) = Listener::from_js(&handle) {
+        let crate::socket::listener::ListenerType::Uws(socket) = listener.listener.get() else {
+            return -1.0;
+        };
+        socket.set_shared();
+        socket.fd()
+    } else if let Some(socket) = crate::socket::TCPSocket::from_js(&handle) {
+        socket.socket.get().fd()
+    } else {
+        return -1.0;
+    };
+    if fd == bun_sys::Fd::INVALID {
+        return -1.0;
+    }
+    IPC::duplicate_socket(fd).map_or(-1.0, |duplicate| duplicate.native() as usize as f64)
 }
 
 pub(crate) fn emit_handle_ipc_message<'a>(
@@ -475,12 +515,28 @@ pub(crate) fn global_object_has_ipc(global: &JSGlobalObject) -> bool {
     CHANNEL.get().is_some() || global.bun_vm().pending_ipc.get().is_some()
 }
 
-/// When IPC environment variables are passed, the socket is not immediately opened,
-/// but rather we wait for process.on('message') or process.send() to be called, THEN
-/// we open the socket. This is to avoid missing messages at the start of the program.
 // HOST_EXPORT(Bun__ensureProcessIPCInitialized, c)
 pub(crate) fn ensure_process_ipc_initialized(global: &JSGlobalObject) {
     let _ = get_ipc_instance(global.bun_vm());
+}
+
+/// Nothing has asked for the channel, so a variable that was inherited without its descriptor is let be.
+// HOST_EXPORT(Bun__openProcessIPCIfValid, c)
+pub(crate) fn open_process_ipc_if_valid(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    let Some(pending) = vm.pending_ipc.get() else {
+        return;
+    };
+    let channel = if cfg!(windows) {
+        bun_core::FileKind::NamedPipe
+    } else {
+        bun_core::FileKind::UnixDomainSocket
+    };
+    if bun_sys::fstat(pending.fd)
+        .is_ok_and(|stat| bun_core::kind_from_mode(stat.st_mode as _) == channel)
+    {
+        let _ = get_ipc_instance(vm);
+    }
 }
 
 // HOST_EXPORT(Bun__deliverHeldIPCMessage, c)

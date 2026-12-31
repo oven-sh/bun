@@ -10,6 +10,7 @@ use bun_boringssl::Secret;
 use bun_core::String as BunString;
 use bun_core::strings::{self, CodeUnits};
 use bun_jsc::bindgen::{self, BufferSource, Callable, JsHeap, JsLocal, JsScope, StringOrJsBytes};
+use bun_jsc::virtual_machine::AsyncHooksEvent;
 use bun_jsc::{
     self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsError,
     JsPtr, JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
@@ -238,6 +239,8 @@ fn schedule(
     memory: Option<JSValue>,
 ) {
     let global = cx.global();
+    let callback =
+        (cx.vm()).async_hooks_request_callback(AsyncHooksEvent::RandomBytesRequest, callback);
     Job::<RandomFillJob>::schedule(
         cx,
         job,
@@ -992,6 +995,8 @@ pub(crate) fn scrypt<'a>(
         return Err(global.throw_out_of_memory());
     }
     let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, params.keylen)?;
+    let callback =
+        (cx.vm()).async_hooks_request_callback(AsyncHooksEvent::ScryptRequest, callback.to_js());
     Job::<ScryptJob>::schedule(
         &cx,
         ScryptJob {
@@ -1003,10 +1008,7 @@ pub(crate) fn scrypt<'a>(
             err: None,
         },
         ScryptJs {
-            callback: Strong::create(
-                callback.to_js().with_async_context_if_needed(global),
-                global,
-            ),
+            callback: Strong::create(callback.with_async_context_if_needed(global), global),
             buf: Strong::create(buf, global),
         },
     );
@@ -1192,7 +1194,8 @@ pub(crate) fn argon2<'a>(
     let (message, secret) = (copy_for_job(cx, message)?, copy_for_job(cx, secret)?);
     let cx = cx.js_thread();
     let global = cx.global();
-    let callback = callback.to_js();
+    let callback =
+        (cx.vm()).async_hooks_request_callback(AsyncHooksEvent::Argon2Request, callback.to_js());
     Job::<Argon2<Secret>>::schedule(
         &cx,
         Argon2::new(

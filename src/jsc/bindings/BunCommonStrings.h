@@ -113,6 +113,7 @@
     macro(keyTypeSecret, "secret") \
     macro(latin1, "latin1") \
     macro(mockResultIncomplete, "incomplete") \
+    macro(none, "none") \
     macro(quicDatagramAbandoned, "abandoned") \
     macro(quicDatagramAcknowledged, "acknowledged") \
     macro(quicDatagramLost, "lost") \

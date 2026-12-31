@@ -103,6 +103,8 @@ void JSNodeHTTPServerSocket::close()
                 return;
             }
         }
+        // The close can be deferred.
+        refuseRequests();
         // Forceful: code 0 defers the fd close until a close_notify reply that a half-open peer never sends.
         us_socket_close(socket, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, nullptr);
     }
@@ -191,18 +193,31 @@ bool JSNodeHTTPServerSocket::isClosed() const
     return !socket || us_socket_is_closed(socket);
 }
 
+void JSNodeHTTPServerSocket::refuseRequests()
+{
+    if (isClosed() || ended) {
+        return;
+    }
+    if (is_ssl) {
+        reinterpret_cast<uWS::NodeHttpResponseData<true>*>(us_socket_ext(socket))->refusesRequests = true;
+    } else {
+        reinterpret_cast<uWS::NodeHttpResponseData<false>*>(us_socket_ext(socket))->refusesRequests = true;
+    }
+}
+
 template<bool SSL>
 static bool deferShutdownUntilResponseDrains(us_socket_t* socket)
 {
     auto* asyncSocket = reinterpret_cast<uWS::AsyncSocket<SSL>*>(socket);
-    auto* httpResponseData = reinterpret_cast<uWS::HttpResponseData<SSL>*>(us_socket_ext(socket));
-    if (asyncSocket->getBufferedAmount() == 0) {
+    auto* httpResponseData = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));
+    if (asyncSocket->hasFullyDrained()) {
         /* No response bytes to wait for: the caller ends the write side. */
         httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_NODE_HALF_CLOSED;
         return false;
     }
     /* uWS shuts down after the flush. HttpContext dispatches nothing behind a complete response that closes the connection. */
     httpResponseData->state |= uWS::HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | uWS::HttpResponseData<SSL>::HTTP_NODE_SHUTDOWN_AFTER_DRAIN;
+    httpResponseData->refusesRequests = true;
     return true;
 }
 
@@ -226,11 +241,22 @@ static bool socketReadsPaused(us_socket_t* socket)
 }
 #endif
 
+// No response arms the keep-alive timeout. headersTimeout closes on a peer that stays, as it does for a request that comes behind the FIN.
+template<bool SSL>
+static void restartTimeoutAfterRefusal(us_socket_t* socket)
+{
+    auto* httpResponseData = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));
+    if (httpResponseData->hasRefusedRequest && httpResponseData->lastMessageStartMs == 0) {
+        httpResponseData->lastMessageStartMs = uWS::nodeCompatMonotonicMs();
+    }
+}
+
 void JSNodeHTTPServerSocket::halfClose()
 {
     if (isClosed()) {
         return;
     }
+    is_ssl ? restartTimeoutAfterRefusal<true>(socket) : restartTimeoutAfterRefusal<false>(socket);
 #ifdef LIBUS_USE_KQUEUE
     // A pause and a resume around the shutdown cycle EVFILT_READ, without which macOS 26 does not deliver the peer's close. For a socket that paused its reads, the resume that ends that pause does it.
     const bool cycleReads = !(is_ssl ? socketReadsPaused<true>(socket) : socketReadsPaused<false>(socket));
@@ -516,8 +542,11 @@ static void notifyResponsesOnClose(JSNodeHTTPServerSocket* socket)
     }
 }
 
+extern "C" bool Bun__NodeHTTPServerSocket__hasUnsentBytes(us_socket_t*, bool ssl);
+
 void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
 {
+    this->drainedAtClose = ended && socket && !Bun__NodeHTTPServerSocket__hasUnsentBytes(socket, is_ssl) && !us_socket_ssl_spill_dropped(socket);
     this->socket = nullptr;
     if (m_socketHandle) {
         Bun__NodeHTTPSocket__forgetConnection(socketHandleRef());

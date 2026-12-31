@@ -85,6 +85,8 @@ pub struct UsedFeatures {
     /// The program's code names `Bun.build` and may ask it for more than a bundle: by `check`, `dts`, `compile`, `plugins` or a `target` that starts with "bun-". `Bun.serve` brings the bundler too, for its `app`, and only bundles with it.
     pub names_bun_build: bool,
     pub can_reach_test_runner: bool,
+    /// The subset of `Feature::all_owned_by_builtin_modules` whose module is linked into the image. An unused import does not count as a use, but still loads its module.
+    pub linked_module_features: FeatureSet,
     /// The built-ins whose functions the program can come to, ascending.
     pub builtin_functions: Vec<u32>,
 }
@@ -101,6 +103,7 @@ impl UsedFeatures {
             starts_workers_from_unseen_code: true,
             names_bun_build: false,
             can_reach_test_runner: true,
+            linked_module_features: FeatureSet::EMPTY,
             builtin_functions: Vec::new(),
         }
     }
@@ -119,6 +122,7 @@ impl UsedFeatures {
             starts_workers_from_unseen_code: true,
             names_bun_build: features.contains(&Feature::Bundler),
             can_reach_test_runner: features.contains(&Feature::Test),
+            linked_module_features: FeatureSet::EMPTY,
             builtin_functions: Vec::new(),
         }
     }

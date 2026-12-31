@@ -28,6 +28,7 @@
 #include "JSDOMOperation.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
+#include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/JSPromise.h>
@@ -100,6 +101,14 @@ extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJS
     return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
 }
 
+extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue result = profiledCall(globalObject, ProfilingReason::Other, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result);
+}
+
 extern "C" EncodedJSValue JSC__JSObject__call(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -130,7 +139,7 @@ String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue
     // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
     // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
     String errorMessage;
-    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
+    if (auto* error = dynamicDowncast<ErrorInstance>(exception); error && !error->inherits<Bun::Bindgen::Generated::JSDOMException>())
         errorMessage = error->sanitizedToString(&lexicalGlobalObject);
     else
         errorMessage = exception.toWTFString(&lexicalGlobalObject);
@@ -244,9 +253,9 @@ void throwNonFiniteTypeError(JSGlobalObject& lexicalGlobalObject, JSC::ThrowScop
     throwTypeError(&lexicalGlobalObject, scope, "The provided value is non-finite"_s);
 }
 
-String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functionName)
+String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral)
 {
-    return makeString("Can only call "_s, interfaceName, '.', functionName, " on instances of "_s, interfaceName);
+    return makeString("Value of \"this\" must be of type "_s, interfaceName);
 }
 
 EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, ASCIILiteral interfaceName, ASCIILiteral attributeName)
@@ -261,10 +270,12 @@ NEVER_INLINE EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGloba
     return throwThisTypeError(lexicalGlobalObject, scope, interfaceName, functionName);
 }
 
-NEVER_INLINE EncodedJSValue throwThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral message)
+NEVER_INLINE EncodedJSValue throwPrivateNameError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral memberOrClass)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
-    return Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, message);
+    if (memberOrClass[0] == '#')
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, &lexicalGlobalObject, memberOrClass);
+    return Bun::ERR::PRIVATE_METHOD_RECEIVER(scope, &lexicalGlobalObject, memberOrClass);
 }
 
 NEVER_INLINE void throwSetterTypeError(JSC::JSGlobalObject& lexicalGlobalObject, const JSC::ClassInfo* classInfo, JSC::PropertyName attributeName)

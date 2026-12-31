@@ -18,6 +18,10 @@ enum class DiagnosticsHook : uint8_t {
     SqliteQuery,
     Request,
     WebSocket,
+    // Of node:async_hooks, from when it tracks resources: see NodeAsyncHooks.h.
+    AsyncHooks,
+    CollectedAsyncResources,
+    DestroyCollectedAsyncResources,
     Count,
 };
 

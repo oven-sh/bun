@@ -25,4 +25,4 @@ for (const name of ["cancel", "read", "readMany", "releaseLock"]) await ask(ofRe
 const ofIterator = Object.getPrototypeOf(known().values());
 for (const name of ["next", "return"]) await ask(ofIterator, name);
 console.log(lines.join("\n"));
-console.log(ofStream[Symbol.asyncIterator] === ofStream.values, Reflect.ownKeys(ofIterator).join(), Object.getPrototypeOf(ofIterator) === Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))));
+console.log(ofStream[Symbol.asyncIterator] === ofStream.values, Reflect.ownKeys(ofIterator).map(String).join(), Object.getPrototypeOf(ofIterator) === Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))));

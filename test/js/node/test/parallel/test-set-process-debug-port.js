@@ -44,7 +44,7 @@ check([], 0);
 // Symbols do not coerce.
 assert.throws(() => {
   process.debugPort = Symbol();
-}, /^TypeError: Cannot convert a symbol to a number$/);
+}, /^TypeError: Cannot convert a Symbol value to a number$/);
 
 // Verify port bounds checking.
 [

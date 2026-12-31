@@ -636,7 +636,7 @@ describe("the receiver", () => {
     const proxies = [new Proxy(decoder, {}), new Proxy(new FakeStringDecoderCall(), {})];
     for (const receiver of [undefined, null, 1, "a", {}, Object.create(decoder), ...proxies]) {
       expect(thrownBy(() => decoder[method].call(receiver))).toEqual(
-        typeError("ERR_INVALID_THIS", `Can only call StringDecoder.${method} on instances of StringDecoder`),
+        typeError("ERR_INVALID_THIS", 'Value of "this" must be of type StringDecoder'),
       );
     }
   });
@@ -726,7 +726,7 @@ describe("the buffer argument", () => {
     expect(["write", "end", "text"].map(method => thrownBy(() => decoder[method](value, Symbol())))).toEqual([
       typeError(
         "ERR_INVALID_ARG_TYPE",
-        `The "buf" argument must be of type Buffer, TypedArray, or DataView. Received ${received}`,
+        `The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ${received}`,
       ),
       notAView,
       notAView,

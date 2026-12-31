@@ -1,4 +1,4 @@
-// Ported from Node.js lib/internal/quic/symbols.js (v26.3.0).
+// Ported from Node.js lib/internal/quic/symbols.js (v26.12.1).
 
 const kInspect = Symbol.for("nodejs.util.inspect.custom");
 
@@ -31,6 +31,7 @@ const kPrivateConstructor = Symbol("kPrivateConstructor");
 const kRemoveSession = Symbol("kRemoveSession");
 const kRemoveStream = Symbol("kRemoveStream");
 const kReset = Symbol("kReset");
+const kSessionApplication = Symbol("kSessionApplication");
 const kSessionTicket = Symbol("kSessionTicket");
 const kStopSending = Symbol("kStopSending");
 const kTrailers = Symbol("kTrailers");
@@ -67,6 +68,7 @@ export default {
   kRemoveSession,
   kRemoveStream,
   kReset,
+  kSessionApplication,
   kSessionTicket,
   kStopSending,
   kTrailers,

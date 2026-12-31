@@ -482,6 +482,15 @@ impl Process {
         self.pidfd.set(None);
     }
 
+    #[cfg(unix)]
+    pub fn keeps_event_loop_alive(&self) -> bool {
+        match self.poller.get() {
+            Poller::Fd(poll) => poll.has_flag(bun_io::PollFlag::KeepsEventLoopAlive),
+            Poller::WaiterThread(keep_alive) => keep_alive.is_active(),
+            Poller::Detached => false,
+        }
+    }
+
     pub fn disable_keeping_event_loop_alive(&self) {
         #[cfg(unix)]
         {
@@ -1320,6 +1329,12 @@ mod spawn_process_body {
         use w::{PipeDirection, PipeMode, PipePair};
         use windows_process::{Command, Console, Descriptor, Invocation, StreamDirection};
 
+        if bun_sys::permission::refuses(bun_sys::permission::Scope::ChildProcess, b"") {
+            return Err(Error::from_code(E::EACCES, Tag::posix_spawn));
+        }
+        let with_flags = bun_sys::permission::environment_for_child(argv, envp);
+        let envp = with_flags.as_ref().map(|it| it.as_list()).or(envp);
+
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 
         let stdio_options = [&options.stdin, &options.stdout, &options.stderr];
@@ -1501,6 +1516,8 @@ mod spawn_process_body {
             /// Ignored if there is a `SyncStdio::Buffer`.
             #[cfg(windows)]
             pub inherits_all_handles: bool,
+            #[cfg(windows)]
+            pub verbatim_arguments: bool,
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1540,6 +1557,8 @@ mod spawn_process_body {
                     inherited_extra_fds: Box::default(),
                     #[cfg(windows)]
                     inherits_all_handles: true,
+                    #[cfg(windows)]
+                    verbatim_arguments: false,
                 }
             }
         }
@@ -1566,6 +1585,8 @@ mod spawn_process_body {
                             false => Stdio::Ignore,
                         })
                         .collect(),
+                    #[cfg(windows)]
+                    verbatim_arguments: self.verbatim_arguments,
                     ..Default::default()
                 }
             }

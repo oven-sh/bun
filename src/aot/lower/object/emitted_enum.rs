@@ -38,6 +38,7 @@ pub(in crate::lower) struct EmittedEnum {
 pub(in crate::lower) type EnumsThatStayAsBorn = FxHashMap<SymbolId, FxHashMap<Atom, Constant>>;
 
 impl FileLowering<'_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(in crate::lower) fn symbol_named_by(&self, expression: ExprId) -> Option<SymbolId> {
         match (self.hir[expression].kind, self.bound.binding(expression)) {
             (ExprKind::Ident(_), Binding::Symbol(symbol)) => Some(symbol),

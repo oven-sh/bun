@@ -48,6 +48,7 @@ pub(in crate::lower) struct QuotedInPart {
 }
 
 impl QuotedSources {
+    #[optimize(speed)]
     fn keep(&mut self, printed: PrintedSource) -> Option<(u32, u32)> {
         let PrintedSource {
             text,
@@ -351,6 +352,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.text.len() == self.start_of_statement || self.text.len() == self.start_of_arrow_body
     }
 
+    #[optimize(speed)]
     fn space_before_name(&mut self) {
         if ends_in_name(&self.text[self.start..]) {
             self.text.push(b' ');
@@ -1118,6 +1120,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         (start, wraps)
     }
 
+    #[optimize(speed)]
     fn expression(&mut self, expression: ExprId, level: Level, mut around: Around) {
         let hir = self.file.hir;
         let expression = self.file.skip_to_written_expression(expression);
@@ -1553,6 +1556,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
     }
 
     #[inline]
+    #[optimize(speed)]
     fn skip_to_written_expression(&self, expression: ExprId) -> ExprId {
         let written = self.skip_type_syntax(expression);
         match self.hir[written].kind {
@@ -1971,6 +1975,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     #[inline]
+    #[optimize(speed)]
     pub(in crate::lower) fn quote_if_next_fails(&mut self, expression: ExprId) {
         if self.file.should_quote_source() {
             let position = self.position();
@@ -1984,6 +1989,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn report_at_member(&mut self, access: ExprId) {
         let Some((object, _)) = self.file.hir.member_key(access) else {
             unreachable!("report_at_member takes a Dot or an Index expression");
@@ -2135,6 +2141,7 @@ fn append_string_literal(text: &[u8], may_be_template: bool, printed: &mut Vec<u
     printed.push(quote);
 }
 
+#[optimize(speed)]
 pub(in crate::lower) fn append_printed_name(name: &[u8], printed: &mut Vec<u8>) {
     if name.is_ascii() {
         printed.extend_from_slice(name);

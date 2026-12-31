@@ -223,6 +223,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn stored_position(&mut self, binding: BindingRef) -> DeclaredType {
         let symbol = match binding {
             BindingRef::Symbol(symbol) => symbol,

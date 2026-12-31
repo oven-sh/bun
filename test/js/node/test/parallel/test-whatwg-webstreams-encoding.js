@@ -49,9 +49,8 @@ const kEuro = Buffer.from([0xe2, 0x82, 0xac]).toString();
     assert.throws(
       () => Reflect.get(TextDecoderStream.prototype, getter, {}), {
         name: 'TypeError',
-        // Bun: JavaScriptCore brand-check failures use a different message and
-        // stack shape than V8's "Cannot read private member"; only the error
-        // type is asserted.
+        message: /Cannot read private member/,
+        stack: new RegExp(`at get ${RegExp.escape(getter)}`)
       }
     );
   });
@@ -79,9 +78,8 @@ const kEuro = Buffer.from([0xe2, 0x82, 0xac]).toString();
     assert.throws(
       () => Reflect.get(TextDecoderStream.prototype, getter, {}), {
         name: 'TypeError',
-        // Bun: JavaScriptCore brand-check failures use a different message and
-        // stack shape than V8's "Cannot read private member"; only the error
-        // type is asserted.
+        message: /Cannot read private member/,
+        stack: new RegExp(`at get ${RegExp.escape(getter)}`)
       }
     );
   });

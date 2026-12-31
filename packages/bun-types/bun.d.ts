@@ -41,7 +41,7 @@ declare module "bun" {
   type ReadableStreamDefaultReadResult<T> =
     ReadableStreamDefaultReadValueResult<T> | ReadableStreamDefaultReadDoneResult;
   type ReadableStreamReader<T> = ReadableStreamDefaultReader<T>;
-  type Transferable = ArrayBuffer | MessagePort;
+  type Transferable = ArrayBuffer | MessagePort | ReadableStream | WritableStream | TransformStream;
   type MessageEventSource = Bun.__internal.UseLibDomIfAvailable<"MessageEventSource", undefined>;
   /**
    * An encoding label from the WHATWG Encoding Standard, as accepted by the

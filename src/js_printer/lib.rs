@@ -1796,6 +1796,8 @@ pub(crate) mod __gated_printer {
         pub(crate) prev_stmt_tag: StmtTag,
         pub(crate) line_start: crate::line_limit::LineStart,
         pub(crate) source_map_builder: SourceMap::chunk::Builder<'a>,
+        /// The source text when running as `node`, otherwise empty.
+        pub(crate) node_mode_source: &'a [u8],
 
         pub(crate) temporary_bindings: Vec<B::Property>,
 
@@ -2570,6 +2572,29 @@ pub(crate) mod __gated_printer {
             }
             self.source_map_builder
                 .add_source_mapping(location, self.writer.slice());
+        }
+
+        /// V8 puts the call of what is not a name at its `(`. The first argument, or the `)`, is at `after`.
+        #[cold]
+        fn add_source_mapping_for_open_paren(&mut self, call: bun_ast::Loc, after: bun_ast::Loc) {
+            let (Ok(start), Ok(end)) = (usize::try_from(call.start), usize::try_from(after.start))
+            else {
+                return;
+            };
+            let Some(text) = self.node_mode_source.get(start..end) else {
+                return;
+            };
+            let Some(last) = text
+                .iter()
+                .rposition(|byte| *byte != b'(' && !byte.is_ascii_whitespace())
+            else {
+                return;
+            };
+            if !text[last].is_ascii_alphanumeric()
+                && let Some(index) = strings::index_of_char_usize(&text[last..], b'(')
+            {
+                self.add_source_mapping(bun_ast::usize2loc(start + last + index));
+            }
         }
 
         #[inline]
@@ -4043,9 +4068,15 @@ pub(crate) mod __gated_printer {
                     if e.optional_chain == Some(js_ast::OptionalChain::Start) {
                         self.print(b"?.");
                     }
-                    self.add_source_mapping_of_call(&target);
-                    self.print(b"(");
                     let args = e.args.slice();
+                    if !self.add_source_mapping_of_call(&target)
+                        && self.generate_source_map
+                        && !self.node_mode_source.is_empty()
+                    {
+                        let after = args.first().map_or(e.close_paren_loc, |arg| arg.loc);
+                        self.add_source_mapping_for_open_paren(expr.loc, after);
+                    }
+                    self.print(b"(");
 
                     self.print_call_args(args);
                     if e.close_paren_loc.start > expr.loc.start {
@@ -5282,12 +5313,15 @@ pub(crate) mod __gated_printer {
         }
 
         /// The frame that calls an immediately called function gets this position. The mapping in front of it is inside the function.
-        fn add_source_mapping_of_call(&mut self, target: &Expr) {
+        /// Returns whether `target` is such a function.
+        fn add_source_mapping_of_call(&mut self, target: &Expr) -> bool {
             if matches!(target.data, ExprData::EFunction(_) | ExprData::EArrow(_))
                 && let Some(loc) = self.options.trivia.loc_of_call(target.loc)
             {
                 self.add_source_mapping(loc);
+                return true;
             }
+            false
         }
 
         /// The target of a call, or the tag of a template.
@@ -7517,6 +7551,7 @@ pub(crate) mod __gated_printer {
                 prev_stmt_tag: StmtTag::SEmpty,
                 line_start: Default::default(),
                 source_map_builder,
+                node_mode_source: b"",
                 temporary_bindings: Vec::new(),
                 binary_expression_stack: Vec::new(),
                 stack_check: bun_core::StackCheck::init(),
@@ -8351,6 +8386,11 @@ pub fn print_ast<'a>(
         },
         generate_source_map,
         was_lazy_export: tree.has_lazy_export,
+        node_mode_source: if is_bun_platform && bun_core::node_module_flags::pretends_to_be_node() {
+            source.contents()
+        } else {
+            b""
+        },
         module_info: if is_bun_platform {
             opts.module_info.take()
         } else {

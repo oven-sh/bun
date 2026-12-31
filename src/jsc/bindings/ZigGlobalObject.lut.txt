@@ -71,6 +71,7 @@
   PerformanceResourceTiming       Bun::Bindgen::Generated::Performance::getPerformanceResourceTimingConstructor PropertyCallback
   PerformanceServerTiming         Bun::Bindgen::Generated::Performance::getPerformanceServerTimingConstructor PropertyCallback
   PerformanceTiming               Bun::Bindgen::Generated::Performance::getPerformanceTimingConstructor PropertyCallback
+  QuotaExceededError              Bun::Bindgen::Generated::DOMException::getQuotaExceededErrorConstructor DontEnum|PropertyCallback
   ReadableByteStreamController    ReadableByteStreamControllerConstructorCallback      DontEnum|PropertyCallback
   ReadableStream                  ReadableStreamConstructorCallback                    DontEnum|PropertyCallback
   ReadableStreamBYOBReader        ReadableStreamBYOBReaderConstructorCallback          DontEnum|PropertyCallback

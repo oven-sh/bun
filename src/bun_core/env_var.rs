@@ -38,6 +38,301 @@ use crate::ZStr;
 /// below only read the process environment.
 pub use kind::boolean::string_is_truthy;
 
+/// Whether whoever started the process has all of its privileges. If not (setuid, setgid, file capabilities), the
+/// environment and the working directory are those of somebody with fewer. `main` asks before a script can change the ids.
+/// A Bun that such a program starts finds the same working directory, but its environment is what the program gives it.
+pub fn is_trusted() -> bool {
+    #[cfg(unix)]
+    return untrusted_caller().is_none();
+    #[cfg(not(unix))]
+    true
+}
+
+#[cfg(unix)]
+struct Caller {
+    /// `None` if there are several, or if the variable does not name one.
+    uid: Option<libc::uid_t>,
+    /// For the environment of a child. After `setuid(0)`, the kernel no longer tells it.
+    variable: crate::ZBox,
+}
+
+#[cfg(unix)]
+fn untrusted_caller() -> Option<&'static Caller> {
+    static CALLER: crate::Once<Option<Caller>> = crate::Once::new();
+    let caller = CALLER.get_or_init(|| {
+        // SAFETY: no precondition.
+        let real_ids = || unsafe { (libc::getuid(), libc::getgid()) };
+        // SAFETY: no precondition.
+        let effective_ids = || unsafe { (libc::geteuid(), libc::getegid()) };
+        let inherited = inherited_caller();
+        // macOS does not mark a child that has only inherited the effective ids of its parent.
+        let has_inherited_effective_ids = inherited.is_some() && effective_ids() != real_ids();
+        // With the ids of the caller, there is nothing to keep from them.
+        let earlier = inherited.filter(|caller| *caller != Some(real_ids()));
+        let ids = match has_elevated_privileges() || has_inherited_effective_ids {
+            // To name only the nearer of two callers would be to trust the folder and the files of the other.
+            true => earlier.is_none().then(real_ids),
+            false => earlier?,
+        };
+        let uid = ids.map(|(uid, _)| uid);
+        let variable = crate::ZBox::from_bytes(match ids {
+            Some((uid, gid)) => format!("BUN_UNTRUSTED_CALLER={uid}:{gid}"),
+            None => "BUN_UNTRUSTED_CALLER=unknown".into(),
+        });
+        Some(Caller { uid, variable })
+    });
+    caller.as_ref()
+}
+
+/// Anybody can set the variable for a process without elevated privileges, which then only trusts less.
+/// `None` if it is missing or empty, `Some(None)` if it is not `uid:gid`.
+#[cfg(unix)]
+fn inherited_caller() -> Option<Option<(libc::uid_t, libc::gid_t)>> {
+    // SAFETY: `main` is the first to ask, before there is a thread that changes the environment.
+    let value = unsafe {
+        let value = libc::getenv(c"BUN_UNTRUSTED_CALLER".as_ptr());
+        (!value.is_null()).then(|| core::ffi::CStr::from_ptr(value))?
+    };
+    let id = |digits: &[u8]| {
+        crate::fmt::parse_decimal(digits).filter(|_| digits.iter().all(u8::is_ascii_digit))
+    };
+    let parse = || {
+        let (uid, gid) = crate::strings::split_once_char(value.to_bytes(), b':')?;
+        Some((id(uid)?, id(gid)?))
+    };
+    (!value.is_empty()).then(parse)
+}
+
+/// The `BUN_UNTRUSTED_CALLER=` entry to add to the explicit environment of a child, unless it has one. An empty value tells
+/// the child that it can trust its working directory.
+#[cfg(unix)]
+pub fn missing_caller_env_entry(
+    environment: &[Option<crate::CStrRef<'_>>],
+) -> Option<crate::CStrRef<'static>> {
+    let caller = untrusted_caller()?;
+    let is_caller = |entry: &crate::CStrRef<'_>| {
+        (entry.to_cstr().to_bytes()).starts_with(b"BUN_UNTRUSTED_CALLER=")
+    };
+    (!environment.iter().flatten().any(is_caller)).then(|| caller.variable.as_zstr().into())
+}
+
+/// # Safety
+/// `environment` points to `len` C strings or null pointers.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__missingCallerEnvEntry(
+    environment: *const Option<crate::CStrRef<'_>>,
+    len: usize,
+) -> Option<crate::CStrRef<'static>> {
+    // SAFETY: per the contract.
+    missing_caller_env_entry(unsafe { core::slice::from_raw_parts(environment, len) })
+}
+
+/// The condition of `SafeGetenv` in Node.js. Unlike `has_elevated_privileges()`, a mark of SELinux or AppArmor counts.
+#[cold]
+pub fn node_trusts_environment() -> bool {
+    static IS_TRUSTED: crate::Once<bool> = crate::Once::new();
+    *IS_TRUSTED.get_or_init(|| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            auxv_entry(libc::AT_SECURE) == 0
+                || (!started_setuid_or_setgid()
+                    && permitted_capabilities() == Some(1 << NET_BIND_SERVICE))
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        // SAFETY: none has a precondition.
+        unsafe {
+            libc::getuid() == libc::geteuid() && libc::getgid() == libc::getegid()
+        }
+        #[cfg(windows)]
+        true
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const NET_BIND_SERVICE: u64 = 10;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn auxv_entry(name: libc::c_ulong) -> libc::c_ulong {
+    // SAFETY: it only reads the vector that the kernel gave the process.
+    unsafe { libc::getauxval(name) }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn started_setuid_or_setgid() -> bool {
+    [libc::AT_UID, libc::AT_GID].map(auxv_entry) != [libc::AT_EUID, libc::AT_EGID].map(auxv_entry)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn permitted_capabilities() -> Option<u64> {
+    const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let mut header = [CAPABILITY_VERSION_3, 0];
+    // Twice effective, permitted, inheritable.
+    let mut sets = [[0u32; 3]; 2];
+    // SAFETY: the layouts of `__user_cap_header_struct` and of two `__user_cap_data_struct`.
+    let result = unsafe { libc::syscall(libc::SYS_capget, &raw mut header, &raw mut sets) };
+    (result == 0).then(|| u64::from(sets[0][1]) | u64::from(sets[1][1]) << 32)
+}
+
+/// By setuid, setgid or file capabilities. A service that SELinux or AppArmor has marked keeps its variables.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn has_elevated_privileges() -> bool {
+    if auxv_entry(libc::AT_SECURE) == 0 {
+        return false;
+    }
+    if started_setuid_or_setgid() {
+        return true;
+    }
+    if auxv_entry(libc::AT_UID) == 0 {
+        return false;
+    }
+    let Some(permitted) = permitted_capabilities() else {
+        return true;
+    };
+    // The parent hands down ambient capabilities, and a file with capabilities clears them.
+    let is_ambient = |capability: u64| {
+        let is_set = libc::PR_CAP_AMBIENT_IS_SET as libc::c_ulong;
+        let (capability, unused) = (capability as libc::c_ulong, 0 as libc::c_ulong);
+        // SAFETY: integers only.
+        unsafe { libc::prctl(libc::PR_CAP_AMBIENT, is_set, capability, unused, unused) == 1 }
+    };
+    (0..64).any(|it| permitted >> it & 1 != 0 && it != NET_BIND_SERVICE && !is_ambient(it))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub fn has_elevated_privileges() -> bool {
+    // SAFETY: no precondition.
+    unsafe { libc::issetugid() != 0 }
+}
+
+/// With a borrowed group or capability, new files still belong to whoever started the process, who can rewrite them.
+pub fn can_store_code_on_disk() -> bool {
+    #[cfg(unix)]
+    // SAFETY: no precondition.
+    return untrusted_caller()
+        .is_none_or(|caller| (caller.uid).is_some_and(|uid| uid != unsafe { libc::geteuid() }));
+    #[cfg(not(unix))]
+    true
+}
+
+/// `dlopen()` looks for a relative name with a slash in the working directory. On macOS, also for one without.
+pub fn can_load_library(name: &[u8]) -> bool {
+    is_trusted()
+        || name.starts_with(b"/")
+        || !(cfg!(target_os = "macos") || crate::strings::contains_char(name, b'/'))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__canLoadLibrary(name: *const core::ffi::c_char) -> bool {
+    // SAFETY: C++ passes a C string.
+    can_load_library(unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes())
+}
+
+/// What Bun, a library in it, or the libc, shell or interpreter of a child reads to load code, write a file, trust a peer
+/// or pick a route. `HOME` and `PATH` stay, as under any other setuid program.
+#[cfg(unix)]
+fn is_unsafe_variable_name(name: &[u8]) -> bool {
+    const PREFIXES: &str = "\
+        ANSIBLE_ ASDF_ AWS_ BASH BAT_ BAZELISK_ BUNDLE_ BUN_ BZR_ CARGO CCACHE_ CGO_ CLOUDSDK_ \
+        CMAKE_ COMPLUS_ COMPOSER CONDA_ CONTAINERS_ CORECLR_ COREPACK_ CUDA_INJECTION CURL_ \
+        DATABASE DBUS_ DENO_ DOCKER_ DOTNET_ DYLD_ ELECTRON_ ELIXIR_ EMACS ERL_ ESBUILD_ \
+        FZF_DEFAULT GCC_ GDK_PIXBUF_ GEM_ GHC_ GIGACAGE_ GIO_ GIT_ GOCACHE GRADLE_ GROFF_ GSS \
+        GST_ GTK_ GUILE_ HELM_ HOMEBREW_ ICU_ JAVA_ JDK_ JSC_ JULIA_ JUPYTER_ JavaScriptCore KRB5 \
+        KUBECTL_ LDAP LD_ LESS LIBGL_ LIBPAS LIBVA_ LSQUIC_ LUAROCKS_ LUA_ MAGICK_ MALLOC MARIADB \
+        MAVEN_ MIMALLOC_ MISE_ MONO_ MSBUILD MYSQL NAPI_RS_ NIX_ NODENV_ NODE_ NPM_CONFIG_ NUGET_ \
+        NVM_ OCAML OCL_ICD_ ODBC OPAM OPENSSL_ PAS_ PERL PG PHP PIP_ PKG_CONFIG PLAYWRIGHT_ PNPM_ \
+        POETRY_ POSTGRES PRISMA_ PSQL PUPPETEER_ PYENV_ PYTHON QML QT_ RBENV_ RPM_ RSYNC_ RUBY \
+        RUSTC RUSTDOC RUSTUP_ R_ENVIRON R_LIBS R_PROFILE S3_ SASL_ SIMDUTF_ SQLITE SSH_ASKPASS \
+        SSH_SK_ SSL_CERT_ SVN_ SYSPROF_ SYSTEMD_ TERMINFO TEXMF TF_CLI_ TLS_ TS_NODE_ TZONE_ UV_ \
+        VIM VK_ VOLTA_ WEBKIT WTF_ XDG_ YARN_ ZIG_ _JAVA_ __EGL_ bmalloc_";
+    const NAMES: &str = "\
+        ALL_PROXY ANT_ARGS ANT_HOME ANT_OPTS APT_CONFIG AR AS AWKLIBPATH AWKPATH AZURE_CONFIG_DIR \
+        AZURE_EXTENSION_DIR BIOME_BINARY BROWSER CC CDPATH CFLAGS CHROME_BIN CHROME_DEVEL_SANDBOX \
+        CHROME_PATH CLASSPATH COMPILER_PATH CPATH CPLUS_INCLUDE_PATH CPP CPPFLAGS CVSEDITOR \
+        CVSROOT CVS_RSH CXX CXXFLAGS C_INCLUDE_PATH DEPENDENCIES_OUTPUT EDITOR ENV EXINIT FCEDIT \
+        FFREPORT FPATH FTP_PROXY GCONV_PATH GEMRC GETCONF_DIR GHCRTS GH_CONFIG_DIR GH_EDITOR \
+        GH_PAGER GI_TYPELIB_PATH GLIBC_TUNABLES GNUMAKEFLAGS GNUPGHOME GOAUTH GOBIN GODEBUG GOENV \
+        GOFLAGS GOINSECURE GOMODCACHE GONOPROXY GONOSUMDB \
+        GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES GOPACKAGESDRIVER GOPATH GOPRIVATE GOPROXY GOROOT \
+        GOSUMDB GOTMPDIR GOTOOLCHAIN GOTOOLDIR GOVCS GOWORK GS_LIB GS_OPTIONS HGEDITOR HGMERGE \
+        HGRCPATH HOSTALIASES HTTPS_PROXY HTTP_PROXY IFS IPYTHONDIR JRE_HOME KUBECONFIG KUBE_EDITOR \
+        LD LDFLAGS LIBRARY_PATH LOCALDOMAIN LOCPATH MAILCAPS MAKE MAKEFILES MAKEFLAGS MANPAGER \
+        MEMUSAGE_OUTPUT MIX_ARCHIVES MIX_HOME MI_VERBOSE NETRC NIS_PATH NLSPATH NMAPDIR NO_PROXY \
+        NPM_EXECPATH NPM_NODE_EXECPATH NULLCMD OBJC_INCLUDE_PATH P4CONFIG P4DIFF P4EDITOR P4MERGE \
+        PAGER PATH_LOCALE PS4 READNULLCMD REDIS_URL REQUESTS_CA_BUNDLE RESOLV_HOST_CONF \
+        RES_OPTIONS RIPGREP_CONFIG_PATH RUSTFLAGS SCREENRC SDKROOT SHELL SHELLOPTS \
+        SSH_PKCS11_HELPER SSLKEYLOGFILE SUDO_ASKPASS SUDO_EDITOR SUNPRO_DEPENDENCIES \
+        SWC_BINARY_PATH SYSTEM_WGETRC TAR_OPTIONS TCLLIBPATH TCL_LIBRARY TEMP TERMCAP TERMPATH \
+        TEXINPUTS TK_LIBRARY TMP TMPDIR TURBO_BINARY_PATH TZDIR VALKEY_URL VIRTUAL_ENV VISUAL \
+        WGETRC ZDOTDIR ZIPOPT";
+    // `fork()` and `node:cluster` tell a child about its parent with four of these. `main` has checked who the parent is.
+    const KEPT: [&[u8]; 10] = [
+        b"BUN_CHANNEL_V8",
+        b"BUN_DEBUG_QUIET_LOGS",
+        b"BUN_ENV",
+        b"NODE_CHANNEL_FD",
+        b"NODE_CHANNEL_SERIALIZATION_MODE",
+        b"NODE_DISABLE_COLORS",
+        b"NODE_ENV",
+        b"NODE_NO_WARNINGS",
+        b"NODE_UNIQUE_ID",
+        b"UV_THREADPOOL_SIZE",
+    ];
+    let starts_with = |prefix: &str| {
+        (name.get(..prefix.len())).is_some_and(|it| it.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    let is_kept =
+        KEPT.contains(&name) && (name != b"NODE_UNIQUE_ID" || NODE_CHANNEL_FD::get().is_some());
+    !is_kept
+        && (PREFIXES.split_ascii_whitespace().any(starts_with)
+            || (NAMES.split_ascii_whitespace()).any(|it| it.as_bytes().eq_ignore_ascii_case(name)))
+}
+
+/// Takes them out of `environ`, as glibc does with `LD_PRELOAD`. To hide them from each reader would leave them to
+/// `process.env`, to the libraries, and to a child that is started after `setuid(0)` and so trusts what it inherits. Adds
+/// what tells a child about the caller.
+///
+/// # Safety
+/// There is no other thread that reads the environment.
+#[cfg(unix)]
+#[cold]
+pub unsafe fn remove_unsafe_variables() {
+    let environ = crate::c_environ().cast_mut();
+    if environ.is_null() {
+        return;
+    }
+    let (mut read, mut kept) = (environ, environ);
+    // SAFETY: `environ` is a writable array of C strings that ends in null, and `kept` never passes `read`.
+    unsafe {
+        while !(*read).is_null() {
+            let entry = core::ffi::CStr::from_ptr(*read).to_bytes();
+            let name_len = crate::strings::index_of_char_usize(entry, b'=').unwrap_or(entry.len());
+            if !is_unsafe_variable_name(&entry[..name_len]) {
+                *kept = *read;
+                kept = kept.add(1);
+            }
+            read = read.add(1);
+        }
+        *kept = core::ptr::null();
+        if let Some(caller) = untrusted_caller() {
+            libc::putenv(caller.variable.as_ptr().cast_mut());
+        }
+    }
+}
+
+fn read(key: &ZStr) -> Option<&'static [u8]> {
+    crate::getenv_z(key).filter(|_| {
+        let is_guarded = matches!(
+            key.as_bytes(),
+            b"NODE_OPTIONS"
+                | b"NODE_PRESERVE_SYMLINKS"
+                | b"NODE_USE_ENV_PROXY"
+                | b"NODE_V8_COVERAGE"
+        );
+        !is_guarded || node_trusts_environment()
+    })
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Declarations
 // ──────────────────────────────────────────────────────────────────────────────
@@ -204,14 +499,20 @@ new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});
 // `MIMALLOC_VERBOSE`, documented here: https://microsoft.github.io/mimalloc/environment.html
 new!(pub MI_VERBOSE: boolean, "MI_VERBOSE", { default: false });
 new!(pub NO_COLOR: boolean, "NO_COLOR", { default: false });
+// Set by `node:child_process`: NODE_CHANNEL_SERIALIZATION_MODE=advanced means what it means to Node.js. "2": both ends are Bun.
+new!(pub BUN_CHANNEL_V8: string, "BUN_CHANNEL_V8", {});
 new!(pub NODE_CHANNEL_FD: string, "NODE_CHANNEL_FD", {});
 new!(pub NODE_CHANNEL_SERIALIZATION_MODE: string, "NODE_CHANNEL_SERIALIZATION_MODE", {});
 // A string, not a boolean: node suppresses warnings only when the value is
 // exactly "1" (lib/internal/process/pre_execution.js).
 new!(pub NODE_NO_WARNINGS: string, "NODE_NO_WARNINGS", {});
+new!(pub NODE_V8_COVERAGE: string, "NODE_V8_COVERAGE", {});
 new!(pub NODE_COMPILE_CACHE: string, "NODE_COMPILE_CACHE", {});
 new!(pub NODE_COMPILE_CACHE_PORTABLE: string, "NODE_COMPILE_CACHE_PORTABLE", {});
+new!(pub NODE_COMPILE_CACHE_READONLY: string, "NODE_COMPILE_CACHE_READONLY", {});
+new!(pub NODE_DEBUG: string, "NODE_DEBUG", {});
 new!(pub NODE_DEBUG_NATIVE: string, "NODE_DEBUG_NATIVE", {});
+new!(pub NODE_EXTRA_CA_CERTS: string, "NODE_EXTRA_CA_CERTS", {});
 new!(pub NODE_DISABLE_COMPILE_CACHE: string, "NODE_DISABLE_COMPILE_CACHE", {});
 // Set by `bunx` for the `bun add` it spawns, to the directory that `bun add` installs into.
 // A command that inherits it but runs in any other directory ignores it.
@@ -225,8 +526,13 @@ new!(pub BUN_INTERNAL_CHECK_SCRIPTS: string, "BUN_INTERNAL_CHECK_SCRIPTS", {});
 // child's CLI entrypoint checks this before anything else and hands off to
 // C++ Bun__WebView__hostMain. Never returns — no JSC, no VM.
 new!(pub BUN_INTERNAL_WEBVIEW_HOST: string, "BUN_INTERNAL_WEBVIEW_HOST", {});
+new!(pub NODE_OPTIONS: string, "NODE_OPTIONS", {});
+new!(pub BUN_INTERNAL_WATCHER_PID: unsigned, "BUN_INTERNAL_WATCHER_PID", {});
+new!(pub BUN_INTERNAL_WATCHER_FD: unsigned, "BUN_INTERNAL_WATCHER_FD", {});
 new!(pub NODE_PENDING_DEPRECATION: string, "NODE_PENDING_DEPRECATION", {});
+new!(pub NODE_PRESERVE_SYMLINKS: string, "NODE_PRESERVE_SYMLINKS", {});
 new!(pub NODE_PRESERVE_SYMLINKS_MAIN: boolean, "NODE_PRESERVE_SYMLINKS_MAIN", { default: false });
+new!(pub NODE_USE_ENV_PROXY: string, "NODE_USE_ENV_PROXY", {});
 new!(pub NODE_USE_SYSTEM_CA: boolean, "NODE_USE_SYSTEM_CA", { default: false });
 new!(pub npm_lifecycle_event: string, "npm_lifecycle_event", {});
 new!(pub npm_package_json: string, "npm_package_json", {});
@@ -747,7 +1053,7 @@ macro_rules! platform_specific_new {
                     CacheOutput::Unknown => {
                         $crate::hint::cold();
 
-                        let env_var = $crate::getenv_z(k);
+                        let env_var = $crate::env_var::read(k);
                         let maybe_reloaded = CACHE.deser_and_invalidate(env_var);
 
                         if let Some(v) = maybe_reloaded {
@@ -826,7 +1132,7 @@ macro_rules! platform_specific_new {
             /// Fails if the current platform is unsupported.
             fn get_force_reload() -> Option<K::ValueType> {
                 assert_platform_supported();
-                let env_var = $crate::getenv_z(key());
+                let env_var = $crate::env_var::read(key());
                 let maybe_reloaded = CACHE.deser_and_invalidate(env_var);
 
                 if let Some(v) = maybe_reloaded {

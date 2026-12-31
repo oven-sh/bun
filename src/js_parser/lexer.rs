@@ -167,6 +167,7 @@ pub struct LexerSnapshot<'a> {
     pub(crate) code_point: CodePoint,
     pub(crate) identifier: &'a [u8],
     pub(crate) jsx_pragma: JSXPragma,
+    pub(crate) source_mapping_url: Option<js_ast::Span>,
     pub(crate) number: f64,
     pub(crate) rescan_close_brace_as_template_token: bool,
     pub(crate) prev_error_loc: Loc,
@@ -179,6 +180,7 @@ pub struct LexerSnapshot<'a> {
     // Vec buffer lengths — restore() truncates back to these.
     pub(crate) all_comments_len: usize,
     pub(crate) comments_to_preserve_before_len: usize,
+    pub(crate) rescans_len: usize,
 }
 
 /// `'a` is the lifetime of the source contents (arena/source-owned slices like
@@ -231,6 +233,7 @@ pub struct Lexer<'a, 'log> {
     pub(crate) code_point: CodePoint,
     pub(crate) identifier: &'a [u8],
     pub(crate) jsx_pragma: JSXPragma,
+    pub(crate) source_mapping_url: Option<js_ast::Span>,
     pub(crate) number: f64,
     pub(crate) rescan_close_brace_as_template_token: bool,
     pub(crate) prev_error_loc: Loc,
@@ -247,6 +250,10 @@ pub struct Lexer<'a, 'log> {
     /// `@name`, an intrinsic in the source of one of JavaScriptCore's builtins, is a name like any other.
     pub(crate) jsc_builtin_syntax: bool,
     pub(crate) all_comments: Vec<Range>,
+
+    pub(crate) track_rescans: bool,
+    /// The start of each token that the parser had scanned again as another one, see `crate::ts_strip`.
+    pub(crate) rescans: Vec<u32>,
 }
 
 impl<'a> LexerLog<'a> for Lexer<'a, '_> {
@@ -326,6 +333,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             code_point: self.code_point,
             identifier: self.identifier,
             jsx_pragma: self.jsx_pragma,
+            source_mapping_url: self.source_mapping_url,
             number: self.number,
             rescan_close_brace_as_template_token: self.rescan_close_brace_as_template_token,
             prev_error_loc: self.prev_error_loc,
@@ -337,6 +345,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             track_react_suppressions: self.track_react_suppressions,
             all_comments_len: self.all_comments.len(),
             comments_to_preserve_before_len: self.comments_to_preserve_before.len(),
+            rescans_len: self.rescans.len(),
         }
     }
 
@@ -362,6 +371,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
         self.code_point = original.code_point;
         self.identifier = original.identifier;
         self.jsx_pragma = original.jsx_pragma;
+        self.source_mapping_url = original.source_mapping_url;
         self.number = original.number;
         self.rescan_close_brace_as_template_token = original.rescan_close_brace_as_template_token;
         self.prev_error_loc = original.prev_error_loc;
@@ -381,6 +391,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
         self.all_comments.truncate(original.all_comments_len);
         self.comments_to_preserve_before
             .truncate(original.comments_to_preserve_before_len);
+        self.rescans.truncate(original.rescans_len);
     }
 
     /// Look ahead at the next n codepoints without advancing the iterator.
@@ -1132,6 +1143,13 @@ impl<'a, 'log> Lexer<'a, 'log> {
         }
     }
 
+    #[inline]
+    fn will_rescan(&mut self) {
+        if self.track_rescans {
+            self.rescans.push(self.start as u32);
+        }
+    }
+
     pub(crate) fn expect_less_than<const IS_INSIDE_JSX_ELEMENT: bool>(
         &mut self,
     ) -> Result<(), Error> {
@@ -1144,15 +1162,18 @@ impl<'a, 'log> Lexer<'a, 'log> {
                 }
             }
             T::TLessThanEquals => {
+                self.will_rescan();
                 self.token = T::TEquals;
                 self.start += 1;
                 self.maybe_expand_equals();
             }
             T::TLessThanLessThan => {
+                self.will_rescan();
                 self.token = T::TLessThan;
                 self.start += 1;
             }
             T::TLessThanLessThanEquals => {
+                self.will_rescan();
                 self.token = T::TLessThanEquals;
                 self.start += 1;
             }
@@ -1176,27 +1197,32 @@ impl<'a, 'log> Lexer<'a, 'log> {
             }
 
             T::TGreaterThanEquals => {
+                self.will_rescan();
                 self.token = T::TEquals;
                 self.start += 1;
                 self.maybe_expand_equals();
             }
 
             T::TGreaterThanGreaterThanEquals => {
+                self.will_rescan();
                 self.token = T::TGreaterThanEquals;
                 self.start += 1;
             }
 
             T::TGreaterThanGreaterThanGreaterThanEquals => {
+                self.will_rescan();
                 self.token = T::TGreaterThanGreaterThanEquals;
                 self.start += 1;
             }
 
             T::TGreaterThanGreaterThan => {
+                self.will_rescan();
                 self.token = T::TGreaterThan;
                 self.start += 1;
             }
 
             T::TGreaterThanGreaterThanGreaterThan => {
+                self.will_rescan();
                 self.token = T::TGreaterThanGreaterThan;
                 self.start += 1;
             }
@@ -1941,7 +1967,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                 b'@' | b'#' => {
                     let chunk = rest;
                     let offset = self.scan_pragma(
-                        self.start + i + (text.len() - rest.len()),
+                        self.start + (end_comment_text - rest.len()),
                         chunk,
                         PureAnnotation::Allow,
                     );
@@ -2088,7 +2114,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                         };
                         first_marker = false;
                         let chunk = js_ast::StoreStr::new(self.remaining());
-                        self.current += self.scan_pragma(pragma_trigger_pos, chunk.slice(), pure);
+                        self.current += self.scan_pragma(self.current, chunk.slice(), pure);
                         continue;
                     }
                     _ => {
@@ -2110,16 +2136,11 @@ impl<'a, 'log> Lexer<'a, 'log> {
     }
 
     /// Scans the string for a pragma.
-    /// offset is used when there's an issue with the JSX pragma later on.
+    /// `chunk_start` is the file offset of `chunk`, for the spans recorded here.
     /// Returns the byte length to advance by if found, otherwise 0.
-    fn scan_pragma(
-        &mut self,
-        offset_for_errors: usize,
-        chunk: &[u8],
-        pure: PureAnnotation,
-    ) -> usize {
-        // Most are JSDoc tags.
-        if !matches!(chunk, [b'_' | b'j' | b' ', ..]) {
+    fn scan_pragma(&mut self, chunk_start: usize, chunk: &[u8], pure: PureAnnotation) -> usize {
+        // Most are JSDoc tags. Any white space can come before `sourceMappingURL`.
+        if !matches!(chunk, [b'_' | b'j' | b'\t'..=b' ' | 0x80..=0xFF, ..]) {
             return 0;
         }
 
@@ -2140,36 +2161,49 @@ impl<'a, 'log> Lexer<'a, 'log> {
         }
 
         if strings::has_prefix_with_word_boundary(chunk, b"jsx") {
-            if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsx", chunk) {
+            if let Some(span) = PragmaArg::scan(chunk_start, b"jsx", chunk) {
+                self.debug_assert_span_in_source(span);
                 self.jsx_pragma._jsx = span;
                 return "jsx".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxFrag") {
-            if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsxFrag", chunk) {
+            if let Some(span) = PragmaArg::scan(chunk_start, b"jsxFrag", chunk) {
+                self.debug_assert_span_in_source(span);
                 self.jsx_pragma._jsx_frag = span;
                 return "jsxFrag".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxRuntime") {
-            if let Some(span) =
-                PragmaArg::scan(self.start + offset_for_errors, b"jsxRuntime", chunk)
-            {
+            if let Some(span) = PragmaArg::scan(chunk_start, b"jsxRuntime", chunk) {
+                self.debug_assert_span_in_source(span);
                 self.jsx_pragma._jsx_runtime = span;
                 return "jsxRuntime".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxImportSource") {
-            if let Some(span) =
-                PragmaArg::scan(self.start + offset_for_errors, b"jsxImportSource", chunk)
-            {
+            if let Some(span) = PragmaArg::scan(chunk_start, b"jsxImportSource", chunk) {
+                self.debug_assert_span_in_source(span);
                 self.jsx_pragma._jsx_import_source = span;
                 return "jsxImportSource".len() + span.text.len();
             }
-        } else if let Some(url) = chunk.strip_prefix(b" sourceMappingURL=") {
-            // Nothing in the URL is a pragma. These can be extremely long, so we use SIMD.
-            let end = strings::index_of_space_or_newline_or_non_ascii(url, 0);
-            return chunk.len() - url.len() + end.map_or(url.len(), |end| end as usize);
+        } else if let Some(value) = PragmaArg::source_mapping_url_value_start(chunk) {
+            let span = PragmaArg::scan_source_mapping_url_value(chunk_start, chunk, value);
+            self.debug_assert_span_in_source(span);
+            // As in V8, only a `//#` or `//@` comment names the source map, and the last one does so also when it has no URL.
+            if chunk_start == self.start + 3 && self.contents[self.start..].starts_with(b"//") {
+                self.source_mapping_url = Some(span);
+            }
+            return usize::try_from(span.range.loc.start).expect("int cast") - chunk_start
+                + span.text.len();
         }
 
         0
+    }
+
+    /// A reader of a pragma's range takes the text of that range from the source.
+    fn debug_assert_span_in_source(&self, span: js_ast::Span) {
+        debug_assert_eq!(
+            bstr::BStr::new(self.source.text_for_range(span.range)),
+            bstr::BStr::new(span.text.slice()),
+        );
     }
 
     pub(crate) fn range(&self) -> Range {
@@ -2209,6 +2243,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             code_point: -1,
             identifier: b"",
             jsx_pragma: JSXPragma::default(),
+            source_mapping_url: None,
             number: 0.0,
             rescan_close_brace_as_template_token: false,
             prev_error_loc: Loc::EMPTY,
@@ -2223,6 +2258,8 @@ impl<'a, 'log> Lexer<'a, 'log> {
             track_react_suppressions: false,
             jsc_builtin_syntax: false,
             all_comments: Vec::new(),
+            track_rescans: false,
+            rescans: Vec::new(),
         }
     }
 
@@ -2280,6 +2317,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
     }
 
     pub(crate) fn scan_reg_exp(&mut self) -> Result<(), Error> {
+        self.will_rescan();
         self.regex_flags_start = None;
         let mut paren_depth = 0u32;
         loop {
@@ -2835,6 +2873,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             self.expected(T::TCloseBrace)?;
         }
 
+        self.will_rescan();
         self.rescan_close_brace_as_template_token = true;
         self.code_point = 0x60;
         self.current = self.end;
@@ -3364,6 +3403,71 @@ pub struct PragmaArg;
 impl PragmaArg {
     pub(crate) fn is_newline(c: CodePoint) -> bool {
         c == 0x0D || c == 0x0A || c == 0x2028 || c == 0x2029
+    }
+
+    /// Where the value starts in a chunk that is one white space character and then `sourceMappingURL=`, as V8 reads the comment.
+    pub(crate) fn source_mapping_url_value_start(chunk: &[u8]) -> Option<usize> {
+        let space = strings::js_whitespace_len(chunk);
+        if space == 0 || strings::js_line_break_len(chunk) != 0 {
+            return None;
+        }
+        chunk[space..]
+            .starts_with(b"sourceMappingURL=")
+            .then_some(space + "sourceMappingURL=".len())
+    }
+
+    // These can be extremely long, so we use SIMD.
+    /// "//# sourceMappingURL=data:/adspaoksdpkz"
+    ///                       ^^^^^^^^^^^^^^^^^^
+    pub(crate) fn scan_source_mapping_url_value(
+        chunk_start: usize,
+        chunk: &[u8],
+        value: usize,
+    ) -> js_ast::Span {
+        // As in V8, white space before the URL is not a part of it.
+        let mut value = value;
+        while strings::js_line_break_len(&chunk[value..]) == 0 {
+            match strings::js_whitespace_len(&chunk[value..]) {
+                0 => break,
+                space => value += space,
+            }
+        }
+        let url_and_rest_of_code = &chunk[value..]; // Slice containing only the potential argument
+
+        // The URL ends at whitespace. Any other character is part of it: a control character, or a non-ASCII code point (`ünï.js.map`).
+        let mut url_len: usize = url_and_rest_of_code.len();
+        let mut from: u32 = 0;
+        while let Some(pos) =
+            strings::index_of_space_or_newline_or_non_ascii(url_and_rest_of_code, from)
+        {
+            let pos = pos as usize;
+            let space = strings::js_whitespace_len(&url_and_rest_of_code[pos..]);
+            if space != 0 {
+                url_len = pos;
+                break;
+            }
+            let width = if url_and_rest_of_code[pos] < 0x80 {
+                1
+            } else {
+                bun_core::lexer::char_and_size(url_and_rest_of_code, pos).1
+            };
+            from = (pos + width) as u32;
+        }
+
+        // Now we have the correct argument length (url_len) and the argument text.
+        let url = &url_and_rest_of_code[0..url_len];
+
+        let absolute_arg_start = chunk_start + value;
+
+        js_ast::Span {
+            range: Range {
+                len: i32::try_from(url_len).expect("int cast"), // Correct length
+                loc: Loc {
+                    start: i32::try_from(absolute_arg_start).expect("int cast"),
+                }, // Correct start
+            },
+            text: js_ast::StoreStr::new(url),
+        }
     }
 
     pub(crate) fn scan(offset_: usize, pragma: &[u8], text_: &[u8]) -> Option<js_ast::Span> {

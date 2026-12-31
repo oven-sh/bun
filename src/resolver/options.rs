@@ -265,6 +265,32 @@ impl BundleOptions {
         self.extension_order.required_by_package = owned_string_list(&[b".js", b".json", b".node"]);
     }
 
+    /// Neither `.mjs` nor `.cjs`.
+    #[inline(never)]
+    pub fn restrict_require_extensions_to_node(&mut self) {
+        bun_removable_features::removable_definition!(
+            RuntimeTranspiler,
+            Self::restrict_require_extensions_to_node
+        );
+        let order = &mut self.extension_order;
+        for list in [&mut order.default.default, &mut order.node_modules.default] {
+            *list = (core::mem::take(list).into_iter())
+                .filter(|it| !matches!(&**it, b".mjs" | b".mts" | b".cjs" | b".cts"))
+                .collect();
+        }
+    }
+
+    #[inline(never)]
+    pub fn prefer_node_require_extensions(&mut self) {
+        bun_removable_features::removable_definition!(Tools, Self::prefer_node_require_extensions);
+        let order = &mut self.extension_order;
+        for list in [&mut order.default.default, &mut order.node_modules.default] {
+            bun_sort::SortByNumber::sort_by_number(&mut **list, |it| {
+                !matches!(&**it, b".js" | b".json")
+            });
+        }
+    }
+
     pub(crate) fn overrides_tsconfig(&self) -> bool {
         self.tsconfig_override.is_some() || self.tsconfig_raw.is_some()
     }

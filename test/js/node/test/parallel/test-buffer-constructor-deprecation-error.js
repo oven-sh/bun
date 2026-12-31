@@ -1,7 +1,6 @@
 'use strict';
 
 const common = require('../common');
-if ('Bun' in globalThis) common.skip("BUN: we don't want to emit this warning");
 
 const bufferWarning = 'Buffer() is deprecated due to security and usability ' +
                       'issues. Please use the Buffer.alloc(), ' +

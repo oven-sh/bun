@@ -23,6 +23,7 @@ pub enum LinkedSignatures {}
 #[path = "fs.rs"]
 mod fs_full;
 mod import_meta_glob;
+pub mod node_error;
 pub mod node_fallbacks;
 pub mod package_json;
 pub mod tsconfig_json;
@@ -857,6 +858,9 @@ pub mod fs {
 
         /// `open(path, O_DIRECTORY)`.
         pub(crate) fn open_dir(&self, unsafe_dir_string: &[u8]) -> crate::CrateResult<Fd> {
+            if bun_core::strings::contains_char(unsafe_dir_string, 0) {
+                return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
+            }
             #[cfg(windows)]
             {
                 // NtCreateFile with FILE_DIRECTORY_FILE/FILE_LIST_DIRECTORY so
@@ -1716,6 +1720,11 @@ pub mod cache {
             file_handle: Option<Fd>,
             read: impl FnOnce(&bun_sys::File) -> crate::CrateResult<C>,
         ) -> crate::CrateResult<Entry<C>> {
+            if bun_sys::permission::refuses(bun_sys::permission::Scope::FileSystemRead, path) {
+                return Err(
+                    bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::open).into(),
+                );
+            }
             let will_close =
                 fs_mod::FileSystem::get().fs.need_to_close_files() && file_handle.is_none();
 

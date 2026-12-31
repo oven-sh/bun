@@ -27,7 +27,7 @@ static std::optional<DiagnosticsHook> hookOfName(StringView name)
         { "undici:request"_s, DiagnosticsHook::Request },
         { "undici:websocket"_s, DiagnosticsHook::WebSocket },
     };
-    static_assert(std::size(hooks) == static_cast<size_t>(DiagnosticsHook::Count));
+    static_assert(std::size(hooks) == static_cast<size_t>(DiagnosticsHook::AsyncHooks));
     for (auto& [text, hook] : hooks) {
         if (name == text)
             return hook;

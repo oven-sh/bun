@@ -413,6 +413,14 @@ static JSObject* createModuleGraphFrame(Zig::GlobalObject* globalObject, JSModul
     return createAsyncContextFrame(globalObject, graph ? static_cast<JSObject*>(graph) : static_cast<JSObject*>(globalObject), previous);
 }
 
+JSValue asyncContextWithoutStores(Zig::GlobalObject* globalObject, JSValue asyncContext)
+{
+    JSObject* enteredWith = nullptr;
+    if (globalObject->hasModuleGraphs())
+        moduleGraphOfFrame(globalObject, asyncContext, &enteredWith);
+    return enteredWith ? JSValue(enteredWith) : jsUndefined();
+}
+
 JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue asyncContext)
 {
     if (!globalObject->hasModuleGraphs())
@@ -615,6 +623,12 @@ void JSModuleGraph::destroy(JSCell* cell)
     graph->JSModuleGraph::~JSModuleGraph();
 }
 
+// VM::moduleLoadAsyncContextFilter: a load that begins in a graph's context keeps no async context.
+static JSValue filterModuleLoadAsyncContext(JSGlobalObject* globalObject, JSValue asyncContext)
+{
+    return moduleGraphOfFrame(defaultGlobalObject(globalObject), asyncContext) ? jsUndefined() : asyncContext;
+}
+
 void JSModuleGraph::finishCreation(VM& vm, JSGlobalObject* globalObject)
 {
     Base::finishCreation(vm);
@@ -627,6 +641,7 @@ void JSModuleGraph::finishCreation(VM& vm, JSGlobalObject* globalObject)
     auto* zigGlobal = defaultGlobalObject(globalObject);
     zigGlobal->setAsyncContextTrackingEnabled(true);
     m_loader->setAsyncContext(vm, createModuleGraphFrame(zigGlobal, this, jsUndefined()));
+    vm.moduleLoadAsyncContextFilter = filterModuleLoadAsyncContext;
 }
 
 JSLexicalEnvironment* JSModuleGraph::overlay() const

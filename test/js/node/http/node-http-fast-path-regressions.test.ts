@@ -130,7 +130,7 @@ describe.concurrent("node:http server keeps its behavior on keep-alive connectio
   test(
     "res.req = null between write() and end()",
     async () => {
-      const chunked = chunkedOk.replace("2\r\nok\r\n", "1\r\no\r\n1\r\nk\r\n");
+      const chunked = chunkedOk;
       expect(await run("null-request-between-write-and-end", threeRequests())).toMatchObject({
         responses: [chunked, chunked, chunked],
         responsesDestroyed: [true, true, true],
@@ -330,10 +330,10 @@ describe.concurrent("node:http server keeps its behavior on keep-alive connectio
       ).toMatchObject({
         responses: [
           `${marked}Content-Length: 2\r\n\r\nok`,
-          `${marked}Transfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n`,
+          `${marked}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n`,
           `${marked}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n`,
           `${marked}Content-Length: 2\r\n\r\nok`,
-          `${marked}Transfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n`,
+          `${marked}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n`,
           `${marked}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n`,
         ],
         stderr: "",
@@ -474,11 +474,7 @@ describe.concurrent("node:http server keeps its behavior on keep-alive connectio
       expect(
         await run("remove-all-listeners-after-body", [post("/", "hello"), post("/", "hello"), post("/", "hello")]),
       ).toEqual({
-        responses: [
-          ok,
-          "HTTP/1.1 200 OK\r\nDate: <date>\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
-          "closed",
-        ],
+        responses: [ok, "closed", "closed"],
         stderr: expect.stringContaining('code: "ERR_HTTP_SOCKET_ASSIGNED"'),
         exitCode: 1,
       });

@@ -80,7 +80,8 @@ for (const [what, sent] of senders) {
         message.end();
       });
       const expected = corked ? chunked("first", string.bytes + "last") : chunked("first", string.bytes, "last");
-      expect(body).toBe(expected);
+      // As in Node, a message that has its socket sends the writes of one tick as one chunk.
+      expect(body).toBe(sent === sentByResponse ? chunked("first" + string.bytes + "last") : expected);
     });
   }
 

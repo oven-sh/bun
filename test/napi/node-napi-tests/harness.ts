@@ -60,7 +60,7 @@ function parseSimpleBindingGyp(text: string): GypTarget[] | null {
 
 // Read-only lookup of the directory node-gyp itself installs. Never downloads or
 // mutates the cache; if it isn't complete we fall back to node-gyp (which fills it).
-function findNodeDir(): string | null {
+export function findNodeDir(): string | null {
   const candidates: string[] = [];
   if (process.env.npm_config_devdir) candidates.push(process.env.npm_config_devdir);
   if (process.platform === "darwin") {
@@ -82,7 +82,7 @@ function findNodeDir(): string | null {
   return null;
 }
 
-function compilerFor(cxx: boolean): string {
+export function compilerFor(cxx: boolean): string {
   if (process.platform === "linux" && isCI) return cxx ? `${linuxClang}++` : linuxClang;
   if (cxx) return process.env.CXX || "c++";
   return process.env.CC || "cc";

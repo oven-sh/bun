@@ -54,7 +54,7 @@ describe("--hot with many directories", () => {
       const maxCount = 3;
       for (let i = 0; i < dirCount; i++) {
         const dirName = `dir-${i.toString().padStart(4, "0")}`;
-        const dirPath = join(tmpdir, dirName);
+        const dirPath = join(String(tmpdir), dirName);
         mkdirSync(dirPath, { recursive: true });
 
         // Create an index.js in each directory
@@ -68,7 +68,7 @@ describe("--hot with many directories", () => {
       }).join("\n");
 
       writeFileSync(
-        join(tmpdir, "entry.js"),
+        join(String(tmpdir), "entry.js"),
         `
 ${imports}
 console.log('Loaded', ${dirCount}, 'directories');
@@ -104,7 +104,7 @@ if (globalThis.reloaded++ >= ${maxCount}) process.exit(0);
 
         for (let i = 0; i < dirCount; i++) {
           const dirName = `dir-${i.toString().padStart(4, "0")}`;
-          const filePath = join(tmpdir, dirName, "index.js");
+          const filePath = join(String(tmpdir), dirName, "index.js");
 
           updatePromises.push(
             Bun.write(filePath, `export const value${i} = ${i};\nexport const timestamp${i} = ${timestamp};`),

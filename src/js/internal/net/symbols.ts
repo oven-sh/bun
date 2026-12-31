@@ -1,10 +1,20 @@
 export default {
   // The tls.Server that accepted this TLSSocket. Cleared by that server's 'connection' listener.
   kAcceptedTLS: Symbol("kAcceptedTLS"),
+  // On the handle of the net.Socket that a TLS server emits as 'connection'.
+  kAcceptedTLSSocket: Symbol("kAcceptedTLSSocket"),
   kArmHandshakeTimeout: Symbol("kArmHandshakeTimeout"),
+  // On node:http's TLS listener: the server names that select its default context.
+  kDefaultContextNames: Symbol("kDefaultContextNames"),
+  // On the listener of listen({ tls }), and on the TLSSockets it accepts.
+  kListenVerifyMode: Symbol("kListenVerifyMode"),
+  // net.BoundSocket.prototype method: gives up its handle.
+  kBoundSocketConsume: Symbol("kBoundSocketConsume"),
   // Set while a socket must receive nothing (an idle socket in an http.Agent
   // pool): the read path destroys the socket instead of delivering the bytes.
   kDestroyOnRead: Symbol("kDestroyOnRead"),
+  // The `enableTrace` option, on a tls.Server or a TLSSocket.
+  kEnableTrace: Symbol("kEnableTrace"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
   // True on a socket whose connection an http2 session writes its frames to.
@@ -27,6 +37,12 @@ export default {
   kSNIError: Symbol("kSNIError"),
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
+  // http.Server.prototype method: the tls.Server that holds its TLS options, if any.
+  kInnerTLSServer: Symbol("kInnerTLSServer"),
+  // The server's own 'connection' listener.
+  kOwnListener: Symbol("kOwnListener"),
+  // A function on a 'connection' socket that did not reach that listener at once. The listener calls it.
+  kResumeHandshake: Symbol("kResumeHandshake"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),

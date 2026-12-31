@@ -568,6 +568,14 @@ pub fn spawn_process_posix(
     argv: CStrList<'_>,
     envp: Option<CStrList<'_>>,
 ) -> crate::Result<bun_sys::Result<SpawnResult>> {
+    if bun_sys::permission::refuses(bun_sys::permission::Scope::ChildProcess, b"") {
+        return Ok(Err(bun_sys::Error::from_code(
+            bun_sys::E::EACCES,
+            bun_sys::Tag::posix_spawn,
+        )));
+    }
+    let with_flags = bun_sys::permission::environment_for_child(argv, envp);
+    let envp = with_flags.as_ref().map(|it| it.as_list()).or(envp);
     bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
     let mut actions = PosixSpawnActions::init();
 
@@ -807,7 +815,7 @@ pub fn spawn_process_posix(
                 set_spawned_stdio(&mut spawned, i, fds[0]);
 
                 if !options.sync {
-                    if let Err(e) = bun_sys::set_nonblocking(fds[0]) {
+                    if let Err(e) = bun_sys::set_new_socket_nonblocking(fds[0]) {
                         return Ok(Err(e));
                     }
                 }
@@ -882,7 +890,7 @@ pub fn spawn_process_posix(
                 extra_fds.push(ExtraPipe::OwnedFd(File::from_fd(fds[0])));
 
                 if !options.sync {
-                    if let Err(e) = bun_sys::set_nonblocking(fds[0]) {
+                    if let Err(e) = bun_sys::set_new_socket_nonblocking(fds[0]) {
                         return Ok(Err(e));
                     }
                 }
@@ -910,6 +918,16 @@ pub fn spawn_process_posix(
         }
     }
 
+    let caller =
+        envp.and_then(|envp| bun_core::env_var::missing_caller_env_entry(envp.unterminated()));
+    let mut envp_with_caller;
+    let envp = match envp {
+        Some(envp) if caller.is_some() => {
+            envp_with_caller = [envp.unterminated(), &[caller]].concat();
+            Some(CStrList::from_unterminated(&mut envp_with_caller))
+        }
+        envp => envp,
+    };
     let argv0 = options.argv0.or_else(|| argv.first());
     let argv0_cstr = argv0.expect("argv[0] is required").to_cstr();
     let spawn_result = posix_spawn::spawn_z(argv0_cstr, Some(&actions), Some(&attr), argv, envp);

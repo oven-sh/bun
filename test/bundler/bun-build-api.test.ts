@@ -23,6 +23,33 @@ import { unsupported } from "../aot/harness/commands";
 import { buildNoThrow } from "./buildNoThrow";
 
 describe("Bun.build", () => {
+  // Making a link to a file needs a privilege on Windows.
+  test.concurrent.skipIf(isWindows).each([
+    ["--preserve-symlinks-main", ["--preserve-symlinks-main"], {}],
+    ["NODE_PRESERVE_SYMLINKS_MAIN", [], { NODE_PRESERVE_SYMLINKS_MAIN: "1" }],
+  ])("%s applies to the script, not to the entry points it builds", async (_, flags, env) => {
+    using dir = tempDir("build-preserve-symlinks-main", {
+      "src/real.js": `import "./dep.js";`,
+      "src/dep.js": `console.log("from dep");`,
+      "src/build.js": `const { outputs } = await Bun.build({ entrypoints: ["./link.js"], minify: true });
+        console.log(JSON.stringify([import.meta.file, outputs[0].path, await outputs[0].text()]));`,
+    });
+    symlinkSync(join("src", "real.js"), join(String(dir), "link.js"));
+    symlinkSync(join("src", "build.js"), join(String(dir), "start.js"));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "start.js"],
+      env: { ...bunEnv, ...env },
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify(["start.js", "src/real.js", `console.log("from dep");\n`]) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("css works", async () => {
     const dir = tempDirWithFiles("bun-build-api-css", {
       "a.css": `
@@ -791,13 +818,13 @@ describe("Bun.build", () => {
       `,
     });
     const build = await Bun.build({
-      entrypoints: [join(dir, "app.ts")],
-      outdir: join(dir, "out"),
+      entrypoints: [join(String(dir), "app.ts")],
+      outdir: join(String(dir), "out"),
       target: "bun",
       bytecode: true,
     });
     expect(build.success).toBe(true);
-    const js = join(dir, "out", "app.js");
+    const js = join(String(dir), "out", "app.js");
     const jsc = js + ".jsc";
     const pristine = readFileSync(jsc);
     expect(pristine.length).toBeGreaterThan(256);
@@ -2107,6 +2134,43 @@ export function testMacro(val: any) {
   expect(await build.outputs[0].text()).toEqualIgnoringWhitespace(
     `var t={borderRadius:{"1":"4px","2":"8px"}};export{t as testConfig};\n`,
   );
+});
+
+// The macro runs in its own VM on the bundler thread. What it rejects is a
+// build error for the caller of Bun.build(), which goes on. In a script, not
+// under the test runner, that VM must not take the process down.
+test.concurrent("an async macro that rejects fails the build and leaves the process running", async () => {
+  using dir = tempDir("macro-rejects", {
+    "index.ts": `
+      import { rejects } from "./macro" with { type: "macro" };
+      console.log(rejects());
+    `,
+    "macro.ts": `
+      export async function rejects() {
+        throw new Error("macro-rejects");
+      }
+    `,
+    "build.ts": `
+      const result = await Bun.build({ entrypoints: ["./index.ts"], throw: false });
+      console.log("success=" + result.success + " logs=" + result.logs.length);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build.ts"],
+    // detect_leaks=0: the macro VM is never torn down, so the source map it
+    // parsed to print the error reads as a leak when the process exits.
+    env: { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // A debug build also prints "[macro] call rejects" to stdout.
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: expect.stringMatching(/(^|\n)success=false logs=1\n$/),
+    stderr: expect.stringContaining("macro-rejects"),
+    exitCode: 0,
+  });
 });
 
 // Since NODE_PATH has to be set, we need to run this test outside the bundler tests.

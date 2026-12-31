@@ -2,15 +2,14 @@
 
 use bun_boringssl::asn1::{Element, Sequence};
 use bun_boringssl::pkey::{Der, Kind, Trailing};
-use bun_core::{WTFString, WTFStringImplExt as _};
 
 use crate::ErrorKind::{Data, NotSupported};
-use crate::error::{OrFail as _, invalid_key_data, invalid_key_type};
-use crate::jwk::{ALG_MISMATCH, Member as _};
+use crate::error::{invalid_key_data, invalid_key_type};
+use crate::jwk::Member as _;
 use crate::key::Material;
 use crate::{
-    Algorithm, Attributes, Curve, Exported, ExportedJwk, Format, ImportedJwk, Key, KeyData,
-    KeyType, PKey, Result, Secret,
+    Algorithm, Curve, Exported, ExportedJwk, Format, ImportedJwk, Key, KeyData, KeyType, PKey,
+    Result, Secret,
 };
 
 pub(crate) const CURVE_MISMATCH: &str = "Named curve mismatch";
@@ -35,45 +34,30 @@ fn ecdsa_alg(curve: Curve) -> &'static str {
     }
 }
 
-pub(crate) fn curve_named(name: &WTFString) -> Option<Curve> {
-    let name = name.to_encoded_slice();
-    (Curve::ALL.into_iter()).find(|it| name.eq_ascii(it.name().as_bytes()))
+pub(crate) fn recognized(curve: Option<Curve>) -> Result<Curve> {
+    curve.ok_or_else(|| NotSupported.with("Unrecognized namedCurve"))
 }
 
-pub(crate) fn import(
-    attributes: Attributes,
-    named_curve: &WTFString,
-    data: KeyData<'_>,
-) -> Result<Key> {
-    let kind = data.key_type().ok_or(NotSupported)?;
-    attributes.check_usages_to_import(kind)?;
-    let curve = curve_named(named_curve);
-    if let KeyData::Jwk(jwk) = data {
-        jwk.check_use(attributes)?;
-        let crv = jwk.crv.as_ref().ok_or_else(invalid_key_data)?;
-        Data.unless(
-            crv.equals(named_curve.to_encoded_slice()),
-            "JWK \"crv\" does not match the requested algorithm",
-        )?;
-        if attributes.algorithm == Algorithm::Ecdsa {
-            Data.unless(
-                curve.is_some_and(|it| jwk.alg.is_absent_or(ecdsa_alg(it))),
-                ALG_MISMATCH,
-            )?;
-        }
-    }
-    let curve = curve.ok_or_else(invalid_key_data)?;
+pub(crate) fn import(algorithm: Algorithm, curve: Curve, data: &KeyData<'_>) -> Result<Material> {
     let key = match data {
-        KeyData::Jwk(jwk) => from_jwk(attributes, curve, jwk).ok_or_else(invalid_key_data),
-        KeyData::Bytes(Format::Spki, der) => from_spki(attributes.algorithm, curve, der),
+        KeyData::Jwk(jwk) => {
+            Data.unless(
+                jwk.crv.is(curve.name()),
+                "JWK \"crv\" does not match the requested algorithm",
+            )?;
+            if algorithm == Algorithm::Ecdsa {
+                jwk.check_alg(Some(ecdsa_alg(curve)))?;
+            }
+            from_jwk(curve, jwk).ok_or_else(invalid_key_data)
+        }
+        KeyData::Bytes(Format::Spki, der) => from_spki(algorithm, curve, der),
         KeyData::Bytes(Format::Pkcs8, der) => from_pkcs8(curve, der),
         KeyData::Bytes(_, point) => PKey::from_ec_point(curve, point).ok_or_else(invalid_key_data),
     };
-    Ok(attributes.key(kind, Material::Ec(curve, key?)))
+    Ok(Material::Ec(curve, key?))
 }
 
-fn from_jwk(attributes: Attributes, curve: Curve, jwk: &ImportedJwk) -> Option<PKey> {
-    jwk.check("EC", &[], attributes).ok()?;
+fn from_jwk(curve: Curve, jwk: &ImportedJwk) -> Option<PKey> {
     let d = match jwk.d {
         Some(_) => Some(jwk.d.decode()?),
         None => None,
@@ -120,14 +104,14 @@ pub(crate) fn from_pkcs8(curve: Curve, der: &[u8]) -> Result<PKey> {
     Ok(key)
 }
 
-pub(crate) fn export(key: &Key, curve: Curve, ec: &PKey, format: Format) -> Result<Exported> {
-    match format {
-        Format::Raw => key.export_if(KeyType::Public, || ec.ec_point()),
-        Format::Spki => key.export_if(KeyType::Public, || ec.to_der(Der::Spki)),
-        Format::Pkcs8 => key.export_if(KeyType::Private, || ec.to_complete_ec_pkcs8()),
-        Format::Jwk => to_jwk(key, curve, ec).map(Exported::Jwk).or_fail(),
-        _ => Err(NotSupported.into()),
-    }
+pub(crate) fn export(key: &Key, curve: Curve, ec: &PKey, format: Format) -> Option<Exported> {
+    let bytes = match format {
+        Format::Spki => ec.to_der(Der::Spki),
+        Format::Pkcs8 => ec.to_complete_ec_pkcs8(),
+        Format::Jwk => return to_jwk(key, curve, ec).map(Exported::Jwk),
+        Format::Raw | Format::RawPublic | Format::RawSecret | Format::RawSeed => ec.ec_point(),
+    };
+    bytes.map(Exported::Bytes)
 }
 
 fn to_jwk(key: &Key, curve: Curve, ec: &PKey) -> Option<Box<ExportedJwk>> {

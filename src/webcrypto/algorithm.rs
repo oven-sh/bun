@@ -2,7 +2,7 @@ use bun_boringssl::c::{self, EVP_MD};
 use bun_boringssl::pkey::Kind;
 
 use crate::error::OrFail as _;
-use crate::{Digest, Error, ErrorKind, Result};
+use crate::{Digest, Result};
 
 macro_rules! named {
     ($(#[$meta:meta])* $name:ident { $($variant:ident = $text:literal,)+ }) => {
@@ -61,6 +61,16 @@ named! {
         Sha3_256 = "SHA3-256",
         Sha3_384 = "SHA3-384",
         Sha3_512 = "SHA3-512",
+    }
+}
+
+named! {
+    /// RFC 9861.
+    XofAlgorithm {
+        TurboShake128 = "TurboSHAKE128",
+        TurboShake256 = "TurboSHAKE256",
+        Kt128 = "KT128",
+        Kt256 = "KT256",
     }
 }
 
@@ -180,24 +190,6 @@ impl Algorithm {
             }
         }
     }
-
-    /// What `format` means to `importKey` and `unwrapKey`, as `aliasKeyFormat` of Node.js has it.
-    pub fn import_format(self, format: Format) -> Result<Format> {
-        match (self.family(), format) {
-            (Family::Akp(_), _) => Ok(format),
-            (
-                Family::Kdf | Family::Rsa | Family::Ec | Family::Okp(_),
-                Format::RawSecret | Format::RawPublic,
-            ) => Ok(Format::Raw),
-            (_, Format::RawPublic | Format::RawSeed) => Err(self.unable_to_import(format)),
-            _ => Ok(format),
-        }
-    }
-
-    pub(crate) fn unable_to_import(self, format: Format) -> Error {
-        let (name, format) = (self.name(), format.name());
-        ErrorKind::NotSupported.with(format!("Unable to import {name} using {format} format"))
-    }
 }
 
 impl KeyType {
@@ -230,13 +222,12 @@ impl Hash {
         }
     }
 
-    pub(crate) fn block_bits(self) -> u32 {
+    /// Of an HMAC key that is given no length. There is none for SHA-3.
+    pub(crate) fn default_key_bits(self) -> Option<u32> {
         match self {
-            Self::Sha1 | Self::Sha224 | Self::Sha256 => 512,
-            Self::Sha384 | Self::Sha512 => 1024,
-            Self::Sha3_256 => 1088,
-            Self::Sha3_384 => 832,
-            Self::Sha3_512 => 576,
+            Self::Sha1 | Self::Sha224 | Self::Sha256 => Some(512),
+            Self::Sha384 | Self::Sha512 => Some(1024),
+            Self::Sha3_256 | Self::Sha3_384 | Self::Sha3_512 => None,
         }
     }
 

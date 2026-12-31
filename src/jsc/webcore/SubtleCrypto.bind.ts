@@ -30,6 +30,7 @@ export const CryptoMember = b.enumeration(
   [
     ...["name", "additionalData", "context", "counter", "hash", "info", "iterations", "iv", "label", "length"],
     ...["modulusLength", "namedCurve", "public", "publicExponent", "salt", "saltLength", "tagLength"],
+    ...["customization", "domainSeparation", "outputLength"],
     ...["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "priv", "pub", "q", "qi"],
     ...["r", "t", "use", "x", "y"],
     ...["algorithm", "ciphertext", "extractable", "privateKey", "publicKey", "sharedKey", "type", "usages"],
@@ -44,6 +45,7 @@ export const CryptoKey = b.class({
   webIDL: true,
   outlivesFeature: true,
   estimatedSize: true,
+  nodeInvalidThis: true,
   construct: "illegal",
   proto: {
     type: { getter: KeyTypeName },
@@ -53,7 +55,6 @@ export const CryptoKey = b.class({
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any },
       returns: b.any,
-      name: "anonymous",
       invalidThis: "accept",
       ...js,
     },
@@ -80,10 +81,9 @@ const operation = (length: number) =>
   ({ args: { operands: b.any.variadic }, length, returns: b.any, invalidThis: "accept", ...js }) as const;
 
 export const supports = b.fn({
-  args: { operation: b.any, algorithm: b.any.ifPassed, lengthOrAdditionalAlgorithm: b.any.ifPassed },
+  args: { operation: b.any, algorithm: b.any.ifPassed, lengthOrAdditionalAlgorithm: b.any },
   length: 2,
   returns: b.bool,
-  passThis: true,
   ...js,
 });
 

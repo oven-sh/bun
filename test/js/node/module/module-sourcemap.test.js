@@ -24,7 +24,7 @@ test("Can create SourceMap instance from node:module", () => {
 
   const sourceMap = new SourceMap(payload);
   expect(sourceMap).toBeInstanceOf(SourceMap);
-  expect(sourceMap.payload).toBe(payload);
+  expect(sourceMap.payload).toEqual(payload);
 });
 
 test.concurrent("new SourceMap(payload) does not leak sources/names", async () => {

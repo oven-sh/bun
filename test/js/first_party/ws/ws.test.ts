@@ -3,7 +3,15 @@ import { spawn } from "bun";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import crypto from "crypto";
 import { EventEmitter, once } from "events";
-import { bunEnv, bunExe, isASAN, tls as serverIdentity, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRunWithWasmMemory,
+  expectToEndAtThrow,
+  isASAN,
+  tls as serverIdentity,
+  tempDir,
+} from "harness";
 import { createServer, request } from "http";
 import https from "https";
 import { HttpsProxyAgent } from "https-proxy-agent";
@@ -2211,4 +2219,32 @@ describe("client TLS options", () => {
       expect(await dial(server.url, { ...trust, crl: read("ca2-crl-agent3.pem") })).toBe("refused");
     });
   });
+});
+
+it("an uncaught throw in a 'message' listener on a node:http server ends the process", async () => {
+  await expectToEndAtThrow(`
+    const { WebSocketServer, WebSocket } = require("ws");
+    const server = require("node:http").createServer();
+    new WebSocketServer({ server }).on("connection", ws => ws.on("message", boom));
+    server.listen(0, "127.0.0.1", () => {
+      const client = new WebSocket("ws://127.0.0.1:" + server.address().port);
+      client.on("open", () => client.send("hi"));
+      client.on("error", () => {});
+    });`);
+});
+
+it.concurrent("a chunk in a WebAssembly.Memory that a handler grows is read as it arrived", async () => {
+  const script = `
+      const stream = new (require("node:stream").Duplex)({ read() {}, write: (chunk, encoding, done) => done() });
+      const headers = { "upgrade": "websocket", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" };
+      new (require("ws").WebSocketServer)({ noServer: true }).handleUpgrade({ method: "GET", headers, socket: {} }, stream, Buffer.alloc(0), ws => {
+        ws.on("message", message => (console.log(String(message)), grow()));
+        ws.on("error", error => console.log(error.message));
+        const frames = new Uint8Array(memory.buffer, 0, 14);
+        frames.set([0x81, 0x81, 0, 0, 0, 0, 0x61, 0x81, 0x81, 0, 0, 0, 0, 0x62]);
+        stream.emit("data", frames);
+        ws.terminate();
+      });
+    `;
+  expect(await bunRunWithWasmMemory(script)).toSpawn("a\nb");
 });

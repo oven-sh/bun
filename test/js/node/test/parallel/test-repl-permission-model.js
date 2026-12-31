@@ -98,7 +98,7 @@ function runTest() {
             }));
             throw e;
           }
-          // bun: upstream-todo(BridgeAR): Auto close on last chunk!
+          // TODO(BridgeAR): Auto close on last chunk!
           i++;
         }
 

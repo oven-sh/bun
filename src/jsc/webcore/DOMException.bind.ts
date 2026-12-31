@@ -30,17 +30,23 @@ const legacyCodes = Object.fromEntries(
   ].map((name, index) => [name, { constant: index + 1 }]),
 );
 
+const construct = {
+  args: { message: b.string.loose.local.optional, options: b.any },
+  length: 0,
+  capability: "js",
+  throws: true,
+  passStructure: "onDemand",
+} as const;
+
 export const DOMException = b.class({
   rustPath: "crate::webcore::DOMException",
   webIDL: true,
+  nodeInvalidThis: true,
+  final: false,
+  structSize: 8,
+  errorData: true,
   prototypeBase: "Error",
-  construct: {
-    args: { message: b.string.loose.local.optional, options: b.any },
-    length: 0,
-    capability: "js",
-    throws: true,
-    passStructure: "onDemand",
-  },
+  construct,
   internalFields: { name: b.string.local, message: b.string.local },
   proto: {
     code: { getter: b.u16, pure: true },
@@ -51,5 +57,21 @@ export const DOMException = b.class({
   static: legacyCodes,
   calledFromCpp: {
     createWithCode: { static: true, args: { code: b.u8, message: b.string.local }, returns: b.any, capability: "heap" },
+  },
+  calledFromRust: {
+    finish: { args: { isConstructing: b.bool } },
+    setStack: { args: { stack: b.any } },
+  },
+});
+
+export const QuotaExceededError = b.class({
+  rustPath: "crate::webcore::QuotaExceededError",
+  extends: DOMException,
+  webIDL: true,
+  nodeInvalidThis: true,
+  construct,
+  proto: {
+    quota: { getter: b.f64.nullable, pure: true },
+    requested: { getter: b.f64.nullable, pure: true },
   },
 });

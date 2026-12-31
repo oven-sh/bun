@@ -438,7 +438,7 @@ impl ArrayBuffer {
 pub struct PinnedArrayBuffer {
     buffer: ArrayBuffer,
     rooted: bool,
-    /// Set when [`copy_if_freeable_while_pinned`](Self::copy_if_freeable_while_pinned) or
+    /// Set when [`snapshot`](Self::snapshot) or
     /// [`write_to_scratch_if_wasm`](Self::write_to_scratch_if_wasm) replaced the JS storage.
     /// Boxed because it is rare and this struct is moved by value on hot paths.
     copy: Option<Box<NativeCopy>>,
@@ -521,7 +521,7 @@ impl PinnedArrayBuffer {
     }
 
     /// Copies the bytes, and later reads use the copy. Returns `false` if the copy can't be allocated.
-    pub fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
+    fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
         self.copy_bytes(|len| global.vm().report_extra_memory(len))
     }
 

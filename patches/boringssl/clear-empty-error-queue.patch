@@ -1,0 +1,19 @@
+Return early from ERR_clear_error when there is nothing to clear.
+
+Every SSL_read and SSL_write starts with it, and it wipes and frees all 16
+entries each time. An entry outside the queue is never read, and ERR_put_error
+clears it before it uses it.
+
+--- a/crypto/err/err.cc
++++ b/crypto/err/err.cc
+@@ -266,8 +266,9 @@
+ void ERR_clear_error() {
+   ERR_STATE *const state = err_get_state();
+   unsigned i;
+ 
+-  if (state == nullptr) {
++  if (state == nullptr ||
++      (state->top == state->bottom && state->to_free == nullptr)) {
+     return;
+   }
+ 

@@ -1,5 +1,7 @@
 // Buffer.from, TextEncoder.prototype.encode and the static functions of Uint8Array are called with other receivers.
 // STATISTIC: ByteLiteralsEncoded = 5
+// An executable prints no DEP0005.
+// Env: NODE_NO_WARNINGS=1
 function kindOf(value) {
   if (typeof value !== "object" || value === null) return typeof value + " " + String(value);
   const prototype = Object.getPrototypeOf(value);

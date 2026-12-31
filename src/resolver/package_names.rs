@@ -10,7 +10,7 @@ use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
     AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, PathKind,
-    compare_source_paths, public_path_from_root,
+    REFUSAL_SUFFIXES, compare_source_paths, public_path_from_root,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -39,6 +39,7 @@ pub struct RefusedName {
     pub directory: Vec<u8>,
     pub specifier: Vec<u8>,
     pub load_kind: LoadKind,
+    pub reason: crate::package_json::Status,
 }
 
 /// `compiled_program::CompiledPathAlias`
@@ -885,17 +886,20 @@ impl Resolver<'_> {
                 continue;
             };
             let place = public_path_from_root(root.public_path, levels_above_root, &relative);
-            names.push(PackageName {
-                public_path: to_portable(
-                    &[&place[..], b"/node_modules/", &name.specifier].concat(),
-                )
-                .into_owned(),
-                required: None,
-                imported: None,
-                hides_other_paths: false,
-                is_hidden_from_require: name.load_kind == LoadKind::Require,
-                is_hidden_from_import: name.load_kind == LoadKind::Import,
-            });
+            let reason = REFUSAL_SUFFIXES.iter().find(|it| it.1 == name.reason);
+            for mark in core::iter::once(&b""[..]).chain(reason.map(|it| it.0)) {
+                names.push(PackageName {
+                    public_path: to_portable(
+                        &[&place[..], b"/node_modules/", &name.specifier, mark].concat(),
+                    )
+                    .into_owned(),
+                    required: None,
+                    imported: None,
+                    hides_other_paths: false,
+                    is_hidden_from_require: name.load_kind == LoadKind::Require,
+                    is_hidden_from_import: name.load_kind == LoadKind::Import,
+                });
+            }
         }
         names
     }

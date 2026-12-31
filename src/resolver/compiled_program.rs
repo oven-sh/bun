@@ -7,7 +7,7 @@ use bun_ast::ImportKind;
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{Path, SEP, is_sep};
 
-use crate::package_json::{Package, split_at_star};
+use crate::package_json::{Package, Status, split_at_star};
 use crate::resolver::{Resolver, WrittenIn, path_in_node_modules};
 
 const SHARED_LIBRARY_EXTENSIONS: [&[u8]; 3] = [b".dylib", b".dll", b".so"];
@@ -230,6 +230,8 @@ pub enum PackageLookup {
     Found(&'static [u8]),
     /// The package has `exports`, which do not list the name. `bun run` looks no further.
     Hidden,
+    /// `bun run` finds nothing, for another reason.
+    Refused(Status),
     Unknown,
 }
 
@@ -243,6 +245,13 @@ pub const ENDS_SEARCH: &[u8] = b"//";
 pub const LEADS_OUTSIDE: &[u8] = b"//.";
 /// The same for the name written as that of a folder, `./tool/`.
 pub const LEADS_OUTSIDE_AS_FOLDER: &[u8] = b"///.";
+
+/// Suffixes on the public path of a hidden name that record why package.json rejected it. "Not exported" has none.
+pub const REFUSAL_SUFFIXES: [(&[u8], Status); 3] = [
+    (b"//!config", Status::InvalidPackageConfiguration),
+    (b"//!specifier", Status::InvalidModuleSpecifier),
+    (b"//!target", Status::InvalidPackageTarget),
+];
 
 pub(crate) fn is_relative_specifier(specifier: &[u8]) -> bool {
     let after_dots = specifier
@@ -1378,7 +1387,7 @@ impl CompiledProgram {
         load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
-        use PackageLookup::{Found, Hidden, Unknown};
+        use PackageLookup::{Found, Hidden, Refused, Unknown};
         if self.preserves_source_paths
             || specifier.is_empty()
             || !bun_paths::is_package_path(specifier)
@@ -1430,7 +1439,13 @@ impl CompiledProgram {
                 let mut node_modules = spell_public_path(public_root, levels, &segments);
                 node_modules.push(b'/');
                 if self.is_hidden_name(&[&node_modules[..], specifier].concat(), load_kind) {
-                    return Hidden;
+                    let reason = REFUSAL_SUFFIXES.iter().find(|(mark, _)| {
+                        self.is_hidden_name(
+                            &[&node_modules[..], specifier, mark].concat(),
+                            load_kind,
+                        )
+                    });
+                    return reason.map_or(Hidden, |&(_, reason)| Refused(reason));
                 }
                 if let Some(package) = package
                     && self.hides_other_paths(&[&node_modules[..], package].concat())
@@ -1547,7 +1562,7 @@ impl CompiledProgram {
         );
         let module = match package {
             PackageLookup::Found(module) => Some(module),
-            PackageLookup::Hidden => None,
+            PackageLookup::Hidden | PackageLookup::Refused(_) => None,
             PackageLookup::Unknown if bun_paths::is_package_path(specifier) => {
                 find_file(&[b"./", specifier].concat())
             }

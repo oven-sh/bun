@@ -778,7 +778,7 @@ bool isStringOrBuffer(JSValue value)
 
 String makeOptionString(WTF::StringView objName, const ASCIILiteral& optionName)
 {
-    return objName.isNull() ? makeString("options."_s, optionName) : makeString("options."_s, objName, '.', optionName);
+    return objName.isNull() ? makeString("options."_s, optionName) : makeString(objName, '.', optionName);
 }
 
 ncrypto::EVPKeyPointer::PKFormatType parseKeyFormat(JSGlobalObject* globalObject, ThrowScope& scope, JSValue formatValue, std::optional<EVPKeyPointer::PKFormatType> defaultFormat, WTF::String optionName)
@@ -954,7 +954,7 @@ void parseKeyEncoding(JSGlobalObject* globalObject, ThrowScope& scope, JSObject*
                     return;
                 }
             } else if (!passphraseValue.isUndefined()) {
-                ERR::INVALID_ARG_VALUE(scope, globalObject, makeOptionString(objName, "cipher"_s), cipherValue);
+                ERR::INVALID_ARG_VALUE(scope, globalObject, makeOptionString(objName, "cipher"_s), cipherValue, "is required when a passphrase is specified"_s);
                 return;
             }
         }

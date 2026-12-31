@@ -35,8 +35,10 @@ const part = { getter: name, setter: true, ...accessor } as const;
 export const MIMEType = b.class({
   rustPath: "crate::node::mime_type::MIMEType",
   ...shape,
-  construct: { args: { input: b.any }, passStructure: true, fresh: true, ...js },
+  construct: { args: { input: b.any, parsed: b.any }, length: 1, passStructure: true, fresh: true, ...js },
   internalFields: { params: b.instance(() => MIMEParams) },
+  staticAfterPrototype: true,
+  static: { parse: { args: { input: name }, returns: b.self.nullable, enumerable: false, ...heap } },
   proto: {
     type: part,
     subtype: part,

@@ -229,6 +229,8 @@ const out = bound({
   setPriority: $bindgen("node_os.bind.ts", "setPriority"),
 });
 
+Object.freeze(out.constants.signals);
+
 symbolToStringify(out, "arch");
 symbolToStringify(out, "availableParallelism");
 symbolToStringify(out, "endianness");

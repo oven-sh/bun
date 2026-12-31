@@ -86,6 +86,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn get_stored(&mut self, binding: BindingRef) -> ValueId {
         if let Some(local) = self.scopes.find_local(binding) {
             return self.builder.read_variable(local.variable);
@@ -342,6 +343,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.write_symbol(symbol, name, value, BindingStore::Assign, container);
     }
 
+    #[optimize(speed)]
     fn get_symbol(&mut self, symbol: SymbolId, name: Atom) -> ValueId {
         match self.file.scopes.form(symbol) {
             BindingForm::NotAValue => {

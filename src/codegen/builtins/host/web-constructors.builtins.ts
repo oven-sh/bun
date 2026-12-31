@@ -1,13 +1,18 @@
 // Constructors and objects of the global object and of native modules of which the table says no more than what they are: whoever reads one gets that object.
 import * as b from "bun-builtins-table";
 import { cppClassBehindGlobal, prototypeBehindGlobalListsAllMembers } from "../collect-webcore-tables.ts";
-import { builtinModulesCell, detailsOfEventsCell, errorsOfEventsCell, targetsOfEventsCell } from "./native-cells.ts";
+import {
+  builtinModulesCell,
+  detailsOfEventsCell,
+  errorsOfEventsCell,
+  lockManagerCell,
+  targetsOfEventsCell,
+} from "./native-cells.ts";
 import { answering, constructing, promiseOf, retainedByNativeCode } from "./native-code.ts";
 
 const constructorsBelowFunctionPrototype = [
   "ByteLengthQueuingStrategy",
   "CountQueuingStrategy",
-  "DOMException",
   "FormData",
   "MessageChannel",
   "PerformanceEntry",
@@ -23,6 +28,7 @@ const constructorsBelowFunctionPrototype = [
 ];
 
 const constructorsBelow = {
+  DOMException: ["QuotaExceededError"],
   Event: ["CloseEvent", "CustomEvent", "ErrorEvent", "MessageEvent"],
   EventTarget: ["BroadcastChannel", "MessagePort"],
   PerformanceEntry: ["PerformanceMark", "PerformanceMeasure", "PerformanceResourceTiming"],
@@ -130,9 +136,11 @@ const membersOfPrototypes: Readonly<Record<string, Readonly<Record<string, b.Fie
     getEntriesByType: listsEntries(["type"]),
     getEntriesByName: listsEntries(["name", "type"]),
   },
-  PerformanceResourceTiming: partsOfEntry(
-    ["initiatorType", "nextHopProtocol"],
+  // What markResourceTiming() was given: a number, a string, undefined or a clone of anything else.
+  PerformanceResourceTiming: Object.fromEntries(
     [
+      "initiatorType",
+      "nextHopProtocol",
       "workerStart",
       "redirectStart",
       "redirectEnd",
@@ -143,12 +151,19 @@ const membersOfPrototypes: Readonly<Record<string, Readonly<Record<string, b.Fie
       "connectEnd",
       "secureConnectionStart",
       "requestStart",
+      "finalResponseHeadersStart",
+      "firstInterimResponseStart",
       "responseStart",
       "responseEnd",
       "transferSize",
       "encodedBodySize",
       "decodedBodySize",
-    ],
+      "deliveryType",
+      "responseStatus",
+      "renderBlockingStatus",
+      "contentType",
+      "contentEncoding",
+    ].map(name => [name, partOfEntry(b.any, "heap")]),
   ),
   PerformanceServerTiming: {
     ...partsOfEntry(["name", "description"], ["duration"]),
@@ -397,14 +412,14 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
     construct: [
       {
         args: { message: b.union(b.undefined, b.string).optional, options: b.union(b.undefined, b.string).optional },
-        returns: b.instance("DOMException").fresh,
+        returns: b.instance("DOMException").unaliased,
         capability: "heap",
         throws: true,
         implementation: b.hostCall,
       },
       {
         args: { message: b.any.optional, options: b.any.optional },
-        returns: b.instance("DOMException").fresh,
+        returns: b.instance("DOMException").unaliased,
         capability: "js",
         throws: true,
         runsOnlyOperandCode: true,
@@ -420,6 +435,22 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
       },
     ],
     proto: { code: readsStream(b.int(0, 65535)), name: readsStream(b.string), message: readsStream(b.string) },
+  },
+  // DOMException.rs: the message is made a string of; `quota` and `requested` of the options are read and made numbers of.
+  QuotaExceededError: {
+    call: refused,
+    construct: {
+      args: { message: b.any.optional, options: b.any.optional },
+      returns: b.instance("QuotaExceededError").unaliased,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: true,
+      uses: {
+        message: [b.runs("ToPrimitive")],
+        options: [b.runs("PrototypeChain"), b.runsTransitively(b.named("quota", "requested"), "ToPrimitive")],
+      },
+      implementation: b.hostCall,
+    },
   },
   // ErrorEvent.rs: `colno` and `lineno` are made numbers of, `filename` and `message` strings; `error` is kept as it is. An event that has none answers null.
   // Worker.rs, worker_mailbox.rs and websocket/events.rs make ErrorEvents of their own, with an error of their own making: the getter answers more than the program handed in.
@@ -474,8 +505,8 @@ const partOfByteStream = (name: string, proto: Readonly<Record<string, b.Field>>
   });
 // A stream that the program has made runs the functions that it was made with. Every refusal has a message that is written in the C++.
 // write() and enqueue() describe nothing themselves. A chunk that a native transformer refuses in a later job (JSTextDecoderStream.cpp, JSCompressionStreamShared.cpp :128 :140 :151) is described there, by
-// determineSpecificType() in ErrorCode.cpp, which reads `constructor`, its `name`, makes a text of a name that is an object, and reads the symbol of inspection. What has a truthy constructor is called by that name.
-// What has none is described natively only if it is a plain object whose method of inspection is not callable, and is printed whole otherwise: an object that may have none brings the printer wherever it is refused
+// determineSpecificType() in ErrorCode.cpp, which reads `constructor`, its `name`, and the symbol of inspection. What has a truthy constructor is called by that name, or described natively if it is no string.
+// What has none is described natively if its method of inspection is not callable, and is handed to the printer otherwise: an object that may have none brings the printer wherever it is refused
 // (noteInstancesLoseTheirConstructor() in AOTFactsOfProgram.cpp).
 const onStream = {
   capability: "js",
@@ -591,12 +622,9 @@ export default b.declarations(
   Object.entries(constructorsBelow).flatMap(([parent, paths]) =>
     paths.flatMap(path => b.class(path, { extends: parent, ...rowsOfConstructor(path) })),
   ),
-  // Its prototype object is that of Blob: b.same() below.
-  b.class("File", { extends: "Blob", hasPrototype: false }),
-  // A File is a Blob, and the constructor stands below Function.prototype all the same.
-  b.inherits("File", "Function.prototype"),
   // DOMException.bind.ts: the constructor stands below Function.prototype, the prototype object below that of Error.
-  b.inherits("DOMException.prototype", "Error.prototype"),
+  b.class("DOMException", { extends: "Error", ...rowsOfConstructor("DOMException") }),
+  b.inherits("DOMException", "Function.prototype"),
   constantsOf("DOMException", codesOfDOMException),
   constantsOf("WebSocket", statesOfWebSocket),
   // PerformanceObserver.rs makes the list at each read and freezes it.
@@ -655,7 +683,7 @@ export default b.declarations(
   b.class("Event", {
     instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSEvent", "GeneratedEvent.h"),
     types: [b.viewType("Event")],
-    // `isTrusted` is an own property of every event, not a member of Event.prototype.
+    // `isTrusted` is an own property of every event, which hides that of Event.prototype.
     namesDefinedOnNewInstances: ["isTrusted"],
     static: phasesOfEvent,
     call: { returns: b.never, capability: "heap", throws: true, implementation: b.hostCall },
@@ -694,6 +722,8 @@ export default b.declarations(
       defaultPrevented: readsStream(b.bool),
       composed: readsStream(b.bool),
       timeStamp: readsStream(b.f64),
+      // It answers false for what is no event.
+      isTrusted: { ...readsStream(b.bool), this: b.any },
       target: targetOfEvent,
       currentTarget: targetOfEvent,
       srcElement: targetOfEvent,
@@ -783,6 +813,7 @@ export default b.declarations(
     proto: {
       next: readsChunk,
       return: { ...readsChunk, args: { value: b.any.optional }, uses: { ...keepsStream, value: retainedByNativeCode } },
+      "@@toStringTag": b.property(b.enumeration(["ReadableStream AsyncIterator"])),
     },
   }),
   // JSReadableStreamDefaultReader.cpp. For a receiver that is no reader `closed`, `cancel` and `read` answer a new rejected promise.
@@ -813,6 +844,8 @@ export default b.declarations(
   }),
   streamClass("WritableStream", ["underlyingSink", "strategy"], {
     locked: readsStream(b.bool),
+    "@@@nodejs.stream.writable": readsStream(b.bool),
+    "@@@nodejs.stream.errored": readsStream(b.bool),
     abort: cancelsStream,
     close: closesStream,
     getWriter: { ...onStream, returns: b.instance("WritableStreamDefaultWriter").fresh, uses: keepsStream },
@@ -961,15 +994,24 @@ export default b.declarations(
     userAgent: describesMachine(b.string),
     platform: describesMachine(b.string),
     hardwareConcurrency: describesMachine(b.f64),
+    locks: {
+      ...describesMachine(b.any),
+      capability: "js",
+      throws: true,
+      uses: { this: [b.returnedFrom(lockManagerCell)] },
+    },
     "@@toStringTag": b.property(b.string),
+  }),
+  b.extend("navigator.locks", {
+    loads: [{ module: "internal/locks", exports: [b.exportRead("locks", b.keptIn(lockManagerCell))] }],
   }),
   b.inherits("navigator", "Object.prototype"),
 
-  // Called without `new` they throw. A File is a Blob that has a name.
+  // Called without `new` they throw.
   Object.entries({
     ByteLengthQueuingStrategy: "ByteLengthQueuingStrategy",
     CountQueuingStrategy: "CountQueuingStrategy",
-    File: "Blob",
+    File: "File",
     MessageEvent: "MessageEvent",
   }).flatMap(([name, made]) => [
     ...b.construction(name, constructing(b.instance(made), b.hostCall)),
@@ -984,7 +1026,6 @@ export default b.declarations(
     throws: true,
     uses: {
       this: [
-        // Native code lays line, column, sourceURL and stack on it, which no `new DOMException()` has: it is not called fresh.
         b.createdIn(b.instance("DOMException"), b.nativeCell(reasonsOfSignalsCell)),
         b.returnedFrom(reasonsOfSignalsCell),
       ],
@@ -1060,7 +1101,6 @@ export default b.declarations(
     }),
   ),
 
-  b.same("File.prototype", "Blob.prototype"),
   // src/jsc/modules/NodeBufferModule.h.
   b.same("node:buffer.File", "File"),
   ["INSPECT_MAX_BYTES", "kMaxLength", "kStringMaxLength"].flatMap(name =>
@@ -1070,6 +1110,7 @@ export default b.declarations(
   b.inherits("node:buffer.constants", "Object.prototype"),
   Object.entries({
     isAscii: b.bool,
+    isLatin1: b.bool,
     isUtf8: b.bool,
     resolveObjectURL: b.union(b.instance("Blob"), b.undefined),
     transcode: b.instance("Buffer"),

@@ -2,12 +2,12 @@
 
 use bun_core::AllocError;
 use bun_core::fmt::{FormatDouble, hex_digit_value, parse_f64};
-use bun_core::strings::index_of_any;
+use bun_core::strings::{contains_char, index_of_any, is_all_ascii};
 use bun_core::text_for_json_parse::is_taken_by_json_parse;
 
 use crate::Secret;
 
-/// A valid value in Latin-1, without whitespace around it.
+/// A valid value in UTF-8, without whitespace around it.
 #[derive(Clone, Copy)]
 pub struct Json<'j>(&'j [u8]);
 
@@ -50,20 +50,22 @@ fn take_value<'j>(text: &mut &'j [u8]) -> Option<Json<'j>> {
 }
 
 fn unescape(escaped: &[u8]) -> impl Iterator<Item = u16> {
-    let mut bytes = escaped.iter().copied();
+    let mut units = (escaped.utf8_chunks()).flat_map(|it| it.valid().encode_utf16());
     core::iter::from_fn(move || {
-        Some(match bytes.next()? {
-            b'\\' => match bytes.next()? {
-                b'b' => 0x08,
-                b't' => 0x09,
-                b'n' => 0x0a,
-                b'f' => 0x0c,
-                b'r' => 0x0d,
-                b'u' => (bytes.by_ref().take(4)).try_fold(0, |unit, digit| {
-                    Some(unit << 4 | u16::from(hex_digit_value(digit)?))
-                })?,
-                byte => byte.into(),
-            },
+        let unit = units.next()?;
+        if unit != u16::from(b'\\') {
+            return Some(unit);
+        }
+        let mut ascii = units.by_ref().map(|unit| unit as u8);
+        Some(match ascii.next()? {
+            b'b' => 0x08,
+            b't' => 0x09,
+            b'n' => 0x0a,
+            b'f' => 0x0c,
+            b'r' => 0x0d,
+            b'u' => ascii.take(4).try_fold(0, |unit, digit| {
+                Some(unit << 4 | u16::from(hex_digit_value(digit)?))
+            })?,
             byte => byte.into(),
         })
     })
@@ -74,15 +76,15 @@ impl JsonString {
         unescape(&self.0)
     }
 
-    /// `None` if it has an escape.
-    pub fn latin1(&self) -> Option<&[u8]> {
-        (!bun_core::strings::contains_char(&self.0, b'\\')).then_some(&self.0)
+    /// `None` if it has an escape, or is not ASCII.
+    pub fn ascii(&self) -> Option<&[u8]> {
+        (is_all_ascii(&self.0) && !contains_char(&self.0, b'\\')).then_some(&self.0)
     }
 }
 
 impl<'j> Json<'j> {
-    pub fn new(latin1: &'j [u8]) -> Result<Option<Self>, AllocError> {
-        Ok(is_taken_by_json_parse(latin1)?.then(|| Self(latin1.trim_ascii())))
+    pub fn new(valid_utf8: &'j [u8]) -> Result<Option<Self>, AllocError> {
+        Ok(is_taken_by_json_parse(valid_utf8)?.then(|| Self(valid_utf8.trim_ascii())))
     }
 
     pub fn is_null(self) -> bool {
@@ -98,7 +100,12 @@ impl<'j> Json<'j> {
     }
 
     pub fn is_string(self, ascii: &str) -> bool {
-        matches!(self.0, [b'"', it @ .., b'"'] if unescape(it).eq(ascii.bytes().map(u16::from)))
+        let [b'"', it @ .., b'"'] = self.0 else {
+            return false;
+        };
+        // `unescape` reads all of it before it yields anything.
+        (ascii.len()..=ascii.len() * br"\u0000".len()).contains(&it.len())
+            && unescape(it).eq(ascii.bytes().map(u16::from))
     }
 
     fn children(self, bracket: u8) -> impl Iterator<Item = Self> {

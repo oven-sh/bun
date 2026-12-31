@@ -1,12 +1,12 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 27ba3e10b153bf5e63b90a610587e9ac7540813b2a96f0491ae2edebbe522302.
+// Written against that file with the SHA-256 a610ad75c1b223b54da5dfcb8b8faae57b33630bf33d9a7c4f09f0723214aca7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_agent.js
 const EventEmitter = require("node:events");
 const http = require("internal/http");
-const { parseProxyConfigFromEnv, checkShouldUseProxy } = http;
+const { parseProxyConfigFromEnv, checkShouldUseProxy, redactInvalidProxyUrl } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kProxyConfig: typeof http.kProxyConfig = http.kProxyConfig;
 const kWaitForProxyTunnel: typeof http.kWaitForProxyTunnel = http.kWaitForProxyTunnel;
@@ -21,6 +21,7 @@ const handleHasPendingRead: (handle: unknown) => boolean = $bindgen("socket_body
 
 const kOnKeylog = Symbol("onkeylog");
 const kRequestOptions = Symbol("requestOptions");
+const { asyncWrap } = require("internal/shared");
 const kRequestAsyncResource = Symbol("requestAsyncResource");
 // The frame of the Bun.ModuleGraph an Agent was made in, if any. Its sockets are opened in that
 // graph's context (or the host's), not in that of whichever request needed one: a disposed graph's
@@ -199,6 +200,8 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
       const reqAsyncRes = req[kRequestAsyncResource];
       if (reqAsyncRes) {
         // Run request within the original async context.
+        const { hooks } = asyncWrap;
+        if (hooks !== undefined) reqAsyncRes.runInAsyncScope(hooks.resetSocket, undefined, socket);
         reqAsyncRes.runInAsyncScope(setRequestSocket, undefined, this, req, socket);
         req[kRequestAsyncResource] = null;
       } else {
@@ -235,6 +238,7 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
     }
 
     this.freeSockets[name] = freeSockets;
+    asyncWrap.hooks?.releaseSocket(socket);
     socket._httpMessage = null;
     this.removeSocket(socket, options);
 
@@ -256,10 +260,9 @@ function maybeEnableKeylog(this: $Node.Agent, eventName: $Node.EventName) {
     this[kOnKeylog] = function onkeylog(this: $Node.HttpClientSocket, keylog: Buffer) {
       agent.emit("keylog", keylog, this);
     };
-    // Existing sockets will start listening on keylog now. agent.sockets
-    // maps names to socket arrays, so flatten before attaching (upstream
-    // iterates the outer object and calls .on() on the arrays).
-    for (const socket of Object.values(this.sockets).flat() as $Node.HttpClientSocket[]) {
+    // Existing sockets will start listening on keylog now. Both maps hold arrays of sockets keyed by name.
+    const sockets = [...Object.values(this.freeSockets), ...Object.values(this.sockets)];
+    for (const socket of sockets.flat() as $Node.HttpClientSocket[]) {
       socket.on("keylog", this[kOnKeylog]);
     }
   }
@@ -391,6 +394,15 @@ Agent.prototype.addRequest = function addRequest(
 
   // Reusing a socket from the pool.
   if (socket) {
+    const { highWaterMark } = options;
+    if (highWaterMark != null && socket.writableHighWaterMark !== highWaterMark) {
+      $debug("sync reused socket HWM (request=%d)", highWaterMark);
+      socket._writableState.highWaterMark = highWaterMark as number;
+    }
+  }
+
+  if (socket) {
+    asyncWrap.hooks?.resetSocket(socket);
     this.reuseSocket(socket, req);
     setRequestSocket(this, req, socket);
     this.sockets[name].push(socket);
@@ -741,11 +753,15 @@ function setRequestSocket(agent: $Node.Agent, req: $Node.ClientRequest, socket: 
   socket.setTimeout(req.timeout);
 }
 
-// Like Node.js: NODE_USE_ENV_PROXY opts the global agents into proxying via
-// the HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
+// Like Node.js: --use-env-proxy or NODE_USE_ENV_PROXY opts the global agents into
+// proxying via the HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
 function shouldUseEnvProxy() {
+  const flags = require("internal/options").getOptionNames();
+  const on = flags.lastIndexOf("--use-env-proxy");
+  const off = flags.lastIndexOf("--no-use-env-proxy");
+  if (off > on) return false;
   const value = process.env.NODE_USE_ENV_PROXY;
-  if (Boolean(value) === false || value === "0") {
+  if (on === -1 && (Boolean(value) === false || value === "0")) {
     return false;
   }
   // Like Node.js's startup EnvHttpProxyAgent setup: configured proxy URLs are
@@ -753,10 +769,10 @@ function shouldUseEnvProxy() {
   const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY;
   const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY;
   if (httpProxy && URL.canParse(httpProxy) === false) {
-    throw $ERR_INVALID_URL(httpProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpProxy));
   }
   if (httpsProxy && URL.canParse(httpsProxy) === false) {
-    throw $ERR_INVALID_URL(httpsProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpsProxy));
   }
   return true;
 }

@@ -10,7 +10,7 @@
 use bun_jsc::{JSGlobalObject, JSValue, Strong};
 
 unsafe extern "C" {
-    /// Allocates the cell with the 15 callback fields populated barrier-free
+    /// Allocates the cell with the 16 callback fields populated barrier-free
     /// (the cell is not yet GC-visible); the promise field starts `undefined`.
     safe fn Bun__SocketHandlers__create(
         global: &JSGlobalObject,
@@ -23,7 +23,7 @@ unsafe extern "C" {
         field: Field,
         value: JSValue,
     );
-    /// Overwrites all 15 callback fields on a live cell with one trailing
+    /// Overwrites all 16 callback fields on a live cell with one trailing
     /// write barrier.
     safe fn Bun__SocketHandlers__setCallbacks(
         global: &JSGlobalObject,
@@ -54,6 +54,7 @@ enum Field {
     AlpnCallback,
     PskCallback,
     WriteComplete,
+    TlsCallback,
     /// Not a callback: the pending `Bun.connect` promise, cleared once settled.
     Promise,
 }
@@ -131,6 +132,7 @@ impl JSSocketHandlers {
         on_alpn_callback => AlpnCallback,
         on_psk_callback => PskCallback,
         on_write_complete => WriteComplete,
+        on_tls_callback => TlsCallback,
     }
 
     /// Replaces every callback on a live cell. `JSValue::ZERO` entries clear

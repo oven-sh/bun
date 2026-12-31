@@ -68,6 +68,7 @@ fn unpack_group(group: &Group, bytes: &[u8; BYTES_OF_FULL_GROUP]) -> [u32; WORDS
 }
 
 #[cold]
+#[optimize(speed)]
 fn padded(last_bytes: &[u8]) -> [u8; BYTES_OF_FULL_GROUP] {
     let mut padded = [0; BYTES_OF_FULL_GROUP];
     let count = last_bytes.len().min(BYTES_OF_FULL_GROUP);
@@ -106,6 +107,7 @@ fn pack_group(words: &[u32; WORDS_PER_CONTROL], bytes: &mut [u8], at: usize) -> 
     (control, at + usize::from(group.bytes))
 }
 
+#[optimize(speed)]
 pub(super) fn pack_words(before: &[u32], words: &[u32], scratch: &mut Vec<u8>) -> Vec<u32> {
     let control_bytes = words.len().div_ceil(WORDS_PER_CONTROL);
     let most = control_bytes * (1 + BYTES_OF_FULL_GROUP) + 8;
@@ -135,6 +137,7 @@ pub(super) fn unpacked_count(packed: &[u32]) -> usize {
     packed[0] as usize
 }
 
+#[optimize(speed)]
 pub(super) fn unpack_words<'a>(packed: &[u32], to: &'a mut [MaybeUninit<u32>]) -> &'a [u32] {
     debug_assert_eq!(to.len(), unpacked_count(packed));
     const { assert!(cfg!(target_endian = "little")) };

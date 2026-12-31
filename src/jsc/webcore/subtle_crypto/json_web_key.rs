@@ -1,8 +1,8 @@
 //! <https://w3c.github.io/webcrypto/#JsonWebKey-dictionary>
 
 use bun_alloc::{AllocError, BabyVec};
-use bun_core::{WTFString, WTFStringImplExt as _};
-use bun_webcrypto::ErrorKind::{Data, Operation};
+use bun_core::{WTFString, WTFStringImplExt as _, strings};
+use bun_webcrypto::ErrorKind::Operation;
 use bun_webcrypto::{
     self as webcrypto, ExportedJwk, ImportedJwk, Json, JwkString, KeyOps, Secret, ToStringError,
     Usages, encode_base64url, max_output_len,
@@ -12,9 +12,10 @@ use super::convert::{
     Convert, Dictionary, Member, TOO_LARGE, ascii, missing_member, name_of, object, type_error,
     usage_named, usage_names, usages_to_js,
 };
-use super::settle::Fallible;
+use super::settle::{Fallible, define_cause, take};
 use crate::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use crate::webcore::webidl::{for_each_in_sequence, not_a_sequence, sort_by_name, try_push};
+use crate::{DOMExceptionCode, ErrorCode};
 
 /// What a JWK is converted from.
 pub(super) trait Input<'a>: Copy {
@@ -57,7 +58,7 @@ impl<'a> Input<'a> for JsLocal<'a> {
     }
 
     fn string(self, cx: &mut JsScope<'a>) -> Result<'a, JwkString> {
-        WTFString::convert(cx, self).map(JwkString::FromScript)
+        Ok(JwkString::FromScript(self.to_wtf_string(cx)?))
     }
 
     fn is_truthy(self) -> bool {
@@ -199,13 +200,26 @@ pub(super) fn convert<'a, I: Input<'a>>(cx: &mut JsScope<'a>, value: I) -> Resul
 }
 
 /// It makes no JavaScript value: an object inherits getters, and a string is freed as it is.
-pub(super) fn parse<'a>(cx: &mut JsScope<'a>, json: &[u8]) -> Fallible<'a, ImportedJwk> {
-    let Some(value) = Json::new(json).map_err(Error::from)? else {
-        return Err(Data
-            .with("WrappedKey cannot be converted to a JSON object")
-            .into());
+/// No error quotes the text, which can be a key that is not extractable.
+pub(super) fn parse<'a>(cx: &mut JsScope<'a>, json: &[u8]) -> Result<'a, ImportedJwk> {
+    let json = strings::without_utf8_bom(json);
+    let jwk = if !strings::is_valid_utf8(json) {
+        let message = format_args!("The encoded data was not valid for encoding utf-8");
+        Err((cx.heap).error_with_code(ErrorCode::ERR_ENCODING_INVALID_ENCODED_DATA, message))
+    } else if let Some(value) = Json::new(json)? {
+        convert(cx, value)
+    } else {
+        Err((cx.heap).syntax_error(format_args!("The unwrapped key is not valid JSON")))
     };
-    Ok(convert(cx, value)?)
+    let cause = match jwk {
+        Ok(jwk) if jwk.kty.is_some() => return Ok(jwk),
+        Ok(_) => None,
+        Err(error) => Some(take(cx, error)?),
+    };
+    let message = format_args!("Invalid wrapped JWK key");
+    let exception = (cx.heap).create_dom_exception(DOMExceptionCode::DataError, message);
+    define_cause(&cx.heap, exception, cause);
+    Err(Error::from_value(exception))
 }
 
 /// Nothing in it has to be escaped in JSON.
@@ -220,8 +234,10 @@ const EXPORTED_MEMBERS: usize = 18;
 
 fn members(jwk: &ExportedJwk) -> webcrypto::Result<[(Member, Option<Output>); EXPORTED_MEMBERS]> {
     let text = |text: Option<_>| text.map(Output::Text);
+    // A number that is zero has no bytes, and is left out.
     let bytes = |bytes: &Option<Secret>| {
-        encode_base64url(bytes.as_deref().unwrap_or_default()).map(|it| it.map(Output::Base64))
+        let bytes = bytes.as_deref().filter(|it| !it.is_empty());
+        (bytes.map(|it| encode_base64url(it).map(Output::Base64))).transpose()
     };
     Ok([
         (Member::Alg, text(jwk.alg)),
@@ -255,7 +271,9 @@ pub(super) fn to_js<'a>(heap: &JsHeap<'a>, jwk: &ExportedJwk) -> Fallible<'a, Js
         *value = match output {
             None => continue,
             Some(Output::Text(it)) => ascii(heap, it),
-            Some(Output::Base64(it)) => heap.try_create_latin1_string(it)?.as_value(),
+            Some(Output::Base64(it)) => (heap.try_create_latin1_string(it))
+                .map_err(|_| webcrypto::Error::from(Operation))?
+                .as_value(),
             Some(Output::Boolean(it)) => JsLocal::boolean(*it),
             Some(Output::Usages(it)) => usages_to_js(heap, *it)?.as_value(),
         };

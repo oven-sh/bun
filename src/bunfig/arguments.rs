@@ -77,6 +77,9 @@ fn load_bunfig(
     // Set this even if the read fails. Otherwise the later stages of `bun run` that check the flag
     // would try to load the file again and print the warning twice.
     ctx.debug.loaded_bunfig = true;
+    if auto_loaded && !env_var::is_trusted() {
+        return Ok(());
+    }
     let source =
         match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
             Ok(s) => s,
@@ -272,6 +275,13 @@ pub fn load_config_for_tool(
     let config_path = if first == b'/' {
         Path::from(config_path_)
     } else {
+        if !auto_loaded && !env_var::is_trusted() && StandaloneModuleGraph::get_ref().is_some() {
+            Output::err_generic(
+                "the path of --config must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+                (),
+            );
+            Global::exit(1);
+        }
         let cwd: &[u8] = match &mut ctx.args.absolute_working_dir {
             Some(cwd) => cwd,
             unset @ None => {

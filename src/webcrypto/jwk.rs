@@ -1,11 +1,11 @@
 //! RFC 7517.
 
 use bun_core::strings::CodeUnits;
-use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
+use bun_core::{WTFString, WTFStringImplExt as _};
 
-use crate::ErrorKind::Data;
+use crate::ErrorKind::{Data, Operation};
 use crate::error::invalid_key_data;
-use crate::{Algorithm, Attributes, Hash, JsonString, KeyType, Result, Secret, Usages};
+use crate::{Algorithm, Attributes, Family, Hash, JsonString, Result, Secret, Usages};
 
 #[derive(Clone, Copy)]
 pub struct KeyOps {
@@ -40,18 +40,6 @@ pub struct Jwk<Text, Bytes> {
 pub enum JwkString {
     FromScript(WTFString),
     Unwrapped(JsonString),
-}
-
-impl JwkString {
-    pub(crate) fn equals(&self, other: EncodedSlice<'_>) -> bool {
-        match self {
-            Self::FromScript(it) => it.to_encoded_slice().cmp_code_units(other).is_eq(),
-            Self::Unwrapped(it) => match other.code_units() {
-                CodeUnits::U8(latin1) => it.code_units().eq(latin1.iter().copied().map(u16::from)),
-                CodeUnits::U16(utf16) => it.code_units().eq(utf16.iter().copied()),
-            },
-        }
-    }
 }
 
 /// Its bytes are not decoded yet.
@@ -110,7 +98,10 @@ pub(crate) trait Member {
 
 impl Member for Option<JwkString> {
     fn is(&self, ascii: &str) -> bool {
-        (self.as_ref()).is_some_and(|it| it.equals(EncodedSlice::latin1(ascii.as_bytes())))
+        (self.as_ref()).is_some_and(|it| match it {
+            JwkString::FromScript(it) => it.to_encoded_slice().eq_ascii(ascii.as_bytes()),
+            JwkString::Unwrapped(it) => it.code_units().eq(ascii.bytes().map(u16::from)),
+        })
     }
 
     fn is_absent_or(&self, ascii: &str) -> bool {
@@ -150,8 +141,8 @@ fn with_bytes(
             CodeUnits::U8(latin1) => f(latin1),
             CodeUnits::U16(utf16) => f(&narrowed(utf16.len(), &mut utf16.iter().copied())?),
         },
-        JwkString::Unwrapped(it) => match it.latin1() {
-            Some(latin1) => f(latin1),
+        JwkString::Unwrapped(it) => match it.ascii() {
+            Some(ascii) => f(ascii),
             None => f(&narrowed(it.code_units().count(), &mut it.code_units())?),
         },
     }
@@ -191,20 +182,11 @@ fn decode_base64url(padded: &[u8]) -> Option<Secret> {
     (all < 64).then(|| bytes.truncated(text.len() * 3 / 4))
 }
 
-/// If not, the member is left out.
-pub(crate) fn is_encodable(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && (bytes.len() * 4).div_ceil(3) <= crate::max_output_len()
-}
-
-/// `None` for a member that is left out.
-pub fn encode_base64url(bytes: &[u8]) -> Result<Option<Secret>> {
-    if !is_encodable(bytes) {
-        return Ok(None);
-    }
-    let text = Secret::try_zeroed(bun_base64::url_safe_encode_len(bytes));
-    let mut text = text.ok_or(crate::ErrorKind::Operation)?;
+pub fn encode_base64url(bytes: &[u8]) -> Result<Secret> {
+    Operation.unless((bytes.len() * 4).div_ceil(3) <= crate::max_output_len(), "")?;
+    let mut text = Secret::try_zeroed(bun_base64::url_safe_encode_len(bytes)).ok_or(Operation)?;
     let len = bun_base64::encode_url_safe(&mut text, bytes);
-    Ok(Some(text.truncated(len)))
+    Ok(text.truncated(len))
 }
 
 /// The `alg` of an HMAC or RSA key.
@@ -235,24 +217,6 @@ pub(crate) fn alg_with_hash(algorithm: Algorithm, hash: Hash) -> Option<&'static
 pub(crate) const ALG_MISMATCH: &str = "JWK \"alg\" does not match the requested algorithm";
 
 impl ImportedJwk {
-    /// Of an RSA, EC or OKP key.
-    pub(crate) fn key_type(&self) -> KeyType {
-        if self.d.is_some() {
-            KeyType::Private
-        } else {
-            KeyType::Public
-        }
-    }
-
-    pub(crate) fn check_use(&self, attributes: Attributes) -> Result<()> {
-        let signs = attributes.algorithm.usages().contains(Usages::SIGN);
-        let is_right = self.r#use.is_absent_or(if signs { "sig" } else { "enc" });
-        Data.unless(
-            is_right || attributes.usages.is_empty(),
-            "Invalid JWK \"use\" Parameter",
-        )
-    }
-
     pub(crate) fn check_alg(&self, expected: Option<&str>) -> Result<()> {
         Data.unless(
             self.alg.is_none() || expected.is_some_and(|it| self.alg.is(it)),
@@ -261,17 +225,29 @@ impl ImportedJwk {
     }
 
     /// `kty`, that the members which that requires are there, `use`, `key_ops` and `ext`.
-    pub(crate) fn check(
-        &self,
-        kty: &str,
-        required: &[&Option<JwkString>],
-        attributes: Attributes,
-    ) -> Result<()> {
+    pub(crate) fn check(&self, attributes: Attributes) -> Result<()> {
+        let has = |members: &[&Option<JwkString>]| members.iter().all(|it| it.is_some());
+        let (kty, is_complete) = match attributes.algorithm.family() {
+            Family::Rsa => (
+                "RSA",
+                has(&[&self.n, &self.e])
+                    && (self.d.is_none() || has(&[&self.p, &self.q, &self.dp, &self.dq, &self.qi])),
+            ),
+            Family::Ec => ("EC", has(&[&self.crv, &self.x, &self.y])),
+            Family::Okp(_) => ("OKP", has(&[&self.crv, &self.x])),
+            Family::Akp(_) => ("AKP", has(&[&self.alg, &self.r#pub])),
+            Family::Aes | Family::ChaCha | Family::Hmac | Family::Kdf => ("oct", self.k.is_some()),
+        };
         Data.unless(self.kty.is_absent_or(kty), "Invalid JWK \"kty\" Parameter")?;
-        if self.kty.is_none() || required.iter().any(|it| it.is_none()) {
+        if self.kty.is_none() || !is_complete {
             return Err(invalid_key_data());
         }
-        self.check_use(attributes)?;
+        let signs = attributes.algorithm.usages().contains(Usages::SIGN);
+        Data.unless(
+            self.r#use.is_absent_or(if signs { "sig" } else { "enc" })
+                || attributes.usages.is_empty(),
+            "Invalid JWK \"use\" Parameter",
+        )?;
         if let Some(ops) = self.key_ops {
             Data.unless(!ops.has_duplicates, "Duplicate key operation")?;
             Data.unless(

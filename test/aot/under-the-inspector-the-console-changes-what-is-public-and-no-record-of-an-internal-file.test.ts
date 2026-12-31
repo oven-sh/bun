@@ -84,7 +84,8 @@ async function talk(
     const { objectId } = (await send("Heap.getRemoteObject", { heapObjectId })).result;
     const call = async (functionDeclaration: string) =>
       shown(await send("Runtime.callFunctionOn", { objectId, functionDeclaration }));
-    if ((await call("function () { return Object.keys(this).join(); }")) !== "glob,globSync,Glob") continue;
+    if ((await call("function () { return Object.keys(this).join(); }")) !== "glob,globSync,Glob,createMatcher")
+      continue;
     said.push("the record: frozen " + (await call("function () { return Object.isFrozen(this); }")));
     said.push(
       "a strict store: " +

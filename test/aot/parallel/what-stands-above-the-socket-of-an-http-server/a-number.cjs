@@ -33,7 +33,7 @@ if (corner === "an-accessor-that-answers-otherwise") {
 if (corner === "a-number") net.Socket = 5;
 if (corner === "an-arrow") net.Socket = () => {};
 if (corner === "null") net.Socket = null;
-process.on("uncaughtException", error => { say("uncaught", error && error.name, String(error && error.message).slice(0, 70)); process.exit(0); });
+process.on("uncaughtException", error => { say("uncaught", error && error.name, String(error && error.message).split(" (evaluating")[0]); process.exit(0); });
 const server = http.createServer((request, response) => {
   const socket = request.socket;
   say("the socket:", chainOf(socket));

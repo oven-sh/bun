@@ -28,6 +28,7 @@ pub mod react_compiler_host;
 pub(crate) mod repl_transforms;
 pub mod scan;
 mod trivia;
+pub mod ts_strip;
 pub mod typescript;
 pub mod visit;
 

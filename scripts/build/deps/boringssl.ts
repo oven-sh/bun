@@ -45,6 +45,8 @@ export const boringssl: Dependency = {
     "patches/boringssl/psk-cipher-aliases.patch",
     "patches/boringssl/pem-byte-order-mark.patch",
     "patches/boringssl/prefer-issuer-in-date.patch",
+    "patches/boringssl/dtls-hello-verify.patch",
+    "patches/boringssl/clear-empty-error-queue.patch",
   ],
 
   build: cfg => {

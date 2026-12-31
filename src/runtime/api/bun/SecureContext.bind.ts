@@ -15,7 +15,10 @@ export const SecureContext = b.class({
     /** Node's is an opaque V8 External of the `SSL_CTX`, for addons that link OpenSSL. Here it is `undefined`. */
     _external: { getter: b.any.returning("undefined"), capability: "heap" },
     addCACert: { args: { cert: b.any }, capability: "js", throws: true },
+    enableTicketKeyCallback: { capability: "heap", throws: true },
     getTicketKeys: { returns: b.bufferSource, capability: "heap", throws: true },
+    setCertificateCompression: { args: { packed: b.u32 }, returns: b.bool, capability: "heap", throws: true },
+    setOptions: { args: { options: b.f64 }, capability: "heap", throws: true, invalidThis: "illegalInvocation" },
     setSessionIdContext: { args: { name: b.string.utf8 }, capability: "js", throws: true },
     /** `node:tls` has checked the type and the length, with Node's messages. */
     setTicketKeys: { args: { keys: b.bytes({ from: ["buffer"] }) }, capability: "heap", throws: true },

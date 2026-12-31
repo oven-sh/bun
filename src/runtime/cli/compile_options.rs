@@ -20,8 +20,8 @@ use super::run_compiled::PROGRAM_FILE_FLAG;
 use super::startup_options::read_exec_argv;
 use super::{run_compiled, script_or_command};
 use crate::cli::arguments::{
-    AUTO_PARAMS, BASE_PARAMS_, BUILD_ONLY_PARAMS, COMPILE_HELP_PARAMS, COMPILE_ONLY_PARAMS,
-    ParamType,
+    AUTO_PARAMS, BASE_PARAMS_, BUILD_ONLY_PARAMS, COMPILE_ONLY_PARAMS, ParamType,
+    compile_help_params,
 };
 use crate::cli::command::{Context, Tag};
 
@@ -1435,7 +1435,9 @@ pub(crate) fn reject_unknown_flags(cmd: Tag, unknown: &[clap::UnknownLongFlag<'s
     let group = match cmd {
         Tag::AutoCommand => &AUTO_FLAGS,
         Tag::RunCommand | Tag::TestCommand => &RUN_FLAGS,
-        Tag::BuildCommand | Tag::CompileCommand => &BUILD_FLAGS,
+        Tag::BuildCommand | Tag::CompileCommand => {
+            bun_removable_features::removable_body_behind_value!(Tools, { &BUILD_FLAGS })
+        }
         _ => return,
     };
     let program_file_flag = PROGRAM_FILE_FLAG.strip_prefix(b"--");
@@ -1468,7 +1470,7 @@ pub(crate) fn reject_unknown_compile_flags(cmd: Tag, unknown: &[clap::UnknownLon
         Tag::CompileCommand => ("compile", 0),
         _ => ("build", COMPILE_ONLY_PARAMS.len()),
     };
-    let listed: Vec<&'static str> = (COMPILE_HELP_PARAMS.iter().skip(skipped))
+    let listed: Vec<&'static str> = (compile_help_params().skip(skipped))
         .chain(BASE_PARAMS_)
         .filter(|param| !param.id.msg.is_empty())
         .filter_map(|param| strings::str_utf8(param.names.long?))

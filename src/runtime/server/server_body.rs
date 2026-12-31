@@ -235,7 +235,7 @@ impl AnyRoute {
         let mut route_path = Path::from(b"/");
         let relative_path = Path::relative(cwd, &abs_path);
         route_path.push_inside(&strings::replace_char(&relative_path, b'\\', b'/'));
-        let is_index_route = path.path().slice() == index_path;
+        let is_index_route = path.path().as_written() == index_path;
 
         let Some(headers_js) = argument.get(init_ctx.global, b"headers")? else {
             return Ok(None);
@@ -637,9 +637,14 @@ impl ServePlugins {
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
-            jsc::host_fn::from_js_host_call(global, || {
+            let result = jsc::host_fn::from_js_host_call(global, || {
                 plugin.load_and_resolve_plugins_for_serve(plugin_js_array, bunfig_folder_bunstr)
-            })?
+            })?;
+            // `handle_on_reject` reports it. Leaving the scope can report unhandled rejections.
+            if let Some(promise) = result.as_any_promise() {
+                promise.set_handled(global.vm());
+            }
+            result
         };
         if let ServePluginsState::Pending { plugin: slot, .. } = &mut *self.state.borrow_mut() {
             *slot = Some(plugin);
@@ -1260,7 +1265,8 @@ impl<const SSL: bool> NewServer<SSL> {
         // fetch() can respond. |Connection| isn't checked: it's hop-by-hop, so a proxy may have
         // rewritten it.
         if !header_has_token(&upgrade_header, b"websocket")
-            || !is_valid_sec_websocket_key(&sec_websocket_key)
+            || !(is_valid_sec_websocket_key(&sec_websocket_key)
+                || (bun_jsc::debugger::is_debugger_thread() && !sec_websocket_key.is_empty()))
         {
             return Ok(false);
         }
@@ -2293,6 +2299,7 @@ impl<const SSL: bool> NewServer<SSL> {
         };
         let handlers =
             crate::socket::Handlers::from_js(global, table, crate::socket::SocketMode::Server)?;
+        handlers.owner.set(crate::socket::HandlersOwner::NodeNet);
         // Once per native server: `bun --hot` gets here again, and the filter reads the config at call time.
         if self.node_socket_config.get().is_none() {
             let filter = |this: &Self, socket: *mut uws_sys::us_socket_t, event| {

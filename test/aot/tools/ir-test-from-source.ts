@@ -119,8 +119,15 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
 
   function stripped(record: IRRecord) {
     const isWhole = record.kind !== "function" || isOwn(record) || reached.has(record.id!) || !hasBody(record);
-    // The verifier wants a body where the role says that there is one: the first block, which takes what the function takes, and no way on.
-    const lines = isWhole ? record.lines : [...record.lines.slice(0, 2), "    Unreachable", "}"];
+    // The verifier wants a body where the role says that there is one: the first block, which takes what the function takes, the start of a generator, and no way on.
+    const lines = isWhole
+      ? record.lines
+      : [
+          ...record.lines.slice(0, 2),
+          ...record.lines.filter(line => line.startsWith("    InitialYield ")),
+          "    Unreachable",
+          "}",
+        ];
     return lines.map((line, index) => {
       if (record.kind === "module")
         return withoutField(line, "positions")

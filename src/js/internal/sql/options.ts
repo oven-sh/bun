@@ -859,7 +859,7 @@ function parseOptions(
   // Explicit tls/ssl options request an encrypted connection: if the server
   // declines TLS, the connection is aborted instead of continuing in plaintext.
   // Certificate verification is only enabled when explicitly requested
-  // (ca, caFile, checkServerIdentity, rejectUnauthorized, or a verify-* sslmode).
+  // (ca, caFile, crl, checkServerIdentity, rejectUnauthorized, or a verify-* sslmode).
   if (tls && sslMode <= SSLMode.prefer) {
     sslMode = SSLMode.require;
   }
@@ -876,7 +876,7 @@ function parseOptions(
   if (sslMode !== SSLMode.disable && sslMode < SSLMode.verify_ca) {
     if (
       rejectUnauthorized === true ||
-      (rejectUnauthorized !== false && (tlsObject.ca || tlsObject.caFile || checkServerIdentity))
+      (rejectUnauthorized !== false && (tlsObject.ca || tlsObject.caFile || tlsObject.crl || checkServerIdentity))
     ) {
       sslMode = SSLMode.verify_full;
     }

@@ -1,28 +1,18 @@
 use std::sync::Arc;
 
-use bun_boringssl::c::{ERR_clear_error, constant_time_eq};
+use bun_boringssl::c::constant_time_eq;
 use bun_boringssl::curve25519;
-use bun_boringssl::digest::hmac;
+use bun_boringssl::digest::{digest, hmac};
 use bun_boringssl::pkey::RsaPadding;
 
-use crate::ErrorKind::Operation;
-use crate::error::OrFail as _;
+use crate::error::{check_max_len, or_fail_with_cause};
 use crate::key::Material;
-use crate::{Cause, Error, Hash, Key, KeyType, Result, Secret, Source};
+use crate::{Hash, Key, KeyType, Result, Secret};
 
 /// FIPS 204, 5.2.
-const MAX_CONTEXT_LEN: usize = 255;
+pub(crate) const MAX_CONTEXT_LEN: usize = 255;
 
-pub enum SignParams<S> {
-    Hmac,
-    RsassaPkcs1,
-    RsaPss { salt_length: u32 },
-    Ecdsa { hash: Hash },
-    Ed25519,
-    MlDsa { context: Option<S> },
-}
-
-enum Scheme {
+pub enum SignParams {
     Hmac,
     Rsa(RsaPadding),
     Ecdsa(Hash),
@@ -30,122 +20,111 @@ enum Scheme {
     MlDsa { context: Vec<u8> },
 }
 
-impl Scheme {
-    fn new(params: SignParams<impl Source>, key: &Key, kind: KeyType) -> Result<Self> {
-        let scheme = match params {
-            SignParams::Hmac => return Ok(Self::Hmac),
-            SignParams::RsassaPkcs1 => Self::Rsa(RsaPadding::Pkcs1),
-            SignParams::RsaPss { salt_length } => Self::Rsa(RsaPadding::Pss {
-                salt_len: salt_length,
-            }),
-            SignParams::Ecdsa { hash } => Self::Ecdsa(hash),
-            SignParams::Ed25519 => Self::Ed25519,
-            SignParams::MlDsa { context } => {
-                let context = context.copy()?;
-                if context.len() > MAX_CONTEXT_LEN {
-                    return Err(Error {
-                        cause: Some(Cause::ContextTooLong),
-                        ..Operation.into()
-                    });
-                }
-                Self::MlDsa { context }
+impl SignParams {
+    pub fn check(&self) -> Result<()> {
+        match self {
+            Self::MlDsa { context } => {
+                check_max_len(context, "ContextParams.context", MAX_CONTEXT_LEN)
             }
-        };
-        key.check_kind(kind)?;
-        Ok(scheme)
+            _ => Ok(()),
+        }
+    }
+
+    fn check_with(&self, key: &Key, kind: KeyType) -> Result<()> {
+        if !matches!(self, Self::Hmac) {
+            key.check_kind(kind)?;
+        }
+        self.check()
     }
 }
 
 pub struct Signing {
-    scheme: Scheme,
+    params: SignParams,
     key: Arc<Key>,
     data: Vec<u8>,
 }
 
 impl Signing {
-    pub fn new<S: Source>(key: Arc<Key>, params: SignParams<S>, data: S) -> Result<Self> {
-        Ok(Self {
-            scheme: Scheme::new(params, &key, KeyType::Private)?,
-            key,
-            data: data.copy()?,
-        })
+    pub fn new(key: Arc<Key>, params: SignParams, data: Vec<u8>) -> Result<Self> {
+        params.check_with(&key, KeyType::Private)?;
+        Ok(Self { params, key, data })
     }
 
     pub fn run(&self) -> Result<Secret> {
         let data = &self.data;
-        let signature = match (&self.scheme, &self.key.material) {
-            (Scheme::Hmac, Material::Hmac(hash, key)) => {
-                hmac(hash.md(), key, data).and_then(|it| Secret::try_copy(&it))
+        or_fail_with_cause(|| match (&self.params, &self.key.material) {
+            (SignParams::Hmac, Material::Hmac(hash, key, _)) => {
+                Secret::try_copy(&hmac(hash.md(), key, data)?)
             }
-            (Scheme::Rsa(padding), Material::Rsa(hash, key)) => {
-                key.rsa_sign(*padding, hash.md(), &hash.digest(data)?)
+            (SignParams::Rsa(padding), Material::Rsa(hash, key)) => {
+                key.rsa_sign(*padding, hash.md(), &digest(hash.md(), data)?)
             }
-            (Scheme::Ecdsa(hash), Material::Ec(_, key)) => key.ecdsa_sign(&hash.digest(data)?),
-            (Scheme::Ed25519, Material::Okp(_, key)) => {
-                curve25519::ed25519_sign(key, data).and_then(|it| Secret::try_copy(&it))
+            (SignParams::Ecdsa(hash), Material::Ec(_, key)) => {
+                key.ecdsa_sign(&digest(hash.md(), data)?)
             }
-            (Scheme::MlDsa { context }, Material::Akp(key)) => key.sign_message(context, data),
+            (SignParams::Ed25519, Material::Okp(_, key)) => {
+                Secret::try_copy(&curve25519::ed25519_sign(key, data)?)
+            }
+            (SignParams::MlDsa { context }, Material::Akp(key)) => key.sign_message(context, data),
             _ => None,
-        };
-        signature.or_fail()
+        })
     }
 }
 
 pub struct Verification {
-    scheme: Scheme,
+    params: SignParams,
     key: Arc<Key>,
     signature: Vec<u8>,
     data: Vec<u8>,
 }
 
 impl Verification {
-    pub fn new<S: Source>(
+    pub fn new(
         key: Arc<Key>,
-        params: SignParams<S>,
-        signature: S,
-        data: S,
+        params: SignParams,
+        signature: Vec<u8>,
+        data: Vec<u8>,
     ) -> Result<Self> {
+        params.check_with(&key, KeyType::Public)?;
         Ok(Self {
-            scheme: Scheme::new(params, &key, KeyType::Public)?,
+            params,
             key,
-            signature: signature.copy()?,
-            data: data.copy()?,
+            signature,
+            data,
         })
     }
 
     pub fn run(&self) -> Result<bool> {
         let (signature, data) = (&self.signature, &self.data);
-        let is_valid = match (&self.scheme, &self.key.material) {
-            (Scheme::Hmac, Material::Hmac(hash, key)) => {
+        or_fail_with_cause(|| match (&self.params, &self.key.material) {
+            (SignParams::Hmac, Material::Hmac(hash, key, _)) => {
                 hmac(hash.md(), key, data).map(|it| constant_time_eq(&it, signature))
             }
-            (Scheme::Rsa(padding), Material::Rsa(..)) if padding.is_salt_too_long() => Some(false),
-            (Scheme::Rsa(padding), Material::Rsa(hash, key)) => {
-                key.rsa_verify(*padding, hash.md(), signature, &hash.digest(data)?)
+            (SignParams::Rsa(padding), Material::Rsa(..)) if padding.is_salt_too_long() => {
+                Some(false)
+            }
+            (SignParams::Rsa(padding), Material::Rsa(hash, key)) => {
+                key.rsa_verify(*padding, hash.md(), signature, &digest(hash.md(), data)?)
             }
             // BoringSSL refuses it too, but by then the data has been hashed.
-            (Scheme::Ecdsa(_), Material::Ec(curve, _))
+            (SignParams::Ecdsa(_), Material::Ec(curve, _))
                 if signature.len() != 2 * curve.byte_len() =>
             {
                 Some(false)
             }
-            (Scheme::Ecdsa(hash), Material::Ec(_, key)) => {
-                key.ecdsa_verify(signature, &hash.digest(data)?)
+            (SignParams::Ecdsa(hash), Material::Ec(_, key)) => {
+                key.ecdsa_verify(signature, &digest(hash.md(), data)?)
             }
-            (Scheme::Ed25519, Material::Okp(_, key)) => Some(
+            (SignParams::Ed25519, Material::Okp(_, key)) => Some(
                 curve25519::ed25519_verify(key, signature, data)
                     && !starts_with_point_of_small_order(key)
                     && !starts_with_point_of_small_order(signature),
             ),
-            (Scheme::MlDsa { context }, Material::Akp(key)) => {
+            (SignParams::MlDsa { context }, Material::Akp(key)) => {
                 key.verify_message(context, signature, data)
             }
             _ => None,
-        };
-        if is_valid == Some(false) {
-            ERR_clear_error();
-        }
-        is_valid.or_fail()
+        })
     }
 }
 

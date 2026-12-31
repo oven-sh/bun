@@ -7,7 +7,10 @@ use bun_core::WTFString;
 use bun_webcrypto::{Details, ErrorKind, Hash, Key, KeyType};
 
 use super::NewKey;
-use super::convert::{Member, ascii, object, type_error, usages_to_js};
+use super::convert::{
+    Member, ascii, invalid_this, object, strict_usages, type_error, usages_to_js,
+};
+use super::normalize::Identifier;
 use super::settle::{Failure, Fallible, error_to_js};
 use crate::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use crate::crypto_key::JSKeyObject;
@@ -112,12 +115,11 @@ impl CryptoKey {
         depth: JsLocal<'a>,
         options: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let Some(wrapper) = this.as_wrapper::<Self>() else {
-            return Ok(this);
-        };
         if depth.to_js().to_number(cx.global())? < 0.0 {
             return Ok(this);
         }
+        let wrapper =
+            (this.as_wrapper::<Self>()).ok_or_else(|| invalid_this(&cx.heap, "CryptoKey"))?;
         let (key, heap) = (wrapper.payload_guard(), &cx.heap);
         let members = [
             (Member::Type, key.get_type().to_js_string(heap).as_value()),
@@ -139,7 +141,14 @@ impl CryptoKey {
 
     /// The other members of `algorithm` follow from the key material.
     pub(crate) fn has_same_attributes_as(&self, other: JsLocal<'_>) -> bool {
-        let attributes = |key: &Key| (key.attributes(), key.kind(), key.hash());
+        let attributes = |key: &Key| {
+            (
+                key.attributes(),
+                key.kind(),
+                key.hash(),
+                key.partial_byte_length(),
+            )
+        };
         (other.as_class_ref::<Self>())
             .is_some_and(|other| attributes(&self.0) == attributes(&other.0))
     }
@@ -153,7 +162,11 @@ impl CryptoKey {
         usages: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         let key_object = key_object.downcast().ok_or_else(|| type_error(&cx.heap))?;
-        let new_key = NewKey::convert(cx, [algorithm, extractable, usages])?;
+        let new_key = NewKey {
+            algorithm: Identifier::new(cx, algorithm)?,
+            is_extractable: extractable.to_boolean(),
+            usages: strict_usages(cx, usages)?,
+        };
         match import_key_object(cx, key_object, new_key) {
             Ok(key) => Ok(Self::create(&cx.heap, key)),
             Err(Failure::Js(error)) => Err(error),
@@ -168,7 +181,7 @@ fn import_key_object<'a>(
     new_key: NewKey<'a>,
 ) -> Fallible<'a, Key> {
     let import = new_key.normalize(cx)?;
-    let (attributes, params) = (import.attributes, &import.params);
+    let (attributes, params) = (import.attributes, import.params);
     let key = match key_object.key_type() {
         KeyType::Secret => {
             (key_object.export()).map(|it| Key::from_secret(attributes, params, it.bytes()))

@@ -2,6 +2,7 @@
 
 'use strict';
 const common = require('../common');
+const { internalBinding } = require('internal/test/binding');
 
 // Monkey patch before requiring anything
 class DummyParser {
@@ -14,7 +15,7 @@ class DummyParser {
 }
 DummyParser.REQUEST = Symbol();
 
-const binding = process.binding('http_parser');
+const binding = internalBinding('http_parser');
 binding.HTTPParser = DummyParser;
 
 const assert = require('assert');

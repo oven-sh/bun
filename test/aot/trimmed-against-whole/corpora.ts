@@ -193,6 +193,7 @@ const isScript = (path: string) => /\.(js|mjs|cjs|ts|mts|cts|tsx|jsx)$/.test(pat
 
 export const nodeTests = () => [
   ...inPlace("node/parallel", "test/js/node/test/parallel", path => /[\\/]test-[^\\/]*\.m?js$/.test(path)),
+  ...inPlace("node/as-bun", "test/js/node/test/as-bun", path => /[\\/]test-[^\\/]*\.m?js$/.test(path)),
   ...inPlace("node/sequential", "test/js/node/test/sequential", path => /[\\/]test-[^\\/]*\.m?js$/.test(path)),
 ];
 

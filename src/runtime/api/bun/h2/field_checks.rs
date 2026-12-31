@@ -1,4 +1,5 @@
-//! The checks nghttp2 makes on the fields of one inbound header block (RFC 9113 §8.2 and §8.3).
+//! The checks nghttp2 makes on the fields of one inbound header block (RFC 9113 §8.2 and §8.3). RFC 9114 §4.2 and §4.3
+//! ask the same of HTTP/3.
 
 use super::connection::Role;
 use super::stream::RequestMethod;
@@ -221,7 +222,11 @@ impl FieldChecks {
                 }
             }
             b"content-length" => match parse_content_length_strict(value) {
-                Some(n) if self.content_length.is_none() => self.content_length = Some(n),
+                Some(n)
+                    if self.content_length.is_none() && self.kind.section != Section::Trailers =>
+                {
+                    self.content_length = Some(n);
+                }
                 _ => self.malformed = true,
             },
             _ => {}

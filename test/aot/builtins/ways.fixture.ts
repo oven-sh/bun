@@ -159,6 +159,8 @@ async function makeInstances(): Promise<() => void> {
   by("ErrorEvent", () => new ErrorEvent("error"));
   by("CloseEvent", () => new CloseEvent("close"));
   by("DOMException", () => new DOMException("x", "AbortError"));
+  by("QuotaExceededError", () => new QuotaExceededError("x", { quota: 1, requested: 2 }));
+  by("QuotaExceededError", () => new QuotaExceededError());
   by("MessagePort", () => {
     const { port1, port2 } = new MessageChannel();
     port1.close();

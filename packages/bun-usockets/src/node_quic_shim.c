@@ -37,6 +37,10 @@ struct us_nq_vtable {
                            const struct sockaddr *old_local,
                            const struct sockaddr *old_peer);
     void (*on_origin)(void *conn_ctx, struct us_iovec_t chunk, int fin);
+    void (*on_h3_settings)(void *conn_ctx, uint64_t max_field_section_size,
+                           uint64_t qpack_max_table_capacity,
+                           uint64_t qpack_blocked_streams,
+                           int enable_connect_protocol, int h3_datagram);
     SSL_CTX *(*lookup_cert)(void *owner, const struct sockaddr *local,
                             const char *sni);
     void *(*on_new_mini_conn)(void *owner, lsquic_conn_t *c);
@@ -185,6 +189,17 @@ static void nq_on_origin(lsquic_conn_t *c, const unsigned char *chunk,
         vt->on_origin(ctx, nq_slice(chunk, len), fin);
     }
 }
+static void nq_on_h3_settings(lsquic_conn_t *c, uint64_t max_field_section_size,
+                              uint64_t qpack_max_table_capacity,
+                              uint64_t qpack_blocked_streams,
+                              int enable_connect_protocol, int h3_datagram) {
+    void *ctx = (void *) lsquic_conn_get_ctx(c);
+    if (ctx) {
+        struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
+        vt->on_h3_settings(ctx, max_field_section_size, qpack_max_table_capacity,
+                           qpack_blocked_streams, enable_connect_protocol, h3_datagram);
+    }
+}
 static void nq_on_path_switch(lsquic_conn_t *c, int validated, int is_preferred,
                               const struct sockaddr *new_local,
                               const struct sockaddr *new_peer,
@@ -219,6 +234,7 @@ struct nq_hset {
     unsigned max_bytes;
     unsigned n_pairs;
     size_t total_bytes;
+    size_t bytes_over_limits;
 };
 
 #define NQ_HSI_CTX_PACK(pairs, bytes) \
@@ -267,12 +283,6 @@ static int nq_hsi_process_header(void *hset, struct lsxpack_header *hdr) {
     struct nq_hset *h = hset;
     if (!hdr)
         return 0;
-    /* Dropped per Node's DefaultApplication semantics. */
-    if (h->max_pairs && h->n_pairs >= h->max_pairs)
-        return 0;
-    if (h->max_bytes
-            && h->total_bytes + hdr->name_len + hdr->val_len > h->max_bytes)
-        return 0;
     const char *name = lsxpack_header_get_name(hdr);
     const char *val = lsxpack_header_get_value(hdr);
     /* RFC 9114 4.1.2 makes such a field invalid. */
@@ -281,9 +291,18 @@ static int nq_hsi_process_header(void *hset, struct lsxpack_header *hdr) {
     /* nghttp3 drops a regular field with CR or LF before Node counts it, and fails the session for a pseudo-header. */
     if (nq_field_has_byte(hdr, '\r') || nq_field_has_byte(hdr, '\n'))
         return hdr->name_len && name[0] == ':' ? -1 : 0;
-    h->n_pairs++;
-    h->total_bytes += (size_t) hdr->name_len + hdr->val_len;
-    size_t need = h->pairs_len + (size_t) hdr->name_len + 1
+    /* Node drops these after nghttp3 has checked them. */
+    int over_limit = (h->max_pairs && h->n_pairs >= h->max_pairs) || (h->max_bytes
+            && h->total_bytes + hdr->name_len + hdr->val_len > h->max_bytes);
+    if (over_limit) {
+        h->bytes_over_limits += (size_t) hdr->name_len + hdr->val_len + 32;
+        if (h->bytes_over_limits > 4 * (size_t) (h->max_bytes > UINT16_MAX ? h->max_bytes : UINT16_MAX))
+            return -1;
+    } else {
+        h->n_pairs++;
+        h->total_bytes += (size_t) hdr->name_len + hdr->val_len;
+    }
+    size_t need = h->pairs_len + (size_t) hdr->name_len + 2
                 + (size_t) hdr->val_len + 1;
     if (need > h->pairs_cap) {
         size_t want = h->pairs_cap ? h->pairs_cap * 2 : US_NQ_HSET_MIN_BUF;
@@ -296,6 +315,7 @@ static int nq_hsi_process_header(void *hset, struct lsxpack_header *hdr) {
     if (hdr->name_len)
         memcpy(h->pairs + h->pairs_len, name, hdr->name_len);
     h->pairs_len += hdr->name_len;
+    h->pairs[h->pairs_len++] = over_limit ? '-' : '+';
     h->pairs[h->pairs_len++] = 0;
     if (hdr->val_len)
         memcpy(h->pairs + h->pairs_len, val, hdr->val_len);
@@ -388,6 +408,7 @@ static const struct lsquic_stream_if nq_stream_if = {
     .on_early_data_failed = nq_on_early_data_failed,
     .on_path_switch = nq_on_path_switch,
     .on_origin = nq_on_origin,
+    .on_h3_settings = nq_on_h3_settings,
 };
 
 static SSL_CTX *nq_lookup_cert(void *cert_ctx, const struct sockaddr *local,
@@ -463,6 +484,7 @@ NQ_SET(init_max_streams_uni, unsigned)
 NQ_SET(max_udp_payload_size_rx, unsigned short)
 NQ_SET(datagrams, int)
 NQ_SET(h3_datagram, int)
+NQ_SET(ext_http_prio, int)
 NQ_SET(send_prst, int)
 NQ_SET(honor_prst, int)
 NQ_SET(sreset_burst, unsigned)

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http/FakeSocket.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a9ed1a188e4601dbf99cd13106c95045f6f2c7b7d1ba1ea8aedd0f24d14dad36.
+// Written against that file with the SHA-256 5a9188b600ec31d723b86b76e94ec038a20eeddeedbeac9d2a0e2941f3f89b46.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const Duplex = require("internal/streams/duplex");
@@ -126,7 +126,7 @@ var FakeSocket = class Socket extends Duplex {
   }
 };
 
-Object.defineProperty(FakeSocket, "name", { value: "Socket" });
+Object.defineProperty(FakeSocket, "name", { __proto__: null, value: "Socket" });
 
 export default {
   FakeSocket,

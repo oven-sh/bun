@@ -1534,7 +1534,8 @@ impl Run<'_> {
             self.report_skipped_for_plugins(1, &names);
             return self.out;
         }
-        if Kind::with_options(&path, &options.options).is_none() {
+        let kind = Kind::with_options(&path, &options.options);
+        if kind.is_none() {
             // `handleError` stays silent with `--ignore-unknown`. `listDifferent` runs before it and prints the error.
             if configs.flavor() == Flavor::Prettier && self.options.ignore_unknown && !is_read_only
             {
@@ -1546,7 +1547,6 @@ impl Run<'_> {
             }
             return out;
         }
-        let kind = Kind::with_options(&path, &options.options);
         tailwind::only_where_sorted(&mut options.options, kind);
         let piped = Piped {
             text,

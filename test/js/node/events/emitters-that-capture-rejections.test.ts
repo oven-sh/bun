@@ -36,7 +36,7 @@ test("an emitter with captureRejections has an `emit` of its own, and `emitter.e
   }
 });
 
-test("with captureRejections, a promise that a listener returns is listened to, and no other object with a `then`", async () => {
+test("with captureRejections, a promise that a listener returns is listened to, and any other object with a `then`", async () => {
   const emitter = new EventEmitter({ captureRejections: true });
   const errors: string[] = [];
   emitter.on("error", error => errors.push(error.message));
@@ -50,8 +50,8 @@ test("with captureRejections, a promise that a listener returns is listened to, 
   }));
   expect(emitter.emit("thenable")).toBe(true);
   await turnOfTheEventLoop();
-  expect(reads).toBe(0);
-  expect(errors).toEqual([]);
+  expect(reads).toBe(1);
+  expect(errors.splice(0)).toEqual(["out of a thenable"]);
 
   emitter.on("promise", () => Promise.reject(new Error("out of a promise")));
   expect(emitter.emit("promise")).toBe(true);
@@ -60,7 +60,7 @@ test("with captureRejections, a promise that a listener returns is listened to, 
   expect(errors).toEqual(["out of a promise"]);
 });
 
-test("with captureRejections, a promise that an 'error' listener returns is not listened to", async () => {
+test("with captureRejections, a promise that an 'error' listener returns is listened to once", async () => {
   const emitter = new EventEmitter({ captureRejections: true });
   const seen: string[] = [];
   const returned: Promise<never>[] = [];
@@ -72,8 +72,8 @@ test("with captureRejections, a promise that an 'error' listener returns is not 
   });
   expect(emitter.emit("error", new Error("first"))).toBe(true);
   expect(returned).toHaveLength(1);
-  await expect(returned[0]).rejects.toThrow("second");
+  await new Promise(resolve => emitter.once("error", resolve));
+  await expect(returned[1]).rejects.toThrow("second");
   await turnOfTheEventLoop();
-  expect(seen).toEqual(["first"]);
-  expect(returned).toHaveLength(1);
+  expect(seen).toEqual(["first", "second"]);
 });

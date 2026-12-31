@@ -4,13 +4,13 @@ use bun_boringssl::c::constant_time_eq;
 use bun_boringssl::curve25519::{self, KEY_LEN};
 use bun_boringssl::pkey::{Der, Kind, Raw, Trailing};
 
-use crate::ErrorKind::{Data, NotSupported};
-use crate::error::{OrFail as _, invalid_key_data, invalid_key_type};
+use crate::ErrorKind::Data;
+use crate::error::{invalid_key_data, invalid_key_type};
 use crate::jwk::{ALG_MISMATCH, Member as _};
 use crate::key::Material;
 use crate::{
-    Attributes, Exported, ExportedJwk, Format, Generated, ImportedJwk, Key, KeyData, KeyType, PKey,
-    Result, Secret,
+    Algorithm, Attributes, Exported, ExportedJwk, Format, Generated, ImportedJwk, Key, KeyData,
+    KeyType, PKey, Result, Secret,
 };
 
 pub(crate) fn generate(attributes: Attributes, curve: Kind) -> Option<Generated> {
@@ -57,15 +57,12 @@ pub(crate) fn parse(format: Der, kind: Kind, der: &[u8]) -> Result<PKey> {
     key.is(kind).then_some(key).ok_or_else(invalid_key_type)
 }
 
-pub(crate) fn import(attributes: Attributes, curve: Kind, data: KeyData<'_>) -> Result<Key> {
-    let kind = data.key_type().ok_or(NotSupported)?;
-    attributes.check_usages_to_import(kind)?;
+pub(crate) fn import(algorithm: Algorithm, curve: Kind, data: &KeyData<'_>) -> Result<Material> {
     let bytes = match data {
         KeyData::Jwk(jwk) => {
-            let name = attributes.algorithm.name();
-            jwk.check_use(attributes)?;
+            let name = algorithm.name();
             Data.unless(
-                jwk.crv.is_absent_or(name),
+                jwk.crv.is(name),
                 "JWK \"crv\" Parameter and algorithm name mismatch",
             )?;
             if curve == Kind::Ed25519 {
@@ -74,14 +71,13 @@ pub(crate) fn import(attributes: Attributes, curve: Kind, data: KeyData<'_>) -> 
                     ALG_MISMATCH,
                 )?;
             }
-            from_jwk(attributes, curve, jwk)
+            from_jwk(curve, jwk)
         }
         KeyData::Bytes(Format::Spki, der) => parse(Der::Spki, curve, der)?.to_raw(Raw::Public),
         KeyData::Bytes(Format::Pkcs8, der) => from_private_pkey(&parse(Der::Pkcs8, curve, der)?),
-        KeyData::Bytes(_, bytes) => from_bytes(curve, kind, bytes),
+        KeyData::Bytes(_, bytes) => from_bytes(curve, KeyType::Public, bytes),
     };
-    let bytes = bytes.ok_or_else(invalid_key_data)?;
-    Ok(attributes.key(kind, Material::Okp(curve, bytes)))
+    Ok(Material::Okp(curve, bytes.ok_or_else(invalid_key_data)?))
 }
 
 fn from_private_pkey(key: &PKey) -> Option<Secret> {
@@ -93,8 +89,7 @@ fn from_private_pkey(key: &PKey) -> Option<Secret> {
     Secret::try_concat(&[&private, &key.to_raw(Raw::Public)?])
 }
 
-fn from_jwk(attributes: Attributes, curve: Kind, jwk: &ImportedJwk) -> Option<Secret> {
-    jwk.check("OKP", &[&jwk.crv], attributes).ok()?;
+fn from_jwk(curve: Kind, jwk: &ImportedJwk) -> Option<Secret> {
     let x = jwk.x.decode_leniently()?;
     if jwk.d.is_none() {
         return from_bytes(curve, KeyType::Public, &x);
@@ -103,35 +98,33 @@ fn from_jwk(attributes: Attributes, curve: Kind, jwk: &ImportedJwk) -> Option<Se
     constant_time_eq(&x, &public_of(curve, &private)?).then_some(private)
 }
 
-pub(crate) fn export(key: &Key, curve: Kind, bytes: &[u8], format: Format) -> Result<Exported> {
+pub(crate) fn export(key: &Key, curve: Kind, bytes: &[u8], format: Format) -> Option<Exported> {
     // RFC 8410. An `EVP_PKEY` would compute the public key first.
     let arc = if curve == Kind::Ed25519 { 112 } else { 110 };
     let identifier = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, arc];
-    let raw = bytes.get(..KEY_LEN).or_fail()?;
-    match format {
-        Format::Raw => key.export_if(KeyType::Public, || Secret::try_copy(raw)),
-        Format::Spki => key.export_if(KeyType::Public, || {
-            Secret::try_concat(&[b"\x30\x2a", &identifier, b"\x03\x21\x00", raw])
-        }),
-        Format::Pkcs8 => key.export_if(KeyType::Private, || {
-            Secret::try_concat(&[
-                b"\x30\x2e\x02\x01\x00",
-                &identifier,
-                b"\x04\x22\x04\x20",
-                raw,
-            ])
-        }),
+    let raw = bytes.get(..KEY_LEN)?;
+    let bytes = match format {
+        Format::Spki => Secret::try_concat(&[b"\x30\x2a", &identifier, b"\x03\x21\x00", raw]),
+        Format::Pkcs8 => Secret::try_concat(&[
+            b"\x30\x2e\x02\x01\x00",
+            &identifier,
+            b"\x04\x22\x04\x20",
+            raw,
+        ]),
         Format::Jwk => {
             let mut jwk = ExportedJwk::new("OKP", key.attributes);
             jwk.crv = Some(key.attributes.algorithm.name());
             jwk.alg = jwk.crv.filter(|_| curve == Kind::Ed25519);
-            let raw = Some(Secret::try_copy(raw).or_fail()?);
+            let raw = Some(Secret::try_copy(raw)?);
             (jwk.d, jwk.x) = match key.kind {
-                KeyType::Private => (raw, Some(public_of(curve, bytes).or_fail()?)),
+                KeyType::Private => (raw, Some(public_of(curve, bytes)?)),
                 _ => (None, raw),
             };
-            Ok(Exported::Jwk(jwk))
+            return Some(Exported::Jwk(jwk));
         }
-        _ => Err(NotSupported.into()),
-    }
+        Format::Raw | Format::RawPublic | Format::RawSecret | Format::RawSeed => {
+            Secret::try_copy(raw)
+        }
+    };
+    bytes.map(Exported::Bytes)
 }

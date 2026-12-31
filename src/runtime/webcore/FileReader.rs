@@ -740,9 +740,10 @@ impl FileReader {
 
     fn on_reader_done(self: &Source) {
         bun_core::scoped_log!(FileReader, "onReaderDone()");
-        // `pending.run()` and `on_close()` can run user JS, and the `self.buffered` /
-        // `io_ref` reads below must not land on a freed box.
+        // `pending.run()` and `on_close()` can run user JS, and the `self.buffered`
+        // reads below must not land on a freed box. That JS can cancel and then exit.
         let _pin = self.ref_guard();
+        self.io_ref.set(None);
         let sink = self.sink.get();
         if sink.is_some() {
             self.consume_reader_buffer();
@@ -772,7 +773,6 @@ impl FileReader {
         if self.buffered.is_empty() {
             self.on_close();
         }
-        self.io_ref.set(None);
     }
 
     fn on_reader_error(self: &Source, err: sys::Error) {
@@ -994,6 +994,18 @@ impl readable_stream::SourceContext for FileReader {
 }
 
 impl Source {
+    /// -1 where there is none that another process could read from.
+    pub fn get_fd(&self) -> i32 {
+        #[cfg(unix)]
+        {
+            let fd = self.context.reader.get_fd();
+            if fd.is_valid() {
+                return fd.native();
+            }
+        }
+        -1
+    }
+
     pub fn set_flowing_from_js(&self, _: &mut JsScope<'_>, flag: JsLocal<'_>) {
         let flag = flag.to_js();
         debug_assert!(flag.is_boolean());

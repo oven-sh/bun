@@ -40,6 +40,8 @@ async function untilEveryStreamIsDestroyed() {
 const afterTwoTurns = (run: () => void) => void setImmediate(() => setImmediate(run));
 const largeBody = Buffer.alloc(200000, "b").toString();
 
+let lastProxied: http.ClientRequest;
+
 const upstreamResponders: Record<string, (req: http.IncomingMessage, res: ServerResponse) => void> = {
   "text": (req, res) => void res.end("hello"),
   "json": (req, res) => {
@@ -53,12 +55,15 @@ const upstreamResponders: Record<string, (req: http.IncomingMessage, res: Server
     res.end("cookies");
   },
   "large": (req, res) => void res.end(largeBody),
-  "stream": (req, res) => {
-    res.write("one ");
-    setImmediate(() => {
-      res.write("two ");
-      afterTwoTurns(() => res.end("three"));
-    });
+  "stream": async (req, res) => {
+    // What the proxy reads at once it writes as one chunk.
+    const socket = lastProxied.socket!;
+    for (const part of ["one ", "two "]) {
+      const { bytesRead } = socket;
+      res.write(part);
+      while (socket.bytesRead === bytesRead && !socket.destroyed) await nextTurn();
+    }
+    res.end("three");
   },
   "no-content": (req, res) => {
     res.statusCode = 204;
@@ -139,6 +144,7 @@ const front = http.createServer((req, res) => {
     },
   );
   streams.push(proxied);
+  lastProxied = proxied;
   observe("client request", proxied, ["socket", "finish", "close", "error", "abort"]);
   proxied.on("error", (error: any) => {
     if (res.headersSent) return void res.destroy();

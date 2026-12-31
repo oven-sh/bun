@@ -27,7 +27,7 @@ mod dom_context;
 pub use dom_context::{DomContext, DomContextTask, WeakDomContext};
 #[path = "webcore/DOMException.rs"]
 mod dom_exception;
-pub use dom_exception::DOMException;
+pub use dom_exception::{DOMException, QuotaExceededError};
 #[path = "webcore/DOMURL.rs"]
 pub(crate) mod dom_url;
 pub use dom_url::{DOMURL, ToFileSystemPathError};
@@ -75,8 +75,11 @@ pub use performance::{Performance, PerformanceTask, PerformanceTiming};
 mod performance_entry;
 pub use performance_entry::{
     PerformanceEntry, PerformanceEntryRef, PerformanceMark, PerformanceMeasure,
-    PerformanceResourceTiming, PerformanceServerTiming,
+    PerformanceServerTiming,
 };
+#[path = "webcore/PerformanceResourceTiming.rs"]
+mod performance_resource_timing;
+pub use performance_resource_timing::{FetchTimes, PerformanceResourceTiming};
 #[path = "webcore/PerformanceObserver.rs"]
 mod performance_observer;
 pub use performance_observer::{

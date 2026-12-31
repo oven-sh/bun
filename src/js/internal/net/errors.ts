@@ -1,32 +1,17 @@
 // Apart from internal/shared, which every program loads.
 const { ErrnoException, ExceptionWithHostPort } = require("internal/shared");
-const { getSystemErrorMessage, getSystemErrorName } = require("node:util");
-
-// https://github.com/nodejs/node/blob/v26.5.0/lib/internal/errors.js#L689-L716
-function uvExceptionWithHostPort(err: number, syscall: string, address: string | null, port?: number) {
-  const code = getSystemErrorName(err);
-  let details = "";
-  if (port && port > 0) {
-    details = ` ${address}:${port}`;
-  } else if (address) {
-    details = ` ${address}`;
-  }
-
-  const error: any = new Error(`${syscall} ${code}: ${getSystemErrorMessage(err)}${details}`);
-  error.code = code;
-  error.errno = err;
-  error.syscall = syscall;
-  error.address = address;
-  if (port) {
-    error.port = port;
-  }
-  return error;
-}
+const { UVExceptionWithHostPort } = require("internal/errors");
 
 // The error net.Server emits for what Bun.serve() or Bun.listen() threw. `address` is null for a descriptor, `port` is -1 for a pipe.
 function listenException(err, address: string | null, port?: number) {
   // Node emits a failed lookup's error as dns.lookup() made it.
-  if (err?.syscall === "getaddrinfo") return err;
+  if (err?.syscall === "getaddrinfo") {
+    if (err.code === "ENOTFOUND") return err;
+    const code = require("node:util").getSystemErrorName(err.errno);
+    err.message = err.message.replace(err.code, code);
+    err.code = code;
+    return err;
+  }
   let code = err?.code;
   if (address === null) {
     // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2063-L2070
@@ -37,7 +22,7 @@ function listenException(err, address: string | null, port?: number) {
     else if (code === "ENOENT") code = "EACCES";
   }
   const errno = process.binding("uv")[`UV_${code}`];
-  return errno === undefined ? err : uvExceptionWithHostPort(errno, "listen", address, port);
+  return errno === undefined ? err : new UVExceptionWithHostPort(errno, "listen", address, port);
 }
 
 // The error dgram.Socket reports for what Bun.udpSocket() threw. `address` is undefined for a descriptor, which Node opens.

@@ -7,6 +7,7 @@ use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Bound, CodeUnit, FunctionFlags};
 use bun_sema::hir::{self, Call, Chain, ExprId, ExprKind, Flags, FnId, NodeData};
 
+#[optimize(speed)]
 pub(in crate::lower) fn find_function_whose_arguments_are_counted(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,

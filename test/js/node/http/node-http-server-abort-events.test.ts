@@ -325,8 +325,8 @@ describe("a late end() or write() answers its callback like Node.js", () => {
         run();
       }),
       expected: {
-        "end(cb)": alreadyFinished,
-        'end("", cb)': alreadyFinished,
+        "end(cb)": { ...alreadyFinished, callbacks: ["async undefined"] },
+        'end("", cb)': { ...alreadyFinished, callbacks: ["async undefined"] },
         "end(chunk, cb)": { ...writeAfterEnd, errorEvents: ["ERR_STREAM_WRITE_AFTER_END"], returned: "res" },
         "write(chunk, cb)": { ...writeAfterEnd, errorEvents: ["ERR_STREAM_WRITE_AFTER_END"] },
         'write("", cb)': { ...writeAfterEnd, errorEvents: ["ERR_STREAM_WRITE_AFTER_END"] },
@@ -353,9 +353,9 @@ describe("a late end() or write() answers its callback like Node.js", () => {
       expected: {
         "end(cb)": alreadyFinished,
         'end("", cb)': alreadyFinished,
-        "end(chunk, cb)": { ...writeAfterEnd, returned: "res" },
-        "write(chunk, cb)": writeAfterEnd,
-        'write("", cb)': writeAfterEnd,
+        "end(chunk, cb)": { ...writeAfterEnd, errorEvents: ["ERR_STREAM_WRITE_AFTER_END"], returned: "res" },
+        "write(chunk, cb)": { ...writeAfterEnd, errorEvents: ["ERR_STREAM_WRITE_AFTER_END"] },
+        'write("", cb)': { ...writeAfterEnd, errorEvents: ["ERR_STREAM_WRITE_AFTER_END"] },
       },
     },
     "unfinished, the client closed the connection": {
@@ -595,10 +595,10 @@ describe("res.destroy() defers 'close'", () => {
     );
     expect(events).toEqual([
       "listener returned",
-      "res.finish",
       "end callback",
       "destroy()",
       "destroy() returned (closed: false)",
+      "res.finish",
       "res.close (closed: true)",
       "req.close",
     ]);

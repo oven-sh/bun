@@ -6,6 +6,7 @@
 #include "GeneratedDOMException.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedWorker.h"
+#include "JSEnvironmentVariableMap.h"
 #include <JavaScriptCore/ObjectConstructor.h>
 
 #include "GeneratedFetchHeaders.h"
@@ -101,6 +102,27 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
     if (value.isCell()) {
         JSC::JSCell* cell = value.asCell();
         JSC::JSType type = cell->type();
+
+#if OS(WINDOWS)
+        if (type == ProxyObjectType && isProcessEnv(exec, asObject(cell))) {
+            auto* env = asObject(cell);
+            PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+            env->methodTable()->getOwnPropertyNames(env, exec, names, DontEnumPropertiesMode::Exclude);
+            RETURN_IF_EXCEPTION(scope, {});
+            auto* copy = constructEmptyObject(exec);
+            for (const auto& name : names) {
+                JSValue variable = env->get(exec, name);
+                RETURN_IF_EXCEPTION(scope, {});
+                copy->putDirectMayBeIndex(exec, name, variable);
+                RETURN_IF_EXCEPTION(scope, {});
+            }
+            auto* array = constructEmptyArray(exec, nullptr);
+            RETURN_IF_EXCEPTION(scope, {});
+            array->putDirectIndex(exec, 0, constructInternalProperty(vm, exec, "environment"_s, copy));
+            RETURN_IF_EXCEPTION(scope, {});
+            return array;
+        }
+#endif
 
         if (type == JSDOMWrapperType) {
             if (auto* headers = dynamicDowncast<Bun::Bindgen::Generated::JSHeaders>(value)) {

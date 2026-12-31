@@ -6,6 +6,7 @@ use bun_http1::message::{
     Eof, Event, Lenient, MessageKind, MessageParser, ParseError, is_http1_method, method_names,
 };
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper, to_js};
+use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{
     ArrayBuffer, BuiltinName, ErrorCode, JSGlobalObject, JSString, JSType, JSValue, JsCell,
     JsError, JsResult, PinnedArrayBuffer,
@@ -78,10 +79,14 @@ impl HTTPParser {
 
     pub(crate) fn call() {}
 
-    pub(crate) fn ignore(&self) {}
-
-    pub(crate) fn close(&self) {
+    pub(crate) fn close(&self, this_value: JsWrapper<'_, Self>) {
         self.set_state(State::Closed);
+        self.free(this_value);
+    }
+
+    pub(crate) fn free(&self, this_value: JsWrapper<'_, Self>) {
+        VirtualMachine::get()
+            .emit_async_hooks_event(AsyncHooksEvent::WrapDestroy, this_value.to_js());
     }
 
     pub(crate) fn remove<'a>(
@@ -101,7 +106,7 @@ impl HTTPParser {
         this_value: JsWrapper<'a, Self>,
         cx: &mut JsScope<'a>,
         (r#type, type_value): (i32, JsLocal<'a>),
-        _resource: JsLocal<'a>,
+        resource: JsLocal<'a>,
         max_header_size: Option<f64>,
         lenient_flags: Option<f64>,
         connections: JsLocal<'a>,
@@ -134,6 +139,12 @@ impl HTTPParser {
         )));
         self.has_flushed.set(false);
         self.progress.set(Progress::BeforeFirstMessage);
+
+        let init = match r#type {
+            REQUEST => AsyncHooksEvent::HTTPIncomingMessageInit,
+            _ => AsyncHooksEvent::HTTPClientRequestInit,
+        };
+        (global.bun_vm()).emit_async_hooks_event_with(init, this_value, resource.to_js());
 
         if connections.is_undefined_or_null() {
             return Ok(());
@@ -452,6 +463,7 @@ impl Driver<'_> {
     }
 
     fn call(&self, callback: JSValue, arguments: &[JSValue]) -> Result<JSValue, Interrupt> {
+        let callback = (self.global.bun_vm()).async_hooks_wrap_callback(self.this_value, callback);
         let result = callback.call_for_running_script(self.global, self.this_value, arguments)?;
         self.check_generation()?;
         Ok(result)
@@ -682,4 +694,8 @@ pub(crate) fn create_constructor(global: &JSGlobalObject) -> JSValue {
         constructor.put(global, name.as_bytes(), value);
     }
     constructor
+}
+
+pub(crate) fn is_http_parser(value: JsLocal<'_>) -> bool {
+    value.to_js().is::<HTTPParser>()
 }

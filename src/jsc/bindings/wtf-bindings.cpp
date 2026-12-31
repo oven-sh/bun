@@ -120,6 +120,10 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
     int expected;
     int rc;
 
+    // UV_TTY_MODE_RAW_VT only differs on Windows.
+    if (mode == 3)
+        mode = 1;
+
     if (state.mode == mode)
         return 0;
 
@@ -129,7 +133,7 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
         } while (rc == -1 && errno == EINTR);
 
         if (rc == -1)
-            return errno;
+            return -errno;
 
         /* This is used for uv_tty_reset_mode() */
         do {
@@ -194,7 +198,7 @@ static int ttySetMode(int fd, int mode, BunTTYState& state, int action)
         state.mode = mode;
     }
 
-    return rc;
+    return -rc;
 }
 
 extern "C" int Bun__ttySetMode(int fd, int mode, void* rawState, int drain)

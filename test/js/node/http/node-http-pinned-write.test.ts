@@ -109,6 +109,26 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     },
   );
 
+  test("the data in a view without an ArrayBuffer outlives a transfer", async () => {
+    const payload = makePayload(CHUNK_SIZE);
+    const expectedHash = sha1(payload);
+    let others: Buffer[] = [];
+    await using server = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Length": String(CHUNK_SIZE) });
+      // The client is on this thread, so it reads nothing before the others are made.
+      const isSent = res.write(payload);
+      payload.buffer.transfer(0);
+      others = Array.from({ length: 4 }, () => Buffer.alloc(CHUNK_SIZE, 0x53));
+      if (isSent) res.end();
+      else res.once("drain", () => res.end());
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const body = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)).bytes();
+    expect([others.length, sha1(body)]).toEqual([4, expectedHash]);
+    // Windows can take the whole payload at once, and then nothing is pinned.
+    expect(payload.length).toBeOneOf(isWindows ? [0, CHUNK_SIZE] : [CHUNK_SIZE]);
+  });
+
   // A plain Buffer has no ArrayBuffer until `.buffer` is touched, and the
   // pending write pins it without materializing one (doing so registers the
   // bytes with the GC a second time). transfer() mid-write copies, as above.

@@ -1,11 +1,10 @@
 use bun_boringssl::pkey::{Der, Kind};
-use bun_core::WTFString;
 
-use crate::ErrorKind::{InvalidAccess, NotSupported, Operation, Syntax};
+use crate::ErrorKind::{Data, InvalidAccess, NotSupported, Operation, Syntax};
 use crate::error::{OrFail as _, invalid_key_type, with_own_error_queue};
 use crate::{
-    Algorithm, Curve, Error, ExportedJwk, Family, Format, Hash, ImportedJwk, KeyType, PKey, Result,
-    Secret, Usages, akp, ec, okp, rsa, symmetric,
+    Algorithm, Curve, Error, ExportedJwk, Family, Format, Hash, ImportedJwk, KeyType, LengthParams,
+    PKey, Result, Secret, Usages, akp, ec, okp, rsa, symmetric,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,7 +17,8 @@ pub struct Attributes {
 pub(crate) enum Material {
     /// AES, ChaCha20-Poly1305, HKDF and PBKDF2.
     Bytes(Secret),
-    Hmac(Hash, Secret),
+    /// With the length in bits if that is no multiple of 8.
+    Hmac(Hash, Secret, Option<u32>),
     Rsa(Hash, PKey),
     Ec(Curve, PKey),
     /// 32 bytes, but a private Ed25519 key is its seed and then its public key.
@@ -37,28 +37,60 @@ pub struct Key {
 
 pub enum GenerateParams {
     None,
-    Aes {
-        length: u16,
+    Secret(LengthParams),
+    Rsa {
+        hash: Hash,
+        modulus_length: u32,
+        /// `None` if it has more than 32 bits.
+        public_exponent: Option<u32>,
     },
+    /// `None` for a name that is not known.
+    Ec {
+        curve: Option<Curve>,
+    },
+}
+
+impl GenerateParams {
+    pub fn check(&self) -> Result<()> {
+        match *self {
+            Self::None => Ok(()),
+            Self::Secret(length) => length.bits().map(drop),
+            Self::Rsa {
+                modulus_length,
+                public_exponent,
+                ..
+            } => rsa::check_generation(modulus_length, public_exponent),
+            Self::Ec { curve } => ec::recognized(curve).map(drop),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ImportParams {
+    None,
     Hmac {
         hash: Hash,
         length: Option<u32>,
     },
     Rsa {
         hash: Hash,
-        modulus_length: u32,
-        public_exponent: Vec<u8>,
     },
+    /// `None` for a name that is not known.
     Ec {
-        named_curve: WTFString,
+        curve: Option<Curve>,
     },
 }
 
-pub enum ImportParams {
-    None,
-    Hmac { hash: Hash, length: Option<u32> },
-    Rsa { hash: Hash },
-    Ec { named_curve: WTFString },
+impl ImportParams {
+    pub fn check(self) -> Result<()> {
+        match self {
+            Self::None | Self::Rsa { .. } => Ok(()),
+            Self::Hmac { length, .. } => {
+                Data.unless(length != Some(0), "HmacImportParams.length cannot be 0")
+            }
+            Self::Ec { curve } => ec::recognized(curve).map(drop),
+        }
+    }
 }
 
 pub enum Generated {
@@ -66,9 +98,8 @@ pub enum Generated {
     Pair { private: Key, public: Key },
 }
 
-#[derive(Clone, Copy)]
 pub enum KeyData<'a> {
-    Bytes(Format, &'a [u8]),
+    Bytes(Format, Secret),
     Jwk(&'a ImportedJwk),
 }
 
@@ -97,22 +128,10 @@ pub enum Details {
     },
 }
 
-impl KeyData<'_> {
-    /// Of an RSA, EC or OKP key.
-    pub(crate) fn key_type(self) -> Option<KeyType> {
-        match self {
-            Self::Jwk(jwk) => Some(jwk.key_type()),
-            Self::Bytes(Format::Raw | Format::Spki, _) => Some(KeyType::Public),
-            Self::Bytes(Format::Pkcs8, _) => Some(KeyType::Private),
-            Self::Bytes(..) => None,
-        }
-    }
-}
-
 impl Attributes {
     pub(crate) fn key(self, kind: KeyType, material: Material) -> Key {
         let material_size = match &material {
-            Material::Bytes(it) | Material::Hmac(_, it) | Material::Okp(_, it) => it.len(),
+            Material::Bytes(it) | Material::Hmac(_, it, _) | Material::Okp(_, it) => it.len(),
             Material::Rsa(_, key) => key.rsa_numbers_len().unwrap_or(0),
             // x, y and d.
             Material::Ec(curve, _) => 3 * curve.byte_len(),
@@ -152,33 +171,56 @@ impl Attributes {
         Ok(self.pair(material(private), material(public)))
     }
 
-    fn check_usages_to_generate(self) -> Result<()> {
+    fn check_usages(self, allowed: Usages) -> Result<()> {
+        if (self.algorithm.usages() & allowed).contains(self.usages) {
+            return Ok(());
+        }
+        // As in Node.js.
+        let article = if self.algorithm.family() == Family::Kdf {
+            "a "
+        } else {
+            ""
+        };
         let name = self.algorithm.name();
-        Err(match self.algorithm.family() {
-            _ if self.algorithm.usages().contains(self.usages) => return Ok(()),
-            Family::Aes => unsupported_usage("an ", "AES"),
-            Family::Rsa => unsupported_usage("a ", "RSA"),
-            Family::ChaCha | Family::Kdf => unsupported_usage("a ", name),
-            Family::Hmac | Family::Akp(_) => unsupported_usage("an ", name),
-            Family::Ec | Family::Okp(_) => Syntax.into(),
-        })
+        Err(Syntax.with(format!("Unsupported key usage for {article}{name} key")))
     }
 
-    pub(crate) fn check_usages_to_import(self, kind: KeyType) -> Result<()> {
-        let name = self.algorithm.name();
-        Err(match self.algorithm.family() {
-            _ if (self.algorithm.usages() & kind.usages()).contains(self.usages) => return Ok(()),
-            Family::Aes => unsupported_usage("an ", "AES"),
-            Family::Hmac => unsupported_usage("", name),
-            Family::ChaCha | Family::Kdf | Family::Akp(_) => unsupported_usage("a ", name),
-            Family::Rsa | Family::Ec | Family::Okp(_) => unsupported_usage("an ", name),
-        })
+    /// Checks the format and the usages. Returns the type of the key.
+    fn check_import(self, data: &KeyData<'_>) -> Result<KeyType> {
+        use Family::{Akp, ChaCha, Ec, Kdf, Okp};
+        use Format::{Jwk, Pkcs8, Raw, RawPublic, RawSecret, RawSeed, Spki};
+        let (name, family) = (self.algorithm.name(), self.algorithm.family());
+        let (format, has_private_member) = match (data, family) {
+            (KeyData::Bytes(format, _), _) => (*format, false),
+            (KeyData::Jwk(jwk), Akp(_)) => (Jwk, jwk.r#priv.is_some()),
+            (KeyData::Jwk(jwk), _) => (Jwk, jwk.d.is_some()),
+        };
+        let unable = || {
+            let format = format.name();
+            NotSupported.with(format!("Unable to import {name} using {format} format"))
+        };
+        if !self.algorithm.has_key_pairs() {
+            if family == Kdf && self.is_extractable {
+                return Err(Syntax.with(format!("{name} keys are not extractable")));
+            }
+            self.check_usages(KeyType::Secret.usages())?;
+            return match (format, family) {
+                (Raw, ChaCha) | (Jwk, Kdf) => Err(unable()),
+                (Raw | RawSecret | Jwk, _) => Ok(KeyType::Secret),
+                (Spki | Pkcs8 | RawPublic | RawSeed, _) => Err(unable()),
+            };
+        }
+        let kind = match (format, family) {
+            (Jwk, _) if has_private_member => KeyType::Private,
+            (Pkcs8, _) | (RawSeed, Akp(_)) => KeyType::Private,
+            (Jwk | Spki, _) | (Raw, Ec | Okp(_)) | (RawPublic, Ec | Okp(_) | Akp(_)) => {
+                KeyType::Public
+            }
+            _ => return Err(unable()),
+        };
+        self.check_usages(kind.usages())?;
+        Ok(kind)
     }
-}
-
-/// The articles are those of Node.js.
-fn unsupported_usage(article: &str, name: &str) -> Error {
-    Syntax.with(format!("Unsupported key usage for {article}{name} key"))
 }
 
 impl Error {
@@ -202,7 +244,15 @@ impl Key {
 
     pub fn hash(&self) -> Option<Hash> {
         match self.material {
-            Material::Hmac(hash, _) | Material::Rsa(hash, _) => Some(hash),
+            Material::Hmac(hash, ..) | Material::Rsa(hash, _) => Some(hash),
+            _ => None,
+        }
+    }
+
+    /// In bits, of an HMAC key that ends within a byte.
+    pub fn partial_byte_length(&self) -> Option<u32> {
+        match self.material {
+            Material::Hmac(_, _, bits) => bits,
             _ => None,
         }
     }
@@ -216,9 +266,9 @@ impl Key {
                     length: bits(bytes),
                 }
             }
-            Material::Hmac(hash, bytes) => Details::Hmac {
+            Material::Hmac(hash, bytes, length) => Details::Hmac {
                 hash: *hash,
-                length: bits(bytes),
+                length: length.unwrap_or_else(|| bits(bytes)),
             },
             Material::Rsa(hash, key) => Details::Rsa {
                 hash: *hash,
@@ -231,77 +281,75 @@ impl Key {
     }
 
     pub(crate) fn check_kind(&self, kind: KeyType) -> Result<()> {
-        let message = match (&self.material, kind) {
-            (Material::Akp(_), KeyType::Public) => "Key must be a public key",
-            (Material::Akp(_), _) => "Key must be a private key",
-            _ => "",
-        };
-        InvalidAccess.unless(self.kind == kind, message)
+        if self.kind != kind {
+            return Err(InvalidAccess.with(format!("Key must be a {} key", kind.name())));
+        }
+        Ok(())
     }
 
     pub fn generate(attributes: Attributes, params: &GenerateParams) -> Result<Generated> {
         use GenerateParams as Params;
-        let generated = with_own_error_queue(|| {
-            attributes.check_usages_to_generate()?;
-            let secret =
-                |material| Ok(Generated::Secret(attributes.key(KeyType::Secret, material)));
-            match (attributes.algorithm.family(), params) {
-                (Family::Aes, &Params::Aes { length }) => secret(symmetric::generate_aes(length)?),
-                (Family::ChaCha, Params::None) => secret(symmetric::generate_chacha()?),
-                (Family::Hmac, &Params::Hmac { hash, length }) => {
-                    secret(symmetric::generate_hmac(hash, length)?)
-                }
-                (
-                    Family::Rsa,
-                    Params::Rsa {
-                        hash,
-                        modulus_length,
-                        public_exponent,
-                    },
-                ) => {
-                    let private = rsa::generate(*modulus_length, public_exponent);
-                    attributes.pair_of(private, |it| Material::Rsa(*hash, it))
-                }
-                (Family::Ec, Params::Ec { named_curve }) => {
-                    let curve = ec::curve_named(named_curve).ok_or(NotSupported)?;
-                    attributes.pair_of(PKey::generate_ec(curve), |it| Material::Ec(curve, it))
-                }
-                (Family::Okp(kind), Params::None) => okp::generate(attributes, kind).or_fail(),
-                (Family::Akp(kind), Params::None) => {
-                    attributes.pair_of(PKey::generate(kind), Material::Akp)
-                }
-                _ => Err(NotSupported.into()),
-            }
-        })?;
-        let (Generated::Secret(key) | Generated::Pair { private: key, .. }) = &generated;
+        attributes.check_usages(Usages::all())?;
+        params.check()?;
+        let kind = if attributes.algorithm.has_key_pairs() {
+            KeyType::Private
+        } else {
+            KeyType::Secret
+        };
         Syntax.unless(
-            !key.attributes.usages.is_empty(),
+            attributes.usages.intersects(kind.usages()),
             "Usages cannot be empty when creating a key.",
         )?;
-        Ok(generated)
+        with_own_error_queue(|| match (attributes.algorithm.family(), params) {
+            (_, &Params::Secret(length)) => Ok(Generated::Secret(
+                attributes.key(kind, symmetric::generate(length)?),
+            )),
+            (
+                Family::Rsa,
+                &Params::Rsa {
+                    hash,
+                    modulus_length,
+                    public_exponent,
+                },
+            ) => {
+                let private = public_exponent.and_then(|it| PKey::generate_rsa(modulus_length, it));
+                attributes.pair_of(private, |it| Material::Rsa(hash, it))
+            }
+            (Family::Ec, &Params::Ec { curve: Some(curve) }) => {
+                attributes.pair_of(PKey::generate_ec(curve), |it| Material::Ec(curve, it))
+            }
+            (Family::Okp(kind), Params::None) => okp::generate(attributes, kind).or_fail(),
+            (Family::Akp(kind), Params::None) => {
+                attributes.pair_of(PKey::generate(kind), Material::Akp)
+            }
+            _ => Err(NotSupported.into()),
+        })
     }
 
-    /// A format that a program has named goes through [`Algorithm::import_format`] first.
-    pub fn import(
-        attributes: Attributes,
-        params: &ImportParams,
-        data: KeyData<'_>,
-    ) -> Result<Self> {
+    pub fn import(attributes: Attributes, params: ImportParams, data: KeyData<'_>) -> Result<Self> {
         use ImportParams as Params;
-        with_own_error_queue(|| match (attributes.algorithm.family(), params) {
-            (Family::Aes, Params::None) => symmetric::import_aes(attributes, data),
-            (Family::ChaCha, Params::None) => symmetric::import_chacha(attributes, data),
-            (Family::Kdf, Params::None) => symmetric::import_kdf(attributes, data),
-            (Family::Hmac, &Params::Hmac { hash, length }) => {
-                symmetric::import_hmac(attributes, hash, length, data)
+        params.check()?;
+        let kind = attributes.check_import(&data)?;
+        if let KeyData::Jwk(jwk) = data {
+            jwk.check(attributes)?;
+        }
+        let algorithm = attributes.algorithm;
+        let material = with_own_error_queue(|| match (algorithm.family(), params, data) {
+            (Family::Aes, Params::None, data) => symmetric::import_aes(algorithm, data),
+            (Family::ChaCha, Params::None, data) => symmetric::import_chacha(data),
+            (Family::Kdf, Params::None, KeyData::Bytes(_, bytes)) => Ok(Material::Bytes(bytes)),
+            (Family::Hmac, Params::Hmac { hash, length }, data) => {
+                symmetric::import_hmac(hash, length, data)
             }
-            (Family::Rsa, &Params::Rsa { hash }) => rsa::import(attributes, hash, data),
-            (Family::Ec, Params::Ec { named_curve }) => ec::import(attributes, named_curve, data),
-            (Family::Okp(kind), Params::None) => okp::import(attributes, kind, data),
-            (Family::Akp(kind), Params::None) => akp::import(attributes, kind, data),
+            (Family::Rsa, Params::Rsa { hash }, data) => rsa::import(algorithm, hash, &data),
+            (Family::Ec, Params::Ec { curve: Some(curve) }, data) => {
+                ec::import(algorithm, curve, &data)
+            }
+            (Family::Okp(kind), Params::None, data) => okp::import(algorithm, kind, &data),
+            (Family::Akp(kind), Params::None, data) => akp::import(algorithm, kind, &data),
             _ => Err(NotSupported.into()),
-        })?
-        .with_usages()
+        })?;
+        attributes.key(kind, material).with_usages()
     }
 
     fn with_usages(self) -> Result<Self> {
@@ -314,24 +362,39 @@ impl Key {
         Ok(self)
     }
 
-    pub fn export(&self, format: Format) -> Result<Exported> {
-        NotSupported.unless(
-            self.attributes.algorithm.is_exportable(),
-            "The operation is not supported.",
-        )?;
+    pub fn check_export(&self, format: Format) -> Result<()> {
+        use Family::{Akp, ChaCha, Ec, Okp};
+        use Format::{Jwk, Pkcs8, Raw, RawPublic, RawSecret, RawSeed, Spki};
+        let algorithm = self.attributes.algorithm;
+        let name = algorithm.name();
+        if !algorithm.is_exportable() {
+            return Err(NotSupported.with(format!("{name} key export is not supported")));
+        }
         InvalidAccess.unless(self.attributes.is_extractable, "key is not extractable")?;
-        let format = match (&self.material, format) {
-            (Material::Akp(_), _) => format,
-            (Material::Ec(..) | Material::Okp(..), Format::RawPublic)
-                if self.kind == KeyType::Public =>
-            {
-                Format::Raw
+        let is_secret = self.kind == KeyType::Secret;
+        match (format, algorithm.family()) {
+            (Jwk, _) => Ok(()),
+            (RawSecret, _) if is_secret => Ok(()),
+            (Raw, family) if is_secret && family != ChaCha => Ok(()),
+            (Spki, _) if !is_secret => self.check_kind(KeyType::Public),
+            (Pkcs8, _) if !is_secret => self.check_kind(KeyType::Private),
+            (Raw, Ec | Okp(_)) | (RawPublic, Ec | Okp(_) | Akp(_)) => {
+                self.check_kind(KeyType::Public)
             }
-            (_, Format::RawPublic | Format::RawSeed) => return Err(self.unable_to_export(format)),
-            _ => format,
-        };
+            (RawSeed, Akp(_)) => self.check_kind(KeyType::Private),
+            _ => {
+                let (kind, format) = (self.kind.name(), format.name());
+                Err(NotSupported.with(format!(
+                    "Unable to export {name} {kind} key using {format} format"
+                )))
+            }
+        }
+    }
+
+    pub fn export(&self, format: Format) -> Result<Exported> {
+        self.check_export(format)?;
         match &self.material {
-            Material::Bytes(bytes) | Material::Hmac(_, bytes) => {
+            Material::Bytes(bytes) | Material::Hmac(_, bytes, _) => {
                 symmetric::export(self, bytes, format)
             }
             Material::Rsa(hash, key) => rsa::export(self, *hash, key, format),
@@ -339,27 +402,7 @@ impl Key {
             Material::Okp(kind, bytes) => okp::export(self, *kind, bytes, format),
             Material::Akp(key) => akp::export(self, key, format),
         }
-    }
-
-    /// In a format that only a key of that `kind` has.
-    pub(crate) fn export_if(
-        &self,
-        kind: KeyType,
-        bytes: impl FnOnce() -> Option<Secret>,
-    ) -> Result<Exported> {
-        self.check_kind(kind)?;
-        bytes().map(Exported::Bytes).or_fail()
-    }
-
-    pub(crate) fn unable_to_export(&self, format: Format) -> Error {
-        let (name, kind, format) = (
-            self.attributes.algorithm.name(),
-            self.kind.name(),
-            format.name(),
-        );
-        NotSupported.with(format!(
-            "Unable to export {name} {kind} key using {format} format"
-        ))
+        .or_fail()
     }
 
     pub fn to_public(&self, usages: Usages) -> Result<Self> {
@@ -374,15 +417,15 @@ impl Key {
             usages,
             ..self.attributes
         };
-        attributes.check_usages_to_import(KeyType::Public)?;
+        attributes.check_usages(KeyType::Public.usages())?;
         let material = match &self.material {
             // The numbers of a JWK have not been through the checks of the parser.
             &Material::Rsa(hash, ref key) => {
                 let spki = key.to_der(Der::Spki).or_fail()?;
                 return Self::import(
                     attributes,
-                    &ImportParams::Rsa { hash },
-                    KeyData::Bytes(Format::Spki, &spki),
+                    ImportParams::Rsa { hash },
+                    KeyData::Bytes(Format::Spki, spki),
                 );
             }
             &Material::Ec(curve, ref key) => {
@@ -404,7 +447,7 @@ impl Key {
 
     pub fn secret(&self) -> Option<&[u8]> {
         match &self.material {
-            Material::Bytes(bytes) | Material::Hmac(_, bytes) => Some(bytes),
+            Material::Bytes(bytes) | Material::Hmac(_, bytes, _) => Some(bytes),
             _ => None,
         }
     }
@@ -419,7 +462,7 @@ impl Key {
 
     pub fn from_secret(
         attributes: Attributes,
-        params: &ImportParams,
+        params: ImportParams,
         secret: &[u8],
     ) -> Result<Self> {
         // Node.js has no AES-CFB-8.
@@ -429,13 +472,13 @@ impl Key {
         Self::import(
             attributes,
             params,
-            KeyData::Bytes(Format::RawSecret, secret),
+            KeyData::Bytes(Format::RawSecret, Secret::try_copy(secret).or_fail()?),
         )
     }
 
     pub fn from_pkey(
         attributes: Attributes,
-        params: &ImportParams,
+        params: ImportParams,
         kind: KeyType,
         key: PKey,
     ) -> Result<Self> {
@@ -443,7 +486,7 @@ impl Key {
             return Err(Error::unrecognized_algorithm());
         }
         if let Family::Akp(expected) = attributes.algorithm.family() {
-            attributes.check_usages_to_import(kind)?;
+            attributes.check_usages(kind.usages())?;
             if !key.is(expected) {
                 return Err(invalid_key_type());
             }
@@ -457,7 +500,7 @@ impl Key {
         Self::import(
             attributes,
             params,
-            KeyData::Bytes(format, &key.to_der(der).or_fail()?),
+            KeyData::Bytes(format, key.to_der(der).or_fail()?),
         )
     }
 }

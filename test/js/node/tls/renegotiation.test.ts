@@ -51,6 +51,113 @@ it("should fail if renegotiation fails using fetch", async () => {
   }
 });
 
+it.concurrent.each(
+  ["request", "session", "dispatcher"].flatMap(owner =>
+    ["server", "server behind a proxy", "proxy"].map(peer => [owner, peer]),
+  ),
+)(
+  "fetch asks the checkServerIdentity of a %s once per hop when the %s renegotiates during the call",
+  async (owner, peer) => {
+    const client = /* js */ `
+      const fs = require("fs");
+      const tls = {
+        ca: process.env.CERT,
+        checkServerIdentity(host) {
+          fs.writeSync(1, host + "\\n");
+          fs.readSync(0, Buffer.alloc(1));
+          if (host !== "localhost") return new Error("refused");
+        },
+      };
+      const barrier = fetch(process.env.BARRIER);
+      const proxy = process.env.PROXY || undefined;
+      const init = {
+        request: () => ({ tls, proxy }),
+        session: () => ({ session: new Bun.FetchSession({ tls, proxy }) }),
+        dispatcher() {
+          // For the proxy, which does not get the options of the dispatcher.
+          require("tls").setDefaultCACertificates([tls.ca]);
+          const { Agent, EnvHttpProxyAgent } = require("undici");
+          const Dispatcher = proxy ? EnvHttpProxyAgent : Agent;
+          return { dispatcher: new Dispatcher({ httpsProxy: proxy, noProxy: "example.test", connect: tls }) };
+        },
+      }[process.env.OWNER]();
+      fetch(process.env.FIRST, init)
+        .then(res => res.status, error => (error.cause ?? error).message)
+        .then(result => (console.log(result), barrier));
+    `;
+    const servers = /* js */ `
+      const { once } = require("events");
+      const { env } = process;
+      const result = { lines: [], reachedSecond: false };
+      const serve = onData =>
+        require("tls").createServer({ cert: env.CERT, key: env.KEY, maxVersion: "TLSv1.2" }, socket =>
+          socket.on("error", () => {}).once("data", data => onData(socket, data)),
+        );
+      const second = serve(() => (result.reachedSecond = true));
+      const first = serve(socket =>
+        socket.end("HTTP/1.1 302 Found\\r\\nContent-Length: 0\\r\\nLocation: https://127.0.0.1:" + second.address().port + "\\r\\n\\r\\n"),
+      );
+      const proxy = serve((socket, head) => {
+        const target = require("net").connect(Number(/:(\\d+) /.exec(head)[1]), "127.0.0.1");
+        socket.write("HTTP/1.1 200 OK\\r\\n\\r\\n");
+        socket.on("close", () => target.destroy()).pipe(target.on("error", () => {})).pipe(socket);
+      });
+      const barrier = require("http").createServer();
+      const all = [first, second, proxy, barrier];
+      (async () => {
+        for (const server of all) await once(server.listen(0, "127.0.0.1"), "listening");
+        const connected = Promise.all([once(env.PEER === "proxy" ? proxy : first, "secureConnection"), once(barrier, "request")]);
+        const redirected = once(second, "secureConnection");
+        const child = require("child_process").spawn(env.CLIENT_EXE, ["-e", env.CLIENT], {
+          argv0: env.OWNER === "dispatcher" ? "node" : undefined,
+          env: {
+            ...env,
+            FIRST: "https://localhost:" + first.address().port,
+            BARRIER: "http://127.0.0.1:" + barrier.address().port,
+            PROXY: env.PEER === "server" ? "" : "https://127.0.0.1:" + proxy.address().port,
+          },
+          stdio: ["pipe", "pipe", "inherit"],
+          timeout: 60_000,
+        });
+        child.on("exit", code => code === 0 || process.exit(1));
+        for await (const line of require("readline").createInterface({ input: child.stdout })) {
+          result.lines.push(line);
+          if (line !== "localhost" && line !== "127.0.0.1") continue;
+          if (result.lines.length === 1) {
+            const [[socket], [, response]] = await connected;
+            await new Promise((resolve, reject) => socket.renegotiate({}, error => (error ? reject(error) : setImmediate(resolve))));
+            // The HTTP thread follows this while the callback blocks, by when it has read the end of the renegotiation.
+            response.writeHead(302, { location: "/", connection: "close" }).end();
+            const followed = once(barrier, "request").then(([, response]) => response.end());
+            // A second report would block that thread until the callback returns.
+            await Promise.race([followed, require("timers/promises").setTimeout(2000, null, { ref: false })]);
+          } else await redirected;
+          child.stdin.write("x");
+        }
+        console.log(JSON.stringify(result));
+        for (const server of all) server.close();
+      })();
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["node", "-e", servers],
+      env: {
+        ...bunEnv,
+        ...Object.fromEntries(Object.keys(bunEnv).flatMap(key => (/_proxy$/i.test(key) ? [[key, undefined]] : []))),
+        CERT: tls.cert,
+        KEY: tls.key,
+        CLIENT: client,
+        CLIENT_EXE: bunExe(),
+        OWNER: owner,
+        PEER: peer,
+      },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)).toEqual({ lines: ["localhost", "127.0.0.1", "refused"], reachedSecond: false });
+    expect(exitCode).toBe(0);
+  },
+);
+
 it("allow renegotiation in https module", async () => {
   const { promise, resolve, reject } = Promise.withResolvers();
   const req = require("https").request(

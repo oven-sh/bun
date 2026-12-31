@@ -1651,6 +1651,13 @@ describe("SQL adapter environment variable precedence", () => {
       expect(tls).toEqual({ ca: "x" });
     });
 
+    test.each(["postgres", "mysql"])("tls.crl asks %s for verification, like tls.ca", adapter => {
+      expect(new SQL(`${adapter}://u:p@h/db`, { tls: { crl: "x" } }).options.sslMode).toBe(4);
+      expect(new SQL(`${adapter}://u:p@h/db`, { tls: { crl: "x", rejectUnauthorized: false } }).options.sslMode).toBe(
+        2,
+      );
+    });
+
     test("tls.checkServerIdentity asks for verification, like tls.ca", () => {
       const checkServerIdentity = () => undefined;
       const tlsOf = (tls: object, url = "postgres://h/d") => new SQL(url, { tls } as SQL.Options).options;

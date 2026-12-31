@@ -172,6 +172,23 @@ int us_socket_queued_input(struct us_socket_t *s) {
     return bsd_queued_input(us_poll_fd(&s->p));
 }
 
+void us_socket_discard_input(struct us_socket_t *s) {
+    if (s->flags.is_closed || !us_socket_is_established(s)) {
+        return;
+    }
+#ifdef _WIN32
+    const int recv_flags = 0;
+#else
+    const int recv_flags = MSG_DONTWAIT;
+#endif
+    char dropped[16 * 1024];
+    for (size_t i = 0; i < LIBUS_RECV_BUFFER_LENGTH / sizeof(dropped); i++) {
+        if (bsd_recv(us_poll_fd(&s->p), dropped, sizeof(dropped), recv_flags) <= 0) {
+            break;
+        }
+    }
+}
+
 int us_socket_close_would_drop_output(struct us_socket_t *s) {
     if (s->flags.is_closed || !us_socket_is_established(s)) {
         return 0;
@@ -964,6 +981,10 @@ int us_socket_keepalive(us_socket_r s, int enabled, unsigned int delay) {
         return bsd_socket_keepalive(us_poll_fd((struct us_poll_t *) s), enabled, delay);
     }
     return 0;
+}
+
+int us_socket_keepalive_probes(us_socket_r s, unsigned int interval, unsigned int count) {
+    return bsd_socket_keepalive_probes(us_poll_fd((struct us_poll_t *) s), interval, count);
 }
 
 void us_socket_pause(struct us_socket_t *s) {

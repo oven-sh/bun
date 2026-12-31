@@ -170,6 +170,11 @@ Ref<SourceProvider> SourceProvider::create(
     if (shouldGenerateCodeCoverage && !mayNeverRun)
         addToCodeCoverage(provider);
 
+    if (isCodeCoverageEnabled && !isBuiltin) {
+        if (auto* clientData = WebCore::clientData(globalObject->vm()); clientData->keepsModulesForCoverage)
+            clientData->modulesKeptForCoverage.append(provider);
+    }
+
     if (provider->m_alreadyBundled) {
         BunString str = Bun::toString(provider->sourceURL());
         Bun__addSourceProviderSourceMap(globalObject->bunVM(), provider.ptr(), &str);
@@ -210,8 +215,15 @@ JSC::VM& vmForBytecodeCache()
         vmPtr->refSuppressingSaferCPPChecking();
         s_vmForBytecodeCache = vmPtr.get();
         vmPtr->heap.acquireAccess();
+        // What a build started as `node` writes is run by `bun`.
+        vmPtr->codeCache()->setGeneratesForThisProcess(false);
     }
     return *s_vmForBytecodeCache;
+}
+
+extern "C" void Bun__BytecodeCacheVM__setGeneratesForThisProcess(bool value)
+{
+    vmForBytecodeCache().codeCache()->setGeneratesForThisProcess(value);
 }
 
 void ensureBuiltinNamesForBytecodeCache(JSC::VM& vm)

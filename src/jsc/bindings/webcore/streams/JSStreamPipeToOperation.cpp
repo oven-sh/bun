@@ -9,6 +9,7 @@
 #include "JSReadRequest.h"
 #include "JSReadableStream.h"
 #include "JSReadableStreamDefaultReader.h"
+#include "ErrorCode.h"
 #include "JSStreamsRuntime.h"
 #include "JSWritableStream.h"
 #include "JSWritableStreamDefaultWriter.h"
@@ -262,7 +263,7 @@ void JSStreamPipeToOperation::checkClosingMustBePropagatedBackward(JSGlobalObjec
     auto* destination = this->destination();
     if (!writableStreamCloseQueuedOrInFlight(destination) && destination->m_state != WritableStreamState::Closed)
         return;
-    JSValue destClosed = createTypeError(globalObject, "The destination WritableStream closed before all of the data could be piped to it"_s);
+    JSValue destClosed = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "The destination WritableStream closed before all of the data could be piped to it"_s);
     if (!m_preventCancel)
         shutdownWithAction(globalObject, ShutdownAction::CancelSource, destClosed, true);
     else
@@ -402,7 +403,17 @@ void JSStreamPipeToOperation::onSignalAbort(JSGlobalObject* globalObject, JSValu
 {
     if (m_finalized)
         return;
-    shutdownWithAction(globalObject, ShutdownAction::AbortBoth, reason, true);
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // The AbortError of the node: modules becomes a DOMException, as in Node.js.
+    if (auto* error = dynamicDowncast<ErrorInstance>(reason); error && Bun::isCreatedWithCode(globalObject, error, Bun::ErrorCode::ABORT_ERR)) {
+        JSValue value = error->getDirect(vm, JSC::Identifiers::messageAtom());
+        String message = value && value.isString() ? value.toWTFString(globalObject) : String();
+        RETURN_IF_EXCEPTION(scope, );
+        reason = createDOMExceptionObject(globalObject, ExceptionCode::AbortError, message);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+    RELEASE_AND_RETURN(scope, shutdownWithAction(globalObject, ShutdownAction::AbortBoth, reason, true));
 }
 
 #define WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(name, method)                                                \

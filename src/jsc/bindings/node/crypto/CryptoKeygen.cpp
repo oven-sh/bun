@@ -111,7 +111,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGenerateKey, (JSC::JSGlobalObject * lexicalGlobalObje
     EXCEPTION_ASSERT(ctx.has_value() == !scope.exception());
     RETURN_IF_EXCEPTION(scope, {});
 
-    NodeCryptoJob::schedule<SecretKeyJobCtx>(lexicalGlobalObject, callbackValue, WTF::move(ctx.value()));
+    NodeCryptoJob::schedule<SecretKeyJobCtx>(lexicalGlobalObject, AsyncHooksEvent::KeyGenRequest, callbackValue, WTF::move(ctx.value()));
 
     return JSValue::encode(jsUndefined());
 }

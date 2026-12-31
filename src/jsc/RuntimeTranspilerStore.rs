@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use bun_alloc::Arena;
 use bun_ast::ASTMemoryAllocator;
@@ -34,7 +34,7 @@ use crate::import_order::{GraphID, Held, ImportOrder, JobNumber};
 use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
-use crate::saved_source_map::SavedSourceMap;
+use crate::saved_source_map::{SavedSourceMap, SourceMapsSupport};
 use crate::strong::Optional as StrongOptional;
 use crate::task::report_error_or_terminate;
 use crate::virtual_machine::{RuntimeSourceMapHandler, VirtualMachine, process_fetch_log};
@@ -156,15 +156,6 @@ fn dump_source_string_failiable(
     }
 
     Ok(())
-}
-
-// `pub`: also consumed cross-crate by bun_runtime's ModuleLoader transpile path
-// (runtime/jsc_hooks.rs). The one-shot AtomicBool
-// must stay shared between that path and this store — whichever transpiles the
-// main module first consumes it.
-pub fn set_break_point_on_first_line() -> bool {
-    static SET_BREAK_POINT: AtomicBool = AtomicBool::new(true);
-    SET_BREAK_POINT.swap(false, Ordering::SeqCst)
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -317,6 +308,7 @@ impl RuntimeTranspilerStore {
         let jsc_vm = vm.jsc_vm();
         self.finish_fetched();
         while let Some(next) = self.take_next_held().or_else(|| jobs.next().map(Held::Job)) {
+            event_loop.will_run_callback();
             let fulfilled = match next {
                 Held::File(file) => self.hand_files_to_loader(file, global),
                 Held::Job(job) => {
@@ -357,6 +349,8 @@ impl RuntimeTranspilerStore {
         // A copy of the resolver's `extra_cjs_extensions`.
         extra_cjs_extensions: Box<[Box<[u8]>]>,
         module_loader: JSValue,
+        // The source maps switch of `vm` now.
+        source_maps_support: SourceMapsSupport,
     ) -> *mut c_void {
         // The job reads it on another thread, which must not be the one to make it.
         let _ = vm.transpiler.get();
@@ -412,6 +406,7 @@ impl RuntimeTranspilerStore {
                 is_counted_load,
                 resolved_source,
                 generation_number: self.generation_number.load(Ordering::SeqCst),
+                source_maps_support,
                 parse_error: None,
                 work_task: WorkPoolTask {
                     node: Default::default(),
@@ -471,6 +466,8 @@ pub struct TranspilerJob {
     /// See `SourceFiles::will_load_on_thread`.
     is_counted_load: bool,
     pub(crate) generation_number: u32,
+    /// The source maps switch when the JS thread asked for the module. The pool thread gives it to `put_mappings`.
+    pub(crate) source_maps_support: SourceMapsSupport,
     pub(crate) log: bun_ast::Log,
     pub(crate) parse_error: Option<crate::CrateError>,
     /// Moved out by `run_from_js_thread`; dropped with the slot otherwise.
@@ -762,6 +759,7 @@ impl TranspilerJob {
         let path = bun_paths::fs::Path::init(&this.path_text);
         let specifier = path.text;
         let loader = this.loader;
+        let source_maps_support = this.source_maps_support;
         let this_tag = this.resolved_source.tag;
 
         let mut cache = RuntimeTranspilerCache::default();
@@ -816,9 +814,13 @@ impl TranspilerJob {
         let is_main = vm_main
             .is_some_and(|vm_main| vm_main_hash == hash && strings::eql_long(vm_main, path.text));
 
+        let by_extension =
+            bun_core::node_module_flags::pretends_to_be_node() && !path.text.starts_with(b"data:");
         let is_module_by_extension = path.is_file()
             && bun_resolver::module_type_from_ext(path.name().ext) == Some(ModuleType::Esm);
         let module_type: ModuleType = match this_tag {
+            _ if by_extension && matches!(path.name().ext, b".mjs" | b".mts") => ModuleType::Esm,
+            _ if by_extension && path.name().ext == b".cts" => ModuleType::Cjs,
             // The text of a `.mjs` file decides, not `"type": "commonjs"`.
             ResolvedSourceTag::PackageJsonTypeCommonjs if is_module_by_extension => {
                 ModuleType::Unknown
@@ -850,10 +852,8 @@ impl TranspilerJob {
                 true => TestRunRole::Import,
                 false => TestRunRole::None,
             },
-            set_breakpoint_on_first_line: debugger()
-                .is_some_and(|d| d.set_breakpoint_on_first_line)
-                && is_main
-                && set_break_point_on_first_line(),
+            set_breakpoint_on_first_line: is_main
+                && debugger().is_some_and(|d| d.take_breakpoint_on_first_line()),
             runtime_transpiler_cache: if !RuntimeTranspilerCache::is_disabled() {
                 Some(&mut cache)
             } else {
@@ -916,6 +916,8 @@ impl TranspilerJob {
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),
                 },
+                entry.metadata.source_mapping_url,
+                source_maps_support,
                 system,
             );
 
@@ -934,9 +936,16 @@ impl TranspilerJob {
                 None
             };
 
+            let own_source_map = crate::saved_source_map::own_source_map_binding(
+                &parse_result.source,
+                entry.metadata.source_mapping_url,
+                source_maps_support,
+                transpiler.resolver.watcher.as_deref(),
+            );
             this.resolved_source = ResolvedSource {
                 source_code: core::mem::take(&mut entry.output_code),
                 is_commonjs_module: entry.metadata.module_type == CacheModuleType::Cjs,
+                own_source_map,
                 module_info,
                 tag: this_tag,
                 ..Default::default()
@@ -970,6 +979,7 @@ impl TranspilerJob {
                 transpiler.options.target,
                 HardcodedAliasCfg {
                     rewrite_jest_for_tests: transpiler.options.rewrite_jest_for_tests,
+                    is_for_runtime: true,
                 },
             ) {
                 // The `module.import` tracing channel publishes it as it is written.
@@ -1009,7 +1019,13 @@ impl TranspilerJob {
             **source_code_printer = BufferPrinter::init(writer);
         }
 
-        let printed_ast = PrintedAst::new(&parse_result.ast);
+        let own_source_map = crate::saved_source_map::own_source_map_binding(
+            &parse_result.source,
+            parse_result.ast.source_mapping_url,
+            source_maps_support,
+            transpiler.resolver.watcher.as_deref(),
+        );
+        let printed_ast = PrintedAst::new(&parse_result.ast, own_source_map);
         let system = printed_ast.system;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =
             if use_isolation_source_provider_cache
@@ -1035,6 +1051,8 @@ impl TranspilerJob {
                 source_mappings,
                 debugger: debugger(),
                 cache: &cache,
+                source_mapping_url: parse_result.ast.source_mapping_url,
+                support: source_maps_support,
                 system,
             };
             transpiler.print_with_source_map(

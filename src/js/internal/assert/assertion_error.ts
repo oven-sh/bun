@@ -8,6 +8,7 @@ const { printMyersDiff, printSimpleMyersDiff } = require("internal/assert/myers_
 
 const ErrorCaptureStackTrace = Error.captureStackTrace;
 const ObjectAssign = Object.assign;
+const ReflectSet = Reflect.set;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ObjectPrototypeHasOwnProperty = Object.prototype.hasOwnProperty;
@@ -256,10 +257,10 @@ function addEllipsis(string) {
 
 class AssertionError extends Error {
   declare diff: string;
-  generatedMessage: boolean;
-  actual: unknown;
-  expected: unknown;
-  operator!: string;
+  declare generatedMessage: boolean;
+  declare actual: unknown;
+  declare expected: unknown;
+  declare operator: string | undefined;
 
   constructor(options) {
     validateObject(options, "options");
@@ -274,9 +275,8 @@ class AssertionError extends Error {
     } = options;
     let { actual, expected } = options;
 
-    // NOTE: stack trace is always writable.
     const limit = Error.stackTraceLimit;
-    Error.stackTraceLimit = 0;
+    ReflectSet(Error, "stackTraceLimit", 0);
 
     if (message != null) {
       if (kMethodsWithCustomMessageDiff.has(operator)) {
@@ -369,7 +369,7 @@ class AssertionError extends Error {
       }
     }
 
-    Error.stackTraceLimit = limit;
+    ReflectSet(Error, "stackTraceLimit", limit);
 
     this.generatedMessage = !message;
     ObjectDefineProperty(this, "name", {
@@ -381,6 +381,9 @@ class AssertionError extends Error {
     });
     this.code = "ERR_ASSERTION";
     if (details) {
+      this.actual = undefined;
+      this.expected = undefined;
+      this.operator = undefined;
       for (let i = 0; i < details.length; i++) {
         this["message " + i] = details[i].message;
         this["actual " + i] = details[i].actual;

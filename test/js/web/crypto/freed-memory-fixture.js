@@ -1,6 +1,7 @@
 // Uses a key in one way, then prints uninitialized buffers for the test to search.
 // The key arrives encrypted or in another encoding, so any copy in them was made by Bun.
 import { serialize } from "bun:jsc";
+import { spawn } from "node:child_process";
 import node from "node:crypto";
 import { promisify } from "node:util";
 
@@ -52,6 +53,20 @@ function send(message) {
 }
 const next = () => new Promise(resolve => ((answer = resolve), send("next")));
 
+// node:child_process has another format than Bun.spawn().
+const child = (...args) =>
+  (peer ??= spawn(process.execPath, args, {
+    serialization: "advanced",
+    stdio: ["ignore", "ignore", "inherit", "ipc"],
+  }));
+const echo = () => child("-e", `process.on("message", it => process.send(it))`);
+const reply = () => new Promise((resolve, reject) => peer.once("message", resolve).once("exit", reject));
+const throwsWhenRead = {
+  get a() {
+    throw Object.assign(new Error(), { code: "READ" });
+  },
+};
+
 function once(f) {
   let promise;
   return () => (promise ??= f());
@@ -83,6 +98,22 @@ const operations = {
     const [key] = await next();
     allocate();
     if (!keep(key.export()).equals(bytes()) || (await next()) !== "closed") throw new Error("unexpected message");
+  }),
+  "a round trip through node:child_process": once(async () => {
+    echo().send([await keyObject(), filler(4000)]);
+    allocate();
+    const [key] = await reply();
+    if (!keep(keep(key).export()).equals(bytes())) throw new Error("unexpected message");
+  }),
+  "a send() of node:child_process that throws": () =>
+    load(true).then(key => fails("READ", () => echo().send([key, filler(4000), throwsWhenRead]))),
+  "receiving in parts through node:child_process": once(async () => {
+    child(`${import.meta.dir}/ipc-peer-fixture.js`, hex, "v8").send("next");
+    await reply();
+    peer.send("next");
+    const [key] = await reply();
+    allocate();
+    if (!keep(keep(key).export()).equals(bytes())) throw new Error("unexpected message");
   }),
   "createSecretKey of a 16-bit string": withWideBase64(key => keep(node.createSecretKey(key, "base64url"))),
   "createPrivateKey of a 16-bit string": withWideBase64(key =>
@@ -134,6 +165,8 @@ const operations = {
   "createSecretKey": () => keep(node.createSecretKey(hex, "hex")),
   "a passphrase": () =>
     fails("ERR_OSSL_PEM_NO_START_LINE", () => node.createPrivateKey({ key: "-", passphrase: text() })),
+  "parsePKCS12": () =>
+    fails("ERR_CRYPTO_OPERATION_FAILED", () => node.parsePKCS12(Buffer.from("-"), { passphrase: text() })),
   "ECDH.setPrivateKey": () =>
     fails("ERR_CRYPTO_INVALID_KEYTYPE", () => node.createECDH("prime256v1").setPrivateKey(hex, "hex")),
   "DiffieHellman.setPrivateKey": () => node.createDiffieHellman(Buffer.from([23])).setPrivateKey(hex, "hex"),

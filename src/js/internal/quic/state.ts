@@ -1,4 +1,4 @@
-// Ported from Node.js lib/internal/quic/state.js (v26.3.0).
+// Ported from Node.js lib/internal/quic/state.js (v26.12.1).
 const { uncurryThis } = require("internal/primordials");
 const { isArrayBuffer } = require("node:util/types");
 const { inspect } = require("node:util");
@@ -31,10 +31,12 @@ const {
   IDX_STATE_SESSION_STREAM_OPEN_ALLOWED,
   IDX_STATE_SESSION_PRIORITY_SUPPORTED,
   IDX_STATE_SESSION_HEADERS_SUPPORTED,
+  IDX_STATE_SESSION_STREAM_CALLBACKS_SUPPORTED,
   IDX_STATE_SESSION_WRAPPED,
   IDX_STATE_SESSION_APPLICATION_TYPE,
   IDX_STATE_SESSION_NO_ERROR_CODE,
   IDX_STATE_SESSION_INTERNAL_ERROR_CODE,
+  IDX_STATE_SESSION_REQUEST_REJECTED_CODE,
   IDX_STATE_SESSION_MAX_DATAGRAM_SIZE,
   IDX_STATE_SESSION_LAST_DATAGRAM_ID,
   IDX_STATE_SESSION_MAX_PENDING_DATAGRAMS,
@@ -64,8 +66,9 @@ const {
   IDX_STATE_STREAM_WANTS_STOP_SENDING,
   IDX_STATE_STREAM_RECEIVED_EARLY_DATA,
   IDX_STATE_STREAM_WRITE_DESIRED_SIZE,
-  IDX_STATE_STREAM_HIGH_WATER_MARK,
+  IDX_STATE_STREAM_BUDGET,
   IDX_STATE_STREAM_RESET_CODE,
+  IDX_STATE_STREAM_CLOSE_CODE,
 } = require("internal/quic/binding");
 
 const kEmptyObject = { __proto__: null };
@@ -265,6 +268,7 @@ class QuicSessionState {
   static #LISTENER_SESSION_TICKET = 1 << 3;
   static #LISTENER_NEW_TOKEN = 1 << 4;
   static #LISTENER_ORIGIN = 1 << 5;
+  static #LISTENER_APPLICATION = 1 << 6;
 
   #getListenerFlag(flag) {
     const handle = this.#handle;
@@ -289,6 +293,14 @@ class QuicSessionState {
       val ? current | flag : current & ~flag,
       kIsLittleEndian,
     );
+  }
+
+  /** @type {boolean} */
+  get hasApplicationListener() {
+    return this.#getListenerFlag(QuicSessionState.#LISTENER_APPLICATION);
+  }
+  set hasApplicationListener(val) {
+    this.#setListenerFlag(QuicSessionState.#LISTENER_APPLICATION, val);
   }
 
   /** @type {boolean} */
@@ -402,6 +414,18 @@ class QuicSessionState {
     return DataViewPrototypeGetUint8(handle, this.#offset + IDX_STATE_SESSION_HEADERS_SUPPORTED);
   }
 
+  /**
+   * Whether the negotiated application dispatches the session-level
+   * stream callbacks (onheaders et al) for incoming streams.
+   * Returns 0 (unknown), 1 (supported), or 2 (not supported).
+   * @type {number}
+   */
+  get streamCallbacksSupported() {
+    const handle = this.#handle;
+    if (handle === undefined) return undefined;
+    return DataViewPrototypeGetUint8(handle, this.#offset + IDX_STATE_SESSION_STREAM_CALLBACKS_SUPPORTED);
+  }
+
   /** @type {boolean} */
   get isWrapped() {
     const handle = this.#handle;
@@ -428,6 +452,16 @@ class QuicSessionState {
     const handle = this.#handle;
     if (handle === undefined) return undefined;
     return DataViewPrototypeGetBigUint64(handle, this.#offset + IDX_STATE_SESSION_INTERNAL_ERROR_CODE, kIsLittleEndian);
+  }
+
+  get requestRejectedCode() {
+    const handle = this.#handle;
+    if (handle === undefined) return undefined;
+    return DataViewPrototypeGetBigUint64(
+      handle,
+      this.#offset + IDX_STATE_SESSION_REQUEST_REJECTED_CODE,
+      kIsLittleEndian,
+    );
   }
 
   /** @type {number} */
@@ -593,8 +627,6 @@ class QuicStreamState {
   #handle;
   /** @type {number} */
   #offset = 0;
-  /** @type {bigint|undefined} */
-  #id = undefined;
 
   /**
    * @param {symbol} privateSymbol
@@ -616,7 +648,7 @@ class QuicStreamState {
   /** @type {bigint} */
   get id() {
     const handle = this.#handle;
-    if (handle === undefined) return this.#id;
+    if (handle === undefined) return undefined;
     return DataViewPrototypeGetBigInt64(handle, this.#offset + IDX_STATE_STREAM_ID, kIsLittleEndian);
   }
 
@@ -761,6 +793,11 @@ class QuicStreamState {
   }
 
   /** @type {bigint} */
+  get closeCode() {
+    return DataViewPrototypeGetBigUint64(this.#handle, this.#offset + IDX_STATE_STREAM_CLOSE_CODE, kIsLittleEndian);
+  }
+
+  /** @type {number} */
   get writeDesiredSize() {
     const handle = this.#handle;
     if (handle === undefined) return undefined;
@@ -774,16 +811,16 @@ class QuicStreamState {
   }
 
   /** @type {number} */
-  get highWaterMark() {
+  get budget() {
     const handle = this.#handle;
     if (handle === undefined) return undefined;
-    return DataViewPrototypeGetUint32(handle, this.#offset + IDX_STATE_STREAM_HIGH_WATER_MARK, kIsLittleEndian);
+    return DataViewPrototypeGetUint32(handle, this.#offset + IDX_STATE_STREAM_BUDGET, kIsLittleEndian);
   }
 
-  set highWaterMark(val) {
+  set budget(val) {
     const handle = this.#handle;
     if (handle === undefined) return;
-    DataViewPrototypeSetUint32(handle, this.#offset + IDX_STATE_STREAM_HIGH_WATER_MARK, val, kIsLittleEndian);
+    DataViewPrototypeSetUint32(handle, this.#offset + IDX_STATE_STREAM_BUDGET, val, kIsLittleEndian);
   }
 
   toString() {
@@ -804,13 +841,11 @@ class QuicStreamState {
       hasReader,
       wantsBlock,
       wantsReset,
-      wantsHeaders,
-      wantsTrailers,
       wantsStopSending,
       early,
       resetCode,
       writeDesiredSize,
-      highWaterMark,
+      budget,
     } = this;
     return {
       __proto__: null,
@@ -825,13 +860,11 @@ class QuicStreamState {
       hasReader,
       wantsBlock,
       wantsReset,
-      wantsHeaders,
-      wantsTrailers,
       wantsStopSending,
       early,
       resetCode: `${resetCode}`,
       writeDesiredSize,
-      highWaterMark,
+      budget,
     };
   }
 
@@ -862,13 +895,11 @@ class QuicStreamState {
       hasReader,
       wantsBlock,
       wantsReset,
-      wantsHeaders,
-      wantsTrailers,
       wantsStopSending,
       early,
       resetCode,
       writeDesiredSize,
-      highWaterMark,
+      budget,
     } = this;
 
     return `QuicStreamState ${inspect(
@@ -884,21 +915,18 @@ class QuicStreamState {
         hasReader,
         wantsBlock,
         wantsReset,
-        wantsHeaders,
-        wantsTrailers,
         wantsStopSending,
         early,
         resetCode,
         writeDesiredSize,
-        highWaterMark,
+        budget,
       },
       opts,
     )}`;
   }
 
   [kFinishClose]() {
-    this.#id = this.id;
-    this.#handle = undefined;
+    // Each stream has a buffer of its own, so the getters go on reporting the final state.
   }
 }
 

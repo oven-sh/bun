@@ -1,0 +1,142 @@
+--- a/include/lsquic.h
++++ b/include/lsquic.h
+@@ -2349,7 +2349,7 @@
+  * transport NO_ERROR.
+  */
+ void
+-lsquic_conn_abort_error (lsquic_conn_t *, int is_app, unsigned error_code,
++lsquic_conn_abort_error (lsquic_conn_t *, int is_app, uint64_t error_code,
+                          const char *reason);
+ 
+ /**
+--- a/src/liblsquic/lsquic_conn.c
++++ b/src/liblsquic/lsquic_conn.c
+@@ -216,7 +216,7 @@
+  * code and reason. lsquic_conn_close() always sends transport NO_ERROR. */
+ void
+ lsquic_conn_abort_error (struct lsquic_conn *lconn, int is_app,
+-                         unsigned error_code, const char *reason)
++                         uint64_t error_code, const char *reason)
+ {
+     lconn->cn_if->ci_abort_error(lconn, is_app, error_code, "%s",
+                                  reason ? reason : "");
+--- a/src/liblsquic/lsquic_conn.h
++++ b/src/liblsquic/lsquic_conn.h
+@@ -230,7 +230,7 @@
+ 
+     /* Abort connection with error */
+     void
+-    (*ci_abort_error) (struct lsquic_conn *, int is_app, unsigned error_code,
++    (*ci_abort_error) (struct lsquic_conn *, int is_app, uint64_t error_code,
+                                                         const char *format, ...)
+ #if __GNUC__
+             __attribute__((format(printf, 4, 5)))
+--- a/src/liblsquic/lsquic_full_conn_ietf.c
++++ b/src/liblsquic/lsquic_full_conn_ietf.c
+@@ -297,7 +297,7 @@
+     {
+         enum trans_error_code   tec;
+         enum http_error_code    hec;
+-        unsigned                err;
++        uint64_t                err;
+     }                           u;
+ };
+ 
+@@ -2552,7 +2552,7 @@
+ {
+     /* bun: use the stream's queued ss_error_code instead of HEC_NO_ERROR. */
+     if (0 == generate_stop_sending_frame_by_id(conn, stream->id,
+-                stream->ss_error_code ? stream->ss_error_code : HEC_NO_ERROR))
++                stream->ss_error_code_set ? stream->ss_error_code : HEC_NO_ERROR))
+     {
+         lsquic_stream_ss_frame_sent(stream);
+         return 1;
+@@ -9080,7 +9080,7 @@
+ 
+ static void
+ ietf_full_conn_ci_abort_error (struct lsquic_conn *lconn, int is_app,
+-                                unsigned error_code, const char *fmt, ...)
++                                uint64_t error_code, const char *fmt, ...)
+ {
+     struct ietf_full_conn *const conn = (struct ietf_full_conn *) lconn;
+     va_list ap;
+@@ -9099,7 +9099,7 @@
+     }
+     else
+         err_str = fmt;
+-    LSQ_INFO("abort error: is_app: %d; error code: %u; error str: %s",
++    LSQ_INFO("abort error: is_app: %d; error code: %"PRIu64"; error str: %s",
+         is_app, error_code, err_str);
+     ABORT_QUIETLY(is_app, error_code, "%s", err_str);
+     /* bun: ABORT_QUIETLY only raises IFC_ERROR; it does not make the
+--- a/src/liblsquic/lsquic_mini_conn_ietf.c
++++ b/src/liblsquic/lsquic_mini_conn_ietf.c
+@@ -51,7 +51,7 @@
+ 
+ static void
+ ietf_mini_conn_ci_abort_error (struct lsquic_conn *lconn, int is_app,
+-                                unsigned error_code, const char *fmt, ...);
++                                uint64_t error_code, const char *fmt, ...);
+ 
+ static const enum header_type el2hety[] =
+ {
+@@ -2417,7 +2417,7 @@
+ 
+ static void
+ ietf_mini_conn_ci_abort_error (struct lsquic_conn *lconn, int is_app,
+-                                unsigned error_code, const char *fmt, ...)
++                                uint64_t error_code, const char *fmt, ...)
+ {
+     struct ietf_mini_conn *conn = (struct ietf_mini_conn *) lconn;
+     va_list ap;
+@@ -2434,7 +2434,7 @@
+     }
+     else
+         err_str = fmt;
+-    LSQ_INFO("abort error: is_app: %d; error code: %u; error str: %s",
++    LSQ_INFO("abort error: is_app: %d; error code: %"PRIu64"; error str: %s",
+         is_app, error_code, err_str);
+     conn->imc_flags |= IMC_ERROR|IMC_ABORT_ERROR;
+     if (is_app)
+--- a/src/liblsquic/lsquic_parse.h
++++ b/src/liblsquic/lsquic_parse.h
+@@ -176,7 +176,7 @@
+                                 unsigned frame_type, size_t reason_len);
+     int
+     (*pf_gen_connect_close_frame) (unsigned char *buf, size_t buf_len,
+-        int app_error, unsigned error_code, const char *reason, int reason_len);
++        int app_error, uint64_t error_code, const char *reason, int reason_len);
+     int
+     (*pf_parse_connect_close_frame) (const unsigned char *buf, size_t buf_len,
+                 int *app_error, uint64_t *error_code, uint16_t *reason_length,
+--- a/src/liblsquic/lsquic_parse_ietf_v1.c
++++ b/src/liblsquic/lsquic_parse_ietf_v1.c
+@@ -895,7 +895,7 @@
+ 
+ static int
+ ietf_v1_gen_connect_close_frame (unsigned char *buf, size_t buf_len,
+-    int app_error, unsigned error_code, const char *reason, int reason_len)
++    int app_error, uint64_t error_code, const char *reason, int reason_len)
+ {
+     size_t needed;
+     unsigned bits_error, bits_reason;
+--- a/src/liblsquic/lsquic_stream.c
++++ b/src/liblsquic/lsquic_stream.c
+@@ -4602,6 +4602,7 @@
+                                  uint64_t error_code)
+ {
+     stream->ss_error_code = error_code;
++    stream->ss_error_code_set = 1;
+     /* stream_shutdown_read queues SMQF_SEND_STOP_SENDING (via
+      * handle_early_read_shutdown) and marks U_READ_DONE. */
+     stream_shutdown_read(stream);
+--- a/src/liblsquic/lsquic_stream.h
++++ b/src/liblsquic/lsquic_stream.h
+@@ -277,6 +277,7 @@
+     uint64_t                        error_code;
+     /* bun: code for an outgoing STOP_SENDING frame (default HEC_NO_ERROR). */
+     uint64_t                        ss_error_code;
++    int                             ss_error_code_set;
+ 
+     /* From the network, we get frames, which we keep on a list ordered
+      * by offset.

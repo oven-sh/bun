@@ -14,6 +14,7 @@ const CLASSIFIED_WORD_COUNT: usize = count_classified_words();
 const CLASSIFIED_WORDS: [ClassifiedWord; CLASSIFIED_WORD_COUNT] = collect_classified_words();
 const MAX_WORD_LENGTH: usize = longest_word_length();
 
+#[optimize(speed)]
 pub fn classify_name(text: &[u8]) -> NameClass {
     match text {
         [] => NameClass::Ordinary,

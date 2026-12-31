@@ -10,7 +10,13 @@ use bun_jsc::{
 };
 use bun_lsquic_sys as lsquic;
 
-use super::session::{H3_INTERNAL_ERROR, Initiator, QuicSession, SessionEvent};
+use crate::api::h2::connection::Role;
+use crate::api::h2::field_checks::{BlockKind, FieldChecks, Section};
+use bun_http_types::h2::fields::{has_edge_whitespace, is_malformed_name};
+
+use super::session::{
+    H3_INTERNAL_ERROR, H3_REQUEST_REJECTED, Initiator, QuicSession, SessionEvent,
+};
 use super::state_and_stats::StateAndStatsBuffer;
 
 const QUIC_STREAM_HEADERS_KIND_HINTS: u32 = 0;
@@ -41,7 +47,9 @@ pub(crate) struct StreamState {
     pub(crate) wants_stop_sending: u8,
     pub(crate) received_early_data: u8,
     pub(crate) write_desired_size: u32,
-    pub(crate) high_water_mark: u32,
+    pub(crate) budget: u32,
+    /// The code that `closed` rejects with. Unlike `reset_code`, this side can have chosen it.
+    pub(crate) close_code: u64,
 }
 bun_core::impl_pod!(StreamState);
 
@@ -64,13 +72,18 @@ pub(crate) const STREAM_STATS_FIELDS: &[&str] = &[
 const IDX_STATS_CREATED_AT: usize = 0;
 const IDX_STATS_OPENED_AT: usize = 1;
 const IDX_STATS_RECEIVED_AT: usize = 2;
+const IDX_STATS_ACKED_AT: usize = 3;
 const IDX_STATS_DESTROYED_AT: usize = 4;
 const IDX_STATS_BYTES_RECEIVED: usize = 5;
 const IDX_STATS_BYTES_SENT: usize = 6;
+const IDX_STATS_MAX_OFFSET: usize = 7;
+const IDX_STATS_MAX_OFFSET_ACK: usize = 8;
+const IDX_STATS_MAX_OFFSET_RECV: usize = 9;
+const IDX_STATS_FINAL_SIZE: usize = 10;
 const IDX_STATS_BYTES_ACCUMULATED: usize = 11;
 const IDX_STATS_MAX_BYTES_ACCUMULATED: usize = 12;
 
-const DEFAULT_HIGH_WATER_MARK: u32 = 16 * 1024;
+const DEFAULT_BUDGET: u32 = 16 * 1024;
 
 /// A stream with this many unread bytes stops raising its receive limit until JS has read half of them.
 const INBOUND_HOLD_BYTES: usize = 256 * 1024;
@@ -85,7 +98,6 @@ const DEFAULT_PRIORITY: (u8, bool) = (3, false);
 const PULL_STATUS_EOS: f64 = 0.0;
 const PULL_STATUS_DATA: f64 = 1.0;
 const PULL_STATUS_BLOCKED: f64 = 2.0;
-const PULL_STATUS_ERROR: f64 = -1.0;
 
 /// Identifies a stream within its session. Keys are never reused, so unlike a pointer,
 /// a stale key can't match a newer stream.
@@ -122,7 +134,6 @@ pub(super) enum InboundState {
     #[default]
     Open,
     Ended,
-    Errored,
 }
 
 #[derive(Default)]
@@ -134,11 +145,8 @@ pub(super) struct Inbound {
 }
 
 impl Inbound {
-    /// An error outlasts the end.
     fn end(&mut self) {
-        if self.state == InboundState::Open {
-            self.state = InboundState::Ended;
-        }
+        self.state = InboundState::Ended;
     }
 }
 
@@ -167,6 +175,8 @@ pub(crate) struct QuicStream {
     was_pending: Cell<bool>,
     wrote_to_lsquic: Cell<bool>,
     headers_received: Cell<bool>,
+    trailers_received: Cell<bool>,
+    host_received: Cell<bool>,
     /// The content-length of the request this server stream carries.
     request_length: Cell<Option<u64>>,
     headers_sent: Cell<bool>,
@@ -214,6 +224,8 @@ impl QuicStream {
             was_pending: Cell::new(false),
             wrote_to_lsquic: Cell::new(false),
             headers_received: Cell::new(false),
+            trailers_received: Cell::new(false),
+            host_received: Cell::new(false),
             request_length: Cell::new(None),
             headers_sent: Cell::new(false),
             headers_refused: Cell::new(false),
@@ -235,7 +247,7 @@ impl QuicStream {
         this.state_and_stats.with_state(|s| {
             s.id = -1;
             s.pending = 1;
-            s.high_water_mark = DEFAULT_HIGH_WATER_MARK;
+            s.budget = DEFAULT_BUDGET;
         });
         Ok(this)
     }
@@ -368,7 +380,7 @@ impl QuicStream {
     }
     pub(super) fn pre_reset_code(&self) -> Option<u64> {
         let state = self.state_and_stats.state.get();
-        (state.reset != 0).then_some(state.reset_code)
+        (state.reset != 0).then_some(state.close_code)
     }
     fn is_write_done(&self) -> bool {
         let state = self.state_and_stats.state.get();
@@ -417,6 +429,16 @@ impl QuicStream {
         }
         self.ls().is_some_and(|s| s.has_unacked_data())
     }
+    /// lsquic counts the packets that wait for an ACK, so the offset advances once none is left.
+    pub(super) fn refresh_acknowledged(&self) {
+        let sent = self.state_and_stats.stats[IDX_STATS_MAX_OFFSET].get();
+        if sent != self.state_and_stats.stats[IDX_STATS_MAX_OFFSET_ACK].get()
+            && self.ls().is_some_and(|s| !s.has_unacked_data())
+        {
+            self.state_and_stats.stats[IDX_STATS_MAX_OFFSET_ACK].set(sent);
+            self.state_and_stats.stats[IDX_STATS_ACKED_AT].set(super::now_ns());
+        }
+    }
     /// True until lsquic opens the stream.
     pub(super) fn is_pending(&self) -> bool {
         self.state_and_stats.state.get().pending != 0
@@ -452,6 +474,7 @@ impl QuicStream {
         if !data.is_empty() {
             let stats = &self.state_and_stats.stats;
             stats[IDX_STATS_BYTES_RECEIVED].add(data.len() as u64);
+            stats[IDX_STATS_MAX_OFFSET_RECV].add(data.len() as u64);
             stats[IDX_STATS_RECEIVED_AT].set(super::now_ns());
             let acc = stats[IDX_STATS_BYTES_ACCUMULATED].get() + data.len() as u64;
             stats[IDX_STATS_BYTES_ACCUMULATED].set(acc);
@@ -459,6 +482,8 @@ impl QuicStream {
         }
         if fin {
             self.state_and_stats.with_state(|s| s.fin_received = 1);
+            let stats = &self.state_and_stats.stats;
+            stats[IDX_STATS_FINAL_SIZE].set(stats[IDX_STATS_BYTES_RECEIVED].get());
         }
     }
 
@@ -507,8 +532,8 @@ impl QuicStream {
             && self.state_and_stats.state.get().read_ended != 0;
         self.state_and_stats.with_state(|s| {
             s.write_ended = 1;
-            if local_uni && code != 0 && s.reset_code == 0 {
-                s.reset_code = code;
+            if local_uni && code != 0 && s.close_code == 0 {
+                s.close_code = code;
             }
         });
         self.discard_outbound();
@@ -537,16 +562,15 @@ impl QuicStream {
         if self.destroyed.get() {
             return;
         }
-        self.inbound.with_mut(|inbound| {
-            inbound.chunks.clear();
-            inbound.unread = 0;
-            inbound.state = InboundState::Errored;
-        });
+        self.inbound.with_mut(Inbound::end);
         self.state_and_stats.with_state(|s| {
             s.reset = 1;
             // First reset wins: lsquic re-resets rejected 0-RTT streams with
             // code 0 after cancel_early_rejected recorded the application
             // error node reports, which would erase it.
+            if s.close_code == 0 {
+                s.close_code = code;
+            }
             if s.reset_code == 0 {
                 s.reset_code = code;
             }
@@ -640,6 +664,7 @@ impl QuicStream {
             self.blocked_reported.set(false);
             self.wrote_to_lsquic.set(true);
             self.state_and_stats.stats[IDX_STATS_BYTES_SENT].add(n as u64);
+            self.state_and_stats.stats[IDX_STATS_MAX_OFFSET].add(n as u64);
             if (n as usize) < offered {
                 self.note_write_blocked();
                 break;
@@ -664,8 +689,8 @@ impl QuicStream {
         let pending = self.outbound.get().data.len() as u32;
         let (was_full, hwm) = self.state_and_stats.with_state(|s| {
             let was_full = s.write_desired_size == 0 && s.has_outbound != 0;
-            s.write_desired_size = s.high_water_mark.saturating_sub(pending);
-            (was_full, s.high_water_mark)
+            s.write_desired_size = s.budget.saturating_sub(pending);
+            (was_full, s.budget)
         });
         if was_full && pending < hwm {
             if let Some(session) = self.session_ref() {
@@ -746,7 +771,7 @@ impl QuicStream {
         }
         self.outbound.with_mut(Outbound::free);
         self.pending_headers.set(Vec::new());
-        // Received bytes stay readable, as in Node. Only a peer's reset discards them.
+        // Received bytes stay readable, as in Node.
         self.inbound.with_mut(Inbound::end);
         self.state_and_stats.with_state(|s| s.read_ended = 1);
         if let Some(wakeup) = self.take_wakeup() {
@@ -794,9 +819,7 @@ impl QuicStream {
             return Ok(());
         }
         let (status, buffer) = self.inbound.with_mut(|inbound| {
-            if inbound.state == InboundState::Errored {
-                (PULL_STATUS_ERROR, None)
-            } else if let Some(chunk) = inbound.chunks.pop_front() {
+            if let Some(chunk) = inbound.chunks.pop_front() {
                 inbound.unread -= chunk.len();
                 (PULL_STATUS_DATA, Some(chunk))
             } else if inbound.state == InboundState::Ended {
@@ -866,7 +889,7 @@ impl QuicStream {
         self.outbound.with_mut(|o| o.started = true);
         self.state_and_stats.with_state(|s| {
             s.has_outbound = 1;
-            s.write_desired_size = s.high_water_mark;
+            s.write_desired_size = s.budget;
         });
         Ok(())
     }
@@ -895,7 +918,7 @@ impl QuicStream {
         }
         let pending = self.outbound.get().data.len() as u32;
         self.state_and_stats
-            .with_state(|s| s.write_desired_size = s.high_water_mark.saturating_sub(pending));
+            .with_state(|s| s.write_desired_size = s.budget.saturating_sub(pending));
         if let Some(session) = self.session_ref() {
             session.note_stream_write();
         }
@@ -987,7 +1010,7 @@ impl QuicStream {
         self.state_and_stats.with_state(|s| {
             s.write_ended = 1;
             s.reset = 1;
-            s.reset_code = code;
+            s.close_code = code;
         });
         self.discard_outbound();
         match self.ls() {
@@ -1011,8 +1034,8 @@ impl QuicStream {
         self.state_and_stats.with_state(|s| {
             s.read_ended = 1;
             // Mirrors Node treating the local stop as the close error.
-            if s.reset_code == 0 {
-                s.reset_code = code;
+            if s.close_code == 0 {
+                s.close_code = code;
             }
         });
         self.kick_write();
@@ -1038,8 +1061,8 @@ impl QuicStream {
             self.inbound.with_mut(Inbound::end);
             self.state_and_stats.with_state(|s| {
                 s.read_ended = 1;
-                if s.reset_code == 0 {
-                    s.reset_code = code;
+                if s.close_code == 0 {
+                    s.close_code = code;
                 }
             });
         }
@@ -1047,7 +1070,7 @@ impl QuicStream {
             self.state_and_stats.with_state(|s| {
                 s.write_ended = 1;
                 s.reset = 1;
-                s.reset_code = code;
+                s.close_code = code;
             });
             self.discard_outbound();
         }
@@ -1207,7 +1230,7 @@ pub(super) unsafe extern "C" fn on_new_stream(
             initiator: Initiator::Local,
         });
     } else {
-        session.on_remote_stream(qs, id);
+        session.on_remote_stream(qs);
     }
     core::ptr::from_ref(qs).cast_mut()
 }
@@ -1216,30 +1239,57 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
     // Returns false if a malformed header block reset the stream.
     let claim_header_sets = || -> bool {
         while let Some(hset) = stream.take_header_set() {
-            let pairs = hset.pairs();
-            let field = |name: &[u8]| {
-                let mut fields = pairs.as_chunks::<2>().0.iter();
-                fields.find(|kv| kv[0] == name).map(|kv| kv[1].as_slice())
-            };
-            let has_status = field(b":status").map(|status| matches!(status, [b'1', _, _]));
-            // A :status in a request is malformed: node's nghttp3 resets the
-            // stream (RFC 9114 §4.1.2), and routing it to `oninfo` would leave
-            // the request unanswered until the idle timeout.
             let peer_is_client = qs.session_ref().is_some_and(|s| s.is_server());
-            if peer_is_client && has_status.is_some() {
+            let is_trailer = qs.headers_received.get();
+            let (role, head) = match peer_is_client {
+                true => (Role::Server, Section::Request),
+                false => (Role::Client, Section::Response),
+            };
+            let mut checks = FieldChecks::new(
+                BlockKind {
+                    role,
+                    section: if is_trailer { Section::Trailers } else { head },
+                    connect_protocol_enabled: (qs.session_ref())
+                        .is_some_and(|s| s.is_connect_protocol_enabled()),
+                    strict_whitespace: true,
+                    // The shim has marked what is over the limits.
+                    max_list_size: usize::MAX,
+                    max_fields: usize::MAX,
+                },
+                qs.host_received.get(),
+                qs.trailers_received.replace(is_trailer),
+            );
+            let mut pairs: Vec<Vec<u8>> = Vec::new();
+            let mut fields = hset.pairs().into_iter();
+            while let (Some(mut name), Some(value)) = (fields.next(), fields.next()) {
+                let is_over_limit = name.pop() == Some(b'-');
+                // NGHTTP3_ERR_REMOVE_HTTP_HEADER
+                let is_ignored = !name.starts_with(b":")
+                    && !name.iter().any(u8::is_ascii_uppercase)
+                    && (is_malformed_name(&name) || has_edge_whitespace(&value));
+                // lsquic checks the body against the last one, however it is written.
+                checks.malformed |= name == b"content-length" && is_ignored;
+                // It would count as present and not be delivered.
+                let has_authority = || pairs.iter().step_by(2).any(|it| it == b":authority");
+                checks.malformed |= is_over_limit
+                    && (name.starts_with(b":")
+                        || (name == b"host" && peer_is_client && !is_trailer && !has_authority()));
+                if !is_ignored && checks.accept(&name, &value) && !is_over_limit {
+                    pairs.extend([name, value]);
+                }
+            }
+            checks.finish();
+            qs.host_received.set(checks.saw_host);
+            if checks.malformed {
                 qs.reset_malformed();
                 return false;
             }
             // 1xx interim responses are HINTS (RFC 9114 §4.1).
-            let is_interim = has_status.unwrap_or(false);
-            let kind = if is_interim {
+            let kind = if checks.informational {
                 QUIC_STREAM_HEADERS_KIND_HINTS
             } else if qs.mark_headers_received() {
                 if peer_is_client {
-                    qs.request_length.set(
-                        field(b"content-length")
-                            .and_then(bun_http_types::parse_content_length_strict),
-                    );
+                    qs.request_length.set(checks.content_length);
                 }
                 QUIC_STREAM_HEADERS_KIND_INITIAL
             } else {
@@ -1272,6 +1322,10 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
             break;
         }
         match stream.read(buf.clear().unfilled()) {
+            1.. if qs.trailers_received.get() => {
+                qs.reset_malformed();
+                break;
+            }
             1.. => {
                 qs.push_inbound(buf.filled(), false);
                 got_any = true;
@@ -1307,8 +1361,6 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
                 // lsquic resets a request above the id of a GOAWAY without on_reset,
                 // and calls on_read on every tick until the stream is closed.
                 if stream.reset_received() {
-                    /// RFC 9114 §8.1: the server did no application processing.
-                    const H3_REQUEST_REJECTED: u64 = 0x10b;
                     qs.mark_reset(H3_REQUEST_REJECTED);
                     stream.close();
                     if let Some(session) = qs.session_ref() {
@@ -1341,6 +1393,7 @@ impl QuicStream {
 
     /// SAFETY: lsquic makes no more callbacks for the stream, which it frees after this one.
     pub(super) unsafe extern "C" fn on_stream_close(&self, _s: &lsquic::Stream) {
+        self.refresh_acknowledged();
         self.unfinished_at_close
             .set(self.ls().is_some_and(|s| !s.is_finished()));
         self.raw.clear();

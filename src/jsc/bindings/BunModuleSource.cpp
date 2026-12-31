@@ -4,6 +4,8 @@
 
 #include "BunCompiledModules.h"
 #include "ErrorCode.h"
+#include "ModuleHooks.h"
+#include "NodeCommandLine.h"
 #include "PathInlines.h"
 #include "headers-handwritten.h"
 
@@ -137,6 +139,12 @@ JSObject* moduleLoaderModuleSource(JSGlobalObject* globalObject, JSModuleLoader*
             RETURN_IF_EXCEPTION(scope, nullptr);
             return source.getObject();
         }
+    }
+    if (Bun__pretendsToBeNode && record && !record->hasLiveExports() && !key.isSymbol() && isModuleOfLoader(loader, key, record)) {
+        JSObject* source = wrappedWasmModuleSource(defaultGlobalObject(globalObject), key.string(), record);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (source)
+            return source;
     }
 #endif
     // Node.js prints the URL of a module of its loader and the identifier of a node:vm module as it is. A Symbol key reads as its description.

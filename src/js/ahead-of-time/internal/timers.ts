@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/timers.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ef4265ceb14d75668a2e4d7833f1f4927ff3678e1de0013e8d7b3c0967a8f4fe.
+// Written against that file with the SHA-256 75a3c869f0f3f941ae8557dbe5be9e50877b6753936cf9328a167160f7cd9d4f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const { validateNumber } = require("internal/validators");
 
@@ -35,4 +35,5 @@ const kTimeout = Symbol.for("::buntimeout::");
 export default {
   kTimeout,
   getTimerDuration,
-} as { readonly kTimeout: typeof kTimeout; getTimerDuration: typeof getTimerDuration };
+  TIMEOUT_MAX,
+} as { readonly kTimeout: typeof kTimeout; getTimerDuration: typeof getTimerDuration; TIMEOUT_MAX: number };

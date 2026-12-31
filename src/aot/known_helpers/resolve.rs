@@ -247,6 +247,7 @@ impl PrivateFieldCall {
     }
 }
 
+#[optimize(speed)]
 pub fn resolve_callee(
     input: &ResolveInput<'_, '_>,
     file: FileId,

@@ -1,6 +1,6 @@
 //! The keys of ML-DSA and ML-KEM.
 
-use bun_boringssl::c::{ERR_get_error, constant_time_eq};
+use bun_boringssl::c::constant_time_eq;
 use bun_boringssl::pkey::{Der, Encapsulated, Kind, Raw};
 
 use crate::ErrorKind::{Data, InvalidAccess, NotSupported};
@@ -9,8 +9,8 @@ use crate::jwk::Member as _;
 use crate::key::Material;
 use crate::okp::parse;
 use crate::{
-    Algorithm, Attributes, Cause, Error, Exported, ExportedJwk, Format, ImportedJwk, Key, KeyData,
-    KeyType, PKey, Result, Secret, Source,
+    Algorithm, Error, Exported, ExportedJwk, Format, ImportedJwk, Key, KeyData, KeyType, PKey,
+    Result, Secret,
 };
 
 /// About that of `MLDSA44_public_key` and its like: BoringSSL keeps a key expanded.
@@ -29,14 +29,6 @@ pub(crate) fn estimated_size(algorithm: Algorithm, kind: KeyType) -> usize {
     }
 }
 
-fn key_type_in(format: Format) -> Option<KeyType> {
-    match format {
-        Format::Spki | Format::RawPublic => Some(KeyType::Public),
-        Format::Pkcs8 | Format::RawSeed => Some(KeyType::Private),
-        Format::Raw | Format::RawSecret | Format::Jwk => None,
-    }
-}
-
 /// Node.js tells a key that is only expanded by its length.
 fn check_has_seed(scheme: Kind, pkcs8: &[u8]) -> Result<()> {
     let name = match (scheme, pkcs8.len()) {
@@ -49,29 +41,16 @@ fn check_has_seed(scheme: Kind, pkcs8: &[u8]) -> Result<()> {
     )))
 }
 
-pub(crate) fn import(attributes: Attributes, scheme: Kind, data: KeyData<'_>) -> Result<Key> {
-    let algorithm = attributes.algorithm;
-    let kind = match data {
+pub(crate) fn import(algorithm: Algorithm, scheme: Kind, data: &KeyData<'_>) -> Result<Material> {
+    let from_raw = |part, bytes| PKey::from_raw(scheme, part, bytes).ok_or_else(invalid_key_data);
+    let key = match data {
         KeyData::Jwk(jwk) => {
-            jwk.check("AKP", &[&jwk.alg, &jwk.r#pub], attributes)?;
             Data.unless(
                 jwk.alg.is(algorithm.name()),
                 "JWK \"alg\" Parameter and algorithm name mismatch",
             )?;
-            if jwk.r#priv.is_some() {
-                KeyType::Private
-            } else {
-                KeyType::Public
-            }
+            from_jwk(scheme, jwk).ok_or_else(invalid_key_data)
         }
-        KeyData::Bytes(format, _) => {
-            key_type_in(format).ok_or_else(|| algorithm.unable_to_import(format))?
-        }
-    };
-    attributes.check_usages_to_import(kind)?;
-    let from_raw = |part, bytes| PKey::from_raw(scheme, part, bytes).ok_or_else(invalid_key_data);
-    let key = match data {
-        KeyData::Jwk(jwk) => from_jwk(scheme, jwk).ok_or_else(invalid_key_data),
         KeyData::Bytes(Format::Spki, der) => parse(Der::Spki, scheme, der),
         KeyData::Bytes(Format::Pkcs8, der) => {
             check_has_seed(scheme, der)?;
@@ -80,13 +59,7 @@ pub(crate) fn import(attributes: Attributes, scheme: Kind, data: KeyData<'_>) ->
         KeyData::Bytes(Format::RawSeed, seed) => from_raw(Raw::Seed, seed),
         KeyData::Bytes(_, public) => from_raw(Raw::Public, public),
     };
-    let with_cause = |error| Error {
-        cause: Some(ERR_get_error())
-            .filter(|&it| it != 0)
-            .map(Cause::BoringSsl),
-        ..error
-    };
-    Ok(attributes.key(kind, Material::Akp(key.map_err(with_cause)?)))
+    key.map(Material::Akp).map_err(Error::with_cause)
 }
 
 fn from_jwk(scheme: Kind, jwk: &ImportedJwk) -> Option<PKey> {
@@ -98,24 +71,23 @@ fn from_jwk(scheme: Kind, jwk: &ImportedJwk) -> Option<PKey> {
     constant_time_eq(&key.to_raw(Raw::Public)?, &public).then_some(key)
 }
 
-pub(crate) fn export(key: &Key, akp: &PKey, format: Format) -> Result<Exported> {
-    let bytes = match (format, key.kind) {
-        (Format::Spki, KeyType::Public) => akp.to_der(Der::Spki),
-        (Format::RawPublic, KeyType::Public) => akp.to_raw(Raw::Public),
-        (Format::Pkcs8, KeyType::Private) => akp.to_der(Der::Pkcs8),
-        (Format::RawSeed, KeyType::Private) => akp.to_raw(Raw::Seed),
-        (Format::Jwk, kind) => {
+pub(crate) fn export(key: &Key, akp: &PKey, format: Format) -> Option<Exported> {
+    let bytes = match format {
+        Format::Spki => akp.to_der(Der::Spki),
+        Format::Pkcs8 => akp.to_der(Der::Pkcs8),
+        Format::RawSeed => akp.to_raw(Raw::Seed),
+        Format::Jwk => {
             let mut jwk = ExportedJwk::new("AKP", key.attributes);
             jwk.alg = Some(key.attributes.algorithm.name());
-            jwk.r#pub = Some(akp.to_raw(Raw::Public).or_fail()?);
-            if kind == KeyType::Private {
-                jwk.r#priv = Some(akp.to_raw(Raw::Seed).or_fail()?);
+            jwk.r#pub = Some(akp.to_raw(Raw::Public)?);
+            if key.kind == KeyType::Private {
+                jwk.r#priv = Some(akp.to_raw(Raw::Seed)?);
             }
-            return Ok(Exported::Jwk(jwk));
+            return Some(Exported::Jwk(jwk));
         }
-        _ => return Err(key.unable_to_export(format)),
+        Format::Raw | Format::RawPublic | Format::RawSecret => akp.to_raw(Raw::Public),
     };
-    bytes.map(Exported::Bytes).or_fail()
+    bytes.map(Exported::Bytes)
 }
 
 fn half(key: &Key, kind: KeyType) -> Result<&PKey> {
@@ -130,8 +102,8 @@ pub fn encapsulate(key: &Key) -> Result<Encapsulated> {
     half(key, KeyType::Public)?.encapsulate().or_fail()
 }
 
-pub fn decapsulate(key: &Key, ciphertext: impl Source) -> Result<Secret> {
+pub fn decapsulate(key: &Key, ciphertext: &[u8]) -> Result<Secret> {
     half(key, KeyType::Private)?
-        .decapsulate(&ciphertext.copy()?)
+        .decapsulate(ciphertext)
         .or_fail()
 }

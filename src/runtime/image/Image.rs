@@ -11,6 +11,7 @@
 use core::cell::Cell;
 use core::mem;
 
+use crate::node::types::Flavor;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::store as blob_store;
@@ -346,6 +347,7 @@ fn source_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Source> {
             return Ok(Source::Owned(out));
         }
         crate::node::types::Valid::path_null_bytes(s, global)?;
+        crate::permission::check(global, crate::permission::Scope::FileSystemRead, s)?;
         return Ok(Source::Path(ZBox::from_bytes(s)));
     }
     if let Some(ab) = value.as_array_buffer(global) {
@@ -663,13 +665,15 @@ fn error_with_code(global: &JSGlobalObject, code: &'static ZStr, msg: &'static Z
 enum PinError {
     #[error("detached")]
     Detached,
+    #[error("out of memory")]
+    OutOfMemory,
 }
 
 impl Image {
     /// Pin the source ArrayBuffer for the duration of one off-thread task and
     /// return a slice that's safe for the worker to read. Unpinned in `then()`.
     ///
-    /// We deliberately DON'T copy: the encoded input can be tens of MB and
+    /// We copy only what a pin can't keep: the encoded input can be tens of MB and
     /// nobody mutates a buffer they just handed to a decoder. The contract is
     /// documented and `.shared`/`.resizable` are refused at construction. The
     /// codec layer is hardened so a hostile mid-decode mutation degrades to
@@ -679,18 +683,27 @@ impl Image {
     fn pin_for_task(
         &self,
         this_value: JSValue,
-        _global: &JSGlobalObject,
+        global: &JSGlobalObject,
+        flavor: Flavor,
     ) -> Result<(Input, Pin), PinError> {
         match self.source.get() {
             Source::JsBuffer => {
                 let Some(v) = js::source_js_get_cached(this_value) else {
                     return Err(PinError::Detached);
                 };
+                if flavor == Flavor::Async
+                    && let Some(view) = v.as_array_buffer(global)
+                    && view.byte_len != 0
+                    && view.can_be_freed_while_pinned()
+                {
+                    let input = Input::Copied(view.try_copy_bytes().ok_or(PinError::OutOfMemory)?);
+                    return Ok((input, Pin::NONE));
+                }
                 // Classify the storage mode WITHOUT promoting it. A fresh
                 // `new Uint8Array(N)` (the common path — `await res.bytes()`,
                 // `Buffer.from(file)`) is `OversizeTypedArray`: bytes in
-                // fastMalloc, no JSArrayBuffer wrapper, can't be detached or
-                // moved. Calling `possiblySharedBuffer()` on that would
+                // fastMalloc, no JSArrayBuffer wrapper.
+                // Calling `possiblySharedBuffer()` on that would
                 // `slowDownAndWasteMemory()` → copy + allocate a wrapper for
                 // every input. The classifier returns the slice directly and
                 // tells us whether anything actually needs pinning.
@@ -1076,21 +1089,26 @@ impl Image {
         deliver: Deliver,
     ) -> JSValue {
         let this = pending.image(cx);
-        let (input, pin) = match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global()) {
-            Ok(i) => i,
-            Err(PinError::Detached) => {
-                drop(deliver);
-                return JSPromise::rejected_promise(
-                    cx.global(),
-                    error_with_code(
+        let (input, pin) =
+            match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global(), Flavor::Async) {
+                Ok(i) => i,
+                Err(PinError::OutOfMemory) => {
+                    let error = reject_error(cx.global(), codecs::Error::OutOfMemory);
+                    return JSPromise::rejected_promise(cx.global(), error).as_value(cx.global());
+                }
+                Err(PinError::Detached) => {
+                    drop(deliver);
+                    return JSPromise::rejected_promise(
                         cx.global(),
-                        zstr!("ERR_INVALID_STATE"),
-                        zstr!("Image: source ArrayBuffer was detached"),
-                    ),
-                )
-                .as_value(cx.global());
-            }
-        };
+                        error_with_code(
+                            cx.global(),
+                            zstr!("ERR_INVALID_STATE"),
+                            zstr!("Image: source ArrayBuffer was detached"),
+                        ),
+                    )
+                    .as_value(cx.global());
+                }
+            };
         let work = PipelineTask {
             pipeline: this.pipeline.get(),
             input,
@@ -1160,8 +1178,9 @@ impl Image {
                 return Err(global.throw(format_args!("{REFUSE}")));
             }
         }
-        let (input, _pin) = match self.pin_for_task(this_value, global) {
+        let (input, _pin) = match self.pin_for_task(this_value, global, Flavor::Sync) {
             Ok(i) => i,
+            Err(PinError::OutOfMemory) => return Err(global.throw_out_of_memory()),
             Err(PinError::Detached) => {
                 return Err(global.throw(format_args!("Image: source ArrayBuffer was detached")));
             }
@@ -1391,7 +1410,7 @@ pub(crate) enum Input {
     // Borrows `image.source.path` (NUL-terminated); the owning `Image` is
     // held via BACKREF for the task's lifetime, same as `Borrowed` above.
     Path(*const ZStr),
-    /// FastTypedArray inputs are tiny and GC-movable: copied instead of pinned.
+    /// What a pin does not keep in place: a FastTypedArray, or a view of a `WebAssembly.Memory`.
     Copied(Vec<u8>),
 }
 

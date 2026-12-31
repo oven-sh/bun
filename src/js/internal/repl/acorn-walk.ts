@@ -15,7 +15,7 @@ declare global {
     }
     interface AcornWalk {
       ancestor(node, visitors: Record<string, (node, ancestors: unknown[]) => void>): void;
-      simple(node, visitors: Record<string, (node) => void>): void;
+      simple(node, visitors: Record<string, (node) => void>, base?: object): void;
       base: Record<string, AcornBaseWalker>;
       recursive<State>(node, state: State, functions: Record<string, AcornWalker<State>>): void;
     }

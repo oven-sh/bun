@@ -23,6 +23,7 @@ use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
 use super::worker::{SpawnContext, Worker};
 use crate::Command;
+use crate::cli::node_options;
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
@@ -329,6 +330,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.flag("--heap-prof-md", runtime.heap_prof.text_format);
         argv.flag("--heap-prof", !runtime.heap_prof.text_format);
         argv.pairs("--heap-prof-dir", unless_empty(runtime.heap_prof.dir));
+        argv.option("--heap-prof-interval", runtime.heap_prof.sampling_interval);
     }
     argv.pairs("--preload", ctx.preloads.iter().map(|it| &**it));
     if let Some(define) = &args.define {
@@ -371,6 +373,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.flag("--enable-source-maps", args.enable_source_maps);
     argv.option(
         "--dns-result-order",
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
@@ -379,6 +382,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         .iter()
         .for_each(|flag| argv.push(flag));
     argv.flag("--no-addons", args.allow_addons == Some(false));
+    argv.flag("--no-require-module", args.no_module_sync);
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
         CodeGeneration::Allowed => {}
@@ -387,6 +391,19 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     }
     if let Some(flag) = bun_core::Global::ca_store_flag() {
         argv.push(flag.as_bytes());
+    }
+    argv.flag(
+        "--no-use-system-ca",
+        bun_core::Global::is_system_ca_disabled(),
+    );
+    for name in node_options::TLS_VERSIONS {
+        let word = match node_options::process_flag(name) {
+            node_options::Flag::On => name.to_owned(),
+            _ => format!("--no-{}", &name[2..]),
+        };
+        let matches_flag =
+            |arg| node_options::normalize(node_options::without_value(arg)) == word.as_bytes();
+        argv.flag(&word, bun_core::argv().iter().any(matches_flag));
     }
     argv.flag(
         "--no-macros",

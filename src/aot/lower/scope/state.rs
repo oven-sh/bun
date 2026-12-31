@@ -78,6 +78,7 @@ impl Locals {
         }
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn insert(&mut self, binding: BindingRef, local: LocalBinding) {
         let BindingRef::Symbol(symbol) = binding else {
             self.slots.insert(binding, local);
@@ -95,6 +96,7 @@ impl Locals {
 
     #[cold]
     #[inline(never)]
+    #[optimize(speed)]
     fn grow(&mut self) {
         let capacity = (self.symbols.len() * 2).max(8);
         let smaller = core::mem::replace(&mut self.symbols, vec![None; capacity]);
@@ -134,6 +136,7 @@ impl ScopeState {
         entered.find(|entered| entered.scope == scope)?.environment
     }
 
+    #[optimize(speed)]
     pub(in crate::lower) fn find_local(&self, binding: BindingRef) -> Option<LocalBinding> {
         self.locals.get(binding)
     }

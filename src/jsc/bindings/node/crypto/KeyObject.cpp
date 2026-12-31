@@ -1,4 +1,5 @@
 #include "KeyObject.h"
+#include "GeneratedDOMURL.h"
 #include "JSPublicKeyObject.h"
 #include "JSPrivateKeyObject.h"
 #include "helpers.h"
@@ -1282,7 +1283,7 @@ __attribute__((minsize)) KeyObject KeyObject::getKeyObjectHandleFromJwk(JSGlobal
 
 static bool isUnavailablePqcKeyType(const WTF::String& type)
 {
-    return type.startsWith("ml-dsa-"_s) || type.startsWith("ml-kem-"_s) || type.startsWith("slh-dsa-"_s);
+    return type == "ml-kem-512"_s || (type.startsWith("slh-dsa-"_s) && !type.contains('\0'));
 }
 
 static bool isUnsupportedRawKeyType(const WTF::String& type)
@@ -1298,7 +1299,7 @@ KeyObject KeyObject::getKeyObjectHandleFromRaw(JSGlobalObject* globalObject, Thr
 
     auto throwInvalid = [&]() {
         if (!scope.exception())
-            ERR::INVALID_ARG_VALUE(scope, globalObject, "key"_s, jsUndefined(), "Invalid key data"_s);
+            throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "Invalid key data"_s);
     };
 
     int nid = 0;
@@ -1321,13 +1322,13 @@ KeyObject KeyObject::getKeyObjectHandleFromRaw(JSGlobalObject* globalObject, Thr
         nid = pqcNid;
     } else if (isUnavailablePqcKeyType(asymmetricKeyType)) {
         // SLH-DSA and ML-KEM-512 have no EVP_PKEY support in vendored BoringSSL.
-        ERR::INVALID_ARG_VALUE(scope, globalObject, "key"_s, jsUndefined(), "Unsupported key type"_s);
+        throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, "Unsupported key type"_s);
         return {};
     } else if (isUnsupportedRawKeyType(asymmetricKeyType)) {
         ERR::CRYPTO_INCOMPATIBLE_KEY_OPTIONS(scope, globalObject);
         return {};
     } else {
-        throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, makeString("Invalid asymmetricKeyType: "_s, asymmetricKeyType));
+        throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_VALUE, makeString("Invalid asymmetricKeyType: "_s, StringView(asymmetricKeyType).left(asymmetricKeyType.find('\0'))));
         return {};
     }
 
@@ -1593,9 +1594,24 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
 {
     VM& vm = globalObject->vm();
 
-    auto checkKeyObject = [globalObject, &scope, mode](const KeyObject& keyObject, JSValue keyValue) -> void {
+    const bool isPrivateKeyInput = mode == PrepareAsymmetricKeyMode::ConsumePrivate || mode == PrepareAsymmetricKeyMode::CreatePrivate;
+    auto expectedTypes = "string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey"_s;
+    if (mode == PrepareAsymmetricKeyMode::CreatePrivate)
+        expectedTypes = "string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, or URL"_s;
+    else if (isPrivateKeyInput)
+        expectedTypes = "string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, CryptoKey, or URL"_s;
+
+    // BoringSSL has no STORE loaders.
+    auto throwIfURL = [&](JSValue value) {
+        if (!isPrivateKeyInput || !value.inherits<Bun::Bindgen::Generated::JSURL>())
+            return false;
+        ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to load private key through an OpenSSL STORE loader"_s);
+        return true;
+    };
+
+    auto checkKeyObject = [&](const KeyObject& keyObject, JSValue keyValue) -> void {
         if (mode == PrepareAsymmetricKeyMode::CreatePrivate) {
-            ERR::INVALID_ARG_TYPE(scope, globalObject, "key"_s, "string, ArrayBuffer, Buffer, TypedArray, or DataView"_s, keyValue);
+            ERR::INVALID_ARG_TYPE(scope, globalObject, "key"_s, expectedTypes, keyValue);
             return;
         }
 
@@ -1611,9 +1627,9 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         }
     };
 
-    auto checkCryptoKey = [globalObject, &scope, mode](CryptoKeyType type, JSValue keyValue) -> void {
+    auto checkCryptoKey = [&](CryptoKeyType type, JSValue keyValue) -> void {
         if (mode == PrepareAsymmetricKeyMode::CreatePrivate) {
-            ERR::INVALID_ARG_TYPE(scope, globalObject, "key"_s, "string, ArrayBuffer, Buffer, TypedArray, or DataView"_s, keyValue);
+            ERR::INVALID_ARG_TYPE(scope, globalObject, "key"_s, expectedTypes, keyValue);
             return;
         }
 
@@ -1692,6 +1708,9 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         }
     }
 
+    if (throwIfURL(keyValue))
+        return {};
+
     if (JSObject* keyObj = dynamicDowncast<JSObject>(keyValue)) {
         JSValue dataValue = keyObj->get(globalObject, Identifier::fromString(vm, "key"_s));
         RETURN_IF_EXCEPTION(scope, {});
@@ -1723,6 +1742,9 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
             return { .keyData = handle.data() };
         }
 
+        if (throwIfURL(dataValue))
+            return {};
+
         // Node compares with ===. parseKeyEncoding() below refuses what is not a string.
         auto* formatString = formatValue.isString() ? asString(formatValue) : jsEmptyString(vm);
         auto formatView = formatString->view(globalObject);
@@ -1742,7 +1764,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         }
 
         if (formatView == "raw-public"_s || formatView == "raw-private"_s || formatView == "raw-seed"_s) {
-            if ((mode == PrepareAsymmetricKeyMode::ConsumePrivate || mode == PrepareAsymmetricKeyMode::CreatePrivate) && formatView == "raw-public"_s) {
+            if (isPrivateKeyInput && formatView == "raw-public"_s) {
                 ERR::INVALID_ARG_VALUE(scope, globalObject, makeString(name, ".format"_s), formatValue);
                 return {};
             }
@@ -1789,12 +1811,10 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
 
             KeyObject handle = getKeyObjectHandleFromRaw(globalObject, scope, keySpan, rawFormat, typeStr, namedCurveValue);
             RETURN_IF_EXCEPTION(scope, {});
-            return { .keyData = handle.data() };
+            return { .keyData = handle.data(), .keyDataView = { dataValue.asCell(), keySpan } };
         }
 
-        std::optional<bool> isPublic = mode == PrepareAsymmetricKeyMode::ConsumePrivate || mode == PrepareAsymmetricKeyMode::CreatePrivate
-            ? std::optional<bool>(false)
-            : std::nullopt;
+        std::optional<bool> isPublic = isPrivateKeyInput ? std::optional<bool>(false) : std::nullopt;
 
         if (dataValue.isString()) {
             auto* dataString = dataValue.toString(globalObject);
@@ -1809,7 +1829,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
             RETURN_IF_EXCEPTION(scope, {});
             if (DecodedKey decodedView { dynamicDowncast<JSArrayBufferView>(decoded) }) {
                 EVPKeyPointer::PrivateKeyEncodingConfig config;
-                parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, WTF::nullStringView(), config);
+                parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, name, config);
                 RETURN_IF_EXCEPTION(scope, {});
 
                 return {
@@ -1825,7 +1845,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
 
         if (auto* view = dynamicDowncast<JSArrayBufferView>(dataValue)) {
             EVPKeyPointer::PrivateKeyEncodingConfig config;
-            parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, WTF::nullStringView(), config);
+            parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, name, config);
             RETURN_IF_EXCEPTION(scope, {});
 
             return {
@@ -1839,7 +1859,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
 
         if (auto* arrayBuffer = dynamicDowncast<JSArrayBuffer>(dataValue)) {
             EVPKeyPointer::PrivateKeyEncodingConfig config;
-            parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, WTF::nullStringView(), config);
+            parseKeyEncoding(globalObject, scope, keyObj, jsUndefined(), isPublic, name, config);
             RETURN_IF_EXCEPTION(scope, {});
 
             auto* buffer = arrayBuffer->impl();
@@ -1852,20 +1872,11 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
             };
         }
 
-        if (mode != PrepareAsymmetricKeyMode::CreatePrivate) {
-            ERR::INVALID_ARG_TYPE(scope, globalObject, makeString(name, ".key"_s), "string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey"_s, dataValue);
-        } else {
-            ERR::INVALID_ARG_TYPE(scope, globalObject, makeString(name, ".key"_s), "string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView"_s, dataValue);
-        }
+        ERR::INVALID_ARG_TYPE(scope, globalObject, makeString(name, ".key"_s), expectedTypes, dataValue);
         return {};
     }
 
-    if (mode != PrepareAsymmetricKeyMode::CreatePrivate) {
-        ERR::INVALID_ARG_TYPE(scope, globalObject, name, "string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey"_s, keyValue);
-    } else {
-        ERR::INVALID_ARG_TYPE(scope, globalObject, name, "string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView"_s, keyValue);
-    }
-
+    ERR::INVALID_ARG_TYPE(scope, globalObject, name, expectedTypes, keyValue);
     return {};
 }
 

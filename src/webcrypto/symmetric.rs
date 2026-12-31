@@ -1,16 +1,14 @@
 //! The keys of AES, ChaCha20-Poly1305, HMAC, HKDF and PBKDF2.
 
-use crate::ErrorKind::{Data, NotSupported, Operation, Syntax, Type};
+use crate::ErrorKind::{Data, NotSupported, Operation};
 use crate::error::{OrFail as _, invalid_key_data};
 use crate::jwk::{self, Member as _};
 use crate::key::Material;
-use crate::{
-    Algorithm, Attributes, Exported, ExportedJwk, Format, Hash, ImportedJwk, Key, KeyData, KeyType,
-    Result, Secret,
-};
+use crate::{Algorithm, Exported, ExportedJwk, Format, Hash, Key, KeyData, Result, Secret};
 
 pub(crate) const CHACHA_KEY_LEN: usize = 32;
 const CHACHA_ALG: &str = "C20P";
+const INVALID_LENGTH: &str = "Invalid key length";
 
 pub(crate) fn is_aes_length(bits: usize) -> bool {
     matches!(bits, 128 | 192 | 256)
@@ -33,7 +31,7 @@ fn aes_alg(algorithm: Algorithm, key: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Of the "get key length" operation.
+/// Of the "get key length" operation, and of the generation of a secret key.
 #[derive(Clone, Copy)]
 pub enum LengthParams {
     Aes { length: u16 },
@@ -45,139 +43,98 @@ pub enum LengthParams {
 impl LengthParams {
     /// `None` is as many as there are.
     pub fn bits(self) -> Result<Option<u32>> {
-        const MESSAGE: &str = "Cannot get key length from derivedKeyType";
         Ok(Some(match self {
             Self::Aes { length } if is_aes_length(length.into()) => length.into(),
-            Self::Aes { .. } => return Err(Operation.with(MESSAGE)),
+            Self::Aes { .. } => {
+                return Err(Operation.with("AES key length must be 128, 192, or 256 bits"));
+            }
             Self::Hmac {
                 length: Some(0), ..
-            } => return Err(Type.with(MESSAGE)),
-            Self::Hmac { hash, length } => length.unwrap_or_else(|| hash.block_bits()),
+            } => return Err(Operation.with("HmacKeyGenParams.length cannot be 0")),
+            Self::Hmac { hash, length } => length
+                .or_else(|| hash.default_key_bits())
+                .ok_or_else(|| NotSupported.with("Explicit algorithm length member is required"))?,
             Self::ChaCha => 8 * CHACHA_KEY_LEN as u32,
             Self::Kdf => return Ok(None),
         }))
     }
 }
 
-pub(crate) fn generate_aes(bits: u16) -> Result<Material> {
-    Operation.unless(is_aes_length(bits.into()), "")?;
-    Secret::try_random(usize::from(bits / 8))
-        .map(Material::Bytes)
-        .or_fail()
+pub(crate) fn generate(params: LengthParams) -> Result<Material> {
+    let bits = params.bits()?.or_fail()?;
+    let bytes = Secret::try_random(bits.div_ceil(8) as usize).or_fail()?;
+    match params {
+        LengthParams::Hmac { hash, .. } => hmac(hash, bytes, Some(bits)),
+        _ => Ok(Material::Bytes(bytes)),
+    }
 }
 
-pub(crate) fn generate_chacha() -> Result<Material> {
-    Secret::try_random(CHACHA_KEY_LEN)
-        .map(Material::Bytes)
-        .or_fail()
+/// Of the first `bits` of `bytes`, which have to end in the last byte.
+pub(crate) fn hmac(hash: Hash, mut bytes: Secret, bits: Option<u32>) -> Result<Material> {
+    let len = bytes.len();
+    let last = (bytes.last_mut()).ok_or_else(|| Data.with("Zero-length key is not supported"))?;
+    Data.unless(
+        bits.is_none_or(|it| it.div_ceil(8) as usize == len),
+        INVALID_LENGTH,
+    )?;
+    let bits = bits.filter(|it| !it.is_multiple_of(8));
+    if let Some(bits) = bits {
+        *last &= 0xff << (8 - bits % 8);
+    }
+    Ok(Material::Hmac(hash, bytes, bits))
 }
 
-pub(crate) fn generate_hmac(hash: Hash, bits: Option<u32>) -> Result<Material> {
-    let bits = bits.unwrap_or_else(|| hash.block_bits());
-    Operation.unless(bits != 0 && bits.is_multiple_of(8), "")?;
-    Ok(Material::Hmac(
-        hash,
-        Secret::try_random(bits as usize / 8).or_fail()?,
-    ))
-}
-
-pub(crate) fn import_aes(attributes: Attributes, data: KeyData<'_>) -> Result<Key> {
-    attributes.check_usages_to_import(KeyType::Secret)?;
-    let from_jwk = |jwk: &ImportedJwk| {
-        jwk.check("oct", &[], attributes).ok()?;
-        (jwk.k.decode()).filter(|it| jwk.check_alg(aes_alg(attributes.algorithm, it)).is_ok())
+pub(crate) fn import_aes(algorithm: Algorithm, data: KeyData<'_>) -> Result<Material> {
+    let (bytes, jwk) = match data {
+        KeyData::Bytes(_, bytes) => (Some(bytes), None),
+        KeyData::Jwk(jwk) => (jwk.k.decode(), Some(jwk)),
     };
-    let bytes = match data {
-        KeyData::Bytes(Format::Raw | Format::RawSecret, bytes) => {
-            Secret::try_copy(bytes).or_fail()?
-        }
-        KeyData::Jwk(jwk) => from_jwk(jwk).ok_or(Data)?,
-        KeyData::Bytes(..) => return Err(NotSupported.into()),
-    };
-    Data.unless(is_aes_length(bytes.len() * 8), "")?;
-    Ok(attributes.key(KeyType::Secret, Material::Bytes(bytes)))
+    let bytes = bytes.filter(|it| is_aes_length(it.len() * 8));
+    let bytes = bytes.ok_or_else(|| Data.with(INVALID_LENGTH))?;
+    if let Some(jwk) = jwk {
+        jwk.check_alg(aes_alg(algorithm, &bytes))?;
+    }
+    Ok(Material::Bytes(bytes))
 }
 
-pub(crate) fn import_chacha(attributes: Attributes, data: KeyData<'_>) -> Result<Key> {
-    attributes.check_usages_to_import(KeyType::Secret)?;
+pub(crate) fn import_chacha(data: KeyData<'_>) -> Result<Material> {
     let bytes = match data {
-        KeyData::Bytes(Format::RawSecret, bytes) => Secret::try_copy(bytes).or_fail()?,
+        KeyData::Bytes(_, bytes) => bytes,
         KeyData::Jwk(jwk) => {
-            jwk.check("oct", &[&jwk.k], attributes)?;
             jwk.check_alg(Some(CHACHA_ALG))?;
             jwk.k.decode().ok_or_else(invalid_key_data)?
         }
-        KeyData::Bytes(..) => return Err(NotSupported.into()),
     };
-    Data.unless(bytes.len() == CHACHA_KEY_LEN, "Invalid key length")?;
-    Ok(attributes.key(KeyType::Secret, Material::Bytes(bytes)))
+    Data.unless(bytes.len() == CHACHA_KEY_LEN, INVALID_LENGTH)?;
+    Ok(Material::Bytes(bytes))
 }
 
-pub(crate) fn import_hmac(
-    attributes: Attributes,
-    hash: Hash,
-    bits: Option<u32>,
-    data: KeyData<'_>,
-) -> Result<Key> {
-    attributes.check_usages_to_import(KeyType::Secret)?;
-    Data.unless(bits != Some(0), "HmacImportParams.length cannot be 0")?;
-    NotSupported.unless(
-        bits.is_none_or(|it| it.is_multiple_of(8)),
-        "Unsupported HmacImportParams.length",
-    )?;
+pub(crate) fn import_hmac(hash: Hash, bits: Option<u32>, data: KeyData<'_>) -> Result<Material> {
     let bytes = match data {
-        KeyData::Bytes(Format::Raw | Format::RawSecret, bytes) => {
-            Some(Secret::try_copy(bytes).or_fail()?)
-        }
+        KeyData::Bytes(_, bytes) => bytes,
         KeyData::Jwk(jwk) => {
-            jwk.check("oct", &[&jwk.k], attributes)?;
-            jwk.check_alg(jwk::alg_with_hash(Algorithm::Hmac, hash))?;
-            jwk.k.decode()
+            // SHA-3 has no `alg`, so any will do.
+            if let Some(alg) = jwk::alg_with_hash(Algorithm::Hmac, hash) {
+                jwk.check_alg(Some(alg))?;
+            }
+            // Node.js makes no bytes of what is not base64url.
+            jwk.k.decode().unwrap_or_else(|| Vec::new().into())
         }
-        KeyData::Bytes(..) => return Err(NotSupported.into()),
     };
-    // Node.js makes no bytes of what is not base64url.
-    let Some(bytes) = bytes.filter(|it| !it.is_empty()) else {
-        return Err(Data.with("Zero-length key is not supported"));
-    };
-    Data.unless(
-        bits.is_none_or(|it| it as usize == bytes.len() * 8),
-        "Invalid key length",
-    )?;
-    Ok(attributes.key(KeyType::Secret, Material::Hmac(hash, bytes)))
+    hmac(hash, bytes, bits)
 }
 
-pub(crate) fn import_kdf(attributes: Attributes, data: KeyData<'_>) -> Result<Key> {
-    let KeyData::Bytes(Format::Raw | Format::RawSecret, bytes) = data else {
-        return Err(NotSupported.into());
+pub(crate) fn export(key: &Key, bytes: &[u8], format: Format) -> Option<Exported> {
+    let (algorithm, copy) = (key.attributes.algorithm, Secret::try_copy(bytes)?);
+    if format != Format::Jwk {
+        return Some(Exported::Bytes(copy));
+    }
+    let mut jwk = ExportedJwk::new("oct", key.attributes);
+    jwk.k = Some(copy);
+    jwk.alg = match key.hash() {
+        Some(hash) => jwk::alg_with_hash(algorithm, hash),
+        None if algorithm == Algorithm::ChaCha20Poly1305 => Some(CHACHA_ALG),
+        None => aes_alg(algorithm, bytes),
     };
-    attributes.check_usages_to_import(KeyType::Secret)?;
-    if attributes.is_extractable {
-        let name = attributes.algorithm.name();
-        return Err(Syntax.with(format!("{name} keys are not extractable")));
-    }
-    let bytes = Secret::try_copy(bytes).or_fail()?;
-    Ok(attributes.key(KeyType::Secret, Material::Bytes(bytes)))
-}
-
-pub(crate) fn export(key: &Key, bytes: &[u8], format: Format) -> Result<Exported> {
-    let algorithm = key.attributes.algorithm;
-    let is_chacha = algorithm == Algorithm::ChaCha20Poly1305;
-    let copy = || Secret::try_copy(bytes).or_fail();
-    match format {
-        Format::RawSecret => copy().map(Exported::Bytes),
-        Format::Raw if !is_chacha => copy().map(Exported::Bytes),
-        Format::Jwk => {
-            Operation.unless(jwk::is_encodable(bytes), "")?;
-            let mut jwk = ExportedJwk::new("oct", key.attributes);
-            jwk.k = Some(copy()?);
-            jwk.alg = match key.hash() {
-                Some(hash) => jwk::alg_with_hash(algorithm, hash),
-                None if is_chacha => Some(CHACHA_ALG),
-                None => aes_alg(algorithm, bytes),
-            };
-            Ok(Exported::Jwk(jwk))
-        }
-        _ => Err(NotSupported.into()),
-    }
+    Some(Exported::Jwk(jwk))
 }

@@ -224,6 +224,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         HTTP_ONLY_REQUEST = 1 << 29,
         /* The last read ended where that request ends. */
         HTTP_PEER_SENT_ALL = 1 << 30,
+        /* node:http: see HttpResponse::joinNextChunk(). */
+        HTTP_NODE_JOINS_NEXT_CHUNK = 1u << 31,
 
         /* Bits that describe the connection rather than the response in flight.
          * There is one HttpResponseData per socket, reused by every request on a
@@ -391,6 +393,16 @@ struct HttpResponseData<SSL, true> : HttpResponseData<SSL, false> {
     bool headersCompleted = false;
     /* Timeout sweep already reported this message; reset when it completes. */
     bool requestTimeoutReported = false;
+    /* socket.end() or destroy() was called, and its shutdown or close waits behind bytes that the peer has yet to take. */
+    bool refusesRequests = false;
+    bool hasRefusedRequest = false;
+    /* Fewer are all read: a close over unread requests resets the connection, and the peer loses the rest of its reply. */
+    static constexpr uint16_t REFUSED_REQUESTS_BEFORE_PAUSE = 1024;
+    uint16_t refusedRequestCount = 0;
+    /* It refuses requests, and none of its unsent bytes belong to a response. */
+    bool isRefusingWithoutResponse() const {
+        return refusesRequests && !(this->state & (HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_RESPONSE_PENDING));
+    }
     /* The parse error that set HTTP_NODE_PARSING_STOPPED, if one did. */
     HttpParserError parseError = HTTP_PARSER_ERROR_NONE;
 

@@ -30,7 +30,7 @@ void LintHost::destroy(JSCell* cell)
     static_cast<LintHost*>(cell)->~LintHost();
 }
 
-void LintHost::finishCreation(VM& vm, JSGlobalObject* globalObject)
+__attribute__((minsize)) void LintHost::finishCreation(VM& vm, JSGlobalObject* globalObject)
 {
     Base::finishCreation(vm);
     JSObject* objectPrototype = globalObject->objectPrototype();

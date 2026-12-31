@@ -16,6 +16,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::webcore::{FetchTimes, Performance};
 use bun_jsc::{
     self as jsc, GlobalRef, JSGlobalObject, JSValue, JsCell, JsPtr, JsResult, StrongOptional,
 };
@@ -130,6 +131,8 @@ struct Progress {
     scheduled_response_buffer: MutableString,
     /// Body bytes received that the garbage collector hasn't been told about.
     unreported_body_bytes: usize,
+    /// Only in a program that has loaded `node:perf_hooks`.
+    resource_timing: Option<Box<ResourceTiming>>,
 }
 
 impl Progress {
@@ -773,6 +776,9 @@ impl FetchTasklet {
         let mut next_update = (!is_done).then(|| JsThreadRef(this.clone()));
         if deferred_failure.is_none() {
             progress.js_ref = next_update.take();
+        }
+        if is_done && let Some(timing) = progress.resource_timing.take() {
+            timing.publish(&this.global_this, &this.url_proxy_buffer[..this.url_len]);
         }
         let mut failed = None;
         let result = this.update_progress(vm, progress, is_done, &mut failed);
@@ -1951,7 +1957,10 @@ impl FetchTasklet {
             sink: Default::default(),
             async_http_id: Default::default(),
             method: fetch_options.method,
-            progress: Default::default(),
+            progress: Guarded::new(Progress {
+                resource_timing: ResourceTiming::start(cx.vm()),
+                ..Default::default()
+            }),
             http_state: Default::default(),
             global_this: GlobalRef::from(cx.global()),
             realm: Default::default(),
@@ -1990,6 +1999,7 @@ impl FetchTasklet {
 
         fetch_tasklet.tracker.did_schedule(cx.global());
 
+        let has_explicit_proxy = matches!(fetch_options.proxy, ProxyPolicy::Explicit { .. });
         let env = cx.vm().env_loader();
         // Capture the proxy env so the HTTP thread can re-resolve per redirect
         // hop (`HTTPClient::reevaluate_proxy_for_redirect`). `ProxySettings`
@@ -2003,6 +2013,7 @@ impl FetchTasklet {
             }
             // A unix socket is the whole route; the proxy env never applies to it.
             ProxyPolicy::Env if !fetch_tasklet.unix_socket_path.is_empty() => None,
+            ProxyPolicy::Settings(settings) => Some(settings),
             ProxyPolicy::Env => http::ProxySettings::from_env(env),
         };
 
@@ -2064,6 +2075,7 @@ impl FetchTasklet {
                 reject_unauthorized: Some(fetch_options.reject_unauthorized),
                 verbose: Some(fetch_options.verbose),
                 tls_props: fetch_options.ssl_config,
+                proxy_tls: fetch_options.proxy_tls,
                 compress: fetch_options.compress,
                 pool: fetch_options.pool,
                 bypass_pool: fetch_options.bypass_pool,
@@ -2074,6 +2086,7 @@ impl FetchTasklet {
             .set(Some(http.client.async_http_id));
         // enable streaming the write side
         http.client.flags.is_streaming_request_body = is_stream;
+        http.client.flags.uses_node_proxy_headers = super::node_mode::is_on();
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
         http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
         if fetch_options.upgraded_connection {
@@ -2102,7 +2115,7 @@ impl FetchTasklet {
 
         if let Some(sendfile) = sendfile {
             debug_assert!(url_is_http);
-            debug_assert!(!matches!(fetch_options.proxy, ProxyPolicy::Explicit { .. }));
+            debug_assert!(!has_explicit_proxy);
             http.request_body = http::HTTPRequestBody::Sendfile(sendfile);
         }
 
@@ -2541,6 +2554,9 @@ impl http::RequestOwner for HttpThreadState {
         if let Some(metadata) = progress.result.metadata.take().or(prev_metadata) {
             bun_output::scoped_log!(FetchTasklet, "added callback metadata");
             if progress.metadata.is_none() {
+                if let Some(timing) = &mut progress.resource_timing {
+                    timing.did_receive_head(metadata.status_code());
+                }
                 progress.metadata = Some(metadata);
             }
 
@@ -2548,6 +2564,10 @@ impl http::RequestOwner for HttpThreadState {
         }
 
         let success = progress.result.is_success();
+
+        if let Some(timing) = &mut progress.resource_timing {
+            timing.did_receive_body(body.len().max(body_owned.len()), &progress.result);
+        }
 
         if signal_store.body_receive_mode() == BodyReceiveMode::Abandoned {
             if progress.scheduled_response_buffer.list.capacity() > 0 {
@@ -2632,6 +2652,54 @@ impl http::RequestOwner for HttpThreadState {
     }
 }
 
+/// The `resource` entry of the performance timeline.
+struct ResourceTiming {
+    origin: std::time::Instant,
+    times: FetchTimes,
+}
+
+impl ResourceTiming {
+    #[inline]
+    fn start(vm: &VirtualMachine) -> Option<Box<Self>> {
+        if !vm.node_timing.is_observed() || !Performance::wants_fetch_times(vm.global()) {
+            return None;
+        }
+        let mut timing = Box::new(Self {
+            origin: vm.origin_timer,
+            times: FetchTimes::default(),
+        });
+        timing.times.start = timing.now();
+        Some(timing)
+    }
+
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_nanos() as f64 / 1e6
+    }
+
+    fn did_receive_head(&mut self, status: u32) {
+        self.times.response_start = self.now();
+        self.times.status = status;
+    }
+
+    fn did_receive_body(&mut self, len: usize, result: &HTTPClientResult<'_>) {
+        self.times.decoded_body_size += len as f64;
+        self.times.encoded_body_size = match result.body_size {
+            http::BodySize::ContentLength(size) | http::BodySize::TotalReceived(size) => {
+                size as f64
+            }
+            http::BodySize::Unknown => self.times.decoded_body_size,
+        };
+        self.times.response_end = self.now();
+    }
+
+    /// Runs no script.
+    fn publish(&self, global: &JSGlobalObject, url: &[u8]) {
+        if self.times.status != 0 && global.bun_vm().script_allowed() {
+            Performance::add_fetch_times(global, url, &self.times);
+        }
+    }
+}
+
 pub(crate) fn on_resolve_request_stream(
     _: &mut JsScope<'_>,
     _: JsLocal<'_>,
@@ -2702,6 +2770,7 @@ pub(crate) struct FetchOptions {
     pub(crate) check_server_identity: StrongOptional,
     pub(crate) unix_socket_path: Box<[u8]>,
     pub(crate) ssl_config: Option<http::ssl_config::SharedPtr>,
+    pub(crate) proxy_tls: Option<http::ProxyTls>,
     pub(crate) upgraded_connection: bool,
     pub(crate) forced_protocol: Option<http::Protocol>,
     pub(crate) compress: Option<http::compress_body::CompressOption>,
@@ -2718,9 +2787,12 @@ pub(crate) enum ProxyPolicy {
     Env,
     /// `proxy: false`.
     Direct,
+    Settings(http::ProxySettings<'static>),
     /// The rest of `url_proxy_buffer`, for every hop `NO_PROXY` does not
     /// exempt when it is respected.
-    Explicit { respect_no_proxy: bool },
+    Explicit {
+        respect_no_proxy: bool,
+    },
 }
 
 pub(crate) struct FetchTaskletPromiseSettle {

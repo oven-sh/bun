@@ -3,14 +3,13 @@ const common = require('../common');
 const http = require('http');
 const assert = require('assert');
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(common.mustCallAtLeast((req, res) => {
   let corked = false;
   const originalWrite = res.socket.write;
-  // This calls are not visible neither in the same quantity than node.js implementation
-  // res.socket.write = common.mustCall((...args) => {
-  //   assert.strictEqual(corked, false);
-  //   return originalWrite.call(res.socket, ...args);
-  // }, 5);
+  res.socket.write = common.mustCall((...args) => {
+    assert.strictEqual(corked, false);
+    return originalWrite.call(res.socket, ...args);
+  }, 5);
   corked = true;
   res.cork();
   assert.strictEqual(res.writableCorked, res.socket.writableCorked);
@@ -22,13 +21,13 @@ const server = http.createServer((req, res) => {
   corked = false;
   res.end('asd');
   assert.strictEqual(res.writableCorked, res.socket.writableCorked);
-});
+}));
 
-server.listen(0, () => {
-  http.get({ port: server.address().port }, (res) => {
+server.listen(0, common.mustCall(() => {
+  http.get({ port: server.address().port }, common.mustCall((res) => {
     res.on('data', common.mustCall());
     res.on('end', common.mustCall(() => {
       server.close();
     }));
-  });
-});
+  }));
+}));

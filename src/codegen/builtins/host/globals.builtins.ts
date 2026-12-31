@@ -83,6 +83,17 @@ const answersFunctionOfTimersPromises = (timer: string) =>
     implementation: b.generic,
   }) satisfies b.GetterField;
 
+const immediate = {
+  args: { callback: b.callable, passed: b.any.rest },
+  returns: b.instance("Immediate").fresh,
+  capability: "heap",
+  throws: true,
+  uses: scheduled("Later"),
+  reads: externalState,
+  writes: externalState,
+  implementation: b.hostCall,
+} satisfies b.FunctionField;
+
 const timerCancellation = {
   args: { timer: b.any.optional },
   capability: "heap",
@@ -794,6 +805,7 @@ const subprocessOptionNames = [
   "cgroup",
   "windowsHide",
   "windowsVerbatimArguments",
+  "internal",
   "terminal",
   "cols",
   "rows",
@@ -2027,7 +2039,6 @@ export default b.declarations(
         args: { maxSize: b.any.optional },
         uses: { maxSize: converted },
       }),
-      markResourceTiming: { this: b.any, capability: "none", uses: { this: b.inspected }, implementation: b.generic },
       toJSON: timelineOperation({
         returns: b.instance("Object").fresh,
         // The new object of this row is the one that madeAtFirstRequest puts into the cell, so `timing` here and the getter share it.
@@ -2084,6 +2095,7 @@ export default b.declarations(
   ),
 
   b.fn("setTimeout", delayedTimer("Later")),
+  b.static("native:NewCppFunction:node/NodeTimers.cpp:functionSetTimeout", delayedTimer("Later")),
   b.fn("setInterval", delayedTimer("PerEvent")),
   ...["setImmediate", "setInterval", "setTimeout"].flatMap(timer => [
     b.static(`${timer}.@@@nodejs.util.promisify.custom`, answersFunctionOfTimersPromises(timer)),
@@ -2136,17 +2148,14 @@ export default b.declarations(
       },
     }),
   ),
-  b.fn("setImmediate", {
-    args: { callback: b.callable, passed: b.any.rest },
-    returns: b.instance("Immediate").fresh,
-    capability: "heap",
-    throws: true,
-    uses: scheduled("Later"),
-    reads: externalState,
-    writes: externalState,
-    implementation: b.hostCall,
+  b.fn("setImmediate", immediate),
+  b.static("native:NewCppFunction:node/NodeTimers.cpp:functionSetImmediate", immediate),
+  b.static("native:NewCppFunction:node/NodeTimers.cpp:functionSetNativeImmediate", {
+    ...immediate,
+    returns: b.undefined,
   }),
   b.fn("clearTimeout", timerCancellation),
+  b.static("native:NewCppFunction:node/NodeTimers.cpp:functionClearTimeout", timerCancellation),
   b.fn("clearInterval", timerCancellation),
   b.fn("clearImmediate", timerCancellation),
 

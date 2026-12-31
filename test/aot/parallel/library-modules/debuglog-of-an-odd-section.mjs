@@ -1,4 +1,4 @@
-// Object comes out of code of the library under the name `constructor`, which the compiler doesn't follow: the Function constructor that it leads to throws an EvalError.
+// As in Node, a section named `constructor` does not return Object, so it leads to no Function constructor.
 import util from "node:util";
 const found = util.debuglog({ toUpperCase: () => "constructor" });
 console.log(found === Object);
@@ -9,6 +9,6 @@ try {
 }
 
 /* Output:
-true
-EvalError
+false
+TypeError
 */

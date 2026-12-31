@@ -113,6 +113,8 @@ pub mod api {
         pub target: Option<Target>,
         /// env_files
         pub env_files: Vec<Box<[u8]>>,
+        /// `env_files` are loaded in addition to the default files.
+        pub env_files_extend_defaults: bool,
         /// disable_default_env_files
         pub disable_default_env_files: bool,
         /// extension_order
@@ -148,6 +150,8 @@ pub mod api {
 
         /// from `--no-addons`. `None` == `true`.
         pub allow_addons: Option<bool>,
+        /// `--no-require-module`: `require()` could not load what `"module-sync"` names.
+        pub no_module_sync: bool,
         /// from `--no-ffi-cc`. `None` == `true`.
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
@@ -156,6 +160,8 @@ pub mod api {
         pub console_depth: Option<u16>,
         /// from `--silent` or `run.silent` in bunfig.toml.
         pub silent: bool,
+        /// from `--enable-source-maps`, or from a Worker's `execArgv`.
+        pub enable_source_maps: bool,
 
         pub bunfig_path: Box<[u8]>,
     }

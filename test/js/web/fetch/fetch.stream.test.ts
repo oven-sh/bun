@@ -197,8 +197,8 @@ describe.concurrent("fetch() with streaming", () => {
         expect(error).toBeInstanceOf(DOMException);
         expect({ name: error.name, message: error.message, code: error.code }).toEqual(
           timeout < 0
-            ? { name: "AbortError", message: "The operation was aborted.", code: 20 }
-            : { name: "TimeoutError", message: "The operation timed out.", code: 23 },
+            ? { name: "AbortError", message: "This operation was aborted", code: 20 }
+            : { name: "TimeoutError", message: "The operation was aborted due to timeout", code: 23 },
         );
       } finally {
         release();

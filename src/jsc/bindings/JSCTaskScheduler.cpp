@@ -66,7 +66,8 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
     // graph's, and is dropped with it. A FinalizationRegistry's cleanup is the collector's doing,
     // for a registry that may be anybody's: it always runs.
     if (!ticket->target()->inherits<JSC::JSFinalizationRegistry>()) {
-        auto* context = defaultGlobalObject(ticket->target()->globalObject())->currentScriptExecutionContext();
+        pending.requestingRealm = ticket->target()->globalObject();
+        auto* context = defaultGlobalObject(pending.requestingRealm)->currentScriptExecutionContext();
         if (context->isForModuleGraph())
             pending.graphContext = context->identifier();
     }

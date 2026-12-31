@@ -1,0 +1,47 @@
+--- a/src/liblsquic/lsquic_engine.c
++++ b/src/liblsquic/lsquic_engine.c
+@@ -1517,6 +1517,14 @@
+ }
+ 
+ 
++static int
++short_header_datagram (const struct lsquic_packet_in *packet_in)
++{
++    return HETY_SHORT == packet_in->pi_header_type
++                    && packet_in->pi_data_sz == packet_in->pi_pkt_size;
++}
++
++
+ static lsquic_conn_t *
+ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
+          struct packin_parse_state *ppstate, const struct sockaddr *sa_local,
+@@ -1585,6 +1593,8 @@
+             {
+                 if (puel->puel_count < 4)
+                 {
++                    if (!short_header_datagram(packet_in))
++                        return NULL;
+                     puel->puel_time = packet_in->pi_received
+                                 /* Exponential back-off */
+                                 + 1000000ull * (1 << MIN(puel->puel_count, 4));
+@@ -1604,7 +1614,11 @@
+     if (engine->pub.enp_settings.es_send_prst
+             && !(packet_in->pi_flags & PI_GQUIC)
+             && HETY_NOT_SET == packet_in->pi_header_type)
++    {
++        if (!short_header_datagram(packet_in))
++            return NULL;
+         goto maybe_send_prst;
++    }
+ 
+     if (0 != maybe_grow_conn_heaps(engine))
+         return NULL;
+@@ -1831,7 +1845,7 @@
+     if (!engine->pr_queue || !engine->purga
+             || !engine->pub.enp_settings.es_send_prst
+             || (packet_in->pi_flags & PI_GQUIC)
+-            || HETY_NOT_SET != packet_in->pi_header_type)
++            || !short_header_datagram(packet_in))
+         return;
+     puel = lsquic_purga_contains(engine->purga, &packet_in->pi_conn_id);
+     if (!puel || puel->puel_type != PUTY_CONN_DELETED)

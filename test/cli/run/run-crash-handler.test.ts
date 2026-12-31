@@ -10,6 +10,7 @@ import {
   isLinux,
   isPosix,
   isWindows,
+  libcPathForDlopen,
   mergeWindowEnvs,
   tempDir,
 } from "harness";
@@ -275,6 +276,27 @@ describe.if(isPosix)("terminal signal reflects the crash cause", () => {
     expect(exitCode).not.toBe(0);
     void stdout;
   });
+});
+
+test.if(isPosix && !isASAN)("a fault in the crash handler ends the process", async () => {
+  // The handler reads the environment for the link in its report.
+  const script = /* js */ `
+    import { dlopen, read, toArrayBuffer } from "bun:ffi";
+    const call = (name, args, ...values) =>
+      dlopen(${JSON.stringify(libcPathForDlopen())}, { [name]: { args, returns: "ptr" } }).symbols[name](...values);
+    const environ = process.platform === "darwin"
+      ? call("_NSGetEnviron", [])
+      : call("dlsym", ["i64", "ptr"], process.platform === "freebsd" ? -2 : 0, Buffer.from("environ\\0"));
+    const entries = new BigUint64Array(toArrayBuffer(read.ptr(environ), 0, 8));
+    console.log("crashing");
+    entries[0] = 16n;
+    read.u8(8);
+  `;
+  await using proc = Bun.spawn({ cmd: withoutCoreDump([bunExe(), "-e", script]), env: noReportEnv, stderr: "pipe" });
+  const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("crashing\n");
+  expect(stderr).not.toMatch(/\/\d+\.\d+\.\d+\//);
+  expect(proc.signalCode).toBe("SIGSEGV");
 });
 
 // Bun.spawn() reports the low byte of an exit code on Windows.

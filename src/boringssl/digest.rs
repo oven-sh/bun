@@ -76,10 +76,6 @@ pub fn hmac(md: &EVP_MD, key: &[u8], data: &[u8]) -> Option<Digest> {
 }
 
 pub fn hkdf(md: &EVP_MD, secret: &[u8], salt: &[u8], info: &[u8], len: usize) -> Option<Secret> {
-    // RFC 5869, 2.3. BoringSSL refuses it too, but by then the memory has been asked for.
-    if len > 255 * sys::EVP_MD_size(md) {
-        return None;
-    }
     let mut out = Secret::try_zeroed(len)?;
     // SAFETY: slices.
     succeeded(unsafe {

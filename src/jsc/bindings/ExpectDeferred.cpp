@@ -97,7 +97,7 @@ extern "C" void ExpectDeferred__location(JSGlobalObject* globalObject, EncodedJS
         remapped.position.line_zero_based = OrdinalNumber::fromOneBasedInt(lineColumn.line).zeroBasedInt();
         remapped.position.column_zero_based = OrdinalNumber::fromOneBasedInt(lineColumn.column).zeroBasedInt();
         remapped.source_url = Bun::toStringRef(Zig::sourceURL(vm, frame));
-        Bun__remapStackFramePositions(Bun::vm(globalObject), &remapped, 1);
+        Bun__remapStackFramePositions(Bun::vm(globalObject), &remapped, 1, BunPositionSpace::Loaded);
         *outSourceURL = Bun::toStringRef(remapped.source_url.toWTFString()).leak();
         *outLine = OrdinalNumber::fromZeroBasedInt(remapped.position.line_zero_based).oneBasedInt();
         *outColumn = OrdinalNumber::fromZeroBasedInt(remapped.position.column_zero_based).oneBasedInt();

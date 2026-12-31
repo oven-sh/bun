@@ -1793,6 +1793,7 @@ describe("cron execution mode", () => {
   test.each([
     [["--cron-title=fork-job", "--cron-period=* * * * *"]],
     [["--cron-title", "fork-job", "--cron-period", "* * * * *"]],
+    [["--cron_title=fork-job", "--cron_period", "* * * * *"]],
   ])("fork() does not run its child as a cron job: %j", async flags => {
     using dir = tempDir("bun-cron-test", {
       "child.js": `console.log("child", JSON.stringify(process.execArgv));`,

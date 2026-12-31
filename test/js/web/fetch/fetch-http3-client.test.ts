@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { listen, QuicError } from "node:quic";
 import zlib from "node:zlib";
 import { isRefused } from "../../../_util/until-refused";
-import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
+import { encodeFrames, frames, tamperingRelay, type Frame } from "../../node/quic/tampering-relay";
 
 // In-process server with `http1: false` so the build under test binds UDP only.
 // A fetch that silently fell back to HTTP/1.1 would get ECONNREFUSED, which
@@ -938,6 +938,64 @@ describe("interim responses ahead of the final response", () => {
       await origin.destroy();
     }
   });
+});
+
+test.each([
+  ["trailers", "200 abc", [[[":status", "200"]], "data", [["x", "y"]]]],
+  ["a second status", "HTTP3ProtocolError", [[[":status", "200"]], [[":status", "404"]]]],
+  ["an interim response", "200 abc", [[[":status", "103"]], [[":status", "200"]], "data"]],
+  [
+    "two statuses in one block",
+    "HTTP3ProtocolError",
+    [
+      [
+        [":status", "103"],
+        [":status", "200"],
+      ],
+      [["x", "y"]],
+      "data",
+    ],
+  ],
+  ["a line feed in the trailers", "HTTP3ProtocolError", [[[":status", "200"]], "data", [["x", "a\nb"]]]],
+  [
+    "another length in the trailers",
+    "HTTP3ProtocolError",
+    [
+      [
+        [":status", "200"],
+        ["content-length", "9"],
+      ],
+      "data",
+      [["content-length", "3"]],
+    ],
+  ],
+  ["data after the trailers", "ECONNRESET", [[[":status", "200"]], [["x", "y"]], "data"]],
+] as [string, string, Frame[]][])("a response with %s: %s", async (_, expected, parts) => {
+  let hasSent = false;
+  const origin = await listen(
+    async (session: any) => {
+      session.onstream = (stream: any) => stream.closed.catch(() => {});
+      await session.closed.catch(() => {});
+    },
+    {
+      sni: { "*": { keys: [createPrivateKey(tls.key)], certs: [Buffer.from(tls.cert)] } },
+      keylog: true,
+      onkeylog: (line: string) => relay.keylog(line),
+      onheaders() {
+        relay.sendStream("client", 0, encodeFrames(parts));
+        hasSent = true;
+      },
+    } as any,
+  );
+  using relay = await tamperingRelay(origin.address!.port);
+  try {
+    const received = await fetch(`https://127.0.0.1:${relay.port}/`, h3)
+      .then(async res => `${res.status} ${await res.text()}`)
+      .catch(error => error.code);
+    expect({ hasSent, received }).toEqual({ hasSent: true, received: expected });
+  } finally {
+    await origin.destroy();
+  }
 });
 
 // A response `:status` is three digits from 100 to 999, and never 101, which
@@ -1928,6 +1986,13 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("under --tls-max-v1.2, both fetches stay on h1", async () => {
+    const { stdout, stderr, exitCode } = await run({ args: ["--experimental-http3-fetch", "--tls-max-v1.2"] });
+    expect(stderr).toBe("");
+    expect(stdout).toMatch(/^first alt-svc=h3=":\d+"; ma=\d+ sessions=0\nsecond status=200 sessions=0\n$/);
+    expect(exitCode).toBe(0);
+  });
+
   test("off by default: both fetches stay on h1", async () => {
     const { stdout, stderr, exitCode } = await run({});
     expect(stderr).toBe("");
@@ -2306,6 +2371,25 @@ test.each([
     // As in afterAll: the pooled session drains on lsquic's idle timeout, so stop(true) is not awaited.
     server.stop(true);
   }
+});
+
+test("protocol: http3 is refused under --tls-max-v1.2, unless the request has a maxVersion of its own", async () => {
+  const fixture = `
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("ok") });
+    const attempt = tls => fetch(server.url, { protocol: "http3", tls }).then(res => res.text(), error => error.code);
+    const results = {
+      noOptions: await attempt(undefined),
+      otherOptions: await attempt({ rejectUnauthorized: false }),
+      own: await attempt({ rejectUnauthorized: false, maxVersion: 0x0304 }),
+    };
+    console.log(JSON.stringify(results));
+    process.exit(0);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--tls-max-v1.2", "-e", fixture], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({ noOptions: "HTTP3Unsupported", otherOptions: "HTTP3Unsupported", own: "ok" });
+  expect(exitCode).toBe(0);
 });
 
 test("protocol: http3 is refused once tls.DEFAULT_CIPHERS is assigned, as it is with a ciphers option", async () => {

@@ -69,6 +69,7 @@ fn load_router(
     config: RouteConfig,
     load: Load,
 ) -> JsResult<Option<(Router::Router, bun_resolver::DirInfoRef)>> {
+    crate::permission::check(global, crate::permission::Scope::FileSystemRead, b"")?;
     let vm = VirtualMachine::get();
     let transpiler = &vm.transpiler;
     let log = vm.log.set_for_scope(Log::Log::new());

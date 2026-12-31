@@ -135,10 +135,10 @@ impl MessageBuffer {
     }
 
     /// Grows in few steps, because each is a copy. The length in the header is only a hint.
-    fn write_incoming(&mut self, bytes: &[u8]) {
+    fn write_incoming(&mut self, framing: Framing, bytes: &[u8]) {
         const MAX_GROWTH: usize = 16;
         let (needed, capacity) = (self.list.len() + bytes.len(), self.list.capacity());
-        if let Some((_, len)) = advanced::read_header(self.slice())
+        if let Some((header_len, len)) = framing.read_lengths(self.slice())
             && len as usize > capacity
             && (needed > capacity || !self.hint_was_refused)
         {
@@ -150,7 +150,7 @@ impl MessageBuffer {
             self.hint_was_refused =
                 hint > capacity && self.try_grow(hint.max(needed).max(2 * capacity)).is_err();
             if needed > self.list.capacity() {
-                let end = advanced::HEADER_LENGTH + len as usize;
+                let end = header_len + len as usize;
                 bun_core::handle_oom(self.try_grow(needed.max(end.min(2 * capacity))));
             }
         }
@@ -196,7 +196,9 @@ enum IncomingBuffer {
 impl IncomingBuffer {
     fn init(mode: Mode) -> IncomingBuffer {
         match mode {
-            Mode::Advanced => IncomingBuffer::Advanced(MessageBuffer::for_incoming()),
+            Mode::Advanced | Mode::V8 | Mode::V8WithBunHostObjects => {
+                IncomingBuffer::Advanced(MessageBuffer::for_incoming())
+            }
             Mode::Json => IncomingBuffer::Json(JSONLineBuffer::new(json::max_line_len())),
         }
     }
@@ -235,6 +237,8 @@ pub(crate) enum Unrestored {
     Plain(DecodedIPCMessage),
     /// A `[message, buffers]` envelope.
     WithBuffers(JSValue),
+    /// A copy of the bytes.
+    V8(JSValue),
 }
 
 impl Unrestored {
@@ -244,6 +248,9 @@ impl Unrestored {
             Unrestored::Plain(message) => Ok(message),
             Unrestored::WithBuffers(envelope) => {
                 ipc_restore_advanced_buffers(global, envelope).map(DecodedIPCMessage::Data)
+            }
+            Unrestored::V8(bytes) => {
+                bun_jsc::cpp::IPCDeserializeV8(global, bytes).map(DecodedIPCMessage::Data)
             }
         }
     }
@@ -473,6 +480,80 @@ mod advanced {
     }
 }
 
+mod v8 {
+    use super::*;
+
+    pub(super) const HEADER_LENGTH: usize = size_of::<u32>();
+    /// V8's format starts with 0xFF. Behind this byte is Bun's structured clone, which only Bun sends.
+    const INTERNAL: u8 = 2;
+
+    pub(super) fn get_ack_packet() -> &'static [u8] {
+        b"\x00\x00\x00\x1b\xff\x0fo\"\x03cmd\"\x0fNODE_HANDLE_ACK{\x01"
+    }
+    pub(super) fn get_nack_packet() -> &'static [u8] {
+        b"\x00\x00\x00\x1c\xff\x0fo\"\x03cmd\"\x10NODE_HANDLE_NACK{\x01"
+    }
+
+    pub(super) fn decode_ipc_message(
+        data: &[u8],
+        global: &JSGlobalObject,
+    ) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
+        let Some((header, rest)) = data.split_first_chunk::<HEADER_LENGTH>() else {
+            return Err(IPCDecodeError::NotEnoughBytes);
+        };
+        let message_len = u32::from_be_bytes(*header);
+        if message_len as usize > BunString::max_length() {
+            return Err(IPCDecodeError::InvalidFormat);
+        }
+        let Some(message) = rest.get(..message_len as usize) else {
+            return Err(IPCDecodeError::NotEnoughBytes);
+        };
+        Ok(DecodeIPCMessageResult {
+            bytes_consumed: HEADER_LENGTH as u32 + message_len,
+            message: match message {
+                [] => Unrestored::Plain(DecodedIPCMessage::Data(JSValue::NULL)),
+                [INTERNAL, serialized @ ..] => Unrestored::Plain(DecodedIPCMessage::Internal(
+                    JSValue::deserialize(serialized, global, SerializeFor::AnotherProcess)?,
+                )),
+                _ => Unrestored::V8(bun_jsc::ArrayBuffer::create_uint8_array(global, message)?),
+            },
+        })
+    }
+
+    pub(super) fn serialize(
+        writer: &mut MessageBuffer,
+        global: &JSGlobalObject,
+        value: JSValue,
+        is_internal: IsInternal,
+        peer_is_bun: bool,
+    ) -> Result<usize, IPCSerializationError> {
+        if is_internal == IsInternal::External {
+            let mut holds_secret = false;
+            let mut framed =
+                bun_jsc::cpp::IPCSerializeV8(global, value, peer_is_bun, &mut holds_secret)?
+                    .as_array_buffer(global)
+                    .ok_or(IPCSerializationError::SerializationFailed)?;
+            let framed = framed.byte_slice_mut();
+            writer.may_hold_secret |= holds_secret;
+            writer.write(framed);
+            if holds_secret {
+                bun_alloc::secure_zero(framed);
+            }
+            return Ok(framed.len());
+        }
+
+        let serialized = value.serialize(global, SerializeFor::AnotherProcess)?;
+        let size = u32::try_from(serialized.bytes().len() + 1).expect("int cast");
+        let payload_length = HEADER_LENGTH + size as usize;
+        writer.may_hold_secret |= serialized.holds_secret();
+        writer.reserve(payload_length);
+        writer.write(&size.to_be_bytes());
+        writer.write(&[INTERNAL]);
+        writer.write(serialized.bytes());
+        Ok(payload_length)
+    }
+}
+
 mod json {
     use super::*;
 
@@ -619,7 +700,27 @@ mod json {
 #[derive(Clone, Copy)]
 enum Framing {
     Advanced,
+    V8,
     Json { newline_pos: u32 },
+}
+
+impl Framing {
+    /// Of a mode other than `Json`.
+    fn binary(mode: Mode) -> Self {
+        match mode {
+            Mode::V8 | Mode::V8WithBunHostObjects => Self::V8,
+            Mode::Advanced | Mode::Json => Self::Advanced,
+        }
+    }
+
+    /// Of the header and of the body.
+    fn read_lengths(self, data: &[u8]) -> Option<(usize, u32)> {
+        match self {
+            Self::Advanced => Some((advanced::HEADER_LENGTH, advanced::read_header(data)?.1)),
+            Self::V8 => Some((v8::HEADER_LENGTH, u32::from_be_bytes(*data.first_chunk()?))),
+            Self::Json { .. } => None,
+        }
+    }
 }
 
 /// Given potentially unfinished buffer `data`, attempt to decode and process a message from it.
@@ -635,6 +736,7 @@ fn decode_ipc_message(
     }
     match framing {
         Framing::Advanced => advanced::decode_ipc_message(data, global),
+        Framing::V8 => v8::decode_ipc_message(data, global),
         Framing::Json { newline_pos } => json::decode_ipc_message(data, global, newline_pos),
     }
 }
@@ -643,6 +745,7 @@ fn decode_ipc_message(
 pub(crate) fn get_version_packet(mode: Mode) -> &'static [u8] {
     match mode {
         Mode::Advanced => advanced::get_version_packet(),
+        Mode::V8 | Mode::V8WithBunHostObjects => &[],
         Mode::Json => json::get_version_packet(),
     }
 }
@@ -658,6 +761,8 @@ pub(crate) fn serialize(
 ) -> Result<usize, IPCSerializationError> {
     match mode {
         Mode::Advanced => advanced::serialize(writer, global, value, is_internal),
+        Mode::V8 => v8::serialize(writer, global, value, is_internal, false),
+        Mode::V8WithBunHostObjects => v8::serialize(writer, global, value, is_internal, true),
         Mode::Json => json::serialize(writer, global, value, is_internal),
     }
 }
@@ -665,6 +770,7 @@ pub(crate) fn serialize(
 pub(crate) fn get_ack_packet(mode: Mode) -> &'static [u8] {
     match mode {
         Mode::Advanced => advanced::get_ack_packet(),
+        Mode::V8 | Mode::V8WithBunHostObjects => v8::get_ack_packet(),
         Mode::Json => json::get_ack_packet(),
     }
 }
@@ -672,6 +778,7 @@ pub(crate) fn get_ack_packet(mode: Mode) -> &'static [u8] {
 pub(crate) fn get_nack_packet(mode: Mode) -> &'static [u8] {
     match mode {
         Mode::Advanced => advanced::get_nack_packet(),
+        Mode::V8 | Mode::V8WithBunHostObjects => v8::get_nack_packet(),
         Mode::Json => json::get_nack_packet(),
     }
 }
@@ -766,6 +873,17 @@ fn import_socket(info: &[u8; ipc_frame::SOCKET_INFO_LEN]) -> Option<ImportedSock
     };
     (socket != bun_uws::LIBUS_SOCKET_DESCRIPTOR::MAX)
         .then(|| ImportedSocket(Fd::from_system(socket as *mut c_void)))
+}
+
+/// The caller owns the result.
+pub(crate) fn duplicate_socket(fd: Fd) -> Option<Fd> {
+    #[cfg(windows)]
+    {
+        let exported = ExportedSocket::new(fd, std::process::id())?;
+        import_socket(&exported.info.0).map(ImportedSocket::into_raw)
+    }
+    #[cfg(not(windows))]
+    bun_sys::dup(fd).ok()
 }
 
 impl Handle {
@@ -1201,6 +1319,11 @@ impl SendQueue {
         return matches!(self.socket.get(), SocketUnion::Open);
         #[cfg(not(windows))]
         return !self.socket.get().is_detached();
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn fd(&self) -> Option<Fd> {
+        self.socket_is_open().then(|| self.socket.get().fd())
     }
 
     pub(crate) fn is_connected(&self) -> bool {
@@ -2329,8 +2452,12 @@ fn decode_next_json(json_buf: &mut JSONLineBuffer, global: &JSGlobalObject) -> D
     }
 }
 
-fn decode_next_advanced(adv_buf: &mut MessageBuffer, global: &JSGlobalObject) -> DecodeStep {
-    match decode_ipc_message(Framing::Advanced, adv_buf.slice(), global) {
+fn decode_next_advanced(
+    framing: Framing,
+    adv_buf: &mut MessageBuffer,
+    global: &JSGlobalObject,
+) -> DecodeStep {
+    match decode_ipc_message(framing, adv_buf.slice(), global) {
         Ok(r) => {
             adv_buf.cursor += r.bytes_consumed as usize;
             DecodeStep::Message(r)
@@ -2355,7 +2482,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     if matches!(send_queue.incoming.get(), IncomingBuffer::Advanced(adv_buf) if adv_buf.slice().is_empty())
     {
         loop {
-            match decode_ipc_message(Framing::Advanced, data, &global_this) {
+            match decode_ipc_message(Framing::binary(send_queue.mode), data, &global_this) {
                 Ok(result) => {
                     data = &data[result.bytes_consumed as usize..];
                     if !deliver(send_queue, result.message, &global_this) || data.is_empty() {
@@ -2371,12 +2498,16 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     send_queue.incoming.with_mut(|inc| match inc {
         // Scans only the new data for a newline.
         IncomingBuffer::Json(json_buf) => json_buf.append(data),
-        IncomingBuffer::Advanced(adv_buf) => adv_buf.write_incoming(data),
+        IncomingBuffer::Advanced(adv_buf) => {
+            adv_buf.write_incoming(Framing::binary(send_queue.mode), data)
+        }
     });
     loop {
         let step = send_queue.incoming.with_mut(|inc| match inc {
             IncomingBuffer::Json(json_buf) => decode_next_json(json_buf, &global_this),
-            IncomingBuffer::Advanced(adv_buf) => decode_next_advanced(adv_buf, &global_this),
+            IncomingBuffer::Advanced(adv_buf) => {
+                decode_next_advanced(Framing::binary(send_queue.mode), adv_buf, &global_this)
+            }
         });
         match step {
             DecodeStep::Message(result) => {

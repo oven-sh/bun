@@ -156,7 +156,11 @@ function grouped() {
   return out;
 }
 let label = "";
-process.on("uncaughtException", e => lines.push("   uncaught in " + label + ": " + text(e)));
+let threw = false;
+process.on("uncaughtException", e => {
+  threw = true;
+  lines.push("   uncaught in " + label + ": " + text(e));
+});
 process.on("unhandledRejection", e => lines.push("   unhandled in " + label + ": " + text(e)));
 const only = process.argv[2];
 const work = [];
@@ -165,6 +169,11 @@ for (const maker in makers)
     for (const scenario in scenarios) for (const value of [7, undefined]) work.push([maker, member, scenario, value]);
 let at = 0;
 function step() {
+  // The ticks behind the one that threw run after this callback.
+  if (threw) {
+    threw = false;
+    return setImmediate(step);
+  }
   const until = Math.min(work.length, at + 1);
   for (; at < until; at++) {
     const [maker, member, scenario, value] = work[at];

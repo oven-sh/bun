@@ -1,159 +1,135 @@
 use std::sync::Arc;
 
-use bun_boringssl::c::pbkdf2_hmac;
+use bun_boringssl::c::{EVP_MD_size, pbkdf2_hmac};
 use bun_boringssl::curve25519::{KEY_LEN, x25519};
 use bun_boringssl::digest::hkdf;
 
 use crate::ErrorKind::{InvalidAccess, Operation};
 use crate::ec::CURVE_MISMATCH;
-use crate::error::OrFail as _;
+use crate::error::{OrFail as _, check_max_len, or_fail_with_cause};
 use crate::key::Material;
-use crate::{Algorithm, Hash, Key, KeyType, Result, Secret, Source};
+use crate::{Algorithm, Hash, Key, KeyType, Result, Secret};
 
 /// The limit of OpenSSL, and so of Node.js.
-const MAX_INFO_LEN: usize = 1024;
+pub(crate) const MAX_INFO_LEN: usize = 1024;
 
-pub enum DeriveParams<S> {
+pub enum DeriveParams {
     /// ECDH and X25519.
-    Agreement {
-        public: Arc<Key>,
-    },
+    Agreement { public: Arc<Key> },
     Hkdf {
         hash: Hash,
-        info: S,
-        salt: S,
-    },
-    Pbkdf2 {
-        hash: Hash,
-        iterations: u32,
-        salt: S,
-    },
-}
-
-impl<S> DeriveParams<S> {
-    /// For `SubtleCrypto.supports`.
-    pub fn supports_length(&self, algorithm: Algorithm, bits: Option<u32>) -> bool {
-        let Self::Agreement { public } = self else {
-            return bits.is_some_and(|it| it != 0 && it.is_multiple_of(8));
-        };
-        let len = match (algorithm, &public.material) {
-            (Algorithm::X25519, _) => KEY_LEN,
-            (_, Material::Ec(curve, _)) => curve.byte_len(),
-            _ => return false,
-        };
-        bits.is_none_or(|it| it as usize <= len * 8)
-    }
-}
-
-enum Method {
-    Agreement {
-        public: Arc<Key>,
-        bits: Option<u32>,
-    },
-    Hkdf {
-        hash: Hash,
-        len: usize,
         info: Vec<u8>,
         salt: Secret,
     },
     Pbkdf2 {
         hash: Hash,
-        len: usize,
         iterations: u32,
         salt: Vec<u8>,
     },
 }
 
+fn whole_bytes(bits: Option<u32>) -> Result<usize> {
+    match bits {
+        None => Err(Operation.with("length cannot be null")),
+        Some(bits) if bits.is_multiple_of(8) => Ok(bits as usize / 8),
+        Some(_) => Err(Operation.with("length must be a multiple of 8")),
+    }
+}
+
+impl DeriveParams {
+    fn check(&self, algorithm: Algorithm, bits: Option<u32>) -> Result<()> {
+        match self {
+            Self::Agreement { public } => {
+                InvalidAccess.unless(
+                    public.kind == KeyType::Public,
+                    "algorithm.public must be a public key",
+                )?;
+                InvalidAccess.unless(
+                    public.attributes.algorithm == algorithm,
+                    "key algorithm mismatch",
+                )
+            }
+            Self::Hkdf { hash, info, .. } => {
+                // RFC 5869, 2.3.
+                Operation.unless(
+                    whole_bytes(bits)? <= 255 * EVP_MD_size(hash.md()),
+                    "length exceeds the maximum derived bit length",
+                )?;
+                check_max_len(info, "algorithm.info", MAX_INFO_LEN)
+            }
+            &Self::Pbkdf2 { iterations, .. } => {
+                let len = whole_bytes(bits)?;
+                Operation.unless(iterations != 0, "iterations cannot be zero")?;
+                Operation.unless(
+                    len == 0 || i32::try_from(iterations).is_ok(),
+                    "iterations exceeds the implementation limit",
+                )
+            }
+        }
+    }
+
+    /// For `SubtleCrypto.supports`.
+    pub fn supports_length(&self, algorithm: Algorithm, bits: Option<u32>) -> bool {
+        let max_len = match self {
+            Self::Agreement { public } => match public.material {
+                Material::Ec(curve, _) => curve.byte_len(),
+                _ => KEY_LEN,
+            },
+            _ => usize::MAX,
+        };
+        self.check(algorithm, bits).is_ok()
+            && bits.is_none_or(|it| it.div_ceil(8) as usize <= max_len)
+    }
+}
+
 pub struct Derivation {
     key: Arc<Key>,
-    method: Method,
+    params: DeriveParams,
+    bits: Option<u32>,
 }
 
 impl Derivation {
-    pub fn new(
-        key: Arc<Key>,
-        params: DeriveParams<impl Source>,
-        bits: Option<u32>,
-    ) -> Result<Self> {
-        let len = || match bits {
-            None => Err(Operation.with("length cannot be null")),
-            Some(bits) if bits.is_multiple_of(8) => Ok(bits as usize / 8),
-            Some(_) => Err(Operation.with("length must be a multiple of 8")),
-        };
-        let method = match params {
-            DeriveParams::Agreement { public } => {
-                InvalidAccess.unless(
-                    key.kind == KeyType::Private && public.kind == KeyType::Public,
-                    "",
-                )?;
-                InvalidAccess.unless(
-                    key.attributes.algorithm == public.attributes.algorithm,
-                    "key algorithm mismatch",
-                )?;
-                if let (Material::Ec(ours, _), Material::Ec(theirs, _)) =
-                    (&key.material, &public.material)
-                {
-                    InvalidAccess.unless(ours == theirs, CURVE_MISMATCH)?;
-                }
-                Method::Agreement { public, bits }
+    pub fn new(key: Arc<Key>, params: DeriveParams, bits: Option<u32>) -> Result<Self> {
+        params.check(key.attributes.algorithm, bits)?;
+        if let DeriveParams::Agreement { public } = &params {
+            InvalidAccess.unless(
+                key.kind == KeyType::Private,
+                "baseKey must be a private key",
+            )?;
+            if let (Material::Ec(ours, _), Material::Ec(theirs, _)) =
+                (&key.material, &public.material)
+            {
+                InvalidAccess.unless(ours == theirs, CURVE_MISMATCH)?;
             }
-            DeriveParams::Hkdf { hash, info, salt } => {
-                let (len, info) = (len()?, info.copy()?);
-                Operation.unless(
-                    info.len() <= MAX_INFO_LEN,
-                    "algorithm.info must be at most 1024 bytes",
-                )?;
-                Method::Hkdf {
-                    hash,
-                    len,
-                    info,
-                    salt: salt.copy()?.into(),
-                }
-            }
-            DeriveParams::Pbkdf2 {
-                hash,
-                iterations,
-                salt,
-            } => Method::Pbkdf2 {
-                hash,
-                len: len()?,
-                iterations,
-                salt: salt.copy()?,
-            },
-        };
-        Ok(Self { key, method })
+        }
+        Ok(Self { key, params, bits })
     }
 
     pub fn run(&self) -> Result<Secret> {
-        match &self.method {
-            Method::Agreement { public, bits } => {
+        match &self.params {
+            DeriveParams::Agreement { public } => {
                 let shared = match (&self.key.material, &public.material) {
                     (Material::Ec(_, ours), Material::Ec(_, theirs)) => ours.derive(theirs),
                     (Material::Okp(_, ours), Material::Okp(_, theirs)) => x25519(ours, theirs),
                     _ => None,
                 };
-                first_bits(shared.or_fail()?, *bits)
+                first_bits(shared.or_fail()?, self.bits)
             }
-            Method::Hkdf {
+            DeriveParams::Hkdf { hash, info, salt } => {
+                let len = whole_bytes(self.bits)?;
+                or_fail_with_cause(|| hkdf(hash.md(), self.key.secret()?, salt, info, len))
+            }
+            DeriveParams::Pbkdf2 {
                 hash,
-                len,
-                info,
-                salt,
-            } => hkdf(hash.md(), self.key.secret().or_fail()?, salt, info, *len).or_fail(),
-            Method::Pbkdf2 {
-                hash,
-                len,
                 iterations,
                 salt,
             } => {
-                Operation.unless(*iterations != 0, "")?;
-                let (password, mut out) = (
-                    self.key.secret().or_fail()?,
-                    Secret::try_zeroed(*len).or_fail()?,
-                );
-                pbkdf2_hmac(password, salt, *iterations, hash.md(), &mut out)
-                    .then_some(out)
-                    .or_fail()
+                let len = whole_bytes(self.bits)?;
+                or_fail_with_cause(|| {
+                    let mut out = Secret::try_zeroed(len)?;
+                    pbkdf2_hmac(self.key.secret()?, salt, *iterations, hash.md(), &mut out)
+                        .then_some(out)
+                })
             }
         }
     }

@@ -88,6 +88,5 @@ test("an init hook is called by the native frame of nextTick", () => {
   } finally {
     hook.disable();
   }
-  // `bun test` makes no tail calls, so the wrapper of node:async_hooks around `init` has a frame too.
-  expect(framesOf(stack).filter(frame => !frame.includes("node:async_hooks"))[1]).toMatch(nextTickFrame);
+  expect(framesOf(stack).filter(frame => !frame.includes("internal:async_hooks"))[1]).toMatch(nextTickFrame);
 });

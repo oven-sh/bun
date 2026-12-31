@@ -7,7 +7,7 @@ use bun_core::{SharedString, String as BunString, WTFStringImplStruct};
 
 use super::transfer_list;
 use crate::bindgen::{JsLocal, JsScope, Result};
-use crate::web_worker::Options;
+use crate::web_worker::{Options, ResourceLimits, WorkerKind};
 use crate::{JSArray, JSObject, JSString, JSValue, JsError, JsResult, MarkedList};
 
 #[derive(Default)]
@@ -23,6 +23,8 @@ pub(super) struct Requested<'a> {
 pub(super) enum RequestedEnv {
     #[default]
     OfParent,
+    /// What `process.env` holds now, where there is no `env` option.
+    CopyOfParent(Vec<[SharedString; 2]>),
     Given(Vec<[SharedString; 2]>),
     Shared,
 }
@@ -60,6 +62,21 @@ fn read_preloads<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Vec
     Ok(preloads)
 }
 
+fn read_resource_limits<'a>(
+    cx: &mut JsScope<'a>,
+    limits: JsLocal<'a, JSObject>,
+) -> JsResult<ResourceLimits> {
+    let mut get = |name| -> JsResult<f64> {
+        let value = limits.get_named(cx, name)?.to_js();
+        Ok(value.get_number().unwrap_or(0.0))
+    };
+    Ok(ResourceLimits {
+        max_old_generation_size: get("maxOldGenerationSizeMb")?,
+        max_young_generation_size: get("maxYoungGenerationSizeMb")?,
+        stack_size: get("stackSizeMb")?,
+    })
+}
+
 fn read_env<'a>(
     cx: &mut JsScope<'a>,
     env: JsLocal<'a, JSObject>,
@@ -94,6 +111,7 @@ impl<'a> Requested<'a> {
     pub(super) fn read(
         cx: &mut JsScope<'a>,
         object: JsLocal<'a, JSObject>,
+        kind: WorkerKind,
         transfer_list: MarkedList<'_, JsLocal<'a, JSObject>>,
     ) -> Result<'a, Self> {
         let mut this = Self::default();
@@ -107,6 +125,11 @@ impl<'a> Requested<'a> {
         this.options.mini = get(cx, "smol")?.is_some_and(JsLocal::to_boolean);
         this.is_unrefed = get(cx, "ref")?.is_some_and(|it| !it.to_boolean());
         this.options.eval_mode = get(cx, "eval")?.is_some_and(JsLocal::to_boolean);
+        if kind == WorkerKind::Node
+            && let Some(limits) = get(cx, "resourceLimits")?.and_then(JsLocal::downcast)
+        {
+            this.options.resource_limits = read_resource_limits(cx, limits)?;
+        }
         if let Some(preload) = get(cx, "preload")? {
             this.preloads = read_preloads(cx, preload)?;
         }
@@ -127,18 +150,18 @@ impl<'a> Requested<'a> {
         if shares_env {
             this.env = RequestedEnv::Shared;
         } else {
-            let env = match env.map(|it| it.downcast().ok_or(it)) {
-                Some(Ok(env)) => Some(env),
+            this.env = match env.map(|it| it.downcast().ok_or(it)) {
+                Some(Ok(env)) => RequestedEnv::Given(read_env(cx, env)?),
                 Some(Err(other)) => {
                     let expected = c"object or one of undefined, null, or worker_threads.SHARE_ENV";
                     let cx = cx.default_realm();
                     return Err((cx.throw_invalid_arg_type(c"options.env", expected, other)).into());
                 }
-                None => cx.heap.process_env_if_created(),
+                None => match cx.heap.process_env_if_created() {
+                    Some(env) => RequestedEnv::CopyOfParent(read_env(cx, env)?),
+                    None => RequestedEnv::OfParent,
+                },
             };
-            if let Some(env) = env {
-                this.env = RequestedEnv::Given(read_env(cx, env)?);
-            }
         }
 
         let argv = get(cx, "argv")?;

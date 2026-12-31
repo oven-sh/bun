@@ -311,7 +311,32 @@ class MockAgent {
 function mockErrors() {}
 
 class Dispatcher extends EventEmitter {}
-class Agent extends Dispatcher {}
+// `new WebSocket(url, { dispatcher })` reads its TLS options from this property.
+function storeConnectOptions(agent: object, options?: { connect?: unknown }) {
+  const value = options?.connect;
+  if (typeof value === "object")
+    Object.defineProperty(agent, Symbol.for("::bunundiciconnect::"), { __proto__: null, value });
+}
+
+// fetch() follows a dispatcher in an executable that was started as `node`: src/runtime/webcore/fetch/node_mode.rs
+const fetchUsesDispatcher = !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode();
+function setFetchRoute(agent: object, connect: any, proxy?: object, proxies?: object) {
+  const isObject = typeof connect === "object" && connect !== null;
+  const session = new Bun.FetchSession({
+    tls: isObject ? { ...connect, serverName: connect.servername } : undefined,
+    unix: (isObject && connect.socketPath) || undefined,
+    proxy,
+  } as any);
+  $putByIdDirectPrivate(agent as any, "fetchRoute", { __proto__: null, session, ...proxies });
+}
+
+class Agent extends Dispatcher {
+  constructor(options?) {
+    super();
+    storeConnectOptions(this, options);
+    if (fetchUsesDispatcher) setFetchRoute(this, options?.connect);
+  }
+}
 class Pool extends Dispatcher {
   request() {}
 }
@@ -323,14 +348,38 @@ class Client extends Dispatcher {
 class DispatcherBase extends EventEmitter {}
 
 class ProxyAgent extends DispatcherBase {
-  constructor() {
+  constructor(options?) {
     super();
+    if (!fetchUsesDispatcher) return;
+    if (typeof options === "string" || options instanceof URL) options = { uri: options };
+    if (!options?.uri) throw new InvalidArgumentError("Proxy uri is mandatory");
+    const { uri, auth, token } = options;
+    if (auth && token) throw new InvalidArgumentError("opts.auth cannot be used in combination with opts.token");
+    if (options.proxyTls || options.requestTls) {
+      const url = URL.parse(uri);
+      if (url === null) throw $ERR_INVALID_URL(require("internal/http").redactInvalidProxyUrl(uri));
+      if (url.protocol === "https:") {
+        throw new NotSupportedError("opts.proxyTls and opts.requestTls are not supported with an https: proxy");
+      }
+    }
+    const headers = { ...options.headers };
+    if (auth || token) headers["proxy-authorization"] = auth ? `Basic ${auth}` : token;
+    setFetchRoute(this, options.requestTls, { url: uri, headers, respectNoProxy: false });
   }
 }
 
 class EnvHttpProxyAgent extends DispatcherBase {
-  constructor() {
+  constructor(options?) {
     super();
+    storeConnectOptions(this, options);
+    if (!fetchUsesDispatcher) return;
+    const { env } = process;
+    const all = env.all_proxy ?? env.ALL_PROXY;
+    setFetchRoute(this, options?.connect, undefined, {
+      httpProxy: options?.httpProxy ?? env.http_proxy ?? env.HTTP_PROXY ?? (/^socks/i.test(all!) ? undefined : all),
+      httpsProxy: options?.httpsProxy ?? env.https_proxy ?? env.HTTPS_PROXY,
+      noProxy: options?.noProxy ?? env.no_proxy ?? env.NO_PROXY,
+    });
   }
 
   // `fetch` ignores `dispatcher`, so no interceptor runs. Only this class has `compose()`:
@@ -392,7 +441,7 @@ function defineError(className: string, code: string, defaultMessage: string, na
       this.code = code;
     }
   };
-  Object.defineProperty(ErrorClass, "name", { value: className });
+  Object.defineProperty(ErrorClass, "name", { __proto__: null, value: className });
   return ErrorClass;
 }
 
@@ -550,15 +599,7 @@ function ping(ws: WebSocket, body?: Buffer) {
   if (ws.readyState === WebSocket.OPEN) ws.ping(body);
 }
 
-class EventSource extends EventTarget {
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSED = 2;
-
-  constructor() {
-    super();
-  }
-}
+const { EventSource } = require("internal/eventsource");
 
 // Add missing cookie functions
 function deleteCookie() {
@@ -591,6 +632,10 @@ let globalDispatcher: Dispatcher | undefined;
 // Add missing dispatcher functions
 function setGlobalDispatcher(dispatcher: Dispatcher) {
   globalDispatcher = dispatcher;
+  if (fetchUsesDispatcher) {
+    const route = $isObject(dispatcher) ? $getByIdDirectPrivate(dispatcher, "fetchRoute") : undefined;
+    $putByIdDirectPrivate(globalThis as any, "fetchRoute", route);
+  }
 }
 
 function getGlobalDispatcher() {

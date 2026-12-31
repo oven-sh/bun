@@ -12,6 +12,7 @@ namespace Bun {
 
 void setSamplingInterval(int intervalMicroseconds);
 bool isCPUProfilerRunning();
+void normalizeURL(WTF::String&);
 
 // Start the CPU profiler
 void startCPUProfiler(JSC::VM& vm);

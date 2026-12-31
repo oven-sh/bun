@@ -686,6 +686,13 @@ impl<'a> Cmd<'a> {
             }
         } else if let Some(req) = jsval.as_class_ref::<crate::webcore::Response>() {
             req.get_body_value().to_blob_if_possible();
+            if let crate::webcore::body::Value::Locked(pending) = req.get_body_value()
+                && pending.had_reader_before_body
+            {
+                return Err(global.throw_type_error(format_args!(
+                    "Body object should not be disturbed or locked"
+                )));
+            }
             if flags.stdin() {
                 let body = req.get_body_value();
                 let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if crate::webcore::blob::is_slice_of_its_own(blob));

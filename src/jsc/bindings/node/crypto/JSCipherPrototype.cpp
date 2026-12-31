@@ -1,5 +1,6 @@
 #include "JSCipherPrototype.h"
 #include "JSCipher.h"
+#include "CipherModes.h"
 #include "ErrorCode.h"
 #include "CryptoUtil.h"
 #include "NodeValidator.h"
@@ -85,9 +86,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherUpdate, (JSC::JSGlobalObject * lexicalGlobalObj
     }
 
     if (cipher->m_ctx.isCcmMode() && !cipher->checkCCMMessageLength(data.size())) {
-        // return undefined
-        // https://github.com/nodejs/node/blob/6b4255434226491449b7d925038008439e5586b2/src/crypto/crypto_cipher.cc#L742
-        return JSValue::encode(jsUndefined());
+        return ERR::CRYPTO_INVALID_MESSAGELEN(scope, lexicalGlobalObject);
     }
 
     if (cipher->m_kind == CipherKind::Decipher && cipher->isAuthenticatedMode()) {
@@ -95,12 +94,18 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherUpdate, (JSC::JSGlobalObject * lexicalGlobalObj
         ASSERT_UNUSED(passed, passed);
     }
 
-    if (data.size() + cipher->m_ctx.getBlockSize() > INT_MAX) {
+    if (cipher->m_hasOneShotUpdate || data.size() + cipher->m_ctx.getBlockSize() > INT_MAX) {
         throwCryptoError(lexicalGlobalObject, scope, ERR_peek_error(), "Trying to add data in unsupported state");
         return {};
     }
 
-    RefPtr<ArrayBuffer> outBuf = JSC::ArrayBuffer::tryCreateUninitialized(cipher->heldBackBlock().size() + EVP_CIPHER_CTX_max_next_update(cipher->m_ctx, data.size()), 1);
+    const bool isWholeMessage = CipherModes::takesWholeMessage(Cipher::FromCtx(cipher->m_ctx));
+    size_t capacity = data.size();
+    if (!isWholeMessage)
+        capacity = cipher->heldBackBlock().size() + EVP_CIPHER_CTX_max_next_update(cipher->m_ctx, data.size());
+    else if (cipher->m_ctx.isWrapMode())
+        capacity += CipherModes::maxWrapOverhead;
+    RefPtr<ArrayBuffer> outBuf = JSC::ArrayBuffer::tryCreateUninitialized(capacity, 1);
     if (!outBuf) {
         throwOutOfMemoryError(lexicalGlobalObject, scope);
         return {};
@@ -109,7 +114,14 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherUpdate, (JSC::JSGlobalObject * lexicalGlobalObj
 
     auto out = outBuf->mutableSpan().subspan(outLen);
     size_t written = 0;
-    bool res = EVP_CipherUpdate_ex(cipher->m_ctx, out.data(), &written, out.size(), data.data(), data.size()) == 1;
+    bool res;
+    if (isWholeMessage) {
+        auto length = CipherModes::cipherWholeMessage(cipher->m_ctx, out, data);
+        res = length.has_value();
+        written = length.value_or(0);
+        cipher->m_hasOneShotUpdate = cipher->m_ctx.isCcmMode() ? cipher->m_kind == CipherKind::Decipher : res;
+    } else
+        res = EVP_CipherUpdate_ex(cipher->m_ctx, out.data(), &written, out.size(), data.data(), data.size()) == 1;
     ensureStillAliveHere(dataView);
     outLen += written;
 
@@ -125,8 +137,11 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherUpdate, (JSC::JSGlobalObject * lexicalGlobalObj
 
     // The result's ArrayBuffer is as long as what was written, like Node's. BoringSSL documents
     // EVP_CIPHER_CTX_max_next_update() as an upper bound, but it is exact today, so nothing is copied.
-    if (outLen != outBuf->byteLength())
-        outBuf = ArrayBuffer::tryCreate(outBuf->span().first(outLen));
+    if (outLen != outBuf->byteLength()) {
+        auto exact = ArrayBuffer::tryCreate(outBuf->span().first(outLen));
+        OPENSSL_cleanse(outBuf->data(), outBuf->byteLength());
+        outBuf = WTF::move(exact);
+    }
     if (!outBuf) {
         throwOutOfMemoryError(lexicalGlobalObject, scope);
         return {};
@@ -175,7 +190,9 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherFinal, (JSC::JSGlobalObject * lexicalGlobalObje
 
     bool ok;
     if (cipher->m_kind == CipherKind::Decipher && cipher->m_ctx.isCcmMode()) {
-        ok = !cipher->m_pendingAuthFailed;
+        ok = cipher->m_authTagState == AuthTagState::AuthTagPassedToOpenSSL && cipher->m_hasOneShotUpdate && !cipher->m_pendingAuthFailed;
+    } else if (!isAuthMode && CipherModes::takesWholeMessage(Cipher::FromCtx(cipher->m_ctx))) {
+        ok = cipher->m_hasOneShotUpdate;
     } else {
         size_t written = 0;
         ok = EVP_CipherFinal_ex2(cipher->m_ctx, out + outLen, &written, sizeof(out) - outLen) == 1;
@@ -184,6 +201,8 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherFinal, (JSC::JSGlobalObject * lexicalGlobalObje
         if (ok && cipher->m_kind == CipherKind::Cipher && cipher->isAuthenticatedMode()) {
             ASSERT(cipher->m_authTagLen.has_value());
             ok = cipher->m_ctx.getAeadTag(*cipher->m_authTagLen, reinterpret_cast<unsigned char*>(cipher->m_authTag));
+            if (ok)
+                cipher->m_authTagState = AuthTagState::AuthTagComputed;
         }
     }
 
@@ -233,7 +252,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherGetAuthTag, (JSC::JSGlobalObject * lexicalGloba
         return {};
     }
 
-    if (cipher->m_ctx || cipher->m_kind != CipherKind::Cipher || !cipher->m_authTagLen) {
+    if (cipher->m_ctx || cipher->m_kind != CipherKind::Cipher || cipher->m_authTagState != AuthTagState::AuthTagComputed) {
         return ERR::CRYPTO_INVALID_STATE(scope, lexicalGlobalObject, "Invalid state for operation getAuthTag"_s);
     }
 
@@ -360,12 +379,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCipherSetAAD, (JSC::JSGlobalObject * globalObject, JS
             return ERR::CRYPTO_INVALID_STATE(scope, globalObject, "Invalid state for operation setAAD"_s);
         }
 
-        ncrypto::Buffer<const unsigned char> buf {
-            .data = nullptr,
-            .len = static_cast<size_t>(*plaintextLength),
-        };
-
-        if (!cipher->m_ctx.update(buf, nullptr, &outlen)) {
+        if (!CipherModes::setCcmMessageLength(cipher->m_ctx, *plaintextLength)) {
             return ERR::CRYPTO_INVALID_STATE(scope, globalObject, "Invalid state for operation setAAD"_s);
         }
     }

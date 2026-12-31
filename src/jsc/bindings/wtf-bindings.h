@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include <wtf/FailureAction.h>
 #include <wtf/text/ASCIIFastPath.h>
 
 namespace JSC {

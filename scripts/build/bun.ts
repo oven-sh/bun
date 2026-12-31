@@ -300,6 +300,9 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_ladder.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_stages.cpp"));
 
+  // It undefines BORINGSSL_NO_CXX before BoringSSL's headers.
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/node/crypto/CipherModes.cpp"));
+
   // Codegen .cpp files — compiled like regular sources.
   cxxSources.push(...codegen.cppSources);
 

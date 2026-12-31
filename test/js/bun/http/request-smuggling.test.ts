@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import net from "net";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
 
 // CVE-2020-8287 style request smuggling tests
 // These tests ensure Bun's HTTP server properly validates Transfer-Encoding headers
@@ -318,36 +318,6 @@ test("rejects conflicting duplicate Content-Length headers", async () => {
       resolve();
     });
     client.write(maliciousRequest);
-  });
-});
-
-test("accepts duplicate Content-Length headers with identical values", async () => {
-  // RFC 9112 6.3 permits duplicate Content-Length headers if they carry the same value.
-  let receivedBody = "";
-  await using server = Bun.serve({
-    port: 0,
-    async fetch(req) {
-      receivedBody = await req.text();
-      return new Response("OK");
-    },
-  });
-
-  const client = net.connect(server.port!, "127.0.0.1");
-
-  const request = ["POST / HTTP/1.1", "Host: localhost", "Content-Length: 5", "Content-Length: 5", "", "Hello"].join(
-    "\r\n",
-  );
-
-  await new Promise<void>((resolve, reject) => {
-    client.on("error", reject);
-    client.on("data", data => {
-      const response = data.toString();
-      expect(response).toContain("HTTP/1.1 200");
-      expect(receivedBody).toBe("Hello");
-      client.end();
-      resolve();
-    });
-    client.write(request);
   });
 });
 
@@ -1708,48 +1678,6 @@ test.each([
   expect(seen).not.toContain("GET /admin");
 });
 
-// RFC 9110 5.6.1: empty list members are ignored, so these two fields combine
-// to just "chunked". The parser frames the body as chunked, and the handler
-// must receive that body: a has-body decision that reads only the first
-// Transfer-Encoding field sees an empty value and drops the chunk data.
-test.each([
-  ["empty", ""],
-  ["whitespace-only", "   "],
-])("delivers the chunked body when a %s Transfer-Encoding field precedes chunked", async (name, te) => {
-  const seen: string[] = [];
-  await using server = Bun.serve({
-    port: 0,
-    async fetch(req) {
-      seen.push(`${req.method} ${new URL(req.url).pathname} body=${JSON.stringify(await req.text())}`);
-      return new Response("OK");
-    },
-  });
-
-  const { promise, resolve, reject } = Promise.withResolvers<string>();
-  const client = net.connect(server.port!, "127.0.0.1", () => {
-    client.write(
-      "POST /a HTTP/1.1\r\n" +
-        "Host: localhost\r\n" +
-        `Transfer-Encoding:${te}\r\n` +
-        "Transfer-Encoding: chunked\r\n" +
-        "\r\n" +
-        "5\r\nhello\r\n0\r\n\r\n" +
-        "GET /after HTTP/1.1\r\n" +
-        "Host: localhost\r\n" +
-        "Connection: close\r\n" +
-        "\r\n",
-    );
-  });
-  let raw = "";
-  client.on("data", chunk => (raw += chunk.toString()));
-  client.on("error", reject);
-  client.on("close", () => resolve(raw));
-  const response = await promise;
-
-  expect(seen).toEqual(['POST /a body="hello"', 'GET /after body=""']);
-  expect(response.match(/HTTP\/1\.1 200/g)).toHaveLength(2);
-});
-
 describe("Host header field values in request.url", () => {
   // Windows refuses connections under accept-backlog/TIME_WAIT churn even while the
   // server is listening, so a refused connect (before anything was read) is retried.
@@ -2042,4 +1970,93 @@ describe("Host header field values in request.url", () => {
       );
     },
   );
+});
+
+// Bun has to refuse what llhttp refuses: RFC 9112 leaves these open, and a proxy may read them another way.
+describe.each([
+  "Bun.serve",
+  "node:http",
+  "node:http with insecureHTTPParser",
+  "node:http on a socket that it is handed",
+])("%s", kind => {
+  /** The body that the handler read to its end, or else the status. */
+  async function send(fields: string, body: string) {
+    let received: string | undefined;
+    let port: number;
+    await using stack = new AsyncDisposableStack();
+    if (kind === "Bun.serve") {
+      const fetch = async (req: Request) => ((received = await req.text()), new Response());
+      port = stack.use(Bun.serve({ port: 0, development: false, fetch, error: () => new Response() })).port!;
+    } else {
+      const server = createServer({ insecureHTTPParser: kind.includes("insecure") }, (req, res) => {
+        let text = "";
+        req.on("data", chunk => (text += chunk)).on("end", () => ((received = text), res.end()));
+      });
+      const listener = kind.includes("handed")
+        ? net.createServer({ allowHalfOpen: true }, socket => server.emit("connection", socket))
+        : server;
+      await once(stack.use(listener).listen(0, "127.0.0.1"), "listening");
+      port = (listener.address() as net.AddressInfo).port;
+    }
+    const client = net.connect(port, "127.0.0.1");
+    let response = "";
+    client.on("data", chunk => (response += chunk));
+    client.end(`POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${fields}\r\n\r\n${body}`, "latin1");
+    await once(client, "close");
+    return received ?? response.slice(9, 12);
+  }
+  const chunks = "3\r\nabc\r\n0\r\n\r\n";
+
+  test("rejects duplicate Content-Length headers with identical values", async () => {
+    expect(await send("Content-Length: 3\r\ncontent-length: 3", "abc")).toBe("400");
+    expect(await send("Content-Length: 3", "abc")).toBe("abc");
+  });
+
+  test.each([
+    ["Transfer-Encoding:", ""],
+    ["Transfer-Encoding: \t", ""],
+    ["Transfer-Encoding:\r\nContent-Length: 3", "abc"],
+    ["Content-Length: 3\r\nTransfer-Encoding:", "abc"],
+    ["Transfer-Encoding:\r\nTransfer-Encoding: chunked", chunks],
+    ["Transfer-Encoding: chunked\r\nTransfer-Encoding:", chunks],
+  ])("rejects the empty field of %j", async (fields, body) => {
+    expect(await send(fields, body)).toBe("400");
+  });
+
+  // With insecureHTTPParser, an unknown coding means a body up to the end of the connection.
+  test.each(["chunked,", "chunked\t", "chunked \t", "chunked\t "])("does not read chunks for %j", async value => {
+    expect(await send("Transfer-Encoding: " + value, chunks)).toBe(kind.includes("insecure") ? chunks : "400");
+  });
+
+  test.each(["chunked\t, chunked", "chunked\t\r\nTransfer-Encoding: chunked"])("sees the repeat in %j", async value => {
+    expect(await send("Transfer-Encoding: " + value, chunks)).toBe(kind.includes("insecure") ? "abc" : "400");
+  });
+
+  test.each([
+    [";", "400"],
+    [";a;", "400"],
+    [";a=b;", "400"],
+    [";a=b=c", "400"],
+    [";a@", "400"],
+    [";\x80", "400"],
+    [';a="b', "400"],
+    [';a="b"c', "400"],
+    [';a="b";', "400"],
+    [';a="\x7f"', "400"],
+    [";a", "abc"],
+    [";a=", "abc"],
+    [";a=b;c", "abc"],
+    [';a="b c\\"";d', "abc"],
+  ])("the chunk extension %j", async (extension, expected) => {
+    expect(await send("Transfer-Encoding: chunked", "3" + extension + chunks.slice(1))).toBe(expected);
+  });
+});
+
+test("the client of node:http reads the chunks of a response with a tab after chunked", async () => {
+  const response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+  await using server = net.createServer(socket => socket.once("data", () => socket.end(response)));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const [res] = await once(get({ host: "127.0.0.1", port, agent: false }), "response");
+  expect(Buffer.concat(await res.toArray()).toString()).toBe("abc");
 });

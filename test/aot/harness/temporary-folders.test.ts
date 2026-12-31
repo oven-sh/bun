@@ -51,7 +51,8 @@ test("a program that ends with an exception removes the folders it has made", as
 test.skipIf(isWindows || !!without("non-root user"))(
   "a folder of a dead process that cannot be removed does not keep the next one",
   async () => {
-    using dir = tempDir("folders-of-the-dead", { "first/unreadable/file": "", "second/file": "", "third/file": "" });
+    using temp = tempDir("folders-of-the-dead", { "first/unreadable/file": "", "second/file": "", "third/file": "" });
+    const dir = String(temp);
     const own = async (names: string[], end: string) => {
       await using child = Bun.spawn({
         cmd: [
@@ -77,7 +78,7 @@ test.skipIf(isWindows || !!without("non-root user"))(
     } finally {
       chmodSync(join(dir, "first/unreadable"), 0o700);
     }
-    expect(readdirSync(String(dir)).sort()).toEqual(["bun-test-temporary-folders", "first", "third"]);
+    expect(readdirSync(dir).sort()).toEqual(["bun-test-temporary-folders", "first", "third"]);
     expect(readdirSync(lists)).toContain(list);
   },
 );

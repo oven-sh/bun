@@ -1866,6 +1866,35 @@ fn table_without_room_for_a_row_is_copied() {
 }
 
 #[test]
+fn row_that_is_alone_in_the_last_page_leaves_no_gap() {
+    let payload = [7u8; 4001];
+    // 4, 8 and 12 bytes of the row lie in the last page.
+    for rows in [683, 342, 1025] {
+        let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, rows);
+        let mut trimmed = with_code(&template, &payload, Some(1000..3000));
+        // As a cut does, take out the row in front of that of the payload.
+        let size = rows * UNWIND_ROW_SIZE;
+        let end = mapped_spans(&trimmed).unwrap()[3].file_offset as usize + size as usize;
+        trimmed.copy_within(end..end + 12, end - 12);
+        trimmed[end..end + 12].fill(0);
+        edit_section(&mut trimmed, 3, |section| section.virtual_size = size);
+        edit_optional(&mut trimmed, |optional| {
+            optional.data_directories[3].size = size;
+        });
+        check(&trimmed, &headers(&trimmed)).unwrap();
+
+        let without_row = with_code(&trimmed, &payload, None);
+        assert_eq!(
+            exception_directory(&without_row).len(),
+            u64::from(size - 12)
+        );
+        let written = with_code(&trimmed, &payload, Some(1000..3000));
+        assert_eq!(exception_directory(&written).len(), u64::from(size));
+        assert!(with_code(&written, &payload, Some(1000..3000)) == written);
+    }
+}
+
+#[test]
 fn image_without_a_table_is_written_as_without_code() {
     let payload = [7u8; 4001];
     for machine in [IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64] {

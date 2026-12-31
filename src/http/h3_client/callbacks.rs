@@ -196,8 +196,9 @@ extern "C" fn on_stream_headers(s: &mut quic::Stream) {
         .buf
         .reserve((0..n).filter_map(|i| s.header(i).map(field_len)).sum());
     bun_core::handle_oom(headers.entries.ensure_total_capacity(n as usize));
+    // The block after the final response is the trailer section (RFC 9114 §4.1), which is not delivered.
+    let is_trailer = stream.status_code != 0;
     let mut status: u16 = 0;
-    let mut seen_status = false;
     let mut i: c_uint = 0;
     while i < n {
         let Some(h) = s.header(i) else {
@@ -206,32 +207,27 @@ extern "C" fn on_stream_headers(s: &mut quic::Stream) {
         };
         let name = h.name_bytes();
         let value = h.value_bytes();
-        if name.first() == Some(&b':') {
-            if name == b":status" {
-                // A repeated `:status` is malformed, so a valid one can't replace a bad one.
-                status = match bun_http_types::parse_status_pseudo_header(value) {
-                    Some(code) if !seen_status => code,
-                    _ => 0,
-                };
-                seen_status = true;
-            }
+        // `us_quic_hset_is_interim` reads the same field.
+        if i == 0 && name == b":status" && !is_trailer {
+            status = bun_http_types::parse_status_pseudo_header(value).unwrap_or(0);
             i += 1;
             continue;
         }
-        if stream.status_code == 0 && is_malformed_response_field(name, value) {
+        // lsquic checks the body against the last content-length.
+        if name.starts_with(b":")
+            || is_malformed_response_field(name, value)
+            || (is_trailer && name == b"content-length")
+        {
             session.fail(stream, crate::Error::HTTP3ProtocolError);
             return;
         }
         headers.append(name, trim_response_value(value));
         i += 1;
     }
+    if is_trailer {
+        return;
+    }
     if status == 0 {
-        // A second HEADERS block after the final response is trailers
-        // (RFC 9114 §4.1) and carries no :status; ignore it rather than
-        // treating the stream as malformed.
-        if stream.status_code != 0 {
-            return;
-        }
         session.fail(stream, crate::Error::HTTP3ProtocolError);
         return;
     }

@@ -27,6 +27,37 @@ describe("HTTP server with proxy-style absolute URLs", () => {
   });
 });
 
+describe.concurrent.each([
+  ["--use-env-proxy", ["--use-env-proxy"], {}],
+  ["NODE_USE_ENV_PROXY=1", [], { NODE_USE_ENV_PROXY: "1" }],
+])("a proxy URL that does not parse, with %s", (_, flags, env) => {
+  test.each([
+    ["HTTP_PROXY", "http://alice:hunter2@127.0.0.1:99999", "http://127.0.0.1:99999"],
+    ["HTTPS_PROXY", "http://alice:hunter2#x@127.0.0.1:8080", "http://127.0.0.1:8080"],
+    ["HTTP_PROXY", "not-a-valid-url", "not-a-valid-url"],
+  ])("%s=%s is reported as %s", async (name, url, input) => {
+    const script = `
+      try {
+        require("node:http");
+      } catch (error) {
+        console.log(JSON.stringify({ name: error.name, code: error.code, message: error.message, input: error.input }));
+        throw error;
+      }
+    `;
+    const noProxies = { http_proxy: undefined, HTTP_PROXY: undefined, https_proxy: undefined, HTTPS_PROXY: undefined };
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "-e", script],
+      env: { ...bunEnv, ...noProxies, ...env, [name]: url },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(JSON.parse(stdout)).toEqual({ name: "TypeError", code: "ERR_INVALID_URL", message: "Invalid URL", input });
+    expect(stderr).toContain(input);
+    expect(stderr).not.toMatch(/alice|hunter2/);
+    expect(exitCode).toBe(1);
+  });
+});
+
 describe("https request through a proxy agent", () => {
   test("rejects a request host containing CR or LF with ERR_INVALID_CHAR", async () => {
     const script = `

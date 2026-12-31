@@ -35,6 +35,7 @@ import http from "node:http";
 import net from "node:net";
 import { join } from "node:path";
 import { Duplex, PassThrough, Readable, Writable, finished, isErrored, pipeline } from "node:stream";
+import timersPromises from "node:timers/promises";
 import {
   consumers as directConsumers,
   expected as directExpected,
@@ -2378,7 +2379,10 @@ describe("ReadableStream for a File that fails to open", () => {
       const closed = await reader.closed.catch(e => e);
       reader.releaseLock();
       const { promise: fromWeb, resolve } = Promise.withResolvers();
-      Readable.fromWeb(stream).on("error", resolve).on("end", resolve).on("close", resolve).resume();
+      // As in Node, Readable.fromWeb() keeps its stream locked, so it gets one of its own.
+      const second = makeStream();
+      const thrownBySecond = await Promise.try(consume, second).catch(e => e);
+      Readable.fromWeb(second).on("error", resolve).on("end", resolve).on("close", resolve).resume();
       expect({
         read: read === thrown,
         closed: closed === thrown,
@@ -2388,7 +2392,7 @@ describe("ReadableStream for a File that fails to open", () => {
           error => error,
         ),
         finished: (await new Promise(done => finished(stream, done))) === thrown,
-        "Readable.fromWeb": (await fromWeb) === thrown,
+        "Readable.fromWeb": (await fromWeb) === thrownBySecond,
         "tee()":
           (await stream
             .tee()[1]
@@ -6112,4 +6116,19 @@ describe("a byte stream gets a chunk that fs.write() is reading", () => {
     expect(() => controller.enqueue(new Uint8Array(new SharedArrayBuffer(8)))).toThrow(TypeError);
     expect(() => controller.enqueue(new Uint8Array(0))).toThrow(TypeError);
   });
+});
+
+it("pipeTo replaces only the AbortError of the node: modules as an abort reason", async () => {
+  async function reasonsAfterAbort(reason) {
+    const seen = [];
+    const record = it => void seen.push(it);
+    await new ReadableStream({ cancel: record })
+      .pipeTo(new WritableStream({ abort: record }), { signal: AbortSignal.abort(reason) })
+      .catch(record);
+    return seen.map(it => (it === reason ? "same" : `${it.constructor.name} ${it.name} ${it.message}`));
+  }
+  const ofNode = await timersPromises.setImmediate(0, { signal: AbortSignal.abort() }).catch(error => error);
+  expect(await reasonsAfterAbort(ofNode)).toEqual(Array(3).fill(`DOMException AbortError ${ofNode.message}`));
+  const own = Object.assign(new Error("own"), { name: "AbortError", code: "ABORT_ERR" });
+  expect(await reasonsAfterAbort(own)).toEqual(["same", "same", "same"]);
 });

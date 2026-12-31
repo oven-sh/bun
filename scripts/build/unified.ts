@@ -61,6 +61,9 @@ const noUnify: readonly string[] = [
   // Defines malloc and operator new; nothing else belongs in that translation unit.
   "src/jsc/bindings/MimallocOverrideDarwin.cpp",
 
+  // Includes private headers of BoringSSL.
+  "src/jsc/bindings/node/crypto/CipherModes.cpp",
+
   // No longer heavy; kept standalone so webcore bundle composition stays put.
   "src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp",
 

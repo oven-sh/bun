@@ -14,6 +14,14 @@ export const setMaxHTTPHeaderSize = b.fn({
 });
 export const insecureHTTPParser = b.value({ returns: b.bool, rustPath: "bun_http::insecure_http_parser" });
 
+const view = b.bufferSource.allowShared;
+/** XORs `length` bytes of `source` with the 4 bytes of `key`, into `output` at `offset`. The two can overlap. */
+export const websocketMask = b.fn({
+  args: { source: view, key: view, output: view, offset: b.usize, length: b.usize },
+  capability: "heap",
+  writes: ["TypedArrayElements"],
+});
+
 export const BunServer = b.union({ http: HTTPServer, https: HTTPSServer });
 /** `handlers` is `node:net`'s handler table for accepted sockets. Every `req.socket._handle` of `server` calls it, and starts with `data`. `alpnProtocols` is in wire format, empty for none. */
 export const setBunServerSocketHandlers = b.fn({

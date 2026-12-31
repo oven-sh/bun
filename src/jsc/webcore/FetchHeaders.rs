@@ -110,6 +110,11 @@ impl Name {
     }
 }
 
+#[inline]
+fn is_capitalized(name: Option<&WTFString>) -> bool {
+    name.is_some_and(|it| matches!(it.to_encoded_slice().get(0), Some(0x41..=0x5a)))
+}
+
 #[derive(Clone, Copy)]
 enum Reason {
     InvalidName,
@@ -194,7 +199,8 @@ impl<'a> IntoError<'a> for Refused {
 /// What a method does not keep, it returns.
 #[derive(Default)]
 struct List {
-    known: SmallVec<[(HTTPHeaderName, WTFString); 2]>,
+    /// With whether a script began the name with a capital letter, which `util.inspect` shows.
+    known: SmallVec<[(HTTPHeaderName, WTFString, bool); 2]>,
     others: BabyVec<Pair>,
     cookies: BabyVec<WTFString>,
 }
@@ -279,14 +285,14 @@ impl List {
     }
 
     #[inline]
-    fn push(&mut self, name: Name, value: WTFString) {
+    fn push(&mut self, name: Name, value: WTFString, was_capitalized: bool) {
         match name {
             Name::Known(HTTPHeaderName::SetCookie) => self.cookies.push(value),
             Name::Known(name) => {
                 if self.known.len() == self.known.capacity() {
                     self.grow_known();
                 }
-                self.known.push((name, value));
+                self.known.push((name, value, was_capitalized));
             }
             Name::Other(name) => {
                 if self.others.len() == self.others.capacity() {
@@ -345,7 +351,7 @@ impl List {
             let name = known.map_or_else(|| Name::Other(copy(name)), Name::Known);
             let Some(first) = self.value_mut(&name) else {
                 let value = copy(value);
-                self.push(name, value);
+                self.push(name, value, false);
                 continue;
             };
             let parts = [first.latin1_slice(), name.separator(), value];
@@ -386,8 +392,12 @@ impl HeadersInit {
             pairs.push((name.and_then(HTTPHeaderName::find), pair));
             Ok(())
         };
-        match init.iterator_method(cx)? {
+        match init.iterator_property(cx)? {
             Some(method) => {
+                let Some(method) = method.as_callable() else {
+                    let message = format_args!("Symbol.iterator property should be callable");
+                    return Err(cx.global().throw_type_error(message));
+                };
                 webidl::convert_sequence_of_pairs(cx, init, method, string_type, push)?;
             }
             None => webidl::convert_record(cx, init, string_type, |pair| push(Some(pair)))?,
@@ -561,7 +571,7 @@ impl FetchHeaders {
         (name, mut value): Pair,
     ) -> core::result::Result<(), Refused> {
         let given = normalize(&mut value)?;
-        let ((name, _spelling), _given) = (Name::new(known, name), given);
+        let ((name, spelling), _given) = (Name::new(known, name), given);
         self.will_store(&name);
         let verdict = validate(name.other(), &value);
         let mut list = self.change();
@@ -575,7 +585,7 @@ impl FetchHeaders {
             drop(list);
             return result.map_err(|_| AllocError.into());
         } else {
-            list.push(name, value);
+            list.push(name, value, is_capitalized(spelling.as_ref()));
             return Ok(());
         };
         drop(list);
@@ -586,7 +596,7 @@ impl FetchHeaders {
 
     /// It releases strings.
     #[inline]
-    fn set_valid(&self, name: Name, mut value: WTFString) {
+    fn set_valid(&self, name: Name, mut value: WTFString, was_capitalized: bool) {
         self.will_store(&name);
         let mut list = self.change();
         if let Name::Known(HTTPHeaderName::SetCookie) = name {
@@ -597,7 +607,7 @@ impl FetchHeaders {
             core::mem::swap(old, &mut value);
             drop(list);
         } else {
-            list.push(name, value);
+            list.push(name, value, was_capitalized);
         }
     }
 
@@ -614,7 +624,7 @@ impl FetchHeaders {
             let error = Refused::new(name, reason).into_error(heap);
             return Err(error.into_js_error(global));
         }
-        heap.unless_thrown(|| self.set_valid(name, value))
+        heap.unless_thrown(|| self.set_valid(name, value, false))
     }
 
     pub fn put_default(
@@ -691,7 +701,7 @@ impl FetchHeaders {
         for cookie in &list.cookies {
             write(b"set-cookie", cookie);
         }
-        for (name, value) in list.known.iter().filter(|it| is_allowed(it.0)) {
+        for (name, value, _) in list.known.iter().filter(|it| is_allowed(it.0)) {
             write(name.in_response(), value);
         }
         for (name, value) in &list.others {
@@ -724,7 +734,7 @@ impl FetchHeaders {
     pub fn count(&self) -> (usize, usize) {
         let list = self.list.borrow();
         let length = |it: &WTFString| it.length() as usize;
-        let known = (list.known.iter()).map(|(name, it)| name.lowercase().len() + length(it));
+        let known = (list.known.iter()).map(|(name, it, _)| name.lowercase().len() + length(it));
         let others = (list.others.iter()).map(|(name, value)| length(name) + length(value));
         let cookies = (list.cookies.iter()).map(|it| b"set-cookie".len() + length(it));
         (list.len(), known.chain(others).chain(cookies).sum())
@@ -734,7 +744,7 @@ impl FetchHeaders {
     pub fn append_to(&self, headers: &mut bun_http_types::ETag::Headers) {
         let list = self.list.borrow();
         let known =
-            (list.known.iter()).map(|(name, it)| (EncodedSlice::latin1(name.in_request()), it));
+            (list.known.iter()).map(|(name, it, _)| (EncodedSlice::latin1(name.in_request()), it));
         let others = (list.others.iter()).map(|(name, value)| (name.to_encoded_slice(), value));
         let mut fields = SmallVec::<[_; 16]>::new();
         fields.extend(known.chain(others));
@@ -807,7 +817,7 @@ impl Cursor {
         }
         let bit = |name| 1u128 << name as u32;
         let all = (list.known.iter()).fold(0, |all, it| all | bit(it.0));
-        for (&(name, _), index) in list.known.iter().zip(0..) {
+        for (&(name, ..), index) in list.known.iter().zip(0..) {
             let smaller = all & (bit(name) - 1);
             self.places[smaller.count_ones() as usize] = Place::Known(name, index);
         }
@@ -988,7 +998,7 @@ impl Headers {
             if let Err(reason) = validate(name.other(), &value) {
                 return Err(Refused::new(spelling.map_or(name, Name::Other), reason));
             }
-            self.list.set_valid(name, value);
+            (self.list).set_valid(name, value, is_capitalized(spelling.as_ref()));
             Ok(())
         })?;
         result.map_err(|it| it.into_error(heap))
@@ -1125,7 +1135,7 @@ impl Headers {
         let put_known = |name: HTTPHeaderName, value| {
             (object.upcast()).put_under_atom(heap, name.to_js_string(heap), value)
         };
-        for (name, value) in (0..).map_while(|index| list.borrow().known.get(index).cloned()) {
+        for (name, value, _) in (0..).map_while(|index| list.borrow().known.get(index).cloned()) {
             put_known(name, heap.adopt_string(value).as_value())?;
         }
         if has_cookies {
@@ -1150,7 +1160,7 @@ impl Headers {
         let is_same = |a: &WTFString, b: Option<&WTFString>| b.is_some_and(|b| a.eq_code_units(b));
         ours.len() == theirs.len()
             && ours.cookies.len() == theirs.cookies.len()
-            && (ours.known.iter()).all(|(name, value)| is_same(value, theirs.known(*name)))
+            && (ours.known.iter()).all(|(name, value, _)| is_same(value, theirs.known(*name)))
             && (ours.others.iter())
                 .all(|(name, value)| is_same(value, theirs.other(name.to_encoded_slice())))
             && (ours.cookies.iter().zip(&theirs.cookies)).all(|(a, b)| is_same(a, Some(b)))
@@ -1203,6 +1213,40 @@ impl HeadersIterator {
         }
         Ok(heap.create_iterator_result(value))
     }
+}
+
+/// The fields under the names as a script has spelled them.
+pub(crate) fn preview_headers<'a>(
+    heap: &JsHeap<'a>,
+    value: JsLocal<'a>,
+) -> Result<'a, JsLocal<'a>> {
+    let Some(headers) = value.as_wrapper::<Headers>() else {
+        return Ok(JsLocal::UNDEFINED);
+    };
+    let headers = headers.payload_guard();
+    let (list, object) = (&headers.list.list, heap.create_object_with_room_for(0));
+    let put = |name: WTFString, value| {
+        let value = heap.adopt_string(value).as_value();
+        (object.upcast()).put_by_identifier(heap, &Identifier::from_wtf(heap, &name), value)
+    };
+    for (name, value, was_capitalized) in
+        (0..).map_while(|index| list.borrow().known.get(index).cloned())
+    {
+        let name = if was_capitalized {
+            name.in_request()
+        } else {
+            name.lowercase()
+        };
+        put(WTFString::try_from_latin1(name)?, value)?;
+    }
+    for (name, value) in (0..).map_while(|index| list.borrow().others.get(index).cloned()) {
+        put(name, value)?;
+    }
+    let cookies = list.borrow().joined_cookies()?;
+    if let Some(cookies) = cookies {
+        put(WTFString::try_from_latin1(b"set-cookie")?, cookies)?;
+    }
+    Ok(object.as_seen().as_value())
 }
 
 pub(crate) fn lowercase_header_name<'a>(

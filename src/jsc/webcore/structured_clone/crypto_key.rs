@@ -23,6 +23,8 @@ mod class {
     pub(super) const RAW: u8 = 4;
     pub(super) const OKP: u8 = 5;
     pub(super) const AKP: u8 = 6;
+    /// Before `length_bits:u32`.
+    pub(super) const HMAC_WITH_LENGTH: u8 = 7;
 }
 
 const CURVE_X25519: u8 = 0;
@@ -83,8 +85,11 @@ pub(super) fn write(writer: &mut Writer, attributes: Attributes, key: &Stored) {
         writer.u8(usage);
     }
     match key {
-        Stored::Hmac(hash, bytes) => {
-            writer.u8(class::HMAC);
+        Stored::Hmac(hash, bytes, bits) => {
+            match *bits {
+                None => writer.u8(class::HMAC),
+                Some(bits) => writer.tagged_u32(class::HMAC_WITH_LENGTH, bits),
+            }
             writer.counted(bytes);
             writer.u8(hash_tag(*hash));
         }
@@ -199,13 +204,19 @@ pub(super) fn read<'a>(heap: &JsHeap<'a>, record: RacyBytes<'_>) -> Result<JsLoc
     }
     let class = input.u8()?;
     let algorithm = match class {
-        class::HMAC => Algorithm::Hmac,
+        class::HMAC | class::HMAC_WITH_LENGTH => Algorithm::Hmac,
         _ => tagged(input, Algorithm::ALL, algorithm_tag)?,
     };
     let stored = match class {
-        class::HMAC => {
+        class::HMAC | class::HMAC_WITH_LENGTH => {
+            let bits = if class == class::HMAC {
+                0
+            } else {
+                input.u32()?
+            };
             let bytes = bytes(input)?;
-            Stored::Hmac(tagged(input, Hash::ALL, hash_tag)?, bytes)
+            let hash = tagged(input, Hash::ALL, hash_tag)?;
+            Stored::Hmac(hash, bytes, Some(bits).filter(|&it| it != 0))
         }
         class::AES => Stored::Aes(bytes(input)?),
         class::RAW => Stored::Raw(bytes(input)?),

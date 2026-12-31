@@ -23,6 +23,7 @@
 const common = require('../common');
 
 const assert = require('assert');
+const { isMainThread } = require('worker_threads');
 
 if (common.isWindows) {
   // uid/gid functions are POSIX only.
@@ -33,14 +34,15 @@ if (common.isWindows) {
   return;
 }
 
-if (!common.isMainThread)
+if (!isMainThread) {
   return;
+}
 
 assert.throws(() => {
   process.setuid({});
 }, {
   code: 'ERR_INVALID_ARG_TYPE',
-  message: 'The "id" argument must be of type ' +
+  message: 'The "id" argument must be one of type ' +
     'number or string. Received an instance of Object'
 });
 
@@ -70,12 +72,12 @@ if (process.getuid() !== 0) {
 
   assert.throws(
     () => { process.setgid('nobody'); },
-    /(?:EPERM: .+|Group identifier does not exist: nobody)$/
+    /(?:EPERM, .+|Group identifier does not exist: nobody)$/
   );
 
   assert.throws(
     () => { process.setuid('nobody'); },
-    /(?:EPERM: .+|User identifier does not exist: nobody)$/
+    /(?:EPERM, .+|User identifier does not exist: nobody)$/
   );
   return;
 }

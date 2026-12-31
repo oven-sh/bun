@@ -560,6 +560,80 @@ describe("transpiler cache", () => {
       expect(newCacheCount()).toBe(0);
     });
   });
+
+  // A hit does not parse the file, so the entry says where the file's `sourceMappingURL` comment is. The switch is
+  // not part of the key: an entry written without it serves a run with it, and the other way round. `require()`
+  // takes the entry on the JS thread, and `import` on a thread of the transpiler.
+  test.each([
+    {
+      how: "require()",
+      lib: "lib.js",
+      // What `tsc --sourceMap` makes of a file that throws on its line 4, `Error` at column 13.
+      code: [
+        `"use strict";`,
+        `Object.defineProperty(exports, "__esModule", { value: true });`,
+        `exports.boom = boom;`,
+        `function boom() {`,
+        `    throw new Error("kaboom");`,
+        `}`,
+      ],
+      mappings: ";;AAEA,oBAEC;AAFD,SAAgB,IAAI;IAClB,MAAM,IAAI,KAAK,CAAC,QAAQ,CAAC,CAAC;AAC5B,CAAC",
+      main: "main.js",
+      load: `const { boom } = require("./lib.js");`,
+      inLoaded: "5:15",
+    },
+    {
+      how: "import",
+      lib: "lib.mjs",
+      // The same file, from `tsc --sourceMap --module esnext`.
+      code: [`export function boom() {`, `    throw new Error("kaboom");`, `}`],
+      mappings: "AAEA,MAAM,UAAU,IAAI;IAClB,MAAM,IAAI,KAAK,CAAC,QAAQ,CAAC,CAAC;AAC5B,CAAC",
+      main: "main.mjs",
+      load: `import { boom } from "./lib.mjs";`,
+      inLoaded: "2:15",
+    },
+  ])(
+    "a module that $how takes from the cache has its own source map in stack traces, like one that was transpiled",
+    ({ lib, code, mappings, main, load, inLoaded }) => {
+      writeFileSync(
+        join(temp_dir, lib),
+        [...code, `// ${Buffer.alloc(5 * 1024, "f").toString()}`, `//# sourceMappingURL=${lib}.map`, ``].join("\n"),
+      );
+      writeFileSync(
+        join(temp_dir, `${lib}.map`),
+        JSON.stringify({ version: 3, sources: ["lib.ts"], names: [], mappings }),
+      );
+      writeFileSync(
+        join(temp_dir, main),
+        `${load}\ntry { boom(); } catch (e) { console.log(e.stack.split("\\n")[1].trim()); }`,
+      );
+      const run = (flags: string[]) => {
+        const result = Bun.spawnSync({ cmd: [bunExe(), ...flags, main], cwd: temp_dir, env });
+        return { stdout: result.stdout.toString().trim(), stderr: result.stderr.toString(), exitCode: result.exitCode };
+      };
+      // An entry that is written again is another file.
+      const entries = () => readdirSync(cache_dir).map(name => `${name} ${statSync(join(cache_dir, name)).ino}`);
+      const loaded = { stdout: `at boom (${join(temp_dir, lib)}:${inLoaded})`, stderr: "", exitCode: 0 };
+      const original = { stdout: `at boom (${join(temp_dir, "lib.ts")}:4:13)`, stderr: "", exitCode: 0 };
+
+      expect(run([])).toEqual(loaded);
+      const written = entries();
+      expect(written).toHaveLength(1);
+      expect([run([]), run(["--enable-source-maps"]), run([])]).toEqual([loaded, original, loaded]);
+      expect(entries()).toEqual(written);
+
+      removeCache();
+      expect(run(["--enable-source-maps"])).toEqual(original);
+      const entriesWithSourceMaps = entries();
+      expect(entriesWithSourceMaps).toHaveLength(1);
+      expect([run(["--enable-source-maps"]), run([]), run(["--enable-source-maps"])]).toEqual([
+        original,
+        loaded,
+        original,
+      ]);
+      expect(entries()).toEqual(entriesWithSourceMaps);
+    },
+  );
 });
 
 test("rejects cached module records containing out-of-range string indices", () => {
@@ -573,7 +647,7 @@ test("rejects cached module records containing out-of-range string indices", () 
   // Cache entry layout (src/jsc/RuntimeTranspilerCache.rs, Metadata::encode):
   //   0: cache_version u32, 4: module_type u8, 5: output_encoding u8,
   //   then twelve u64 fields; esm_record_byte_offset @ 78,
-  //   esm_record_byte_length @ 86, esm_record_hash @ 94. Payload follows @ 102.
+  //   esm_record_byte_length @ 86, esm_record_hash @ 94. Then two i32; payload follows @ 110.
   // Serialized module record layout (ModuleInfoStringTable + body, see
   // `ModuleInfoDeserialized::serialize` in src/js_printer/lib.rs):
   //   table: [offset_width u8][0;3][count u32][(count+1) offsets][pad to even][bytes]
@@ -582,7 +656,7 @@ test("rejects cached module records containing out-of-range string indices", () 
   const ESM_RECORD_BYTE_OFFSET_AT = 78;
   const ESM_RECORD_BYTE_LENGTH_AT = 86;
   const ESM_RECORD_HASH_AT = 94;
-  const METADATA_SIZE = 102;
+  const METADATA_SIZE = 110;
 
   function corruptModuleRecordStringIndices(file: string): boolean {
     const data = readFileSync(file);
@@ -698,7 +772,7 @@ test("rejects a cached entry whose sourcemap section header is corrupt", () => {
 
   function corruptSourceMapHeader(file: string): boolean {
     const data = readFileSync(file);
-    if (data.length < 102) return false;
+    if (data.length < 110) return false;
     const smOff = Number(data.readBigUInt64LE(SOURCEMAP_BYTE_OFFSET_AT));
     const smLen = Number(data.readBigUInt64LE(SOURCEMAP_BYTE_LENGTH_AT));
     if (smLen < 32 || smOff + smLen > data.length) return false;

@@ -3,6 +3,7 @@ import type { ClusterWorker } from "internal/cluster/Worker";
 const EventEmitter = require("node:events");
 const Worker = require("internal/cluster/Worker");
 const { kHandle } = require("internal/shared");
+const { getInspectPort, isUsingInspector } = require("internal/util/inspector");
 
 const sendHelper = $bindgen("node_cluster_binding.bind.ts", "sendHelperPrimary");
 const onInternalMessage: (
@@ -37,6 +38,7 @@ interface ClusterSettings {
   stdio?: unknown[];
   gid?: number;
   uid?: number;
+  inspectPort?: number | (() => number) | null;
 }
 
 interface PrimaryCluster extends InstanceType<typeof EventEmitter> {
@@ -108,6 +110,20 @@ cluster.setupPrimary = function (options) {
     throw new Error(`Bad cluster.schedulingPolicy: ${schedulingPolicy}`);
 
   process.nextTick(setupSettingsNT, settings);
+
+  process.on("internalMessage", message => {
+    if (message.cmd !== "NODE_DEBUG_ENABLED") return;
+
+    for (const worker of Object.values<any>(cluster.workers)) {
+      if (worker.state === "online" || worker.state === "listening") {
+        (process as any)._debugProcess(worker.process.pid);
+      } else {
+        worker.once("online", function (this: any) {
+          (process as any)._debugProcess(this.process.pid);
+        });
+      }
+    }
+  });
 };
 
 // Deprecated alias must be same as setupPrimary
@@ -120,6 +136,13 @@ function setupSettingsNT(settings) {
 function createWorkerProcess(id: number, env: Record<string, string | undefined> | undefined) {
   const workerEnv = { ...process.env, ...env, NODE_UNIQUE_ID: `${id}` };
   const execArgv = [...cluster.settings.execArgv!];
+
+  if (cluster.settings.inspectPort === null) {
+    throw $ERR_SOCKET_BAD_PORT("Port should be >= 0 and < 65536. Received null.");
+  }
+  if (isUsingInspector(cluster.settings.execArgv)) {
+    execArgv.push(`--inspect-port=${getInspectPort(cluster.settings.inspectPort)}`);
+  }
 
   child_process ??= require("node:child_process");
   return child_process.fork(cluster.settings.exec, cluster.settings.args, {
@@ -424,7 +447,7 @@ function close(worker: ClusterWorker, message) {
 }
 
 function send(worker: ClusterWorker, message: object, handle?: object | null, cb?: (reply) => void) {
-  return sendHelper(worker.process[kHandle], message, handle, cb);
+  return sendHelper(worker.process[kHandle], { cmd: "NODE_CLUSTER", ...message }, handle, cb);
 }
 
 // Extend generic Worker with methods specific to the primary process.

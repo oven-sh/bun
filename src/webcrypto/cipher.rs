@@ -2,28 +2,28 @@ use std::sync::Arc;
 
 use bun_boringssl::cipher::{self, AES_BLOCK_SIZE, Aead, Block};
 
-use crate::ErrorKind::Operation;
-use crate::error::OrFail as _;
+use crate::ErrorKind::{InvalidAccess, Operation};
+use crate::error::{OrFail as _, or_fail_with_cause};
 use crate::key::Material;
-use crate::{Algorithm, Direction, Key, KeyType, Result, Secret, Source, max_output_len};
+use crate::{Algorithm, Direction, Key, KeyType, Result, Secret, max_output_len};
 
-pub enum CipherParams<S> {
+pub enum CipherParams {
     /// AES-CBC and AES-CFB-8.
     Iv {
-        iv: S,
+        iv: Vec<u8>,
     },
     Counter {
-        counter: S,
+        counter: Vec<u8>,
         length: u8,
     },
     /// AES-GCM and ChaCha20-Poly1305.
     Aead {
-        additional_data: Option<S>,
-        iv: S,
+        additional_data: Vec<u8>,
+        iv: Vec<u8>,
         tag_length: Option<u8>,
     },
     Oaep {
-        label: Option<S>,
+        label: Vec<u8>,
     },
 }
 
@@ -43,6 +43,59 @@ enum Mode {
     },
 }
 
+/// Parameters that have been checked.
+pub struct CipherMode(Mode);
+
+fn exactly<const N: usize>(bytes: &[u8], name: &str) -> Result<[u8; N]> {
+    let error = || Operation.with(format!("algorithm.{name} must contain exactly {N} bytes"));
+    bytes.as_array().copied().ok_or_else(error)
+}
+
+impl CipherParams {
+    pub fn check(self, algorithm: Algorithm) -> Result<CipherMode> {
+        Ok(CipherMode(match self {
+            Self::Iv { iv } => Mode::Iv(exactly(&iv, "iv")?),
+            Self::Counter { counter, length } => {
+                let block = exactly(&counter, "counter")?;
+                Operation.unless(
+                    (1..=128).contains(&length),
+                    "AES-CTR algorithm.length must be between 1 and 128",
+                )?;
+                Mode::Counter {
+                    block,
+                    bits: length,
+                }
+            }
+            Self::Aead {
+                additional_data,
+                iv,
+                tag_length,
+            } => {
+                let is_gcm = algorithm == Algorithm::AesGcm;
+                if !is_gcm {
+                    exactly::<12>(&iv, "iv")?;
+                }
+                let tag_len = match tag_length.unwrap_or(128) {
+                    128 => 16,
+                    bits @ (32 | 64 | 96 | 104 | 112 | 120) if is_gcm => usize::from(bits / 8),
+                    bits => {
+                        let name = algorithm.name();
+                        return Err(
+                            Operation.with(format!("{bits} is not a valid {name} tag length"))
+                        );
+                    }
+                };
+                Mode::Aead {
+                    iv,
+                    additional_data,
+                    tag_len,
+                }
+            }
+            Self::Oaep { label } => Mode::Oaep { label },
+        }))
+    }
+}
+
 /// An encryption or a decryption. The output takes the place of the input.
 pub struct Cipher {
     key: Arc<Key>,
@@ -55,58 +108,21 @@ impl Cipher {
     pub fn new(
         key: Arc<Key>,
         direction: Direction,
-        params: CipherParams<impl Source>,
+        CipherMode(mode): CipherMode,
         input_len: usize,
     ) -> Result<Self> {
-        let algorithm = key.attributes.algorithm;
-        let mode = match params {
-            CipherParams::Iv { iv } => match iv.copy()?.as_array() {
-                Some(iv) => Mode::Iv(*iv),
-                None => return Err(Operation.with("algorithm.iv must contain exactly 16 bytes")),
-            },
-            CipherParams::Counter { counter, length } => match (counter.copy()?.as_array(), length)
-            {
-                (Some(&block), bits @ 1..=128) => Mode::Counter { block, bits },
-                _ => return Err(Operation.into()),
-            },
-            CipherParams::Aead {
-                additional_data,
-                iv,
-                tag_length,
-            } => {
-                let is_gcm = algorithm == Algorithm::AesGcm;
-                let tag_len = match tag_length.unwrap_or(128) {
-                    128 => 16,
-                    bits @ (32 | 64 | 96 | 104 | 112 | 120) if is_gcm => usize::from(bits / 8),
-                    bits => {
-                        let name = algorithm.name();
-                        return Err(
-                            Operation.with(format!("{bits} is not a valid {name} tag length"))
-                        );
-                    }
-                };
-                let iv = iv.copy()?;
-                Operation.unless(
-                    is_gcm || iv.len() == 12,
-                    "algorithm.iv must contain exactly 12 bytes",
-                )?;
-                Operation.unless(direction == Direction::Encrypt || input_len >= tag_len, "")?;
-                Mode::Aead {
-                    iv,
-                    additional_data: additional_data.copy()?,
-                    tag_len,
-                }
+        match (&mode, direction) {
+            (Mode::Aead { tag_len, .. }, Direction::Decrypt) => {
+                Operation.unless(input_len >= *tag_len, "")?
             }
-            CipherParams::Oaep { label } => {
-                key.check_kind(match direction {
-                    Direction::Encrypt => KeyType::Public,
-                    Direction::Decrypt => KeyType::Private,
-                })?;
-                Mode::Oaep {
-                    label: label.copy()?,
-                }
+            (Mode::Oaep { .. }, Direction::Encrypt) => {
+                InvalidAccess.unless(key.kind == KeyType::Public, "")?
             }
-        };
+            (Mode::Oaep { .. }, Direction::Decrypt) => {
+                InvalidAccess.unless(key.kind == KeyType::Private, "")?
+            }
+            _ => {}
+        }
         Ok(Self {
             key,
             direction,
@@ -131,7 +147,10 @@ impl Cipher {
 
     /// `buffer` starts with the input. Returns the length of the output.
     pub fn run(&self, buffer: &mut [u8]) -> Result<usize> {
-        self.apply(buffer).or_fail()
+        match self.mode {
+            Mode::Aead { .. } => self.apply(buffer).or_fail(),
+            _ => or_fail_with_cause(|| self.apply(buffer)),
+        }
     }
 
     fn apply(&self, buffer: &mut [u8]) -> Option<usize> {
@@ -200,6 +219,10 @@ pub fn key_wrap(key: &Key, direction: Direction, data: &[u8]) -> Result<Secret> 
         Direction::Encrypt => max_output_len().saturating_sub(8),
         Direction::Decrypt => max_output_len() + 8,
     };
-    Operation.unless(data.len() <= max_input_len, "")?;
+    // BoringSSL refuses a part of a block too, but by then the output has been zeroed.
+    Operation.unless(
+        data.len() <= max_input_len && data.len().is_multiple_of(8),
+        "",
+    )?;
     cipher::aes_key_wrap(direction, key.secret().or_fail()?, data).or_fail()
 }

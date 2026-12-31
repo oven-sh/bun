@@ -229,10 +229,12 @@ pub(crate) fn binding(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         "STREAM_OPEN_ALLOWED" => stream_open_allowed,
         "PRIORITY_SUPPORTED" => priority_supported,
         "HEADERS_SUPPORTED" => headers_supported,
+        "STREAM_CALLBACKS_SUPPORTED" => stream_callbacks_supported,
         "WRAPPED" => wrapped,
         "APPLICATION_TYPE" => application_type,
         "NO_ERROR_CODE" => no_error_code,
         "INTERNAL_ERROR_CODE" => internal_error_code,
+        "REQUEST_REJECTED_CODE" => request_rejected_code,
         "MAX_DATAGRAM_SIZE" => max_datagram_size,
         "LAST_DATAGRAM_ID" => last_datagram_id,
         "MAX_PENDING_DATAGRAMS" => max_pending_datagrams,
@@ -257,6 +259,7 @@ pub(crate) fn binding(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         "WRITE_ENDED" => write_ended,
         "RESET" => reset,
         "RESET_CODE" => reset_code,
+        "CLOSE_CODE" => close_code,
         "HAS_OUTBOUND" => has_outbound,
         "HAS_READER" => has_reader,
         "WANTS_BLOCK" => wants_block,
@@ -266,7 +269,7 @@ pub(crate) fn binding(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         "WANTS_STOP_SENDING" => wants_stop_sending,
         "RECEIVED_EARLY_DATA" => received_early_data,
         "WRITE_DESIRED_SIZE" => write_desired_size,
-        "HIGH_WATER_MARK" => high_water_mark,
+        "BUDGET" => budget,
     });
     put_num(obj, global, "QUIC_STREAM_HEADERS_KIND_HINTS", 0);
     put_num(obj, global, "QUIC_STREAM_HEADERS_KIND_INITIAL", 1);

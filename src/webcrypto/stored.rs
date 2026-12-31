@@ -4,14 +4,15 @@ use bun_boringssl::pkey::{Der, Raw};
 
 use crate::error::with_own_error_queue;
 use crate::key::Material;
-use crate::symmetric::{CHACHA_KEY_LEN, is_aes_length};
+use crate::symmetric::{self, CHACHA_KEY_LEN, is_aes_length};
 use crate::{Attributes, Curve, Family, Hash, Key, KeyType, PKey, RsaPrivate, Secret, ec, okp};
 
 pub enum Stored {
     Aes(Secret),
     /// ChaCha20-Poly1305, HKDF and PBKDF2.
     Raw(Secret),
-    Hmac(Hash, Secret),
+    /// With the length in bits, unless all of the bytes are the key.
+    Hmac(Hash, Secret, Option<u32>),
     Rsa {
         hash: Hash,
         n: Secret,
@@ -34,7 +35,9 @@ impl Key {
             Some(match &self.material {
                 Material::Bytes(bytes) if is_aes => Stored::Aes(Secret::try_copy(bytes)?),
                 Material::Bytes(bytes) => Stored::Raw(Secret::try_copy(bytes)?),
-                Material::Hmac(hash, bytes) => Stored::Hmac(*hash, Secret::try_copy(bytes)?),
+                Material::Hmac(hash, bytes, bits) => {
+                    Stored::Hmac(*hash, Secret::try_copy(bytes)?, *bits)
+                }
                 Material::Rsa(hash, key) => Stored::Rsa {
                     hash: *hash,
                     n: key.rsa_modulus()?.to_bytes()?,
@@ -45,8 +48,9 @@ impl Key {
                         None
                     },
                 },
+                // A clone keeps the encoding that the key came with.
                 Material::Ec(curve, key) if is_private => {
-                    Stored::Ec(*curve, kind, key.to_complete_ec_pkcs8()?)
+                    Stored::Ec(*curve, kind, key.to_der(Der::Pkcs8)?)
                 }
                 Material::Ec(curve, key) => Stored::Ec(*curve, kind, key.ec_point()?),
                 Material::Okp(_, bytes) => Stored::Okp(kind, Secret::try_copy(bytes)?),
@@ -69,8 +73,8 @@ impl Key {
                     secret(Material::Bytes(it))
                 }
                 (Family::Kdf, Stored::Raw(it)) => secret(Material::Bytes(it)),
-                (Family::Hmac, Stored::Hmac(hash, it)) if !it.is_empty() => {
-                    secret(Material::Hmac(hash, it))
+                (Family::Hmac, Stored::Hmac(hash, it, bits)) => {
+                    secret(symmetric::hmac(hash, it, bits).ok()?)
                 }
                 (
                     Family::Rsa,

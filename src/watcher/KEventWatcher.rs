@@ -94,6 +94,6 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
         }
     }
 
-    this.dispatch_file_updates(thread, out_len, &[]);
+    this.dispatch_file_updates(thread, out_len, &[], true);
     Ok(())
 }

@@ -11,6 +11,8 @@
 import fs from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
+import { promisify } from "node:util";
+import { constants, zstdCompress } from "node:zlib";
 import { readBuiltinUses } from "../../scripts/build/trim/builtin-uses.ts";
 import { featureNamed } from "../../scripts/build/trim/features.ts";
 import jsclasses from "../jsc/bindings/js_classes.ts";
@@ -20,6 +22,7 @@ import { Guards } from "./builtins/guards.ts";
 import { bundleEach } from "./bundle-each.ts";
 import { bundleBuiltinFunctions } from "./bundle-functions.ts";
 import { createAssertClientJS, createLogClientJS } from "./client-js.ts";
+import { isCompressedModule } from "./compressed-modules.ts";
 import { getJS2NativeCPP } from "./generate-js2native.ts";
 import { fail, readOptions, writeOutputs, type Outputs } from "./generator.ts";
 import { checkAscii, engineStamp, errorIn, importPath, isTypeScriptSource, sourceStamp } from "./helpers.ts";
@@ -330,11 +333,12 @@ generated.set(path.join(codegenPath, "JSClasses+enum.h"), jsclasses.map((name, i
 //   depOffsets: u16[moduleCount + 1], deps: u16[]  (see internalModuleDependencyTable)
 //   data:    [builtin functions combined source][\0][module 0][\0][module 1][\0]...[name\0url\0]...
 // WebCoreJSBuiltins.cpp's internalCombinedSource is the span at data offset 0.
+// The code of a module in compressed-modules.ts is one zstd frame.
 //
 // A debug build's runtime reads the module sources from disk instead (BUN_DYNAMIC_JS_LOAD_PATH), but they are still
 // here so that a debug bun works as a `--compile` target like any other.
-// Bumped to 2 because bun 1.4.1 to 1.4.3 compile any version 1 section without checking engineStamp.
-const BUILTINS_FORMAT_VERSION = 2;
+// Bumped to 2 because bun 1.4.1 to 1.4.3 compile any version 1 section without checking engineStamp, to 3 for the frames.
+const BUILTINS_FORMAT_VERSION = 3;
 const BUILTINS_HEADER_SIZE = 48;
 
 // Identifies these module sources to bytecode generated from them ahead of time (bun build --compile embeds bytecode for
@@ -364,6 +368,15 @@ const internalModuleDependencyTable = (() => {
   return { offsets, flat };
 })();
 
+const frames = new Map<string, string>();
+await Promise.all(
+  (debug ? [] : jsModules.filter(isCompressedModule)).map(async id => {
+    const text = outputs.get(id)!;
+    const how = { pledgedSrcSize: text.length, params: { [constants.ZSTD_c_compressionLevel]: 19 } };
+    frames.set(id, (await promisify(zstdCompress)(text, how)).toString("latin1"));
+  }),
+);
+
 let blob: Buffer;
 let blobDataOffset: number;
 {
@@ -381,7 +394,7 @@ let blobDataOffset: number;
   for (const id of layoutOrder(jsModules, outputs)) {
     const out = checkAscii(outputs.get(id)!);
     // The NUL keeps each entry a valid C string should anything downstream ever strlen into the blob.
-    const span = push(out + "\0");
+    const span = push((frames.get(id) ?? out) + "\0");
     code.set(id, { offset: span.offset, length: span.length - 1 });
   }
   const records: number[] = [];
@@ -514,6 +527,9 @@ static constexpr char publicModuleNames[] =
     .map(id => idToPublicSpecifierOrEnumName(id))
     .map(name => JSON.stringify(name.startsWith("internal:") ? "" : name).slice(0, -1) + '\\0"')
     .join("\n  ")};
+
+// 0: the module is not compressed.
+static constexpr uint32_t decompressedLengths[moduleCount] = { ${jsModules.map(id => (frames.has(id) ? outputs.get(id)!.length : 0)).join(",")} };
 
 static constexpr uint32_t lazyFunctionTableOffsets[moduleCount + 1] = { ${lazyFunctionTableOffsets.join(",")} };
 static constexpr uint8_t lazyFunctionTable[] = { ${lazyFunctionTable.concat(0).join(",")} };

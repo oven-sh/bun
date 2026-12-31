@@ -1,10 +1,10 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e54f52de143344f5ba83105932a8d40d2f9e6de8c8a537c46b7c0f4dc827bea2.
+// Written against that file with the SHA-256 13712ee39f905d9acaba034d095e23efaee82b295d1d105480e08454c1ad0205.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
 // This is a port of Node.js's lib/_http_outgoing.js
-// https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js
+// https://github.com/nodejs/node/blob/v26.12.1/lib/_http_outgoing.js
 const { Stream: streamOfProgram } = require("internal/stream");
 const { Stream } = require("internal/streams/legacy");
 // The other text takes what lies under `Stream` on node:stream when it is loaded. Here the class above OutgoingMessage is written into the compiled program.
@@ -12,17 +12,19 @@ if (streamOfProgram !== Stream)
   throw new TypeError(
     "stream.Stream was replaced before node:http was loaded. In a compiled executable the classes of node:http extend the one that Bun made: add to stream.Stream.prototype instead, or load node:http first.",
   );
-const { validateString } = require("internal/validators");
+const { checkIsHttpToken, validateObject, validateOneOf, validateString } = require("internal/validators");
 const { isUint8Array } = require("node:util/types");
 const { deprecate } = require("internal/util/deprecate");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const http = require("internal/http");
-const { utcDate, RE_CONN_CLOSE, replaceInvalidHeaderChars } = http;
+const { flushEndCallbacks, utcDate, RE_CONN_CLOSE, replaceInvalidHeaderChars } = http;
 // A symbol taken out of a pattern is a plain `symbol` for the type checker, and what it keys is untyped.
 const kOutHeaders: typeof http.kOutHeaders = http.kOutHeaders;
 const kNeedDrain: typeof http.kNeedDrain = http.kNeedDrain;
 const kFailHeldWrites: typeof http.kFailHeldWrites = http.kFailHeldWrites;
-const kFinishesWithoutLastWrite: typeof http.kFinishesWithoutLastWrite = http.kFinishesWithoutLastWrite;
+const kEndCallbacks: typeof http.kEndCallbacks = http.kEndCallbacks;
+const kFlushError: typeof http.kFlushError = http.kFlushError;
+const kWritableFinished: typeof http.kWritableFinished = http.kWritableFinished;
 const kError: typeof http.kError = http.kError;
 const kErrored: typeof http.kErrored = http.kErrored;
 const kHighWaterMark: typeof http.kHighWaterMark = http.kHighWaterMark;
@@ -141,7 +143,6 @@ const kCorked: typeof http.kCorked = http.kCorked;
 const kChunkedBuffer: typeof http.kChunkedBuffer = http.kChunkedBuffer;
 const kChunkedLength: typeof http.kChunkedLength = http.kChunkedLength;
 const kBytesWritten: typeof http.kBytesWritten = http.kBytesWritten;
-const kEndCallbacks = Symbol("kEndCallbacks");
 const kLenientValidation: typeof http.kLenientValidation = http.kLenientValidation;
 
 const nop: typeof http.nop = http.nop;
@@ -374,6 +375,9 @@ function OutgoingMessage(this: $Node.OutgoingMessage, options?: $Node.OutgoingMe
   // Declared here so the memoizing _isLenientHeaderValidation never
   // shape-transitions the message when it caches.
   this[kLenientValidation] = undefined;
+  this[kWritableFinished] = false;
+  this[kEndCallbacks] = null;
+  this[kFlushError] = null;
   this.$exchange = kept;
 }
 $toClass(OutgoingMessage, "OutgoingMessage", Stream);
@@ -443,8 +447,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "closed", {
 ObjectDefineProperty(OutgoingMessage.prototype, "writableFinished", {
   __proto__: null,
   get(this: $Node.OutgoingMessage) {
-    // The socket stand-ins of serverless adapters have no writableLength.
-    return this.finished && this.outputSize === 0 && (!this[kSocket] || !this[kSocket].writableLength);
+    return this[kWritableFinished];
   },
 });
 
@@ -458,7 +461,12 @@ ObjectDefineProperty(OutgoingMessage.prototype, "writableObjectMode", {
 ObjectDefineProperty(OutgoingMessage.prototype, "writableLength", {
   __proto__: null,
   get(this: $Node.OutgoingMessage) {
-    return this.outputSize + this[kChunkedLength] + (this[kSocket] ? this[kSocket].writableLength : 0);
+    let bufferedLength = this[kChunkedLength];
+    if (bufferedLength) {
+      bufferedLength +=
+        bufferedLength.toString(16).length + 4 + (!this._headerSent && this._header !== null ? this._header.length : 0);
+    }
+    return this.outputSize + bufferedLength + (this[kSocket] ? this[kSocket].writableLength : 0);
   },
 });
 
@@ -582,8 +590,6 @@ OutgoingMessage.prototype[kFailHeldWrites] = function (this: $Node.OutgoingMessa
   const held = this.outputData;
   if (held.length === 0 && this[kChunkedBuffer].length === 0) return false;
   err ??= $ERR_STREAM_DESTROYED("write");
-  // None of this reached the socket, so a last write among it doesn't complete the message.
-  this[kFinishesWithoutLastWrite] = false;
   failCorkedChunks(this, err);
   this.outputData = [];
   this._onPendingData(-this.outputSize);
@@ -921,6 +927,22 @@ function processHeader(
     value = value.join("; ");
   }
   storeHeader(self, state, key, value, validate, lenient, canChange);
+}
+
+function isValidHeaderName(name: unknown): boolean {
+  return typeof name === "string" && checkIsHttpToken(name);
+}
+
+function isValidHeaderValue(value: unknown, options?: { httpValidation?: string }): boolean {
+  let lenient = false;
+  if (options !== undefined) {
+    validateObject(options, "options");
+    const { httpValidation } = options;
+    if (httpValidation !== undefined) validateOneOf(httpValidation, "options.httpValidation", ["strict", "relaxed"]);
+    lenient = httpValidation === "relaxed";
+  }
+  if (value === undefined || typeof value === "symbol") return false;
+  return !checkInvalidHeaderChar(value as any, lenient);
 }
 
 // Same as node's three-argument validateHeaderValue in _http_outgoing.js: the lenient flag
@@ -2197,32 +2219,40 @@ function write_(
     callback = nop;
   }
 
+  if (msg.chunkedEncoding && typeof chunk === "string" && encoding && !Buffer.isEncoding(encoding)) {
+    throw $ERR_UNKNOWN_ENCODING(encoding);
+  }
+
   let msgSocket: $Node.HttpSocket | null;
-  if (!fromEnd && (msgSocket = msg.socket) && !msgSocket.writableCorked) {
-    msgSocket.cork();
-    process.nextTick(connectionCorkNT, msgSocket);
+  if (!fromEnd && (msgSocket = msg.socket)) {
+    const corked = msgSocket.writableCorked;
+    if (corked === undefined) {
+      // Only the write() of a stand-in tells whether it is full, so the message holds nothing back.
+      msgSocket.cork();
+      process.nextTick(connectionCorkNT, null, msgSocket);
+    } else if (!corked) {
+      msg.cork();
+      process.nextTick(connectionCorkNT, msg, msgSocket);
+    }
   }
 
   let ret;
   if (msg.chunkedEncoding && chunk.length !== 0) {
     len ??= typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
     // After an uncork() too many the count is below zero, which in Node holds every later chunk back until end().
-    if (msg[kCorked] > 0 && msg._headerSent) {
-      let held = msg[kChunkedBuffer];
-      // Every response of the native server begins with one shared empty list. Whoever holds chunks back lays a list of the response's own first.
-      if (held === http.responseRoad.noChunks) {
-        ("unlikely");
-        (msg.$exchange?.response ?? msg)[kChunkedBuffer] = held = [];
-      }
-      held.push(chunk, encoding, callback);
+    if (msg[kCorked] > 0) {
+      ensureChunkedBuffer(msg).push(chunk, encoding, callback);
       msg[kChunkedLength] += len!;
-      ret = msg[kChunkedLength] < msg[kHighWaterMark];
+      ret = msg.writableLength < msg.writableHighWaterMark;
     } else {
       msg._send(len!.toString(16), "latin1", null);
       msg._send(crlf_buf, null, null);
       msg._send(chunk, encoding, null, len);
       ret = msg._send(crlf_buf, null, callback);
     }
+  } else if (msg.chunkedEncoding && msg[kCorked] > 0 && msg[kChunkedBuffer].length !== 0) {
+    msg[kChunkedBuffer].push(chunk, encoding, callback);
+    ret = msg.writableLength < msg.writableHighWaterMark;
   } else {
     ret = msg._send(chunk, encoding, callback, len);
   }
@@ -2230,8 +2260,42 @@ function write_(
   return ret;
 }
 
-function connectionCorkNT(conn: $Node.HttpSocket) {
-  conn.uncork();
+function ensureChunkedBuffer(msg: $Node.OutgoingMessage) {
+  let held = msg[kChunkedBuffer];
+  // Responses of the native server start out sharing one empty array; allocate a private one before the first push.
+  if (held === http.responseRoad.noChunks) {
+    ("unlikely");
+    (msg.$exchange?.response ?? msg)[kChunkedBuffer] = held = [];
+  }
+  return held;
+}
+
+// Whether the last chunk of a message is also its last write.
+function maybePrepareFinalChunk(
+  msg: $Node.OutgoingMessage,
+  chunk: unknown,
+  encoding: string | null | undefined,
+): boolean {
+  if (typeof chunk !== "string" && !isUint8Array(chunk)) return false;
+
+  if (msg.destroyed || msg.strictContentLength || msg[kSocket]?.destroyed) return false;
+
+  if (!msg._header) {
+    // Its length is only known once write_() has decoded it.
+    if (encoding && typeof chunk === "string" && matches(RE_BINARY_TO_TEXT, encoding)) return false;
+
+    msg._contentLength = typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
+    msg._implicitHeader();
+  }
+
+  return !!msg._header && msg._hasBody && !msg.chunkedEncoding;
+}
+
+function connectionCorkNT(msg: $Node.OutgoingMessage | null, socket: $Node.HttpSocket) {
+  if (msg === null) socket.uncork();
+  else if (msg[kCorked] > 0) msg.uncork();
+  // An uncork() with nothing corked left the count behind the socket's.
+  else if (!msg.finished) socket.uncork();
 }
 
 OutgoingMessage.prototype.addTrailers = function addTrailers(
@@ -2286,28 +2350,39 @@ function undoEnd(msg: $Node.OutgoingMessage, corked: $Node.HttpSocket | undefine
   corked?.uncork();
 }
 
-function queueEndCallback(msg: $Node.OutgoingMessage, callback: () => void) {
-  msg.once("finish", callback);
-  (msg[kEndCallbacks] ??= []).push(callback);
+function queueEndCallback(msg: $Node.OutgoingMessage, callback: $Node.HttpWriteCallback) {
+  if (msg[kWritableFinished]) {
+    callback($ERR_STREAM_ALREADY_FINISHED("end"));
+  } else if (msg[kFlushError]) {
+    process.nextTick(callback, msg[kFlushError]);
+  } else {
+    (msg[kEndCallbacks] ??= []).push(callback);
+  }
 }
 
-// When the last write of a response fails there's no 'finish', and end() callbacks get the error like a Writable's.
-// A request does what it does in Node 26.3: it emits 'finish' unless its socket has reported an error or it was destroyed
-// with one, and end() callbacks never get one. HTTP clients like got end a request from a stream's final(callback),
-// where an error would end that stream, and they couldn't try again.
-function onFinish(outmsg, err?) {
-  const callbacks = outmsg[kEndCallbacks];
-  if (callbacks) outmsg[kEndCallbacks] = undefined;
-  const finishes = outmsg[kFinishesWithoutLastWrite];
-  const isRequest = finishes === undefined;
+function onFinish(outmsg: $Node.OutgoingMessage, err?: Error | null | false) {
+  const socket = outmsg[kSocket];
   // The socket reports the error later than it fails the write, over TLS.
-  const isComplete = !err || (isRequest && !outmsg[kError]);
-  if ((finishes && outmsg[kSocket] && !outmsg._closed) || (isComplete && !outmsg.socket?._hadError)) {
-    return void outmsg.emit("finish");
+  const wasDestroyedWithError = !!err && !!outmsg[kError];
+  err ||= outmsg[kErrored] || socket?.errored || (socket?._hadError && $ERR_STREAM_DESTROYED("end"));
+  // A request on a net.Socket does what it does in Node 26.3: it emits 'finish' unless its socket has reported an error or
+  // it was destroyed with one, and waiting end() callbacks get none. HTTP clients like got end a request from a stream's
+  // final(callback), where an error would end that stream, and they couldn't try again.
+  // On any other stream they get the error, as test-http-outgoing-writableFinished.js requires.
+  if (err && "reusedSocket" in outmsg && (!socket || "connecting" in socket)) {
+    const callbacks = outmsg[kEndCallbacks];
+    outmsg[kEndCallbacks] = null;
+    if (!socket?._hadError && !wasDestroyedWithError) {
+      outmsg[kFlushError] = err;
+      err = null;
+      if (callbacks) for (let i = 0; i < callbacks.length; i++) outmsg.once("finish", callbacks[i]);
+    }
   }
-  if (!callbacks || isRequest) return;
-  err ??= outmsg[kErrored] ?? outmsg[kSocket]?.errored ?? $ERR_STREAM_DESTROYED("end");
-  for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
+  try {
+    flushEndCallbacks(outmsg, err || null);
+  } finally {
+    if (!err) outmsg.emit("finish");
+  }
 }
 
 OutgoingMessage.prototype.end = function end(
@@ -2325,6 +2400,7 @@ OutgoingMessage.prototype.end = function end(
     encoding = null;
   }
 
+  let finish;
   let corked: $Node.HttpSocket | undefined;
   if (chunk) {
     if (this.finished) {
@@ -2338,19 +2414,20 @@ OutgoingMessage.prototype.end = function end(
 
     const lengthBefore = this._contentLength;
     try {
-      write_(this, chunk, encoding, null, true);
+      if (maybePrepareFinalChunk(this, chunk, encoding)) {
+        // The write can finish the message synchronously.
+        if (typeof callback === "function") queueEndCallback(this, callback);
+        finish = onFinish.bind(undefined, this);
+      }
+
+      write_(this, chunk, encoding, finish, true);
     } catch (error) {
+      if (finish !== undefined && typeof callback === "function") this[kEndCallbacks]?.pop();
       undoEnd(this, corked, lengthBefore);
       throw error;
     }
   } else if (this.finished) {
-    if (typeof callback === "function") {
-      if (!this.writableFinished) {
-        queueEndCallback(this, callback);
-      } else {
-        callback($ERR_STREAM_ALREADY_FINISHED("end"));
-      }
-    }
+    if (typeof callback === "function") queueEndCallback(this, callback);
     return this;
   } else if (!this._header) {
     if (this[kSocket]) {
@@ -2367,7 +2444,7 @@ OutgoingMessage.prototype.end = function end(
     }
   }
 
-  if (typeof callback === "function") queueEndCallback(this, callback);
+  if (finish === undefined && typeof callback === "function") queueEndCallback(this, callback);
 
   let contentLength;
   if (strictContentLength(this) && this[kBytesWritten] !== (contentLength = this._contentLength)) {
@@ -2383,16 +2460,18 @@ OutgoingMessage.prototype.end = function end(
     this.uncork();
   }
 
-  const finish = onFinish.bind(undefined, this);
-  // As in Node, a last write to a connection that was gone before end() doesn't complete the message or call the callback.
-  const lastWrite = this[kSocket]?.destroyed ? nop : finish;
+  if (finish === undefined) {
+    finish = onFinish.bind(undefined, this);
+    // As in Node, a last write to a connection that was gone before end() doesn't complete the message or call the callback.
+    const lastWrite = this[kSocket]?.destroyed ? nop : finish;
 
-  if (this._hasBody && this.chunkedEncoding) {
-    this._send("0\r\n" + this._trailer + "\r\n", "latin1", lastWrite);
-  } else if (!this._headerSent || this.writableLength || chunk) {
-    this._send("", "latin1", lastWrite);
-  } else {
-    process.nextTick(finish);
+    if (this._hasBody && this.chunkedEncoding) {
+      this._send("0\r\n" + this._trailer + "\r\n", "latin1", lastWrite);
+    } else if (!this._headerSent || this.writableLength || chunk) {
+      this._send("", "latin1", lastWrite);
+    } else {
+      process.nextTick(finish);
+    }
   }
 
   if (this[kSocket]) {
@@ -2457,7 +2536,13 @@ OutgoingMessage.prototype._flush = function _flush(this: $Node.OutgoingMessage) 
 
 // Queued ahead of a flush: as in Node, 'drain' comes a tick later than the flush and before the callbacks of the writes it sent.
 function emitDrainIfFlushedNT(msg: $Node.OutgoingMessage) {
-  if (!msg[kNeedDrain] || msg.writableLength !== 0) return;
+  if (!msg[kNeedDrain]) return;
+  const length = msg.writableLength;
+  if (length !== 0) {
+    // A socket that took everything without asking to wait emits no 'drain' of its own.
+    const socket = msg[kSocket];
+    if (!socket?.writable || socket.writableLength !== length || socket.writableNeedDrain !== false) return;
+  }
   msg[kNeedDrain] = false;
   if (!msg.destroyed && !msg.finished) msg.emit("drain");
 }
@@ -2631,6 +2716,8 @@ export default {
   kSocket,
   kRejectNonStandardBodyWrites,
   parseUniqueHeadersOption,
+  isValidHeaderName,
+  isValidHeaderValue,
   validateHeaderName,
   validateHeaderValue,
   OutgoingMessage,

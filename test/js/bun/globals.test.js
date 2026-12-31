@@ -276,7 +276,8 @@ describe("globalThis.gc", () => {
 
 describe.concurrent("builtin modules read the native classes and objects, not the properties of globalThis", () => {
   async function run(script) {
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const cmd = [bunExe(), "--disable-warning=DEP0040", "-e", script];
+    await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);

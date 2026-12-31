@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isPosix, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isPosix, isRoot, isWindows, tempDir } from "harness";
 import {
   accessSync,
   chmodSync,
@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "path";
 import { createTestBuilder } from "../test_builder";
-import { sortedShellOutput } from "../util";
+import { findUnshare, sortedShellOutput } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
 $.nothrow();
@@ -338,23 +338,6 @@ describe("mv", async () => {
       }
     });
 
-    // The fixture creates its mounts in a private mount namespace, either as root or in a user namespace.
-    function findUnshare(): string[] | undefined {
-      const unshare = isLinux ? Bun.which("unshare") : null;
-      if (!unshare) return undefined;
-      using probe = tempDir("mv-unshare-probe", { a: {}, b: {} });
-      const mounts = 'mount -t tmpfs -o size=1m tmpfs "$1" && mount --bind "$1" "$2"';
-      for (const namespaces of ["-Urm", "-m"]) {
-        const cmd = [unshare, namespaces, "--propagation", "private"];
-        const { exitCode } = Bun.spawnSync({
-          cmd: [...cmd, "sh", "-c", mounts, "sh", join(String(probe), "a"), join(String(probe), "b")],
-          stdout: "ignore",
-          stderr: "ignore",
-        });
-        if (exitCode === 0) return cmd;
-      }
-      return undefined;
-    }
     const unshare = findUnshare();
 
     // rename(2) only rejects moving a directory into itself when both paths are on the same mount.

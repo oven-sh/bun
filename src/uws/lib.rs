@@ -3,7 +3,7 @@
 #![warn(unused_must_use)]
 use core::ffi::c_void;
 
-use bun_core::{CStrRef, ZStr};
+use bun_core::CStrRef;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Thin re-exports from uws_sys / runtime
@@ -87,16 +87,6 @@ extern "C" fn BUN__warn__extra_ca_load_failed(filename: CStrRef<'_>, error_msg: 
 }
 
 pub use bun_uws_sys::LIBUS_SOCKET_DESCRIPTOR;
-
-mod c {
-    unsafe extern "C" {
-        pub(crate) safe fn us_get_default_ciphers() -> bun_core::CStrRef<'static>;
-    }
-}
-
-pub fn get_default_ciphers() -> &'static ZStr {
-    ZStr::from_cstr(c::us_get_default_ciphers().to_cstr())
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ssl_wrapper
@@ -1310,7 +1300,7 @@ pub mod ssl_wrapper {
 // from bun_uws_sys so `bun_uws::Loop` and `bun_uws_sys::Loop` are the same
 // type (bun_io's EventLoopCtxVTable is typed against the uws_sys version).
 pub use bun_uws_sys::loop_::{us_internal_free_closed_sockets, us_wakeup_loop};
-pub use bun_uws_sys::{InternalLoopData, Loop, NOW_NS_UNKNOWN, ThreadLoop};
+pub use bun_uws_sys::{InternalLoopData, Loop, LoopMetrics, NOW_NS_UNKNOWN, ThreadLoop};
 
 /// Extension methods on the re-exported `bun_uws_sys::InternalLoopData` for the
 /// typed parent-loop accessors. The sys crate only stores tag+ptr; this tier
@@ -1368,6 +1358,8 @@ pub type us_bun_socket_context_options_t<'a> = SocketContext::BunSocketContextOp
 /// Re-exported from `bun_uws_sys` so dispatch tables in both crates agree on
 /// one `#[repr(u8)]` enum.
 pub use bun_uws_sys::SocketKind;
+#[cfg(not(windows))]
+pub use bun_uws_sys::loop_::OpenSocket;
 
 pub use bun_uws_sys::CloseCode;
 pub use bun_uws_sys::QueuedInput;

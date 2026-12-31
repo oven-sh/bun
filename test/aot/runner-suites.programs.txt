@@ -390,6 +390,16 @@ test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStrings
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsBunOptionsCannotLower
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsQuotedBunOptionsCannotLower
+# --aot refuses --permission.
+test/bundler/compile-argv.test.ts: bundler > compile/EnvironmentDoesNotWidenPermission
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleInAuditMode
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleInAuditModeOfTheEnvironment
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleWithGrants
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleWithGrantsOfTheEnvironment
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleWithInheritedNodeOptions
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunBeforeQuoted
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunPlain
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunQuoted
 test/bundler/compile-argv.test.ts: bundler > compile/EvalFlagsInUserArgsDoNotMeanOneShotStartup
 test/bundler/compile-argv.test.ts: bundler > compile/EvalFlagsInUserArgsDoNotMeanOneShotStartupWithExecArgv
 test/bundler/compile-asset-bunfs.test.ts: compile --asset and /$bunfs/ directory semantics > --asset errors on colliding embedded paths
@@ -452,3 +462,42 @@ test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and wr
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with //
 # These import files that the program writes while it runs.
 test/js/bun/resolve/resolve.test.ts: workers import the files that each of them has just written to the same folder
+# inspector.open() opens nothing.
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > keeps the built-in --inspect-port 9230, and can open the inspector itself
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > keeps the built-in --inspect-publish-uid=stderr, and can open the inspector itself
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > keeps the built-in --title --inspector, and can open the inspector itself
+# The build fails: --aot refuses a flag or a module that they use.
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > loads no library of a virtual file system from a copy that its caller owns
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > resolves nothing from the folder of its caller for a hook that leaves out the parent
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > runs no tests of its caller with the built-in --test
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --cpu-prof --cpu-prof-dir=<dir> --heap-prof --heap-prof-name=<dir>/heap --redirect-warnings=<dir>/warnings --trace-events-enabled --trace-event-file-pattern=<dir>/trace
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --diagnostic-dir=<dir> --cpu-prof --heapsnapshot-signal=SIGUSR2 --report-on-fatalerror --report-dir=<dir> --localstorage-file=:memory: --loader=.x:js --env-file-if-exists=<dir>/trusted.env
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --experimental-loader=./planted.js
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --experimental-loader=<dir>/hooks.mjs --import ./planted.js
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --experimental-package-map=map.json
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --heapsnapshot-near-heap-limit=1
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --heapsnapshot-signal=SIGUSR2
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --loader planted
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --max-old-space-size 4096 --trace-events-enabled
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --permission --allow-fs-read=* --allow-fs-write=.
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --permission --allow-fs-read=.
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --preload ./planted.js
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --preload <dir>/trusted.js --import node:fs --import data:text/javascript,0
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --report-on-fatalerror --report-directory=out --report-filename=<dir>/out
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --report-on-signal --report-filename=stderr
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --report-signal=SIGUSR2
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --report-uncaught-exception --report-filename=out
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --require planted
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --trace-event-categories --trace-event-file-pattern=<dir>/trace
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --trace-events-enabled
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --trace-events-enabled --stack-trace-limit --trace-event-file-pattern=<dir>/trace
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --trace_events_enabled
+# Code that was not compiled in is not loaded.
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > still does ["data","node:fs"]
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > still does ["require","<dir>/trusted/module.js"]
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes no file from its caller for the built-in --config=<dir>/named.toml
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes nothing from its caller: in tsconfig, ["require","<dir>/trusted/module.js"], {}
+# The error of an eval Worker has no code.
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes nothing from its caller: in modules, ["eval-worker","./planted.js","--input-type=commonjs"], {}
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes nothing from its caller: in modules, ["eval-worker","./planted.js","--input-type=module"], {}
+test/bundler/bundler_compile_autoload.test.ts: a setgid executable > takes nothing from its caller: in modules, ["eval-worker","planted"], {}

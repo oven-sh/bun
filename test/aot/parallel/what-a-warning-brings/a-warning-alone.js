@@ -2,5 +2,5 @@
 // Env: NODE_REDIRECT_WARNINGS=/dev/stdout
 // STATISTIC: ImageFunctionsEmitted <= 60
 Object.defineProperty(process, "pid", { value: 1 });
-process.argv0 = "/somewhere/a tool";
+process.argv0 = "/somewhere/a tool.exe";
 process.emitWarning("made up");

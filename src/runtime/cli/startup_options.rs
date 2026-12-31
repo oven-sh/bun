@@ -1,6 +1,7 @@
 use bstr::BStr;
 use bun_aot::ir::generated::AdmittedCode;
 use bun_clap as clap;
+use bun_clap::args::ArgIter as _;
 use bun_core::strings::const_bytes_eq;
 use bun_core::{CodeGenerationFromStrings, Global, Output};
 use bun_options_types::context::ContextData;
@@ -14,7 +15,8 @@ use bun_trim::OptionRequirement;
 
 use crate::cli::arguments::{
     AUTO_REQUIREMENTS, AUTO_TABLE, BUNDLED_CA_PARAM, CODE_GENERATION_PARAM, HOT_RELOAD_PARAMS,
-    INSTALL_PARAM, NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
+    INSTALL_PARAM, LOADER_PARAM, NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
+    is_extension_loader_mapping,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -216,26 +218,39 @@ pub(crate) struct WrittenOption<'w> {
     pub value: Option<&'w [u8]>,
 }
 
-pub(crate) fn walk_option_words<'w>(words: &'w [&'w [u8]]) -> Vec<WrittenOption<'w>> {
+/// Stops when the parser rejects a word. Returns the count of the words read, `None` after a positional.
+pub(crate) fn visit_option_words<'w>(
+    words: &'w [&'w [u8]],
+    mut visit: impl FnMut(WrittenOption<'w>),
+) -> Option<usize> {
     // `AUTO_PARAMS` would retain the help texts in a trimmed executable.
     let params = AUTO_TABLE.params();
     let mut iterator = clap::args::SliceIterator::new(words);
-    let mut stream =
-        clap::streaming::StreamingClap::over_words(params, &mut iterator, NODE_SHORT_ALIASES);
-    let mut options = Vec::new();
+    let mut stream = clap::streaming::StreamingClap::over_words(
+        params,
+        &mut iterator,
+        NODE_SHORT_ALIASES,
+        super::node_options::FLAGS,
+    );
     while let Ok(Some(arg)) = stream.next() {
         let names = &arg.param.names;
         if names.long.is_none() && names.short.is_none() {
-            break;
+            return None;
         }
         let index = params
             .iter()
             .position(|param| core::ptr::eq(param, arg.param));
-        options.push(WrittenOption {
+        visit(WrittenOption {
             index: index.expect("the stream returns parameters of its table"),
             value: arg.value,
         });
     }
+    Some(words.len() - iterator.remain().len())
+}
+
+pub(crate) fn walk_option_words<'w>(words: &'w [&'w [u8]]) -> Vec<WrittenOption<'w>> {
+    let mut options = Vec::new();
+    visit_option_words(words, |option| options.push(option));
     options
 }
 
@@ -250,10 +265,7 @@ fn label_of(index: usize) -> Vec<u8> {
 
 fn bootstrap_flag_name(flag: &[u8]) -> &[u8] {
     let text = flag.strip_prefix(b"--").unwrap_or(flag);
-    // `append_options_env` leaves a quoted value in the option's word.
-    let name_end = text
-        .iter()
-        .position(|byte| *byte == b'=' || byte.is_ascii_whitespace());
+    let name_end = bun_core::strings::index_of_char_usize(text, b'=');
     &text[..name_end.unwrap_or(text.len())]
 }
 
@@ -324,6 +336,11 @@ fn requirement_of(option: &WrittenOption<'_>) -> RuntimeRequirement {
     if option.index == INSTALL_PARAM && !installs_packages(option.value.unwrap_or_default()) {
         return RuntimeRequirement::Nothing;
     }
+    if option.index == LOADER_PARAM
+        && !is_extension_loader_mapping(option.value.unwrap_or_default())
+    {
+        return RuntimeRequirement::RuntimeCode;
+    }
     AUTO_REQUIREMENTS[option.index]
 }
 
@@ -333,7 +350,10 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
     let needs_library = |word: &&&[u8]| {
         bun_core::is_bootstrap_flag(word)
             && !bun_core::is_stack_trace_limit_flag(word)
-            && bootstrap_flag_name(word) != b"trace-env-native-stack"
+            && !matches!(
+                bootstrap_flag_name(word),
+                b"trace-env-native-stack" | b"loader"
+            )
     };
     for flag in words.iter().filter(needs_library) {
         let label = [&b"--"[..], bootstrap_flag_name(flag)].concat();
@@ -363,8 +383,9 @@ fn read_option_words(words: &[&[u8]]) -> ExecArgvOptions {
 }
 
 // What a module of the library carries out prints or writes something for whoever started the program, and the program does the same without it.
-fn is_only_for_diagnosis(requirement: RuntimeRequirement) -> bool {
-    requirement == RuntimeRequirement::WholeRuntime
+fn is_only_for_diagnosis(option: &OptionRequirement) -> bool {
+    option.requirement == RuntimeRequirement::WholeRuntime
+        && !option.label.starts_with(b"--permission")
 }
 
 fn find_options_with_obstacle(
@@ -373,8 +394,8 @@ fn find_options_with_obstacle(
     are_only_for_diagnosis: bool,
 ) -> impl Iterator<Item = UnusableOption> {
     let requirements = read_option_words(words).requirements.into_iter();
-    let asked_for = requirements
-        .filter(move |option| is_only_for_diagnosis(option.requirement) == are_only_for_diagnosis);
+    let asked_for =
+        requirements.filter(move |option| is_only_for_diagnosis(option) == are_only_for_diagnosis);
     asked_for.filter_map(move |option| {
         Some(UnusableOption {
             obstacle: obstacle_to(option.requirement)?,
@@ -454,6 +475,15 @@ pub(crate) fn split_option_words(options: &[u8]) -> Vec<Vec<u8>> {
     let mut words = vec![OptionWord(Vec::new())];
     bun_core::append_options_env(options, &mut words);
     words.into_iter().skip(1).map(|word| word.0).collect()
+}
+
+/// The words of `process.execArgv`: those of `BUN_OPTIONS`, then the built-in ones.
+pub(crate) fn standalone_exec_argv(built_in: &[u8]) -> Vec<Vec<u8>> {
+    let options =
+        bun_core::env_var::BUN_OPTIONS::get().filter(|_| bun_core::bun_options_argc() > 0);
+    let mut words = split_option_words(options.unwrap_or_default());
+    words.extend(bun_core::strings::tokenize_any(built_in, b" \t\n\r").map(<[u8]>::to_vec));
+    words
 }
 
 pub(crate) fn read_exec_argv(exec_argv: &[u8]) -> ExecArgvOptions {
@@ -566,7 +596,9 @@ pub(crate) fn may_refuse_options() -> bool {
 pub(crate) fn reject_unusable_arguments() {
     let words: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     // The parser raises the level behind this. What is refused here is refused in the words of the level.
-    if words.contains(&&b"--disallow-code-generation-from-strings=strict"[..]) {
+    if (words.iter()).any(|word| {
+        super::node_options::normalize(word) == b"--disallow-code-generation-from-strings=strict"
+    }) {
         bun_core::disallow_code_generation_from_strings(CodeGenerationFromStrings::Strict);
     }
     exit_if_unusable(find_unusable_option(&words, obstacle_in_this_executable));

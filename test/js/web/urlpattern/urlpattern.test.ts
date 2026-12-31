@@ -173,6 +173,13 @@ describe("URLPattern", () => {
     };
     const construct = (...args: unknown[]): URLPattern => Reflect.construct(URLPattern, args);
 
+    test("test() and exec() take a URL as the base", () => {
+      const pattern = new URLPattern({ pathname: "/a" });
+      const base: any = new URL("https://example.com");
+      expect(pattern.test("/a", base)).toBe(true);
+      expect(pattern.exec("/a", base)!.inputs).toEqual(["/a", "https://example.com/"]);
+    });
+
     test("the number of arguments chooses the constructor, then the kind of the second", () => {
       const relative = "TypeError: Relative constructor string must have additional baseURL argument.";
       const invalid = "TypeError: Invalid baseURL.";
@@ -197,11 +204,11 @@ describe("URLPattern", () => {
         relative,
         relative,
         "example.com",
-        invalid,
+        "TypeError: baseURL must be a string",
         "TypeError: Cannot convert a Symbol value to a string",
         invalid,
         "example.com",
-        "TypeError: Type error",
+        "TypeError: URLPatternOptions must be an object",
         "TypeError: Constructor with a URLPatternInit should have a null baseURL argument.",
         "TypeError: Constructor with a URLPatternInit should have a null baseURL argument.",
       ]);
@@ -215,10 +222,10 @@ describe("URLPattern", () => {
         outcome(() => Reflect.get(URLPattern.prototype, "pathname", {})),
         outcome(() => (URLPattern as any)()),
       ]).toEqual([
-        "TypeError: Can only call URLPattern.test on instances of URLPattern",
-        "TypeError: Can only call URLPattern.exec on instances of URLPattern",
-        "TypeError: The URLPattern.pathname getter can only be used on instances of URLPattern",
-        "TypeError: Use `new URLPattern(...)` instead of `URLPattern(...)`",
+        "TypeError: Illegal invocation",
+        "TypeError: Illegal invocation",
+        "TypeError: Illegal invocation",
+        "TypeError: Cannot call constructor without `new`",
       ]);
     });
 
@@ -248,7 +255,7 @@ describe("URLPattern", () => {
     test("the keys of a result are in order", () => {
       const result = new URLPattern({ pathname: "/:b/(x)/:a/*" }).exec({ search: "q", pathname: "/1/x/2/3" })!;
       expect([result, result.inputs[0], result.pathname, result.pathname.groups].map(Object.keys).join(" ")).toBe(
-        "inputs,protocol,username,password,hostname,port,pathname,search,hash pathname,search input,groups 0,1,b,a",
+        "hash,hostname,inputs,password,pathname,port,protocol,search,username pathname,search groups,input 0,1,b,a",
       );
     });
 

@@ -194,6 +194,7 @@ impl Tracker {
                 | Tag::StartIndentIfGroupBreaks(_)
                 | Tag::EndIndentIfGroupBreaks(_)
                 | Tag::StartFill
+                | Tag::StartFillBeforeText
                 | Tag::EndFill
                 | Tag::StartEntry
                 | Tag::EndEntry

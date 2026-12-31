@@ -1,6 +1,6 @@
 use super::*;
 use crate::js::print::jsx::child_list::{Child, ChildNode, Children, Item, Part, Separator};
-use crate::js::utils::jsx::{is_jsx_whitespace, is_meaningful_jsx_text};
+use crate::js::utils::jsx::is_meaningful_jsx_text;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum JsxNodeKind {
@@ -14,6 +14,9 @@ struct JsxNode {
     id: Id,
     kind: JsxNodeKind,
 }
+
+// `Children` holds 16 of them inline.
+const _: () = assert!(size_of::<Item<'static, JsxNode>>() == 16);
 
 impl ChildNode for JsxNode {
     fn is_tag(self) -> bool {
@@ -82,19 +85,13 @@ impl<'a> Emitter<'a, '_> {
     fn jsx_child(&mut self, id: Id) -> Child<'a, JsxNode> {
         let node = self.node(id);
         if node.kind == K::JsxText {
-            let text = self.text_of(id);
-            let first = text.iter().find(|&&b| !is_jsx_whitespace(b));
-            if first.is_some_and(|&b| b < b' ' || b >= 0x80)
-                && strings::trim_js_whitespace(text).is_empty()
-            {
-                self.give_up();
-            }
-            return Child::Text(text);
+            return Child::Text(self.text_of(id));
         }
         if node.kind == K::JsxContainer && self.kind(node.a) == K::Str {
             let text = self.text_of(node.a);
             if matches!(text, b"\" \"" | b"' '") && !node.has(flag::COMMENT) {
-                return Child::Text(b" ");
+                let kind = JsxNodeKind::Container;
+                return Child::Space(JsxNode { id, kind });
             }
             let may_be_space = strings::contains(text, b"20")
                 || strings::contains(text, b"40")
@@ -139,8 +136,13 @@ impl<'a> Emitter<'a, '_> {
             list.iter().map(|&it| self.jsx_child(it)),
             is_fbt,
             false,
+            false,
             flavor,
         );
+        // The printer has more rules for these children than are here.
+        if children.meta.has_edge_whitespace {
+            return self.give_up();
+        }
         let forced_break = opening.len > 1
             || children.meta.contains_tag
             || children.meta.contains_multiple_expressions;
@@ -273,9 +275,16 @@ impl<'a> Emitter<'a, '_> {
                 });
                 self.if_fits(None, Self::space);
             }
+            Separator::JsxWhitespaceBeforeEdge => {
+                self.if_breaks(None, |e| {
+                    e.soft_line();
+                    e.jsx_raw_space();
+                });
+                self.if_fits(None, Self::space);
+            }
             Separator::Line => self.line(),
             Separator::SoftLine => self.soft_line(),
-            Separator::HardLine => self.hard_line(),
+            Separator::HardLine | Separator::PinnedLine => self.hard_line(),
         }
     }
 

@@ -19,9 +19,9 @@ use bun_core::{Output, strings};
 use bun_options_types::context::Shard;
 use bun_parsers::json as bun_json;
 use bun_ptr::Interned;
-use bun_resolver::fs::FileSystem;
 use bun_sys::{Fd, File};
 
+use crate::test_command::{path_of_report, run_root};
 use bun_collections::index_sort;
 
 pub(crate) struct Timings {
@@ -149,7 +149,7 @@ impl Timings {
     }
 
     fn key_for(abs_path: &[u8]) -> Vec<u8> {
-        bun_paths::Path::relative(FileSystem::get().top_level_dir(), abs_path)
+        bun_paths::Path::relative(run_root(), abs_path)
             .into_portable()
             .to_vec()
     }
@@ -273,7 +273,7 @@ impl Timings {
     /// report. `only_measured` (set under `--shard`) writes just the files this
     /// run ran; otherwise everything read is carried through so a local partial
     /// run doesn't shrink the table.
-    pub(crate) fn write(&mut self, only_measured: bool) {
+    pub(crate) fn write(&mut self, only_measured: bool) -> bun_sys::Result<()> {
         let workers = match crate::cli::run_compiled::runs_compiled_code() {
             true => self.workers,
             false => 0,
@@ -312,21 +312,21 @@ impl Timings {
         }
         out.extend_from_slice(b"\n}\n");
 
-        let mut tmp: Vec<u8> = self.path.to_vec();
+        let dest = path_of_report(&self.path);
+        let mut tmp: Vec<u8> = dest.to_vec();
         let _ = write!(&mut tmp, ".{}.tmp", std::process::id());
         let tmp_z = bun_sys::UnlinkOnDrop::new(Fd::cwd(), bun_core::ZBox::from_vec(tmp));
-        let dest_z = bun_core::ZBox::from_bytes(&self.path);
         let flags =
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC | bun_sys::O::CLOEXEC;
-        let result = File::make_open(tmp_z.as_bytes(), flags, 0o666)
+        File::make_open(tmp_z.as_bytes(), flags, 0o666)
             .and_then(|f| f.write_all(&out))
-            .and_then(|()| tmp_z.rename_to(Fd::cwd(), &dest_z));
-        if let Err(err) = result {
-            Output::err(
-                crate::Error::WriteFailed,
-                "Failed to write --timings file {}\n{}",
-                (bstr::BStr::new(&self.path), err),
-            );
-        }
+            .and_then(|()| tmp_z.rename_to(Fd::cwd(), &dest))
+            .inspect_err(|err| {
+                Output::err(
+                    crate::Error::WriteFailed,
+                    "Failed to write --timings file {}\n{}",
+                    (bstr::BStr::new(&self.path), err),
+                );
+            })
     }
 }

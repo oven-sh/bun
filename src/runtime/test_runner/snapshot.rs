@@ -2,6 +2,7 @@ use core::ffi::c_ulong;
 
 use crate::Error;
 use bun_collections::{StringArrayHashMap, StringHashMap};
+use bun_core::fmt::quote;
 use bun_core::output as bun_output;
 use bun_core::printer as js_printer;
 use bun_core::{ZStr, strings};
@@ -110,6 +111,8 @@ pub(crate) struct Snapshots {
     snapshot_dir_path: Option<&'static [u8]>,
     inline_snapshots_to_write: IndexMap<FileId, InlineSnapshotsOfFile>,
     pub(crate) last_error_snapshot_name: Option<Box<[u8]>>,
+    /// Files that a failed write left damaged. The reporter has yet to say so.
+    pub(crate) failed_undos: Vec<SaveError>,
 }
 
 // Re-export the TSV-mandated container name so the field type matches verbatim.
@@ -129,6 +132,7 @@ impl Snapshots {
             _current_file: None,
             snapshot_dir_path: None,
             inline_snapshots_to_write: IndexMap::new(),
+            failed_undos: Vec::new(),
             last_error_snapshot_name: None,
         }
     }
@@ -206,6 +210,59 @@ pub(crate) struct File {
     /// Older versions of Bun appended entries in their own format to Jest's and Vitest's files.
     /// Jest and Vitest keep their files sorted, so a file whose keys are in order has none.
     may_hold_entries_of_bun: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SaveError {
+    #[error("Failed to write snapshots to {}: {}", quote(&.0.path), bstr::BStr::new(.0.name()))]
+    Write(bun_sys::Error),
+    #[error("Failed to undo the partial write to {}: {}", quote(&.0.path), bstr::BStr::new(.0.name()))]
+    Undo(bun_sys::Error),
+}
+
+/// Puts `old` back if that fails. A file that is cut short no longer parses.
+#[optimize(size)]
+fn replace_contents(
+    file: &bun_sys::File,
+    path: &[u8],
+    old: &[u8],
+    new: &[u8],
+    failed_undos: &mut Vec<SaveError>,
+) -> bun_sys::Result<()> {
+    if old == new {
+        return Ok(());
+    }
+    let mut written = file.pwrite_all(new, 0);
+    if written.is_ok() && new.len() < old.len() {
+        written = bun_sys::ftruncate(file.handle, new.len() as i64);
+    }
+    written.inspect_err(|_| {
+        let cut = bun_sys::ftruncate(file.handle, old.len() as i64);
+        let put_back = file.pwrite_all(old, 0);
+        // These also fail where there is nothing to undo.
+        if let Err(err) = cut.and(put_back)
+            && !file.seek_to(0).and_then(|()| file.read_to_end()).is_ok_and(|now| now == old)
+        {
+            failed_undos.push(SaveError::Undo(err.with_path(path)));
+        }
+    })
+}
+
+#[optimize(size)]
+fn replace_file(path: &[u8], new: &[u8], failed_undos: &mut Vec<SaveError>) -> bun_sys::Result<()> {
+    let flags = bun_sys::O::RDWR | bun_sys::O::CREAT;
+    if let Ok(file) = bun_sys::File::make_open(path, flags | bun_sys::O::EXCL, 0o644) {
+        // The next run would take what is left for the snapshot.
+        return file.write_all(new).inspect_err(|_| {
+            if let Err(err) = bun_sys::unlink(&Path::from(path))
+                && err.get_errno() != bun_sys::Errno::ENOENT
+            {
+                failed_undos.push(SaveError::Undo(err.with_path(path)));
+            }
+        });
+    }
+    let file = bun_sys::File::openat(bun_sys::Fd::cwd(), path, flags, 0o644)?;
+    replace_contents(&file, path, &file.read_to_end()?, new, failed_undos)
 }
 
 #[optimize(size)]
@@ -307,13 +364,13 @@ impl Snapshots {
         if let Some(file) = self._current_file.as_ref().filter(|file| file.test_file.id == test_file.id) {
             return Ok(file.format);
         }
-        self.write_snapshot_file()?;
+        debug_assert!(self._current_file.is_none());
 
         let path: &[u8] = &snapshot_file_path(test_file);
         let contents = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
             Ok(contents) => contents,
             Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => Vec::new(),
-            Err(_) => return Err(Error::FailedToOpenSnapshotFile),
+            Err(err) => return Err(Error::FailedToOpenSnapshotFile(err.into())),
         };
         let format = if !contents.is_empty() {
             Format::of_file(&contents)
@@ -628,8 +685,7 @@ impl Snapshots {
             None => {}
         }
 
-        let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
-        match bun_sys::File::make_open(path, flags, 0o644).and_then(|file| file.write_all(received)) {
+        match replace_file(path, received, &mut self.failed_undos) {
             Ok(()) => {
                 self.added += 1;
                 FileOutcome::Written
@@ -638,34 +694,31 @@ impl Snapshots {
         }
     }
 
+    /// When a test file ends.
     #[optimize(size)]
-    pub(crate) fn write_snapshot_file(&mut self) -> Result<(), Error> {
-        if let Some(file) = self._current_file.take() {
-            let result = if file.dirty { self.write_sorted(&file) } else { Ok(()) };
-            if let Some(file) = file.file {
-                file.write_all(&self.file_buf)
-                    .and_then(|()| bun_sys::ftruncate(file.handle, self.file_buf.len() as i64))
-                    .map_err(|_| crate::Error::FailedToWriteSnapshotFile)?;
-            }
-            self.file_buf.clear();
-            self.file_buf.shrink_to_fit();
-
-            self.values.clear();
-
-            self.counts.clear();
-            result?;
-        }
-        Ok(())
+    pub(crate) fn write_snapshot_file(&mut self) -> Result<(), SaveError> {
+        let Some(file) = self._current_file.take() else { return Ok(()) };
+        let path: &[u8] = &snapshot_file_path(file.test_file);
+        let result = match &file.file {
+            Some(file) => (file.read_to_end())
+                .and_then(|old| replace_contents(file, path, &old, &self.file_buf, &mut self.failed_undos)),
+            None if file.dirty => self.write_sorted(&file),
+            None => Ok(()),
+        };
+        self.file_buf = Vec::new();
+        self.values.clear();
+        self.counts.clear();
+        result.map_err(|err| SaveError::Write(err.with_path(path)))
     }
 
     /// jest-snapshot's `saveSnapshotFile`.
     #[cold]
     #[optimize(size)]
-    fn write_sorted(&self, file: &File) -> Result<(), Error> {
+    fn write_sorted(&mut self, file: &File) -> bun_sys::Result<()> {
         let path: &ZStr = &snapshot_file_path(file.test_file);
         if self.values.is_empty() {
             return match bun_sys::unlink(path) {
-                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(Error::FailedToWriteSnapshotFile),
+                Err(err) if err.get_errno() != bun_sys::Errno::ENOENT => Err(err),
                 _ => Ok(()),
             };
         }
@@ -688,9 +741,7 @@ impl Snapshots {
             write_backtick_string(&mut contents, &self.values.values()[i].value);
             contents.extend_from_slice(b";\n");
         }
-        bun_sys::File::make_open(path.as_bytes(), bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC, 0o644)
-            .and_then(|file| file.write_all(&contents))
-            .map_err(|_| Error::FailedToWriteSnapshotFile)
+        replace_file(path.as_bytes(), &contents, &mut self.failed_undos)
     }
 
     pub(crate) fn add_inline_snapshot_to_write(
@@ -705,6 +756,7 @@ impl Snapshots {
             .push(value);
     }
 
+    /// An error is about one file. The next call goes on with the others.
     #[optimize(size)]
     pub(crate) fn write_inline_snapshots(&mut self) -> Result<bool, Error> {
         let success = core::cell::Cell::new(true);
@@ -713,13 +765,14 @@ impl Snapshots {
         // The arena is reset() inside the loop, bulk-freeing per-iteration scratch.
         let mut arena = bun_alloc::Arena::new();
 
-        for InlineSnapshotsOfFile { path: test_file_path, snapshots: ils_info } in self.inline_snapshots_to_write.values_mut() {
+        while let Some(entry) = self.inline_snapshots_to_write.pop() {
+            let InlineSnapshotsOfFile { path: test_file_path, snapshots: mut ils_info } = entry.value;
             arena.reset();
 
             let log = ReportedLog { log: bun_ast::Log::init(), success: &success };
 
             // 1. sort ils_info by row, col
-            index_sort::sort_slice_by(ils_info, |a, b| {
+            index_sort::sort_slice_by(&mut ils_info, |a, b| {
                 if InlineSnapshotToWrite::less_than_fn(a, b) {
                     core::cmp::Ordering::Less
                 } else if InlineSnapshotToWrite::less_than_fn(b, a) {
@@ -1052,19 +1105,7 @@ impl Snapshots {
             }
 
             // 4. write out result_text to the file
-            if let Err(e) = file.seek_to(0) {
-                log.add_error_fmt(
-                    &source,
-                    bun_ast::Loc { start: 0 },
-                    format_args!(
-                        "Failed to update inline snapshot: Seek file error: {}",
-                        bstr::BStr::new(e.name()),
-                    ),
-                );
-                continue;
-            }
-
-            if let Err(e) = file.write_all(&result_text) {
+            if let Err(e) = replace_contents(&file, test_file_path, &file_text, &result_text, &mut self.failed_undos) {
                 log.add_error_fmt(
                     &source,
                     bun_ast::Loc { start: 0 },
@@ -1073,12 +1114,6 @@ impl Snapshots {
                         bstr::BStr::new(e.name()),
                     ),
                 );
-                continue;
-            }
-            if result_text.len() < file_text.len() {
-                if bun_sys::ftruncate(file.handle, result_text.len() as i64).is_err() {
-                    panic!("Failed to update inline snapshot: File was left in an invalid state");
-                }
             }
         }
         Ok(success.get())
@@ -1089,9 +1124,9 @@ impl Snapshots {
             // `bun_sys::Tag` is a newtype-struct with assoc consts (lowercase),
             // not an enum — match arms require structural-eq; use if-chain instead.
             if err.syscall == bun_sys::Tag::mkdir {
-                Error::FailedToMakeSnapshotDirectory
+                Error::FailedToMakeSnapshotDirectory(err.into())
             } else if err.syscall == bun_sys::Tag::open {
-                Error::FailedToOpenSnapshotFile
+                Error::FailedToOpenSnapshotFile(err.into())
             } else {
                 Error::SnapshotFailed
             }

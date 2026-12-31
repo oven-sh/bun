@@ -1278,6 +1278,32 @@ describe("only block", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.concurrent.each([[[]], [["--parallel=2"]]])(
+    "keeps the outer names of a test in 100 describe blocks %j",
+    async flags => {
+      await using tmpDir = tempDir("junit-deep", {
+        "deep.test.js": `
+        const nest = depth => depth < 100 ? describe("d" + depth, () => nest(depth + 1)) : test("fails", () => { throw 1; });
+        nest(0);
+      `,
+        "other.test.js": `test("passes", () => {});`,
+      });
+      await using proc = spawn([bunExe(), "test", ...flags, "--reporter=junit", "--reporter-outfile=junit.xml"], {
+        cwd: tmpDir,
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+      const names = Array.from({ length: 100 }, (_, depth) => "d" + depth);
+      expect(stderr).toContain(`(fail) ${names.join(" > ")} > fails`);
+      const xml = await file(join(String(tmpDir), "junit.xml")).text();
+      expect(xml.match(/(?<=<testsuite name=")d\d+/g)).toEqual(names);
+      expect(exitCode).toBe(1);
+    },
+  );
+
   it("prints a write error when the outfile is longer than the path buffer", async () => {
     // A bunfig value can be longer than the path buffer on every platform.
     const outfile = Buffer.alloc(100_000, "j").toString();
@@ -1294,7 +1320,7 @@ describe("only block", () => {
 
     expect(stderr).toContain(" 1 pass");
     expect(stderr).toContain(`Failed to write JUnit report to ${outfile}`);
-    expect(exitCode).toBe(0);
+    expect(exitCode).toBe(1);
   });
 });
 

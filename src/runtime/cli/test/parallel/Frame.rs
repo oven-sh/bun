@@ -36,6 +36,8 @@ pub(crate) enum Kind {
     CoverageFile,
     /// str line — one write to a read-only built-in that failed in a file that ran compiled, sent ahead of the file's FileDone
     RefusedChange,
+    /// (empty) — inline snapshots, which are written at exit. The exit code of a worker that is between files does not count
+    FailedToWrite,
 }
 
 impl TryFrom<u8> for Kind {
@@ -109,7 +111,7 @@ impl Frame {
         // so the fixed-size tail of the frame (u32s, short paths, and the
         // 4-byte prefixes of any further strings, which go empty) still fits.
         const TRUNC: &[u8] = b"\n... [output truncated: would exceed --parallel IPC frame limit]\n";
-        const HEADROOM: usize = 4096;
+        const HEADROOM: usize = 1024 * 1024;
         let used: usize = (self.buf.len() - HEADER_LEN) + 4; // current payload + str-len prefix
         let room: usize = ((MAX_PAYLOAD as usize) - HEADROOM).saturating_sub(used);
         let (keep, marker): (usize, &[u8]) = if s.len() <= room {

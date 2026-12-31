@@ -26,7 +26,6 @@ use crate::Command;
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
-use crate::test_runner::snapshot::Snapshots;
 use bun_collections::index_sort;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
 use bun_sourcemap_jsc::code_coverage;
@@ -778,11 +777,10 @@ fn worker_flush_aggregates(
     coverage: &CodeCoverageOptions,
     link: &CoordinatorLink,
 ) {
-    // Snapshots flush lazily when the next file opens its snapshot file; the
-    // last file each worker ran has no successor to trigger that.
-    let runner = &reporter.jest;
-    let _ = runner.with_snapshots(Snapshots::write_inline_snapshots);
-    let _ = runner.with_snapshots(Snapshots::write_snapshot_file);
+    reporter.write_inline_snapshots();
+    if reporter.failed_to_write.get() {
+        link.emit(frame::Kind::FailedToWrite, |_| {});
+    }
 
     link.emit(frame::Kind::RepeatBufs, |wf| {
         wf.str(&reporter.failures_to_repeat_buf.take());
@@ -857,7 +855,7 @@ pub(crate) fn decode_test_case<'a>(
     let line_number = rd.u32();
     let name = rd.str();
     let n = rd.u32() as usize;
-    if n > 64 {
+    if n > rd.p.len() / 8 {
         return None;
     }
     let mut scopes = Vec::with_capacity(n);
@@ -866,6 +864,9 @@ pub(crate) fn decode_test_case<'a>(
     }
     let has_failure = rd.u32() != 0;
     let earlier = rd.u32() as usize;
+    if earlier > rd.p.len() / 16 {
+        return None;
+    }
     let mut read_failure = || test_command::TestFailure {
         name: rd.str().to_vec(),
         message: rd.str().to_vec(),

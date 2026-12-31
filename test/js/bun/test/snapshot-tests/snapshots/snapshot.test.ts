@@ -1675,10 +1675,22 @@ describe.concurrent("the first line of a snapshot file says whose format it has"
       });
       symlinkSync(join(String(dir), "missing", "a.snap"), join(String(dir), "__snapshots__", "a.test.js.snap"));
       const { stderr, exitCode, pass, fail } = await runTests(String(dir), { CI: "false" }, ...args);
-      expect(stderr).toContain("Failed to open snapshot file");
+      expect(stderr).toMatch(/Failed to open snapshot file for test file: .*a\.test\.js: ENOENT$/m);
       expect({ pass, fail, exitCode }).toEqual({ pass: 1, fail: 1, exitCode: 1 });
     },
   );
+
+  test.skipIf(isWindows)("says why __snapshots__ can't be made", async () => {
+    using dir = tempDir("snapshot-no-directory", {
+      "gone/a.test.js": `test("a", () => {
+        require("fs").rmSync(__dirname, { recursive: true });
+        expect(1).toMatchSnapshot();
+      });`,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), { CI: "false" });
+    expect(stderr).toMatch(/Failed to make snapshot directory for test file: .*a\.test\.js: ENOENT$/m);
+    expect(exitCode).toBe(1);
+  });
 
   test("Vitest does not mind the white space around a snapshot, Jest does", async () => {
     const files = (format: "jest" | "vitest") => ({
@@ -2965,6 +2977,47 @@ describe.concurrent("what script hands to the printer of snapshots", () => {
   );
 });
 
+test.concurrent("the snapshots of a file are kept if a later file ends the process", async () => {
+  using dir = tempDir("test-snapshot-then-exit", {
+    "a.test.js": `test("a", () => expect(1).toMatchSnapshot());`,
+    "b.test.js": `test("b", () => process.exit(3));`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "./a.test.js", "./b.test.js"],
+    env: { ...bunEnv, CI: "false" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const exitCode = await proc.exited;
+  expect(readFileSync(join(String(dir), "__snapshots__", "a.test.js.snap"), "utf8")).toContain("exports[`a 1`]");
+  expect(exitCode).toBe(3);
+});
+
+test.concurrent("--bail -u writes inline snapshots, and keeps the snapshots of tests that have not run", async () => {
+  const snap =
+    "// Bun Snapshot v1, https://bun.sh/docs/test/snapshots\n\nexports[`a 1`] = `1`;\n\nexports[`c 1`] = `1`;\n";
+  using dir = tempDir("test-snapshot-then-bail", {
+    "a.test.js": `
+      test("a", () => { expect(1).toMatchSnapshot(); expect(2).toMatchInlineSnapshot(); });
+      test("b", () => { throw 1; });
+      test("c", () => expect(1).toMatchSnapshot());
+    `,
+    "__snapshots__/a.test.js.snap": snap,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--bail", "-u"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const exitCode = await proc.exited;
+  expect(readFileSync(join(String(dir), "a.test.js"), "utf8")).toContain("toMatchInlineSnapshot(`2`)");
+  expect(readFileSync(join(String(dir), "__snapshots__", "a.test.js.snap"), "utf8")).toBe(snap);
+  expect(exitCode).toBe(1);
+});
+
 // Windows cannot create directories as deep as its path buffer is long.
 test.skipIf(isWindows)("snapshot file path longer than PATH_MAX fails the test instead of crashing", async () => {
   using dir = tempDir("snapshot-long-path", {});
@@ -2992,7 +3045,7 @@ test.skipIf(isWindows)("snapshot file path longer than PATH_MAX fails the test i
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain("Failed to open snapshot file for test file: ");
-  expect(stderr).toContain("snapx.test.ts");
+  expect(stderr).toContain("snapx.test.ts: ENAMETOOLONG");
   expect(stdout + stderr).toContain("1 fail");
   expect(exitCode).toBe(1);
 });

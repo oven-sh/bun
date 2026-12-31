@@ -500,6 +500,7 @@ impl<'a> Coordinator<'a> {
             frame::Kind::RefusedChange => {
                 crate::cli::run_compiled::add_refused_change(rd.str().to_vec());
             }
+            frame::Kind::FailedToWrite => self.reporter.failed_to_write.set(true),
             frame::Kind::Run | frame::Kind::Shutdown => {}
         }
     }

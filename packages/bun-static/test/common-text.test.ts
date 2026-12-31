@@ -93,6 +93,17 @@ describe.concurrent.skipIf(!hasTier)("a string that the engine keeps each time, 
   });
 });
 
+// See static_tier/sweeping.h.
+describe.concurrent.skipIf(!hasTier || isASAN)("the engine's copies of strings that cross are freed", () => {
+  describe.each(["--without=inference", "--without=parts"])("%s", flags => {
+    test.each([
+      ["while it keeps a string that crosses in between", "kept"],
+      ["while ever fewer strings cross in between", "fewer"],
+      ["after it has held them for a while", "held"],
+    ])("%s", (_, kind) => compare("among-garbage.cjs", flags, [kind], { MOST_MEGABYTES: "350" }));
+  });
+});
+
 test.concurrent.skipIf(!hasTier || isASAN)(
   "strings that grow are not copied where they take half of a limit on data",
   () => compare("kept.cjs", "--without=inference", ["100"], {}, "ulimit -d 900000"),

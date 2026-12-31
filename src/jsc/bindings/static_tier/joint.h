@@ -453,6 +453,8 @@ template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
 }
 void Held::connect(JSC::VM& vm) {
   (heap = &vm.heap)->addObserver(this);
+  // Under a tight limit, addresses.h has all blocks swept often enough.
+  if (!lacks_room_beside_heap(GB)) new Sweeping(*heap);
   if (UNLIKELY(lean.is_on)) start_urging();
   heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stw"_s, "Static tier's wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark(visitor); })),
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));

@@ -578,6 +578,7 @@ BEGIN_UNSANITIZED
 #include "dangling.h"
 END_UNSANITIZED
 #include "borrowers.h"
+#include "sweeping.h"
 #include "joint.h"
 #include "pending.h"
 #include "webassembly.h"

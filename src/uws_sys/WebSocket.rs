@@ -684,10 +684,9 @@ impl AnyWebSocket {
         c::uws_socket_is_paused(self.socket())
     }
 
-    /// If only the rest of its output and the peer's FIN are left: for how many seconds it waits, or 0 for no limit.
-    pub(crate) fn timeout_if_closing(&self) -> Option<u16> {
-        (self.state().is_shutting_down() && self.state().is_close_frame_sent.get())
-            .then(|| self.context().timeouts.get().answer)
+    /// Only the rest of its output and the peer's FIN are left.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.state().is_shutting_down() && self.state().is_close_frame_sent.get()
     }
 
     /// # Safety

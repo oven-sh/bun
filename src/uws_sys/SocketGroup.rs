@@ -426,35 +426,23 @@ unsafe extern "C" {
 pub struct ClosingSocket<'a> {
     socket: &'a us_socket_t,
     web_socket: Option<&'a AnyWebSocket>,
-    pub timeout_seconds: u16,
 }
 
 impl<'a> ClosingSocket<'a> {
     fn new(socket: &'a us_socket_t) -> Option<Self> {
-        const DEFAULT_SECONDS: u16 = 10;
-        let (web_socket, timeout) = match socket.kind() {
+        let (web_socket, is_closing) = match socket.kind() {
             SocketKind::UwsWs | SocketKind::UwsWsTls => {
                 // SAFETY: it has that kind.
                 let ws = unsafe { AnyWebSocket::from_us_socket(socket.as_mut_ptr()) };
-                (Some(ws), ws.timeout_if_closing()?)
+                (Some(ws), ws.is_closing())
             }
             // HTTP/2 is `Dynamic`.
-            SocketKind::UwsHttp | SocketKind::UwsHttpTls | SocketKind::Dynamic
-                if us_socket_is_lingering(socket) != 0 =>
-            {
-                (None, 0)
+            SocketKind::UwsHttp | SocketKind::UwsHttpTls | SocketKind::Dynamic => {
+                (None, us_socket_is_lingering(socket) != 0)
             }
             _ => return None,
         };
-        Some(Self {
-            socket,
-            web_socket,
-            timeout_seconds: if timeout == 0 {
-                DEFAULT_SECONDS
-            } else {
-                timeout
-            },
-        })
+        is_closing.then_some(Self { socket, web_socket })
     }
 
     /// None if it has been closed since.

@@ -2390,8 +2390,10 @@ int us_internal_ssl_take_output(struct us_socket_t *s, const struct us_iovec_t *
   if (s->ssl_in_use || SSL_in_init(s_ssl(s))) return 0;
   struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)s->group->loop->data.ssl_data;
   ssl_flush_write_batch(loop_ssl_data, s);
-  /* Another socket's flight, which has to stay there. */
-  if (loop_ssl_data->ssl_write_batch_len) return 0;
+  /* What is left is the flight of a socket whose handshake callback is blocked. It stays at the front. */
+  const unsigned int held = loop_ssl_data->ssl_write_batch_len;
+  struct us_socket_t *const holder = loop_ssl_data->ssl_write_batch_owner;
+  loop_ssl_data->ssl_write_batch_owner = s;
 
   bool ok = !s->ssl_fatal_error && !s->ssl_spill_dropped;
   if (s->ssl_spilled) {
@@ -2403,9 +2405,9 @@ int us_internal_ssl_take_output(struct us_socket_t *s, const struct us_iovec_t *
 
   /* The batch catches each record on its way to the wire. */
   auto take_batch = [&] {
-    const struct us_iovec_t bytes = {loop_ssl_data->ssl_write_batch.get(), loop_ssl_data->ssl_write_batch_len};
+    const struct us_iovec_t bytes = {loop_ssl_data->ssl_write_batch.get() + held, loop_ssl_data->ssl_write_batch_len - held};
     ok = ok && !s->ssl_fatal_error && (!bytes.iov_len || append(out, &bytes));
-    ssl_release_batch(s->group->loop, s);
+    loop_ssl_data->ssl_write_batch_len = held;
   };
   ssl_set_loop_data(s);
   const int outer_batching = loop_ssl_data->ssl_write_batching;
@@ -2420,6 +2422,7 @@ int us_internal_ssl_take_output(struct us_socket_t *s, const struct us_iovec_t *
     take_batch();
   }
   loop_ssl_data->ssl_write_batching = outer_batching;
+  loop_ssl_data->ssl_write_batch_owner = holder;
   ERR_clear_error();
   return ok;
 }

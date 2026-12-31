@@ -1235,6 +1235,10 @@ fn close_what_is_left(vm: &VirtualMachine) {
     // Limited, because a listener can open and unref another one each time.
     let mut rounds_for_unrefd = 0..16;
     for step in steps.iter().cycle() {
+        #[cfg(unix)]
+        if vm.script_allowed() {
+            super::closing_sockets::take_from_loop(vm.uws_loop());
+        }
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
             || !(vm.is_event_loop_alive_despite_errors()

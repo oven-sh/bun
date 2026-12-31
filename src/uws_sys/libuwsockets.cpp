@@ -124,6 +124,11 @@ extern "C"
     withApp(app, [&](auto *uwsApp) { uwsApp->close(thread_ends); });
   }
 
+  us_socket_group_t *uws_app_socket_group(const uws_any_app_t *app, bool of_http2)
+  {
+    return withApp(app, [&](auto *uwsApp) { return uwsApp->getSocketGroup(of_http2); });
+  }
+
   size_t uws_app_close_idle(const uws_any_app_t *app, int close_when_idle)
   {
     return withApp(app, [&](auto *uwsApp) { return uwsApp->closeIdle(close_when_idle != 0); });
@@ -250,6 +255,7 @@ extern "C"
   }
 
   size_t uws_socket_buffered_amount(us_socket_r s) { return asyncSocket(s)->getBufferedAmount(); }
+  const char *uws_socket_buffered_bytes(us_socket_r s) { return asyncSocket(s)->getAsyncSocketData()->buffer.data(); }
   size_t uws_socket_buffer_capacity(us_socket_r s) { return asyncSocket(s)->getAsyncSocketData()->buffer.totalLength(); }
   void uws_socket_clear_buffer(us_socket_r s) { asyncSocket(s)->getAsyncSocketData()->buffer.clear(); }
 

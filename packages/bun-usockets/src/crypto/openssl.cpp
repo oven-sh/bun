@@ -2386,6 +2386,45 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
 }
 #define ssl_close us_internal_ssl_close
 
+int us_socket_take_output(struct us_socket_t *s, const struct us_iovec_t *last, void *out, int (*append)(void *, const struct us_iovec_t *)) {
+  if (!s->ssl) return append(out, last);
+  if (s->ssl_in_use || SSL_in_init(s_ssl(s))) return 0;
+  struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)s->group->loop->data.ssl_data;
+  ssl_flush_write_batch(loop_ssl_data, s);
+  /* Another socket's flight, which has to stay there. */
+  if (loop_ssl_data->ssl_write_batch_len) return 0;
+
+  bool ok = !s->ssl_fatal_error && !s->ssl_spill_dropped;
+  if (s->ssl_spilled) {
+    struct us_ssl_spill_t *spill = us_ssl_rare(s_ssl(s))->spill.get();
+    const struct us_iovec_t bytes = {spill->data + spill->offset, spill->length - spill->offset};
+    ok = ok && append(out, &bytes);
+    ssl_discard_spill(loop_ssl_data, s);
+  }
+
+  /* The batch catches each record on its way to the wire. */
+  auto take_batch = [&] {
+    const struct us_iovec_t bytes = {loop_ssl_data->ssl_write_batch.get(), loop_ssl_data->ssl_write_batch_len};
+    ok = ok && !s->ssl_fatal_error && (!bytes.iov_len || append(out, &bytes));
+    ssl_release_batch(s->group->loop, s);
+  };
+  ssl_set_loop_data(s);
+  const int outer_batching = loop_ssl_data->ssl_write_batching;
+  loop_ssl_data->ssl_write_batching = 1;
+  for (size_t offset = 0; ok && offset < last->iov_len; offset += 16384) {
+    const int chunk = last->iov_len - offset > 16384 ? 16384 : (int)(last->iov_len - offset);
+    ok = SSL_write(s_ssl(s), (const char *)last->iov_base + offset, chunk) == chunk;
+    take_batch();
+  }
+  if (ok && !ssl_sent_close_notify(s)) {
+    ok = SSL_shutdown(s_ssl(s)) >= 0;
+    take_batch();
+  }
+  loop_ssl_data->ssl_write_batching = outer_batching;
+  ERR_clear_error();
+  return ok;
+}
+
 /* `fin_ends_handshake` is 0 only from the writable event, which the read path
  * re-enters while a handshake is in progress: the socket keeps reading after
  * our FIN or close_notify, and the peer's next flight can still complete that

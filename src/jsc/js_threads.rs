@@ -14,6 +14,9 @@ pub use shared_cell::SharedCell;
 
 #[path = "js_threads/alarms.rs"]
 pub(crate) mod alarms;
+#[cfg(unix)]
+#[path = "js_threads/closing_sockets.rs"]
+pub mod closing_sockets;
 #[path = "js_threads/job.rs"]
 pub(crate) mod job;
 #[path = "js_threads/loader.rs"]

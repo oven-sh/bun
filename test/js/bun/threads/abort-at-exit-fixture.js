@@ -1,7 +1,7 @@
+import assert from "node:assert";
 import { spawn } from "node:child_process";
-import { subscribe } from "node:diagnostics_channel";
 import { getEventListeners } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { isMainThread, Worker } from "node:worker_threads";
 
 const ignore = () => {};
@@ -20,21 +20,21 @@ const script = `
   [ -e "$0" ] || report nothing`;
 
 function waitForFile(name) {
-  for (const end = Date.now() + 60_000; !existsSync(name) && Date.now() < end;) Bun.sleepSync(1);
+  for (const end = Date.now() + 60_000; !existsSync(name); Bun.sleepSync(1)) assert(Date.now() < end, name);
 }
 
 function startChildren(signal, killSignal, signalOfBunSpawn = signal) {
   const options = { signal, killSignal, stdio: ["pipe", "inherit", "ignore"] };
-  Bun.spawn(["sh", "-c", script, "Bun.spawn"], { ...options, signal: signalOfBunSpawn });
+  const subprocess = Bun.spawn(["sh", "-c", script, "Bun.spawn"], { ...options, signal: signalOfBunSpawn });
   const child = spawn("sh", ["-c", script, "child_process"], options).on("error", ignore);
   waitForFile("Bun.spawn.ready");
   waitForFile("child_process.ready");
-  return child;
+  return [child, subprocess];
 }
 
 function exitWithListener(listener) {
   const controller = new AbortController();
-  const child = startChildren(controller.signal);
+  const [child] = startChildren(controller.signal);
   abortElsewhere(controller);
   process.on("exit", () => listener(child, controller));
   exit();
@@ -49,15 +49,13 @@ function exitInListener(controller, listener = exit, killSignal) {
   abortElsewhere(controller);
 }
 
+const startWorker = () => new Worker(import.meta.filename, { argv: process.argv.slice(2) });
 const ofAnotherThread = () => onThread(() => new AbortController());
 
 const cases = {
   "a listener of the signal that its Request was given exits": () => onThread(exitInListener, new AbortController()),
   "that listener is on the main thread": async () => exitInListener(await ofAnotherThread()),
-  "that listener is in a Worker": async () =>
-    isMainThread
-      ? new Worker(import.meta.filename, { argv: process.argv.slice(2) })
-      : exitInListener(await ofAnotherThread()),
+  "that listener is in a Worker": async () => (isMainThread ? startWorker() : exitInListener(await ofAnotherThread())),
   "that listener throws": () =>
     onThread(exitInListener, new AbortController(), () => {
       throw new Error("fatal");
@@ -90,11 +88,22 @@ const cases = {
   "an exit listener checks that it is alive": () => exitWithListener(child => child.kill(0)),
   "an exit listener sends it another signal": () => exitWithListener(child => child.kill("SIGCONT")),
 
-  "the abort comes while it starts"() {
+  // Once a Worker has run out of work, process.exit() returns.
+  "the abort is delivered after the exit has killed it"() {
+    if (isMainThread) return startWorker().on("exit", () => assert(existsSync("delivered")));
     const controller = new AbortController();
-    subscribe("child_process", () => abortElsewhere(controller));
-    startChildren(controller.signal);
-    exit();
+    controller.signal.onabort = () => writeFileSync("delivered", "");
+    startChildren(controller.signal).forEach(it => it.unref());
+    process.on("exit", () => (abortElsewhere(controller), exit()));
+    process.on("exit", () => (waitForFile("Bun.spawn"), waitForSignal(), controller.abort()));
+  },
+
+  async "another Thread exits"() {
+    const [controller, state] = [new AbortController(), { go: 0 }];
+    onThread(() => (startChildren(controller.signal), Atomics.wait(state, "go", 0)));
+    waitForFile("Bun.spawn.ready");
+    waitForFile("child_process.ready");
+    await onThread(() => (controller.abort(), exit()));
   },
 
   "its listener has been removed"() {
@@ -108,8 +117,11 @@ const cases = {
   },
 
   "a replaced kill() has spared it"() {
-    startChildren(AbortSignal.abort(), undefined, null).kill = () => setImmediate(exit);
+    startChildren(AbortSignal.abort(), undefined, null)[0].kill = () => setImmediate(exit);
   },
+
+  "an exit listener starts it with an aborted signal": () =>
+    process.on("exit", () => startChildren(AbortSignal.abort(), undefined, null)),
 
   "nothing is aborted": () =>
     onThread(signal => (startChildren(ofRequest(signal)), exit()), new AbortController().signal),

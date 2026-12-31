@@ -75,7 +75,7 @@ export const Subprocess = b.class({
   },
 });
 
-/** With threads, since the thread can exit before `listener` kills it. See `add_child_of_script`. */
+/** With threads, since the thread can exit before `listener` kills it. */
 export const killAtExitIfAbortIsDue = b.fn({
   rustPath: "crate::api::bun::subprocess::kill_at_exit_if_abort_is_due",
   args: { subprocess: Subprocess.otherAsNull, signal: b.any, listener: b.any, killSignal: b.u8.optional },

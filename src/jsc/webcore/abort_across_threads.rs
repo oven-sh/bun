@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use bun_collections::{ArrayHashMap, HashMap};
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
-use bun_ptr::RefPtr;
+use bun_ptr::{CellExt as _, RefPtr};
 use bun_spawn::Process;
 use bun_sys::SignalCode;
 use bun_threading::{Guarded, ResetEvent};
@@ -144,34 +144,13 @@ pub(crate) struct FollowedSignals {
 /// A process that a signal or a stand-in is to kill.
 pub(crate) struct Child {
     signal: Weak<AbortSignal>,
-    killer: Killer,
-    owner: u64,
+    /// The id of the one that is to kill it, which script can remove. None if it is one of the signal's `followers`.
+    listener: Option<u64>,
     process: RefPtr<Process>,
     kill_signal: SignalCode,
     /// Many programs take a second `kill_signal` for a forced quit.
     was_killed: bool,
     was_killed_at_exit: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Killer {
-    Follower,
-    /// By id. Script can remove it.
-    Listener(u64),
-    /// The signal was aborted by the time that the child had started.
-    NextTick,
-}
-
-impl Child {
-    fn is_due(&self, heap: &JsHeap<'_>) -> bool {
-        let behind = self.signal.upgrade().filter(|it| it.is_behind());
-        match self.killer {
-            Killer::Follower => behind.is_some(),
-            Killer::Listener(id) => (behind.and_then(|it| it.object(heap)))
-                .is_some_and(|it| it.base().payload_guard().has_listener_with_id(id)),
-            Killer::NextTick => true,
-        }
-    }
 }
 
 impl VirtualMachine {
@@ -197,35 +176,35 @@ impl VirtualMachine {
 #[optimize(size)]
 fn kill_child(process: &Process, code: SignalCode) -> bun_sys::Result<()> {
     let all = &VirtualMachine::get().followed_signals.children;
-    let mut children = all.take();
-    let child = (children.iter_mut())
-        .find(|it| core::ptr::eq(it.process.as_ptr(), process) && it.kill_signal == code);
-    let result = match child {
-        // The steps of the abort go on while the thread unwinds.
-        Some(child) if child.was_killed_at_exit => Ok(()),
-        Some(child) => process.kill(code.0).inspect(|()| child.was_killed = true),
-        None => process.kill(code.0),
-    };
-    all.set(children);
-    result
+    all.with_taken(|children| {
+        let child = (children.iter_mut())
+            .find(|it| core::ptr::eq(it.process.as_ptr(), process) && it.kill_signal == code);
+        match child {
+            // The steps of the abort go on while the thread unwinds.
+            Some(child) if child.was_killed_at_exit => Ok(()),
+            Some(child) => process.kill(code.0).inspect(|()| child.was_killed = true),
+            None => process.kill(code.0),
+        }
+    })
 }
 
 /// Calls no script.
 #[inline(never)]
 #[optimize(size)]
 fn kill_due_children(vm: &VirtualMachine) {
-    let mut children = vm.followed_signals.children.take();
-    for child in &mut children {
-        // Another Thread of this VM can still catch up.
-        if child.owner == seats::owner()
-            && !child.was_killed
-            && child.is_due(JsHeap::from_global(vm.global()))
-            && child.process.kill_unless_reaped(child.kill_signal.0)
-        {
-            (child.was_killed, child.was_killed_at_exit) = (true, true);
+    vm.followed_signals.children.with_taken(|children| {
+        for child in children {
+            if !child.was_killed
+                && let Some(signal) = child.signal.upgrade().filter(|it| it.is_behind())
+                // None for another Thread of this VM, which can still catch up.
+                && let Some(own) = signal.object(JsHeap::from_global(vm.global()))
+                && (child.listener).is_none_or(|id| own.base().payload_guard().has_listener_with_id(id))
+                && child.process.kill_unless_reaped(child.kill_signal.0)
+            {
+                (child.was_killed, child.was_killed_at_exit) = (true, true);
+            }
         }
-    }
-    vm.followed_signals.children.set(children);
+    });
 }
 
 /// Stand-ins for `unlist_idle` to look at. The sweeper adds some, and can't change a signal's list itself.
@@ -866,61 +845,33 @@ impl AbortSignal {
         }
     }
 
+    #[inline]
+    pub fn id_of_listener<'a>(&self, heap: &JsHeap<'a>, listener: JsLocal<'a>) -> Option<u64> {
+        let target = self.object(heap)?.base().payload_guard();
+        target.id_of_listener(heap, EventName::Abort, listener.downcast()?)
+    }
+
     /// See [`Child`].
-    #[inline]
-    pub fn add_child_that_follows(&self, process: &RefPtr<Process>, kill_signal: SignalCode) {
-        self.add_child(process, kill_signal, Killer::Follower);
-    }
-
-    /// `listener` is to kill it. In its place, `true` says that a tick is to, and `false` that the tick has come.
-    #[inline]
-    pub fn add_child_of_script<'a>(
-        &self,
-        heap: &JsHeap<'a>,
-        process: &RefPtr<Process>,
-        kill_signal: SignalCode,
-        listener: JsLocal<'a>,
-    ) {
-        let killer = match listener.downcast() {
-            Some(listener) => (self.object(heap))
-                .and_then(|it| {
-                    it.base()
-                        .payload_guard()
-                        .id_of_listener(heap, EventName::Abort, listener)
-                })
-                .map(Killer::Listener),
-            None if listener.to_js() == JSValue::TRUE => Some(Killer::NextTick),
-            None => {
-                let all = &VirtualMachine::get().followed_signals.children;
-                let mut children = all.take();
-                (children
-                    .iter_mut()
-                    .filter(|it| it.process.as_ptr() == process.as_ptr()))
-                .for_each(|it| it.was_killed = true);
-                return all.set(children);
-            }
-        };
-        if let Some(killer) = killer {
-            self.add_child(process, kill_signal, killer);
-        }
-    }
-
     #[inline(never)]
     #[optimize(size)]
-    fn add_child(&self, process: &RefPtr<Process>, kill_signal: SignalCode, killer: Killer) {
+    pub fn add_child(
+        &self,
+        process: &RefPtr<Process>,
+        kill_signal: SignalCode,
+        listener: Option<u64>,
+    ) {
         let all = &VirtualMachine::get().followed_signals.children;
-        let mut children = all.take();
-        prune(&mut children, |it| !it.process.has_exited());
-        children.push(Child {
-            signal: Weak::clone(&self.this),
-            killer,
-            owner: seats::owner(),
-            process: process.clone(),
-            kill_signal,
-            was_killed: false,
-            was_killed_at_exit: false,
+        all.with_taken(|children| {
+            prune(children, |it| !it.process.has_exited());
+            children.push(Child {
+                signal: Weak::clone(&self.this),
+                listener,
+                process: process.clone(),
+                kill_signal,
+                was_killed: false,
+                was_killed_at_exit: false,
+            });
         });
-        all.set(children);
     }
 
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.

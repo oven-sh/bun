@@ -197,13 +197,7 @@ function spawn(file, args, options) {
   const signal: AbortSignal | undefined = options.signal;
   if (signal) {
     if (signal.aborted) {
-      if (USES_THREADS) {
-        const killAtExit = $bindgen("subprocess.bind.ts", "killAtExitIfAbortIsDue");
-        killAtExit(child[kHandle], signal, true, killSignal);
-        process.nextTick(() => (killAtExit(child[kHandle], signal, false, killSignal), onAbortListener()));
-      } else {
-        process.nextTick(onAbortListener);
-      }
+      process.nextTick(onAbortListener);
     } else {
       signal.addEventListener("abort", onAbortListener, { once: true });
       const remove = () => signal.removeEventListener("abort", onAbortListener);

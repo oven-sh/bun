@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isCI, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { readdirSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 import { names } from "./abort-fixture.js";
 
@@ -73,6 +74,16 @@ function compiled(entry: string) {
 
 describe("bun compile", () => testCases(compiled(fixture)));
 
+function hasPidfds() {
+  // Not reaped before the event loop runs again.
+  Bun.spawn({ cmd: ["true"], stdio: ["ignore", "ignore", "ignore"] });
+  return readdirSync("/proc/self/fd").some(fd => {
+    try {
+      return readlinkSync(`/proc/self/fd/${fd}`).includes("pidfd");
+    } catch {}
+  });
+}
+
 // A child can't catch a signal on Windows.
 describe.skipIf(isWindows)("at an exit", () => {
   const fixture = join(import.meta.dir, "abort-at-exit-fixture.js");
@@ -86,10 +97,11 @@ describe.skipIf(isWindows)("at an exit", () => {
     ["TERM", "an exit listener kills it"],
     ["TERM", "an exit listener checks that it is alive"],
     ["TERM", "an exit listener sends it another signal"],
-    ["TERM", "the abort comes while it starts"],
     ["USR1", "it has a killSignal"],
     ["nothing", "its listener has been removed"],
     ["nothing", "a replaced kill() has spared it"],
+    ["nothing", "another Thread exits"],
+    ["nothing", "an exit listener starts it with an aborted signal"],
     ["nothing", "nothing is aborted"],
   ];
 
@@ -107,10 +119,20 @@ describe.skipIf(isWindows)("at an exit", () => {
     });
   }
 
-  describe("bun --useJSThreads", () =>
-    testChildren(() => [bunExe(), "--useJSThreads", fixture], [...cases, ["TERM", "that listener is in a Worker"]]));
+  const lacksPidfds = isLinux && !isCI && !hasPidfds();
 
-  describe("bun compile", () => testChildren(compiled(fixture), cases));
+  describe.skipIf(lacksPidfds)("bun --useJSThreads", () =>
+    testChildren(
+      () => [bunExe(), "--useJSThreads", fixture],
+      [
+        ...cases,
+        ["TERM", "that listener is in a Worker"],
+        ["TERM", "the abort is delivered after the exit has killed it"],
+      ],
+    ),
+  );
+
+  describe.skipIf(lacksPidfds)("bun compile", () => testChildren(compiled(fixture), cases));
 
   test.concurrent.skipIf(!isLinux)("a child gets nothing on Linux without pidfds", async () => {
     const result = await run([bunExe(), "--useJSThreads", fixture, "its thread exits before it hears of the abort"], {

@@ -206,9 +206,10 @@ pub(crate) fn kill_at_exit_if_abort_is_due<'a>(
     if bun_core::js_threads::enabled()
         && let Some(subprocess) = subprocess
         && let Some(signal) = AbortSignal::of_this_thread(cx.global(), signal.to_js())
+        && let Some(listener) = signal.id_of_listener(&cx.heap, listener)
     {
         let kill_signal = kill_signal.map_or(SignalCode::DEFAULT, SignalCode);
-        signal.add_child_of_script(&cx.heap, &subprocess.process, kill_signal, listener);
+        signal.add_child(&subprocess.process, kill_signal, Some(listener));
     }
 }
 

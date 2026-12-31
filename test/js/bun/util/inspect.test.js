@@ -1809,3 +1809,38 @@ it("prints an object that lost many keys in the order in which it got the others
   expect(texts[0]).toBe("{\n  first: 0,\n  [Symbol(s)]: 1,\n  after: 2,\n}");
   expect(texts[1]).toBe(texts[0]);
 });
+
+it.each([
+  ["2023-11-14T23:13:20.00100000+01:00"],
+  ["2023-11-14T23:13:20.001000001+01:00"],
+  ["mardi 14 novembre 2023 à 23:13:20 h"],
+  ["2023年11月15日 07時13分20秒 日本標準時"],
+  ['Tuesday "the 14th" of November 2023', 'Tuesday \\"the 14th\\" of November 2023'],
+  ["", 'Date("")'],
+  [1700000000001, "Date(1700000000001)"],
+  [0, "Date(0)"],
+  [true, "Date(true)"],
+  [{ $date: 0 }, 'Date({"$date":0})'],
+  [{ $date: "2023-11-14T22:13:20.001Z", "\n": 1 }, 'Date({"$date":"2023-11-14T22:13:20.001Z","\\n":1})'],
+  [[2023, 11, 14], "Date([2023,11,14])"],
+  [undefined, "Date()"],
+])("does not cut a Date whose toJSON() answers %p", (answer, text = answer) => {
+  const date = Object.assign(new Date(0), { toJSON: () => answer });
+  expect(Bun.inspect(date)).toBe(text);
+  expect(Bun.inspect({ date })).toBe(`{\n  date: ${text},\n}`);
+});
+
+it("shows where it cuts a large object that toJSON() of a Date answers", () => {
+  const print = answer => Bun.inspect(Object.assign(new Date(0), { toJSON: () => answer }));
+  const x = length => Buffer.alloc(length, "x").toString();
+  expect(print([x(252)])).toBe(`Date(["${x(252)}"])`);
+  expect(print([x(253)])).toBe(`Date(["${x(253)}"...)`);
+  expect(print([x(253) + "日"])).toBe(`Date(["${x(253)}...)`);
+  expect(print(x(1000))).toBe(x(1000));
+});
+
+it("breaks the lines of an array of Dates whose toJSON() answers no string", () => {
+  const dates = Array.from({ length: 40 }, (_, i) => Object.assign(new Date(0), { toJSON: () => i }));
+  const lines = Bun.inspect(dates).split("\n");
+  expect(Math.max(...lines.map(line => line.length))).toBeWithin(70, 100);
+});

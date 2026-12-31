@@ -24,7 +24,7 @@ ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received 
 ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received Map {}
 ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received Set {}
 ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received [ 1, 2 ]
-ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received {}
+ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received Date({})
 ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received Uint16Array(2) [ 0, 0 ]
 ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received Promise { <resolved> }
 ERR_INVALID_ARG_TYPE The "callback" argument must be of type function. Received [Object: null prototype] {}

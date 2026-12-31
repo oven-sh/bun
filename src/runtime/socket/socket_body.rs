@@ -1988,7 +1988,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         let mut callback = handlers.on_handshake();
         let mut handler = Handler::Handshake;
 
-        if handlers.vm.script_execution_status() != jsc::ScriptExecutionStatus::Running {
+        if handlers.vm.script_execution_status() != jsc::ScriptExecutionStatus::Running
+            || (jsc::js_threads::enabled() && handlers.vm.skips_close_handlers.get())
+        {
             // `on_close` is single-JS-entry, so the native close it routes
             // through here just takes the trap and returns.
             if reject_unauthorized {
@@ -2276,6 +2278,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         if jsc::js_threads::enabled() {
+            if handlers.vm.skips_close_handlers.get() {
+                return Ok(());
+            }
             self.update_flags(|f| f.set(Flags::HELD_LOOP_AT_CLOSE, self.poll_ref.is_active()));
         }
         self.poll_ref.unref(bun_io::js_vm_ctx());

@@ -784,7 +784,7 @@ fn fetch_impl(
                     ))
                 })
             },
-            |req| Ok(Some(req.abort_signal().map(|signal| signal.ref_()))),
+            |req| Ok(Some(req.signal_for_this_thread())),
         )?
         .flatten();
 

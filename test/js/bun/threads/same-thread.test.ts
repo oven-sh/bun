@@ -427,6 +427,52 @@ describe.skipIf(!isLinux)("Threads that await for good", () => {
   });
 });
 
+describe.concurrent("an exit with 0 under bun test", () => {
+  const fails = `test("fails", () => { throw new Error(); });`;
+  const failsBetweenTests = `describe("fails", () => { throw new Error(); });`;
+  const exits = (code: string) => `test("exits", async () => { ${code} });`;
+  const onThread = (exit: string) => exits(`new Thread(() => ${exit}).join();`);
+  const inAfterEach = `afterEach(() => new Thread(() => process.exit(0)).join());`;
+  // The WebSocket is closed just before the Threads of the file are ended.
+  const asFileEnds = exits(`
+    const state = { go: 0 };
+    const thread = new Thread(() => (Atomics.wait(state, "go", 0), process.exit(0)));
+    const close = () => (Atomics.store(state, "go", 1), Atomics.notify(state, "go"), thread.join());
+    await new Promise(open => {
+      const websocket = { open, message() {}, close };
+      const { port } = Bun.serve({ port: 0, fetch: (request, server) => void server.upgrade(request), websocket });
+      new WebSocket("ws://localhost:" + port);
+    });`);
+  const inWorker =
+    `import { Worker } from "node:worker_threads";` +
+    exits(`
+    const worker = new Worker("new Thread(() => process.exit(0))", { eval: true });
+    process.exit(40 + (await new Promise(resolve => worker.on("exit", resolve))));`);
+
+  test.each([
+    ["keeps a failure, on a Thread whose file has just ended", [fails + asFileEnds], 1],
+    ["keeps the failure of an earlier file, on a Thread", [fails, onThread("process.exit(0)")], 1],
+    ["keeps an error between tests, on a Thread", [failsBetweenTests + onThread("process.exit()")], 1],
+    ["keeps a failure to load, on a Thread", ["throw new Error();", onThread("process.exit(0)")], 1],
+    ["keeps a failure, on a Thread of its afterEach()", [fails + inAfterEach], 1],
+    ["stays 0 if the test is expected to fail", [fails.replace("test", "test.failing") + inAfterEach], 0],
+    [
+      "is not implied by process.exitCode",
+      [fails + onThread("process.exit((process.exitCode = 0) + 40 + process.exitCode)")],
+      40,
+    ],
+    ["stays 0 if nothing has failed", [asFileEnds], 0],
+    ["stays 0 on the main thread", [fails + exits("new Thread(() => {}).join(); process.exit(0);")], 0],
+    ["stays 0 on the Thread of a Worker", [fails + inWorker], 40],
+  ])("%s", async (_, sources, exitCode) => {
+    const files = [...sources, `console.log("next file");`].map((source, i) => [`${i}.test.js`, source]);
+    using dir = tempDir("threads-same-thread", Object.fromEntries(files));
+    const paths = files.map(([name]) => join(String(dir), name));
+    const result = await run([bunExe(), "test", "--useJSThreads", "--isolate", ...paths]);
+    expect(result).toMatchObject({ stdout: expect.not.stringContaining("next file"), exitCode });
+  });
+});
+
 test.concurrent("a timeout that an ended Thread has dropped does not put off the exit with 13", async () => {
   const source = `new Thread(() => void AbortSignal.timeout(1e6)).join(); await new Promise(() => {});`;
   expect(await runProgram({ "main.mjs": source })).toMatchObject({ exitCode: 13 });

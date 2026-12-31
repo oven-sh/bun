@@ -514,6 +514,11 @@ impl VirtualMachine {
         })
     }
 
+    /// From now on a Thread's exit does not end with 0. One that a test has left running can exit at any time.
+    pub fn did_fail_test_run() {
+        HAS_TEST_RUN_FAILED.store(true, Ordering::SeqCst);
+    }
+
     /// While this is set, an exit does not end with 0.
     pub fn set_failure_of_test_run(&self, has_failed: bool) {
         if let Some(group) = self.js_thread_group() {
@@ -642,6 +647,10 @@ impl VirtualMachine {
         if let Some(worker) = self.worker_ref() {
             return exit_worker(self, worker);
         }
+        if HAS_TEST_RUN_FAILED.load(Ordering::SeqCst) {
+            group.failure_of_thread.fetch_max(1, Ordering::SeqCst);
+            self.keep_failure();
+        }
         group.is_exit_requested.store(true, Ordering::Release);
         group.root_handle.request_termination();
         Bun__JSThreads__terminate(self.jsc_vm());
@@ -664,6 +673,9 @@ const NO_THREAD: u64 = u64::MAX;
 
 /// Keeps a program without threads out of `JSC::DeferredErrors`, whose locks order the errors themselves.
 static HAS_ANY_ERROR_BEEN_PUT_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Not in the `Group`, since a test can fail before the first Thread starts.
+static HAS_TEST_RUN_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// For `bun test`. It has ended after the warning of an error.
 /// It publishes nothing else, and is set before the Worker's parent hears of its exit.
@@ -1087,7 +1099,10 @@ pub fn assert_is_at_rest(vm: &VirtualMachine) {
     let state = StateSetAside::take(vm);
     // `deferred_task_called_js` and `had_errors` are also set outside of any scope.
     assert!(
-        matches!(state.flags, [false, _, false, false, false, false, _]),
+        matches!(
+            state.flags,
+            [false, _, false, false, false, false, false, _]
+        ),
         "{:?}",
         state.flags
     );
@@ -1102,7 +1117,7 @@ pub fn assert_is_at_rest(vm: &VirtualMachine) {
 
 /// What the running Thread has in the `VirtualMachine` that it shares with others.
 struct StateSetAside {
-    flags: [bool; 7],
+    flags: [bool; 8],
     entered_context: Option<ContextId>,
     entered_event_loop_count: isize,
     shell_depth: Option<usize>,
@@ -1113,7 +1128,7 @@ struct StateSetAside {
 }
 
 impl StateSetAside {
-    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 7] {
+    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 8] {
         [
             &vm.is_inside_deferred_task_queue,
             &vm.deferred_task_called_js,
@@ -1121,6 +1136,7 @@ impl StateSetAside {
             &vm.is_handling_uncaught_exception,
             &vm.is_in_on_resolve,
             &vm.is_ending_js_thread,
+            &vm.skips_close_handlers,
             &vm.had_errors,
         ]
     }
@@ -1233,8 +1249,11 @@ fn close_what_is_left(vm: &VirtualMachine) {
         VirtualMachine::auto_tick_active,
     ];
     // Limited, because a listener can open and unref another one each time.
-    let mut rounds_for_unrefd = 0..16;
+    const ROUNDS_WITH_HANDLERS: u8 = 16;
+    let mut rounds_for_unrefd = 0..2 * ROUNDS_WITH_HANDLERS;
     for step in steps.iter().cycle() {
+        let _silent = (rounds_for_unrefd.start > ROUNDS_WITH_HANDLERS)
+            .then(|| vm.skips_close_handlers.raise_for_scope());
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
             || !(vm.is_event_loop_alive_despite_errors()

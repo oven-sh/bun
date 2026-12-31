@@ -300,6 +300,18 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
 }
 
 impl AbortSignal {
+    /// Unless it is followed, another Thread can take it over once its own has ended.
+    pub fn is_stand_in(&self) -> bool {
+        (self.links.get()).is_some_and(|links| links.follower.get().is_some())
+    }
+
+    /// The JS object of the signal that this stands in for, or else its own.
+    pub fn original_to_js(&self, global: &JSGlobalObject) -> JSValue {
+        let heap = JsHeap::from_global(global);
+        let object = self.object_in(heap);
+        EventTarget::original_of(object.base(), heap).unwrap_or_else(|| object.to_js())
+    }
+
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.
     pub(super) fn is_followed(&self) -> bool {
         self.has_listener()

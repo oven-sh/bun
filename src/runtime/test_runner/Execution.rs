@@ -716,6 +716,11 @@ impl Execution {
             debug_assert!(false, "can't call advanceSequence on a completed sequence");
         }
 
+        // It is only counted after its hooks, which can tell a Thread to exit.
+        if bun_jsc::js_threads::enabled() && sequence.has_failed_for_good(buntest) {
+            VirtualMachine::did_fail_test_run();
+        }
+
         if sequence.active_entry.get().is_none() {
             sequence.active_entry.set(sequence.take_deferred(buntest));
         }

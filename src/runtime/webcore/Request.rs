@@ -395,7 +395,7 @@ impl Request {
         if js_threads::enabled()
             && let Some(signal) = self.signal.get()
         {
-            js::signal_set_cached(wrapper, global, signal.to_js(global));
+            js::signal_set_cached(wrapper, global, signal.original_to_js(global));
         }
     }
 
@@ -407,11 +407,16 @@ impl Request {
         (self.js_ref.try_get()).filter(|it| it.belongs_to_another_thread())
     }
 
-    fn signal_for_this_thread(&self) -> Option<AbortSignalRef> {
-        match self.wrapper_of_another_thread() {
-            Some(wrapper) => AbortSignal::ref_from_js(js::signal_get_cached(wrapper)?),
-            None => self.signal.get().cloned(),
+    /// The `AbortSignal` this request was constructed with or lazily created
+    /// for its `signal` getter, if any.
+    pub(crate) fn signal_for_this_thread(&self) -> Option<AbortSignalRef> {
+        if js_threads::enabled()
+            && let Some(wrapper) = self.js_ref.try_get()
+            && (wrapper.belongs_to_another_thread() || self.signal.get()?.is_stand_in())
+        {
+            return AbortSignal::ref_from_js(js::signal_get_cached(wrapper)?);
         }
+        self.signal.get().cloned()
     }
 
     fn with_parts(&self, headers: Option<HeadersRef>, body: BodyValue) -> Self {
@@ -614,12 +619,6 @@ impl Request {
 
     pub(crate) fn get_integrity(&self, cx: &mut JsScope<'_>) -> JSValue {
         JSValue::js_empty_string(cx.global())
-    }
-
-    /// The `AbortSignal` this request was constructed with or lazily created
-    /// for its `signal` getter, if any.
-    pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
-        self.signal.get()
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -1285,7 +1284,7 @@ impl Request {
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
-            self.signal.get().cloned(),
+            self.signal_for_this_thread(),
             body,
             self.flags,
         ))

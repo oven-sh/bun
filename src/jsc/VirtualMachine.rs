@@ -394,6 +394,8 @@ pub struct VirtualMachine {
     pub(crate) is_js_thread: bool,
     /// Nothing kept the `Thread` alive, and what it left open is being closed.
     pub is_ending_js_thread: Cell<bool>,
+    /// Handlers have kept opening sockets meanwhile, so closing one no longer calls `close` or `handshake`.
+    pub skips_close_handlers: Cell<bool>,
     pub(crate) is_printing_fatal_error: Cell<bool>,
     /// For `Group::failure_of_root`, since the first Thread can start later.
     pub(crate) code_of_fatal_error: Cell<u8>,
@@ -3123,6 +3125,7 @@ impl VirtualMachine {
             worker: OnceCell::new(),
             is_js_thread: root.is_some(),
             is_ending_js_thread: Cell::new(false),
+            skips_close_handlers: Cell::new(false),
             is_printing_fatal_error: Cell::new(false),
             code_of_fatal_error: Cell::new(0),
             is_idle_js_thread: Default::default(),

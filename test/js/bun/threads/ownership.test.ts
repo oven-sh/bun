@@ -106,6 +106,72 @@ test.concurrent("fetch() sees another thread's abort no earlier and no later tha
   expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });
 
+const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+
+test.concurrent.each([
+  "fetch(request).catch(hear)",
+  "fetch(request.clone()).catch(hear)",
+  "fetch(new Request(request)).catch(hear)",
+  "request.signal.onabort = () => hear(request.signal.reason)",
+])("an abort reaches %s of an ended Thread, and a later Thread that follows the signal", async use => {
+  const code = `
+    using server = Bun.serve({ port: 0, fetch: () => new Promise(() => {}) });
+    const [{ href }, controller, later, state] = [server.url, new AbortController(), new AbortController(), { go: 0 }];
+    const { signal } = controller;
+    async function until(key) {
+      while (!state[key] && performance.now() < 60_000) await Bun.sleep(1);
+      return state[key];
+    }
+    await new Thread(() => {
+      const [request, hear] = [new Request(href, { signal }), reason => (state.first = reason)];
+      later.signal.onabort = () => { ${use}; state.isUsed = true; };
+    }).asyncJoin();
+    new Thread(() => {
+      signal.addEventListener("abort", () => (state.second = signal.reason));
+      state.follows = true;
+      Atomics.wait(state, "go", 0);
+    });
+    await until("follows");
+    later.abort();
+    await until("isUsed");
+    controller.abort("reason");
+    const first = await until("first");
+    Atomics.store(state, "go", 1);
+    Atomics.notify(state, "go");
+    console.log(first, await until("second"));`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "reason reason\n", stderr: "", exitCode: 0 });
+});
+
+// Windows has no createSocketPair().
+test.concurrent.skipIf(isWindows).each([
+  [16, "close", "16 refused"],
+  [17, "close", "17 refused"],
+  [Infinity, "close", "17 undefined"],
+  [Infinity, "handshake", "17 undefined"],
+])("a chain of %p %s handlers leaves nothing open for the next Thread", async (length, handler, expected) => {
+  using dir = tempDir("chain", {});
+  const code = `
+    import { createSocketPair } from "bun:internal-for-testing";
+    const state = { closes: 0 }, unix = "socket";
+    process.chdir(${JSON.stringify(String(dir))});
+    function close() {
+      if (++state.closes < ${length}) return connect();
+      Bun.serve({ unix, routes: { "/": () => new Response() } }).unref();
+      state.hasServed = true;
+    }
+    function connect() {
+      const socket = { open: socket => void socket.unref(), data() {}, ${handler}: close };
+      Bun.connect({ fd: createSocketPair()[0], tls: ${handler === "handshake"}, socket });
+    }
+    await new Thread(connect).asyncJoin();
+    const next = () => (state.hasServed ? fetch("http://a/", { unix }).catch(() => "refused") : Bun.sleep(1));
+    const result = await new Thread(next).asyncJoin();
+    console.log(state.closes, result);`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent("a Thread ends though the ShadowRealm of its download is collected", async () => {
   const code = `
     const start = controller => controller.enqueue("a");

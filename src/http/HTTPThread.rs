@@ -201,6 +201,7 @@ struct ShutdownMessage {
 /// certificate; un-park the connection so the request is written.
 struct CertCheckResumeMessage {
     async_http_id: u64,
+    check_id: u32,
 }
 
 pub(crate) const SHARED_BUFFER_LEN: usize = 512 * 1024;
@@ -517,7 +518,7 @@ impl HttpThread {
             let queued_cert_check_resumes = core::mem::take(&mut *INBOX.cert_check_resumes.lock());
             for resume in &queued_cert_check_resumes {
                 if let Some(carrier) = self.carrier_of(resume.async_http_id) {
-                    carrier.cert_check_passed();
+                    carrier.cert_check_passed(resume.check_id);
                 }
             }
             let len = queued_cert_check_resumes.len();
@@ -691,12 +692,15 @@ impl HttpThread {
         Self::wakeup();
     }
 
-    pub fn schedule_cert_check_resume(async_http_id: u64) {
+    pub fn schedule_cert_check_resume(async_http_id: u64, check_id: u32) {
         bun_core::scoped_log!(HTTPThread, "scheduleCertCheckResume {}", async_http_id);
         INBOX
             .cert_check_resumes
             .lock()
-            .push(CertCheckResumeMessage { async_http_id });
+            .push(CertCheckResumeMessage {
+                async_http_id,
+                check_id,
+            });
         Self::wakeup();
     }
 

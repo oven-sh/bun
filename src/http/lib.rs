@@ -763,6 +763,8 @@ pub struct HTTPClient<'a> {
     pub async_http_id: u64,
     /// Counted in `ACTIVE_REQUESTS_COUNT`.
     pub(crate) holds_slot: bool,
+    /// Of the latest certificate. Only its approval unparks the connection.
+    pub(crate) cert_check_id: u32,
     pub(crate) method: MethodRef,
     pub(crate) header_entries: headers::EntryList,
     pub(crate) header_buf: Cow<'a, [u8]>,
@@ -1544,13 +1546,13 @@ impl Carrier {
     }
 
     /// The JS `checkServerIdentity` callback approved the certificate.
-    pub(crate) fn cert_check_passed(self) {
+    pub(crate) fn cert_check_passed(self, check_id: u32) {
         match self {
             Self::Tcp(socket) => {
-                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s))
+                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s, check_id))
             }
             Self::Tls(socket) => {
-                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s))
+                HTTPContext::enter_carried(&socket, |c, s| c.resume_after_cert_check(s, check_id))
             }
             _ => {}
         }
@@ -1644,9 +1646,12 @@ impl<'a> HTTPClient<'a> {
                     if !is_proxy_certificate && self.signals.get(signals::Field::CertErrors) {
                         // clone the relevant data
                         let cert = Box::<[u8]>::from(&*x509.to_der().expect("i2d_X509"));
+                        let hostname = Box::<[u8]>::from(hostname);
+                        self.cert_check_id = self.cert_check_id.wrapping_add(1);
                         self.state.certificate_info = Some(CertificateInfo {
                             cert,
-                            hostname: Box::<[u8]>::from(hostname),
+                            hostname,
+                            check_id: self.cert_check_id,
                         });
 
                         // Park the connection until the JS-side
@@ -3422,8 +3427,10 @@ impl<'a> HTTPClient<'a> {
     pub(crate) fn resume_after_cert_check<const IS_SSL: bool>(
         &mut self,
         socket: HttpSocket<IS_SSL>,
+        check_id: u32,
     ) -> ControlFlow<NextStep> {
         if self.state.flags.waiting_for != Some(WaitingFor::CertCheck)
+            || check_id != self.cert_check_id
             || socket.is_closed()
             || socket.is_shutdown()
         {

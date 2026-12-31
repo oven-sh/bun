@@ -1023,13 +1023,12 @@ impl FetchTasklet {
                 tracker.did_dispatch(&global_this);
                 return r;
             }
-            drop(certificate_info);
             // checkServerIdentity passed: un-park the HTTP-thread connection
             // so the request is finally written to the now-verified peer. If
             // the connection already closed/failed the resume is a no-op
             // (the HTTP thread looks the request up by id).
             if let Some(id) = self.async_http_id.get() {
-                http::HTTPThread::schedule_cert_check_resume(id);
+                http::HTTPThread::schedule_cert_check_resume(id, certificate_info.check_id);
             }
             // Fall through. The common case (certificate-only update) returns
             // at the metadata-less early return below; the #27275 coalesced

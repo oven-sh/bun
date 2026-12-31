@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use bun_sema::bind::{Binding, Bound, CodeUnit, Decl, FnOwner};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::file_analysis::has_live_await;
@@ -401,8 +403,28 @@ fn add_positions(file: &mut FileLowering<'_, '_, '_, '_>, function: FnId, header
     header.results.push(declared.result);
 }
 
+/// A known helper is called where nothing names it, so it may be declared later, or by another part alone.
+pub(super) fn header_for_call<'f>(
+    file: &'f mut FileLowering<'_, '_, '_, '_>,
+    id: FunctionId,
+) -> Cow<'f, Function> {
+    if let key @ FunctionKey::Source(source) = file.function_key(id)
+        && !file.has_function_header(id)
+    {
+        let mut header = Function {
+            flags: file.scopes.entry_flags(key) | compute_source_flags(file.hir, source.function),
+            this_type: DeclaredType::untyped(),
+            ..Function::default()
+        };
+        add_positions(file, source.function, &mut header);
+        return Cow::Owned(header);
+    }
+    complete_header(file, id);
+    Cow::Borrowed(file.function_header(id))
+}
+
 /// The header of a function that another part lowers has no positions until a call asks for them.
-pub(crate) fn complete_header(file: &mut FileLowering<'_, '_, '_, '_>, id: FunctionId) {
+fn complete_header(file: &mut FileLowering<'_, '_, '_, '_>, id: FunctionId) {
     let FunctionKey::Source(source) = file.function_key(id) else {
         return;
     };

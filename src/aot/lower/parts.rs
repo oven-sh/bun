@@ -656,12 +656,12 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
                 function,
             };
             let key = FunctionKey::Source(source);
+            // The function around it requests an inner one, if that function is lowered at all.
             let is_inner = unit_around(self.bound, self.bound.fns[function.idx()].scope)
                 != Some(CodeUnit::File);
-            let symbol = self.bound.symbol_of_declaration(Decl::Fn(function));
             let is_live = self.hir[function].kind == FnKind::Decl
                 && !requested.contains(&key)
-                && !(is_inner && self.scopes.is_never_named(symbol))
+                && !is_inner
                 && !self.decisions().is_dead_function(function)
                 && !self.inputs.library_functions.is_left_out(source);
             if is_live {

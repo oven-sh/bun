@@ -1,4 +1,4 @@
-use bun_sema::bind::SymbolId;
+use bun_sema::bind::{Parent, SymbolId};
 use bun_sema::fold::{FoldedValue, TreeNode, push_children};
 use bun_sema::hir::{BinOp, Branches, ExprId, ExprKind, PatKind, StmtId, StmtKind};
 
@@ -50,11 +50,26 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    /// Scope analysis has not seen a dead arm, so no copy of the loop may take it.
+    fn has_dead_arm(&self, test: ExprId) -> bool {
+        let (hir, decisions) = (self.file.hir, self.file.decisions());
+        match self.file.bound.parent_of_expr(test) {
+            Parent::Stmt(parent) if let StmtKind::If { yes, no, .. } = hir[parent].kind => {
+                decisions.is_dead_stmt(yes) || (no.is_some() && decisions.is_dead_stmt(no))
+            }
+            Parent::Expr(parent) if let ExprKind::Cond { branches, .. } = hir[parent].kind => {
+                let Branches { yes, no } = hir.branches(branches);
+                decisions.is_dead_expr(yes) || decisions.is_dead_expr(no)
+            }
+            _ => false,
+        }
+    }
+
     fn read_comparison(&mut self, expression: ExprId) -> Option<Comparison> {
         let ExprKind::Binary { op, left, right } = self.file.hir[expression].kind else {
             return None;
         };
-        if !matches!(op, BinOp::EqEqEq | BinOp::NotEqEq) {
+        if !matches!(op, BinOp::EqEqEq | BinOp::NotEqEq) || self.has_dead_arm(expression) {
             return None;
         }
         for (tested, constant) in [(left, right), (right, left)] {

@@ -1,0 +1,17 @@
+# Link's word that a receiver stays as made is held against the test of the class that Link saw, and of no other class that the same cell passes for
+# f1 = asBuffer, f2 = asUint8Array
+# -- source: a-buffer-stays-as-made-for-its-own-class-alone.ts
+# declare function sink(...values: unknown[]): void;
+# function asBuffer(n: number): number { const bytes: Buffer = Buffer.from([5, 6, n]); let s = 0; for (let i = 0; i < n; i++) { bytes[i] ^= 1; s += bytes.at(i)!; } return s; }
+# function asUint8Array(n: number): number { const bytes: Uint8Array = Buffer.from([5, 6, n]); let s = 0; for (let i = 0; i < n; i++) { bytes[i] ^= 1; s += bytes.at(i)!; } return s; }
+# sink(asBuffer(2), asBuffer(3), asUint8Array(2), asUint8Array(3));
+# -- end of source
+# RUN(OWN): walk f1 mechanisms=all
+# OWN: = IsPristine {{*}}builtinClass=Buffer aspects=[Names, CellAlone]
+# OWN-NEXT: = CheckProof {{*}}checkedType=true
+# RUN(OTHER): walk f2 mechanisms=all
+# OTHER: = TypeTest {{*}}testedType=Uint8Array
+# OTHER-NOT: = CheckProof {{*}}checkedType=true
+# RUN(LINK): link
+# LINK: receiver-as-made f1 {{*}} buffer
+# LINK: receiver-as-made f2 {{*}} buffer

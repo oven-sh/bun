@@ -1,5 +1,5 @@
 use bun_sema::bind::decorator_metadata::{
-    is_field_moved_by_legacy_decorators, is_legacy_decorated_member,
+    has_class_decorators, is_field_moved_by_legacy_decorators, is_legacy_decorated_member,
 };
 use bun_sema::hir::{
     self, ClassId, ClassSide, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
@@ -73,13 +73,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
         }
 
+        if !has_class_decorators(hir, class) {
+            return None;
+        }
         let mut list = DecoratorList::new();
         self.lower_decorator_list(hir[class].modifiers, &mut list);
         if let Some(constructor) = plan.constructor {
             self.lower_parameter_decorators(constructor, &mut list);
-        }
-        if list.is_empty() {
-            return None;
         }
         self.set_position(hir[class].name_pos);
         if let Some(constructor) = plan.constructor

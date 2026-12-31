@@ -1,0 +1,8 @@
+// The optional members fill the extension, so the names that the type does not list get no slot. A literal that is made from the image's constant data keeps them, in their order.
+// Under: --aot-testing=ForceStraightCompilation: straight code makes every literal of constants from that data
+interface Wide { id: number; m0?: number; m1?: number; m2?: number; m3?: number; m4?: number; m5?: number; m6?: number; m7?: number; m8?: number; m9?: number; m10?: number; m11?: number; m12?: number; m13?: number; m14?: number; m15?: number; m16?: number; m17?: number; m18?: number; m19?: number; m20?: number; m21?: number; m22?: number; m23?: number; m24?: number; m25?: number; m26?: number; m27?: number; m28?: number; m29?: number; m30?: number; m31?: number; m32?: number; m33?: number; m34?: number; m35?: number; m36?: number; m37?: number; m38?: number; m39?: number; m40?: number; m41?: number; m42?: number; m43?: number; m44?: number; m45?: number; m46?: number; m47?: number; m48?: number; m49?: number; m50?: number; m51?: number; m52?: number; m53?: number; m54?: number; m55?: number; m56?: number; m57?: number; m58?: number; m59?: number; m60?: number; m61?: number; m62?: number; m63?: number; }
+function besideIndex() { return { id: 1, extra: 2, 404: 3 } as Wide; }
+function inFrontOfField() { return { extra: "only here", id: 2, 404: 3 } as Wide; }
+function small() { return { id: 3, extra: null } as Wide; }
+const list: () => Wide[] = () => [{ id: 4, extra: 1.5 }, { id: 5, other: { deep: "down" }, extra: true }, { id: 6 }, { other: 0, id: 7 }, { id: 8, extra: undefined }, { id: 9 }];
+for (const one of [besideIndex(), inFrontOfField(), small(), ...list()]) console.log(JSON.stringify(one), "extra" in one, (one as any).extra);

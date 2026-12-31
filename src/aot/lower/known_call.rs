@@ -3,6 +3,7 @@ use bun_sema::bind::{
     Binding, BindingInitializer, Decl, FnOwner, InitialState, Parent, ScopeId, StoreKind, SymbolId,
 };
 use bun_sema::check::aot::{FunctionRef, ObjectMemberKind};
+use bun_sema::fold::FoldedValue;
 use bun_sema::hir::{
     self, BinOp, Call, Chain, ExprId, ExprKind, FnBody, FnId, FnKind, MemberId, MemberKey,
     NodeData, PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
@@ -1347,8 +1348,20 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             PrivateFieldAccess::ApplyDescriptor { function, value } => {
                 let home = callee.file;
                 let function = reference_function(self.file, home, function);
+                let descriptor = self.emit_state_get(access);
+                let captures = self.file.scopes.captures(self.file.function_key(function));
+                // This caller may not reach them, or may run before they are initialized.
+                if !captures.is_empty() {
+                    // The helper finds the entry in the collection.
+                    self.emit_entry_of_collection(access, Some(descriptor));
+                    self.jump(lowered.slow_path);
+                    self.continue_in(lowered.slow_path);
+                    let (callee, declaration) = (lowered.callee, lowered.declaration);
+                    let values = lowered.arguments;
+                    return Some(self.emit_slow_call(call, callee, declaration, values, Tail::No));
+                }
                 let mut parameters: SmallVec<[ValueId; 3]> =
-                    SmallVec::from_slice(&[access.object, self.emit_state_get(access)]);
+                    SmallVec::from_slice(&[access.object, descriptor]);
                 let value = value.map(|value| lowered.arguments[value]);
                 parameters.extend(value);
                 let answer = self.emit_direct_call(
@@ -1868,7 +1881,7 @@ fn is_lowered(file: &FileLowering<'_, '_, '_, '_>, home: FileId) -> bool {
     file.inputs.files[home.idx()].is_some()
 }
 
-/// It is never made: it stands in a file, a function or a declaration that the executable leaves out.
+/// It is never made: it stands in a file, a function, a declaration or a folded expression that the executable leaves out.
 pub(in crate::lower) fn is_left_out(
     file: &FileLowering<'_, '_, '_, '_>,
     home: FileId,
@@ -1881,6 +1894,7 @@ pub(in crate::lower) fn is_left_out(
     let declarations = functions.left_out_declarations();
     let bound = file.queries.files().bound(home);
     let hir = file.queries.files().hir(home);
+    let decisions = &file.queries.files().analysis(home).decisions;
     let is_in_left_out_class = |member: MemberId| {
         let class = bound.member_class(member);
         class.is_some_and(|class| declarations.is_class_left_out(home, class))
@@ -1893,6 +1907,7 @@ pub(in crate::lower) fn is_left_out(
                     function,
                 })
         }
+        Parent::Expr(outer) => matches!(decisions.constant(hir, outer), FoldedValue::Constant(_)),
         Parent::MemberInit(member) => is_in_left_out_class(member),
         Parent::ClassExtends(class) => {
             declarations.is_class_left_out(home, class)

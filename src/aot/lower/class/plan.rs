@@ -171,7 +171,7 @@ fn has_decorated_private_name(
     name.is_some_and(|name| is_decorated_private_name(hir, transform, bound.private_name(name)))
 }
 
-fn compute_class_transform(
+pub(in crate::lower) fn compute_class_transform(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     class: ClassId,

@@ -1,5 +1,7 @@
-use bun_sema::bind::{BindingKind, ScopeId, SymbolId};
+use bun_sema::bind::decorator_metadata::has_class_decorators;
+use bun_sema::bind::{BindingKind, Decl, ScopeId, SymbolId};
 use bun_sema::hir::FnId;
+use bun_sema::import_sites::reads_what_wrapper_hands_in;
 use bun_sema::util::{SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 
@@ -7,6 +9,7 @@ use super::sharing::is_immutable;
 use super::{BindingSharing, Context, Placements};
 use crate::ir::VariableKey;
 use crate::lower::captures::CapturePlan;
+use crate::lower::class::{ClassTransform, compute_class_transform};
 use crate::lower::scope::analysis::{SlotKey, sort_unique};
 use crate::lower::scope::{BindingForm, BindingRef, Placement, Storage};
 
@@ -62,7 +65,7 @@ pub(super) fn place_bindings(
         Placement {
             storage,
             has_local,
-            is_immutable,
+            is_immutable: is_immutable && !has_value_before_initialization(context, binding),
             is_shared: sharing.shared.binary_search(&binding).is_ok(),
         }
     };
@@ -86,6 +89,25 @@ pub(super) fn place_bindings(
         slots,
         fields,
         initial_functions,
+    }
+}
+
+/// The engine takes the first value of an immutable variable for its last.
+fn has_value_before_initialization(context: &Context<'_, '_>, binding: BindingRef) -> bool {
+    let (hir, bound) = (context.input.hir, context.input.bound);
+    let BindingRef::Symbol(symbol) = binding else {
+        return false;
+    };
+    match bound.initializing_declaration(symbol) {
+        Some(declaration @ Decl::Class(class)) => {
+            bound.declared_symbol(declaration) == symbol
+                && has_class_decorators(hir, class)
+                && compute_class_transform(hir, bound, class) == ClassTransform::Legacy
+        }
+        Some(_) => {
+            context.walk.wrapper.has_parameters() && reads_what_wrapper_hands_in(hir, bound, symbol)
+        }
+        None => false,
     }
 }
 

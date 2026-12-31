@@ -25,7 +25,8 @@ pub struct ModuleLoader {
     /// Taken while a module is printed, and put back so that the next one reuses its buffer.
     pub source_code_printer: core::cell::Cell<Option<Box<bun_js_printer::BufferPrinter>>>,
     pub eval_source: core::cell::OnceCell<Box<bun_ast::Source<'static>>>,
-    /// User's `-e` bytes under `--interactive` (see `Eval::interactive_script`).
+    /// User's `-e` bytes where `eval_source` is a script of Bun's own: `--interactive` (see
+    /// `Eval::interactive_script`) and cron jobs.
     pub interactive_eval_script: core::cell::Cell<Option<&'static [u8]>>,
     pub source_files: SourceFiles,
 }

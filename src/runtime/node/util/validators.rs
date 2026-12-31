@@ -303,77 +303,6 @@ pub(crate) fn validate_object(
     Ok(())
 }
 
-pub(crate) fn validate_array(
-    global_this: &JSGlobalObject,
-    value: JSValue,
-    name: impl fmt::Display + Copy,
-    min_length: Option<i32>,
-) -> JsResult<()> {
-    if !value.js_type().is_array() {
-        let actual_type = value.type_name(global_this);
-        return Err(throw_err_invalid_arg_type_with_message(
-            global_this,
-            format_args!(
-                "The \"{}\" property must be an instance of Array, got {}",
-                name, actual_type
-            ),
-        ));
-    }
-    if let Some(min_length) = min_length {
-        if (value.get_length(global_this)? as i64) < i64::from(min_length) {
-            return Err(throw_err_invalid_arg_value(
-                global_this,
-                format_args!("{} must be longer than {}", name, min_length),
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_string_array(
-    global_this: &JSGlobalObject,
-    value: JSValue,
-    name: impl fmt::Display + Copy,
-) -> JsResult<usize> {
-    validate_array(global_this, value, name, None)?;
-    let mut i: usize = 0;
-    let mut iter = value.array_iterator(global_this)?;
-    while let Some(item) = iter.next()? {
-        if !item.is_string() {
-            return Err(throw_err_invalid_arg_type(
-                global_this,
-                format_args!("{}[{}]", name, i),
-                "string",
-                value,
-            ));
-        }
-        i += 1;
-    }
-    Ok(i)
-}
-
-pub(crate) fn validate_boolean_array(
-    global_this: &JSGlobalObject,
-    value: JSValue,
-    name: impl fmt::Display + Copy,
-) -> JsResult<usize> {
-    validate_array(global_this, value, name, None)?;
-    let mut i: usize = 0;
-    let mut iter = value.array_iterator(global_this)?;
-    while let Some(item) = iter.next()? {
-        if !item.is_boolean() {
-            return Err(throw_err_invalid_arg_type(
-                global_this,
-                format_args!("{}[{}]", name, i),
-                "boolean",
-                value,
-            ));
-        }
-        i += 1;
-    }
-    Ok(i)
-}
-
 pub(crate) fn validate_function(
     global: &JSGlobalObject,
     name: &str,
@@ -383,30 +312,4 @@ pub(crate) fn validate_function(
         return Err(global.throw_invalid_argument_type_value(name, "function", value));
     }
     Ok(value)
-}
-
-/// Rust has no field reflection; enums opt in via this trait.
-/// Implementors should typically `#[derive(strum::EnumString, strum::VariantNames)]`
-/// and provide `VALUES_INFO` as the `|`-joined variant names.
-pub(crate) trait StringEnum: Sized {
-    /// `|`-joined list of variant names.
-    const VALUES_INFO: &'static str;
-    /// Match `s` against variant names exactly.
-    fn from_bun_string(s: &bun_core::String) -> Option<Self>;
-}
-
-pub(crate) fn validate_string_enum<T: StringEnum>(
-    global_this: &JSGlobalObject,
-    value: JSValue,
-    name: impl fmt::Display,
-) -> JsResult<T> {
-    let str = value.to_bun_string(global_this)?;
-    if let Some(v) = T::from_bun_string(&str) {
-        return Ok(v);
-    }
-
-    Err(throw_err_invalid_arg_type_with_message(
-        global_this,
-        format_args!("{} must be one of: {}", name, T::VALUES_INFO),
-    ))
 }

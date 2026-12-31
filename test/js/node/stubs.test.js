@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows } from "harness";
+import { totalmem } from "node:os";
 
 const weirdInternalSpecifiers = [
   "_http_agent",
@@ -112,6 +114,26 @@ describe("v8.getHeapStatistics", () => {
       expect(stats[key]).toBePositive();
     });
   }
+
+  // Nothing touches the buffers, so they take address space only. Windows has to commit it, and gets one.
+  test.skipIf(totalmem() < 4 * 1024 ** 3).each(isWindows ? [2] : [2, 4])(
+    "total_heap_size_executable of a heap over %d GiB",
+    async gib => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `globalThis.held = Array.from({ length: ${gib / 2} }, () => new ArrayBuffer(2 ** 31));
+           const stats = require("v8").getHeapStatistics();
+           console.log(stats.total_heap_size >= ${gib} * 2 ** 30, stats.total_heap_size_executable >= ${gib} * 2 ** 29);`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+    },
+  );
 });
 
 describe("v8.startupSnapshot", () => {

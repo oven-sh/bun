@@ -16,6 +16,15 @@ const _copy = Symbol("copy");
 
 const PublicPromise = Promise;
 
+/** A thread may build a query for the thread of the client to run. */
+const checkMayChange = USES_THREADS
+  ? function (query: Query<any, any>) {
+      const { refusesThisThread, refuseOtherThreads } = require("internal/threads");
+      if (refusesThisThread(query))
+        refuseOtherThreads(query[_adapter], "A query", "Await it there, and share its rows");
+    }
+  : (undefined as never);
+
 export interface BaseQueryHandle<Connection> {
   cancel?(): void;
   setMode(mode: SQLQueryResultMode): void;
@@ -74,6 +83,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   #setMode(mode: SQLQueryResultMode) {
+    if (USES_THREADS) checkMayChange(this);
     this[_flags] = (this[_flags] & ~(3 << resultModeShift)) | (mode << resultModeShift);
     this[_handle]?.setMode(mode);
     return this;
@@ -258,6 +268,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   }
 
   simple() {
+    if (USES_THREADS) checkMayChange(this);
     this[_flags] |= SQLQueryFlags.simple;
     return this;
   }
@@ -268,6 +279,12 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
 
   /// The server takes no parameters in a COPY, so nothing is lost with the simple protocol.
   #copyStream(writable: boolean) {
+    if (USES_THREADS)
+      require("internal/threads").refuseOtherThreads(
+        this[_adapter],
+        "An SQL client",
+        "Use Bun.sql, or a client of this thread",
+      );
     const adapter = this[_adapter];
     if (this[_flags] & SQLQueryFlags.notTagged) {
       throw adapter.notTaggedCallError();

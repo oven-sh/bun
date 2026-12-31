@@ -41,6 +41,8 @@ struct ThreadState {
     std::atomic<JSC::JSWeakMap*> ownersOfCells { nullptr };
     // Only its VM adds to it.
     std::atomic<JSC::JSWeakMap*> excusedErrors { nullptr };
+    // The ID of the last that this VM has added to owningThreads().
+    uint64_t lastOwningThread { 0 };
     unsigned numberOfEventLoops { 0 };
     // Pointers, so that a program without these modules links none of their code.
     void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };
@@ -64,6 +66,9 @@ ALWAYS_INLINE ThreadState* threadState(JSC::VM& vm)
         return WebCore::clientData(vm)->threadState;
     return nullptr;
 }
+
+// Its keys are the Threads whose IDs built-in modules have stored as `$owningThread`. Only once a Thread has been started.
+JSC::JSWeakMap* owningThreads(JSC::VM&);
 
 // Outside compiled programs, Thread.restrict() gives an array DerivedArrayType.
 ALWAYS_INLINE bool isJSArrayEvenIfRestricted(JSC::JSValue value)

@@ -418,6 +418,24 @@ const rows = {
     await iter.pipeTo(iterable(elsewhere, "a", "b"), (await handleOf("")).writer({ autoClose: true }));
     assert.equal(fs.readFileSync("file", "utf8"), "ab");
   },
+  async "FileHandle.writer: another thread's pipe leaves its source unread"() {
+    const writer = (await handleOf("")).writer({ autoClose: true });
+    const source = [b("a")].values();
+    await new Thread(async () => {
+      await assert.rejects(iter.pipeTo(source, writer), ConcurrentAccessError);
+      assert.throws(() => iter.pipeToSync(source, writer), ConcurrentAccessError);
+    }).asyncJoin();
+    assert.equal(await iter.pipeTo(source, writer), 1);
+  },
+  async "FileHandle.writer: a transform"(elsewhere) {
+    await iter.pipeTo("ab", chunks => elsewhere(chunks), (await handleOf("")).writer({ autoClose: true }));
+    assert.equal(fs.readFileSync("file", "utf8"), "ab");
+  },
+  async "FileHandle.writer: a promise from a sync iterable"(elsewhere) {
+    const writer = (await handleOf("")).writer({ autoClose: true });
+    await iter.pipeTo(new Set([b("a"), elsewhere("b")]), writer);
+    assert.equal(fs.readFileSync("file", "utf8"), "ab");
+  },
 
   async "Readable.fromWeb: pull()"(elsewhere) {
     assert.equal(await consumers.text(Readable.fromWeb(webStream(elsewhere, b("a"), b("b")))), "ab");

@@ -7,6 +7,8 @@ const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "js
 /** This Thread does not report it as uncaught or unhandled. It must be new. */
 const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
+/** `becomeOwner` for an object that may never be checked. That function and every check keep a Thread on its VM. */
+const becomeOwnerThatMayMove: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwnerThatMayMove", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
 const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsTakeOwnership", 1);
 /** `takeOwnership` of an object that `callOnThreadOf` may be given. */
@@ -25,7 +27,8 @@ const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFu
   "jsCallOnThreadOf",
   2,
 );
-const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
+/** If a Thread owns `object`, the error also tells how to keep that from ending. */
+const throwConcurrentAccessError: (message: string, object?: unknown, owningThread?: number) => never = $newCppFunction(
   "InternalThreads.cpp",
   "jsThrowConcurrentAccessError",
   1,
@@ -85,7 +88,7 @@ class ThreadState {
 }
 
 const mainThread = new ThreadState(undefined);
-const objectsOfEveryThread = new SafeWeakMap<object, true>();
+const objectsOfEveryThread = new SafeWeakMap<object, true | (() => void)>();
 
 function currentThread(): ThreadState {
   const context: any = $asyncContext;
@@ -340,7 +343,7 @@ function checkOwner(object: any, what: string): void {
 
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
   if (isKeptToAnotherThread(object, owner))
-    throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it`, object, owner);
 }
 
 function isKeptToAnotherThread(object: unknown, owner: number | undefined): boolean {
@@ -351,7 +354,7 @@ function isKeptToAnotherThread(object: unknown, owner: number | undefined): bool
 function refuseOtherThreads(object: any, what: string, instead: string): void {
   const owner = object?.$owningThread;
   if (owner !== currentThread().owner && isKeptToAnotherThread(object, owner))
-    throwConcurrentAccessError(`${what} can only be used by the thread that created it. ${instead}`);
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it. ${instead}`, object, owner);
 }
 
 /** Keeps a generator to this thread, or to that of `owned`. A refusal from inside would finish it, and its owner would see a clean end. */
@@ -389,7 +392,7 @@ function keepGeneratorsOf<T extends Generator | AsyncGenerator>(method: () => T,
 
 /** Throws what native code would throw for this native SecureContext when it is too late. */
 function checkSecureContext(context: unknown): void {
-  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
+  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread", context);
 }
 
 function refusalOfSecureContext(context: unknown): Error | undefined {
@@ -412,15 +415,15 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
   contexts?.$forEach(({ context }) => checkSecureContext(context));
 }
 
-function exemptFromOwnerCheck(object: object): void {
-  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
+function exemptFromOwnerCheck(object: object, checkIsReader?: () => void): void {
+  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, checkIsReader ?? true);
 }
 
-const methodsThatCheckOwner = new SafeWeakMap<object, true>();
+const methodsThatCheckOwner = new SafeWeakMap<object, boolean>();
 
 /** What a program puts in its place may work on any thread. */
-function markAsCheckingOwner(method: object): void {
-  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, true);
+function markAsCheckingOwner(method: object, exceptForStdio = false): void {
+  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, exceptForStdio);
 }
 
 function checksOwner(method: object): boolean {
@@ -431,7 +434,8 @@ function checksOwner(method: object): boolean {
 function checkDestination(stream: any): void {
   if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
   // The sink of a tty.WriteStream for one of these is shared.
-  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+  if (WeakMapPrototypeGet.$call(methodsThatCheckOwner, stream.write) && (stream.fd === 1 || stream.fd === 2)) return;
+  checkOwner(stream, "A stream");
 }
 
 /** Like `failsForSecureContext`. */
@@ -457,6 +461,9 @@ function checkPipeline(streams: unknown[]): void {
     if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkOwner(stream, "A stream");
     else checkDestination(stream);
   }
+  // Last, because it can make this thread the reader of process.stdin.
+  const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, streams[0] as object);
+  if (typeof checkIsReader === "function") checkIsReader();
 }
 
 const threadsInListen = new SafeWeakMap<object, object | undefined>();
@@ -535,6 +542,10 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
+function checkHandleToSend(handle: object): void {
+  refuseOtherThreads(handle, "A server or socket", "Start the child process on that thread, and call send() there");
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -567,6 +578,7 @@ export default {
   currentThread,
   noTickWaits,
   becomeOwner,
+  becomeOwnerThatMayMove,
   ofThread,
   perThread,
   lock,
@@ -598,6 +610,7 @@ export default {
   wasCutOff,
   excuseIfQuiet,
   excuseIfThreadIsEnding,
+  checkHandleToSend,
   checkNotSpawned,
   throwConcurrentAccessError,
   captureCallSites,

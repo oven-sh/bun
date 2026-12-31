@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7519ead27516c22a0779653629a7a54a61cb77899f94f0ad0602974cbaa63b73.
+// Written against that file with the SHA-256 49c475015dee1037c246410c845cc0c4a6fd973c4ecdc7b7d3fdfb3424072af9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -335,6 +335,7 @@ const closedMessagePorts = new WeakSet();
 const nativeMessagePortClose = MessagePort.prototype.close;
 Object.defineProperty(MessagePort.prototype, "close", {
   value: function close(this: MessagePort, cb?: () => void) {
+    if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A MessagePort", "Call close() there");
     closedMessagePorts.add(this);
     // node's mechanism is literally `this.once('close', cb)`, so cb interleaves
     // with other close listeners in registration order. The close event fires at
@@ -850,6 +851,15 @@ function moveMessagePortToContext(port, _context) {
 
 const workerThreadsChannel = builtinChannel("worker_threads");
 
+const checkWorker = USES_THREADS
+  ? (it: object) =>
+      require("internal/threads").refuseOtherThreads(
+        it,
+        "A Worker",
+        "To reach it from other threads, use a BroadcastChannel",
+      )
+  : (undefined as never);
+
 class Worker extends EventEmitter {
   #worker: WebWorker;
   #performance;
@@ -875,6 +885,7 @@ class Worker extends EventEmitter {
 
   constructor(filename: string, options: NodeWorkerOptions = {}) {
     super();
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
 
     // The `= {}` default only covers undefined; normalize null too so the
     // option accesses below don't throw on `new Worker(file, null)`.
@@ -1118,6 +1129,7 @@ class Worker extends EventEmitter {
   }
 
   terminate(callback?: (error: null, exitCode: number) => unknown) {
+    if (USES_THREADS) checkWorker(this);
     const onExitPromise = this.#onExitPromise;
     if (typeof callback === "function") {
       process.emitWarning(
@@ -1155,6 +1167,7 @@ class Worker extends EventEmitter {
   }
 
   postMessage(...args: [any, any]) {
+    if (USES_THREADS) checkWorker(this);
     if (this.#exited) return;
     return this.#publicPort.postMessage.$apply(this.#publicPort, args);
   }
@@ -1169,6 +1182,7 @@ class Worker extends EventEmitter {
   }
 
   startCpuProfile(options?: { sampleInterval?: number; maxBufferSize?: number }) {
+    if (USES_THREADS) checkWorker(this);
     // node validates synchronously before starting; the underlying JSC sampler
     // ignores these knobs but the range checks must still match.
     if (options !== undefined && options !== null) {
@@ -1326,6 +1340,26 @@ class Worker extends EventEmitter {
   async [Symbol.asyncDispose]() {
     await this.terminate();
   }
+}
+
+// The first listener for "message" refs the port, and the last one unrefs it when it has been removed already.
+if (USES_THREADS) {
+  Worker.prototype.on = Worker.prototype.addListener = function addListener(this: Worker, name, listener) {
+    if (name === "message") checkWorker(this);
+    return EventEmitter.prototype.on.$call(this, name, listener) as Worker;
+  };
+  Worker.prototype.prependListener = function prependListener(this: Worker, name, listener) {
+    if (name === "message") checkWorker(this);
+    return EventEmitter.prototype.prependListener.$call(this, name, listener) as Worker;
+  };
+  Worker.prototype.off = Worker.prototype.removeListener = function removeListener(this: Worker, name, listener) {
+    if (name === "message") checkWorker(this);
+    return EventEmitter.prototype.removeListener.$call(this, name, listener) as Worker;
+  };
+  Worker.prototype.removeAllListeners = function removeAllListeners(this: Worker, name) {
+    if (name === "message" || arguments.length === 0) checkWorker(this);
+    return EventEmitter.prototype.removeAllListeners.$apply(this, arguments) as Worker;
+  };
 }
 
 let _HeapSnapshotStream: (new (json: string) => $Node.Readable) | undefined;

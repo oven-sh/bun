@@ -389,6 +389,7 @@ readStreamPrototype._destroy = function (this: FSStream, err, cb) {
 };
 
 readStreamPrototype.close = function (cb) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   if (typeof cb === "function") finished(this, cb);
   this.destroy();
 };
@@ -809,7 +810,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
     return result;
   }
 }
-if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast, true);
 
 // One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
 function handWritesToWritable(stream: FSStream, state: FSStream["_writableState"]) {
@@ -882,6 +883,7 @@ writeStreamPrototype._destroy = function (err, cb) {
 };
 
 writeStreamPrototype.close = function (this: FSStream, cb) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   if (cb) {
     if (this.closed) {
       process.nextTick(cb);

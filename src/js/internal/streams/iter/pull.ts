@@ -96,6 +96,8 @@ function parsePipeToArgs(args: unknown[], requiredMethod: string) {
     throw $ERR_INVALID_ARG_TYPE("writer", `object with a ${requiredMethod} method`, writer);
   }
 
+  if (USES_THREADS) require("internal/threads").checkDestination(writer);
+
   const transforms = args.slice(0, writerIndex);
   for (let i = 0; i < transforms.length; i++) {
     if (!isTransform(transforms[i])) {
@@ -815,6 +817,13 @@ function pipeToSync(source, ...args) {
   return totalBytes;
 }
 
+/** Once its Thread has ended, a pipe would go on wherever the source settles. */
+const batchesFor = USES_THREADS
+  ? function <T>(writer: any, source: AsyncIterable<T>) {
+      return writer.$owningThread === undefined ? source : require("internal/threads").iterateHere(source);
+    }
+  : (undefined as never);
+
 /**
  * Write an async source through transforms to a writer.
  * @param {AsyncIterable<Uint8Array[]>|Iterable<Uint8Array[]>} source
@@ -941,7 +950,9 @@ async function pipeTo(source, ...args) {
           continue;
         }
 
-        const batch = await Array.fromAsync(normalizeAsyncValue(value));
+        const batch = await Array.fromAsync(
+          USES_THREADS ? batchesFor(writer, normalizeAsyncValue(value)) : normalizeAsyncValue(value),
+        );
         if (batch.length > 0) {
           const p = writeBatch(batch);
           if (p) await p;
@@ -950,13 +961,13 @@ async function pipeTo(source, ...args) {
     } else if (transforms.length === 0) {
       // Fast path: no transforms - iterate normalized source directly
       if (signal) {
-        for await (const batch of normalized!) {
+        for await (const batch of USES_THREADS ? batchesFor(writer, normalized!) : normalized!) {
           signal.throwIfAborted();
           const p = writeBatch(batch);
           if (p) await p;
         }
       } else {
-        for await (const batch of normalized!) {
+        for await (const batch of USES_THREADS ? batchesFor(writer, normalized!) : normalized!) {
           const p = writeBatch(batch);
           if (p) await p;
         }
@@ -965,13 +976,13 @@ async function pipeTo(source, ...args) {
       const pipeline = createAsyncPipeline(normalized, transforms, signal);
 
       if (signal) {
-        for await (const batch of pipeline) {
+        for await (const batch of USES_THREADS ? batchesFor(writer, pipeline) : pipeline) {
           signal.throwIfAborted();
           const p = writeBatch(batch);
           if (p) await p;
         }
       } else {
-        for await (const batch of pipeline) {
+        for await (const batch of USES_THREADS ? batchesFor(writer, pipeline) : pipeline) {
           const p = writeBatch(batch);
           if (p) await p;
         }

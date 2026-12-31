@@ -17,6 +17,7 @@
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSThread.h>
+#include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
@@ -155,8 +156,11 @@ class ThreadHost final : public ThreadScheduler::Client {
         // It belongs to the context of the thread that makes it, which has to be the one that lasts.
         defaultGlobalObject(vm)->processObject();
         const void* group = Bun__JSThreads__willStartThread(WebCore::clientData(vm)->bunVM);
-        if (!m_group)
+        if (!m_group) {
             m_group = group;
+            // Without a realm, which it would keep alive.
+            vm.heap.protect(m_owningThreads = JSWeakMap::create(vm, JSWeakMap::createStructure(vm, nullptr, jsNull())));
+        }
     }
 
     void didFinishThreads() final
@@ -535,7 +539,15 @@ class ThreadHost final : public ThreadScheduler::Client {
     }
 
     const void* m_group { nullptr };
+    JSWeakMap* m_owningThreads { nullptr };
+
+    friend JSWeakMap* owningThreads(VM&);
 };
+
+JSWeakMap* owningThreads(VM& vm)
+{
+    return static_cast<ThreadHost&>(vm.group()->scheduler().client()).m_owningThreads;
+}
 
 void hostThreadsOf(VM& vm)
 {

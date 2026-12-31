@@ -247,10 +247,20 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     return standInIfAny(cell);
 }
 
+ASCIILiteral adviceAboutOwner(uint64_t id, bool isKnownToHaveEnded)
+{
+    if (!id)
+        return ""_s;
+    if (isKnownToHaveEnded)
+        return ". That thread has ended. To keep it alive, return or await the promise of its work in the Thread's function"_s;
+    // Also while it is ending, when its callbacks already run on other threads.
+    return ". If that thread has ended, return or await the promise of its work in the Thread's function"_s;
+}
+
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject* globalObject, const JSC::JSCell* cell)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    JSC::throwConcurrentAccessError(globalObject, scope, makeString("This "_s, cell->classInfo()->className, " belongs to another thread"_s));
+    JSC::throwConcurrentAccessError(globalObject, scope, makeString("This "_s, cell->classInfo()->className, " belongs to another thread"_s, adviceAboutOwner(ownerOf(cell).id)));
     return {};
 }
 

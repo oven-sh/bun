@@ -89,6 +89,8 @@ function latch() {
 }
 
 const refusal = name => ({ name: "ConcurrentAccessError", message: `This ${name} belongs to another thread` });
+const advice = ". If that thread has ended, return or await the promise of its work in the Thread's function";
+const refusalWithAdvice = name => ({ ...refusal(name), message: refusal(name).message + advice });
 const textOrError = response => response.text().catch(error => error.name);
 const streamOf = text => new ReadableStream({ pull: it => (it.enqueue(Buffer.from(text)), it.close()) });
 
@@ -116,7 +118,7 @@ const cases = {
     port1.close();
 
     const made = await onThread(() => new Bun.Transpiler());
-    assert.throws(() => made.transformSync("1"), refusal("Transpiler"));
+    assert.throws(() => made.transformSync("1"), refusalWithAdvice("Transpiler"));
   },
 
   async "an instance of another thread is refused as an argument"() {
@@ -401,7 +403,7 @@ const cases = {
     assert.strictEqual(response.body, response.body);
     same([response.bodyUsed, response.status, response.headers.get("a")], [false, 202, "b"]);
     await onThread(() => assert.throws(() => response.clone(), refusal("Response")));
-    await onThread(() => assert.rejects(async () => Bun.write(Bun.stdout, response), refusal("Response")));
+    await onThread(() => assert.rejects(async () => Bun.write(Bun.stdout, response), refusalWithAdvice("Response")));
     same([await response.text(), response.bodyUsed], ["text", true]);
   },
 
@@ -437,7 +439,7 @@ const cases = {
       }
     }
     same(await (await ask("/blocking")).text(), "b/blocking");
-    same(await (await ask("/stream")).text(), refusal("Response").message);
+    same(await (await ask("/stream")).text(), refusalWithAdvice("Response").message);
     same(await (await ask("/static")).text(), "static");
   },
 

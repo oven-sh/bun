@@ -192,6 +192,8 @@ Keeping the thread alive isn't a fix for a shared object. A package's timer runs
 
 The `timeout` of an unref'd child from `node:child_process` is dropped too, so the child is never killed. Don't unref it, or pass `signal: AbortSignal.timeout(ms)` and listen for `"error"`. That timeout fires even if its thread has ended.
 
+A watcher from `fs.watch()` or `fs.watchFile()` that is unref'd or has `persistent: false` stops when its thread ends, with no event. Start it on the main thread.
+
 A top-level `await` doesn't wait for the unref'd work of a thread that has ended, such as that timeout or that child's exit. If nothing else is left to wait for, the process exits with code 13.
 
 On a Linux without `pidfd_open()`, the process can hang instead. That takes a thread that has used a timer and then awaits a promise that never settles, while the child of another thread is still running.
@@ -558,6 +560,21 @@ A thread stays alive while the promise that `fn` returned is pending. It doesn't
 ```ts
 new Thread(() => void ready.then(work)); // work() can run on the thread that resolves `ready`
 new Thread(() => ready.then(work)); // work() runs on the new thread
+```
+
+The usual cause is a missing `return`. Without it, `main()` can continue on another thread, which can't use the streams, iterators or connections that `main()` has opened. The error tells you to return or await the promise. If nothing catches it, it's an unhandled rejection. When the disposal of a `using` is refused too, both errors are inside a `SuppressedError`.
+
+```ts
+async function main() {
+  const log = createWriteStream("app.log");
+  await ready; // The main thread resolves this
+  log.end("ready");
+}
+
+new Thread(() => {
+  main(); // ConcurrentAccessError: ... That thread has ended
+});
+new Thread(() => main()); // Works
 ```
 
 ### A thread pool
@@ -968,11 +985,11 @@ A thread that is ending can cancel the timers of an async `Bun.build()` plugin o
 
 `beforeExit` can fire more than once in a program that has started threads, for example if an unref'd child process of a thread that has ended exits at that moment. Use `process.once()` for a listener that must run only once.
 
-`console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
+`console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`. Those of a `new Console()`, or of `console` in a `node:worker_threads` `Worker`, aren't atomic, so hold a `Lock` around `count()` and `group()` there.
 
 On macOS, the `"system"` DNS lookups of a `Thread` wait on a thread pool, as on Linux. With threads enabled, so do those of `dns.prefetch()`, `Bun.connect()`, `WebSocket`, SQL and Redis on every thread. Names that get no answer can fill that pool and delay other lookups.
 
-`process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
+`process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle. Both it and `child.send()` throw a `ConcurrentAccessError` for a server or socket of another thread.
 
 ### Writing to one file
 
@@ -1010,7 +1027,7 @@ Messages go out in the order in which their threads finish. To send progress whi
 
 ## Requests, blobs and signals
 
-Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `PerformanceObserver`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.
+Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read the properties of an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `PerformanceObserver`, `HTMLRewriter`, `Bun.FileSystemRouter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures. Only the thread of a `node:worker_threads` `Worker` can add or remove its `"message"` listeners.
 
 The events of `globalThis` are kept to the main thread. On another thread, its `addEventListener()` and `dispatchEvent()` throw a `ConcurrentAccessError`. So does setting `onerror` or `onmessage`.
 
@@ -1047,6 +1064,8 @@ Any thread can call `controller.abort()`, and all threads see `signal.aborted` a
 
 Any thread can read and change a `URL`, `URLSearchParams`, `Headers`, `FormData`, `Bun.Cookie` or `Bun.CookieMap`. Each call is atomic. The same goes for `process.env`, `CryptoKey`, the keys, hashes and ciphers of `node:crypto`, `vm.Script` and the mock functions of `bun:test`. A thread that uses a getter or setter while another restores its spy gets the spy or the original. For that reason, calling such a spy yourself after another thread has restored it can call the original without recording the call. A method's spy that a thread has already read acts as any restored spy does, so don't restore one while threads call it.
 
+As a stream, a hash or a cipher is kept to the thread that created it. Create it on the thread that pipes into it, or call `update()`.
+
 Threads share the dates of an `fs.Stats`. If you call a date getter of `Stats.prototype` yourself, it doesn't replace the object's own property, and returns its value if that is a `Date`.
 
 Most other properties that are made at the first read also give every thread the same object and keep what another thread assigns. If that object is a stream, it belongs to the thread that reads first. These first uses can race, so make them before you share the object:
@@ -1056,7 +1075,7 @@ Most other properties that are made at the first read also give every thread the
 - The first read of the following can undo or miss another thread's change, or give a different or incomplete value:
   - the headers, trailers and `signal` of an HTTP message, and `socket` of an HTTP/2 request or response and `originSet`. If you wrap or restrict `rawHeaders`, or use a `Proxy`, a read that throws a `ConcurrentAccessError` can leave the headers empty.
   - `stdin`, `stdout`, `stderr` and `stdio` of a child process, also of one that has started
-  - the stream state of a `Hash`, an `Hmac` or a cipher, if another thread reads or changes it at that moment
+  - the stream state of a `Hash`, an `Hmac` or a cipher, which other threads see as unused until its own thread has read it
   - `body` in `node-fetch`
   - a module in a REPL, and the `require.cache` entry of an ES module that is being required
   - `stats` of a QUIC stream that is closing, and on ARM64 `statement` and `columns` of an SQL result
@@ -1064,7 +1083,7 @@ Most other properties that are made at the first read also give every thread the
 
 A `ReadableStream` or `WritableStream` is kept to the thread that created it, and so are its reader, writer and controller. On another thread, methods that return a promise, such as `pipeTo()` and `cancel()`, throw a `ConcurrentAccessError` instead of rejecting, so `.catch()` doesn't see it. Its callbacks always run on that thread, even when another thread settles a promise that they returned. The promises of `read()`, `write()`, `close()`, `abort()` and `cancel()` settle there too, so they wait while that thread is blocked. If it has ended, they settle on the thread that takes its place. A `vm.Module` and a `node:vm` context with `microtaskMode` are kept to their thread too. But once that thread has ended, code in such a context that awaits a promise continues on the thread that settles it, outside of any evaluation and its `timeout`.
 
-Any thread can use a `bun:sqlite` `Database` that the main thread opened, and its statements. Threads take turns: one call runs at a time, and a thread keeps the connection while it has a transaction or an `iterate()` open. The others block meanwhile. Don't `await` inside a transaction: whatever runs on that thread meanwhile is part of it, including code that an `await` has moved there. Functions and hooks run on the thread that runs the statement.
+Any thread can use a `bun:sqlite` `Database` that the main thread opened, and its statements. Threads take turns: one call runs at a time, and a thread keeps the connection while it has a transaction or an `iterate()` open. The others block meanwhile. Don't `await` inside a transaction: whatever runs on that thread meanwhile is part of it, including code that an `await` has moved there. Functions and hooks run on the thread that runs the statement. An iterator is kept to the thread that called `iterate()`, so share the statement or the rows of `all()`. If you wrap one in a generator or a helper such as `map()`, another thread's call ends the wrapper and leaves the iterator open.
 
 Each thread has its own `db.query()` cache and its own last inserted rowid. Everything else is shared, including pragmas, temporary tables, and the `as()` and `safeIntegers()` of a statement that several threads use. A call throws a `ConcurrentAccessError` in these cases:
 
@@ -1166,7 +1185,7 @@ A native addon's finalizers run on the thread that loaded the addon. The excepti
 
 ### PostgreSQL and MySQL
 
-`Bun.sql` has a separate pool on each thread that uses it, with up to 10 connections by default. **A thread for each request can use up the database's connections**, and then queries fail for its other clients too. A `new SQL()` client is kept to the thread that created it.
+`Bun.sql` has a separate pool on each thread that uses it, with up to 10 connections by default. **A thread for each request can use up the database's connections**, and then queries fail for its other clients too. With a SQLite `:memory:` URL, each thread's `Bun.sql` is a separate, empty database, so use a file or `bun:sqlite`. A `new SQL()` client is kept to the thread that created it, and so are its subscriptions. Any thread can await a query that has started.
 
 Run the queries on one thread, and pass the rows to the others. After `asyncJoin()` you continue on your own thread, so this server has one pool however many threads it starts:
 
@@ -1216,6 +1235,18 @@ Don't count on the `ConcurrentAccessError` to protect such an object from anothe
 - `pipe()` and `pipeline()` accept a destination whose `write()` has been replaced, and the `process.stdout` and `process.stderr` of a `Worker`. If that `write()` calls the original, or the pipe ends the stream, the error comes later as an uncaught exception.
 - A `new Console(stream)` drops the messages that its stream refuses, and Bun prints one warning. With `ignoreErrors: false` it throws instead.
 - Some calls aren't refused, and change the object under its owner. They include `setTimeout()` of a socket or an HTTP message, `writeHead()` and `cork()` of an HTTP/1 message, `removeAllListeners()` of a stream, and `respondWithFile()`. After `setTimeout()` or `respondWithFile()`, the error can come later as an uncaught exception.
+
+These are kept to their thread too, even under a `Lock`. Another thread that reads from one or changes it gets a `ConcurrentAccessError`, and the object stays as it was. A method that returns a promise can throw that error instead of rejecting, so use `try` and `await`:
+
+| Object                                                                      | What to share instead                            |
+| --------------------------------------------------------------------------- | ------------------------------------------------ |
+| `fs.Dir`                                                                    | Its path, or the result of `readdir()`           |
+| `filehandle.writer()`                                                       | The `FileHandle`                                 |
+| `ZipFile`, `ZipBuffer` and `ZipEntry`                                       | The path or the bytes                            |
+| The iterator of `events.on()` over a stream, a `Worker` or an `EventTarget` | An `EventEmitter` that you forward the events to |
+| The iterator of `for await (const line of console)`                         | The lines                                        |
+
+`filehandle.close()` waits for its writer to end, unless the writer's thread has ended by the time you call it.
 
 Make a new server object for each thread that listens, also if the one before it has closed its own.
 

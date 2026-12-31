@@ -26,7 +26,7 @@ const cases = [
   "each waiter gets the whole busy_timeout",
   "closing an iterator after a timeout does not wait again",
   "undoing a transaction after a timeout does not wait again",
-  "an iterator that is refused lets go of the connection",
+  "an iterator that has refused a thread keeps its rows and the connection",
   "columnTypes counts as a run",
   "only a change of rows makes changes() a thread's own",
   "VACUUM INTO does not get past the check for a shared cache",

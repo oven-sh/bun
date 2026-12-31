@@ -1062,6 +1062,11 @@ function opendirNotDirError(path) {
 // which run the eager path check with an async stat instead.
 const kAlreadyValidated = Symbol("kAlreadyValidated");
 
+const kInsteadOfDir = "Pass its path to other threads, or share the result of readdir()";
+const checkDir = USES_THREADS
+  ? (it: object) => require("internal/threads").refuseOtherThreads(it, "A Dir", kInsteadOfDir)
+  : (undefined as never);
+
 class Dir {
   /**
    * `-1` when closed. stdio handles (0, 1, 2) don't actually get closed by
@@ -1102,6 +1107,7 @@ class Dir {
       }
     }
     this.#handle = $toLength(handle);
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.#path = path;
     this.#options = options;
   }
@@ -1118,6 +1124,7 @@ class Dir {
   }
 
   #enqueue(run) {
+    if (USES_THREADS) checkDir(this);
     const prev = this.#pendingOp;
     let p;
     if (prev) {
@@ -1138,6 +1145,7 @@ class Dir {
   }
 
   readSync() {
+    if (USES_THREADS) checkDir(this);
     if (this.#handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
@@ -1202,6 +1210,7 @@ class Dir {
   }
 
   closeSync() {
+    if (USES_THREADS) checkDir(this);
     const handle = this.#handle;
     if (handle < 0) throw $ERR_DIR_CLOSED();
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
@@ -1212,11 +1221,13 @@ class Dir {
   // Like node, disposing an already-closed Dir is a no-op rather than
   // ERR_DIR_CLOSED so `using`/`await using` compose with an explicit close().
   [Symbol.dispose]() {
+    if (USES_THREADS) checkDir(this);
     if (this.#handle < 0) return;
     this.closeSync();
   }
 
   async [Symbol.asyncDispose]() {
+    if (USES_THREADS) checkDir(this);
     if (this.#handle < 0) return;
     await this.close();
   }
@@ -1240,6 +1251,13 @@ class Dir {
     }
   }
 }
+
+if (USES_THREADS)
+  Dir.prototype[Symbol.asyncIterator] = require("internal/threads").keepGeneratorsOf(
+    Dir.prototype[Symbol.asyncIterator],
+    "A Dir",
+    kInsteadOfDir,
+  );
 
 function glob(pattern: string | string[], options, callback) {
   if (typeof options === "function") {

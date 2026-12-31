@@ -396,6 +396,12 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsBecomeOwnerThatMayMove"), {
+    returns: b.f64,
+    capability: "heap",
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsAddToRequireCacheIfAbsent"), {
     args: { key: b.any, owner: b.any, namespace: b.any, requireMap: b.any, module: b.any },
     returns: b.any,
@@ -523,10 +529,10 @@ export default b.declarations(
   b.static(cpp("InternalThreads.cpp", "jsLockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsUnlockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsThrowConcurrentAccessError"), {
-    args: { message: b.any },
+    args: { message: b.any, object: b.any.optional, owningThread: b.any.optional },
     returns: b.never,
     ...operandCodeOnly,
-    uses: { message: converted },
+    uses: { message: converted, object: b.inspected, owningThread: b.inspected },
     implementation: b.hostCall,
   }),
   // The call sites are objects of a class that the table does not have.

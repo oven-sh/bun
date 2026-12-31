@@ -230,7 +230,7 @@ export function getStdinStream(
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream = new ReadStream(null, { fd, autoClose: false });
-  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream, checkIsReader);
 
   const originalOn = stream.on;
 
@@ -281,6 +281,20 @@ export function getStdinStream(
       }
       source?.updateRef?.(false);
       return this;
+    };
+  }
+
+  if (USES_THREADS) {
+    const { pipe, unpipe } = stream;
+    stream.pipe = function (destination, options) {
+      // First, or a refused call could make this thread the reader.
+      require("internal/threads").checkDestination(destination);
+      checkIsReader();
+      return pipe.$call(this, destination, options);
+    };
+    stream.unpipe = function (destination) {
+      if (isOpen() && !isExiting()) checkIsReader();
+      return unpipe.$call(this, destination);
     };
   }
 

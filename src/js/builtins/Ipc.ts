@@ -27,9 +27,11 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
     if (handle[require("internal/net/symbols").kRealListen]) throw $ERR_INVALID_HANDLE_TYPE();
     const native = handle._handle;
     if (!native) return null;
+    if (USES_THREADS) require("internal/threads").checkHandleToSend(native);
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
   }
   if (handle instanceof net.Socket) {
+    if (USES_THREADS) require("internal/threads").checkHandleToSend(handle);
     // Only plain TCP sockets cross processes; a TLS session cannot (node: ERR_INVALID_HANDLE_TYPE).
     if (typeof handle[Symbol.for("::buntls::")] === "function") throw $ERR_INVALID_HANDLE_TYPE();
     const native = handle._handle;
@@ -54,6 +56,7 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
     const { kStateSymbol } = require("internal/dgram");
     const native = handle[kStateSymbol]?.handle?.socket;
     if (!native) return null;
+    if (USES_THREADS) require("internal/threads").checkHandleToSend(native);
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "dgram.Socket", dgramType: (handle as UDPSocket).type }];
   }
   throw $ERR_INVALID_HANDLE_TYPE();

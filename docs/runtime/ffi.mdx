@@ -135,6 +135,7 @@ The following `FFIType` values are supported.
 | cstring       | `char*`               |                                 |
 | function      | `(void*)(*)()`        | `fn`, `callback`                |
 | ptr           | `void*`               | `pointer`, `void*`, `char*`     |
+| ptr_bigint    | `uintptr_t`           |                                 |
 | i8            | `int8_t`              | `int8_t`                        |
 | i16           | `int16_t`             | `int16_t`                       |
 | i32           | `int32_t`             | `int32_t`, `int`                |
@@ -156,6 +157,8 @@ The following `FFIType` values are supported.
 `buffer` arguments must be a `TypedArray` or `DataView`.
 
 `buffer_length` passes the byte length of a `buffer` argument as an unsigned 64-bit integer. Pass the same `TypedArray` or `DataView` for both. Bun reads the pointer and the length from it at the moment of the call, so they always match, even for a resizable, growable or transferred buffer, where a `byteLength` read beforehand can be out of date. `buffer_length` only works in `args`, and not in `cc()`.
+
+`ptr_bigint` passes a pointer address as an unsigned 64-bit `bigint` and returns a `bigint` for every return value. Pass `"ptr_bigint"` or `FFIType.ptr_bigint` in a signature. Use `0n` for a NULL argument and pass `bigint` for addresses above `2^53 - 1`. See [BigInt pointers](#bigint-pointers).
 
 ```ts
 const {
@@ -198,7 +201,7 @@ C strings:
 To solve this, `bun:ffi` exports `CString`, which reads a UTF-8 C string at a pointer and returns a plain JavaScript string:
 
 ```ts
-CString(ptr: number, byteOffset?: number, byteLength?: number): string;
+CString(ptr: number | bigint | null, byteOffset?: number, byteLength?: number): string;
 ```
 
 To convert from a null-terminated string pointer to a JavaScript string:
@@ -369,17 +372,20 @@ setOnResolve(onResolve);
 
 ## Pointers
 
-Bun represents [pointers](<https://en.wikipedia.org/wiki/Pointer_(computer_programming)>) as a `number` in JavaScript.
+`ptr()` returns a [pointer](<https://en.wikipedia.org/wiki/Pointer_(computer_programming)>) as a `number`. `FFIType.ptr` (and its aliases `pointer`, `void*`, and `char*`) keeps its default pointer behavior:
 
-<Accordion title="How does a 64 bit pointer fit in a JavaScript number?">
+- In `dlopen`, `linkSymbols`, `CFunction`, and `JSCallback`, `FFIType.ptr` returns `null` for a NULL pointer, a `number` for an address up to `2^53 - 1`, and a `bigint` for a larger address. Its arguments accept `bigint` addresses without rounding them through a `number`, as well as `TypedArray` views and `null`.
+- In `cc()`, `FFIType.ptr` returns `number` (`null` for NULL), which rounds addresses or pointer tags that `number` cannot represent exactly.
 
-64-bit processors support up to [52 bits of addressable space](https://en.wikipedia.org/wiki/64-bit_computing#Limits_of_processors). [JavaScript numbers](https://en.wikipedia.org/wiki/Double-precision_floating-point_format#IEEE_754_double-precision_binary_floating-point_format:_binary64) support 53 bits of usable space, which leaves 1 bit of extra space.
+For a pointer signature that always returns a lossless unsigned `bigint`, use [`FFIType.ptr_bigint`](#bigint-pointers).
 
-**Why not `BigInt`?** `BigInt` is slower. JavaScript engines allocate `BigInt`s separately, so they can't fit into a regular JavaScript value. If you pass a `BigInt` to a function, Bun converts it to a `number`.
+<Accordion title="Why do pointers default to numbers?">
 
-**Windows Note**: The Windows API type HANDLE does not represent a virtual address, and using `ptr` for it does _not_ work as expected. Use `u64` to safely represent HANDLE values.
+Existing code passes the `number` from `ptr()` and adds numeric byte offsets such as `p + 1`. Returning `bigint` by default would break `p + 1` and `typeof p === "number"` checks. Allocating a `BigInt` for every pointer result also adds overhead. `FFIType.ptr_bigint` makes `bigint` pointers an explicit per-signature choice.
 
 </Accordion>
+
+**Windows Note**: The Windows API type HANDLE does not represent a virtual address, and using `ptr` for it does _not_ work as expected. Use `u64` to safely represent HANDLE values.
 
 To convert from a `TypedArray` to a pointer:
 
@@ -445,6 +451,60 @@ The `read` function behaves similarly to `DataView`, but it's usually faster bec
 | u64       | `read.u64`      |
 | f32       | `read.f32`      |
 | f64       | `read.f64`      |
+
+### BigInt pointers
+
+`FFIType.ptr_bigint` (string label `"ptr_bigint"`, numeric value `22`) represents a native pointer value as an unsigned 64-bit `bigint` (`0` to `2^64 - 1`):
+
+- As a `returns` type, it always returns a `bigint`. A NULL pointer returns `0n`, an address such as `1` returns `1n`, and addresses with bit 63 set (such as Android tagged pointers) stay positive `bigint` values.
+- As an `args` type, pass a `bigint` (`0n` for NULL). Bun converts `bigint` values modulo `2^64`, so `-1n` passes `0xffffffffffffffff` and `(2n ** 64n) + 5n` passes `5`. Numbers also work with `u64` conversion rules, but pass `bigint` for any address above `2^53 - 1` because a `number` has already rounded it.
+
+`ptr_bigint` arguments reject `null`, `undefined`, `TypedArray`, `ArrayBuffer`, `JSCallback`, and `{ ptr }` objects with a `TypeError`. Pass `0n` for NULL. To pass a `TypedArray` or callback object directly, use `ptr` or `function` for that argument.
+
+`ptr_bigint` works in `dlopen`, `linkSymbols`, `CFunction`, `JSCallback`, and `viewSource`. It also works in `cc()` on builds with TinyCC enabled. In C wrappers, `cc()` uses `uintptr_t` for the argument or return slot, which has the same calling-convention representation as a pointer on supported 64-bit targets.
+
+```ts
+import { dlopen, FFIType } from "bun:ffi";
+
+// myLibraryPath exports: void* identity(void* p) { return p; }
+const { symbols } = dlopen(myLibraryPath, {
+  identity: {
+    args: [FFIType.ptr_bigint],
+    returns: "ptr_bigint",
+  },
+});
+
+const tagged = 0xb40000755b86d003n;
+const result = symbols.identity(tagged);
+
+console.log(typeof result, result === tagged); // bigint true
+console.log(symbols.identity(0n)); // 0n (NULL as a bigint)
+```
+
+On Android AArch64, Scudo can return tagged heap pointers such as `0xb40000755b86d000`. Tag bytes occupy the top bits of the address, and interior pointers often lose low bits in a JavaScript `number`: for example, `BigInt(Number(0xb40000755b86d010n))` equals `0xb40000755b86d000n` rather than `0xb40000755b86d010n`. Preserve the complete `bigint` when passing a tagged pointer back to native code (including `free`), and keep tag bytes intact rather than masking them.
+
+To get the exact `bigint` address of a `TypedArray` without converting through `ptr()`'s `number`, pass the view to a `ptr` argument of a native identity function and return it as `ptr_bigint`:
+
+```ts
+import { dlopen, read, toBuffer } from "bun:ffi";
+
+// myLibraryPath exports: void* identity(void* p) { return p; }
+const addressOf = dlopen(myLibraryPath, {
+  identity: { args: ["ptr"], returns: "ptr_bigint" },
+}).symbols.identity;
+
+const bytes = new Uint8Array([1, 2, 3, 4]);
+const address = addressOf(bytes);
+
+console.log(typeof address, read.u8(address, 2)); // bigint 3
+console.log(Array.from(toBuffer(address, 0, 4))); // [1, 2, 3, 4]
+// Keep `bytes` referenced while native code or JS utilities use `address`.
+// A bigint address does not keep the backing memory alive.
+```
+
+Pointer-consuming utilities accept `bigint` addresses directly: `read.*` (first argument), `toBuffer`, `toArrayBuffer`, and `CString`. The `ptr` option of `linkSymbols`, `CFunction`, and `dlopen` symbol descriptors also accepts a `bigint` function address. `toBuffer` and `toArrayBuffer` accept a BigInt deallocator pointer as their fourth argument, or a BigInt `deallocatorContext` and deallocator pointer as their fourth and fifth arguments. Only pass BigInt addresses that point to memory or functions that are valid for the operation; lossless conversion does not make a test constant a valid memory address.
+
+For a pointer-sized value stored in native memory (such as a `void*` struct field), `read.u64(bigintAddress, offset)` returns an exact unsigned `bigint`. `read.ptr` and `read.intptr` keep returning `number` for compatibility and can round values above `2^53 - 1`.
 
 ### Memory management
 
@@ -569,7 +629,7 @@ const {
 const pixels = new Uint8ClampedArray(128 * 128 * 4);
 pixels.fill(254);
 
-// this returns a number! not a BigInt!
+// ptr() returns a number
 const myPtr = ptr(pixels);
 
 const out = encode_png(

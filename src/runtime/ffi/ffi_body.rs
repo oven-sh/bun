@@ -127,7 +127,11 @@ fn create_jsc_ffi_function(
     target: *mut c_void,
     owner: JSValue,
 ) -> JsResult<JSValue> {
-    let arg_types: Vec<u8> = function.arg_types.iter().map(|t| *t as u8).collect();
+    let arg_types: Vec<u8> = function
+        .arg_types
+        .iter()
+        .map(|t| t.jsc_type_tag())
+        .collect();
     // SAFETY: `global` is a live JSC handle and `arg_types` outlives the call.
     jsc::call_check_slow(global, || unsafe {
         Bun__CreateJSCFFIFunction(
@@ -139,7 +143,7 @@ fn create_jsc_ffi_function(
                 arg_types.as_ptr()
             },
             u32::try_from(arg_types.len()).expect("int cast"),
-            function.return_type as u8,
+            function.return_type.jsc_type_tag(),
             target,
             owner,
         )
@@ -1236,7 +1240,7 @@ impl FFI {
         // TODO: WeakRefHandle that automatically frees it?
         js_callback.ensure_still_alive();
 
-        let arg_types: Vec<u8> = func.arg_types.iter().map(|t| *t as u8).collect();
+        let arg_types: Vec<u8> = func.arg_types.iter().map(|t| t.jsc_type_tag()).collect();
         // SAFETY: `global_this` is a live JSC handle and `js_callback` is a live callable.
         // Empty without an exception is the C++ side's "could not create".
         let cb = jsc::call_check_slow(global_this, || unsafe {
@@ -1249,7 +1253,7 @@ impl FFI {
                     arg_types.as_ptr()
                 },
                 u32::try_from(arg_types.len()).expect("int cast"),
-                func.return_type as u8,
+                func.return_type.jsc_type_tag(),
                 func.threadsafe,
             )
         })?;
@@ -2071,7 +2075,7 @@ impl Function {
                 writeln!(
                     writer,
                     "    if (!JSVALUE_IS_INT32(arg{i})) arg{i}.asInt64 = JSVALUE_TO_SLOT_SLOW(JS_GLOBAL_OBJECT, {}, &threw, arg{i}.asInt64);\n    if (threw) return 0;",
-                    *arg as i32
+                    arg.jsc_type_tag()
                 )?;
             }
             writer.write_all(b"  }\n")?;

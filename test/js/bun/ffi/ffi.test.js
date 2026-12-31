@@ -1,6 +1,17 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
-import { bunEnv, bunExe, compileFixture, isDebug, isGlibcVersionAtLeast, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  isAndroid,
+  isArm64,
+  isDebug,
+  isGlibcVersionAtLeast,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+} from "harness";
 import { platform } from "os";
 import { join } from "path";
 
@@ -9,8 +20,10 @@ import {
   CFunction,
   CString,
   dlopen,
+  FFIType,
   JSCallback,
   linkSymbols,
+  native,
   ptr,
   read,
   suffix,
@@ -1785,6 +1798,684 @@ describe.skipIf(!FFI_FIXTURE_PATH)("engine-native FFI (single implementation)", 
     for (let i = 0; i < 400000; ++i) sum += wrappers[i & 1]();
     expect(sum).toBe(200000 * 7 + 200000 * 9);
   });
+});
+
+function captureThrown(fn) {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected call to throw");
+}
+
+describe("lossless BigInt pointers (FFIType.ptr_bigint)", () => {
+  const BIT_VECTORS = [
+    [0n, 0n],
+    [1n, 1n],
+    [1024n, 1024n],
+    [0xb40000755b86d000n, 0xb40000755b86d000n],
+    [0xb40000755b86d003n, 0xb40000755b86d003n],
+    [0xb40000755b86d010n, 0xb40000755b86d010n],
+    [9007199254740993n, 9007199254740993n],
+    [0x8000000000000000n, 0x8000000000000000n],
+    [0xffffffffffffffffn, 0xffffffffffffffffn],
+    [-1n, 0xffffffffffffffffn],
+    [(1n << 64n) + 5n, 5n],
+  ];
+
+  it("adds opt-in FFIType.ptr_bigint without changing FFIType.ptr", () => {
+    expect(FFIType.ptr_bigint).toBe(22);
+    expect(FFIType["ptr_bigint"]).toBe(22);
+    expect(FFIType.ptr).toBe(12);
+    expect(FFIType.pointer).toBe(12);
+    expect(FFIType["void*"]).toBe(12);
+    expect(FFIType["char*"]).toBe(12);
+
+    const sources = viewSource({
+      f: { args: [FFIType.ptr_bigint, "ptr_bigint"], returns: "ptr_bigint" },
+    });
+    expect(sources).toHaveLength(1);
+    const source = sources[0];
+    expect(source).toContain("uintptr_t");
+    expect(source).toContain("JSVALUE_TO_PTR_BIGINT(JS_GLOBAL_OBJECT, 8, &threw, arg0);");
+    expect(source).toContain("JSVALUE_TO_PTR_BIGINT(JS_GLOBAL_OBJECT, 8, &threw, arg1);");
+    expect(source).toContain("UINT64_TO_JSVALUE_SLOW(JS_GLOBAL_OBJECT, return_value)");
+    const generated = source.slice(source.indexOf("/* --- The Function To Call */"));
+    expect(generated).not.toContain("PTR_TO_JSVALUE(");
+
+    const badArgTag = captureThrown(() => viewSource({ f: { args: [23], returns: "void" } }));
+    expect(badArgTag).toBeInstanceOf(Error);
+    expect(badArgTag.message).toBe("invalid FFI type: expected a type name or an FFIType value");
+    const badReturnTag = captureThrown(() => viewSource({ f: { args: [], returns: 23 } }));
+    expect(badReturnTag).toBeInstanceOf(Error);
+    expect(badReturnTag.message).toBe("invalid ABI type");
+    const badNegativeTag = captureThrown(() => viewSource({ f: { args: [-1], returns: "void" } }));
+    expect(badNegativeTag.message).toBe("invalid FFI type: expected a type name or an FFIType value");
+  });
+
+  describe.skipIf(!FFI_FIXTURE_PATH)("native entry points", () => {
+    it("round-trips exact unsigned bigint values through dlopen, linkSymbols, CFunction, and native.dlopen", () => {
+      for (const input of [0xb40000755b86d003n, 0xb40000755b86d010n, 9007199254740993n]) {
+        expect(BigInt(Number(input)) !== input).toBe(true);
+      }
+
+      const direct = dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_identity: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+        identity_ptr: { args: ["ptr_bigint"], returns: "ptr_bigint" },
+        ptr_bits_tagged_value: { args: [], returns: "ptr_bigint" },
+        ptr_bits_tag_byte: { args: ["ptr_bigint"], returns: FFIType.ptr_bigint },
+        ptr_bits_xor: { args: ["ptr_bigint", FFIType.ptr_bigint], returns: "ptr_bigint" },
+      });
+      const ptrCompat = dlopen(FFI_FIXTURE_PATH, {
+        identity_ptr: { args: [FFIType.ptr], returns: FFIType.ptr },
+      });
+      const linked = linkSymbols({
+        byPtrNumber: {
+          ptr: direct.symbols.ptr_bits_identity.ptr,
+          args: ["ptr_bigint"],
+          returns: "ptr_bigint",
+        },
+        byPtrBigInt: {
+          ptr: BigInt(direct.symbols.ptr_bits_identity.ptr),
+          args: [FFIType.ptr_bigint],
+          returns: FFIType.ptr_bigint,
+        },
+      });
+      const cFuncPlain = CFunction({
+        ptr: BigInt(direct.symbols.identity_ptr.ptr),
+        args: ["ptr_bigint"],
+        returns: "ptr_bigint",
+      });
+      const cFuncNew = new CFunction({
+        ptr: BigInt(direct.symbols.ptr_bits_identity.ptr),
+        args: [FFIType.ptr_bigint],
+        returns: FFIType.ptr_bigint,
+      });
+      const nativeLib = native.dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_identity: { args: [22], returns: 22 },
+      });
+      if (Error.isError(nativeLib)) throw nativeLib;
+
+      try {
+        const s = direct.symbols;
+        for (const [input, expected] of BIT_VECTORS) {
+          for (const fn of [
+            s.ptr_bits_identity,
+            s.identity_ptr,
+            linked.symbols.byPtrNumber,
+            linked.symbols.byPtrBigInt,
+            cFuncPlain,
+            cFuncNew,
+            nativeLib.symbols.ptr_bits_identity,
+          ]) {
+            const out = fn(input);
+            expect(typeof out).toBe("bigint");
+            expect(out).toBe(expected);
+          }
+        }
+
+        expect(s.ptr_bits_tagged_value()).toBe(0xb40000755b86d003n);
+        expect(s.ptr_bits_tag_byte(0xb40000755b86d003n)).toBe(0xb4n);
+        expect(s.ptr_bits_tag_byte(0x1234n)).toBe(0n);
+        expect(s.ptr_bits_xor(0xb40000755b86d003n, 0x00ff00ff00ff00ffn)).toBe(0xb4ff008a5b79d0fcn);
+        expect(s.ptr_bits_xor(0xffffffffffffffffn, 0xffffffffffffffffn)).toBe(0n);
+        expect(s.ptr_bits_xor(0x8000000000000000n, 0x7fffffffffffffffn)).toBe(0xffffffffffffffffn);
+
+        // Existing FFIType.ptr behavior stays value-dependent on JSC FFI entry points.
+        expect(ptrCompat.symbols.identity_ptr(null)).toBe(null);
+        expect(ptrCompat.symbols.identity_ptr(1024)).toBe(1024);
+        expect(typeof ptrCompat.symbols.identity_ptr(1024)).toBe("number");
+        expect(ptrCompat.symbols.identity_ptr(0xb40000755b86d003n)).toBe(0xb40000755b86d003n);
+      } finally {
+        linked.close();
+        direct.close();
+        ptrCompat.close();
+        nativeLib.close();
+      }
+    });
+
+    it("feeds exact BigInt addresses from ptr_bigint into read.*, Buffer/ArrayBuffer views, and CString", () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        identity_ptr: { args: ["ptr"], returns: "ptr_bigint" },
+      });
+      const bigArgLib = dlopen(FFI_FIXTURE_PATH, {
+        identity_ptr: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+      });
+
+      try {
+        const buf = new Uint8Array(128);
+        for (let i = 0; i < buf.length; i++) buf[i] = (i * 37 + 11) & 0xff;
+        const dv = new DataView(buf.buffer);
+        dv.setBigUint64(16, 0xb40000755b86d010n, true);
+        buf.set(Buffer.from("bigint-ptr\0", "utf8"), 64);
+
+        const base = lib.symbols.identity_ptr(buf);
+        expect(typeof base).toBe("bigint");
+        expect(base).not.toBe(0n);
+        expect(bigArgLib.symbols.identity_ptr(base)).toBe(base);
+        expect(bigArgLib.symbols.identity_ptr(base + 5n)).toBe(base + 5n);
+
+        Bun.gc(true);
+
+        for (const off of [0, 1, 7, 16, 31]) {
+          expect(read.u8(base, off)).toBe(dv.getUint8(off));
+          expect(read.i8(base, off)).toBe(dv.getInt8(off));
+          expect(read.u16(base, off)).toBe(dv.getUint16(off, true));
+          expect(read.i16(base, off)).toBe(dv.getInt16(off, true));
+          expect(read.u32(base, off)).toBe(dv.getUint32(off, true));
+          expect(read.i32(base, off)).toBe(dv.getInt32(off, true));
+          expect(read.u64(base, off)).toBe(dv.getBigUint64(off, true));
+          expect(read.i64(base, off)).toBe(dv.getBigInt64(off, true));
+          expect(Object.is(read.f32(base, off), dv.getFloat32(off, true))).toBe(true);
+          expect(Object.is(read.f64(base, off), dv.getFloat64(off, true))).toBe(true);
+          expect(read.ptr(base, off)).toBe(Number(dv.getBigUint64(off, true)));
+          expect(typeof read.ptr(base, off)).toBe("number");
+          expect(read.intptr(base, off)).toBe(Number(dv.getBigInt64(off, true)));
+          expect(typeof read.intptr(base, off)).toBe("number");
+        }
+
+        // The stored tagged bit pattern loses low bits as a Number pointer read, but not via read.u64.
+        expect(read.u64(base, 16)).toBe(0xb40000755b86d010n);
+        expect(BigInt(read.ptr(base, 16))).not.toBe(0xb40000755b86d010n);
+        expect(read.u8(base + 5n, -2)).toBe(dv.getUint8(3));
+
+        const viewBytes = Buffer.from(toBuffer(base, 0, 128));
+        expect(viewBytes.equals(Buffer.from(buf))).toBe(true);
+        expect(Array.from(new Uint8Array(toArrayBuffer(base, 16, 8)))).toEqual(Array.from(buf.subarray(16, 24)));
+        expect(Buffer.from(toBuffer(base, 64, 10)).toString("utf8")).toBe("bigint-ptr");
+        expect(new CString(base, 64)).toBe("bigint-ptr");
+        expect(CString(base + 64n)).toBe("bigint-ptr");
+        expect(new CString(base, 64, 6)).toBe("bigint");
+        expect(CString(base + 64n, 0, 10)).toBe("bigint-ptr");
+
+        const checkError = (fn, message) => {
+          const e = captureThrown(fn);
+          expect(e).toBeInstanceOf(TypeError);
+          expect(e.code).toBe("ERR_INVALID_ARG_TYPE");
+          expect(e.message).toBe(message);
+        };
+        checkError(() => read.u8(0n), "Expected a pointer");
+        checkError(() => read.u8(-1n), "Expected a pointer");
+        checkError(() => toBuffer(0n, 0, 1), "ptr cannot be zero, that would segfault Bun :(");
+        checkError(() => toBuffer(-1n, 0, 1), "ptr is out of range.");
+        checkError(() => toArrayBuffer(2n ** 64n, 0, 1), "ptr is out of range.");
+        checkError(() => CString(-1n), "ptr is out of range.");
+        expect(CString(0n)).toBe("");
+        checkError(() => read.u8(base, 1n), "Expected number for byteOffset");
+
+        for (let i = 0; i < 20_000; i++) {
+          if (read.u8(base, 3) !== dv.getUint8(3)) throw new Error("read.u8 BigInt loop mismatch");
+        }
+        expect(buf[127]).toBe(dv.getUint8(127));
+      } finally {
+        lib.close();
+        bigArgLib.close();
+      }
+    });
+
+    it("accepts BigInt descriptor ptr addresses in dlopen, linkSymbols, and CFunction", () => {
+      const baseLib = dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_identity: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+      });
+      const fnPtrBig = BigInt(baseLib.symbols.ptr_bits_identity.ptr);
+      expect(fnPtrBig > 0n).toBe(true);
+
+      const dl = dlopen(FFI_FIXTURE_PATH, {
+        not_the_exported_name: {
+          ptr: fnPtrBig,
+          args: [FFIType.ptr_bigint],
+          returns: "ptr_bigint",
+        },
+      });
+      const linked = linkSymbols({
+        f: { ptr: fnPtrBig, args: ["ptr_bigint"], returns: "ptr_bigint" },
+      });
+      const cf = CFunction({ ptr: fnPtrBig, args: ["ptr_bigint"], returns: FFIType.ptr_bigint });
+
+      try {
+        expect(dl.symbols.not_the_exported_name(0xb40000755b86d003n)).toBe(0xb40000755b86d003n);
+        expect(linked.symbols.f(0xb40000755b86d010n)).toBe(0xb40000755b86d010n);
+        expect(cf(0x8000000000000001n)).toBe(0x8000000000000001n);
+      } finally {
+        dl.close();
+        linked.close();
+        baseLib.close();
+      }
+
+      const badDescriptorPtr = captureThrown(() => CFunction({ ptr: -1n, args: [], returns: FFIType.ptr_bigint }));
+      expect(badDescriptorPtr).toBeInstanceOf(TypeError);
+      expect(badDescriptorPtr.code).toBe("ERR_INVALID_ARG_TYPE");
+      expect(badDescriptorPtr.message).toBe("ptr is out of range.");
+    });
+
+    it("rejects non-address arguments consistently without coercing objects or calling native code", () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_identity: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+        ptr_bits_get_calls: { args: [], returns: "u64" },
+        ptr_bits_reset_calls: { args: [], returns: "void" },
+      });
+      const badValues = [
+        null,
+        undefined,
+        true,
+        false,
+        "1",
+        Symbol("ptr"),
+        {},
+        { ptr: 123n },
+        new Uint8Array(4),
+        new ArrayBuffer(8),
+      ];
+
+      try {
+        lib.symbols.ptr_bits_reset_calls();
+        lib.symbols.ptr_bits_identity(123n);
+        const callsBefore = lib.symbols.ptr_bits_get_calls();
+        let getterCalls = 0;
+        const getterObject = {
+          get ptr() {
+            getterCalls++;
+            return 123n;
+          },
+        };
+        const errors = badValues.map(value => captureThrown(() => lib.symbols.ptr_bits_identity(value)));
+        errors.push(captureThrown(() => lib.symbols.ptr_bits_identity()));
+        errors.push(captureThrown(() => lib.symbols.ptr_bits_identity(getterObject)));
+        const callsAfter = lib.symbols.ptr_bits_get_calls();
+
+        for (const error of errors) {
+          expect(error).toBeInstanceOf(TypeError);
+          expect(error.message).toBe("bun:ffi cannot convert argument to 'u64'");
+        }
+        expect(callsAfter).toBe(callsBefore);
+        expect(getterCalls).toBe(0);
+      } finally {
+        lib.close();
+      }
+    });
+
+    it("supports ptr_bigint in JSCallback arguments and returns on both sides of native calls", () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_invoke_cb: {
+          args: ["function", FFIType.ptr_bigint],
+          returns: "ptr_bigint",
+        },
+        ptr_bits_call_cb_tagged: {
+          args: ["function"],
+          returns: FFIType.ptr_bigint,
+        },
+      });
+
+      const received = [];
+      const cb = new JSCallback(
+        value => {
+          received.push(value);
+          return value ^ 0x00ff00ff00ff00ffn;
+        },
+        { args: [FFIType.ptr_bigint], returns: "ptr_bigint" },
+      );
+      const identityReceived = [];
+      const cbIdentity = new JSCallback(
+        value => {
+          identityReceived.push(value);
+          return value;
+        },
+        { args: ["ptr_bigint"], returns: FFIType.ptr_bigint },
+      );
+      const cbNeg = new JSCallback(() => -1n, { args: ["ptr_bigint"], returns: "ptr_bigint" });
+
+      const outputs = [];
+      const identityOutputs = [];
+      const negOutputs = [];
+      try {
+        for (const [input] of BIT_VECTORS) {
+          outputs.push(lib.symbols.ptr_bits_invoke_cb(cb, input));
+          outputs.push(lib.symbols.ptr_bits_invoke_cb(cb.ptr, input));
+        }
+        identityOutputs.push(lib.symbols.ptr_bits_call_cb_tagged(cbIdentity));
+        identityOutputs.push(lib.symbols.ptr_bits_invoke_cb(cbIdentity, 0n));
+        identityOutputs.push(lib.symbols.ptr_bits_invoke_cb(cbIdentity, 7n));
+        negOutputs.push(lib.symbols.ptr_bits_invoke_cb(cbNeg, 1n));
+      } finally {
+        cb.close();
+        cbIdentity.close();
+        cbNeg.close();
+        lib.close();
+      }
+
+      const expectedOutputs = [];
+      for (const [, expected] of BIT_VECTORS) {
+        expectedOutputs.push(expected ^ 0x00ff00ff00ff00ffn, expected ^ 0x00ff00ff00ff00ffn);
+      }
+      expect(outputs).toEqual(expectedOutputs);
+      const expectedReceived = [];
+      for (const [, expected] of BIT_VECTORS) expectedReceived.push(expected, expected);
+      expect(received).toEqual(expectedReceived);
+      expect(identityOutputs).toEqual([0xb40000755b86d003n, 0n, 7n]);
+      expect(identityReceived).toEqual([0xb40000755b86d003n, 0n, 7n]);
+      expect(negOutputs).toEqual([0xffffffffffffffffn]);
+    });
+
+    it("propagates invalid ptr_bigint callback returns as TypeErrors", () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_invoke_cb: {
+          args: ["function", FFIType.ptr_bigint],
+          returns: "ptr_bigint",
+        },
+      });
+      const badReturn = new JSCallback(() => ({}), {
+        args: [FFIType.ptr_bigint],
+        returns: FFIType.ptr_bigint,
+      });
+      const nullReturn = new JSCallback(() => null, {
+        args: ["ptr_bigint"],
+        returns: "ptr_bigint",
+      });
+      const thrownError = new Error("ptr_bigint callback failure");
+      const throwingCb = new JSCallback(
+        () => {
+          throw thrownError;
+        },
+        { args: ["ptr_bigint"], returns: "ptr_bigint" },
+      );
+
+      let badErr, nullErr, thrownErr;
+      try {
+        badErr = captureThrown(() => lib.symbols.ptr_bits_invoke_cb(badReturn, 1n));
+        nullErr = captureThrown(() => lib.symbols.ptr_bits_invoke_cb(nullReturn, 2n));
+        thrownErr = captureThrown(() => lib.symbols.ptr_bits_invoke_cb(throwingCb, 3n));
+      } finally {
+        badReturn.close();
+        nullReturn.close();
+        throwingCb.close();
+        lib.close();
+      }
+
+      for (const error of [badErr, nullErr]) {
+        expect(error).toBeInstanceOf(TypeError);
+        expect(error.message).toBe("bun:ffi cannot convert argument to 'u64'");
+      }
+      expect(thrownErr).toBe(thrownError);
+    });
+
+    it("delivers ptr_bigint arguments to threadsafe callbacks on the JS thread", async () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        ptr_bits_invoke_cb: {
+          args: ["function", FFIType.ptr_bigint],
+          returns: FFIType.ptr_bigint,
+        },
+      });
+      const tagged = 0xb40000755b86d013n;
+      const { promise, resolve, reject } = Promise.withResolvers();
+      const timer = setTimeout(() => reject(new Error("threadsafe ptr_bigint callback timed out")), 10_000);
+      const cb = new JSCallback(
+        value => {
+          resolve(value);
+          return 0n;
+        },
+        { args: [FFIType.ptr_bigint], returns: "ptr_bigint", threadsafe: true },
+      );
+
+      let seen;
+      try {
+        lib.symbols.ptr_bits_invoke_cb(cb, tagged);
+        seen = await promise;
+      } finally {
+        clearTimeout(timer);
+        cb.close();
+        lib.close();
+      }
+
+      expect(typeof seen).toBe("bigint");
+      expect(seen).toBe(tagged);
+    });
+
+    it("passes BigInt addresses for toBuffer and toArrayBuffer deallocators and contexts", async () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        getDeallocatorBuffer: { args: [], returns: FFIType.ptr_bigint },
+        getDeallocatorCallback: { args: [], returns: "ptr_bigint" },
+        getDeallocatorCalledCount: { args: [], returns: "i32" },
+        getCtxDeallocatorCallback: { args: [], returns: "ptr_bigint" },
+        getCtxDeallocatorSeen: { args: [], returns: "ptr_bigint" },
+      });
+      const spinUntil = async predicate => {
+        for (let i = 0; i < 100 && !predicate(); i++) {
+          Bun.gc(true);
+          Buffer.alloc(1024 * 1024);
+          await Bun.sleep(0);
+        }
+      };
+
+      try {
+        const bufPtr = lib.symbols.getDeallocatorBuffer();
+        expect(typeof bufPtr).toBe("bigint");
+        expect(bufPtr).not.toBe(0n);
+
+        for (const makeView of [
+          (p, cb) => toBuffer(p, 0, 64, cb).length,
+          (p, cb) => toArrayBuffer(p, 0, 64, cb).byteLength,
+        ]) {
+          const callbackPtr = lib.symbols.getDeallocatorCallback();
+          expect(typeof callbackPtr).toBe("bigint");
+          const length = makeView(bufPtr, callbackPtr);
+          expect(length).toBe(64);
+          await spinUntil(() => lib.symbols.getDeallocatorCalledCount() === 1);
+          expect(lib.symbols.getDeallocatorCalledCount()).toBe(1);
+        }
+
+        const context = 0x123456789abcdef1n;
+        expect(BigInt(Number(context)) !== context).toBe(true);
+        for (const makeView of [
+          (p, ctx, cb) => toBuffer(p, 0, 16, ctx, cb).length,
+          (p, ctx, cb) => toArrayBuffer(p, 0, 16, ctx, cb).byteLength,
+        ]) {
+          const callbackPtr = lib.symbols.getCtxDeallocatorCallback();
+          expect(makeView(bufPtr, context, callbackPtr)).toBe(16);
+          await spinUntil(() => lib.symbols.getCtxDeallocatorSeen() === context);
+          expect(lib.symbols.getCtxDeallocatorSeen()).toBe(context);
+        }
+      } finally {
+        lib.close();
+      }
+    });
+
+    it("numeric FFIType.buffer and FFIType.buffer_length tags match their string labels", () => {
+      const lib = dlopen(FFI_FIXTURE_PATH, {
+        bl_echo_len: { args: [FFIType.buffer, FFIType.buffer_length], returns: "u64" },
+      });
+      try {
+        const view = new Uint8Array([1, 2, 3, 4]);
+        expect(lib.symbols.bl_echo_len(view, view)).toBe(4n);
+      } finally {
+        lib.close();
+      }
+
+      const bufferReturn = captureThrown(() => viewSource({ f: { args: [], returns: FFIType.buffer } }));
+      expect(bufferReturn.message).toBe(
+        "Cannot return a buffer to JavaScript (since byteLength and byteOffset are unknown)",
+      );
+      const lengthReturn = captureThrown(() => viewSource({ f: { args: [], returns: FFIType.buffer_length } }));
+      expect(lengthReturn.message).toBe("buffer_length is an argument-only type; it cannot be a return type");
+      expect(() => viewSource({ f: { args: [FFIType.buffer_length], returns: "void" } })).toThrow(/buffer_length/);
+      expect(() => new JSCallback(() => {}, { args: [FFIType.buffer_length], returns: "void" })).toThrow(
+        /buffer_length/,
+      );
+    });
+
+    it.concurrent("keeps BigInt pointer bits consistent across host, IC, and DFG CallFFI tiers", async () => {
+      const fixturePath = JSON.stringify(FFI_FIXTURE_PATH);
+      const modes = [
+        ["slow-path", { BUN_JSC_useFFIICStub: "0", BUN_JSC_useFFICallInDFG: "0" }],
+        [
+          "ic",
+          {
+            BUN_JSC_useConcurrentJIT: "0",
+            BUN_JSC_useFFIICStub: "1",
+            BUN_JSC_useFFICallInDFG: "0",
+            BUN_JSC_thresholdForJITAfterWarmUp: "10",
+            BUN_JSC_thresholdForOptimizeAfterWarmUp: "20",
+          },
+        ],
+        [
+          "dfg",
+          {
+            BUN_JSC_useConcurrentJIT: "0",
+            BUN_JSC_useFFIICStub: "1",
+            BUN_JSC_useFFICallInDFG: "1",
+            BUN_JSC_thresholdForJITAfterWarmUp: "10",
+            BUN_JSC_thresholdForOptimizeAfterWarmUp: "20",
+          },
+        ],
+      ];
+
+      const results = await Promise.all(
+        modes.map(async ([name, extraEnv]) => {
+          const script = `
+            import { dlopen, FFIType } from "bun:ffi";
+            import { numberOfDFGCompiles, optimizeNextInvocation } from "bun:jsc";
+            const mode = ${JSON.stringify(name)};
+            const lib = dlopen(${fixturePath}, {
+              ptr_bits_identity: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+              identity_ptr: { args: ["ptr_bigint"], returns: "ptr_bigint" },
+              ptr_bits_tag_byte: { args: ["ptr_bigint"], returns: "ptr_bigint" },
+            });
+            const idA = lib.symbols.ptr_bits_identity;
+            const idB = lib.symbols.identity_ptr;
+            const tagByte = lib.symbols.ptr_bits_tag_byte;
+            const wrapper = v => idA(v);
+            const vectors = [0n, 1n, 7n, 0xb40000755b86d000n, 0xb40000755b86d003n, 0x8000000000000001n, 0xffffffffffffffffn];
+            for (let i = 0; i < 2000; i++) wrapper(vectors[i % vectors.length]);
+            if (mode !== "slow-path") {
+              if (mode === "dfg") {
+                for (let i = 0; i < 20 && numberOfDFGCompiles(wrapper) === 0; i++) {
+                  optimizeNextInvocation(wrapper);
+                  wrapper(0xb40000755b86d003n);
+                }
+                if (numberOfDFGCompiles(wrapper) === 0) throw new Error("wrapper did not compile in DFG");
+              }
+              for (let i = 0; i < 20000; i++) wrapper(vectors[i % vectors.length]);
+            }
+            for (const v of vectors) {
+              const out = wrapper(v);
+              if (typeof out !== "bigint" || out !== v) throw new Error("roundtrip mismatch in " + mode + ": " + out);
+              const viaVoid = idB(v);
+              if (typeof viaVoid !== "bigint" || viaVoid !== v) throw new Error("void* roundtrip mismatch: " + viaVoid);
+              const byte = tagByte(v);
+              if (typeof byte !== "bigint" || byte !== (v >> 56n)) throw new Error("tag byte mismatch: " + byte);
+            }
+            const poly = (fn, v) => fn(v);
+            for (let i = 0; i < 20000; i++) {
+              const v = vectors[i % vectors.length];
+              const out = poly(i & 1 ? idA : idB, v);
+              if (out !== v) throw new Error("polymorphic mismatch");
+            }
+            Bun.gc(true);
+            for (const v of vectors) {
+              if (idA(v) !== v) throw new Error("post-GC mismatch");
+            }
+            lib.close();
+            console.log("ok");
+          `;
+          await using proc = Bun.spawn({
+            cmd: [bunExe(), "-e", script],
+            env: { ...bunEnv, ...extraEnv },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          return { name, stdout, stderr, exitCode, signalCode: proc.signalCode };
+        }),
+      );
+
+      for (const { name, ...result } of results) {
+        expect({ name, ...result }).toEqual({ name, stdout: "ok\n", stderr: "", exitCode: 0, signalCode: null });
+      }
+    });
+  });
+
+  it.skipIf(!isAndroid || !isArm64 || !FFI_FIXTURE_PATH)(
+    "Android AArch64 keeps live heap pointers exact through FFI and BigInt utilities",
+    async () => {
+      const libc = dlopen(libcPathForDlopen(), {
+        malloc: { args: ["u64"], returns: FFIType.ptr_bigint },
+        free: { args: [FFIType.ptr_bigint], returns: "void" },
+      });
+      const fixture = dlopen(FFI_FIXTURE_PATH, {
+        identity_ptr: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+        ptr_bits_tag_byte: { args: ["ptr_bigint"], returns: "ptr_bigint" },
+      });
+
+      const live = new Set();
+      const alloc = size => {
+        const p = libc.symbols.malloc(BigInt(size));
+        live.add(p);
+        return p;
+      };
+      const release = p => {
+        if (live.delete(p)) libc.symbols.free(p);
+      };
+
+      try {
+        const allocations = [];
+        for (let i = 0; i < 32; i++) {
+          const size = 48 + i * 16;
+          const p = alloc(size);
+          expect(typeof p).toBe("bigint");
+          expect(p).not.toBe(0n);
+          allocations.push({ p, size });
+        }
+
+        // Scudo only tags heap pointers on builds with heap tagging enabled; check exact round-trips
+        // for addresses outside Number's exact range without requiring tagged allocations to exist.
+        const notExactAsNumber = allocations.flatMap(({ p }) => [p, p + 3n]).filter(v => BigInt(Number(v)) !== v);
+        for (const v of notExactAsNumber) {
+          expect(fixture.symbols.identity_ptr(v)).toBe(v);
+          expect(fixture.symbols.ptr_bits_tag_byte(v)).toBe(v >> 56n);
+        }
+
+        for (const [i, { p }] of allocations.entries()) {
+          const expected = [];
+          const view = toBuffer(p, 0, 32);
+          for (let j = 0; j < 32; j++) {
+            const byte = (j * 13 + i) & 0xff;
+            view[j] = byte;
+            expected.push(byte);
+          }
+          for (let j = 0; j < 32; j++) {
+            expect(read.u8(p, j)).toBe(expected[j]);
+          }
+          expect(fixture.symbols.identity_ptr(p)).toBe(p);
+          expect(fixture.symbols.ptr_bits_tag_byte(p)).toBe(p >> 56n);
+          expect(Array.from(new Uint8Array(toArrayBuffer(p, 0, 32)))).toEqual(expected);
+          release(p);
+        }
+
+        const stringAlloc = alloc(64);
+        const textBytes = Buffer.from("android-tag\0", "utf8");
+        toBuffer(stringAlloc, 0, textBytes.length).set(textBytes);
+        expect(new CString(stringAlloc)).toBe("android-tag");
+        expect(CString(stringAlloc, 0, 11)).toBe("android-tag");
+        release(stringAlloc);
+
+        for (let i = 0; i < 500; i++) {
+          const p = alloc(64 + (i % 7) * 16);
+          expect(p).not.toBe(0n);
+          const interior = p + 3n;
+          expect(interior > p).toBe(true);
+          expect(toBuffer(interior, 0, 16).length).toBe(16);
+          expect(fixture.symbols.identity_ptr(interior)).toBe(interior);
+          expect(fixture.symbols.ptr_bits_tag_byte(interior)).toBe(p >> 56n);
+          release(p);
+        }
+        Bun.gc(true);
+      } finally {
+        for (const p of live) libc.symbols.free(p);
+        fixture.close();
+        libc.close();
+      }
+    },
+  );
 });
 
 describe.skipIf(!ABI_FIXTURE_PATH)("ABI conformance", () => {

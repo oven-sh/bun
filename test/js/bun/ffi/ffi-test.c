@@ -52,6 +52,16 @@ FFI_EXPORT uint16_t identity_uint16_t(uint16_t a);
 FFI_EXPORT uint32_t identity_uint32_t(uint32_t a);
 FFI_EXPORT uint64_t identity_uint64_t(uint64_t a);
 FFI_EXPORT void *identity_ptr(void *ident);
+FFI_EXPORT uintptr_t ptr_bits_identity(uintptr_t p);
+FFI_EXPORT uintptr_t ptr_bits_tag_byte(uintptr_t p);
+FFI_EXPORT uintptr_t ptr_bits_xor(uintptr_t p, uintptr_t mask);
+FFI_EXPORT uintptr_t ptr_bits_tagged_value(void);
+FFI_EXPORT uint64_t ptr_bits_get_calls(void);
+FFI_EXPORT void ptr_bits_reset_calls(void);
+FFI_EXPORT uintptr_t ptr_bits_invoke_cb(uintptr_t (*cb)(uintptr_t), uintptr_t value);
+FFI_EXPORT uintptr_t ptr_bits_call_cb_tagged(uintptr_t (*cb)(uintptr_t));
+FFI_EXPORT void *getCtxDeallocatorCallback(void);
+FFI_EXPORT uintptr_t getCtxDeallocatorSeen(void);
 
 FFI_EXPORT char add_char(char a, char b);
 FFI_EXPORT float add_float(float a, float b);
@@ -161,3 +171,26 @@ FFI_EXPORT int64_t cb_identity_neg_42_int64_t(int64_t (*cb)()) { return cb(); }
 
 FFI_EXPORT uint64_t bl_echo_len(const void *buf, uint64_t len) { (void)buf; return len; }
 FFI_EXPORT uint32_t bl_last_byte(const uint8_t *buf, uint64_t len) { return len ? buf[len - 1] : 999u; }
+
+static uint64_t ptr_bits_calls = 0;
+uintptr_t ptr_bits_identity(uintptr_t p) { ptr_bits_calls++; return p; }
+uintptr_t ptr_bits_tag_byte(uintptr_t p) { return (p >> 56) & 0xffULL; }
+uintptr_t ptr_bits_xor(uintptr_t p, uintptr_t mask) { return p ^ mask; }
+uintptr_t ptr_bits_tagged_value(void) { return 0xb40000755b86d003ULL; }
+uint64_t ptr_bits_get_calls(void) { return ptr_bits_calls; }
+void ptr_bits_reset_calls(void) { ptr_bits_calls = 0; }
+uintptr_t ptr_bits_invoke_cb(uintptr_t (*cb)(uintptr_t), uintptr_t value) { return cb(value); }
+uintptr_t ptr_bits_call_cb_tagged(uintptr_t (*cb)(uintptr_t)) { return cb(0xb40000755b86d003ULL); }
+
+static uintptr_t ctx_deallocator_seen = 0;
+static void ctx_deallocator(void *ptr, void *userData) {
+  (void)ptr;
+  __atomic_store_n(&ctx_deallocator_seen, (uintptr_t)userData, __ATOMIC_RELAXED);
+}
+void *getCtxDeallocatorCallback(void) {
+  __atomic_store_n(&ctx_deallocator_seen, 0, __ATOMIC_RELAXED);
+  return &ctx_deallocator;
+}
+uintptr_t getCtxDeallocatorSeen(void) {
+  return __atomic_load_n(&ctx_deallocator_seen, __ATOMIC_RELAXED);
+}

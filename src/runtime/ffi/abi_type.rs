@@ -46,6 +46,7 @@ pub(crate) enum ABIType {
     NapiValue = 19,
     Buffer = 20,
     BufferLength = 21,
+    PtrBigInt = 22,
 }
 
 bun_core::comptime_string_map! {
@@ -89,6 +90,7 @@ bun_core::comptime_string_map! {
     b"void*" => ABIType::Ptr,
     b"ptr" => ABIType::Ptr,
     b"pointer" => ABIType::Ptr,
+    b"ptr_bigint" => ABIType::PtrBigInt,
     b"void" => ABIType::Void,
     b"cstring" => ABIType::CString,
     b"i64_fast" => ABIType::I64Fast,
@@ -125,7 +127,7 @@ struct AbiRow {
 }
 
 #[rustfmt::skip]
-static ABI_TABLE: [AbiRow; 22] = {
+static ABI_TABLE: [AbiRow; 23] = {
     use ToC::*;
     const fn r(
         c_type: &'static [u8],
@@ -157,6 +159,7 @@ static ABI_TABLE: [AbiRow; 22] = {
     /* NapiValue */ r(b"napi_value", Special,                          None),
     /* Buffer    */ r(b"void*",      Fallible("JSVALUE_TO_BUFFER"),    None),
     /* BufferLen */ r(b"uint64_t",   Special,                          None),
+    /* PtrBigInt */ r(b"uintptr_t",  Fallible("JSVALUE_TO_PTR_BIGINT"), Some(("UINT64_TO_JSVALUE_SLOW(JS_GLOBAL_OBJECT, ", ")"))),
     ]
 };
 
@@ -168,7 +171,7 @@ impl ABIType {
 }
 
 impl ABIType {
-    pub(crate) const MAX: i32 = ABIType::NapiValue as i32;
+    pub(crate) const MAX: i32 = ABIType::PtrBigInt as i32;
 
     /// See [`ABI_TYPE_LABEL`].
     pub(crate) const LABEL: &'static __ComptimeStringMap_ABI_TYPE_LABEL = &ABI_TYPE_LABEL;
@@ -199,8 +202,17 @@ impl ABIType {
             19 => Self::NapiValue,
             20 => Self::Buffer,
             21 => Self::BufferLength,
+            22 => Self::PtrBigInt,
             _ => return None,
         })
+    }
+
+    /// JSC tag for call and slot conversion: `Uint64T` shares the 64-bit integer ABI and always boxes to `bigint`.
+    pub(crate) const fn jsc_type_tag(self) -> u8 {
+        match self {
+            Self::PtrBigInt => Self::Uint64T as u8,
+            _ => self as u8,
+        }
     }
 
     pub(crate) fn is_floating_point(self) -> bool {
@@ -248,7 +260,7 @@ impl fmt::Display for ToCFormatter<'_> {
             ToC::Fallible(function) => write!(
                 writer,
                 "{function}(JS_GLOBAL_OBJECT, {}, &threw, {symbol})",
-                self.tag as i32
+                self.tag.jsc_type_tag()
             ),
             ToC::SmallInt => write!(writer, "{symbol}.asInt64"),
             ToC::Special => match self.tag {

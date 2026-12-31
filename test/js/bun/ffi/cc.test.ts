@@ -1,4 +1,4 @@
-import { cc, CFunction, CString, JSCallback, ptr, type FFIFunction, type Library } from "bun:ffi";
+import { cc, CFunction, CString, FFIType, JSCallback, ptr, type FFIFunction, type Library } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   chmodSync,
@@ -17,6 +17,8 @@ import {
   dirWithoutFdPaths,
   expectRssDeltaBelow,
   isASAN,
+  isAndroid,
+  isFreeBSD,
   isLinux,
   isWindows,
   makeTreeSync,
@@ -296,6 +298,142 @@ it("does not run a \`ptr\` getter, which could detach the buffer of an earlier a
     expect(buffer.detached).toBe(false);
   } finally {
     library.close();
+  }
+});
+
+// TinyCC is disabled on Android and FreeBSD; its setjmp/longjmp handling conflicts with ASan.
+describe.skipIf(isASAN || isAndroid || isFreeBSD)("ptr_bigint in cc()", () => {
+  const source = /* c */ `
+    static unsigned long long calls = 0;
+    unsigned long long echo_bits(unsigned long long p) { calls++; return p; }
+    void *echo_void(void *p) { calls++; return p; }
+    void *echo_ptr_compat(void *p) { calls++; return p; }
+    unsigned long long get_calls(void) { return calls; }
+  `;
+
+  function compile(dir: string) {
+    return cc({
+      source: path.join(dir, "ptr.c"),
+      symbols: {
+        echo_bits: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+        echo_void: { args: ["ptr_bigint"], returns: "ptr_bigint" },
+        echo_ptr_compat: { args: [FFIType.ptr], returns: FFIType.ptr },
+        get_calls: { args: [], returns: "u64" },
+      },
+    });
+  }
+
+  it("returns unsigned bigint for every pointer result and preserves all argument bits", () => {
+    using dir = tempDir("bun-ffi-cc-ptr-bigint", { "ptr.c": source });
+    const lib = compile(String(dir));
+    const s = lib.symbols;
+    try {
+      const vectors: [bigint, bigint][] = [
+        [0n, 0n],
+        [1n, 1n],
+        [1024n, 1024n],
+        [0xb40000755b86d000n, 0xb40000755b86d000n],
+        [0xb40000755b86d003n, 0xb40000755b86d003n],
+        [0xb40000755b86d010n, 0xb40000755b86d010n],
+        [9007199254740993n, 9007199254740993n],
+        [0x8000000000000000n, 0x8000000000000000n],
+        [0xffffffffffffffffn, 0xffffffffffffffffn],
+        [-1n, 0xffffffffffffffffn],
+        [(1n << 64n) + 5n, 5n],
+      ];
+      for (const [input, expected] of vectors) {
+        for (const fn of [s.echo_bits, s.echo_void]) {
+          const out = fn(input);
+          expect(typeof out).toBe("bigint");
+          expect(out).toBe(expected);
+        }
+      }
+
+      for (const [input, expected] of [
+        [0, 0n],
+        [1, 1n],
+        [-1, 0xffffffffffffffffn],
+        [-5.5, 0xfffffffffffffffbn],
+        [2 ** 40, 0x10000000000n],
+      ] as [number, bigint][]) {
+        expect(s.echo_bits(input)).toBe(expected);
+        expect(s.echo_void(input)).toBe(expected);
+      }
+
+      // FFIType.ptr keeps its Number-or-null cc() contract, including rounding above 2^53.
+      const oldSmall = s.echo_ptr_compat(1024n);
+      expect(typeof oldSmall).toBe("number");
+      expect(oldSmall).toBe(1024);
+      expect(s.echo_ptr_compat(null)).toBe(null);
+      expect(s.echo_ptr_compat(0n)).toBe(null);
+      const view = new Uint8Array(8);
+      expect(typeof s.echo_ptr_compat(view)).toBe("number");
+      const oldTagged = s.echo_ptr_compat(0xb40000755b86d003n);
+      expect(typeof oldTagged).toBe("number");
+      expect(BigInt(oldTagged as number)).toBe(0xb40000755b86d000n);
+      expect(s.echo_void(0xb40000755b86d003n)).toBe(0xb40000755b86d003n);
+    } finally {
+      lib.close();
+    }
+  });
+
+  it("rejects non-address arguments before entering C without coercing objects", () => {
+    using dir = tempDir("bun-ffi-cc-ptr-bigint-errors", { "ptr.c": source });
+    const lib = compile(String(dir));
+    const s = lib.symbols;
+    const callUnknown = (value: unknown) => (s.echo_bits as (...args: unknown[]) => unknown)(value);
+
+    const badValues: unknown[] = [
+      null,
+      undefined,
+      true,
+      false,
+      "1",
+      Symbol("ptr"),
+      {},
+      { ptr: 1n },
+      new Uint8Array(4),
+      new ArrayBuffer(8),
+    ];
+    const errors: unknown[] = [];
+    let getterCalls = 0;
+    const getterObject = {
+      get ptr() {
+        getterCalls++;
+        return 1n;
+      },
+    };
+    let callsBefore = 0n;
+    let callsAfter = 0n;
+    let getterCallsAfter = 0;
+
+    try {
+      callsBefore = s.get_calls();
+      for (const value of badValues) errors.push(captureCcError(() => callUnknown(value)));
+      errors.push(captureCcError(() => (s.echo_bits as (...args: unknown[]) => unknown)()));
+      errors.push(captureCcError(() => callUnknown(getterObject)));
+      callsAfter = s.get_calls();
+      getterCallsAfter = getterCalls;
+    } finally {
+      lib.close();
+    }
+
+    expect(errors).toHaveLength(badValues.length + 2);
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as TypeError).message).toBe("bun:ffi cannot convert argument to 'u64'");
+    }
+    expect(callsAfter).toBe(callsBefore);
+    expect(getterCallsAfter).toBe(0);
+  });
+
+  function captureCcError(fn: () => unknown): unknown {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+    return new Error("expected call to throw");
   }
 });
 

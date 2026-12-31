@@ -60,6 +60,7 @@ const FFIType = {
   buffer: 20,
   buffer_length: 21,
   buffer_bytelength: 21,
+  ptr_bigint: 22,
 };
 
 const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";

@@ -1,4 +1,15 @@
-import { dlopen, FFIType, JSCallback, read, suffix, type CString, type Pointer } from "bun:ffi";
+import {
+  CFunction,
+  CString,
+  dlopen,
+  FFIType,
+  JSCallback,
+  read,
+  suffix,
+  toArrayBuffer,
+  toBuffer,
+  type Pointer,
+} from "bun:ffi";
 import * as tsd from "./utilities";
 
 // `suffix` is either "dylib", "so", or "dll" depending on the platform
@@ -56,6 +67,7 @@ const lib = dlopen(
         FFIType.cstring,
         FFIType.i64_fast,
         FFIType.u64_fast,
+        FFIType.ptr_bigint,
       ],
       returns: FFIType.void,
     },
@@ -102,6 +114,7 @@ function _arg(
     // eslint-disable-next-line @typescript-eslint/no-invalid-void-type
     void,
     CString,
+    number | bigint,
     number | bigint,
     number | bigint,
   ]
@@ -181,3 +194,32 @@ tsd.expectType<number>(read.f32(ptr, 0));
 tsd.expectType<number>(read.f64(ptr, 0));
 tsd.expectType<number>(read.ptr(ptr, 0));
 tsd.expectType<number>(read.intptr(ptr, 0));
+
+const bigintPtrLib = dlopen(path, {
+  byEnum: { args: [FFIType.ptr_bigint], returns: FFIType.ptr_bigint },
+  byLabel: { args: ["ptr_bigint"], returns: "ptr_bigint" },
+  mixedArgs: { args: [FFIType.ptr_bigint, "ptr_bigint"], returns: FFIType.ptr_bigint },
+} as const);
+
+tsd.expectType<bigint>(bigintPtrLib.symbols.byEnum(1n)).is<bigint>();
+tsd.expectType<bigint>(bigintPtrLib.symbols.byEnum(1)).is<bigint>();
+tsd.expectType<bigint>(bigintPtrLib.symbols.byLabel(0xb40000755b86d000n)).is<bigint>();
+tsd.expectType<bigint>(bigintPtrLib.symbols.mixedArgs(1n, 2n)).is<bigint>();
+
+// @ts-expect-error - null is rejected by ptr_bigint arguments; pass 0n for NULL
+bigintPtrLib.symbols.byEnum(null);
+// @ts-expect-error - TypedArrays use FFIType.ptr, not FFIType.ptr_bigint
+bigintPtrLib.symbols.byLabel(new Uint8Array(8));
+// @ts-expect-error - ptr_bigint always returns bigint, never number
+const bigintPtrNotNumber: number = bigintPtrLib.symbols.byEnum(1n);
+
+const bigintPtrCf = CFunction({ ptr: 1n, args: [FFIType.ptr_bigint], returns: "ptr_bigint" });
+bigintPtrCf;
+
+tsd.expectType<number>(read.u8(0xb40000755b86d000n, 0)).is<number>();
+tsd.expectType<bigint>(read.u64(0xb40000755b86d000n, 0)).is<bigint>();
+tsd.expectType<string>(new CString(0xb40000755b86d000n)).is<string>();
+tsd.expectType<Buffer>(toBuffer(1n, 0, 8, 2n)).is<Buffer>();
+tsd.expectType<ArrayBuffer>(toArrayBuffer(1n, 0, 8, 3n, 4n)).is<ArrayBuffer>();
+// @ts-expect-error - a sixth argument is not part of toBuffer
+toBuffer(1n, 0, 8, 3n, 4n, 5n);

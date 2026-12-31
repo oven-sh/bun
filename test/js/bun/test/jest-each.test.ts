@@ -366,7 +366,7 @@ describe.concurrent("titles", () => {
         "$missing 1|2 $abc",
         "1. 1, (1) 1-b $" + "{a} $1 $ $",
         "1 2 3 4",
-        "1 2 3→ $aé",
+        "1 2 3→ 3é",
         "1 100% 0 1 { a: 1 }",
         "%s $b",
         "1 $b { a: 1 }",
@@ -375,6 +375,20 @@ describe.concurrent("titles", () => {
         "$a $#",
         "$a $#",
       ],
+      exitCode: 0,
+    });
+  });
+
+  it("prefers exact keys before treating adjacent Unicode text as a title suffix", async () => {
+    expect(
+      await titlesOf([
+        ["最初の$kindから始める", `[{ kind: "thread" }]`],
+        ["$kindé", `[{ kind: "prefix", kindé: "exact" }]`],
+        ["$row.count件", `[{ row: { count: 2 } }]`],
+        ["$unknown名 $kindExtra", `[{ kind: "thread" }]`],
+      ]),
+    ).toEqual({
+      titles: ["最初のthreadから始める", "exact", "2件", "$unknown名 $kindExtra"],
       exitCode: 0,
     });
   });

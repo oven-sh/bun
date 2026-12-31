@@ -36,12 +36,17 @@ static OVERRIDES: Overrides = Overrides {
 };
 
 fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>) {
+    update_awaits_messages(target, heap);
+}
+
+fn update_awaits_messages<'a>(target: Target<'a>, heap: &JsHeap<'a>) {
     let target = target.payload_guard();
-    let awaits_messages = target.has_listeners(heap, EventName::Message);
+    let parent_port = GlobalScope::existing(heap).and_then(|it| js::parent_port(it, heap));
+    let awaits_messages = target.has_listeners(heap, EventName::Message)
+        && !parent_port.is_some_and(|it| it.payload_guard().is_read_by_program());
     if let Some(context) = target.context() {
         context.set_global_scope_awaits_messages(awaits_messages);
     }
-    let parent_port = GlobalScope::existing(heap).and_then(|it| js::parent_port(it, heap));
     if let Some(port) = parent_port {
         port.payload_guard()
             .set_global_scope_listens(awaits_messages);
@@ -184,6 +189,17 @@ impl GlobalScope {
         let has_listeners = Self::existing_target(heap)
             .is_some_and(|it| (it.payload_guard()).has_listeners(heap, EventName::Message));
         port.payload_guard().set_global_scope_listens(has_listeners);
+    }
+
+    /// From now on its messages wait for a listener that the program can still add, or for
+    /// `receiveMessageOnPort()`, and a listener of the global scope does not keep the thread alive. Both as in Node.
+    pub(super) fn did_read_parent_port(heap: &JsHeap<'_>) {
+        if let Some(port) = Self::existing(heap).and_then(|it| js::parent_port(it, heap)) {
+            port.payload_guard().set_read_by_program();
+        }
+        if let Some(target) = Self::existing_target(heap) {
+            update_awaits_messages(target, heap);
+        }
     }
 
     pub(super) fn set_entry_evaluated_hook<'a>(heap: &JsHeap<'a>, hook: JsLocal<'a, JSObject>) {

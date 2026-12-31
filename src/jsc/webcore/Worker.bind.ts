@@ -103,4 +103,5 @@ export const isMarkedAsUntransferable = inBinding("isMarkedAsUntransferable", {
 export const markAsUncloneable = inBinding("markAsUncloneable", { args: { value: b.object.otherAsNull } });
 export const setEntryEvaluatedHook = inBinding("setEntryEvaluatedHook", { args: { hook: b.object.otherAsNull } });
 export const setParentPort = inBinding("setParentPort", { args: { port: b.any } });
+export const didReadParentPort = inBinding("didReadParentPort", {});
 export const setStdioPorts = inBinding("setStdioPorts", { args: { ports: b.object.otherAsNull } });

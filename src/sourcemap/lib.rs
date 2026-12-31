@@ -488,7 +488,8 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 };
 
                 match parse_url(&arena, found_url.slice(), result) {
-                    Ok(parsed) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
+                    Ok(Some(parsed)) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
+                    Ok(None) => break 'try_inline,
                     Err(err) => {
                         inline_err = Some(err);
                         break 'try_inline;
@@ -836,7 +837,10 @@ impl SourceMapPieces {
 // ── parse entry points ────────────────────────────────────────────────────
 
 /// Parses an inline source map url like `data:application/json,....`
-/// Currently does not handle non-inline source maps.
+///
+/// `Ok(None)`: `source` is not a `data:` URL, so it holds no inline map and
+/// the caller looks elsewhere. `Err`: a `data:` URL that cannot be read or
+/// decoded.
 ///
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
@@ -846,7 +850,7 @@ pub(crate) fn parse_url(
     arena: &bun_alloc::Arena,
     source: &[u8],
     hint: ParseUrlResultHint,
-) -> crate::Result<ParseUrl> {
+) -> crate::Result<Option<ParseUrl>> {
     let json_bytes: &[u8] = 'json_bytes: {
         const DATA_PREFIX: &[u8] = b"data:application/json";
 
@@ -882,10 +886,13 @@ pub(crate) fn parse_url(
             }
         }
 
+        if !bun_core::strings::has_prefix_case_insensitive(source, b"data:") {
+            return Ok(None);
+        }
         return Err(crate::Error::UnsupportedFormat);
     };
 
-    parse_json(json_bytes, hint)
+    parse_json(json_bytes, hint).map(Some)
 }
 
 /// Parses a JSON source-map

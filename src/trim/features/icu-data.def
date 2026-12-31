@@ -27,3 +27,6 @@ icu-data compatibility-normalization : StringNormalize Lint IntlCollation IntlNu
 icu-language-group nb nn no
 icu-language-group en hi
 icu-language-group yue zh
+icu-language-group he iw
+icu-language-group id in
+icu-language-group mo ro

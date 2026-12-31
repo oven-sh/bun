@@ -15,18 +15,18 @@ pub(crate) fn resolve_wanted_groups(
     match (requested, used) {
         (Some(tags), _) => {
             for tag in tags {
-                let group = find_tag_group(languages, tag)
+                let found = find_tag_groups(languages, tag)
                     .ok_or_else(|| TrimRequestError::UnknownLocale(tag.clone()))?;
-                groups.push(group);
+                groups.extend(found);
             }
         }
         (None, UsedLocales::Unknown(_)) => return Ok(WantedLocaleGroups::All),
         (None, UsedLocales::Listed(tags)) => {
             for tag in tags {
-                let Some(group) = find_tag_group(languages, &tag.0) else {
+                let Some(found) = find_tag_groups(languages, &tag.0) else {
                     return Ok(WantedLocaleGroups::All);
                 };
-                groups.push(group);
+                groups.extend(found);
             }
         }
     }
@@ -36,8 +36,31 @@ pub(crate) fn resolve_wanted_groups(
     Ok(WantedLocaleGroups::Listed(groups))
 }
 
-fn find_tag_group(languages: &[IcuLanguage], tag: &[u8]) -> Option<LocaleGroup> {
-    find_group(languages, language_of(tag)?)
+fn find_tag_groups(
+    languages: &[IcuLanguage],
+    tag: &[u8],
+) -> Option<impl Iterator<Item = LocaleGroup>> {
+    let language = language_of(tag)?;
+    let own = find_group(languages, language)?;
+    let others = fallbacks_of(language, tag).iter();
+    let others = others.filter_map(|&&name| find_group(languages, name));
+    Some(others.chain([own]))
+}
+
+/// `Intl` doesn't support these tags and takes its default locale, which is en-US on Linux. `Intl.Locale` reads the
+/// language that ICU links "ars", "sh" and "tl" to.
+fn fallbacks_of(language: [u8; 4], tag: &[u8]) -> &'static [&'static [u8; 4]] {
+    let has = |variant: &[u8]| {
+        bun_core::strings::split_any(tag, b"-_").any(|it| it.eq_ignore_ascii_case(variant))
+    };
+    match &language {
+        b"ars\0" => &[b"en\0\0", b"ar\0\0"],
+        b"sh\0\0" => &[b"en\0\0", b"sr\0\0"],
+        b"tl\0\0" => &[b"en\0\0", b"fil\0"],
+        b"hy\0\0" if has(b"arevmda") => &[b"en\0\0"],
+        b"zh\0\0" if has(b"guoyu") || has(b"hakka") || has(b"xiang") => &[b"en\0\0"],
+        _ => &[],
+    }
 }
 
 fn language_of(tag: &[u8]) -> Option<[u8; 4]> {
@@ -163,6 +186,36 @@ mod tests {
     fn used_tag_without_data_wants_every_group_without_request() {
         assert_eq!(resolve(&listed(&["de", "xx"]), None), ALL);
         assert_eq!(resolve(&listed(&["x-private", "de"]), None), ALL);
+    }
+
+    #[test]
+    fn unsupported_tag_wants_its_fallbacks() {
+        let names = ["ar", "ars", "de", "en", "fil", "hy", "sh", "sr", "tl", "zh"];
+        let languages: Vec<_> = (names.iter().zip(0..))
+            .map(|(name, group)| IcuLanguage {
+                name: language_of(name.as_bytes()).unwrap(),
+                group: LocaleGroup(group),
+            })
+            .collect();
+        let cases: [(&str, &[u16]); 11] = [
+            ("ars", &[0, 1, 3]),
+            ("sh-Cyrl", &[3, 6, 7]),
+            ("TL_ph", &[3, 4, 8]),
+            ("hy-arevmda", &[3, 5]),
+            ("zh-guoyu", &[3, 9]),
+            ("zh-CN-Hakka", &[3, 9]),
+            ("zh-x-lvariant-xiang", &[3, 9]),
+            ("hy-arevela", &[5]),
+            ("zh-TW", &[9]),
+            ("de-hakka", &[2]),
+            ("fil", &[4]),
+        ];
+        for (tag, groups) in cases {
+            let requested = [Box::from(tag.as_bytes())];
+            let of_list = resolve_wanted_groups(&UNKNOWN, Some(&requested), &languages);
+            let of_constant = resolve_wanted_groups(&listed(&[tag]), None, &languages);
+            assert_eq!((of_list, of_constant), (wanted(groups), wanted(groups)));
+        }
     }
 
     #[test]

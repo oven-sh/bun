@@ -1,5 +1,6 @@
+import { readTrimTable } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows } from "harness";
 import { unsupported } from "../aot/harness/compiler";
 import { sharedBuilds } from "../aot/harness/shared-builds";
 import { canTrim, featureNamed, saysFeatureWasRemoved, sizeLeftIn, withoutFeatures } from "./compile-trim-features";
@@ -233,4 +234,26 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
       },
     );
   }
+});
+
+// A new version of ICU can change these. src/trim/locales.rs and src/trim/features/icu-data.def list them.
+describe.skipIf(!canTrim || isMacOS)("the locales that lead to another language", () => {
+  const groups = () => new Map(readTrimTable(bunExe()).icuLanguages.map(({ name, group }) => [name, group]));
+
+  test("Intl supports all languages of the data but three, and all variants but four", () => {
+    const isSupported = (tag: string) => Intl.NumberFormat.supportedLocalesOf(tag).length > 0;
+    const languages = [...groups().keys()];
+    const variants = "aaland arevela arevmda bokmal guoyu hakka lojban nynorsk saaho xiang".split(" ");
+    const withVariant = languages.filter(isSupported).flatMap(it => variants.map(variant => `${it}-${variant}`));
+    expect([...languages, ...withVariant].filter(tag => !isSupported(tag)).join()).toBe(
+      "ars,sh,tl,hy-arevmda,zh-guoyu,zh-hakka,zh-xiang",
+    );
+  });
+
+  test("an old code is in the group of the new one", () => {
+    const groupOf = groups();
+    const replaced = [...groupOf.keys()].filter(it => it !== Intl.getCanonicalLocales(it)[0]);
+    expect(replaced).toEqual(["in", "iw", "mo"]);
+    expect(replaced.map(it => groupOf.get(it))).toEqual(["id", "he", "ro"].map(it => groupOf.get(it)));
+  });
 });

@@ -45,9 +45,11 @@ describe.skipIf(availableParallelism() < 2)("a join of two tables loses no match
   const changes = [
     ...inStripes,
     "Set.clear()",
+    "Set.clear() after add()",
     "the first Map.set()",
     "the first Set.add()",
     "the first Map.getOrInsert()",
+    "the first Map.set() against a later one",
     "WeakMap.set()",
     "WeakMap.set() of an old key",
     "WeakSet.add()",

@@ -26,7 +26,7 @@ function lostMatches(make, step) {
       Atomics.store(counters, me * stride, id + 1);
       for (let spins = 0; spins < 2000 && Atomics.load(counters, (1 - me) * stride) <= id;) spins++;
       for (let delay = Math.random() * 16; delay > 0; delay--) Atomics.load(counters, ready);
-      if (!step(mine, other, id)) missed[id] = 1;
+      if (!step(mine, other, id, me)) missed[id] = 1;
     }
     return missed;
   }
@@ -45,6 +45,15 @@ const perRow = (make, step) => [
   },
 ];
 
+// One thread keeps to its first Map, and the other has a new one for each row.
+function firstAgainstLater(mine, other, id, me) {
+  const changed = mine[me ? id : 0];
+  const searched = other[me ? 0 : id];
+  changed.set(id, 1);
+  const hasSeen = searched.has(id);
+  return (!me && other[(id + 1) % rows].has(-1)) || hasSeen;
+}
+
 // No lookup is a tail call, which takes long enough to hide a missing fence.
 // prettier-ignore
 const cases = {
@@ -56,9 +65,11 @@ const cases = {
   "Set.add()": [() => new Set(), (mine, other, id) => (mine.add(id), !!other.has(id))],
   "Set.delete()": [() => new Set(ids.values()), (mine, other, id) => (mine.delete(id), !other.has(id))],
   "Set.clear()": perRow(() => new Set([1]), (mine, other) => (mine.clear(), !other.has(1))),
+  "Set.clear() after add()": perRow(() => new Set().add(1), (mine, other) => (mine.clear(), !other.has(1))),
   "the first Map.set()": perRow(() => new Map(), (mine, other) => (mine.set(1, 1), !!other.get(1))),
   "the first Set.add()": perRow(() => new Set(), (mine, other) => (mine.add(1), !!other.has(1))),
   "the first Map.getOrInsert()": perRow(() => new Map(), (mine, other) => (mine.getOrInsert(1, 1), !!other.get(1))),
+  "the first Map.set() against a later one": [() => ids.map(() => new Map()), firstAgainstLater],
   "WeakMap.set()": [() => new WeakMap(), (mine, other, id) => (mine.set(objects[id], 1), !!other.get(objects[id]))],
   "WeakMap.set() of an old key": [() => new WeakMap([[ids, -1]]), (mine, other, id) => (mine.set(ids, id), other.get(ids) >= id)],
   "WeakSet.add()": [() => new WeakSet(), (mine, other, id) => (mine.add(objects[id]), !!other.has(objects[id]))],

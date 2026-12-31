@@ -305,6 +305,7 @@ impl Request {
         Ok(headers.to_js(global))
     }
 
+    #[inline(always)]
     pub(crate) fn clone_headers(&self) -> Option<HeadersRef> {
         (self.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this)
     }
@@ -383,10 +384,11 @@ impl Request {
 
     /// For one that no server knows of.
     fn for_script(self) -> RefPtr<Self> {
-        if js_threads::enabled() && !matches!(self.body_value(), BodyValue::Locked(_)) {
-            self.sharing.set(Sharing::Shared);
+        let this = RefPtr::new(self);
+        if js_threads::enabled() && !matches!(this.body_value(), BodyValue::Locked(_)) {
+            this.sharing.set(Sharing::Shared);
         }
-        RefPtr::new(self)
+        this
     }
 
     /// Only this thread may use `signal`. The others go through its JS object.
@@ -1269,16 +1271,21 @@ impl Request {
         owned.clone_owned(owned.to_js(), cx)
     }
 
+    #[inline(always)]
     fn clone_owned(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        let js_wrapper = self.clone(cx)?.for_script().to_js(global_this);
+        let js_wrapper = self.cloned(cx, None)?.for_script().to_js(global_this);
         self.sync_cloned_body_stream_caches(wrapper, js_wrapper, global_this);
         Ok(js_wrapper)
     }
 
     /// A copy with its own headers and body, at `url` if there is one.
+    #[inline(always)]
     fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
-        self.ensure_url();
+        // With threads, `url` can only be tested under the lock.
+        if js_threads::enabled() || self.url.get().is_empty() {
+            self.ensure_url();
+        }
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
         Ok(Self::from_members(

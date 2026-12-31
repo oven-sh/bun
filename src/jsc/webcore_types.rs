@@ -268,6 +268,7 @@ const _: () = {
     }
 
     impl JsClass for Blob {
+        #[inline]
         fn from_js(value: &JSValue) -> Option<WrapperGuard<'_, Self>> {
             let blob = match Bun__Bindgen__Blob__fromJS(*value) {
                 blob if blob.is_null() => __bun_blob_from_build_artifact(*value),

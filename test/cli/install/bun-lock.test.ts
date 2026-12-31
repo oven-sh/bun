@@ -4104,11 +4104,11 @@ function projectOn(server: Bun.Server, files: Record<string, object>) {
   });
 }
 
-async function installAndReadLock(cwd: string) {
+async function installAndReadLock(cwd: string, moreEnv: Record<string, string> = {}, args: string[] = []) {
   await using proc = spawn({
-    cmd: [bunExe(), "install"],
+    cmd: [bunExe(), "install", ...args],
     cwd,
-    env: { ...env, BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache") },
+    env: { ...env, BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache"), ...moreEnv },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -4760,6 +4760,165 @@ it("the dependencies of a file: folder are requested while the dependency before
     "w/package.json": { name: "w", version: "1.0.0", dependencies: { y: "1.0.0" } },
   });
   expect(instancesOf(lock, "y")).toEqual({ "y": "y@1.0.0" });
+});
+
+async function installOverExpiredManifests(cwd: string) {
+  await rm(join(cwd, "bun.lock"));
+  return await installAndReadLock(cwd, { BUN_MANIFEST_CACHE: "1" });
+}
+
+it.each([
+  { what: "what the waiting dependency leads to", dependencies: { a: "^1.0.0" } },
+  { what: "what an exact version depends on", dependencies: { "0": "^1.0.0", b: "1.0.0" } },
+  { what: "a range next to an exact version", dependencies: { "0": "^1.0.0", b: "^1.0.0", z: "1.0.0" } },
+])("an expired manifest does not hold back the request for $what", async ({ dependencies }) => {
+  const ordered = await registryWithHolds({
+    "0": { "1.0.0": {} },
+    a: { "1.0.0": { dependencies: { b: "^1.0.0" } } },
+    b: { "1.0.0": { dependencies: { z: "^2.0.0" } } },
+    z: zVersions,
+  });
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies } });
+  const lock = await installAndReadLock(String(dir));
+
+  ordered.hold([{ manifest: Object.keys(dependencies)[0], until: "/z" }]);
+  expect(await installOverExpiredManifests(String(dir))).toBe(lock);
+});
+
+it("the requests go on after answers arrive in the middle of a walk over expired manifests", async () => {
+  const manifests: OrderedManifests = { "0": { "1.0.0": {} }, c100: { "1.0.0": {} } };
+  for (let i = 0; i < 100; i++) manifests[`c${i}`] = { "1.0.0": { dependencies: { [`c${i + 1}`]: "^1.0.0" } } };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { "0": "^1.0.0", c0: "^1.0.0" } } });
+  const lock = await installAndReadLock(String(dir), {}, ["--lockfile-only"]);
+
+  ordered.hold([{ manifest: "0", until: "/c100" }]);
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), { BUN_MANIFEST_CACHE: "1" }, ["--lockfile-only"])).toBe(lock);
+});
+
+it.each([
+  { what: "is not needed", dependencies: { x: "^1.0.0" }, junk: {} },
+  {
+    what: "is cached with the exact version",
+    dependencies: { x: "^1.0.0", y: "^1.0.0" },
+    junk: { junk: "junk@1.0.0" },
+  },
+])("a broken manifest that an expired manifest leads to $what", async ({ dependencies, junk }) => {
+  const x = { "1.0.0": { dependencies: { junk: "^1.0.0" } }, "1.1.0": {} };
+  const manifests: OrderedManifests = { x, y: { "1.0.0": { dependencies: { junk: "1.0.0" } } }, junk: { "1.0.0": {} } };
+  const broken: string[] = [];
+  const ordered = await registryWithHolds(manifests, broken);
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies } });
+  manifests.x = { "1.0.0": x["1.0.0"] };
+  expect(instancesOf(await installAndReadLock(String(dir)), "junk")).toEqual({ "junk": "junk@1.0.0" });
+
+  manifests.x = x;
+  broken.push("junk");
+  ordered.hold([{ manifest: "x", until: "/junk" }]);
+  const lock = await installOverExpiredManifests(String(dir));
+  expect(instancesOf(lock, "x")).toEqual({ "x": "x@1.1.0" });
+  expect(instancesOf(lock, "junk")).toEqual(junk);
+});
+
+it.each([
+  { by: "y", asked: "1.0.0", found: "z@1.0.0" },
+  { by: "y", asked: "^1.0.0", found: "z@1.1.0" },
+  // The summary looks for a later version of a direct dependency that was installed.
+  { by: "package.json", asked: "1.0.0", found: "z@1.0.0" },
+])("z@$asked of $by is $found after a guess learns that the registry removed z@1.0.0", async ({ by, asked, found }) => {
+  const x = { "1.0.0": { dependencies: { z: "^1.0.0" } }, "1.1.0": {} };
+  const z = { "1.0.0": {}, "1.1.0": { dependencies: { last: "^1.0.0" } } };
+  const y = { "1.0.0": { dependencies: { z: asked } } };
+  const manifests: OrderedManifests = { x, y, z, last: { "1.0.0": {} } };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  const dependencies = { x: "^1.0.0", ...(by === "y" ? { y: "^1.0.0" } : { z: asked }) };
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies } });
+  Object.assign(manifests, { x: { "1.0.0": x["1.0.0"] }, z: { "1.0.0": z["1.0.0"] } });
+  await installAndReadLock(String(dir));
+  await rm(join(String(dir), "node_modules"), { recursive: true });
+
+  // Only the new manifest of z leads to `last`.
+  Object.assign(manifests, { x, z: { "1.1.0": z["1.1.0"] } });
+  ordered.hold([{ manifest: "x", until: "/last" }]);
+  const lock = await installOverExpiredManifests(String(dir));
+  expect({ ...instancesOf(lock, "x"), ...instancesOf(lock, "z") }).toEqual({ x: "x@1.1.0", z: found });
+
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
+});
+
+it("a wrong guess does not move an offline install to a version that is not in the cache", async () => {
+  const x = { "1.0.0": { dependencies: { z: "^2.0.0" } }, "1.1.0": {} };
+  const z = { "1.0.0": {}, "2.0.0": {}, "1.1.0": {} };
+  const manifests: OrderedManifests = { x, y: { "1.0.0": { dependencies: { z: "^1.0.0" } } }, z };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { y: "^1.0.0" } } });
+  Object.assign(manifests, { x: { "1.0.0": x["1.0.0"] }, z: { "1.0.0": {}, "2.0.0": {} } });
+  const before = await installAndReadLock(String(dir));
+  const dependencies = { x: "^1.0.0", y: "^1.0.0" };
+  await write(join(String(dir), "package.json"), JSON.stringify({ name: "foo", dependencies }));
+  await installAndReadLock(String(dir));
+
+  await write(join(String(dir), "bun.lock"), before);
+  Object.assign(manifests, { x, z });
+  ordered.hold([{ manifest: "x", until: "/z" }]);
+  const lock = await installAndReadLock(String(dir), { BUN_MANIFEST_CACHE: "1" });
+  expect({ ...instancesOf(lock, "x"), ...instancesOf(lock, "z") }).toEqual({ x: "x@1.1.0", z: "z@1.0.0" });
+
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
+});
+
+it("a guess behind a row outside its override leaves the cached manifest of a removed version alone", async () => {
+  const w = { "1.0.0": { dependencies: { z: "^1.0.0" } }, "1.1.0": {} };
+  const z = { "1.0.0": {}, "1.1.0": {} };
+  const manifests: OrderedManifests = {
+    peer: { "1.0.0": {}, "2.0.0": {} },
+    w,
+    x: { "1.0.0": {}, "2.0.0": { dependencies: { w: "^1.0.0" } } },
+    y: { "1.0.0": { dependencies: { z: "1.0.0" }, peerDependencies: { peer: "^1.0.0" } } },
+    z,
+  };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  const dependencies = { x: "^1.0.0", y: "^1.0.0" };
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { ...dependencies, w: "^1.0.0" } } });
+  Object.assign(manifests, { w: { "1.0.0": w["1.0.0"] }, z: { "1.0.0": z["1.0.0"] } });
+  await installAndReadLock(String(dir));
+  await write(join(String(dir), "package.json"), JSON.stringify({ name: "foo", dependencies }));
+  const before = await installAndReadLock(String(dir));
+
+  // x resolves while the install waits for the manifest of `peer`.
+  const overrides = { peer: "^2.0.0", x: "^2.0.0" };
+  await write(join(String(dir), "package.json"), JSON.stringify({ name: "foo", dependencies, overrides }));
+  await write(
+    join(String(dir), "bun.lock"),
+    before.replace(`"packages": {`, `"overrides": ${JSON.stringify(overrides)}, "packages": {`),
+  );
+  Object.assign(manifests, { w, z: { "1.1.0": z["1.1.0"] } });
+  ordered.hold([{ manifest: "w", until: "/z" }]);
+  const lock = await installAndReadLock(String(dir), { BUN_MANIFEST_CACHE: "1" });
+  expect({ ...instancesOf(lock, "w"), ...instancesOf(lock, "z") }).toEqual({ w: "w@1.1.0", z: "z@1.0.0" });
+
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
+});
+
+it("manifests that were cached without publish times are fetched again for minimumReleaseAge", async () => {
+  using server = (await registryWithHolds({ a: { "1.0.0": { dependencies: { z: "^1.0.0" } } }, z: zVersions })).server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { a: "^1.0.0" } } });
+  const lock = await installAndReadLock(String(dir));
+
+  const bunfig = file(join(String(dir), "bunfig.toml"));
+  await bunfig.write((await bunfig.text()) + "minimumReleaseAge = 60\n");
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir))).toBe(lock);
 });
 
 it("an override that no version of an installed peer matches is a warning, as on a fresh install", async () => {

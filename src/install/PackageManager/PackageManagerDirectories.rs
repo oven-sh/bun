@@ -11,7 +11,7 @@ use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{Dependency, Integrity, PackageID, Resolution};
 use bun_paths::{self as path, Path, PathBuffer};
 use bun_semver as Semver;
-use bun_sys::{self as sys, Dir, Fd, File};
+use bun_sys::{self as sys, Dir, Fd, File, FileSystemType};
 
 use super::options::{self, Enable, LogLevel};
 use super::{Command, PackageManager, ProgressStrings, Subcommand};
@@ -110,6 +110,26 @@ pub enum DirectoryError {
 pub struct CacheDirectory {
     pub handle: Dir,
     pub path: ZBox,
+    file_system: std::sync::OnceLock<FileSystemType>,
+}
+
+impl CacheDirectory {
+    fn new(handle: Dir, path: ZBox) -> Self {
+        Self {
+            handle,
+            path,
+            file_system: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Only where it was measured to beat writing a new file. overlayfs copies the file and waits
+    /// for the disk first, and btrfs can stall.
+    pub(crate) fn edits_in_place_are_faster(&self) -> bool {
+        match (self.file_system).get_or_init(|| FileSystemType::of(&self.path)) {
+            FileSystemType::Ext | FileSystemType::Xfs | FileSystemType::Tmpfs => true,
+            FileSystemType::Other => false,
+        }
+    }
 }
 
 static CACHE_DIRECTORY: std::sync::OnceLock<CacheDirectory> = std::sync::OnceLock::new();
@@ -311,7 +331,7 @@ fn ensure_cache_directory(this: &mut PackageManager) -> sys::Maybe<&'static Cach
             && let Ok(handle) = Dir::cwd().make_open_path(&path, Default::default())
         {
             let path = ZBox::from_vec(path);
-            return Ok(CACHE_DIRECTORY.get_or_init(|| CacheDirectory { handle, path }));
+            return Ok(CACHE_DIRECTORY.get_or_init(|| CacheDirectory::new(handle, path)));
         }
         this.options.enable.set(Enable::CACHE, false);
     }
@@ -319,7 +339,7 @@ fn ensure_cache_directory(this: &mut PackageManager) -> sys::Maybe<&'static Cach
     let handle = Dir::cwd().make_open_path(b"node_modules/.cache", Default::default())?;
     let path =
         Path::resolve(&[FileSystem::get().top_level_dir(), b"node_modules/.cache"]).to_zbox();
-    Ok(CACHE_DIRECTORY.get_or_init(|| CacheDirectory { handle, path }))
+    Ok(CACHE_DIRECTORY.get_or_init(|| CacheDirectory::new(handle, path)))
 }
 
 pub struct CacheDir {

@@ -25,6 +25,7 @@ use crate::lockfile::package::Package;
 use crate::lockfile::reachable;
 use crate::lockfile_real as Lockfile;
 use crate::network_task::{ForTarballError, add_error_or_warning, stored_string};
+use crate::package_manager_real::INBOX;
 use crate::package_manager_real::directories::{
     try_get_cache_directory, try_get_temporary_directory, try_global_link_dir,
 };
@@ -1098,6 +1099,7 @@ fn takes_alias_target(
         return Ok(declared.satisfies(bound, buf, buf));
     }
     let name = name.to_vec();
+    this.manifests.accept_offer(name_hash);
     match prefetch_manifest(this, &name, name_hash, &|| None) {
         ManifestState::Ready => {}
         ManifestState::Requested(task_id) => return Err(task_id),
@@ -1149,7 +1151,7 @@ fn prefetch_manifest(
         this.options.minimum_release_age_ms.is_some(),
     );
     let cached: Option<Npm::PackageManifest> = match cached {
-        Some((_, Freshness::Fresh)) => return ManifestState::Ready,
+        Some((_, Freshness::Fresh | Freshness::Superseded)) => return ManifestState::Ready,
         // `bind_row` takes an exact version from an expired manifest without asking the registry.
         Some((manifest, Freshness::Expired)) => {
             if exact().is_some_and(|exact| manifest.find_by_version(exact).is_some()) {
@@ -1215,10 +1217,10 @@ fn request_ahead(this: &mut PackageManager) {
         request_row_ahead(this, id, item);
     }
     for task_id in core::mem::take(&mut this.look_ahead.arrived) {
-        if let Some(wanted) = this.look_ahead.waiting.remove(&task_id) {
-            look_ahead(this, wanted);
-        }
+        let wanted = this.look_ahead.waiting.remove(&task_id);
+        this.look_ahead.wanted.extend(wanted);
     }
+    look_ahead(this);
 }
 
 /// Requests what the row `id` of `item` will need when its turn comes, and looks ahead from it.
@@ -1284,7 +1286,7 @@ fn request_row_ahead(this: &mut PackageManager, id: DependencyID, item: Lockfile
         install_peer,
         latest_for_target,
     );
-    if settled.is_some() || this.look_ahead.seen.insert(asked.name_hash, ()).is_some() {
+    if settled.is_some() {
         return;
     }
     let buf = this.lockfile.buffers.string_bytes.as_slice();
@@ -1295,7 +1297,7 @@ fn request_row_ahead(this: &mut PackageManager, id: DependencyID, item: Lockfile
         asked.name_hash,
         install_peer,
     );
-    look_ahead(this, wanted);
+    this.look_ahead.want(wanted);
 }
 
 /// Starts the download of a git, GitHub or tarball dependency before its turn. The package waits
@@ -1451,32 +1453,67 @@ impl Wanted {
             None,
         )
     }
+
+    fn exact_version(&self) -> Option<Semver::Version> {
+        self.version()?.try_npm()?.version.get_exact_version()
+    }
 }
 
-/// Requests the manifest of `first`. Once that is in memory, guesses which version `first` will
-/// resolve to, and does the same for everything that version depends on. See `LookAhead`.
-fn look_ahead(this: &mut PackageManager, first: Wanted) {
-    let mut stack = vec![first];
-    while let Some(wanted) = stack.pop() {
-        let exact = || wanted.version()?.try_npm()?.version.get_exact_version();
-        match prefetch_manifest(this, wanted.name(), wanted.name_hash, &exact) {
-            ManifestState::Ready => follow_likely_version(this, &wanted, &mut stack),
-            ManifestState::Requested(task_id) => {
-                let _ = this.look_ahead.waiting.insert(task_id, wanted);
+impl package_manager_real::LookAhead {
+    /// Queues `wanted` unless it was looked at before.
+    fn want(&mut self, wanted: Wanted) {
+        let seen = match wanted.exact_version() {
+            Some(_) => {
+                (self.seen_exact).insert(Semver::string::Builder::string_hash(&wanted.text), ())
             }
-            ManifestState::Unavailable => {}
+            None => self.seen.insert(wanted.name_hash, ()),
+        };
+        if seen.is_none() {
+            self.wanted.push_back(wanted);
         }
     }
 }
 
-/// Pushes what the version that `wanted` most likely resolves to depends on, except for the
-/// packages that were looked at before. The manifest of `wanted` is in memory.
-fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut Vec<Wanted>) {
+/// Requests the manifests of `LookAhead::wanted`, guesses which versions they will resolve to, and
+/// does the same for everything those versions depend on.
+fn look_ahead(this: &mut PackageManager) {
+    while let Some(wanted) = this.look_ahead.wanted.pop_front() {
+        let exact = || wanted.exact_version();
+        let state = prefetch_manifest(this, wanted.name(), wanted.name_hash, &exact);
+        follow_likely_version(this, &wanted);
+        if state != ManifestState::Unavailable {
+            this.look_ahead.seen.insert(wanted.name_hash, ());
+        }
+        if let ManifestState::Requested(task_id) = state {
+            this.look_ahead.waiting.entry(task_id).or_insert(wanted);
+        }
+        // With a cache on disk this loop can walk the whole graph, so neither the answers nor the
+        // requests wait for it. `run_tasks` comes back for the rest.
+        if this.network_task_fifo.readable_length() > 0 && INBOX.has_finished_tasks() {
+            return;
+        }
+        if this.network_task_fifo.writable_length() == 0 {
+            run_tasks::flush_network_queue(this);
+            let _ = run_tasks::schedule_tasks(this);
+        }
+    }
+}
+
+/// Queues what the version that `wanted` most likely resolves to depends on, except for the
+/// packages that were looked at before. An expired manifest is good enough for a guess.
+fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted) {
     let name_hash = wanted.name_hash;
+    let has_patches = has_patched_versions(this);
+    let Some(manifest) = (this.manifests).of_any_age_in_memory(wanted.name(), name_hash) else {
+        return;
+    };
+    // It was cached before the option was set, so it does not say when a version was published.
+    if this.options.minimum_release_age_ms.is_some() && !manifest.pkg.has_extended_manifest() {
+        return;
+    }
     let Some(version) = wanted.version() else {
         return;
     };
-    let has_patches = has_patched_versions(this);
 
     // If the lockfile has a version that the range accepts, the dependency most likely shares it,
     // and what that version depends on is queued already.
@@ -1494,9 +1531,6 @@ fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut
         return;
     }
 
-    let Some(manifest) = (this.manifests).by_name_hash_in_memory(wanted.name(), name_hash) else {
-        return;
-    };
     let Some(found) = manifest
         .find_for_dependency(
             &version,
@@ -1551,7 +1585,9 @@ fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut
             }
             let range = range.slice(&manifest.string_buf);
             let name = alias.slice(&manifest.string_buf);
-            stack.extend(follow.dependency(name, alias.hash, range, is_peer));
+            if let Some(next) = follow.dependency(name, alias.hash, range, is_peer) {
+                follow.look_ahead.want(next);
+            }
         }
     }
 }
@@ -1566,8 +1602,7 @@ struct Follow<'a> {
 }
 
 impl Follow<'_> {
-    /// Returns the dependency `alias@range` if it is worth following, and then marks its package
-    /// as looked at.
+    /// Returns the dependency `alias@range` if it is worth following.
     fn dependency(
         &mut self,
         alias: &[u8],
@@ -1612,14 +1647,11 @@ impl Follow<'_> {
             return None;
         };
         // The name comes from somebody else's package, so it is checked as `unsafe_name` does.
-        let is_new = is_safe_name(next.name())
-            && (self.look_ahead.seen.insert(next.name_hash, ())).is_none();
-        is_new.then_some(next)
+        is_safe_name(next.name()).then_some(next)
     }
 }
 
-/// Looks ahead from what a package that waits for its turn depends on, except for the names in
-/// `locked`.
+/// Queues what a package that waits for its turn depends on, except for the names in `locked`.
 #[cold]
 pub(crate) fn look_ahead_from(
     this: &mut PackageManager,
@@ -1636,25 +1668,21 @@ pub(crate) fn look_ahead_from(
         look_ahead: &mut this.look_ahead,
         follows_peers,
     };
-    let wanted: Vec<Wanted> = rows
-        .iter()
-        .filter(|row| {
-            !row.behavior.is_bundled()
-                && !row.behavior.is_optional_peer()
-                && (follows_peers || !row.behavior.is_peer())
-                && !locked.contains(&row.name_hash)
-        })
-        .filter_map(|row| {
-            follow.dependency(
-                row.name.slice(buf),
-                row.name_hash,
-                row.version.literal.slice(buf),
-                row.behavior.is_peer(),
-            )
-        })
-        .collect();
-    for wanted in wanted {
-        look_ahead(this, wanted);
+    let followed = rows.iter().filter(|row| {
+        !row.behavior.is_bundled()
+            && !row.behavior.is_optional_peer()
+            && (follows_peers || !row.behavior.is_peer())
+            && !locked.contains(&row.name_hash)
+    });
+    for row in followed {
+        if let Some(next) = follow.dependency(
+            row.name.slice(buf),
+            row.name_hash,
+            row.version.literal.slice(buf),
+            row.behavior.is_peer(),
+        ) {
+            follow.look_ahead.want(next);
+        }
     }
 }
 
@@ -1943,7 +1971,7 @@ pub(crate) fn bind_row(
     } else {
         resolution
     };
-    let mut loaded_manifest: Option<Npm::PackageManifest> = None;
+    let mut loaded_manifest: Option<(Npm::PackageManifest, Freshness)> = None;
 
     match version.tag() {
         dependency::version::Tag::DistTag
@@ -2005,19 +2033,6 @@ pub(crate) fn bind_row(
 
                     debug_assert!(task_id.get() != 0);
 
-                    if this.has_created_network_task(task_id, dependency.behavior.requirement()) {
-                        if this.manifest_failures.contains_key(&task_id) {
-                            report_manifest_failure(this, task_id, id, dependency, &name_str);
-                            return Ok(Row::Done);
-                        }
-                        // The code that marked the task as failed also reported why, like
-                        // `--offline` does.
-                        if this.network_task_has_failed(task_id) {
-                            return Ok(Row::Done);
-                        }
-                        return Ok(wait_for(this, task_id));
-                    }
-
                     let needs_extended_manifest = this.options.minimum_release_age_ms.is_some();
                     if this.options.enable.manifest_cache() {
                         let scope = this.options.scope_for_package_name(&name_str);
@@ -2030,11 +2045,12 @@ pub(crate) fn bind_row(
                                 needs_extended_manifest,
                             )
                         {
-                            let manifest: &Npm::PackageManifest =
-                                loaded_manifest.insert(manifest.clone());
+                            let (manifest, _) =
+                                &*loaded_manifest.insert((manifest.clone(), freshness));
                             let excludes = this.options.minimum_release_age_excludes;
 
-                            // An exact version in an expired manifest needs no request.
+                            // An exact version in an expired manifest needs no request, so one
+                            // that was made on a guess can neither hold it back nor fail it.
                             let exact = (version.try_npm())
                                 .filter(|npm| npm.version.is_exact())
                                 .map(|npm| npm.version.head.head.range.left.version);
@@ -2067,7 +2083,6 @@ pub(crate) fn bind_row(
                                 {
                                     // Report it the same way as for a fresh manifest.
                                     resolve_result_ = Err(crate::Error::TooRecentVersion);
-                                    let _ = this.network_dedupe_map.remove(&task_id);
                                     continue 'retry_with_new_resolve_result;
                                 }
                                 if let Some(new_resolve_result) =
@@ -2088,21 +2103,37 @@ pub(crate) fn bind_row(
                                     .flatten()
                                 {
                                     resolve_result_ = Ok(Some(new_resolve_result));
-                                    let _ = this.network_dedupe_map.remove(&task_id);
                                     continue 'retry_with_new_resolve_result;
                                 }
                             }
-
-                            // The offline modes treat every cached manifest as fresh. In that case
-                            // `Expired` means the full manifest is needed.
-                            if freshness == Freshness::Fresh
-                                && (this.options.enable.manifest_cache_control()
-                                    || this.options.offline != OfflineMode::Online)
-                            {
-                                let _ = this.network_dedupe_map.remove(&task_id);
-                                continue 'retry_from_manifests_ptr;
-                            }
                         }
+                    }
+
+                    if this.manifests.accept_offer(name_hash) {
+                        continue 'retry_from_manifests_ptr;
+                    }
+
+                    if this.has_created_network_task(task_id, dependency.behavior.requirement()) {
+                        if this.manifest_failures.contains_key(&task_id) {
+                            report_manifest_failure(this, task_id, id, dependency, &name_str);
+                            return Ok(Row::Done);
+                        }
+                        // The code that marked the task as failed also reported why, like
+                        // `--offline` does.
+                        if this.network_task_has_failed(task_id) {
+                            return Ok(Row::Done);
+                        }
+                        return Ok(wait_for(this, task_id));
+                    }
+
+                    // The offline modes treat every cached manifest as fresh. In that case
+                    // `Expired` means the full manifest is needed.
+                    if let Some((_, Freshness::Fresh)) = loaded_manifest
+                        && (this.options.enable.manifest_cache_control()
+                            || this.options.offline != OfflineMode::Online)
+                    {
+                        let _ = this.network_dedupe_map.remove(&task_id);
+                        continue 'retry_from_manifests_ptr;
                     }
 
                     if this.options.offline == OfflineMode::Offline {
@@ -2135,7 +2166,7 @@ pub(crate) fn bind_row(
                         this,
                         task_id,
                         &name_str,
-                        loaded_manifest.as_ref(),
+                        loaded_manifest.as_ref().map(|(manifest, _)| manifest),
                         dependency.behavior.requirement(),
                     )?;
                     return Ok(wait_for(this, task_id));

@@ -401,6 +401,11 @@ pub(crate) struct LookAhead {
     /// enough: its versions mostly depend on the same packages, and a second range mostly shares
     /// the version that the first one picked.
     pub(crate) seen: HashMap<PackageNameHash, (), bun_collections::IdentityContext<u64>>,
+    /// The exact versions that were looked at, by the hash of `Wanted::text`. An expired manifest
+    /// can serve one without a request, which a range on the same package still needs.
+    pub(crate) seen_exact: HashMap<u64, (), bun_collections::IdentityContext<u64>>,
+    /// What to look at next, nearest to the front of the queue first.
+    pub(crate) wanted: VecDeque<Wanted>,
     /// The dependency to follow once a manifest arrives, by the task that fetches it.
     pub(crate) waiting: HashMap<Task::Id, Wanted, bun_collections::IdentityContext<Task::Id>>,
     /// The manifest tasks that have finished since `request_ahead` last ran.
@@ -477,6 +482,10 @@ pub(crate) static INBOX: Inbox = Inbox {
 };
 
 impl Inbox {
+    pub(crate) fn has_finished_tasks(&self) -> bool {
+        !self.network_tasks.is_empty() || !self.resolve_tasks.is_empty()
+    }
+
     pub(crate) fn decrement_pending_tasks(&self) {
         self.pending_tasks.fetch_sub(1, Ordering::Release);
     }

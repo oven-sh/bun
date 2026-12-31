@@ -13,6 +13,7 @@ use bun_wyhash::Wyhash11;
 use crate::npm;
 use crate::package_manager::INBOX;
 use crate::package_manager::directories::TemporaryDirectory;
+use crate::package_manifest_map::Value as ManifestEntry;
 use crate::{
     DependencyID, ExtractData, ExtractTarball, Lockfile, NetworkTask, PackageID, PackageManager,
     PatchTask, Resolution,
@@ -231,7 +232,12 @@ impl Task {
                         npm::registry::PackageVersionResponse::Fresh(result)
                         | npm::registry::PackageVersionResponse::Cached(result) => {
                             this.status = Status::Success;
-                            *manifest = Some(result);
+                            *manifest = Some(ManifestEntry::Manifest(result));
+                            break 'body;
+                        }
+                        npm::registry::PackageVersionResponse::Offered(offer) => {
+                            this.status = Status::Success;
+                            *manifest = Some(ManifestEntry::Offered(offer));
                             break 'body;
                         }
                         npm::registry::PackageVersionResponse::NotFound => {
@@ -366,7 +372,7 @@ pub(crate) enum Job {
         network: Unique<NetworkTask>,
         /// `None` if the manifest cache is off or cannot be written.
         temp_dir: Option<&'static TemporaryDirectory>,
-        manifest: Option<npm::PackageManifest>,
+        manifest: Option<ManifestEntry>,
     },
     Extract {
         tarball: ExtractTarball,

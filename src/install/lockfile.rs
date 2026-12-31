@@ -2755,18 +2755,13 @@ impl Lane {
         }
     }
 
-    /// `skips_first_row` is true if the first row of this lane is the one that the queue waits for.
-    fn next_unrequested(&mut self, skips_first_row: bool) -> Option<QueuedRows> {
+    fn next_unrequested(&mut self) -> Option<QueuedRows> {
         let index = self.requested.max(self.finished) - self.finished;
         if index >= self.items.readable_length() {
             return None;
         }
         self.requested = self.finished + index + 1;
-        let mut item = self.items.peek_item(index);
-        if index == 0 && skips_first_row {
-            item.rows = DependencySlice::new(item.rows.off + 1, item.rows.len - 1);
-        }
-        Some(item)
+        Some(self.items.peek_item(index))
     }
 
     fn clear(&mut self) {
@@ -2876,11 +2871,9 @@ impl DependencyQueue {
         }
     }
 
-    /// Each call returns rows behind the head row that have not started their downloads yet.
+    /// Each call returns rows that nothing has looked ahead from yet.
     pub(crate) fn next_unrequested(&mut self) -> Option<QueuedRows> {
-        let head_is_commanded = !self.commanded.is_empty();
-        (self.commanded.next_unrequested(true))
-            .or_else(|| self.found.next_unrequested(!head_is_commanded))
+        (self.commanded.next_unrequested()).or_else(|| self.found.next_unrequested())
     }
 
     pub(crate) fn clear(&mut self) {

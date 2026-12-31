@@ -2242,7 +2242,7 @@ fn scan_folder(
             continue;
         }
         if name.first() == Some(&b'@') && kind == EntryKind::Directory {
-            let Ok(scope_dir) = dir.open_at(&name) else {
+            let Some(scope_dir) = open_real_subdir(&dir, &name) else {
                 continue;
             };
             let scope_path = join(folder_path, &name);
@@ -2705,7 +2705,7 @@ fn unlink_links(dir: &Dir, should_unlink: &dyn Fn(&Dir, &[u8], &[u8]) -> bool) -
                 }
             }
             EntryKind::Directory if name.first() == Some(&b'@') => {
-                let Ok(scope_dir) = dir.open_at(&name) else {
+                let Some(scope_dir) = open_real_subdir(dir, &name) else {
                     continue;
                 };
                 let mut unlinked_from_scope = false;

@@ -746,7 +746,10 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
     expect(exitCode).toBe(0);
   });
 
-  test("overrides are ignored with a warning when the workspaces cannot be loaded", async () => {
+  test.each([
+    [JSON.stringify({ name: "twin" }), 'Workspace name "twin" already exists'],
+    ["{", 'ParserError reading package\\.json for workspace package "b" from ".*"'],
+  ])("overrides are ignored with a warning when a workspace has %s", async (manifest, reason) => {
     using registry = fixtureRegistry();
     using dir = tempDir("autoinstall-overrides-ignored", {
       "package.json": JSON.stringify({
@@ -756,7 +759,7 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
         overrides: { "no-deps": "1.0.1" },
       }),
       "a/package.json": JSON.stringify({ name: "twin" }),
-      "b/package.json": JSON.stringify({ name: "twin" }),
+      "b/package.json": manifest,
       "index.js": `console.log(require("one-range-dep").dependencies["no-deps"].version);\n`,
       "bunfig.toml": registry.bunfig,
     });
@@ -764,7 +767,7 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
     expect(await runAutoInstall(String(dir), "index.js")).toEqual({
       stdout: "1.1.0\n",
       stderr: expect.stringMatching(
-        /^warn: ignoring overrides, catalogs and workspaces in .*package\.json: Workspace name "twin" already exists\n$/,
+        new RegExp(`^warn: ignoring overrides, catalogs and workspaces in .*package\\.json: ${reason}\n$`),
       ),
       exitCode: 0,
     });
@@ -2980,6 +2983,7 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
     [false, "packages/member", ["packages/*", "!packages/**"]],
     [false, "packages/.member", ["packages/*"]],
     [false, "packages/.git/member", ["packages/**"]],
+    [false, "packages/member", ["packages/*", 1]],
     [false, "packages/member", []],
   ] as [boolean, string, unknown[]][])("is a member: %p, %s of %j", async (isMember, folder, workspaces) => {
     const result = await autoInstall({
@@ -2993,20 +2997,6 @@ describe("auto-install reads the registries and credentials of .npmrc", () => {
       }),
     });
     expect(result).toEqual(isMember ? fromPrivateRegistry : fromDefaultRegistry);
-  });
-
-  cell("an entry of `workspaces` that is not a string does not change who is a member", async () => {
-    const result = await autoInstall({
-      args: ["x.mjs"],
-      cwd: dir => join(dir, "app", "packages", "member"),
-      files: r => ({
-        "app/.npmrc": scopeAndToken(r),
-        "app/package.json": JSON.stringify({ name: "app", workspaces: ["packages/*", 1] }),
-        "app/packages/member/package.json": JSON.stringify({ name: "member" }),
-        "app/packages/member/x.mjs": importIt,
-      }),
-    });
-    expect(result).toEqual({ ...fromPrivateRegistry, stderr: expect.stringContaining("expects an array of strings") });
   });
 
   cell("a folder that `workspaces` matches is no member without a name", async () => {

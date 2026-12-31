@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "bun";
 import { install_test_helpers } from "bun:internal-for-testing";
 import { beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { open } from "fs/promises";
 import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
@@ -105,13 +105,13 @@ test.concurrent.skipIf(isWindows || isRoot).each([
 });
 
 test.concurrent.skipIf(isWindows || isRoot).each([
-  [["pkgs/*", "!pkgs/secret"], 0o000, true],
-  [["pkgs/*", "!pkgs/secret"], 0o444, true],
-  [["pkgs/**", "!pkgs/secret/**"], 0o000, true],
+  [["pkgs/*", "!pkgs/secret"], 0o000, null],
+  [["pkgs/*", "!pkgs/secret"], 0o444, null],
+  [["pkgs/**", "!pkgs/secret/**"], 0o000, null],
   // pkgs/secret/a would be a member.
-  [["pkgs/**", "!pkgs/secret"], 0o000, false],
-  [["pkgs/*", "pkgs/*/*", "!pkgs/secret"], 0o000, false],
-])("%j, mode %o: the excluded directory is passed over: %p", async (workspaces, mode, isPassedOver) => {
+  [["pkgs/**", "!pkgs/secret"], 0o000, "pkgs/**"],
+  [["pkgs/*", "pkgs/*/*", "!pkgs/secret"], 0o000, "pkgs/*/*"],
+])("%j, mode %o: the entry that fails on the excluded directory is %p", async (workspaces, mode, failed) => {
   using dir = tempDir("bad-workspace-negated-eacces", {
     "package.json": rootPackageJson(workspaces),
     ...PKG1,
@@ -120,9 +120,10 @@ test.concurrent.skipIf(isWindows || isRoot).each([
   const secret = join(String(dir), "pkgs", "secret");
   chmodSync(secret, mode);
   try {
-    if (isPassedOver) await expectOnlyPkg1Found(String(dir));
-    else
-      expect(await runInstall(String(dir))).toMatchObject({ stderr: expect.stringContaining("EACCES"), exitCode: 1 });
+    if (!failed) return await expectOnlyPkg1Found(String(dir));
+    const { stderr, exitCode } = await runInstall(String(dir));
+    expect(errorLines(stderr)).toEqual([`error: Failed to run workspace pattern ${failed}: EACCES (open "${secret}")`]);
+    expect(exitCode).toBe(1);
   } finally {
     chmodSync(secret, 0o755);
   }
@@ -615,55 +616,70 @@ describe.concurrent.each([
   });
 });
 
-describe.concurrent("below a root whose workspaces entries cannot all be read", () => {
+describe.concurrent("below a root with a glob entry that fails", () => {
   const folders = {
-    "pkgs/aa/package.json": JSON.stringify({ name: "aa" }),
     ...PKG1,
-    "pkgs/zz/package.json": JSON.stringify({ name: "zz" }),
+    "pkgs/nameless/package.json": "{}",
     "other/package.json": JSON.stringify({ name: "other" }),
+    "data/pg": {},
   };
-  async function expectRootIsFound(dir: string, error: string) {
-    const installed = await runInstall(join(dir, "pkgs", "pkg1"));
-    expect(errorLines(installed.stderr)).toEqual([error]);
-    expect(installed.exitCode).toBe(1);
-
-    const alone = await runInstall(join(dir, "other"));
-    expect(errorLines(alone.stderr)).toEqual([]);
-    expect(alone.exitCode).toBe(0);
+  async function install(cwd: string, args: string[] = [], env = bunEnv) {
+    const { stderr, exitCode } = await runBun(["install", ...args], cwd, env);
+    return { problems: stderr.split(/\r?\n/).filter(line => /^(warn|error|note):/.test(line)), exitCode };
+  }
+  const quiet = { problems: [], exitCode: 0 };
+  async function expectOnlyTheMemberIsTold(dir: string, path: string, code: string) {
+    expect({
+      member: await install(join(dir, "pkgs", "pkg1")),
+      silent: await install(join(dir, "pkgs", "pkg1"), ["--silent"]),
+      nameless: await install(join(dir, "pkgs", "nameless")),
+      other: await install(join(dir, "other")),
+    }).toEqual({
+      member: {
+        problems: [
+          `warn: ignoring the workspace root "${dir}": failed to read "${path}": ${code}`,
+          'note: fix that path or exclude it in "workspaces"',
+        ],
+        exitCode: 0,
+      },
+      silent: quiet,
+      nameless: quiet,
+      other: quiet,
+    });
+  }
+  function withMissingDirectory(root: string) {
+    writeFileSync(join(root, "package.json"), rootPackageJson([`${root.replaceAll("\\", "/")}/missing/*`, "pkgs/*"]));
   }
 
-  test.each([[[1, "pkgs/pkg1"]], [["pkgs/*", 1]]])("a member of %j is not a separate project", async workspaces => {
-    using dir = tempDir("bad-workspace-member", { "package.json": JSON.stringify({ workspaces }), ...folders });
-    await expectRootIsFound(String(dir), "error: Workspaces expects an array of strings, like:");
-  });
-
-  test("a member listed after a glob under a missing directory is not a separate project", async () => {
+  test("a member of a later entry is told, missing directory", async () => {
     using dir = tempDir("bad-workspace-member", folders);
-    const entry = `${String(dir).replaceAll("\\", "/")}/missing/*`;
-    writeFileSync(join(String(dir), "package.json"), rootPackageJson([entry, "pkgs/*"]));
-    await expectRootIsFound(
-      String(dir),
-      `error: Failed to run workspace pattern ${entry}: ENOENT (open "${join(String(dir), "missing")}")`,
-    );
+    withMissingDirectory(String(dir));
+    await expectOnlyTheMemberIsTold(String(dir), join(String(dir), "missing"), "ENOENT");
   });
 
-  // The order of the walk is up to the file system.
-  test.skipIf(isWindows || isRoot).each(["aa", "zz"])(
-    "a member next to the unreadable directory %s is not a separate project",
-    async name => {
-      using dir = tempDir("bad-workspace-member", { "package.json": rootPackageJson(["pkgs/*"]), ...folders });
-      const sibling = join(String(dir), "pkgs", name);
-      chmodSync(sibling, 0o000);
-      try {
-        await expectRootIsFound(
-          String(dir),
-          `error: Failed to run workspace pattern pkgs/*: EACCES (open "${sibling}")`,
-        );
-      } finally {
-        chmodSync(sibling, 0o755);
-      }
-    },
-  );
+  test.skipIf(isWindows || isRoot)("a member of a later entry is told, unreadable directory", async () => {
+    using dir = tempDir("bad-workspace-member", { "package.json": rootPackageJson(["data/*", "pkgs/*"]), ...folders });
+    const unreadable = join(String(dir), "data", "pg");
+    chmodSync(unreadable, 0o000);
+    try {
+      await expectOnlyTheMemberIsTold(String(dir), unreadable, "EACCES");
+    } finally {
+      chmodSync(unreadable, 0o755);
+    }
+  });
+
+  test.skipIf(isWindows)("a member is not told if the path as typed leads to another root", async () => {
+    using dir = tempDir("bad-workspace-member", {
+      broken: folders,
+      "healthy/package.json": rootPackageJson(["linked"]),
+    });
+    withMissingDirectory(join(String(dir), "broken"));
+    const linked = join(String(dir), "healthy", "linked");
+    symlinkSync(join(String(dir), "broken", "pkgs", "pkg1"), linked);
+
+    expect(await install(linked, [], { ...bunEnv, PWD: linked })).toEqual(quiet);
+    expect(existsSync(join(String(dir), "healthy", "bun.lock"))).toBeTrue();
+  });
 });
 
 // The package.json that `bun install` finds above the directory it runs in becomes the root of

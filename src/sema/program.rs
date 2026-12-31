@@ -8786,10 +8786,11 @@ impl<'s> Files<'s> {
     /// with `export default a.b`, and those with an `export =` whose properties another module exports.
     fn checked_to_resolve_exports(&self, summaries: &[ModuleSummary<'s>]) -> Vec<FileId> {
         let mut found = Vec::new();
+        let mut followed = FxHashSet::default();
         let mut follow = |exported: Sym| {
             let mut next = Some(exported);
-            // Every alias in a cycle has a `circularity`, so the walk ends.
             while let Some(alias) = next.filter(|&it| self.is_non_local_alias(it))
+                && followed.insert(alias)
                 && let Some((file, decl)) = self.declaration_of_alias_symbol(alias)
             {
                 let links = self.alias_links(alias);

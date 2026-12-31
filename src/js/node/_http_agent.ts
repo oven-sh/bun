@@ -137,6 +137,7 @@ function Agent(options): void {
         return;
       }
       const req = requests.shift();
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req, socket);
       const reqAsyncRes = req[kRequestAsyncResource];
       if (reqAsyncRes) {
         // Run request within the original async context.
@@ -335,6 +336,7 @@ Agent.prototype.addRequest = function addRequest(req, options, port /* legacy */
     req[kRequestAsyncResource] = new (require("node:async_hooks").AsyncResource)("QueuedRequest");
 
     this.requests[name].push(req);
+    if (USES_THREADS) require("internal/threads").didQueueRequest(req);
 
     // It can take no pooled socket, and only maxTotalSockets blocks it: an idle socket gives up its slot.
     if (options[kPerRequestCheckServerIdentity]) destroyOneFreeSocket(this);
@@ -562,6 +564,7 @@ function onSocketCreatedForPending(this: any, req, queueName, err, socket) {
     const index = queue ? queue.indexOf(req) : -1;
     if (index !== -1) {
       queue.splice(index, 1);
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req);
       if (queue.length === 0) delete this.requests[queueName];
     }
     dropEmptySocketsEntry(this, queueName);

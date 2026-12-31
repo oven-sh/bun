@@ -306,6 +306,7 @@ struct Seat {
     owner: Cell<u64>,
     /// The Thread that has last claimed it, and as which owner. An heir that has mail claims it again.
     last_claim: Cell<(u64, u64)>,
+    call_after_end: Cell<Option<crate::Strong>>,
     poller: Cell<Option<&'static Poller>>,
     // These are empty while it is in the VM.
     refs: Cell<u32>,
@@ -729,6 +730,11 @@ pub fn owner() -> u64 {
     SEATS
         .get()
         .map_or(0, |seats| seats.current.get().owner.get())
+}
+
+/// The root calls that of the first Thread that still has one when it has ended.
+pub(super) fn call_after_end() -> &'static Cell<Option<crate::Strong>> {
+    &seats().current.get().call_after_end
 }
 
 /// Unlike `is_ending_js_thread`, this is not set aside while other Threads run.

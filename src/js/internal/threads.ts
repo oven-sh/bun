@@ -4,6 +4,12 @@
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
 /** While it closes what did not keep it alive. */
 const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
+/** Each Thread has one. The main thread calls only that of the first Thread that still has one when it has ended. */
+const setCallAfterEndOfThread: (callback: (() => void) | undefined) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsSetCallAfterEndOfThread",
+  1,
+);
 /** This Thread does not report it as uncaught or unhandled. It must be new. */
 const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
@@ -82,6 +88,7 @@ class ThreadState {
   values: WeakMap<object, object> | undefined;
   ofHttpOutgoing: object | undefined;
   ofHttpServer: object | undefined;
+  queuedRequests: { isWaiting: WeakMap<object, boolean>; count: number } | undefined;
 
   constructor(tickQueue: any) {
     this.tickQueue = tickQueue;
@@ -97,6 +104,7 @@ class ThreadState {
     this.values = undefined;
     this.ofHttpOutgoing = undefined;
     this.ofHttpServer = undefined;
+    this.queuedRequests = undefined;
   }
 }
 
@@ -262,7 +270,7 @@ type Answer = (error: unknown, result?: any, family?: unknown) => void;
  * Calls `deliver` on this thread. Another thread that calls claims the answer, or a later call here would overtake its task.
  * Only an error can follow that, and cancels a result that has not arrived. Until then every call counts, as without threads.
  */
-function answerHere(deliver: Answer, hasBegunToEnd?: () => boolean): Answer {
+function answerHere(deliver: Answer, hasBegunToEnd?: () => boolean, isNeeded?: () => boolean): Answer {
   const asker = currentThread();
   let isClaimed = false;
   let isDenied = false;
@@ -277,8 +285,9 @@ function answerHere(deliver: Answer, hasBegunToEnd?: () => boolean): Answer {
           "The thread of this socket ended before the callback was called. Await the socket there",
         );
     } catch (refusal) {
-      if (!hasAskerAnswered) arrive(refusal);
-      return;
+      if (hasAskerAnswered) return;
+      if (isNeeded?.()) warnOnceOfCutOff("A connection that was waiting for its lookup");
+      return arrive(refusal);
     }
     if (error) hasDeliveredError = true;
     deliver(error, result, family);
@@ -318,7 +327,11 @@ function copyAddresses(addresses: ArrayLike<{ address: unknown; family: unknown 
 }
 
 /** A cache that threads share can answer on any of them. An answer is dropped if `connection()` has changed since the question. */
-function answeringHere<Lookup extends Function>(lookup: Lookup, connection?: () => unknown): Lookup {
+function answeringHere<Lookup extends Function>(
+  lookup: Lookup,
+  connection?: () => unknown,
+  isNeeded?: () => boolean,
+): Lookup {
   return function (host: string, options: any, callback: Answer) {
     const { all } = options;
     const askedFor = connection?.();
@@ -330,7 +343,11 @@ function answeringHere<Lookup extends Function>(lookup: Lookup, connection?: () 
       if (watch !== undefined) stopWatching(watch);
       watch = undefined;
     };
-    const answer = answerHere(deliver, () => watch?.timer._destroyed === true);
+    const answer = answerHere(
+      deliver,
+      () => watch?.timer._destroyed === true,
+      () => connection?.() === askedFor && isNeeded?.() === true,
+    );
     const returned = lookup(host, options, (error: unknown, result: any, family: unknown) =>
       answer(error, all && !error && $isObject(result) ? copyAddresses(result as any) : result, family),
     );
@@ -852,15 +869,59 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
 
 const socketsCutOff = new SafeWeakMap<object, boolean>();
 
-function warnOfCutOff(): void {
-  process.emitWarning("A connection was cut off because its thread has ended", { code: "ECONNRESET" });
+function warnOfCutOff(what: string): void {
+  process.emitWarning(
+    `${what} was cut off because its thread has ended. Return or await the promise of that work in the thread's function`,
+    { code: "ECONNRESET" },
+  );
+}
+
+/** For work that also gets an error, which a package can drop, or whose peer sees a normal end. */
+function warnOnceOfCutOff(what: string): void {
+  // On an ending thread, a "warning" listener could use neither its own streams nor new connections.
+  if (!hasWarned(what)) callOnThreadOf(asyncContextOfMainThread as any, () => warnOfCutOff(what));
+}
+
+function warnOfQueuedRequest(): void {
+  warnOfCutOff("A request that was waiting for a socket");
+}
+
+/** The queues that an http.Agent has for a Thread are dropped with it. Until then, each socket that it closes can serve them. */
+function didQueueRequest(request: any): void {
+  const thread = currentThread();
+  if (thread === mainThread || request.$owningThread !== thread.owner || request.destroyed) return;
+  const queued = (thread.queuedRequests ??= { isWaiting: new SafeWeakMap(), count: 0 });
+  if (WeakMapPrototypeGet.$call(queued.isWaiting, request)) return;
+  WeakMapPrototypeSet.$call(queued.isWaiting, request, true);
+  if (queued.count++ === 0) setCallAfterEndOfThread(warnOfQueuedRequest);
+}
+
+function forgetQueuedRequest(request: object, socket?: any): void {
+  const queued = currentThread().queuedRequests;
+  if (queued === undefined || !WeakMapPrototypeGet.$call(queued.isWaiting, request)) return;
+  if (isThreadEnding() && socket?.connecting) return forgetUnlessCanceled(request, socket);
+  WeakMapPrototypeSet.$call(queued.isWaiting, request, false);
+  if (--queued.count === 0) setCallAfterEndOfThread(undefined);
+}
+
+/** The next round of closing can cancel the socket, or the timer of its lookup. */
+function forgetUnlessCanceled(request: object, socket: any): void {
+  socket.once("connect", () => forgetQueuedRequest(request));
+  socket.once("close", () => isThreadEnding() || forgetQueuedRequest(request));
+}
+
+function hasReader(socket: any): boolean {
+  return socket.listenerCount("data") + socket.listenerCount("readable") !== 0;
 }
 
 /** The reads of the socket are over because its thread is ending, and not because its peer has finished. */
-function cutOff(socket: any, isUnrefed: boolean, onlyWarns: boolean): void {
+function cutOff(socket: any, isUnrefed: boolean, onlyWarns: boolean, carriesTLS: boolean): void {
   if (wasCutOff(socket)) return;
   WeakMapPrototypeSet.$call(socketsCutOff, socket, isUnrefed || onlyWarns);
-  if (!isUnrefed && onlyWarns && !socket.destroyed) warnOfCutOff();
+  if (isUnrefed || socket.destroyed) return;
+  if (onlyWarns) return warnOfCutOff("A connection");
+  // It is common to leave the body of a response unread.
+  if (!socket._httpMessage && !carriesTLS && hasReader(socket)) warnOnceOfCutOff("A paused connection");
 }
 
 function failCutOff(socket: any, error: Error, isBeingRead: boolean): void {
@@ -873,8 +934,8 @@ function failCutOff(socket: any, error: Error, isBeingRead: boolean): void {
     socket._writableState.errored ??= error;
     return void socket.destroy();
   }
-  if (isQuiet || !(isBeingRead || socket.listenerCount("data") + socket.listenerCount("readable") !== 0)) {
-    if (!isQuiet) warnOfCutOff();
+  if (isQuiet || !(isBeingRead || hasReader(socket))) {
+    if (!isQuiet) warnOfCutOff("A connection");
     socket.once("error", () => {});
   }
   socket.destroy(error);
@@ -885,7 +946,7 @@ function reportCutOffResponse(request: any, response: any, error: Error): void {
   if (response.destroyed || response.listenerCount("error") + response.listenerCount("aborted") !== 0) return;
   if (request.listenerCount("error") === 0) return process.nextTick(() => request.emit("error", error));
   // That listener is often the `reject` of a promise for the response.
-  warnOfCutOff();
+  warnOfCutOff("A connection");
   request.emit("error", error);
 }
 
@@ -1201,7 +1262,11 @@ export default {
   checkPipeline,
   guardListen,
   isThreadEnding,
+  isOfEndedThread,
+  didQueueRequest,
+  forgetQueuedRequest,
   cutOff,
+  warnOnceOfCutOff,
   reportCutOffResponse,
   failCutOff,
   wasCutOff,

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fb92693b8d5f922770609169d3209462952aea64392d7ada9f126d9892668c76.
+// Written against that file with the SHA-256 8c2671ddc6ecb6a7718ac4ada251979e22600120eda89031056f72c9e0ef6dbd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1319,7 +1319,7 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
       // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
       if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
         isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
-      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
+      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns, self.listenerCount(kReadError) !== 0);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
       const hadBytes = self.readableLength !== 0;
@@ -1374,10 +1374,20 @@ function isResetBehindEnd(self) {
   );
 }
 
+function isLeftHalfOpen(self: any): boolean {
+  if (!self[kended] || !self.allowHalfOpen || self.writableEnded || self.destroyed) return false;
+  // A pipe() into it has one until its source has ended.
+  if (self.listenerCount("unpipe") === 0) return false;
+  for (let socket = self; socket; socket = socket[kupgraded]) if (socket[kUserUnrefed]) return false;
+  return true;
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
   self[kHungUp] = self[kended];
+  if (USES_THREADS && require("internal/threads").isThreadEnding() && isLeftHalfOpen(self))
+    require("internal/threads").warnOnceOfCutOff("A half-open connection");
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
@@ -3416,6 +3426,7 @@ function lookupAndConnect(self: $Node.Socket, options: ConnectOptions) {
     ? require("internal/threads").answeringHere(
         optionsLookup || (require("node:dns").lookup as LookupFunction),
         () => self[kReconnects],
+        () => self.connecting && !self[kUserUnrefed],
       )
     : optionsLookup || (require("node:dns").lookup as LookupFunction);
 

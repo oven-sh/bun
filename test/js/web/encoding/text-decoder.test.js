@@ -1248,3 +1248,23 @@ describe("UTF-8 without a code point above U+00FF becomes an 8-bit string", () =
     }
   });
 });
+
+describe.each(["п", "あ", "😀", "aéあ😀\ufffd"])("long runs of %j between invalid sequences", unit => {
+  it.each([
+    ["a stray continuation byte", [0x81], 1],
+    ["a character that is cut off", [0xf0, 0x9f, 0x98], 1],
+    ["a surrogate", [0xed, 0xa0, 0x80], 3],
+    ["many continuation bytes", Buffer.alloc(300, 0x80), 300],
+  ])("%s", (_, sequence, replacements) => {
+    const invalid = Buffer.from(sequence);
+    const replaced = Buffer.alloc(replacements * 3, "\ufffd").toString();
+    for (const count of [63, 64, 65, 95, 96, 97, 105, 106, 107, 127, 128, 129, 5000]) {
+      const run = Buffer.alloc(count * Buffer.byteLength(unit), unit);
+      const text = run.toString();
+      const bytes = Buffer.concat([invalid, run, invalid, run]);
+      const expected = replaced + text + replaced + text;
+      expect(new TextDecoder().decode(bytes)).toBe(expected);
+      expect(Buffer.concat([bytes, invalid]).toString()).toBe(expected + replaced);
+    }
+  });
+});

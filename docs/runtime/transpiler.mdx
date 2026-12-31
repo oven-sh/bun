@@ -220,6 +220,18 @@ interface TranspilerOptions {
   // Experimental whitespace minification
   minifyWhitespace?: boolean,
 
+  // Minify the output. `true` enables `whitespace`, `syntax` and `identifiers`.
+  // `restructure` also rewrites branches, loops and calls, and implies `syntax`.
+  // It has no effect with `deadCodeElimination: false` or `replMode: true`.
+  // With `target: "bun"`, `syntax` is always on.
+  // Default: false
+  minify?: boolean | {
+      whitespace?: boolean;
+      syntax?: boolean;
+      identifiers?: boolean;
+      restructure?: boolean;
+  },
+
   // Whether to inline constant values
   // Typically improves performance and decreases bundle size
   // Default: false

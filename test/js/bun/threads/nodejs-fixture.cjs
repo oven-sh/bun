@@ -55,6 +55,25 @@ function leaveBehindSlowSink(open) {
   }).asyncJoin();
 }
 
+/** Runs `fn` on a thread until it is about to listen for `event`. The function that this gives runs the rest, and returns the result. */
+async function stopAtListener(emitter, event, fn) {
+  const arrived = Promise.withResolvers();
+  const gate = { isOpen: false };
+  emitter.on("newListener", function stop(type) {
+    if (type !== event) return;
+    emitter.off("newListener", stop);
+    arrived.resolve();
+    Atomics.wait(gate, "isOpen", false);
+  });
+  const thread = new Thread(() => [fn()]);
+  await arrived.promise;
+  return () => {
+    Atomics.store(gate, "isOpen", true);
+    Atomics.notify(gate, "isOpen");
+    return thread.join()[0];
+  };
+}
+
 function refusesOtherThreads(...calls) {
   new Thread(() => {
     for (const call of calls) assert.throws(call, ConcurrentAccessError);
@@ -2259,6 +2278,148 @@ const cases = {
     registry.unregister(controller);
     controller.abort();
     await kept;
+  },
+
+  async "finished() notices what the stream's thread does while it adds its listeners"() {
+    const { Duplex, Readable, Writable, promises } = require("node:stream");
+    const methods = { read() {}, write: (chunk, encoding, done) => done() };
+    const staysOpen = { ...methods, autoDestroy: false };
+    const end = stream => stream.end();
+    const drain = stream => stream.resume().push(null);
+    const error = Object.assign(new Error(), { code: "failed" });
+    const rows = [
+      [() => new Writable(methods), end, "finished"],
+      [() => new Readable(methods), drain, "finished"],
+      [() => new Writable(methods), stream => stream.destroy(), "ERR_STREAM_PREMATURE_CLOSE"],
+      [() => new Readable(methods), stream => stream.destroy(error), "failed"],
+      [() => new Writable(staysOpen), end, "finished"],
+      [() => new Readable(staysOpen), drain, "finished"],
+      [() => new Writable({ ...staysOpen, final: done => done(error) }), end, "failed"],
+      [() => new Duplex(staysOpen), drain, "finished", end],
+      [() => new Duplex(staysOpen), end, "finished", drain],
+    ];
+    for (const [make, meanwhile, expected, afterwards] of rows) {
+      // These are its first listener and its last.
+      for (const event of ["end", "close"]) {
+        const stream = make().on("error", () => {});
+        const finish = await stopAtListener(stream, event, () =>
+          promises.finished(stream, { cleanup: true }).then(
+            () => "finished",
+            error => error.code,
+          ),
+        );
+        meanwhile(stream);
+        await new Promise(setImmediate);
+        const result = finish();
+        afterwards?.(stream);
+        assert.strictEqual(await result, expected);
+        assert.strictEqual(stream.listenerCount("close"), 0);
+      }
+    }
+  },
+
+  async "finished() on another thread and its cleanup"() {
+    const { Stream, Writable, finished, promises } = require("node:stream");
+    for (const isCancelled of [false, true]) {
+      const stream = new Writable({ autoDestroy: false });
+      let calls = 0;
+      const finish = await stopAtListener(stream, "close", () => {
+        const cleanup = finished(stream, () => (cleanup(), calls++));
+        if (isCancelled) cleanup();
+      });
+      await new Promise(resolve => stream.end(resolve));
+      finish();
+      if (!isCancelled) await pollUntil(() => calls);
+      assert.strictEqual(calls, isCancelled ? 0 : 1);
+    }
+
+    // The thread has ended before the error is emitted.
+    const stream = new Writable();
+    const finish = await stopAtListener(stream, "end", () =>
+      assert.rejects(promises.finished(stream, { cleanup: true }), { message: "failed" }),
+    );
+    stream.destroy(new Error("failed"));
+    await finish();
+    const destroyed = new Writable().destroy(new Error("failed"));
+    await new Thread(() =>
+      assert.rejects(promises.finished(destroyed, { cleanup: true }), { message: "failed" }),
+    ).join();
+
+    await pollUntil(() => destroyed.listenerCount("error") === 0);
+    const unheard = await uncaughtErrorOf(() => {
+      const stream = new Writable().destroy(new Error("unheard"));
+      new Thread(() => finished(stream, () => {})()).join();
+    });
+    assert.strictEqual(unheard.message, "unheard");
+
+    const ownerless = Object.assign(new Stream(), { write() {}, _writableState: { pendingcb: 1 } });
+    const rest = await stopAtListener(ownerless, "close", () =>
+      assert.rejects(promises.finished(ownerless, { cleanup: true }), { message: "failed" }),
+    );
+    ownerless.emit("error", new Error("failed"));
+    await rest();
+    assert.strictEqual(ownerless.listenerCount("close"), 0);
+  },
+
+  async "finished() on another thread does not take a cut stream for a whole one"() {
+    const { PassThrough, promises } = require("node:stream");
+    const start = (stream, options, error) =>
+      new Thread(() => [assert.rejects(promises.finished(stream, options), error)]).join()[0];
+    for (const options of [{ readable: false }, { writable: false }]) {
+      let result;
+      const stream = new PassThrough({
+        destroy(error, done) {
+          result = start(stream, options, { code: "ERR_STREAM_PREMATURE_CLOSE" });
+          done(error);
+        },
+      });
+      stream.destroy();
+      await result;
+    }
+    const source = new PassThrough({ autoDestroy: false }).end("last");
+    await new Promise(setImmediate);
+    const hasEnded = new Promise(resolve =>
+      source.on("data", () =>
+        resolve(
+          new Thread(() => [promises.finished(source, { writable: false }).then(() => source.readableEnded)]).join()[0],
+        ),
+      ),
+    );
+    assert.strictEqual(await hasEnded, true);
+
+    const stream = new PassThrough();
+    const result = start(stream, { readable: false, writable: false }, { message: "failed" });
+    stream.destroy(new Error("failed"));
+    await result;
+  },
+
+  async "finished() on another thread waits for an HTTP response"() {
+    const { once } = require("node:events");
+    const { finished } = require("node:stream/promises");
+    await using server = require("node:http").createServer();
+    await once(server.listen(0), "listening");
+    const answer = fetch(`http://localhost:${server.address().port}`, { keepalive: false });
+    const [, response] = await once(server, "request");
+    const finish = await stopAtListener(response, "end", () => finished(response));
+    const closed = once(response.end(), "close");
+    await Promise.all([closed, answer, ...new Thread(() => [finished(response)]).join()]);
+    await finish();
+    await new Thread(finished, response).asyncJoin();
+  },
+
+  async "finished() on another thread waits for _final()"() {
+    const { Writable, promises } = require("node:stream");
+    const write = (chunk, encoding, done) => setImmediate(done);
+    const stream = new Writable({ autoDestroy: false, write, final: done => done(new Error("failed")) });
+    const rejects = () => [assert.rejects(promises.finished(stream), { message: "failed" })];
+    const { promise, resolve } = Promise.withResolvers();
+    stream.write("last", () => resolve(new Thread(rejects).join()[0]));
+    stream.end();
+    await promise;
+
+    const destroyed = new Writable({ emitClose: false, write, destroy() {} });
+    await new Promise(resolve => destroyed.end("last", resolve).destroy());
+    await new Thread(promises.finished, destroyed).asyncJoin();
   },
 
   async "pipe() and pipeline() refuse the stream of another thread before they connect anything"() {

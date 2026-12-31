@@ -289,6 +289,14 @@ JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallF
     return encodedJSUndefined();
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsPauseOtherThreads, (JSGlobalObject * globalObject, CallFrame*))
+{
+    VM& vm = globalObject->vm();
+    if (threadsEnabled())
+        vm.group()->runWithOtherThreadsStopped(vm, [] {});
+    return encodedJSUndefined();
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsThrowConcurrentAccessError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

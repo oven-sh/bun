@@ -475,6 +475,13 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  // Other threads can do anything meanwhile.
+  b.static(cpp("InternalThreads.cpp", "jsPauseOtherThreads"), {
+    returns: b.undefined,
+    capability: "js",
+    throws: true,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsIsThreadEnding"), {
     returns: b.bool,
     capability: "none",

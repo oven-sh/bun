@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9eb8b25a94fffb1ac9fde109699d3d15a7bc1d4f7696801b4b3d2be8b9d7b33c.
+// Written against that file with the SHA-256 ffaaa7683add57dd355905d7c316bdfdadc2f06fb2b7d6164a193b0fdfd7f2ad.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -27,6 +27,7 @@ const {
   ring,
   asyncContext,
 } = require("internal/process/next_tick_queue");
+const refusesThisThread = USES_THREADS ? require("internal/threads").refusesThisThread : (undefined as never);
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
@@ -6346,6 +6347,8 @@ Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get(this: $Node.ServerResponse) {
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
+    // finished() reads this, and the handle refuses other threads.
+    if (USES_THREADS && this._closed && refusesThisThread(this)) return !!this.finished;
     // Like Node, nothing is left to write once the socket is gone.
     return !!(this.finished && (handle.finished || handle.flags & NodeHTTPResponseFlags.closed_or_completed));
   },

@@ -4251,6 +4251,8 @@ Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get() {
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
+    // finished() reads this, and the handle refuses other threads.
+    if (USES_THREADS && this._closed && require("internal/threads").refusesThisThread(this)) return !!this.finished;
     // Like Node, nothing is left to write once the socket is gone.
     return !!(this.finished && (handle.finished || handle.flags & NodeHTTPResponseFlags.closed_or_completed));
   },

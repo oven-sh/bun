@@ -25,6 +25,8 @@ const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFu
   "jsCallOnThreadOf",
   2,
 );
+/** `synchronize` for when the other threads do not call it. It waits for each, also for one in a long native call. */
+const pauseOtherThreads: () => void = $newCppFunction("InternalThreads.cpp", "jsPauseOtherThreads", 0);
 const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
   "InternalThreads.cpp",
   "jsThrowConcurrentAccessError",
@@ -205,6 +207,22 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
   if (!isOfAnotherThread(fn)) return false;
   callOnThreadOf(fn, () => fn(argument));
   return true;
+}
+
+/** For one call. Until `release()`, another thread that calls `callback` leaves that to this one, which can still `cancel()` it. */
+function holdBack(fn: ((...args: any[]) => void) | undefined) {
+  let isHeld = true;
+  function callback(this: unknown, ...args: any[]): void {
+    if (isHeld && isOfAnotherThread(callback)) {
+      // In a tick, so that what it throws is an uncaught exception.
+      return callOnThreadOf(callback, () => process.nextTick(() => callback.$apply(this, args)));
+    }
+    const pending = fn;
+    fn = undefined;
+    if (pending) pending.$apply(this, args);
+  }
+  markAsOfThisThread(callback);
+  return { callback, release: () => void (isHeld = false), cancel: () => void (fn = undefined) };
 }
 
 /** Whether the Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
@@ -518,6 +536,8 @@ export default {
   cannotIterate,
   isEventOfOwnStream,
   synchronize,
+  pauseOtherThreads,
+  holdBack,
   mainThread,
   asyncContextOfMainThread,
   currentThread,

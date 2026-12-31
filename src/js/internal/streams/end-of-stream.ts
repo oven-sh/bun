@@ -84,6 +84,23 @@ function getEosOnCloseError(stream, readable, readableFinished, writable, writab
   return null;
 }
 
+// The stream's thread can still be about to emit the error when the callback removes the listeners.
+const keepingErrorHandled = USES_THREADS
+  ? (stream, callback) =>
+      function (this: unknown, ...args: [error?: Error | null]) {
+        const state = stream._writableState ?? stream._readableState;
+        const mayBeToCome = state && (state.closed ? !state.closeEmitted : !state.errorEmitted);
+        if (
+          mayBeToCome &&
+          args[0] &&
+          args[0] === getEosErrored(stream) &&
+          require("internal/threads").refusesThisThread(stream)
+        )
+          stream.once("error", () => {});
+        callback.$apply(this, args);
+      }
+  : (undefined as never);
+
 // Internal only: if eos() can settle immediately, invoke the callback before
 // returning cleanup. Callers must tolerate cleanup yet to be assigned.
 const kEosNodeSynchronousCallback = Symbol("kEosNodeSynchronousCallback");
@@ -111,12 +128,16 @@ function eos(stream, options, callback?) {
   const readable = options.readable ?? isReadableNodeStream(stream);
   const writable = options.writable ?? isWritableNodeStream(stream);
 
+  const isOfAnotherThread = USES_THREADS && require("internal/threads").refusesThisThread(stream);
+  // Until an HTTP response has closed, only its own thread can tell whether it has finished.
+  const hidesFinish = USES_THREADS && isOfAnotherThread && typeof stream._sent100 === "boolean" && !isClosed(stream);
+
   // TODO (ronag): Improve soft detection to include core modules and
   // common ecosystem modules that do properly emit 'close' but fail
   // this generic check.
   let willEmitClose =
     _willEmitClose(stream) && isReadableNodeStream(stream) === readable && isWritableNodeStream(stream) === writable;
-  let writableFinished = isWritableFinished(stream, false);
+  let writableFinished = USES_THREADS && hidesFinish ? false : isWritableFinished(stream, false);
   let readableFinished = isReadableFinished(stream, false);
 
   const wState = stream._writableState;
@@ -149,6 +170,22 @@ function eos(stream, options, callback?) {
     immediateResult = getEosErrored(stream);
   } else if (rState && stream.req && stream.aborted) {
     immediateResult = getEosErrored(stream);
+  }
+
+  if (USES_THREADS && isOfAnotherThread) {
+    // That thread can be inside destroy(), before a _final() that fails, or handing out the last chunk.
+    if (immediateResult === null) {
+      if (stream.destroyed || wState?.destroyed || rState?.destroyed) {
+        immediateResult = hidesFinish
+          ? undefined
+          : getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
+      } else if (writable && wState?.ending && !wState.finished && stream._final) {
+        immediateResult = undefined;
+      } else if (readable && rState?.ended && !rState.endEmitted && (rState.flowing || rState.readableListening)) {
+        immediateResult = undefined;
+      }
+    }
+    if (options.error !== false) callback = keepingErrorHandled(stream, callback);
   }
 
   let cleanup = () => {
@@ -191,6 +228,10 @@ function eos(stream, options, callback?) {
     process.nextTick(invokeImmediate);
     return cleanup;
   }
+
+  // The callback may use `cleanup`, which the caller does not have yet.
+  const held = USES_THREADS && isOfAnotherThread ? require("internal/threads").holdBack(callback) : undefined;
+  if (USES_THREADS && held) callback = held.callback;
 
   callback = once(callback);
 
@@ -314,6 +355,35 @@ function eos(stream, options, callback?) {
     });
   }
 
+  // The stream's thread can have emitted an event between the first look at its state and the listeners.
+  if (USES_THREADS && held) {
+    const { pauseOtherThreads } = require("internal/threads");
+    pauseOtherThreads();
+    if (!willEmitClose && readable && writable) {
+      if (rState?.endEmitted) readableFinished = true;
+      if (wState?.finished) writableFinished = true;
+      pauseOtherThreads();
+    }
+    // `closed` of an HTTP/2 stream is the state of the protocol.
+    if (wState || rState ? wState?.closed || rState?.closed : isClosed(stream)) {
+      process.nextTick(onclose);
+    } else if (!willEmitClose) {
+      const hasFinished = !hidesFinish && isWritableFinished(stream, true);
+      if (wState?.errorEmitted || rState?.errorEmitted) {
+        if (options.error !== false) process.nextTick(onerror, getEosErrored(stream));
+      } else if ((readable || writable) && (!readable || rState?.endEmitted) && (!writable || hasFinished)) {
+        process.nextTick(() => callback.$call(stream));
+      }
+    }
+    const cancel = () => {
+      held.cancel();
+      cleanup();
+    };
+    // No later: the caller may tell that thread to go on, and then block.
+    held.release();
+    return cancel;
+  }
+
   return cleanup;
 }
 
@@ -366,6 +436,22 @@ function finished(stream, opts?) {
     autoCleanup = opts.cleanup;
   }
   return new Promise<void>((resolve, reject) => {
+    if (USES_THREADS && autoCleanup) {
+      // Another thread can call back before eos() has returned.
+      const { synchronize } = require("internal/threads");
+      let isDone = false;
+      let removeListeners = nop;
+      removeListeners = eos(stream, opts, err => {
+        isDone = true;
+        synchronize(stream);
+        removeListeners();
+        if (err) reject(err);
+        else resolve();
+      });
+      synchronize(stream);
+      if (isDone) removeListeners();
+      return;
+    }
     const cleanup = eos(stream, opts, err => {
       if (autoCleanup) {
         cleanup();

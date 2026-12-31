@@ -456,11 +456,12 @@ export default b.declarations(
     implementation: b.hostCall,
   }),
   b.static(cpp("InternalThreads.cpp", "jsCallOnThreadOf"), {
-    args: { object: b.any, callback: b.any },
+    args: { object: b.any, callback: b.any, owningThread: b.any.optional },
     returns: b.undefined,
     capability: "heap",
     uses: {
       object: b.inspected,
+      owningThread: b.inspected,
       callback: [
         b.retained,
         b.called({

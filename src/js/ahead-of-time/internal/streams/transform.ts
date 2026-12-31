@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/transform.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e2e0c32288f31c0de96d74880b6aaed952f0b859eb672f0176a9287b5d55d31a.
+// Written against that file with the SHA-256 44d06620b5b9edbf8b3a615a26ac444f51cd4b198ccaf68b20dc6ae3db6dac1c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a transform stream is a readable/writable stream where you do
@@ -47,7 +47,9 @@
 "use strict";
 
 const Duplex = require("internal/streams/duplex");
-const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
 const streamState = require("internal/streams/state");
 const { getHighWaterMark, internals, isReadableState, isWritableState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
@@ -183,6 +185,15 @@ function pushOfNoFunction(this: any, val: unknown): void {
   this.push(val);
 }
 
+/** The rest of the callback of `_transform()`, for a stream that is destroyed. Nothing can read its value any more. */
+const callBackDestroyed = USES_THREADS
+  ? function (this: $Node.Transform, callback: $Node.ErrorCallback, err, length: number) {
+      const { _readableState: rState, _writableState: wState } = this;
+      if (err || rState.ended || wState.ended || length === rState.length || rState.length < rState.highWaterMark)
+        callback(err);
+    }
+  : undefined;
+
 Transform.prototype._write = function (
   this: $Node.Transform,
   chunk: unknown,
@@ -194,7 +205,7 @@ Transform.prototype._write = function (
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
-    if (USES_THREADS) checkOwner(this, "A stream");
+    if (USES_THREADS && checkOwnerOrLeaveCallToIt(this, callBackDestroyed, callback, err, length)) return;
     if (err) {
       callback(err);
       return;

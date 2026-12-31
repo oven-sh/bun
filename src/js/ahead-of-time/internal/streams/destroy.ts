@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7e716d85371e8b61d5432a85370828334f5733bde03b9a76e2d755999de77703.
+// Written against that file with the SHA-256 e1b5b22c68e526c6fc76f29e70c00a0a44ec826f4e386f896a98bfe84f398d34.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -27,7 +27,12 @@ const enum Flag {
 }
 
 const { nextTick: originalNextTick, enqueueTick1 } = require("internal/process/next_tick_queue");
-const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkOwnerUnlessDestroyed = USES_THREADS
+  ? require("internal/threads").checkOwnerUnlessDestroyed
+  : (undefined as never);
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
 const ProcessNextTick = process.nextTick;
 
 const kDestroy = Symbol("kDestroy");
@@ -87,7 +92,10 @@ function checkError(err: Error | null | undefined, w: WritableState | undefined,
 // Backwards compat. cb() is undocumented and unused in core but
 // unfortunately might be used by modules.
 const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null, cb?: $Node.ErrorCallback) {
-  if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS && checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
   const r: ReadableState | undefined = this._readableState;
   const w: WritableState | undefined = this._writableState;
   // With duplex streams we use the writable side for state.
@@ -131,7 +139,7 @@ function _destroy(self: $Node.StreamWithState, err: Error | null | undefined, cb
   let called = false;
 
   function onDestroy(err?: Error | null) {
-    if (USES_THREADS) checkOwner(self, "A stream");
+    if (USES_THREADS && checkOwnerOrLeaveCallToIt(self, onDestroy, err)) return;
     if (called) {
       return;
     }
@@ -377,7 +385,7 @@ function constructNT(stream: $Node.StreamWithState) {
   let called = false;
 
   function onConstruct(err?: Error | null) {
-    if (USES_THREADS) checkOwner(stream, "A stream");
+    if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, onConstruct, err)) return;
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;

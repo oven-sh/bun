@@ -39,7 +39,10 @@ function checkError(err, w, r) {
 // Backwards compat. cb() is undocumented and unused in core but
 // unfortunately might be used by modules.
 function destroy(err, cb) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS && require("internal/threads").checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
   const r = this._readableState;
   const w = this._writableState;
   // With duplex streams we use the writable side for state.
@@ -80,7 +83,7 @@ function _destroy(self, err, cb) {
   let called = false;
 
   function onDestroy(err) {
-    if (USES_THREADS) require("internal/threads").checkOwner(self, "A stream");
+    if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(self, onDestroy, err)) return;
     if (called) {
       return;
     }
@@ -251,7 +254,7 @@ function constructNT(stream) {
   let called = false;
 
   function onConstruct(err) {
-    if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+    if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(stream, onConstruct, err)) return;
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;

@@ -565,7 +565,7 @@ function onwriteError(stream, state, er, cb) {
 }
 
 function onwrite(stream, er) {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(stream, onwrite, stream, er)) return;
   const state = stream._writableState;
 
   if ((state[kState] & kExpectWriteCb) === 0) {
@@ -842,7 +842,8 @@ function needFinish(state) {
 }
 
 function onFinish(stream, state, err) {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(stream, onFinish, stream, state, err))
+    return;
   if ((state[kState] & kPrefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;
@@ -1075,7 +1076,10 @@ ObjectDefineProperties(Writable.prototype, {
 
 const destroy = destroyImpl.destroy;
 Writable.prototype.destroy = function (err, cb) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS && require("internal/threads").checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
   const state = this._writableState;
 
   // Invoke pending callbacks.

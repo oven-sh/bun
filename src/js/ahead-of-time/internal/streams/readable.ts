@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 581a4123bfe83b551335ea98da313d084a2a0050a454cef999c66f6e03f2f564.
+// Written against that file with the SHA-256 f8cb9b7ce49e03e5422fccc9c45221d77cc1f1859143171a62c9f03ee68a3d30.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -24,6 +24,9 @@ const { validateAbortSignal, validateObject } = require("internal/validators");
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
 const { StringDecoder } = require("node:string_decoder");
 const from = require("internal/streams/from");
 const { SafeSet } = require("internal/primordials");
@@ -369,8 +372,14 @@ Readable.prototype[SymbolAsyncDispose] = function (this: $Node.Readable) {
 // This returns true if the highWaterMark has not been hit yet,
 // similar to how Writable.write() returns true if you should
 // write() some more.
+const endDestroyed = USES_THREADS
+  ? function (this: $Node.Readable) {
+      // A net.Socket may have connected again.
+      if (this._readableState.destroyed) pushingMethod.$call(this, null);
+    }
+  : undefined;
 const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable, chunk: unknown, encoding?: string) {
-  if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(this, chunk === null ? endDestroyed : undefined, null)) return false;
   $debug("push", chunk);
 
   const state: ReadableState =

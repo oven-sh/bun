@@ -88,6 +88,7 @@ impl<'a> ImportRecord<'a> {
     pub fn set_attributes(&mut self, attributes: ImportAttributes<'a>) {
         self.attributes = attributes;
         self.loader = attributes.loader();
+        self.flags.remove(Flags::WAS_ORIGINALLY_ASSERT);
     }
 }
 
@@ -140,6 +141,9 @@ bitflags::bitflags! {
 
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
+
+        /// `attributes` came after `assert` and not after `with`.
+        const WAS_ORIGINALLY_ASSERT = 1 << 14;
 
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.

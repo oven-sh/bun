@@ -1480,7 +1480,8 @@ pub struct Options<'a> {
     pub minify_syntax: bool,
     pub minify_restructure: bool,
     pub print_dce_annotations: bool,
-    /// For `bun pm diff`: drop the quotes and parentheses that the source did not need.
+    /// For `bun pm diff`: drop the quotes and parentheses that the source did not need, and keep
+    /// every import attribute.
     pub normalize: bool,
     /// Never print `</script`, so that the code can be put in an HTML file.
     pub inline_script: bool,
@@ -6965,8 +6966,30 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        /// Always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
+        fn print_import_attributes_as_written(&mut self, record: &ImportRecord) {
+            let entries = record.attributes.entries;
+            if (record.flags).contains(ImportRecordFlags::WAS_ORIGINALLY_ASSERT) {
+                self.print(b" assert {");
+            } else if entries.is_empty() {
+                return;
+            } else {
+                self.print(b" with {");
+            }
+            for (i, entry) in entries.iter().enumerate() {
+                self.print(if i == 0 { &b" "[..] } else { b", " });
+                self.print_clause_alias(entry.key);
+                self.print(b": ");
+                self.print_string_literal_utf8(entry.value, false);
+            }
+            self.print(b" }");
+        }
+
+        /// For running, always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
         fn print_import_attributes(&mut self, record: &ImportRecord) -> Option<bun_ast::Loader> {
+            if self.options.normalize {
+                self.print_import_attributes_as_written(record);
+                return None;
+            }
             // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
             let loader = record.attributes.loader()?;
             let is_supported = match self.dialect {

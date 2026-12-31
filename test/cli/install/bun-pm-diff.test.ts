@@ -1375,6 +1375,8 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  const bang = ["- #!/usr/bin/env node", "+ #!/usr/bin/env node^M"];
+  const min = Buffer.alloc(400, "f();").toString();
   test.each([
     ["guard.sh", "false && \\\n  run\n", "false && \\\r\n  run\n", ["- false && \\", "+ false && \\^M"]],
     ["install", "exit\nrun\n", "exit\r\nrun\r\n", ["- exit", "- run", "+ exit^M", "+ run^M"]],
@@ -1385,14 +1387,38 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     ["UP.SH", "exit\n", "exit\r\n", ["- exit", "+ exit^M"]],
     ["INDEX.HTML", "a\nb\n", "a\r\nb\r\n", []],
     ["cli.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\nf();\r\n", []],
-    ["run.cmd", "a\nb\n", "a\r\nb\r\n", []],
+    ["bin.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\r\nf();\r\n", bang],
+    ["bin.ts", "#!/usr/bin/env node\nf('a');\n", '#!/usr/bin/env node\r\nf("a");\n', bang],
+    ["bad.js", "#!/usr/bin/env node\nf(\n", "#!/usr/bin/env node\r\nf(\r\n", bang],
+    ["bin.min.js", `#!/usr/bin/env node\n${min}`, `#!/usr/bin/env node\r\n${min}`, bang],
+    ["two.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\r\r\nf();\n", [bang[0], bang[1] + "^M"]],
+    ["lone.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\rf();\n", [bang[0], "- f();", bang[1] + "f();"]],
+    ["lone.min.js", `#!/usr/bin/env node\n${min}`, `#!/usr/bin/env node\r${min}`, bang],
+    ["ls.min.js", `#!a\n${min}`, `#!a\u2028${min}`, ["- #!a", "+ #!a‹U+2028›"]],
+    ["gone.js", "#!/usr/bin/env node\r\nf();\r\n", undefined, [bang[0] + "^M", "- f();"]],
+    ["later.yml", undefined, "a\r\n#!b\r\n", ["+ a", "+ #!b"]],
+    ["new.js", undefined, "#!/usr/bin/env node\r\nf();\r\n", [bang[1], "+ f();"]],
+    ["run.cmd", "a\nb\n", "a\r\nb\r\n", ["- a", "- b", "+ a^M", "+ b^M"]],
+    ["RUN.BAT", "a\r\nb\r\n", "a\nb\r\n", ["- a^M", "+ a"]],
+    ["last.cmd", "a\r\nb\r\n", "a\r\nb", []],
+    ["new.cmd", undefined, "a\r\n", ["+ a"]],
     ["LICENSE", "a\nb\n", "a\r\nb\r\n", []],
     ["end.sh", "a\nb\n", "a\nb", []],
   ])("a CR that ends a line is shown unless it is known to change nothing: %s", async (name, a, b, lines) => {
-    const old = a === undefined ? { "a/same": "", "b/same": "" } : { [`a/${name}`]: a };
-    const { text, exitCode } = await pretty({ ...old, [`b/${name}`]: b });
+    const { text, exitCode } = await pretty({
+      "a/same": "",
+      "b/same": "",
+      ...(a && { [`a/${name}`]: a }),
+      ...(b && { [`b/${name}`]: b }),
+    });
     expect(changedLines(text).map(line => line.split("│")[1])).toEqual(lines);
     expect(text.includes("line endings only")).toBe(lines.length === 0);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a last newline after a backslash is shown", async () => {
+    const { text, exitCode } = await pretty({ "a/x.sh": "echo a \\", "b/x.sh": "echo a \\\n" });
+    expect(text).toContain("    1 │- echo a \\\n\\ No newline at end of file\n    1 │+ echo a \\\n");
     expect(exitCode).toBe(0);
   });
 
@@ -1694,7 +1720,7 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
   test("a NUL byte doesn't turn a file that's read as text into a binary file", async () => {
     const line = "exports.a = 1;\n";
     const more = `exports.b = require("child_process");\n`;
-    const text: Record<string, [string, string]> = {
+    const text: Record<string, string[]> = {
       "first.js": [line, "/* \0 */\n" + line + more],
       "both.js": ["// \0\n" + line, "// \0\n" + line + more],
       "types.d.ts": ["// \0\n", "// \0\nexport {};\n"],
@@ -1703,6 +1729,10 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "bin/run": ["#!/bin/sh\n# \0\n", "#!/bin/sh\n# \0\necho more\n"],
       // JavaScript, whatever the name says.
       "data.bin": ["/* \0 */ " + line, "/* \0 */ " + line + more],
+      "await-name.bin": ["/* \0 */ var await;" + line, "/* \0 */ var await;" + line + more],
+      "await-regex.bin": ["/* \0 */ await /a/;" + line, "/* \0 */ await /a/;" + line + more],
+      "html.bin": ["/* \0 */ <!--\n" + line, "/* \0 */ <!--\n" + line + more],
+      "fake.wasm": ["/* \0 */ " + line, "/* \0 */ " + line + more],
       "notes.map": [`{"version";${line.trim()}}\n`, `{"version";${line.trim()}${more.trim()}}\n`],
     };
     const binary: Record<string, [string, string]> = {
@@ -1727,6 +1757,10 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
       "setup.sh": "+echo more",
       "bin/run": "+echo more",
       "data.bin": "+" + more.trim(),
+      "await-name.bin": "+" + more.trim(),
+      "await-regex.bin": "+" + more.trim(),
+      "html.bin": "+" + more.trim(),
+      "fake.wasm": "+" + more.trim(),
       "notes.map": `+{"version";${line.trim()}${more.trim()}}`,
       "real.bin": true,
       "real.wasm": true,
@@ -1931,12 +1965,400 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["a broken old file", `{`, `{${install}}`, [notCompared("a", "could not be parsed")]],
     ["a broken new file", `{}`, `{${install}`, [notCompared("b", "could not be parsed")]],
     ["too deep", `{}`, `{${install},"x":${nested(500_000, "")}}`, [notCompared("b", "nests too deep to be read")]],
+    ["a script twice", `{${install}}`, `{"scripts":{"install":"a","install":"b"}}`, ["install script changed: b"]],
+    [
+      "a script twice before",
+      `{"scripts":{"install":"b","install":"a"}}`,
+      `{${install}}`,
+      ["install script changed: a"],
+    ],
+    ["scripts twice before", `{${install},"scripts":{}}`, `{${install}}`, [installAdded]],
+    [
+      "scripts twice",
+      `{}`,
+      `{"scripts":{},${install}}`,
+      ["scripts listed more than once in package.json", installAdded],
+    ],
+    [
+      "around prepare",
+      `{}`,
+      `{"scripts":{"preprepare":"a","postprepare":"b"}}`,
+      ["preprepare script added: a", "postprepare script added: b"],
+    ],
+    [
+      "around pack, and uninstall",
+      `{}`,
+      `{"scripts":{"prepack":"a","postpack":"b","uninstall":"c"}}`,
+      ["prepack script added: a", "postpack script added: b", "uninstall script added: c"],
+    ],
+    ["gypfile", `{"gypfile":false}`, `{}`, ["gypfile removed"]],
+    [
+      "a peer that is not optional any more",
+      `{"peerDependenciesMeta":{"a":{"optional":true}}}`,
+      `{}`,
+      ["peerDependenciesMeta removed"],
+    ],
   ])("the notes on package.json do not go silent: %s", async (_, a, b, notes) => {
     const { raw, exitCode } = await pretty(
       { "a/same": "", "b/same": "", ...(a && { "a/package.json": a }), ...(b && { "b/package.json": b }) },
       ["--json"],
     );
     expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a file that is not parsed gets a note", async () => {
+    const files = {
+      "a/gone.js": "(",
+      "a/fixed.js": "(",
+      "b/fixed.js": "",
+      "b/x.js": "(;eval(a)",
+      "b/y.json": "(",
+    };
+    const { raw, exitCode } = await pretty(files, ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual(["not parsed, so imports and calls such as eval() are not checked: x.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a file that reads in two ways keeps the notes of one reading", async () => {
+    const files = {
+      "a/both.js": `var await;require("net")`,
+      "b/both.js": `var await;require("net");`,
+      "a/new.js": `require("fs")`,
+      "b/new.js": `require("fs");await /a/`,
+      "a/old.js": `await /"/,require("tls")//"`,
+      "b/old.js": `require("tls")`,
+      "b/escaped.js": `var aw\\u0061it;require("os")`,
+      "b/html.js": `a<!--\nrequire("vm")`,
+      "b/x.js": "await /a/;eval(a)",
+    };
+    const { raw, exitCode } = await pretty(files, ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual([
+      "now imports os (escaped.js)",
+      "now imports vm (html.js)",
+      "now imports tls (old.js)",
+      "not parsed, so imports and calls such as eval() are not checked: both.js, escaped.js, html.js, new.js, x.js",
+      "+1 eval() (x.js)",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("an import() in dead code does not take the note from a new import", async () => {
+    const { raw, exitCode } = await pretty({ "a/x.js": `if(0)import("vm",f())`, "b/x.js": `require("vm")` }, [
+      "--json",
+    ]);
+    expect(JSON.parse(raw).notes).toEqual(["now imports vm (x.js)"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("import() in a minified file is noted", async () => {
+    const long = `;var s="${Buffer.alloc(400, "x")}";`;
+    const files = { "a/x.js": "f()" + long, "b/x.js": `f();import("child_process");import("vm",{})` + long };
+    const { raw, exitCode } = await pretty(files, ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual(["now imports child_process (x.js)", "now imports vm (x.js)"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the note on files that are not parsed is one line", async () => {
+    const files = Object.fromEntries([..."abcdefgh"].map(name => [`b/${name}.js`, "("]));
+    const { text, exitCode } = await pretty({ "a/same": "", "b/same": "", ...files });
+    expect(text.match(/▲ .*/g)).toEqual([
+      "▲ not parsed, so imports and calls such as eval() are not checked: a.js, b.js, c.js, d.js, e.js, f.js … and 2 more",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  const gypNote = (what: string) => `${what} (node-gyp can run it on install)`;
+  const gypRuns = "node-gyp now runs binding.gyp on install";
+  const gypKept = { "a/binding.gyp": "1", "b/binding.gyp": "1" };
+  test.each([
+    ["added", { "b/binding.gyp": "1" }, [gypNote("binding.gyp added")]],
+    ["changed", { "a/Binding.GYP": "1", "b/Binding.GYP": "2" }, [gypNote("Binding.GYP changed")]],
+    ["removed", { "a/binding.gyp": "1" }, []],
+    ["in a folder", { "b/deps/binding.gyp": "1" }, []],
+    ["with another name", { "b/common.gyp": "1" }, []],
+    ["turned on", { ...gypKept, "a/package.json": `{"gypfile":false}` }, [gypRuns, "gypfile removed"]],
+    [
+      "turned off and on",
+      { ...gypKept, "a/package.json": `{"gypfile":false}`, "b/package.json": `{"gypfile":false,"gypfile":true}` },
+      ["gypfile listed more than once in package.json", gypRuns],
+    ],
+    [
+      "turned off",
+      { ...gypKept, "a/package.json": `{${install},"gypfile":false}`, "b/package.json": `{"gypfile":false}` },
+      [],
+    ],
+    ["uncovered", { ...gypKept, "a/package.json": `{${install}}` }, [gypRuns]],
+    ["uncovered by preinstall", { ...gypKept, "a/package.json": `{"scripts":{"preinstall":"a"}}` }, [gypRuns]],
+    [
+      "still covered",
+      {
+        ...gypKept,
+        "a/package.json": `{"scripts":{"install":"a","preinstall":"a"}}`,
+        "b/package.json": `{${install}}`,
+      },
+      [],
+    ],
+  ])("a gyp file gets a note: %s", async (_, files, notes) => {
+    const { raw, exitCode } = await pretty({ "a/package.json": "{}", "b/package.json": "{}", ...files }, ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a binary file that could be a script is noted", async () => {
+    const scripts: Record<string, string | Buffer> = {
+      "addon.node": "/* \0 */ f()",
+      "close.bin": "--> \0\nlet a: any",
+      "hashbang.bin": "\uFEFF#!\0\nlet a: any",
+      "jsx": "let a: any = <a>\0",
+      "quote.bin": "'\0'; let a: any",
+      "quotes.bin": `"\0"; let a: any`,
+      "slash.bin": "/* \0 */ let a: any",
+      "template.bin": "`\0`; let a: any",
+      "utf16.bin": Buffer.from("\uFEFFf()", "utf16le"),
+      "was-wasm.wasm": "f()",
+    };
+    const others = {
+      "a.elf": "\x7FELF/\0",
+      "a.gif": "GIF89a\x01/\0",
+      "a.gz": "\x1F/\0",
+      "a.png": Buffer.from("\x89PNG\r\n\x1A\n/\0", "latin1"),
+      "a.wasm": "\0asm/",
+    };
+    const sides = Object.entries({ ...scripts, ...others }).flatMap(([path, it]) => [
+      ["a/" + path, "\0"],
+      ["b/" + path, it],
+    ]);
+    const { raw, exitCode } = await pretty(Object.fromEntries([...sides, ["a/deleted.bin", "/\0"]]), ["--json"]);
+    expect(JSON.parse(raw).notes).toEqual([
+      `shown as binary, but could be a script: ${Object.keys(scripts).join(", ")}`,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("what the parser skips or reads in one of two ways is not 'formatting only'", async () => {
+    const long = `;var s="${Buffer.alloc(400, "x")}";`;
+    const pairs: Record<string, (string | Buffer)[]> = {
+      "assert.js": [`import a from"a"with{type:"json"}` + long, `import a from"a"assert{type:"json"}` + long],
+      // A script has other tokens after these.
+      ...Object.fromEntries(
+        Object.entries({
+          "await-async.js": `await\nasync function f(){}\n/1`,
+          "await-block.js": `await\n{}\n/1`,
+          "await-class.js": `await\nclass A{}\n/1`,
+          "await-decrement.js": `await --/"/.a`,
+          "await-equals.js": `await /="/`,
+          "await-export.js": `await /"/;export{}`,
+          "await-function.js": `await\nfunction f(){}\n/1`,
+          "await-increment.js": `await ++/"/.a`,
+          "await-inside.js": `f(await /"/)`,
+          "await-jsx.js": `await <a>"</a>`,
+          "await.js": `await /"/`,
+        }).map(([name, start]) => [name, [`${start}/*"+f()//*/\n`, `${start};/*"+f()//*/\n`]]),
+      ),
+      "assert-export.js": [`export*from"a"with{type:"json"}` + long, `export*from"a"assert{type:"json"}` + long],
+      "await-assigned.cjs": ["await = f;\nawait[a];\n", "await = f;\nawait([a]);\n"],
+      "await-declared.cjs": ["function await() {}\nawait[a];\n", "function await() {}\nawait([a]);\n"],
+      "await-dead.js": ["f", "f()"].map(it => `if (0) { let await; }\nawait /"/,/**/${it}//"\n`),
+      "await-overload.mts": ["f", "f()"].map(it => `function await(): void;\nawait /"/,${it}//"\n`),
+      "await-async-function.js": ["async()=>await /a/" + long, "async()=>await /a/;" + long],
+      "await-call.js": ["await(f())" + long, "await (f());" + long],
+      "await-declare.ts": ["f", "f()"].map(it => `declare module "x"{import "a"}\nawait /"/,${it}//"\n`),
+      "await-field.js": ["f", "f()"].map(it => `async()=>{class A{x=await /"/;/*"+${it}//*/\n}}\n`),
+      "await-newline.js": ["a && await f()\n", "a && await\nf()\n"],
+      "await-type.ts": ["f", "f()"].map(it => `import type A from"a";await /"/,${it}//"\n`),
+      // Only a module gets this far, or the parentheses say what follows.
+      ...Object.fromEntries(
+        Object.entries({
+          "one-way-export.js": `export{};await\nx`,
+          "one-way-html.cjs": `a<!--b\n`,
+          "one-way-html.js": `<!--\nb`,
+          "one-way-import.ts": `import"a";await <T>x`,
+          "one-way-increment.js": `await (++x)`,
+          "one-way-meta.js": `import.meta;await /a/`,
+          "one-way-method.js": `class A{x=async()=>await /a/}`,
+          "one-way-regexp.js": `await (/a/.test(x))`,
+          "one-way.mjs": `await /a/`,
+          "one-way.mts": `await <T>x`,
+        }).map(([name, start]) => [name, [start + long, start + ";" + long]]),
+      ),
+      "await-object.js": ["await{}" + long, "await {};" + long],
+      "cut.js": [Buffer.from(long + "//\xF0\na", "latin1"), Buffer.from(long + "//\xF0\nb", "latin1")],
+      "bundle.js": ["A", "B"].map(it => `import{feature}from"bun:bundle";if(feature("${it}"))f()` + long),
+      "comment-added.js": ["function f(){return 1}\n", "function f() {\n  return 1; // a\n}\n"],
+      "comment-edited.js": [`f('x') // a\n`, `f("x") // b\n`],
+      "comment-semicolon.js": [`f('x') // if(a)b()\n`, `f("x") // if(a);b()\n`],
+      "comment-respaced.js": [`f('x') //a\n`, `f("x") // a\n`],
+      "export-all.js": [`export*from"a"with{type:"text"}` + long, `export*from"a"` + long],
+      "export-from.js": [`export{a}from"a"with{type:"text"}` + long, `export{a}from"a"` + long],
+      "hot.js": ["a", "a()"].map(it => `import.meta.hot.dispose(${it})` + long),
+      "html-open.js": ["g() <!--y, f\n", "g() <!--y, f()\n"],
+      "html-open.mjs": ["g() <!--y, f\n", "g() <!--y, f()\n"],
+      "import-name.js": [`import { a } from "a";\nf(a);\n`, `import {a} from "a";\nf(a);\n`],
+      "import.js": [`import a from"a"with{type:"text"}` + long, `import a from"a"` + long],
+      "junk.json": [`{"a":1}\n`, `{"a":1}\n;run()\n`],
+      "label.js": ["a", "b"].map(it => `var g;L:function g(){${it}()}` + long),
+      "latin1.js": [`'a');\nsafe(x);`, `"a");\nevil(x);`].map(it => Buffer.from(`//\xE9\nf(${it}\ng();\n`, "latin1")),
+      "macro-path.js": ["a", "b"].map(it => `import"macro:${it}"` + long),
+      "main-respelled.js": ["if(require.main===module)f()\n", "if (module === require.main) f();\n"],
+      "main.js": ["if(require.main===module)f()\n", "if(import.meta.main)f()\n"],
+      "module.js": ["exports", "module"].map(it => `function f(require){\n${it}.require("a")\n}\n`),
+      "macro.js": [`import a from"a"with{type:"macro"}` + long, `import a from"b"with{type:"macro"}` + long],
+      "require.js": ["q", "require"].map(it => `var ${it};${it}&&f(${it}("a"))\n`),
+      "surrogate.js": ["0", "1"].map(it => `import("\\ud80${it}")` + long),
+      "respelled.js": [`import a from"a"with{type:"json"}` + long, `import a from"a" with { 'type': 'json', }` + long],
+      "second.js": ["b", "c"].map(value => `import"a";import"b"with{type:"x","a-b":"${value}"};import"c"` + long),
+    };
+    const files = Object.entries(pairs).flatMap(([name, [a, b]]) => [
+      [`a/${name}`, a],
+      [`b/${name}`, b],
+    ]);
+    const { text, exitCode } = await pretty(Object.fromEntries(files));
+    const lines = text.match(/^\S+ ─+ .*|^ +[\d:]+ │[-+] .*/gm)!;
+    expect(lines.map(line => line.replace(/ ─+/, "").trim()).join("\n")).toMatchInlineSnapshot(`
+      "assert-export.js unminified +1 -1
+      1:1 │- export * from "a" with { type: "json" };
+      1:1 │+ export * from "a" assert { type: "json" };
+      assert.js unminified +1 -1
+      1:1 │- import a from "a" with { type: "json" };
+      1:1 │+ import a from "a" assert { type: "json" };
+      await-assigned.cjs not parsed +1 -1
+      2 │- await[a];
+      2 │+ await([a]);
+      await-async-function.js formatting only
+      await-async.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-block.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-call.js formatting only
+      await-class.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-dead.js not parsed +1 -1
+      2 │- await /"/,/**/f//"
+      2 │+ await /"/,/**/f()//"
+      await-declare.ts not parsed +1 -1
+      2 │- await /"/,f//"
+      2 │+ await /"/,f()//"
+      await-declared.cjs not parsed +1 -1
+      2 │- await[a];
+      2 │+ await([a]);
+      await-decrement.js not parsed +1 -1
+      1 │- await --/"/.a/*"+f()//*/
+      1 │+ await --/"/.a;/*"+f()//*/
+      await-equals.js not parsed +1 -1
+      1 │- await /="//*"+f()//*/
+      1 │+ await /="/;/*"+f()//*/
+      await-export.js not parsed +1 -1
+      1 │- await /"/;export{}/*"+f()//*/
+      1 │+ await /"/;export{};/*"+f()//*/
+      await-field.js not parsed +1 -1
+      1 │- async()=>{class A{x=await /"/;/*"+f//*/
+      1 │+ async()=>{class A{x=await /"/;/*"+f()//*/
+      await-function.js not parsed +1 -1
+      3 │- /1/*"+f()//*/
+      3 │+ /1;/*"+f()//*/
+      await-increment.js not parsed +1 -1
+      1 │- await ++/"/.a/*"+f()//*/
+      1 │+ await ++/"/.a;/*"+f()//*/
+      await-inside.js not parsed +1 -1
+      1 │- f(await /"/)/*"+f()//*/
+      1 │+ f(await /"/);/*"+f()//*/
+      await-jsx.js not parsed +1 -1
+      1 │- await <a>"</a>/*"+f()//*/
+      1 │+ await <a>"</a>;/*"+f()//*/
+      await-newline.js not parsed +2 -1
+      1 │- a && await f()
+      1 │+ a && await
+      2 │+ f()
+      await-object.js formatting only
+      await-overload.mts not parsed +1 -1
+      2 │- await /"/,f//"
+      2 │+ await /"/,f()//"
+      await-type.ts not parsed +1 -1
+      1 │- import type A from"a";await /"/,f//"
+      1 │+ import type A from"a";await /"/,f()//"
+      await.js not parsed +1 -1
+      1 │- await /"//*"+f()//*/
+      1 │+ await /"/;/*"+f()//*/
+      bundle.js unminified +1 -1
+      1:33 │- if (feature("A"))
+      1:33 │+ if (feature("B"))
+      comment-added.js 1 folded +1
+      2:13 │+ // a
+      comment-edited.js 1 folded +1 -1
+      1:8 │- // a
+      1:8 │+ // b
+      comment-respaced.js formatting only
+      comment-semicolon.js 1 folded +1 -1
+      1:8 │- // if(a)b()
+      1:8 │+ // if(a);b()
+      cut.js unminified +1 -1
+      2:1 │- a;
+      2:1 │+ b;
+      export-all.js unminified +1 -1
+      1:1 │- export * from "a" with { type: "text" };
+      1:1 │+ export * from "a";
+      export-from.js unminified +1 -1
+      1:1 │- export { a } from "a" with { type: "text" };
+      1:1 │+ export { a } from "a";
+      hot.js unminified +1 -1
+      1:1 │- import.meta.hot.dispose(a);
+      1:1 │+ import.meta.hot.dispose(a());
+      html-open.js not parsed +1 -1
+      1 │- g() <!--y, f
+      1 │+ g() <!--y, f()
+      html-open.mjs not parsed +1 -1
+      1 │- g() <!--y, f
+      1 │+ g() <!--y, f()
+      import-name.js formatting only
+      import.js unminified +1 -1
+      1:1 │- import a from "a" with { type: "text" };
+      1:1 │+ import a from "a";
+      junk.json not parsed +1
+      2 │+ ;run()
+      label.js unminified +1 -1
+      1:22 │-   a();
+      1:22 │+   b();
+      latin1.js 1 folded +1 -1
+      3 │- safe(x);
+      3 │+ evil(x);
+      macro-path.js unminified +1 -1
+      1:1 │- import"macro:a";
+      1:1 │+ import"macro:b";
+      macro.js unminified +1 -1
+      1:1 │- import a from "a" with { type: "macro" };
+      1:1 │+ import a from "b" with { type: "macro" };
+      main-respelled.js formatting only
+      main.js +1 -1
+      1 │- if(require.main===module)f()
+      1 │+ if(import.meta.main)f()
+      module.js +1 -1
+      2 │- exports.require("a")
+      2 │+ module.require("a")
+      one-way-export.js formatting only
+      one-way-html.cjs formatting only
+      one-way-html.js formatting only
+      one-way-import.ts formatting only
+      one-way-increment.js formatting only
+      one-way-meta.js formatting only
+      one-way-method.js formatting only
+      one-way-regexp.js formatting only
+      one-way.mjs formatting only
+      one-way.mts formatting only
+      require.js +1 -1
+      1 │- var q;q&&f(q("a"))
+      1 │+ var require;require&&f(require("a"))
+      respelled.js formatting only
+      second.js unminified +1 -1
+      1:11 │- import"b" with { type: "x", "a-b": "b" };
+      1:11 │+ import"b" with { type: "x", "a-b": "c" };
+      surrogate.js unminified +1 -1
+      1:1 │- import("\\uD800");
+      1:1 │+ import("\\uD801");"
+    `);
     expect(exitCode).toBe(0);
   });
 
@@ -1985,6 +2407,309 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["loops", () => `function(){${times("do ", levels * 3)}g();${times("while(y)", levels * 3)}}`],
     ["patterns", () => `function(${times("[", levels * 5)}p${times("]", levels * 5)}){}`],
   ])("a tree too deep to walk can end in %s", (_, argument) => tooDeep(folded(times("()"), argument())));
+
+  test("the comments that the un-minified view drops are shown after it", async () => {
+    const long = `;var s="${Buffer.alloc(400, "x")}";`;
+    const map = (text = `{"version":3,"mappings":""}`, charset = "") =>
+      ` sourceMappingURL=data:application/json;${charset}base64,${btoa(text)}`;
+    const summary = (text: string) => `${text.length} bytes`;
+    // Too many scopes for the locals to be renamed.
+    const scopes = Array.from({ length: 140 }, (_, i) => `l${i}:{`).join("") + Buffer.alloc(140, "}");
+    const jsx = "/*@jsxRuntime classic*/\n";
+    const pairs = {
+      "added.js": ["f()", "f(/*b*/)"],
+      "arrow.ts": ["a?(b)/*1*/:/*a*/c=>d:e", "a?(b)/*1*/:/*b*/c=>d:e"],
+      "async.js": ["async/*a*/x=>1", "async/*b*/x=>1"],
+      "banner-brackets.js": ["/*a\n*/\nf()", "/*a\n[][[]]\n*/\nf()"],
+      "banner-folded-edit.js": ["// @ bun\nf(1)", "// @bun\nf(2)"],
+      "banner-folded.js": ["// @ bun\nf()", "// @bun\nf()"],
+      "banner-grows.js": ["//a\n//c\nf()", "//a\n//b\n//c\nf()"],
+      "banner-moves.js": ["/*a*/f()", "/*a*/\nf(/*a*/)"],
+      "banner-into-code.js": ["//a\nfunction f(){\n}", "//b\nfunction f(){//a\n}"],
+      "banner-spaces.js": ["//a \nf()", "//a\nf()"],
+      "banner-two.js": ["/*a*/ /*b*/\nf()", "/*a*/ /*c*/ /*d*/\nf()"],
+      "banner.js": ["//a\nf()", "//b\nf()"],
+      "block.js": ["function f(){/*a*/}", "function f(){/*b*/}"],
+      "crlf.js": ["f(/*a\n*/)", "f( /*a\r\n*/ )"],
+      "deep.js": [`${scopes}/*a*/`, `${scopes}/*b*/`],
+      "edit.js": ["f(1/*a*/)", "f(2/*b*/)"],
+      "folded.js": ["f(!0)/*a*/", "f(true)/*b*/"],
+      "generic.tsx": ["</*1*/T,>(a/*a*/)=>a", "</*1*/T,>(a/*b*/)=>a"],
+      "html.js": ["f()\n--> a\n", "f()\n--> b\n"],
+      "indent.js": ["f(/*a\nb*/)", "f( /*a\n  b*/ )"],
+      "large.js": ["a", "b"].map(side => `f("${Buffer.alloc(300_000, "x")}"/*${side}*/)`),
+      "legal-dropped.js": ["import(/*!a*/x)", "import(/*!b*/x)"],
+      "legal-inside.js": ["f();/*!a\nb\n*/g()", "f();/*!a\nc\n*/g()"],
+      "legal-like-code.js": ["f(/*\ng();\n*/);g()", "f(/*\n*/)"],
+      "legal-like-text.js": ["t=`\n/*`;f(/*\n*/)", "t=`\n/*`;g();f(/*\ng();\n*/)"],
+      "legal-moves.js": ["import(/*!a*/x);/*!b*/", "import(/*!a*//*!b*/x);/*!c*/"],
+      "legal.js": ["f();/*!a*/g()", "f();/*!b*/g()"],
+      "less-than.ts": ["x</*1*/T/*a*/+1", "x</*1*/T/*b*/+1"],
+      "line.js": ["f()//a\n", "f()//b\n"],
+      "many.js": ["a", "b"].map(it => `f(/*1*//*2*//*3*//*4*//*5*//*${it}*//*6*//*7*//*8*//*9*/)`),
+      "map-block.js": ["f()", `f()/*@${map(undefined, "charset=UTF-8;")} */`],
+      "map-colon.js": ["f()", `f()//@${map(undefined, "charset:utf-8;")}\n`],
+      "map-forged.js": [`f()/*\n${summary("//#" + map())}\n*/`, `f()//#${map()}\n`],
+      "map-in-code.js": ["f()", `f(//#${map()}\n)`],
+      "map-index.js": ["f()", `f()//#${map(`{"version":3,"sections":[]}`)}\n`],
+      "map-into-code.js": [`f()//#${map()}\n`, `f(//#${map()}\n)`],
+      "map-kept.js": [`f(/*a*/)//#${map()}\n`, `f(/*b*/)//#${map()}\n`],
+      "map-line-end.js": ["f()", `f()//#${map()}*/\n`],
+      "map-mappings.js": ["f()", `f()//#${map(`{"version":3,"mappings":{}}`)}\n`],
+      "map-not-a-map.js": ["f()", `f()//#${map(`{"version":3}`)}\n`],
+      "map-not-base64.js": ["f()", `f()//#${map()}()\n`],
+      "map-not-json.js": ["f()", `f()//#${map(`{"version":3,"mappings":""};run()`)}\n`],
+      "map-not-utf8.js": ["f()", `f()//#${map(`{"version":3,"mappings":"\xff"}`)}\n`],
+      "map-same-size.js": ["A", "B"].map(it => `f()//#${map(`{"version":3,"mappings":"${it}"}`)}\n`),
+      "map-sentence.js": ["f()", `f()/*#${map(`{"version":3,"mappings":"AA`)}\nYWFh YWFh\n${btoa(`"} `)}*/`],
+      "map-then-comment.js": ["f()", `f()//#${map()}\n//a\n`],
+      "map-tight.js": ["f()", `f()//#${map().trim()}\n`],
+      "map-twice.js": ["f()", `f()//#${map()}\n//# sourceMappingURL=x.js.map\n`],
+      "map-two-charsets.js": ["f()", `f()//#${map(undefined, "charset=utf-8;charset=utf8;")}\n`],
+      "map-utf8.js": ["f()", `f()//#${map(undefined, "charset=utf8;")}\n`],
+      "map-version.js": ["f()", `f()//#${map(`{"version":"3","mappings":""}`)}\n`],
+      "map.js": [`f()//#${map()}\n`, `f()//#${map(`{\n  "version": 3,\n  "mappings": ""\n}\n`)}\n`],
+      "same.js": ["f(/*a*/)", "f( /*a*/ )"],
+      "tag-line.jsx": [jsx + "f(<a//a\n/>)", jsx + "f(<a//b\n/>)"],
+      "tag.jsx": [jsx + "f(<a/*a*//>)", jsx + "f(<a/*b*//>)"],
+      "twice.js": ["f(/*b*/)", "f(/*b*//*b*/)"],
+      "utf16.js": [`f("é😀",/*a*/1)`, `f("é😀",/*b*/1)`],
+    };
+    const files = Object.entries(pairs).flatMap(([name, [a, b]]) => [
+      [`a/${name}`, name.startsWith("map") ? long + a : a + long],
+      [`b/${name}`, name.startsWith("map") ? long + b : b + long],
+    ]);
+    const { text, exitCode } = await pretty({
+      ...Object.fromEntries(files),
+      "a/gone.js": "//top\nf(/*a*/)" + long,
+      "b/new.js": "//top\nf(/*b*/)" + long,
+    });
+    const lines = text.match(/^\S+ ─+ .*|^ +⋮.*|^ +[\d:]+ │[-+] (?!var s).*/gm)!;
+    expect(lines.map(line => line.replace(/ ─+/, "").trim().slice(0, 72)).join("\n")).toMatchInlineSnapshot(`
+      "added.js unminified +1
+      ⋮ comments
+      1:3 │+ /*b*/
+      arrow.ts unminified +1 -1
+      ⋮ comments
+      1:12 │- /*a*/
+      1:12 │+ /*b*/
+      async.js unminified +1 -1
+      ⋮ comments
+      1:6 │- /*a*/
+      1:6 │+ /*b*/
+      banner-brackets.js unminified +1
+      ⋮ comments
+      2:1 │+ [][[]]
+      banner-folded-edit.js 1 folded unminified +2 -2
+      2:1 │- f(1);
+      2:1 │+ f(2);
+      ⋮ comments
+      1:1 │- // @ bun
+      1:1 │+ // @bun
+      banner-folded.js 1 folded unminified +1 -1
+      ⋮ comments
+      1:1 │- // @ bun
+      1:1 │+ // @bun
+      banner-grows.js unminified +1
+      2:1 │+ //b
+      banner-into-code.js unminified +2 -1
+      1:1 │- //a
+      1:1 │+ //b
+      ⋮ comments
+      2:14 │+ //a
+      banner-moves.js unminified +1
+      1:1 │+ /*a*/
+      banner-spaces.js formatting only
+      banner-two.js unminified +1 -1
+      1:1 │- /*a*/ /*b*/
+      1:1 │+ /*a*/ /*c*/ /*d*/
+      banner.js unminified +1 -1
+      1:1 │- //a
+      1:1 │+ //b
+      block.js unminified +1 -1
+      ⋮ comments
+      1:14 │- /*a*/
+      1:14 │+ /*b*/
+      crlf.js formatting only
+      deep.js unminified +1 -1
+      ⋮ comments
+      1:871 │- /*a*/
+      1:871 │+ /*b*/
+      edit.js unminified +2 -2
+      1:1 │- f(1);
+      1:1 │+ f(2);
+      ⋮ comments
+      1:4 │- /*a*/
+      1:4 │+ /*b*/
+      folded.js 1 folded unminified +1 -1
+      ⋮ comments
+      1:6 │- /*a*/
+      1:8 │+ /*b*/
+      generic.tsx unminified +1 -1
+      ⋮ comments
+      1:12 │- /*a*/
+      1:12 │+ /*b*/
+      gone.js unminified deleted -4
+      1:1 │- //top
+      2:1 │- f();
+      ⋮ comments
+      2:3 │- /*a*/
+      html.js unminified +1 -1
+      ⋮ comments
+      2:1 │- --> a
+      2:1 │+ --> b
+      indent.js formatting only
+      large.js unminified +1 -1
+      ⋮ comments
+      1:300005 │- /*a*/
+      1:300005 │+ /*b*/
+      legal-dropped.js unminified +1 -1
+      ⋮ comments
+      1:8 │- /*!a*/
+      1:8 │+ /*!b*/
+      legal-inside.js unminified +1 -1
+      1:5 │- b
+      1:5 │+ c
+      legal-like-code.js unminified  -2
+      3:5 │- g();
+      ⋮ comments
+      2:1 │- g();
+      legal-like-text.js unminified +2
+      2:5 │+ g();
+      ⋮ comments
+      3:1 │+ g();
+      legal-moves.js unminified +2 -1
+      1:17 │- /*!b*/
+      1:23 │+ /*!c*/
+      ⋮ comments
+      1:14 │+ /*!b*/
+      legal.js unminified +1 -1
+      1:5 │- /*!a*/
+      1:5 │+ /*!b*/
+      less-than.ts unminified +1 -1
+      ⋮ comments
+      1:9 │- /*a*/
+      1:9 │+ /*b*/
+      line.js unminified +1 -1
+      ⋮ comments
+      1:4 │- //a
+      1:4 │+ //b
+      many.js unminified +1 -1
+      ⋮ comments
+      1:28 │- /*a*/
+      1:28 │+ /*b*/
+      map-block.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 103 bytes
+      map-colon.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 100 bytes
+      map-forged.js unminified +1 -3
+      ⋮ comments
+      1:414 │- /*
+      2:1 │- 86 bytes
+      3:1 │- */
+      ⋮ inline source map
+      1:414 │+ 86 bytes
+      map-in-code.js unminified +1
+      ⋮ comments
+      1:413 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-index.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 86 bytes
+      map-into-code.js unminified +1 -1
+      ⋮ comments
+      1:413 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      ⋮ inline source map
+      1:414 │- 86 bytes
+      map-kept.js unminified +1 -1
+      ⋮ comments
+      1:413 │- /*a*/
+      1:413 │+ /*b*/
+      map-line-end.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-mappings.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-a-map.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-base64.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-json.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-not-utf8.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map-same-size.js unminified +1 -1
+      ⋮ inline source map
+      1:414 │- 90 bytes
+      1:414 │+ 90 bytes
+      map-sentence.js unminified +3
+      ⋮ comments
+      1:414 │+ /*# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      2:1 │+ YWFh YWFh
+      3:1 │+ In0g*/
+      map-then-comment.js unminified +2
+      ⋮ comments
+      2:1 │+ //a
+      ⋮ inline source map
+      1:414 │+ 86 bytes
+      map-tight.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 85 bytes
+      map-twice.js unminified +2
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      2:1 │+ //# sourceMappingURL=x.js.map
+      map-two-charsets.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;charset=utf-8;charse
+      map-utf8.js unminified +1
+      ⋮ inline source map
+      1:414 │+ 99 bytes
+      map-version.js unminified +1
+      ⋮ comments
+      1:414 │+ //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uI
+      map.js unminified +1 -1
+      ⋮ inline source map
+      1:414 │- 86 bytes
+      1:414 │+ 102 bytes
+      new.js unminified new +4
+      1:1 │+ //top
+      2:1 │+ f();
+      ⋮ comments
+      2:3 │+ /*b*/
+      same.js formatting only
+      tag-line.jsx unminified +1 -1
+      ⋮ comments
+      2:5 │- //a
+      2:5 │+ //b
+      tag.jsx unminified +1 -1
+      ⋮ comments
+      2:5 │- /*a*/
+      2:5 │+ /*b*/
+      twice.js unminified +1
+      ⋮ comments
+      1:8 │+ /*b*/
+      utf16.js unminified +1 -1
+      ⋮ comments
+      1:9 │- /*a*/
+      1:9 │+ /*b*/"
+    `);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a comment counts with --stat and is shown with --unminify", async () => {
+    const files = { "a/x.js": "f(/*a*/);\n", "b/x.js": "f(/*b*/);\n" };
+    const [stat, shown] = await Promise.all([pretty(files, ["--unminify", "--stat"]), pretty(files, ["--unminify"])]);
+    expect(stat.text).toMatch(/ x\.js │ +2 \+-\n/);
+    expect(shown.text.match(/│[-+] .*/g)).toEqual(["│- /*a*/", "│+ /*b*/"]);
+    expect([stat.exitCode, shown.exitCode]).toEqual([0, 0]);
+  });
 
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {
     const { text, exitCode } = await pretty({
@@ -2676,10 +3401,10 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
       [[], ["--json"], ["--stat"]].map(flags => pretty({ ...Object.fromEntries(files), ...added }, flags)),
     );
     expect(text.match(/^\S+ ─+ .*/gm)!.map(line => line.replace(/ ─+/, ""))).toEqual([
-      "bidi.min.js formatting, +2 invisible",
+      "bidi.min.js +2 invisible unminified +1 -1",
       "bom-kept.json formatting only",
       "bom.json formatting, +1 invisible",
-      "comment.min.js formatting, +3 invisible",
+      "comment.min.js +3 invisible unminified +1",
       "edit.css +1 invisible normalized +1 -1",
       "fewer.css formatting only",
       "joiner.css +1 invisible unminified +1 -1",

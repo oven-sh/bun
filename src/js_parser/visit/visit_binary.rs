@@ -86,10 +86,14 @@ fn data_eql<'a, const STRICT: bool, const TYPESCRIPT: bool>(
     right: &ExprData,
     p: &mut P<'a, '_, TYPESCRIPT>,
 ) -> Equality {
-    if STRICT {
+    let equality = if STRICT {
         ExprData::eql::<_, StrictEql>(left, right, p)
     } else {
         ExprData::eql::<_, LooseEql>(left, right, p)
+    };
+    match equality {
+        Equality::RequireMainAndModule if p.options.purpose.is_compare() => Equality::Unknown,
+        _ => equality,
     }
 }
 

@@ -251,10 +251,79 @@ impl Listing {
 
 /// Lists the directory at `path`. `None` if it can't be listed.
 pub(crate) fn list(path: &[u8]) -> Option<Listing> {
-    let directory = bun_sys::Dir::from_fd(bun_sys::open_dir_absolute(path).ok()?);
+    list_until_error(path).0
+}
+
+/// What Node's `readdir` throws.
+pub(crate) struct ListError(bun_sys::Error);
+
+impl ListError {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let (code, label) = (self.0.uv_code_label()).unwrap_or(("UNKNOWN", "unknown error"));
+        let (code, label) = (code.as_bytes(), label.as_bytes());
+        let shown = paths::escaped(&paths::to_native(self.0.path.to_vec()));
+        [code, b": ", label, b", scandir '", &shown, b"'"].concat()
+    }
+}
+
+/// What a search goes on without.
+pub(crate) enum Skipped {
+    Directory(ListError),
+    RestOfDirectory(ListError),
+}
+
+impl Skipped {
+    pub(crate) fn path(&self) -> &[u8] {
+        let (Skipped::Directory(error) | Skipped::RestOfDirectory(error)) = self;
+        &error.0.path
+    }
+
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let (what, error): (&[u8], _) = match self {
+            Skipped::Directory(error) => (b"Skipped a directory: ", error),
+            Skipped::RestOfDirectory(error) => (b"Skipped the rest of a directory: ", error),
+        };
+        [what, &error.message()].concat()
+    }
+}
+
+/// [`list`] for a search, which has to tell what it leaves out. `Err` ends the search.
+pub(crate) fn list_or_warn(
+    path: &[u8],
+    warn: &dyn Fn(Skipped),
+) -> Result<Option<Listing>, ListError> {
+    use bun_sys::E;
+    let (listing, error) = list_until_error(path);
+    let Some(error) = error else {
+        return Ok(listing);
+    };
+    let error = ListError(error.with_path(path));
+    match error.0.get_errno() {
+        // It was removed after it was found.
+        E::ENOENT | E::ENOTDIR => {}
+        E::EMFILE | E::ENFILE | E::ENOMEM => return Err(error),
+        _ if listing.as_ref().is_some_and(|it| !it.entries.is_empty()) => {
+            warn(Skipped::RestOfDirectory(error));
+        }
+        // ESLint and Prettier fail, but it's often a volume that belongs to another user.
+        _ => warn(Skipped::Directory(error)),
+    }
+    Ok(listing)
+}
+
+fn list_until_error(path: &[u8]) -> (Option<Listing>, Option<bun_sys::Error>) {
+    let directory = match bun_sys::open_dir_absolute(path) {
+        Ok(fd) => bun_sys::Dir::from_fd(fd),
+        Err(error) => return (None, Some(error)),
+    };
     let mut found = Vec::new();
     let mut entries = bun_sys::iterate_dir(directory.fd());
-    while let Ok(Some(entry)) = entries.next() {
+    let error = loop {
+        let entry = match entries.next() {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        };
         let name = entry.name.slice_u8();
         let kind = match entry.kind() {
             // This file system doesn't report the kind along with the name.
@@ -272,11 +341,12 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
             name: name.to_vec(),
             kind,
         });
-    }
-    Some(Listing {
+    };
+    let listing = Listing {
         directory,
         entries: found,
-    })
+    };
+    (Some(listing), error)
 }
 
 /// Returns `path` with symlinks resolved and every name spelled as its directory stores it.

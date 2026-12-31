@@ -194,7 +194,7 @@ fn no_files_found(pattern: &[u8]) -> Fatal {
 
 /// The error Node's `fs.statSync(path)` throws.
 fn cannot_follow(code: &str, label: &str, path: &[u8]) -> Fatal {
-    let path = paths::to_native(path.to_vec());
+    let path = paths::escaped(&paths::to_native(path.to_vec()));
     let parts = [
         code.as_bytes(),
         b": ",
@@ -214,7 +214,7 @@ fn eslint_8_stat_error(error: &bun_sys::Error, path: &[u8]) -> Option<Fatal> {
 
 /// ESLint's `assertConfigurationExists`, for the file at `path`.
 fn config_file_missing(path: &[u8]) -> Fatal {
-    let path = paths::to_native(path.to_vec());
+    let path = paths::escaped(&paths::to_native(path.to_vec()));
     let start: &[u8] = b"Could not find config file.\n  No eslint.config.* was found next to ";
     Fatal([start, &path[..], b" or in a parent directory."].concat())
 }
@@ -266,6 +266,7 @@ fn search(
     search: &Search,
     exclusions: &Exclusions,
     are_all_in_repositories: &(dyn Fn() -> bool + Sync),
+    warn: &dyn Fn(&fs::Skipped),
     found: &mut Vec<Target>,
 ) -> Result<Option<usize>, Fatal> {
     let matchers: Vec<Matcher> = (search.patterns.iter())
@@ -307,8 +308,14 @@ fn search(
             });
         }
     }
+    let mut skipped = Guarded::new(Vec::new());
     let visit = |directory: &Directory, await_turn: AwaitTurn<'_>| {
-        let Some(mut listing) = fs::list(&directory.path) else {
+        let warn_later = |it| {
+            if !directory.is_hidden {
+                skipped.lock().push(it);
+            }
+        };
+        let Some(mut listing) = fs::list_or_warn(&directory.path, &warn_later)? else {
             return Ok(Vec::new());
         };
         let entries = std::mem::take(&mut listing.entries);
@@ -486,31 +493,55 @@ fn search(
     let walked = first.map_or(Ok(()), |first| walk(pool, first, &visit));
     *found = std::mem::take(all_found.get_mut());
     walked?;
+    bun_lint::utils::sort::sort_by(skipped.get_mut(), |a, b| a.path().cmp(b.path()));
+    skipped.get_mut().iter().for_each(warn);
     Ok(is_matched.iter().position(|it| !it.load(Ordering::Relaxed)))
+}
+
+/// What [`list_as_eslint_8`] throws.
+pub(crate) enum NotListed {
+    Search(Fatal),
+    /// `ConfigurationNotFoundError`, for this directory.
+    NoConfiguration(Vec<u8>),
+}
+
+impl NotListed {
+    pub(crate) fn message(&self) -> Cow<'_, [u8]> {
+        match self {
+            NotListed::Search(Fatal(message)) => message.into(),
+            NotListed::NoConfiguration(directory) => {
+                let shown = paths::escaped(directory);
+                [b"No ESLint configuration found in ", &shown[..], b"."]
+                    .concat()
+                    .into()
+            }
+        }
+    }
 }
 
 /// Returns what ESLint 8 and 9's `new FileEnumerator({ extensions }).iterateFiles(patterns)` yields. It searches from
 /// the working directory using ESLint 8's configuration files, regardless of the run's own configuration and command
-/// line. Sorted by path. `Err` has the message of the error it throws.
+/// line. Sorted by path.
 pub(crate) fn list_as_eslint_8(
     (linter, environment, js_plugins): (&Linter, &Environment, &Host),
     pool: &Pool,
     patterns: &[&[u8]],
     extensions: &[&[u8]],
-) -> Result<Vec<Listed>, Vec<u8>> {
+    warn: &dyn Fn(&fs::Skipped),
+) -> Result<Vec<Listed>, NotListed> {
     let options = crate::cli::Options {
         ext: Some(extensions.iter().map(|it| it.to_vec()).collect()),
         ..Default::default()
     };
     let loader = Loader::for_eslint_8(linter, &options, environment, js_plugins);
     let patterns: Vec<Vec<u8>> = patterns.iter().map(|it| it.to_vec()).collect();
-    let mut targets = find_files(&loader, pool, &patterns, true).map_err(|error| error.0)?;
+    let mut targets =
+        find_files(&loader, pool, &patterns, true, warn).map_err(NotListed::Search)?;
     bun_lint::utils::sort::sort_by(&mut targets, |a, b| a.path.cmp(&b.path));
-    // `ConfigurationNotFoundError`
     let mut directories = targets.iter().map(|it| paths::dirname(&it.path));
     let has_none = |it: &&[u8]| !paths::ancestors(it).any(crate::eslintrc::has_eslintrc_file);
     if let Some(directory) = directories.find(has_none) {
-        return Err([b"No ESLint configuration found in ", directory, b"."].concat());
+        return Err(NotListed::NoConfiguration(directory.to_vec()));
     }
     let listed = targets.into_iter().filter_map(|it| {
         let is_ignored = match it.status {
@@ -563,6 +594,7 @@ pub(crate) fn find_files(
     pool: &Pool,
     patterns: &[Vec<u8>],
     error_on_unmatched_pattern: bool,
+    warn: &dyn Fn(&fs::Skipped),
 ) -> Result<Vec<Target>, Fatal> {
     let cwd = &loader.environment().cwd;
     let first = patterns.first();
@@ -699,6 +731,7 @@ pub(crate) fn find_files(
             it,
             &exclusions,
             &|| *are_all_in_repositories,
+            warn,
             &mut searched,
         )? {
             unmatched.get_or_insert((index, pattern));

@@ -58,7 +58,7 @@ impl Rule for NoJasmineGlobals {
 
 impl NoJasmineGlobals {
     fn assign<'a>(&self, expr: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if let ExprKind::Assign { target, value, .. } = expr.kind()
+        if let ExprKind::Assign { op, target, value } = expr.kind()
             && let Some((span, property_name)) = get_jasmine_property_name(target)
             && !expr.is_assignment_target()
         {
@@ -68,7 +68,10 @@ impl NoJasmineGlobals {
                 && let ExprKind::Number(number) = value.kind()
                 && !value.is_parenthesized()
             {
-                report.fix(|fixer| fixer.replace(expr, format!("jest.setTimeout({number})")));
+                report.fix_where_safe(
+                    || op.is_none() && !is_stored_or_passed(expr),
+                    |fixer| fixer.replace(expr, format!("jest.setTimeout({number})")),
+                );
             }
         }
     }
@@ -94,6 +97,14 @@ impl NoJasmineGlobals {
                 _ => report.data("what", "jasmine global").help(COMMON_HELP_TEXT),
             };
         }
+    }
+}
+
+/// In `old = jasmine.a = 5`, `old` would get the `jest` object.
+fn is_stored_or_passed(assignment: Expr<'_>) -> bool {
+    match assignment.parent() {
+        Node::Expr(it) => matches!(it.tag(), ExprTag::Assign | ExprTag::Call | ExprTag::New),
+        it => matches!(it, Node::VarDecl(_) | Node::Prop(_) | Node::Member(_) | Node::Param(_)),
     }
 }
 

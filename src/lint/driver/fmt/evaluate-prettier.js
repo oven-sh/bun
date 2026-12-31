@@ -34,11 +34,11 @@ if (config !== undefined && config !== null && typeof config !== "object") {
   throw new TypeError(`Config is only allowed to be an object, but received ${typeof config} in "${path}"`);
 }
 // What is not JSON, like a plugin that is an object, is left out. `printWidth: Infinity` would be null: it is the largest number there is.
-const isWidth = key => key === "printWidth" || key === "tabWidth";
+const integers = ["printWidth", "tabWidth", "rangeStart", "rangeEnd", "cursorOffset"];
 const kept = (key, value) =>
   typeof value === "bigint"
     ? undefined
-    : isWidth(key) && (value === Infinity || value === -Infinity)
+    : integers.includes(key) && (value === Infinity || value === -Infinity)
       ? Math.sign(value) * Number.MAX_VALUE
       : value;
 finish(JSON.parse(JSON.stringify(config ?? null, kept)));

@@ -1472,8 +1472,8 @@ impl Modules for Graph<'_> {
         self.store.disk().read(&from_native(path))
     }
 
-    fn list_files(&self, patterns: &[&[u8]], extensions: &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> {
-        (self.lister.get()).map_or_else(|| Ok(Vec::new()), |list| list(patterns, extensions))
+    fn list_files(&self, patterns: &[&[u8]], extensions: &[&[u8]]) -> Option<Vec<Listed>> {
+        (self.lister.get()).map_or_else(|| Some(Vec::new()), |list| list(patterns, extensions))
     }
 
     fn facts(

@@ -453,6 +453,8 @@ pub(crate) struct Loader<'l> {
     by_file: Guarded<FxHashMap<Vec<u8>, Arc<OnceLock<Found>>>>,
     /// Warnings for the user, in the order they came up.
     pub(crate) warnings: Guarded<Vec<Vec<u8>>>,
+    /// The same, to find one among thousands.
+    warned: Guarded<FxHashSet<Vec<u8>>>,
     /// Things a configuration asks for that aren't supported, one line each: rules that don't exist here, files in a
     /// language that isn't parsed here. Silently doing less than the tool being replaced and finding no problems is
     /// worse than failing.
@@ -821,6 +823,7 @@ impl<'l> Loader<'l> {
             by_directory: Guarded::new(FxHashMap::default()),
             by_file: Guarded::new(FxHashMap::default()),
             warnings: Guarded::new(Vec::new()),
+            warned: Guarded::new(FxHashSet::default()),
             unsupported: Guarded::new(Vec::new()),
             advice: Guarded::new(Vec::new()),
             eslint_files: ConfigFiles::from_env(),
@@ -863,9 +866,8 @@ impl<'l> Loader<'l> {
 
     pub(crate) fn warn(&self, parts: &[&[u8]]) {
         let warning = parts.concat();
-        let mut warnings = self.warnings.lock();
-        if !warnings.contains(&warning) {
-            warnings.push(warning);
+        if self.warned.lock().insert(warning.clone()) {
+            self.warnings.lock().push(warning);
         }
     }
 

@@ -357,24 +357,17 @@ impl FormatOptions {
             b"false" => Ok(false),
             _ => Err(InvalidOption),
         };
-        let number = |max: u32| {
-            let mut n = 0u32;
-            for &digit in value {
-                if !digit.is_ascii_digit() {
-                    return Err(InvalidOption);
-                }
-                n = n.saturating_mul(10).saturating_add(u32::from(digit - b'0'));
-            }
-            if value.is_empty() || n > max {
-                Err(InvalidOption)
-            } else {
-                Ok(n)
-            }
-        };
         // What Prettier accepts as an integer: `Number(value)` of the command line argument, including `Infinity`.
         let integer = || match bun_core::fmt::js_string_to_number(value) {
             it if it.is_nan() || (it.is_finite() && it.fract() != 0.0) => Err(InvalidOption),
             it => Ok(it),
+        };
+        // An offset that no text has, like the defaults -1 and `Infinity`, counts as unset.
+        let offset = || {
+            let it = integer()?;
+            Ok((0.0..f64::from(u32::MAX))
+                .contains(&it)
+                .then_some(it as u32))
         };
         let quotes = |single: bool| {
             if single {
@@ -505,11 +498,9 @@ impl FormatOptions {
             }
             b"filepath" => self.filepath = Some(value.into()),
             b"parser" => self.parser = Some(value.into()),
-            b"rangeStart" => self.range_start = Some(number(u32::MAX)?),
-            // `Infinity` is the default.
-            b"rangeEnd" => self.range_end = number(u32::MAX).ok(),
-            // -1 is the default.
-            b"cursorOffset" => self.cursor_offset = number(u32::MAX).ok(),
+            b"rangeStart" => self.range_start = offset()?,
+            b"rangeEnd" => self.range_end = offset()?,
+            b"cursorOffset" => self.cursor_offset = offset()?,
             b"insertPragma" => self.insert_pragma = boolean()?,
             b"requirePragma" => self.require_pragma = boolean()?,
             b"checkIgnorePragma" => self.check_ignore_pragma = boolean()?,

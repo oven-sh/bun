@@ -116,6 +116,8 @@ Use it with `--parallel` too: `bun test --parallel --isolate=modules`.
 
 Between files, Bun restores the properties of `globalThis`, of objects stored on `globalThis`, and of any function or prototype reachable from those. It doesn't restore a built-in module's exports (`fs.readFileSync = ...`) or state hidden inside a built-in object, so those changes carry over to the next file.
 
+Bun also undoes calls to `expect.extend()` after each file. To use a custom matcher in every file, register it in a preload script.
+
 ## Concurrent tests within a file
 
 `--parallel` spreads _files_ across cores. Within one file tests still run one at a time unless you opt in to concurrency, which lets `async` tests overlap while one is waiting on I/O:

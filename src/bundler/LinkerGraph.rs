@@ -480,8 +480,52 @@ impl SymbolUseColumns<'_, '_> {
         use_count: u32,
         source_index_to_import_from: Index,
     ) {
+        if let Some(dependency) = self.generate_symbol_import(
+            source_index,
+            part_index,
+            ref_,
+            use_count,
+            source_index_to_import_from,
+        ) {
+            self.parts[source_index as usize].as_mut_slice()[part_index as usize]
+                .dependencies
+                .push(dependency);
+        }
+    }
+
+    /// The part needs the exports object of `other`, and only for names that are not known before run time.
+    pub(crate) fn generate_run_time_names_use(
+        &mut self,
+        source_index: u32,
+        part_index: u32,
+        other: u32,
+    ) {
+        let exports_ref = self.exports_ref[other as usize];
+        let other = Index::source(other);
+        if let Some(mut dependency) =
+            self.generate_symbol_import(source_index, part_index, exports_ref, 1, other)
+        {
+            // Another part can declare the object too, in a CommonJS file that was lifted to an ES module.
+            if dependency.target == DependencyTarget::Part(bun_ast::NAMESPACE_EXPORT_PART_INDEX) {
+                dependency.target = DependencyTarget::RunTimeNames;
+            }
+            self.parts[source_index as usize].as_mut_slice()[part_index as usize]
+                .dependencies
+                .push(dependency);
+        }
+    }
+
+    /// Returns the dependency on the parts that declare the symbol, for the caller to add to the part.
+    fn generate_symbol_import(
+        &mut self,
+        source_index: u32,
+        part_index: u32,
+        ref_: Ref,
+        use_count: u32,
+        source_index_to_import_from: Index,
+    ) -> Option<Dependency> {
         if use_count == 0 {
-            return;
+            return None;
         }
 
         let exports_ref_v = self.exports_ref[source_index as usize];
@@ -532,13 +576,7 @@ impl SymbolUseColumns<'_, '_> {
             source_index_to_import_from.get(),
             ref_,
         );
-        let dependencies =
-            &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize].dependencies;
-        dependencies.extend(Dependency::on_symbol(
-            source_index_to_import_from.get(),
-            ref_,
-            part_ids,
-        ));
+        Dependency::on_symbol(source_index_to_import_from.get(), ref_, part_ids)
     }
 }
 
@@ -667,6 +705,7 @@ impl<'a> LinkerGraph<'a> {
     ) -> &'s [u32] {
         match &dependency.target {
             DependencyTarget::Part(part_index) => core::slice::from_ref(part_index),
+            DependencyTarget::RunTimeNames => &[bun_ast::NAMESPACE_EXPORT_PART_INDEX],
             &DependencyTarget::Symbol(inner_index) => {
                 let id = dependency.source_index.get();
                 let symbol = Ref::new(inner_index, id, RefTag::Symbol);

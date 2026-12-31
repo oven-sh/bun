@@ -2,7 +2,10 @@ use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mal_prelude::*;
-use bun_ast::{DependencyTarget, ImportKind, ImportRecord, StmtData, StmtOrExpr};
+use bun_ast::{
+    DependencyTarget, ImportKind, ImportRecord, ImportRecordFlags, NAMESPACE_EXPORT_PART_INDEX,
+    StmtData, StmtOrExpr,
+};
 use bun_collections::{AutoBitSet, HashMap, StringHashMap, VecExt};
 use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
@@ -360,19 +363,11 @@ fn find_safe_walks<'a>(
     chunks: &[Chunk<'a>],
     walks: &[EntryWalk],
 ) -> Vec<EntryWalk> {
-    struct UnsafeChunk {
-        read_order: ReadOrder,
-        /// The first of `trials` that is known to be safe.
-        safe: Guarded<Option<(usize, EntryWalk)>>,
-    }
-
     let Some(edges) = &plan.edges else {
         return Vec::new();
     };
     let mut reads: Option<(LoadTimeReads, ReadsScratch)> = None;
-    let mut unsafe_chunks: Vec<UnsafeChunk> = Vec::new();
-    // The rank and id of an entry point, and an index in `unsafe_chunks`.
-    let mut trials: Vec<(u32, u32, u32)> = Vec::new();
+    let mut broken: Vec<&OwnedChunk> = Vec::new();
     for owned in walks.iter().flat_map(|walk| &walk.owned) {
         let entry_bits = chunks[owned.chunk_index as usize].entry_bits();
         if !owned.has_cycle || entry_bits.count() < 2 {
@@ -383,12 +378,48 @@ fn find_safe_walks<'a>(
             let scratch = ReadsScratch::new(&reads);
             (reads, scratch)
         });
-        if !reads.is_broken_by(c, &owned.runs, scratch) {
-            continue;
+        if reads.is_broken_by(c, &owned.runs, ReadsOf::All, scratch) {
+            broken.push(owned);
         }
-        let Some(read_order) = ReadOrder::new(c, plan, edges, reads, owned) else {
+    }
+    let Some((reads, scratch)) = &mut reads else {
+        return Vec::new();
+    };
+    let (mut safe, mut broken) =
+        find_safe_walks_for(c, plan, chunks, edges, reads, broken, ReadsOf::All);
+    // No order serves every read: then the bindings decide alone.
+    broken.retain(|owned| reads.is_broken_by(c, &owned.runs, ReadsOf::Bindings, scratch));
+    safe.extend(find_safe_walks_for(c, plan, chunks, edges, reads, broken, ReadsOf::Bindings).0);
+    safe
+}
+
+/// The second list has the chunks of `broken` without a safe walk.
+fn find_safe_walks_for<'a, 'w>(
+    c: &LinkerContext<'_, 'a>,
+    plan: &WalkPlan,
+    chunks: &[Chunk<'a>],
+    edges: &FileEdges,
+    reads: &LoadTimeReads,
+    broken: Vec<&'w OwnedChunk>,
+    of: ReadsOf,
+) -> (Vec<EntryWalk>, Vec<&'w OwnedChunk>) {
+    struct UnsafeChunk<'w> {
+        owned: &'w OwnedChunk,
+        read_order: ReadOrder,
+        /// The first of `trials` that is known to be safe.
+        safe: Guarded<Option<(usize, EntryWalk)>>,
+    }
+
+    let mut without_safe_walk: Vec<&OwnedChunk> = Vec::new();
+    let mut unsafe_chunks: Vec<UnsafeChunk> = Vec::new();
+    // The rank and id of an entry point, and an index in `unsafe_chunks`.
+    let mut trials: Vec<(u32, u32, u32)> = Vec::new();
+    for owned in broken {
+        let Some(read_order) = ReadOrder::new(c, plan, edges, reads, owned, of) else {
+            without_safe_walk.push(owned);
             continue;
         };
+        let entry_bits = chunks[owned.chunk_index as usize].entry_bits();
         let mut bits = entry_bits.iterator::<true, true>();
         while let Some(entry_id) = bits.next() {
             if entry_id as u32 != plan.owner_of_chunk[owned.chunk_index as usize] {
@@ -397,13 +428,14 @@ fn find_safe_walks<'a>(
             }
         }
         unsafe_chunks.push(UnsafeChunk {
+            owned,
             read_order,
             safe: Guarded::new(None),
         });
     }
-    let Some((reads, _)) = &reads else {
-        return Vec::new();
-    };
+    if trials.is_empty() {
+        return (Vec::new(), without_safe_walk);
+    }
     trials.sort_numbers();
 
     let next_trial = AtomicUsize::new(0);
@@ -417,7 +449,9 @@ fn find_safe_walks<'a>(
                 let Some(&(_, entry_id, at)) = trials.get(index) else {
                     return;
                 };
-                let UnsafeChunk { read_order, safe } = &unsafe_chunks[at as usize];
+                let UnsafeChunk {
+                    read_order, safe, ..
+                } = &unsafe_chunks[at as usize];
                 let is_first =
                     |safe: &Option<_>| safe.as_ref().is_none_or(|&(first, _)| index < first);
                 if !is_first(&safe.lock()) {
@@ -431,7 +465,7 @@ fn find_safe_walks<'a>(
                     continue;
                 }
                 let scratch = scratch.get_or_insert_with(|| ReadsScratch::new(reads));
-                if reads.is_broken_by(c, &walk.owned[0].runs, scratch) {
+                if reads.is_broken_by(c, &walk.owned[0].runs, of, scratch) {
                     continue;
                 }
                 let mut safe = safe.lock();
@@ -443,10 +477,14 @@ fn find_safe_walks<'a>(
         threads,
         0..threads,
     );
-    unsafe_chunks
-        .iter()
-        .filter_map(|chunk| Some(chunk.safe.lock().take()?.1))
-        .collect()
+    let mut safe_walks = Vec::new();
+    for chunk in &unsafe_chunks {
+        match chunk.safe.lock().take() {
+            Some((_, walk)) => safe_walks.push(walk),
+            None => without_safe_walk.push(chunk.owned),
+        }
+    }
+    (safe_walks, without_safe_walk)
 }
 
 /// Which files of a chunk read which at load. It leaves out a file whose parts a walk can print apart, so an order that
@@ -471,6 +509,7 @@ impl ReadOrder {
         file_edges: &FileEdges,
         reads: &LoadTimeReads,
         owned: &OwnedChunk,
+        of: ReadsOf,
     ) -> Option<ReadOrder> {
         let mut node_of_file: HashMap<IndexInt, (u32, u32)> = HashMap::default();
         // A node, and a part whose dependents read the node.
@@ -507,6 +546,9 @@ impl ReadOrder {
         let mut node_of_part: HashMap<u32, u32> = HashMap::default();
         while let Some((node, id)) = pending.pop() {
             for &dependent in reads.dependents_of(id) {
+                if !reads.counts_for(of, dependent) {
+                    continue;
+                }
                 let file = reads.file_of_part[dependent as usize];
                 if plan.chunk_of_file[file as usize] != owned.chunk_index {
                     continue;
@@ -602,11 +644,20 @@ impl<'a> Trial<'a> {
     }
 }
 
+/// Which reads a check is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadsOf {
+    /// Of bindings, and of the names that `__reExport(exports_barrel, ...)` gives to `exports_barrel` at run time.
+    All,
+    Bindings,
+}
+
 /// What the live parts do at load, and which parts name a binding of which.
 struct LoadTimeReads {
     /// Per file: the id of its part 0. The id of a part is that plus its index.
     first_part_id: Vec<u32>,
-    /// From this id on, each stands for a `DependencyTarget::Symbol`: a hoisted part that names its declarations.
+    /// From this id on, each stands for a `DependencyTarget::Symbol`, a hoisted part that names its declarations, or for
+    /// the names that the `__reExport()` of a part gives.
     first_symbol_id: u32,
     file_of_part: Vec<IndexInt>,
     /// `Hoisted` also for a part that does not run where it prints.
@@ -614,6 +665,22 @@ struct LoadTimeReads {
     /// `dependents[dependents_start[id]..dependents_start[id + 1]]`: the parts that name a binding of part `id`.
     dependents_start: Vec<u32>,
     dependents: Vec<u32>,
+    /// The ids that stand for the names of a `__reExport()`.
+    run_time_names: FxHashSet<u32>,
+}
+
+/// A part with a `__reExport()`, and the file that it copies names from.
+struct RunTimeExportStar {
+    id: u32,
+    target: Index,
+}
+
+/// Part `id` needs run-time names of the file `of`, for a read by the part `reader`, or by any file without a run-time
+/// `export *` if that is `u32::MAX`.
+struct RunTimeNamesRead {
+    of: IndexInt,
+    reader: u32,
+    id: u32,
 }
 
 struct ReadsScratch {
@@ -651,6 +718,10 @@ impl LoadTimeReads {
         // An id, and one of its dependents.
         let mut edges: Vec<(u32, u32)> = Vec::new();
         let mut id_of_symbol: FxHashMap<(IndexInt, u32), u32> = FxHashMap::default();
+        // The run-time `export *` statements of each file, and the parts that import run-time names.
+        let mut stars_of_file: FxHashMap<IndexInt, Vec<RunTimeExportStar>> = FxHashMap::default();
+        let mut name_reads: Vec<RunTimeNamesRead> = Vec::new();
+        let exports_kind = c.graph.ast.items_exports_kind();
         let mut seen = FxHashSet::default();
         for source_index in c.graph.reachable_files.iter() {
             let file = source_index.get() as usize;
@@ -665,13 +736,60 @@ impl LoadTimeReads {
                 // A wrapped file runs when it is called, and a namespace object prints ahead of every file.
                 if flags[file].wrap == Wrap::None
                     && file as u32 != Index::RUNTIME.value()
-                    && part_index as u32 != bun_ast::NAMESPACE_EXPORT_PART_INDEX
+                    && part_index as u32 != NAMESPACE_EXPORT_PART_INDEX
                 {
                     effects[id as usize] = LoadEffect::of(part);
                 }
+                // Without the namespace object, `__reExport()` is left out.
+                if flags[file].wrap == Wrap::None
+                    && exports_kind[file].is_esm_with_dynamic_fallback()
+                    && c.graph.parts_live[file].is_set(NAMESPACE_EXPORT_PART_INDEX as usize)
+                {
+                    for star in run_time_export_stars_of(c, file, part) {
+                        effects[id as usize] = LoadEffect::Evaluates;
+                        stars_of_file.entry(file as IndexInt).or_default().push(
+                            RunTimeExportStar {
+                                id,
+                                target: star.source_index,
+                            },
+                        );
+                    }
+                }
+                // `__reExport()` copies getters, which reads no binding.
+                let only_re_exports = (part.stmts.slice().iter())
+                    .all(|stmt| matches!(stmt.data, StmtData::SExportStar(_)));
                 for dependency in part.dependencies.iter() {
                     let other = dependency.source_index.get();
+                    if only_re_exports
+                        && part_index as u32 != NAMESPACE_EXPORT_PART_INDEX
+                        && dependency.target == DependencyTarget::Part(NAMESPACE_EXPORT_PART_INDEX)
+                    {
+                        continue;
+                    }
                     let mut dependent = id;
+                    if dependency.target == DependencyTarget::RunTimeNames {
+                        // With an `export *`, each part of the file has the dependencies of `__reExport()`.
+                        let records = c.graph.ast.items_import_records()[file].as_slice();
+                        let is_import = |stmt: &bun_ast::Stmt| {
+                            let record = match &stmt.data {
+                                StmtData::SImport(import) => import.import_record_index,
+                                StmtData::SExportFrom(export) => export.import_record_index,
+                                _ => return false,
+                            };
+                            let record = &records[record as usize];
+                            record.source_index.get() == other
+                                && !(record.flags)
+                                    .contains(ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT)
+                        };
+                        if part.stmts.slice().iter().any(is_import) {
+                            name_reads.push(RunTimeNamesRead {
+                                of: other,
+                                reader: id,
+                                id,
+                            });
+                        }
+                        continue;
+                    }
                     if let DependencyTarget::Symbol(symbol) = dependency.target {
                         dependent = *id_of_symbol.entry((other, symbol)).or_insert_with(|| {
                             file_of_part.push(other);
@@ -680,7 +798,96 @@ impl LoadTimeReads {
                         edges.push((dependent, id));
                     }
                     let parts = c.graph.unseen_parts_of(dependency, &mut seen).iter();
-                    edges.extend(parts.map(|it| (first_part_id[other as usize] + it, dependent)));
+                    let first_id = first_part_id[other as usize];
+                    edges.extend(parts.map(|it| (first_id + it, dependent)));
+                }
+            }
+        }
+
+        let mut run_time_names: FxHashSet<u32> = FxHashSet::default();
+        let mut names_of_star: FxHashMap<u32, u32> = FxHashMap::default();
+        for (&file, stars) in &stars_of_file {
+            for star in stars {
+                let names = *names_of_star.entry(star.id).or_insert_with(|| {
+                    file_of_part.push(file);
+                    file_of_part.len() as u32 - 1
+                });
+                run_time_names.insert(names);
+                edges.push((star.id, names));
+            }
+        }
+        // Each reader with a run-time `export *` of its own takes a pass over the files behind the barrel.
+        let mut readers_left = 256;
+        for read in &mut name_reads {
+            let has_stars = stars_of_file.contains_key(&file_of_part[read.reader as usize]);
+            if has_stars && readers_left > 0 {
+                readers_left -= 1;
+            } else {
+                read.reader = u32::MAX;
+            }
+        }
+        // One part of the reading file can hold both statements. The imported files print ahead of it.
+        let is_too_late = |file: IndexInt, star: &RunTimeExportStar, reader: u32, reading_file| {
+            file == reading_file && star.id >= reader
+        };
+        // `export *` of `target` can give `of` a name that comes neither from `of` nor from a later part of the reading
+        // file.
+        let gives_names_to = |of: IndexInt, target: Index, reader: u32, reading_file: IndexInt| {
+            if target.is_valid() && target.get() == of {
+                return false;
+            }
+            let mut seen: Vec<Index> = vec![Index::source(of), target];
+            let mut next = 1;
+            while let Some(&target) = seen.get(next) {
+                next += 1;
+                let stars = match target.is_valid() {
+                    true => stars_of_file.get(&target.get()),
+                    false => None,
+                };
+                let Some(stars) = stars else {
+                    return true;
+                };
+                for star in stars {
+                    if !is_too_late(target.get(), star, reader, reading_file)
+                        && !seen.contains(&star.target)
+                    {
+                        seen.push(star.target);
+                    }
+                }
+            }
+            false
+        };
+        // The id that stands for all run-time names of a file, for one `reader`.
+        let mut names_of_file: FxHashMap<(IndexInt, u32), u32> = FxHashMap::default();
+        while let Some(read) = name_reads.pop() {
+            let Some(stars) = stars_of_file.get(&read.of) else {
+                continue;
+            };
+            if let Some(&names) = names_of_file.get(&(read.of, read.reader)) {
+                edges.push((names, read.id));
+                continue;
+            }
+            file_of_part.push(read.of);
+            let names = file_of_part.len() as u32 - 1;
+            names_of_file.insert((read.of, read.reader), names);
+            edges.push((names, read.id));
+            run_time_names.insert(names);
+            let reading_file = file_of_part.get(read.reader as usize).copied();
+            let reading_file = reading_file.unwrap_or(u32::MAX);
+            for star in stars {
+                if is_too_late(read.of, star, read.reader, reading_file)
+                    || !gives_names_to(read.of, star.target, read.reader, reading_file)
+                {
+                    continue;
+                }
+                edges.push((names_of_star[&star.id], names));
+                // "__reExport(exports_this, exports_target)" copies the names that `exports_target` has by then.
+                if star.target.is_valid() {
+                    name_reads.push(RunTimeNamesRead {
+                        of: star.target.get(),
+                        reader: read.reader,
+                        id: star.id,
+                    });
                 }
             }
         }
@@ -693,7 +900,7 @@ impl LoadTimeReads {
         for i in 2..dependents_start.len() {
             dependents_start[i] += dependents_start[i - 1];
         }
-        let mut dependents: Vec<u32> = vec![0; edges.len()];
+        let mut dependents = vec![0; edges.len()];
         for (id, dependent) in edges {
             dependents[dependents_start[id as usize + 1] as usize] = dependent;
             dependents_start[id as usize + 1] += 1;
@@ -706,7 +913,12 @@ impl LoadTimeReads {
             effects,
             dependents_start,
             dependents,
+            run_time_names,
         }
+    }
+
+    fn counts_for(&self, of: ReadsOf, dependent: u32) -> bool {
+        of == ReadsOf::All || !self.run_time_names.contains(&dependent)
     }
 
     /// Calls `each` with the index of the run and the id of each part of `runs` that is not hoisted, last run first.
@@ -742,6 +954,7 @@ impl LoadTimeReads {
         &self,
         c: &LinkerContext,
         runs: &[PartRun],
+        of: ReadsOf,
         ReadsScratch {
             position,
             visited,
@@ -760,6 +973,9 @@ impl LoadTimeReads {
             queue.push(written);
             while let Some(id) = queue.pop() {
                 for &dependent in self.dependents_of(id) {
+                    if !self.counts_for(of, dependent) {
+                        continue;
+                    }
                     if self.effects[dependent as usize] == LoadEffect::Evaluates {
                         if position[dependent as usize] < run_index
                             && self.file_of_part[dependent as usize] != file
@@ -791,6 +1007,20 @@ impl LoadTimeReads {
         first_file.fill(u32::MAX);
         is_broken
     }
+}
+
+/// The records of the `export *` statements that print as `__reExport(...)`.
+fn run_time_export_stars_of<'f>(
+    c: &'f LinkerContext,
+    file: usize,
+    part: &'f bun_ast::Part,
+) -> impl Iterator<Item = &'f ImportRecord<'f>> {
+    let records = c.graph.ast.items_import_records()[file].as_slice();
+    (part.stmts.slice().iter()).filter_map(move |stmt| match &stmt.data {
+        StmtData::SExportStar(star) => Some(&records[star.import_record_index as usize])
+            .filter(|it| (it.flags).contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN)),
+        _ => None,
+    })
 }
 
 /// What happens where a part prints.

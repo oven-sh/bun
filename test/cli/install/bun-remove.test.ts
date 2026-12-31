@@ -887,6 +887,28 @@ describe.concurrent.skipIf(isWindows || isRoot)("what cannot be deleted", () => 
       });
     });
 
+    it.each([
+      ["node_modules", "chmod 755 node_modules"],
+      ["node_modules", "chmod 755 node_modules && rm -r node_modules/foo"],
+      ["node_modules/.bin", "chmod 755 node_modules/.bin"],
+    ])("bun remove passes if %s only keeps the package for a moment (%s)", async (readOnly, unlock) => {
+      using dir = tempDir("bun-remove-for-a-moment", {
+        ...localBin("foo"),
+        ...local("bar"),
+        // The script runs between the two tries.
+        "package.json": JSON.stringify({
+          ...JSON.parse(packageJson("foo", "bar")),
+          scripts: { postinstall: `test -w ${readOnly} || (${unlock})` },
+        }),
+      });
+      const { exitCode } = await runWithReadOnly(String(dir), linker, readOnly, "remove foo");
+      expect({
+        stays: readdirSync(join(String(dir), "node_modules")).includes("foo"),
+        bins: binEntries(String(dir)),
+        exitCode,
+      }).toEqual({ stays: false, bins: [], exitCode: 0 });
+    });
+
     it.each(["a/node_modules", "a/node_modules/@scope"])("bun remove fails if it cannot open %s", async folder => {
       using dir = tempDir("bun-remove-unopened", {
         ...local("foo"),
@@ -908,6 +930,18 @@ describe.concurrent.skipIf(isWindows || isRoot)("what cannot be deleted", () => 
       using dir = project();
       expect(await runWithReadOnly(String(dir), linker, readOnly, "install", mode)).toEqual({
         problems: [`warn: failed to ${failure}: EACCES`],
+        exitCode: 0,
+      });
+    });
+
+    it("bun install warns if what it dropped stays and another package has its own copy", async () => {
+      using dir = tempDir("bun-remove-own-copy", {
+        ...local("foo"),
+        "bar/package.json": JSON.stringify({ name: "bar", dependencies: { foo: "file:../foo" } }),
+        "package.json": packageJson("foo", "bar"),
+      });
+      expect(await runWithReadOnly(String(dir), linker, "node_modules", "install")).toEqual({
+        problems: ["warn: failed to remove node_modules/foo: EACCES"],
         exitCode: 0,
       });
     });

@@ -193,7 +193,13 @@ impl<'a> Report<'a> {
                 self.failed_to("remove", &join(folder, name), &err);
                 false
             }
-            _ => true,
+            _ => {
+                let (Report::Error(removals) | Report::Warning(removals)) = self;
+                // The first try may have failed.
+                (removals.failed.borrow_mut())
+                    .retain(|old| **old != *bun_paths::to_portable(&join(folder, name)));
+                true
+            }
         }
     }
 }
@@ -2864,19 +2870,28 @@ pub(crate) fn remove_top_level(manager: &PackageManager, node_modules: &Dir, ali
             return report.failed_to("remove", &path, &err);
         }
     }
-    if !sys::lstatat(node_modules, &ZBox::from_bytes(alias)).is_err_and(|err| is_absent(&err)) {
-        let result = delete_folder(manager, node_modules, ROOT_DIR, alias);
-        report.is_gone(ROOT_DIR, alias, result);
-    }
+    let result = match sys::lstatat(node_modules, &ZBox::from_bytes(alias)) {
+        Err(err) if is_absent(&err) => Ok(()),
+        _ => delete_folder(manager, node_modules, ROOT_DIR, alias),
+    };
+    report.is_gone(ROOT_DIR, alias, result);
     manager.removals.removed_package(ROOT_DIR, alias);
+}
+
+/// Returns true if `require` would find the dependency `alias` further up, were it not in `folder`.
+fn hides_dependency(lockfile: &Lockfile, folder: &[u8], alias: &[u8]) -> bool {
+    let hash = bun_semver::semver_string::Builder::string_hash(alias);
+    (lockfile.buffers.dependencies.iter()).any(|dep| dep.name_hash == hash)
+        && (bun_paths::ancestors(folder).chain([b".".as_slice()]))
+            .skip_while(|dir| bun_paths::basename(dir) != ROOT_DIR)
+            // That `node_modules` and the folder that has it.
+            .skip(2)
+            .map(|dir| Path::resolve(&[bun_core::top_level_dir(), dir, ROOT_DIR, alias]))
+            .any(|path| !is_dangling(&Dir::cwd(), &path))
 }
 
 fn execute(plan: &Plan, quiet: bool, manager: &PackageManager) -> usize {
     let removals = &manager.removals;
-    let is_dependency = |alias: &[u8]| {
-        let hash = bun_semver::semver_string::Builder::string_hash(alias);
-        (manager.lockfile.buffers.dependencies.iter()).any(|dep| dep.name_hash == hash)
-    };
     let mut failed = 0usize;
     let mut removed_from = handle_oom(DynamicBitSet::init_empty(plan.folders.len()));
 
@@ -2889,7 +2904,9 @@ fn execute(plan: &Plan, quiet: bool, manager: &PackageManager) -> usize {
         };
         let is_named = (manager.update_requests.iter()).any(|it| *it.name == *removal.alias);
         // What an install drops on its way may be in use. It may stay, unless it hides a package.
-        let report = if is_named || (result.is_err() && is_dependency(&removal.alias)) {
+        let report = if is_named
+            || (result.is_err() && hides_dependency(&manager.lockfile, folder, &removal.alias))
+        {
             Report::Error(removals)
         } else {
             Report::housekeeping(manager)

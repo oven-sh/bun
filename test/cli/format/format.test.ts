@@ -2599,6 +2599,44 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  // https://github.com/oven-sh/bun/issues/51815
+  describe.each([[["--flavor=prettier"]], [["--flavor=oxfmt"]]])("a `*` behind a word in @utility: %j", flags => {
+    const expectUnchanged = async (text: string) => {
+      const files = { "a.css": text, "b.scss": text, "c.less": text };
+      const result = await format(files, flags, { reads: Object.keys(files) });
+      expect(result.files).toEqual(files);
+      expect(result.exitCode).toBe(0);
+    };
+    const declarations = [
+      "calc(a * 2)",
+      "calc(alpha * 0.2)",
+      "calc(a * b * c)",
+      "calc((a * 2) + 1px)",
+      "min(a * 2, 3px)",
+      "oklch(from red l c h / calc(alpha * 0.2))",
+      "calc(1 * 2)",
+      "calc(var(--a) * 2)",
+      "calc(a + 2)",
+      "calc(a - 2)",
+      "calc(a / 2)",
+    ].map(value => `  b: ${value};\n`);
+
+    // Prettier 3.10.3 prints `calc(a* 2)`. oxfmt 0.84.0 keeps the space.
+    test("keeps the space before it", async () => {
+      await expectUnchanged(`@utility a {\n${declarations.join("")}  --c: calc(a * 2);\n}\n`);
+    });
+
+    test("gets no space if it has none", async () => {
+      await expectUnchanged(
+        "@utility a-* {\n  b: --value(--b-*);\n  b: --value(--b-*, integer, [integer]);\n  b: calc(a* 2);\n}\n",
+      );
+    });
+
+    test.each([".a", "@media print", "@layer a", "@theme", "@supports (a: b)"])("is spaced in %s too", async head => {
+      await expectUnchanged(`${head} {\n${declarations.join("")}}\n`);
+    });
+  });
+
   // https://github.com/oven-sh/bun/issues/49042
   describe("a media query with a bracket that's still open at the end of the style sheet", () => {
     const unclosed = "@media (min-width: 640px {\n  .a {\n    color: red;\n  }\n}\n.b {\n  color: blue;\n}\n";

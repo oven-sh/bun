@@ -415,10 +415,10 @@ impl<'a> Printer<'a, '_> {
                     continue;
                 }
             }
-            // Tailwind's `@utility a-*`.
+            // Tailwind's `--value(--a-*)` in `@utility`. Prettier also prints `calc(a * 2)` as `calc(a* 2)`.
             if statement.inside_at_rule(&[b"utility"])
                 && word(i_node).is_some()
-                && next_node.is_some_and(is_multiplication)
+                && next_node.is_some_and(|it| is_multiplication(it) && has_empty_raw_before(it))
             {
                 continue;
             }

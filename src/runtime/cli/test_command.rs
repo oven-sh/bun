@@ -2076,6 +2076,14 @@ impl CommandLineReporter {
 
     pub(crate) fn update_summary(&self, update: impl FnOnce(&mut Summary)) {
         self.jest.summary.with_taken(update);
+        if bun_jsc::js_threads::enabled() && self.has_failures() {
+            VirtualMachine::did_fail_test_run();
+        }
+    }
+
+    pub(crate) fn count_error_between_tests(&self) {
+        (self.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+        VirtualMachine::did_fail_test_run();
     }
 
     pub(crate) fn count_failed_file(&self) {
@@ -3643,6 +3651,7 @@ impl TestCommand {
             || !write_coverage_success
             || reporter.jest.unhandled_errors_between_tests.get() > 0
         {
+            VirtualMachine::did_fail_test_run();
             vm.exit_handler.exit_code.set(1);
         }
         vm.exit_handler
@@ -3669,7 +3678,7 @@ impl TestCommand {
         if vm.take_late_failure_of_js_thread()
             && matches!(sweep, bun_jsc::virtual_machine::SweepResult::Idle)
         {
-            (reporter.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+            reporter.count_error_between_tests();
         }
     }
 

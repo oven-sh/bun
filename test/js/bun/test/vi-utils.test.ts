@@ -1008,6 +1008,277 @@ describe.concurrent("vi.setConfig", () => {
       expect(stderr).toContain("expected boolean but received string");
       expect(exitCode).toBe(1);
     });
+
+    // The tests of a group overlap through promises and immediates, not timers.
+    describe("in a concurrent group", () => {
+      const made = (name: string) => ({
+        calls: [name],
+        returns: "changed",
+        method: "spied",
+        env: "1",
+        global: "number",
+      });
+      // "first" leaves its mocks and stubs behind. "second" makes its own, and still runs when "third" starts.
+      const group = (module: string, options: Record<string, boolean>) => `
+        import { test, vi } from "${module}";
+        vi.setConfig(${JSON.stringify(options)});
+        const state = name => {
+          const fn = vi.fn(() => "original");
+          const object = { method: () => "original" };
+          return {
+            change() {
+              fn(name);
+              fn.mockReturnValue("changed");
+              vi.spyOn(object, "method").mockReturnValue("spied");
+              vi.stubEnv(name, "1");
+              vi.stubGlobal(name, 1);
+            },
+            read: () => ({ calls: fn.mock.calls.flat(), returns: fn(), method: object.method(), env: process.env[name], global: typeof globalThis[name] }),
+          };
+        };
+        const left = state("LEFT"), own = state("OWN");
+        const third = Promise.withResolvers();
+        test("first", () => left.change());
+        test.concurrent("second", async () => {
+          const seen = { left: left.read() };
+          own.change();
+          await third.promise;
+          console.log(JSON.stringify({ ...seen, own: own.read() }));
+        });
+        test.concurrent("third", () => third.resolve());
+      `;
+
+      test.each([
+        ["vitest", {}, { calls: [] }],
+        ["bun:test", {}, {}],
+        ["bun:test", { clearMocks: true }, { calls: [] }],
+        ["bun:test", { mockReset: true }, { calls: [], returns: "original", method: "original" }],
+        ["bun:test", { restoreMocks: true }, { method: "original" }],
+        ["bun:test", { unstubEnvs: true }, { env: undefined }],
+        ["bun:test", { unstubGlobals: true }, { global: "undefined" }],
+        [
+          "vitest",
+          { clearMocks: true, mockReset: true, restoreMocks: true, unstubEnvs: true, unstubGlobals: true },
+          { calls: [], returns: "original", method: "original", env: undefined, global: "undefined" },
+        ],
+      ])(
+        "%j with %j: the first test is cleaned up, and the next start takes nothing from it",
+        async (module, options, cleaned) => {
+          const { stdout, stderr, exitCode } = await run(["test"], { "a.test.ts": group(module, options) });
+          expect({
+            seen: stdout
+              .split("\n")
+              .filter(line => line.startsWith("{"))
+              .map(line => JSON.parse(line)),
+            results: results(stderr),
+            exitCode,
+          }).toEqual({
+            seen: [{ left: { ...made("LEFT"), ...cleaned }, own: made("OWN") }],
+            results: ["(pass) first", "(pass) third", "(pass) second"],
+            exitCode: 0,
+          });
+        },
+      );
+
+      // In each group, "running" has called its mock once and still waits when another attempt starts. Then it prints the calls.
+      const groups = {
+        "a test starts": `
+          const started = gate();
+          test("running", async () => {
+            const fn = vi.fn();
+            fn();
+            await started.promise;
+            calls(fn);
+          });
+          test("neighbour", () => started.resolve());
+        `,
+        "a test from the other module starts": `
+          const started = gate();
+          other.concurrent("running", async () => {
+            const fn = vi.fn();
+            fn();
+            await started.promise;
+            calls(fn);
+          });
+          test("neighbour", () => started.resolve());
+        `,
+        "the test that still runs is in afterEach": `
+          const started = gate();
+          let mine;
+          afterEach(async () => {
+            const fn = mine;
+            mine = undefined;
+            if (!fn) return;
+            await started.promise;
+            calls(fn);
+          });
+          test("running", () => {
+            mine = vi.fn();
+            mine();
+          });
+          test("neighbour", () => started.resolve());
+        `,
+        "a test past the limit starts": `
+          const held = gate(), started = gate();
+          test("running", async () => {
+            await held.promise;
+            const fn = vi.fn();
+            fn();
+            await started.promise;
+            calls(fn);
+          });
+          test("holds the other slot", () => {
+            held.resolve();
+            return new Promise(resolve => setImmediate(resolve));
+          });
+          test("late", () => started.resolve());
+        `,
+        "a test is retried": `
+          const called = gate(), retried = gate();
+          let attempts = 0;
+          test("retried", { retry: 1 }, async () => {
+            if (++attempts === 2) return retried.resolve();
+            await called.promise;
+            throw new Error("fails once");
+          });
+          test("running", async () => {
+            const fn = vi.fn();
+            fn();
+            called.resolve();
+            await retried.promise;
+            calls(fn);
+          });
+        `,
+        "a test is repeated": `
+          const ran = gate(), repeated = gate();
+          let runs = 0;
+          test("running", async () => {
+            await ran.promise;
+            const fn = vi.fn();
+            fn();
+            await repeated.promise;
+            calls(fn);
+          });
+          test("repeated", { repeats: 1 }, () => {
+            if (++runs === 2) return repeated.resolve();
+            ran.resolve();
+          });
+        `,
+      };
+
+      test.each([
+        ["vitest", "bun:test", ""],
+        ["bun:test", "vitest", "[test]\nclearMocks = true\n"],
+      ])("a running test keeps its calls, with tests from %j", async (module, other, bunfig) => {
+        const { stdout, stderr, exitCode } = await run(["test", "--max-concurrency=2"], {
+          "a.test.ts": `
+            import { afterEach, describe, test, vi } from "${module}";
+            import { test as other } from "${other}";
+            const gate = () => Promise.withResolvers();
+            ${Object.entries(groups)
+              .map(
+                ([name, tests]) => `describe.concurrent(${JSON.stringify(name)}, () => {
+                  const calls = fn => console.log(${JSON.stringify(name + ":")}, fn.mock.calls.length);
+                  ${tests}
+                });`,
+              )
+              .join(`\ntest("alone", () => {});\n`)}
+          `,
+          "bunfig.toml": bunfig,
+        });
+        expect({
+          seen: stdout.split("\n").filter(line => line.includes(":")),
+          failed: results(stderr).filter(line => !line.startsWith("(pass)")),
+          exitCode,
+        }).toEqual({
+          seen: Object.keys(groups).map(name => `${name}: 1`),
+          failed: [],
+          exitCode: 0,
+        });
+      });
+
+      test("an assertion that the mock of a running test has no calls still fails", async () => {
+        const { stderr, exitCode } = await run(["test"], {
+          "a.test.ts": `
+            import { expect, test, vi } from "vitest";
+            const started = Promise.withResolvers();
+            test.concurrent("running", async () => {
+              const fn = vi.fn();
+              fn();
+              await started.promise;
+              expect(fn).not.toHaveBeenCalled();
+            });
+            test.concurrent("neighbour", () => started.resolve());
+          `,
+        });
+        expect(stderr).toContain("Received number of calls: 1");
+        expect({ results: results(stderr), exitCode }).toEqual({
+          results: ["(pass) neighbour", "(fail) running"],
+          exitCode: 1,
+        });
+      });
+
+      test("a test that starts when no other test of its group runs is cleaned up", async () => {
+        const { stdout, stderr, exitCode } = await run(["test"], {
+          "a.test.ts": `
+            import { describe, test, vi } from "vitest";
+            const shared = vi.fn();
+            const sees = name => {
+              console.log(name + ":", shared.mock.calls.join());
+              shared(name);
+            };
+
+            test("serial", () => sees("serial"));
+            describe.concurrent("no overlap", () => {
+              test.skip("skipped", () => {});
+              test("first", () => sees("first"));
+              test("second", () => sees("second"));
+            });
+            test("between", () => sees("between"));
+            describe.concurrent("overlap", () => {
+              const ended = Promise.withResolvers();
+              test("running", async () => { sees("running"); await ended.promise; });
+              test("beside", () => { sees("beside"); ended.resolve(); });
+            });
+            test("after", () => sees("after"));
+          `,
+        });
+        expect({
+          seen: stdout.split("\n").filter(line => line.includes(":")),
+          failed: results(stderr).filter(line => line.startsWith("(fail)")),
+          exitCode,
+        }).toEqual({
+          seen: ["serial: ", "first: ", "second: ", "between: ", "running: ", "beside: running", "after: "],
+          failed: [],
+          exitCode: 0,
+        });
+      });
+
+      test("with --max-concurrency=1, every test of the group is cleaned up", async () => {
+        const { stdout, stderr, exitCode } = await run(["test", "--max-concurrency=1"], {
+          "a.test.ts": `
+            import { test, vi } from "vitest";
+            const shared = vi.fn();
+            for (const name of ["first", "second", "third"]) {
+              test.concurrent(name, async () => {
+                console.log(name + ":", shared.mock.calls.join());
+                shared(name);
+                await new Promise(resolve => setImmediate(resolve));
+              });
+            }
+          `,
+        });
+        expect({
+          seen: stdout.split("\n").filter(line => line.includes(":")),
+          results: results(stderr),
+          exitCode,
+        }).toEqual({
+          seen: ["first: ", "second: ", "third: "],
+          results: ["(pass) first", "(pass) second", "(pass) third"],
+          exitCode: 0,
+        });
+      });
+    });
   });
 });
 

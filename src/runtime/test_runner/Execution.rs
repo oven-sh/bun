@@ -85,6 +85,8 @@ bun_core::declare_scope!(jest, visible);
 pub(crate) struct Execution {
     order: OnceCell<LoadedOrder>,
     pub(crate) group_index: Cell<usize>,
+    /// Attempts of the active group that have started and not ended, hooks included.
+    mid_attempt: Cell<u32>,
     /// The entry whose callback is on the stack, which `get_current_state_data()` can't name in a concurrent group.
     /// Cleared before the call's microtasks drain, because those can resume other tests in the group.
     pub(crate) on_stack: Cell<Option<EntryData>>,
@@ -446,6 +448,7 @@ impl Execution {
         Execution {
             order: OnceCell::new(),
             group_index: Cell::new(0),
+            mid_attempt: Cell::new(0),
             on_stack: Cell::new(None),
         }
     }
@@ -648,6 +651,9 @@ impl Execution {
 
         if sequence.active_entry.get().is_none() {
             // just completed the sequence
+            if !sequence.started_at.get().eql(&Timespec::EPOCH) {
+                buntest.execution.mid_attempt.update(|count| count - 1);
+            }
             sequence.flip_fails(buntest);
             let test_failed = sequence.result.get().is_fail();
             let test_passed = sequence.result.get().is_pass(PendingIs::PendingIsPass);
@@ -701,6 +707,8 @@ impl Execution {
         }
 
         sequence.started_at.set(Timespec::now_force_real_time());
+        let mid_attempt = &buntest.execution.mid_attempt;
+        let is_alone = mid_attempt.replace(mid_attempt.get() + 1) == 0;
 
         if let Some(entry) = test {
             scoped_log!(
@@ -709,7 +717,7 @@ impl Execution {
                 // `BStr`'s `Debug` impl quotes and escapes for display.
                 bstr::BStr::new(entry.base.name.as_deref().unwrap_or(b"(unnamed)"))
             );
-            super::vi_utils::before_each_attempt(global_this, entry.calling);
+            super::vi_utils::before_each_attempt(global_this, entry.calling, is_alone);
 
             if entry.base.test_id_for_debugger.get() != 0 {
                 if let Some(debugger) = VirtualMachine::get().debugger.get() {
@@ -968,6 +976,7 @@ fn step_group(
             ExpectDeferred::group_timed_out(buntest, global_this, this.group_index.get());
         }
         group.executing.set(false);
+        debug_assert_eq!(this.mid_attempt.get(), 0);
         Execution::on_group_completed(global_this);
 
         // if there is one sequence and it failed, skip to the next group

@@ -48,8 +48,12 @@ fn run(global: &JSGlobalObject, reset: Reset) {
     }));
 }
 
-pub(crate) fn before_each_attempt(global: &JSGlobalObject, calling: Calling) {
+/// The resets apply to the whole global, so a test that starts while others of its group run skips them.
+pub(crate) fn before_each_attempt(global: &JSGlobalObject, calling: Calling, is_alone: bool) {
     JSMock__willRunTest(global);
+    if !is_alone {
+        return;
+    }
     let Some(runner) = Jest::runner() else { return };
     let set = runner.vi_config.get().resets;
     let configured = runner.resets_before_each_test;

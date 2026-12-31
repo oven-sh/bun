@@ -610,6 +610,9 @@ declare module "bun:test" {
     /**
      * Change the configuration for the rest of the test file. If a preload script calls it, the change applies to
      * every test file. Vitest's other options are accepted but ignored.
+     *
+     * The five options that clean up before each test skip a concurrent test that starts while others still run,
+     * because they apply to every mock and stub.
      */
     setConfig(config: {
       /** Default timeout in milliseconds for tests registered after this call. `0` and `Infinity` mean no timeout. */

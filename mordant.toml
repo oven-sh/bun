@@ -149,7 +149,7 @@ reentry-points = [
 foreign-callback-runners = [
     "JSC__JSValue__forEach*", "JSC__JSObject__forEachWithIteratorMethod", "JSC__JSPromise__wrap",
     "JSC__AnyPromise__wrap", "MarkedArgumentBuffer__run", "Bun__JSArray__collectBufferSpans",
-    "SnapshotFormat__forEach*", "CodeCoverage__withBlocksAndFunctions", "NodeHTTPServer__renderHead",
+    "SnapshotFormat__forEach*", "NodeHTTPServer__renderHead",
     "Bun__AOT__compile", "uws_res_cork", "uws_h2_res_cork", "uws_h3_res_cork", "sk_pop_free_ex",
     "EnumResource*", "InitOnceExecuteOnce", "CopyFileExW",
 ]

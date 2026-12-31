@@ -548,7 +548,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if analysis.is_moved_field()
             && (analysis.decorators == Decorators::Experimental
                 || !self.info.has_computed_instance_field)
-            && matches!(value.data, ExprData::EClass(class) if class.ts_decorators.is_empty())
+            && (value.without_counters().data.e_class())
+                .is_some_and(|it| it.ts_decorators.is_empty())
         {
             p.name_to_keep = None;
         }
@@ -1833,7 +1834,10 @@ fn split_at_super_call(
     let mut next = *expr;
     let mut call = loop {
         match next.data {
-            ExprData::EBinary(comma) if comma.op == js_ast::OpCode::BinComma => {
+            ExprData::EBinary(comma)
+                if (next.without_counters().data.e_binary())
+                    .is_some_and(|it| it.op == js_ast::OpCode::BinComma) =>
+            {
                 rest.push(comma.right);
                 next = comma.left;
             }

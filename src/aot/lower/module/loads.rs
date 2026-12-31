@@ -397,6 +397,7 @@ pub(crate) fn lower_await_of_import(
         lowering.emit_await(promise);
         return Some(lowering.emit_namespace_asked_by_name(module));
     };
+    lowering.lower_for_counters(hir.id_at(args, 0));
     lowering.set_position(position);
     let nothing = lowering.builder.undefined();
     lowering.emit_await(nothing);
@@ -969,7 +970,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut callee = self.lower_callee(written, chain_exit, None);
         if hir[id].chain == Chain::Start {
             let exit = chain_exit.expect("an optional call has the exit of its chain");
-            callee.function = self.branch_if_expression_nullish(written, callee.function, exit);
+            callee.function = self.branch_if_nullish(callee.function, exit);
         }
         let Arguments::Values(values) = self.lower_arguments(arguments) else {
             unreachable!("no argument is a spread");
@@ -3199,6 +3200,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 .find_name_printed_by_transpiler(inner, joins_texts)
             {
                 let text = text.to_vec();
+                this.lower_for_counters(inner);
                 let text = this.emit_text(&text);
                 this.builder.write_variable(printed, text);
             } else if is_choice && inner != name && !this.file.is_statically_resolved(inner) {
@@ -3338,7 +3340,7 @@ fn lower_tested_call(
         Chain::Start => {
             let exit = chain_exit.expect("an optional call has the exit of its chain");
             let function = callee.function;
-            callee.function = lowering.branch_if_expression_nullish(hir[id].callee, function, exit);
+            callee.function = lowering.branch_if_nullish(function, exit);
         }
         Chain::No | Chain::Continue => {}
     }

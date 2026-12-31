@@ -470,12 +470,14 @@ impl<'h> HirBuilder<'h> {
     }
 
     pub(crate) fn push(&mut self, instruction: Instruction) {
-        let loc = instruction.loc;
+        let (loc, is_count) = (instruction.loc, instruction.value.is_count());
         let instr_id = InstructionId(self.instruction_table.len() as u32);
         self.instruction_table.push(instruction);
         self.current.instructions.push(instr_id);
 
-        if let Some(&handler) = self.exception_handler_stack.last() {
+        if let Some(&handler) = self.exception_handler_stack.last()
+            && !is_count
+        {
             let continuation = self.reserve(self.current_block_kind());
             self.terminate_with_continuation(
                 Terminal::MaybeThrow {

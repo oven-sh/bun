@@ -219,6 +219,8 @@ pub enum Special {
     ResolvedSpecifierString(u32),
     /// An assignment target whose reads are replaced by the result of a macro. Printing it is an error.
     InlinedMacroResult,
+    /// Adds to a counter of `bun test --coverage`.
+    Count(u32),
 }
 
 pub struct Call {

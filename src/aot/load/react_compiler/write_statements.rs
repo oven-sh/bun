@@ -1,5 +1,7 @@
 use super::writer::{TreeWriter, UnsupportedNode, Written};
+use crate::load::counted_places::CountedNode;
 use bun_ast::binding::Data as BindingData;
+use bun_ast::op::Level;
 use bun_ast::{Expr, G, Loc, LocRef, S, Stmt, StmtData};
 use bun_react_compiler::SymbolOrigin;
 use bun_sema::atom::Atom;
@@ -33,6 +35,11 @@ impl TreeWriter<'_, '_> {
             return Err(UnsupportedNode("nesting"));
         }
         let loc = statement.loc;
+        if let Some(counter) = statement.as_count() {
+            let written = self.add_statement(StmtKind::Empty, loc);
+            (self.counters).push((CountedNode::Statement(written), counter));
+            return Ok(written);
+        }
         let kind = match &statement.data {
             StmtData::SEmpty(_) => StmtKind::Empty,
             StmtData::SDebugger(_) => StmtKind::Debugger,
@@ -49,7 +56,7 @@ impl TreeWriter<'_, '_> {
                 return self.write_local(local, loc, TypeAnnotation::Allowed);
             }
             StmtData::SReturn(returned) => {
-                StmtKind::Return(self.write_expression_or_none(returned.value.as_ref())?)
+                StmtKind::Return(self.write_counted_or_none(returned.value.as_ref())?)
             }
             StmtData::SThrow(thrown) => StmtKind::Throw(self.write_expression(&thrown.value)?),
             StmtData::SIf(if_statement) => {
@@ -175,6 +182,13 @@ impl TreeWriter<'_, '_> {
         }
     }
 
+    fn write_counted_or_none(&mut self, value: Option<&Expr>) -> Written<ExprId> {
+        match value {
+            Some(value) => self.write_counted(value, Level::Lowest),
+            None => Ok(ExprId::NONE),
+        }
+    }
+
     fn write_local(
         &mut self,
         local: &S::Local,
@@ -190,7 +204,7 @@ impl TreeWriter<'_, '_> {
         let mut declarations = Vec::with_capacity(local.decls.len());
         for declaration in local.decls.iter() {
             let pat = self.write_binding(&declaration.binding)?;
-            let init = self.write_expression_or_none(declaration.value.as_ref())?;
+            let init = self.write_counted_or_none(declaration.value.as_ref())?;
             let (pos, binding_end) = self.range_of(declaration.binding.loc);
             let ty = match annotation {
                 TypeAnnotation::Allowed if self.needs_any_annotation(declaration) => {

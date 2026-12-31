@@ -255,7 +255,14 @@ impl FileLowering<'_, '_, '_, '_> {
         member: EnumMemberId,
         initializer: ExprId,
     ) -> EnumMemberValue {
+        let holds_counter = self.hir.holds_counter(initializer);
         match self.find_transpiler_constant(member) {
+            Some(TranspilerConstant::Known(Constant::Number(_))) if holds_counter => {
+                EnumMemberValue::ComputedNumber(initializer)
+            }
+            Some(TranspilerConstant::Known(Constant::String(_))) if holds_counter => {
+                EnumMemberValue::ComputedString(initializer)
+            }
             Some(TranspilerConstant::Known(Constant::Number(number))) => {
                 EnumMemberValue::Number(number)
             }

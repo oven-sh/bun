@@ -10,8 +10,7 @@ use smallvec::{SmallVec, smallvec};
 use super::constructor::find_initial_fields;
 use super::{
     ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics, FieldValue,
-    FieldsInConstructor, InitializerCall, InjectionPoint, KeyThatHoldsDecorators,
-    PrintedConstructor, PrintedForEachObject,
+    FieldsInConstructor, InitializerCall, InjectionPoint,
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
@@ -526,111 +525,6 @@ pub(in crate::lower) fn find_fields_evaluated_in_constructor<'t, 's>(
     FieldsInConstructor {
         assigned: assigned.collect(),
         defined,
-    }
-}
-
-pub(in crate::lower) fn is_printed_as_getter_and_setter(
-    hir: &hir::File<'_>,
-    member: MemberId,
-) -> bool {
-    is_auto_accessor(hir, member)
-        && !is_declaration_only(hir, member)
-        && !matches!(hir.runtime_member_key(member), PropKey::Private(_))
-}
-
-pub(in crate::lower) fn find_keys_that_hold_decorators(
-    hir: &hir::File<'_>,
-    class: ClassId,
-    printed: &PrintedForEachObject,
-) -> SmallVec<[KeyThatHoldsDecorators; 2]> {
-    let mut keys = SmallVec::<[KeyThatHoldsDecorators; 2]>::new();
-    let mut waiting = SmallVec::<[MemberId; 2]>::new();
-    let mut stands_behind_text_of_class = true;
-    for member in runtime_members(hir, class) {
-        let node = hir[member];
-        let kind = hir.runtime_member_kind(member);
-        let is_static = node.flags.contains(Flags::STATIC);
-        let is_decorated = has_decorators(hir, node.modifiers);
-        let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
-        let is_accessor = is_auto_accessor(hir, member) && (is_decorated || !is_private);
-        if is_private {
-            waiting.extend(is_decorated.then_some(member));
-        } else if !matches!(kind, MemberKind::Constructor | MemberKind::StaticBlock) {
-            keys.push(KeyThatHoldsDecorators {
-                member,
-                lists: waiting.len() + usize::from(is_decorated),
-                members_without_a_key: core::mem::take(&mut waiting),
-                stands_behind_text_of_class,
-            });
-        }
-        stands_behind_text_of_class = match kind {
-            MemberKind::Property if is_accessor && is_private && !is_static => {
-                stands_behind_text_of_class
-            }
-            MemberKind::Property if is_accessor || (is_static && is_decorated) => true,
-            MemberKind::Property => {
-                node.init.is_none()
-                    && (is_decorated || printed.fields_given_a_value.contains(&member))
-            }
-            _ => false,
-        };
-    }
-    if let Some(last) = keys.last_mut() {
-        last.lists += waiting.len();
-        last.members_without_a_key.extend(waiting);
-    }
-    keys.retain(|key| key.lists > 0);
-    keys
-}
-
-pub(in crate::lower) fn find_what_is_printed_for_each_object(
-    hir: &hir::File<'_>,
-    bound: &Bound<'_>,
-    compiled: &CompiledModule<'_>,
-    fields_under_signed_members: &[MemberId],
-    class: ClassId,
-) -> PrintedForEachObject {
-    let plan = plan_class(hir, bound, compiled, fields_under_signed_members, class);
-    let mut fields_given_a_value = SmallVec::new();
-    let mut waits_for_field = plan.decorations.iter().any(|decoration| {
-        decoration.side == ClassSide::Instance
-            && hir[decoration.member].kind != MemberKind::Property
-    });
-    for &element in plan.instance_elements.iter().chain(&plan.injected_elements) {
-        match element {
-            ClassElement::Brand | ClassElement::StaticBlock(_) => {}
-            ClassElement::RunInitializers { initializers } => {
-                waits_for_field |= plan.instance_method_initializers != Some(initializers);
-            }
-            ClassElement::AssignedField { .. } => waits_for_field = true,
-            _ if plan.field_semantics == FieldSemantics::Assign => {}
-            ClassElement::ParameterPropertyField(_) => waits_for_field = false,
-            ClassElement::Field { member, value }
-            | ClassElement::AccessorStorage { member, value } => {
-                if core::mem::take(&mut waits_for_field)
-                    && value == FieldValue::Undefined
-                    && !is_printed_as_getter_and_setter(hir, member)
-                {
-                    fields_given_a_value.push(member);
-                }
-            }
-        }
-    }
-    let constructor = match plan.constructor {
-        Some(written) => PrintedConstructor::Written(written),
-        None if waits_for_field => PrintedConstructor::Made,
-        None => PrintedConstructor::None,
-    };
-    let stands_at_statement = constructor == PrintedConstructor::Made
-        || !fields_given_a_value.is_empty()
-        || plan
-            .decorations
-            .iter()
-            .any(|it| it.side == ClassSide::Instance);
-    PrintedForEachObject {
-        constructor,
-        stands_at_statement,
-        fields_given_a_value,
     }
 }
 

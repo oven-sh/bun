@@ -42,8 +42,11 @@ plugin({
           dev: false,
         });
 
+        // The source map is for `bun test --coverage`
+        const map = Buffer.from(result.js.map.toString()).toString("base64");
+
         return {
-          contents: result.js.code,
+          contents: `${result.js.code}\n//# sourceMappingURL=data:application/json;base64,${map}`,
           loader: "js",
         };
       } catch (err) {

@@ -461,7 +461,12 @@ pub struct Args<Id: 'static> {
 
 impl<Id: 'static> Args<Id> {
     pub fn flag(&self, name: &'static [u8]) -> bool {
-        self.clap.flag(name)
+        self.clap.place_of_flag(name) != 0
+    }
+
+    /// Returns true if `name` was passed, and `other` was not passed after it.
+    pub fn flag_overrides(&self, name: &'static [u8], other: &'static [u8]) -> bool {
+        self.clap.place_of_flag(name) > self.clap.place_of_flag(other)
     }
 
     pub fn option(&self, name: &'static [u8]) -> Option<&'static [u8]> {

@@ -313,10 +313,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return self.builder.undefined();
         }
         self.set_position(position);
-        let counted = match self.file.counted_places.is_some() {
-            true => self.enter_counted_expression(expression),
-            false => self.counted_expression,
-        };
+        let counted = self.enter_counted_expression(expression);
         let value = self.lower_by_decision(expression, evaluation);
         let is_read = matches!(
             self.file.hir[expression].kind,
@@ -944,7 +941,15 @@ pub(in crate::lower) fn find_constant(
     expression: ExprId,
 ) -> Option<Constant> {
     let inner = file.skip_type_syntax(expression);
-    match file.decisions().constant(file.hir, inner) {
+    find_constant_of_evaluated(file, expression).filter(|_| !file.hir.holds_counter(inner))
+}
+
+pub(in crate::lower) fn find_constant_of_evaluated(
+    file: &FileLowering<'_, '_, '_, '_>,
+    expression: ExprId,
+) -> Option<Constant> {
+    let inner = file.skip_type_syntax(expression);
+    match file.decisions().constant_of_evaluated(file.hir, inner) {
         FoldedValue::Constant(constant) => file
             .passes_every_assertion(expression, constant)
             .then_some(constant),

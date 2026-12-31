@@ -125,6 +125,7 @@ pub struct ComponentFile<'a> {
     pub mode: ReactCompilerMode,
     pub settings: &'a TranspileSettings,
     pub is_entry_point: bool,
+    pub coverage: Option<bun_ast::coverage::AddCounters>,
 }
 
 pub struct PathsOfProgram<'a> {
@@ -476,6 +477,9 @@ fn parse_without_bundler(
     features.react_compiler = file.mode;
     features.auto_import_jsx = true;
     features.dead_code_elimination = true;
+    if let Some(add_counters) = file.coverage {
+        features.count_coverage(add_counters);
+    }
     let default_define;
     let define = match define {
         Some(define) => define,

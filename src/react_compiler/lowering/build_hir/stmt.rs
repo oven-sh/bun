@@ -563,7 +563,7 @@ fn lower_statement(
         }
         Data::SDebugger(_) => {
             let loc = convert_loc(stmt_loc);
-            let value = InstructionValue::Debugger { loc };
+            let value = InstructionValue::Debugger { counter: None, loc };
             lower_value_to_temporary(builder, value)?;
         }
         Data::SExpr(expr_stmt) => {
@@ -572,6 +572,7 @@ fn lower_statement(
         Data::SReturn(ret) => {
             let loc = convert_loc(stmt_loc);
             let value = if let Some(arg) = &ret.value {
+                let arg = &super::expr::lower_counters(builder, arg)?;
                 lower_expression_to_temporary(builder, arg)?
             } else {
                 let undefined_value = InstructionValue::Primitive {
@@ -654,6 +655,7 @@ fn lower_statement(
             for declarator in var_decl.decls.iter() {
                 let stmt_loc = convert_loc(stmt.loc);
                 if let Some(init) = &declarator.value {
+                    let init = &super::expr::lower_counters(builder, init)?;
                     let value = lower_expression_to_temporary(builder, init)?;
                     let assign_style = match declarator.binding.data {
                         b::B::BObject(_) | b::B::BArray(_) => AssignmentStyle::Destructure,
@@ -784,7 +786,11 @@ fn lower_statement(
             })?;
 
             // Block for the alternate (if the test is not truthy)
-            let alternate_block = if let Some(alternate) = &if_stmt.no {
+            let counter = match if_stmt.no.as_ref().map(Stmt::counters) {
+                Some([only]) => only.as_count(),
+                _ => None,
+            };
+            let alternate_block = if let (Some(alternate), None) = (&if_stmt.no, counter) {
                 let alternate_loc = statement_loc(alternate);
                 builder.try_enter(BlockKind::Block, |builder, _block_id| {
                     lower_statement(builder, alternate, None)?;
@@ -806,6 +812,7 @@ fn lower_statement(
                     test,
                     consequent: consequent_block,
                     alternate: alternate_block,
+                    counter,
                     fallthrough: continuation_id,
                     id: EvaluationOrder(0),
                     loc,
@@ -2134,6 +2141,7 @@ fn lower_default_value(
 
     // Consequent: use default value
     let consequent = builder.try_enter(BlockKind::Value, |builder, _| {
+        let default = &super::expr::lower_counters(builder, default)?;
         let default_value = lower_reorderable_expression(builder, default)?;
         lower_value_to_temporary(
             builder,

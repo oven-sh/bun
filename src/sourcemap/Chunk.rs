@@ -633,13 +633,6 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         self.has_prev_state = true;
     }
 
-    /// VLQ has nowhere to keep a mark.
-    pub fn mark_object_brace(&mut self) {
-        if let Some(internal) = &mut self.source_map.ctx.internal {
-            internal.mark_object_brace(&self.prev_state);
-        }
-    }
-
     /// Only for VLQ: the internal format has no names.
     pub fn add_source_mapping_for_name(
         &mut self,

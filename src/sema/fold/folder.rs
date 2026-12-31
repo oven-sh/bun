@@ -419,6 +419,14 @@ impl<'s> Folder<'_, 's> {
         found
     }
 
+    fn find_holders_of_counters(&self) -> impl Iterator<Item = usize> + Clone {
+        let count = match self.hir.is_counted() {
+            true => self.hir.exprs.len(),
+            false => 0,
+        };
+        (0..count).filter(|&index| self.hir.holds_counter(ExprId(index as u32)))
+    }
+
     fn collect_member_reads(&self) -> PositionSet {
         let mut found = PositionSet::new(self.hir.exprs.len());
         for (index, &effects) in self.effects.iter().enumerate() {
@@ -521,6 +529,8 @@ impl<'s> Folder<'_, 's> {
             ),
             goes_on_to_the_right: slice_in(&self.goes_on_to_the_right, arena),
             stands_alone_in_bun_run: NodeBits::freeze(&self.stands_alone_in_bun_run, arena),
+            hold_counters: NodeBits::of_ascending(self.find_holders_of_counters(), arena),
+            run_for_counters: NodeBits::default(),
             folded_with: *self.inputs,
         };
         let call_errors = self.call_errors.iter();

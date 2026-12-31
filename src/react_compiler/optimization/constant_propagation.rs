@@ -28,14 +28,15 @@ use crate::collections::IdMap;
 use crate::diagnostics::JsString;
 use crate::hir::assert_terminal_blocks_exist::assert_terminal_successors_exist;
 use crate::hir::cfg_utils::{
-    mark_instruction_ids, mark_predecessors, remove_dead_do_while_statements,
-    remove_unnecessary_try_catch, remove_unreachable_for_updates, reverse_postorder_blocks,
+    create_temporary_place, mark_instruction_ids, mark_predecessors,
+    remove_dead_do_while_statements, remove_unnecessary_try_catch, remove_unreachable_for_updates,
+    reverse_postorder_blocks,
 };
 use crate::hir::environment::Environment;
 use crate::hir::{
     BinaryOperator, BlockKind, FloatValue, FunctionId, GotoVariant, HirFunction, IdentifierId,
-    Instruction, InstructionValue, NonLocalBinding, Phi, Place, PrimitiveValue, PropertyLiteral,
-    SourceLocation, Terminal, UnaryOperator, UpdateOperator,
+    Instruction, InstructionId, InstructionValue, NonLocalBinding, Phi, Place, PrimitiveValue,
+    PropertyLiteral, SourceLocation, Terminal, UnaryOperator, UpdateOperator,
 };
 use crate::ssa::enter_ssa::placeholder_function;
 
@@ -191,6 +192,7 @@ fn apply_constant_propagation(
                 test,
                 consequent,
                 alternate,
+                counter,
                 id,
                 loc,
                 ..
@@ -201,6 +203,16 @@ fn apply_constant_propagation(
                     let target_block_id = if is_truthy(prim) {
                         *consequent
                     } else {
+                        if let Some(counter) = *counter {
+                            (block.instructions).push(InstructionId(instructions.len() as u32));
+                            instructions.push(Instruction {
+                                id: *id,
+                                lvalue: create_temporary_place(env, None),
+                                value: InstructionValue::count(counter),
+                                loc: None,
+                                effects: None,
+                            });
+                        }
                         *alternate
                     };
                     let terminal = Terminal::Goto {

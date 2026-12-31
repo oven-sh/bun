@@ -358,13 +358,15 @@ impl Resolver<'_, '_> {
             return true;
         }
         let (module, name_count) = (entries.module, entries.names.len());
+        let is_counted =
+            matches!(module, ModuleRef::File(file) if self.files.hir(file).is_counted());
         for position in 0..name_count {
             let entry = self.names.entries[number].names[position];
             let Some(getter) = entry.getter else {
                 continue;
             };
             let target = self.resolve(self.find_source(getter));
-            if target == Resolution::NotFound {
+            if target == Resolution::NotFound || is_counted {
                 return false;
             }
             let is_found_by_import =

@@ -116,6 +116,7 @@ impl Class {
                 && f.contains(flags::Property::IsStatic)
             {
                 for val in [property.value, property.initializer].into_iter().flatten() {
+                    let val = val.without_counters();
                     match val.data {
                         ExprData::EArrow(..) | ExprData::EFunction(..) => {}
                         _ => {

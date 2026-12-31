@@ -123,9 +123,10 @@ impl KnownHelpers {
         let file_count = files.modules.len();
         let mut known = KnownHelpers::default();
         known.files.resize_with(file_count, FileHelpers::default);
-        let mut found: Vec<(FileId, Vec<FnId>, FileHelpers)> = files
-            .compiled_files()
-            .iter()
+        let compiled = files.compiled_files().iter();
+        let uncounted = compiled.filter(|&&file| !files.hir(file).is_counted());
+        let mut found: Vec<(FileId, Vec<FnId>, FileHelpers)> = uncounted
+            .clone()
             .map(|&file| (file, Vec::new(), FileHelpers::default()))
             .collect();
         let signatures = Signatures::of_published_functions();
@@ -165,11 +166,7 @@ impl KnownHelpers {
                 .any(|(_, function)| reads_private_state(function.shape.helper()));
             known.files[file.idx()] = helpers;
         }
-        let mut imports: Vec<_> = files
-            .compiled_files()
-            .iter()
-            .map(|&file| (file, Box::default()))
-            .collect();
+        let mut imports: Vec<_> = uncounted.map(|&file| (file, Box::default())).collect();
         for_each_mut(&mut imports, in_parallel, &|(file, imports)| {
             let find_order = || load_order.get_or_init(|| find_load_order(files));
             *imports = find::find_imported_helpers(files, *file, &known.files, &find_order);

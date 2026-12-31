@@ -241,6 +241,8 @@ pub struct Lexer<'a, 'log> {
     pub(crate) string_literal_raw: StringLiteralRaw<'a>,
     pub(crate) temp_buffer_u16: Vec<u16>,
     pub(crate) track_comments: bool,
+    /// Also those in JSX tags, `<!--` and `-->`.
+    pub(crate) track_every_comment: bool,
     pub(crate) track_react_suppressions: bool,
     /// See `restart_with_literals`.
     track_literals: bool,
@@ -867,6 +869,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
     #[cold]
     pub(crate) fn restart_with_literals(&mut self) -> Result<(), Error> {
         self.track_comments = true;
+        self.track_every_comment = true;
         self.track_literals = true;
         self.all_comments.clear();
         self.comments_to_preserve_before.clear();
@@ -2039,7 +2042,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             }
             self.step();
         }
-        if self.track_literals {
+        if self.track_every_comment {
             self.record_literal();
         }
     }
@@ -2219,6 +2222,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
             string_literal_raw: StringLiteralRaw::Ascii(b""),
             temp_buffer_u16: Vec::new(),
             track_comments: false,
+            track_every_comment: false,
             track_literals: false,
             track_react_suppressions: false,
             jsc_builtin_syntax: false,
@@ -2437,7 +2441,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     _ => {}
                                 }
                             }
-                            if self.track_literals {
+                            if self.track_every_comment {
                                 self.record_literal();
                             }
                             continue;
@@ -2471,7 +2475,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
                                     }
                                 }
                             }
-                            if self.track_literals {
+                            if self.track_every_comment {
                                 self.record_literal();
                             }
                             continue;

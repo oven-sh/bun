@@ -655,7 +655,10 @@ pub(crate) trait ReactiveFunctionTransform {
             let placeholder = ReactiveStatement::Instruction(ReactiveInstruction {
                 id: EvaluationOrder(0),
                 lvalue: None,
-                value: ReactiveValue::Instruction(InstructionValue::Debugger { loc: None }),
+                value: ReactiveValue::Instruction(InstructionValue::Debugger {
+                    counter: None,
+                    loc: None,
+                }),
                 effects: None,
                 loc: None,
             });

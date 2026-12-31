@@ -1,6 +1,6 @@
 import type { BuildConfig, BunPlugin, OnLoadResult } from "bun";
 import { basename } from "node:path";
-import { compile, compileModule } from "svelte/compiler";
+import { compile, compileModule, type CompileResult } from "svelte/compiler";
 import {
   getBaseCompileOptions,
   getBaseModuleCompileOptions,
@@ -55,6 +55,14 @@ function SveltePlugin(options: SvelteOptions = kEmptyObject as SvelteOptions): B
         target: config.target,
       });
 
+      // For `bun test --coverage`. The bundler, which has a config, would only copy it into its own source maps.
+      function withSourceMap({ code, map }: CompileResult["js"]) {
+        if (builder.config) return code;
+        // `map.toUrl()` throws if a test removes the `window` that the compiler was loaded with.
+        const encoded = Buffer.from(map.toString()).toString("base64");
+        return `${code}\n//# sourceMappingURL=data:application/json;base64,${encoded}`;
+      }
+
       builder
         .onLoad({ filter: /\.svelte$/ }, async function onLoadSvelte(args) {
           const { path } = args;
@@ -84,7 +92,7 @@ function SveltePlugin(options: SvelteOptions = kEmptyObject as SvelteOptions): B
           }
 
           return {
-            contents: result.js.code,
+            contents: withSourceMap(js),
             loader: "ts",
           } satisfies OnLoadResult;
           // TODO: allow plugins to return multiple results.
@@ -112,7 +120,8 @@ function SveltePlugin(options: SvelteOptions = kEmptyObject as SvelteOptions): B
           // NOTE: we assume js/ts modules won't have CSS blocks in them, so no
           // virtual modules get created.
           return {
-            contents: result.js.code,
+            // The map of a `.ts` file is about the transpiled text.
+            contents: path.endsWith(".ts") ? result.js.code : withSourceMap(result.js),
             loader: "js",
           };
         })

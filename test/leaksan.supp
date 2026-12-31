@@ -68,6 +68,8 @@ leak:JSC::JSModuleLoader::evaluateNonVirtual
 # Under --aot it serves the default export of an entry point, which plain Bun does from the evaluation of its entry
 # wrapper (the line above).
 leak:Bun::startServerFromNamespace
+# A NeverDestroyed table holds it, in memory that LeakSanitizer does not scan.
+leak:JSC::AOT::isExternalSpecifier
 leak:patch.patch.PatchFile.apply
 leak:jsc.ModuleLoader.RuntimeTranspilerStore.TranspilerJob.runFromJSThread
 leak:runtime.webcore.blob.Store.initS3WithReferencedCredentials

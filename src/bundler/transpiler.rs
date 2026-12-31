@@ -829,6 +829,8 @@ pub struct ParseOptions<'a, 'b> {
     pub data_url_body: Option<&'a mut Vec<u8>>,
     pub replace_exports: Option<&'b bun_ast::runtime::ReplaceableExportMap>,
     pub test_role: bun_ast::runtime::TestRunRole,
+    /// `bun test --coverage` reports the file.
+    pub coverage: Option<bun_ast::coverage::AddCounters>,
     pub set_breakpoint_on_first_line: bool,
     pub ts_config: bun_options_types::tsconfig::TSConfig,
     pub remove_cjs_module_wrapper: bool,
@@ -1322,8 +1324,6 @@ impl<'a> Transpiler<'a> {
                 // @bun annotation
                 opts.features.dont_bundle_twice = this_parse.dont_bundle_twice;
 
-                opts.features.code_coverage = self.options.code_coverage;
-
                 opts.features.commonjs_at_runtime = this_parse.allow_commonjs;
                 opts.features.lists_loads =
                     self.options.defers_requires && this_parse.allow_commonjs;
@@ -1360,6 +1360,9 @@ impl<'a> Transpiler<'a> {
                 opts.features.minify_identifiers = self.options.minify_identifiers;
                 opts.features.minify_keep_names = self.options.keep_names;
                 opts.features.dead_code_elimination = self.options.dead_code_elimination;
+                if let Some(add_counters) = this_parse.coverage {
+                    opts.features.count_coverage(add_counters);
+                }
                 opts.features.remove_cjs_module_wrapper = this_parse.remove_cjs_module_wrapper;
                 // `Features.bundler_feature_flags` is currently owned
                 // (`Option<Box<StringSet>>`), so clone by value.
@@ -1969,6 +1972,7 @@ impl<'a> Transpiler<'a> {
         format: js_printer::Format,
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
+        coverage: Option<&mut bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<usize> {
         // Routed through the T0 ftrace subset like the
         // other bundler spans (`Bundler.computeChunks` etc.) —
@@ -2027,6 +2031,7 @@ impl<'a> Transpiler<'a> {
                 source_map_context,
                 exports_kind,
                 module_info,
+                coverage,
             ),
         }
     }
@@ -2090,6 +2095,7 @@ impl<'a> Transpiler<'a> {
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         exports_kind: bun_ast::ExportsKind,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
+        coverage: Option<&mut bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<usize> {
         let is_bun = self.options.target.is_bun();
         let opts = js_printer::Options {
@@ -2102,11 +2108,11 @@ impl<'a> Transpiler<'a> {
                 ..Default::default()
             },
             minify_whitespace: self.options.minify_whitespace,
-            minify_syntax: self.options.minify_syntax,
+            minify_syntax: self.options.minify_syntax && coverage.is_none(),
             minify_restructure: self.options.minify_restructure,
             minify_identifiers: self.options.minify_identifiers,
             keep_names: self.options.keep_names,
-            code_coverage: self.options.code_coverage,
+            coverage,
             module_type: if is_bun && self.options.transform_only {
                 // this is for when using `bun build --no-bundle`
                 // it should copy what was passed for the cli
@@ -2169,6 +2175,7 @@ impl<'a> Transpiler<'a> {
             format,
             None,
             None,
+            None,
         )
     }
 
@@ -2186,6 +2193,7 @@ impl<'a> Transpiler<'a> {
         format: js_printer::Format,
         handler: js_printer::SourceMapHandler<'_>,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
+        coverage: Option<&mut bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<usize> {
         // env_var feature_flag getters return `Option<bool>`
         // (Some(default) when unset).
@@ -2202,6 +2210,7 @@ impl<'a> Transpiler<'a> {
                 format,
                 Some(handler),
                 module_info,
+                coverage,
             );
         }
         self.print_with_source_map_maybe(
@@ -2213,6 +2222,7 @@ impl<'a> Transpiler<'a> {
             format,
             Some(handler),
             module_info,
+            coverage,
         )
     }
 
@@ -2568,6 +2578,7 @@ impl<'a> Transpiler<'a> {
                     data_url_body: Some(&mut data_url_body),
                     replace_exports: None,
                     test_role: bun_ast::runtime::TestRunRole::None,
+                    coverage: None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
                     dont_bundle_twice: false,
@@ -2640,6 +2651,7 @@ impl<'a> Transpiler<'a> {
                     &mut writer,
                     format,
                     Some(&info),
+                    None,
                     None,
                 )?;
 

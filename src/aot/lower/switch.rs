@@ -12,6 +12,7 @@ use bun_sema::hir::{CaseId, ExprId, ExprKind, Span, StmtId};
 
 use super::condition::TestedField;
 use super::control::BreakTargetKind;
+use super::counted_places::CountedNode;
 use super::{FileLowering, FunctionLowering, scope};
 use crate::ir::{BlockId, TypeTable, ValueId};
 
@@ -118,7 +119,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         for (index, group) in groups.iter().enumerate() {
             self.continue_in(group.body);
-            self.count_case(cases.at(group.end as usize - 1));
+            self.count(CountedNode::Case(cases.at(group.end as usize - 1)));
             if target_of_case.is_none() || !self.builder.is_unreachable() {
                 self.lower_statements(hir[cases.at(group.end as usize - 1)].body);
             }

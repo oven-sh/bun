@@ -87,18 +87,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump_if_taken(split, if_undefined)
     }
 
-    pub(in crate::lower) fn branch_if_expression_nullish(
-        &mut self,
-        tested: ExprId,
-        value: ValueId,
-        if_nullish: BlockId,
-    ) -> ValueId {
-        let split = self.split_on_type(value, TypeTable::NULLISH);
-        let value = self.jump_if_taken(split, if_nullish);
-        self.count_rest_of_chain(tested);
-        value
-    }
-
     pub(in crate::lower) fn try_lower_test_value(&mut self, expression: ExprId) -> Option<ValueId> {
         match self.classify_test(expression) {
             LeafTest::Type {
@@ -307,7 +295,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let value = self.lower_expression(left);
                 self.set_position(hir[expression].pos);
                 let right_block = self.create_block();
-                let present = self.branch_if_expression_nullish(left, value, right_block);
+                let present = self.branch_if_nullish(value, right_block);
                 self.branch_on_truthiness(present, if_true, if_false);
                 self.continue_in(right_block);
                 self.lower_condition(right, if_true, if_false);

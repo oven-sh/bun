@@ -63,7 +63,6 @@ impl FileLowering<'_, '_, '_, '_> {
         let plan = self.class_plan(class);
         let is_derived = is_derived_class(self.hir, class);
         let mut lowering = FunctionLowering::begin(self, function);
-        lowering.count_function(source);
         if is_derived {
             lowering.lower_parameters(source);
             if plan.injection_point == InjectionPoint::Start && has_injected_steps(&plan) {
@@ -96,7 +95,6 @@ impl FileLowering<'_, '_, '_, '_> {
         let plan = self.class_plan(class);
         let is_derived = is_derived_class(self.hir, class);
         let mut lowering = FunctionLowering::begin(self, function);
-        lowering.count_made_constructor(class);
         let this = match is_derived {
             true => lowering.emit_implicit_super_call(class),
             false => lowering.emit_allocation(class),
@@ -323,7 +321,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .file
             .scopes
             .placement(BindingRef::Slot(scope, ScopeSlot::This));
-        if holds_itself || placement.is_some_and(|it| it.storage != Storage::Local) {
+        // In a counted build the values that are evaluated first can name it.
+        if holds_itself
+            || self.file.counts_executions()
+            || placement.is_some_and(|it| it.storage != Storage::Local)
+        {
             return ObjectAtBirth::Allocated(self.emit_allocation(class));
         }
         let prototype = self.emit_construct_prototype(class);

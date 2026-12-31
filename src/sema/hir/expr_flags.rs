@@ -1,4 +1,6 @@
-use super::{Chain, Expr, ExprId, ExprKind, FAR_IN_BRACKETS, FileBuilder, FileIn, Items, Storage};
+use super::{
+    Chain, Expr, ExprId, ExprKind, FAR_IN_BRACKETS, FileBuilder, FileIn, Items, Storage, rare,
+};
 use crate::atom::Atom;
 
 bitflags::bitflags! {
@@ -16,6 +18,8 @@ bitflags::bitflags! {
         const REPLACED_BY_PARSER = 1 << 7;
         /// Part of the value of a `--define`. Its id can be higher than its parent's.
         const WRITTEN_FOR_DEFINE = 1 << 8;
+        /// `bun test --aot --coverage` counts how often one of its parts is evaluated.
+        const HOLDS_COUNTER = 1 << 9;
     }
 }
 
@@ -54,6 +58,16 @@ impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn expr_flags(&self, e: ExprId) -> ExprFlags {
         self.expr_flags.item(e.idx()).copied().unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn is_counted(&self) -> bool {
+        self.rare_syntax & rare::COUNTED != 0
+    }
+
+    #[inline]
+    pub fn holds_counter(&self, e: ExprId) -> bool {
+        self.expr_flags(e).contains(ExprFlags::HOLDS_COUNTER)
     }
 
     pub fn template_parts(&self, template: ExprId) -> &[TemplatePart] {

@@ -91,12 +91,13 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
         assert_eq!(target_files.len(), code.targets.len());
         let (session, atoms) = (self.session, self.atoms);
         let LoadedCode {
-            analyzed,
+            mut analyzed,
             resolutions,
             implied,
             types_answers,
             ..
         } = code;
+        analyzed.analysis.decisions.keep_counters();
         let settings = entry.settings.expect("code file has no transpile settings");
         let jsx: &'s JsxSettings = match analyzed.jsx {
             Some(with_pragmas) => session.keep(with_pragmas),

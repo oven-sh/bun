@@ -676,7 +676,8 @@ fn expr_from_nodes(
     log: &Log,
     caller: Expr,
 ) -> crate::Result<Expr> {
-    let loc = caller.loc;
+    // A `const` copies the value to each of its uses, so what is inside has no one position.
+    let loc = Loc::EMPTY;
     let mut exprs = Vec::with_capacity(nodes.len());
     for node in nodes {
         exprs.push(match node {
@@ -739,7 +740,10 @@ fn expr_from_nodes(
             _ => {}
         }
     }
-    Ok(exprs[0])
+    Ok(Expr {
+        loc: caller.loc,
+        ..exprs[0]
+    })
 }
 
 /// Lives here, not on `bun_ast::Expr`, because it parses JSON via `bun_parsers`

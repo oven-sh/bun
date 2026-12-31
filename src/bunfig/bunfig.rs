@@ -20,7 +20,9 @@ use bun_paths::portable::from_portable_specifier;
 
 use bun_install_types::NodeLinker::FromExprError;
 use bun_options_types::LoaderExt as _;
-use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
+use bun_options_types::code_coverage_options::{
+    Reporters as CoverageReporters, Thresholds as CoverageThresholds,
+};
 use bun_options_types::context::{
     MacroImportReplacementMap, MacroMap, MacroOptions, RESETS_BEFORE_EACH_TEST, ReactCompilerScope,
     TestEnvironment, TestGlobals,
@@ -306,14 +308,16 @@ impl<'a> SectionParser<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThresholdTable {
+    Outermost,
+    Group,
+}
+
 impl Parser<'_, '_> {
     fn apply_coverage_reporter_item(&mut self, item: &Expr) -> crate::Result<()> {
         let item_str = self.expect_utf8(item)?;
-        if item_str == b"text" {
-            self.ctx.test_options.coverage.reporters.text = true;
-        } else if item_str == b"lcov" {
-            self.ctx.test_options.coverage.reporters.lcov = true;
-        } else {
+        if !self.ctx.test_options.coverage.reporters.add(item_str) {
             return self.add_error_format(
                 item.loc,
                 format_args!(
@@ -321,6 +325,93 @@ impl Parser<'_, '_> {
                     bstr::BStr::new(item_str)
                 ),
             );
+        }
+        Ok(())
+    }
+
+    fn parse_coverage_thresholds(
+        &mut self,
+        expr: &Expr,
+        thresholds: &mut CoverageThresholds,
+        level: ThresholdTable,
+    ) -> crate::Result<()> {
+        if expr.data.tag() == ExprTag::ENumber {
+            let threshold = Some(self.coverage_threshold(expr)?);
+            thresholds.functions = threshold;
+            thresholds.lines = threshold;
+            thresholds.statements = threshold;
+            thresholds.branches = threshold;
+            return Ok(());
+        }
+        let table = self.expect_object(expr)?;
+        let global = (expr.get(b"global")).filter(|_| level == ThresholdTable::Outermost);
+        for property in table.properties.slice() {
+            let (Some(key), Some(value)) = (&property.key, &property.value) else {
+                continue;
+            };
+            let is_group =
+                level == ThresholdTable::Outermost && value.data.tag() == ExprTag::EObject;
+            let threshold = match key.as_string(self.bump).unwrap_or(b"") {
+                b"global" if is_group => {
+                    self.parse_coverage_thresholds(value, thresholds, ThresholdTable::Group)?;
+                    continue;
+                }
+                pattern if is_group => {
+                    self.expect_no_null_byte(key)?;
+                    let mut group = (pattern.into(), CoverageThresholds::default());
+                    self.parse_coverage_thresholds(value, &mut group.1, ThresholdTable::Group)?;
+                    (self.ctx.test_options.coverage.thresholds_by_pattern).push(group);
+                    continue;
+                }
+                name if global.is_some_and(|it| it.get(name).is_some()) => {
+                    return self.add_error(key.loc, b"This key is also set in \"global\"");
+                }
+                b"functions" => &mut thresholds.functions,
+                b"lines" => &mut thresholds.lines,
+                b"statements" => &mut thresholds.statements,
+                b"branches" => &mut thresholds.branches,
+                b"perFile" => {
+                    thresholds.per_file = self.expect_bool(value)?;
+                    continue;
+                }
+                name => {
+                    return self.add_error_format(
+                        key.loc,
+                        format_args!(
+                            "Invalid coverage threshold key {}, must be \"lines\", \"functions\", \"statements\", \"branches\" or \"perFile\". A glob pattern takes a table of them.",
+                            bun_core::fmt::quote(name),
+                        ),
+                    );
+                }
+            };
+            *threshold = Some(self.coverage_threshold(value)?);
+        }
+        Ok(())
+    }
+
+    fn coverage_threshold(&self, expr: &Expr) -> crate::Result<f64> {
+        let threshold = self.expect_number(expr)?;
+        if !threshold.is_finite() || threshold > 1.0 {
+            return self.add_error_format(
+                expr.loc,
+                format_args!(
+                    "Invalid coverage threshold {threshold}, must be a finite number up to 1, such as 0.9 for 90%"
+                ),
+            );
+        }
+        Ok(threshold)
+    }
+
+    /// In a string or an array of strings.
+    fn expect_no_null_byte(&mut self, expr: &Expr) -> crate::Result<()> {
+        let items = match &expr.data {
+            ExprData::EArray(array) => array.items.slice(),
+            _ => core::slice::from_ref(expr),
+        };
+        for item in items {
+            if bun_core::strings::contains_char(item.as_string(self.bump).unwrap_or(b""), 0) {
+                return self.add_error(item.loc, b"expected a string without null bytes");
+            }
         }
         Ok(())
     }
@@ -640,10 +731,7 @@ impl Parser<'_, '_> {
 
                 if let Some(expr) = test.get(b"coverageReporter") {
                     'brk: {
-                        self.ctx.test_options.coverage.reporters = CoverageReporters {
-                            text: false,
-                            lcov: false,
-                        };
+                        self.ctx.test_options.coverage.reporters = CoverageReporters::default();
                         if let ExprData::EString(_) = &expr.data {
                             self.apply_coverage_reporter_item(&expr)?;
                             break 'brk;
@@ -658,38 +746,28 @@ impl Parser<'_, '_> {
                 }
 
                 if let Some(expr) = test.get(b"coverageDir") {
+                    let directory = self.expect_string(&expr)?;
+                    self.expect_no_null_byte(&expr)?;
                     self.ctx.test_options.coverage.reports_directory =
-                        estring_to_path(self.expect_string(&expr)?, self.bump);
+                        estring_to_path(directory, self.bump);
                 }
 
                 if let Some(expr) = test.get(b"coverageThreshold") {
-                    'outer: {
-                        if let ExprData::ENumber(n) = expr.data {
-                            let v = n.value();
-                            self.ctx.test_options.coverage.fractions.functions = v;
-                            self.ctx.test_options.coverage.fractions.lines = v;
-                            self.ctx.test_options.coverage.fractions.stmts = v;
-                            self.ctx.test_options.coverage.fail_on_low_coverage = true;
-                            break 'outer;
-                        }
+                    let mut thresholds = CoverageThresholds::default();
+                    self.parse_coverage_thresholds(
+                        &expr,
+                        &mut thresholds,
+                        ThresholdTable::Outermost,
+                    )?;
+                    self.ctx.test_options.coverage.thresholds = thresholds;
+                }
 
-                        self.expect(&expr, ExprTag::EObject)?;
-                        if let Some(functions) = expr.get(b"functions") {
-                            self.ctx.test_options.coverage.fractions.functions =
-                                self.expect_number(&functions)?;
-                            self.ctx.test_options.coverage.fail_on_low_coverage = true;
-                        }
-                        if let Some(lines) = expr.get(b"lines") {
-                            self.ctx.test_options.coverage.fractions.lines =
-                                self.expect_number(&lines)?;
-                            self.ctx.test_options.coverage.fail_on_low_coverage = true;
-                        }
-                        if let Some(stmts) = expr.get(b"statements") {
-                            self.ctx.test_options.coverage.fractions.stmts =
-                                self.expect_number(&stmts)?;
-                            self.ctx.test_options.coverage.fail_on_low_coverage = true;
-                        }
-                    }
+                if let Some(expr) = test.get(b"coverageInclude") {
+                    self.expect_no_null_byte(&expr)?;
+                    self.ctx.test_options.coverage.include_patterns = self.strings(
+                        &expr,
+                        b"coverageInclude must be a string or array of strings",
+                    )?;
                 }
 
                 // This mostly exists for debugging.

@@ -26,7 +26,7 @@ impl<'s> Folder<'_, 's> {
             if find_code(self).is_none() {
                 self.mark_folded_under_minify_syntax_alone(e);
             }
-            return self.decide(e, Decision::Constant(Constant::Number(code)));
+            return self.decide_result(e, Constant::Number(code));
         }
         let callee_state = self.path_states.get(&call.callee).copied();
         let is_dropped =
@@ -68,7 +68,7 @@ impl<'s> Folder<'_, 's> {
             return match (joined.value, joined.effects) {
                 (Value::Known(text), Effects::None) => {
                     let text = self.evaluator.to_constant(text);
-                    self.decide(e, Decision::Constant(text))
+                    self.decide_result(e, text)
                 }
                 _ => joined,
             };
@@ -78,6 +78,13 @@ impl<'s> Folder<'_, 's> {
         }
         self.fold_replace_at_end_of_text(call, obj, name)
             .unwrap_or(Folded::UNKNOWN)
+    }
+
+    fn decide_result(&mut self, call: ExprId, result: Constant) -> Folded {
+        match self.hir.holds_counter(call) {
+            true => Folded::constant(result),
+            false => self.decide(call, Decision::Constant(result)),
+        }
     }
 
     fn find_char_code_in_written_text(&self, call: Call) -> Option<f64> {

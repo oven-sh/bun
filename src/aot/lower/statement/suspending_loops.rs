@@ -4,6 +4,7 @@ use bun_sema::node::Node;
 use crate::ir::BlockId;
 use crate::ir::generated::FunctionFlags;
 use crate::lower::FunctionLowering;
+use crate::lower::counted_places::CountedNode;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(in crate::lower) enum SuspendingPart {
@@ -336,6 +337,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
 
         self.continue_in(other);
+        self.count(CountedNode::Skipped(yes));
         if no.is_some() {
             self.lower_statement(no);
         }

@@ -194,7 +194,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     /// Resolves what was inlined into the start of `expr` while that was not under an operator.
-    /// Returns whether anything was: it comes earlier in the source than its parent.
+    /// Returns whether anything may have been: a variable comes earlier in the source than its parent, a constant does not.
     #[inline(never)]
     fn resolve_inlined_operand(&mut self, expr: &mut Expr, used_as: UsedAs) -> bool {
         let operand_used_as = match expr.data {
@@ -230,7 +230,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             return false;
         };
         // An inlined operator was resolved in its own statement
-        let is_inlined = operand.loc.start < expr.loc.start;
+        let is_inlined = operand.loc.start < expr.loc.start
+            || operand.unwrap_inlined().is_primitive_literal()
+            || matches!(operand.data, ExprData::EArray(_) | ExprData::EObject(_));
         let has_inlined = (is_inlined && is_operator(*operand))
             || self.resolve_inlined_operand(operand, operand_used_as)
             || is_inlined;
@@ -320,7 +322,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             && self.macro_call_count > 0
             && let Some(value) = self.member_of_macro_result(*expr)
         {
-            *expr = value;
+            expr.data = value;
         }
         if status == SUCCESS
             && sub.resolves
@@ -339,7 +341,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
 
     /// Keeps the rest of the result out of the output.
     #[cold]
-    fn member_of_macro_result(&mut self, expr: Expr) -> Option<Expr> {
+    fn member_of_macro_result(&mut self, expr: Expr) -> Option<ExprData> {
         let (target, name) = match expr.data {
             ExprData::EIndex(e)
                 if e.target
@@ -347,7 +349,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     .e_array()
                     .is_some_and(|it| it.was_originally_macro) =>
             {
-                return self.fold_index_of_literal(expr.loc, &e);
+                return Some(self.fold_index_of_literal(expr.loc, &e)?.data);
             }
             _ if is_optional_chain(expr) => return None,
             ExprData::EDot(e) => (e.target, e.name.slice()),
@@ -358,7 +360,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             .data
             .e_object()
             .filter(|it| it.was_originally_macro)?;
-        target.get(name)
+        Some(target.get(name)?.data)
     }
 
     /// See `keep_unnamed`.

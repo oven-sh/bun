@@ -5802,6 +5802,8 @@ restart:
                     } else {
                         propertyValue = slot.getPureResult();
                     }
+                } else if (JSC::threadsEnabled()) [[unlikely]] {
+                    propertyValue = Bun::Bindgen::getWithoutDeliveringAbort(globalObject, slot, property);
                 } else {
                     propertyValue = slot.getValue(globalObject, property);
                 }

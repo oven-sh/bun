@@ -36,6 +36,12 @@ bool isCurrentThread(JSC::VM&, Owner);
 void takeOverRejection(JSC::JSObject* promise);
 bool hasTakenOverRejection(JSC::JSObject* promise);
 
+// See read_for_script() in abort_across_threads.rs.
+JSC_THREADS_CALL bool isAbortingInsideRead(JSC::JSGlobalObject*);
+bool isAheadOfAbortTask(JSC::JSGlobalObject*);
+void didEndAsyncHold(JSC::VM&);
+JSC::JSValue getWithoutDeliveringAbort(JSC::JSGlobalObject*, JSC::PropertySlot&, JSC::PropertyName);
+
 // The cells of a heap are destroyed by whichever Thread has its VM.
 JSC_THREADS_CALL bool isInHeapOfAnotherVMSlow(const JSC::JSCell*);
 ALWAYS_INLINE bool isInHeapOfAnotherVM(const JSC::JSCell* cell)

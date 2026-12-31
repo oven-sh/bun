@@ -348,6 +348,8 @@ void readableStreamError(JSGlobalObject* globalObject, JSReadableStream* stream,
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(stream->m_state == ReadableStreamState::Readable);
+    if (threadsEnabled()) [[unlikely]]
+        stream->m_endedInsideReadOfSignal = Bun::Bindgen::isAbortingInsideRead(globalObject);
     stream->m_state = ReadableStreamState::Errored;
     stream->m_storedError.set(vm, stream, error);
     readableStreamClearSourceBarriers(stream);
@@ -406,6 +408,15 @@ void readableStreamError(JSGlobalObject* globalObject, JSReadableStream* stream,
     RELEASE_AND_RETURN(scope, readableStreamBYOBReaderErrorReadIntoRequests(globalObject, static_cast<JSReadableStreamBYOBReader*>(reader), error));
 }
 
+// `if (signal.aborted) controller.close()` can itself end the stream, too late for cancel() to stop that code. So until
+// the task that would have ended it, close() and enqueue() do nothing.
+EncodedJSValue throwControllerIsClosed(JSGlobalObject* globalObject, ThrowScope& scope, const JSReadableStream* stream, ASCIILiteral message)
+{
+    if (threadsEnabled() && stream && stream->m_endedInsideReadOfSignal && Bun::Bindgen::isAheadOfAbortTask(globalObject)) [[unlikely]]
+        return encodedJSUndefined();
+    return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, message);
+}
+
 // ReadableStreamCancel(stream, reason)
 JSPromise* readableStreamCancel(JSGlobalObject* globalObject, JSReadableStream* stream, JSValue reason)
 {
@@ -415,6 +426,8 @@ JSPromise* readableStreamCancel(JSGlobalObject* globalObject, JSReadableStream* 
 
     stream->m_disturbed = true;
     const ReadableStreamState state = stream->m_state;
+    if (threadsEnabled() && state == ReadableStreamState::Readable) [[unlikely]]
+        stream->m_endedInsideReadOfSignal = Bun::Bindgen::isAbortingInsideRead(globalObject);
     if (state == ReadableStreamState::Closed)
         RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
     if (state == ReadableStreamState::Errored) {

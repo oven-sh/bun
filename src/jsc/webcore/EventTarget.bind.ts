@@ -103,10 +103,11 @@ export const AbortSignal = b.class({
     ),
   },
   proto: {
-    aborted: { getter: b.bool, pure: true, threads: "any" },
-    reason: { getter: b.any, capability: "heap", passThis: true, threads: "any" },
+    // The reads call listeners only with threads, which is what their entries in web-constructors.builtins.ts say.
+    aborted: { getter: b.bool, ...js, passThis: true, threads: "any" },
+    reason: { getter: b.any, ...js, passThis: true, threads: "any" },
     onabort: eventHandler,
-    throwIfAborted: { capability: "heap", throws: true, passThis: true, threads: "any" },
+    throwIfAborted: { ...js, passThis: true, threads: "any" },
   },
   static: {
     abort: { args: { reason: b.any }, returns: b.instance(() => AbortSignal), length: 0, capability: "heap" },
@@ -121,6 +122,10 @@ export const AbortSignal = b.class({
   calledFromCpp: {
     findStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     createStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
+    isAbortingInsideRead: { static: true, returns: b.bool },
+    isAheadOfAbortTask: { static: true, returns: b.bool },
+    hasSeenAborts: { static: true, returns: b.bool },
+    deliverSeenAborts: { static: true, ...js },
     isAborted: { returns: b.bool, capability: "heap", passThis: true, rustName: "is_aborted_for_consumer" },
     abortReason: { returns: b.any, capability: "heap", passThis: true, rustName: "reason_for_consumer" },
     /** It returns the `id`, which is not 0. */

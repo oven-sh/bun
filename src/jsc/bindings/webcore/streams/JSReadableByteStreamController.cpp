@@ -489,7 +489,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, 
         return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is already closed"_s);
     const JSReadableStream* const stream = thisObject->m_stream.get();
     if (!stream || stream->m_state != ReadableStreamState::Readable)
-        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is already closed"_s);
+        return throwControllerIsClosed(globalObject, scope, stream, "Invalid state: ReadableStream is already closed"_s);
     readableByteStreamControllerClose(globalObject, thisObject);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());
@@ -520,7 +520,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue
         return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is already closed"_s);
     const JSReadableStream* const stream = thisObject->m_stream.get();
     if (!stream || stream->m_state != ReadableStreamState::Readable)
-        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is already closed"_s);
+        return throwControllerIsClosed(globalObject, scope, stream, "Invalid state: ReadableStream is already closed"_s);
     readableByteStreamControllerEnqueue(globalObject, thisObject, chunk);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());

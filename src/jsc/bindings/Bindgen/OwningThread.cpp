@@ -7,6 +7,9 @@
 #include "GeneratedEventTarget.h"
 #include "GeneratedPerformance.h"
 #include "SharedNative.h"
+#include <JavaScriptCore/AOTCompiledFrame.h>
+#include <JavaScriptCore/AOTFunctionDescription.h>
+#include <JavaScriptCore/CodeBlock.h>
 #include <JavaScriptCore/DeferGCInlines.h>
 #include <JavaScriptCore/DeferredWorkTimer.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
@@ -15,7 +18,10 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/MicrotaskQueueInlines.h>
+#include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/ThreadScheduler.h>
+#include <JavaScriptCore/ThreadSynchronization.h>
 #include <JavaScriptCore/VMGroup.h>
 
 namespace Bun::Bindgen {
@@ -147,6 +153,70 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* re
     if (!standIns)
         standIns.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
     return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
+}
+
+extern "C" bool Bun__Bindgen__isCalledByBuiltinModule(JSC::JSGlobalObject* globalObject)
+{
+    JSC::VM& vm = globalObject->vm();
+    bool result = false;
+    JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) {
+        if (visitor->isCompiledFrame()) {
+            if (!JSC::AOT::FunctionDescription(visitor->compiledFrame().function).isInRuntimeModule())
+                return IterationStatus::Done;
+        } else if (!visitor->codeBlock())
+            return IterationStatus::Continue;
+        else if (!visitor->codeBlock()->unlinkedCodeBlock()->isBuiltinFunction())
+            return IterationStatus::Done;
+        // A function of the language, such as Reflect.get(), has none, and acts for its caller.
+        result = !visitor->sourceURL().isEmpty();
+        return result ? IterationStatus::Done : IterationStatus::Continue;
+    });
+    return result;
+}
+
+bool isAbortingInsideRead(JSC::JSGlobalObject* globalObject)
+{
+    return Generated::JSAbortSignal::isAbortingInsideRead(globalObject);
+}
+
+bool isAheadOfAbortTask(JSC::JSGlobalObject* globalObject)
+{
+    return Generated::JSAbortSignal::isAheadOfAbortTask(globalObject);
+}
+
+// Whether a listener can do here what it could in a task. The holder of a LibraryLock defers termination.
+extern "C" bool Bun__Bindgen__mayDeliverAbort(JSC::JSGlobalObject* globalObject)
+{
+    constexpr uintptr_t stackForListeners = 128 * KB;
+    JSC::VM& vm = globalObject->vm();
+    return !vm.disallowVMEntryCount
+        && !vm.traps().isDeferringTermination()
+        && !JSC::JSThreadLock::isAnyHeldByCurrentThread(vm)
+        && std::bit_cast<uintptr_t>(currentStackPointer()) > std::bit_cast<uintptr_t>(vm.softStackLimit()) + stackForListeners;
+}
+
+extern "C" void Bun__Bindgen__queueDeliveryOfSeenAborts(JSC::JSGlobalObject* globalObject)
+{
+    JSC::VM& vm = globalObject->vm();
+    auto* function = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [](JSC::JSGlobalObject* globalObject, JSC::CallFrame*) {
+        Generated::JSAbortSignal::deliverSeenAborts(globalObject);
+        return JSC::encodedJSUndefined();
+    });
+    vm.queueMicrotask(JSC::QueuedTask { nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, function, JSC::jsUndefined(), JSC::jsUndefined(), JSC::jsUndefined() });
+}
+
+void didEndAsyncHold(JSC::VM&)
+{
+    if (auto* globalObject = defaultGlobalObject(); Generated::JSAbortSignal::hasSeenAborts(globalObject))
+        Bun__Bindgen__queueDeliveryOfSeenAborts(globalObject);
+}
+
+JSC::JSValue getWithoutDeliveringAbort(JSC::JSGlobalObject* globalObject, JSC::PropertySlot& slot, JSC::PropertyName name)
+{
+    std::optional<JSC::DisallowVMEntry> noScript;
+    if (slot.isCustom() && slot.domAttribute() && slot.domAttribute()->classInfo == Generated::JSAbortSignal::info() && slot.thisValue().inherits<Generated::JSAbortSignal>())
+        noScript.emplace(globalObject->vm());
+    return slot.getValue(globalObject, name);
 }
 
 void takeOverRejection(JSC::JSObject* promise)

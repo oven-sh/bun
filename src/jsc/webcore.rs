@@ -14,7 +14,7 @@ pub use abort_signal::{
 };
 pub(crate) use abort_signal::{
     WeakAbortSignal,
-    across_threads::{AbortBacklogs, FollowedSignals},
+    across_threads::{AbortBacklogs, AbortDeliveries, FollowedSignals},
     create_common_reason,
 };
 #[path = "webcore/active_object.rs"]

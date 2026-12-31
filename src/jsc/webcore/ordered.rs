@@ -31,6 +31,12 @@ impl Cursor {
             index: 0,
         }
     }
+
+    pub(super) fn over(ids: core::ops::Range<u64>) -> Self {
+        // No entry is there, so the first one is searched for.
+        let index = usize::MAX;
+        Self { ids, index }
+    }
 }
 
 impl<T, const INLINE: usize> Ordered<T, INLINE> {

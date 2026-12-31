@@ -12,6 +12,9 @@ unsafe extern "C" {
     safe fn Bun__Bindgen__belongsToAnotherThread(value: JSValue) -> bool;
     fn Bun__Bindgen__takeOwnership(global: &JSGlobalObject, cell: JSValue);
     fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
+    safe fn Bun__Bindgen__isCalledByBuiltinModule(global: &JSGlobalObject) -> bool;
+    safe fn Bun__Bindgen__mayDeliverAbort(global: &JSGlobalObject) -> bool;
+    safe fn Bun__Bindgen__queueDeliveryOfSeenAborts(global: &JSGlobalObject);
     safe fn Bun__Bindgen__suspendLocks() -> u32;
     fn Bun__Bindgen__resumeLocks(token: u32);
 }
@@ -24,6 +27,20 @@ impl<'a> JsLocal<'a> {
             crate::generated_bindgen::event_target::js_AbortSignal::is_instance(self.to_js());
         // SAFETY: it has that class, and lives as long as `self`.
         is_signal.then(|| unsafe { super::JsHandle::from_raw(self.to_js()) })
+    }
+}
+
+impl JsHeap<'_> {
+    pub(crate) fn is_called_by_builtin_module(&self) -> bool {
+        Bun__Bindgen__isCalledByBuiltinModule(self.global_object())
+    }
+
+    pub(crate) fn may_deliver_abort(&self) -> bool {
+        Bun__Bindgen__mayDeliverAbort(self.global_object())
+    }
+
+    pub(crate) fn queue_delivery_of_seen_aborts(&self) {
+        Bun__Bindgen__queueDeliveryOfSeenAborts(self.global_object());
     }
 }
 

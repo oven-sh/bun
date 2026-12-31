@@ -132,10 +132,16 @@ const FEW_SLOTS: u32 = 4;
 pub(super) struct Progress {
     capture: Option<Cursor>,
     bubble: Option<Cursor>,
-    is_propagation_stopped: bool,
+    pub(super) is_propagation_stopped: bool,
 }
 
 impl Progress {
+    /// The next dispatch only calls this listener, and only if it is of that phase.
+    pub(super) fn go_to(&mut self, id: u64, captures: bool) {
+        self.capture = Some(Cursor::over(id..id + u64::from(captures)));
+        self.bubble = Some(Cursor::over(id..id + u64::from(!captures)));
+    }
+
     /// It does not get to those that are added from now on.
     pub(super) fn end_with_listeners_of(&mut self, target: Option<Target<'_>>) {
         let next_id = |it: Target<'_>| Some(it.payload_guard().listeners.get()?.next_id.get());
@@ -230,6 +236,26 @@ impl EventTarget {
         js::first_kept(this, heap)
             .filter(|_| is_stand_in)
             .map(JsLocal::to_js)
+    }
+
+    /// With the id and the callback of each.
+    pub(super) fn for_each_listener<'a>(
+        this: Target<'a>,
+        heap: &JsHeap<'a>,
+        name: EventName,
+        f: &mut dyn FnMut(u64, JsLocal<'a>),
+    ) {
+        let target = this.payload_guard();
+        let Some(listeners) = target.listeners.get() else {
+            return;
+        };
+        let atom = name.to_js_string(heap).atom();
+        let (mut group, mut cursor) = (0, Cursor::up_to(listeners.next_id.get()));
+        while let Some((id, slot, _)) = listeners.next(atom, &mut group, &mut cursor) {
+            if let Some(callback) = Self::kept(this, heap, slot) {
+                f(id, callback.as_value());
+            }
+        }
     }
 
     fn listeners(&self) -> &Listeners {

@@ -498,6 +498,8 @@ class ThreadHost final : public ThreadScheduler::Client {
         return !realm->vm().isThreadVM() && shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(realm), asyncContext);
     }
 
+    void didEndAsyncHold(VM& vm) final { Bindgen::didEndAsyncHold(vm); }
+
     void postTask(VM& vm, void (*function)(VM&)) final
     {
         Bun__VmHandle__postTask(WebCore::clientData(vm)->vmHandle.get(), new WebCore::EventLoopTask([&vm, function](WebCore::ScriptExecutionContext&) {

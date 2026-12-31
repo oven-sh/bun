@@ -981,6 +981,7 @@ export default b.declarations(
     getter: b.union(b.undefined, b.instance("DOMException")),
     resultIsDeclaredOnly: true,
     capability: "heap",
+    runsAnyCodeWithThreads: true,
     throws: true,
     uses: {
       this: [
@@ -995,6 +996,7 @@ export default b.declarations(
   b.method("AbortSignal.prototype.aborted", {
     getter: b.bool,
     capability: "heap",
+    runsAnyCodeWithThreads: true,
     throws: true,
     uses: { this: b.inspected },
     reads: ["ExternalState"],
@@ -1004,6 +1006,7 @@ export default b.declarations(
   b.method("AbortSignal.prototype.throwIfAborted", {
     returns: b.undefined,
     capability: "heap",
+    runsAnyCodeWithThreads: true,
     throws: true,
     uses: { this: b.inspected },
     reads: ["ExternalState"],

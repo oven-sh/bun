@@ -379,7 +379,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamDefaultControllerPrototypeFunction_clos
     if (!thisObject) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, globalObject, "ReadableStreamDefaultController"_s);
     if (!readableStreamDefaultControllerCanCloseOrEnqueue(thisObject))
-        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Controller is already closed"_s);
+        return throwControllerIsClosed(globalObject, scope, thisObject->m_stream.get(), "Invalid state: Controller is already closed"_s);
     readableStreamDefaultControllerClose(globalObject, thisObject);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());
@@ -395,7 +395,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamDefaultControllerPrototypeFunction_enqu
     if (!thisObject) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, globalObject, "ReadableStreamDefaultController"_s);
     if (!readableStreamDefaultControllerCanCloseOrEnqueue(thisObject))
-        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Controller is already closed"_s);
+        return throwControllerIsClosed(globalObject, scope, thisObject->m_stream.get(), "Invalid state: Controller is already closed"_s);
     readableStreamDefaultControllerEnqueue(globalObject, thisObject, callFrame->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());

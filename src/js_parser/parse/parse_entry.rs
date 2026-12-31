@@ -229,7 +229,6 @@ impl Options<'_, '_> {
                 no_macros: f.no_macros,
                 commonjs_named_exports: f.commonjs_named_exports,
                 minify_syntax: f.minify_syntax,
-                minify_restructure: f.minify_restructure,
                 is_library: f.is_library,
                 minify_identifiers: f.minify_identifiers,
                 minify_keep_names: f.minify_keep_names,
@@ -1160,9 +1159,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             p.last_expr_stmt =
                 stmts[i].loc.start..stmts.get(i + 1).map_or(i32::MAX, |next| next.loc.start);
         }
-        if (p.options.is_entry_point || !p.options.bundle)
-            && (p.should_mangle() || p.infers_pure_calls())
-        {
+        if (p.options.is_entry_point || !p.options.bundle) && p.infers_pure_calls() {
             p.keep_last_calls(stmts);
             p.last_calls.sort_numbers();
         }

@@ -97,8 +97,6 @@ pub struct Ast<'a> {
 
     /// Only populated when bundling
     pub target: Target,
-    /// The exported constants that other files inline.
-    pub const_values: ConstValuesMap,
     pub ts_enums: TsEnumsMap,
 
     /// Not to be confused with `commonjs_named_exports`
@@ -152,7 +150,6 @@ impl<'a> Ast<'a> {
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: None,
             target: Target::Browser,
-            const_values: Default::default(),
             ts_enums: Default::default(),
             has_commonjs_export_names: false,
             import_meta_ref: Ref::NONE,

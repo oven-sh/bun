@@ -4671,13 +4671,6 @@
           "multiple": false
         },
         {
-          "name": "minify-restructure",
-          "description": "Also rewrite branches, loops and calls. Changes what fn.toString() returns. Not part of --minify",
-          "hasValue": false,
-          "required": false,
-          "multiple": false
-        },
-        {
           "name": "css-chunking",
           "description": "Chunk CSS files together to reduce duplicated CSS loaded in a browser. Only has an effect when multiple entrypoints import CSS",
           "hasValue": false,

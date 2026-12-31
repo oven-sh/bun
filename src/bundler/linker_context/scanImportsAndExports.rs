@@ -736,7 +736,6 @@ pub(crate) fn scan_imports_and_exports(
         let mut runtime_export_symbol_ref: Ref = Ref::NONE;
         let mut runtime_export_cjs_symbol_ref: Ref = Ref::NONE;
         let mut ident_scratch: Vec<u8> = Vec::new();
-        let mut empty_part_of_file: HashMap<IndexInt, u32> = HashMap::default();
         let module_preload = this.module_preload();
         let export_runtime_function = this.export_runtime_function();
         let (arena, code_splitting) = (this.graph.arena(), this.graph.code_splitting);
@@ -933,26 +932,6 @@ pub(crate) fn scan_imports_and_exports(
                             parts_declaring_symbol,
                         );
                         for &part_index in named_import.local_parts_with_uses.slice() {
-                            // An inlined import does not keep its declaration. Unlike in esbuild it
-                            // keeps the files, so that minifying does not change which ones run.
-                            let mut dependency = dependency;
-                            let symbol_uses = &uses.parts[id][part_index as usize].symbol_uses;
-                            if this.options.minify_syntax && !symbol_uses.contains(&r#ref) {
-                                let parts = &mut uses.parts[import_source_index as usize];
-                                let empty_part = (empty_part_of_file.entry(import_source_index))
-                                    .or_insert_with(|| {
-                                        parts.push(Part {
-                                            can_be_removed_if_unused: true,
-                                            ..Default::default()
-                                        });
-                                        parts.len() as u32 - 1
-                                    });
-                                dependency = Some(Dependency::on_part(
-                                    import.data.source_index,
-                                    *empty_part,
-                                ));
-                            }
-
                             let part: &mut Part =
                                 &mut uses.parts[id].as_mut_slice()[part_index as usize];
                             part.dependencies

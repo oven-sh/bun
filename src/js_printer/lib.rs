@@ -11,7 +11,6 @@
 #![feature(adt_const_params)]
 
 pub mod error;
-mod late_fold;
 mod line_limit;
 use bun_sort::SortByNumber;
 pub use error::{Error, Result};
@@ -1478,7 +1477,6 @@ pub struct Options<'a> {
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
     pub minify_syntax: bool,
-    pub minify_restructure: bool,
     pub print_dce_annotations: bool,
     /// For `bun pm diff`: drop the quotes and parentheses that the source did not need.
     pub normalize: bool,
@@ -1499,8 +1497,6 @@ pub struct Options<'a> {
     pub input_module_type: bundle_opts::ModuleType,
     pub module_type: bundle_opts::Format,
 
-    /// Used for cross-module inlining of import items. `Some` turns `late_fold` on.
-    pub const_values: Option<&'a js_ast::ConstValuesMap>,
     pub keep_names: bool,
     /// See `searches_for_plugin_frame`.
     pub hides_plugin_frames: Option<&'a dyn Fn() -> bool>,
@@ -1571,7 +1567,6 @@ impl<'a> Default for Options<'a> {
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
-            minify_restructure: false,
             print_dce_annotations: true,
             normalize: false,
             inline_script: false,
@@ -1581,7 +1576,6 @@ impl<'a> Default for Options<'a> {
             require_or_import_meta_source: None,
             input_module_type: bundle_opts::ModuleType::Unknown,
             module_type: bundle_opts::Format::Esm,
-            const_values: None,
             keep_names: false,
             hides_plugin_frames: None,
             ts_enums: None,
@@ -1683,8 +1677,6 @@ pub enum ExprFlag {
     ExprResultIsUnused,
     IsFollowedByOf,
     IsPropertyAccessTarget,
-    /// `late_fold` has seen this operand already.
-    ParentWasUnaryOrBinaryOrIfTest,
     DidKeepName,
 }
 
@@ -1939,7 +1931,7 @@ pub(crate) mod __gated_printer {
                 return false;
             }
 
-            v.left_flags = ExprFlag::ParentWasUnaryOrBinaryOrIfTest.into();
+            v.left_flags = ExprFlag::none();
 
             if v.flags.contains(ExprFlag::ForbidIn) {
                 v.left_flags.insert(ExprFlag::ForbidIn);
@@ -1956,7 +1948,7 @@ pub(crate) mod __gated_printer {
         fn binary_visit_right_and_finish(&mut self, v: &BinaryExpressionVisitor<'a>) {
             let e = v.e;
             let entry = v.entry;
-            let mut flags = ExprFlagSet::from(ExprFlag::ParentWasUnaryOrBinaryOrIfTest);
+            let mut flags = ExprFlag::none();
 
             if e.op != Op::Code::BinComma {
                 self.print_space();
@@ -2289,9 +2281,6 @@ pub(crate) mod __gated_printer {
         pub(crate) fn print_block_body(&mut self, stmts: &[Stmt]) {
             js_ast::prefetch_after(stmts.as_ptr());
             for stmt in self.print_prologue_and_function_names(stmts) {
-                if self.can_omit_statement(stmt) {
-                    continue;
-                }
                 self.print_semicolon_if_needed();
                 self.print_stmt(*stmt);
             }
@@ -2817,32 +2806,6 @@ pub(crate) mod __gated_printer {
             } else {
                 self.print(spacer.normal);
             }
-        }
-
-        /// "/* @__PURE__ */ (() => a)()" => "a", now that tree shaking is over and the comment is not printed.
-        #[inline]
-        fn value_of_pure_iife(&self, call: &E::Call, level: Level) -> Option<Expr> {
-            let arrow = call.target.data.e_arrow()?;
-            let [
-                Stmt {
-                    data: StmtData::SReturn(only),
-                    ..
-                },
-            ] = arrow.body.stmts.slice()
-            else {
-                return None;
-            };
-            let can_be_inlined = self.options.minify_restructure
-                && self.options.minify_whitespace
-                && !self.options.print_dce_annotations
-                && call.can_be_unwrapped_if_unused == E::CallUnwrap::IfUnused
-                && call.args.is_empty()
-                && arrow.args.is_empty()
-                && !arrow.is_async
-                // Not a callee or the operand of "delete", which look at the kind of expression
-                && level.lt(Level::Conditional);
-            only.value
-                .filter(|value| can_be_inlined && !value.is_anonymous_named())
         }
 
         #[inline(never)]
@@ -3641,18 +3604,35 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        /// JavaScriptCore takes no hint from parentheses around a function.
-        #[inline]
-        fn keeps_function_parentheses(&self) -> bool {
-            self.options.minify_restructure && self.dialect != Dialect::BunJs
+        /// The plain key that a computed key turns into, if it is a member of an imported enum.
+        fn imported_enum_key(&self, key: Expr) -> Option<Expr> {
+            let dot = key.data.e_dot()?;
+            if !dot.is_import_property_use || dot.optional_chain.is_some() {
+                return None;
+            }
+            let data = match self.try_to_get_imported_enum_value(dot.target, &dot.name)? {
+                js_ast::InlinedEnumValueDecoded::Number(value) => {
+                    ExprData::ENumber(E::Number::new(value))
+                }
+                js_ast::InlinedEnumValueDecoded::String(name) => {
+                    let name = js_ast::StoreRef::from(NonNull::new(name.cast_mut())?);
+                    // These mean something else without the brackets.
+                    if name.eql_comptime(b"__proto__")
+                        || name.eql_comptime(b"constructor")
+                        || name.eql_comptime(b"#constructor")
+                        || name.eql_comptime(b"prototype")
+                    {
+                        return None;
+                    }
+                    ExprData::EString(name)
+                }
+            };
+            Some(Expr { loc: key.loc, data })
         }
 
         /// Whether `value` is printed as the identifier `name`.
         #[inline]
         fn prints_as_name(&self, value: &Expr, name: &[u8]) -> bool {
-            if self.folds_late() && self.imported_const_value(value).is_some() {
-                return false;
-            }
             match &value.data {
                 ExprData::EIdentifier(e) => {
                     !self.is_deferred_require(e.ref_) && name == self.name_for_symbol(e.ref_)
@@ -3742,16 +3722,13 @@ pub(crate) mod __gated_printer {
             Ok(())
         }
 
-        pub(crate) fn print_expr(&mut self, mut expr: Expr, level: Level, in_flags: ExprFlagSet) {
+        pub(crate) fn print_expr(&mut self, expr: Expr, level: Level, in_flags: ExprFlagSet) {
             if !self.stack_check.is_safe_to_recurse() {
                 self.stack_overflowed = true;
                 return;
             }
 
             let mut flags = in_flags;
-            if self.folds_late() && self.needs_late_fold(&expr, &mut flags) {
-                expr = self.late_fold_with_flags(expr, flags);
-            }
 
             match &expr.data {
                 ExprData::EMissing(_) => {}
@@ -4006,10 +3983,6 @@ pub(crate) mod __gated_printer {
                 ExprData::ECall(e) => {
                     js_ast::prefetch_after(&raw const **e);
                     js_ast::prefetch_after(e.args.as_ptr());
-                    if let Some(value) = self.value_of_pure_iife(e, level) {
-                        return self.print_expr(value, level, flags);
-                    }
-
                     let mut wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
                     let mut target_flags = ExprFlag::none();
                     if e.optional_chain.is_none() {
@@ -4031,19 +4004,18 @@ pub(crate) mod __gated_printer {
                     if has_pure_comment {
                         self.print_pure();
                     }
-                    let target = self.late_fold(e.target);
                     // We only want to generate an unbound eval() in CommonJS
                     let is_unbound_eval = e.kind != E::CallKind::DirectEval
-                        && self.is_unbound_eval_identifier(target)
+                        && self.is_unbound_eval_identifier(e.target)
                         && e.optional_chain.is_none();
 
-                    let is_indirect = is_unbound_eval || self.must_drop_this(e.kind, &target);
-                    self.print_callee(target, false, is_indirect, target_flags);
+                    let is_indirect = is_unbound_eval || self.must_drop_this(e.kind, &e.target);
+                    self.print_callee(e.target, false, is_indirect, target_flags);
 
                     if e.optional_chain == Some(js_ast::OptionalChain::Start) {
                         self.print(b"?.");
                     }
-                    self.add_source_mapping_of_call(&target);
+                    self.add_source_mapping_of_call(&e.target);
                     self.print(b"(");
                     let args = e.args.slice();
 
@@ -4356,11 +4328,7 @@ pub(crate) mod __gated_printer {
                     }
                     // "((a?.b) ? c : d)()": libraries find a match in the "return ((" of `fn.toString()`.
                     let inherited = ExprFlag::ForbidIn | ExprFlag::HasNonOptionalChainParent;
-                    self.print_expr(
-                        e.test,
-                        Level::Conditional,
-                        (flags & inherited) | ExprFlag::ParentWasUnaryOrBinaryOrIfTest,
-                    );
+                    self.print_expr(e.test, Level::Conditional, flags & inherited);
                     self.print_space();
                     self.print(b"?");
                     self.print_newline_past_line_limit();
@@ -4379,9 +4347,7 @@ pub(crate) mod __gated_printer {
                     if self.keeps_names() && self.keep_expr_symbol_name(expr, level, flags) {
                         return;
                     }
-                    let wrap = level.gte(Level::Assign)
-                        || (e.flags.contains(js_ast::flags::Arrow::IsParenthesized)
-                            && self.keeps_function_parentheses());
+                    let wrap = level.gte(Level::Assign);
 
                     if wrap {
                         self.print(b"(");
@@ -4432,10 +4398,7 @@ pub(crate) mod __gated_printer {
                         return;
                     }
                     let n = self.writer.written();
-                    let wrap = self.stmt_start == n
-                        || self.export_default_start == n
-                        || (e.func.flags.contains(G::FnFlags::IsParenthesized)
-                            && self.keeps_function_parentheses());
+                    let wrap = self.stmt_start == n || self.export_default_start == n;
 
                     if wrap {
                         self.print(b"(");
@@ -4862,7 +4825,7 @@ pub(crate) mod __gated_printer {
                         self.print_expr(e.value, Level::Prefix.sub(1), ExprFlag::none());
                         self.print(b")");
                     } else {
-                        self.print_expr(e.value, Level::Prefix.sub(1), ExprFlag::ParentWasUnaryOrBinaryOrIfTest.into());
+                        self.print_expr(e.value, Level::Prefix.sub(1), ExprFlag::none());
                     }
                     }
 
@@ -5088,14 +5051,13 @@ pub(crate) mod __gated_printer {
 
             if let Some(tag) = &e.tag {
                 self.add_source_mapping(loc);
-                let callee = self.late_fold(tag.expr);
                 self.print_callee(
-                    callee,
+                    tag.expr,
                     true,
-                    self.must_drop_this(tag.kind, &callee),
+                    self.must_drop_this(tag.kind, &tag.expr),
                     ExprFlag::has_non_optional_chain_parent() | (flags & ExprFlag::IsNewTarget),
                 );
-                self.add_source_mapping_of_call(&callee);
+                self.add_source_mapping_of_call(&tag.expr);
             } else {
                 self.add_source_mapping(loc);
             }
@@ -5111,13 +5073,9 @@ pub(crate) mod __gated_printer {
                 }
             }
 
-            let part_flags = match e.tag {
-                None => ExprFlag::ParentWasUnaryOrBinaryOrIfTest.into(),
-                Some(_) => ExprFlag::none(),
-            };
             for part in e.parts().iter() {
                 self.print(b"${");
-                self.print_expr(part.value, Level::Lowest, part_flags);
+                self.print_expr(part.value, Level::Lowest, ExprFlag::none());
                 self.print(b"}");
                 match &part.tail {
                     E::TemplateContents::Raw(raw) => self.print_raw_template_literal(raw),
@@ -5558,10 +5516,10 @@ pub(crate) mod __gated_printer {
                     return;
                 }
 
-                // Handle key syntax compression for cross-module constant inlining
+                // Handle key syntax compression for cross-module constant inlining of enums
                 if self.options.minify_syntax
                     && item.flags.contains(js_ast::flags::Property::IsComputed)
-                    && let Some(key) = item.key.and_then(|key| self.late_fold_key(key))
+                    && let Some(key) = item.key.and_then(|key| self.imported_enum_key(key))
                 {
                     item.key = Some(key);
                     item.flags.remove(js_ast::flags::Property::IsComputed);
@@ -6550,9 +6508,7 @@ pub(crate) mod __gated_printer {
                     self.print_space();
                     self.print(b"(");
 
-                    if let Some(init_) = &s.init
-                        && !self.can_omit_statement(init_)
-                    {
+                    if let Some(init_) = &s.init {
                         self.print_for_loop_init(*init_, ExprFlag::none());
                     }
 
@@ -6565,7 +6521,7 @@ pub(crate) mod __gated_printer {
                     self.print(b";");
                     self.print_space();
 
-                    if let Some(update) = s.update.and_then(|it| self.late_fold_unused(it)) {
+                    if let Some(update) = s.update {
                         self.print_expr(update, Level::Lowest, ExprFlag::none());
                     }
 
@@ -6624,9 +6580,6 @@ pub(crate) mod __gated_printer {
                             self.print_function_names(c_body);
                         }
                         for st in c_body {
-                            if self.can_omit_statement(st) {
-                                continue;
-                            }
                             self.print_semicolon_if_needed();
                             self.print_stmt(*st);
                         }
@@ -6876,15 +6829,9 @@ pub(crate) mod __gated_printer {
                     if !self.options.minify_whitespace && self.options.indent.count > 0 {
                         self.print_indent();
                     }
-                    if let Some(value) = self.late_fold_unused(s.value) {
-                        self.stmt_start = self.writer.written();
-                        self.print_expr(value, Level::Lowest, ExprFlag::expr_result_is_unused());
-                        self.print_semicolon_after_statement();
-                    } else {
-                        // "if (x) empty();" => "if (x) ;"
-                        self.print(b";");
-                        self.print_newline();
-                    }
+                    self.stmt_start = self.writer.written();
+                    self.print_expr(s.value, Level::Lowest, ExprFlag::expr_result_is_unused());
+                    self.print_semicolon_after_statement();
                 }
                 other => {
                     let name: &'static str = other.tag().into();
@@ -8568,9 +8515,6 @@ pub fn print_with_writer<'a, W: WriterTrait>(
 
         for part in parts {
             for stmt in slice_of(part.stmts) {
-                if printer.can_omit_statement(stmt) {
-                    continue;
-                }
                 printer.print_stmt(*stmt);
                 printer.print_semicolon_if_needed();
             }

@@ -135,26 +135,17 @@ bitflags::bitflags! {
         /// Declared with `@__NO_SIDE_EFFECTS__`: each call counts as `@__PURE__`.
         const CALL_CAN_BE_UNWRAPPED_IF_UNUSED = 1 << 8;
 
-        /// `function f() {}`, never reassigned. The printer inlines its calls.
-        const IS_EMPTY_FUNCTION = 1 << 9;
-
-        /// `function f(x) { return x }`, never reassigned. The printer inlines `f(a)`.
-        const IS_IDENTITY_FUNCTION = 1 << 10;
-
         /// The generated `file_default` that holds an anonymous `export default`.
-        const IS_DEFAULT_EXPORT_NAME = 1 << 11;
-
-        /// No call of this name is inlined. An import has its own flag.
-        const CALLS_ARE_KEPT = 1 << 12;
+        const IS_DEFAULT_EXPORT_NAME = 1 << 9;
 
         /// The `a` of `a = () => {}` or `a = class {}`. Only set for `--keep-names`.
-        const NAMES_ITS_VALUE = 1 << 13;
+        const NAMES_ITS_VALUE = 1 << 10;
 
         /// A top-level `process` in a file that uses the define value "process.env". It is minified out of the way.
-        const HIDES_DEFINED_PATH = 1 << 14;
+        const HIDES_DEFINED_PATH = 1 << 11;
 
         /// The `ns` of the type `ns.A` in decorator metadata, which does not count as a use of an `import * as ns`.
-        const STARTS_DOTTED_TYPE = 1 << 15;
+        const STARTS_DOTTED_TYPE = 1 << 12;
     }
 }
 
@@ -186,7 +177,6 @@ symbol_flag_accessors! {
     call_ignores_this, set_call_ignores_this => CALL_IGNORES_THIS;
     call_can_be_unwrapped_if_unused, set_call_can_be_unwrapped_if_unused => CALL_CAN_BE_UNWRAPPED_IF_UNUSED;
     is_default_export_name, set_is_default_export_name => IS_DEFAULT_EXPORT_NAME;
-    calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
     names_its_value, set_names_its_value => NAMES_ITS_VALUE;
     hides_defined_path, set_hides_defined_path => HIDES_DEFINED_PATH;
     starts_dotted_type, set_starts_dotted_type => STARTS_DOTTED_TYPE;
@@ -286,22 +276,6 @@ impl Symbol<'_> {
     #[inline]
     pub fn is_bound_import_item(&self) -> bool {
         self.import_item_status != ImportItemStatus::None && self.has_link()
-    }
-
-    #[inline]
-    pub fn is_empty_function(&self) -> bool {
-        self.flags.contains(SymbolFlags::IS_EMPTY_FUNCTION)
-    }
-
-    #[inline]
-    pub fn is_identity_function(&self) -> bool {
-        self.flags.contains(SymbolFlags::IS_IDENTITY_FUNCTION)
-    }
-
-    /// Whether a read prints as the value if this is bound to a constant. A JSX tag has to stay a name.
-    #[inline]
-    pub fn can_inline_imported_const(&self) -> bool {
-        self.kind == Kind::Import && !self.must_start_with_capital_letter_for_jsx()
     }
 }
 

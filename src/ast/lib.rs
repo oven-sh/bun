@@ -2796,8 +2796,6 @@ pub mod flags {
         IsGenerator,
         HasRestArg,
         HasIfScope,
-        /// V8 compiles a function expression in parentheses at once: https://v8.dev/blog/preparser
-        IsParenthesized,
 
         IsForwardDeclaration,
 
@@ -2820,7 +2818,6 @@ pub mod flags {
     /// Each means the same as in `Function`.
     #[derive(EnumSetType, Debug)]
     pub enum Arrow {
-        IsParenthesized,
         HasReactHooksSuppression,
         HasNoSideEffectsComment,
     }

@@ -3,7 +3,7 @@ use crate::defines::{DefineExpr, DefineFlags, DotDefine};
 use crate::lexer::range_of_identifier;
 use crate::p::P;
 use crate::parser::options::Format;
-use crate::parser::{ExprOut, Substituted, UsedAs};
+use crate::parser::{ExprOut, UsedAs};
 use bstr::BStr;
 use bun_ast::{E, Expr, ExprData as Data, Loc, OptionalChain, symbol};
 use core::borrow::Borrow;
@@ -285,16 +285,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
 /// ".c" in "a?.b.c" is not part of a chain once "a?.b" is substituted. The React Compiler gives up on one without a start.
 #[inline]
-pub(super) fn end_substituted_optional_chain(
-    chain: &mut Option<OptionalChain>,
-    target: &Expr,
-    out: &mut ExprOut,
-) {
-    let is_substituted = core::mem::take(&mut out.substituted) == Substituted::PropertyAccess;
-    if *chain == Some(OptionalChain::Continuation)
-        && !bun_ast::simplify::is_optional_chain(*target)
-        // What `fold_optional_chain` leaves
-        && (is_substituted || !matches!(target.data, Data::EUndefined(_) | Data::EBinary(_)))
+pub(super) fn end_substituted_optional_chain(chain: &mut Option<OptionalChain>, target: &Expr) {
+    if *chain == Some(OptionalChain::Continuation) && !bun_ast::simplify::is_optional_chain(*target)
     {
         *chain = None;
     }

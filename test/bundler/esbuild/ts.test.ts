@@ -2458,9 +2458,24 @@ describe("bundler", () => {
     },
     minifySyntax: true,
     minifyWhitespace: true,
-    minifyRestructure: false,
     onAfterBundle(api) {
       api.expectFile("/out.js").toBe(`console.log({a:0,1:0,[-1]:0,["__proto__"]:0,[1+1]:0},class{a(){}1=0});\n`);
+    },
+  });
+  itBundled("ts/EnumCrossModuleInliningSpecialClassKeys", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { E } from './enums'
+        console.log(class { [E.Constructor]() {} static [E.Prototype]() {} [E.Hash] = 0 })
+      `,
+      "/enums.ts": `export enum E { Constructor = 'constructor', Prototype = 'prototype', Hash = '#constructor' }`,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api
+        .expectFile("/out.js")
+        .toBe(`console.log(class{["constructor"](){}static["prototype"](){}["#constructor"]=0});\n`);
     },
   });
   itBundled("ts/EnumCrossModuleInliningReExport", {

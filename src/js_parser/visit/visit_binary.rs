@@ -411,15 +411,11 @@ impl BinaryExpressionVisitor {
             _ => {}
         }
 
-        let expr = Expr {
+        Expr {
             loc: v.loc,
             // Same arena slot — re-wrap the handle.
             data: ExprData::EBinary(e_handle),
-        };
-        if p.should_mangle() {
-            return js_ast::simplify::mangle_binary_expr(expr, e_);
         }
-        expr
     }
 
     pub(crate) fn check_and_prepare<'a, const TYPESCRIPT: bool>(

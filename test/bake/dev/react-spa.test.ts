@@ -326,6 +326,44 @@ devTest("react refresh cases", {
     await c.expectMessage("PASS");
   },
 });
+devTest("a default exported function with hooks is there for the rest of its file", {
+  framework: minimalFramework,
+  files: {
+    ...reactAndRefreshStub,
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.tsx"],
+    }),
+    "index.tsx": `
+      import { expectHook, expectHookComponent } from 'bun-devserver-react-mock';
+      import App, { early } from "./App";
+      import useThing, { same } from "./useThing";
+
+      expectHookComponent(App, "App.tsx", "default");
+      expectHook(useThing);
+      console.log(early === App && same === useThing ? "PASS" : "FAIL");
+    `,
+    "App.tsx": `
+      import { useState } from "react";
+      export const early = App;
+      export default function App() {
+        const [count] = useState(0);
+        return <div>{count}</div>;
+      }
+    `,
+    "useThing.tsx": `
+      import { useState } from "react";
+      export default function useThing() {
+        return useState(0);
+      }
+      export const same = useThing;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("PASS");
+  },
+});
 devTest("two functions with hooks should be independently tracked", {
   framework: minimalFramework,
   files: {

@@ -4,6 +4,15 @@ import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 describe("FormData", () => {
+  it("rejects a supplied form argument other than undefined", () => {
+    expect(FormData.length).toBe(0);
+    expect([...new FormData()]).toEqual([]);
+    expect([...Reflect.construct(FormData, [undefined])]).toEqual([]);
+    for (const value of [{}, null, "form", 0, [], new FormData()]) {
+      expect(() => Reflect.construct(FormData, [value])).toThrow(TypeError);
+    }
+  });
+
   it("should be able to append a string", () => {
     const formData = new FormData();
     formData.append("foo", "bar");

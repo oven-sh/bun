@@ -39,7 +39,7 @@ export const FormData = b.class({
   jsType: "WebCore::JSDOMWrapperType",
   outlivesFeature: true,
   memoryCost: true,
-  construct: {},
+  construct: { args: { form: b.any }, length: 0, ...heap },
   static: { from: { function: from, ...locked } },
   proto: {
     append: store,

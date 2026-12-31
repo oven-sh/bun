@@ -1315,14 +1315,6 @@ fn fetch_impl(
         }
 
         if let HTTPRequestBody::ReadableStream(ref readable_stream) = body {
-            // The upload does not follow the signal.
-            if jsc::js_threads::enabled()
-                && let Some(reason) = signal
-                    .as_ref()
-                    .and_then(|it| it.reason_if_behind(global_this))
-            {
-                return reject_before_send(global_this, &body, reason);
-            }
             // we cannot direct stream to s3 we need to use multi part upload
             // `defer body.ReadableStream.deinit()` → Drop on `body` scope exit.
 

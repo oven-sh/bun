@@ -146,8 +146,6 @@ pub(super) struct Follower {
     is_listed: Cell<bool>,
     is_counted: Cell<bool>,
     is_of_dependent: bool,
-    /// What `for_request` has given.
-    of_requests: RefCell<Weak<AbortSignal>>,
     maybe_idle: MaybeIdle,
     is_in_maybe_idle: Cell<bool>,
 }
@@ -624,17 +622,22 @@ pub(super) fn link_dependent<'a>(
     signal.keep_stores_of_sources(object, heap)
 }
 
-/// `publish` can collect, and the timeout that has kept them is gone.
 #[inline(never)]
-pub(super) fn keep_dependents<'a>(
+pub(super) fn will_abort_dependents<'a>(
     heap: &JsHeap<'a>,
     signal: &AbortSignal,
     objects: MarkedList<'_, Object<'a>>,
 ) {
     if let Some(links) = signal.links.get() {
-        (links.dependents.borrow().iter())
-            .filter_map(|(_, it)| it.upgrade()?.object(heap))
-            .for_each(|it| objects.push(it));
+        for dependent in (links.dependents.borrow().iter()).filter_map(|(_, it)| it.upgrade()) {
+            let links = dependent.links();
+            links.awaits_its_steps.set(links.is_of_request.get());
+            // `publish` can collect, and the timeout that has kept it is gone.
+            dependent
+                .object(heap)
+                .into_iter()
+                .for_each(|it| objects.push(it));
+        }
     }
 }
 
@@ -682,29 +685,21 @@ impl AbortSignal {
         Some(AbortSignalRef::clone(&signal.payload_guard()))
     }
 
-    /// `request.signal`. That of a stand-in is a dependent of its original, so that it reads late.
+    /// `request.signal`. That of a stand-in is a new dependent of its original, so that it reads late.
     #[inline(never)]
     #[optimize(size)]
     pub fn for_request(&self, global: &JSGlobalObject) -> JSValue {
         let heap = JsHeap::from_global(global);
         let original = original_or_self(heap, self.object_in(heap));
         let is_aborted = original.payload_guard().across_threads.is_aborted();
-        let Some(follower) = self.follower().filter(|_| !is_aborted) else {
+        if is_aborted || self.follower().is_none() {
             return original.to_js();
-        };
-        let last = follower.of_requests.borrow().upgrade();
-        if let Some(last) = last
-            && let Some(object) = last.this_value.try_get()
-            && last.across_threads.reads_late(object)
-        {
-            return object;
         }
         MarkedList::scope(|sources| {
             sources.push(original);
             let signal = AbortSignal::new(global);
             let object = signal.object_in(heap);
             signal.links().is_of_request.set(true);
-            follower.of_requests.replace(Weak::clone(&signal.this));
             link_dependent(heap, object, sources)
                 .map_or(original, |()| object)
                 .to_js()
@@ -731,8 +726,10 @@ impl AbortSignal {
     fn lagging(&self) -> Option<AbortSignalRef> {
         let has_stamp = |it: &Follower| it.roots.iter().any(|it| it.stamp() != 0);
         let lags = |it: &Self| {
-            !it.aborted()
-                && (it.across_threads.is_aborted() || it.follower().is_some_and(has_stamp))
+            if it.aborted() {
+                return it.links.get().is_some_and(|it| it.awaits_its_steps.get());
+            }
+            it.across_threads.is_aborted() || it.follower().is_some_and(has_stamp)
         };
         let mut found = lags(self).then(|| self.ref_());
         if found.is_none() && !self.aborted() {
@@ -749,20 +746,17 @@ impl AbortSignal {
     #[optimize(size)]
     fn for_each_outermost(&self, visit: &mut dyn FnMut(&Weak<Self>)) {
         match self.links.get() {
-            Some(links) if links.is_dependent.get() => (links.sources.borrow().iter())
-                .filter_map(|it| it.0.upgrade())
-                .for_each(|it| it.for_each_outermost(visit)),
+            Some(links) if links.is_dependent.get() => {
+                if links.is_of_request.get() {
+                    visit(&self.this);
+                }
+                (links.sources.borrow().iter())
+                    .filter_map(|it| it.0.upgrade())
+                    .for_each(|it| it.for_each_outermost(visit));
+            }
             Some(links) if let Some(all) = links.outermost.get() => all.iter().for_each(visit),
             _ => visit(&self.this),
         }
-    }
-
-    /// For what can't wait for the task.
-    #[inline(never)]
-    pub fn reason_if_behind(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        let heap = JsHeap::from_global(global);
-        let own = self.lagging()?.object_of_any_thread(heap)?;
-        published_reason(heap, original_or_self(heap, own)).map(JsLocal::to_js)
     }
 
     /// At once, unless this thread is behind.
@@ -841,7 +835,6 @@ impl AbortSignalRef {
                 maybe_idle: Rc::clone(maybe_idle.get_or_init(Rc::default)),
                 is_in_maybe_idle: Cell::new(false),
                 is_of_dependent: self.across_threads.is_dependent(),
-                of_requests: RefCell::default(),
             }));
             object
         });

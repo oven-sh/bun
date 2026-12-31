@@ -3,6 +3,7 @@ import assert, { deepStrictEqual as same } from "node:assert";
 import { spawn } from "node:child_process";
 import { addAbortListener, EventEmitter, on, once } from "node:events";
 import { closeSync } from "node:fs";
+import { open } from "node:fs/promises";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
@@ -248,6 +249,13 @@ const consumers = {
       it => it.name === "AbortError" && "reason",
     );
   },
+  "pipeTo() with a Request that follows a stage's signal"(signal, stop, close) {
+    const stage = async (source, inner) =>
+      ReadableStream.from(source).pipeTo(new WritableStream({ close }), {
+        signal: ofRequest(await onThread(ofAny, inner.signal)),
+      });
+    return pipeline(rows(begun, stop), stage, { signal }).catch(it => it.name === "AbortError" && "reason");
+  },
   "node-fetch": (signal, stop) =>
     uploadRows(stop, (url, source) => nodeFetch(url, { method: "POST", body: Readable.from(source), signal })),
   "undici.fetch()": (signal, stop) =>
@@ -333,6 +341,29 @@ async function send(request, peer, stop, end = () => request.end()) {
   await holdUpEventLoop();
   await expectCut(peer);
   return error;
+}
+
+/** On the client's side and on the server's, `end` is called after another thread's abort. */
+async function expectHTTP2Reset(end, code) {
+  const server = http2.createServer();
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  using _ = { [Symbol.dispose]: () => (session.destroy(), server.close()) };
+  for (const isOnServer of [false, true]) {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = session.request({ ":method": "POST" }, isOnServer ? {} : { signal });
+    const [response] = await once(server, "stream");
+    response.respond();
+    await once(request, "response");
+    const [own, peer] = isOnServer ? [addAbortSignal(signal, response), request] : [request, response];
+    const error = errorOf(own);
+    peer.on("error", ignore).resume();
+    abortElsewhere(controller);
+    end(own);
+    await until(() => peer.destroyed);
+    same([(await error)?.code, peer.rstCode], [code, http2.constants.NGHTTP2_CANCEL]);
+  }
 }
 
 const cases = {
@@ -443,11 +474,12 @@ const cases = {
       abortElsewhere(controller);
       response.statusCode = status;
       if (body) response.setHeader("Content-Length", 4);
-      const ended = new Promise(resolve => response.end(body, resolve));
+      let isSent = false;
+      response.end(body, () => (isSent = true));
       assert(response.headersSent && response.writableEnded);
       same(
-        [(await ended).cause, await outcome, response.writableFinished, await received],
-        ["reason", "ERR_STREAM_PREMATURE_CLOSE", false, "ECONNRESET"],
+        [await outcome, response.writableFinished, await received, isSent],
+        ["ERR_STREAM_PREMATURE_CLOSE", false, "ECONNRESET", false],
       );
     }
   },
@@ -459,6 +491,87 @@ const cases = {
     await once(socket, "connect");
     abortElsewhere(controller);
     same(await new Promise(resolve => socket.end().destroy().on("close", resolve)), true);
+  },
+
+  async "a request whose end is withheld fails a corked write, and does not call back for the end"() {
+    using peer = serve();
+    const [controller, calls] = [new AbortController(), []];
+    const request = http.request(peer.url, { method: "POST", signal: controller.signal });
+    await send(
+      request,
+      peer,
+      () => abortElsewhere(controller),
+      () => {
+        request.cork();
+        request.cork();
+        request.write("more", error => calls.push(error?.code));
+        request.end("last", () => calls.push("end"));
+      },
+    );
+    same(calls, ["ABORT_ERR"]);
+  },
+
+  "an HTTP/2 stream that ends and is destroyed after an abort fails": () =>
+    expectHTTP2Reset(it => it.end("last").destroy(), "ABORT_ERR"),
+
+  async "an HTTP/2 stream that is written to after its withheld end is reset"() {
+    for (const last of [undefined, "last"])
+      await expectHTTP2Reset(it => it.end(last).write("late"), "ERR_STREAM_WRITE_AFTER_END");
+  },
+
+  async "work is aborted though a listener ends it, if one of them has the signal of a Request"() {
+    const starts = {
+      pipeTo(signal, close) {
+        let source;
+        const stream = new ReadableStream({ start: it => void (source = it) });
+        return [stream.pipeTo(new WritableStream({ close }), { signal }), () => source.close()];
+      },
+      Writable: (signal, final, stream = sink({ signal, final })) => [finished(stream), () => stream.end()],
+      pipeline: (signal, final, stream = sink({ final })) => [
+        pipeline(new Readable({ read: ignore }), stream, { signal }),
+        () => stream.end(),
+      ],
+    };
+    for (const name in starts) {
+      for (const [forWork, forListener] of [
+        [ofRequest, it => it],
+        [it => it, ofRequest],
+      ]) {
+        await onThread(async controller => {
+          let commits = 0;
+          const [result, end] = starts[name](forWork(controller.signal), done => void (commits++, done?.()));
+          forListener(controller.signal).onabort = () => Promise.try(end).catch(ignore);
+          await new Promise(setImmediate);
+          abortElsewhere(controller);
+          const error = await result.catch(it => it);
+          same([name, error?.cause ?? error, commits], [name, "reason", 0]);
+        }, new AbortController());
+      }
+    }
+  },
+
+  async "the operators of a Readable stop at once, and fail after the listeners"() {
+    for (const name of ["forEach", "some", "find", "map", "filter"]) {
+      const controller = new AbortController();
+      let [calls, isHeard] = [0, false];
+      controller.signal.onabort = () => (isHeard = true);
+      const visit = () => void (++calls === 3 && abortElsewhere(controller));
+      const result = Readable.from(Array(100).fill(0))[name](visit, { signal: controller.signal });
+      await assert.rejects(result.toArray?.() ?? result, { name: "AbortError" }, name);
+      same([calls, isHeard], [3, true]);
+    }
+  },
+
+  async "writeFile() with any() fails if its source has stopped early"() {
+    const controller = new AbortController();
+    const signal = ofAny(controller.signal);
+    await using file = await open("written", "w");
+    function* source() {
+      yield "half";
+      abortElsewhere(controller);
+    }
+    await assert.rejects(file.writeFile(source(), { signal }), { cause: "reason" });
+    assert(signal.aborted);
   },
 
   async "a sealed stream can be given a signal"() {

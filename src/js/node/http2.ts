@@ -2136,14 +2136,18 @@ function deferWriteCallbackForSocket(nativeSocket) {
 // includes the in-flight chunk, string chunks in code units), no trailers pending (END_STREAM
 // rides trailer HEADERS). Node packs END_STREAM onto the final DATA frame, not a trailing empty one.
 function isFinalWrite(stream: Http2Stream, pendingLength: number) {
-  if (USES_THREADS && (stream as any).$abortSignals && require("internal/threads").findDueAbort(stream)) return false;
   // `ending` is set only after end()'s own synchronous write has already dispatched, so
   // end(chunk) — the common case — needs kEndingWithChunk to see the last chunk as final.
   return (
     (stream._writableState.ending || stream[kEndingWithChunk] === true) &&
     stream.writableLength === pendingLength &&
     !stream[bunHTTP2WaitForTrailers] &&
-    (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0
+    (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0 &&
+    !(
+      USES_THREADS &&
+      (stream as any).$abortSignals &&
+      require("internal/threads").withholdsFinal(stream, stream._writableState)
+    )
   );
 }
 

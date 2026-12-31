@@ -247,12 +247,17 @@ void JSStreamPipeToOperation::checkErrorsMustBePropagatedBackward(JSGlobalObject
         shutdown(globalObject, storedError, true);
 }
 
+static NEVER_INLINE bool isAbortDueForPipe(JSGlobalObject* globalObject, JSObject* signal)
+{
+    return signal && downcast<Bun::Bindgen::Generated::JSAbortSignal>(signal)->isAbortDue(globalObject, false);
+}
+
 void JSStreamPipeToOperation::checkClosingMustBePropagatedForward(JSGlobalObject* globalObject)
 {
     if (source()->m_state != ReadableStreamState::Closed)
         return;
     // The source may have stopped early because of another thread's abort, whose task ends the pipe.
-    if (threadsEnabled() && signal() && downcast<Bun::Bindgen::Generated::JSAbortSignal>(signal())->isAbortDue(globalObject, false)) [[unlikely]]
+    if (threadsEnabled() && isAbortDueForPipe(globalObject, signal())) [[unlikely]]
         return;
     if (!m_preventClose)
         shutdownWithAction(globalObject, ShutdownAction::CloseDestinationWithErrorPropagation, jsUndefined(), false);

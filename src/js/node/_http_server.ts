@@ -3916,11 +3916,7 @@ function toOutgoingChunk(res, chunk) {
 
 ServerResponse.prototype.end = function (chunk, encoding, callback) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
-  if (
-    USES_THREADS &&
-    this?.$abortSignals &&
-    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
-  )
+  if (USES_THREADS && this?.$abortSignals && require("internal/threads").withholdsEndOfMessage(this, chunk))
     return this;
   const handle = this[kHandle];
   // A late end() gets the same answer whatever carries the response.

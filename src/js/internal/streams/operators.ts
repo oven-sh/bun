@@ -43,7 +43,9 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
   highWaterMark += concurrency;
 
   return async function* map(this: $Node.Readable) {
-    const signal = AbortSignal.any([options?.signal].filter(Boolean) as AbortSignal[]);
+    const givenSignal = options?.signal;
+    // It only hears of another thread's abort from the event loop.
+    const signal = AbortSignal.any([givenSignal].filter(Boolean) as AbortSignal[]);
     const stream = this;
     const queue: (Promise<any> | typeof kEof)[] = [];
     const signalOpt = { signal };
@@ -81,7 +83,9 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
             return;
           }
 
-          if (signal.aborted) {
+          if (signal.aborted || (USES_THREADS && givenSignal?.aborted)) {
+            if (USES_THREADS && require("internal/threads").isAbortDue(signal))
+              await require("internal/threads").waitForDueAbort(signal);
             throw $makeAbortError();
           }
 
@@ -158,7 +162,9 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
             return;
           }
 
-          if (signal.aborted) {
+          if (signal.aborted || (USES_THREADS && givenSignal?.aborted)) {
+            if (USES_THREADS && require("internal/threads").isAbortDue(signal))
+              await require("internal/threads").waitForDueAbort(signal);
             throw $makeAbortError();
           }
 

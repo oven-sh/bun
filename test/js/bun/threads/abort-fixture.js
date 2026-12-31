@@ -387,18 +387,61 @@ const cases = {
     await until(() => state.heard);
   },
 
-  async "a thread's Requests with another thread's signal have one signal"() {
-    await onThread(it => assert(requestWith(it).signal === requestWith(it).signal), new AbortController().signal);
+  async "the signal of a Request waits for its listeners though another Request is shared"() {
+    await onThread(controller => {
+      const [mine, other] = [requestWith(controller.signal), requestWith(controller.signal)];
+      new Thread(() => void other.clone()).join();
+      abortElsewhere(controller);
+      assert(!mine.signal.aborted);
+    }, new AbortController());
   },
 
-  async "an upload to S3 does not start after an abort"() {
+  async "a Response does not keep the signal of its Request alive through a listener"() {
     using _ = serve();
-    const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal]);
-    abortElsewhere(controller);
+    for (let i = 0; i < 200; i++) {
+      await onThread(async signal => {
+        const request = new Request(server.url, { signal });
+        const response = await fetch(request);
+        request.signal.onabort = () => [signal, response];
+        await response.text();
+      }, new AbortController().signal);
+    }
+    await until(() => countSignals() < 150);
+  },
+
+  async "an abandoned download is closed though the signal of its Request has a listener"() {
+    let closed = 0;
+    using _ = serve(
+      () =>
+        new Response(
+          new ReadableStream({ start: it => it.enqueue(Buffer.alloc(1 << 20)), cancel: () => void closed++ }),
+        ),
+    );
+    await onThread(async () => {
+      async function abandon(signal) {
+        const request = new Request(server.url, { signal });
+        const response = await fetch(request);
+        request.signal.onabort = () => [signal, response];
+      }
+      for (let i = 0; i < 10; i++) await abandon(await onThread(() => new AbortController().signal));
+      await until(() => (Bun.gc(true), closed >= 5));
+    });
+  },
+
+  async "a loop that retries an upload to S3 ends, and that of a Request does not start"() {
+    using _ = serve();
     const s3 = { endpoint: server.url, accessKeyId: "a", secretAccessKey: "b" };
-    const result = fetch("s3://bucket/key", { method: "PUT", body: ReadableStream.from(["a"]), signal, s3 });
-    same([await result.catch(it => it), server.requests], ["reason", 0]);
+    const put = (to, options) =>
+      fetch(to, { method: "PUT", body: ReadableStream.from(["a"]), s3, ...options }).catch(it => it);
+    await onThread(async controller => {
+      const [signal, request] = [
+        AbortSignal.any([controller.signal]),
+        new Request("s3://bucket/key", { signal: controller.signal }),
+      ];
+      abortElsewhere(controller);
+      same([await put(request), server.requests], ["reason", 0]);
+      for (let tries = 0; !signal.aborted; await put("s3://bucket/key", { signal })) assert(tries++ < 100);
+    }, new AbortController());
   },
 
   async "a check is remembered however many follow it"() {
@@ -638,15 +681,17 @@ const cases = {
     await onThread(signal => {
       signal.addEventListener("abort", ignore);
       const response = new Response(new ReadableStream({ start: it => (it.enqueue(Buffer.from("a")), it.close()) }));
-      afterEventLoop(() => {
+      afterEventLoop(async () => {
         signal.onabort = () => (Atomics.store(state, "heard", 1), Atomics.notify(state, "heard"));
         signal.removeEventListener("abort", ignore);
-        new Thread(() => void response.text().then(text => (state.text = text))).join();
+        state.text = await onThread(() => response.text());
         abortElsewhere(controller);
-        assert.notEqual(Atomics.wait(state, "heard", 0, Number(process.env.PATIENCE_MS)), "timed-out");
+        assert.notEqual(await Atomics.waitAsync(state, "heard", 0, Number(process.env.PATIENCE_MS)).value, "timed-out");
+        state.isDone = true;
       });
     }, controller.signal);
-    same(state, { heard: 1, text: "a" });
+    await until(() => state.isDone);
+    same(state, { heard: 1, text: "a", isDone: true });
   },
 };
 

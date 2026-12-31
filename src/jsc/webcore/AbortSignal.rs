@@ -65,6 +65,8 @@ struct Links {
     is_of_request: Cell<bool>,
     /// Then its listeners live as long as that signal does, through an [`Algorithm`] that does nothing. 0 for none.
     algorithm_for_listeners: Cell<u64>,
+    /// Then it is still behind while that signal's listeners run. On one thread, the two are one signal.
+    awaits_its_steps: Cell<bool>,
     follower: OnceCell<Box<across_threads::Follower>>,
     /// With threads, the signals that built-in modules pass on as this one, through listeners.
     outermost: OnceCell<Vec<Weak<AbortSignal>>>,
@@ -329,7 +331,7 @@ impl AbortSignal {
         if (is_pending && has_observer)
             || (has_listener
                 && links.live_sources.get() > 0
-                && (links.algorithm_for_listeners.get() == 0 || !self.followers.is_empty()))
+                && links.algorithm_for_listeners.get() == 0)
             || (has_algorithm && links.has_armed_source())
         {
             return true;
@@ -630,7 +632,7 @@ impl AbortSignal {
         MarkedList::scope(|objects| {
             let this = Aborting::start(self.ref_(), &cx.heap, reason, objects);
             if js_threads::enabled() {
-                across_threads::keep_dependents(&cx.heap, &this, objects);
+                across_threads::will_abort_dependents(&cx.heap, &this, objects);
             }
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
@@ -736,7 +738,10 @@ impl Aborting {
             cx.heap.has_pending_termination() && VirtualMachine::get().script_allowed()
         });
         let taken = take_termination(cx);
-        let listeners = self.links.get().map(|it| it.listeners_to_remove.take());
+        let listeners = self.links.get().map(|it| {
+            it.awaits_its_steps.set(false);
+            it.listeners_to_remove.take()
+        });
         for it in listeners.into_iter().flat_map(Ordered::into_values) {
             if let Some(target) = it.target.get(&cx.heap) {
                 (target.payload_guard()).remove(target, &cx.heap, it.listener);

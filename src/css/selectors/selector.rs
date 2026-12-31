@@ -311,6 +311,8 @@ pub(crate) fn has_misplaced_pseudo_class(selector: &parser::Selector) -> bool {
                     | PseudoElement::FirstLetter
                     | PseudoElement::Marker
                     | PseudoElement::Selection(_)
+                    | PseudoElement::Placeholder(_)
+                    | PseudoElement::CueFunction { .. }
                     | PseudoElement::Backdrop(_),
             ),
             next,

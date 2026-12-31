@@ -24,11 +24,16 @@ Bun does not use libuv, but it exports the libuv 1.51 functions so that add-ons 
 
 | Area     | Functions                                                                                                                                                             |
 | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Loop     | `uv_default_loop`, `uv_loop_get_data`, `uv_loop_set_data`, `uv_now`, `uv_update_time`                                                                                 |
+| Loop     | `uv_default_loop`, `uv_loop_get_data`, `uv_loop_set_data`, `uv_loop_size`, `uv_now`, `uv_update_time`                                                                 |
 | Handles  | `uv_async_*`, `uv_check_*`, `uv_idle_*`, `uv_prepare_*`, `uv_timer_*`, `uv_handle_*`, `uv_close`, `uv_ref`, `uv_unref`, `uv_has_ref`, `uv_is_active`, `uv_is_closing` |
 | Requests | `uv_queue_work`, `uv_cancel`, `uv_req_*`                                                                                                                              |
-| Threads  | `uv_mutex_*`, `uv_once`                                                                                                                                               |
+| Threads  | `uv_mutex_*`, `uv_rwlock_*`, `uv_cond_*`, `uv_key_*`, `uv_once`                                                                                                       |
 | Errors   | `uv_err_name`, `uv_err_name_r`, `uv_strerror`, `uv_strerror_r`, `uv_translate_sys_error`                                                                              |
-| System   | `uv_cwd`, `uv_hrtime`, `uv_os_getpid`, `uv_os_getppid`, `uv_get_osfhandle`, `uv_open_osfhandle`, `uv_tty_reset_mode`, `uv_version`, `uv_version_string`               |
+| Time     | `uv_hrtime`, `uv_clock_gettime`, `uv_gettimeofday`, `uv_sleep`                                                                                                        |
+| Process  | `uv_cwd`, `uv_os_getpid`, `uv_os_getppid`, `uv_os_getpriority`, `uv_os_setpriority`, `uv_getrusage`, `uv_getrusage_thread`                                            |
+| System   | `uv_os_gethostname`, `uv_os_uname`, `uv_get_free_memory`                                                                                                              |
+| Network  | `uv_inet_ntop`, `uv_inet_pton`, `uv_ip4_*`, `uv_ip6_*`, `uv_ip_name`, `uv_if_*`                                                                                       |
+| Files    | `uv_get_osfhandle`, `uv_open_osfhandle`, `uv_guess_handle`, `uv_tty_reset_mode`                                                                                       |
+| Other    | `uv_buf_init`, `uv_setup_args`, `uv_library_shutdown`, `uv_version`, `uv_version_string`                                                                              |
 
 If an add-on calls any other libuv function, Bun crashes with a message that names the function. [Issue #18546](https://github.com/oven-sh/bun/issues/18546) tracks the missing functions.

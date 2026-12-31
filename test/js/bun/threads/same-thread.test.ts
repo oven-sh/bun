@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -271,23 +271,148 @@ test.concurrent.each([10_000, 20_000, 40_000])(
   },
 );
 
-// The collection that cancels such code still keeps what it inlines, and with that the target of the registry.
-test.concurrent("a FinalizationRegistry that an inlined function holds up is no deadlock", async () => {
+// Until the blocked Thread has installed such code, it keeps more than its weak references, and with that the target of the registry.
+test.concurrent.each([
+  [
+    "an inlined function",
+    `const strings = new Function("return (s => s)\`a\`");
+     const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
+     registry.register(strings());
+     for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(400);`,
+  ],
+  [
+    "an inlined closure",
+    `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
+     globalThis.add = new Function("functions", "n", "let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum;");
+     registry.register(functions[0]());
+     for (let i = 0; i < 3; i++) add(functions, 200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(functions, 400);`,
+  ],
+  [
+    "a closure that optimized code of a closure inlines",
+    `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
+     const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum; };
+     registry.register(functions[0]());
+     for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(400);`,
+  ],
+  [
+    "a function with new Baseline code",
+    `const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
+     registry.register(strings());`,
+  ],
+  [
+    "a function that takes long to compile",
+    `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
+     registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());`,
+  ],
+  [
+    "a function that takes long to compile for the Thread that waits",
+    `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
+     globalThis.compile = new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`");`,
+  ],
+])("a FinalizationRegistry that %s holds up is no deadlock", async (_, work) => {
   const source = `
     const { promise, resolve } = Promise.withResolvers();
     globalThis.registry = new FinalizationRegistry(resolve);
+    globalThis.tag = strings => strings;
     const letCompilerWork = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
     function work() {
-      const strings = new Function("return (s => s)\`a\`");
-      const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
-      registry.register(strings());
-      for (let i = 0; i < 3; i++) add(200), letCompilerWork();
-      for (let i = 0; i < 5; i++) add(400);
+      ${work}
     }
-    const waits = () => new Thread(async () => (await promise, "ok")).join();
+    const waits = () => new Thread(async () => {
+      if (globalThis.compile) registry.register(compile()), (globalThis.compile = null);
+      await promise;
+      return "ok";
+    }).join();
     const thread = new Thread(() => (work(), waits()));
     console.log(await thread.asyncJoin());`;
   expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+});
+
+// The compiler needs longer than one look for a deadlock waits for it.
+test("a compilation that takes very long is no deadlock", async () => {
+  const size = isDebug || isASAN ? 10_000 : 240_000;
+  const source = `
+    const { promise, resolve } = Promise.withResolvers();
+    globalThis.registry = new FinalizationRegistry(resolve);
+    const thread = new Thread(() => {
+      const unused = Buffer.alloc(${size} * 17, "x.a = x.b + x(x);").toString();
+      registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());
+      return new Thread(async () => (await promise, "ok")).join();
+    });
+    console.log(await thread.asyncJoin());`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+}, 30_000);
+
+// Each collection waits for the Thread that has deferred them, so a look takes longer than the time between two.
+// $vm is in a JavaScriptCore with assertions, which a debug build and an ASAN build link.
+test.concurrent.skipIf(!isDebug && !isASAN)(
+  "a deadlock is found although each look for it takes long",
+  async () => {
+    const source = `
+    new Thread(() => $vm.withCollectionsDeferred(() => Atomics.wait({ v: 0 }, "v", 0)));
+    await new Thread(() => new Thread(() => new Promise(() => {})).join()).asyncJoin();`;
+    expect(
+      await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useDollarVM: "1" }),
+    ).toEqual({ stdout: "", stderr: expect.stringContaining("error: Deadlock"), exitCode: 1 });
+  },
+  30_000,
+);
+
+// Until it is installed, the compilation keeps alive what the code refers to. Bun's own idle collections would install it later.
+test.concurrent("finished code for the main thread is installed while that waits in its event loop", async () => {
+  const source = `
+    const state = { isCompiled: 0, target: null };
+    function compile(name) {
+      // Functions with the same source would share their code.
+      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\` //" + name);
+      state.target = strings();
+    }
+    // It is there before, because starting a Thread wakes the main thread.
+    const watcher = new Thread(() => {
+      Atomics.wait(state, "isCompiled", 0);
+      const reference = new Thread(() => {
+        const reference = new WeakRef(state.target);
+        state.target = null;
+        return reference;
+      }).join();
+      // Nothing shows when the compiler has finished. There is only one look, because a collection leaves work that wakes the main thread too.
+      Bun.sleepSync(600);
+      Bun.gc(true);
+      return new Thread(() => (reference.deref() ? "still held" : "ok")).join();
+    });
+    setTimeout(compile, 1, "first");
+    // By then the first has been installed.
+    setTimeout(() => {
+      compile("second");
+      Atomics.store(state, "isCompiled", 1);
+      Atomics.notify(state, "isCompiled");
+    }, 150);
+    console.log(await watcher.asyncJoin());`;
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0", BUN_GC_TIMER_DISABLE: "1" };
+  expect(await runProgram({ "main.mjs": source }, env)).toEqual(ok);
+});
+
+test("beforeExit is not emitted again for each function that is compiled for a Thread that only waits for others", async () => {
+  const source = `
+    let count = 0;
+    process.on("beforeExit", () => count++).on("exit", () => console.log(count === 1 ? "ok" : count));
+    new Thread(async () => {
+      const unused = Buffer.alloc(30 * 17, "x.a = x.b + x(x);");
+      const functions = Array.from({ length: 20 }, (_, i) => new Function("n", "x", "for (let i = 0; i < n; i++); if (x) {" + unused + "} //" + i));
+      for (const func of functions) func(1);
+      const server = Bun.serve({ port: 0, fetch: () => new Response() });
+      await Bun.sleep(150);
+      for (const func of functions) func(600);
+      server.unref();
+      await new Promise(() => {});
+    });`;
+  const runs = Array.from({ length: isDebug || isASAN ? 4 : 12 }, () =>
+    runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" }),
+  );
+  for (const run of runs) expect(await run).toEqual(ok);
 });
 
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(

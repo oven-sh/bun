@@ -13,7 +13,7 @@ use core::ptr::NonNull;
 
 use crate::dns_jsc::Order as DnsOrder;
 use bun_core::EncodedSlice;
-use bun_core::{Global, Output};
+use bun_core::{Global, Output, pretty};
 use bun_jsc as jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 
@@ -29,6 +29,35 @@ use crate::cli::Arguments;
 pub(crate) struct ReplCommand;
 
 impl ReplCommand {
+    #[cold]
+    pub(crate) fn print_help() {
+        pretty!(
+            "\
+<b>Usage<r>: <b><green>bun repl<r> <cyan>[flags]<r>
+
+Open an interactive JavaScript and TypeScript session.
+
+<b>Flags:<r>"
+        );
+        bun_clap::simple_help(Arguments::REPL_HELP_PARAMS);
+        pretty!(
+            "\n\n\
+<b>Examples:<r>
+  <d>Start an interactive session<r>
+  <b><green>bun repl<r>
+
+  <d>Evaluate TypeScript and exit<r>
+  <b><green>bun repl<r> <cyan>-e<r> <blue>\"const x: number = 42; console.log(x)\"<r>
+
+  <d>Print the result of an expression and exit<r>
+  <b><green>bun repl<r> <cyan>-p<r> <blue>\"6 * 7\"<r>
+
+Full documentation is available at <magenta>https://bun.com/docs/runtime/repl<r>
+"
+        );
+        Output::flush();
+    }
+
     #[cold]
     pub(crate) fn exec(ctx: Command::Context<'_>) -> Result<(), crate::Error> {
         // Initialize the REPL

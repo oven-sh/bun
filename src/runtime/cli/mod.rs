@@ -1408,8 +1408,7 @@ pub(crate) mod command {
     #[cold]
     #[inline(never)]
     fn exec_repl(uninit: UninitContext<'_>) -> CmdResult {
-        // Inits with RunCommand (repl reuses run params).
-        let ctx = init(Tag::RunCommand, uninit)?;
+        let ctx = init(Tag::ReplCommand, uninit)?;
         super::repl_command::ReplCommand::exec(ctx)
     }
 
@@ -2176,13 +2175,11 @@ Full documentation is available at <magenta>https://bun.com/docs/installation#up
                 Output::flush();
             }
             Tag::ReplCommand => {
-                pretty!(
-                    "\
-<b>Usage<r>: <b><green>bun repl<r> <cyan>[flags]<r>
-  Open a Bun REPL
-"
+                bun_removable_features::call_removable!(
+                    Repl,
+                    Abort,
+                    super::repl_command::ReplCommand::print_help,
                 );
-                Output::flush();
             }
             Tag::ExecCommand => {
                 pretty!(

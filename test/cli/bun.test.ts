@@ -435,6 +435,24 @@ describe("bun", () => {
       });
     });
   });
+
+  test.concurrent.each(["--help", "-h"])("bun repl %s shows REPL flags and examples", async flag => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "repl", flag],
+      env: { ...bunEnv, NO_COLOR: "1" },
+      stdin: "ignore",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const help = stdout + stderr;
+    expect(help).toStartWith("Usage: bun repl [flags]");
+    expect(help).toContain("-e, --eval=<val>");
+    expect(help).toContain("-p, --print=<val>");
+    expect(help).not.toContain("--elide-lines");
+    expect(help).toContain('bun repl -p "6 * 7"');
+    expect(exitCode).toBe(0);
+  });
+
   describe("--help preserves <placeholder> text", () => {
     const env = { ...bunEnv, NO_COLOR: "1" };
     const usage: [string, string][] = [
@@ -1005,7 +1023,7 @@ describe("bun", () => {
       [["--cwd", "x", "-p", "app", "x"], "bunx"],
       [["--title", "upgrade", "upgrade"], "bun upgrade"],
       [["--cwd", "test", "--no-script", "check", "test"], "bun check"],
-      [["--cwd", "repl", "repl"], "bun run"],
+      [["--cwd", "repl", "repl"], "bun repl"],
     ])("bun %j --help is the help of %s", async (args, command) => {
       const { stdout, stderr, exitCode } = await run([...args, "--help"]);
       expect((stdout + stderr).split("\n").find(line => line.startsWith("Usage: "))).toStartWith(`Usage: ${command} `);

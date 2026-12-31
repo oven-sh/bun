@@ -123,7 +123,7 @@ export const debuglog = /* @__PURE__ */ ((debugs = {}, debugEnvRegex = {}, debug
  */
 /* legacy: obj, showHidden, depth, colors*/
 export const inspect = /* @__PURE__ */ (i =>
-  // http://en.wikipedia.org/wiki/ANSI_escape_code#graphics
+  // https://en.wikipedia.org/wiki/ANSI_escape_code#graphics
   (
     (i.colors = {
       "bold": [1, 22],

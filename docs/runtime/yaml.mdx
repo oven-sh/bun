@@ -6,6 +6,7 @@ description: Use Bun's built-in support for YAML files through both runtime APIs
 In Bun, YAML is a first-class citizen alongside JSON and TOML. You can:
 
 - Parse YAML strings with `Bun.YAML.parse`
+- Serialize JavaScript values with `Bun.YAML.stringify`
 - `import` & `require` YAML files as modules at runtime (including hot reloading & watch mode support)
 - `import` & `require` YAML files in frontend apps with Bun's bundler
 
@@ -119,6 +120,34 @@ try {
 } catch (error: any) {
   console.error("Failed to parse YAML:", error.message);
 }
+```
+
+### `Bun.YAML.stringify()`
+
+Convert a JavaScript value to a YAML string. By default, Bun writes collections in compact flow style.
+For block style, pass a positive number of spaces as the third argument (`space`).
+Use `null` for the second argument because Bun does not support a `replacer` function.
+
+```ts
+const config = { name: "demo", ports: [80, 443] };
+
+console.log(Bun.YAML.stringify(config));
+// {name: demo,ports: [80,443]}
+
+console.log(Bun.YAML.stringify(config, null, 2));
+// name: demo
+// ports:
+//   - 80
+//   - 443
+```
+
+Bun uses YAML anchors and aliases to preserve shared references and cycles.
+
+```ts
+const server = { port: 80 };
+const text = Bun.YAML.stringify({ primary: server, backup: server });
+const restored = Bun.YAML.parse(text);
+console.log(restored.primary === restored.backup); // true
 ```
 
 ---

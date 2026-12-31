@@ -453,6 +453,39 @@ const cases = {
     });
   },
 
+  async "finished() refuses a stream of another thread before it listens"() {
+    const { PassThrough, finished, promises } = require("node:stream");
+    const { getEventListeners } = require("node:events");
+    assert.strictEqual(require("node:util").promisify(finished), promises.finished);
+    const refusal = { name: "ConcurrentAccessError", message: /share the promise/ };
+    const isRefused = stream =>
+      new Thread(async () => {
+        const { signal } = new AbortController();
+        assert.throws(() => finished(stream, assert.fail), refusal);
+        assert.throws(() => finished(stream, { signal }, assert.fail), refusal);
+        await assert.rejects(promises.finished(stream, { signal }), refusal);
+        assert.deepStrictEqual(getEventListeners(signal, "abort"), []);
+      }).asyncJoin();
+    await isRefused(require("node:crypto").createHash("sha256"));
+    const file = require("node:fs").createReadStream(process.execPath);
+    refusesOtherThreads(() => file.close(assert.fail));
+    await new Promise(resolve => file.close(resolve));
+    await isRefused(process.stdin);
+    finished(process.stdin, assert.fail)();
+    await race(async () => {
+      const message = new (require("node:http").OutgoingMessage)();
+      for (const other of [new ReadableStream(), new WritableStream(), message]) await isRefused(other);
+      const stream = new PassThrough();
+      await isRefused(stream);
+      assert.strictEqual(stream.listenerCount("close") + stream.listenerCount("error"), 0);
+      const called = new Promise(resolve => finished(stream, resolve));
+      const shared = promises.finished(stream.end().resume());
+      assert.deepStrictEqual(await Promise.all([called, new Thread(() => shared).asyncJoin()]), [undefined, undefined]);
+      await isRefused(stream);
+      for (const output of [process.stdout, process.stderr]) finished(output, assert.fail)();
+    });
+  },
+
   async "finished() calls back once when threads emit an error of the standard output together"() {
     const { finished } = require("node:stream");
     const error = new Error("of stdout");

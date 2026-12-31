@@ -389,7 +389,8 @@ readStreamPrototype._destroy = function (this: FSStream, err, cb) {
 };
 
 readStreamPrototype.close = function (cb) {
-  if (typeof cb === "function") finished(this, cb);
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (typeof cb === "function") (USES_THREADS ? require("internal/streams/end-of-stream") : finished)(this, cb);
   this.destroy();
 };
 

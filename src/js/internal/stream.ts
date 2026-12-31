@@ -9,7 +9,9 @@ const compose = require("internal/streams/compose");
 const { setDefaultHighWaterMark, getDefaultHighWaterMark } = require("internal/streams/state");
 const { pipeline } = require("internal/streams/pipeline");
 const { destroyer } = require("internal/streams/destroy");
-const eos = require("internal/streams/end-of-stream");
+const eos = USES_THREADS
+  ? require("internal/threads").withCheckForFinished(require("internal/streams/end-of-stream"))
+  : require("internal/streams/end-of-stream");
 const utils = require("internal/streams/utils");
 const { isArrayBufferView, isUint8Array } = require("node:util/types");
 const Stream = require("internal/streams/legacy").Stream;

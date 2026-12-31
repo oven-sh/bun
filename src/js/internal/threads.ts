@@ -387,6 +387,12 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
   contexts?.$forEach(({ context }) => checkSecureContext(context));
 }
 
+/** Its reader is whoever comes first. A refusal must not depend on that, so there it is the main thread's. */
+function shareStandardInput(stream: any): void {
+  exemptFromOwnerCheck(stream);
+  stream.$owningThread = 0;
+}
+
 function exemptFromOwnerCheck(object: object): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
 }
@@ -510,6 +516,36 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
+const standardOutputs = new SafeWeakMap<object, true>();
+
+function markAsStandardOutput(stream: object): void {
+  WeakMapPrototypeSet.$call(standardOutputs, stream, true);
+}
+
+/** finished() tests a stream's state and then listens, so it would miss what the stream's thread does in between. */
+function checkForFinished(stream: any): void {
+  const owner = stream?.$owningThread;
+  if (owner === undefined && !$inheritsReadableStream(stream) && !$inheritsWritableStream(stream)) {
+    if (!(stream instanceof require("internal/streams/lazy_transform"))) return;
+    // As its first use as a stream does.
+    takeOwnership(stream);
+  }
+  if (owner === currentThread().owner || !isOfAnotherThread(stream, owner)) return;
+  if (WeakMapPrototypeGet.$call(standardOutputs, stream)) return;
+  throwConcurrentAccessError(
+    "finished() can't wait for a stream of another thread. Call it on the stream's thread, and share the promise",
+  );
+}
+
+/** Not in eos() itself, which pipeline() and others call halfway through their work. */
+function withCheckForFinished<Eos extends Function>(unchecked: Eos): Eos {
+  function eos(stream: unknown, options: unknown, callback: unknown) {
+    checkForFinished(stream);
+    return arguments.length === 2 ? unchecked(stream, options) : unchecked(stream, options, callback);
+  }
+  return Object.assign(eos, unchecked);
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -534,6 +570,9 @@ export default {
   thenHere,
   returnToThreadOf,
   refusesThisThread,
+  markAsStandardOutput,
+  checkForFinished,
+  withCheckForFinished,
   cannotIterate,
   isEventOfOwnStream,
   synchronize,
@@ -561,6 +600,7 @@ export default {
   failsForWrappedStream,
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
+  shareStandardInput,
   markAsCheckingOwner,
   checkDestination,
   checkPipeline,

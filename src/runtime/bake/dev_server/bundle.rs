@@ -1,6 +1,7 @@
 //! Starting bundles: choosing entry points, the bundle queue, and plugin loading.
 
 use super::*;
+use bun_bundler::bake_types::split_module_key;
 use bun_core::UnwrapOrOom as _;
 use bun_ptr::detach_lifetime_mut;
 
@@ -82,17 +83,17 @@ pub(crate) struct CacheEntry {
 }
 
 impl DevServer {
-    pub(crate) fn is_file_cached(&mut self, path: &[u8], side: bake::Graph) -> Option<CacheEntry> {
+    pub(crate) fn is_file_cached(&mut self, key: &[u8], side: bake::Graph) -> Option<CacheEntry> {
         // Barrel files with deferred records must always be re-parsed.
-        if self.barrel_files_with_deferrals.contains_key(path) {
+        if self.barrel_files_with_deferrals.contains_key(key) {
             return None;
         }
 
         let _g = self.graph_safety_lock.guard();
 
         let file = match side {
-            bake::Graph::Client => self.graphs.client.bundled_files.get(path),
-            bake::Graph::Server | bake::Graph::Ssr => self.graphs.server.bundled_files.get(path),
+            bake::Graph::Client => self.graphs.client.bundled_files.get(key),
+            bake::Graph::Server | bake::Graph::Ssr => self.graphs.server.bundled_files.get(key),
         }?;
         // The server and SSR graphs share one record per file.
         let bundled_for_side = match side {
@@ -155,6 +156,7 @@ impl RouteIndexAndRecurseFlag {
 /// Bake needs to specify which graph (client/server/ssr) each entry point is.
 #[derive(Default)]
 pub(crate) struct EntryPointList {
+    /// By key in `IncrementalGraph::bundled_files`.
     pub(crate) set: bun_collections::StringArrayHashMap<entry_point_list::Flags>,
 }
 
@@ -214,15 +216,16 @@ impl EntryPointList {
 impl DevServer {
     pub(crate) fn put_or_overwrite_asset(
         &mut self,
-        path: &bun_bundler::bun_fs::Path<'_>,
+        key: &[u8],
         contents: crate::webcore::blob::Any,
         content_hash: u64,
     ) {
         let _g = self.graph_safety_lock.guard();
+        let name = paths::fs::PathName::init(split_module_key(key).0);
         self.replace_asset_path(
-            path.text,
+            key,
             contents,
-            &MimeType::by_extension(path.name().ext_without_leading_dot()),
+            &MimeType::by_extension(name.ext_without_leading_dot()),
             content_hash,
         );
     }
@@ -296,7 +299,7 @@ impl DevServer {
         if let Some(agent) = self.inspector() {
             let mut trigger_files: Vec<BunString> = Vec::with_capacity(entry_points.set.len());
             for key in entry_points.set.keys() {
-                trigger_files.push(BunString::clone_utf8(key));
+                trigger_files.push(BunString::clone_utf8(split_module_key(key).0));
             }
             agent.notify_bundle_start(self.inspector_server_id, &mut trigger_files);
         }

@@ -115,6 +115,8 @@ pub(crate) struct RouteBundle {
     pub(crate) client_bundle: Option<RefPtr<StaticRoute>>,
     pub(crate) client_script_generation: u32,
     pub(crate) active_viewers: u32,
+    /// The stylesheets that browsers were last given. `None` until the route is rendered.
+    pub(crate) css_ids: Option<Vec<u64>>,
 }
 
 impl RouteBundle {
@@ -129,6 +131,7 @@ impl RouteBundle {
         if let Some(bundle) = self.client_bundle.as_deref() {
             cost += bundle.memory_cost();
         }
+        cost += core::mem::size_of_val(self.css_ids.as_deref().unwrap_or_default());
         match &self.data {
             Data::Framework(_) => {
                 // jsc.Strong.Optional children do not support memoryCost; not needed.

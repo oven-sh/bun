@@ -164,6 +164,7 @@ fn run<'h>(
     let entry_point = bundle.enqueue_parse_task2(
         &mut source,
         Loader::Js,
+        None,
         Target::Bun,
         ModuleType::Esm,
         Default::default(),

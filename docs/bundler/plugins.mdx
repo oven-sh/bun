@@ -418,7 +418,13 @@ build.onLoad({ filter: /./, namespace: "sheet" }, async args => {
 
 Only a `type` that names another loader makes a second module of a file. Its other imports share one `onLoad` call, which never gets a `type` that names the file's own loader. If the callback reads `args.with` and those imports have different attributes, the build fails. To keep them apart, return a `namespace` or a `suffix` from `onResolve`, as above. In `onLoad`, `with` is not enumerable, so `{ ...args }` leaves it out.
 
-In the development server and with `--aot`, `onLoad` runs once for the file. If its imports have different attributes, `onLoad` can get those of any of them.
+The development server differs in three ways:
+
+- It does not fail. `onLoad` can get the attributes of any import that shares the call.
+- It ignores `suffix`. A `namespace` keeps imports apart if they are in different files.
+- It makes no second module for `type: "html"`, or for a path outside the `file` namespace.
+
+With `--aot`, `onLoad` runs once for the file. If its imports have different attributes, `onLoad` can get those of any of them.
 
 ### resolve
 

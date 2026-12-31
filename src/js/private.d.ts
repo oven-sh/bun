@@ -778,7 +778,7 @@ declare namespace $Node {
     dataForOnLoad: Map<string, unknown> | undefined;
     bindings: Pick<
       $Bindgen.Exports["bundler_plugin.bind.ts"],
-      "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData"
+      "importAttributes" | "suffix" | "moduleType" | "buildId" | "pluginDataIndex" | "placePluginData"
     >;
     /** By graph: the importer or the loaded file of each request without an answer. */
     pendingRequests: Map<number, string>[];

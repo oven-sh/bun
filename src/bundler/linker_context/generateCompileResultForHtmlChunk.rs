@@ -113,7 +113,8 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
             {
                 element.remove();
             } else {
-                set_attribute(element, url_attribute, import_record.path.pretty);
+                let url = Loader::pretty_path_without_type(import_record.path.pretty);
+                set_attribute(element, url_attribute, url);
             }
             return;
         }

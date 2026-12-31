@@ -358,6 +358,7 @@ export function runSetupFunction(
   const bindings = (this.bindings ??= {
     importAttributes: $bindgen("bundler_plugin.bind.ts", "importAttributes"),
     suffix: $bindgen("bundler_plugin.bind.ts", "suffix"),
+    moduleType: $bindgen("bundler_plugin.bind.ts", "moduleType"),
     buildId: $bindgen("bundler_plugin.bind.ts", "buildId"),
     pluginDataIndex: $bindgen("bundler_plugin.bind.ts", "pluginDataIndex"),
     placePluginData: $bindgen("bundler_plugin.bind.ts", "placePluginData"),
@@ -821,12 +822,13 @@ export function runOnLoadPlugins(
 
     const suffix = this.bindings.suffix(this, internalID);
     const moduleKey = `${namespace}:${path}${suffix}`;
+    const typedKey = `${this.bindings.moduleType(this, internalID)}:${moduleKey}`;
     const attributesOfImport = this.bindings.importAttributes(this, internalID);
-    const attributes = attributesOfImport ?? this.lastAttributes?.$get(moduleKey) ?? {};
+    const attributes = attributesOfImport ?? this.lastAttributes?.$get(typedKey) ?? {};
     if (Object.keys(attributes).length > 0) {
-      (this.lastAttributes ??= new Map()).$set(moduleKey, attributes);
+      (this.lastAttributes ??= new Map()).$set(typedKey, attributes);
     } else {
-      this.lastAttributes?.$delete(moduleKey);
+      this.lastAttributes?.$delete(typedKey);
     }
 
     const dataOfImport = attributesOfImport && this.pluginData ? this.loadPluginData(internalID, true) : undefined;

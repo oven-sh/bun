@@ -132,8 +132,9 @@ impl DevServer {
                 Some(a) => a,
                 None => 'arr: {
                     let js = self.generate_css_js_array(route_index)?;
-                    let route_bundle::Data::Framework(framework_bundle) =
-                        &mut self.route_bundles[route_bundle_index.get() as usize].data
+                    let route_bundle = &mut self.route_bundles[route_bundle_index.get() as usize];
+                    route_bundle.css_ids = Some(self.graphs.client.current_css_files.clone());
+                    let route_bundle::Data::Framework(framework_bundle) = &mut route_bundle.data
                     else {
                         unreachable!()
                     };
@@ -220,6 +221,7 @@ impl DevServer {
                     route_bundle,
                 )
                 .unwrap_or_oom();
+                route_bundle.css_ids = Some(self.graphs.client.current_css_files.clone());
 
                 let response = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
@@ -370,7 +372,8 @@ impl DevServer {
                 input_file_sources[import_index].path.pretty
             } else {
                 // Find the in-graph import.
-                let Some(file) = self.graphs.client.bundled_files.get(import.path.text) else {
+                let key = bundler::bake_types::module_key(import.path.text, import.key_loader());
+                let Some(file) = self.graphs.client.bundled_files.get(&key) else {
                     continue;
                 };
                 if !matches!(file.content, incremental_graph::Content::Js(_)) {

@@ -1,6 +1,6 @@
 // This file is the entrypoint to the hot-module-reloading runtime
 // In the browser, this uses a WebSocket to communicate with the bundler.
-import { editCssArray, editCssContent } from "./client/css-reloader";
+import { editCssArray, editCssContent, findLinks, offerCssContent } from "./client/css-reloader";
 import { DataViewReader } from "./client/data-view";
 import { inspect } from "./client/inspect";
 import { hasFatalError, onRuntimeError, onServerErrorPayload } from "./client/overlay";
@@ -37,13 +37,14 @@ if (typeof IS_BUN_DEVELOPMENT !== "boolean") {
 let isPerformingRouteReload = false;
 let shouldPerformAnotherRouteReload = false;
 let currentRouteIndex: number = -1;
+/** The server answers with an error page until then. */
+let isRouteReloadWaitingForFix = false;
 
 /** False when an update since the last `onServerSideReload` call had no code for the browser. */
 let everyUpdateHadClientCode = true;
 
-async function performRouteReload(hasClientCode = false) {
+async function performRouteReload() {
   console.info("[Bun] Server-side code changed, reloading!");
-  if (!hasClientCode) everyUpdateHadClientCode = false;
   if (isPerformingRouteReload) {
     shouldPerformAnotherRouteReload = true;
     return;
@@ -102,6 +103,9 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
     if (!unloadedModuleRegistry[key]) modules[key] = unchanged[key];
   }
 
+  // The code of an HTML file cannot run again in place, and the page loads again after the fix.
+  if (isRouteReloadWaitingForFix && !onServerSideReload) delete modules[config.main];
+
   const { script, size, url } = entry;
   const map: SourceMapURL = {
     id,
@@ -117,6 +121,11 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
     fullReload();
   });
 };
+
+function readCssIds(reader: DataViewReader) {
+  const count = reader.i32();
+  return count === -1 ? null : Array.from({ length: count }, () => reader.stringWithLength(16));
+}
 
 let isFirstRun = true;
 const handlers = {
@@ -149,6 +158,7 @@ const handlers = {
   },
   [MessageId.hot_update](view) {
     const reader = new DataViewReader(view, 1);
+    findLinks();
 
     // The code generating each list is annotated with equivalent "List n"
     // comments in dev_server/finalize.rs's finalize_bundle function.
@@ -161,53 +171,48 @@ const handlers = {
       serverSideRoutesUpdated.add(routeId);
     } while (true);
     // List 2
-    let isServerSideRouteUpdate = false;
+    let routeHasBuildErrors = false;
     do {
       const routeId = reader.i32();
       if (routeId === -1 || routeId == undefined) break;
-      if (routeId === currentRouteIndex) {
-        isServerSideRouteUpdate = serverSideRoutesUpdated.has(routeId);
-        const cssCount = reader.i32();
-        if (cssCount !== -1) {
-          const cssArray = new Array<string>(cssCount);
-          for (let i = 0; i < cssCount; i++) {
-            cssArray[i] = reader.stringWithLength(16);
-          }
-          editCssArray(cssArray);
-        }
-
-        // Skip to the last route
-        let nextRouteId = reader.i32();
-        while (nextRouteId != null && nextRouteId !== -1) {
-          const i = reader.i32();
-          reader.cursor += 16 * Math.max(0, i);
-          nextRouteId = reader.i32();
-        }
-        break;
-      } else {
-        // Skip to the next route
-        const i = reader.i32();
-        reader.cursor += 16 * Math.max(0, i);
-      }
+      routeHasBuildErrors ||= routeId === currentRouteIndex;
     } while (true);
     // List 3
-    {
-      let i = reader.u32();
-      while (i--) {
-        const identifier = reader.stringWithLength(16);
-        const code = reader.string32();
-        editCssContent(identifier, code);
+    let isServerSideRouteUpdate = false;
+    let cssOrder: string[] = [];
+    do {
+      const routeId = reader.i32();
+      if (routeId === -1 || routeId == undefined) break;
+      const cssArray = readCssIds(reader);
+      const others = cssArray && readCssIds(reader);
+      if (routeId === currentRouteIndex) {
+        isServerSideRouteUpdate = serverSideRoutesUpdated.has(routeId);
+        if (cssArray) editCssArray((cssOrder = cssArray), others!);
       }
+    } while (true);
+    // List 4 and List 5
+    const stylesheets: { id: string; code: string; receive: typeof editCssContent }[] = [];
+    for (const receive of [editCssContent, offerCssContent]) {
+      let i = reader.u32();
+      while (i--) stylesheets.push({ id: reader.stringWithLength(16), code: reader.string32(), receive });
     }
+    stylesheets.sort((a, b) => cssOrder.indexOf(a.id) - cssOrder.indexOf(b.id));
+    for (const { id, code, receive } of stylesheets) receive(id, code);
     if (hasFatalError && (isServerSideRouteUpdate || reader.hasMoreData())) {
       fullReload();
       return;
     }
     if (isServerSideRouteUpdate) {
-      performRouteReload(config.route !== undefined && reader.hasMoreData());
-      // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
-      // apply it, so Fast Refresh updates the page in place.
-      if (!config.route) return;
+      everyUpdateHadClientCode &&= config.route !== undefined && reader.hasMoreData();
+    }
+    if (isServerSideRouteUpdate || isRouteReloadWaitingForFix) {
+      isRouteReloadWaitingForFix = routeHasBuildErrors;
+      if (!routeHasBuildErrors) {
+        performRouteReload();
+        // When the pages also run here (`config.route`), the same edit comes as JavaScript too:
+        // apply it, so Fast Refresh updates the page in place.
+        if (!onServerSideReload || (isServerSideRouteUpdate && !config.route)) return;
+      }
     }
     // JavaScript modules
     if (reader.hasMoreData()) {
@@ -241,6 +246,9 @@ const handlers = {
   [MessageId.set_url_response](view) {
     const reader = new DataViewReader(view, 1);
     currentRouteIndex = reader.u32();
+    // Without a framework that renders the new route, the document is still the one that waits.
+    isRouteReloadWaitingForFix &&= !onServerSideReload;
+    everyUpdateHadClientCode = true;
   },
   [MessageId.errors]: onServerErrorPayload,
 };

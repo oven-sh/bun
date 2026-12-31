@@ -1,2 +1,0 @@
-[bun_uws_sys]
-"trusted_without_proof:src/uws_sys/udp.rs" = 4

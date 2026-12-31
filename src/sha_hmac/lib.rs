@@ -1,5 +1,3 @@
-#![feature(register_tool)]
-#![register_tool(mordant)]
 #![warn(unused_must_use)]
 pub mod hmac;
 pub mod sha;

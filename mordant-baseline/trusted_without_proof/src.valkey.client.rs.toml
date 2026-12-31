@@ -1,2 +1,0 @@
-[bun_valkey]
-"trusted_without_proof:src/valkey/client.rs" = 2

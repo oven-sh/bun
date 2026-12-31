@@ -1,2 +1,0 @@
-[bun_core]
-"trusted_without_proof:src/bun_core/string/immutable.rs" = 1

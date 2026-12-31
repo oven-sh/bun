@@ -1,5 +1,3 @@
-#![feature(register_tool)]
-#![register_tool(mordant)]
 #![allow(non_snake_case)]
 #![warn(unused_must_use)]
 pub mod ETag;

@@ -1,2 +1,0 @@
-[bun_runtime]
-"trusted_without_proof:src/runtime/socket/udp_socket.rs" = 1

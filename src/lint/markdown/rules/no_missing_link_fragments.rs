@@ -74,11 +74,11 @@ impl Rule for NoMissingLinkFragments {
         let allow_pattern = options.str("allowPattern").unwrap_or_default();
         NoMissingLinkFragments {
             ignore_case: options.bool_or("ignoreCase", true),
-            allow_pattern: util::pattern_option(&Self::META, allow_pattern, "u"),
+            allow_pattern: util::pattern_option(allow_pattern, "u"),
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Self::new(options).allow_pattern.map(|_| ())
     }
 }

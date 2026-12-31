@@ -223,6 +223,11 @@ impl Rule for NewCap {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        let keys = ["newIsCapExceptionPattern", "capIsNewExceptionPattern"];
+        options.object(0).validate_patterns(&keys, "u")
+    }
+
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new();
         if self.new_is_cap {

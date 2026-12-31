@@ -1059,6 +1059,14 @@ impl Rule for NamingConvention {
         NamingConvention { options, validators }
     }
 
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.all().iter().map(|it| Object::of(Some(it))).try_for_each(|option| {
+            option.object("custom").validate_patterns(&["regex"], "u")?;
+            option.validate_patterns(&["filter"], "u")?;
+            option.object("filter").validate_patterns(&["regex"], "u")
+        })
+    }
+
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new();
         if self.has(&[Selector::Function, Selector::Parameter, Selector::ParameterProperty]) {

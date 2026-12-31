@@ -1,4 +1,5 @@
 use bun_lint::prelude::*;
+use bun_lint::regex::SyntaxError;
 
 /// Require error handling in callbacks.
 pub struct HandleCallbackErr {
@@ -7,8 +8,8 @@ pub struct HandleCallbackErr {
 
 enum ErrorArgument {
     Name(Box<str>),
-    /// The option starts with `^`. `None` if it isn't a valid regular expression.
-    Pattern(Option<Box<Regex>>),
+    /// The option starts with `^`.
+    Pattern(Box<Result<Regex, SyntaxError>>),
 }
 
 const EXPECTED: &Message = &Message::new("expected", "Expected error to be handled.");
@@ -28,10 +29,10 @@ fn first_parameter(func: Func<'_>) -> Option<Pat<'_>> {
 }
 
 impl HandleCallbackErr {
-    fn matches_configured_error_name(&self, name: &[u8]) -> bool {
+    fn matches_configured_error_name(&self, name: &[u8]) -> Result<bool, &SyntaxError> {
         match &self.error_argument {
-            ErrorArgument::Name(expected) => expected.as_bytes() == name,
-            ErrorArgument::Pattern(pattern) => pattern.as_ref().is_some_and(|it| it.test(name)),
+            ErrorArgument::Name(expected) => Ok(expected.as_bytes() == name),
+            ErrorArgument::Pattern(pattern) => (**pattern).as_ref().map(|it| it.test(name)),
         }
     }
 }
@@ -45,7 +46,7 @@ impl Rule for HandleCallbackErr {
         let argument = options.str(0).filter(|it| !it.is_empty()).unwrap_or("err");
         HandleCallbackErr {
             error_argument: match argument.starts_with('^') {
-                true => ErrorArgument::Pattern(Regex::new(argument, "u").ok().map(Box::new)),
+                true => ErrorArgument::Pattern(Box::new(Regex::new(argument, "u"))),
                 false => ErrorArgument::Name(argument.into()),
             },
         }
@@ -59,12 +60,15 @@ impl Rule for HandleCallbackErr {
         if !func.has_body() || func.kind() == FnKind::StaticBlock {
             return;
         }
-        if let Some(parameter) = first_parameter(func)
-            && let Some(name) = parameter.as_ident()
-            && self.matches_configured_error_name(name.bytes())
-            && parameter.symbol().is_none_or(|it| it.references().next().is_none())
-        {
-            cx.report(func.estree_span(), EXPECTED);
+        let Some(parameter) = first_parameter(func) else {
+            return;
+        };
+        match parameter.as_ident().map(|it| self.matches_configured_error_name(it.bytes())) {
+            Some(Ok(true)) if parameter.symbol().is_none_or(|it| it.references().next().is_none()) => {
+                cx.report(func.estree_span(), EXPECTED);
+            }
+            Some(Err(error)) => cx.throw_for_pattern(func.estree_span(), error),
+            _ => {}
         }
     }
 }

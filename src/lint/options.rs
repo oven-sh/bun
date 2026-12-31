@@ -1,5 +1,7 @@
 //! A rule's options: the array elements after the severity in `"rule": ["error", ..]`.
 
+use crate::regex;
+use crate::rule::OptionsError;
 pub use bun_sema::json::Json;
 
 /// A rule's options, as an array like ESLint's `context.options`.
@@ -57,6 +59,19 @@ impl<'o> Options<'o> {
     pub fn first_object(&self) -> Object<'o> {
         Object::of(self.values.iter().find(|it| it.as_object().is_some()))
     }
+}
+
+/// For [`Rule::validate`](crate::rule::Rule::validate). It compiles nothing, since it runs for each config.
+pub fn validate_pattern(pattern: &[u8], flags: &'static str) -> Result<(), OptionsError> {
+    let mode = regex::Mode::from_flags(flags.as_bytes());
+    let syntax = regex::Options::of_engines();
+    regex::validate_pattern(pattern, mode, syntax, &mut regex::Ignore).map_err(|error| {
+        OptionsError::NewRegExp {
+            pattern: pattern.into(),
+            flags,
+            error: Box::new(error),
+        }
+    })
 }
 
 fn as_str(value: &Json) -> Option<&str> {
@@ -146,5 +161,18 @@ impl<'o> Object<'o> {
     /// `new RegExp(value, flags)` for the string at `key`. `None` if it's missing or invalid.
     pub fn regex(&self, key: &str, flags: &str) -> Option<crate::regex::Regex> {
         crate::regex::Regex::new(self.str(key)?, flags).ok()
+    }
+
+    /// [`validate_pattern`] for the string, or each string in the array, at each of `keys`.
+    #[inline(never)]
+    pub fn validate_patterns(
+        &self,
+        keys: &[&str],
+        flags: &'static str,
+    ) -> Result<(), OptionsError> {
+        (keys.iter())
+            .flat_map(|key| self.get(key).into_iter().chain(self.array(key)))
+            .filter_map(Json::as_str)
+            .try_for_each(|pattern| validate_pattern(pattern, flags))
     }
 }

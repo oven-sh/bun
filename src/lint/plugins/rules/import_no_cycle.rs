@@ -80,6 +80,10 @@ impl Rule for NoCycle {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["ignore"], "")
+    }
+
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         let modules = file.modules().filter(|_| file.path() != b"<text>")?;
         let flavor = oxlint::module_flavor(file);

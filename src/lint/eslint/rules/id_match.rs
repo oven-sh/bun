@@ -1,6 +1,7 @@
 use super::id_length::key_identifier;
 use bun_lint::linter::GlobalVariable;
 use bun_lint::linter::globals::{LibDefinition, Meaning};
+use bun_lint::options::validate_pattern;
 use bun_lint::prelude::*;
 use bun_lint::source::ByName;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -589,6 +590,10 @@ impl Rule for IdMatch {
             only_declarations: object.bool_or("onlyDeclarations", false),
             checks_properties: object.bool_or("properties", false),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        validate_pattern(options.str(0).unwrap_or_default().as_bytes(), "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

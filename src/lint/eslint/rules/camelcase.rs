@@ -1,11 +1,12 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
+use bun_lint::regex::SyntaxError;
 use rustc_hash::FxHashSet;
 
 /// Enforce camelcase naming convention.
 pub struct Camelcase {
     /// Each entry verbatim, and compiled as a regular expression.
-    allow: Vec<(Box<[u8]>, Option<Regex>)>,
+    allow: Vec<(Box<[u8]>, Result<Regex, SyntaxError>)>,
     ignores_destructuring: bool,
     ignores_globals: bool,
     ignores_imports: bool,
@@ -77,23 +78,27 @@ fn binding_equals_to_original_name(pat: Pat<'_>) -> bool {
     )
 }
 
-fn report<'a>(cx: &mut Cx<'a, Camelcase>, at: Span, name: &'a [u8], message: &'static Message) {
-    if cx.state.reported.insert(at.start) {
-        cx.report(at, message).data("name", name);
-    }
-}
-
 impl Camelcase {
+    fn report<'a>(&self, cx: &mut Cx<'a, Self>, at: Span, name: &'a [u8], message: &'static Message) {
+        // No entry has allowed the name, so ESLint has compiled them all.
+        if let Some(error) = self.allow.iter().find_map(|it| it.1.as_ref().err()) {
+            cx.throw_for_pattern(at, error);
+        }
+        if cx.state.reported.insert(at.start) {
+            cx.report(at, message).data("name", name);
+        }
+    }
+
     fn is_good_name(&self, name: &[u8]) -> bool {
         !is_underscored(name)
             || (self.allow.iter())
-                .any(|(entry, regex)| **entry == *name || regex.as_ref().is_some_and(|it| it.test(name)))
+                .any(|(entry, regex)| **entry == *name || regex.as_ref().is_ok_and(|it| it.test(name)))
     }
 
     /// Reports a name that's neither declared in a scope nor a reference.
     fn check_name<'a>(&self, name: Ident<'a>, cx: &mut Cx<'a, Self>) {
         if !self.is_good_name(name.bytes()) {
-            report(cx, name.span(), name.bytes(), NOT_CAMEL_CASE);
+            self.report(cx, name.span(), name.bytes(), NOT_CAMEL_CASE);
         }
     }
 
@@ -117,7 +122,7 @@ impl Camelcase {
         {
             return;
         }
-        report(cx, name.span(), name.bytes(), NOT_CAMEL_CASE);
+        self.report(cx, name.span(), name.bytes(), NOT_CAMEL_CASE);
     }
 
     /// ESLint's `reportReferenceId`.
@@ -146,13 +151,13 @@ impl Camelcase {
             }
             Node::Pat(pat) => {
                 if !(self.ignores_destructuring && binding_equals_to_original_name(pat)) {
-                    report(cx, utils::estree_span(pat.into()), reference.name().bytes(), NOT_CAMEL_CASE);
+                    self.report(cx, utils::estree_span(pat.into()), reference.name().bytes(), NOT_CAMEL_CASE);
                 }
                 return;
             }
             _ => {}
         }
-        report(cx, reference.span(), reference.name().bytes(), NOT_CAMEL_CASE);
+        self.report(cx, reference.span(), reference.name().bytes(), NOT_CAMEL_CASE);
     }
 
     /// Checks a symbol declared by a variable declaration, function, class, `catch` clause or import, and the
@@ -189,14 +194,14 @@ impl Camelcase {
             || (is_imported && !(self.ignores_imports && equals_to_original_name)))
             && let Some(id) = id
         {
-            report(cx, id, symbol.name().bytes(), NOT_CAMEL_CASE);
+            self.report(cx, id, symbol.name().bytes(), NOT_CAMEL_CASE);
         }
         // In ESLint a class also declares its name in its own inner scope, and that declaration comes first.
         for declaration in symbol.declarations() {
             if let Declaration::Class(class) = declaration
                 && let Some(name) = class.name()
             {
-                report(cx, name.span(), name.bytes(), NOT_CAMEL_CASE);
+                self.report(cx, name.span(), name.bytes(), NOT_CAMEL_CASE);
             }
         }
         for reference in symbol.references() {
@@ -235,7 +240,7 @@ impl Rule for Camelcase {
         let object = options.object(0);
         Camelcase {
             allow: (object.strings("allow").into_iter())
-                .map(|entry| (entry.as_bytes().into(), Regex::new(entry, "u").ok()))
+                .map(|entry| (entry.as_bytes().into(), Regex::new(entry, "u")))
                 .collect(),
             ignores_destructuring: object.bool_or("ignoreDestructuring", false),
             ignores_globals: object.bool_or("ignoreGlobals", false),
@@ -341,7 +346,7 @@ impl Rule for Camelcase {
                         && !self.is_good_name(name.bytes())
                     {
                         let at = key.span(cx.file());
-                        report(cx, at, name.bytes(), NOT_CAMEL_CASE);
+                        self.report(cx, at, name.bytes(), NOT_CAMEL_CASE);
                     }
                 }
             }
@@ -388,7 +393,7 @@ impl Rule for Camelcase {
             return;
         }
         let at = key.span(cx.file());
-        report(cx, at, name, message);
+        self.report(cx, at, name, message);
     }
 
     /// Checks the key of an object literal's property.
@@ -407,7 +412,7 @@ impl Rule for Camelcase {
             return;
         }
         let at = key.span(cx.file());
-        report(cx, at, name.bytes(), NOT_CAMEL_CASE);
+        self.report(cx, at, name.bytes(), NOT_CAMEL_CASE);
     }
 
     fn import_spec<'a>(&self, spec: ImportSpec<'a>, cx: &mut Cx<'a, Self>) {

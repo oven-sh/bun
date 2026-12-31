@@ -15,11 +15,11 @@ impl Rule for NoMultipleH1 {
 
     fn new(options: &Options) -> Self {
         NoMultipleH1 {
-            title: util::front_matter_title(&Self::META, options.object(0)),
+            title: util::front_matter_title(options.object(0)),
         }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         Self::new(options).title.map(|_| ())
     }
 }

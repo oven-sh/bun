@@ -233,6 +233,11 @@ impl Rule for BanTsComment {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        (["ts-expect-error", "ts-ignore", "ts-nocheck", "ts-check"].iter())
+            .try_for_each(|it| options.object(0).object(it).validate_patterns(&["descriptionFormat"], ""))
+    }
+
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         file.comments()
             .any(|it| strings::contains(it.text(), b"@ts-"))

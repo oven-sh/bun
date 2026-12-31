@@ -167,8 +167,9 @@ A JavaScript rule that can't do its job throws: a file named in its options is m
 
 | The JavaScript rule                              | Here                                                                                      |
 | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| throws in `create` because of its options alone  | `fn validate(options) -> Result<(), Vec<u8>>`. Checked once per config. It ends the run   |
-| throws anywhere else: `throw new Error(message)` | `cx.throw(node, "Error", message)`, then `return`. `node` is the node the listener is at  |
+| throws in `create` because of its options alone  | `fn validate(options) -> Result<(), OptionsError>`. Checked once per config. Ends the run |
+| `new RegExp(option)`                             | `object.validate_patterns(..)` in `validate`, or `cx.throw_for_pattern(..)` if it's lazy  |
+| throws anywhere else: `throw new Error(message)` | `cx.throw(node, ErrorName::Error, message)`, then `return`. `node` is the listener's node |
 | `JSON.parse(text)`                               | `bun_lint::linter::json_parse(text)`: V8's error messages, and no limit on nesting either |
 | `fs.readFileSync(path)`, `fs.existsSync(path)`   | `file.modules()?.read(path)`, `.exists(path)`                                             |
 

@@ -508,6 +508,10 @@ impl Rule for ExhaustiveDeps {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["additionalHooks"], "")
+    }
+
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let follows_oxlint = oxlint::is_followed(file);
         // A pattern can match any name.

@@ -47,6 +47,10 @@ impl Rule for NoRelativeParentImports {
         NoRelativeParentImports { visitor: Visitor::new(options.object(0)) }
     }
 
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        options.object(0).validate_patterns(&["ignore"], "")
+    }
+
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint never touches the disk.
         if file.language().is_oxlint() {

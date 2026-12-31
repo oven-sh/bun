@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e1b5b22c68e526c6fc76f29e70c00a0a44ec826f4e386f896a98bfe84f398d34.
+// Written against that file with the SHA-256 9cbd129b6ad9b5cd609d049a1d9fe66ad4bf3a86088e3e6a42ad8de5ea3402a2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -30,6 +30,7 @@ const { nextTick: originalNextTick, enqueueTick1 } = require("internal/process/n
 const checkOwnerUnlessDestroyed = USES_THREADS
   ? require("internal/threads").checkOwnerUnlessDestroyed
   : (undefined as never);
+const takeLateCalls = USES_THREADS ? require("internal/threads").takeLateCalls : (undefined as never);
 const checkOwnerOrLeaveCallToIt = USES_THREADS
   ? require("internal/threads").checkOwnerOrLeaveCallToIt
   : (undefined as never);
@@ -108,6 +109,8 @@ const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null
 
     return this;
   }
+
+  if (USES_THREADS) takeLateCalls(this);
 
   // We set destroyed to true before firing error callbacks in order
   // to make it re-entrance safe in case destroy() is called within callbacks

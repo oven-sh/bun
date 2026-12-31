@@ -19,8 +19,8 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
 /** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
 const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
-/** In a task of its event loop. An `owningThread` is that of the Thread that has allocated the object. If it is a `resolve` function, what is awaiting that goes on there. */
-const callOnThreadOf: (object: object, callback: () => void, owningThread?: number) => void = $newCppFunction(
+/** In a task of its event loop. If it is a `resolve` function, what is awaiting that goes on there. */
+const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
   "jsCallOnThreadOf",
   2,
@@ -343,10 +343,30 @@ function checkOtherOwner(object: unknown, owner: number | undefined, what: strin
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 
-/** True for a stream of another thread that is destroyed. Otherwise as `checkOwner`. */
+/** Before `destroy()` sets its flag. Others can then hand their late callbacks to this thread, which gets an event loop for them. */
+function takeLateCalls(stream: any): void {
+  if (stream.$owningThread !== currentThread().owner) return;
+  const marked = {};
+  markAsOfThisThread(marked);
+  try {
+    stream.$takesLateCalls = marked;
+  } catch {
+    // It is sealed, and goes on refusing them.
+  }
+}
+
+/** True for a stream that another thread has destroyed with `destroy()`. Otherwise as `checkOwner`. */
 function checkOwnerUnlessDestroyed(stream: any): boolean {
-  if (stream.$owningThread === currentThread().owner || !refusesThisThread(stream)) return false;
-  if ((stream._writableState || stream._readableState)?.destroyed === true) return true;
+  const owner = stream?.$owningThread;
+  if (owner !== undefined) {
+    if (owner === currentThread().owner) return false;
+    if (
+      stream.$takesLateCalls !== undefined &&
+      (stream._writableState || stream._readableState)?.destroyed === true &&
+      refusesThisThread(stream)
+    )
+      return true;
+  }
   checkOwner(stream, "A stream");
   return false;
 }
@@ -366,17 +386,35 @@ function checkOwnerOrLeaveCallToIt(
   if (!checkOwnerUnlessDestroyed(stream)) return false;
   if (method === undefined) return true;
   const asyncContext = $getInternalField($asyncContext as any, 0);
-  // Also if a net.Socket has connected again meanwhile: it still counts a write that was in flight.
   const call = () => method.$call(stream, a, b, c);
-  const callInTick = () => {
+  callOnThreadOf(stream.$takesLateCalls, () => {
     const contextOfTask = $getInternalField($asyncContext as any, 0);
     $putInternalField($asyncContext as any, 0, asyncContext);
     process.nextTick(call);
     $putInternalField($asyncContext as any, 0, contextOfTask);
-  };
-  // Another thread may have allocated the stream, but not its state.
-  callOnThreadOf(stream._writableState || stream._readableState, callInTick, stream.$owningThread);
+  });
   return true;
+}
+
+/** Called on a stream whose write was in flight when it was destroyed. A net.Socket may have connected again, and still counts that write. */
+function finishLateWrite(this: any, error: unknown, callback: (error?: unknown) => void): void {
+  const state = this._writableState;
+  if (state.destroyed) return callback(error);
+  if (!state.writing) return;
+  const { writecb } = state;
+  // The error is not one of the new connection.
+  if (error && writecb) state.writecb = () => writecb(error);
+  callback();
+}
+
+function finishLateFinal(
+  this: any,
+  onFinish: (stream: any, state: any, error: unknown) => void,
+  state: any,
+  error: unknown,
+): void {
+  if (state.destroyed) onFinish(this, state, error);
+  else state.pendingcb--;
 }
 
 /** Throws what native code would throw for this native SecureContext when it is too late. */
@@ -572,6 +610,9 @@ export default {
   checkOwner,
   checkOwnerUnlessDestroyed,
   checkOwnerOrLeaveCallToIt,
+  takeLateCalls,
+  finishLateWrite,
+  finishLateFinal,
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,

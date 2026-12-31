@@ -198,6 +198,7 @@ using namespace JSC;
     macro(storage) \
     macro(stream) \
     macro(syscall) \
+    macro(takesLateCalls) \
     macro(text) \
     macro(textDecoderStreamDecoder) \
     macro(textEncoderStreamEncoder) \
@@ -232,7 +233,8 @@ using namespace JSC;
     macro(ownReadableState) \
     macro(owningThread) \
     macro(requestListener) \
-    macro(resumeUnlessFlowing)
+    macro(resumeUnlessFlowing) \
+    macro(takesLateCalls)
 
 class BunBuiltinNames {
     WTF_MAKE_NONCOPYABLE(BunBuiltinNames);

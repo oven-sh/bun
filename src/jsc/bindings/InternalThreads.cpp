@@ -283,9 +283,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallF
             awaited->leaveReactionsToSettler();
     }
     JSObject* object = callFrame->argument(0).getObject();
-    JSValue owningThread = callFrame->argument(2);
-    auto owner = object && owningThread.isNumber() ? Bindgen::Owner { object->owningVM(), static_cast<uint64_t>(owningThread.asNumber()) } : Bindgen::ownerOf(object ? object : arrival);
-    postToOwner(owner, [arrival = Strong<JSPromise>(vm, arrival)] {
+    postToThreadOf(object ? object : arrival, [arrival = Strong<JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), jsUndefined());
     });
     return encodedJSUndefined();

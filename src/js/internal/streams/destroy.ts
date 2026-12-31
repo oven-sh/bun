@@ -56,6 +56,8 @@ function destroy(err, cb) {
     return this;
   }
 
+  if (USES_THREADS) require("internal/threads").takeLateCalls(this);
+
   // We set destroyed to true before firing error callbacks in order
   // to make it re-entrance safe in case destroy() is called within callbacks
   checkError(err, w, r);

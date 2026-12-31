@@ -135,7 +135,8 @@ const callBackDestroyed = USES_THREADS
   ? function (this: any, callback, err, length) {
       const { _readableState: rState, _writableState: wState } = this;
       if (err || rState.ended || wState.ended || length === rState.length || rState.length < rState.highWaterMark)
-        callback(err);
+        require("internal/threads").finishLateWrite.$call(this, err, callback);
+      else this[kCallback] = callback;
     }
   : undefined;
 

@@ -565,8 +565,11 @@ function onwriteError(stream, state, er, cb) {
 }
 
 function onwrite(stream, er) {
-  if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(stream, onwrite, stream, er)) return;
   const state = stream._writableState;
+  if (USES_THREADS) {
+    const { checkOwnerOrLeaveCallToIt, finishLateWrite } = require("internal/threads");
+    if (checkOwnerOrLeaveCallToIt(stream, finishLateWrite, er, state.onwrite)) return;
+  }
 
   if ((state[kState] & kExpectWriteCb) === 0) {
     errorOrDestroy(stream, $ERR_MULTIPLE_CALLBACK());
@@ -842,8 +845,10 @@ function needFinish(state) {
 }
 
 function onFinish(stream, state, err) {
-  if (USES_THREADS && require("internal/threads").checkOwnerOrLeaveCallToIt(stream, onFinish, stream, state, err))
-    return;
+  if (USES_THREADS) {
+    const { checkOwnerOrLeaveCallToIt, finishLateFinal } = require("internal/threads");
+    if (checkOwnerOrLeaveCallToIt(stream, finishLateFinal, onFinish, state, err)) return;
+  }
   if ((state[kState] & kPrefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;

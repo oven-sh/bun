@@ -2080,10 +2080,9 @@ pub mod formatter {
                 T::JSDate => TagPayload::JSON,
                 T::JSPromise => TagPayload::Promise,
 
-                // The engine's generator objects have a cell type of their own, which falls to the last arm.
-                T::Object if value.is_compiled_generator() => TagPayload::JSON,
-
-                T::WrapForValidIterator
+                T::Generator
+                | T::AsyncGenerator
+                | T::WrapForValidIterator
                 | T::RegExpStringIterator
                 | T::JSArrayIterator
                 | T::Iterator
@@ -3009,7 +3008,16 @@ pub mod formatter {
         global_this: &JSGlobalObject,
         value: JSValue,
     ) -> JsResult<Option<bun_core::String>> {
-        if value.js_type() == jsc::JSType::GlobalProxy {
+        use jsc::JSType as T;
+
+        let js_type = value.js_type();
+        if js_type == T::AsyncGenerator {
+            return Ok(Some(BunString::static_("Object [AsyncGenerator]")));
+        }
+        if js_type == T::Generator || (js_type == T::Object && value.is_compiled_generator()) {
+            return Ok(Some(BunString::static_("Object [Generator]")));
+        }
+        if js_type == T::GlobalProxy {
             let target = value.get_proxy_target();
             let name_str = target.get_class_name(global_this)?;
             // `get_class_name` falls back to the native class name when it finds no constructor. Don't print that.

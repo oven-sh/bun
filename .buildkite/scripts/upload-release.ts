@@ -40,20 +40,24 @@ async function trace(command: Command, options?: { cwd?: string }): Promise<void
 /** Each puts its program in `<directory>/bin`. */
 const installers = {
   async "gh"(directory: string) {
-    // From the redirect, because the API is rate limited by IP address until there is a token.
-    const { url } = await fetch("https://github.com/cli/cli/releases/latest", { method: "HEAD" });
-    const version = /\/tag\/v(.+)$/.exec(url)?.[1];
-    if (!version) {
-      throw new Error(`Cannot determine the latest version of gh from ${url}`);
-    }
-    const file = `gh_${version}_linux_${getArch() === "x64" ? "amd64" : "arm64"}.tar.gz`;
-    const download = `https://github.com/cli/cli/releases/download/v${version}/${file}`;
-    await trace(["curl", "-fsSL", download, "-o", file], { cwd: directory });
+    const version = "2.108.0";
+    const [arch, digest] =
+      getArch() === "x64"
+        ? ["amd64", "sha256:09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e"]
+        : ["arm64", "sha256:46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02"];
+    const file = `gh_${version}_linux_${arch}.tar.gz`;
+    const url = `https://github.com/cli/cli/releases/download/v${version}/${file}`;
+    await download(url, join(directory, file), digest);
     await trace(["tar", "-xzf", file, "--strip-components=1"], { cwd: directory });
   },
   async "aws"(directory: string) {
-    const file = `awscli-exe-linux-${getArch() === "x64" ? "x86_64" : "aarch64"}.zip`;
-    await trace(["curl", "-fsSL", `https://awscli.amazonaws.com/${file}`, "-o", file], { cwd: directory });
+    const version = "2.44.8";
+    const [arch, digest] =
+      getArch() === "x64"
+        ? ["x86_64", "sha256:26bcf80dd4a42ea441b4d0e6a993bc517814e4aa2af56d9b943996148cbeae32"]
+        : ["aarch64", "sha256:6310548fa94e90bfa2a789495d841076a5997ae484ede67dca89c7e649a8e348"];
+    const file = `awscli-exe-linux-${arch}-${version}.zip`;
+    await download(`https://awscli.amazonaws.com/${file}`, join(directory, file), digest);
     await trace(["unzip", "-q", file], { cwd: directory });
     await trace([join(directory, "aws", "install"), "-i", join(directory, "aws-cli"), "-b", join(directory, "bin")]);
   },
@@ -65,15 +69,19 @@ const installers = {
         ? ["sentry-cli-Linux-x86_64", "sha256:c958865f9d4000183509ea21b1f04925d5390de6d8d87386b9e69f2b305070c3"]
         : ["sentry-cli-Linux-aarch64", "sha256:b6e49fca868a36d20da2ada1832a0ce2f9ac7012c128207518b09d6b6c991f4d"];
     const path = join(directory, "bin", "sentry-cli");
-    const download = `https://github.com/getsentry/sentry-cli/releases/download/${version}/${file}`;
-    await trace(["curl", "-fsSL", download, "-o", path]);
-    const actual = await getDigest(path);
-    if (actual !== digest) {
-      throw new Error(`Expected ${file} to be ${digest}, got: ${actual}`);
-    }
+    await download(`https://github.com/getsentry/sentry-cli/releases/download/${version}/${file}`, path, digest);
     chmodSync(path, 0o755);
   },
 };
+
+/** Downloads `url` to `path`, and throws unless the SHA-256 of the file is `digest`. */
+async function download(url: string, path: string, digest: string): Promise<void> {
+  await trace(["curl", "-fsSL", url, "-o", path]);
+  const actual = await getDigest(path);
+  if (actual !== digest) {
+    throw new Error(`Expected ${url} to be ${digest}, got: ${actual}`);
+  }
+}
 
 /** Into a temporary directory, because the agent has no root. */
 async function installCommand(name: keyof typeof installers): Promise<void> {

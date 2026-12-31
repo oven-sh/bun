@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-program-without-types-is-not-built-with-its-types-erased.test.ts": {
+    "default": 5000,
+    "asan": 20000
+  },
   "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
     "default": 1500,
     "asan": 6000

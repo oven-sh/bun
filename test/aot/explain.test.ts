@@ -1460,6 +1460,7 @@ const reportFlags: Record<string, string[]> = {
   causes: textAndJSON,
   guards: ["--explain=guards"],
   allocations: ["--explain=allocations"],
+  statistics: ["--explain=statistics"],
 };
 
 const linesOf = (text: string) =>

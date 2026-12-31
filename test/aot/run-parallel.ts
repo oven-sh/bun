@@ -29,6 +29,8 @@
 // NEITHER RUN IS MADE AGAIN WHERE THE TWO PART. A program of which plain Bun has more than one answer fails, and what it races for is fixed in the program.
 //
 // Every program is built in each way of harness/ways.ts: as written, and with its types erased.
+// Where the compiler checks the types of no file, erasing them writes the bytes of the first build again: that build is left out, `ways` says "no types to erase" of it, and stderr counts these.
+// The build where guesses fail counts the files: it takes --explain=statistics for that. Not of a program in TypeScript, nor of one whose first build is asked more than the others or whose lines name the flag.
 // Each executable is held to the same run of plain Bun. Only the first build is asked what the program says that a build counts or prints.
 // A program that says `// Under: <flags>: <why>` is built once more with those flags: it is the witness of a fault that showed only there.
 // And every program is built once more with --aot-testing=FailSpeculations:<n>: one guess in n fails on purpose though its value would have passed. So each program with a loop or a guess walks the ways
@@ -135,7 +137,7 @@ import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { measureHere, openInstructionCounter } from "./analysis-scaling/measure-here";
 import { lineThatLeavesOut, whyLineThatLeavesOutIsNotRead } from "./harness/lines-that-leave-out";
-import { runtimeEnvironment } from "./harness/flags";
+import { buildFlags, runtimeEnvironment } from "./harness/flags";
 import { availableMemory, endAtMemoryLimitTogether } from "./harness/memory-limit";
 import { stacksOf } from "./harness/stacks-of-a-run";
 import { ways } from "./harness/ways";
@@ -181,6 +183,9 @@ type Program = {
   way: "compiled" | `under ${string}`;
   /** Of a build behind the first: why it does not pass today. */
   todoOfWay?: string;
+  /** How many files the compiler checks: the build where guesses fail tells it, the one with erased types waits for it. Undefined where that build counted nothing. */
+  tellFilesChecked?: (count?: number) => void;
+  filesChecked?: Promise<number | undefined>;
 };
 
 // A weight of one is what the build of a small program takes.
@@ -289,6 +294,23 @@ function furtherBuilds({ under, flags: own, buildErrors, isNotBuiltWith }: Progr
     return true;
   });
 }
+const erasesTypes = (flags: readonly string[]) => flags.join(" ") === buildFlags.eraseTypes;
+/**
+ * Whether the compiler is asked. Names do not tell that there are none: it reads TypeScript in a file without an extension too, or behind `with { type: "ts" }`.
+ * A first build that is asked more than the others takes a report, ends in front of its run, runs without collections or is not held to the memory of plain Bun: the second stands for the plain one.
+ */
+function mayHaveNoTypesToErase(program: Program) {
+  const { path, statistics, buildPrints, counts, growth, under, todoOfBuildWith } = program;
+  const builds = furtherBuilds(program);
+  return (
+    !/\.[cm]?tsx?$/.test(path) &&
+    !(statistics.length || buildPrints.length || counts.length || growth) &&
+    !(under.some(erasesTypes) || todoOfBuildWith([buildFlags.eraseTypes]) !== undefined) &&
+    builds.includes(whereGuessesFail) &&
+    builds.some(erasesTypes)
+  );
+}
+const withoutTypesToErase = new Set<Program>();
 // A driver that is killed outright leaves its folder. Every build writes into the folder, and none takes hours.
 for (const name of readdirSync(tmpdir())) {
   if (!name.startsWith("aot-parallel-")) continue;
@@ -810,7 +832,7 @@ function settle(program: Program, verdict: Record<string, unknown>) {
     ...(all.find(({ died }) => died) ??
       all.find(({ state, way }) => state === "fail" && way === "compiled") ??
       all.find(({ state }) => state === "fail") ?? {
-        ...all.find(({ state }) => state !== "todo"),
+        ...all.find(({ way }) => way === "compiled"),
         compileMs: sum("compileMs"),
         runMs: sum("runMs"),
         plainMs: sum("plainMs"),
@@ -1308,6 +1330,10 @@ async function run(program: Program): Promise<void> {
     );
   if ("BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER" in { ...program.env, ...program.envOfExecutable })
     return fail(program, "read", "no user sets BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: what is run runs without it");
+  if (program.filesChecked && (await program.filesChecked) === 0) {
+    withoutTypesToErase.add(program);
+    return settle(program, { state: "no types to erase" });
+  }
   const cwd = dirname(program.path);
   const executable = nextExecutable(basename(program.path).replace(/\.[a-z]+$/, ""));
   const command = (threads: number, entry = "./" + basename(program.path), outfile = executable) => [
@@ -1318,7 +1344,9 @@ async function run(program: Program): Promise<void> {
     `--aot-threads=${threads}`,
     ...program.flags,
     ...(program.flags.includes(whereProofsAreChecked[0]) ? ["--aot-testing=CheckDictionaryReadProofs"] : []),
-    ...(program.statistics.length || (keepsStatistics && program.way === "compiled") ? ["--explain=statistics"] : []),
+    ...(program.statistics.length || program.tellFilesChecked || (keepsStatistics && program.way === "compiled")
+      ? ["--explain=statistics"]
+      : []),
     entry,
     ...program.entryPoints,
     "--outfile",
@@ -1331,6 +1359,7 @@ async function run(program: Program): Promise<void> {
     const cmd = command(threads);
     return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
   });
+  program.tellFilesChecked?.(countedByBuild(build.output.stderr).get("SourceFilesChecked"));
   const remove = noteExecutable(executable);
   try {
     if (build.output.overLimit) {
@@ -1598,8 +1627,9 @@ if (refusal && !deals) {
 const asWritten = files.map(read);
 const all = [
   ...asWritten,
-  ...asWritten.flatMap(program =>
-    furtherBuilds(program).map(flags => {
+  ...asWritten.flatMap(program => {
+    const asked = mayHaveNoTypesToErase(program) ? Promise.withResolvers<number | undefined>() : undefined;
+    return furtherBuilds(program).map(flags => {
       const way = `under ${flags.join(" ")}` as const;
       return {
         ...program,
@@ -1614,33 +1644,40 @@ const all = [
         growth: undefined,
         growthNotRead: undefined,
         buildPrints: [],
+        tellFilesChecked: flags === whereGuessesFail ? asked?.resolve : undefined,
+        filesChecked: erasesTypes(flags) ? asked?.promise : undefined,
       };
-    }),
-  ),
+    });
+  }),
 ];
 for (const { file } of all) waysLeft.set(file, (waysLeft.get(file) ?? 0) + 1);
 all.sort((one, other) => expectedTimeOf(other) - expectedTimeOf(one));
-expectedTimeOfAll = all.reduce((sum, program) => sum + expectedTimeOf(program), 0);
+expectedTimeOfAll = all.reduce((sum, program) => sum + (program.filesChecked ? 0 : expectedTimeOf(program)), 0);
 if (deals) {
   // A build with a check takes about twice as long as one without.
   const buildsOf = (program: Program) =>
-    furtherBuilds(program).reduce((builds, flags) => builds + (flags.some(isCheck) ? 2 : 1), 1);
+    furtherBuilds(program).reduce(
+      (builds, flags) => builds + (flags.some(isCheck) ? 2 : 1),
+      mayHaveNoTypesToErase(program) ? 0 : 1,
+    );
   for (const program of all)
     if (program.way === "compiled")
       console.log(JSON.stringify({ ms: program.weight * buildsOf(program) * msOfWeight, files: [program.file] }));
   process.exit(0);
 }
-const runs = all.map(program => run(program));
+const runs = all.map(program => run(program).finally(() => program.tellFilesChecked?.()));
 void Promise.all(runs.filter((_, index) => !all[index].runsByItself)).then(() => othersAreThrough.resolve());
 await Promise.all(runs);
 console.error(describeTime());
+const built = all.filter(program => !withoutTypesToErase.has(program));
 const buildsOfWays = new Map<string, number>();
-for (const { way } of all) buildsOfWays.set(way, (buildsOfWays.get(way) ?? 0) + 1);
+for (const { way } of built) buildsOfWays.set(way, (buildsOfWays.get(way) ?? 0) + 1);
 console.error(
   `builds by way: ${Array.from(buildsOfWays, ([way, builds]) => `${way} ${builds}`).join(" | ")}` +
-    (takesTheFirstBuildAlone ? " | --no-erased leaves out every build behind the first" : ""),
+    (takesTheFirstBuildAlone ? " | --no-erased leaves out every build behind the first" : "") +
+    (withoutTypesToErase.size ? ` | no types to erase in ${withoutTypesToErase.size}` : ""),
 );
-const notCompared = all.filter(({ way, printsWhatIsSaved }) => way !== "compiled" && printsWhatIsSaved);
+const notCompared = built.filter(({ way, printsWhatIsSaved }) => way !== "compiled" && printsWhatIsSaved);
 const notBuilt = asWritten.flatMap(program =>
   furtherBuilds({ ...program, isNotBuiltWith: () => false })
     .filter(program.isNotBuiltWith)

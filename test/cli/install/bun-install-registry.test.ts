@@ -12651,6 +12651,31 @@ describe.concurrent("outdated", () => {
     expect(await exited).toBe(0);
   });
 
+  test.each(["--no-summary", "--quiet", "--silent"])("%s controls the banner and table", async flag => {
+    const { packageDir, packageJson, env } = await setupTest();
+    await write(packageJson, JSON.stringify({ dependencies: { "no-deps": "1.0.0" } }));
+    await runBunInstall(env, packageDir);
+
+    const testEnv = { ...env, NO_COLOR: "1" };
+    const normal = await runBunOutdated(testEnv, packageDir);
+    expect(normal).toMatch(/^bun outdated v[^\n]*\n/);
+    expect(normal).toMatch(/\| no-deps\s+\| 1\.0\.0\s+\| 1\.0\.0\s+\| 2\.0\.0\s+\|/);
+
+    await using proc = spawn({
+      cmd: [bunExe(), "outdated", flag],
+      cwd: packageDir,
+      env: testEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: flag === "--silent" ? "" : normal.slice(normal.indexOf("\n") + 1),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   async function setupWorkspace(packageDir: string) {
     await Promise.all([
       write(

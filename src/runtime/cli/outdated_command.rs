@@ -7,7 +7,9 @@ use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::package_manager::workspace_manifests::{
     BrokenMember, DeclaredDependencies, DeclaredDependency, is_outdated,
 };
-use bun_install::package_manager::{Subcommand, WorkspaceFilter, populate_manifest_cache};
+use bun_install::package_manager::{
+    LogLevel, Subcommand, WorkspaceFilter, populate_manifest_cache,
+};
 use bun_install::{CommandLineArguments, PackageID, PackageManager};
 use bun_wyhash::hash;
 
@@ -96,12 +98,6 @@ fn package_patterns_select(
 
 impl OutdatedCommand {
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
-        bun_core::prettyln!(
-            "<r><b>bun outdated <r><d>v{}<r>",
-            Global::package_json_version_with_sha,
-        );
-        Output::flush();
-
         let cli = CommandLineArguments::parse(Subcommand::Outdated)?;
 
         let (manager, original_cwd) =
@@ -117,6 +113,16 @@ impl OutdatedCommand {
                     Global::crash();
                 }
             };
+
+        if manager.options.should_print_command_name()
+            && manager.options.log_level != LogLevel::Quiet
+        {
+            bun_core::prettyln!(
+                "<r><b>bun outdated <r><d>v{}<r>",
+                Global::package_json_version_with_sha,
+            );
+            Output::flush();
+        }
 
         manager.load_lockfile_from_cwd_or_exit("nothing outdated");
         Self::outdated_dispatch(&original_cwd, manager)
@@ -141,8 +147,17 @@ impl OutdatedCommand {
             manager,
             populate_manifest_cache::Packages::Ids(&workspace_pkg_ids),
         )?;
+
+        let table = Self::collect_outdated(manager, &workspace_pkg_ids, was_filtered);
+        if manager.options.log_level.is_silent() {
+            if manager.log.has_errors() {
+                Global::crash();
+            }
+            return Ok(());
+        }
+
         // The table covers what could be checked; what could not follows it.
-        if let Some(table) = Self::collect_outdated(manager, &workspace_pkg_ids, was_filtered) {
+        if let Some(table) = table {
             if Output::enable_ansi_colors_stdout() {
                 Self::print_outdated_info_table::<true>(manager, &table);
             } else {

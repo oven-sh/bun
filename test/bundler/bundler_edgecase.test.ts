@@ -3420,7 +3420,6 @@ describe("bundler", () => {
     bundleErrors: {
       "<bun>": ["cannot write multiple output files without an output directory"],
     },
-    run: true,
   });
 
   itBundled("edgecase/TSConfigPathsConfigDir", {

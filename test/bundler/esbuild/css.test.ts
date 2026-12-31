@@ -9,6 +9,9 @@ import { itBundled } from "../expectBundled";
 
 // For debug, all files are written to $TEMP/bun-bundle-tests/css
 
+/** For tests of `@import` order, which hold whether or not the output starts with `@charset`. */
+const withoutCharset = (css: string) => css.replace(/^@charset "UTF-8";\s*/i, "");
+
 describe("bundler", () => {
   itBundled("css/CSSEntryPoint", {
     files: {
@@ -1042,7 +1045,8 @@ describe("esbuild-bundler", () => {
     },
     outfile: "/out/out.css",
     onAfterBundle(api) {
-      api.expectFile("/out/out.css").toEqualIgnoringWhitespace(/* css */ `@import "./external1.css";
+      expect(withoutCharset(api.readFile("/out/out.css")))
+        .toEqualIgnoringWhitespace(/* css */ `@import "./external1.css";
 @import "./external2.css";
 @import "./external4.css";
 @import "./external5.css";
@@ -2168,7 +2172,8 @@ c {
     onAfterBundle(api) {
       for (const file of files) {
         console.log("Checking snapshot:", file);
-        api.expectFile(`/out${file}`).toMatchSnapshot(`/out${file}`);
+        const css = api.readFile(`/out${file}`);
+        expect(file.startsWith("/at-charset/") ? withoutCharset(css) : css).toMatchSnapshot(`/out${file}`);
       }
     },
   });

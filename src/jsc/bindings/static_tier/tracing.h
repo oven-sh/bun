@@ -1820,6 +1820,15 @@ RARE void stay_below_ceiling(i64 before) {
   if (was_full) ceiling_bytes = marked_bytes < live * 3 / 4 ? 0 : i64_max(live + room, marked_bytes + least);
   if (i64 excess = until_collection - i64_max(ceiling_bytes - marked_bytes, least); ceiling_bytes && excess > 0) allowance -= excess, until_collection -= excess;
 }
+// Where the limit leaves no room for the mark stack. A heap that is smaller than that, and is merely due for its first collection, gets a larger allowance instead.
+RARE B puts_off_first_collection(u32 reason) {
+  if (mark_stack || reason & ~(AMID_OBJECT | BETWEEN_TURNS) || is_pressed || awaits_marks() || (the_bridge && BRIDGE.joint)) return false;
+  InHeap in_heap;
+  SetForScope keeps(errno, +errno);
+  i64 bytes = i64_max(allowance - until_collection, pages_in_use() * PAGE);
+  if (bytes >= (i64)needed_mark_stack() || !lacks_room_for_mark_stack(spare_room()) || makes_room_for_mark_stack()) return false;
+  return allowance += bytes, until_collection += bytes, true;
+}
 // One only ends once its remains are left. After that, "collect_from" may start others. See pending.h.
 NO_ROOT enum : u8 { NO_COLLECTION, AMID_COLLECTION, AFTER_COLLECTION } collection_stage;
 // Its own frame is only searched by a collection that it starts in turn.
@@ -1836,7 +1845,10 @@ OUTLINE void collect_from(u32 reason, P frame) {
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
   int error = *find_errno();
-  if (UNLIKELY(lean.is_on)) makes_room_for_mark_stack();
+  if (UNLIKELY(lean.is_on)) {
+    if (puts_off_first_collection(reason)) return;
+    makes_room_for_mark_stack();
+  }
   if (collection_stage == NO_COLLECTION && is_feigned(3, !(reason & FULLY))) provoke_pressure();
   // The calls that have not returned yet.
   NO_ROOT u32 depth;
@@ -1918,6 +1930,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!reason && !is_provoked && grace && until_collection >= 0 && !is_shelving_due) return;
   if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
+  if (UNLIKELY(lean.is_on) && puts_off_first_collection(reason)) return;
   if (UNLIKELY(upper_size) && move_in_upper_heap(reason, is_provoked)) return;
   // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
   u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + 2 * state.used_pages * PAGE / FINER_HALF + shunned_count) * PAGE;

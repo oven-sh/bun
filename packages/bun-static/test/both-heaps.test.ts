@@ -81,6 +81,9 @@ describe.skipIf(!hasTier || isASAN).each(["--without=inference", "--without=part
     check("also where that was in large cells", "callAfterLists", [0, 20]);
     check("the first collection may come when the engine has taken all", "firstCollection", ["RangeError"]);
     check("also where the spare room is less than its stack", "firstCollection", ["RangeError"], 290);
+    if (flag === "--without=inference" && limit === "-d")
+      for (const when of ["between", "amid"])
+        check(`it waits while the engine keeps all, ${when} jobs`, `dueWhileFull ${when}`, ["RangeError", 0], 250);
     check("what the engine drops after an error goes within the same call", "withinCall", [3e7]);
     check("to refuse a size takes no full collection each time", "refusedSizes", [300, true]);
     check("nor if both heaps refuse in turn", "refusedByBoth", [600, true], 520);

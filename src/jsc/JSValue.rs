@@ -2552,7 +2552,11 @@ impl JSValue {
         }
     }
     /// Structured-clone to bytes.
-    pub fn serialize(self, global: &JSGlobalObject, to: SerializeFor) -> JsResult<Vec<u8>> {
+    pub fn serialize(
+        self,
+        global: &JSGlobalObject,
+        to: SerializeFor,
+    ) -> JsResult<structured_clone::Serialized> {
         let bytes = JsScope::of(global, |cx| {
             structured_clone::to_bytes(cx, JsLocal::new(&cx.heap, self), to.into())
         });

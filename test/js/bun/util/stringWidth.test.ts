@@ -684,7 +684,18 @@ describe("stringWidth extended", () => {
     test("Devanagari with combining marks", () => {
       expect(Bun.stringWidth("क")).toBe(1); // Ka
       expect(Bun.stringWidth("क्")).toBe(1); // Ka + virama (combining)
-      expect(Bun.stringWidth("कि")).toBe(1); // Ka + vowel sign i (combining)
+      expect(Bun.stringWidth("कि")).toBe(2); // Ka + vowel sign i (spacing mark, 1 column)
+    });
+
+    test("spacing vowel signs count as one column each", () => {
+      // These Indic vowel signs are spacing marks (Mc), so a consonant plus a
+      // vowel sign moves the cursor two columns, as xterm, vim and git count it.
+      expect(Bun.stringWidth("কি")).toBe(2);
+      expect(Bun.stringWidth("বিজ্ঞান")).toBe(6);
+      expect(Bun.stringWidth("हिन्दी")).toBe(5);
+      expect(Bun.stringWidth("ગુજરાતી")).toBe(6);
+      expect(Bun.stringWidth("മലയാളം")).toBe(6);
+      expect(Bun.stringWidth("আমি বাংলায় কথা বলি")).toBe(18);
     });
 
     test("Thai with combining marks", () => {

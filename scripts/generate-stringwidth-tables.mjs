@@ -125,10 +125,8 @@ if (!inRanges(0x4e00, wideRanges) || !inRanges(0x300, nonspacingMarkRanges) || !
 
 // Zero-width: controls, every nonspacing/enclosing mark (Mn/Me), conjoining
 // Hangul jungseong/jongseong, and the invisible format characters glibc
-// wcwidth() and string-width treat as zero-width. Deliberate deviations:
-// prepended concatenation marks (U+0600..) are zero-width, and the Indic
-// block heuristic below also zero-widths spacing vowel signs (Mc) so a
-// consonant+vowel-sign syllable stays one column.
+// wcwidth() and string-width treat as zero-width. Deliberate deviation:
+// prepended concatenation marks (U+0600..) are zero-width.
 function isZeroWidth(cp) {
   if (cp <= 0x1f) return true;
   if (cp >= 0x7f && cp <= 0x9f) return true;
@@ -160,15 +158,6 @@ function isZeroWidth(cp) {
   if (cp === 0xfeff) return true;
   if (cp >= 0xd800 && cp <= 0xdfff) return true;
   if ((cp >= 0x600 && cp <= 0x605) || cp === 0x6dd || cp === 0x70f || cp === 0x8e2) return true;
-  // Indic vowel-sign heuristic (covers the spacing Mc vowel signs, not just
-  // the Mn ones): a consonant plus vowel sign renders as one column.
-  if (cp >= 0x900 && cp <= 0xd4f) {
-    const offset = cp & 0x7f;
-    if (offset <= 0x02) return true;
-    if (offset >= 0x3a && offset <= 0x4d && offset !== 0x3d) return true;
-    if (offset >= 0x51 && offset <= 0x57) return true;
-    if (offset >= 0x62 && offset <= 0x63) return true;
-  }
   // Tag characters.
   if (cp >= 0xe0000 && cp <= 0xe007f) return true;
   return false;
@@ -265,8 +254,7 @@ const output = `// clang-format off
 // Zero-width: C0/C1 controls, soft hyphen, every Mn/Me mark, conjoining Hangul
 // jungseong/jongseong (U+1160-U+11FF, U+D7B0-U+D7FF), invisible format
 // characters (bidi controls, ZWSP/ZWJ/ZWNJ, U+2060-206F, tags, BOM),
-// surrogates and the Indic vowel-sign heuristic; see isZeroWidth() in the
-// generator.
+// and surrogates; see isZeroWidth() in the generator.
 #pragma once
 
 #include <cstdint>

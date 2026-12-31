@@ -133,6 +133,7 @@ pub enum RedirectCredentialsPolicy {
     #[default]
     SameOrigin,
     /// `bun install`: also http -> https on the same hostname, from port 80 to port 443 or on one port.
+    /// Its `tls_props` are a credential of the registry too, and stay behind with the headers.
     HttpsUpgrade,
 }
 
@@ -791,6 +792,9 @@ pub struct HTTPClient<'a> {
 
     pub(crate) state: InternalState<'a>,
     pub(crate) tls_props: Option<ssl_config::SharedPtr>,
+    /// `tls_props`, from the redirect that left them behind until the next attempt. See
+    /// [`RedirectCredentialsPolicy::HttpsUpgrade`].
+    pub(crate) tls_props_before_redirect: Option<ssl_config::SharedPtr>,
     /// The custom SSL context used for this request (None = default context).
     /// Set by HTTPThread.connect() when using custom TLS configs.
     pub(crate) custom_ssl_ctx: Option<RefPtr<HttpsContext>>,
@@ -2470,6 +2474,17 @@ impl<'a> HTTPClient<'a> {
         // the current logic will allow one less redirect than requested
         if self.remaining_redirect_count == 0 {
             return Err(crate::Error::TooManyRedirects);
+        }
+        if self.flags.redirect_credentials == RedirectCredentialsPolicy::HttpsUpgrade
+            && self.tls_props.is_some()
+            && let Some(from) = &self.prev_url
+        {
+            let hop = RedirectHop::between(from.get(), self.url.get());
+            if !hop.same_origin && !hop.https_upgrade {
+                self.tls_props_before_redirect = self.tls_props.take();
+                // `connect` only replaces it for a request that has `tls_props`.
+                self.custom_ssl_ctx = None;
+            }
         }
         // also reset proxy to redirect
         self.flags.proxy_tunneling = false;

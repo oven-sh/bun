@@ -46,6 +46,8 @@ pub struct Options {
     pub(crate) registries: Npm::registry::Map,
     /// `.npmrc` `//host/path/` credential lines, resolved by request URL.
     pub(crate) url_auth: Vec<Npm::registry::UrlAuth>,
+    /// `.npmrc` `certfile` and `keyfile` pairs, resolved by request URL.
+    pub(crate) client_certificates: Vec<Npm::registry::ClientCertificate>,
     pub(crate) cache_directory: &'static [u8],
     pub enable: Enable,
     pub do_: Do,
@@ -140,6 +142,7 @@ impl Default for Options {
             scope: Npm::registry::Scope::default(),
             registries: Npm::registry::Map::default(),
             url_auth: Vec::new(),
+            client_certificates: Vec::new(),
             cache_directory: b"",
             enable: Enable::default(),
             do_: Do::default(),
@@ -301,9 +304,12 @@ impl Options {
         }
     }
 
-    /// False if `tarball_credentials` finds nothing for a tarball URL, whatever the URL is.
+    /// False if neither `tarball_credentials` nor `client_certificate` finds anything for a
+    /// tarball URL, whatever the URL is.
     pub(crate) fn has_tarball_url_credentials(&self) -> bool {
-        self.scope.has_credentials() || !self.url_auth.is_empty()
+        self.scope.has_credentials()
+            || !self.url_auth.is_empty()
+            || !self.client_certificates.is_empty()
     }
 
     /// Follows the order of npm's `getAuth`: the `.npmrc` line for the tarball's own URL, or else
@@ -330,6 +336,104 @@ impl Options {
             };
         }
         own.map(|entry| &entry.credentials)
+    }
+
+    /// The `.npmrc` client certificate of a request to `url`, as the TLS options of that request.
+    /// It is found like `tarball_credentials` finds a credential: under the URL's own key, or else
+    /// under the key of `scope`, the registry that the request is for, if the two share an origin.
+    /// No other source can hold one, so it combines with whatever credential the request has.
+    pub fn client_certificate(
+        &self,
+        scope: &Npm::registry::Scope,
+        url: &bun_url::URL,
+        // As in `tarball_credentials`.
+        normalized: bool,
+    ) -> Option<bun_http::ssl_config::SharedPtr> {
+        use Npm::registry::ClientCertificate;
+        if self.client_certificates.is_empty() {
+            return None;
+        }
+        let own = (normalized && url.is_https())
+            .then(|| ClientCertificate::find_entry(&self.client_certificates, url))
+            .flatten();
+        let entry = own.or_else(|| {
+            let registry = scope.url.url();
+            same_origin(url, &registry)
+                .then(|| ClientCertificate::find_entry(&self.client_certificates, &registry))
+                .flatten()
+        })?;
+        entry.tls.get_or_init(|| self.tls_config(entry)).clone()
+    }
+
+    /// Why `request` failed, if that is a `.npmrc` client certificate that the HTTP thread cannot
+    /// load. No other attempt changes that. The HTTP thread only says `FailedToOpenSocket`, which
+    /// is also its name for a `connect(2)` that fails at once, so this loads the pair again.
+    pub(crate) fn unusable_client_certificate(
+        &self,
+        request: Option<&bun_http::AsyncHTTP<'_>>,
+        response: &bun_http::HTTPClientResult<'_>,
+    ) -> Option<Npm::registry::UnusableClientCertificate> {
+        if !matches!(response.fail, Some(bun_http::Error::FailedToOpenSocket)) {
+            return None;
+        }
+        let tls = request?.tls_props_of_last_hop()?;
+        let index = self.client_certificates.iter().position(|entry| {
+            matches!(entry.tls.get(), Some(Some(own)) if core::ptr::eq(&raw const **own, &raw const **tls))
+        })?;
+        self.client_certificates[index].why_unusable(index, tls)
+    }
+
+    /// Each request under one `.npmrc` key fails for the same reason, which is said once. True
+    /// if this is that time.
+    pub(crate) fn is_first_report(&self, cause: &Npm::registry::UnusableClientCertificate) -> bool {
+        !self.client_certificates[cause.index]
+            .was_reported
+            .replace(true)
+    }
+
+    /// The certificate changes who the client is, and not which servers it trusts.
+    fn tls_config(
+        &self,
+        certificate: &Npm::registry::ClientCertificate,
+    ) -> Option<bun_http::ssl_config::SharedPtr> {
+        use bun_core::SensitiveCString;
+        use bun_http::ssl_config::{Builder, CertificateList, global_registry};
+        let mut config = Builder::default();
+        config.requires_custom_request_ctx = true;
+        match certificate.read() {
+            Ok([cert, key]) => {
+                config.cert = Some(Box::new([cert]));
+                config.key = Some(Box::new([key]));
+            }
+            // As in npm, only this is no certificate.
+            Err(file) if file.error.get_errno() == bun_sys::E::ENOENT => {
+                // In auto-install, stderr is the script's.
+                if !self.runtime_auto_install && self.log_level != LogLevel::Silent {
+                    bun_core::warn!(
+                        "could not find the .npmrc {} '{}', so no client certificate is sent",
+                        file.option,
+                        bstr::BStr::new(file.path),
+                    );
+                }
+                return None;
+            }
+            // The HTTP thread can't read the file either, and `why_unusable` says why.
+            Err(_) => {
+                config.cert_file_name = Some(SensitiveCString::new(&certificate.certfile));
+                config.key_file_name = Some(SensitiveCString::new(&certificate.keyfile));
+            }
+        }
+        // Auto-install starts the HTTP thread without `ca` and `cafile`, so the default context
+        // has neither.
+        if !self.runtime_auto_install {
+            if !self.ca_file_name.is_empty() {
+                config.ca_file_name = Some(SensitiveCString::new(self.ca_file_name));
+            }
+            if !self.ca.is_empty() {
+                config.ca = Some(CertificateList::new(self.ca.iter().map(|ca| &**ca)));
+            }
+        }
+        Some(global_registry::intern(config.build(true, None, None)))
     }
 }
 
@@ -758,6 +862,9 @@ impl Options {
                     self.url_auth.push(url_auth);
                 }
             }
+            (self.client_certificates).extend(
+                (config.client_certificates.iter()).map(Npm::registry::ClientCertificate::from_api),
+            );
         }
 
         for config in bunfigs.into_iter().flatten() {

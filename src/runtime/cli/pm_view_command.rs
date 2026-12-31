@@ -129,7 +129,14 @@ pub(crate) fn view(
     let mut response_buf = MutableString::init(2048);
     let header_buf: &[u8] = headers.content.written_slice();
     let href = url.href;
-    let req = manager.registry_request(http::Method::GET, url, headers.entries, header_buf, b"");
+    let req = manager.registry_request(
+        manager.options.client_certificate(scope, &url, true),
+        http::Method::GET,
+        url,
+        headers.entries,
+        header_buf,
+        b"",
+    );
 
     let res = match manager.send_with_retries(req, &mut response_buf) {
         Ok(r) => r,

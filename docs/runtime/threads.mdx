@@ -33,6 +33,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **mysql2** shares its row parsers between connections, so a query can return the values of another thread's query with no error, even with a pool each. Its first connections can also fail in iconv-lite, with `Encoding not recognized: 'cesu8'`. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **postgres** (Postgres.js) writes all messages through one module-level buffer, so threads corrupt each other's queries, even with a client each. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
+- **pino** throws a `TypeError`, drops or repeats lines with no error, or hangs, when threads share a logger that writes to a file. Create it with `pino(pino.destination({ dest, sync: true }))`, and hold one `Lock` around each call. With `sync: false` or a transport it writes from its own callbacks, so it loses lines even with a lock.
 - **winston** drops lines with no error when threads share a logger, so hold one `Lock` around each call. Its `File` and `Stream` transports only work on the thread that created their stream, even with a lock.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
@@ -955,6 +956,8 @@ When a thread ends, an idle socket that is unref'd emits `"error"` with `ECONNRE
 An open TLS connection is reset when its thread ends, so the peer can lose the last writes, even after their callbacks have run. That includes the responses of an unref'd server. If the data must arrive, don't unref the socket or the server, and close it when you're done.
 
 If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out. An unref'd socket doesn't keep it alive, so its peer can lose that output.
+
+An unref'd `Worker` is terminated when the thread that created it ends, even if the process goes on. The messages that it hasn't handled are lost, with no `"error"` or `"exit"` event. Create it on the main thread, or don't unref it: the thread, and its `asyncJoin()`, then wait until the `Worker` exits or is terminated.
 
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it before the thread ends. Using or closing it later, such as in a stream's callback, can hang or throw an uncaught `ConcurrentAccessError`.
 

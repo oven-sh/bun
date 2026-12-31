@@ -401,10 +401,10 @@ impl ShellSubprocess {
         let handler = unsafe { bun_spawn::ProcessExit::of(this.as_ptr()) };
         this.process.set_exit_handler(handler);
         if let Some(id) = interp.context.get() {
-            // Freed already (the graph was collected): `interrupted()` ends the script.
+            // Removed already (the graph was collected): `interrupted()` ends the script.
             if let Some(context) = jsc::virtual_machine::VirtualMachine::get().graph_context(id) {
                 // SAFETY: `this` is a live heap allocation, and its abort handle is disarmed on drop.
-                unsafe { jsc::AbortHandle::arm_owner(this.as_ptr(), context) };
+                unsafe { jsc::AbortHandle::arm_owner_raw(this.as_ptr(), context) };
             }
         }
 

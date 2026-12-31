@@ -74,8 +74,8 @@ pub trait AnyRefCounted: Sized {
     /// `this` must point to a live `Self` and the caller must own one ref.
     unsafe fn rc_deref(this: *mut Self);
     /// # Safety
-    /// `this` must point to a live `Self`.
-    unsafe fn rc_has_one_ref(this: *const Self) -> bool;
+    /// `this` must point to a `Self` that has not been freed. Its last ref can be released: the result is then 0.
+    unsafe fn rc_count(this: *const Self) -> u32;
     /// Debug-asserts the refcount has not already been destroyed.
     ///
     /// # Safety
@@ -211,9 +211,11 @@ impl<T: RefCounted> AnyRefCounted for T {
         // SAFETY: caller contract — `this` points to a live T
         unsafe { RefCount::<T>::deref(this) }
     }
-    unsafe fn rc_has_one_ref(this: *const Self) -> bool {
-        // SAFETY: caller contract — `this` points to a live T
-        unsafe { (*T::get_ref_count(this.cast_mut())).has_one_ref() }
+    unsafe fn rc_count(this: *const Self) -> u32 {
+        // SAFETY: caller contract
+        let count = unsafe { &*T::get_ref_count(this.cast_mut()) };
+        count.assert_single_threaded();
+        count.get()
     }
     unsafe fn rc_assert_valid(this: *const Self) {
         // SAFETY: caller contract — `this` points to a live T
@@ -550,7 +552,10 @@ impl<T: AnyRefCounted> From<crate::AliasableBox<T>> for RefPtr<T> {
     fn from(value: crate::AliasableBox<T>) -> Self {
         let ptr = value.into_non_null();
         // SAFETY: it was owned up to here, so it is live.
-        debug_assert!(unsafe { T::rc_has_one_ref(ptr.as_ptr()) });
+        unsafe {
+            T::rc_assert_valid(ptr.as_ptr());
+            debug_assert_eq!(T::rc_count(ptr.as_ptr()), 1);
+        }
         Self(ptr)
     }
 }

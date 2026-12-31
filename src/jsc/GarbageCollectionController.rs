@@ -157,6 +157,8 @@ impl GarbageCollectionController {
         if self.disabled.get() {
             return;
         }
+        // SAFETY: no borrow of a context outlasts the callback that took it.
+        unsafe { vm.free_collected_graph_contexts() };
         // Timer chatter in a parked app churns a few blocks per tick, a few MB per 30 s tick with nothing collecting in
         // between (a TUI at its prompt: 70-200 KB/s); real work grows the heap by far more (one request: 15 MB and up).
         const IDLE_GROWTH_SLACK_MIN: usize = 2 * 1024 * 1024;

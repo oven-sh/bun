@@ -1040,15 +1040,13 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if let Some(entry) = hot.get_entry(&HotKey::Server(config.id.clone())) {
                 macro_rules! reload {
                     ($T:ty) => {{
-                        // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
-                        let server: &$T = unsafe { &*entry.ptr.cast::<$T>() };
+                        // SAFETY: tag was matched; ptr was inserted as `*mut $T` below. `stop` removes the entry
+                        // before the server releases `open_ref`.
+                        let server = unsafe { bun_ptr::RefPtr::init_ref(entry.ptr.cast::<$T>()) };
                         server.apply_reload(&mut config, global_object)?;
                         // Its handlers are the calling script's now, and so is the server: it goes
                         // with that script's context, not with the one that first listened.
-                        server.abort_handle.leave();
-                        server.context.set(context.id());
-                        // SAFETY: heap-allocated; leaves its context in `stop_listening` / `drop`.
-                        unsafe { bun_jsc::AbortHandle::arm_owner(entry.ptr.cast::<$T>(), context) };
+                        server.join_context(context);
                         return Ok(server.js_value.get_or_undefined());
                     }};
                 }
@@ -1074,6 +1072,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             let Some((server, route_list_object)) = <$ServerType>::listen(server) else {
                 return Ok(JSValue::ZERO);
             };
+            server.join_context(context);
             let server = crate::generated_bindgen::server::$js::wrap(server, global_object);
             let server_ref: &$ServerType = &server;
             let obj = server.to_js();
@@ -1116,11 +1115,6 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             // "server just started" GC nudge split out of `listen()`.
             drop(_handler_pins);
             server_ref.gc_hint_after_listen();
-
-            server_ref.context.set(context.id());
-            // SAFETY: `server` is heap-allocated and leaves its context in
-            // `stop_listening` / `drop`.
-            unsafe { bun_jsc::AbortHandle::arm_owner(server.as_ptr(), context) };
 
             // `init` moved `config` into the server (`mem::take`), so the
             // local `config` is defaulted from here on — read `allow_hot`

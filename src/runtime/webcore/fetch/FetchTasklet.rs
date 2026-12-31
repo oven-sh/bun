@@ -382,6 +382,7 @@ impl HTTPRequestBody {
     }
 }
 
+// Not a `RefCountedAbortHandleOwner`: `drop_unless_last` takes the count through 0 on the HTTP thread.
 jsc::impl_abort_handle_owner!(FetchTasklet, abort_handle, |this, cause| {
     // SAFETY: trait contract — `this` is live; JS thread.
     let this = unsafe { &*this };
@@ -2108,7 +2109,7 @@ impl FetchTasklet {
 
         if let Some(signal) = fetch_options.signal {
             // SAFETY: the tasklet is heap-allocated and drops its handle with itself.
-            unsafe { jsc::AbortHandle::follow_owner(fetch_tasklet.as_ptr(), signal) };
+            unsafe { jsc::AbortHandle::follow_signal_raw(fetch_tasklet.as_ptr(), signal) };
         }
         (fetch_tasklet, http)
     }
@@ -2397,7 +2398,7 @@ impl FetchTasklet {
         // else accesses `http_state`.
         let mut http_state = unsafe {
             (*node).progress.get_mut().js_ref = Some(js_ref);
-            jsc::AbortHandle::arm_owner(node, cx.context());
+            jsc::AbortHandle::arm_owner_raw(node, cx.context());
             Unique::from_raw(UnsafeCell::raw_get(&raw const (*node).http_state))
         };
         let traced = match fetch_trace::hook(cx.global()) {

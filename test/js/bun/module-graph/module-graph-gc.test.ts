@@ -721,3 +721,117 @@ test.concurrent.each([2, 3, 4])(
   },
   60_000,
 );
+
+test.concurrent.each([
+  [
+    "Bun.file().writer() closes the writer",
+    `const file = Bun.file(${JSON.stringify(file("written.txt"))});
+    enterLastAsyncContext();
+    const writer = file.writer({ get path() { leaveAndCollectGraph(); } });
+    await new Promise(setImmediate);
+    writer.write("x");
+    await writer.end();
+    console.log(JSON.stringify(await file.text()));`,
+    '""\n',
+  ],
+  [
+    "S3File.writer() leaves end() pending",
+    `const credentials = { accessKeyId: "id", secretAccessKey: "key" };
+    const file = Bun.S3Client.file("file", { endpoint: "http://127.0.0.1:1", bucket: "bucket", ...credentials });
+    enterLastAsyncContext();
+    const writer = file.writer({ get type() { leaveAndCollectGraph(); } });
+    writer.write("x");
+    const ended = writer.end();
+    await new Promise(setImmediate);
+    console.log(Bun.peek.status(ended));`,
+    "pending\n",
+  ],
+  [
+    "a Bun.SQL dial closes the socket",
+    `const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    // Only an open connection keeps the process alive.
+    server.unref();
+    const sql = new Bun.SQL({
+      adapter: "postgres",
+      hostname: "127.0.0.1",
+      port: server.port,
+      max: 1,
+      tls: { rejectUnauthorized: false },
+      connectionTimeout: 0,
+      password: () => ({ toString: () => (enterLastAsyncContext(), "password") }),
+    });
+    Object.defineProperty(sql.options.tls, "checkServerIdentity", { get: leaveAndCollectGraph });
+    const connected = sql.connect();
+    process.on("exit", () => console.log(asyncContexts.length, Bun.peek.status(connected)));`,
+    "0 pending\n",
+  ],
+])("ModuleGraph GC: a disposed graph collected during %s", async (_, code, expected) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { AsyncLocalStorage } = require("node:async_hooks");
+      const vm = require("node:vm");
+      globalThis.asyncContexts = [AsyncLocalStorage.snapshot()];
+      // The timeout ends the call before it restores the async context.
+      function enterLastAsyncContext() {
+        const source = "asyncContexts.at(-1)(() => { asyncContexts.pop(); for (;;); })";
+        for (const length = asyncContexts.length; asyncContexts.length === length; )
+          try { vm.runInThisContext(source, { timeout: 5 }); } catch {}
+      }
+      function leaveAndCollectGraph() {
+        // Options are also read before the graph's context is entered and after it is left.
+        if (asyncContexts.length !== 1) return;
+        enterLastAsyncContext();
+        Bun.gc(true);
+      }
+      (() => {
+        using graph = new Bun.ModuleGraph();
+        asyncContexts.push(graph.run(() => AsyncLocalStorage.snapshot()));
+      })();
+      await new Promise(setImmediate);
+      ${code}
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  ["a beforeExit listener", `process.on("beforeExit", () => { console.log("last tick"); collect(); });`],
+  [
+    "the last callback",
+    `setImmediate(() => {
+      setImmediate(() => { console.log("last tick"); collect(); });
+      setImmediate(() => console.log("kept alive")).unref();
+    });`,
+  ],
+])("ModuleGraph GC: collecting disposed graphs in %s does not keep the event loop alive", async (_, code) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const graphs = Array.from({ length: 20 }, () => new Bun.ModuleGraph());
+      for (const graph of graphs) graph.dispose();
+      function collect() {
+        if (graphs.length === 0) process.exit(1);
+        graphs.length = 0;
+        Bun.gc(true);
+        if (require("bun:jsc").heapStats().objectTypeCounts.ModuleGraph >= 20) console.log("nothing was collected");
+      }
+      ${code}
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "last tick\n", stderr: "", exitCode: 0 });
+});

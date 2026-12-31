@@ -182,10 +182,13 @@ pub(crate) struct FetchSession {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
-bun_jsc::impl_abort_handle_owner!(FetchSession, abort_handle, |this, _cause| {
-    // SAFETY: trait contract: `this` is live (dropping it drops the handle).
-    unsafe { &*this }.close()
-});
+bun_core::intrusive_field!(FetchSession, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: no `Drop` and no `destroy_box`. Only the creating thread takes and releases refs, none at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for FetchSession {
+    fn on_abort(self: RefPtr<Self>, _: bun_jsc::AbortCause) {
+        self.close()
+    }
+}
 
 /// One request's hold on its session, from the moment `fetch()` reads the
 /// `session` option: the option is a property of `init`, so nothing else keeps
@@ -283,7 +286,7 @@ impl FetchSession {
         // SAFETY: a heap allocation at its final address; its `Drop` (with the last ref, or when
         // this constructor fails) disarms the handle.
         unsafe {
-            bun_jsc::AbortHandle::arm_owner(&raw mut *this, cx.js_thread().context());
+            bun_jsc::AbortHandle::arm_owner_raw(&raw mut *this, cx.js_thread().context());
         }
         let check_server_identity = Self::parse_options(&mut this, cx.global(), init.to_js())?;
 

@@ -114,7 +114,7 @@ impl S3HttpDownloadStreamingTask {
         // else accesses `http_state`.
         let http_state = unsafe {
             (*this).progress.get_mut().update = Some(update);
-            bun_jsc::AbortHandle::arm_owner(this, context);
+            bun_jsc::AbortHandle::arm_owner_raw(this, context);
             Unique::from_raw(UnsafeCell::raw_get(&raw const (*this).http_state))
         };
         HTTPThread::schedule([http.with_owner(http_state)]);

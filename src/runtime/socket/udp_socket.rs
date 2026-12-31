@@ -466,10 +466,7 @@ pub(crate) struct UDPSocket {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
-bun_jsc::impl_abort_handle_owner!(UDPSocket, abort_handle, |this, _cause| {
-    // SAFETY: trait contract — `this` is live (armed ⇒ `on_close` has not run).
-    UDPSocket::close(unsafe { &*this })
-});
+bun_jsc::impl_abort_handle_owner!(UDPSocket: JsPayload, abort_handle, |this, _cause| this.close());
 
 impl UDPSocket {
     /// A socket event is dispatched inside the context of the script that opened the socket (the
@@ -668,8 +665,8 @@ impl UDPSocket {
 
         this.open.set(Some(open));
         // Open: its context closes it when it stops if script never does.
-        // SAFETY: its address does not change; leaves its context in `on_close`.
-        unsafe { bun_jsc::AbortHandle::arm_owner(this_ptr, cx.context()) };
+        // SAFETY: `this` roots the wrapper, then `this_value` is strong until `on_close` disarms the handle.
+        unsafe { bun_jsc::AbortHandle::arm_owner_raw(this_ptr, cx.context()) };
         this_value.set_js_ref_strong(cx.global());
         this.poll_ref.ref_(bun_io::js_vm_ctx());
         Ok(bun_jsc::JSPromise::resolved_promise_value(

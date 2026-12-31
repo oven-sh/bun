@@ -421,7 +421,7 @@ impl UpgradedDuplex {
     /// The transport closed, or `start_tls` could not start it.
     fn release_connection(&self) {
         if let Some(_connection_ref) = self.connection_ref.take() {
-            // Nothing is left for the owning context to close, and its hook would take a ref.
+            // Nothing is left for the owning context to close.
             self.abort_handle.leave();
         }
     }
@@ -469,7 +469,7 @@ impl UpgradedDuplex {
         js_TLSSocket::duplex_origin_set_cached(js_wrapper, global, origin);
         // No poll ref: the stream's events drive this engine, so like node's TLSWrap over a JS stream it doesn't hold the loop open.
         tls.mark_active();
-        let this = bun_core::heap::into_raw(Box::new(UpgradedDuplex {
+        let engine = RefPtr::new(UpgradedDuplex {
             ref_count: Cell::new(1),
             handle: Default::default(),
             connection_ref: Cell::new(None),
@@ -494,16 +494,13 @@ impl UpgradedDuplex {
             pending_shutdown: Cell::new(false),
             paused_origin: Cell::new(false),
             answered_after_end: Cell::new(false),
-        }));
+        });
         LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the ref it was made with.
-        let engine = unsafe { RefPtr::from_raw(this) };
         engine.connection_ref.set(Some(engine.clone()));
-        // SAFETY: `engine` is `this`.
-        unsafe { engine.handle.set(this) };
+        // SAFETY: `engine` points to the heap allocation that holds `handle`.
+        unsafe { engine.handle.set(engine.as_ptr()) };
         engine.socket_with_owner().attach();
-        // SAFETY: fully initialised and heap-pinned; dropping the handle disarms it.
-        unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
+        bun_jsc::AbortHandle::arm_owner(&engine, context);
         let task = bun_jsc::Task::new::<Self>(engine.clone());
         engine.vm.event_loop().enqueue_task(task);
         engine
@@ -682,11 +679,14 @@ impl Drop for UpgradedDuplex {
     }
 }
 
-// `close` may re-enter (`on_close`) and queue the free of `this`.
-bun_jsc::impl_abort_handle_owner!(UpgradedDuplex, abort_handle, |this, _cause| {
-    // SAFETY: trait contract: `this` is live (armed, so `Drop` has not run).
-    unsafe { &*this }.close()
-});
+bun_core::intrusive_field!(UpgradedDuplex, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: neither `queue_free`, its task nor `drop` moves `abort_handle`.
+// Only the creating thread takes and releases refs, none at count 0. See `keep_alive`.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for UpgradedDuplex {
+    fn on_abort(self: RefPtr<Self>, _: bun_jsc::AbortCause) {
+        self.close()
+    }
+}
 
 impl bun_event_loop::Taskable for UpgradedDuplex {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::UpgradedDuplex;

@@ -166,32 +166,33 @@ bitflags::bitflags! {
     }
 }
 
-bun_jsc::impl_abort_handle_owner!(Subprocess, abort_handle, |this, cause| {
-    // SAFETY: trait contract — `this` is live.
-    let this = unsafe { &*this };
-    let signal = match cause {
-        // Its own signal: the child is asked the way its script chose. It stays in its
-        // context, which may still stop before the child is gone.
-        bun_jsc::AbortCause::Signal(_) => {
-            this.abort_handle.unfollow();
-            this.kill_signal
+bun_core::intrusive_field!(Subprocess, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: no `Drop` and no `destroy_box`. Only the creating thread takes and releases refs, none at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for Subprocess {
+    fn on_abort(self: RefPtr<Self>, cause: bun_jsc::AbortCause) {
+        let signal = match cause {
+            // The child gets `kill_signal` and stays in its context, which can stop before the child exits.
+            bun_jsc::AbortCause::Signal(_) => {
+                self.abort_handle.unfollow();
+                self.kill_signal
+            }
+            // A child outlives the VM that spawned it, as one the host spawned does.
+            bun_jsc::AbortCause::ContextStopped(bun_jsc::StopReason::VmTeardown) => {
+                self.clear_abort_signal();
+                return;
+            }
+            // Nobody is left to wait for a child that ignores being asked.
+            bun_jsc::AbortCause::ContextStopped(_) => {
+                self.clear_abort_signal();
+                SignalCode::SIGKILL
+            }
+        };
+        if !self.has_exited() {
+            self.update_flags(|f| f.insert(Flags::ABORT_SIGNAL_KILLED));
         }
-        // A child outlives the VM that spawned it, as one the host spawned does.
-        bun_jsc::AbortCause::ContextStopped(bun_jsc::StopReason::VmTeardown) => {
-            this.clear_abort_signal();
-            return;
-        }
-        // Nobody is left to wait for a child that ignores being asked.
-        bun_jsc::AbortCause::ContextStopped(_) => {
-            this.clear_abort_signal();
-            SignalCode::SIGKILL
-        }
-    };
-    if !this.has_exited() {
-        this.update_flags(|f| f.insert(Flags::ABORT_SIGNAL_KILLED));
+        let _ = self.try_kill(signal);
     }
-    let _ = this.try_kill(signal);
-});
+}
 
 bun_spawn::link_impl_ProcessExit! {
     Subprocess for Subprocess => |this| {

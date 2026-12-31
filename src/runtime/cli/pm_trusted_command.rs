@@ -653,10 +653,13 @@ impl TrustCommand {
 
         let new_package_json_contents = package_json_writer.ctx.written_without_trailing_zero();
 
-        root_file
-            .pwrite_all(new_package_json_contents, 0)
-            .map_err(crate::Error::from)?;
-        let _ = bun_sys::ftruncate(root_file.handle, new_package_json_contents.len() as i64);
+        let len = new_package_json_contents.len() as u64;
+        if let Err(err) = (root_file.pwrite_all(new_package_json_contents, 0))
+            .and_then(|()| bun_sys::cut_to_length(root_file.handle, len))
+        {
+            Output::err(err, "failed to write package.json", ());
+            Global::crash();
+        }
         drop(root_file);
 
         if total_scripts_ran > 0 {

@@ -818,6 +818,12 @@ fn fetch_impl(
 
                 BodyMixin::copy_content_type_to_headers(req, global_this)?;
                 let body_value = req.get_body_value();
+                if jsc::js_threads::enabled()
+                    && let BodyValue::Error(err) = body_value
+                {
+                    // Of a copy, or the body would keep the error alive.
+                    return Err(global_this.throw_value(err.dupe(global_this).to_js(global_this)));
+                }
                 body_value.to_blob_if_in_memory();
                 if matches!(*body_value, BodyValue::Locked(_)) {
                     if let Some(readable) = req.get_body_readable_stream() {

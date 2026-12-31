@@ -218,6 +218,13 @@ JSC_DEFINE_HOST_FUNCTION(jsExcuseError, (JSGlobalObject * globalObject, CallFram
     return encodedJSUndefined();
 }
 
+static bool isAnotherThread(VM& vm, JSValue owningThread)
+{
+    // Zero is the main thread, and no two others have the same number.
+    uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
+    return !!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id });
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSValue value = callFrame->argument(0);
@@ -227,9 +234,19 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, Ca
     JSValue owningThread = callFrame->argument(1);
     if (!owningThread.isNumber())
         return JSValue::encode(jsBoolean(!Bindgen::isCurrentThread(vm, Bindgen::ownerOf(value.asCell()))));
-    // Zero is the main thread, and no two others have the same number.
-    uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
-    return JSValue::encode(jsBoolean(!!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id })));
+    return JSValue::encode(jsBoolean(isAnotherThread(vm, owningThread)));
+}
+
+extern "C" NEVER_INLINE bool Bun__JSThreads__isNodeStreamOfAnotherThread(JSGlobalObject* globalObject, EncodedJSValue value)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* object = JSValue::decode(value).getObject();
+    if (!object)
+        return false;
+    JSValue owningThread = object->get(globalObject, WebCore::builtinNames(vm).owningThreadPrivateName());
+    RETURN_IF_EXCEPTION(scope, false);
+    return owningThread.isNumber() && isAnotherThread(vm, owningThread);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))

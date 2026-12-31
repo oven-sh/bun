@@ -96,6 +96,12 @@ extern "C" NEVER_INLINE EncodedJSValue Bun__JSThreads__createConcurrentAccessErr
     return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString().impl(), JSValue()));
 }
 
+extern "C" bool Bun__JSThreads__isConcurrentAccessError(EncodedJSValue value)
+{
+    auto* error = dynamicDowncast<ErrorInstance>(JSValue::decode(value));
+    return error && error->getPrototypeDirect() == error->realm()->threadClassStructure(ThreadClass::ConcurrentAccessError)->storedPrototype();
+}
+
 extern "C" void Bun__JSThreads__releasePages(void* start, size_t length)
 {
     ThreadMemory::releasePages({ static_cast<uint8_t*>(start), length });

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b6c01dd973e9fb6e57fdd9382c890dc6236aaab2021b9bd74f0ab67e7e07f7da.
+// Written against that file with the SHA-256 63bc5b875d0f0a3dd7f2678873ded379a135bf0fea3787c98f72476af1ce1897.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -505,7 +505,9 @@ readStreamPrototype._destroy = function (this: $Node.ReadStream, err: Error | nu
 };
 
 readStreamPrototype.close = function (this: $Node.ReadStream, cb?: ErrorCallback) {
-  if (typeof cb === "function") finished(this as $Node.Readable, cb);
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (typeof cb === "function")
+    (USES_THREADS ? require("internal/streams/end-of-stream") : finished)(this as $Node.Readable, cb);
   this.destroy();
 };
 

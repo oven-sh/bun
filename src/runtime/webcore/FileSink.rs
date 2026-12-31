@@ -61,6 +61,9 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
+    /// Only with threads: the child whose stdin the stream is.
+    child: Cell<Option<RefPtr<bun_spawn::Process>>>,
+    is_child_starting: Cell<bool>,
     /// A write found the other end closed, before anything else failed.
     reader_closed: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
@@ -497,6 +500,47 @@ impl FileSink {
         }
         self.pipe.set_error(error);
         self.stream_js_error.set(true);
+        if let Some(child) = self.child.take() {
+            self.report_refusal(&child, error);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn assign_to_stream_with_threads(
+        self: &RefPtr<Self>,
+        child: &RefPtr<bun_spawn::Process>,
+        stream: &mut ReadableStream,
+        global: &JSGlobalObject,
+    ) -> JsResult<JSValue> {
+        self.child.set(Some(child.clone()));
+        self.is_child_starting.set(true);
+        let result = self.assign_to_stream(stream, global);
+        self.is_child_starting.set(false);
+        if let Some(pump) = result?.as_any_promise()
+            && pump.status() == bun_jsc::js_promise::Status::Rejected
+            && bun_jsc::js_threads::is_concurrent_access_error(pump.result(global.vm()))
+        {
+            // `report_refusal` has reported it.
+            pump.set_handled(global.vm());
+        }
+        result
+    }
+
+    /// Before the pipe closes. It's an unhandled rejection, so that no listener runs inside the sink.
+    #[cold]
+    #[inline(never)]
+    fn report_refusal(&self, child: &bun_spawn::Process, error: JSValue) {
+        if bun_jsc::js_threads::is_concurrent_access_error(error)
+            && let Some(global) = self.js_global()
+        {
+            let signal = sys::SignalCode::SIGKILL.0;
+            if self.is_child_starting.get() {
+                let _ = child.kill_before_watching(signal);
+            } else if !child.has_exited() {
+                let _ = child.kill(signal);
+            }
+            bun_jsc::JSPromise::rejected_promise(global, error);
+        }
     }
 
     pub(crate) fn ref_guard(&self) -> RefPtr<FileSink> {
@@ -1356,6 +1400,8 @@ impl FileSink {
             reader_closed: Cell::new(false),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
+            child: Cell::new(None),
+            is_child_starting: Cell::new(false),
             pump_promise_ref: Cell::new(None),
             js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),

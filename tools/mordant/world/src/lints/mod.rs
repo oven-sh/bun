@@ -7,26 +7,32 @@ mod closed_sets;
 mod const_param_copies_code;
 mod dead;
 mod derived_constant;
+mod dropped_by_default;
 mod duplicate_body;
 mod enum_collapsed_to_bool;
 mod error_never_returned;
 mod failure_as_success;
+mod forbidden_effect;
 mod forgotten_field;
 mod found_then_looked_up;
 mod generic_body_not_generic;
 mod impossible_state;
 mod leaked_on_exit;
+mod made_then_dropped;
 mod never_read;
 mod never_set;
+mod not_ended;
 mod null_means_absent;
 mod one_sided_call;
 mod option_bool_as_enum;
 mod pending_error;
 mod promise_abandoned;
 mod repeated_condition;
+mod result_let_go;
 mod siblings;
 mod tested_then_unwrapped;
 mod unhandled_variant;
+mod unread_error;
 mod variant_never_arrives;
 
 use crate::bools::names::Pair;
@@ -105,6 +111,40 @@ config! {
     promise_handled_fns: Patterns,
     /// Functions that resolve or reject their first argument.
     settle_fns: Patterns,
+    /// Types whose values have to be ended by one of their methods. Without any, `not_ended` is off.
+    must_end_types: Patterns,
+    /// Functions that keep such a value, or see to it that it is ended.
+    must_end_keepers: Patterns,
+    /// Constructors of an empty placeholder, which may be dropped.
+    must_end_empty_fns: Patterns,
+    /// Error types that someone has to look at. After a `!`, an exception. Without any,
+    /// `result_let_go` and `failed_write_let_go` are off.
+    let_go_errors: Patterns,
+    /// Functions whose failure leaves nothing to do, such as a write to the terminal. After a
+    /// `!`, an exception.
+    best_effort_fns: Patterns,
+    /// Functions that change files or other data that outlasts the process. A function that
+    /// calls one itself and returns a `Result` counts too. After a `!`, an exception.
+    writing_fns: Patterns,
+    /// Functions that parse what a user wrote. After a `!`, an exception.
+    input_parsers: Patterns,
+    /// Error types that stand for many causes, such as those of system calls. Without any,
+    /// `error_taken_as_absent` and `listing_ends_on_error` are off.
+    system_errors: Patterns,
+    /// Functions that open or read something that may not be there. After a `!`, an exception.
+    lookup_fns: Patterns,
+    /// Opt-in: run `made_then_dropped`. Off by default because what it finds costs time, not
+    /// correctness, and most of it is on ways that are seldom taken.
+    made_then_dropped_enabled: bool,
+    /// Functions that change nothing and whose result costs an allocation or a system call, beside
+    /// those of the standard library.
+    costly_fns: Patterns,
+    /// Types whose contents never change, although they are behind a raw pointer.
+    immutable_types: Patterns,
+    /// Functions that report a failure. A way that calls one of them is a way that fails.
+    failure_fns: Patterns,
+    /// What has which effect, and which functions must never have it.
+    effects: forbidden_effect::Effects,
 }
 
 impl Config {
@@ -125,18 +165,25 @@ pub const LINTS: &[Lint] = &[
     bool_tags_result::LINT,
     const_param_copies_code::LINT,
     impossible_state::DERIVED_FIELD,
+    dropped_by_default::LINT,
     duplicate_body::DUPLICATE_BODY,
     enum_collapsed_to_bool::LINT,
     error_never_returned::LINT,
+    unread_error::ABSENT,
     pending_error::ESCAPES,
+    result_let_go::WRITE,
     failure_as_success::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
+    forbidden_effect::LINT,
     forgotten_field::LINT,
     found_then_looked_up::LINT,
     generic_body_not_generic::LINT,
     leaked_on_exit::LINT,
+    unread_error::LISTING,
+    made_then_dropped::LINT,
     never_read::LINT,
     never_set::LINT,
+    not_ended::LINT,
     null_means_absent::LINT,
     closed_sets::NUMBER_AS_ENUM,
     one_sided_call::LINT,
@@ -147,6 +194,7 @@ pub const LINTS: &[Lint] = &[
     promise_abandoned::LINT,
     duplicate_body::REIMPLEMENTED_HELPER,
     repeated_condition::LINT,
+    result_let_go::LINT,
     closed_sets::STRINGLY_STATE,
     tested_then_unwrapped::ASSERTED,
     tested_then_unwrapped::INDEXED,
@@ -239,6 +287,33 @@ pub(crate) fn passes<'a>(
     add(
         &[failure_as_success::LINT],
         Box::new(failure_as_success::FailureAsSuccess),
+    );
+    add(&[not_ended::LINT], Box::new(not_ended::NotEnded(config)));
+    add(
+        &[dropped_by_default::LINT],
+        Box::new(dropped_by_default::DroppedByDefault),
+    );
+    add(
+        result_let_go::LINTS,
+        Box::new(result_let_go::ResultLetGo {
+            config,
+            found: Default::default(),
+        }),
+    );
+    add(
+        unread_error::LINTS,
+        Box::new(unread_error::UnreadError(config)),
+    );
+    add(
+        &[made_then_dropped::LINT],
+        Box::new(made_then_dropped::MadeThenDropped {
+            config,
+            verdicts: Default::default(),
+        }),
+    );
+    add(
+        &[forbidden_effect::LINT],
+        Box::new(forbidden_effect::ForbiddenEffect(config)),
     );
     add(
         &[leaked_on_exit::LINT, promise_abandoned::LINT],

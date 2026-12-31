@@ -130,6 +130,8 @@ pub fn report(path: &[u8]) {
         let _ = write!(record, "{changed}:{size}:{content}:");
         record.extend_from_slice(path);
         record.push(0);
+        // Fails once the reader is gone.
+        #[cfg_attr(mordant, allow(failed_write_let_go))]
         let _ = reporter.pipe.write_all(&record);
     }
 }
@@ -151,6 +153,8 @@ pub fn notify(notice: Notice) {
     fn write(notice: Notice) {
         if let Some(reporter) = &*REPORTER.lock() {
             let record = [b'0' + notice as u8, b':', b'0', b':', b'0', b':', 0];
+            // Fails once the reader is gone.
+            #[cfg_attr(mordant, allow(failed_write_let_go))]
             let _ = reporter.pipe.write_all(&record);
         }
     }
@@ -168,6 +172,8 @@ pub enum Report<'a> {
 pub fn read_reports(pipe: &File, mut on_report: impl FnMut(Report<'_>)) {
     let mut pending = Vec::new();
     let mut chunk = [0u8; 4096];
+    // A broken pipe has no more reports either.
+    #[cfg_attr(mordant, allow(error_taken_as_absent))]
     while let Ok(len @ 1..) = pipe.read(&mut chunk) {
         pending.extend_from_slice(&chunk[..len]);
         let Some(end) = strings::last_index_of_char(&pending, 0) else {

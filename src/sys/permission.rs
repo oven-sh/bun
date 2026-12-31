@@ -216,6 +216,8 @@ pub(crate) fn pin_at(directory: Fd, path: &[u8]) -> Option<ZBox> {
 
 /// The file of a socket that this process has bound to `path`.
 pub fn unlink_socket(path: &bun_core::ZStr) {
+    // The socket closes whether or not its file can be removed.
+    #[cfg_attr(mordant, allow(result_let_go))]
     match pin(path.as_bytes()) {
         Some(pinned) if refuses(Scope::FileSystemWrite, &pinned) => {}
         Some(pinned) => drop(crate::unlink(&ZBox::from_bytes(pinned))),

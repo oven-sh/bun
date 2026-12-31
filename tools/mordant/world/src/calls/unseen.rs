@@ -38,7 +38,7 @@ impl Base {
 }
 
 /// Whether a type of `std` only borrows what it names.
-pub(super) fn borrows(path: &str) -> bool {
+pub(crate) fn borrows(path: &str) -> bool {
     let (owner, name) = path.rsplit_once("::").unwrap_or_default();
     matches!(
         name,

@@ -1,0 +1,42 @@
+warning: 3 fields are copied from `Source`, which also has `quote`
+  --> $DIR/dropped_by_default.rs:36:5
+   |
+LL | /     Print {
+LL | |         width: from.width,
+LL | |         indent: from.indent,
+LL | |         name: from.name.clone(),
+LL | |         ..Default::default()
+LL | |     }
+   | |_____^
+   |
+   = help: copy it, or write the default out if it is meant
+   = note: `#[warn(dropped_by_default)]` on by default
+
+warning: this call gives `order` in `Start`, and the function never looks at it
+  --> $DIR/dropped_by_default.rs:138:5
+   |
+LL |     start(Start { width: n, order: n });
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: it copies other fields, and takes defaults for the rest
+  --> $DIR/dropped_by_default.rs:122:4
+   |
+LL | fn start(options: Start) -> Print {
+   |    ^^^^^
+   = help: use the field there, or stop setting it
+
+warning: this call gives `order` in `Start`, and the function never looks at it
+  --> $DIR/dropped_by_default.rs:141:5
+   |
+LL |     start(options);
+   |     ^^^^^^^^^^^^^^
+   |
+note: it copies other fields, and takes defaults for the rest
+  --> $DIR/dropped_by_default.rs:122:4
+   |
+LL | fn start(options: Start) -> Print {
+   |    ^^^^^
+   = help: use the field there, or stop setting it
+
+warning: 3 warnings emitted
+

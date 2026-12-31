@@ -1,2 +1,0 @@
-[bun_runtime]
-"never_read:src/runtime/node/node_os.rs" = 1

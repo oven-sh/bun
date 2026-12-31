@@ -1132,6 +1132,34 @@ describe.concurrent("ModuleGraph: an error in what a graph opened is the graph's
     expect(await run(dir)).toEqual({ stdout: "graph: ECONNREFUSED\n", stderr: "", exitCode: 0 });
   });
 
+  test.each([
+    ["is a warning", "", expect.stringMatching(/^warn: Closed the IPC channel of process \d+: /)],
+    ["is nobody's once the graph is disposed", "graph.dispose();", ""],
+  ])("an IPC message of the graph's child that does not parse %s", async (_, beforeTheRead, stderr) => {
+    const dir = fixture({
+      "child.mjs": `
+        import { writeFileSync } from "node:fs";
+        process.send({ toJSON() {} }, () => writeFileSync(import.meta.dir + "/sent", ""));
+      `,
+      "tenant.mjs": `
+        export const start = () => Bun.spawn({ cmd: [process.execPath, import.meta.dir + "/child.mjs"], serialization: "json", ipc() {} });
+      `,
+      "main.mjs": `
+        import { existsSync } from "node:fs";
+        const deadline = Date.now() + 30_000;
+        const graph = new Bun.ModuleGraph({ onError: error => console.log("graph: " + error.name) });
+        const { start } = await graph.import(import.meta.dir + "/tenant.mjs");
+        const child = graph.run(start);
+        while (!existsSync(import.meta.dir + "/sent") && Date.now() < deadline) Bun.sleepSync(1);
+        ${beforeTheRead}
+        while (child.connected && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+        for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve));
+        console.log(child.connected);
+      `,
+    });
+    expect(await run(dir)).toEqual({ stdout: "false\n", stderr, exitCode: 0 });
+  });
+
   test("handlers a graph set on a RedisClient of the host's are not called once the graph is disposed", async () => {
     const dir = fixture({
       "host.mjs": hostHelpers,

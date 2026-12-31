@@ -110,10 +110,10 @@ export default b.declarations(
       "setPriority",
       "totalmem",
       "uptime",
-      "userInfo",
       "version",
     ),
   ),
+  extendAll(["NodeOs", "Buffer"], ...nativeBindings("Bindgen", "node_os.bind.ts", "userInfo")),
 
   extendAll(
     ["NodeFs", "FsStats", "Buffer"],

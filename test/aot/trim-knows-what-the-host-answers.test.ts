@@ -92,6 +92,11 @@ const { uid, ...user } = os.userInfo();
 console.log(typeof uid, Object.keys(user).sort(), Object.keys(os.cpus()[0]).sort(), os.cpus().length === os.cpus().length);
 console.log(Object.values(os.networkInterfaces()).flat().map(it => Object.keys(it).sort().join()), typeof os.hostname());
 `,
+  "the Buffers of os.userInfo()": `
+import { userInfo } from "node:os";
+const { username } = userInfo({ encoding: process.argv[2] ?? "buffer" });
+console.log([username.constructor.name, username.toString("hex"), username.toJSON().data, username.readUInt8(0), username.equals(username)].join());
+`,
   "MIME types": `
 import { MIMEType, MIMEParams } from "node:util";
 const type = new MIMEType("text/html; charset=utf-8; a=b");

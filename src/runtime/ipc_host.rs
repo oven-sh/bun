@@ -109,7 +109,7 @@ pub(crate) fn do_send(
         return Err(global_object.throw_missing_argument("message"));
     }
     if !message.is_string()
-        && !message.is_object()
+        && (!message.is_object() || message.is_callable())
         && !message.is_number()
         && !message.is_boolean()
         && !message.is_null()

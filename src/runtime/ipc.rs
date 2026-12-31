@@ -254,9 +254,13 @@ pub enum IPCDecodeError {
     /// There werent enough bytes, recall this function again when new data is available.
     #[error("NotEnoughBytes")]
     NotEnoughBytes,
-    /// Format could not be recognized. Report an error and close the socket.
-    #[error("InvalidFormat")]
-    InvalidFormat,
+    /// Not the text, which can have secrets.
+    #[error("a message is not valid JSON (length: {len})")]
+    InvalidJson { len: usize },
+    #[error("a message starts with byte {0}, which is not Bun's \"advanced\" serialization format")]
+    UnknownType(u8),
+    #[error("TooLong")]
+    TooLong,
     /// The decode ran under a VM that is stopping (loop-level; not an exception).
     #[error("Stopped")]
     Stopped,
@@ -385,7 +389,7 @@ mod advanced {
             {
                 // Reject based on the header, before buffering the body.
                 if message_len as usize > max_message_len() {
-                    return Err(IPCDecodeError::InvalidFormat);
+                    return Err(IPCDecodeError::TooLong);
                 }
                 // `header_length + message_len` would be evaluated as u32; a peer-controlled
                 // `message_len >= 0xFFFFFFFB` wraps the sum to a small value and defeats the
@@ -418,7 +422,7 @@ mod advanced {
                     },
                 })
             }
-            _ => Err(IPCDecodeError::InvalidFormat),
+            unknown => Err(IPCDecodeError::UnknownType(unknown)),
         }
     }
 
@@ -522,7 +526,7 @@ mod json {
         }
         // A bare newline or a lone tag byte is invalid JSON.
         if json_data.is_empty() {
-            return Err(IPCDecodeError::InvalidFormat);
+            return Err(parse_failure(json_data));
         }
 
         let is_ascii = strings::is_all_ascii(json_data);
@@ -533,7 +537,7 @@ mod json {
         // otherwise we have to convert it utf-8 into utf16-le.
         let parsed = if is_ascii {
             // SAFETY: `json_data` and the flag outlive `s`, and the check below panics if anything kept a ref past `s`.
-            // .dead if `json_data` exceeds max length
+            // .dead if `json_data` exceeds max length, which fails to parse
             let s = unsafe {
                 BunString::create_external(
                     json_data,
@@ -541,10 +545,6 @@ mod json {
                     json_ipc_data_string_free_cb,
                 )
             };
-            if s.tag() == bun_core::Tag::Dead {
-                bun_core::hint::cold();
-                return Err(IPCDecodeError::Js(JsError::OutOfMemory));
-            }
             s.to_js_by_parse_json(global_this)
         } else {
             StringView::borrow_utf8(json_data).to_js_by_parse_json(global_this)
@@ -559,13 +559,12 @@ mod json {
         }
         let deserialized = match parsed {
             Ok(v) => v,
-            Err(JsError::Terminated) => return Err(IPCDecodeError::Js(JsError::Terminated)),
-            Err(JsError::Thrown) => {
-                // A malformed message; a pending termination is not cleared by this and keeps unwinding.
+            Err(JsError::Thrown) if !global_this.has_pending_termination_exception() => {
                 global_this.clear_exception();
-                return Err(IPCDecodeError::InvalidFormat);
+                return Err(parse_failure(json_data));
             }
             Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
+            Err(err) => return Err(err.into()),
         };
 
         match kind {
@@ -578,6 +577,14 @@ mod json {
                 message: Unrestored::Plain(DecodedIPCMessage::Internal(deserialized)),
             }),
         }
+    }
+
+    #[cold]
+    fn parse_failure(line: &[u8]) -> IPCDecodeError {
+        if BunString::utf16_transcode_too_long(line) {
+            return IPCDecodeError::TooLong;
+        }
+        IPCDecodeError::InvalidJson { len: line.len() }
     }
 
     pub(super) fn serialize(
@@ -1018,6 +1025,7 @@ pub(crate) struct SendQueue {
     read_before_close: Cell<bool>,
     /// A user disconnect() waiting for the handle queue to flush; reported as disconnected meanwhile, cleared by any real close.
     pub(crate) close_after_flush: Cell<bool>,
+    disconnect_called: Cell<bool>,
     pub(crate) pending_after_close: Cell<bool>,
     pub(crate) write_in_progress: Cell<bool>,
     pub close_event_sent: Cell<bool>,
@@ -1065,6 +1073,31 @@ impl SendQueueOwner {
             SendQueueOwner::Instance => {
                 crate::ipc_host::IPCInstance::handle_ipc_message(msg, handle)
             }
+        }
+    }
+
+    fn is_context_live(self) -> bool {
+        match self {
+            SendQueueOwner::Subprocess(p) => {
+                // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
+                VirtualMachine::get().is_context_live(unsafe { p.as_ref() }.context)
+            }
+            SendQueueOwner::Instance => true,
+        }
+    }
+
+    /// Node.js throws. But commands of one `bun run` script share the channel, and can split a valid message.
+    fn warn_about_close(self, error: &IPCDecodeError) {
+        match self {
+            SendQueueOwner::Subprocess(p) => {
+                // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
+                let pid = unsafe { p.as_ref() }.pid();
+                bun_core::warn!("Closed the IPC channel of process {}: {}", pid, error);
+            }
+            SendQueueOwner::Instance => bun_core::warn!("Closed the IPC channel: {}", error),
+        }
+        if let IPCDecodeError::UnknownType(_) = error {
+            bun_core::note!("Between Bun and Node.js, use <cyan>serialization: \"json\"<r>");
         }
     }
 
@@ -1141,6 +1174,7 @@ impl SendQueue {
             pending_close: Cell::new(false),
             read_before_close: Cell::new(false),
             close_after_flush: Cell::new(false),
+            disconnect_called: Cell::new(false),
             pending_after_close: Cell::new(false),
             write_in_progress: Cell::new(false),
             close_event_sent: Cell::new(false),
@@ -1370,6 +1404,7 @@ impl SendQueue {
     /// User disconnect(): reports disconnected now but, like node, closes only once the handles are acked. What is queued behind goes out first.
     /// A cluster channel waits only for a handle that is written.
     pub(crate) fn disconnect(&self) {
+        self.disconnect_called.set(true);
         if self.socket_is_open()
             && !self.pending_close.get()
             && (self.waiting_for_ack.is_some()
@@ -2276,23 +2311,26 @@ fn fail_decode(send_queue: &SendQueue, error: &IPCDecodeError) {
     // The rest of the read is not reported.
     (send_queue.incoming).set(IncomingBuffer::init(send_queue.mode));
     send_queue.read_before_close.set(false);
-    match error {
-        IPCDecodeError::Js(JsError::OutOfMemory) => {
-            Output::print_errorln("IPC message is too long.");
-            send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
-        }
+    let reader = (send_queue.owner.get())
+        .filter(|owner| !send_queue.disconnect_called.get() && owner.is_context_live());
+    match (error, reader) {
         // Materializing the message (structured-clone deserialize, buffer
         // restore) threw: that is this message's delivery failing, folded like
         // a throwing listener, and the channel is closed as for any undecodable
         // input.
-        IPCDecodeError::Js(err) => {
+        (IPCDecodeError::Js(err @ (JsError::Thrown | JsError::Terminated)), _) => {
             crate::dispatch::fold(Err(*err));
-            send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
         }
-        _ => {
-            send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
+        (IPCDecodeError::NotEnoughBytes | IPCDecodeError::Stopped, _) | (_, None) => {}
+        (IPCDecodeError::TooLong | IPCDecodeError::Js(JsError::OutOfMemory), Some(_)) => {
+            Output::print_errorln("IPC message is too long.");
+        }
+        (IPCDecodeError::UnknownType(_) | IPCDecodeError::InvalidJson { .. }, Some(owner)) => {
+            owner.warn_about_close(error);
         }
     }
+    Output::flush();
+    send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
 }
 
 /// `false`: the message failed the channel.
@@ -2313,7 +2351,7 @@ fn decode_next_json(json_buf: &mut JSONLineBuffer, global: &JSGlobalObject) -> D
     let Some(msg) = json_buf.next() else {
         if json_buf.is_too_long() {
             // Fail the same way as a complete line that's too long to become a string.
-            return DecodeStep::Fail(IPCDecodeError::Js(JsError::OutOfMemory));
+            return DecodeStep::Fail(IPCDecodeError::TooLong);
         }
         return DecodeStep::Wait;
     };

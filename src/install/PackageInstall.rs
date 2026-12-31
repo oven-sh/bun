@@ -56,6 +56,21 @@ pub(crate) struct PackageFiles<'a> {
     pub(crate) destination_dir_subpath: &'a ZStr,
 }
 
+/// What the package.json of a `PackageInstall` has to say. No lockfile, so any thread can check it.
+pub(crate) struct ExpectedPackageJson<'a> {
+    pub(crate) node_modules: &'a NodeModulesFolder,
+    pub(crate) destination_dir_subpath: &'a [u8],
+    pub(crate) package_name: &'a [u8],
+    pub(crate) package_version: &'a [u8],
+}
+
+/// What is known about an installed package.json before `PackageInstall::verify`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageJson {
+    Unknown,
+    Matches,
+}
+
 #[derive(Clone, Copy)]
 pub struct Patch {
     pub(crate) contents_hash: u64,
@@ -1035,6 +1050,7 @@ impl<'a> PackageInstall<'a> {
         integrity: &Integrity,
         skips_verify: bool,
         root_node_modules_dir: &Dir,
+        package_json: PackageJson,
     ) -> bool {
         let verified = match resolution.kind() {
             resolution::Kind::Git(repo) | resolution::Kind::Github(repo) => {
@@ -1065,7 +1081,16 @@ impl<'a> PackageInstall<'a> {
                     self.verify_directory_exists(root_node_modules_dir)
                 }
             }
-            _ => self.verify_package_json_name_and_version(root_node_modules_dir),
+            _ => {
+                package_json == PackageJson::Matches
+                    || ExpectedPackageJson {
+                        node_modules: self.node_modules,
+                        destination_dir_subpath: self.destination_dir_subpath,
+                        package_name: self.package_name.slice(&self.lockfile.buffers.string_bytes),
+                        package_version: self.package_version,
+                    }
+                    .verify_package_json_name_and_version(root_node_modules_dir)
+            }
         };
 
         verified
@@ -1105,9 +1130,11 @@ impl<'a> PackageInstall<'a> {
         };
         is_linked_folder(&src, &dest)
     }
+}
 
+impl ExpectedPackageJson<'_> {
     fn read_installed_package_json<'m>(
-        &mut self,
+        &self,
         root_node_modules_dir: &Dir,
         mutable: &'m mut MutableString,
         until_eof: bool,
@@ -1139,7 +1166,7 @@ impl<'a> PackageInstall<'a> {
         Some(&mutable.list)
     }
 
-    fn verify_package_json_name_and_version(&mut self, root_node_modules_dir: &Dir) -> bool {
+    pub(crate) fn verify_package_json_name_and_version(&self, root_node_modules_dir: &Dir) -> bool {
         // The first attempt treats a short read as the end of the file, which saves a `read` call.
         // A few file systems return short reads earlier and truncate the JSON, so retry until EOF.
         self.verify_installed_package_json(root_node_modules_dir, false)
@@ -1149,7 +1176,7 @@ impl<'a> PackageInstall<'a> {
 
     /// Returns `None` if the bytes that were read are not a complete JSON document.
     fn verify_installed_package_json(
-        &mut self,
+        &self,
         root_node_modules_dir: &Dir,
         until_eof: bool,
     ) -> Option<bool> {
@@ -1224,7 +1251,7 @@ impl<'a> PackageInstall<'a> {
         }
 
         // lastly, check the name.
-        Some(found_name == self.package_name.slice(&self.lockfile.buffers.string_bytes))
+        Some(found_name == self.package_name)
     }
 }
 

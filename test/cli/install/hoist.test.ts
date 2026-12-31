@@ -8,6 +8,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -3003,5 +3004,81 @@ describe("the thread pool links the same files as the main thread", () => {
     expect(stderr).not.toContain("error:");
     expect(installedIn(project)).toEqual(complete);
     expect(exitCode).toBe(0);
+  });
+});
+
+// After 32 packages in a row that are in place, the thread pool checks the next ones ahead of their turn.
+describe.concurrent("a package is checked against what the packages before it left behind", () => {
+  const intact = (prefix: string) =>
+    Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`${prefix}${i + 10}`, "npm:no-deps@2.0.0"]));
+
+  async function reinstall(
+    dependencies: Record<string, string>,
+    damage: (path: (...parts: string[]) => string) => void,
+  ) {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: { "package.json": JSON.stringify({ name: "app", dependencies }) },
+    });
+    await runBunInstall(bunEnv, packageDir);
+    const path = (...parts: string[]) => join(packageDir, ...parts);
+    damage(path);
+    const { out } = await runBunInstall(bunEnv, packageDir, { savesLockfile: false });
+    return {
+      installed: out.match(/\d+ packages? installed|no changes/)?.[0],
+      version: (...parts: string[]) => JSON.parse(readFileSync(path(...parts, "package.json"), "utf8")).version,
+    };
+  }
+
+  function outdate(packageDir: string) {
+    const packageJson = join(packageDir, "package.json");
+    const contents = JSON.parse(readFileSync(packageJson, "utf8"));
+    rmSync(packageJson);
+    writeFileSync(packageJson, JSON.stringify({ ...contents, version: "0.0.0" }));
+  }
+
+  function moveBehindLink(from: string, to: string) {
+    renameSync(from, to);
+    symlinkSync(to, from, "junction");
+  }
+
+  test("only the one that is out of date is installed", async () => {
+    const { installed, version } = await reinstall({ ...intact("a"), ...intact("b"), "one-dep": "1.0.0" }, path =>
+      outdate(path("node_modules", "b30")),
+    );
+    expect({ installed, version: version("node_modules", "b30") }).toEqual({
+      installed: "1 package installed",
+      version: "2.0.0",
+    });
+  });
+
+  test("below a package that is replaced", async () => {
+    const { version } = await reinstall({ ...intact("a"), "no-deps": "2.0.0", "one-dep": "1.0.0" }, path =>
+      outdate(path("node_modules", "one-dep")),
+    );
+    expect(version("node_modules", "one-dep", "node_modules", "no-deps")).toBe("1.0.1");
+  });
+
+  test("in a scope whose link is removed", async () => {
+    const { version } = await reinstall(
+      { ...intact("0"), "@types/is-number": "1.0.0", "@types/no-deps": "1.0.0" },
+      path => {
+        outdate(path("node_modules", "@types", "is-number"));
+        moveBehindLink(path("node_modules", "@types"), path("types"));
+      },
+    );
+    expect(version("node_modules", "@types", "no-deps")).toBe("1.0.0");
+  });
+
+  test("behind a link into a package that the thread pool replaces", async () => {
+    const nested = ["node_modules", "one-dep", "node_modules", "no-deps"];
+    const { version } = await reinstall(
+      { "a-dep": "1.0.1", "no-deps": "2.0.0", "one-dep": "1.0.0", ...intact("p") },
+      path => {
+        outdate(path("node_modules", "a-dep"));
+        moveBehindLink(path(...nested), path("node_modules", "a-dep", "moved"));
+      },
+    );
+    expect(version(...nested)).toBe("1.0.1");
   });
 });

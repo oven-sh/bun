@@ -1,5 +1,5 @@
 use core::ops::DerefMut;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::resolvers::folder_resolver::is_whole_file_system;
 use bun_collections::{ArrayHashMap, IdSet, IdSlice, IdVec, StringHashMap};
@@ -25,7 +25,7 @@ use crate::lockfile::Lockfile;
 use crate::lockfile_real::package::{PackageColumns, scripts::Scripts as PackageScripts};
 use crate::lockfile_real::{self as lockfile, Tree, tree};
 use crate::network_task::ForTarballError;
-use crate::package_install::{self, PackageInstall};
+use crate::package_install::{self, PackageInstall, PackageJson};
 use crate::package_manager::{self, Options, PackageManager};
 use crate::package_manager_real::progress_strings::ProgressStrings;
 use crate::package_manager_task as task;
@@ -73,6 +73,7 @@ pub struct PackageInstaller<'a> {
     pub(crate) tree_dir: Option<TreeDir>,
     /// `None`: every package is linked in its turn.
     pub(crate) deferred: Option<DeferredLinks>,
+    pub(crate) read_ahead: ReadAhead,
     pub(crate) summary: &'a mut package_install::Summary,
     pub(crate) destination_dir_subpath: Path,
     pub(crate) folder_path_buf: PathBuffer,
@@ -196,6 +197,165 @@ impl DeferredLinks {
             tree_dirs: Vec::new(),
             shared_trees,
         }
+    }
+}
+
+/// The thread pool reads the package.json of the packages that the walk reaches next. What it finds
+/// holds until a package's folder changes. That takes a package that needs an install, a batch from
+/// `take_deferred_links` or a process from `spawn_scripts`, and each of them resets this.
+pub(crate) struct ReadAhead {
+    upcoming: std::vec::IntoIter<Upcoming>,
+    /// The packages in a row that were in place. That many are read ahead, so a reset wastes no
+    /// more reads than have been used.
+    streak: usize,
+    /// The streak at which the reading starts.
+    starts_at: usize,
+}
+
+struct Upcoming {
+    tree_id: tree::Id,
+    dependency_id: DependencyID,
+    /// Relaxed: it is read after `ReadAhead::read` has joined the threads that write it.
+    matches: AtomicBool,
+}
+
+impl ReadAhead {
+    const MAX_THREADS: usize = 8;
+    /// Fewer take less time than waking a thread does.
+    const PACKAGES_PER_THREAD: usize = 32;
+
+    pub(crate) fn new() -> ReadAhead {
+        ReadAhead {
+            upcoming: Default::default(),
+            streak: 0,
+            starts_at: Self::PACKAGES_PER_THREAD,
+        }
+    }
+
+    fn reset(&mut self) {
+        // Waking the threads did not pay off if the streak ended within their first reads.
+        if (self.starts_at..2 * self.starts_at).contains(&self.streak) {
+            self.starts_at *= 2;
+        }
+        self.upcoming = Default::default();
+        self.streak = 0;
+    }
+
+    /// For the package that the walk has reached.
+    fn package_json(
+        &mut self,
+        manager: &PackageManager,
+        root_node_modules_folder: &Dir,
+        tree_id: tree::Id,
+        dependency_id: DependencyID,
+        is_reset_before: impl Fn(tree::Id) -> bool,
+    ) -> PackageJson {
+        if self.upcoming.len() == 0
+            && self.streak >= self.starts_at
+            && bun_core::cpu_count() > 1
+            && manager.pending_task_count() == 0
+            && (manager.pending_lifecycle_script_tasks).load(Ordering::Relaxed) == 0
+        {
+            let buffers = &manager.lockfile.buffers;
+            let upcoming: Vec<Upcoming> = (buffers.trees.iter_enumerated_from(tree_id))
+                .take_while(|&(id, _)| id == tree_id || !is_reset_before(id))
+                .flat_map(|(tree_id, tree)| {
+                    let rows = tree.dependencies.get(&buffers.hoisted_dependencies);
+                    rows.iter().map(move |&row| (tree_id, row))
+                })
+                .skip_while(|&(_, row)| row != dependency_id)
+                .take(self.streak)
+                .map(|(tree_id, dependency_id)| Upcoming {
+                    tree_id,
+                    dependency_id,
+                    matches: AtomicBool::new(false),
+                })
+                .collect();
+            Self::read(&manager.lockfile, root_node_modules_folder, &upcoming);
+            self.upcoming = upcoming.into_iter();
+        }
+        match (self.upcoming)
+            .find(|read| (read.tree_id, read.dependency_id) == (tree_id, dependency_id))
+        {
+            Some(read) if read.matches.load(Ordering::Relaxed) => PackageJson::Matches,
+            _ => PackageJson::Unknown,
+        }
+    }
+
+    /// Up to the first package that is not in place. Returns once every file is closed again.
+    fn read(lockfile: &Lockfile, root_node_modules_folder: &Dir, upcoming: &[Upcoming]) {
+        // Relaxed: it only hands out indices.
+        let next = AtomicUsize::new(0);
+        let buffers = &lockfile.buffers;
+        let names = lockfile.packages.items_name();
+        let resolutions = lockfile.packages.items_resolution();
+        let read_until_done = || {
+            let (mut path, mut depth_buf) = (Path::new(), tree::depth_buf_uninit());
+            let mut node_modules = NodeModulesFolder::default();
+            while let Some(placed) = upcoming.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let alias = &buffers.dependencies[placed.dependency_id].name;
+                let alias = alias.slice(&buffers.string_bytes);
+                let Some(package_id) = (buffers.resolutions[placed.dependency_id].within(names))
+                    .filter(|&id| resolutions[id].tag == resolution::Tag::Npm)
+                    .filter(|_| alias_is_safe_install_target(alias))
+                else {
+                    continue;
+                };
+                if node_modules.path.is_empty() || node_modules.tree_id != placed.tree_id {
+                    // The walk reports the error when it gets there.
+                    let Ok((from_root, _)) = tree::checked_relative_path_and_depth::<
+                        { tree::IteratorPathStyle::NodeModules },
+                    >(
+                        &buffers.trees,
+                        &buffers.hoisted_dependencies,
+                        &buffers.dependencies,
+                        &buffers.string_bytes,
+                        placed.tree_id,
+                        &mut path,
+                        &mut depth_buf,
+                    ) else {
+                        continue;
+                    };
+                    node_modules.set_path(from_root);
+                    node_modules.tree_id = placed.tree_id;
+                }
+                let version = resolutions[package_id].fmt(&buffers.string_bytes, PathSep::Posix);
+                let is_match = package_install::ExpectedPackageJson {
+                    node_modules: &node_modules,
+                    destination_dir_subpath: alias,
+                    package_name: names[package_id].slice(&buffers.string_bytes),
+                    package_version: print_package_version(
+                        &mut [0; 512],
+                        &mut Vec::new(),
+                        format_args!("{version}"),
+                    ),
+                }
+                .verify_package_json_name_and_version(root_node_modules_folder);
+                placed.matches.store(is_match, Ordering::Relaxed);
+                if !is_match {
+                    next.store(upcoming.len(), Ordering::Relaxed);
+                }
+            }
+        };
+
+        let pool = &*package_manager::THREAD_POOL;
+        // If the OS can't start the pool's first worker, tasks scheduled on the pool would never
+        // run.
+        pool.warm(1);
+        let threads = if pool.has_workers() {
+            (upcoming.len() / Self::PACKAGES_PER_THREAD)
+                .min(Self::MAX_THREADS)
+                .min(pool.available_threads())
+                .min(usize::from(bun_core::cpu_count() - 1))
+        } else {
+            0
+        };
+        pool.each_while(
+            (),
+            |(), (), _| read_until_done(),
+            &vec![(); threads],
+            read_until_done,
+        );
     }
 }
 
@@ -890,6 +1050,7 @@ impl PackageInstaller<'_> {
         mut entry: PendingLifecycleScript,
         log_level: Options::LogLevel,
     ) {
+        self.read_ahead.reset();
         let name = entry.list.package_name.clone();
         let output_in_foreground = false;
         if entry.list.is_dependency {
@@ -1202,15 +1363,16 @@ impl PackageInstaller<'_> {
     /// Returns true if the thread pool has to link the waiting packages before the walk enters
     /// `tree_id`.
     pub(crate) fn must_link_before(
-        &self,
+        deferred: Option<&DeferredLinks>,
+        completed_trees: &IdSet<tree::Id>,
         lockfile: &Lockfile,
         tree_id: lockfile::tree::Id,
     ) -> bool {
-        self.deferred.as_ref().is_some_and(|deferred| {
+        deferred.is_some_and(|deferred| {
             !deferred.jobs.is_empty()
                 && (deferred.tree_dirs.len() >= DeferredLinks::MAX_TREES
                     || !Self::can_install_package_for_tree(
-                        &self.completed_trees,
+                        completed_trees,
                         lockfile.buffers.trees.as_slice(),
                         tree_id,
                     ))
@@ -1229,6 +1391,7 @@ impl PackageInstaller<'_> {
         if deferred.jobs.is_empty() {
             return None;
         }
+        self.read_ahead.reset();
         let staging = self
             .staging_lock
             .as_ref()
@@ -1863,7 +2026,26 @@ impl PackageInstaller<'_> {
                 &manager.lockfile.packages.items_meta()[package_id].integrity,
                 manager.skips_verify(resolution.tag),
                 &self.root_node_modules_folder,
+                self.read_ahead.package_json(
+                    manager,
+                    &self.root_node_modules_folder,
+                    self.node_modules.tree_id,
+                    dependency_id,
+                    |tree_id| {
+                        Self::must_link_before(
+                            self.deferred.as_ref(),
+                            &self.completed_trees,
+                            &manager.lockfile,
+                            tree_id,
+                        )
+                    },
+                ),
             );
+        if needs_install {
+            self.read_ahead.reset();
+        } else {
+            self.read_ahead.streak += 1;
+        }
         self.summary.skipped += (!needs_install) as u32;
         if !needs_install && log_level.show_progress() {
             manager.progress.complete_one(NodeId::Install);

@@ -1488,6 +1488,7 @@ interface $BunModules {
   "internal/net/server_abort_signal": $ModuleValue<typeof import("./internal/net/server_abort_signal")>;
   "internal/net/symbols": $ModuleValue<typeof import("./internal/net/symbols")>;
   "internal/primordials": $ModuleValue<typeof import("./internal/primordials")>;
+  "internal/process/channel_control": $ModuleValue<typeof import("./internal/process/channel_control")>;
   "internal/process/next_tick_queue": $ModuleValue<typeof import("./internal/process/next_tick_queue")>;
   "internal/process/tick_ring": $ModuleValue<typeof import("./internal/process/tick_ring")>;
   "internal/process/pre_execution": $ModuleValue<typeof import("./internal/process/pre_execution")>;

@@ -433,6 +433,7 @@ pub(crate) fn get_ipc_instance(
     let data = {
         let Ok(data) = SendQueue::open(mode, Some(IPC::SendQueueOwner::Instance), vm, fd) else {
             bun_core::warn!("Unable to start IPC socket");
+            vm.channel_ref.disable();
             return None;
         };
         if let Some(socket) = data.get_socket() {
@@ -447,6 +448,7 @@ pub(crate) fn get_ipc_instance(
         let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
         if data.windows_configure_client(fd).is_err() {
             bun_core::warn!("Unable to start IPC pipe '{:?}'", fd);
+            vm.channel_ref.disable();
             return None;
         }
 

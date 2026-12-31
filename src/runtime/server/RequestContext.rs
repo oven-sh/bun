@@ -1612,10 +1612,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     fn render_range_not_satisfiable(&self, total: BlobSizeType) {
         let resp = self.resp.get().expect("infallible: resp bound");
         self.do_write_status(416);
+        let mut has_accept_ranges = false;
         if let Some(headers) = self
             .response()
             .and_then(|response| response.swap_init_headers())
         {
+            has_accept_ranges = headers.fast_has(jsc::HTTPHeaderName::AcceptRanges);
             self.do_write_headers(&headers);
         }
         let mut buffer = [0u8; RangeRequest::CONTENT_RANGE_BUF];
@@ -1627,7 +1629,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 Some(total),
             ),
         );
-        resp.write_header(b"accept-ranges", b"bytes");
+        if !has_accept_ranges {
+            resp.write_header(b"accept-ranges", b"bytes");
+        }
         let close = resp.should_close_connection();
         let _base_ref = self.detach_response();
         resp.end(b"", close);
@@ -3401,6 +3405,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
+        let mut has_accept_ranges = false;
         if let Some(headers_) = response.swap_init_headers() {
             has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
             has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
@@ -3409,6 +3414,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             // incoming Range: header (sendfile.total > 0) we always 206.
             needs_content_range = needs_content_range && (sendfile.total > 0 || has_content_range);
             if needs_content_range {
+                has_accept_ranges = headers_.fast_has(jsc::HTTPHeaderName::AcceptRanges);
                 status = 206;
             }
 
@@ -3505,7 +3511,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 (sendfile.total > 0).then_some(sendfile.total),
             );
             resp.write_header(b"content-range", header_value);
-            if sendfile.total > 0 {
+            if sendfile.total > 0 && !has_accept_ranges {
                 resp.write_header(b"accept-ranges", b"bytes");
             }
             self.flags.set_needs_content_range(false);

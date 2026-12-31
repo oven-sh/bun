@@ -184,6 +184,7 @@ impl DirectoryRoute {
             return;
         }
 
+        resp.write_header(b"accept-ranges", b"bytes");
         let (body_offset, body_len): (u64, u64) = match range {
             RangeRequest::Result::Satisfiable { start, end } => {
                 write_content_range(resp, range, size);
@@ -194,10 +195,7 @@ impl DirectoryRoute {
                 resp.end(b"", resp.should_close_connection());
                 return;
             }
-            RangeRequest::Result::None => {
-                resp.write_header(b"accept-ranges", b"bytes");
-                (0, size)
-            }
+            RangeRequest::Result::None => (0, size),
         };
 
         resp.write_header_int(b"content-length", body_len);

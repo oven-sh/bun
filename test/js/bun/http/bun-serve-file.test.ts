@@ -62,6 +62,8 @@ describe("Bun.file in serve routes", () => {
     tempDir = tempDirWithFiles("bun-serve-file-test-", files);
 
     const partialSlice = () => Bun.file(join(tempDir, "partial.txt")).slice(5, 10);
+    const withAcceptRanges = () =>
+      new Response(Bun.file(join(tempDir, "partial.txt")), { headers: { "Accept-Ranges": "bytes" } });
     const routes = {
       "/hello.txt": {
         GET: new Response(Bun.file(join(tempDir, "hello.txt"))),
@@ -161,6 +163,8 @@ describe("Bun.file in serve routes", () => {
       // Range tests below. Kept as routes (not the `fetch` fallback) so they
       // don't perturb the fallback handler's mock call count.
       "/range-handler": () => new Response(Bun.file(join(tempDir, "partial.txt"))),
+      "/accept-ranges-route": withAcceptRanges(),
+      "/accept-ranges-handler": withAcceptRanges,
       "/user-content-range-handler": () =>
         new Response(Bun.file(join(tempDir, "partial.txt")), { headers: { "Content-Range": "bytes 0-15/100" } }),
       "/range-after-size": () => {
@@ -1149,6 +1153,8 @@ describe("Bun.file in serve routes", () => {
   describe.concurrent.each([
     ["FileRoute", "/partial.txt"],
     ["fetch handler", "/range-handler"],
+    ["FileRoute with Accept-Ranges", "/accept-ranges-route"],
+    ["fetch handler with Accept-Ranges", "/accept-ranges-handler"],
   ])("Range requests via %s", (_label, path) => {
     const body = files["partial.txt"];
 
@@ -1162,6 +1168,7 @@ describe("Bun.file in serve routes", () => {
       const res = await fetch(new URL(path, server.url), { headers: { Range: range } });
       expect(res.status).toBe(status);
       expect(res.headers.get("content-range")).toBe(contentRange);
+      expect(res.headers.get("accept-ranges")).toBe("bytes");
       expect(res.headers.get("content-length")).toBe(String(expected.length));
       expect(await res.text()).toBe(expected);
     });

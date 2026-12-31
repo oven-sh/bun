@@ -24,7 +24,10 @@ use bun_core::strings;
 #[cfg(unix)]
 use bun_core::tty;
 use bun_core::{Environment, Output, env_var, fmt, identifier};
-use bun_jsc::cpp::{Bun__REPL__evaluate, Bun__REPL__getCompletions, Bun__REPL__getProperty};
+use bun_jsc::cpp::{
+    Bun__REPL__evaluate, Bun__REPL__getCompletions, Bun__REPL__getProperty,
+    Bun__REPL__hasSyntaxError,
+};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, ProtectedJSValue};
@@ -175,16 +178,9 @@ impl History {
             sys::Result::Err(_) => return,
         };
 
-        for line in strings::split(&content, b"\n") {
-            if !line.is_empty() {
-                self.entries.push(Box::<[u8]>::from(line));
-            }
-        }
-
-        // Trim to max size
-        while self.entries.len() > MAX_HISTORY_SIZE {
-            let _ = self.entries.remove(0);
-        }
+        let lines: Vec<&[u8]> = strings::tokenize(&content, b"\n").collect();
+        let newest = &lines[lines.len().saturating_sub(MAX_HISTORY_SIZE)..];
+        self.entries = newest.iter().map(|&line| Box::from(line)).collect();
 
         self.position = self.entries.len();
     }
@@ -1538,23 +1534,14 @@ impl<'a> Repl<'a> {
             return;
         };
 
-        // Transform the code using REPL mode (hoists declarations, wraps result in { value: expr })
-        let Some(transformed_code) = self.transform_for_repl(code) else {
-            // Transform failed, try evaluating raw code (for syntax errors, etc.)
-            self.evaluate_raw(code);
-            return;
+        let result = match self.evaluate(global, code, b"[repl]") {
+            Ok(result) => result,
+            Err(exception) => {
+                self.set_last_error(exception);
+                self.print_js_error(exception);
+                return;
+            }
         };
-
-        // Evaluate the transformed code
-        let mut exception: JSValue = JSValue::UNDEFINED;
-        let result = Bun__REPL__evaluate(global, &transformed_code, b"[repl]", &mut exception);
-
-        // Check for exception
-        if !exception.is_undefined() && !exception.is_null() {
-            self.set_last_error(exception);
-            self.print_js_error(exception);
-            return;
-        }
 
         // Handle async IIFE results - wait for promise to resolve
         let mut resolved_result = result;
@@ -1671,23 +1658,13 @@ impl<'a> Repl<'a> {
             return false;
         }
 
-        let Some(transformed_code) = self.transform_for_repl(code) else {
-            // Transform failed — fall back to raw evaluation for the error message
-            let mut exception: JSValue = JSValue::UNDEFINED;
-            let _ = Bun__REPL__evaluate(global, code, b"[eval]", &mut exception);
-            if !exception.is_undefined() && !exception.is_null() {
+        let result = match self.evaluate(global, code, b"[eval]") {
+            Ok(result) => result,
+            Err(exception) => {
                 self.print_js_error_to(exception, Output::error_writer(), stderr_colors);
+                return true;
             }
-            return true;
         };
-
-        let mut exception: JSValue = JSValue::UNDEFINED;
-        let result = Bun__REPL__evaluate(global, &transformed_code, b"[eval]", &mut exception);
-
-        if !exception.is_undefined() && !exception.is_null() {
-            self.print_js_error_to(exception, Output::error_writer(), stderr_colors);
-            return true;
-        }
 
         // If the transform wrapped in an async IIFE (top-level await), wait for it
         let mut resolved_result = result;
@@ -1748,35 +1725,46 @@ impl<'a> Repl<'a> {
         false
     }
 
-    /// Evaluate code without REPL transforms (fallback for errors)
-    /// The C++ Bun__REPL__evaluate handles setting _ and _error
-    fn evaluate_raw(&mut self, code: &[u8]) {
-        let Some(global) = self.global else {
-            return;
+    /// Returns what the output of `transform_for_repl` evaluates to, or what was thrown.
+    fn evaluate(
+        &self,
+        global: &JSGlobalObject,
+        code: &[u8],
+        name: &[u8],
+    ) -> Result<JSValue, JSValue> {
+        let run = |script: &[u8]| {
+            let mut exception = JSValue::ZERO;
+            let result = Bun__REPL__evaluate(global, script, name, &mut exception);
+            if exception.is_empty() {
+                Ok(result)
+            } else {
+                Err(exception)
+            }
         };
 
-        let mut exception: JSValue = JSValue::UNDEFINED;
-        let result = Bun__REPL__evaluate(global, code, b"[repl]", &mut exception);
-
-        if !exception.is_undefined() && !exception.is_null() {
-            self.set_last_error(exception);
-            self.print_js_error(exception);
-            return;
+        let (as_object, as_written) = (bun_ast::Log::init(), bun_ast::Log::init());
+        let transformed = is_likely_object_literal(code)
+            .then(|| self.transform_for_repl(&parenthesized(code), &as_object))
+            .flatten()
+            .or_else(|| self.transform_for_repl(code, &as_written));
+        if let Some(transformed) = transformed {
+            return run(&transformed);
         }
 
-        self.set_last_result(result);
-
-        if !result.is_undefined() {
-            self.print_formatted_value(result);
-        } else if self.use_colors {
-            self.print(format_args!("{}undefined{}\n", Color::DIM, Color::RESET));
-        } else {
-            self.print(format_args!("undefined\n"));
+        // The engine would blame the first type, JSX tag, import or `await`.
+        if Bun__REPL__hasSyntaxError(global, code)
+            && let Some(msg) = furthest_error(code, &as_object, &as_written)
+        {
+            let error = jsc::BuildMessage::create(global, msg);
+            global.to_js_value().put(global, b"_error", error);
+            return Err(error);
         }
 
-        if let Some(vm) = self.vm {
-            vm.tick();
-        }
+        // A script that only the transform refuses.
+        let value = run(code)?;
+        let wrapper = JSValue::create_empty_object_with_null_prototype(global);
+        wrapper.put(global, b"value", value);
+        Ok(wrapper)
     }
 
     /// Evaluate code and copy the result to clipboard instead of printing it
@@ -1788,19 +1776,14 @@ impl<'a> Repl<'a> {
             return;
         };
 
-        let Some(transformed_code) = self.transform_for_repl(code) else {
-            self.evaluate_raw(code);
-            return;
+        let result = match self.evaluate(global, code, b"[repl]") {
+            Ok(result) => result,
+            Err(exception) => {
+                self.set_last_error(exception);
+                self.print_js_error(exception);
+                return;
+            }
         };
-
-        let mut exception: JSValue = JSValue::UNDEFINED;
-        let result = Bun__REPL__evaluate(global, &transformed_code, b"[repl]", &mut exception);
-
-        if !exception.is_undefined() && !exception.is_null() {
-            self.set_last_error(exception);
-            self.print_js_error(exception);
-            return;
-        }
 
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
@@ -1949,24 +1932,13 @@ impl<'a> Repl<'a> {
     }
 
     /// Transform code using the REPL parser (hoists declarations, wraps expressions)
-    fn transform_for_repl(&self, code: &[u8]) -> Option<Box<[u8]>> {
+    fn transform_for_repl(&self, code: &[u8], log: &bun_ast::Log) -> Option<Box<[u8]>> {
         let vm = self.vm?;
 
         // Skip empty code
         if code.is_empty() || strings::trim(code, b" \t\n\r").is_empty() {
             return None;
         }
-
-        // Check if code looks like an object literal that would be misinterpreted as a block
-        // If code starts with { (after whitespace) and doesn't end with ;
-        let is_object_literal = is_likely_object_literal(code);
-        let processed_buf: Vec<u8>;
-        let processed_code: &[u8] = if is_object_literal {
-            processed_buf = [b"(".as_slice(), code, b")"].concat();
-            &processed_buf
-        } else {
-            code
-        };
 
         // Create arena for parsing
         let arena = bun_alloc::Arena::new();
@@ -1993,14 +1965,11 @@ impl<'a> Repl<'a> {
         let define = &options.define;
         opts.macro_remap = Some(&options.macro_remap);
 
-        // Create log for errors
-        let log = bun_ast::Log::init();
-
         // Create source
-        let source = bun_ast::Source::init_path_string(b"[repl]", processed_code);
+        let source = bun_ast::Source::init_path_string(b"[repl]", code);
 
         // Parse with REPL transforms
-        let parser = match bun_js_parser::Parser::init(opts, &log, &source, define, &arena) {
+        let parser = match bun_js_parser::Parser::init(opts, log, &source, define, &arena) {
             Ok(p) => p,
             Err(_) => return None,
         };
@@ -2908,6 +2877,32 @@ fn is_incomplete_code(code: &[u8]) -> bool {
     in_string != 0 || in_template || brace_count > 0 || bracket_count > 0 || paren_count > 0
 }
 
-use crate::api::js_transpiler::is_likely_object_literal;
+use crate::api::js_transpiler::{is_likely_object_literal, parenthesized};
+
+/// Of the reading of `code` that gets further.
+fn furthest_error(
+    code: &[u8],
+    as_object: &bun_ast::Log,
+    as_written: &bun_ast::Log,
+) -> Option<bun_ast::Msg> {
+    let first_error = |log: &bun_ast::Log| {
+        let mut msgs = log.msgs.take().into_iter();
+        let msg = msgs.find(|msg| msg.kind == bun_ast::Kind::Err)?;
+        Some((msg.data.location.as_ref().map_or(0, |at| at.offset), msg))
+    };
+    let (written_offset, written) = first_error(as_written)?;
+    match first_error(as_object) {
+        Some((offset, mut msg)) if (written_offset + 2..=code.len()).contains(&offset) => {
+            let source = bun_ast::Source::init_path_string(b"[repl]", code);
+            let range = bun_ast::Range {
+                loc: bun_ast::usize2loc(offset - 1),
+                len: 0,
+            };
+            msg.data.location = bun_ast::Location::init_or_null(Some(&source), range);
+            Some(msg)
+        }
+        _ => Some(written),
+    }
+}
 
 const VERSION: &str = Environment::VERSION_STRING;

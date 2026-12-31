@@ -217,6 +217,16 @@ describe("Bun.Transpiler replMode", () => {
       expect(code).toContain("x:");
     });
 
+    test("a block has the value of its last expression", async () => {
+      const result = await runRepl("{ let a = 1; { a + 1 } };");
+      expect(result.value).toBe(2);
+    });
+
+    test("a comment behind an object literal is handled", async () => {
+      const result = await runRepl("{ a: 1 } // comment");
+      expect(result.value).toEqual({ a: 1 });
+    });
+
     test("whitespace around object literal is handled", async () => {
       const result = await runRepl("  { a: 1 }  ");
       expect(result.value).toEqual({ a: 1 });

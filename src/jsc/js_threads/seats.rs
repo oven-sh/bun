@@ -499,6 +499,7 @@ pub(super) fn create(vm: &VirtualMachine) {
 }
 
 /// From here on the VM has one event loop.
+#[optimize(size)]
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     vm.owners.close(vm);
     #[cfg(not(windows))]

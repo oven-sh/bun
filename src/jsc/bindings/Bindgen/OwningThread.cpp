@@ -25,7 +25,21 @@ extern "C" JSC::JSThread* Bun__JSThreads__threadOfOwner(void* bunVM, uint64_t id
 
 uint64_t becomeOwnerThatMayMove(JSC::VM& vm)
 {
-    return Bun__JSThreads__ownerOfSeat() ?: JSC::JSThread::currentID(vm);
+    if (uint64_t owner = Bun__JSThreads__ownerOfSeat())
+        return owner;
+    // Without an event loop, nothing else tells that it is alive.
+    if (JSC::JSThread* thread = vm.groupMember()->thread; thread && !thread->isListedAsOwner())
+        JSC::ThreadScheduler::listAsOwner(vm);
+    return JSC::JSThread::currentID(vm);
+}
+
+uint64_t stampOfOwnerThatMayMove(JSC::VM& vm)
+{
+    constexpr uint64_t notOfAnyThread = 1ull << 52;
+    uint64_t id = becomeOwnerThatMayMove(vm);
+    JSC::JSThread* thread = vm.groupMember()->thread;
+    // A task for the cell would start the heir of a Thread that is alive but cannot be found.
+    return thread && !thread->isListedAsOwner() && !thread->usesEventLoop() ? id | notOfAnyThread : id;
 }
 
 uint64_t becomeOwner(JSC::VM& vm)

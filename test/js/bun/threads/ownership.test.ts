@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { endOfCompiledTestRun } from "./compiled-test-run";
 import { compiled, interpreted } from "./schedules";
 
 const fixture = join(import.meta.dir, "ownership-fixture.js");
@@ -30,6 +31,10 @@ const cases = [
   "a transaction goes on on its own Thread",
   "the listeners of a Thread's signal run where they were added",
   "the listeners of Threads that have ended can use their objects",
+  "a Thread that goes on after its event loop runs its own listeners",
+  "the listener of a Thread that has ended keeps its objects after its event loop",
+  "a Thread that goes on after its event loop hears its child process exit",
+  "a reaction that comes as its Thread ends keeps that Thread's listeners there",
   "what a Thread has written is flushed by that Thread",
   "a child process exits after its Thread has ended",
   "a body that a Thread has claimed is not read behind its back",
@@ -349,6 +354,71 @@ test.concurrent("a Thread ends though the ShadowRealm of its S3 download is coll
     console.log("ok");`;
   expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });
+
+// A refused call cancels its receiver, in a task of the receiver's Thread.
+describe.concurrent("a Thread that has had no event loop runs a task for its object", () => {
+  test.each([
+    ["blocks", "Atomics.wait(state, 'isSent', false)"],
+    ["joins", "new Thread(() => Atomics.wait(state, 'isSent', false)).join()"],
+    ["waits for a notification", "Atomics.waitAsync(state, 'isHeard', false)"],
+    ["awaits a promise", "heard.promise.then(() => {})"],
+  ])("that came while it %s", async (_, wait) => {
+    const code = `
+      import { share } from "node:stream/iter";
+      const state = { isMade: false, isSent: false, isHeard: false }, heard = Promise.withResolvers();
+      const raise = name => (Atomics.store(state, name, true), Atomics.notify(state, name));
+      const cancel = () => (raise("isHeard"), heard.resolve(Thread.current.id));
+      const make = () => Object.assign(new Bun.ArrayBufferSink(), { cancel });
+      const send = object => { try { share([]).cancel.call(object); } catch {} };
+      const passed = Promise.withResolvers();
+      const ofEnded = await new Thread(() => Object.assign(make(), { cancel: passed.resolve })).asyncJoin();
+      const thread = new Thread(() => ((state.object = make()), raise("isMade"), ${wait}));
+      await Atomics.waitAsync(state, "isMade", false).value;
+      send(state.object);
+      send(ofEnded);
+      await passed.promise;
+      raise("isSent");
+      console.log((await heard.promise) === thread.id);`;
+    const cmd = [bunExe(), "--useJSThreads", "--experimental-stream-iter", "--no-warnings", "-e", code];
+    const result = await run(cmd, { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" });
+    expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  });
+});
+
+test.concurrent.each(["0", "1"])(
+  "no other Thread passes for the live maker of a TextDecoder, with useJSThreadMigration=%s",
+  async BUN_JSC_useJSThreadMigration => {
+    using dir = tempDir("movable-owner", {
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        import { share } from "node:stream/iter";
+        test("a", async () => {
+          const state = { isMade: false, isHeard: false, hasSink: false, object: null, sink: null };
+          const raise = name => (Atomics.store(state, name, true), Atomics.notify(state, name));
+          const until = name => Atomics.waitAsync(state, name, false).value, result = Promise.withResolvers();
+          async function cancel() {
+            raise("isHeard");
+            await until("hasSink");
+            result.resolve([Thread.current.id, await Promise.try(() => !!state.sink.write("a")).catch(() => false)]);
+          }
+          const thread = new Thread(async () => {
+            state.object = Object.assign(new TextDecoder(), { cancel });
+            raise("isMade");
+            await until("isHeard");
+            state.sink = new Bun.ArrayBufferSink();
+            raise("hasSink");
+          });
+          await until("isMade");
+          expect(() => share([]).cancel.call(state.object)).toThrow();
+          const [id, hasWritten] = await result.promise;
+          expect(hasWritten).toBe(id === thread.id);
+        }, 60_000);`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--aot", "--useJSThreads", "--experimental-stream-iter"];
+    expect(await run(cmd, { BUN_JSC_useJSThreadMigration })).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;

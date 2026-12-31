@@ -285,6 +285,8 @@ fn init_vm(
     // imports must still resolve.
     transform_options.external = Vec::new();
     transform_options.packages = None;
+    // A macro shares nothing with the program: its `node:dns` starts from the system's order.
+    transform_options.dns_result_order = bun_core::DnsResultOrder::Verbatim;
     // A program has loaded the ones that it may load into `env`.
     transform_options.disable_default_env_files |= VirtualMachine::get_main_thread_vm().is_some();
 

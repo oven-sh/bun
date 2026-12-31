@@ -4,7 +4,6 @@ use core::ffi::c_int;
 use core::net::SocketAddr;
 #[cfg(not(windows))]
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU8, Ordering};
 
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -39,6 +38,7 @@ mod sock {
 
 pub mod os;
 
+pub use bun_core::DnsResultOrder as Order;
 pub use bun_dns_client::Family;
 #[cfg(windows)]
 pub use bun_sys::windows::AddrInfoList;
@@ -558,70 +558,6 @@ pub fn address_to_string(address: &Address) -> BunString {
         None => BunString::EMPTY,
     }
 }
-
-// ──────────────────────────────────────────────────────────────────────────
-// Order — DNS result ordering (verbatim/ipv4first/ipv6first).
-//
-// Moved down from `bun_runtime::api::dns::Resolver::Order`: `cli`
-// (repl_command, Arguments)
-// needs `Order::from_string_or_die` to parse `--dns-result-order` before the
-// runtime exists. The `toJS` method stays in tier-6 (`bun_runtime::dns_jsc`)
-// as an extension; only the pure enum + string parsing live here.
-// ──────────────────────────────────────────────────────────────────────────
-
-#[repr(u8)]
-#[derive(Copy, Clone, Default, Eq, PartialEq, strum::IntoStaticStr)]
-pub enum Order {
-    #[strum(serialize = "verbatim")]
-    #[default]
-    Verbatim = 0,
-    #[strum(serialize = "ipv4first")]
-    Ipv4first = 4,
-    #[strum(serialize = "ipv6first")]
-    Ipv6first = 6,
-}
-
-bun_core::comptime_string_map! {
-    pub(crate) static ORDER_MAP: Order = {
-        b"verbatim"  => Order::Verbatim,
-        b"ipv4first" => Order::Ipv4first,
-        b"ipv6first" => Order::Ipv6first,
-        b"0"         => Order::Verbatim,
-        b"4"         => Order::Ipv4first,
-        b"6"         => Order::Ipv6first,
-    };
-}
-
-impl Order {
-    pub fn from_string(order: &[u8]) -> Option<Order> {
-        ORDER_MAP.get(order).copied()
-    }
-
-    pub fn from_string_or_die(order: &[u8]) -> Order {
-        Self::from_string(order).unwrap_or_else(|| {
-            bun_core::pretty_errorln!(
-                "<r><red>error<r><d>:<r> Invalid --dns-result-order: {}. Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
-                bun_core::fmt::quote(order)
-            );
-            bun_core::Global::exit(1)
-        })
-    }
-
-    /// The address family `fetch()` and `Bun.connect()` dial first. Process-wide, like the DNS cache they share, and set only by the CLI flag and the main thread.
-    pub fn for_connect() -> Order {
-        match CONNECT_ORDER.load(Ordering::SeqCst) {
-            4 => Order::Ipv4first,
-            6 => Order::Ipv6first,
-            _ => Order::Verbatim,
-        }
-    }
-
-    pub fn set_for_connect(order: Order) {
-        CONNECT_ORDER.store(order as u8, Ordering::SeqCst);
-    }
-}
-
-static CONNECT_ORDER: AtomicU8 = AtomicU8::new(Order::Verbatim as u8);
 
 /// A numeric address, or a host name within the RFC 1035 limits made of the bytes
 /// `bun_dns_client` allows in one or of non-ASCII bytes (UTF-8 mDNS names).

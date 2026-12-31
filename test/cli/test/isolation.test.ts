@@ -230,6 +230,30 @@ describe.concurrent("bun test --isolate", () => {
     },
   );
 
+  // A worker reads BUN_OPTIONS again, so the runner sends it the order that it resolved itself.
+  test.each(["verbatim", "0"])(
+    "with --parallel, --dns-result-order=%s wins over the order of BUN_OPTIONS in a worker",
+    async typed => {
+      const orderTest = `
+        import { test, expect } from "bun:test";
+        import { dnsCacheSeed } from "bun:internal-for-testing";
+        import dns from "node:dns";
+        test("node:dns and fetch() have the order of the command line", () => {
+          expect([dns.getDefaultResultOrder(), dnsCacheSeed("order.test", ["::1", "127.0.0.1"])]).toEqual(["verbatim", [6, 4]]);
+        });
+      `;
+      using dir = tempDir("parallel-dns-order", { "a-order.test.ts": orderTest, "b-order.test.ts": orderTest });
+      const { stderr, exitCode } = await runTests(
+        String(dir),
+        ["--parallel=2", `--dns-result-order=${typed}`],
+        ["./a-order.test.ts", "./b-order.test.ts"],
+        { ...bunEnv, BUN_OPTIONS: "--dns-result-order=ipv4first", BUN_TEST_PARALLEL_SCALE_MS: "60000" },
+      );
+      expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
+
   // TZ, NODE_TLS_REJECT_UNAUTHORIZED, BUN_CONFIG_VERBOSE_FETCH and the proxy
   // keys have process.env setters with a native side effect outside the global
   // (the WTF time zone override, per-VM caches, the env map the next

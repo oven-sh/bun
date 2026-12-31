@@ -1746,11 +1746,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
 
         if let Some(order) = args.option(b"--dns-result-order") {
-            ctx.runtime_options.dns_result_order = order.into();
-            // `run_command` rejects an invalid value.
-            if let Some(order) = bun_dns::Order::from_string(order) {
-                bun_dns::Order::set_for_connect(order);
-            }
+            let order = bun_dns::Order::from_string_or_die(order);
+            bun_dns::Order::set_for_connect(order);
+            opts.dns_result_order = order;
         }
 
         let has_cron_title = args.option(b"--cron-title");

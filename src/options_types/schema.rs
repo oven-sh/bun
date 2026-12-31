@@ -152,6 +152,8 @@ pub mod api {
         pub allow_ffi_cc: Option<bool>,
         /// from `--unhandled-rejections`; default is `Bun`.
         pub unhandled_rejections: Option<UnhandledRejections>,
+        /// from `--dns-result-order`: where the `node:dns` of a VM made from these options starts.
+        pub dns_result_order: bun_core::DnsResultOrder,
         /// from `--console-depth` or `console.depth` in bunfig.toml.
         pub console_depth: Option<u16>,
         /// from `--silent` or `run.silent` in bunfig.toml.

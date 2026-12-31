@@ -11,7 +11,6 @@
 
 use core::ptr::NonNull;
 
-use crate::dns_jsc::Order as DnsOrder;
 use bun_core::EncodedSlice;
 use bun_core::{Global, Output};
 use bun_jsc as jsc;
@@ -60,17 +59,6 @@ impl ReplCommand {
 
         bun_ast::initialize_store();
 
-        // Validate DNS result order before VM init; wired onto the VM
-        // post-init below, like run_command.rs.
-        let dns_order = DnsOrder::from_string(&ctx.runtime_options.dns_result_order)
-            .unwrap_or_else(|| {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r><d>:<r> Invalid --dns-result-order: \"{}\". Must be \"verbatim\", \"ipv4first\" or \"ipv6first\"",
-                    bstr::BStr::new(&ctx.runtime_options.dns_result_order)
-                );
-                Global::exit(1);
-            });
-
         let options = jsc::VirtualMachineInitOptions {
             transform_options: ctx.args.clone(),
             argv: core::mem::take(&mut ctx.passthrough).leak(),
@@ -84,7 +72,6 @@ impl ReplCommand {
         let vm = VirtualMachine::init(ctx.log, options)?;
 
         vm.preload.set(core::mem::take(&mut ctx.preloads));
-        vm.dns_result_order.set(dns_order as u8);
 
         // Configure bundler options
         let offline = ctx

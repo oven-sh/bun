@@ -8,6 +8,57 @@ function jscOption(stderr: string, name: string): string | undefined {
 }
 
 describe("bundler", () => {
+  // --dns-result-order reaches the VM of the executable and of a Worker that has no execArgv.
+  const dnsResultOrderFiles = (workerRows: string) => ({
+    "/entry.ts": /* js */ `
+      import { getDefaultResultOrder } from "node:dns";
+      import { Worker } from "node:worker_threads";
+      const inWorker = (options?: object) => new Promise((resolve, reject) => {
+        const worker = new Worker("./worker.ts", options);
+        worker.on("message", resolve);
+        worker.on("error", reject);
+        worker.on("exit", code => reject(new Error("the Worker ended with exit code " + code)));
+      });
+      console.log(JSON.stringify({ main: getDefaultResultOrder(), ${workerRows} }));
+      process.exit(0);
+    `,
+    "/worker.ts": /* js */ `
+      import { getDefaultResultOrder } from "node:dns";
+      import { parentPort } from "node:worker_threads";
+      parentPort.postMessage(getDefaultResultOrder());
+    `,
+  });
+  // A Worker with an execArgv starts from verbatim.
+  itBundled("compile/CompileExecArgvDnsResultOrder", {
+    compile: { execArgv: ["--dns-result-order=ipv4first"] },
+    backend: "cli",
+    files: dnsResultOrderFiles("worker: await inWorker(), workerEmptyList: await inWorker({ execArgv: [] })"),
+    run: {
+      stdout: JSON.stringify({ main: "ipv4first", worker: "ipv4first", workerEmptyList: "verbatim" }),
+      setCwd: true,
+    },
+  });
+  // Without a row for a Worker with an execArgv: for it Node reads NODE_OPTIONS again, and Bun does not read BUN_OPTIONS again.
+  itBundled("compile/BunOptionsDnsResultOrder", {
+    compile: true,
+    backend: "cli",
+    files: dnsResultOrderFiles("worker: await inWorker()"),
+    run: [
+      { stdout: JSON.stringify({ main: "verbatim", worker: "verbatim" }), setCwd: true },
+      {
+        env: { BUN_OPTIONS: "--dns-result-order=ipv4first" },
+        stdout: JSON.stringify({ main: "ipv4first", worker: "ipv4first" }),
+        setCwd: true,
+      },
+      {
+        env: { BUN_OPTIONS: "--dns-result-order=bogus" },
+        exitCode: 1,
+        stdout: "",
+        validate: ({ stderr }) => expect(stderr).toContain('Invalid --dns-result-order: "bogus"'),
+      },
+    ],
+  });
+
   // --disallow-code-generation-from-strings=strict baked into the executable: it is on with no
   // arguments, a Worker has it and reports it, BUN_OPTIONS cannot lower it, its own command line is
   // not read as flags, and BUN_JSC_useDollarVM does not bring back $vm (which evaluates strings).

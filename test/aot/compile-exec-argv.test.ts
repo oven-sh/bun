@@ -73,8 +73,12 @@ describe
         return { stdout, exitCode };
       };
       const without = await answerOf(await build(entry, ...embedded));
-      if (entry === "main.mjs") expect(without.stdout).toContain(`argv: ["--own","argument"]`);
-      else expect(without.stdout).toBe("status: 431\n");
+      if (entry === "main.mjs") {
+        expect(without.stdout).toContain(`argv: ["--own","argument"]`);
+        // The builds are compared with one another below: an order that all of them lose shows only here.
+        const dnsOrder = /--dns-result-order=(\w+)/.exec(options)?.[1] ?? "verbatim";
+        expect(without.stdout).toContain(`dns order: ${dnsOrder}\n`);
+      } else expect(without.stdout).toBe("status: 431\n");
       if (!canTrim) return void expect(await answerOf(await build(entry, "--aot", ...embedded))).toEqual(without);
       for (const built of await buildWholeAndTrimmed(entry, ...embedded))
         expect(await answerOf(built)).toEqual(without);

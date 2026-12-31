@@ -561,7 +561,6 @@ pub struct RuntimeOptions {
     pub preconnect: Vec<&'static [u8]>,
     pub experimental_http2_fetch: bool,
     pub experimental_http3_fetch: bool,
-    pub dns_result_order: Box<[u8]>,
     /// `--expose-gc` makes `globalThis.gc()` available. Added for Node
     /// compatibility.
     pub expose_gc: bool,
@@ -634,7 +633,6 @@ impl Default for RuntimeOptions {
             preconnect: Vec::new(),
             experimental_http2_fetch: false,
             experimental_http3_fetch: false,
-            dns_result_order: Box::from(&b"verbatim"[..]),
             expose_gc: false,
             interactive: false,
             preserve_symlinks_main: false,

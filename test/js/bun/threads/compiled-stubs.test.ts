@@ -37,6 +37,7 @@ describe.each([
     "restrictedObjectsGetNoFields",
     "methodsOfRestrictedReceivers",
     "setsFindSubstringsOfWideText",
+    "methodsOfRestrictedRegExps",
     "lastIndexOfRegExpThatIsRestrictedLater",
     "wordsOfViews",
     "ownPropertyTestAsValue",

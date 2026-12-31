@@ -335,6 +335,40 @@ const cases = {
     for (let i = 0; i < 300; i++) same(set.has(hidden(text.slice((i % 3) * 6, (i % 3) * 6 + 5))), i % 3 < 2);
   },
 
+  methodsOfRestrictedRegExps() {
+    const { prototype } = RegExp;
+    const flagsOf = Object.getOwnPropertyDescriptor(prototype, "flags").get;
+    const once = /1/;
+    const all = /1/g;
+    const calls = [
+      // The build knows what these two are.
+      () => prototype.exec.call(once, "1"),
+      () => prototype.exec.call(all, "1"),
+      () => prototype.test.call(once, "1"),
+      () => prototype.test.call(all, "1"),
+      ...[once, all].flatMap(regExp => [
+        () => prototype.exec.call(hidden(regExp), "1"),
+        () => prototype.test.call(hidden(regExp), "1"),
+        () => prototype[Symbol.search].call(hidden(regExp), "1"),
+        () => prototype.compile.call(hidden(regExp), "2"),
+        () => flagsOf.call(hidden(regExp)),
+        () => Reflect.apply(hidden(prototype.exec), regExp, ["1"]),
+        () => regExp.exec("1"),
+        () => regExp.test("1"),
+      ]),
+    ];
+    new Thread(() => [once, all].forEach(regExp => Thread.restrict(regExp))).join();
+    for (const call of calls) {
+      let name;
+      try {
+        call();
+      } catch (error) {
+        name = error.name;
+      }
+      if (name !== "ConcurrentAccessError") throw new Error(`${call} gave ${name}`);
+    }
+  },
+
   lastIndexOfRegExpThatIsRestrictedLater() {
     const regExp = hidden(/a/g);
     const started = new Int32Array(1);
@@ -401,12 +435,20 @@ const cases = {
         },
         later: 0,
       }),
-      act => new Proxy({ value: 1, later: 0 }, { get: (target, key, proxy) => (key === "value" && act(proxy), target[key]) }),
+      act =>
+        new Proxy(
+          { value: 1, later: 0 },
+          { get: (target, key, proxy) => (key === "value" && act(proxy), target[key]) },
+        ),
     ];
     for (let i = 0; i < 20; i++) {
       for (const make of makers) {
         same(withDefault({ value: i, later: 0 }).value, i);
-        for (const act of [source => (source.later = 2), source => new Thread(() => (source.later = 2)).join(), writeOnOtherThread])
+        for (const act of [
+          source => (source.later = 2),
+          source => new Thread(() => (source.later = 2)).join(),
+          writeOnOtherThread,
+        ])
           same(JSON.stringify(withDefault(make(act))), '{"first":0,"value":1,"later":2}');
         const source = make(() => hidden(null).x);
         let thrown;

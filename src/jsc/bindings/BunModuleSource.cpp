@@ -2,6 +2,7 @@
 
 #include "BunModuleSource.h"
 
+#include "BunClientData.h"
 #include "BunCompiledModules.h"
 #include "ErrorCode.h"
 #include "PathInlines.h"
@@ -14,6 +15,7 @@
 #include <JavaScriptCore/JSWebAssemblyModule.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
 #include <JavaScriptCore/WasmCapabilities.h>
+#include <wtf/SetForScope.h>
 #include <wtf/URL.h>
 
 // jsc_hooks.rs. Gives the bytes of the file that `moduleKey` names to Bun__createWebAssemblyModuleFromBytes and returns its WebAssembly.Module. Empty when it has thrown.
@@ -69,7 +71,11 @@ static JSObject* loadModuleSourceSynchronously(JSGlobalObject* globalObject, con
     auto type = parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript;
 
     VM::SynchronousModuleQueueScope queue(vm);
-    JSPromise* promise = loader->loadModule(globalObject, key, WTF::move(parameters), nullptr, { ModuleLoadFlag::Dynamic }, -1, referrer.string(), nullptr, ModulePhase::Source);
+    JSPromise* promise = [&] {
+        const WebCore::JSVMClientData::ModuleSourceFetch request { loader, key };
+        SetForScope pendingFetch(WebCore::clientData(vm)->pendingModuleSourceFetch, &request);
+        return loader->loadModule(globalObject, key, WTF::move(parameters), nullptr, { ModuleLoadFlag::Dynamic }, -1, referrer.string(), nullptr, ModulePhase::Source);
+    }();
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSModuleLoader::drainSynchronousModuleQueue(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);

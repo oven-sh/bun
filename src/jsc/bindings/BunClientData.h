@@ -144,7 +144,11 @@ private:
 
 namespace JSC {
 struct HashTableValue;
+class AbstractModuleRecord;
 class DecoderStringTable;
+class Identifier;
+class JSModuleLoader;
+class ModuleRegistryEntry;
 class PrelinkedModuleGraph;
 }
 
@@ -309,6 +313,18 @@ public:
     // after every swap.
     WTF::HashMap<WTF::String, Bun::IsolatedSource> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
+
+    struct DiskJSONModule {
+        JSC::Weak<JSC::ModuleRegistryEntry> entry;
+        JSC::Weak<JSC::AbstractModuleRecord> record;
+    };
+    WTF::HashMap<JSC::ModuleRegistryEntry*, DiskJSONModule> diskJSONModules;
+
+    struct ModuleSourceFetch {
+        JSC::JSModuleLoader* loader;
+        const JSC::Identifier& key;
+    };
+    const ModuleSourceFetch* pendingModuleSourceFetch { nullptr };
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
 

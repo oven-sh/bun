@@ -4454,7 +4454,11 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
-    auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
+    auto result = [&] {
+        const WebCore::JSVMClientData::ModuleSourceFetch request { loader, key };
+        SetForScope pendingFetch(WebCore::clientData(vm)->pendingModuleSourceFetch, phase == JSC::ModulePhase::Source ? &request : nullptr);
+        return loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
+    }();
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
@@ -4525,6 +4529,11 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     WTF::String moduleKey { moduleKeyJS->value(globalObject)->get() };
     if (scope.exception()) [[unlikely]]
         return rejectedInternalPromise(globalObject, scope.exception()->value());
+
+    auto& pendingFetch = WebCore::clientData(vm)->pendingModuleSourceFetch;
+    const bool sourcePhase = pendingFetch && pendingFetch->loader == loader && pendingFetch->key.string() == moduleKey;
+    if (sourcePhase)
+        pendingFetch = nullptr;
 
     if (moduleKey.endsWith(".node"_s)) {
         return rejectedInternalPromise(globalObject, createTypeError(globalObject, "To load Node-API modules, use require() or process.dlopen instead of import."_s));
@@ -4615,12 +4624,13 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
             &res,
             &moduleKeyBun,
             &source,
-            typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+            typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
+            sourcePhase);
         if (scope.exception()) [[unlikely]]
             return didThrow();
         if (auto* promise = dynamicDowncast<JSC::JSPromise>(result))
             return unlessFetchedMeanwhile(promise);
-        if (result && result.inherits<JSC::JSSourceCode>())
+        if (result && (result.inherits<JSC::JSSourceCode>() || result.inherits<JSC::AbstractModuleRecord>()))
             return unlessFetchedMeanwhile(resolvedInternalPromise(globalObject, result));
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
@@ -4636,7 +4646,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &res,
         &moduleKeyBun,
         &source,
-        typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+        typeAttributeString.isEmpty() ? nullptr : &typeAttribute,
+        sourcePhase);
     if (isFirstFetch) {
         auto* fetched = result && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
         auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
@@ -4669,7 +4680,7 @@ static JSSourceCode* fetchSourceSync(Zig::GlobalObject* globalObject, JSModuleLo
     ErrorableResolvedSource res;
     auto keyBun = Bun::toString(key.string());
     auto source = Bun::toString(JSC::Identifiers::undefinedAtom().string());
-    JSValue result = Bun::fetchESMSourceCodeSync(globalObject, Bun::moduleGraphOfLoader(globalObject, loader), jsString(vm, key.string().impl()), &res, &keyBun, &source, nullptr);
+    JSValue result = Bun::fetchESMSourceCodeSync(globalObject, Bun::moduleGraphOfLoader(globalObject, loader), jsString(vm, key.string().impl()), &res, &keyBun, &source, nullptr, false);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return result ? dynamicDowncast<JSSourceCode>(result) : nullptr;
 }

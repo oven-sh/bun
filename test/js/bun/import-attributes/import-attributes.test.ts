@@ -370,6 +370,25 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
     ).toEqual([`{"a": 1}`, { a: 1 }, 1]);
   });
 
+  test("attributed JSON imports and re-exports share their module", async () => {
+    expect(
+      await run({
+        "entry.js": `
+          import state from "./state.json" with { type: "json" };
+          import * as direct from "./state.json" with { type: "json" };
+          import { named, ns } from "./middle.js";
+          state.count++;
+          console.log(JSON.stringify([direct.default === state, named === state, named.count, ns === direct, ns.default.count]));
+        `,
+        "middle.js": `
+          export { default as named } from "./state.json" with { type: "json" };
+          export * as ns from "./state.json" with { type: "json" };
+        `,
+        "state.json": '{"count":0}',
+      }),
+    ).toEqual([true, true, 1, true, 1]);
+  });
+
   test(`type: "json" leaves a re-exported data file to its own loader`, async () => {
     const names = [
       "./a.jsonc",
@@ -465,6 +484,174 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
         "asset.bytes": "a",
       }),
     ).toEqual([[0xff, 0xfe, 0x61, 0], [], [32, 10], "a", "string"]);
+  });
+});
+
+test.concurrent.each([
+  [
+    "retries after a JSON parse failure",
+    `
+      await Bun.write("./state.json", "invalid JSON");
+      const typed = () => import("./state.json", { with: { type: "json" } });
+      try {
+        await typed();
+      } catch (error) {
+        console.log(error.name);
+      }
+      await Bun.write("./state.json", '{"count":1}');
+      console.log((await typed()).default.count);
+    `,
+    "SyntaxError\n1\n",
+  ],
+  [
+    "reads JSON after clearing a plugin that supplied text",
+    `
+      Bun.plugin({
+        name: "json-as-text",
+        setup(build) {
+          build.onLoad({ filter: /state\\.json$/ }, () => ({ contents: "override", loader: "text" }));
+        },
+      });
+      console.log((await import("./state.json")).default);
+      Bun.plugin.clearAll();
+      console.log((await import("./state.json", { with: { type: "json" } })).default.count);
+    `,
+    "override\n0\n",
+  ],
+])("attributed JSON %s", async (_, source, expected) => {
+  using dir = tempDir("import-attributes-json", { "entry.js": source, "state.json": '{"count":0}' });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each(["plain", "attributed"])(
+  "the first %s JSON import sees a late loader hook",
+  async firstWithHook => {
+    const attribute = ', { with: { type: "json" } }';
+    using dir = tempDir("import-attributes-late-hook", {
+      "entry.js": `
+      const first = await import("./state.json"${firstWithHook === "plain" ? attribute : ""});
+      let calls = 0;
+      Bun.plugin({
+        name: "late-json-loader",
+        setup(build) {
+          build.onLoad({ filter: /state\\.json$/ }, () => {
+            ++calls;
+            return { loader: "text", contents: "override" };
+          });
+        },
+      });
+      const next = await import("./state.json"${firstWithHook === "attributed" ? attribute : ""});
+      console.log(JSON.stringify([first.default, next.default, calls]));
+    `,
+      "state.json": '{"count":0}',
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: '[{"count":0},"override",1]\n', stderr: "", exitCode: 0 });
+  },
+);
+
+test.concurrent.each([
+  ["nonmatching onLoad", 'build.onLoad({ filter: /other\\.json$/ }, () => ({ loader: "text", contents: "other" }));'],
+  ["declining onLoad", "build.onLoad({ filter: /state\\.json$/ }, () => undefined);"],
+  ["async declining onLoad", "build.onLoad({ filter: /state\\.json$/ }, async () => { await 0; });"],
+  ["unrelated virtual module", 'build.module("unused:module", () => ({ loader: "object", exports: {} }));'],
+  ["empty clearAll", ""],
+])("JSON re-exports share the disk module after %s", async (_, setup) => {
+  using dir = tempDir("import-attributes-plugin-fallback", {
+    "preload.js": setup
+      ? `Bun.plugin({ name: "json-fallback", setup(build) { ${setup} } });`
+      : "Bun.plugin.clearAll();",
+    "entry.js": `
+      import direct from "./state.json" with { type: "json" };
+      export { default as fromExport } from "./state.json" with { type: "json" };
+      import { fromExport } from "./entry.js";
+      direct.count++;
+      console.log(JSON.stringify([direct === fromExport, fromExport.count]));
+    `,
+    "state.json": '{"count":0}',
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--preload", "./preload.js", "entry.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[true,1]\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a synchronous ESM load shares attributed JSON with a pending import", async () => {
+  using dir = tempDir("import-attributes-sync-json", {
+    "entry.cjs": `
+      const pending = import("./state.json");
+      const { default: typed, plain } = require("./middle.mjs");
+      pending.then(ns => console.log(JSON.stringify([typed === plain, typed === ns.default])));
+    `,
+    "middle.mjs": `
+      export { default as plain } from "./state.json";
+      import state from "./state.json" with { type: "json" };
+      export default state;
+    `,
+    "state.json": '{"count":0}',
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[true,true]\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  [
+    "a successful source import",
+    'import.source("./trigger.wasm").then(source => source instanceof WebAssembly.Module)',
+    true,
+  ],
+  [
+    "a failed source import",
+    'import.source("./trigger.json").catch(error => error.code)',
+    "ERR_SOURCE_PHASE_NOT_DEFINED",
+  ],
+  ["an evaluation import", 'import("./trigger.wasm").then(ns => Object.keys(ns).length)', 2],
+])("a hook for %s can synchronously evaluate attributed JSON", async (_, load, expected) => {
+  using dir = tempDir("import-attributes-source-hook", {
+    "entry.cjs": `
+      let nested;
+      let calls = 0;
+      Bun.plugin({
+        name: "json-from-hook",
+        setup(build) {
+          build.onLoad({ filter: /trigger\\.(wasm|json)$/ }, () => {
+            ++calls;
+            nested = require("./nested.mjs");
+          });
+        },
+      });
+      (${load}).then(async result => {
+        const plain = (await import("./state.json")).default;
+        console.log(JSON.stringify([nested.same, nested.count, plain === nested.state, plain.count, calls, result]));
+      });
+    `,
+    "nested.mjs": `
+      import state from "./state.json" with { type: "json" };
+      export { default as fromExport } from "./state.json" with { type: "json" };
+      import { fromExport } from "./nested.mjs";
+      state.count++;
+      export const same = state === fromExport;
+      export const count = fromExport.count;
+      export { state };
+    `,
+    "state.json": '{"count":0}',
+    "trigger.json": "{}",
+    "trigger.wasm": Buffer.from("0061736d01000000", "hex"),
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: JSON.stringify([true, 1, true, 1, 1, expected]) + "\n",
+    stderr: "",
+    exitCode: 0,
   });
 });
 

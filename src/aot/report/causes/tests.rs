@@ -1789,6 +1789,78 @@ fn method_of_a_built_in_value_is_no_choice_among_functions_of_the_program() {
     );
 }
 
+/// The calls are at the places of `text`, each with an origin of its own.
+fn choices(text: &str, in_loop_at: &[usize], parent: Option<u32>) -> (Marked, Vec<Cause>) {
+    use TypeOriginReason::{ManyFunctions, PropertyRead};
+    let program = Marked::new(text);
+    let of_parent = parent.map(|at| origin_at(PropertyRead, location(PROGRAM, at)));
+    let origins = program.places.iter();
+    let origins = origins.map(|&at| origin_at(ManyFunctions, location(PROGRAM, at)));
+    let origins: Vec<_> = (origins.chain(of_parent.map(|it| named(it, b"__proto__")))).collect();
+    let calls = (0..).zip(&program.places);
+    let calls = calls.map(
+        |(origin, &at)| match in_loop_at.contains(&(origin as usize)) {
+            true => in_loop(with_origin(CALL(at), origin)),
+            false => with_origin(CALL(at), origin),
+        },
+    );
+    let of_parent = parent.map(|at| with_origin(CHECK(at), program.places.len() as u32));
+    let records: Vec<_> = calls.chain(of_parent).collect();
+    let causes = program.causes(b"__proto__", &records, &origins);
+    (program, causes)
+}
+
+#[test]
+fn choice_among_functions_of_the_program_is_listed_outside_a_loop_too() {
+    let text = "function a(b, c) { ^b(); c.^d(); ^b() } function e(f) { ^f() } g(e)";
+    let (program, causes) = choices(text, &[2], None);
+    let found: Vec<_> = causes.iter().map(|it| (it.position, it.advice)).collect();
+    let [own, unknown, own_in_loop, given_away] = program.places[..] else {
+        panic!("{:?}", program.places);
+    };
+    assert_eq!(
+        found,
+        [
+            (at(PROGRAM, own_in_loop), Advice::FixIfCalledOften),
+            (at(PROGRAM, own), Advice::FixIfCalledOften),
+            (at(PROGRAM, unknown), Advice::LeaveToRuntime),
+            (at(PROGRAM, given_away), Advice::LeaveToRuntime),
+        ]
+    );
+    let fixes = program.with_names(b"", |names| {
+        [1, 2].map(|cause| BString::from(fix_of(&causes[cause], names)))
+    });
+    let fix = "Call each function by its name, for example in a switch";
+    assert_eq!(
+        fixes,
+        [
+            format!("Only worth it if this code runs a lot. {fix}"),
+            format!(
+                "Nothing to fix if the functions belong to Bun, Node.js or a package. Otherwise it's only worth it if this code runs a lot. {fix}"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn choice_in_a_class_with_an_unseen_parent_may_be_among_functions_of_the_parent() {
+    let text = "function f() {} const c = f(); class A { g(b) { ^b(); this.^g(); ^f(); c.^g() } } class C { g(b) { ^b(); this.^g() } } $d.e";
+    let parent = strings::index_of(text.as_bytes(), b"A").expect("a place") as u32;
+    let (program, causes) = choices(text, &[], Some(parent));
+    let advice_at = |place: &u32| {
+        let cause = causes.iter().find(|it| it.position == at(PROGRAM, *place));
+        cause.expect("a cause").advice
+    };
+    let (of_parent, own) = (Advice::LeaveToRuntime, Advice::FixIfCalledOften);
+    assert_eq!(
+        program.places[..6]
+            .iter()
+            .map(advice_at)
+            .collect::<Vec<_>>(),
+        [of_parent, of_parent, own, own, own, own]
+    );
+}
+
 #[test]
 fn function_called_where_it_is_written_runs_once() {
     let program = Marked::new("(() => $a.b)(); run(() => $c.d)");
@@ -2445,7 +2517,7 @@ fn what_needs_no_fix_is_only_counted() {
     assert_eq!(
         closing_of(&alone),
         format!(
-            "{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
+            "{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little, or belongs to Bun or to a package."
         )
     );
     let records = [once, warned_of(PROGRAM, LINE_2_COLUMN_14)];

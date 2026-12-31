@@ -561,6 +561,26 @@ fn call_may_reach_an_own_function_by_a_parameter_or_a_name() {
         answers(text, Outline::may_call_own_function),
         [true, false, true, false, false]
     );
+    assert_eq!(
+        answers(text, Outline::may_call_own_function_of_any_name),
+        [true, false, true, true, false]
+    );
+    let text = "class A { b(c) { ^c(); this.^b(); d.^b(); ^b() } } e(f => ^f())";
+    assert_eq!(
+        answers(text, Outline::calls_parameter_or_member_of_this),
+        [true, true, false, false, false]
+    );
+    let text =
+        "function a(b) { ^b() } function c(d) { ^d() } const e = f => ^f(); a(c); g({ e }); a(a)";
+    assert_eq!(
+        answers(text, Outline::calls_parameter_of_function_given_away),
+        [true, true, true]
+    );
+    let text = "function a(b) { ^b() } const c = d => ^d(); a(c(e))";
+    assert_eq!(
+        answers(text, Outline::calls_parameter_of_function_given_away),
+        [false, false]
+    );
 }
 
 #[test]

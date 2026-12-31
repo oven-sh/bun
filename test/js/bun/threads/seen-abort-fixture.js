@@ -150,15 +150,17 @@ const consumers = {
     return await errorOf(socket.end());
   },
   async "Bun.spawn()"(signal, stop) {
-    const children = [0, 1].map(() => Bun.spawn(readsToEnd, { signal, stdin: "pipe" }));
+    // On Windows the event loop completes a write, so awaiting one delivers the abort and no child is left.
+    const inputs = process.platform === "win32" ? ["", "last"] : ["", "last", "last"];
+    const children = inputs.map(() => Bun.spawn(readsToEnd, { signal, stdin: "pipe" }));
     await Promise.all(children.map(it => it.stdout.getReader().read()));
     stop();
-    for (const { stdin } of children) {
-      stdin.write("last");
+    for (const [index, { stdin }] of children.entries()) {
+      if (inputs[index]) stdin.write(inputs[index]);
       same(typeof (await stdin.end()), "number");
       await holdUpEventLoop();
     }
-    return (await children[0].exited) && (await children[1].exited) && "reason";
+    return (await Promise.all(children.map(it => it.exited))).every(Boolean) && "reason";
   },
   async "http.request() whose end() has a chunk"(signal, stop) {
     using peer = serve();
@@ -309,6 +311,21 @@ for (const method of ["end", "destroy"]) {
     await holdUpEventLoop();
     same(await new Promise(resolve => child.on("exit", resolve)), null);
     return error;
+  };
+}
+
+/** Another thread can start one child with the result, and wait for its end without running its event loop. */
+function watchChild() {
+  const state = { isGone: 0 };
+  const close = () => (Atomics.store(state, "isGone", 1), Atomics.notify(state, "isGone"));
+  const socket = { open: () => (state.hasBegun = true), data: ignore, close };
+  const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
+  const source = `require("node:net").connect(${server.port}, "127.0.0.1")`;
+  return {
+    command: [process.env.BUN, "-e", source],
+    untilBegun: child => until(() => (same([child.exitCode, child.signalCode], [null, null]), state.hasBegun)),
+    waitUntilGone: () => Atomics.wait(state, "isGone", 0, 15_000) !== "timed-out",
+    [Symbol.dispose]: () => server.stop(true),
   };
 }
 
@@ -575,19 +592,16 @@ const cases = {
   },
 
   async "a child with the signal of a Request is killed before the listeners of the given signal run"() {
-    const state = { isGone: 0 };
-    const close = () => (Atomics.store(state, "isGone", 1), Atomics.notify(state, "isGone"));
-    const socket = { open: () => (state.hasBegun = true), data: ignore, close };
-    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
-    const source = `require("node:net").connect(${server.port}, "127.0.0.1")`;
+    using watcher = watchChild();
+    let wasGone;
     await onThread(async controller => {
-      await using child = Bun.spawn([process.env.BUN, "-e", source], { signal: ofRequest(controller.signal) });
-      controller.signal.onabort = () => (state.wasGone = Atomics.wait(state, "isGone", 0, 15_000) !== "timed-out");
-      await until(() => (same([child.exitCode, child.signalCode], [null, null]), state.hasBegun));
+      await using child = Bun.spawn(watcher.command, { signal: ofRequest(controller.signal) });
+      await watcher.untilBegun(child);
+      controller.signal.onabort = () => (wasGone = watcher.waitUntilGone());
       abortElsewhere(controller);
       await child.exited;
     }, new AbortController());
-    assert(state.wasGone);
+    assert(wasGone);
   },
 
   async "writeFile() does not wait for the listeners of a signal that reads as aborted"() {
@@ -609,12 +623,16 @@ const cases = {
   async "a child with a Request that was given any() is killed after the listeners of a source"() {
     if (process.platform === "win32") return;
     const controller = new AbortController();
+    using watcher = watchChild();
     await onThread(async given => {
-      await using child = Bun.spawn(readsToEnd, { signal: ofRequest(given), stdin: "pipe" });
-      controller.signal.onabort = () => (Bun.sleepSync(20), child.kill("SIGKILL"));
+      await using child = Bun.spawn(watcher.command, { signal: ofRequest(given) });
+      await watcher.untilBegun(child);
+      let wasGone;
+      // On macOS, a SIGTERM that follows at once can overtake the SIGKILL.
+      controller.signal.onabort = () => (Bun.sleepSync(20), child.kill("SIGKILL"), (wasGone = watcher.waitUntilGone()));
       abortElsewhere(controller);
       await child.exited;
-      same(child.signalCode, "SIGKILL");
+      same([child.signalCode, wasGone], ["SIGKILL", true]);
     }, ofAny(controller.signal));
   },
 
@@ -625,8 +643,10 @@ const cases = {
     ];
     for (const use of uses) {
       await onThread(async controller => {
-        const start = signal => (use(signal), Bun.spawn(readsToEnd, { signal, stdin: "pipe" }));
+        let used;
+        const start = signal => ((used = use(signal)), Bun.spawn(readsToEnd, { signal, stdin: "pipe" }));
         await using child = await Promise.resolve(controller.signal).then(ofRequest).then(start);
+        await used;
         await child.stdout.getReader().read();
         Bun.gc(true);
         abortElsewhere(controller);

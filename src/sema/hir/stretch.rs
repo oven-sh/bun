@@ -832,6 +832,8 @@ impl Stretch {
             template_part_starts,
             jsx_attribute_texts,
             export_star_attributes,
+            qualifiers,
+            origins,
         } = &*nodes;
         let is_plain = are_empty!(
             imported_requires,
@@ -887,7 +889,9 @@ impl Stretch {
             template_parts,
             template_part_starts,
             jsx_attribute_texts,
-            export_star_attributes
+            export_star_attributes,
+            qualifiers,
+            origins
         ) && !(*has_module_syntax
             || *has_errors
             || *ran_out_of_stack

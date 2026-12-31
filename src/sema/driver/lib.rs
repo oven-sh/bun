@@ -5207,6 +5207,10 @@ fn text_may_declare_a_global(
     if may_have_reference(text) {
         return true;
     }
+    // `origin a > b`, which is for the whole program.
+    if bun_sema_parser::may_declare_origins(text) {
+        return true;
+    }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
     for word in [&b"global"[..], b"module"] {
         let mut from = 0;

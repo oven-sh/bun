@@ -21,6 +21,7 @@ mod token;
 
 pub use bun_sema::resolve::JsDocComments;
 pub use names::FileAtoms;
+pub use parser::may_declare_origins;
 pub use parser::{AppendedExpression, AppendedExpressionFilter, AppendedKind, keyword_suggestion};
 
 use bun_sema::atom::Intern;

@@ -78,6 +78,37 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
+// Windows has no createSocketPair().
+describe.concurrent.skipIf(isWindows)("a chain of close handlers at the end of a Thread", () => {
+  async function runChain(close: string, first = "") {
+    using dir = tempDir("chain", {});
+    const code = `
+      import { createSocketPair } from "bun:internal-for-testing";
+      const state = { closes: 0 }, unix = "socket";
+      const serve = () => Bun.serve({ unix, routes: { "/": () => new Response() } }).unref();
+      function close() { const count = ++state.closes; ${close} }
+      function connect() {
+        Bun.connect({ fd: createSocketPair()[0], socket: { open: socket => void socket.unref(), data() {}, close } });
+      }
+      await new Thread(async () => { ${first} connect(); }).asyncJoin();
+      state.isJoined = true;
+      console.log(state.closes, await new Thread(() => fetch("http://a/", { unix }).catch(error => error.code)).asyncJoin());`;
+    const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    return await run([bunExe(), `--cwd=${dir}`, "--useJSThreads", "-e", code], env);
+  }
+
+  test.each([
+    ["leaves no server of the 16th", "count < 16 ? connect() : serve();", "", 16],
+    ["leaves no server of the 17th", "count < 17 ? connect() : serve();", "", 17],
+    ["leaves no server of a microtask of the 17th", "count < 17 ? connect() : queueMicrotask(serve);", "", 17],
+    ["is cut off", "connect();", "", 17],
+    ["is cut off though it goes on to open servers", "if (!state.isJoined) connect(), count >= 17 && serve();", "", 17],
+    ["goes on after a child process", "count < 20 ? connect() : serve();", `await Bun.spawn(["true"]).exited;`, 20],
+  ])("%s", async (_, close, first, count) => {
+    expect(await runChain(close, first)).toEqual({ stdout: `${count} ENOENT\n`, stderr: "", exitCode: 0 });
+  });
+});
+
 test.concurrent("fetch() sees another thread's abort no earlier and no later than signal.aborted does", async () => {
   const code = `
     // Looking up signal.aborted can wait for the lock that abort() holds, which would hide the race.

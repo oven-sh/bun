@@ -486,7 +486,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, 
     if (!thisObject) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, globalObject, "ReadableByteStreamController"_s);
     if (thisObject->m_closeRequested)
-        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is already closed"_s);
+        return throwControllerIsClosed(globalObject, scope, thisObject->m_stream.get(), "Invalid state: ReadableStream is already closed"_s);
     const JSReadableStream* const stream = thisObject->m_stream.get();
     if (!stream || stream->m_state != ReadableStreamState::Readable)
         return throwControllerIsClosed(globalObject, scope, stream, "Invalid state: ReadableStream is already closed"_s);
@@ -517,7 +517,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue
     if (!viewedBuffer || !viewedBuffer->byteLength())
         return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: chunk ArrayBuffer is zero-length or detached"_s);
     if (thisObject->m_closeRequested)
-        return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: ReadableStream is already closed"_s);
+        return throwControllerIsClosed(globalObject, scope, thisObject->m_stream.get(), "Invalid state: ReadableStream is already closed"_s);
     const JSReadableStream* const stream = thisObject->m_stream.get();
     if (!stream || stream->m_state != ReadableStreamState::Readable)
         return throwControllerIsClosed(globalObject, scope, stream, "Invalid state: ReadableStream is already closed"_s);
@@ -616,6 +616,8 @@ void readableByteStreamControllerClose(JSGlobalObject* globalObject, JSReadableB
     JSReadableStream* stream = controller->m_stream.get();
     if (controller->m_closeRequested || stream->m_state != ReadableStreamState::Readable)
         return;
+    if (threadsEnabled()) [[unlikely]]
+        stream->m_abortWindow = Bun::Bindgen::abortWindowIfInsideRead(globalObject);
     if (controller->m_queue.totalSize() > 0) {
         controller->m_closeRequested = true;
         return;

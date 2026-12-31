@@ -485,6 +485,8 @@ void readableStreamDefaultControllerClose(JSGlobalObject* globalObject, JSReadab
     if (!readableStreamDefaultControllerCanCloseOrEnqueue(controller))
         return;
     JSReadableStream* stream = controller->m_stream.get();
+    if (threadsEnabled()) [[unlikely]]
+        stream->m_abortWindow = Bun::Bindgen::abortWindowIfInsideRead(globalObject);
     controller->m_closeRequested = true;
     if (controller->m_queue.isEmpty()) {
         readableStreamDefaultControllerClearAlgorithms(controller);

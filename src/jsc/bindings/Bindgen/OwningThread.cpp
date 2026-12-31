@@ -155,6 +155,14 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* re
     return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
 }
 
+extern "C" JSC::EncodedJSValue Bun__Bindgen__standInIfAny(JSC::JSObject* object)
+{
+    JSC::VM& vm = object->vm();
+    JSC::JSThread* thread = vm.groupMember()->thread;
+    auto* standIns = thread ? thread->localsIfAny() : static_cast<JSC::JSWeakMap*>(BindingsOfThread::of(vm).standInsOfClasses.get());
+    return JSC::JSValue::encode(standIns ? standIns->get(object) : JSC::jsUndefined());
+}
+
 extern "C" bool Bun__Bindgen__isCalledByBuiltinModule(JSC::JSGlobalObject* globalObject)
 {
     JSC::VM& vm = globalObject->vm();
@@ -174,14 +182,14 @@ extern "C" bool Bun__Bindgen__isCalledByBuiltinModule(JSC::JSGlobalObject* globa
     return result;
 }
 
-bool isAbortingInsideRead(JSC::JSGlobalObject* globalObject)
+uint16_t abortWindow(JSC::JSGlobalObject* globalObject)
 {
-    return Generated::JSAbortSignal::isAbortingInsideRead(globalObject);
+    return Generated::JSAbortSignal::abortWindow(globalObject);
 }
 
-bool isAheadOfAbortTask(JSC::JSGlobalObject* globalObject)
+uint16_t abortWindowIfInsideRead(JSC::JSGlobalObject* globalObject)
 {
-    return Generated::JSAbortSignal::isAheadOfAbortTask(globalObject);
+    return Generated::JSAbortSignal::isAbortingInsideRead(globalObject) ? abortWindow(globalObject) : 0;
 }
 
 // Whether a listener can do here what it could in a task. The holder of a LibraryLock defers termination.

@@ -37,8 +37,8 @@ void takeOverRejection(JSC::JSObject* promise);
 bool hasTakenOverRejection(JSC::JSObject* promise);
 
 // See read_for_script() in abort_across_threads.rs.
-JSC_THREADS_CALL bool isAbortingInsideRead(JSC::JSGlobalObject*);
-bool isAheadOfAbortTask(JSC::JSGlobalObject*);
+JSC_THREADS_CALL uint16_t abortWindow(JSC::JSGlobalObject*);
+JSC_THREADS_CALL uint16_t abortWindowIfInsideRead(JSC::JSGlobalObject*);
 void didEndAsyncHold(JSC::VM&);
 JSC::JSValue getWithoutDeliveringAbort(JSC::JSGlobalObject*, JSC::PropertySlot&, JSC::PropertyName);
 

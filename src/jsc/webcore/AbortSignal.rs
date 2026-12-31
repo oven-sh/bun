@@ -902,10 +902,8 @@ impl AbortSignalRef {
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,
     ) -> Result<'a, ()> {
-        // One that replaces another is no `Change`.
         if js_threads::enabled() && self.aborted() && value.to_js().is_object() {
-            self.did_add_listener();
-            self.did_gain_observer();
+            self.will_set_handler();
         }
         EventTarget::set_event_handler(this.base(), heap, EventName::Abort, value)
     }

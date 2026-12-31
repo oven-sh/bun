@@ -6,7 +6,7 @@
 //! Of the signal itself it only uses [`State`].
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::rc::Weak;
 use std::sync::Arc;
 
@@ -160,7 +160,8 @@ impl State {
         result
     }
 
-    fn stand_in_of_this_thread(&self) -> Option<JSValue> {
+    /// For a thread that has taken the place of one that has ended.
+    fn inherited_stand_in(&self) -> Option<JSValue> {
         let (all, vm) = (self.stand_ins.take()?, VirtualMachine::get().handle_ref());
         let of_vm = all.0.iter().find(|it| it.vm == *vm);
         let found = of_vm.and_then(|it| it.by_owner.get(&seats::owner()).copied());
@@ -298,8 +299,13 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
         }
         let heap = JsHeap::from_global(VirtualMachine::get().global());
         let own = of_this_thread(heap, value);
+        let may_fire = |it: &AbortSignal| {
+            !it.aborted()
+                || it.with_later_listeners(|it| it.is_open && it.derived_from.is_none())
+                    == Some(true)
+        };
         match reason_of_any_thread(value) {
-            Some(reason) if !own.payload_guard().aborted() => {
+            Some(reason) if may_fire(&own.payload_guard()) => {
                 AbortSignalRef::abort(heap, JsLocal::new(heap, reason)).to_js()
             }
             _ => own.to_js(),
@@ -348,19 +354,21 @@ pub(super) fn read_for_script<'a>(
 #[cold]
 fn did_read_abort<'a>(cx: &mut JsScope<'a>, signal: Object<'a>, read: Read) -> Outcome {
     let value = signal.to_js();
-    let own = if value.belongs_to_another_thread() {
-        let _locker = Locker::cell(value);
-        signal
-            .payload_guard()
-            .across_threads
-            .stand_in_of_this_thread()
-    } else {
-        signal.payload_guard().did_answer_true();
+    let is_of_program = || read == Read::Throw || !cx.heap.is_called_by_builtin_module();
+    let own = if !value.belongs_to_another_thread() {
+        let own = signal.payload_guard();
+        if own.is_first_answer_of_derived() && is_of_program() && cx.heap.may_deliver_abort() {
+            own.expect_no_later_listener();
+        }
         Some(value)
+    } else if [0, current_id(VirtualMachine::get())].contains(&seats::owner()) {
+        Some(signal.stand_in_if_any())
+    } else {
+        let _locker = Locker::cell(value);
+        signal.payload_guard().across_threads.inherited_stand_in()
     };
     let own = own.and_then(|it| if_undelivered(&cx.heap, it));
-    let Some(own) = own.filter(|_| read == Read::Throw || !cx.heap.is_called_by_builtin_module())
-    else {
+    let Some(own) = own.filter(|_| is_of_program()) else {
         return Ok(());
     };
     if cx.heap.may_deliver_abort() {
@@ -379,7 +387,10 @@ fn if_undelivered<'a>(heap: &JsHeap<'a>, value: JSValue) -> Option<Object<'a>> {
     }
     let own: Object<'a> = JsLocal::new(heap, value).as_wrapper()?;
     let signal = own.payload_guard();
-    (signal.has_later_listener() || (!signal.aborted() && signal.is_followed())).then_some(own)
+    let has_later = signal.with_later_listeners(|it| it.has_new || !it.derived_with_new.is_empty());
+    has_later
+        .unwrap_or_else(|| !signal.aborted() && signal.is_followed())
+        .then_some(own)
 }
 
 /// Those of one VM that are under way, each with the ID of its thread and the signals that it has aborted so far.
@@ -390,35 +401,38 @@ pub(crate) struct AbortDeliveries(RefCell<Vec<(u64, Vec<Weak<AbortSignal>>)>>);
 /// So the task still has the event for listeners that are new.
 #[derive(Default)]
 pub(super) struct LaterListeners {
-    /// The callbacks from before and right after each dispatch.
-    known: Vec<WeakValue>,
+    /// By address, the callbacks from before and right after each dispatch.
+    known: HashMap<usize, WeakValue>,
+    /// Listeners with a lower id are in `known`.
+    next_id: u64,
     /// No dispatch is under way. What a listener adds gets no event.
     is_open: bool,
     has_new: bool,
     is_propagation_stopped: bool,
-    /// Without the delivery, it would not read as aborted yet.
-    is_derived: bool,
+    /// The signal that was read, if this one would not be aborted without that.
+    derived_from: Option<Weak<AbortSignal>>,
+    derived_with_new: Vec<Weak<AbortSignal>>,
 }
 
+/// The ids of those that were not known.
 #[cold]
-fn note_listeners<'a>(heap: &JsHeap<'a>, own: Object<'a>, is_open: bool) {
-    let mut known = Vec::new();
-    EventTarget::for_each_listener(own.base(), heap, EventName::Abort, &mut |_, callback| {
-        known.push(WeakValue::new(callback));
-    });
-    own.payload_guard().with_later_listeners(|later| {
+fn note_listeners<'a>(heap: &JsHeap<'a>, own: Object<'a>, is_open: bool) -> Vec<u64> {
+    let (signal, mut ids) = (own.payload_guard(), Vec::new());
+    let Some(first) = signal.with_later_listeners(|later| {
         (later.is_open, later.has_new) = (is_open, false);
-        let mut kept = HashMap::<u64, ()>::default();
-        later.known.append(&mut known);
-        (later.known).retain(|it| {
-            it.get(heap)
-                .is_some_and(|it| kept.insert(address_of(it), ()).is_none())
+        later.next_id
+    }) else {
+        return ids;
+    };
+    EventTarget::for_each_listener(own.base(), heap, EventName::Abort, first, &mut |id, it| {
+        let callback = WeakValue::new(it.as_value());
+        signal.with_later_listeners(|later| {
+            later.next_id = id + 1;
+            let before = later.known.insert(it.address(), callback);
+            ids.extend(before.is_none_or(|it| it.get(heap).is_none()).then_some(id));
         });
     });
-}
-
-fn address_of(callback: JsLocal<'_>) -> u64 {
-    callback.to_js().0 as u64
+    ids
 }
 
 /// For the owner. It returns what [`publish`] does.
@@ -430,11 +444,12 @@ pub(super) fn will_abort<'a>(
 ) -> Option<JsLocal<'a>> {
     if let Some(index) = delivery_of_this_thread() {
         let signal = own.payload_guard();
-        let weak = Weak::clone(&signal.this);
-        (VirtualMachine::get().abort_deliveries.0.borrow_mut()[index].1).push(weak);
-        let is_derived = reason_for_consumer(heap, own).is_none();
+        let mut deliveries = VirtualMachine::get().abort_deliveries.0.borrow_mut();
+        let derived_from = deliveries[index].1.first().cloned();
+        deliveries[index].1.push(Weak::clone(&signal.this));
+        drop(deliveries);
         let later = LaterListeners {
-            is_derived,
+            derived_from,
             ..Default::default()
         };
         signal
@@ -456,6 +471,13 @@ fn delivery_of_this_thread() -> Option<usize> {
 #[cold]
 fn deliver<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
     let (vm, thread) = (VirtualMachine::get(), Owner::of(own.to_js()));
+    with_backlog(&thread, &mut |backlog| {
+        /// Relaxed: it only has to differ from the last few of this thread.
+        static LAST: AtomicU16 = AtomicU16::new(0);
+        while backlog.window == 0 {
+            backlog.window = LAST.fetch_add(1, Ordering::Relaxed);
+        }
+    });
     (vm.abort_deliveries.0.borrow_mut()).push((current_id(vm), Vec::new()));
     let outcome = cx.with_async_context(Some(JsLocal::UNDEFINED), |cx| catch_up(cx, own));
     let index = delivery_of_this_thread().expect("native frames keep a Thread on its VM");
@@ -471,28 +493,28 @@ fn deliver<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
 
 /// For a signal that is aborted again: by the task, by another read or by `abort()`.
 #[cold]
+#[inline(never)]
 pub(super) fn tell_later_listeners(cx: &mut JsScope<'_>, signal: &AbortSignal) -> Outcome {
-    let Some(own) = signal
-        .object(&cx.heap)
-        .filter(|_| signal.has_later_listener())
-    else {
-        return Ok(());
-    };
-    let Some(realm) = signal.context.realm(&cx.heap) else {
-        return Ok(());
-    };
-    let (mut known, mut progress) = (HashMap::<u64, ()>::default(), Progress::default());
-    signal.with_later_listeners(|later| {
+    let derived = signal.with_later_listeners(|it| core::mem::take(&mut it.derived_with_new));
+    dispatch_to_later_listeners(cx, signal)?;
+    (derived.iter().flatten().filter_map(Weak::upgrade))
+        .try_for_each(|it| dispatch_to_later_listeners(cx, &it))
+}
+
+fn dispatch_to_later_listeners(cx: &mut JsScope<'_>, signal: &AbortSignal) -> Outcome {
+    let mut progress = Progress::default();
+    let has_new = signal.with_later_listeners(|later| {
         progress.is_propagation_stopped = later.is_propagation_stopped;
-        for callback in later.known.iter().filter_map(|it| it.get(&cx.heap)) {
-            known.insert(address_of(callback), ());
-        }
+        later.has_new
     });
-    let mut ids = Vec::new();
-    EventTarget::for_each_listener(own.base(), &cx.heap, EventName::Abort, &mut |id, it| {
-        ids.extend((!known.contains_key(&address_of(it))).then_some(id));
-    });
-    note_listeners(&cx.heap, own, false);
+    let (Some(true), Some(own), Some(realm)) = (
+        has_new,
+        signal.object(&cx.heap),
+        signal.context.realm(&cx.heap),
+    ) else {
+        return Ok(());
+    };
+    let ids = note_listeners(&cx.heap, own, false);
     let event = Event::create(realm, EventName::Abort);
     let result = [true, false].into_iter().try_for_each(|captures| {
         ids.iter().try_for_each(|&id| {
@@ -540,7 +562,21 @@ impl AbortSignal {
 
     #[inline(never)]
     pub(super) fn did_add_listener(&self) {
-        self.with_later_listeners(|it| it.has_new = it.is_open);
+        let source = self.with_later_listeners(|it| {
+            let is_first = it.is_open && !core::mem::replace(&mut it.has_new, true);
+            it.derived_from.as_ref().filter(|_| is_first)?.upgrade()
+        });
+        if let Some(source) = source.flatten() {
+            source.with_later_listeners(|it| it.derived_with_new.push(Weak::clone(&self.this)));
+        }
+    }
+
+    /// One that replaces another keeps its id, and is no `Change`.
+    #[cold]
+    pub(super) fn will_set_handler(&self) {
+        self.with_later_listeners(|it| it.next_id = 0);
+        self.did_add_listener();
+        self.did_gain_observer();
     }
 
     #[cold]
@@ -555,14 +591,12 @@ impl AbortSignal {
         }
     }
 
-    /// To its owner, which deals with the abort now, unless a caller has been told otherwise.
-    fn did_answer_true(&self) {
-        if !self.across_threads.has_answered_false.get()
-            && self.with_later_listeners(|it| it.is_derived && it.is_open && !it.has_new)
+    /// Then no caller has been told `false`, and the reader deals with the abort.
+    fn is_first_answer_of_derived(&self) -> bool {
+        !self.across_threads.has_answered_false.get()
+            && self
+                .with_later_listeners(|it| it.derived_from.is_some() && it.is_open && !it.has_new)
                 == Some(true)
-        {
-            self.expect_no_later_listener();
-        }
     }
 
     /// The reason of an abort that script can know of, even if it has other event loops to pass before it gets here.
@@ -605,9 +639,9 @@ impl AbortSignalRef {
         delivery_of_this_thread().is_some()
     }
 
-    pub(crate) fn is_ahead_of_abort_task() -> bool {
-        let backlogs = &VirtualMachine::get().abort_backlogs.0;
-        Self::is_aborting_inside_read() || backlogs.lock().contains_key(&seats::owner())
+    pub(crate) fn abort_window() -> u32 {
+        let all = VirtualMachine::get().abort_backlogs.0.lock();
+        (all.get(&seats::owner())).map_or(0, |it| it.window.into())
     }
 
     pub(crate) fn has_seen_aborts() -> bool {
@@ -704,6 +738,8 @@ struct Backlog {
     to_abort: Vec<Weak<AbortSignal>>,
     /// Likewise. Script has read these where no listener could be called, as under a `Lock`.
     seen: Vec<Weak<AbortSignal>>,
+    /// Names the time from the first [`deliver`] to the task. 0 before that.
+    window: u16,
 }
 
 /// Those of one VM, by owner. No cell is allocated under the lock.

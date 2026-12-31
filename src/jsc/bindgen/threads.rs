@@ -12,6 +12,7 @@ unsafe extern "C" {
     safe fn Bun__Bindgen__belongsToAnotherThread(value: JSValue) -> bool;
     fn Bun__Bindgen__takeOwnership(global: &JSGlobalObject, cell: JSValue);
     fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
+    fn Bun__Bindgen__standInIfAny(object: JSValue) -> JSValue;
     safe fn Bun__Bindgen__isCalledByBuiltinModule(global: &JSGlobalObject) -> bool;
     safe fn Bun__Bindgen__mayDeliverAbort(global: &JSGlobalObject) -> bool;
     safe fn Bun__Bindgen__queueDeliveryOfSeenAborts(global: &JSGlobalObject);
@@ -27,6 +28,14 @@ impl<'a> JsLocal<'a> {
             crate::generated_bindgen::event_target::js_AbortSignal::is_instance(self.to_js());
         // SAFETY: it has that class, and lives as long as `self`.
         is_signal.then(|| unsafe { super::JsHandle::from_raw(self.to_js()) })
+    }
+}
+
+impl JsWrapper<'_, webcore::AbortSignalRef> {
+    /// The one that this thread has been given, which another can have taken over, or else `undefined`.
+    pub(crate) fn stand_in_if_any(self) -> JSValue {
+        // SAFETY: it is an object.
+        unsafe { Bun__Bindgen__standInIfAny(self.to_js()) }
     }
 }
 

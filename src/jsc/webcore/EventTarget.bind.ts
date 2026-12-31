@@ -123,7 +123,7 @@ export const AbortSignal = b.class({
     findStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     createStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     isAbortingInsideRead: { static: true, returns: b.bool },
-    isAheadOfAbortTask: { static: true, returns: b.bool },
+    abortWindow: { static: true, returns: b.u32 },
     hasSeenAborts: { static: true, returns: b.bool },
     deliverSeenAborts: { static: true, ...js },
     isAborted: { returns: b.bool, capability: "heap", passThis: true, rustName: "is_aborted_for_consumer" },

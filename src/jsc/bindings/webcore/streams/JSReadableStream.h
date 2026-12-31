@@ -69,10 +69,10 @@ public:
     // Body.textStream(): the native source adapter decodes each chunk as UTF-8
     // text before enqueue.
     bool m_nativeTextMode : 1 { false };
-    // By another thread's abort, inside a read of the signal. See throwControllerIsClosed().
-    bool m_endedInsideReadOfSignal : 1 { false };
     // Rust's `BodyFacts` for the bytes of a Request or Response body. tee() copies them to both branches.
     uint8_t m_bodyFacts { 0 };
+    // See hasEndedAheadOfAbortTask().
+    uint16_t m_abortWindow { 0 };
 
     // [[reader]] — a default reader, a BYOB reader, or null (undefined).
     JSC::WriteBarrier<JSReadableStreamReaderBase> m_reader;

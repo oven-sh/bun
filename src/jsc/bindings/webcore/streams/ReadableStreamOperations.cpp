@@ -349,7 +349,7 @@ void readableStreamError(JSGlobalObject* globalObject, JSReadableStream* stream,
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(stream->m_state == ReadableStreamState::Readable);
     if (threadsEnabled()) [[unlikely]]
-        stream->m_endedInsideReadOfSignal = Bun::Bindgen::isAbortingInsideRead(globalObject);
+        stream->m_abortWindow = Bun::Bindgen::abortWindow(globalObject);
     stream->m_state = ReadableStreamState::Errored;
     stream->m_storedError.set(vm, stream, error);
     readableStreamClearSourceBarriers(stream);
@@ -409,10 +409,15 @@ void readableStreamError(JSGlobalObject* globalObject, JSReadableStream* stream,
 }
 
 // `if (signal.aborted) controller.close()` can itself end the stream, too late for cancel() to stop that code. So until
-// the task that would have ended it, close() and enqueue() do nothing.
+// the task that would have ended it, close() and enqueue() do nothing. A pipe cancels it some microtasks after the read.
+bool hasEndedAheadOfAbortTask(JSGlobalObject* globalObject, const JSReadableStream* stream)
+{
+    return threadsEnabled() && stream && stream->m_abortWindow && stream->m_abortWindow == Bun::Bindgen::abortWindow(globalObject);
+}
+
 EncodedJSValue throwControllerIsClosed(JSGlobalObject* globalObject, ThrowScope& scope, const JSReadableStream* stream, ASCIILiteral message)
 {
-    if (threadsEnabled() && stream && stream->m_endedInsideReadOfSignal && Bun::Bindgen::isAheadOfAbortTask(globalObject)) [[unlikely]]
+    if (hasEndedAheadOfAbortTask(globalObject, stream)) [[unlikely]]
         return encodedJSUndefined();
     return Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, message);
 }
@@ -427,7 +432,7 @@ JSPromise* readableStreamCancel(JSGlobalObject* globalObject, JSReadableStream* 
     stream->m_disturbed = true;
     const ReadableStreamState state = stream->m_state;
     if (threadsEnabled() && state == ReadableStreamState::Readable) [[unlikely]]
-        stream->m_endedInsideReadOfSignal = Bun::Bindgen::isAbortingInsideRead(globalObject);
+        stream->m_abortWindow = Bun::Bindgen::abortWindow(globalObject);
     if (state == ReadableStreamState::Closed)
         RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
     if (state == ReadableStreamState::Errored) {

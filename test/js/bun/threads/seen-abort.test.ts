@@ -64,3 +64,21 @@ describe.each([
     );
   });
 });
+
+test.concurrent.each(["aborted", "reason", "throwIfAborted()"])(
+  "the compiler expects code behind %s",
+  async read => {
+    using dir = tempDir("threads-seen-abort-sharing", {
+      "main.js": `const signal = AbortSignal.timeout(1e6);\nnew Thread(() => void signal.${read});`,
+    });
+    const { stdout, stderr, exitCode } = await run([
+      bunExe(),
+      "compile",
+      "--explain=sharing",
+      join(String(dir), "main.js"),
+    ]);
+    expect(stdout + stderr).toMatch(/a thread may run untracked code at .*main\.js:2:/);
+    expect(exitCode).toBe(0);
+  },
+  120_000,
+);

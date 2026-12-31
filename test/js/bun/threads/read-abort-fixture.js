@@ -346,13 +346,16 @@ const cases = {
       for (const run of [(fn, it) => fn(it), onThread]) {
         await run(async controller => {
           const [{ signal }, calls] = [controller, []];
-          signal.onabort = ignore;
+          const dependent = AbortSignal.any([signal]);
           new Thread(() => controller.abort()).join();
           assert(signal.aborted);
+          Bun.inspect(dependent);
+          sink({ signal: dependent });
+          dependent.addEventListener("abort", () => calls.push("dependent"));
           signal.addEventListener("abort", () => calls.push("bubble"));
           signal.addEventListener("abort", () => calls.push("capture"), true);
           again(controller);
-          same(calls.splice(0), ["capture", "bubble"]);
+          same(calls.splice(0), ["capture", "bubble", "dependent"]);
           await turn();
           same(calls, []);
         }, new AbortController());
@@ -367,7 +370,8 @@ const cases = {
       signal.onabort = () => (relay.abort(), (bornAborted = AbortSignal.any([signal])));
       fire();
       assert(signal.aborted && relay.signal.aborted && dependent.aborted);
-      for (const it of [relay.signal, dependent, bornAborted]) it.onabort = assert.fail;
+      for (const it of [relay.signal, dependent, bornAborted, new Request("data:,", { signal }).signal])
+        it.onabort = assert.fail;
       await turn();
     });
   },
@@ -376,19 +380,32 @@ const cases = {
     const consumers = {
       fromWeb: (stream, signal) => Readable.fromWeb(stream, { signal }).on("error", ignore),
       addAbortSignal: (stream, signal) => addAbortSignal(signal, stream),
+      pipeTo: (stream, signal) => stream.pipeTo(new WritableStream(), { signal }).catch(ignore),
+      "a listener": (_, signal, source) => (signal.onabort = () => source.close()),
+      "a listener, with a queue": (_, signal, it) =>
+        (signal.onabort = () => (it.enqueue(new Uint8Array(1)), it.close())),
     };
     for (const type of [undefined, "bytes"]) {
       await each(consumers, async (consume, signal, fire) => {
         let source, other;
-        consume(new ReadableStream({ type, start: it => void (source = it) }), signal);
+        consume(new ReadableStream({ type, start: it => void (source = it) }), signal, source);
         new ReadableStream({ type, start: it => void (other = it) }).cancel();
         fire();
         assert(signal.aborted);
-        source.enqueue(new Uint8Array(1));
+        for (let i = 0; i < 20; i++, await null) source.enqueue(new Uint8Array(1));
         source.close();
         assert.throws(() => other.close(), { code: "ERR_INVALID_STATE" });
         await turn();
         assert.throws(() => source.close(), { code: "ERR_INVALID_STATE" });
+
+        const next = new AbortController();
+        let transformer;
+        consumers.fromWeb(new TransformStream({ start: it => void (transformer = it) }).readable, next.signal);
+        new Thread(() => next.abort()).join();
+        assert(next.signal.aborted);
+        transformer.enqueue("more");
+        assert.throws(() => source.close(), { code: "ERR_INVALID_STATE" });
+        await turn();
       });
     }
   },

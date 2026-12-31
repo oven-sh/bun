@@ -238,22 +238,23 @@ impl EventTarget {
             .map(JsLocal::to_js)
     }
 
-    /// With the id and the callback of each.
+    /// With the id and the callback of each, from the id `first` on.
     pub(super) fn for_each_listener<'a>(
         this: Target<'a>,
         heap: &JsHeap<'a>,
         name: EventName,
-        f: &mut dyn FnMut(u64, JsLocal<'a>),
+        first: u64,
+        f: &mut dyn FnMut(u64, Callback<'a>),
     ) {
         let target = this.payload_guard();
         let Some(listeners) = target.listeners.get() else {
             return;
         };
         let atom = name.to_js_string(heap).atom();
-        let (mut group, mut cursor) = (0, Cursor::up_to(listeners.next_id.get()));
+        let (mut group, mut cursor) = (0, Cursor::over(first..listeners.next_id.get()));
         while let Some((id, slot, _)) = listeners.next(atom, &mut group, &mut cursor) {
             if let Some(callback) = Self::kept(this, heap, slot) {
-                f(id, callback.as_value());
+                f(id, callback);
             }
         }
     }

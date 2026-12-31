@@ -347,6 +347,8 @@ void transformStreamDefaultControllerEnqueue(JSGlobalObject* globalObject, JSTra
     auto* stream = controller->m_stream.get();
     auto* readableController = transformReadableController(stream);
     if (!readableController || !readableStreamDefaultControllerCanCloseOrEnqueue(readableController)) {
+        if (readableController && hasEndedAheadOfAbortTask(globalObject, readableController->m_stream.get()))
+            return;
         throwTypeError(globalObject, scope, "Cannot enqueue a chunk into a TransformStream whose readable side is closed or has already requested close"_s);
         return;
     }

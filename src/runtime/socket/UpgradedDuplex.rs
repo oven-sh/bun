@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, host_fn};
+use bun_jsc::{EnsureStillAlive, JSGlobalObject, JSValue, JsResult, host_fn};
 use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
@@ -57,13 +57,10 @@ pub(crate) struct UpgradedDuplex {
     context: bun_jsc::ContextId,
     /// Set by `start_tls` and freed with `self`: a `handle_traffic` frame can be on the stack when the connection closes.
     wrapper: OnceCell<SSLWrapper>,
-    /// The owning `JSTLSSocket` wrapper. Its `internalFields` root `origin` and
+    /// The `internalFields` of the owning `JSTLSSocket` wrapper root `origin` and
     /// the three listener thunks; the `JSValue` fields below are read-side
     /// shadows of those slots.
-    pub js_wrapper: JSValue,
     pub origin: Cell<JSValue>, // any duplex
-    // JSC_BORROW per LIFETIMES.tsv.
-    pub global: GlobalRef,
     // JSC_BORROW per LIFETIMES.tsv.
     pub vm: &'static VirtualMachine,
     pub on_data_callback: Cell<JSValue>,
@@ -221,39 +218,46 @@ impl ssl_wrapper::Handler for &UpgradedDuplex {
 impl UpgradedDuplex {
     fn finish_close(&self) {
         let _keep_alive = self.keep_alive();
+        // Taken first: a throw from `duplex.end()` below must not reach the closed socket.
+        let tls = self.tls.take();
         // Keep the wrapper (and so its visited `duplex*` slots) reachable
         // across `TLSSocket::on_close`, which downgrades the socket's own strong
         // self-reference and re-enters JS.
-        let js_wrapper = self.js_wrapper;
-        js_wrapper.ensure_still_alive();
+        let _js_wrapper =
+            (tls.as_ref()).map(|tls| EnsureStillAlive(tls.this_value.get_or_undefined()));
 
-        // Taken first: a throw from `duplex.end()` below must not reach the closed socket.
-        if let Some(tls) = self.tls.take() {
+        if let Some(tls) = tls.clone() {
             fold(tls.on_close(self.socket(), 0));
         }
         self.release_connection();
         // closes the underlying duplex
-        self.call_write_or_end(None);
+        self.call_write_or_end(tls.as_deref(), None);
         // Left paused, a net.Socket transport never reads its peer's FIN and stays open.
-        if self.paused_origin.get() {
-            self.resume_stream();
+        if self.paused_origin.take() {
+            self.call_origin(tls.as_deref(), "resume");
         }
 
         // Early teardown (a task drops the struct later).
         self.teardown();
-        js_wrapper.ensure_still_alive();
+    }
+
+    /// `None` once `teardown` ran, or the finalizer of `tls` abandoned the duplex (`abandon_js_side`).
+    fn try_duplex_and_global<'a>(
+        &self,
+        tls: Option<&'a TLSSocket>,
+    ) -> Option<(JSValue, &'a JSGlobalObject)> {
+        self.debug_assert_kept_alive();
+        let duplex = Some(self.origin.get()).filter(|duplex| !duplex.is_empty())?;
+        Some((duplex, tls?.this_value.try_global()?))
     }
 
     /// `origin[name]()`. A throw goes to `on_error`. False when the call did not complete.
-    fn call_origin(&self, name: &str) -> bool {
-        self.debug_assert_kept_alive();
-        let duplex = self.origin.get();
-        if duplex.is_empty() {
+    fn call_origin(&self, tls: Option<&TLSSocket>, name: &str) -> bool {
+        let Some((duplex, global)) = self.try_duplex_and_global(tls) else {
             return false;
-        }
-        let global = self.global;
-        let result = match duplex.get(&global, name) {
-            Ok(Some(method)) if method.is_callable() => method.call(&global, duplex, &[]),
+        };
+        let result = match duplex.get(global, name) {
+            Ok(Some(method)) if method.is_callable() => method.call(global, duplex, &[]),
             Ok(_) => return false,
             Err(err) => Err(err),
         };
@@ -267,14 +271,10 @@ impl UpgradedDuplex {
     }
 
     /// `duplex.write(data)`, or `duplex.end()` without data.
-    fn call_write_or_end(&self, data: Option<&[u8]>) {
-        self.debug_assert_kept_alive();
-        // No JS duplex to talk to: `teardown` ran, or the owning socket's finalizer abandoned it (`abandon_js_side`).
-        let duplex = self.origin.get();
-        if duplex.is_empty() {
+    fn call_write_or_end(&self, tls: Option<&TLSSocket>, data: Option<&[u8]>) {
+        let Some((duplex, global)) = self.try_duplex_and_global(tls) else {
             return;
-        }
-        let global = self.global;
+        };
 
         // Teardown-phase bytes (close_notify / the trailing end()) aimed at a
         // duplex whose write side already ended (TLS-inception teardown) only
@@ -289,7 +289,7 @@ impl UpgradedDuplex {
             // and still goes through the writableEnded probe below, so a
             // half-open transport sees our FIN.
             if data.is_some() && !self.answered_after_end.get() {
-                match Self::transport_got_eof(duplex, &global) {
+                match Self::transport_got_eof(duplex, global) {
                     Ok(false) => {}
                     Ok(true) => return,
                     Err(err) => {
@@ -300,7 +300,7 @@ impl UpgradedDuplex {
             }
             // Node ends no destroyed stream.
             for property in ["writableEnded", "destroyed"] {
-                match duplex.get(&global, property) {
+                match duplex.get(global, property) {
                     Ok(Some(done)) if done.to_boolean() => return,
                     Ok(_) => {}
                     // Best-effort probe: consume the exception and fall through.
@@ -310,7 +310,7 @@ impl UpgradedDuplex {
         }
 
         let name = if data.is_some() { "write" } else { "end" };
-        let write_or_end = match duplex.get(&global, name) {
+        let write_or_end = match duplex.get(global, name) {
             Ok(Some(f)) if f.is_callable() => f,
             Ok(_) => return,
             Err(err) => {
@@ -320,7 +320,7 @@ impl UpgradedDuplex {
         };
 
         if let Some(data) = data {
-            let buffer = match bun_jsc::array_buffer::BinaryType::Buffer.to_js(data, &global) {
+            let buffer = match bun_jsc::array_buffer::BinaryType::Buffer.to_js(data, global) {
                 Ok(b) => b,
                 Err(err) => {
                     self.on_error(global.take_error(err));
@@ -329,11 +329,11 @@ impl UpgradedDuplex {
             };
             buffer.ensure_still_alive();
 
-            if let Err(err) = write_or_end.call(&global, duplex, &[buffer]) {
+            if let Err(err) = write_or_end.call(global, duplex, &[buffer]) {
                 self.on_error(global.take_error(err));
             }
         } else {
-            if let Err(err) = write_or_end.call(&global, duplex, &[JSValue::NULL]) {
+            if let Err(err) = write_or_end.call(global, duplex, &[JSValue::NULL]) {
                 self.on_error(global.take_error(err));
             }
         }
@@ -354,7 +354,7 @@ impl UpgradedDuplex {
         // Scenario 2: will not write if a exception is thrown (will be handled by onError)
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
-        self.call_write_or_end(Some(encoded_data));
+        self.call_write_or_end(self.tls.cloned().as_deref(), Some(encoded_data));
     }
 
     fn on_internal_receive_data(&self, data: &[u8]) {
@@ -482,9 +482,7 @@ impl UpgradedDuplex {
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
             context: context.id(),
             vm: global.bun_vm(),
-            js_wrapper,
             origin: Cell::new(origin),
-            global: GlobalRef::from(global),
             wrapper: OnceCell::new(),
             on_data_callback: Cell::new(JSValue::ZERO),
             on_end_callback: Cell::new(JSValue::ZERO),
@@ -509,12 +507,15 @@ impl UpgradedDuplex {
         engine
     }
 
-    pub(crate) fn get_js_handlers(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
+    pub(crate) fn get_js_handlers(
+        &self,
+        global: &JSGlobalObject,
+        js_wrapper: JSValue,
+    ) -> JsResult<JSValue> {
         let array = JSValue::create_empty_array(global, 3)?;
         array.ensure_still_alive();
 
         let this_ptr = std::ptr::from_ref(self).cast_mut().cast::<c_void>();
-        let js_wrapper = self.js_wrapper;
         array.put_index(
             global,
             0,
@@ -619,7 +620,7 @@ impl Transport for UpgradedDuplex {
             return;
         };
         let _ = w.shutdown(&mut &*self, false);
-        self.call_write_or_end(None);
+        self.call_write_or_end(self.tls.cloned().as_deref(), None);
     }
 
     fn close(&self) {
@@ -636,7 +637,8 @@ impl Transport for UpgradedDuplex {
     fn pause_stream(&self) -> bool {
         let _keep_alive = self.keep_alive();
         // Like a connecting fd: `on_open` forgets the owner's pause, so nothing would resume this one.
-        let paused = self.wrapper_ref().is_some() && self.call_origin("pause");
+        let paused =
+            self.wrapper_ref().is_some() && self.call_origin(self.tls.cloned().as_deref(), "pause");
         self.paused_origin.set(self.paused_origin.get() || paused);
         paused
     }
@@ -644,7 +646,7 @@ impl Transport for UpgradedDuplex {
     fn resume_stream(&self) -> bool {
         let _keep_alive = self.keep_alive();
         self.paused_origin.set(false);
-        self.call_origin("resume")
+        self.call_origin(self.tls.cloned().as_deref(), "resume")
     }
 
     fn shutdown_read(&self) {

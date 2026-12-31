@@ -367,7 +367,6 @@ pub(crate) struct QuicSession {
     destroyed: Cell<bool>,
     application_options_js: StrongOptional,
     pub(crate) this_value: JsRef,
-    global: Cell<*const JSGlobalObject>,
 }
 
 impl QuicSession {
@@ -422,7 +421,6 @@ impl QuicSession {
             destroyed: Cell::new(false),
             application_options_js: StrongOptional::empty(),
             this_value: JsRef::empty(),
-            global: Cell::new(core::ptr::from_ref(global)),
         };
         let this = session.into_js_wrapper(global).payload_guard();
         this.state_and_stats.expose_on(global, this.to_js());
@@ -480,8 +478,7 @@ impl QuicSession {
 
     /// Frees a server session that was never announced.
     fn discard(&self) {
-        // SAFETY: sessions only exist on the JS thread of this realm, which the global outlives.
-        if let Some(global) = unsafe { self.global.get().as_ref() } {
+        if let Some(global) = self.this_value.try_global() {
             self.teardown(global);
         }
     }
@@ -675,9 +672,8 @@ impl QuicSession {
     pub(super) fn create_remote_stream(
         &self,
     ) -> Option<WrapperGuard<'_, super::stream::QuicStream>> {
-        // SAFETY: sessions only exist on the JS thread of this realm.
-        let global = unsafe { self.global.get().as_ref() }?;
-        match self.create_stream(global, self.handle()) {
+        let (handle, global) = self.this_value.try_wrapper_and_global()?;
+        match self.create_stream(global, handle) {
             Ok(qs) => Some(qs),
             Err(e) => {
                 crate::dispatch::fold(Err(e));

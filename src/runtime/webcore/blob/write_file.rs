@@ -99,7 +99,7 @@ impl WriteFile {
     fn schedule(self, cx: &bun_jsc::JsThread<'_>) -> JSValue {
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        FdJob::schedule(self, (promise, bun_ptr::BackRef::new(cx.global())), cx);
+        FdJob::schedule(self, promise, cx);
         value
     }
 }
@@ -107,8 +107,7 @@ impl WriteFile {
 #[cfg(not(windows))]
 impl FdOp for WriteFile {
     const INTEREST: Interest = Interest::Writable;
-    /// With the global that the promise was made in.
-    type Js = (jsc::JSPromiseStrong, bun_ptr::BackRef<JSGlobalObject>);
+    type Js = jsc::JSPromiseStrong;
 
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let file = self.destination.data.as_file();
@@ -176,14 +175,15 @@ impl FdOp for WriteFile {
     fn then(
         self,
         result: Result<(), Box<SystemError>>,
-        (mut promise, global_this): Self::Js,
+        mut promise: Self::Js,
     ) -> jsc::JsResult<()> {
         let result = result.map(|()| {
             note_written(&self.destination);
             (self.written_before + self.written) as SizeType
         });
         drop(self);
-        settle(promise.swap(), &global_this, result)
+        let promise = promise.swap();
+        settle(promise, promise.global(), result)
     }
 }
 
@@ -224,29 +224,24 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     pub(crate) file_blob: Blob,
     /// The context of the script that asked for the write.
     pub(crate) context: bun_jsc::ContextId,
-    /// JSC_BORROW: process-lifetime global; `BackRef` so the deref is safe and
-    /// (being `Copy`) detaches from `&self` for use across `&mut self`.
-    pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
 }
 
 impl WriteFileWaitFromLockedValueTask {
     pub(crate) fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
-        let global_ref = this.global_this;
-        let global_this = global_ref.get();
+        let promise = this.promise.get();
+        let global_this = promise.global();
         let context = global_this.bun_vm().context_of(this.context);
         match value {
             body::Value::Error(err_ref) => {
                 let err = err_ref.to_js(global_this);
                 let _ = value.use_();
-                this.promise
-                    .get()
-                    .reject_with_async_stack(global_this, Ok(err))?;
+                promise.reject_with_async_stack(global_this, Ok(err))?;
             }
             body::Value::Used => {
                 let _ = value.use_();
-                this.promise.get().reject(
+                promise.reject(
                     global_this,
                     Ok(global_this.create_error_instance(format_args!(
                         "Body was used after it was consumed"
@@ -271,13 +266,12 @@ impl WriteFileWaitFromLockedValueTask {
                 ) {
                     Ok(p) => p,
                     Err(err) => {
-                        this.promise.get().reject(global_this, Err(err))?;
+                        promise.reject(global_this, Err(err))?;
                         return Ok(());
                     }
                 };
 
                 if let Some(p) = new_promise.as_any_promise() {
-                    let promise = this.promise.get();
                     match p.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
                         // Fulfill the new promise using the pending promise
                         jsc::PromiseResult::Pending => promise.resolve(global_this, new_promise)?,

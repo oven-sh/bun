@@ -24,8 +24,8 @@ use bun_io::{
     BufferedReader, IoEvent, Owner, Pipe, PipeConnect, PollTag, ReadResult, StreamingWriter,
     WriteHandler, WriteStatus,
 };
+use bun_jsc::SysErrorJsc;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{GlobalRef, SysErrorJsc};
 use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
@@ -54,7 +54,6 @@ pub(crate) struct WindowsNamedPipe {
     handle: uws::TransportHandle,
     /// `on_close` and `fail_connect` hand it to the socket's last event.
     socket: OwnedSocket,
-    global_this: GlobalRef,
     is_open: Cell<bool>,
     /// In no uSockets group, so the context that opened it closes it through this when it stops.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
@@ -343,15 +342,16 @@ impl WindowsNamedPipe {
     }
 
     /// The transport of `socket`.
-    pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
-        let global_this = GlobalRef::from(cx.global());
+    pub(crate) fn create(
+        context: &bun_jsc::ScriptExecutionContext,
+        socket: OwnedSocket,
+    ) -> RefPtr<Self> {
         let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipe {
             ref_count: Cell::new(1),
             self_ref: Cell::new(None),
             handle: Default::default(),
             socket,
-            vm: global_this.bun_vm(),
-            global_this,
+            vm: VirtualMachine::get(),
             is_open: Cell::new(false),
             abort_handle: bun_jsc::AbortHandle::for_owner::<WindowsNamedPipe>(),
             pending_connect: Cell::new(None),
@@ -372,7 +372,7 @@ impl WindowsNamedPipe {
         LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
         // SAFETY: initialised above with a count of 1, and heap-pinned. Dropping the handle disarms it.
         let this = unsafe {
-            bun_jsc::AbortHandle::arm_owner(this, cx.context());
+            bun_jsc::AbortHandle::arm_owner(this, context);
             RefPtr::from_raw(this)
         };
         this.self_ref.set(Some(this.clone()));
@@ -386,7 +386,7 @@ impl WindowsNamedPipe {
         ssl_ctx: Option<boringssl::OwnedSslCtx>,
         socket: OwnedSocket,
     ) -> Result<(), SystemErrno> {
-        let pipe = Self::create(cx, socket);
+        let pipe = Self::create(cx.context(), socket);
         match_socket!(pipe, |s| s.attach());
         let started = match target {
             Target::Fd(fd) => pipe.open(fd, ssl_ctx),
@@ -711,7 +711,7 @@ impl WriteHandler for WindowsNamedPipe {
         let _keep_alive = self.keep_alive();
         if self.is_open.get() {
             match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
-                fold(owner.handle_error(err.to_js(&self.global_this)));
+                fold(owner.handle_error(err.to_js(owner.get_handlers().global())));
             });
         } else {
             self.fail_connect(SystemErrno::from_raw(err.errno));

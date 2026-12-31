@@ -633,11 +633,7 @@ pub(crate) mod on_unhandled_rejection {
             }
             buntest.add_result(current_state_data);
             // The JS that reported the error may still be on the stack, so don't start the next test under it.
-            bun_test::BunTest::run_next_tick(
-                &std::rc::Rc::downgrade(buntest),
-                global_object,
-                current_state_data,
-            );
+            bun_test::BunTest::run_next_tick(&std::rc::Rc::downgrade(buntest), current_state_data);
             return;
         }
 

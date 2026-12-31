@@ -27,7 +27,7 @@ struct DhJobCtx {
 
     static std::optional<DhJobCtx> fromJS(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::JSObject* options);
 
-    void runTask(JSC::JSGlobalObject*);
+    void runTask(JSC::VM&);
     JSCallbackArgs runFromJS(JSC::JSGlobalObject*);
 
     RefPtr<KeyObjectData> m_privateKey;

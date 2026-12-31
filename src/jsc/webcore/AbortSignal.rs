@@ -372,18 +372,13 @@ impl AbortSignal {
         self.reason(JsHeap::from_global(global)).to_js()
     }
 
-    /// `signal.reason`
-    pub fn reason_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        self.aborted().then(|| self.js_reason(global))
-    }
-
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
     pub fn node_abort_error_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
         (self.aborted()).then(|| global.create_node_abort_error(self.js_reason(global)))
     }
 
-    /// `Some` if it is aborted.
-    pub(crate) fn reason_for_late_follower(&self) -> Option<JSValue> {
+    /// `signal.reason`, which is made in the signal's realm if it is gone. Null if the realm is gone too.
+    pub fn reason_if_aborted(&self) -> Option<JSValue> {
         if !self.aborted() {
             return None;
         }

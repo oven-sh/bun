@@ -273,7 +273,11 @@ pub(crate) fn emit_handle_ipc_message<'a>(
     };
     match target {
         MessageTarget::Subprocess(subprocess) => {
-            subprocess.handle_ipc_message(&DecodedIPCMessage::Data(message), handle)?;
+            subprocess.handle_ipc_message(
+                global_this,
+                &DecodedIPCMessage::Data(message),
+                handle,
+            )?;
         }
         MessageTarget::Missing | MessageTarget::Ignored(_) => {}
         MessageTarget::ThisProcess => {

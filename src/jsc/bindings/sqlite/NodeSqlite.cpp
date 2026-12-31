@@ -1198,7 +1198,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, fn);
+    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { self->globalObject(), useBigIntArgs }, fn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -1287,7 +1287,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, startV, stepFn, inverseFn, resultFn);
+    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { self->globalObject(), useBigIntArgs }, startV, stepFn, inverseFn, resultFn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -2033,8 +2033,11 @@ JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSDatabaseSyncConstructor::construct(JSG
     Structure* structure = zigGlobal->m_JSDatabaseSyncClassStructure.get(zigGlobal);
     JSValue newTarget = callFrame->newTarget();
     if (zigGlobal->m_JSDatabaseSyncClassStructure.constructor(zigGlobal) != newTarget) [[unlikely]] {
-        auto* functionGlobalObject = defaultGlobalObject(getFunctionRealm(globalObject, newTarget.getObject()));
+        auto* functionGlobalObject = dynamicDowncast<Zig::GlobalObject>(getFunctionRealm(globalObject, newTarget.getObject()));
         RETURN_IF_EXCEPTION(scope, {});
+        // A node:vm context has no `m_JSDatabaseSyncClassStructure`.
+        if (!functionGlobalObject)
+            functionGlobalObject = zigGlobal;
         structure = InternalFunction::createSubclassStructure(globalObject, newTarget.getObject(), functionGlobalObject->m_JSDatabaseSyncClassStructure.get(functionGlobalObject));
         RETURN_IF_EXCEPTION(scope, {});
     }

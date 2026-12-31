@@ -1,7 +1,9 @@
 use core::ffi::c_void;
 
+use crate::bindgen::JsHeap;
 use crate::generated_bindgen::virtual_machine_exports::RustDomains;
 use crate::virtual_machine::ErrorOrigin;
+use crate::webcore::WeakDomContext;
 use crate::webcore::structured_clone::Message;
 use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::{LosslessFrom, String as BunString};
@@ -112,8 +114,8 @@ pub fn handle_rejected_promise(
 
 /// `Bun__handleHandledPromise`'s hop to the next turn of the loop.
 pub struct HandledPromiseTask {
-    // VM-lifetime backref (JSC_BORROW) — `GlobalRef` encapsulates the deref.
-    global_this: crate::GlobalRef,
+    /// The DOM context of the realm whose `process` emits the event, which need not be the promise's.
+    dom_context: WeakDomContext,
     // PORTING.md forbids bare JSValue fields on heap-allocated structs;
     // `Strong` is the prescribed root type and its `Drop` releases the
     // handle slot.
@@ -123,9 +125,10 @@ pub struct HandledPromiseTask {
 impl HandledPromiseTask {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub fn run(self: Box<Self>) {
-        let global: &JSGlobalObject = &self.global_this;
-        // JSGlobalObject::bun_vm contract.
-        let _ = global.bun_vm().handled_promise(global, self.promise.get());
+        self.dom_context.with_scope(|cx| {
+            let global = cx.global();
+            global.bun_vm().handled_promise(global, self.promise.get())
+        });
     }
 }
 
@@ -147,7 +150,7 @@ pub fn handle_handled_promise(global: &JSGlobalObject, promise: &JSPromise) {
         .event_loop()
         .enqueue_task(bun_event_loop::Task::from_boxed(Box::new(
             HandledPromiseTask {
-                global_this: global.into(),
+                dom_context: WeakDomContext::of_realm(JsHeap::from_global(global)),
                 promise: Strong::create(promise_js, global),
             },
         )));

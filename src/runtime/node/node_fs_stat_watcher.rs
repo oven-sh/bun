@@ -366,10 +366,6 @@ pub(crate) struct StatWatcher {
     interval: i32,
     created: Instant,
 
-    // JSC_BORROW per LIFETIMES.tsv — global outlives every watcher; `BackRef`
-    // gives safe `&JSGlobalObject` projection (Deref) at every read site.
-    global_this: BackRef<JSGlobalObject>,
-
     pub(crate) this_value: JsRef,
 
     poll_ref: JsKeepAlive,
@@ -405,13 +401,6 @@ impl Drop for StatWatcher {
 }
 
 impl StatWatcher {
-    /// Safe `&JSGlobalObject` accessor for the JSC_BORROW `global_this` back-pointer.
-    #[inline]
-    fn global_this(&self) -> &JSGlobalObject {
-        // `BackRef` invariant: global outlives every `StatWatcher` (JSC_BORROW).
-        self.global_this.get()
-    }
-
     fn lazy_scheduler(vm: &VirtualMachine) -> RefPtr<StatWatcherScheduler> {
         crate::jsc_hooks::stat_watcher_scheduler(vm).with_taken(|slot| {
             slot.get_or_insert_with(|| StatWatcherScheduler::init(vm))
@@ -505,10 +494,9 @@ impl StatWatcher {
             return Ok(());
         }
 
-        let Some(js_this) = self.this_value.try_get() else {
+        let Some((js_this, global_this)) = self.this_value.try_wrapper_and_global() else {
             return Ok(());
         };
-        let global_this = self.global_this();
 
         // Propagated to the task fold: reporting here would leave a
         // termination pending for the next queued task's JS entry.
@@ -524,10 +512,9 @@ impl StatWatcher {
             return Ok(());
         }
 
-        let Some(js_this) = self.this_value.try_get() else {
+        let Some((js_this, global_this)) = self.this_value.try_wrapper_and_global() else {
             return Ok(());
         };
-        let global_this = self.global_this();
         let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.stats_kind)?;
         js::prev_stat_set_cached(js_this, global_this, jsvalue);
 
@@ -596,10 +583,9 @@ impl StatWatcher {
         if self.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let Some(js_this) = self.this_value.try_get() else {
+        let Some((js_this, global_this)) = self.this_value.try_wrapper_and_global() else {
             return Ok(());
         };
-        let global_this = self.global_this();
         let prev_jsvalue = js::prev_stat_get_cached(js_this).unwrap_or(JSValue::UNDEFINED);
         let current_jsvalue =
             stat_to_js_stats(global_this, &self.get_last_stat(), self.stats_kind)?;
@@ -620,7 +606,7 @@ impl StatWatcher {
             .map(drop)
     }
 
-    fn init(args: &Arguments) -> JSValue {
+    fn init(args: &Arguments, global_this: &JSGlobalObject) -> JSValue {
         log!("init");
 
         let mut slice = args.path.slice();
@@ -633,8 +619,7 @@ impl StatWatcher {
         file_path.copy_trailing_sep_from(slice);
         let alloc_file_path = file_path.to_zbox();
 
-        // `args.global_this` is a `BackRef` (JSC_BORROW); safe Deref.
-        let vm = args.global_this.bun_vm();
+        let vm = global_this.bun_vm();
         let this = RefPtr::new(StatWatcher {
             next: bun_threading::Link::new(),
             ctx: BackRef::new(vm),
@@ -647,7 +632,6 @@ impl StatWatcher {
             interval: 5.max(args.interval),
             // Instant.now will not fail on our target platforms.
             created: Instant::now(),
-            global_this: args.global_this,
             this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             // InitStatTask is responsible for setting this
@@ -661,10 +645,10 @@ impl StatWatcher {
             this.poll_ref.ref_(this.ctx.loop_ctx());
         }
 
-        let wrapper = js::wrap(this.clone(), &args.global_this);
-        wrapper.set_js_ref_strong(&args.global_this);
+        let wrapper = js::wrap(this.clone(), global_this);
+        wrapper.set_js_ref_strong(global_this);
         let js_this = wrapper.to_js();
-        js::listener_set_cached(js_this, &args.global_this, args.listener);
+        js::listener_set_cached(js_this, global_this, args.listener);
         // SAFETY: heap-allocated; `close()` disarms it before any drop.
         unsafe { bun_jsc::AbortHandle::arm_owner(this.as_ptr(), vm.context_of(args.context)) };
         WorkPool::schedule_new(InitialStatTask {
@@ -697,9 +681,6 @@ pub(crate) struct Arguments {
     pub(crate) stats_kind: StatsKind,
     pub(crate) interval: i32,
 
-    // JSC_BORROW per LIFETIMES.tsv — global outlives the parsed `Arguments`;
-    // `BackRef` gives safe `&JSGlobalObject` projection at every read site.
-    pub global_this: BackRef<JSGlobalObject>,
     /// The context of the script that called `fs.watchFile`: the watcher is that script's.
     pub(crate) context: bun_jsc::ContextId,
 }
@@ -759,13 +740,12 @@ impl Arguments {
             persistent,
             stats_kind,
             interval,
-            global_this: BackRef::new(cx.global()),
             context: cx.context().id(),
         })
     }
 
-    pub(crate) fn create_stat_watcher(self) -> JSValue {
-        StatWatcher::init(&self)
+    pub(crate) fn create_stat_watcher(self, global_this: &JSGlobalObject) -> JSValue {
+        StatWatcher::init(&self, global_this)
     }
 }
 

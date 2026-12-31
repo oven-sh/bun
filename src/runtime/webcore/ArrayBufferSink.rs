@@ -3,7 +3,7 @@ use core::cell::Cell;
 use crate::webcore::streams::{self, Writable};
 use bun_collections::ByteVecExt;
 use bun_jsc::HostReturn as _;
-use bun_jsc::{ArrayBuffer, JSType, JSValue};
+use bun_jsc::{ArrayBuffer, JSGlobalObject, JSType, JSValue};
 use bun_ptr::{CellExt as _, VecCellExt as _};
 use bun_sys as syscall;
 
@@ -77,10 +77,6 @@ impl ArrayBufferSink {
         Writable::Owned(u64::from(bun_core::handle_oom(len)))
     }
 
-    pub(crate) fn end(&self, _: Option<syscall::Error>) -> bun_sys::Result<()> {
-        Ok(())
-    }
-
     pub(crate) fn memory_cost(&self) -> usize {
         // Since this is a JSSink, the NewJSSink function does @sizeOf(JSSink)
         // which includes @sizeOf(ArrayBufferSink).
@@ -96,6 +92,10 @@ impl crate::webcore::sink::JsSinkType for ArrayBufferSink {
     const NAME: &'static str = "ArrayBufferSink";
 
     crate::impl_js_sink_forwarders!();
+
+    fn end(&self, _: &JSGlobalObject) -> bun_sys::Result<()> {
+        Ok(())
+    }
 
     fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
         let value = if self.done.replace(true) {

@@ -9,7 +9,7 @@ using namespace ncrypto;
 
 namespace Bun {
 
-void DhJobCtx::runTask(JSGlobalObject* globalObject)
+void DhJobCtx::runTask(JSC::VM&)
 {
     // A failed derive must not leave its OpenSSL errors on the thread's error queue, where a
     // later unrelated operation would pick them up.
@@ -133,7 +133,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDiffieHellman, (JSGlobalObject * lexicalGlobalObject,
         return JSValue::encode(jsUndefined());
     }
 
-    ctx->runTask(lexicalGlobalObject);
+    ctx->runTask(vm);
 
     if (!ctx->m_result) {
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "diffieHellman operation failed"_s);

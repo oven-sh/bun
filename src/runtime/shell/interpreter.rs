@@ -349,9 +349,6 @@ pub(crate) struct ShellInterpreter {
     /// child the script spawns belongs to it, and once it stops the script runs no further.
     pub(crate) context: Cell<Option<bun_jsc::ContextId>>,
 
-    /// `None` on the mini event loop.
-    global_this: Option<crate::jsc::GlobalRef>,
-
     quiet: bool,
     /// Set by `run_from_js`.
     started: Cell<bool>,
@@ -530,7 +527,6 @@ impl ShellInterpreter {
             event_loop,
             keep_alive: bun_io::JsKeepAlive::default(),
             context: Cell::new(None),
-            global_this: None,
             quiet: false,
             started: Cell::new(false),
             exit_code: Cell::new(None),
@@ -1053,21 +1049,17 @@ impl ShellInterpreter {
         self.estimated_size_for_gc
     }
 
-    #[inline]
-    fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
-        self.global_this.as_deref()
-    }
-
     /// The global, and the `idx`th JS object interpolated into the script.
     pub(crate) fn global_and_jsobj(
         &self,
         idx: u32,
     ) -> crate::jsc::JsResult<(&crate::jsc::JSGlobalObject, crate::jsc::JSValue)> {
-        let Some(global) = self.global_this_ref() else {
+        let Some((this_jsvalue, global)) = self.this_value.try_wrapper_and_global() else {
+            debug_assert!(matches!(self.event_loop, EventLoopHandle::Mini(_)));
             let message = b"Invalid JS object reference in shell";
             ShellErr::Custom(message[..].into()).throw_mini();
         };
-        let jsobj = match self.this_value.try_get().and_then(js::jsobjs_get_cached) {
+        let jsobj = match js::jsobjs_get_cached(this_jsvalue) {
             Some(jsobjs) => jsobjs.get_direct_index(global, idx)?,
             None => crate::jsc::JSValue::ZERO,
         };
@@ -1077,12 +1069,11 @@ impl ShellInterpreter {
         Ok((global, jsobj))
     }
 
-    /// `mini` prints and exits(1); `js` raises a JS exception. Dispatch on
-    /// `global_this` (set only on the JS event-loop path by
-    /// `create_shell_interpreter`).
+    /// `mini` prints and exits(1); `js` raises a JS exception. Only `mini` runs a script without a wrapper.
     pub(crate) fn throw(&self, err: ShellErr) {
-        let Some(global) = self.global_this_ref() else {
+        let Some(global) = self.this_value.try_global() else {
             // Mini event loop — diverges (exit 1).
+            debug_assert!(matches!(self.event_loop, EventLoopHandle::Mini(_)));
             err.throw_mini();
         };
         let _ = err.throw_js(global);
@@ -1174,7 +1165,7 @@ impl ShellInterpreter {
         );
 
         self.exit_code.set(Some(exit_code));
-        if let Some(global_this) = self.global_this_ref() {
+        if let Some(global_this) = self.this_value.try_global() {
             // Roots the wrapper until the promise is settled.
             let gc_root = self.this_value.take_root();
             if let Some(this_jsvalue) = gc_root.get() {
@@ -1265,7 +1256,7 @@ impl ShellInterpreter {
 
     /// Throws if the piped body failed.
     pub(crate) fn finish_stdin_pipe(&self, pipe: StdinPipe) -> crate::jsc::JsResult<()> {
-        match self.global_this_ref() {
+        match self.this_value.try_global() {
             Some(global) => pipe.finish(global),
             None => Ok(()),
         }
@@ -1287,7 +1278,7 @@ impl ShellInterpreter {
         use crate::jsc::JSValue;
 
         // Mini event loop: `throw` prints and exits instead.
-        let global_this = self.global_this_ref()?;
+        let (this_jsvalue, global_this) = self.this_value.try_wrapper_and_global()?;
         log!(
             "Interpreter(0x{:x}) take failure",
             std::ptr::from_ref(self) as usize
@@ -1312,7 +1303,6 @@ impl ShellInterpreter {
         }
 
         let error = error?;
-        let this_jsvalue = self.this_value.try_get()?;
         let reject = js::reject_get_cached(this_jsvalue);
         js::resolve_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
         js::reject_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
@@ -2161,7 +2151,6 @@ pub(crate) fn create_shell_interpreter<'a>(
     };
 
     interpreter.quiet = quiet;
-    interpreter.global_this = Some(global.into());
     interpreter.estimated_size_for_gc = interpreter.memory_cost();
 
     let this_value = interpreter.into_js(&cx.heap);

@@ -90,7 +90,7 @@ impl JSGlobalObject {
 }
 
 /// A pointer into JS-owned memory (an ArrayBuffer's bytes, a pinned cell, the
-/// creating global) that a job carries off-thread. It can be *passed around*
+/// VM) that a job carries off-thread. It can be *passed around*
 /// anywhere but dereferenced only with proof the VM is alive: the job's
 /// [`Ticket`].
 #[repr(transparent)]
@@ -375,19 +375,35 @@ impl<C: OwnedJob> Job<C> {
     /// JS thread: build the job, keep the loop alive for it, hand it to the pool.
     #[track_caller]
     pub fn schedule(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
+        Self::schedule_for_context(cx.vm(), cx.context().id(), off, js);
+    }
+
+    /// [`schedule`](Self::schedule), for a caller that has no global object. The job completes for `context`.
+    #[track_caller]
+    pub fn schedule_for_context(
+        vm: &VirtualMachine,
+        context: crate::ContextId,
+        off: C::OffThread,
+        js: C::Js,
+    ) {
         // SAFETY: the pool owns the job now.
-        C::pool().schedule(unsafe { Batch::from(Self::create(cx, off, js)) });
+        C::pool().schedule(unsafe { Batch::from(Self::create(vm, context, off, js)) });
     }
 
     /// Like [`schedule`](Self::schedule), for a `run` that takes less time than the way to the pool and back.
     #[track_caller]
     pub fn run_inline(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) {
-        Self::run_on_pool(Self::create(cx, off, js));
+        Self::run_on_pool(Self::create(cx.vm(), cx.context().id(), off, js));
     }
 
     /// The task has to run exactly once.
     #[track_caller]
-    fn create(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) -> *mut WorkPoolTask {
+    fn create(
+        vm: &VirtualMachine,
+        context: crate::ContextId,
+        off: C::OffThread,
+        js: C::Js,
+    ) -> *mut WorkPoolTask {
         let job = heap::into_raw(Box::new(Self {
             header: JobHeader {
                 vtable: &JobVTable {
@@ -410,13 +426,13 @@ impl<C: OwnedJob> Job<C> {
                 context: if C::OUTLIVES_SCRIPT {
                     crate::ContextId::NONE
                 } else {
-                    cx.context().id()
+                    context
                 },
-                generation: cx.vm().test_isolation_generation.get(),
+                generation: vm.test_isolation_generation.get(),
             },
             pooled: Pooled {
                 shared: Default::default(),
-                next_turn: Some((cx.vm().ticket(), None)),
+                next_turn: Some((vm.ticket(), None)),
                 task: WorkPoolTask {
                     node: Default::default(),
                     callback: Self::run_on_pool,
@@ -430,7 +446,7 @@ impl<C: OwnedJob> Job<C> {
         // SAFETY: live until completed/released on this thread.
         unsafe {
             if C::Shared::CANCELLABLE {
-                cx.vm().jobs.push(&raw mut (*job).header);
+                vm.jobs.push(&raw mut (*job).header);
             }
             &raw mut (*job).pooled.task
         }

@@ -2,10 +2,9 @@
 
 use core::cell::Cell;
 use core::marker::PhantomData;
-use core::ptr::NonNull;
 
-use bun_jsc::bindgen::JsWrapper;
-use bun_jsc::{JSValue, Strong, WrapperGuard};
+use bun_jsc::bindgen::{JsWrapper, global_object_of};
+use bun_jsc::{JSGlobalObject, JSValue, Strong, WrapperGuard};
 use bun_ptr::{CellExt as _, RefPtr};
 use bun_valkey::client::Attempt;
 
@@ -15,9 +14,16 @@ use super::JSValkeyClient;
 #[derive(Copy, Clone)]
 pub(crate) struct Object<'a>(JSValue, PhantomData<&'a ()>);
 
-impl Object<'_> {
+impl<'a> Object<'a> {
     pub(crate) fn to_js(self) -> JSValue {
         self.0
+    }
+
+    /// The global object of the client's class. It is not for a finalizer.
+    pub(crate) fn global(self) -> &'a JSGlobalObject {
+        // SAFETY: a wrapper, which the frame or the `Hold` that it is made from keeps alive for `'a`.
+        // Unchecked: the caller is no finalizer, as the VM's teardown finalizes rooted objects too.
+        unsafe { global_object_of(self.0) }
     }
 }
 
@@ -47,7 +53,7 @@ impl Hold {
         Self {
             ref_count: Cell::new(1),
             client: client.clone(),
-            object: Strong::create(object.0, &client.global_object),
+            object: Strong::create(object.0, client.vm),
         }
     }
 
@@ -56,10 +62,10 @@ impl Hold {
     }
 }
 
-/// From a dial until its close event. The socket has the [`Hold`].
+/// From a dial until its close event.
 pub(crate) struct Dial {
-    /// Only compared.
-    pub(crate) hold: NonNull<Hold>,
+    /// Shared with the socket.
+    pub(crate) hold: RefPtr<Hold>,
     pub(crate) attempt: Attempt,
     /// The error it failed with; none if it was only closed, by either side.
     pub(crate) failure: Option<Strong>,
@@ -74,8 +80,8 @@ impl SocketDial {
         self.0.set(Some(dial));
     }
 
-    pub(crate) fn hold(&self) -> Option<NonNull<Hold>> {
-        self.0.read(|dial| Some(dial.as_ref()?.hold))
+    pub(crate) fn hold(&self) -> Option<RefPtr<Hold>> {
+        self.0.read(|dial| Some(dial.as_ref()?.hold.clone()))
     }
 
     pub(crate) fn fail(&self, error: Strong) {

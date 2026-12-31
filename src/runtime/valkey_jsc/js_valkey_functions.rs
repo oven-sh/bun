@@ -20,10 +20,12 @@ use super::js_valkey::{JSValkeyClient, js};
 // Helpers
 // ──────────────────────────────────────────────────────────────────────────
 
-fn require_not_subscriber(this: &JSValkeyClient, function_name: &str) -> JsResult<()> {
+fn require_not_subscriber(
+    global: &JSGlobalObject,
+    this: &JSValkeyClient,
+    function_name: &str,
+) -> JsResult<()> {
     if this.is_subscriber() {
-        // `global_object: GlobalRef` derefs safely (BACKREF — VM-owned global outlives client).
-        let global: &JSGlobalObject = &this.global_object;
         return Err(global
             .err(
                 ErrorCode::REDIS_INVALID_STATE,
@@ -37,10 +39,12 @@ fn require_not_subscriber(this: &JSValkeyClient, function_name: &str) -> JsResul
     Ok(())
 }
 
-fn require_subscriber(this: &JSValkeyClient, function_name: &str) -> JsResult<()> {
+fn require_subscriber(
+    global: &JSGlobalObject,
+    this: &JSValkeyClient,
+    function_name: &str,
+) -> JsResult<()> {
     if !this.may_unsubscribe() {
-        // `global_object: GlobalRef` derefs safely (BACKREF — VM-owned global outlives client).
-        let global: &JSGlobalObject = &this.global_object;
         return Err(global
             .err(
                 ErrorCode::REDIS_INVALID_STATE,
@@ -279,9 +283,11 @@ struct AfterKey {
 }
 
 impl<Args> Command<Args> {
-    fn check_state(&self, client: &JSValkeyClient) -> JsResult<()> {
+    fn check_state(&self, global: &JSGlobalObject, client: &JSValkeyClient) -> JsResult<()> {
         match self.state {
-            ClientStateRequirement::NotSubscriber => require_not_subscriber(client, self.method),
+            ClientStateRequirement::NotSubscriber => {
+                require_not_subscriber(global, client, self.method)
+            }
             ClientStateRequirement::DontCare => Ok(()),
         }
     }
@@ -313,7 +319,7 @@ impl JSValkeyClient {
         values: [JSValue; N],
         options: JSValue,
     ) -> JsResult<JSValue> {
-        command.check_state(self)?;
+        command.check_state(global, self)?;
         let reply = reply_option_or(global, options, command.reply)?;
 
         let mut args: SmallVec<[JSArgument; N]> = SmallVec::new();
@@ -331,7 +337,7 @@ impl JSValkeyClient {
         command: &Command<Varargs>,
         values: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        command.check_state(self)?;
+        command.check_state(global, self)?;
         let values = JsLocal::to_js_slice(values);
         let (mut values, reply) = match command.binary {
             Some(binary) => split_reply_option(global, values, binary)?,
@@ -369,7 +375,7 @@ impl JSValkeyClient {
         values: &[JSValue],
         reply: Reply,
     ) -> JsResult<JSValue> {
-        command.check_state(self)?;
+        command.check_state(global, self)?;
 
         let AfterKey { name, expected } = command.args;
         if values.is_empty() {
@@ -401,7 +407,7 @@ impl JSValkeyClient {
         count: JsLocal<'_>,
         options: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        command.check_state(self)?;
+        command.check_state(global, self)?;
         let rest = [count.to_js(), options.to_js()];
         let (rest, reply) = split_reply_option(global, &rest, Reply::Binary)?;
         let count = rest.first().copied().unwrap_or(JSValue::UNDEFINED);
@@ -418,7 +424,7 @@ impl JSValkeyClient {
         field: JsLocal<'_>,
         increment: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        command.check_state(self)?;
+        command.check_state(global, self)?;
 
         let (method, increment) = (command.method, increment.to_js());
         let arg = |value: JsLocal<'_>, field| {
@@ -618,7 +624,7 @@ impl JSValkeyClient {
         options: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        require_not_subscriber(self, "set")?;
+        require_not_subscriber(global, self, "set")?;
         let options = JsLocal::to_js_slice(options);
         let (options, reply) = split_reply_option(global, options, Reply::Binary)?;
 
@@ -669,7 +675,7 @@ impl JSValkeyClient {
         seconds: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        require_not_subscriber(self, "expire")?;
+        require_not_subscriber(global, self, "expire")?;
 
         let Some(key) = from_js(global, key.to_js())? else {
             return Err(global.throw_invalid_argument_type("expire", "key", "string or buffer"));
@@ -731,7 +737,7 @@ impl JSValkeyClient {
         fields: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        require_not_subscriber(self, "hmget")?;
+        require_not_subscriber(global, self, "hmget")?;
         let (fields, reply) = match JsLocal::to_js_slice(fields) {
             fields @ [array, options, ..] if array.is_array() => {
                 (fields, reply_option_or(global, *options, Reply::Value)?)
@@ -796,7 +802,7 @@ impl JSValkeyClient {
         command: &'static str,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        require_not_subscriber(self, method)?;
+        require_not_subscriber(global, self, method)?;
 
         let required =
             |value, name| required_bytes_or_text(global, value, method, name, "string or buffer");
@@ -1186,7 +1192,7 @@ impl JSValkeyClient {
         message: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        require_not_subscriber(self, "publish")?;
+        require_not_subscriber(global, self, "publish")?;
 
         let channel = if channel.to_js().is_string()
             && let Some(channel) = from_js(global, channel.to_js())?
@@ -1265,7 +1271,7 @@ impl JSValkeyClient {
     ) -> JsResult<JSValue> {
         let global = cx.global();
         // Check if we're in subscription mode
-        require_subscriber(self, "unsubscribe")?;
+        require_subscriber(global, self, "unsubscribe")?;
         let object = Object::from(this);
 
         let args_view = JsLocal::to_js_slice(args);

@@ -54,7 +54,7 @@ pub(super) enum BundleQueueType {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Deferral {
     Queued,
-    /// The response is already written (413, 400) or closed, so nothing waits for a bundle.
+    /// The response is already written (413, 400, 503) or closed, so nothing waits for a bundle.
     Answered,
 }
 
@@ -265,12 +265,11 @@ impl DevServer {
                 resp.suspend_timeout();
             }
             deferred_request::HandlerKind::ServerHandler => {
-                let global = self.vm().global();
                 let Some(saved) = self
                     .server
                     .as_ref()
                     .unwrap()
-                    .prepare_and_save_js_request_context(req, resp, global, Some(method))
+                    .prepare_and_save_js_request_context(req, resp, Some(method))
                 else {
                     return Deferral::Answered;
                 };

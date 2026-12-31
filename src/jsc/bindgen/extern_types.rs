@@ -6,7 +6,7 @@ use core::ptr::NonNull;
 use bun_core::ffi::FfiSlice;
 
 use super::{Callable, JsHeap, JsLocal, Maybe};
-use crate::{JSGlobalObject, JSObject, JSValue};
+use crate::{JSGlobalObject, JSObject, JSValue, VM};
 
 /// `WTF::StringImpl*` carrying one ref, or null.
 pub type ExternString = *mut bun_core::WTFStringImplStruct;
@@ -261,7 +261,7 @@ unsafe extern "C" {
         extra_memory_size: usize,
     );
     pub(super) fn Bun__Bindgen__setInternalField(
-        global: *mut JSGlobalObject,
+        vm: &VM,
         cell: *mut c_void,
         offset: u32,
         value: JSValue,

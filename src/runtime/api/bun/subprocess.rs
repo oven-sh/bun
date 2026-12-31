@@ -85,8 +85,6 @@ pub struct Subprocess {
 
     pub(crate) terminal_kind: TerminalKind,
 
-    // The JSC global outlives every Subprocess.
-    pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) observable_getters: Cell<EnumSet<ObservableGetter>>,
     pub closed: Cell<EnumSet<StdioKind>>,
     pub this_value: JsRef,
@@ -119,13 +117,6 @@ impl Subprocess {
     #[inline]
     pub(crate) fn process(&self) -> &Process {
         &self.process
-    }
-
-    /// Borrow the stored JSC global. The global is guaranteed to outlive
-    /// every Subprocess it created.
-    #[inline]
-    pub fn global_this(&self) -> &JSGlobalObject {
-        self.global_this.get()
     }
 
     fn detach_stdin_source(&self, pipe: &webcore::FileSink) {
@@ -276,7 +267,8 @@ impl Subprocess {
 
         // Upgrade or downgrade the reference based on pending activity
         if has_pending {
-            self.this_value.upgrade(self.global_this());
+            self.this_value
+                .upgrade(VirtualMachine::VirtualMachine::get());
         } else {
             self.this_value.downgrade();
         }
@@ -438,7 +430,7 @@ impl Subprocess {
             return;
         }
         self.event_loop_timer_refd.set(refd);
-        let uws_loop = self.global_this().bun_vm().uws_loop();
+        let uws_loop = VirtualMachine::VirtualMachine::get().uws_loop();
         let delta: i32 = if refd { 1 } else { -1 };
         crate::jsc_hooks::timer_all().increment_timer_ref(delta, uws_loop);
     }
@@ -605,9 +597,9 @@ impl Subprocess {
 
     pub(crate) fn on_process_exit(&self, status: &Status, rusage: &Rusage) {
         bun_output::scoped_log!(Subprocess, "onProcessExit()");
-        let this_jsvalue = self.this_value.try_get().unwrap_or_default();
-        let global_this = self.global_this();
-        let jsc_vm = global_this.bun_vm();
+        let (this_jsvalue, global_this) = self.this_value.try_wrapper_and_global().unzip();
+        let this_jsvalue = this_jsvalue.unwrap_or_default();
+        let jsc_vm = VirtualMachine::VirtualMachine::get();
         this_jsvalue.ensure_still_alive();
         self.pid_rusage.set(Some(*rusage));
         let is_sync = self.flags.get().contains(Flags::IS_SYNC);
@@ -710,13 +702,13 @@ impl Subprocess {
 
         // A channel that ended before this exit was seen reports its end first, in no context, as its task does.
         if !is_sync && let Some(ipc_data) = self.ipc() {
-            ipc_data.run_pending();
+            ipc_data.run_pending(jsc_vm);
         }
 
         // The exit is reported to the script that spawned the child.
         let _context = jsc_vm.enter_context(self.context);
         if !is_sync {
-            if !this_jsvalue.is_empty() {
+            if let Some(global_this) = global_this {
                 if let Some(promise) = js::exited_promise_take_cached(this_jsvalue, global_this) {
                     let _exit_guard = event_loop.enter_scope();
 
@@ -938,6 +930,7 @@ impl Subprocess {
 
     pub(crate) fn handle_ipc_message(
         &self,
+        global_this: &JSGlobalObject,
         message: &IPC::DecodedIPCMessage,
         handle: JSValue,
     ) -> JsResult<()> {
@@ -954,7 +947,6 @@ impl Subprocess {
                 let _keep = jsc::EnsureStillAlive(this_jsvalue);
                 if !this_jsvalue.is_empty() {
                     if let Some(cb) = js::ipc_callback_get_cached(this_jsvalue) {
-                        let global_this = self.global_this();
                         global_this.bun_vm().event_loop().run_callback(
                             self.context,
                             cb,
@@ -967,12 +959,7 @@ impl Subprocess {
             }
             IPC::DecodedIPCMessage::Internal(data) => {
                 bun_output::scoped_log!(IPC, "Received IPC internal message from child");
-                let global_this = self.global_this;
-                node_cluster_binding::handle_internal_message_primary(
-                    global_this.get(),
-                    self,
-                    *data,
-                )?;
+                node_cluster_binding::handle_internal_message_primary(global_this, self, *data)?;
             }
         }
         Ok(())
@@ -980,13 +967,11 @@ impl Subprocess {
 
     pub(crate) fn handle_ipc_close(&self) {
         bun_output::scoped_log!(IPC, "Subprocess#handleIPCClose");
-        let this_jsvalue = self.this_value.try_get().unwrap_or_default();
-        let _keep = jsc::EnsureStillAlive(this_jsvalue);
-        let global_this = self.global_this;
-        let global_this = global_this.get();
+        let wrapper_and_global = self.this_value.try_wrapper_and_global();
         self.update_has_pending_activity();
 
-        if !this_jsvalue.is_empty() {
+        if let Some((this_jsvalue, global_this)) = wrapper_and_global {
+            let _keep = jsc::EnsureStillAlive(this_jsvalue);
             // The ipc callback is kept: a server/dgram handle still adopting at EOF is delivered afterwards, as in node.
             // Call the onDisconnectCallback if it exists and prevent it from being kept alive longer than necessary
             if let Some(callback) =

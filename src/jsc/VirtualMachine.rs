@@ -2243,6 +2243,12 @@ impl VirtualMachine {
     }
 }
 
+impl AsRef<VM> for VirtualMachine {
+    fn as_ref(&self) -> &VM {
+        self.jsc_vm()
+    }
+}
+
 /// Runs only after [`teardown`](VirtualMachine::teardown).
 impl Drop for VirtualMachine {
     /// First drops what calls `VirtualMachine::get()` when dropped.

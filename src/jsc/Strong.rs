@@ -8,7 +8,7 @@ use core::ptr::NonNull;
 
 use bun_ptr::CellExt as _;
 
-use crate::{JSGlobalObject, JSValue};
+use crate::{JSValue, VM};
 
 // Note: field renamed from `impl` (Rust keyword) to `handle`.
 pub struct Strong {
@@ -20,10 +20,10 @@ pub struct Strong {
 
 impl Strong {
     /// Hold a strong reference to a JavaScript value. Released on `Drop`.
-    pub fn create(value: JSValue, global: &JSGlobalObject) -> Strong {
+    pub fn create(value: JSValue, vm: &impl AsRef<VM>) -> Strong {
         debug_assert!(!value.is_empty());
         Strong {
-            handle: Impl::init(global, value),
+            handle: Impl::init(vm.as_ref(), value),
         }
     }
 
@@ -34,9 +34,9 @@ impl Strong {
     }
 
     /// Set a new value for the strong reference.
-    pub fn set(&mut self, global: &JSGlobalObject, new_value: JSValue) {
+    pub fn set(&mut self, vm: &impl AsRef<VM>, new_value: JSValue) {
         debug_assert!(!new_value.is_empty());
-        self.handle.set(global, new_value);
+        self.handle.set(vm.as_ref(), new_value);
     }
 }
 
@@ -67,10 +67,10 @@ impl Optional {
     }
 
     /// Hold a strong reference to a JavaScript value. Released on `Drop` or `clear`.
-    pub fn create(value: JSValue, global: &JSGlobalObject) -> Optional {
+    pub fn create(value: JSValue, vm: &impl AsRef<VM>) -> Optional {
         if !value.is_empty() {
             Optional {
-                handle: Cell::new(Some(Impl::init(global, value))),
+                handle: Cell::new(Some(Impl::init(vm.as_ref(), value))),
             }
         } else {
             Optional::empty()
@@ -130,15 +130,15 @@ impl Optional {
         Some(result)
     }
 
-    pub fn set(&self, global: &JSGlobalObject, value: JSValue) {
+    pub fn set(&self, vm: &impl AsRef<VM>, value: JSValue) {
         let Some(r) = self.handle.get() else {
             if value.is_empty() {
                 return;
             }
-            self.handle.set(Some(Impl::init(global, value)));
+            self.handle.set(Some(Impl::init(vm.as_ref(), value)));
             return;
         };
-        r.set(global, value);
+        r.set(vm.as_ref(), value);
     }
 }
 
@@ -194,9 +194,9 @@ impl Impl {
         (self.0.as_ptr() as usize & Self::SLOT_MASK) as *mut JSValue
     }
 
-    fn init(global: &JSGlobalObject, value: JSValue) -> Impl {
+    fn init(vm: &VM, value: JSValue) -> Impl {
         crate::mark_binding!();
-        Bun__StrongRef__new(global, value).expect("Bun__StrongRef__new returned null")
+        Bun__StrongRef__new(vm, value).expect("Bun__StrongRef__new returned null")
     }
 
     #[inline(always)]
@@ -206,10 +206,10 @@ impl Impl {
         unsafe { self.slot_ptr().read() }
     }
 
-    fn set(self, global: &JSGlobalObject, value: JSValue) {
+    fn set(self, vm: &VM, value: JSValue) {
         crate::mark_binding!();
         // SAFETY: same slot-pointer invariant as `get`.
-        unsafe { Bun__StrongRef__set(self.0, global, value) };
+        unsafe { Bun__StrongRef__set(self.0, vm, value) };
     }
 
     #[inline(always)]
@@ -263,6 +263,6 @@ impl Impl {
 
 unsafe extern "C" {
     fn Bun__StrongRef__delete(this: NonNull<c_void>);
-    safe fn Bun__StrongRef__new(global: &JSGlobalObject, value: JSValue) -> Option<Impl>;
-    fn Bun__StrongRef__set(this: NonNull<c_void>, global: &JSGlobalObject, value: JSValue);
+    safe fn Bun__StrongRef__new(vm: &VM, value: JSValue) -> Option<Impl>;
+    fn Bun__StrongRef__set(this: NonNull<c_void>, vm: &VM, value: JSValue);
 }

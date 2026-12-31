@@ -47,7 +47,12 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         streams::Start::ChunkSize(self.chunk_size)
     }
 
-    fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], array: JSValue) -> streams::Result<'a> {
+    fn on_pull<'a>(
+        self: &'a Source,
+        _: &bun_jsc::JSGlobalObject,
+        buffer: &mut [u8],
+        array: JSValue,
+    ) -> streams::Result<'a> {
         array.ensure_still_alive();
         let _keep = bun_jsc::EnsureStillAlive(array);
         if self.store.get().is_none() || self.done.get() {

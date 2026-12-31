@@ -1071,7 +1071,8 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if global_object.has_exception() {
                 return Ok(JSValue::ZERO);
             }
-            let Some((server, route_list_object)) = <$ServerType>::listen(server) else {
+            let Some((server, route_list_object)) = <$ServerType>::listen(server, global_object)
+            else {
                 return Ok(JSValue::ZERO);
             };
             let server = crate::generated_bindgen::server::$js::wrap(server, global_object);

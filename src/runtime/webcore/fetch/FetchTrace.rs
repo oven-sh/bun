@@ -9,7 +9,7 @@ use bun_http::request_trace::{Event, Hop, RequestTrace};
 use bun_http::{AsyncHTTP, Headers, Protocol};
 use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSUint8Array, JSValue, JsResult, StringJsc as _, Strong,
-    StrongOptional, Weak, bun_string_jsc,
+    StrongOptional, VM, Weak, bun_string_jsc,
 };
 use bun_ptr::RefPtr;
 
@@ -87,9 +87,9 @@ impl FetchTrace {
         }
     }
 
-    pub(crate) fn root_stores(&self, global: &JSGlobalObject) {
+    pub(crate) fn root_stores(&self, vm: &impl AsRef<VM>) {
         if let Some(stores) = self.stores.get() {
-            self.root_of_stores.set(global, stores);
+            self.root_of_stores.set(vm, stores);
         }
     }
 
@@ -127,6 +127,11 @@ pub(crate) struct Publisher {
 }
 
 impl Publisher {
+    /// `None` if the VM was stopping when `fetch()` was called.
+    pub(crate) fn try_global(&self) -> Option<&JSGlobalObject> {
+        self.publish.get_object()?.try_global()
+    }
+
     /// In the context of the caller of `fetch()`, which keeps what a subscriber enters.
     pub(crate) fn first_hop(
         self,
@@ -139,28 +144,35 @@ impl Publisher {
         headers_from_js(global, fields)
     }
 
-    pub(crate) fn next_hop(self, global: &JSGlobalObject, hop: &Hop) -> JsResult<Option<Headers>> {
+    pub(crate) fn next_hop(self, hop: &Hop) -> JsResult<Option<Headers>> {
+        let Some(global) = self.try_global() else {
+            return Ok(None);
+        };
         let fields = self.call(global, &arguments_of_hop(global, hop)?)?;
         headers_from_js(global, fields)
     }
 
-    pub(crate) fn error(
-        self,
-        global: &JSGlobalObject,
-        error: JSValue,
-        is_abort: bool,
-    ) -> JsResult<()> {
+    pub(crate) fn error(self, error: JSValue, is_abort: bool) -> JsResult<()> {
+        let Some(global) = self.try_global() else {
+            return Ok(());
+        };
         let arguments = [number(RequestEvent::Error), error, JSValue::from(is_abort)];
         self.call(global, &arguments).map(drop)
     }
 
     /// Runs no subscriber. They hear of it in a microtask.
-    pub(crate) fn abort(self, global: &JSGlobalObject, reason: JSValue) -> JsResult<()> {
+    pub(crate) fn abort(self, reason: JSValue) -> JsResult<()> {
+        let Some(global) = self.try_global() else {
+            return Ok(());
+        };
         self.call(global, &[number(RequestEvent::Abort), reason])
             .map(drop)
     }
 
-    pub(crate) fn event(self, global: &JSGlobalObject, event: Event) -> JsResult<()> {
+    pub(crate) fn event(self, event: Event) -> JsResult<()> {
+        let Some(global) = self.try_global() else {
+            return Ok(());
+        };
         let result = match event {
             Event::Connecting => self.call(global, &[number(RequestEvent::Connecting)]),
             Event::HeadSent {

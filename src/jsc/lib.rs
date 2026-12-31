@@ -710,7 +710,7 @@ pub use webcore::{AbortSignal, AbortSignalRef, PendingAbortSignal};
 // re-exported here so `crate::VM` and `crate::vm::VM` name the same nominal
 // type (and likewise for `JSGlobalObject`). Both structs carry `UnsafeCell`
 // so `&T → *mut T` for FFI is sound under Stacked Borrows.
-pub use self::js_global_object::{GlobalRef, JSGlobalObject};
+pub use self::js_global_object::JSGlobalObject;
 pub use self::vm::VM;
 
 /// Options for `JSGlobalObject::validate_integer_range`.
@@ -991,6 +991,13 @@ impl<'a, T, const MAPPED: bool> WrapperGuard<'a, T, MAPPED> {
 
     pub fn to_js(&self) -> JSValue {
         self.wrapper.0
+    }
+
+    /// As [`StrongWrapper::global`](bindgen::StrongWrapper::global). It is not for a finalizer.
+    pub fn global(&self) -> &JSGlobalObject {
+        // SAFETY: a wrapper by the contract of `new`. Unchecked: the caller is no finalizer, and `self` is on
+        // the stack, where it roots the wrapper until it drops.
+        unsafe { bindgen::global_object_of(self.to_js()) }
     }
 
     /// The pointer that the wrapper holds. After [`map`](Self::map), and for the `Blob` of a `BuildArtifact`, the address of the part.

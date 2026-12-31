@@ -11,7 +11,7 @@ struct CheckPrimeJobCtx {
     CheckPrimeJobCtx(ncrypto::BignumPointer candidate, int32_t checks);
     ~CheckPrimeJobCtx();
 
-    void runTask(JSC::JSGlobalObject* lexicalGlobalObject);
+    void runTask(JSC::VM&);
     JSCallbackArgs runFromJS(JSC::JSGlobalObject* lexicalGlobalObject);
 
     int32_t m_checks;
@@ -25,7 +25,7 @@ struct GeneratePrimeJobCtx {
     GeneratePrimeJobCtx(int32_t size, bool safe, ncrypto::BignumPointer prime, ncrypto::BignumPointer add, ncrypto::BignumPointer rem, bool bigint);
     ~GeneratePrimeJobCtx();
 
-    void runTask(JSC::JSGlobalObject* lexicalGlobalObject);
+    void runTask(JSC::VM&);
     JSCallbackArgs runFromJS(JSC::JSGlobalObject* lexicalGlobalObject);
 
     int32_t m_size;

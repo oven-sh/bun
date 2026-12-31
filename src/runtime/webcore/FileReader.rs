@@ -343,13 +343,9 @@ impl FileReader {
             }
         }
 
-        {
-            let global = self.global_this();
-            // `bun_vm()` is the live thread-local VM; `event_loop()` is its
-            // per-thread `jsc::EventLoop`.
-            self.event_loop
-                .set(EventLoopHandle::init(global.bun_vm().event_loop_ptr()));
-        }
+        let vm = jsc::VirtualMachine::get();
+        self.event_loop
+            .set(EventLoopHandle::init(vm.event_loop_ptr()));
 
         if let Some(file) = lazy_file {
             // The across-read ref roots the JS wrapper (`NativeRef::new`
@@ -459,14 +455,10 @@ impl FileReader {
     /// must drive it itself. Returns `None` if the reader was already started
     /// (or nothing to do); otherwise the `on_start` result the caller must
     /// handle (`Err` / `OwnedAndDone`).
-    pub(crate) fn start_for_sink(
-        self: &Source,
-        global: &jsc::JSGlobalObject,
-    ) -> Option<streams::Start> {
+    pub(crate) fn start_for_sink(self: &Source) -> Option<streams::Start> {
         if self.flow.get() != Flow::NotStarted {
             return None;
         }
-        self.global_this.set(global.into());
         self.bytes_to_skip.set(self.start_offset.unwrap_or(0));
         match self.on_start() {
             streams::Start::Ready | streams::Start::Empty | streams::Start::ChunkSize(_) => None,
@@ -550,9 +542,12 @@ impl FileReader {
     }
 
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
-    pub(crate) fn error_native_consumer(self: &Source, reason: jsc::JSValue) {
+    pub(crate) fn error_native_consumer(
+        self: &Source,
+        global: &jsc::JSGlobalObject,
+        reason: jsc::JSValue,
+    ) {
         let _pin = self.ref_guard();
-        let global = &*self.global_this();
         let err = streams::StreamError::JSValue(jsc::strong::Optional::create(reason, global));
         let sink = self.sink.get();
         if sink.is_some() {
@@ -669,11 +664,10 @@ impl FileReader {
     /// Settles the parked JS read with `chunk` (invariant: a parked read means `buffered` was already drained into it).
     fn resolve_pending_read(self: &Source, chunk: Chunk<'_>, has_more: bool) -> bool {
         let was_done = self.reader.is_done();
-        let global = &*self.global_this();
         let mut pending_array_buffer = self
             .pending_value
             .get()
-            .and_then(|view| view.as_array_buffer(global))
+            .and_then(|view| view.as_array_buffer(jsc::VirtualMachine::get()))
             .unwrap_or_default();
         let pending_buf = pending_array_buffer.slice_mut();
         let (result, ret) = if chunk.is_empty() {
@@ -870,7 +864,12 @@ impl readable_stream::SourceContext for FileReader {
         Self::on_start(self)
     }
 
-    fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], array: JSValue) -> streams::Result<'a> {
+    fn on_pull<'a>(
+        self: &'a Source,
+        global: &jsc::JSGlobalObject,
+        buffer: &mut [u8],
+        array: JSValue,
+    ) -> streams::Result<'a> {
         // `buffer` borrows a JS typed array kept alive by `array`.
         array.ensure_still_alive();
         let _keep = EnsureStillAlive(array);
@@ -947,7 +946,6 @@ impl readable_stream::SourceContext for FileReader {
         }
 
         let buffer_len = buffer.len();
-        let global = &*self.global_this();
         self.pending_value.set(global, array);
         #[cfg(windows)]
         if self.flow.get() != Flow::Paused {

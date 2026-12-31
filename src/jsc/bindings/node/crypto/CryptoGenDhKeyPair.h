@@ -14,7 +14,7 @@ struct DhKeyPairJobCtx : KeyPairJobCtx {
     {
     }
 
-    void runTask(JSC::JSGlobalObject*) { generate(setup()); }
+    void runTask(JSC::VM&) { generate(setup()); }
     ncrypto::EVPKeyCtxPointer setup();
     static std::optional<DhKeyPairJobCtx> fromJS(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, const JSC::GCOwnedDataScope<WTF::StringView>& typeView, JSC::JSValue optionsValue, const KeyEncodingConfig& config);
 

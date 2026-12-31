@@ -32,7 +32,8 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _, Strong,
+    self as jsc, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsCell, JsResult,
+    StringJsc as _, Strong,
 };
 use bun_ptr::RefPtr;
 use bun_sys::{self as sys};
@@ -309,7 +310,7 @@ struct ServiceLookup {
 
 impl bun_jsc::JobContext for ServiceLookup {
     type OffThread = Self;
-    type Js = (NodeRequest, bun_ptr::BackRef<JSGlobalObject>);
+    type Js = NodeRequest;
     fn pool() -> &'static ThreadPool {
         getnameinfo_pool()
     }
@@ -321,9 +322,8 @@ impl bun_jsc::JobContext for ServiceLookup {
         });
         Some(done)
     }
-    fn then(this: Self, (request, global): Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+    fn then(this: Self, request: Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
         let lookup = DNSLookup {
-            global_this: global,
             caller: Caller::Node(request, Order::Verbatim),
             context: this.context,
         };
@@ -385,7 +385,6 @@ enum Caller {
 }
 
 struct DNSLookup {
-    global_this: bun_ptr::BackRef<JSGlobalObject>, // JSC_BORROW (BACKREF — JSGlobalObject outlives the request)
     caller: Caller,
     /// The context whose script asked: an answer for a stopped one settles nothing.
     context: bun_jsc::ContextId,
@@ -396,7 +395,6 @@ impl DNSLookup {
         bun_output::scoped_log!(DNSLookup, "init");
 
         Self {
-            global_this: bun_ptr::BackRef::new(global_this),
             caller,
             context: global_this.bun_vm().context_of_caller().id(),
         }
@@ -424,10 +422,9 @@ impl DNSLookup {
             ref name,
             ref outcome,
         } = answered;
-        let global = self.global_this.get();
+        let vm = VirtualMachine::get();
         match self.caller {
             Caller::Bun(promise) => {
-                let vm = global.bun_vm();
                 if vm.test_isolation_enabled.get()
                     && promise.value().is_from_retired_test_isolation_realm()
                 {
@@ -435,10 +432,13 @@ impl DNSLookup {
                 }
                 // The lookup continues the script that asked for it.
                 let _context = vm.enter_context(self.context);
-                crate::dispatch::fold(outcome.settle(promise, kind, name, global));
+                crate::dispatch::fold(outcome.settle(promise.get(), kind, name));
             }
             Caller::Node(request, order) => {
-                if global.bun_vm().is_context_live(self.context) {
+                let oncomplete = request.oncomplete.get();
+                if vm.is_context_live(self.context)
+                    && let Some(global) = oncomplete.get_object().and_then(JSObject::try_global)
+                {
                     let arguments = outcome.to_arguments(kind, order, request.ttl, global);
                     request.complete(global, arguments);
                 }
@@ -461,13 +461,8 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn settle(
-        &self,
-        mut promise: JSPromiseStrong,
-        kind: QueryKind,
-        name: &[u8],
-        global: &JSGlobalObject,
-    ) -> JsResult<()> {
+    fn settle(&self, promise: &JSPromise, kind: QueryKind, name: &[u8]) -> JsResult<()> {
+        let global = promise.global();
         let (error, hostname) = match (self, kind) {
             (Self::Client(Ok(reply)), _) => {
                 return promise.settle(global, answer_jsc::reply_to_js(reply, Api::Bun, global));
@@ -484,8 +479,7 @@ impl Outcome {
             (&Self::Client(Err(error)), _) => (error, Some(name)),
             (Self::Service(_), _) => unreachable!("only node:dns has it"),
         };
-        let error =
-            answer_jsc::error_for_promise(error, kind.syscall(), hostname, promise.get(), global);
+        let error = answer_jsc::error_for_promise(error, kind.syscall(), hostname, promise, global);
         promise.reject(global, error)
     }
 
@@ -2265,7 +2259,7 @@ impl Resolver {
         };
 
         let (lookup, promise) = DNSLookup::with_promise(global_this);
-        global_resolver(global_this).do_lookup(name, port, options, lookup);
+        global_resolver(global_this).do_lookup(global_this, name, port, options, lookup);
         Ok(promise)
     }
 
@@ -2302,7 +2296,7 @@ impl Resolver {
             _ => Order::Verbatim,
         };
         let lookup = DNSLookup::with_request(cx.global(), req, order);
-        global_resolver(cx.global()).do_lookup(&host, 0, options, lookup);
+        global_resolver(cx.global()).do_lookup(cx.global(), &host, 0, options, lookup);
         Ok(0)
     }
 
@@ -2331,16 +2325,14 @@ impl Resolver {
                 result: Err(-bun_sys::UV_E::CANCELED),
                 context: vm.context_of_caller().id(),
             },
-            (
-                NodeRequest::new(global_this, req),
-                bun_ptr::BackRef::new(global_this),
-            ),
+            NodeRequest::new(global_this, req),
         );
         Ok(0)
     }
 
     fn do_lookup(
         self: &RefPtr<Self>,
+        global: &JSGlobalObject,
         name: &[u8],
         port: u16,
         options: GetAddrInfoOptions,
@@ -2374,7 +2366,6 @@ impl Resolver {
             return self.ask(kind, hash, &query.name, lookup, send);
         }
 
-        let global_this = lookup.global_this;
         let (kind, hash) = (QueryKind::HostNative, query.hash());
         let Some(pending) = PendingQuery::join_or_create(self, kind, hash, &query.name, lookup)
         else {
@@ -2388,7 +2379,7 @@ impl Resolver {
             },
             _ => pending,
         };
-        lib_c::start(self, query, pending, &global_this);
+        lib_c::start(self, query, pending, global);
     }
 
     // ───────── servers / local address ─────────

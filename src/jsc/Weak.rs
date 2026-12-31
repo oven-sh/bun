@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use core::marker::PhantomData;
 
-use crate::{JSGlobalObject, JSValue};
+use crate::{JSValue, VM};
 
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -24,7 +24,7 @@ unsafe extern "C" {
     fn Bun__WeakRef__delete(this: *mut WeakImpl);
     /// C++ stores `ctx` and passes it to the finalize callback of `ref_type`.
     safe fn Bun__WeakRef__new(
-        global: &JSGlobalObject,
+        vm: &VM,
         value: JSValue,
         ref_type: WeakRefType,
         ctx: *const c_void,
@@ -50,13 +50,13 @@ impl<T> Default for Weak<T> {
 impl<T> Weak<T> {
     /// A weak handle with no finalize callback. `get()` reads `None` from the
     /// moment GC reaps the referent, before any sweep runs cell destructors.
-    pub fn create_passive(value: JSValue, global_this: &JSGlobalObject) -> Self {
+    pub fn create_passive(value: JSValue, vm: &impl AsRef<VM>) -> Self {
         if value.is_empty() {
             return Self::default();
         }
         Self {
             r#ref: Some(Bun__WeakRef__new(
-                global_this,
+                vm.as_ref(),
                 value,
                 WeakRefType::None,
                 core::ptr::null(),
@@ -66,18 +66,13 @@ impl<T> Weak<T> {
     }
 
     /// The finalize callback of `ref_type` borrows `ctx` as `&T`, so `ctx` must outlive the result and not move.
-    pub fn create(
-        value: JSValue,
-        global_this: &JSGlobalObject,
-        ref_type: WeakRefType,
-        ctx: &T,
-    ) -> Self {
+    pub fn create(value: JSValue, vm: &impl AsRef<VM>, ref_type: WeakRefType, ctx: &T) -> Self {
         if value.is_empty() {
             return Self::default();
         }
         Self {
             r#ref: Some(Bun__WeakRef__new(
-                global_this,
+                vm.as_ref(),
                 value,
                 ref_type,
                 core::ptr::from_ref(ctx).cast(),

@@ -66,9 +66,6 @@ pub(crate) struct Terminal {
 
     vm: &'static jsc::virtual_machine::VirtualMachine,
 
-    /// Global object reference. Read-only after construction.
-    global_this: bun_ptr::BackRef<JSGlobalObject>,
-
     /// Writer for sending data to the terminal
     writer: StreamingWriter,
 
@@ -254,13 +251,6 @@ impl From<CreatePtyError> for InitError {
 }
 
 impl Terminal {
-    #[inline]
-    fn global(&self) -> &JSGlobalObject {
-        // `global_this` is a `BackRef` set from a valid `&JSGlobalObject` in
-        // `open`; the VM outlives every Terminal (JSC_BORROW).
-        self.global_this.get()
-    }
-
     // ─── R-2 interior-mutability helpers ─────────────────────────────────────
 
     /// Read-modify-write the packed `Cell<Flags>` through `&self`.
@@ -307,7 +297,6 @@ impl Terminal {
             cols: Cell::new(granted_size(options.cols)),
             rows: Cell::new(granted_size(options.rows)),
             vm: global_object.bun_vm(),
-            global_this: bun_ptr::BackRef::new(global_object),
             writer: StreamingWriter::default(),
             reader: BufferedReader::init(),
             writer_ref: Cell::new(None),
@@ -1285,9 +1274,8 @@ impl Terminal {
     fn on_writer_ready(&self) {
         bun_output::scoped_log!(Terminal, "onWriterReady");
         // Call drain callback
-        if let Some(this_jsvalue) = self.this_value.try_get() {
+        if let Some((this_jsvalue, global_this)) = self.this_value.try_wrapper_and_global() {
             if let Some(callback) = js::drain_get_cached(this_jsvalue) {
-                let global_this = self.global();
                 global_this.bun_vm().event_loop().run_callback(
                     bun_event_loop::ContextId::NONE,
                     callback,
@@ -1372,14 +1360,13 @@ impl Terminal {
     /// Note: exit_code is PTY-level (0=EOF, 1=error), NOT the subprocess exit code.
     /// The signal parameter is only populated if a signal caused the PTY close.
     fn call_exit_callback(&self, exit_code: i32, signal: Option<SignalCode>) {
-        let Some(this_jsvalue) = self.this_value.try_get() else {
+        let Some((this_jsvalue, global_this)) = self.this_value.try_wrapper_and_global() else {
             return;
         };
         let Some(callback) = js::exit_get_cached(this_jsvalue) else {
             return;
         };
 
-        let global_this = self.global();
         let signal_value: JSValue = if let Some(s) = signal {
             // SignalCode derives Debug → "SIGTERM" etc.
             let name = format!("{:?}", s);
@@ -1409,14 +1396,13 @@ impl Terminal {
             return;
         }
 
-        let Some(this_jsvalue) = self.this_value.try_get() else {
+        let Some((this_jsvalue, global_this)) = self.this_value.try_wrapper_and_global() else {
             return;
         };
         let Some(callback) = js::data_get_cached(this_jsvalue) else {
             return;
         };
 
-        let global_this = self.global();
         // Use try_reserve so a transient OOM on a large chunk doesn't abort
         // the process — log and keep reading instead.
         let mut v: Vec<u8> = Vec::new();

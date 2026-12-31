@@ -2780,6 +2780,10 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
+        debug_assert!(
+            p.react_refresh.signatures_after_stmt.is_empty(),
+            "`s_local` left the signature of a declarator behind"
+        );
         if p.react_refresh.register_used || p.react_refresh.signature_used {
             p.generate_react_refresh_import(
                 &mut before,

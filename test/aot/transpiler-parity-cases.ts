@@ -43,6 +43,8 @@ const skipped: Record<string, string> = {
 
 const untypedJsxRuntime = "TS7016: react/jsx-runtime, which an element stands for, has no type declarations";
 const fastRefresh = "bundler > a hook call in a method, with React Fast Refresh";
+const notSigned =
+  "--aot does not apply the Fast Refresh transform, so nothing calls $RefreshSig$ and no function is signed";
 const preservedJsx = "an executable cannot preserve JSX";
 const classFields = "tsconfig compilerOptions.useDefineForClassFields";
 const fieldOverridesAccessor = "TS2610: a field overrides an accessor of the base class";
@@ -108,6 +110,8 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: "TS2339: the class C declares neither c nor v",
     [`${fastRefresh} > jsx/FastRefreshSiblingSignaturesAreDistinct`]:
       "TS2488: `make` does not return a list on every path",
+    [`${fastRefresh} > jsx/FastRefreshDeclaratorKeepsItsName`]: notSigned,
+    [`${fastRefresh} > jsx/FastRefreshDeclaratorKeepsItsNameMinifySyntax`]: notSigned,
   },
   "test/bundler/esbuild/ts.test.ts": {
     "bundler > ts/DeclareClassFields": "TS2304: nothing declares c, d, C and D",

@@ -1,4 +1,4 @@
-// bun run.mjs [--mode=compiled|interpreted] [--threads=1,2,4,8,16] [--workers=16] [--runs=5] [--no-none] [workload...]
+// bun run.mjs [--mode=compiled|jit|interpreted] [--threads=1,2,4,8,16] [--workers=16] [--runs=5] [--no-none] [workload...]
 //
 // Prints the median wall-clock milliseconds of a fixed amount of work, their range, and the peak RSS of the median run.
 // "none" is that work in a program without threads. The libraries can also run in Workers.
@@ -13,7 +13,7 @@ const { values, positionals } = parseArgs({
   allowPositionals: true,
   allowNegative: true,
   options: {
-    mode: { type: "string", multiple: true, default: ["compiled", "interpreted"] },
+    mode: { type: "string", multiple: true, default: ["compiled", "jit", "interpreted"] },
     threads: { type: "string", default: "1,2,4,8,16" },
     workers: { type: "string" },
     none: { type: "boolean", default: true },
@@ -34,9 +34,10 @@ function prepare(name, mode, hasThreads, hasWorkers = false) {
     `--define=ROOT=${JSON.stringify(join(import.meta.dirname, "../../.."))}`,
     join(import.meta.dirname, `${name}.mjs`),
   ];
-  if (mode === "interpreted") {
+  if (mode !== "compiled") {
     const flags = hasThreads ? ["--useJSThreads"] : [];
-    const env = { ...process.env, BUN_JSC_useJSThreadsJIT: "0", BUN_JSC_useBaselineJIT: "0", BUN_JSC_useDFGJIT: "0" };
+    const noJIT = { BUN_JSC_useJSThreadsJIT: "0", BUN_JSC_useBaselineJIT: "0", BUN_JSC_useDFGJIT: "0" };
+    const env = mode === "jit" ? process.env : { ...process.env, ...noJIT };
     return count => execFileSync(process.execPath, [...flags, ...source, count, "1"], { env });
   }
   const executable = join(directory, `${name}-${hasThreads}-${hasWorkers}.exe`);

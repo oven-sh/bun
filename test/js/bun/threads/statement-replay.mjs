@@ -9,7 +9,7 @@
 //   move      Statements run on other threads, one at a time. A test that passes has to pass like that too.
 //   restrict  The thread restricts the objects that a statement names to itself. The same goes for that.
 // Ways:
-//   interpreted  Each test has a context of its own.
+//   interpreted  Each test has a context of its own. With BUN_JSC_useJSThreadsJIT=0, unless the environment sets it.
 //   mixed        The same, in a compiled executable.
 //   compiled     The tests are compiled. They share a realm, so those that may change built-ins are left out.
 //
@@ -220,7 +220,12 @@ function usageOf(pid) {
 }
 
 async function watch(cmd) {
-  const env = { ...process.env, BUN_ENABLE_CRASH_REPORTING: "0", BUN_DEBUG_QUIET_LOGS: "1" };
+  const env = {
+    BUN_JSC_useJSThreadsJIT: "0",
+    ...process.env,
+    BUN_ENABLE_CRASH_REPORTING: "0",
+    BUN_DEBUG_QUIET_LOGS: "1",
+  };
   await using child = Bun.spawn({ cmd: cmd.map(String), env, stderr: "pipe" });
   const stderr = child.stderr.text();
   let stdout = "";

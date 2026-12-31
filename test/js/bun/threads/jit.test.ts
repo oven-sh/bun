@@ -4,10 +4,36 @@ import { bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "
 import { mkfifo } from "mkfifo";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { afterStarts, countOf, noFreeCore } from "./backlog";
-import { run, withJIT } from "./schedules";
+import { fromSource, run } from "./schedules";
 
-const command = withJIT("jit-fixture.js");
-const baseline = { BUN_JSC_useDFGJIT: "0", BUN_JSC_useConcurrentJIT: "0" };
+const command = fromSource("jit-fixture.js");
+const baseline = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useDFGJIT: "0", BUN_JSC_useConcurrentJIT: "0" };
+
+describe.each([
+  ["--useJSThreads", ["--useJSThreads"], {}],
+  ["BUN_JSC_useJSThreads=1", [], { BUN_JSC_useJSThreads: "1" }],
+])("with %s", (_, flags, env) => {
+  test.concurrent.each([
+    ["a Thread reaches every tier by default", undefined, ["Baseline", "DFG", "FTL"]],
+    ["BUN_JSC_useJSThreadsJIT=0 compiles nothing", "0", []],
+  ])("%s", async (_, jit, tiers) => {
+    const source = `
+      function hot(i) { return i & 1; }
+      require("bun:jsc").noInline(hot);
+      console.log(new Thread(() => {
+        let odd = 0;
+        for (let i = 0; i < 100_000; i++) odd += hot(i);
+        return odd;
+      }).join());`;
+    const { stdout, stderr, exitCode } = await run(
+      [bunExe(), ...flags, "-e", source],
+      { env },
+      { BUN_JSC_useJSThreadsJIT: jit, BUN_JSC_useConcurrentJIT: "0", BUN_JSC_reportCompileTimes: "1" },
+    );
+    const compiledBy = stderr.matchAll(/^Optimized hot#.* with (Baseline|DFG|FTL) into/gm).map(([, tier]) => tier);
+    expect({ stdout, tiers: [...new Set(compiledBy)], exitCode }).toEqual({ stdout: "50000\n", tiers, exitCode: 0 });
+  });
+});
 
 test.concurrent.each(["the main thread", "a Thread"])("what %s has compiled is not compiled again", async first => {
   const env = { ...baseline, BUN_JSC_reportBaselineCompileTimes: "1" };

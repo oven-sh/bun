@@ -22,7 +22,7 @@ beforeAll(async () => {
 afterAll(() => dir[Symbol.dispose]());
 
 describe.concurrent.each([
-  ["interpreted", [bunExe(), "--useJSThreads", fixture]],
+  ["from source", [bunExe(), "--useJSThreads", fixture]],
   ["compiled", [executable]],
 ])("%s", (_, cmd) => {
   describe("the exception of a thread that nobody joins", () => {
@@ -327,7 +327,7 @@ test.concurrent(
   },
 );
 
-describe.concurrent.each(["interpreted", "compiled"])("the error of a node:worker_threads Worker, %s", mode => {
+describe.concurrent.each(["from source", "compiled"])("the error of a node:worker_threads Worker, %s", mode => {
   const fixture = join(import.meta.dir, "worker-errors-fixture.js");
   const executable = join(String(dir), "worker-errors.exe");
   const cmd = mode === "compiled" ? [executable] : [bunExe(), "--useJSThreads", fixture];

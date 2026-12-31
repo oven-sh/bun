@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { badSchedules, hasLongTimeSlices, interpreted, run, withJIT, type Schedule } from "./schedules";
+import { badSchedules, fromSource, hasLongTimeSlices, interpreted, run, withJIT, type Schedule } from "./schedules";
 
 const folder = join(import.meta.dir, "jstests");
 const files = readdirSync(folder).filter(file => file.endsWith(".js"));
@@ -16,9 +16,8 @@ const passesUnder = (schedule: Schedule, way: typeof withJIT) => async (file: st
 };
 
 // One at a time: a processor only reorders what threads do at the same moment.
-describe("in parallel", () => {
-  test.each(files)("%s", passesUnder({}, interpreted), 120_000);
-  test.each(files)("%s with the JIT", passesUnder({}, withJIT), 120_000);
+describe.each(Object.entries({ interpreted, withJIT }))("in parallel, %s", (_, way) => {
+  test.each(files)("%s", passesUnder({}, way), 120_000);
 });
 
 const takesTurnsBySpinning =
@@ -26,7 +25,5 @@ const takesTurnsBySpinning =
 
 describe.concurrent.each(Object.entries(badSchedules))("%s", (_, schedule) => {
   const isTooSlow = (file: string) => schedule.isOnOneCore && hasLongTimeSlices && takesTurnsBySpinning.test(file);
-  const fastEnough = files.filter(file => !isTooSlow(file));
-  test.each(fastEnough)("%s", passesUnder(schedule, interpreted), 120_000);
-  test.each(fastEnough)("%s with the JIT", passesUnder(schedule, withJIT), 120_000);
+  test.each(files.filter(file => !isTooSlow(file)))("%s", passesUnder(schedule, fromSource), 120_000);
 });

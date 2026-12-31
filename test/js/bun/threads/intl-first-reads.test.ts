@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { compiled, interpreted, run } from "./schedules";
+import { compiled, fromSource, run } from "./schedules";
 
 const env = { TZ: "America/Los_Angeles" };
 
 describe.each([
-  ["interpreted", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("the first readers of ICU's data and objects get what one thread gets, %s", (_, prepare) => {
   const command = prepare("intl-first-reads-fixture.js");
@@ -32,7 +32,7 @@ describe.each([
 });
 
 describe.each([
-  ["interpreted", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("a constructor of Intl is made by another thread than its prototype, %s", (_, prepare) => {
   const command = prepare("intl-late-constructors-fixture.js");

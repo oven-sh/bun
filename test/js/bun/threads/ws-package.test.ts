@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { compiled, interpreted, run } from "./schedules";
+import { compiled, fromSource, run } from "./schedules";
 
 const stdout = "ConcurrentAccessError\nConcurrentAccessError\nConcurrentAccessError\nsent\n";
 const warning =
   'Warning: A WebSocket of the "ws" package refused a message because it belongs to another thread. With Socket.IO, call emit() on the thread of the connection\n';
 
 describe.each([
-  ["bun --useJSThreads", interpreted],
+  ["bun --useJSThreads", fromSource],
   ["bun compile", compiled],
 ])("%s", (_, prepare) => {
   const command = prepare("ws-package-fixture.mjs");

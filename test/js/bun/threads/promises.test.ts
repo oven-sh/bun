@@ -59,7 +59,7 @@ describe.concurrent("a for-await loop goes on with the AsyncLocalStorage store t
   ];
   const asInNode = { stdout: lines.join("\n") + "\n", stderr: "", exitCode: 0 };
 
-  test("interpreted", async () => {
+  test("from source", async () => {
     expect(await spawn(bunExe(), "--useJSThreads", fixture)).toEqual(asInNode);
   });
 

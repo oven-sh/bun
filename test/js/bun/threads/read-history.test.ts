@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { fenceAt, groups, program } from "./read-history-generator.mjs";
-import { badSchedules, run, type Schedule, withoutJIT } from "./schedules";
+import { badSchedules, interpreted, run, withJIT, type Schedule } from "./schedules";
 
 const millisecondsOfGroup = 300;
 const allGroups = Object.keys(groups);
@@ -31,8 +31,7 @@ describe.each([
     dir = tempDir("threads-read-history", { "program.mjs": program });
     const source = join(String(dir), "program.mjs");
     const executable = join(String(dir), isWindows ? "program.exe" : "program");
-    command = flags ? [executable] : [bunExe(), "--useJSThreads", source];
-    if (way === "interpreted") command.unshift(withoutJIT);
+    command = flags ? [executable] : (way === "interpreted" ? interpreted : withJIT)(source)();
     if (flags) {
       expect(await run([bunExe(), "compile", ...flags, source, "--outfile", executable])).toMatchObject({
         exitCode: 0,

@@ -427,6 +427,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
             JSC::Options::useJSThreads() = Bun__JSThreads__areRequested();
+            JSC::Options::useJSThreadsJIT() = true;
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
             // it off in Bun while upstream stabilises it.
             // BUN_JSC_useWasmMemory64=1 re-enables it for opt-in testing.

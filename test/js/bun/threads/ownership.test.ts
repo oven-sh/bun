@@ -3,7 +3,7 @@ import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
-import { compiled, interpreted } from "./schedules";
+import { compiled, fromSource } from "./schedules";
 
 const fixture = join(import.meta.dir, "ownership-fixture.js");
 
@@ -464,7 +464,7 @@ describe("bun compile", () => {
 });
 
 describe.each([
-  ["interpreted", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("another thread is refused before anything changes, %s", (_, build) => {
   const file = "ownership-refusals-fixture.js";

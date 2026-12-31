@@ -1,6 +1,6 @@
 // On ARM64 a load-exclusive and its store fail whenever another core stores to their cache line, however often they are tried.
 import { describe, expect, test } from "bun:test";
-import { compiled, interpreted, run } from "./schedules";
+import { compiled, fromSource, run } from "./schedules";
 
 const operations = [
   "append",
@@ -12,7 +12,7 @@ const operations = [
 ];
 
 describe.each([
-  ["interpreted", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("%s", (title, way) => {
   const command = way("progress-fixture.js");

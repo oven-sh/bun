@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { generate, generateLoops, generateSums, generateUses } from "./compiled-racing-loads-generator";
+import { runInterpreted } from "./schedules";
 
 async function run(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
@@ -58,7 +59,7 @@ test.each([
     const program = join(String(dir), isWindows ? `${kind}.exe` : kind);
     await Bun.write(source, write(1, count));
     expect(await run(bunExe(), "compile", source, "--outfile", program)).toMatchObject({ exitCode: 0 });
-    const { stdout } = await run(bunExe(), "--useJSThreads", source);
+    const { stdout } = await runInterpreted(source);
     expect(stdout.split("\n")).toHaveLength(count + 1);
     expect(await run(program)).toEqual({ stdout, stderr: "", exitCode: 0 });
   },

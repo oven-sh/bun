@@ -1,4 +1,5 @@
-// Prints the operations that leave the elements of a shared object to libc. Argument: the preloaded bytewise-libc.so.
+// Prints the operations that leave the elements of a shared object to libc. Arguments: the preloaded bytewise-libc.so,
+// and how many small objects come first.
 import { dlopen } from "bun:ffi";
 import { describe } from "bun:jsc";
 import { serialize } from "node:v8";
@@ -106,7 +107,7 @@ const shared = { object: undefined, result: undefined };
 function check(operations, forbidden, makeEmpty) {
   for (const [name, operation] of Object.entries(operations)) {
     for (const valueOf of [i => i, i => i + 0.5, i => String(i)]) {
-      for (const length of [7, 7, 7, 40, 300]) {
+      for (const length of [...Array(Number(process.argv[3] ?? 3)).fill(7), 40, 300]) {
         const object = (shared.object = makeEmpty());
         for (let i = 0; i < length; i++) object[i] = valueOf(length - i);
         // A compiled object has no butterfly.

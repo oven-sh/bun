@@ -81,8 +81,8 @@ test.concurrent.each([
     const expected = { stdout, stderr: "", exitCode: 0 };
     expect({
       compiled: await run([executable], String(dir), env),
-      interpreted: await run([bunExe(), "--useJSThreads", "main.mjs"], String(dir), env),
-    }).toEqual({ compiled: expected, interpreted: expected });
+      fromSource: await run([bunExe(), "--useJSThreads", "main.mjs"], String(dir), env),
+    }).toEqual({ compiled: expected, fromSource: expected });
   },
   120_000,
 );

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { runInterpreted } from "./schedules";
 
 const fixture = join(import.meta.dir, "compiled-calls-fixture.js");
 
@@ -36,10 +37,7 @@ describe.each([
     "tableOfAsyncSteps",
     "tableOfSecondFreezes",
   ])("%s is as in the interpreter", async name => {
-    const [compiled, interpreted] = await Promise.all([
-      run(executable, name),
-      run(bunExe(), "--useJSThreads", fixture, name),
-    ]);
+    const [compiled, interpreted] = await Promise.all([run(executable, name), runInterpreted(fixture, name)]);
     expect(interpreted).toEqual({ stdout: expect.stringContaining(name), stderr: "", exitCode: 0 });
     expect(compiled).toEqual(interpreted);
   });

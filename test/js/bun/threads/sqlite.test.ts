@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { bunExe, isASAN, isDebug, isMacOS, tempDir } from "harness";
 import { join } from "node:path";
-import { badSchedules, compiled, interpreted, run } from "./schedules";
+import { badSchedules, compiled, fromSource, run } from "./schedules";
 
 const exits = [
   "no thread sees exit undo a transaction",
@@ -47,7 +47,7 @@ async function expectToPassRepeatedly(cmd: string[]) {
 }
 
 describe.each([
-  ["interpreted", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("threads share a Database of bun:sqlite, %s", (_, build) => {
   const command = build("sqlite-fixture.js");

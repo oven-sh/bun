@@ -398,7 +398,7 @@ In a `ShadowRealm` that a thread has created, other threads on the same native t
 
 Give the array its final length first, and give each thread its own range of it. Pushing to an array while other threads loop over it can cancel the speedup. Loops that do little more than store new objects stop getting faster at about 8 threads.
 
-In a compiled executable, a loop that makes no calls can take up to 2,048 iterations to see another thread's write. A stop flag works, but the loop can miss a value that's set and quickly cleared. Such a loop may not notice at all that another thread has overridden a built-in property of a typed array, such as `length`. It does notice a resized or detached buffer.
+With [the JIT](#the-jit) or in a compiled executable, a loop that makes no calls can take up to 2,048 iterations to see another thread's write. Calls of small functions and getters may not count as calls. A stop flag works, but the loop can miss a value that's set and quickly cleared. In a compiled executable, such a loop may not notice at all that another thread has overridden a built-in property of a typed array, such as `length`. It does notice a resized or detached buffer.
 
 ### Tables that many threads write
 
@@ -431,6 +431,7 @@ A few operations pause all other threads while they run. That's harmless now and
 | Making a global `var` or function read-only, also by freezing `globalThis` | Use `const` instead.                                                                        |
 | Changing `process.env.TZ`                                                  | Pass `timeZone` to `Intl.DateTimeFormat`.                                                   |
 | The first `mock.module()`, or `spyOn()` of a module's exports              | Make the first mock before you start threads.                                               |
+| With the JIT, freezing a `g` or `y` `RegExp`, or restricting any           | Skip regular expressions in a deep-freeze helper.                                           |
 | Taking a heap snapshot                                                     | Take it while the threads are idle.                                                         |
 
 Only the first read-only variable of a realm pauses, but from then on every assignment to a global `var` of that realm takes a lock. In a `node:vm` context assignments always take that lock, so there is no such pause.
@@ -1417,19 +1418,23 @@ io.on("connection", socket => {
 
 With `bun --useJSThreads`, every thread runs JIT-compiled code, and threads that call the same function usually share its code. This section doesn't apply to code that's compiled ahead of time.
 
-Code that's safe for threads is slower, even if you never start one. Prettier on the main thread takes about 15% longer with the flag than without it.
+Code that's safe for threads is slower, even if you never start one. Prettier on the main thread takes about 20% longer with the flag than without it.
 
-To run all JavaScript in the interpreter, set `BUN_JSC_useJSThreadsJIT=0`. That uses less memory, but Prettier then takes about 5 times as long.
+To run all JavaScript in the interpreter, set `BUN_JSC_useJSThreadsJIT=0`. That uses less memory, by 10 MB in a small program and by up to half in a busy one, but Prettier then takes about 5 times as long.
+
+Optimized code can keep an object that it has used alive until it returns, even if you've cleared the variable. If its thread calls `join()` meanwhile, on a thread that waits for a `FinalizationRegistry` to report that object, the program can fail with a `Deadlock` error. Wait with `asyncJoin()` instead.
 
 ### Slow cases
 
-| Case                                                                                        | What happens                                                                                                                                                      | How to avoid it                                                 |
-| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| Many more running threads than cores                                                        | Each native thread warms up and keeps its own caches. Prettier on 8 cores used 0.6 GB with 8 threads, 3 GB with 64 and up to 21 GB with 500.                      | [Run one job per core](#run-many-jobs).                         |
-| Each thread takes a different branch of one hot function, or passes it a different callback | Bun compiles the function several times. A property read in such a branch can stay about 3 times slower.                                                          | Give each kind of job its own function, and share one callback. |
-| `shift()` on an array that has named properties                                             | Each call moves every element. Emptying an array of 200,000 takes seconds.                                                                                        | Keep the array and the properties in separate objects.          |
-| Freezing a `RegExp` that has the `g` or `y` flag, or passing any to `Thread.restrict()`     | It [pauses every thread](#operations-that-pause-every-thread).                                                                                                    | Skip regular expressions in a deep-freeze helper.               |
-| Many regular expressions on many threads                                                    | Each native thread compiles its own copy. When there's no room left, threads interpret patterns instead. On ARM64 that takes about 1,000 patterns on 100 threads. | Limit how many threads run at once.                             |
+| Case                                                                                             | What happens                                                                                                                                                      | How to avoid it                                                 |
+| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Many more running threads than cores                                                             | Each native thread warms up and keeps its own caches. Prettier on 8 cores used 0.6 GB with 8 threads, 3 GB with 64 and up to 21 GB with 500.                      | [Run one job per core](#run-many-jobs).                         |
+| Each thread takes a different branch of one hot function, or passes it a different callback      | Bun compiles the function several times. A property read in such a branch can stay about 3 times slower.                                                          | Give each kind of job its own function, and share one callback. |
+| `shift()` or `unshift()` on an array that has named properties, such as the fields of a subclass | Once a thread has started, each call moves every element. Emptying an array of 200,000 takes 3 seconds, against 0.04 in the interpreter.                          | Keep the array and the properties in separate objects.          |
+| A numeric loop that reaches its arrays through properties, as in `this.data[i][j]`               | The loop reads those properties again for each use. It can take 2 to 7 times as long as without the flag.                                                         | Read the arrays into variables before the loop.                 |
+| Thousands of generated functions that each run briefly                                           | Compiling them can take longer than it saves, up to 3 times the interpreter's time.                                                                               | Reuse the functions.                                            |
+| Freezing a `RegExp` that has the `g` or `y` flag, or passing any to `Thread.restrict()`          | It [pauses every thread](#operations-that-pause-every-thread).                                                                                                    | Skip regular expressions in a deep-freeze helper.               |
+| Many regular expressions on many threads                                                         | Each native thread compiles its own copy. When there's no room left, threads interpret patterns instead. On ARM64 that takes about 1,000 patterns on 100 threads. | Limit how many threads run at once.                             |
 
 ### When a thread starts
 
@@ -1440,10 +1445,10 @@ Input is data from a socket, a streamed pipe or a terminal. A signal or an event
 Some threads wait longer because of the queue:
 
 - **Rare requests to an overloaded server.** In the first seconds of load, a request that needs a thread can wait about a second.
-- **Requests that start dozens of threads.** Behind a batch on one core, a request that starts 64 takes 1 second instead of 0.1. On an overloaded server it can take several seconds, in the first seconds of load and now and then after that.
+- **Requests that start dozens of threads.** Behind a batch on one core, a request that starts 64 takes about 1.5 seconds instead of 0.1. On an overloaded server it can take several seconds, in the first seconds of load and now and then after that.
 - **Threads that spin.** Threads that pass the queue take the cores from it, whether a request, a timer, a signal or a file change started them. If 16 to 64 spin until queued ones have run, 2 seconds of work take up to 30 on one core, and 0.7 take up to 9 on four. If 32 spin for each other in a batch with 32 short ones, they meet after 8 seconds instead of 0.8 on one core. Wait with `Atomics.wait()` instead of a loop, which avoids both delays.
 - **Threads that never end.** Starting 64 of them takes about 2 seconds on one core, or 7 if short threads keep starting too. A race that the last thread wins takes at least that long.
-- **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. That can take several seconds. It applies to a thread that you start for the output of a child process, after a `--hot` reload, or for a file change while other watched files keep changing, even ignored ones. To let it pass the queue, `await Bun.sleep(1)` right before you start it.
+- **A short thread behind many busy ones.** If neither input nor a timer started it, it waits for those ahead of it. Behind 256 Prettier jobs, that took 18 seconds on one core and up to 5 on four. It applies to a thread that you start for the output of a child process, after a `--hot` reload, or for a file change while other watched files keep changing, even ignored ones. To let it pass the queue, `await Bun.sleep(1)` right before you start it.
 
 Input also makes the queue less effective. On one core, a build with a thread for each file can take twice the time and memory if input arrives every 300 ms, and 20 to 30% more time if it arrives about once a second.
 

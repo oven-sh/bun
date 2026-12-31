@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { badSchedules, compiled, interpreted, run, type Schedule } from "./schedules";
+import { badSchedules, compiled, fromSource, run, type Schedule } from "./schedules";
 
 async function runCompiled(text: string, schedule?: Schedule) {
   using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
@@ -557,7 +557,7 @@ test.concurrent(
   120_000,
 );
 
-describe.each(Object.entries({ interpreted, compiled }))("a Thread stops between two jobs, %s", (_, prepare) => {
+describe.each(Object.entries({ fromSource, compiled }))("a Thread stops between two jobs, %s", (_, prepare) => {
   const command = prepare("job-polls-fixture.js");
   const oneCarrier = { env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
   const drains = ["native handlers", "timers with native callbacks"];

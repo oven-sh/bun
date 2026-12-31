@@ -489,6 +489,8 @@ const waitsForChildProcesses = (testPath: string) =>
   buildsManyExecutables(testPath) || isOfAotCompiler.test(testPath.replaceAll("\\", "/"));
 const hasSanitizer = (execPath: string) => basename(execPath).includes("asan") || !!options.step?.includes("-asan-");
 const linuxDistro = isLinux ? getDistro() : undefined;
+// Debian runs the tests of threads with the JIT, on the same build. It runs few of them on a hardened one.
+const interpretsThreads = () => isCI && linuxDistro === "ubuntu" && !options.step?.includes("-hardened");
 // Asked once: with glibc getAbi() starts `ldd`.
 const isMusl = getAbi() === "musl";
 const distroOfAotTest = (path: string) =>
@@ -2811,6 +2813,7 @@ async function spawnBunTest(
   const perTestTimeout = Math.ceil(timeout / 2) * (isAsan ? 3 : 1);
   const absPath = join(opts.cwd, testPath);
   const pathInTests = relative(testsPath, absPath);
+  const isOfThreads = /^js[\\/]bun[\\/]threads/.test(pathInTests);
   const isReallyTest = isTestStrict(testPath) || absPath.includes("vendor");
   const args = opts.args ?? [];
 
@@ -2844,6 +2847,7 @@ async function spawnBunTest(
     GITHUB_ACTIONS: "true", // always true so annotations are parsed
     TEST_CASE_TIMEOUT: `${perTestTimeout}`, // for the limits that a file brings: test/aot/harness/default-timeout.ts
     ...(isCI && isAsan && pathInTests.startsWith("aot/") && envOfAotTestUnderSanitizer(pathInTests)),
+    ...(isOfThreads && interpretsThreads() && { BUN_JSC_useJSThreadsJIT: "0" }),
     ...opts.env,
   };
   if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(relative(cwd, absPath))) {
@@ -2875,7 +2879,7 @@ async function spawnBunTest(
     // per-test multiplier so the overall shard stays inside the job timeout.
     timeout: isReallyTest ? Math.ceil(timeout * (isAsan ? 2 : 1)) : 30_000,
     // Threads that hang often spin. On macOS, --no-orphans only ends a process that gets to its event loop.
-    endsDescendants: /^js[\\/]bun[\\/]threads/.test(pathInTests),
+    endsDescendants: isOfThreads,
     env,
     stdout: opts.stdout ?? pipeTestStdout(process.stdout),
     stderr: opts.stderr ?? pipeTestStdout(process.stderr),

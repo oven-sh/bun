@@ -10,7 +10,7 @@ const ways = ["a field", "a computed name", "read-modify-write", "an element", "
 
 describe.each([
   ["interpreted", interpreted, "1"],
-  ["with the JIT", withJIT, "1"],
+  ["with the JIT", withJIT, "16"],
   ["compiled", compiled, "16"],
 ])("%s", (_, way, repeats) => {
   const command = way("memory-order-fixture.js");
@@ -64,12 +64,12 @@ describe.skipIf(availableParallelism() < 2)("a join of two tables loses no match
   const executable = compiled(fixture);
 
   describe.each([
-    ["interpreted", interpreted(fixture), { BUN_JSC_useJSThreadsJIT: "0" }],
-    ["with the JIT", interpreted(fixture), { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_validateDoesGC: "0" }],
-    ["compiled", executable, {}],
-  ])("%s", (_, command, env) => {
+    ["interpreted", interpreted(fixture)],
+    ["with the JIT", withJIT(fixture)],
+    ["compiled", executable],
+  ])("%s", (_, command) => {
     test.each(changes)("%s", async change => {
-      expect(await run([...command(), change], { env })).toEqual(noneLost);
+      expect(await run([...command(), change])).toEqual(noneLost);
     });
   });
 

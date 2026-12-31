@@ -16,7 +16,7 @@ const fixture = join(import.meta.dir, "io-fixture.ts");
 const success = (result: unknown) => ({ stdout: JSON.stringify(result) + "\n", stderr: "", exitCode: 0 });
 const perThread = <T>(result: (index: number) => T) => [0, 1, 2, 3].map(result);
 
-describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode => {
+describe.concurrent.each(["from source", "compiled"])("I/O on threads, %s", mode => {
   let command = [bunExe(), "--useJSThreads", fixture];
 
   if (mode === "compiled") {
@@ -150,7 +150,7 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     expect(await run("development mode", { env: envWithoutMode })).toEqual(success([false, false]));
   });
 
-  if (mode === "interpreted") {
+  if (mode === "from source") {
     test.each([
       [{}, [], true],
       [{ NODE_ENV: "production" }, [], false],

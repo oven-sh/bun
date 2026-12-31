@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { compiled, interpreted } from "./schedules";
+import { compiled, fromSource } from "./schedules";
 
 const fixture = join(import.meta.dir, "nodejs-fixture.cjs");
 const cases = Array.from(readFileSync(fixture, "utf8").matchAll(/^  async "(.+)"\(\) \{/gm), ([, name]) => name);
@@ -162,7 +162,7 @@ function testCases(command: () => string[]) {
 }
 
 describe.each([
-  ["from source", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("another thread's calls leave the owner's objects as they were, %s", (_, prepare) => {
   const command = prepare("nodejs-owners-fixture.cjs");

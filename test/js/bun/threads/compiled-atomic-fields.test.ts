@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+import { runInterpreted } from "./schedules";
 
 async function run(cwd: string, ...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "pipe" });
@@ -14,7 +15,7 @@ async function compareWithInterpreter(source: string, ...flags: string[]) {
   const executable = join(String(dir), "main.exe");
   const built = await run(String(dir), bunExe(), "compile", ...flags, "main.mjs", "--outfile", executable);
   expect(built).toMatchObject({ exitCode: 0 });
-  const interpreted = await run(String(dir), bunExe(), "--useJSThreads", "main.mjs");
+  const interpreted = await runInterpreted(`--cwd=${dir}`, "main.mjs");
   expect(interpreted).toMatchObject({ stderr: "", exitCode: 0 });
   expect(await run(String(dir), executable)).toEqual(interpreted);
   return built.stdout + built.stderr;

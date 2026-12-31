@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe } from "harness";
 import { join } from "node:path";
-import { badSchedules, compiled, interpreted, run } from "./schedules";
+import { badSchedules, compiled, fromSource, run } from "./schedules";
 
 const fixture = "packages-fixture.mjs";
 const packages = ["acorn", "devalue", "iconv-lite", "jws", "lodash", "semver"];
@@ -15,7 +15,7 @@ async function runWithoutThreads(name: string) {
 }
 
 describe.each([
-  ["interpreted", interpreted],
+  ["from source", fromSource],
   ["compiled", compiled],
 ])("%s", (_, way) => {
   const command = way(fixture);

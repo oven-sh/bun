@@ -120,7 +120,7 @@ async function expectDone(cwd: string, ...cmd: string[]) {
   expect(results).toEqual(Array(4).fill({ stdout: "done", stderr: "", exitCode: 0 }));
 }
 
-test.concurrent("Thread.restrict refuses other threads, interpreted", async () => {
+test.concurrent("Thread.restrict refuses other threads, from source", async () => {
   using dir = tempDir("threads-restrict", { "main.mjs": source });
   await expectDone(String(dir), bunExe(), "--useJSThreads", "main.mjs");
 });
@@ -184,7 +184,7 @@ test.concurrent.each(["from source", "compiled"])(
   120_000,
 );
 
-test.concurrent.each(["interpreted", "compiled"])(
+test.concurrent.each(["from source", "compiled"])(
   "Error.captureStackTrace refuses an object of another thread, %s",
   async way => {
     using dir = tempDir("threads-restrict", {
@@ -236,7 +236,7 @@ test.concurrent.each(["interpreted", "compiled"])(
 
 // Each is a program of its own: what the compiler proves of a class depends on all the rest.
 function testProgram(name: string, body: string, ...expected: string[]) {
-  test.concurrent.each(["interpreted", "compiled"])(
+  test.concurrent.each(["from source", "compiled"])(
     `${name}, %s`,
     async way => {
       using dir = tempDir("threads-restrict", {

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { compiled, interpreted, run as runWithSchedule } from "./schedules";
+import { compiled, fromSource, run as runWithSchedule } from "./schedules";
 
 const fixture = join(import.meta.dir, "reflect-fixture.js");
 
@@ -89,7 +89,7 @@ test.concurrent.each([
 });
 
 // In a program of their own: eval and node:vm change how the rest of a program is compiled.
-describe.each(Object.entries({ interpreted, compiled }))("global objects, %s", (_, prepare) => {
+describe.each(Object.entries({ fromSource, compiled }))("global objects, %s", (_, prepare) => {
   const command = prepare("reflect-globals-fixture.cjs");
   const env = { STEPS: isDebug ? "100" : "1000", BUN_JSC_sleepAroundThreadLocks: "16" };
 

@@ -8,8 +8,6 @@ pub enum Error {
     CompilationFailed,
     #[error("Plugin")]
     Plugin,
-    #[error("InvalidCssImport")]
-    InvalidCssImport,
     #[error("PrintError")]
     PrintError,
     #[error("WriteFailed")]
@@ -106,7 +104,6 @@ impl Error {
             Self::BuildFailed => "BuildFailed",
             Self::CompilationFailed => "CompilationFailed",
             Self::Plugin => "Plugin",
-            Self::InvalidCssImport => "InvalidCssImport",
             Self::PrintError => "PrintError",
             Self::WriteFailed => "WriteFailed",
             Self::DuplicateOutputPath => "DuplicateOutputPath",

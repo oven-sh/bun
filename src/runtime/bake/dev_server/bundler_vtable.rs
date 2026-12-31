@@ -46,12 +46,18 @@ bun_bundler::link_impl_DevServerHandle! {
             })
         },
         asset_hash(abs_path) => (*this).graphs.assets.get_hash(abs_path),
+        loader_of_importers(abs_path, side, path_loader) => {
+            let _g = (*this).graph_safety_lock.guard();
+            (*this).graphs.loader_of_importers(abs_path, side, path_loader)
+        },
+        can_change_loader(abs_path, side, path_loader, to) => {
+            let _g = (*this).graph_safety_lock.guard();
+            (*this).graphs.can_change_loader(abs_path, side, path_loader, to)
+        },
         finish_async_bundle(bv2) => {
-            let current_bundle = (*this).current_bundle.as_mut().expect("infallible: bundle active");
-            let start_data = core::mem::take(&mut current_bundle.start_data);
             let handle = bun_bundler::dispatch::DevServerHandle::of(this);
             let mut had_sent_hmr_event = false;
-            let finalized = (*bv2).finish_from_bake_dev_server(&handle, start_data, &mut had_sent_hmr_event)?;
+            let finalized = (*bv2).finish_from_bake_dev_server(&handle, &mut had_sent_hmr_event)?;
             super::finalize::finalize_bundle_cleanup(&mut *this, had_sent_hmr_event);
             finalized
         },

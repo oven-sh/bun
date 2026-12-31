@@ -1,5 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
+import { rmSync, writeFileSync } from "node:fs";
 import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -534,8 +535,8 @@ devTest("onResolve that declines the built-in react refresh runtime keeps the pa
   },
 });
 // A module becomes a stylesheet when onLoad says so, which is after its import was resolved.
-// The page still gets the styles, whether an onResolve plugin named the module or declined it.
-for (const onResolve of ["onResolve declines", "onResolve names the module"] as const) {
+// The page still gets the styles, whether an onResolve plugin named the module or not.
+for (const onResolve of ["no onResolve", "onResolve declines", "onResolve names the module"] as const) {
   devTest(`onLoad that makes a module a stylesheet (${onResolve})`, {
     files: {
       "bunfig.toml": `
@@ -547,8 +548,8 @@ for (const onResolve of ["onResolve declines", "onResolve names the module"] as 
           name: "styles",
           setup(build) {
             ${
-              onResolve === "onResolve declines"
-                ? `build.onResolve({ filter: /\\.styles$/ }, () => undefined);
+              onResolve !== "onResolve names the module"
+                ? `${onResolve === "onResolve declines" ? `build.onResolve({ filter: /\\.styles$/ }, () => undefined);` : ""}
                    build.onLoad({ filter: /\\.styles$/ }, () => ({ contents: "body { color: red; }", loader: "css" }));`
                 : `build.onResolve({ filter: /^styles:/ }, args => ({ path: args.path.slice(7), namespace: "styles" }));
                    build.onLoad({ filter: /.*/, namespace: "styles" }, () => ({ contents: "body { color: red; }", loader: "css" }));`
@@ -561,7 +562,7 @@ for (const onResolve of ["onResolve declines", "onResolve names the module"] as 
       }),
       "page.styles": `not a stylesheet until onLoad`,
       "script.ts": `
-        import "${onResolve === "onResolve declines" ? "./page.styles" : "styles:page"}";
+        import "${onResolve !== "onResolve names the module" ? "./page.styles" : "styles:page"}";
         console.log("script ran");
       `,
     },
@@ -569,6 +570,308 @@ for (const onResolve of ["onResolve declines", "onResolve names the module"] as 
       await using c = await dev.client("/");
       await c.expectMessage("script ran");
       await c.style("body").color.expect.toBe("red");
+    },
+  });
+}
+devTest("onLoad that makes a module a css module", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "styles",
+        setup(build) {
+          build.onLoad({ filter: /\\.scss$/ }, async ({ path }) => ({
+            contents: (await Bun.file(path).text()).replaceAll("$color", "red"),
+            loader: "local-css",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({
+      scripts: ["./script.ts"],
+    }),
+    "a.module.scss": `.a { color: $color }`,
+    "script.ts": `
+      import styles from "./a.module.scss";
+      console.log(Object.values(styles).join());
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a_IlbhAg");
+    await c.style(".a_IlbhAg").color.expect.toBe("red");
+    await dev.write("a.module.scss", `.b { color: $color }`);
+    await c.expectMessage("b_IlbhAg");
+    await c.style(".b_IlbhAg").color.expect.toBe("red");
+    await dev.patch("script.ts", { find: "join()", replace: `join() + "!"` });
+    await c.expectMessage("b_IlbhAg!");
+  },
+});
+devTest("onLoad that fails, then makes a module of the SSR graph a css module", {
+  framework: {
+    ...minimalFramework,
+    serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+  },
+  pluginFile: `
+    export default [
+      {
+        name: "styles",
+        setup(build) {
+          build.onLoad({ filter: /\\.scss$/ }, async ({ path, side }) => {
+            const contents = await Bun.file(path).text();
+            if (contents === "broken" || contents === "/* broken on the " + side + " */") throw new Error("broken");
+            return { contents, loader: "local-css" };
+          });
+        },
+      },
+    ];
+  `,
+  files: {
+    "a.module.scss": `broken`,
+    "ssr.ts": `export { default } from "./a.module.scss";`,
+    "routes/index.ts": `
+      import styles from "../ssr" with { bunBakeGraph: "ssr" };
+      export default (req, meta) => Response.json([styles, meta.styles.length]);
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("a.module.scss", `.a { color: red }`);
+    await dev.fetch("/").equals([{ a: "a_IlbhAg" }, 1]);
+
+    await dev.write("a.module.scss", `broken`);
+    await dev.writeNoChanges("ssr.ts");
+    await dev.write("a.module.scss", `/* broken on the server */`);
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("a.module.scss", `.b { color: red }`);
+    await dev.fetch("/").equals([{ b: "b_IlbhAg" }, 1]);
+  },
+});
+{
+  const files = {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      import { join } from "node:path";
+      export default {
+        name: "styles",
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, () => ({ path: join(import.meta.dir, "a.scss") }));
+          build.onResolve({ filter: /missing/ }, () => undefined);
+          build.onLoad({ filter: /\\.scss$/ }, async ({ path }) => {
+            const [loader, contents] = (await Bun.file(path).text()).split("|");
+            if (loader === "throw") throw new Error("from the plugin");
+            return { contents, loader };
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["./script.ts"] }),
+    "script.ts": `
+      import styles from "./a.scss";
+      console.log(JSON.stringify(styles));
+      import.meta.hot.accept();
+    `,
+    "a.scss": `local-css|.a { composes: b from "./b.scss" }`,
+    "b.scss": `local-css|.b { color: red }`,
+  };
+  devTest("onLoad that changes the loader of a stylesheet", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(`{"a":"b_Gkbbbg a_s0tn4w"}`);
+      await dev.write("a.scss", `js|export default 1`);
+      await c.expectMessage(`1`);
+      await c.hardReload();
+      await c.expectMessage(`1`);
+      await dev.write("a.scss", files["a.scss"]);
+      await c.expectMessage(`{"a":"b_Gkbbbg a_s0tn4w"}`);
+      await c.style(".b_Gkbbbg").color.expect.toBe("red");
+
+      await dev.write("b.scss", `js|export default 1`, {
+        errors: [`a.scss:1:23: error: Cannot import a ".js" file into a CSS file`],
+      });
+      await dev.write("b.scss", `local-css|.b { composes: c } .c { color: green }`);
+      await c.expectMessage(`{"a":"c_Gkbbbg b_Gkbbbg a_s0tn4w"}`);
+    },
+  });
+  devTest("onLoad that fails for a file that a css module composes from", {
+    files: { ...files, "index.html": emptyHtmlFile({ styles: ["./a.scss"] }) },
+    async test(dev) {
+      const styles = async () => dev.fetch((await dev.fetch("/").text()).match(/href="([^"]+)"/)![1]).text();
+      expect(await styles()).toInclude("red");
+      await dev.write("b.scss", `throw|`);
+      await dev.write("b.scss", `local-css|.b { color: green }`);
+      expect(await styles()).toInclude("green");
+    },
+  });
+  devTest("onLoad that fails for a file that a css module no longer composes from", {
+    files: { ...files, "b.scss": `throw|` },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: ["b.scss: error: from the plugin"] });
+      await c.expectReload(async () => {
+        await dev.write("a.scss", `local-css|.a { color: red }`);
+      });
+      await c.expectMessage(`{"a":"a_s0tn4w"}`);
+    },
+  });
+  devTest("onLoad that fails the first time, in a directory with no other file", {
+    files: {
+      ...files,
+      "a.scss": `local-css|.a { composes: b from "./alone/b.scss" }`,
+      "alone/b.scss": `throw|`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: ["alone/b.scss: error: from the plugin"] });
+      await c.expectReload(async () => {
+        await dev.write("alone/b.scss", `local-css|.b { color: red }`);
+      });
+      await c.expectMessage(`{"a":"b_LO43eg a_s0tn4w"}`);
+    },
+  });
+  devTest("onResolve that delays the error of a composes", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(`{"a":"b_Gkbbbg a_s0tn4w"}`);
+      await dev.write("a.scss", `local-css|.a { composes: b from "./missing.scss" }`, {
+        errors: [`a.scss:1:23: error: Could not resolve: "./missing.scss"`],
+      });
+      await c.expectMessage();
+    },
+  });
+  devTest("onResolve that names a css module with a syntax error", {
+    files: { ...files, "script.ts": files["script.ts"].replace("./a.scss", "alias"), "a.scss": `local-css|}}` },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: ["a.scss:1:3: error: Unexpected end of input"] });
+      await c.expectReload(async () => {
+        await dev.write("a.scss", files["a.scss"]);
+      });
+      await c.expectMessage(`{"a":"b_Gkbbbg a_s0tn4w"}`);
+      await c.style(".b_Gkbbbg").color.expect.toBe("red");
+    },
+  });
+}
+{
+  const files = {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "resolve",
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, () => ({ path: import.meta.dir + "/shared.ts" }));
+          build.onResolve({ filter: /missing/ }, () => undefined);
+        },
+      };
+    `,
+    "first.html": emptyHtmlFile({ scripts: ["first.ts"] }),
+    "second.html": emptyHtmlFile({ scripts: ["second.ts"] }),
+    "first.ts": `import "alias";`,
+    "second.ts": `import.meta.hot.accept();`,
+    "shared.ts": `console.log(require("./a.module.css").a);`,
+    "a.module.css": `.a { color: red }`,
+  };
+  devTest("onResolve that names a module of another page, which reads a css module", {
+    files,
+    async test(dev) {
+      await using first = await dev.client("/first");
+      await first.expectMessage("a_BLNoTg");
+      await using second = await dev.client("/second");
+      await dev.write("second.ts", `import "alias"; import.meta.hot.accept();`);
+      await second.expectMessage("a_BLNoTg");
+    },
+  });
+  devTest("onResolve that declines a failing import does not kill old styles", {
+    files,
+    async test(dev) {
+      await using c = await dev.client("/first");
+      await c.expectMessage("a_BLNoTg");
+      await dev.write("a.module.css", `@import "./missing.css"; .a { color: green }`, { errors: null });
+      await c.style(".a_BLNoTg").color.expect.toBe("red");
+    },
+  });
+}
+devTest("onLoad that fails once for a css module that a route and a stylesheet import", {
+  framework: minimalFramework,
+  pluginFile: `
+    import { existsSync } from "node:fs";
+    const refuse = () => { if (existsSync(import.meta.dir + "/refuse")) throw "refused" };
+    export default [{ name: "refuse", setup: build => build.onLoad({ filter: /module/ }, refuse) }];
+  `,
+  files: {
+    "routes/index.ts": `import "../b.css"; export default () => new Response("index");`,
+    "routes/other.ts": `
+      import styles from "../a.module.css";
+      export default (req, meta) => Response.json([styles, meta.styles.length]);
+    `,
+    "a.module.css": `.a { color: red }`,
+    "b.css": `@import "./a.module.css";`,
+  },
+  env: { BUN_ASSUME_PERFECT_INCREMENTAL: "1" },
+  async test(dev) {
+    await dev.fetch("/").equals("index");
+    writeFileSync(dev.join("refuse"), "");
+    expect((await dev.fetch("/other")).status).toBe(500);
+    rmSync(dev.join("refuse"));
+    await dev.writeNoChanges("routes/index.ts");
+    expect((await dev.fetch("/other")).status).toBe(500);
+    await dev.writeNoChanges("a.module.css");
+    await dev.fetch("/other").equals([{ a: "a_BLNoTg" }, 1]);
+  },
+});
+{
+  const pluginFile = `
+    export default [
+      {
+        name: "styles",
+        setup(build) {
+          build.onLoad({ filter: /\\.styles$/ }, async ({ path }) => {
+            const [loader, contents] = (await Bun.file(path).text()).split("|");
+            return { contents, loader };
+          });
+        },
+      },
+    ];
+  `;
+  const countsStyles = `export default (req, meta) => Response.json(meta.styles.length);`;
+  devTest("onLoad that makes a server module with imports a stylesheet", {
+    framework: minimalFramework,
+    pluginFile,
+    files: {
+      "a.styles": `js|import "./b.css";`,
+      "b.css": `.b { color: red }`,
+      "routes/index.ts": `import "../a.styles"; ${countsStyles}`,
+      "routes/other.ts": `import "../a.styles"; ${countsStyles}`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("1");
+      await dev.write("a.styles", `css|.a { color: red }`);
+      await dev.fetch("/other").equals("1");
+    },
+  });
+  devTest("onLoad that changes the loader of a stylesheet that a route and a stylesheet import", {
+    framework: minimalFramework,
+    pluginFile,
+    files: {
+      "a.css": `@import "./b.styles";`,
+      "b.styles": `css|.b { color: red }`,
+      "shared.ts": `import "./a.css"; import "./b.styles";`,
+      "routes/index.ts": `import "../shared"; ${countsStyles}`,
+      "routes/other.ts": `import "../shared"; ${countsStyles}`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("2");
+      for (const contents of [`js|`, `css|}}`, `css|.b { color: green }`]) await dev.write("b.styles", contents);
+      await dev.fetch("/other").equals("2");
     },
   });
 }

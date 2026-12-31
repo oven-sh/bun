@@ -68,8 +68,8 @@ impl DevServer {
                 let Some(file) = self.graphs.client.bundled_files.get(abs_path) else {
                     continue;
                 };
-                if file.kind == FileKind::Css {
-                    entry_points.append_css(abs_path);
+                if file.content.is_css_root() {
+                    entry_points.append_js(abs_path, bake::Graph::Client);
                 }
             }
         }
@@ -166,10 +166,8 @@ pub(crate) mod entry_point_list {
             const CLIENT = 1 << 0;
             const SERVER = 1 << 1;
             const SSR = 1 << 2;
-            /// When this is set, also set CLIENT
-            const CSS = 1 << 3;
             /// The html file of a route. When this is set, also set CLIENT
-            const HTML = 1 << 4;
+            const HTML = 1 << 3;
         }
     }
 }
@@ -187,13 +185,6 @@ impl EntryPointList {
                 bake::Graph::Client => entry_point_list::Flags::CLIENT,
                 bake::Graph::Ssr => entry_point_list::Flags::SSR,
             },
-        )
-    }
-
-    pub(crate) fn append_css(&mut self, abs_path: &[u8]) {
-        self.append(
-            abs_path,
-            entry_point_list::Flags::CLIENT | entry_point_list::Flags::CSS,
         )
     }
 
@@ -360,7 +351,7 @@ impl DevServer {
         // mirror of this file's `EntryPointList` (moved down so `bun_bundler`
         // can name it without depending on `bun_runtime`). Convert by value —
         // both `Flags` are `#[repr(transparent)] u8` with identical bit layout.
-        let start_data = bv2.start_from_bake_dev_server(self.bundler_handle(), &{
+        bv2.start_from_bake_dev_server(self.bundler_handle(), &{
             let mut bt = bundler::bake_types::EntryPointList::empty();
             for (k, v) in entry_points.set.iter() {
                 bt.set
@@ -378,7 +369,6 @@ impl DevServer {
             _heap: heap,
             _ast_alloc_state: ast_alloc_state,
             timer,
-            start_data,
             had_reload_event,
             requests: ::core::mem::take(&mut self.next_bundle.requests),
             script_requests: Vec::new(),

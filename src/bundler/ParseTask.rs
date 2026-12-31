@@ -749,7 +749,7 @@ pub mod parse_worker {
     // CSS Symbol bridge — `bun_ast::Symbol` ↔ `bun_ast::Symbol`
     //
     // `StylesheetExtra.symbols` is `Vec<bun_ast::Symbol>`;
-    // `new_lazy_export_ast_impl` takes `Vec<bun_ast::Symbol>`. Convert
+    // `lazy_export_ast` takes a `symbol::List`. Convert
     // field-by-field so CSS-module local refs (`ref.inner_index()`) index a
     // populated symbol table.
     // ───────────────────────────────────────────────────────────────────────────
@@ -802,6 +802,7 @@ pub mod parse_worker {
         host: &mut ParserHost<'_, 'static>,
         source: &'static Source<'static>,
         loader: Loader,
+        target: options::Target,
         unique_key_prefix: u64,
         unique_key_for_additional_file: &mut FileLoaderHash,
         has_any_css_locals: &AtomicU32,
@@ -1185,7 +1186,8 @@ pub mod parse_worker {
                         bun_css::ParserOptions::default((!is_node_module).then_some(&temp_log));
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
-                    parseropts.filename = source.path.pretty;
+                    parseropts.filename =
+                        crate::bundle_v2::pretty_path_without_ssr_prefix(&source.path, target);
                     // A scan for imports writes no CSS.
                     if topts.ignore_module_resolution_errors {
                         parseropts.error_recovery =
@@ -1238,22 +1240,9 @@ pub mod parse_worker {
                 if css_ast.local_scope.count() > 0 {
                     let _ = has_any_css_locals.fetch_add(1, Ordering::Relaxed);
                 }
-                // `StylesheetExtra.symbols` is
-                // `Vec<bun_ast::Symbol>`; `new_lazy_export_ast_impl` takes
-                // `Vec<bun_ast::Symbol>`. Convert field-by-field so CSS-module local refs
-                // index a populated symbol table.
                 let symbols = css_symbols_to_parser_symbols(&extra.symbols, bump);
                 temp_log.append_to(log);
-                // The dev server's module format has no stubs.
-                let mut ast = if topts.output_format == options::Format::InternalBakeDev {
-                    let root = Expr::init(E::Object::default(), Loc { start: 0 });
-                    let lazy = js_parser::new_lazy_export_ast_impl(
-                        bump, define, opts, log, root, source, b"", symbols,
-                    );
-                    JSAst::init(lazy.ok_or(AnyError::ParserError)?)
-                } else {
-                    crate::css_stubs::lazy_export_ast(bump, source, symbols, false)
-                };
+                let mut ast = crate::css_stubs::lazy_export_ast(bump, source, symbols, false);
                 *stylesheet = Some(Box::new(css_ast));
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);
@@ -2362,6 +2351,7 @@ pub mod parse_worker {
                     &mut host,
                     source,
                     loader,
+                    target,
                     ctx.unique_key,
                     &mut unique_key_for_additional_file,
                     &ctx.has_any_css_locals,

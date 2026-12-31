@@ -104,15 +104,13 @@ pub(crate) fn scan_imports_and_exports(
                     log,
                 );
 
-                // Validate cross-file "composes: ... from" named imports and
-                // composes-from property collisions.
-                __css_validation::validate_css_import_composes(
+                __css_validation::validate_composes_from_properties(
                     &this.graph.symbols,
                     log,
-                    id,
+                    id as u32,
                     css_ast,
-                    css_asts,
                     ast.import_records,
+                    css_asts,
                     input_files,
                 );
 
@@ -1924,65 +1922,6 @@ mod __css_validation {
     use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
     use strum::VariantArray as _;
 
-    pub(super) fn validate_css_import_composes<'bump>(
-        symbols: &symbol::Map,
-        log: &Log,
-        id: usize,
-        css_ast: &BundlerStyleSheet<'bump>,
-        css_asts: &CssAsts<'bump>,
-        import_records_list: &[ImportRecordList<'bump>],
-        input_files: &[Source],
-    ) {
-        let import_records: &[ImportRecord] = import_records_list[id].as_slice();
-
-        // Validate cross-file "composes: ... from" named imports
-        for composes in css_ast.composes.values() {
-            for compose in composes.composes.slice() {
-                let Some(Specifier::ImportRecordIndex(import_record_idx)) = compose.from.as_ref()
-                else {
-                    continue;
-                };
-                let record = &import_records[*import_record_idx as usize];
-                if !record.source_index.is_valid() {
-                    continue;
-                }
-                // Read-only; may alias `css_ast` if a file composes from
-                // itself (both `&`).
-                let Some(other_css_ast) = css_asts[record.source_index.get() as usize].as_deref()
-                else {
-                    continue;
-                };
-                for name in compose.names.slice() {
-                    let name_v = name.v;
-                    if !other_css_ast.local_scope.contains(name_v) {
-                        let _ = log.add_error_fmt(
-                            &input_files[record.source_index.get() as usize],
-                            compose.loc,
-                            format_args!(
-                                "The name \"{}\" never appears in \"{}\" as a CSS modules locally scoped class name. Note that \"composes\" only works with single class selectors.",
-                                bstr::BStr::new(name_v),
-                                bstr::BStr::new(
-                                    &input_files[record.source_index.get() as usize]
-                                        .path
-                                        .pretty
-                                ),
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        validate_composes_from_properties(
-            symbols,
-            log,
-            id as u32,
-            css_ast,
-            import_records_list,
-            css_asts,
-            input_files,
-        );
-    }
-
     /// CSS modules spec says that the following is undefined behavior:
     ///
     /// ```css
@@ -2009,7 +1948,7 @@ mod __css_validation {
     /// 2. Composing from the global scope is pretty rare
     ///
     /// We should find a way to do this without incurring performance penalties to the common cases.
-    fn validate_composes_from_properties<'bump>(
+    pub(super) fn validate_composes_from_properties<'bump>(
         all_symbols: &symbol::Map,
         log: &Log,
         index: IndexInt,

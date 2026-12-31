@@ -4,14 +4,19 @@ use bun_alloc::{Arena, ArenaString, AstAlloc};
 use bun_ast::ast_result::ScopeUseSpan;
 use bun_ast::symbol::{self, Kind, Symbol};
 use bun_ast::{
-    E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData, StoreRef, scope,
+    E, ExprData, ImportKind, ImportRecordFlags, Loc, Log, Part, Ref, RefTag, Source, Stmt,
+    StmtData, StoreRef, scope,
 };
-use bun_collections::{DynamicBitSet, HashMap};
+use bun_collections::{ArrayHashMap, DynamicBitSet, HashMap};
 use bun_sort::SortByNumber;
 
 use crate::Graph::{InputFile, InputFileFlags};
+use crate::bun_css::BundlerStyleSheet;
+use crate::bun_css::css_modules::{ComposesVisitor, ExportedName};
+use crate::chunk::{Content, CssImportOrderKind};
+use crate::linker_context::generate_code_for_lazy_export::LinkedStyleSheets;
 use crate::mal_prelude::*;
-use crate::options::{Format, Loader, Target};
+use crate::options::{Loader, Target};
 use crate::{BundleV2, Chunk, Error, Index, IndexInt, JSAst, LinkerContext, WrapKind};
 
 /// What `new_lazy_export_ast` gives, without setting up a parser. Only a stub is printed as
@@ -84,10 +89,7 @@ impl BundleV2<'_> {
     /// Points every import of a CSS file from JavaScript at a JavaScript stub, so that JavaScript
     /// files only ever import JavaScript files. The linker fills in the stub's exports.
     pub(crate) fn generate_js_stubs_for_css(&mut self) -> Result<(), Error> {
-        // The dev server's module format drops these imports.
-        if self.graph.css_file_count == 0
-            || self.transpiler.options.output_format == Format::InternalBakeDev
-        {
+        if self.graph.css_file_count == 0 {
             return Ok(());
         }
 
@@ -154,7 +156,115 @@ impl BundleV2<'_> {
     }
 }
 
+/// What the dev server has in place of a stub.
+pub struct CssExports {
+    pub object_literal: Box<[u8]>,
+    /// A file that the style sheet imports is broken, so composed names can be missing.
+    pub is_partial: bool,
+}
+
 impl LinkerContext<'_, '_> {
+    /// One for each chunk. Adds the `files` that have a bad `composes` to `failures`.
+    pub(crate) fn css_exports_for_dev_server(
+        &self,
+        files: &[Index],
+        css_chunks: &[Chunk],
+        failures: &mut ArrayHashMap<Index, Log>,
+    ) -> Vec<CssExports> {
+        let ast = &self.parse_graph().ast;
+        let composes_from_failed_file = |file: Index| {
+            ast.items_import_records()[file.get() as usize]
+                .iter()
+                .filter(|it| it.kind == ImportKind::Composes)
+                .any(|it| match it.source_index.is_valid() {
+                    true => ast.items_parts()[it.source_index.get() as usize].is_empty(),
+                    false => it.flags.contains(ImportRecordFlags::WAS_UNRESOLVED),
+                })
+        };
+
+        let graph = LinkedStyleSheets::of(self);
+        let mut visitor = ComposesVisitor::new(&graph);
+        let sheet_of = |file: Index| {
+            (self.parse_graph().css_asts[file.get() as usize].as_deref()).expect("css ast present")
+        };
+
+        for &file in files {
+            let sheet = sheet_of(file);
+            if sheet.composes.count() > 0
+                && !failures.contains(&file)
+                && !composes_from_failed_file(file)
+            {
+                let log = Log::init();
+                for local in sheet.local_scope.values() {
+                    visitor.exported_names(sheet, local.ref_, file.get(), &log);
+                }
+                if log.has_errors() {
+                    failures.put(file, log);
+                }
+            }
+        }
+
+        let exports_of_chunk = |chunk: &Chunk| {
+            let Content::Css(css) = &chunk.content else {
+                unreachable!()
+            };
+            let entry_point = Index::init(chunk.entry_point.source_index());
+            CssExports {
+                object_literal: self.print_css_exports(
+                    &mut visitor,
+                    sheet_of(entry_point),
+                    entry_point,
+                ),
+                is_partial: css.imports_in_chunk_in_order.iter().any(|it| {
+                    matches!(it.kind, CssImportOrderKind::SourceIndex(file)
+                        if failures.contains(&file) || composes_from_failed_file(file))
+                }),
+            }
+        };
+        css_chunks.iter().map(exports_of_chunk).collect()
+    }
+
+    /// One line, because the id of a hot update's source map does not cover the length of generated code.
+    fn print_css_exports<'bump>(
+        &self,
+        visitor: &mut ComposesVisitor<'_, 'bump>,
+        sheet: &BundlerStyleSheet<'bump>,
+        css: Index,
+    ) -> Box<[u8]> {
+        let quote = |text: &[u8], out: &mut Vec<u8>| {
+            bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(text, out)
+                .expect("write to Vec<u8> cannot fail");
+        };
+        let already_reported = Log::init();
+        let mut out = vec![b'{'];
+        let mut value = Vec::new();
+        for (key, local) in sheet.local_scope.iter() {
+            value.clear();
+            for name in visitor.exported_names(sheet, local.ref_, css.get(), &already_reported) {
+                if !value.is_empty() {
+                    value.push(b' ');
+                }
+                value.extend_from_slice(match *name {
+                    ExportedName::Local(ref_) => {
+                        (self.mangled_props.get(&ref_)).expect("mangle_local_css names every local")
+                    }
+                    ExportedName::Global(name) => name,
+                });
+            }
+
+            if &**key == b"__proto__" {
+                out.extend_from_slice(b"[\"__proto__\"]");
+            } else {
+                quote(key, &mut out);
+            }
+            out.push(b':');
+            quote(&value, &mut out);
+            out.push(b',');
+        }
+        out.push(b'}');
+        out.into_boxed_slice()
+    }
+
     /// A stub that would be imported from another chunk belongs to no chunk: each one that reads it
     /// prints a copy. esbuild shares it, which makes tiny chunks and runs the rest of its chunk early.
     pub(crate) fn find_copied_css_stubs(&self) -> Result<DynamicBitSet, Error> {

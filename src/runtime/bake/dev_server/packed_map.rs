@@ -76,6 +76,13 @@ pub(crate) enum Shared {
 }
 
 impl Shared {
+    /// Source-map concatenation needs to know how many newlines to skip.
+    pub(crate) fn of_generated_code(code: &[u8]) -> Self {
+        Shared::LineCount(LineCount::init(
+            bun_core::strings::count_char(code, b'\n') as u32
+        ))
+    }
+
     #[inline]
     pub(crate) fn get(&self) -> Option<&PackedMap> {
         match self {

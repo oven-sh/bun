@@ -984,6 +984,15 @@ describe("bunshell", () => {
       TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && echo ~/$(echo bin)`
         .stdout("/home/user/bin\n")
         .runAsTest("cmd subst as last atom");
+      TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && echo ~/$(echo a b)/c`
+        .stdout("/home/user/a b/c\n")
+        .runAsTest("applies to the first field of split output");
+      TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && echo ~/$(echo a /b /c)$(echo d /e)`
+        .stdout("/home/user/a /b /cd /e\n")
+        .runAsTest("does not apply to later fields that start with a slash");
+      TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && echo ~$(echo a b)`
+        .stdout("~a b\n")
+        .runAsTest("stays literal in the first field");
     });
 
     describe("interpolated values", async () => {

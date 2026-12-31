@@ -21,6 +21,8 @@ pub(crate) struct Expansion<'a> {
     /// Index of the next sub-atom to expand. For `Atom::Simple` this is 0/1;
     /// for `Atom::Compound` it walks `c.atoms`.
     pub(crate) word_idx: u32,
+    /// The walk skipped a leading `~` that `expand_leading_tilde` has not applied yet.
+    pending_tilde: bool,
     /// Output sink the parent provided. The parent is reachable via
     /// `base.parent`, so the sink is just a buffer the parent reads back on
     /// `child_done`.
@@ -97,6 +99,7 @@ impl<'a> Expansion<'a> {
             node,
             state: ExpansionState::Idle,
             word_idx: 0,
+            pending_tilde: false,
             out: ExpansionOut::default(),
             current_out: Vec::new(),
             meta_offsets: Vec::new(),
@@ -149,6 +152,7 @@ impl<'a> Expansion<'a> {
                 if c.atoms.first().is_some_and(|a| matches!(a, ast::SimpleAtom::Tilde)));
             if me.word_idx == 0 && leading_tilde {
                 me.word_idx = 1;
+                me.pending_tilde = true;
             }
 
             while me.word_idx < atoms_len {
@@ -190,33 +194,7 @@ impl<'a> Expansion<'a> {
             }
 
             // All sub-atoms expanded — post-process leading tilde then finish.
-            if leading_tilde {
-                let home = interp.envs[me.base.shell].get_homedir();
-                let len_before = me.current_out.len();
-                match me.current_out.first() {
-                    Some(&first) if bun_paths::is_sep(first) => {
-                        me.current_out.splice(0..0, home.iter().copied());
-                    }
-                    Some(_) => me.current_out.insert(0, b'~'),
-                    // `~""` expands to $HOME,
-                    // but `~$unset` expands to nothing (word is dropped).
-                    None if me.has_quoted_empty => {
-                        me.current_out.extend_from_slice(home);
-                    }
-                    None => {}
-                }
-                // The first two arms prepend; shift the recorded brace
-                // metacharacter offsets so they keep pointing at the same
-                // bytes. The `extend_from_slice` arm only runs when
-                // `current_out` (and therefore `meta_offsets`) is
-                // empty, so the shift is a no-op there.
-                let prepended = (me.current_out.len() - len_before) as u32;
-                if prepended != 0 {
-                    for off in &mut me.meta_offsets {
-                        *off += prepended;
-                    }
-                }
-            }
+            Self::expand_leading_tilde(me, &interp.envs[me.base.shell]);
             // Brace expansion
             // first, then glob, else flush as a single word.
             if atom.has_brace_expansion() {
@@ -488,9 +466,41 @@ impl<'a> Expansion<'a> {
         me.meta_offsets.clear();
     }
 
+    /// Applies a leading `~` to the first field of the word, which is in `current_out`.
+    fn expand_leading_tilde(me: &mut Expansion, shell: &ShellExecEnv) {
+        if !core::mem::take(&mut me.pending_tilde) {
+            return;
+        }
+        let home = shell.get_homedir();
+        let len_before = me.current_out.len();
+        match me.current_out.first() {
+            Some(&first) if bun_paths::is_sep(first) => {
+                me.current_out.splice(0..0, home.iter().copied());
+            }
+            Some(_) => me.current_out.insert(0, b'~'),
+            // `~""` expands to $HOME,
+            // but `~$unset` expands to nothing (word is dropped).
+            None if me.has_quoted_empty => {
+                me.current_out.extend_from_slice(home);
+            }
+            None => {}
+        }
+        // The first two arms prepend; shift the recorded brace
+        // metacharacter offsets so they keep pointing at the same
+        // bytes. The `extend_from_slice` arm only runs when
+        // `current_out` (and therefore `meta_offsets`) is
+        // empty, so the shift is a no-op there.
+        let prepended = (me.current_out.len() - len_before) as u32;
+        if prepended != 0 {
+            for off in &mut me.meta_offsets {
+                *off += prepended;
+            }
+        }
+    }
+
     /// Newlines→spaces, trim, then split on whitespace runs into separate
     /// argv words.
-    fn post_subshell_expansion(me: &mut Expansion, mut stdout: Vec<u8>) {
+    fn post_subshell_expansion(me: &mut Expansion, shell: &ShellExecEnv, mut stdout: Vec<u8>) {
         // Strip a single trailing newline, then convert remaining newlines
         // to spaces.
         if stdout.last() == Some(&b'\n') {
@@ -530,6 +540,7 @@ impl<'a> Expansion<'a> {
             if c == b' ' {
                 prev_ws = true;
                 me.current_out.extend_from_slice(&s[a..i]);
+                Self::expand_leading_tilde(me, shell);
                 Self::push_current_out(me);
             }
         }
@@ -572,7 +583,7 @@ impl<'a> Expansion<'a> {
         );
 
         {
-            let me = interp.as_expansion_mut(this);
+            let me = interp.nodes[this.idx()].as_expansion_mut();
             let quoted = matches!(me.state, ExpansionState::CmdSubst { quoted: true });
             if exit_code != 0 && sole_cmd_subst {
                 me.out_exit_code = exit_code;
@@ -588,7 +599,7 @@ impl<'a> Expansion<'a> {
                     me.has_quoted_empty = true;
                 }
             } else {
-                Self::post_subshell_expansion(me, stdout);
+                Self::post_subshell_expansion(me, &interp.envs[me.base.shell], stdout);
             }
             me.word_idx += 1;
             me.state = ExpansionState::Walking;

@@ -3,6 +3,8 @@
 mod destination;
 mod tar;
 
+#[cfg(unix)]
+pub use destination::replace_file_with_symlink;
 pub(crate) use destination::{
     DIRECTORY_LEN, DeferredSymlinks, Destination, Identity, MAX_DEPTH, identity, is_excluded,
     most_contents_of, path_for, selects, with_path,

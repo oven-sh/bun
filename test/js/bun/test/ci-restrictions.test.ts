@@ -1,5 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, tempDir, tempDirWithFiles } from "harness";
+
+const onlyDisabledInCI =
+  "error: .only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.";
+
+async function runInCI(source: string, cmd: string[] = ["test", "./only.test.js"]) {
+  using dir = tempDir("ci-only", { "only.test.js": source });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...cmd],
+    env: { ...bunEnv, CI: "true" },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return {
+    log: stdout.split("\n").filter(line => line && !line.startsWith("bun test ")),
+    errors: stderr.split("\n").filter(line => line.startsWith("error: ")),
+    exitCode,
+  };
+}
 
 describe.skipIf(Bun.semver.satisfies(Bun.version.split("-")[0], "< 1.3"))("CI restrictions", () => {
   describe("test.only restrictions", () => {
@@ -86,6 +106,83 @@ describe.only("CI test", () => {
       expect(stderr).toContain(
         "error: .only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.",
       );
+    });
+
+    // The guard rejects a call that registers a focused test or block. A read of the property registers nothing.
+    describe.concurrent("reading .only when CI=true", () => {
+      test.each([
+        ["bun:test", "xit.only"],
+        ["bun:test", "it.skip.only"],
+        ["bun:test", "it.concurrent.only"],
+        ["bun:test", "it.only.each"],
+        ["bun:test", "it.each([1]).only"],
+        ["bun:test", "it.if(true).only"],
+        ["bun:test", "(({ only }) => only)(it)"],
+        ["vitest", "it.skip.only"],
+        ["vitest", "it.each([1]).only"],
+      ])("from %j, %s does not throw", async (module, expression) => {
+        const result = await runInCI(`
+          import { it, test, describe, xit } from "${module}";
+          const only = ${expression};
+          it("ordinary", () => console.log("RAN ordinary", typeof only));
+        `);
+        expect(result).toEqual({ log: ["RAN ordinary function"], errors: [], exitCode: 0 });
+      });
+
+      test("outside of bun test", async () => {
+        const result = await runInCI("", ["-e", `console.log(typeof require("bun:test").it.only)`]);
+        expect(result).toEqual({ log: ["function"], errors: [], exitCode: 0 });
+      });
+
+      test("with no rows, .only.each registers nothing", async () => {
+        const result = await runInCI(`
+          import { test } from "bun:test";
+          test.only.each([])("never %s", () => console.log("RAN focused"));
+          test("ordinary", () => console.log("RAN ordinary"));
+        `);
+        expect(result).toEqual({ log: ["RAN ordinary"], errors: [], exitCode: 0 });
+      });
+    });
+
+    describe.concurrent("calling a saved .only when CI=true", () => {
+      test.each([
+        ["bun:test", "describe.only", `only("block", () => { console.log("RAN block"); });`],
+        ["bun:test", "test.each([1]).only", `only("focused %i", () => console.log("RAN focused"));`],
+        ["bun:test", "test.skip.only", `only("focused", () => console.log("RAN focused"));`],
+        ["vitest", "describe.only", `only("block", () => { console.log("RAN block"); });`],
+      ])("from %j, %s throws at the call", async (module, expression, call) => {
+        const result = await runInCI(`
+          import { test, describe } from "${module}";
+          const only = ${expression};
+          console.log("READ");
+          ${call}
+        `);
+        expect(result).toEqual({ log: ["READ"], errors: [onlyDisabledInCI], exitCode: 1 });
+      });
+
+      test("an error in the arguments comes first", async () => {
+        const result = await runInCI(`
+          import { test } from "bun:test";
+          test.only("no callback");
+        `);
+        expect(result).toEqual({
+          log: [],
+          errors: ["error: test.only expects a function as the second argument"],
+          exitCode: 1,
+        });
+      });
+
+      test("the error for a call inside a test comes first", async () => {
+        const result = await runInCI(`
+          import { test } from "bun:test";
+          test("outer", () => { test.only("inner", () => {}); });
+        `);
+        expect(result).toEqual({
+          log: [],
+          errors: ["error: Cannot call test.only() inside a test. Call it inside describe() instead."],
+          exitCode: 1,
+        });
+      });
     });
   });
 

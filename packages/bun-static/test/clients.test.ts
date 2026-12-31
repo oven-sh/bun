@@ -291,6 +291,30 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
     expect(await count({ BUN_FEATURE_FLAG_DISABLE_DNS_CACHE: "1" })).toBe(2);
     expect(await count({ BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS: "0" })).toBe(2);
   });
+
+  test("a write of HTTP/2 that waits for a full socket does not get another session's store", async () => {
+    const { createServer } = await import("node:http2");
+    await using server = createServer({ settings: { initialWindowSize: 2 ** 30 } });
+    server.on("session", session => session.setLocalWindowSize(2 ** 30));
+    server.on("stream", stream => stream.resume().on("end", () => stream.respond({}, { endStream: true })));
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    using program = await built(`import http2 from "node:http2"; import { once } from "node:events";
+      import { AsyncLocalStorage } from "node:async_hooks";
+      const storage = new AsyncLocalStorage();
+      const finish = request => once(request.end().resume(), "close");
+      const post = session => session.request({ ":method": "POST" });
+      const sessions = [0, 1].map(() => http2.connect("http://127.0.0.1:" + process.argv[2], { maxSessionMemory: 100 }));
+      for (const session of sessions) await finish(post(session));
+      await new Promise(done => setImmediate(done));
+      const [other, large, small] = [storage.run("first", post, sessions[0]), post(sessions[1]), post(sessions[1])];
+      large.write(Buffer.alloc(30_000_000));
+      small.write("x", () => console.log(storage.getStore() === "first"));
+      // The server makes room before the tick ends.
+      Bun.sleepSync(100);
+      await Promise.all([other, large, small].map(finish));
+      for (const session of sessions) session.close();`);
+    expect(await program.compare([`${(server.address() as { port: number }).port}`])).toBe("false\n");
+  });
 });
 
 describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code of both tiers", () => {

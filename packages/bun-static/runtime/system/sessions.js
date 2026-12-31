@@ -67,7 +67,7 @@ let sendsAtExit = false;
 class Stream {
   /** The stream of the module. Until there is one, its handlers get the id. */
   context;
-  /** The data that waits: frames of "parts", "size", "sent", "ends" and "callback". */
+  /** The data that waits: frames of "parts", "size", "sent", "ends", "callback" and its "asyncContext". */
   queue = undefined;
   /** A part that is a number stands for so many bytes of this. */
   backlog = undefined;
@@ -355,7 +355,10 @@ class H2FrameParser {
   }
   static #endPass() {
     pass++;
-    for (const parser of flushing.splice(0)) parser.#afterJobs();
+    // This job has the context of whoever wrote first.
+    $prelude.outsideContexts(() => {
+      for (const parser of flushing.splice(0)) parser.#afterJobs();
+    });
   }
   /** The process may exit before the jobs have run. This calls no code of the program. */
   static #sendAtExit() {
@@ -413,6 +416,16 @@ class H2FrameParser {
   #writeToStream(bytes) {
     return this.#withoutJobs(() => this.#tell(this.#handlers.write, bytes, this.#hasHandleClosed)) ?? EBADF;
   }
+  /** The stream hands the context of a write on to its callbacks and errors, which concern the whole session. */
+  #writeIndirectly(channel, bytes) {
+    const outer = $sys.context();
+    $sys.setContext(this.#context);
+    try {
+      return channel ? +channel.write(bytes) : this.#writeToStream(bytes);
+    } finally {
+      $sys.setContext(outer);
+    }
+  }
   #send() {
     if (this.#learns === AT_NEXT_FLUSH) this.#learns = AT_ONCE;
     const channel = this.#handle?.channel;
@@ -425,7 +438,7 @@ class H2FrameParser {
     if (channel?.wantsEnd) return;
     const bytes = parts.length > 1 ? Buffer.concat(parts) : parts[0];
     [this.#refused, this.#refusedSize, this.#isWriting] = [[], 0, bytes !== fresh];
-    const status = channel ? +channel.write(bytes) : this.#writeToStream(bytes);
+    const status = this.#isDirect ? +channel.write(bytes) : this.#writeIndirectly(channel, bytes);
     this.#isWriting = false;
     if (status >= 0 && this.#handle) this.#handle.bytesWritten += bytes.length;
     // A second session on a socket does not hear when that drains.
@@ -494,9 +507,19 @@ class H2FrameParser {
     if ((frame.sent += count) < frame.size) return (this.#wrote(), true);
     (queue.shift(), this.#queuedFrames--);
     if (!queue.length) this.#endQueue(stream);
-    (this.#wrote(), this.#confirm(frame.callback));
-    if (frame.ends && !stream.queue) this.#afterLastData(stream, false);
+    (this.#wrote(), this.#confirmQueued(frame.callback, frame.asyncContext, frame.ends && stream));
     return true;
+  }
+  /** A stream of the program may drain in any context, so a frame brings that of its own write. */
+  #confirmQueued(callback, context, streamToEnd) {
+    const [outer, enters] = [$sys.context(), !this.#isDirect];
+    if (enters) $sys.setContext(context);
+    try {
+      this.#confirm(callback);
+      if (streamToEnd && !streamToEnd.queue) this.#afterLastData(streamToEnd, false);
+    } finally {
+      if (enters) $sys.setContext(outer);
+    }
   }
   #enqueue(stream, bytes, from, callback, ends) {
     const queue = (stream.queue ??= (this.#queued.add(stream), []));
@@ -512,9 +535,10 @@ class H2FrameParser {
     let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from, most);
     for (const piece of pieces) {
       do {
-        if (!frame || (frame.size === MAX_DATA && at < piece.length))
-          (queue.push((frame = { parts: [], size: 0, sent: 0, ends: false, callback: undefined })),
-            this.#queuedFrames++);
+        if (!frame || (frame.size === MAX_DATA && at < piece.length)) {
+          frame = { parts: [], size: 0, sent: 0, ends: false, callback: undefined, asyncContext: undefined };
+          (queue.push(frame), this.#queuedFrames++);
+        }
         const count = Math.min(MAX_DATA - frame.size, piece.length - at);
         if (count)
           frame.parts.push(isOutside ? count : count === piece.length ? piece : piece.subarray(at, at + count));
@@ -522,16 +546,16 @@ class H2FrameParser {
       } while (at < piece.length);
       at = 0;
     }
-    const superseded = frame.callback;
-    [frame.ends, frame.callback] = [ends, callback];
-    this.#confirm(superseded);
+    const { callback: superseded, asyncContext } = frame;
+    [frame.ends, frame.callback, frame.asyncContext] = [ends, callback, $sys.context()];
+    this.#confirmQueued(superseded, asyncContext);
   }
   #dropQueue(stream) {
     const { queue } = stream;
     if (!queue) return;
     this.#endQueue(stream);
-    for (const { size, sent, callback } of queue)
-      ((this.#queuedSize -= size - sent), this.#queuedFrames--, this.#confirm(callback));
+    for (const { size, sent, callback, asyncContext } of queue)
+      ((this.#queuedSize -= size - sent), this.#queuedFrames--, this.#confirmQueued(callback, asyncContext));
   }
   #afterLastData(stream, isQuiet) {
     if (!stream.waitsForTrailers) return this.#afterEnd(stream, isQuiet);

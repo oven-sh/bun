@@ -1035,6 +1035,78 @@ it.concurrent("ptr() keeps its buffer alive until the function that called it re
   });
 });
 
+describe.concurrent("ptr() in several functions that one place calls", () => {
+  // Which of the buffers that `source` gets from make() outlive its call of Bun.gc().
+  async function expectKept(source, kept) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `import { ptr } from "bun:ffi";
+        const kept = new Set();
+        const registry = new FinalizationRegistry(id => kept.delete(id));
+        globalThis.registry = registry;
+        function make(id) {
+          const buffer = new Uint8Array(64);
+          registry.register(buffer, id);
+          kept.add(id);
+          return buffer;
+        }
+        ${source}
+        await new Promise(resolve => setImmediate(resolve));
+        console.log([...kept].join());`,
+      ],
+      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: kept + "\n", stderr: "", exitCode: 0 });
+  }
+
+  it.each([
+    ["functions", "function () {", "step()"],
+    ["functions with more parameters than arguments", "function (a, b, c, d) {", "step()"],
+    ["async functions", "async function () { await 0;", "await step()"],
+    ["generators", "function* () {", "step().next()"],
+  ])("lets go of the buffers of %s that have returned", (_, start, call) =>
+    // Each has its call of ptr() at another offset in its bytecode.
+    expectKept(
+      `const steps = [
+        ${start} ptr(make(1)); },
+        ${start} kept.has(0); ptr(make(2)); },
+        ${start} kept.has(0); kept.has(0); ptr(make(3)); },
+        ${start.replace("a, b, c, d", "")} kept.has(0); kept.has(0); kept.has(0); ptr(make(4)); Bun.gc(true); },
+      ];
+      for (const step of steps) ${call};`,
+      "4",
+    ),
+  );
+
+  it.each(["second(address)", "second(...[address])", "second.apply(null, Array.of(address))"])(
+    "keeps the buffer of one that ends with `return %s`",
+    call =>
+      expectKept(
+        `function first(address) { address = ptr(make(1)); return ${call}; }
+        function second(address) { kept.has(0); ptr(make(2)); Bun.gc(true); }
+        first(0);`,
+        "1,2",
+      ),
+  );
+
+  it("keeps the buffer of one that ends with a call and is inlined into Reflect.apply", () =>
+    expectKept(
+      `import { noInline, numberOfDFGCompiles } from "bun:jsc";
+      const other = new Uint8Array(1);
+      function get(isLast) { return isLast ? make(1) : other; }
+      function first(isLast) { return second(ptr(get(isLast)), isLast); }
+      function second(address, isLast) { if (isLast) Bun.gc(true); }
+      for (const fn of [get, second, Reflect.apply]) noInline(fn);
+      for (let i = 0; i <= 2000; i++) Reflect.apply(first, null, [i === 2000]);
+      if (!numberOfDFGCompiles(Reflect.apply)) throw new Error("Reflect.apply was not optimized");`,
+      "1",
+    ));
+});
+
 it("worker teardown drops queued threadsafe JSCallback invocations without crashing", async () => {
   using dir = tempDir("ffi-jscallback-terminate-queued", {
     "main.js": `

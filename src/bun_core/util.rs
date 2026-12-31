@@ -2358,19 +2358,21 @@ pub fn get_thread_count() -> u16 {
             }
             None
         };
-        let raw = from_env().unwrap_or_else(|| {
-            // `WTF::numberOfProcessorCores()`: on Linux Bun's fork takes the
-            // minimum of _SC_NPROCESSORS_ONLN, the sched_getaffinity mask and
-            // the cgroup cpu quota (uv_get_constrained_cpu), so this is the
-            // same number as navigator.hardwareConcurrency. `jsc` is above
-            // `bun_core` in the crate DAG; the symbol comes from wtf-bindings.cpp.
-            unsafe extern "C" {
-                safe fn WTF__numberOfProcessorCores() -> core::ffi::c_int;
-            }
-            WTF__numberOfProcessorCores().max(1) as u16
-        });
+        let raw = from_env().unwrap_or_else(get_core_count);
         raw.clamp(MIN, MAX)
     })
+}
+
+/// `WTF::numberOfProcessorCores()`: on Linux Bun's fork takes the
+/// minimum of _SC_NPROCESSORS_ONLN, the sched_getaffinity mask and
+/// the cgroup cpu quota (uv_get_constrained_cpu), so this is the
+/// same number as navigator.hardwareConcurrency.
+pub fn get_core_count() -> u16 {
+    // `jsc` is above `bun_core` in the crate DAG; the symbol comes from wtf-bindings.cpp.
+    unsafe extern "C" {
+        safe fn WTF__numberOfProcessorCores() -> core::ffi::c_int;
+    }
+    WTF__numberOfProcessorCores().max(1) as u16
 }
 
 pub fn append_in_parallel(mut to: crate::vec::BorrowedCursor<'_, u8>, from: &[u8]) {

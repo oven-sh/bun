@@ -3,8 +3,8 @@
   "version": "1.0.0",
   "gypfile": true,
   "scripts": {
-    "install": "bun --bun node-gyp rebuild --debug -j max",
-    "build": "bun --bun node-gyp rebuild --debug -j max",
+    "install": "BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP=1 bun --bun x node-gyp rebuild --debug -j max",
+    "build": "BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP=1 bun --bun x node-gyp rebuild --debug -j max",
     "clean": "node-gyp clean"
   },
   "devDependencies": {

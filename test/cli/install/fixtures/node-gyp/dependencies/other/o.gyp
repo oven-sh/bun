@@ -1,0 +1,2 @@
+{'targets': [{'target_name': 'o', 'type': 'static_library', 'sources': ['o.c']}, {'target_name': 'p', 'type': 'static_library', 'sources': ['p.c']},
+     {'target_name': 'q', 'type': 'static_library', 'suppress_wildcard': 1, 'sources': ['missing.c']}]}

@@ -114,6 +114,8 @@ impl Default for EntropyCache {
 impl EntropyCache {
     pub(crate) const BUFFERED_UUIDS_COUNT: usize = 16;
     pub(crate) const SIZE: usize = Self::BUFFERED_UUIDS_COUNT * 128;
+    /// The longest request that `RareData::fill_with_entropy` takes from the cache.
+    pub const MAX_REQUEST: usize = Self::SIZE / 8;
 
     pub(crate) fn fill(&mut self) {
         bun_boringssl::rand_bytes(&mut self.cache);
@@ -673,7 +675,7 @@ impl RareData {
     }
     /// Random bytes: up to an eighth of the cache comes from it, more from BoringSSL directly.
     pub fn fill_with_entropy(&self, out: &mut [u8]) {
-        if out.len() > EntropyCache::SIZE / 8 {
+        if out.len() > EntropyCache::MAX_REQUEST {
             return bun_boringssl::rand_bytes(out);
         }
         self.entropy_cache.with_mut(|cache| {

@@ -66,7 +66,7 @@ Still needed:   eslint (typescript-eslint needs it)
 - **Natively**: the rule is built into Bun. That covers ESLint's core rules, typescript-eslint, `react`, `react-hooks`, `import`, 15 rules of `n`, and `prettier/prettier`.
 - **In JavaScript**: Bun loads the plugin and runs it like ESLint does. It works, but it's slower. See [ESLint plugins](/lint/plugins).
 
-The last lines tell you which packages you still need. Bun runs your `eslint.config.js`, so everything that file imports has to stay. Here that's `typescript-eslint`, which needs `eslint`. Packages you no longer need are listed under `You can remove`.
+The last lines tell you which packages you still need. Bun runs your `eslint.config.js`, so everything that file imports has to stay. Here that's `typescript-eslint`, which needs `eslint`. Packages that linting no longer needs are listed under `You can remove`. Bun doesn't read the imports in your own code, so look there before you uninstall one.
 
 ---
 

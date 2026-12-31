@@ -21,7 +21,7 @@ Built-in plugins: @ianvs/prettier-plugin-sort-imports
 
 You can remove: @ianvs/prettier-plugin-sort-imports
 Still needed:   prettier (the "format" script runs it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 ```
 
 ---
@@ -70,7 +70,7 @@ Run `--doctor` again. No script runs Prettier anymore, so it can go too.
 
 ```txt
 You can remove: @ianvs/prettier-plugin-sort-imports, prettier
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 ```
 
 ```sh terminal icon="terminal"
@@ -79,7 +79,7 @@ bun remove prettier @ianvs/prettier-plugin-sort-imports
 
 Leave `.prettierrc` as it is, including `plugins`.
 
-Keep `prettier` if your editor's Prettier extension uses it.
+Keep `prettier` if your editor's Prettier extension uses it, or if your own code imports it.
 
 ---
 

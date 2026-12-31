@@ -1,6 +1,6 @@
 //! Works out which of the replaced tool's packages can be uninstalled. A package is only called removable if its name
 //! follows that tool's naming scheme and nothing we check uses it. We check the config, the `scripts` and `lint-staged`
-//! sections of `package.json`, and the packages that stay.
+//! sections of `package.json`, and the packages that stay. We don't read the imports in the project's own files.
 
 use super::{sorted, texts};
 use crate::configs::installed_package;
@@ -18,7 +18,12 @@ macro_rules! pretty {
 }
 
 /// Places that can use a package but aren't checked.
-const NOT_CHECKED: [&str; 3] = ["other tools' configs", "CI files", "Git hooks"];
+const NOT_CHECKED: [&str; 4] = [
+    "imports in your code",
+    "other tools' configs",
+    "CI files",
+    "Git hooks",
+];
 
 /// True if `name` is `family-..`, `@scope/family` or `@scope/family-..`.
 fn is_in_family(name: &[u8], family: &[u8]) -> bool {

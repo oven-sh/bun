@@ -156,7 +156,7 @@ impl UpgradeCommand {
     pub(crate) fn get_latest_version<const SILENT: bool>(
         env_loader: &mut DotEnv::Loader,
         refresher: &mut Progress::Progress,
-        use_profile: bool,
+        filename: &str,
     ) -> crate::Result<Option<Version>> {
         let mut headers_buf: Vec<u8> = Self::DEFAULT_GITHUB_HEADERS.to_vec();
 
@@ -366,11 +366,6 @@ impl UpgradeCommand {
                 if let Some(name_) = asset.as_property(b"name") {
                     if let Some(name) = name_.expr.as_utf8_string_literal() {
                         if bun_core::env::IS_DEBUG {
-                            let filename = if !use_profile {
-                                Version::ZIP_FILENAME
-                            } else {
-                                Version::PROFILE_ZIP_FILENAME
-                            };
                             bun_core::prettyln!(
                                 "Comparing {} vs {}",
                                 bstr::BStr::new(name),
@@ -379,10 +374,7 @@ impl UpgradeCommand {
                             Output::flush();
                         }
 
-                        if !use_profile && name != Version::ZIP_FILENAME.as_bytes() {
-                            continue;
-                        }
-                        if use_profile && name != Version::PROFILE_ZIP_FILENAME.as_bytes() {
+                        if name != filename.as_bytes() {
                             continue;
                         }
 
@@ -516,14 +508,18 @@ impl UpgradeCommand {
                 || default_use_canary;
         };
 
-        let use_profile = argv_contains(b"--profile");
+        let (filename, exe_subpath) = if argv_contains(b"--profile") {
+            (Version::PROFILE_ZIP_FILENAME, Self::PROFILE_EXE_SUBPATH)
+        } else {
+            (Version::ZIP_FILENAME, Self::EXE_SUBPATH)
+        };
 
         let mut version: Version = if !use_canary {
             let refresher = &mut Progress::Progress::default();
             refresher.start(b"Fetching version tags", 0);
 
             let Some(version) =
-                Self::get_latest_version::<false>(&mut env_loader, refresher, use_profile)?
+                Self::get_latest_version::<false>(&mut env_loader, refresher, filename)?
             else {
                 return Ok(0);
             };
@@ -560,11 +556,11 @@ impl UpgradeCommand {
         } else {
             Version {
                 tag: b"canary"[..].into(),
-                zip_url: const_format::concatcp!(
-                    "https://github.com/oven-sh/bun/releases/download/canary/",
-                    Version::ZIP_FILENAME
-                )
-                .as_bytes()
+                zip_url: [
+                    b"https://github.com/oven-sh/bun/releases/download/canary/".as_slice(),
+                    filename.as_bytes(),
+                ]
+                .concat()
                 .into(),
                 size: 0,
                 digest: Integrity::default(),
@@ -601,7 +597,7 @@ impl UpgradeCommand {
                     if use_canary {
                         bun_core::pretty_errorln!(
                             "<r><red>error:<r> Canary builds are not available for this platform yet\n\n   Release: <cyan>https://github.com/oven-sh/bun/releases/tag/canary<r>\n  Filename: <b>{}<r>\n",
-                            Version::ZIP_FILENAME
+                            filename
                         );
                         Global::exit(1);
                     }
@@ -691,12 +687,7 @@ impl UpgradeCommand {
             let tmpdir_z: &ZStr = &tmpdir_path;
             let _ = sys::chdir(tmpdir_z);
 
-            let exe: &[u8] = if use_profile {
-                Self::PROFILE_EXE_SUBPATH.as_bytes()
-            } else {
-                Self::EXE_SUBPATH.as_bytes()
-            };
-
+            let exe = exe_subpath.as_bytes();
             let zip = Input::Memory(Arc::new(core::mem::take(&mut zip_file_buffer.list)));
             // The executable has to run for all who share the installation.
             let umask = sys::umask(0o022);

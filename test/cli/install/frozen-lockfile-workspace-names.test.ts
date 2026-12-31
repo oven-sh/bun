@@ -388,6 +388,144 @@ describe.each(linkers)("%s linker", linker => {
       expect(await seenFrom(dir, "packages/no-deps", "what-bin")).toBe("1.0.0");
     });
 
+    // two-range-deps depends on no-deps@^1.0.0 and @types/is-number@>=1.0.0.
+    describe("a range, and a dependency of the workspace depends on it", () => {
+      const ofRoot = { "no-deps": "2.0.0", "two-range-deps": "npm:a-dep@1.0.3" };
+      const linkedBack = (dependencies: Record<string, string>, more: PackageJson = {}) => ({
+        name: "no-deps",
+        version: "1.5.0",
+        dependencies: { "two-range-deps": "1.0.0", ...dependencies },
+        ...more,
+      });
+
+      test.concurrent("and bun.lock has a dependency only next to the link", async () => {
+        const dir = await project(linker, {
+          "": root({ dependencies: ofRoot }),
+          "packages/no-deps": linkedBack({ "@types/is-number": `${registry.registryUrl()}a-dep/-/a-dep-1.0.2.tgz` }),
+        });
+        await ok(dir, "install", "--lockfile-only");
+        await write(join(dir, "bun.lock"), (await lockText(dir)).replace(/^ *"@types\/is-number": \[.*$/m, ""));
+
+        await ok(dir, "pm", "ls");
+      });
+
+      test.concurrent("and it has one name in two groups", async () => {
+        const dir = await project(linker, {
+          "": root({ dependencies: { ...ofRoot, "a-dep": "1.0.1" } }),
+          "packages/no-deps": linkedBack({ "a-dep": "1.0.2" }, { devDependencies: { "a-dep": "1.0.1" } }),
+          "packages/beta": { name: "beta", dependencies: { "no-deps": "workspace:*", "a-dep": "1.0.2" } },
+        });
+        await ok(dir, "install");
+        const first = await seenFrom(dir, "packages/no-deps", "a-dep");
+
+        await wipeNodeModules(dir);
+        await ok(dir, "ci");
+
+        expect(await seenFrom(dir, "packages/no-deps", "a-dep")).toBe(first);
+      });
+    });
+
+    // `parent` depends on version 1.0.0 of the other two.
+    describe("a range, and a dependency of the workspace has its own version of another one", () => {
+      const name = "test-postinstall-skip";
+      const [parent, native] = [`${name}-parent`, `${name}-native`];
+      const installed = async (ofMember: PackageJson, ofRoot: PackageJson = {}) => {
+        const dir = await project(linker, {
+          "": root({ dependencies: { [name]: "2.0.0", [parent]: "npm:a-dep@1.0.1", ...ofRoot } }),
+          "packages/member": { name, version: "1.0.0", ...ofMember },
+        });
+        await ok(dir, "install");
+        return dir;
+      };
+
+      test.concurrent("bun ci", async () => {
+        const dir = await installed({ dependencies: { [parent]: "2.0.0", [native]: "2.0.0" } });
+
+        expect((await resolved(dir)).packages).toMatchObject({
+          [native]: `${native}@2.0.0`,
+          [`./${name}/${parent}/${name}`]: `${name}@workspace:packages/member`,
+          [`./${name}/${parent}/${native}`]: `${native}@1.0.0`,
+        });
+        await expectRoundTrip(dir, async () => {
+          expect(await seenFrom(dir, "packages/member", native)).toBe("2.0.0");
+        });
+      });
+
+      test.concurrent.each([
+        { flags: [], version: "2.0.0" },
+        { flags: ["--production"], version: "1.0.0" },
+      ])("bun ci $flags, with that name in two groups", async ({ flags, version }) => {
+        const dir = await installed({
+          dependencies: { [parent]: "2.0.0", [native]: "1.0.0" },
+          devDependencies: { [native]: "2.0.0" },
+        });
+
+        await wipeNodeModules(dir);
+        await ok(dir, "ci", ...flags);
+
+        expect(await seenFrom(dir, "packages/member", native)).toBe(version);
+      });
+
+      test.concurrent.each(["dependencies", "optionalDependencies"])(
+        "bun ci, and a merge has left out one of the %s",
+        async group => {
+          const dir = await installed(
+            { devDependencies: { [parent]: "2.0.0" }, [group]: { [native]: "1.0.0" } },
+            { [native]: "2.0.0" },
+          );
+          const lock = await lockText(dir);
+          const merged = lock.replace(`"./${name}/${native}"`, `"./${name}/${parent}/${native}"`);
+          expect(merged).not.toBe(lock);
+          await write(join(dir, "bun.lock"), merged);
+
+          await wipeNodeModules(dir);
+          await ok(dir, "ci");
+
+          expect(await seenFrom(dir, "packages/member", native)).toBe("1.0.0");
+        },
+      );
+    });
+
+    // `parent` depends on version 1.0.0 of the other two, and `name` depends on version 1.0.0 of `native`.
+    test.concurrent("an alias, and a dependency of the workspace depends on the registry's package", async () => {
+      const name = "test-postinstall-skip";
+      const [parent, native] = [`${name}-parent`, `${name}-native`];
+      const dir = await project(linker, {
+        "": root({ dependencies: Object.fromEntries([name, parent, native].map(it => [it, "npm:a-dep@1.0.1"])) }),
+        "packages/member": { name, version: "9.0.0", dependencies: { [parent]: "2.0.0", [native]: "2.0.0" } },
+      });
+      await ok(dir, "install");
+
+      expect((await resolved(dir)).packages).toMatchObject({ [`./${name}/${parent}/${name}`]: `${name}@1.0.0` });
+      await expectRoundTrip(dir, async () => {
+        const seen = await lookUp(await lookUp(await lookUp(join(dir, "packages/member"), parent), name), native);
+        expect((await file(join(seen, "package.json")).json()).version).toBe("1.0.0");
+      });
+    });
+
+    test.concurrent.each(["beta", "no-deps-bins"])(
+      "a range, and bun.lock has a dependency of the workspace only below %s",
+      async name => {
+        const taken = { "no-deps-bins": "1.0.0", "alias": "npm:a-dep@1.0.3", "dep": "npm:a-dep@1.0.3" };
+        const dir = await project(linker, {
+          "": root({ dependencies: { "no-deps": "1.0.0", "a-dep": "1.0.2", ...taken } }),
+          "packages/no-deps": { ...member, dependencies: { "a-dep": "1.0.1", "dep": "npm:what-bin@1.0.0" } },
+          "packages/beta": {
+            name,
+            version: "9.0.0",
+            dependencies: { alias: "workspace:../no-deps", dep: "npm:what-bin@1.0.0" },
+          },
+        });
+        await ok(dir, "install");
+        await write(join(dir, "bun.lock"), (await lockText(dir)).replace(/^ *"\.\/no-deps\/dep": \[.*$/m, ""));
+
+        await wipeNodeModules(dir);
+        await ok(dir, "install");
+
+        expect(await seenFrom(dir, "packages/no-deps", "dep")).toBe("1.0.0");
+      },
+    );
+
     test.concurrent("a range, and the install fails if a dependency of the workspace can't be installed", async () => {
       const dir = await project(linker, {
         "": root({ dependencies: { "no-deps": "1.0.0" } }),

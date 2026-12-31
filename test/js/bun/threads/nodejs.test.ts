@@ -38,6 +38,18 @@ function repeatedHeaders(directory: string) {
     }`;
 }
 
+async function expectAllOfFullStdout(cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe", lazy: true });
+  const stderr = proc.stderr.getReader();
+  expect(Buffer.from((await stderr.read()).value!).toString()).toBe("queued");
+  const [stdout, rest, exitCode] = await Promise.all([proc.stdout.bytes(), stderr.read(), proc.exited]);
+  expect({ length: stdout.length, stderr: Buffer.from(rest.value ?? []).toString(), exitCode }).toEqual({
+    length: 8_000_000,
+    stderr: "",
+    exitCode: 0,
+  });
+}
+
 function testCases(command: () => string[]) {
   test.concurrent.each(cases.filter(name => !/stdout|stderr|^open stdin/.test(name)))("%s", async name => {
     expect(await run([...command(), name])).toEqual(silent);
@@ -102,25 +114,30 @@ function testCases(command: () => string[]) {
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent.skipIf(isWindows).each(["pipe", "generator", "legacy", "duplex"])(
+  test.concurrent.skipIf(isWindows).each(["pipe", "generator", "legacy", "duplex", "listener"])(
     "what waits for stdout to drain goes on in its own thread: %s",
-    async kind => {
-      await using proc = Bun.spawn({
-        cmd: [...command(), "pipes into a full stdout", kind],
-        env: bunEnv,
-        stderr: "pipe",
-        lazy: true,
-      });
-      const stderr = proc.stderr.getReader();
-      expect(Buffer.from((await stderr.read()).value!).toString()).toBe("queued");
-      const [stdout, rest, exitCode] = await Promise.all([proc.stdout.bytes(), stderr.read(), proc.exited]);
-      expect({ length: stdout.length, stderr: Buffer.from(rest.value ?? []).toString(), exitCode }).toEqual({
-        length: 8_000_000,
-        stderr: "",
-        exitCode: 0,
-      });
-    },
+    kind => expectAllOfFullStdout([...command(), "pipes into a full stdout", kind]),
   );
+
+  test.concurrent.skipIf(isWindows)("no writer waits for a blocked main thread to hear 'drain'", () =>
+    expectAllOfFullStdout([...command(), "writes to a full stdout while the main thread is blocked", "once"]),
+  );
+
+  // It needs a shell for a pipe whose reader has gone.
+  test.concurrent
+    .skipIf(isWindows)
+    .each([
+      "exits from a blocked main thread's listener",
+      "reaches the listener of a waiting Thread",
+      "reaches the adapter of an ended Thread",
+      "reaches finished() of the main thread before the process ends",
+    ])("EPIPE %s", async kind => {
+    const script = '{ "$@"; echo " $?" >&2; } | true';
+    expect(await run(["sh", "-c", script, "sh", ...command(), "writes to a stdout that is closed", kind])).toEqual({
+      ...silent,
+      stderr: "EPIPE 0\n",
+    });
+  });
 
   test.concurrent.each(["stdout", "stderr"] as const)("no write to %s is lost or torn", async name => {
     const result = await run([...command(), `writes to ${name}`]);
@@ -162,6 +179,27 @@ describe("bun --useJSThreads", () => {
       ...silent,
       stdout: "true 0\nbefore\njoined\nbytes\ncallback\nafter\nnot joined\n",
     });
+  });
+
+  test.concurrent.skipIf(isWindows)("each thread has its own Writer for stdout", () => {
+    const flags = ["--useJSThreads", "--experimental-stream-iter", "--no-warnings"];
+    const name = "writes to a full stdout while the main thread is blocked";
+    return expectAllOfFullStdout([bunExe(), ...flags, fixture, name, "fromWritable"]);
+  });
+
+  test.concurrent("a thread hears 'drain' of its Worker's stdout itself", async () => {
+    const files = {
+      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
+      "worker.js": `
+        const { stdout } = process;
+        const added = Promise.withResolvers();
+        new Thread(async () => {
+          const heardOn = new Promise(resolve => added.resolve(stdout.once("drain", () => resolve(Thread.current))));
+          console.log((await heardOn) === Thread.current);
+        }).asyncJoin();
+        added.promise.then(() => stdout.emit("drain"));`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({ ...silent, stdout: "true\n" });
   });
 
   test.concurrent("a thread can pipe to the stdout of its Worker", async () => {

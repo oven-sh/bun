@@ -391,6 +391,8 @@ function toReadableSync(source: Iterable<Uint8Array[]>, options = kNullPrototype
 
 // Cache: one Writer adapter per Writable instance.
 const fromWritableCache = new WeakMap<object, Map<string, object>>();
+// Every thread can write to process.stdout, but not with the same Writer.
+const newFromWritableCache = USES_THREADS ? (): typeof fromWritableCache => new WeakMap() : (undefined as never);
 
 /**
  * Create a stream/iter Writer adapter from a classic Writable (or duck-type).
@@ -445,13 +447,14 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
 
   // Return cached adapter if available. Backpressure policy changes writer
   // behavior, so cache one adapter per policy.
-  let cachedByBackpressure = fromWritableCache.get(writable);
+  const cache = USES_THREADS ? require("internal/threads").ofThread(newFromWritableCache) : fromWritableCache;
+  let cachedByBackpressure = cache.get(writable);
   if (cachedByBackpressure !== undefined) {
     const cached = cachedByBackpressure.get(backpressure);
     if (cached !== undefined) return cached;
   } else {
     cachedByBackpressure = new Map();
-    fromWritableCache.set(writable, cachedByBackpressure);
+    cache.set(writable, cachedByBackpressure);
   }
 
   // Fall back to sensible defaults for duck-typed streams that may not
@@ -486,6 +489,7 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
         pending[i].reject(err);
       }
     };
+    if (USES_THREADS) require("internal/threads").keepToThisThread(onError);
     writable.on("drain", onDrain);
     writable.on("error", onError);
   }

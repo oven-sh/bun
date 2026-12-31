@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 aa6b70a05f0c575bf70fef5a32c152928860ed938384484f2743a6d8df611d88.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -424,6 +424,7 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
   stream.on("end", onend);
   stream.on("finish", onfinish);
   if ((IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS && options === sideOfHeir) || options.error !== false) {
+    if (USES_THREADS && stream._isStdio) require("internal/threads").keepToThisThread(onerror);
     stream.on("error", onerror);
   }
   stream.on("close", onclose);

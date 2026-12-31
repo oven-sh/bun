@@ -414,6 +414,10 @@ const cases = {
       generator: () => promises.pipeline(source, copy, process.stdout, { end: false }),
       legacy: () => Stream.prototype.pipe.call(source, process.stdout, { end: false }),
       duplex: () => source.pipe(Duplex.from({ writable: process.stdout }), { end: false }),
+      listener() {
+        source.on("data", chunk => process.stdout.write(chunk) || source.pause());
+        process.stdout.on("drain", () => source.resume());
+      },
     })[process.argv[3]]();
     // The first chunk has been written by then, and nobody reads yet.
     await new Promise(setImmediate);
@@ -424,6 +428,118 @@ const cases = {
       await first;
       for (let i = 1; i < 8; i++) await write();
     }).asyncJoin();
+  },
+
+  async "writes to a full stdout while the main thread is blocked"() {
+    const { Readable, Writable, promises } = require("node:stream");
+    const chunks = Array(8).fill(Buffer.alloc(250_000, "a"));
+    const heardOn = [];
+    process.stdout.setMaxListeners(0).on("drain", () => heardOn.push(Thread.current.id));
+    const write = (chunk, _, done) => (process.stdout.write(chunk) ? done() : process.stdout.once("drain", done));
+    const writers = new Set();
+    const copy = {
+      once: () => promises.pipeline(Readable.from(chunks), new Writable({ write })),
+      async fromWritable() {
+        const { fromWritable } = process.getBuiltinModule("node:stream/iter");
+        const writer = fromWritable(process.stdout, { backpressure: "block" });
+        assert(!writers.has(writer));
+        writers.add(writer);
+        for (const chunk of chunks) await writer.write(chunk);
+      },
+    }[process.argv[3]];
+    const started = { count: 0 };
+    async function start() {
+      const copied = copy();
+      await new Promise(setImmediate);
+      if (Atomics.add(started, "count", 1) === 3) require("node:fs").writeSync(2, "queued");
+      await copied;
+    }
+    await Promise.all([1, 2, 3, 4].map(() => new Thread(start)).map(thread => thread.join()));
+    await pollUntil(() => heardOn.length > 0);
+    assert.deepStrictEqual([...new Set(heardOn)], [0]);
+  },
+
+  async "writes to a stdout that is closed"() {
+    const { Writable, finished, PassThrough } = require("node:stream");
+    const report = text => require("node:fs").writeSync(2, text);
+    const write = () => new Promise(resolve => process.stdout.write("a", resolve));
+    async function writeUntilError() {
+      while (!(await write())) await Bun.sleep(1);
+    }
+    await {
+      "exits from a blocked main thread's listener"() {
+        process.stdout.on("error", ({ code }) => (report(code), process.exit(0)));
+        new Thread(() => void setInterval(write, 1)).join();
+      },
+      async "reaches the listener of a waiting Thread"() {
+        await new Thread(async () => {
+          const own = new PassThrough();
+          process.stdout.on("error", error => own.destroy(error));
+          new Thread(writeUntilError);
+          report((await require("node:events").once(own, "error"))[0].code);
+        }).asyncJoin();
+      },
+      async "reaches the adapter of an ended Thread"() {
+        const [closed] = new Thread(() => [Writable.toWeb(process.stdout).getWriter().closed]).join();
+        await Promise.all([closed.catch(({ code }) => report(code)), writeUntilError()]);
+      },
+      "reaches finished() of the main thread before the process ends"() {
+        finished(process.stdout, ({ code }) => report(Thread.current.id === 0 ? code : "on a Thread"));
+        new Thread(writeUntilError).join();
+      },
+    }[process.argv[3]]();
+  },
+
+  async "a listener of the standard output runs on the thread that added it"() {
+    const streams = [process.stdout, process.stderr, new (require("node:tty").WriteStream)(1)];
+    for (const stream of streams) {
+      for (const type of ["drain", "finish", "close", "resize"]) {
+        for (const add of ["on", "addListener", "prependListener", "once", "prependOnceListener"]) {
+          const calls = [];
+          function listener(...args) {
+            calls.push([Thread.current.id, this === stream, ...args]);
+          }
+          stream[add](type, assert.fail)[add](type, listener);
+          assert(stream.listeners(type).includes(listener));
+          new Thread(() => {
+            for (let i = 0; i < 100; i++) stream.emit(type, i);
+          }).join();
+          stream.off(type, assert.fail);
+          await pollUntil(() => calls.length > 0);
+          assert.deepStrictEqual(calls, [[0, true, 0]]);
+          assert.strictEqual(stream.listenerCount(type), /once/i.test(add) ? 0 : 1);
+          assert.strictEqual(stream.removeListener(type, listener).listenerCount(type), 0);
+        }
+      }
+    }
+  },
+
+  async "a listener of the standard output outlives its thread, and off() takes the caller's own"() {
+    const heardOn = [];
+    const listener = () => heardOn.push(Thread.current.id);
+    process.stdout.on("drain", listener);
+    const own = new Thread(() => {
+      const own = new (require("node:stream").PassThrough)();
+      process.stdout.on("drain", listener).once("drain", () => own.end());
+      return own;
+    }).join();
+    process.stdout.off("drain", listener).emit("drain");
+    await pollUntil(() => own.writableFinished);
+    assert(heardOn.length === 1 && heardOn[0] !== 0);
+    assert.strictEqual(process.stdout.off("drain", listener).listenerCount("drain"), 0);
+  },
+
+  async "what a listener of the standard output throws for another thread's event is uncaught on its own"() {
+    process.stdout.once("drain", () => assert.fail("thrown"));
+    const uncaught = require("node:events").once(process, "uncaughtException");
+    new Thread(() => process.stdout.emit("drain")).join();
+    const [{ message }, origin] = await uncaught;
+    assert.deepStrictEqual([message, origin], ["thrown", "uncaughtException"]);
+  },
+
+  async "process.exit() does not wait for a blocked thread's listener of the standard output"() {
+    process.stdout.on("drain", assert.fail);
+    new Thread(() => (process.stdout.emit("drain"), process.exit(0))).join();
   },
 
   async "stdout outlives the thread that made it"() {

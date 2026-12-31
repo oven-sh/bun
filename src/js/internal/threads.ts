@@ -215,7 +215,7 @@ function leavesCallToHeir(marked: object, method: () => void, receiver: object):
   return true;
 }
 
-/** For `checkOwnerOrCancel`. */
+/** For `checkOwnerOrCancel`, and for an 'error' listener of process.stdout that must run on this thread even if that is the main one. */
 function keepToThisThread(object: any): void {
   markAsOfThisThread(object);
   object.$owningThread = becomeOwner();

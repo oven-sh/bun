@@ -4,6 +4,64 @@ type Write = (data: unknown) => number | Promise<number>;
 const writeOutput: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink", 1);
 const writeError: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink", 1);
 
+const kAdded = Symbol("kAdded");
+
+/** What to add in place of `listener`, so that it runs on this thread whichever one has written. */
+function keptListener(stream: any, type: unknown, listener: any) {
+  if (typeof listener !== "function") return listener;
+  const threads = require("internal/threads");
+  if (type === "error") {
+    // The main thread's listener often exits for EPIPE, while that thread is in join() of the writer.
+    if (!threads.onSpawnedThread() && listener.$owningThread === undefined) return listener;
+  } else if (type !== "drain" && type !== "finish" && type !== "close" && type !== "resize") {
+    return listener;
+  }
+
+  let isQueued = false;
+  function deliver(args: unknown[]) {
+    isQueued = false;
+    if (stream.listenerCount(type, kept) !== 0) listener.$apply(stream, args);
+  }
+  function kept(...args: unknown[]) {
+    if (!threads.isOfAnotherThread(kept)) return listener.$apply(stream, args);
+    // A blocked thread would collect a task for each write.
+    if (isQueued) return;
+    isQueued = true;
+    threads.callOnThreadOf(kept, () => process.nextTick(deliver, args));
+  }
+  kept.listener = listener.listener ?? listener;
+  kept[kAdded] = listener;
+  threads.markAsOfThisThread(kept);
+  return kept;
+}
+
+function keepListenersOnTheirThreads(stream: object): void {
+  const prototype = Object.getPrototypeOf(stream);
+  function addListener(this: unknown, type: unknown, listener: unknown) {
+    return prototype.on.$call(this, type, keptListener(this, type, listener));
+  }
+  function prependListener(this: unknown, type: unknown, listener: unknown) {
+    return prototype.prependListener.$call(this, type, keptListener(this, type, listener));
+  }
+  function removeListener(this: unknown, type: any, listener: any) {
+    const all: any[] = prototype.rawListeners.$call(this, type);
+    // Other threads can have added the same function.
+    for (let i = all.length - 1; i >= 0; i--) {
+      const kept = all[i];
+      const added = kept[kAdded];
+      if (added === undefined || (added !== listener && kept.listener !== listener)) continue;
+      if (!require("internal/threads").isOfAnotherThread(kept)) return prototype.removeListener.$call(this, type, kept);
+    }
+    return prototype.removeListener.$call(this, type, listener);
+  }
+  const method = (value: Function) => ({ __proto__: null, value, writable: true, configurable: true });
+  Object.$defineProperty(stream, "on", method(addListener));
+  Object.$defineProperty(stream, "addListener", method(addListener));
+  Object.$defineProperty(stream, "prependListener", method(prependListener));
+  Object.$defineProperty(stream, "off", method(removeListener));
+  Object.$defineProperty(stream, "removeListener", method(removeListener));
+}
+
 /** What internal/fs/streams asks of a FileSink. No other write lands inside one. */
 function createSink(fd: number): any {
   const write = (data: unknown) => (fd === 1 ? writeOutput(data) : writeError(data));
@@ -173,6 +231,7 @@ function createStreamOfWorker(
     removeEventListener: () => port.removeEventListener("message", onAck),
   });
   takeOwnership(stream);
+  keepListenersOnTheirThreads(stream);
   const prototype = Object.getPrototypeOf(stream);
   const { write, _write, _writev, _writableState: state, [kFlushSync]: completeWrite } = stream as any;
 
@@ -246,6 +305,7 @@ function createStreamOfWorker(
 
 export default {
   writeForConsole,
+  keepListenersOnTheirThreads,
   createSink,
   createSinkOfConsole,
   warnOnce,

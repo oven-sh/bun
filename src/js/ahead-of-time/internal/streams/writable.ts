@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c76eb38324990ea128ac5082ba3e653a13e630a7a445b79115e1396483d841c1.
+// Written against that file with the SHA-256 8c2a32c8dd9b4adb5802c0bb1af2ea3fdac7bbf01a11a6e2c381a7c45ba68a41.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -30,6 +30,12 @@ type AfterWriteTickInfo = import("internal/streams/state").AfterWriteTickInfo;
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkOwnerUnlessDestroyed = USES_THREADS
+  ? require("internal/threads").checkOwnerUnlessDestroyed
+  : (undefined as never);
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
 const ObjectDefineProperties = Object.defineProperties;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const ObjectDefineProperty = Object.defineProperty;
@@ -429,7 +435,7 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
 }
 
 function onwrite(stream: $Node.Writable, er): void {
-  if (USES_THREADS) checkOwner(stream, "A stream");
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, onwrite, stream, er)) return;
   const state = stream._writableState;
 
   if ((state[kState] & Flag.ExpectWriteCb) === 0) {
@@ -722,7 +728,7 @@ function needFinish(state: WritableState): boolean {
 }
 
 function onFinish(stream: $Node.Writable, state: WritableState, err): void {
-  if (USES_THREADS) checkOwner(stream, "A stream");
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, onFinish, stream, state, err)) return;
   if ((state[kState] & Flag.Prefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;
@@ -970,7 +976,10 @@ internals.writableAccessors = accessors;
 
 const destroy = destroyImpl.destroy;
 Writable.prototype.destroy = function (this: $Node.Writable, err?: Error | null, cb?: WriteCallback) {
-  if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS && checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
   const state: WritableState = this._writableState;
 
   // Invoke pending callbacks.

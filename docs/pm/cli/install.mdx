@@ -73,10 +73,23 @@ Lifecycle scripts run in parallel during installation. To adjust the maximum num
 bun install --concurrent-scripts 5
 ```
 
-Bun automatically optimizes postinstall scripts for popular packages (like `esbuild` and `sharp`) by determining which scripts need to run. To disable these optimizations:
+Some packages, like `esbuild` and `sharp`, ship their prebuilt binaries in per-platform `optionalDependencies`. Bun skips the `postinstall` script of the versions of these two packages that work this way. For `esbuild`, it also links the command in `node_modules/.bin` to the executable in the platform package. To choose the packages yourself, set [`nativeDependencies`](/pm/lifecycle#nativedependencies) and [`ignoreScripts`](/pm/lifecycle#ignorescripts-in-package-json) in your `package.json`:
+
+```json package.json icon="file-json"
+{
+  "name": "my-app",
+  "version": "1.0.0",
+  "nativeDependencies": ["esbuild", "my-native-tool"], // [!code ++]
+  "ignoreScripts": ["sharp", "another-package"] // [!code ++]
+}
+```
+
+Each list replaces the built-in one. To disable these optimizations for one command:
 
 ```bash terminal icon="terminal"
+# Link the bin of each package itself, not the one in its platform package
 BUN_FEATURE_FLAG_DISABLE_NATIVE_DEPENDENCY_LINKER=1 bun install
+# Do not skip the lifecycle scripts of the packages on these lists
 BUN_FEATURE_FLAG_DISABLE_IGNORE_SCRIPTS=1 bun install
 ```
 

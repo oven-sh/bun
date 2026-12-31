@@ -69,6 +69,72 @@ The lockfile records the list, even if it's empty. In a checkout without the wor
 
 ---
 
+## `nativeDependencies`
+
+Some packages publish a native executable as one package per platform. The package you install has a `bin` field and lists the platform packages in `optionalDependencies`. Each platform package sets `os` and `cpu`, so only the one for your machine is installed. `esbuild` works this way: it depends on `@esbuild/linux-x64`, `@esbuild/darwin-arm64`, and so on. The `bin` of such a package is usually a JavaScript wrapper, and a `postinstall` script replaces it with the native executable.
+
+For a package in `nativeDependencies`, Bun links the command in `node_modules/.bin` to the executable inside the platform package. The command then works without a `postinstall` script, so it also works with `--ignore-scripts` and for a package that is not in `trustedDependencies`.
+
+To use it, add the name of the package that has the `bin` field to the `nativeDependencies` array in your root `package.json`. Do not list the platform packages.
+
+```json package.json icon="file-json"
+{
+  "name": "my-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "my-native-tool": "^1.0.0"
+  },
+  "nativeDependencies": ["my-native-tool"] // [!code ++]
+}
+```
+
+Then run `bun install`. Bun reads the field on every install and does not record it in the lockfile. It reads it only from the root `package.json`, not from the `package.json` of a workspace. For a dependency installed under another name (`"alias": "npm:my-native-tool@^1.0.0"`), list the name of the package, not the alias.
+
+`esbuild` is a native dependency by default, so you can see the result in any project that installs it. For example, on Linux x64 with the hoisted linker:
+
+```bash terminal icon="terminal"
+readlink node_modules/.bin/esbuild
+```
+
+```txt
+../@esbuild/linux-x64/bin/esbuild
+```
+
+### How Bun finds the executable
+
+Bun does the following for every installed copy of a listed package, with both the hoisted and the isolated linker.
+
+First, it picks the platform package. It goes through the dependencies of the listed package and takes the first one that sets both `os` and `cpu` and matches the install target. If that dependency sets `libc`, it must match too. The install target is your machine, unless you pass [`--os`, `--cpu` or `--libc`](/pm/cli/install#cpu-os-and-libc-flags).
+
+Then, for each command in the `bin` field of the listed package, it looks for a file in the platform package. It tries these paths in order and links the first one that exists:
+
+| Path in the platform package        | For `"bin": { "tool": "bin/tool.js" }` |
+| ----------------------------------- | -------------------------------------- |
+| The path from the `bin` field       | `bin/tool.js`                          |
+| The name of the command             | `tool`                                 |
+| The file name of the `bin` path     | `tool.js`                              |
+| The name of the command with `.exe` | `tool.exe`                             |
+
+If none of these files exists, Bun links the `bin` of the listed package itself, as it does for any other package.
+
+### Lifecycle scripts of a native dependency
+
+Bun does not run the lifecycle scripts of a listed package when one of its dependencies matches the install target, even if the package is in `trustedDependencies`. A version with no matching platform package is treated like any other package: Bun links its own `bin`, and runs its scripts if it is trusted.
+
+### Behavior of the `nativeDependencies` field
+
+Bun has a [built-in list](https://github.com/oven-sh/bun/blob/main/src/install/postinstall_optimizer.rs) of native dependencies: `esbuild` and `@anthropic-ai/claude-code`. Like `trustedDependencies`, defining `nativeDependencies` in `package.json` **replaces** the built-in list rather than extending it.
+
+| `package.json`                       | Packages linked to their platform executable                |
+| ------------------------------------ | ----------------------------------------------------------- |
+| `nativeDependencies` omitted         | The packages in Bun's built-in list.                        |
+| `nativeDependencies: ["pkg-a", ...]` | **Only** the listed packages. The built-in list is ignored. |
+| `nativeDependencies: []`             | **No** packages, including none from the built-in list.     |
+
+If you define `nativeDependencies` with an explicit list, include `esbuild` if you still want Bun to link it this way. Set `nativeDependencies: []` to turn the feature off for a project. After you change the field, run `bun install` to link the commands again.
+
+---
+
 ## `--ignore-scripts`
 
 To disable lifecycle scripts for all packages, use the `--ignore-scripts` flag.
@@ -97,6 +163,21 @@ NPM_CONFIG_IGNORE_SCRIPTS=true bun install
 ```
 
 Bun reads the value like `ignore-scripts=<value>` in `.npmrc`, and ignores an empty one. The variable only turns scripts off: `false` and `0` do not undo a config file. Bun does not read it from `.env` files.
+
+### `ignoreScripts` in `package.json`
+
+To skip the lifecycle scripts of specific packages, list their names in the `ignoreScripts` array in your root `package.json`. A package in this list does not run its scripts even if it is also in `trustedDependencies`.
+
+```json package.json icon="file-json"
+{
+  "name": "my-app",
+  "version": "1.0.0",
+  "trustedDependencies": ["pkg-a", "pkg-b"],
+  "ignoreScripts": ["pkg-b"] // [!code ++]
+}
+```
+
+By default, Bun skips the scripts of `sharp` 0.33.0 and later when it comes from the npm registry. Those versions get their prebuilt binaries from `optionalDependencies`. Defining `ignoreScripts` **replaces** this built-in list, also when the array is empty, so include `sharp` if you still want Bun to skip its scripts.
 
 ---
 

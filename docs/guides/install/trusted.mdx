@@ -50,4 +50,8 @@ bun install
 
 ---
 
+Some packages ship their executable in per-platform `optionalDependencies` and use `postinstall` only to put it in place. For these, you can add the package to [`nativeDependencies`](/pm/lifecycle#nativedependencies) instead. Bun then links the executable of the platform package and runs no script for that package.
+
+---
+
 See [trusted dependencies](/pm/lifecycle).

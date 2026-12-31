@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
@@ -72,6 +72,42 @@ describe.concurrent("a for-await loop goes on with the AsyncLocalStorage store t
     expect(build).toMatchObject({ exitCode: 0 });
     expect(await spawn(executable)).toEqual(asInNode);
   }, 120_000);
+});
+
+describe("a promise that another thread has settled, while other results wait", () => {
+  const fixture = join(import.meta.dir, "promises-settled-fixture.js");
+  const cases = Object.entries({
+    "a loop that races its work with a stop": "stopped",
+    "a rejection is handled after threads were joined": "it has a handler",
+    "a joined thread awaits what follows from a settled promise": 42,
+    "a handler of HTMLRewriter awaits a settled promise": "<a>settled</a>",
+    "a node:vm context runs all reactions when it has evaluated": ["early", "late"],
+    "the event loop turns while answers and newer promises arrive": "turned",
+    "a rejection is handled while its sender still runs": "it has a handler",
+  });
+  const asExpected = (result: unknown) => ({ stdout: JSON.stringify(result) + "\n", stderr: "", exitCode: 0 });
+
+  test.concurrent.each(cases)("%s", async (name, result) => {
+    expect(await spawn(bunExe(), "--useJSThreads", fixture, name)).toEqual(asExpected(result));
+  });
+
+  describe("compiled", () => {
+    let dir: ReturnType<typeof tempDir>;
+    let executable: string;
+
+    beforeAll(async () => {
+      dir = tempDir("threads-settled", {});
+      executable = join(String(dir), isWindows ? "program.exe" : "program");
+      const build = await spawn(bunExe(), "compile", fixture, "--outfile", executable);
+      expect(build).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+
+    afterAll(() => dir[Symbol.dispose]());
+
+    test.concurrent.each(cases)("%s", async (name, result) => {
+      expect(await spawn(executable, name)).toEqual(asExpected(result));
+    });
+  });
 });
 
 describe.concurrent("shared promises", () => {

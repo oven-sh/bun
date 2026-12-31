@@ -1,5 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
+import { renameSync, symlinkSync } from "node:fs";
 import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -1390,6 +1391,47 @@ devTest("file that an onResolve plugin resolves to is not re-sent when one of tw
     await expectOnlyFooInHotUpdate(dev, "bar.ts");
   },
 });
+
+// https://github.com/oven-sh/bun/issues/51906
+for (const filter of [/^alias$/, /.*/]) {
+  devTest(`rebuild through a symlink returned by onResolve with filter ${filter}`, {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        import { join } from "node:path";
+        export default {
+          name: "alias",
+          setup(build) {
+            build.onResolve({ filter: ${filter} }, ({ path }) => {
+              if (path === "alias") return { path: join(import.meta.dir, "src", "link", "value.js") };
+            });
+          },
+        };
+      `,
+      "index.html": emptyHtmlFile({ scripts: ["entry.js"] }),
+      "entry.js": `import "alias";`,
+      "src/real/value.js": `console.log("OLD_VALUE");`,
+      "next.js": `console.log("NEW_VALUE");`,
+    },
+    async test(dev) {
+      // The server has already read the root directory. It first reads src after the link exists.
+      symlinkSync(dev.join("src/real"), dev.join("src/link"), "junction");
+      async function servedValues() {
+        const script = /src="([^"]+\.js)"/.exec(await dev.fetch("/").text())![1];
+        return (await dev.fetch(script).text()).match(/(OLD|NEW)_VALUE/g);
+      }
+      expect(await servedValues()).toEqual(["OLD_VALUE"]);
+      {
+        await using batch = await dev.batchChanges();
+        renameSync(dev.join("next.js"), dev.join("src/real/value.js"));
+      }
+      expect(await servedValues()).toEqual(["NEW_VALUE"]);
+    },
+  });
+}
 
 // The output of a module must not depend on the other modules of the bundle,
 // or the comparison never matches. This module has imports of every kind,

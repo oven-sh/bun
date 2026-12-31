@@ -465,7 +465,7 @@ class Session extends EventEmitter {
   }
 
   connect() {
-    if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
+    if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector", "Connect the session there");
     if (this.#connected) {
       throw $ERR_INSPECTOR_ALREADY_CONNECTED();
     }

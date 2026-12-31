@@ -179,15 +179,6 @@ interface TransactionController {
 let controllers: WeakMap<Database, TransactionController> | undefined;
 if (USES_THREADS) controllers = new WeakMap();
 
-const keepRows = USES_THREADS
-  ? <T extends Generator>(rows: T) =>
-      require("internal/threads").keepGenerator(
-        rows,
-        "The iterator of a statement",
-        "Call iterate() on the thread that reads the rows, or share the result of all()",
-      )
-  : (undefined as never);
-
 class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = any[]> {
   constructor(raw: CppSQLStatement<ReturnType>) {
     this.#raw = raw;
@@ -205,11 +196,7 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
       default: {
         this.get = this.#get;
         this.all = this.#all;
-        this.iterate = USES_THREADS
-          ? function iterate(this: Statement<ReturnType, ParamsType>, ...args) {
-              return keepRows(this.#iterate.$apply(this, args));
-            }
-          : this.#iterate;
+        this.iterate = this.#iterate;
         this.values = this.#values;
         this.raw = this.#rawValues;
         this.run = this.#run;
@@ -260,7 +247,7 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   }
 
   #iterateNoArgs() {
-    return USES_THREADS ? keepRows(this.#iterate()) : this.#iterate();
+    return this.#iterate();
   }
 
   #valuesNoArgs() {
@@ -388,7 +375,7 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   }
 
   [Symbol.iterator]() {
-    return USES_THREADS ? keepRows(this.#iterate()) : this.#iterate();
+    return this.#iterate();
   }
 
   [Symbol.dispose]() {

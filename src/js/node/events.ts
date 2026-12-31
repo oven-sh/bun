@@ -732,9 +732,7 @@ function on(emitter, event, options = kEmptyObject) {
   let error = null;
   let finished = false;
   let size = 0;
-  const sharedQueue = USES_THREADS
-    ? new (require("internal/shared_events").EventQueue)(emitter, types.isEventTarget(emitter))
-    : undefined!;
+  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)(emitter) : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
@@ -806,6 +804,7 @@ function on(emitter, event, options = kEmptyObject) {
 
   // Adding event handlers
   const { addEventListener, removeAll } = listenersController();
+  if (USES_THREADS && types.isEventTarget(emitter)) sharedQueue.didListenToEventTarget(removeAll);
   addEventListener(
     emitter,
     event,
@@ -865,7 +864,7 @@ function on(emitter, event, options = kEmptyObject) {
     if (USES_THREADS) {
       const doneResult = createIterResult(undefined, true);
       sharedQueue.end();
-      removeAll();
+      sharedQueue.removeListeners(removeAll);
       sharedQueue.close(doneResult);
       return Promise.$resolve(doneResult);
     }

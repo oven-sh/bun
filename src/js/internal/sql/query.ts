@@ -21,7 +21,7 @@ const checkMayChange = USES_THREADS
   ? function (query: Query<any, any>) {
       const { refusesThisThread, refuseOtherThreads } = require("internal/threads");
       if (refusesThisThread(query))
-        refuseOtherThreads(query[_adapter], "A query", "Await it there, and share its rows");
+        refuseOtherThreads(query[_adapter], "The client of this query", "Await the query there, and share its rows");
     }
   : (undefined as never);
 

@@ -7,6 +7,7 @@ const {
   leavesCallToItsThread,
   becomeOwner,
   refuseOtherThreads,
+  isSharedOutput,
   ofThread,
 } = require("internal/threads");
 const { FixedQueue } = require("internal/fixed_queue");
@@ -171,14 +172,25 @@ class EventQueue extends Wait {
   #waiting = new FixedQueue<Promise<unknown>>();
   #error: unknown = null;
   #finished = false;
+  #isOfEventTarget = false;
   declare $owningThread: number | undefined;
 
   /** The iterator resumes its source and removes its listeners, which some sources allow only on their own thread. */
-  constructor(source: any, isEventTarget: boolean) {
+  constructor(source: any) {
     super();
-    const hasOwner = source?.$owningThread !== undefined;
+    const hasOwner = source?.$owningThread !== undefined && !isSharedOutput(source);
     if (hasOwner) refuseOtherThreads(source, "This emitter", kForwardEvents);
-    this.$owningThread = hasOwner || isEventTarget ? becomeOwner() : undefined;
+    this.$owningThread = hasOwner ? becomeOwner() : undefined;
+  }
+
+  /** Only this thread can remove them. */
+  didListenToEventTarget(removeAll: () => void): void {
+    markAsOfThisThread(removeAll);
+    this.#isOfEventTarget = true;
+  }
+
+  removeListeners(removeAll: () => void): void {
+    if (!this.#isOfEventTarget || !leavesCallToItsThread(removeAll)) removeAll();
   }
 
   checkThread(): void {

@@ -397,13 +397,13 @@ const cases = {
     request.headers.set("a", "header:");
     same(await onThread(async () => (await fetch(request)).text()), "header:body");
     same([request.method, request.headers.get("a")], ["POST", "header:"]);
-    await assert.rejects(async () => fetch(request), refusal("Request"));
+    await assert.rejects(async () => fetch(request), refusalWithAdvice("Request"));
 
     const response = await onThread(() => new Response("text", { status: 202, headers: { a: "b" } }));
     assert.strictEqual(response.body, response.body);
     same([response.bodyUsed, response.status, response.headers.get("a")], [false, 202, "b"]);
     await onThread(() => assert.throws(() => response.clone(), refusal("Response")));
-    await onThread(() => assert.rejects(async () => Bun.write(Bun.stdout, response), refusalWithAdvice("Response")));
+    await onThread(() => assert.rejects(async () => Bun.write(Bun.stdout, response), refusal("Response")));
     same([await response.text(), response.bodyUsed], ["text", true]);
   },
 

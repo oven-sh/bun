@@ -51,27 +51,45 @@ function warnOfDroppedMessage({ message = "" }: Error): void {
   warnOnce("A Console dropped a message because its stream belongs to another thread", advice);
 }
 
-function ignoredByConsole() {}
+/** For each stream: the Consoles whose error may be on its way, and whether one has come since the last of them failed. */
+const ignoredErrors = new WeakMap<object, { expecting: number; hasCome: boolean }>();
+const WeakMapPrototypeGetOrInsert = WeakMap.prototype.getOrInsert;
 
-/** `listeners()` gives `ignoredByConsole` for that of any thread. */
-function newErrorIgnorer() {
-  const ignore = () => {};
-  ignore.listener = ignoredByConsole;
-  return ignore;
+function updateIgnoring(stream: any, change: number, hasCome?: boolean): void {
+  const { add, remove } = require("internal/shared_events");
+  const { lock, unlock } = require("internal/threads");
+  const state = WeakMapPrototypeGetOrInsert.$call(ignoredErrors, stream, { expecting: 0, hasCome: false });
+  lock(stream);
+  try {
+    state.expecting += change;
+    state.hasCome = hasCome ?? state.hasCome;
+    if (state.expecting === 0 && state.hasCome) remove(stream, "error", ignoredByConsole, () => true);
+    else if (change > 0 && !isIgnoring(stream._events.error)) add(stream, "error", ignoredByConsole, false, true);
+  } finally {
+    unlock(stream);
+  }
 }
 
-/** For a Console whose write has failed. Another thread could use up or remove a listener that they have in common. */
+function isIgnoring(listeners: Function | Function[] | undefined): boolean {
+  if (typeof listeners !== "object") return listeners === ignoredByConsole;
+  for (let i = 0; i < listeners.length; i++) if (listeners[i] === ignoredByConsole) return true;
+  return false;
+}
+
+function ignoredByConsole(this: object) {
+  updateIgnoring(this, 0, true);
+}
+
+/** For a Console whose write has failed. Another thread could use up a once() listener. */
 function ignoreNextError(stream: $Node.Writable, listenerDuringWrites: Function): void {
   // That of pipe() throws the error if there is no other.
   const listeners = stream.listeners("error");
   for (let i = 0; i < listeners.length; i++) {
     if (listeners[i] !== ignoredByConsole && listeners[i] !== listenerDuringWrites) return;
   }
-  const ignore = require("internal/threads").ofThread(newErrorIgnorer);
-  if (stream.listenerCount("error", ignore) !== 0) return;
-  stream.on("error", ignore);
+  updateIgnoring(stream, 1, false);
   // destroy() emits the error in a tick that it has yet to queue.
-  process.nextTick(() => process.nextTick(() => stream.removeListener("error", ignore)));
+  process.nextTick(() => process.nextTick(updateIgnoring, stream, -1));
 }
 
 /** What becomes `console[Symbol.asyncIterator]`. */
@@ -281,6 +299,7 @@ function createStreamOfWorker(
     if (typeof callback === "function") process.nextTick(callback, null);
     return true;
   };
+  require("internal/threads").markAsOutputOfWorker(stream);
   return stream;
 }
 

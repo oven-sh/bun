@@ -88,7 +88,7 @@ class ThreadState {
 }
 
 const mainThread = new ThreadState(undefined);
-const objectsOfEveryThread = new SafeWeakMap<object, true | (() => void)>();
+const objectsOfEveryThread = new SafeWeakMap<object, true | ((takes: boolean) => void)>();
 
 function currentThread(): ThreadState {
   const context: any = $asyncContext;
@@ -364,21 +364,20 @@ function keepGenerator<T extends Generator | AsyncGenerator>(
   instead: string,
   owned: object = { $owningThread: becomeOwner() },
 ): T {
-  return {
-    __proto__: Object.$getPrototypeOf(generator),
-    next(value: unknown) {
-      refuseOtherThreads(owned, what, instead);
-      return generator.next(value);
-    },
-    return(value: unknown) {
-      refuseOtherThreads(owned, what, instead);
-      return generator.return(value);
-    },
-    throw(error: unknown) {
-      refuseOtherThreads(owned, what, instead);
-      return generator.throw(error);
-    },
-  } as unknown as T;
+  const checked = (method: Function) =>
+    ({
+      __proto__: null,
+      writable: true,
+      configurable: true,
+      value(argument: unknown) {
+        refuseOtherThreads(owned, what, instead);
+        return method.$call(generator, argument);
+      },
+    }) as PropertyDescriptor;
+  Object.$defineProperty(generator, "next", checked(generator.next));
+  Object.$defineProperty(generator, "return", checked(generator.return));
+  Object.$defineProperty(generator, "throw", checked(generator.throw));
+  return generator;
 }
 
 /** To put in place of a generator method without parameters, whose body cannot refuse the call. */
@@ -415,7 +414,7 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
   contexts?.$forEach(({ context }) => checkSecureContext(context));
 }
 
-function exemptFromOwnerCheck(object: object, checkIsReader?: () => void): void {
+function exemptFromOwnerCheck(object: object, checkIsReader?: (takes: boolean) => void): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, checkIsReader ?? true);
 }
 
@@ -435,7 +434,28 @@ function checkDestination(stream: any): void {
   if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
   // The sink of a tty.WriteStream for one of these is shared.
   if (WeakMapPrototypeGet.$call(methodsThatCheckOwner, stream.write) && (stream.fd === 1 || stream.fd === 2)) return;
-  checkOwner(stream, "A stream");
+  checkEndOfPipe(stream);
+}
+
+function checkEndOfPipe(stream: any): void {
+  const isHashOrCipher = typeof stream.update === "function";
+  refuseOtherThreads(
+    stream,
+    "A stream",
+    isHashOrCipher ? "Create it here, or call update()" : "Create it on the thread that pipes it",
+  );
+}
+
+/** process.stdout or process.stderr. */
+function isSharedOutput(stream: any): boolean {
+  if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream) === true) return true;
+  return WeakMapPrototypeGet.$call(outputsOfWorker, stream) === true;
+}
+
+const outputsOfWorker = new SafeWeakMap<object, true>();
+
+function markAsOutputOfWorker(stream: object): void {
+  WeakMapPrototypeSet.$call(outputsOfWorker, stream, true);
 }
 
 /** Like `failsForSecureContext`. */
@@ -451,19 +471,27 @@ function failsForWrappedStream(socket: any, stream: unknown): boolean {
 
 function checkSource(stream: any): void {
   if (stream && refusesThisThread(stream) && checksOwner(stream.pipe) && checksOwner(stream[Symbol.asyncIterator]))
-    checkOwner(stream, "A stream");
+    checkEndOfPipe(stream);
 }
 
 function checkPipeline(streams: unknown[]): void {
   for (let i = 1; i < streams.length; i++) {
     const stream = streams[i];
     checkSource(streams[i - 1]);
-    if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkOwner(stream, "A stream");
+    if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkEndOfPipe(stream);
     else checkDestination(stream);
   }
   // Last, because it can make this thread the reader of process.stdin.
   const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, streams[0] as object);
-  if (typeof checkIsReader === "function") checkIsReader();
+  if (typeof checkIsReader !== "function") return;
+  // An ordinary function may leave the reading to another thread.
+  const next: any = streams[1];
+  checkIsReader(
+    typeof next?.write === "function" ||
+      $inheritsWritableStream(next) ||
+      $inheritsTransformStream(next) ||
+      require("node:util/types").isGeneratorFunction(next),
+  );
 }
 
 const threadsInListen = new SafeWeakMap<object, object | undefined>();
@@ -543,11 +571,12 @@ function excuseIfThreadIsEnding(error: object): void {
 }
 
 function checkHandleToSend(handle: object): void {
-  refuseOtherThreads(handle, "A server or socket", "Start the child process on that thread, and call send() there");
+  refuseOtherThreads(handle, "A server or socket", "Create it on the thread that calls send()");
 }
 
-function checkNotSpawned(what: string): void {
-  if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
+function checkNotSpawned(what: string, instead?: string): void {
+  if (onSpawnedThread())
+    throwConcurrentAccessError(`${what} can only be used on the main thread${instead ? ". " + instead : ""}`);
 }
 
 export type { ThreadState };
@@ -593,6 +622,8 @@ export default {
   refuseOtherThreads,
   keepGenerator,
   keepGeneratorsOf,
+  isSharedOutput,
+  markAsOutputOfWorker,
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,

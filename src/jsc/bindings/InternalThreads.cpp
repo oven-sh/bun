@@ -232,42 +232,16 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, Ca
     return JSValue::encode(jsBoolean(!!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id })));
 }
 
-static EncodedJSValue becomeOwningThread(VM& vm, uint64_t (*becomeOwner)(VM&))
-{
-    if (!vm.isThreadVM())
-        return JSValue::encode(jsNumber(0));
-    JSThread* thread = vm.groupMember()->thread;
-    if (thread && std::exchange(threadState(vm)->lastOwningThread, thread->id()) != thread->id()) {
-        JSWeakMap* threads = owningThreads(vm);
-        CellLocker locker { threads };
-        threads->set(vm, thread, jsUndefined());
-    }
-    return JSValue::encode(jsNumber(becomeOwner(vm)));
-}
-
-static bool hasOwningThreadEnded(VM& vm, uint64_t id)
-{
-    MarkedArgumentBuffer keysAndValues;
-    owningThreads(vm)->takeSnapshot(keysAndValues);
-    if (keysAndValues.hasOverflowed())
-        return false;
-    for (size_t i = 0; i < keysAndValues.size(); i += 2) {
-        auto* thread = dynamicDowncast<JSThread>(keysAndValues.at(i));
-        if (thread && thread->id() == id)
-            return thread->isFinished();
-    }
-    // It has been collected.
-    return true;
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))
 {
-    return becomeOwningThread(globalObject->vm(), Bindgen::becomeOwner);
+    VM& vm = globalObject->vm();
+    return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwner(vm) : 0));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBecomeOwnerThatMayMove, (JSGlobalObject * globalObject, CallFrame*))
 {
-    return becomeOwningThread(globalObject->vm(), Bindgen::becomeOwnerThatMayMove);
+    VM& vm = globalObject->vm();
+    return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwnerThatMayMove(vm) : 0));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -329,10 +303,9 @@ JSC_DEFINE_HOST_FUNCTION(jsThrowConcurrentAccessError, (JSGlobalObject * globalO
     if (!threadsEnabled())
         return throwVMError(globalObject, scope, createError(globalObject, "ConcurrentAccessError does not exist without threads"_s));
     ASCIILiteral advice = ""_s;
-    if (JSValue owningThread = callFrame->argument(2); owningThread.isNumber()) {
-        uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
-        advice = Bindgen::adviceAboutOwner(id, id && hasOwningThreadEnded(globalObject->vm(), id));
-    } else if (JSObject* object = callFrame->argument(1).getObject())
+    if (JSValue owningThread = callFrame->argument(2); owningThread.isNumber())
+        advice = Bindgen::adviceAboutOwner(static_cast<uint64_t>(owningThread.asNumber()));
+    else if (JSObject* object = callFrame->argument(1).getObject())
         advice = Bindgen::adviceAboutOwner(Bindgen::ownerOf(object).id);
     JSC::throwConcurrentAccessError(globalObject, scope, makeString(message, advice));
     return {};

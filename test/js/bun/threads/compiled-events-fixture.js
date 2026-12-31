@@ -309,6 +309,9 @@ const cases = {
 
     // One that a Thread has made belongs to that Thread, whichever needs its state first.
     await onThreads(1, async () => {
+      const seen = createHash("md5");
+      await onThreads(1, () => seen.destroyed);
+      check(write(seen), true);
       const hashes = times(500, () => createHash("sha256"));
       const ofOthers = onThreads(4, () => hashes.map(write));
       for (const hash of hashes.toReversed()) check(write(hash), true);

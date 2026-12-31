@@ -171,8 +171,7 @@ describe.each([
   const names = Array.from(source.matchAll(/^  async "(.+)"\(\) \{/gm), ([, name]) => name);
 
   test.concurrent("code that outlives its Thread fails the process, and a Console warns", async () => {
-    const advice =
-      "That thread has ended. To keep it alive, return or await the promise of its work in the Thread's function";
+    const advice = "If that thread has ended, return or await the promise of its work in the Thread's function";
     const { stderr, exitCode } = await run([...command(), "outlive"]);
     expect(stderr.match(/^(Warning|ConcurrentAccessError): .*/gm)).toEqual([
       `Warning: A Console dropped a message because its stream belongs to another thread. ${advice}`,

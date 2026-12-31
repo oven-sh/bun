@@ -199,6 +199,24 @@ describe("advanceTimersByTime", () => {
     expect(performance.now()).toBe(0);
   });
 });
+describe("after a fractional advance", () => {
+  test.each<[string, () => unknown]>([
+    ["advanceTimersByTime", () => vi.advanceTimersByTime(33)],
+    ["advanceTimersByTimeAsync", () => vi.advanceTimersByTimeAsync(33)],
+    ["runOnlyPendingTimers", () => vi.runOnlyPendingTimers()],
+    ["runOnlyPendingTimersAsync", () => vi.runOnlyPendingTimersAsync()],
+  ])("%s runs the timers that are due in the same millisecond", async (_, run) => {
+    vi.useFakeTimers({ now: 0 });
+    const ran: string[] = [];
+    vi.advanceTimersByTime(16.75);
+    setTimeout(() => ran.push("a"), 50);
+    vi.advanceTimersByTime(16.5);
+    setTimeout(() => ran.push("b"), 33);
+    await run();
+    expect(ran).toEqual(["a", "b"]);
+    expect(performance.now()).toBe(66.25);
+  });
+});
 describe("runOnlyPendingTimers", () => {
   test("two setIntervals", () => {
     vi.useFakeTimers();

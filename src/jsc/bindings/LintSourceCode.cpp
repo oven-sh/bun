@@ -116,7 +116,7 @@ double lengthOf(JSGlobalObject* globalObject, JSValue value)
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     if (value.isCell() && isJSArray(value.asCell())) [[likely]]
         return asArray(value)->length();
-    JSValue length = value.get(globalObject, globalObject->vm().propertyNames->length);
+    JSValue length = value.get(globalObject, JSC::Identifiers::lengthAtom());
     RETURN_IF_EXCEPTION(scope, 0);
     RELEASE_AND_RETURN(scope, length.toNumber(globalObject));
 }
@@ -138,7 +138,7 @@ __attribute__((minsize)) JSArray* inlineConfigNodesOf(JSGlobalObject* globalObje
     MarkedArgumentBuffer nodes;
     for (auto& it : state.configComments) {
         JSValue comment = lintGetIndex(globalObject, comments, it.comment);
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        RETURN_IF_EXCEPTION(scope, (nodes.overflowCheckNotNeeded(), nullptr));
         nodes.append(comment);
     }
     if (nodes.hasOverflowed()) [[unlikely]] {
@@ -421,7 +421,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintSplitLines, __attribute__((minsiz
         RETURN_IF_EXCEPTION(scope, {});
         return throwVMTypeError(globalObject, scope, "text.split is not a function"_s);
     }
-    String string = asString(text)->value(globalObject);
+    String string { asString(text)->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, {});
     MarkedArgumentBuffer lines;
     StringView view = string;
@@ -553,19 +553,19 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintGetDisableDirectives, __attribute
         if (!it.label || it.label >= types.size())
             continue;
         JSValue node = nodes->getIndex(globalObject, i);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (problems.overflowCheckNotNeeded(), directives.overflowCheckNotNeeded(), encodedJSValue()));
         if (it.label == disableLine) {
             JSValue loc = lintLocOf(globalObject, host, node);
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (problems.overflowCheckNotNeeded(), directives.overflowCheckNotNeeded(), encodedJSValue()));
             std::array<JSValue, 2> lines;
             for (unsigned end = 0; end < 2; ++end) {
                 JSValue position = lintGet(globalObject, loc, end ? state.end : state.start);
-                RETURN_IF_EXCEPTION(scope, {});
+                RETURN_IF_EXCEPTION(scope, (problems.overflowCheckNotNeeded(), directives.overflowCheckNotNeeded(), encodedJSValue()));
                 lines[end] = lintGet(globalObject, position, state.line);
-                RETURN_IF_EXCEPTION(scope, {});
+                RETURN_IF_EXCEPTION(scope, (problems.overflowCheckNotNeeded(), directives.overflowCheckNotNeeded(), encodedJSValue()));
             }
             bool isOneLine = JSValue::strictEqual(globalObject, lines[0], lines[1]);
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (problems.overflowCheckNotNeeded(), directives.overflowCheckNotNeeded(), encodedJSValue()));
             if (!isOneLine) {
                 JSObject* problem = constructEmptyObject(vm, state.problemStructure.get());
                 problem->putDirectOffset(vm, 0, jsNull());
@@ -583,6 +583,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintGetDisableDirectives, __attribute
         directive->putDirectOffset(vm, 3, slice(it.justificationStart, it.justificationEnd));
     }
     if (problems.hasOverflowed() || directives.hasOverflowed()) [[unlikely]] {
+        // `||` stops at the first buffer that has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+        directives.overflowCheckNotNeeded();
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }
@@ -660,6 +662,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintGetComments, __attribute__((minsi
                 JSValue comment = lintGetIndex(globalObject, inside, i);
                 RETURN_IF_EXCEPTION(scope, {});
                 trailing.append(comment);
+                if (trailing.hasOverflowed()) [[unlikely]] {
+                    throwOutOfMemoryError(globalObject, scope);
+                    return {};
+                }
             }
         }
     }
@@ -715,6 +721,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintGetComments, __attribute__((minsi
     MarkedArgumentBuffer inOrder;
     for (unsigned i = leading.size(); i--;)
         inOrder.append(leading.at(i));
+    if (inOrder.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
     JSArray* before = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), inOrder);
     RETURN_IF_EXCEPTION(scope, {});
     JSArray* after = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), trailing);
@@ -736,7 +746,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintGetJSDocComment, __attribute__((m
     RETURN_IF_EXCEPTION(scope, {});
     if (!typeValue.isString())
         return JSValue::encode(jsNull());
-    String type = asString(typeValue)->value(globalObject);
+    String type { asString(typeValue)->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, {});
 
     // `String(node.type)`
@@ -868,7 +878,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintGetLocFromIndex, (JSGlobalObject * globalObject, 
     double index = argument.asNumber();
     unsigned length = host->text()->length();
     if (index < 0 || index > length)
-        return throwVMRangeError(globalObject, scope, makeString("Index out of range (requested index "_s, String::number(index), ", but source text has length "_s, length, ")."_s));
+        return throwVMRangeError(globalObject, scope, makeString("Index out of range (requested index "_s, String::number(index), ", but source text has length "_s, length, ")."_s).impl());
     return JSValue::encode(host->createPosition(vm, index));
 }
 
@@ -900,11 +910,11 @@ JSC_DEFINE_HOST_FUNCTION(jsLintGetIndexFromLoc, (JSGlobalObject * globalObject, 
     auto& starts = host->lineStarts();
     double line = lineValue.asNumber(), column = columnValue.asNumber();
     if (line <= 0)
-        return throwVMRangeError(globalObject, scope, makeString("Line number out of range (line "_s, String::number(line), " requested). Line numbers should be 1-based."_s));
+        return throwVMRangeError(globalObject, scope, makeString("Line number out of range (line "_s, String::number(line), " requested). Line numbers should be 1-based."_s).impl());
     if (line > starts.size())
-        return throwVMRangeError(globalObject, scope, makeString("Line number out of range (line "_s, String::number(line), " requested, but only "_s, starts.size(), " lines present)."_s));
+        return throwVMRangeError(globalObject, scope, makeString("Line number out of range (line "_s, String::number(line), " requested, but only "_s, starts.size(), " lines present)."_s).impl());
     if (column < 0)
-        return throwVMRangeError(globalObject, scope, makeString("Invalid column number (column "_s, String::number(column), " requested)."_s));
+        return throwVMRangeError(globalObject, scope, makeString("Invalid column number (column "_s, String::number(column), " requested)."_s).impl());
     // `starts[1.5]` is undefined.
     if (line != std::trunc(line))
         return JSValue::encode(jsNaN());
@@ -914,7 +924,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintGetIndexFromLoc, (JSGlobalObject * globalObject, 
     unsigned end = isLast ? host->text()->length() : starts[number];
     double index = start + column;
     if (isLast ? index > end : index >= end)
-        return throwVMRangeError(globalObject, scope, makeString("Column number out of range (column "_s, String::number(column), " requested, but the length of line "_s, String::number(line), " is "_s, end - start, ")."_s));
+        return throwVMRangeError(globalObject, scope, makeString("Column number out of range (column "_s, String::number(column), " requested, but the length of line "_s, String::number(line), " is "_s, end - start, ")."_s).impl());
     return JSValue::encode(jsNumber(index));
 }
 
@@ -1057,7 +1067,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintIsGlobalReference, (JSGlobalObject * globalObject
     RETURN_IF_EXCEPTION(scope, {});
     JSValue get = set.get(globalObject, state.get);
     RETURN_IF_EXCEPTION(scope, {});
-    JSValue name = lintGet(globalObject, node, vm.propertyNames->name);
+    JSValue name = lintGet(globalObject, node, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, {});
     auto callData = getCallData(get);
     if (callData.type == CallData::Type::None) {
@@ -1140,7 +1150,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintMarkVariableAsUsed, __attribute__
         for (unsigned i = 0; i < count; ++i) {
             JSValue variable = lintGetIndex(globalObject, variables, i);
             RETURN_IF_EXCEPTION(scope, {});
-            JSValue variableName = lintGet(globalObject, variable, vm.propertyNames->name);
+            JSValue variableName = lintGet(globalObject, variable, JSC::Identifiers::nameAtom());
             RETURN_IF_EXCEPTION(scope, {});
             bool isIt = JSValue::strictEqual(globalObject, variableName, name);
             RETURN_IF_EXCEPTION(scope, {});
@@ -1280,7 +1290,7 @@ public:
         Structure* structure = Structure::create(vm, globalObject, tokenStore, TypeInfo(InternalFunctionType, StructureFlags), info());
         auto* constructor = new (NotNull, allocateCell<LintSourceCodeConstructor>(vm)) LintSourceCodeConstructor(vm, structure);
         constructor->finishCreation(vm, 2, "SourceCode"_s, PropertyAdditionMode::WithoutStructureTransition);
-        constructor->putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        constructor->putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         return constructor;
     }
 
@@ -1413,14 +1423,14 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsLintSourceCode, __attribute__((minsiz
         return throwVMTypeError(globalObject, scope, "Expected an object"_s);
     state.scopeManagerOfOxlint.set(vm, host, asObject(scopeManagerOfOxlint));
 
-    JSValue parent = tokenStore->get(globalObject, vm.propertyNames->prototype);
+    JSValue parent = tokenStore->get(globalObject, JSC::Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (!parent.isObject())
         return throwVMTypeError(globalObject, scope, "Expected a class"_s);
     JSObject* prototype = constructEmptyObject(globalObject, asObject(parent));
     auto* constructor = LintSourceCodeConstructor::create(vm, globalObject, tokenStore, prototype);
     constructor->putDirect(vm, Identifier::fromString(vm, "splitLines"_s), JSFunction::create(vm, globalObject, 1, "splitLines"_s, jsLintSplitLines, ImplementationVisibility::Public), static_cast<unsigned>(PropertyAttribute::DontEnum));
-    prototype->putDirect(vm, vm.propertyNames->constructor, constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
     for (auto& member : members) {
         prototype->putDirect(vm, Identifier::fromString(vm, member.name), JSFunction::create(vm, globalObject, member.length, member.name, member.function, ImplementationVisibility::Public), static_cast<unsigned>(PropertyAttribute::DontEnum));
     }

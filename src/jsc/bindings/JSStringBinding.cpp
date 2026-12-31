@@ -66,13 +66,6 @@ extern "C" JSString* JSC__JSValue__toUSVString(EncodedJSValue value, JSGlobalObj
 
 extern "C" bool JSC__JSString__ownsItsCharacters(JSString* string) { return ownsItsCharacters(string); }
 
-extern "C" StringImpl* JSC__Identifier__latin1AtomFor(JSGlobalObject* globalObject, StringImpl& string)
-{
-    if (string.is8Bit() || string.isAtom() || !WTF::charactersAreAllLatin1(string.span16()))
-        return nullptr;
-    return Identifier::fromString(globalObject->vm(), String(string)).releaseImpl().leakRef();
-}
-
 static NEVER_INLINE EncodedJSValue createAnyString(JSGlobalObject* globalObject, const uint8_t* characters, size_t byteLength, bool is8Bit)
 {
     RefPtr impl = tryCopyCharacters({ characters, byteLength }, is8Bit);
@@ -82,8 +75,8 @@ static NEVER_INLINE EncodedJSValue createAnyString(JSGlobalObject* globalObject,
         return {};
     }
     if (byteLength > 3) [[likely]]
-        return JSValue::encode(jsNontrivialString(globalObject->vm(), String(WTF::move(impl))));
-    return JSValue::encode(jsString(globalObject->vm(), String(WTF::move(impl))));
+        return JSValue::encode(jsNontrivialString(globalObject->vm(), WTF::move(impl)));
+    return JSValue::encode(jsString(globalObject->vm(), WTF::move(impl)));
 }
 
 template<typename Word>
@@ -110,7 +103,7 @@ extern "C" EncodedJSValue JSC__JSString__createByCopying(JSGlobalObject* globalO
         copyFirstAndLast<uint32_t>(to, characters, byteLength);
     else
         copyFirstAndLast<uint16_t>(to, characters, byteLength);
-    return JSValue::encode(jsNontrivialString(globalObject->vm(), String(WTF::move(impl))));
+    return JSValue::encode(jsNontrivialString(globalObject->vm(), WTF::move(impl)));
 }
 
 extern "C" JSString* JSC__JSString__concat(JSGlobalObject* globalObject, JSString* first, JSString* second, JSString* third)
@@ -133,7 +126,7 @@ extern "C" StringImpl* JSC__JSValue__toStringImpl(EncodedJSValue value, JSGlobal
 
 extern "C" EncodedJSValue JSC__JSString__adopt(JSGlobalObject* globalObject, StringImpl* string)
 {
-    return JSValue::encode(jsString(globalObject->vm(), String(adoptRef(*string))));
+    return JSValue::encode(jsString(globalObject->vm(), adoptRef(*string)));
 }
 
 // It refs `string` before it allocates.
@@ -166,7 +159,7 @@ extern "C" void JSC__JSString__cache(JSGlobalObject* globalObject, EncodedJSValu
 extern "C" EncodedJSValue JSC__JSString__adoptShared(JSGlobalObject* globalObject, StringImpl* string)
 {
     size_t cost = std::max(string->cost(), string->costDuringGC());
-    JSString* result = jsString(globalObject->vm(), String(adoptRef(*string)));
+    JSString* result = jsString(globalObject->vm(), adoptRef(*string));
     globalObject->vm().heap.reportExtraMemoryAllocated(result, cost);
     return JSValue::encode(result);
 }

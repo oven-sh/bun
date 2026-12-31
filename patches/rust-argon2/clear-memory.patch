@@ -1,0 +1,17 @@
+--- a/src/memory.rs
++++ b/src/memory.rs
+@@ -29,6 +29,14 @@
+     blocks: Box<[Block]>,
+ }
+ 
++/// As the reference implementation does in `free_memory`.
++impl Drop for Memory {
++    fn drop(&mut self) {
++        self.blocks.fill_with(Block::zero);
++        std::hint::black_box(self.blocks.as_mut_ptr());
++    }
++}
++
+ impl Memory {
+     /// Creates a new memory matrix.
+     pub fn new(lanes: u32, lane_length: u32) -> Result<Memory> {

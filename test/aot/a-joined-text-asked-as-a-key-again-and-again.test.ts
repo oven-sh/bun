@@ -44,4 +44,26 @@ describe("compile/aot/a-joined-text-asked-as-a-key-again-and-again", () => {
       asLongAsAnotherName = 300;
     expect(compared).toEqual([keptOnce + joinedAnew + asLongAsAnotherName]);
   }, 120_000);
+
+  test("is compared once also when it is 16-bit and the name is 8-bit", async () => {
+    using dir = tempDir("aot-a-joined-text-asked-as-a-key-again-and-again", {
+      "main.ts": `const head = Buffer.from("x".repeat(20_000), "utf16le").toString("utf16le");
+const tail: string = JSON.parse('"a"');
+const cache: Record<string, number> = { [head + tail]: 1 };
+const kept = head + tail.toUpperCase().toLowerCase();
+const turns: number = JSON.parse(process.argv[2]!);
+let sum = 0;
+for (let i = 0; i < turns; i++) sum += cache[kept]!;
+console.log(sum);
+`,
+    });
+    const cwd = String(dir);
+    built(
+      await spawned([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", join(cwd, "main")], cwd, bunEnv),
+    );
+    const counts = join(cwd, "counts");
+    const ran = await spawned(["./main", "400"], cwd, { ...bunEnv, BUN_JSC_aotCountsPath: counts });
+    expect(ran).toEqual({ stdout: "400\n", stderr: "", exitCode: 0, signal: null });
+    expect(readFileSync(counts, "utf8").match(/^(\d+)\tcounter:LongKeysComparedWithNames\b/m)?.[1]).toBe("1");
+  }, 120_000);
 });

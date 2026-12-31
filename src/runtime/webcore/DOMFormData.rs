@@ -168,8 +168,12 @@ impl DOMFormData {
         size_of_val(&entries[..]) + costs.sum::<usize>()
     }
 
-    pub(crate) fn constructor() -> Self {
-        Self::default()
+    pub(crate) fn constructor<'a>(heap: &JsHeap<'a>, form: JsLocal<'a>) -> Result<'a, Self> {
+        // Bun has no HTMLFormElement, so only an omitted or undefined form is valid.
+        if !form.is_undefined() {
+            return Err(heap.type_error(format_args!("Expected an HTMLFormElement")));
+        }
+        Ok(Self::default())
     }
 
     pub(crate) fn append<'a>(

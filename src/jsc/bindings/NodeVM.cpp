@@ -83,6 +83,7 @@
 #include "NodeRequireModule.h"
 #include "PathInlines.h"
 #include "BunModuleSource.h"
+#include "StartupSnapshot.h"
 #include "ZigSourceProvider.h"
 #include "wtf/FileHandle.h"
 
@@ -172,7 +173,7 @@ bool extractCachedData(JSValue cachedDataValue, WTF::Vector<uint8_t>& outCachedD
     return true;
 }
 
-static Ref<JSC::CachedBytecode> createOwnedCachedBytecode(std::span<const uint8_t> bytes)
+Ref<JSC::CachedBytecode> createOwnedCachedBytecode(std::span<const uint8_t> bytes)
 {
     // UnlinkedFunctionExecutable's Decoder constructor (CachedTypes.cpp) keeps the Decoder and a
     // payload offset, and decodes the body on the function's first call, borrowed payload or not.
@@ -229,6 +230,11 @@ public:
 private:
     using StringSourceProvider::StringSourceProvider;
 };
+
+Ref<JSC::SourceProvider> createCompiledFunctionSourceProvider(const String& source, const SourceOrigin& origin, String&& url, const TextPosition& position)
+{
+    return CompiledFunctionSourceProvider::create(source, origin, WTF::move(url), JSC::SourceTaintedOrigin::Untainted, position);
+}
 
 static void throwParseError(JSGlobalObject* parsingContext, ParserError& error, const SourceCode& sourceCode, OrdinalNumber lineOffset)
 {
@@ -2066,6 +2072,9 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
 
     // Create the function using constructAnonymousFunction with the appropriate scope chain
     JSFunction* function = constructAnonymousFunction(globalObject, ArgList(constructFunctionArgs), sourceOrigin, WTF::move(options), JSC::SourceTaintedOrigin::Untainted, functionScope);
+    // A startup snapshot cannot hold the scope extension of a realm.
+    if (StartupSnapshot::isBuilding()) [[unlikely]]
+        functionScope->realm()->clearGlobalScopeExtension();
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!function) {

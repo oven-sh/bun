@@ -11,6 +11,7 @@ const name = b.string.atom;
 const time = b.f64.loose.finite;
 const each = <T>(names: readonly string[], value: T) => Object.fromEntries(names.map(name => [name, value]));
 
+// `finish.PerformanceObserver` in src/js/internal/v8/snapshot_natives.ts repeats this order.
 export const PerformanceEntryType = b.enumeration(
   { Mark: "mark", Measure: "measure", Resource: "resource", Navigation: "navigation" },
   { toJS: true },
@@ -78,6 +79,13 @@ export const PerformanceMeasure = b.class({
   webIDL: true,
   construct: "illegal",
   proto: userTiming,
+});
+/** For a startup snapshot: one that `performance.clearMeasures()` has removed. */
+export const createUnbufferedMeasure = b.fn({
+  args: { name, start: b.f64, end: b.f64, detail: b.any },
+  returns: b.instance(() => PerformanceEntry),
+  rustPath: "crate::webcore::PerformanceMeasure::create_unbuffered",
+  ...js,
 });
 
 /** In the order of `Attribute` in PerformanceResourceTiming.rs. */
@@ -206,6 +214,11 @@ export const PerformanceObserver = b.class({
   static: {
     supportedEntryTypes: { getter: b.jsArray, looksLikeData: true, ...allocates },
   },
+  calledFromCpp: {
+    /** A bit for each `PerformanceEntryType`. */
+    observedTypes: { returns: b.u8 },
+    isTypeObserver: { returns: b.bool },
+  },
 });
 
 export const PerformanceJSON = b.dictionary(
@@ -267,5 +280,8 @@ export const Performance = b.class({
   },
   calledFromCpp: {
     createForRealm: { static: true, returns: b.any, capability: "heap" },
+    /** Arrays, for a startup snapshot. */
+    marksAndMeasures: { returns: b.any, ...withThis },
+    observers: { returns: b.any, ...withThis },
   },
 });

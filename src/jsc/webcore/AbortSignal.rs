@@ -16,7 +16,7 @@ use super::event_target::{
 use super::ordered::Ordered;
 use crate::abort_signal_timeout::ArmedTimeout;
 use crate::bindgen::{
-    Callable, Error, JsHeap, JsLocal, JsScope, JsWrapper, Result, WeakValue, WeakWrapper,
+    Callable, Error, JsHeap, JsLocal, JsScope, JsWrapper, Result, WeakValue, WeakWrapper, to_js,
 };
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::js_AbortSignal as js;
@@ -106,6 +106,11 @@ impl Links {
     fn has_armed_source(&self) -> bool {
         (self.timed_sources.borrow().iter()).any(|it| it.has_timeout())
     }
+
+    fn upgrade_sources(&self) -> Vec<Rc<AbortSignal>> {
+        let sources = self.sources.borrow();
+        sources.iter().filter_map(|it| it.0.upgrade()).collect()
+    }
 }
 
 struct ListenerToRemove {
@@ -139,6 +144,12 @@ pub(super) struct ListenerRemoval {
     /// The same signal if it is dependent: script need not keep it for its sources to abort it.
     _dependent: Option<AbortSignalRef>,
     id: u64,
+}
+
+impl ListenerRemoval {
+    pub(super) fn signal(&self) -> Option<Rc<AbortSignal>> {
+        self.signal.upgrade()
+    }
 }
 
 impl Drop for ListenerRemoval {
@@ -463,9 +474,7 @@ impl AbortSignal {
             return;
         }
         if of_source.is_dependent.get() {
-            let sources = of_source.sources.borrow();
-            let live: Vec<_> = sources.iter().filter_map(|it| it.0.upgrade()).collect();
-            drop(sources);
+            let live = of_source.upgrade_sources();
             return live.iter().for_each(|it| self.add_source(global, it));
         }
         let mut dependents = of_source.dependents.borrow_mut();
@@ -939,6 +948,19 @@ impl AbortSignalRef {
 
     pub(crate) fn count_dependents(&self) -> u32 {
         (self.links.get()).map_or(0, |it| it.dependents.borrow().len() as u32)
+    }
+
+    pub(crate) fn sources<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
+        let Some(links) = self.links.get().filter(|it| it.is_dependent.get()) else {
+            return Ok(JsLocal::UNDEFINED);
+        };
+        let mut sources = links.upgrade_sources();
+        // Saving a signal of a disposed module graph would let its listeners run again.
+        if !self.context.is_stopped() {
+            sources.retain(|it| !it.links().timeout_was_discarded.get());
+        }
+        let sources = sources.into_iter().map(|it| it.object_in(heap));
+        Ok(heap.create_array(sources, to_js::any)?.as_value())
     }
 
     pub(crate) fn add_abort_algorithm<'a>(

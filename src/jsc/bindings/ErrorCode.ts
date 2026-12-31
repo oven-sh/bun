@@ -432,5 +432,7 @@ const errors: ErrorCodeMapping = [
   ["ERR_FFI_INVALID_POINTER", Error],
   ["ERR_FFI_LIBRARY_CLOSED", Error],
   ["ERR_RX_MEMORY_NOT_SUPPORTED", Error],
+  ["ERR_NOT_SUPPORTED_IN_SNAPSHOT", Error],
+  ["ERR_DUPLICATE_STARTUP_SNAPSHOT_MAIN_FUNCTION", Error],
 ];
 export default errors;

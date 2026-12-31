@@ -1,4 +1,5 @@
 #include "root.h"
+#include "JSMapBinding.h"
 
 #include "CanStayInClone.h"
 #include "headers-handwritten.h"

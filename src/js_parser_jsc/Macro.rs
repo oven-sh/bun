@@ -248,7 +248,7 @@ fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Res
     let thread = std::thread::Builder::new()
         .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
         .spawn(move || {
-            // LSan does not scan the JS heap, and this VM is alive when the program exits.
+            // This VM is alive when the program exits, and LSan can't follow the packed keys of its property tables.
             bun_core::asan::disable_leak_checks_on_current_thread();
             Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
             Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {

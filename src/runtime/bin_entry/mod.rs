@@ -68,6 +68,8 @@ pub(crate) extern "C" fn __asan_default_options() -> *const core::ffi::c_char {
     //   JSC's conservative GC scan and `StackBounds::contains` see them.
     // detect_leaks=0: off by default (Linux defaults it on); CI opts in via
     //   ASAN_OPTIONS with a suppressions file.
+    // fast_unwind_on_fatal=1: walk frame pointers. Release builds have no
+    //   .eh_frame_hdr, so the default unwinder aborts before printing a stack.
     //
     // Do NOT add `symbolize=0`
     // here — LSAN's function-name suppression matching (`test/leaksan.supp`)
@@ -75,7 +77,7 @@ pub(crate) extern "C" fn __asan_default_options() -> *const core::ffi::c_char {
     // `leak:uws_create_app` silently stops matching and CI reports the
     // suppressed allocations as leaks. If local debug crashes feel slow to
     // print, set `ASAN_OPTIONS=symbolize=0` in your shell instead.
-    c"detect_stack_use_after_return=0:detect_leaks=0".as_ptr()
+    c"detect_stack_use_after_return=0:detect_leaks=0:fast_unwind_on_fatal=1".as_ptr()
 }
 
 /// LSAN built-in suppressions, merged with whatever `LSAN_OPTIONS=suppressions=`

@@ -477,7 +477,13 @@ unsafe fn deinit_runtime_state(state: OpaqueRuntimeState) {
     // alias exists on this thread.
     let state = unsafe { bun_core::heap::take(state.cast::<RuntimeState>()) };
     debug_assert!(state.cron_jobs.get().is_empty());
-    drop(state);
+    if bun_core::env::ENABLE_ASAN && state.request_pools.is_in_use() {
+        // `RequestPools` keeps a request that the VM ended under, and its body is in this pool.
+        let pool = { state }.body_value_pool;
+        bun_core::asan::ignore_object(Box::into_raw(pool).cast());
+    } else {
+        drop(state);
+    }
     // Free the thread-local AST stores created by `Transpiler::init`
     // (via `Store::create()`). They live in TLS without a Drop, so each worker
     // thread would leak its lazily-allocated block chain when

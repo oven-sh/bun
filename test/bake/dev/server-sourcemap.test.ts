@@ -234,8 +234,7 @@ devTest("server-side source maps stay correct across repeated reloads", {
 });
 
 // ~DevServerSourceProvider ran after the Zig::GlobalObject cell was swept.
-// BUN_DESTRUCT_VM_ON_EXIT=1 triggers that teardown; Malloc=1 puts JSC cells
-// under system malloc so ASAN poisons the freed cell and the UAF is deterministic.
+// BUN_DESTRUCT_VM_ON_EXIT=1 triggers that teardown.
 if (isASAN) {
   devTest("DevServerSourceProvider destructor does not touch the swept global object on process exit", {
     framework: "react",
@@ -249,7 +248,6 @@ if (isASAN) {
       `,
     },
     env: {
-      Malloc: "1",
       BUN_DESTRUCT_VM_ON_EXIT: "1",
       // The test is about the use-after-free, not LSan; keep it hermetic
       // against whatever ASAN_OPTIONS the outer runner chose.

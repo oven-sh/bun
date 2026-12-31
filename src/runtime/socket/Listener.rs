@@ -420,10 +420,7 @@ impl Listener {
         let this: *mut Listener = this_ref.as_ptr();
         // SAFETY: the wrapper does not move, and it is strong while the listener has connections.
         let group = unsafe { (this_ref.group).init(uws::Loop::get(), None, this.cast()) };
-        // `Listener` is stored inside its wrapper, so LSAN can't trace `loop->data.head →
-        // this.group → head_sockets → us_socket_t` once the only pointer into the
-        // group lives inside the JS heap. Registering the embedded group as a
-        // root region restores reachability for the accepted sockets' allocations.
+        // LSAN can't reach accepted sockets through a JS heap in libpas (`WebKitMallocForceEnabled=1`).
         // Paired unregister in `Drop`.
         bun_core::asan::register_root_region(
             (&raw const this_ref.group).cast::<c_void>(),

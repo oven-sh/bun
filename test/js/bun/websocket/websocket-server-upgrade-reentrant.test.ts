@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 
 // server.upgrade(req, opts) reads opts.data / opts.headers via property
 // access, which can invoke user getters. A getter that calls
@@ -15,15 +15,8 @@ import { bunEnv, bunExe, isLinux, tempDir } from "harness";
 // frees the backing StringImpl, and the subsequent resp.upgrade() read
 // freed memory.
 //
-// WTF::StringImpl is allocated via bmalloc, which is not ASAN-instrumented by
-// default. On Linux, `Malloc=1` makes bmalloc route through the system allocator
-// so ASAN observes the free and flags the use-after-free in
-// uWS::HttpResponse::upgrade(). We only do this on Linux: on Windows the
-// bmalloc system-heap path crashes (SIGILL on aarch64), and with WTF allocations
-// going through system malloc LeakSanitizer starts reporting pre-existing
-// process-lifetime WebKit singletons, so we also disable LSan for the subprocess.
-// On non-Linux platforms the test still verifies the upgrade completes
-// successfully — regressions are caught by the Linux ASAN lane.
+// ASAN flags the use-after-free in uWS::HttpResponse::upgrade(). Other builds
+// only verify that the upgrade completes.
 test("server.upgrade() clones Sec-WebSocket-* from request.headers before running option getters", async () => {
   using dir = tempDir("ws-upgrade-header-uaf", {
     "index.ts": `
@@ -74,20 +67,9 @@ test("server.upgrade() clones Sec-WebSocket-* from request.headers before runnin
     `,
   });
 
-  const env: Record<string, string | undefined> = { ...bunEnv };
-  if (isLinux) {
-    // Route bmalloc through the system heap so ASAN sees StringImpl frees.
-    env.Malloc = "1";
-    // Skip symbolization so an ASAN abort (the pre-fix behaviour) exits
-    // promptly; disable LSan because routing WTF allocations through system
-    // malloc makes pre-existing process-lifetime WebKit singletons visible
-    // to LeakSanitizer at exit.
-    env.ASAN_OPTIONS = [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":");
-  }
-
   await using proc = Bun.spawn({
     cmd: [bunExe(), "index.ts"],
-    env,
+    env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
     stderr: "pipe",

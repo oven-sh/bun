@@ -60,14 +60,18 @@ fn start_manifest_task(
 
     let mut task = NetworkTask::create(manager, task_id);
     let pkg_name_slice = manager.lockfile.str(&pkg_name);
-    task.for_manifest(
+    let built = task.for_manifest(
         manager,
         pkg_name_slice,
         manager.scope_for_package_name(pkg_name_slice),
         None,
         requirement,
         needs_extended_manifest,
-    )?;
+    );
+    if let Err(err) = built {
+        run_tasks::return_network_task(manager, task);
+        return Err(err.into());
+    }
 
     enqueue::enqueue_network_task(manager, task);
     Ok(())

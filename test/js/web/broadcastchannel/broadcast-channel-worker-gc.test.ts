@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 
 // Debug/ASAN builds are much slower at spawning workers.
 const timeout = isDebug || isASAN ? 60_000 : 10_000;
@@ -200,7 +200,7 @@ test(
 //   - worker spawn/terminate churn for the reported correlation
 //
 // The race window is too narrow to trip deterministically on Linux even under
-// ASAN + Malloc=1 + collectContinuously, so this test is a guard rather than
+// ASAN + collectContinuously, so this test is a guard rather than
 // a fail-before proof; it is the Windows CI lane that intermittently crashed
 // with this signature on the unfixed build.
 test(
@@ -268,11 +268,6 @@ test(
       env: {
         ...bunEnv,
         BUN_JSC_numberOfGCMarkers: "8",
-        // Route bmalloc/libpas to the system allocator so ASAN can see a UAF
-        // on JSVMClientData instead of it being masked by the pool. Not set
-        // on Windows: bmalloc's SystemHeap is unimplemented there and would
-        // RELEASE_BASSERT, and Windows builds have no ASAN lane anyway.
-        ...(isWindows ? {} : { Malloc: "1" }),
       },
       stderr: "pipe",
       stdout: "pipe",

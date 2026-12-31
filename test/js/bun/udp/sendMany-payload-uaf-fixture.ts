@@ -8,9 +8,7 @@
 // `transfer(newLen)`, which synchronously frees the old backing store, and
 // the native send path then reads freed memory.
 //
-// The test driver spawns this fixture with `Malloc=1` so bmalloc routes
-// ArrayBuffer backing stores through the system allocator, making the
-// allocation visible to ASAN in sanitizer-enabled builds. Release builds fall
+// ASAN reports that read in sanitizer-enabled builds. Release builds fall
 // through and we simply verify the correct bytes arrive at the other socket.
 
 const mode = process.argv[2];

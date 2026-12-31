@@ -2258,6 +2258,10 @@ impl RequestPools {
         let pool: &dyn Any = &**self.0[index].get_or_init(|| RequestPool::<SSL, MUX>::new_boxed());
         bun_ptr::BackRef::new(pool.downcast_ref().expect("one type per index"))
     }
+
+    pub(crate) fn is_in_use(&self) -> bool {
+        (self.0.iter().filter_map(OnceCell::get)).any(|pool| pool.is_in_use())
+    }
 }
 
 impl Drop for RequestPools {

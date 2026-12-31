@@ -1,14 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import {
-  bunEnv,
-  bunExe,
-  isASAN,
-  isWindows,
-  normalizeBunSnapshot,
-  tempDir,
-  tmpdirSync,
-  withoutAggressiveGC,
-} from "harness";
+import { bunEnv, bunExe, isASAN, normalizeBunSnapshot, tempDir, tmpdirSync, withoutAggressiveGC } from "harness";
 import { join } from "path";
 import util from "util";
 import vm from "vm";
@@ -1150,7 +1141,6 @@ describe.skipIf(!isASAN)("object mutated while being formatted", () => {
       cmd: [bunExe(), "-e", fixture],
       env: {
         ...bunEnv,
-        ...(isWindows ? {} : { Malloc: "1" }),
         // Skip symbolizing a failure report; symbolization of the debug
         // binary takes longer than the test timeout.
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0"].filter(Boolean).join(":"),
@@ -1769,7 +1759,6 @@ it.concurrent.each([
 });
 
 // A substring rope's characters live in its base string, and only the rope references the base.
-// Malloc=1 makes bmalloc use the system heap so ASAN can catch a read of freed characters.
 it.skipIf(!isASAN)("prints a substring-rope jsx type after a prop's inspect.custom resolves the rope", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -1787,7 +1776,7 @@ it.skipIf(!isASAN)("prints a substring-rope jsx type after a prop's inspect.cust
        const props = { custom, children: "text" };
        console.log(Bun.inspect({ $$typeof: Symbol.for("react.element"), type, key: null, props }));`,
     ],
-    env: { ...bunEnv, Malloc: "1" },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });

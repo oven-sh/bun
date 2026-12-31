@@ -2373,7 +2373,7 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
         .map(line => /#\d+ 0x[0-9a-f]+ in ([^\n]+)/i.exec(line)?.[1]?.trim())
         .filter((frame): frame is string => Boolean(frame));
       const isAlloc = (f: string) =>
-        /^(?:__interceptor_|__sanitizer|_?malloc\b|_?malloc_zone|calloc|realloc|posix_memalign|operator new|mi_|bmalloc|bun_alloc|WTF::fast(?:Zeroed)?Malloc|WTF::Malloc)/i.test(
+        /^(?:__interceptor_|__sanitizer|_?malloc\b|_?malloc_zone|calloc|realloc|posix_memalign|(?:\S+::)?operator new|mi_|pas_|bmalloc|bun_alloc|WTF::(?:try)?fast\w*alloc|WTF::Malloc)/i.test(
           f,
         );
       const ownTree = (f: string) => {

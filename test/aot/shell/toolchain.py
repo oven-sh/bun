@@ -73,8 +73,8 @@ def run(command, cwd=None, seconds=120, env=None, stderr=subprocess.STDOUT):
 
 
 def shell_environment(env):
-    """For `testaot` and `jsc`, which exit without destroying their VM: LeakSanitizer would report that."""
-    return {**env, "ASAN_OPTIONS": env["ASAN_OPTIONS"] + ":detect_leaks=0"} if "ASAN_OPTIONS" in env else env
+    """For `testaot` and `jsc`, which exit without destroying their VM: LeakSanitizer would report that. They have no unwind tables."""
+    return {**env, "ASAN_OPTIONS": env["ASAN_OPTIONS"] + ":detect_leaks=0:fast_unwind_on_fatal=1"} if "ASAN_OPTIONS" in env else env
 
 
 def run_environment(options):

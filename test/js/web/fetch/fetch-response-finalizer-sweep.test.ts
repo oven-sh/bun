@@ -109,7 +109,7 @@ describe.skipIf(isWindows)("fetch Response Weak finalizer during GC sweep", () =
   }, 120_000);
 });
 
-// With the system's malloc, ASAN sees a read of a freed global object. The first few are never freed, only reused.
+// ASAN sees a read of a freed global object. The first few are never freed, only reused.
 test.skipIf(!isASAN)("a body that is still arriving outlives the realm that fetched it", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -130,11 +130,7 @@ test.skipIf(!isASAN)("a body that is still arriving outlives the realm that fetc
         console.log("ok");
       `,
     ],
-    env: {
-      ...bunEnv,
-      Malloc: "1",
-      ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
-    },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });

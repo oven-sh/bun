@@ -58,7 +58,6 @@ test
       env: {
         ...bunEnv,
         ITER: "20",
-        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "fast_unwind_on_fatal=1"].filter(Boolean).join(":"),
       },
       stdout: "pipe",
       stderr: "pipe",

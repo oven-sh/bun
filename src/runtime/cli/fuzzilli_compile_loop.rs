@@ -296,7 +296,7 @@ impl Channel {
     /// Returns once for each program, in a process of its own. The caller's process tells Fuzzilli how each of them ended.
     fn fork_for_each_program(&self) {
         Bun__REPRL__resetCoverage();
-        // A build with the address sanitizer allocates with libpas. A forked process would wait forever for a lock that its scavenger thread held.
+        // A build with the address sanitizer allocates with libpas under `WebKitMallocForceEnabled=1`. A forked process would wait forever for a lock that its scavenger thread held.
         #[cfg(bun_asan)]
         pas_scavenger_suspend();
         let mut counts = [0u64; 512];

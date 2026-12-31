@@ -82,7 +82,6 @@ test.skipIf(isWindows)(
 
 // Once the wrapper and the peer are collected, .ref()'s self-reference is the last reference to
 // the native port, and close() drops it partway through.
-// Malloc=1 routes bmalloc to the system allocator so ASAN can catch a read of the freed port.
 test.skipIf(!isASAN)("closing a ref()'d port during context destruction doesn't free it mid-close", async () => {
   await using proc = Bun.spawn({
     cmd: [
@@ -99,7 +98,7 @@ test.skipIf(!isASAN)("closing a ref()'d port during context destruction doesn't 
        Bun.gc(true);
        console.log(globals() === baseline ? "PASS" : "the realm's global was never collected");`,
     ],
-    env: { ...bunEnv, ...(isWindows ? {} : { Malloc: "1" }) },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });

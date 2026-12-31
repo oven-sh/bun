@@ -52,7 +52,6 @@ const {
   kAcceptedTLS,
   kArmHandshakeTimeout,
   kDestroyOnRead,
-  kUserUnrefed,
   kSharesWrites,
   kCarriesHttp2,
   kForeignListener,
@@ -367,6 +366,7 @@ const khandshakeTimer = Symbol("khandshakeTimer");
 const kerrorEmitted = Symbol("kerrorEmitted");
 // Node's _tlsOptions.server. `server` doesn't tell: node:http sets it on every socket it's given.
 const kTLSServer = Symbol("kTLSServer");
+const kUserUnrefed = Symbol("kUserUnrefed");
 // Set when readStop() dropped the handle's hold on the loop, so the read paths
 // only restore a hold they actually removed - re-refing a handle that never
 // held the loop (a wrapped duplex with no fd) would pin the process.

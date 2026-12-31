@@ -490,7 +490,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsCallWhenThreadIsEnding"), {
+  b.static(cpp("InternalThreads.cpp", "jsSetCallAfterEndOfThread"), {
     args: { callback: b.any },
     returns: b.undefined,
     capability: "heap",

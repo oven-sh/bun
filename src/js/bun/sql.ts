@@ -439,7 +439,7 @@ function abandonChildren(scope: Scope, err: Error | null) {
 }
 
 function warnOfOpenTransaction(scope: Scope) {
-  if (scope.connection !== null && !scope.pool.closed && (scope.kind === Kind.transaction || scope.children.size > 0))
+  if (scope.connection !== null && !scope.pool.closed && (scope.kind !== Kind.reservation || scope.children.size > 0))
     require("internal/threads").warnOnceOfCutOff("An SQL transaction");
 }
 
@@ -570,8 +570,10 @@ async function run(scope: Scope, callback: TransactionCallback) {
         USES_THREADS &&
         require("internal/threads").isOfAnotherThread(scope) &&
         result.some(query => query instanceof Query && require("internal/threads").refusesThisThread(query))
-      )
+      ) {
         await require("internal/threads").returnToThreadOf(scope);
+        if (require("internal/threads").isOfEndedThread(scope)) warnOfOpenTransaction(scope);
+      }
       result = await Promise.all(result);
     }
   } catch (error) {

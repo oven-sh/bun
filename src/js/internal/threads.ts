@@ -4,10 +4,10 @@
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
 /** While it closes what did not keep it alive. */
 const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
-/** Once, before this Thread closes its sockets. It keeps nothing alive, and is not called if the process or the Worker ends first. */
-const callWhenThreadIsEnding: (callback: () => void) => void = $newCppFunction(
+/** Each Thread has one. The main thread calls only that of the first Thread that still has one when it has ended. */
+const setCallAfterEndOfThread: (callback: (() => void) | undefined) => void = $newCppFunction(
   "InternalThreads.cpp",
-  "jsCallWhenThreadIsEnding",
+  "jsSetCallAfterEndOfThread",
   1,
 );
 /** This Thread does not report it as uncaught or unhandled. It must be new. */
@@ -88,6 +88,7 @@ class ThreadState {
   values: WeakMap<object, object> | undefined;
   ofHttpOutgoing: object | undefined;
   ofHttpServer: object | undefined;
+  queuedRequests: { isWaiting: WeakMap<object, boolean>; count: number } | undefined;
 
   constructor(tickQueue: any) {
     this.tickQueue = tickQueue;
@@ -103,6 +104,7 @@ class ThreadState {
     this.values = undefined;
     this.ofHttpOutgoing = undefined;
     this.ofHttpServer = undefined;
+    this.queuedRequests = undefined;
   }
 }
 
@@ -241,45 +243,6 @@ function leavesCallToHeir(marked: object, method: () => void, receiver: object):
 function keepToThisThread(object: any): void {
   markAsOfThisThread(object);
   object.$owningThread = becomeOwner();
-}
-
-const SafeWeakRef = WeakRef;
-const WeakRefPrototypeDeref = WeakRef.prototype.deref;
-type Visits = { visitors: WeakMap<object, (object: any) => void>; refs: WeakRef<object>[]; limit: number };
-const newSlotOfVisits = (): { visits?: Visits; rounds: number } => ({ visits: undefined, rounds: 0 });
-
-/** Calls `visit(object)` once when this Thread ends, unless the object has been collected. */
-function visitWhenThreadIsEnding<T extends object>(object: T, visit: (object: T) => void): void {
-  if (!onSpawnedThread()) return;
-  const slot = ofThread(newSlotOfVisits);
-  if (slot.visits === undefined) {
-    // Limited, because a listener can start the work again each time that a visit fails it.
-    if (isThreadEnding() && ++slot.rounds > 8) return;
-    slot.visits = { visitors: new SafeWeakMap(), refs: [], limit: 16 };
-    callWhenThreadIsEnding(makeVisits);
-  }
-  const { visits } = slot;
-  const { visitors, refs } = visits;
-  if (WeakMapPrototypeHas.$call(visitors, object)) return;
-  WeakMapPrototypeSet.$call(visitors, object, visit);
-  $arrayPush(refs, new SafeWeakRef(object));
-  if (refs.length < visits.limit) return;
-  let alive = 0;
-  for (let i = 0; i < refs.length; i++) if (WeakRefPrototypeDeref.$call(refs[i])) refs[alive++] = refs[i];
-  refs.length = alive;
-  visits.limit = 16 + 2 * alive;
-}
-
-function makeVisits(): void {
-  const slot = ofThread(newSlotOfVisits);
-  const { visits } = slot;
-  // What an earlier Thread asked for after its last round of closing.
-  if (visits === undefined) return;
-  slot.visits = undefined;
-  for (let i = 0; i < visits.refs.length; i++) {
-    const object = WeakRefPrototypeDeref.$call(visits.refs[i]);
-    if (object !== undefined) WeakMapPrototypeGet.$call(visits.visitors, object)(object);
-  }
 }
 
 type WatchForEnd = { timer: any; users: number };
@@ -919,6 +882,34 @@ function warnOnceOfCutOff(what: string): void {
   if (!hasWarned(what)) callOnThreadOf(asyncContextOfMainThread as any, () => warnOfCutOff(what));
 }
 
+function warnOfQueuedRequest(): void {
+  warnOfCutOff("A request that was waiting for a socket");
+}
+
+/** The queues that an http.Agent has for a Thread are dropped with it. Until then, each socket that it closes can serve them. */
+function didQueueRequest(request: any): void {
+  const thread = currentThread();
+  if (thread === mainThread || request.$owningThread !== thread.owner || request.destroyed) return;
+  const queued = (thread.queuedRequests ??= { isWaiting: new SafeWeakMap(), count: 0 });
+  if (WeakMapPrototypeGet.$call(queued.isWaiting, request)) return;
+  WeakMapPrototypeSet.$call(queued.isWaiting, request, true);
+  if (queued.count++ === 0) setCallAfterEndOfThread(warnOfQueuedRequest);
+}
+
+function forgetQueuedRequest(request: object, socket?: any): void {
+  const queued = currentThread().queuedRequests;
+  if (queued === undefined || !WeakMapPrototypeGet.$call(queued.isWaiting, request)) return;
+  if (isThreadEnding() && socket?.connecting) return forgetUnlessCanceled(request, socket);
+  WeakMapPrototypeSet.$call(queued.isWaiting, request, false);
+  if (--queued.count === 0) setCallAfterEndOfThread(undefined);
+}
+
+/** The next round of closing can cancel the socket, or the timer of its lookup. */
+function forgetUnlessCanceled(request: object, socket: any): void {
+  socket.once("connect", () => forgetQueuedRequest(request));
+  socket.once("close", () => isThreadEnding() || forgetQueuedRequest(request));
+}
+
 function hasReader(socket: any): boolean {
   return socket.listenerCount("data") + socket.listenerCount("readable") !== 0;
 }
@@ -1272,7 +1263,8 @@ export default {
   guardListen,
   isThreadEnding,
   isOfEndedThread,
-  visitWhenThreadIsEnding,
+  didQueueRequest,
+  forgetQueuedRequest,
   cutOff,
   warnOnceOfCutOff,
   reportCutOffResponse,

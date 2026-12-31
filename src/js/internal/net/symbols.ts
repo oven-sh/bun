@@ -27,8 +27,6 @@ export default {
   kSNIError: Symbol("kSNIError"),
   // tls.Server's addContext() map of hostname to SecureContext. https.Server adds the entries to its own listener.
   kSNIContexts: Symbol("kSNIContexts"),
-  // True from the program's unref() of a socket until its ref().
-  kUserUnrefed: Symbol("kUserUnrefed"),
   kVerifyError: Symbol("kVerifyError"),
   // net.Socket.prototype method behind the client-side `new tls.TLSSocket(socket)`.
   kUpgradeClientTLS: Symbol("kUpgradeClientTLS"),

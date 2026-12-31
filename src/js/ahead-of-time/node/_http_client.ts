@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b4ee84d1bc74ae1a0f5474c70ef3c319448e9a3fee877825888cec6797f433b8.
+// Written against that file with the SHA-256 d57e06d6358dd2af40753bc145cf141e10c8394da61cf9a9b7628df2c3ab814b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -27,6 +27,7 @@ const {
 } = require("node:_http_common");
 const { parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
 const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
+const forgetQueuedRequest = USES_THREADS ? require("internal/threads").forgetQueuedRequest : (undefined as never);
 const http = require("internal/http");
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
@@ -675,6 +676,7 @@ ClientRequest.prototype.destroy = function destroy(this: $Node.ClientRequest, er
     return this;
   }
   this.destroyed = true;
+  if (USES_THREADS) forgetQueuedRequest(this);
 
   // Close the http.client.request trace span if no response ever arrived
   // (req.destroy()/abort before headers); deduped by the per-request flag.
@@ -1235,6 +1237,8 @@ ClientRequest.prototype.onSocket = function onSocket(
   err?: Error | null,
 ) {
   if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
+  // An agent of a package can take it out of the queue itself.
+  if (USES_THREADS) forgetQueuedRequest(this, socket);
   // Attach the error listener synchronously so that any errors emitted on
   // the socket before onSocketNT runs (e.g. from a blocklist check or other
   // next-tick error) are forwarded to the request and can be caught by the

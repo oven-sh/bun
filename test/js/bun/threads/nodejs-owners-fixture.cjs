@@ -2,7 +2,6 @@
 // on another thread. Each call has to be refused or listed here. None may change anything, and the owner then finishes the exchange.
 process.removeAllListeners("warning");
 const assert = require("node:assert");
-const { AsyncLocalStorage } = require("node:async_hooks");
 const dgram = require("node:dgram");
 const EventEmitter = require("node:events");
 const http = require("node:http");
@@ -244,6 +243,16 @@ function serversWith(SNICallback) {
   ];
 }
 
+/** The argument of `work` resolves once its Thread has ended. */
+async function expectCutOff(what, work) {
+  const warned = once(process, "warning");
+  const { promise, resolve } = Promise.withResolvers();
+  const [done] = await new Thread(() => [work(promise)]).asyncJoin();
+  resolve();
+  await done;
+  assert.match((await warned)[0].message, new RegExp(`^${what}.* was cut off`));
+}
+
 const scenes = {
   async stream() {
     const [stream, gzip] = [new PassThrough(), zlib.createGzip()];
@@ -391,63 +400,36 @@ const scenes = {
     same(await failed, [denial]);
   },
 
-  async queuedRequestsOfEndedThread() {
-    const storage = new AsyncLocalStorage();
-    const paths = [];
-    const server = http.createServer((req, res) => (paths.push(req.url), res.end(Buffer.alloc(1e6))));
-    const port = await listen(server);
-    const refusal = "ConcurrentAccessError: The thread of this request ended while it was waiting for a socket. Await the response there";
-    const blockers = [
-      options => http.get({ ...options, lookup: noop }),
-      options => http.get(options, noop),
-      options => http.request(options).on("socket", socket => socket.unref()),
-    ];
-    for (let round = 0; round < rounds; round++) {
-      for (const block of blockers) {
-        for (const limit of ["maxSockets", "maxTotalSockets"]) {
-          const lookup = (_, options, answer) => answer(...found(options));
-          const options = { host: "a.test", port, lookup, agent: new http.Agent({ [limit]: 1 }) };
-          const events = [[], [], []];
-          function queue(i) {
-            const note = event => events[storage.getStore()].push(String(event ?? "close"));
-            const request = http.get({ ...options, path: "/queued" }, note).on("error", note).on("close", note);
-            if (i === 1) request.destroy(denial);
-          }
-          await new Thread(() => {
-            block(options).on("error", noop);
-            for (let i = 0; i < 3; i++) storage.run(i, queue, i);
-          }).asyncJoin();
-          options.agent.destroy();
-          same(events, [refusal, String(denial), refusal].map(error => [error, "close"]), String(block));
-        }
-      }
-    }
-    await close(server);
-    assert(!paths.includes("/queued"));
-  },
-
   async queuedRequestThatIsRetried() {
-    const agent = new http.Agent({ maxSockets: 1 });
-    const get = () => http.get({ host: "a.test", agent, lookup: noop });
-    for (let round = 0; round < 3 * rounds; round++) {
-      for (const later of [setTimeout, setImmediate, process.nextTick]) {
-        let failures = 0;
-        const retry = () => get().on("error", () => (failures++, later(retry, 1e6)));
-        await new Thread(() => void (get(), retry())).asyncJoin();
-        same(failures, later === setTimeout ? 1 : 9);
-      }
-    }
-    agent.destroy();
+    const server = http.createServer((_, res) => res.end(Buffer.alloc(1e6)));
+    const options = { host, port: await listen(server), agent: new http.Agent({ maxSockets: 1 }) };
+    const retry = () => http.get(options).on("error", () => require("node:fs").stat(".", retry));
+    await expectCutOff("A request", () => (http.get(options, noop).on("error", noop), retry()));
+    options.agent.destroy();
+    await close(server);
   },
 
-  async queuedRequestsThatNobodyNeeds() {
-    const options = { host: "a.test", lookup: noop, agent: new http.Agent({ maxSockets: 1 }) };
-    let closed = 0;
-    const get = () => http.get(options).on("close", () => closed++);
-    await new Thread(() => void (get(), get().destroy())).asyncJoin();
-    await new Thread(() => void (get().on("socket", socket => socket.unref()), get(), once(get(), "response"))).asyncJoin();
-    same(closed, 3);
-    options.agent.destroy();
+  async queuedRequestsThatTheEndOfTheirThreadServes() {
+    process.on("warning", assert.ifError);
+    const servers = [1, 2].map(() => http.createServer((req, res) => req.url === "/poll" || res.end()));
+    const [port, otherPort] = await Promise.all(servers.map(listen));
+    // Its answer is a task, with which a Thread that has begun to end goes on.
+    const lookup = (_, options, answer) => require("node:fs").stat(".", () => answer(...found(options)));
+    const get = (agent, options) => http.get({ host: "a.test", port, lookup, agent, ...options });
+    const statusOf = async request => {
+      const [response] = await once(request, "response");
+      await once(response.resume(), "close");
+      return response.statusCode;
+    };
+    const unrefWhenConnected = socket => socket.on("connect", socket.unref).on("error", noop);
+    for (const [limit, work] of [
+      [{ maxSockets: 1 }, agent => (get(agent, { path: "/poll" }).on("socket", unrefWhenConnected), statusOf(get(agent)))],
+      [{ maxTotalSockets: 1, keepAlive: true }, async agent => (await statusOf(get(agent)), statusOf(get(agent, { port: otherPort })))],
+    ]) {
+      const [status] = await new Thread(() => [work(new http.Agent(limit))]).asyncJoin();
+      same(await status, 200);
+    }
+    await Promise.all(servers.map(close));
   },
 
   async queuedRequestsAreCollected() {
@@ -461,32 +443,21 @@ const scenes = {
     assert(requests.filter(request => request.deref()).length < 25);
   },
 
-  async queuedRequestOfAnotherThread() {
+  async queuedRequestsThatAreWrapped() {
+    process.on("warning", assert.ifError);
     class Agent extends http.Agent {
-      requests = {};
+      addRequest(request, options) {
+        super.addRequest({ __proto__: request, onSocket: socket => request.onSocket(socket) }, options);
+      }
     }
-    const agent = new Agent({ maxSockets: 1, lookup: noop });
-    const queue = host => void (http.get({ host, agent }), http.get({ host, agent }).on("error", noop));
-    queue("a.test");
-    await new Thread(queue, "b.test").asyncJoin();
-    same(Object.keys(agent.requests), ["a.test:80:"]);
-  },
-
-  async queuedRequestThatIsConnecting() {
-    const errors = [];
-    const agent = Object.assign(new http.Agent({ maxSockets: 1 }), { createConnection: () => new PassThrough() });
-    await new Thread(() => {
-      const first = http.request({ agent }).on("error", noop);
-      let answer;
-      agent.createConnection = (_, callback) => void (answer = callback);
-      http.get({ agent }).on("error", error => (errors.push(error.name), answer(denial)));
-      first.on("socket", socket => socket.destroy());
-    }).asyncJoin();
-    same(errors, ["ConcurrentAccessError"]);
-    agent.destroy();
+    const server = http.createServer((_, res) => res.end());
+    const options = { host, port: await listen(server), agent: new Agent({ maxSockets: 1 }) };
+    await new Thread(() => Promise.all([1, 2].map(() => once(http.get(options), "close")))).asyncJoin();
+    await close(server);
   },
 
   async queuedRequestsThatAreSent() {
+    process.on("warning", assert.ifError);
     const server = http.createServer((_, res) => res.end());
     const port = await listen(server);
     for (const keepAlive of [false, true]) {
@@ -519,7 +490,7 @@ const scenes = {
     const closeOf = socket => new Promise(resolve => socket.on("close", resolve));
     const lookUp = later => connect(ends, { host: "a.test", lookup: (_, it, answer) => later.then(() => answer(...found(it))) });
     const agent = new http.Agent({ maxSockets: 1, lookup: noop });
-    const get = () => http.get({ host: "a.test", agent }).on("error", noop);
+    const get = options => http.get({ host: "a.test", agent, ...options }).on("error", noop);
     const begin = use => new Bun.SQL(":memory:").begin(use).catch(noop);
 
     // `later` resolves once the Thread has ended.
@@ -541,7 +512,7 @@ const scenes = {
       later => closeOf(lookUp(later).unref()),
       later => lookUp(later).destroy(),
       () => (get(), get().destroy()),
-      () => (get().on("socket", socket => socket.unref()), get()),
+      () => (get(), get({ signal: AbortSignal.abort() })),
       () => begin(noop),
     ])
       same(await warningsOf(work), [], String(work));
@@ -550,7 +521,7 @@ const scenes = {
       ["A paused connection", () => connect(sends).on("data", noop).pause()],
       ["A half-open connection", () => new PassThrough().pipe(halfOpen())],
       ["A connection that was waiting for its lookup", later => closeOf(lookUp(later))],
-      ["A request that was waiting for a socket", () => (get(), get(), get())],
+      ["A request that was waiting for a socket", () => (get(), get(), get().destroy().destroy())],
       ["An SQL transaction", later => begin(() => later)],
     ]) {
       const seen = once(process, "warning");
@@ -562,6 +533,36 @@ const scenes = {
     agent.destroy();
     for (const peer of peers) peer.destroy();
     await Promise.all(servers.map(close));
+  },
+
+  async warningOfTransactionThatReturnsQueries() {
+    await expectCutOff("An SQL transaction", later => new Bun.SQL(":memory:").begin(async sql => [sql`select 1`, await later]).catch(noop));
+  },
+
+  async warningOfSavepoint() {
+    await expectCutOff("An SQL transaction", later => new Bun.SQL(":memory:").begin(sql => sql.savepoint(() => later)).catch(noop));
+  },
+
+  async warningOfRequestBehindUnrefedSocket() {
+    const options = { host: "a.test", agent: new http.Agent({ maxSockets: 1, lookup: noop }) };
+    const get = () => http.get(options).on("socket", socket => socket.unref());
+    await expectCutOff("A request", () => (get(), get()));
+  },
+
+  async warningOfRequestThatGetsItsSocketTooLate() {
+    const server = http.createServer(noop);
+    let lookups = 0;
+    const lookup = (_, options, answer) => setTimeout(answer, lookups++ === 0 ? 0 : 1e6, ...found(options));
+    const options = { host: "a.test", port: await listen(server), agent: new http.Agent({ maxSockets: 1, lookup }) };
+    await expectCutOff("A request", () => (http.get(options).on("socket", socket => socket.on("connect", socket.unref)), http.get(options)));
+    await close(server);
+  },
+
+  async warningOfRequestLetsTheProcessExit() {
+    const options = { host: "a.test", agent: new http.Agent({ maxSockets: 1, lookup: noop }) };
+    const queue = () => void (http.get(options), http.get(options));
+    await expectCutOff("A request", queue);
+    process.on("beforeExit", () => new Thread(queue).join());
   },
 
   async closingSessionOfAnotherThread() {

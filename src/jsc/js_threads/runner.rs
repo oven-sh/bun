@@ -114,6 +114,8 @@ pub struct Group {
     /// The exit code of `bun test` so far, only while it waits for Threads between tests.
     failure_of_test_run: AtomicU8,
     time_that_tests_waited: Guarded<Duration>,
+    /// Only the first is posted: they would pile up while the root is blocked, and repeat `beforeExit`.
+    did_post_call_after_end: AtomicBool,
     /// Released before the threads are terminated, so that they see it and the exit code when they unwind.
     is_exit_requested: AtomicBool,
     /// Released before the root terminates its threads. A thread that waits for it polls.
@@ -195,6 +197,7 @@ impl Group {
             failed_threads: Guarded::new(Some(Vec::new())),
             failure_of_test_run: AtomicU8::new(0),
             time_that_tests_waited: Guarded::default(),
+            did_post_call_after_end: AtomicBool::new(false),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
             unrefd_waits_begun: AtomicU64::new(0),
@@ -1223,12 +1226,21 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             seats::leave_file_polls_to_heir(vm, owner);
             #[cfg(not(windows))]
             seats::age_buffers_now_and_then();
+            if let Some(callback) = seats::call_after_end().take()
+                && let Some(group) = vm.js_thread_group()
+                && !group.did_post_call_after_end.swap(true, Ordering::Relaxed)
+            {
+                post_to_root(vm.global(), callback.get(), |global, callback| {
+                    callback.call(global, JSValue::UNDEFINED, &[]).map(drop)
+                });
+            }
             break;
         }
     }
     if !vm.script_allowed() {
         vm.event_loop().release_pending_immediates();
     }
+    seats::call_after_end().set(None);
     seats::try_release(true);
     // Nothing may park after the release: an heir could start, and this Thread may yet get mail.
     vm.close_sqlite_databases_for_exit();
@@ -1309,35 +1321,11 @@ pub fn is_ending(vm: &VirtualMachine) -> bool {
     vm.is_ending_js_thread.get()
 }
 
-struct EndListener {
-    callback: crate::Strong,
-    abort_handle: crate::AbortHandleOf<Self>,
-}
-
-crate::impl_abort_handle_owner!(EndListener, abort_handle, |this, _cause| {
-    // SAFETY: the box of `call_when_ending`. Its handle has been unlinked, so this is the only call.
-    let listener = unsafe { bun_core::heap::take(this) };
-    let vm = VirtualMachine::get();
-    if is_ending(vm) {
-        vm.event_loop().run_callback(
-            vm.root_context.id(),
-            listener.callback.get(),
-            vm.global(),
-            JSValue::UNDEFINED,
-            &[],
-        );
-    }
-});
-
-// HOST_EXPORT(Bun__JSThreads__callWhenEnding, c)
-pub fn call_when_ending(vm: &VirtualMachine, callback: JSValue) {
-    let listener = Box::new(EndListener {
-        callback: crate::Strong::create(callback, vm.global()),
-        abort_handle: crate::AbortHandle::for_owner::<EndListener>(),
-    });
-    listener.abort_handle.set_only_waits_to_be_closed();
-    // SAFETY: only `on_abort` frees it.
-    unsafe { crate::AbortHandle::arm_owner(bun_core::heap::into_raw(listener), &vm.root_context) };
+// HOST_EXPORT(Bun__JSThreads__setCallAfterEnd, c)
+pub fn set_call_after_end(vm: &VirtualMachine, callback: JSValue) {
+    will_use_event_loop();
+    seats::call_after_end()
+        .set((!callback.is_undefined()).then(|| crate::Strong::create(callback, vm.global())));
 }
 
 pub(crate) fn excuse_error_if_ending(error: JSValue) {

@@ -21,6 +21,7 @@
 
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 const Duplex = require("internal/streams/duplex");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const { isUint8Array } = require("node:util/types");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const EventEmitter = require("node:events");
@@ -1038,6 +1039,10 @@ function stashSNIError(state) {
 // state). Synchronous resolutions are carried by serverName's return value;
 // asynchronous ones complete the parked handshake via resumeSNI.
 function onSNIResolution(state, err, context) {
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(state.socketHandle))
+    return require("internal/threads").callOnThreadOf(state.socketHandle!, () =>
+      process.nextTick(onSNIResolution, state, err, context),
+    );
   if (state.settled) return; // an SNICallback must resolve exactly once
   state.settled = true;
   consumeSNIResult(state, err, context);
@@ -2409,6 +2414,7 @@ function hasUnflushedWrites(connection) {
 
 function drainOnreadTail(self, fromRead?) {
   if (self[kOnreadTail] === undefined) return false;
+  if (USES_THREADS) checkCaller(self, "A socket");
   if (fromRead) self[kOnreadReadRequested] = true;
   if (!self[kOnreadDraining]) {
     self[kOnreadDraining] = true;
@@ -2576,6 +2582,7 @@ Object.defineProperty(Socket.prototype, "readyState", {
 });
 
 Socket.prototype.ref = function ref() {
+  if (USES_THREADS) checkCaller(this, "A socket");
   this[kUserUnrefed] = false;
   // An explicit ref() supersedes the hold a pause dropped on the user's behalf;
   // unrefAfterDrain must not give it up again.
@@ -2612,6 +2619,7 @@ Object.defineProperty(Socket.prototype, "remoteFamily", {
 });
 
 Socket.prototype.resetAndDestroy = function resetAndDestroy() {
+  if (USES_THREADS) checkCaller(this, "A socket");
   if (this._handle) {
     if (this.connecting) {
       this.once("connect", () => this._reset());
@@ -2631,6 +2639,7 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDelayMsecs = 0) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2654,6 +2663,7 @@ Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDel
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(enable = true) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 
@@ -2678,6 +2688,7 @@ function handleHasNoTypeOfService(socket, err) {
 // without a handle yet caches the value and applies it on connect.
 // https://github.com/nodejs/node/blob/614050b657e9757c1097aa85f92f2cb51149dc0d/lib/net.js#L661
 Socket.prototype.setTypeOfService = function setTypeOfService(tos) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   if (Number.isNaN(tos)) {
     throw $ERR_INVALID_ARG_TYPE("tos", "number", tos);
   }
@@ -2723,6 +2734,7 @@ function onStreamTimeout(stream) {
 
 Socket.prototype.setTimeout = {
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCaller(this, "A socket");
     if (this.destroyed) return this;
 
     this.timeout = msecs;
@@ -2755,6 +2767,7 @@ Socket.prototype._unrefTimer = function _unrefTimer() {
 };
 
 Socket.prototype.unref = function unref() {
+  if (USES_THREADS) checkCaller(this, "A socket");
   this[kUserUnrefed] = true;
   const socket = this._handle;
   if (!socket) {
@@ -2769,6 +2782,7 @@ Socket.prototype.unref = function unref() {
 
 // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/net.js#L785
 Socket.prototype.destroySoon = function destroySoon() {
+  if (USES_THREADS) checkCaller(this, "A socket");
   if (this.writable) this.end();
   if (this.writableFinished) this.destroy();
   else this.once("finish", this.destroy);
@@ -2950,7 +2964,9 @@ function lookupAndConnect(self, options) {
 
   $debug("connect: find host", host, addressType);
   $debug("connect: dns options", dnsopts);
-  const lookup = optionsLookup || dns.lookup;
+  const lookup = USES_THREADS
+    ? require("internal/threads").answeringHere(optionsLookup || dns.lookup)
+    : optionsLookup || dns.lookup;
 
   if (dnsopts.family !== 4 && dnsopts.family !== 6 && !localAddress && autoSelectFamily) {
     $debug("connect: autodetecting", host, port);
@@ -3534,12 +3550,14 @@ Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure
 };
 
 Server.prototype.ref = function ref() {
+  if (USES_THREADS) checkCaller(this._handle, "A listening socket");
   this._unref = false;
   this._handle?.ref();
   return this;
 };
 
 Server.prototype.unref = function unref() {
+  if (USES_THREADS) checkCaller(this._handle, "A listening socket");
   this._unref = true;
   this._handle?.unref();
   return this;

@@ -26,6 +26,7 @@
  * Modifications were made to the original code.
  */
 const { uncurryThis, SafeSet } = require("internal/primordials");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const { inspect, debuglog } = require("node:util");
 const { Buffer } = require("node:buffer");
 const {
@@ -1771,6 +1772,12 @@ class QuicStream {
    * @param {boolean} [isLocal]
    */
   constructor(privateSymbol, handle, session, direction, isLocal) {
+    if (USES_THREADS) {
+      const { becomeOwner, keepGeneratorsOf, kPassTheData } = require("internal/threads");
+      const self: any = this;
+      self.$owningThread = becomeOwner();
+      self[SymbolAsyncIterator] = keepGeneratorsOf(self[SymbolAsyncIterator], "A QUIC stream", kPassTheData);
+    }
     assertPrivateSymbol(privateSymbol);
 
     this.#handle = handle;
@@ -1875,6 +1882,7 @@ class QuicStream {
   }
 
   set highWaterMark(val) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     validateInteger(val, "highWaterMark", 0, 0xffffffff);
     const inner = this.#inner;
@@ -1891,6 +1899,7 @@ class QuicStream {
   }
 
   set onerror(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -1910,6 +1919,7 @@ class QuicStream {
   }
 
   set onblocked(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -1929,6 +1939,7 @@ class QuicStream {
   }
 
   set onreset(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -1948,6 +1959,7 @@ class QuicStream {
   }
 
   set onstopsending(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -1967,6 +1979,7 @@ class QuicStream {
   }
 
   set onheaders(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -1986,6 +1999,7 @@ class QuicStream {
   }
 
   set oninfo(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -2005,6 +2019,7 @@ class QuicStream {
   }
 
   set ontrailers(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -2024,6 +2039,7 @@ class QuicStream {
   }
 
   set onwanttrailers(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -2058,6 +2074,7 @@ class QuicStream {
   }
 
   set pendingTrailers(headers) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     const inner = this.#inner;
     assertIsQuicStream(this);
     assertHeadersSupported(inner.session);
@@ -2153,6 +2170,7 @@ class QuicStream {
    * @param {QuicStreamDestroyOptions} [options]
    */
   destroy(error?, options: QuicStreamDestroyOptions = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     const inner = this.#inner;
     if (inner.destroying || this.destroyed) return;
@@ -2223,6 +2241,7 @@ class QuicStream {
    * @param {ArrayBuffer|SharedArrayBuffer|ArrayBufferView|Blob} outbound
    */
   setOutbound(outbound) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) {
       throw $ERR_INVALID_STATE("Stream is destroyed");
@@ -2239,6 +2258,7 @@ class QuicStream {
    * @returns {boolean}
    */
   sendHeaders(headers, options: SendHeadersOptions = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) return false;
     if (getQuicSessionState(this.#inner.session).headersSupported === 2) {
@@ -2258,6 +2278,7 @@ class QuicStream {
    * @returns {boolean}
    */
   sendInformationalHeaders(headers) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) return false;
     if (getQuicSessionState(this.#inner.session).headersSupported === 2) {
@@ -2276,6 +2297,7 @@ class QuicStream {
    * @returns {boolean}
    */
   sendTrailers(headers) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) return false;
     if (getQuicSessionState(this.#inner.session).headersSupported === 2) {
@@ -2339,6 +2361,7 @@ class QuicStream {
     };
 
     function writeSync(chunk) {
+      if (USES_THREADS) checkCaller(stream, "A QUIC stream");
       if (closed || errored || stream.#inner.state.writeEnded || drainWakeup != null) {
         return false;
       }
@@ -2353,6 +2376,7 @@ class QuicStream {
     }
 
     async function write(chunk, options: QuicStreamWriterOptions = kEmptyObject) {
+      if (USES_THREADS) checkCaller(stream, "A QUIC stream");
       validateObject(options, "options");
       const { signal } = options;
       if (signal !== undefined) {
@@ -2373,6 +2397,7 @@ class QuicStream {
     }
 
     function writevSync(chunks) {
+      if (USES_THREADS) checkCaller(stream, "A QUIC stream");
       if (closed || errored || stream.#inner.state.writeEnded || drainWakeup != null) {
         return false;
       }
@@ -2388,6 +2413,7 @@ class QuicStream {
     }
 
     async function writev(chunks, options: QuicStreamWriterOptions = kEmptyObject) {
+      if (USES_THREADS) checkCaller(stream, "A QUIC stream");
       validateObject(options, "options");
       const { signal } = options;
       if (signal !== undefined) {
@@ -2410,6 +2436,7 @@ class QuicStream {
     }
 
     function endSync() {
+      if (USES_THREADS) checkCaller(stream, "A QUIC stream");
       if (errored) return -1;
 
       if (closed) return totalBytesWritten;
@@ -2444,6 +2471,7 @@ class QuicStream {
     }
 
     function fail(reason?: unknown) {
+      if (USES_THREADS) checkCaller(stream, "A QUIC stream");
       if (closed || errored) return;
       errored = true;
       error = reason ?? $ERR_INVALID_STATE("Failed");
@@ -2475,6 +2503,7 @@ class QuicStream {
       end,
       fail,
       [drainableProtocol]() {
+        if (USES_THREADS) checkCaller(stream, "A QUIC stream");
         if (closed || errored) return null;
         if (drainWakeup != null) return drainWakeup.promise;
         if (stream.#inner.state.writeDesiredSize > 0) return null;
@@ -2496,7 +2525,8 @@ class QuicStream {
       return (inner.writer = writer);
     }
 
-    if (!USES_THREADS) handle!.initStreamingSource();
+    if (USES_THREADS) require("internal/threads").keepWriter(writer);
+    else handle!.initStreamingSource();
     initStreamingBackpressure(this);
 
     return (inner.writer = writer);
@@ -2509,6 +2539,7 @@ class QuicStream {
    * @param {any} body
    */
   setBody(body) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) {
       throw $ERR_INVALID_STATE("Stream is destroyed");
@@ -2545,6 +2576,7 @@ class QuicStream {
    * @param {number|bigint} code
    */
   stopSending(code = 0n) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) return;
     this.#handle!.stopSending(BigInt(code));
@@ -2558,6 +2590,7 @@ class QuicStream {
    * @param {number|bigint} code
    */
   resetStream(code = 0n) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) return;
     code = BigInt(code);
@@ -2593,6 +2626,7 @@ class QuicStream {
    * @param {StreamPriority} [options]
    */
   setPriority(options: StreamPriority = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC stream");
     assertIsQuicStream(this);
     if (this.destroyed) return;
     if (!getQuicSessionState(this.#inner.session).isPrioritySupported) {
@@ -2999,6 +3033,7 @@ class QuicSession {
    * @param {QuicEndpoint} endpoint
    */
   constructor(privateSymbol, handle, endpoint) {
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     assertPrivateSymbol(privateSymbol);
 
     this.#handle = handle;
@@ -3068,6 +3103,7 @@ class QuicSession {
   }
 
   set onerror(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3090,6 +3126,7 @@ class QuicSession {
   }
 
   set onstream(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3107,6 +3144,7 @@ class QuicSession {
   }
 
   set ondatagram(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3130,6 +3168,7 @@ class QuicSession {
   }
 
   set ondatagramstatus(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3149,6 +3188,7 @@ class QuicSession {
   }
 
   set onpathvalidation(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3167,6 +3207,7 @@ class QuicSession {
   }
 
   set onkeylog(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3183,6 +3224,7 @@ class QuicSession {
   }
 
   set onqlog(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3207,6 +3249,7 @@ class QuicSession {
   }
 
   set onsessionticket(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3226,6 +3269,7 @@ class QuicSession {
   }
 
   set onversionnegotiation(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3243,6 +3287,7 @@ class QuicSession {
   }
 
   set onhandshake(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3260,6 +3305,7 @@ class QuicSession {
   }
 
   set onnewtoken(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3279,6 +3325,7 @@ class QuicSession {
   }
 
   set onearlyrejected(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3296,6 +3343,7 @@ class QuicSession {
   }
 
   set onorigin(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3315,6 +3363,7 @@ class QuicSession {
   }
 
   set ongoaway(fn) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (fn === undefined) {
@@ -3347,6 +3396,7 @@ class QuicSession {
   }
 
   set maxPendingDatagrams(val) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     validateInteger(val, "maxPendingDatagrams", 0, 0xffff);
     this.#inner.state.maxPendingDatagrams = val;
@@ -3515,6 +3565,7 @@ class QuicSession {
    * @returns {Promise<QuicStream>}
    */
   async createBidirectionalStream(options: OpenStreamOptions = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     return await this.#createStream(kStreamDirectionBidirectional, options);
   }
@@ -3526,6 +3577,7 @@ class QuicSession {
    * @returns {Promise<QuicStream>}
    */
   async createUnidirectionalStream(options: OpenStreamOptions = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     return await this.#createStream(kStreamDirectionUnidirectional, options);
   }
@@ -3551,6 +3603,7 @@ class QuicSession {
    * @returns {Promise<bigint>} The datagram ID
    */
   async sendDatagram(datagram, encoding = "utf8") {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     if (this.#isClosedOrClosing) {
       throw $ERR_INVALID_STATE("Session is closed");
@@ -3595,6 +3648,7 @@ class QuicSession {
   }
 
   updateKey() {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     if (this.#isClosedOrClosing) {
       throw $ERR_INVALID_STATE("Session is closed");
@@ -3629,6 +3683,7 @@ class QuicSession {
    * @returns {Promise<void>}
    */
   close(options: SessionCloseOptions = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     options = validateCloseOptions(options);
     const inner = this.#inner;
@@ -3694,6 +3749,7 @@ class QuicSession {
    *   string included in the CONNECTION_CLOSE frame (diagnostic only).
    */
   destroy(error?, options?: SessionCloseOptions) {
+    if (USES_THREADS) checkCaller(this, "A QUIC session");
     assertIsQuicSession(this);
     const inner = this.#inner;
     if (inner.destroying || this.destroyed) return;
@@ -4607,6 +4663,7 @@ class QuicEndpoint {
    * @param {EndpointOptions} config
    */
   constructor(config: EndpointOptions = kEmptyObject) {
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     const options = this.#processEndpointOptions(config);
     // The native side keeps them for each thread.
     if (USES_THREADS) setCallbacks(nativeCallbacks);
@@ -4670,6 +4727,7 @@ class QuicEndpoint {
    * @type {boolean}
    */
   set busy(val) {
+    if (USES_THREADS) checkCaller(this, "A QUIC endpoint");
     assertIsQuicEndpoint(this);
     assertEndpointNotClosedOrClosing(this);
     const inner = this.#inner;
@@ -4698,6 +4756,7 @@ class QuicEndpoint {
   }
 
   set maxConnectionsPerHost(val) {
+    if (USES_THREADS) checkCaller(this, "A QUIC endpoint");
     assertIsQuicEndpoint(this);
     validateInteger(val, "maxConnectionsPerHost", 0, 0xffff);
     this.#inner.state.maxConnectionsPerHost = val;
@@ -4714,6 +4773,7 @@ class QuicEndpoint {
   }
 
   set maxConnectionsTotal(val) {
+    if (USES_THREADS) checkCaller(this, "A QUIC endpoint");
     assertIsQuicEndpoint(this);
     validateInteger(val, "maxConnectionsTotal", 0, 0xffff);
     this.#inner.state.maxConnectionsTotal = val;
@@ -4835,6 +4895,7 @@ class QuicEndpoint {
    * @returns {Promise<void>} Returns this.closed
    */
   close() {
+    if (USES_THREADS) checkCaller(this, "A QUIC endpoint");
     assertIsQuicEndpoint(this);
     if (!this.#isClosedOrClosing) {
       debug("gracefully closing the endpoint");
@@ -4893,6 +4954,7 @@ class QuicEndpoint {
    * @returns {Promise<void>} Returns this.closed
    */
   destroy(error?) {
+    if (USES_THREADS) checkCaller(this, "A QUIC endpoint");
     assertIsQuicEndpoint(this);
     debug("destroying the endpoint");
     const inner = this.#inner;
@@ -4919,6 +4981,7 @@ class QuicEndpoint {
    * @param {SNIContextOptions} [options]
    */
   setSNIContexts(entries, options: SNIContextOptions = kEmptyObject) {
+    if (USES_THREADS) checkCaller(this, "A QUIC endpoint");
     assertIsQuicEndpoint(this);
     if (this.#handle === undefined) {
       throw $ERR_INVALID_STATE("Endpoint is destroyed");
@@ -5091,6 +5154,7 @@ function findSuitableEndpoint() {
  */
 function processEndpointOption(endpoint, reuseEndpoint, forServer): QuicEndpoint {
   if (isQuicEndpoint(endpoint)) {
+    if (USES_THREADS) checkCaller(endpoint, "A QUIC endpoint");
     return endpoint;
   }
   if (endpoint !== undefined) {

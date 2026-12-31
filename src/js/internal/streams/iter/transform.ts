@@ -398,6 +398,7 @@ function makeZlibTransform(createHandleFn: CreateHandle, processFlag: number, fi
 
       // Dispatch input to the threadpool and return a promise.
       function processInputAsync(input: Uint8Array, flushFlag: number) {
+        if (USES_THREADS) require("internal/threads").checkCaller(handle, "A zlib transform");
         const { promise, resolve, reject } = Promise.withResolvers<void>();
         resolveWrite = resolve;
         rejectWrite = reject;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9eb8b25a94fffb1ac9fde109699d3d15a7bc1d4f7696801b4b3d2be8b9d7b33c.
+// Written against that file with the SHA-256 1fb312d45afed23edb175b9377f89a4cdcf3318bd799cd579d742d1726bf9bb6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -29,6 +29,7 @@ const {
 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
 const noTickWaits = USES_THREADS ? require("internal/threads").noTickWaits : (undefined as never);
 let statusMessageLastChecked = "";
@@ -553,6 +554,7 @@ function normalizeServerTls(tls: $Node.HttpServerTLSOptions) {
 
 // uWS parses the connections it accepts. Every other Duplex gets Node's connection listener.
 function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
+  if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
@@ -1155,6 +1157,7 @@ function onRequestTimeout(socket: $Node.HttpSocket) {
 }
 
 Server.prototype.ref = function (this: $Node.HttpServer) {
+  if (USES_THREADS) checkCaller(this[serverSymbol], "A listening socket");
   // Only what unref() let go of: a socket can have an unref() of the program's own.
   const handedOff = this[kHandedOffSockets];
   if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
@@ -1164,6 +1167,7 @@ Server.prototype.ref = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.unref = function (this: $Node.HttpServer) {
+  if (USES_THREADS) checkCaller(this[serverSymbol], "A listening socket");
   this._unref = true;
   this[serverSymbol]?.unref?.();
   const handedOff = this[kHandedOffSockets];
@@ -3692,6 +3696,7 @@ function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventNa
 function noopOnData() {}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket: $Node.HttpServerSocket) {
+  if (USES_THREADS) checkCaller(socket, "A socket");
   const parser = socket.parser;
   if (parser == null || !parser._consumed) return;
   parser._consumed = false;
@@ -5087,12 +5092,14 @@ Object.defineProperty(ServerResponse.prototype, "writableCorked", {
 });
 
 ServerResponse.prototype.cork = function cork(this: $Node.ServerResponse) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   const handle = this[kHandle];
   if (!handle || holdsOutput(handle)) return OutgoingMessagePrototype.cork.$call(this);
   this.socket?.cork();
 };
 
 ServerResponse.prototype.uncork = function uncork(this: $Node.ServerResponse) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (!this[kHandle] || outgoingWritableCorked!.$call(this) > 0) return OutgoingMessagePrototype.uncork.$call(this);
   this.socket?.uncork();
 };
@@ -5188,6 +5195,7 @@ ServerResponse.prototype.writeEarlyHints = function (
   hints: Record<string, string | string[]>,
   cb?: $Node.HttpWriteCallback,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   validateObject(hints, "hints");
 
   if (hints.link === null || hints.link === undefined) {
@@ -5229,6 +5237,7 @@ ServerResponse.prototype.writeInformation = function writeInformation(
   headers?: $Node.HttpHeadersInit | null,
   cb?: $Node.HttpWriteCallback,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this.headersSent) {
     throw $ERR_HTTP_HEADERS_SENT("write");
   }
@@ -5277,6 +5286,7 @@ ServerResponse.prototype.writeProcessing = function (this: $Node.ServerResponse,
 };
 
 ServerResponse.prototype.writeContinue = function (this: $Node.ServerResponse, cb?: () => void) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this.headersSent) {
     throw $ERR_HTTP_HEADERS_SENT("write");
   }
@@ -6294,6 +6304,7 @@ const responseDetachSocket = (ServerResponse.prototype.detachSocket = function (
   this: $Node.ServerResponse,
   socket: $Node.HttpSocket | null | undefined,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   // socket can be null when the stream destroyer detached the request's
   // socket (req.socket = null) before the response finished.
   if (socket && socket._httpMessage === this) {
@@ -6442,6 +6453,7 @@ const OriginalWriteHeadFn = (ServerResponse.prototype.writeHead = function (
   statusMessage?: string | $Node.HttpHeadersInit | null,
   headers?: $Node.HttpHeadersInit | null,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   return writeHead(this, statusCode, statusMessage, headers, true);
 });
 
@@ -6529,6 +6541,8 @@ function leaveShortRoads(res: $Node.ServerResponse): void {
 }
 
 ServerResponse.prototype.assignSocket = function (this: $Node.ServerResponse, socket: $Node.HttpSocket) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
+  if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
   if (socket._httpMessage) {
     throw $ERR_HTTP_SOCKET_ASSIGNED();
   }

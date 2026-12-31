@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8f0e30f48e8ff0bbfbec559ab8250309aaa721149fc48176dc765014cb63bd37.
+// Written against that file with the SHA-256 e0b4e08794647bfb899278d1067d857b507aa1dbf67557d659bf0c4ded035f9a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -661,6 +661,8 @@ function WriteStream(
 
   // Enable fast path
   if (fastPath) {
+    if (USES_THREADS && (fd === 1 || fd === 2))
+      require("internal/process/shared_stdio").keepListenersOnTheirThreads(this);
     this[kWriteStreamFastPath] = fd != null ? fastWriter : true;
     this._write = underscoreWriteFast;
     this._writev = undefined;

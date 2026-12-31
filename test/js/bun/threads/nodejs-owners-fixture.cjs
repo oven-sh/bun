@@ -1,0 +1,534 @@
+// `nodejs-owners-fixture.cjs <scene> <owner>` calls every method of the live objects of a scene, and every adapter that takes one,
+// on another thread. Each call has to be refused or listed here. None may change anything, and the owner then finishes the exchange.
+process.removeAllListeners("warning");
+const assert = require("node:assert");
+const dgram = require("node:dgram");
+const EventEmitter = require("node:events");
+const http = require("node:http");
+const http2 = require("node:http2");
+const https = require("node:https");
+const net = require("node:net");
+const readline = require("node:readline");
+const Stream = require("node:stream");
+const { text } = require("node:stream/consumers");
+const tls = require("node:tls");
+const { types } = require("node:util");
+const zlib = require("node:zlib");
+const WebSocket = require("ws");
+// A compiled program lacks it.
+const iter = process.getBuiltinModule("node:stream/iter");
+
+const { once } = EventEmitter;
+const { PassThrough, Readable, Writable } = Stream;
+const { pipeline } = Stream.promises;
+const credentials = JSON.parse(process.env.TLS_OPTIONS);
+const host = "127.0.0.1";
+const noop = () => {};
+const same = assert.deepStrictEqual;
+const listen = async server => (await once(server.listen(0, host), "listening"), server.address().port);
+const close = emitter => Promise.all([once(emitter, "close"), emitter.close()]);
+const textOfBatches = async batches => Buffer.concat((await Array.fromAsync(batches)).flat()).toString();
+
+async function* throughGenerator(source) {
+  for await (const chunk of source) yield chunk;
+}
+
+const changesNothing =
+  /^(get(Raw)?Header(s|Names)?|hasHeader|isPaused|address|getConnections|getSendQueue\w+|getPrompt|getCursorPos|getsockname|enableTrace|priority|should\w+)$/;
+// Listeners are shared, and a server that is not listening has no thread. The rest is tried as an adapter.
+const isNotTried =
+  /^(_.*|constructor|emit|eventNames|on|off|(add|remove|prepend)(Event)?Listener|listen|pipe|compose|map|filter|flatMap|take|drop|iterator)$/;
+
+// For what checks its arguments first.
+const argumentsOf = {
+  write: ["x"],
+  setTimeout: [1e6],
+  every: [noop],
+  find: [noop],
+  forEach: [noop],
+  reduce: [noop],
+  some: [noop],
+  params: [1, 0, noop],
+  exportKeyingMaterial: [8, "label"],
+  setMaxSendFragment: [600],
+  addContext: ["a.test", credentials],
+  setSecureContext: [credentials],
+  setTicketKeys: [Buffer.alloc(48)],
+};
+
+const addAbortSignal = stream => Stream.addAbortSignal(new AbortController().signal, stream);
+const ofReadable = {
+  on: stream => stream.on("data", noop),
+  once: stream => stream.once("readable", noop),
+  pipe: stream => stream.pipe(new PassThrough()),
+  pipeline: stream => pipeline(stream, new PassThrough()),
+  compose: stream => stream.compose(new PassThrough()),
+  map: stream => stream.map(noop).toArray(),
+  take: stream => stream.take(1).toArray(),
+  iterator: stream => stream.iterator().next(),
+  "Readable.from": stream => Readable.from(stream).toArray(),
+  "Readable.wrap": stream => Readable.wrap(stream),
+  "stream.destroy": stream => Stream.destroy(stream),
+  addAbortSignal,
+  emitKeypressEvents: stream => readline.emitKeypressEvents(stream),
+  text,
+  ...(iter && { fromReadable: stream => iter.text(iter.fromReadable(stream)) }),
+};
+const ofWritable = {
+  pipe: stream => new PassThrough().pipe(stream),
+  "legacy pipe": stream => new Stream().pipe(stream),
+  pipeline: stream => pipeline(["x"], stream),
+  "stream.destroy": stream => Stream.destroy(stream),
+  addAbortSignal,
+  question(output) {
+    const lines = readline.createInterface({ input: new PassThrough(), output });
+    try {
+      lines.question("?", assert.fail);
+    } finally {
+      lines.write("a line\n");
+    }
+  },
+  Readline: stream => new readline.promises.Readline(stream),
+  ...(iter && { fromWritable: stream => iter.fromWritable(stream) }),
+};
+const unread = { [Symbol.iterator]: () => process.exit(2) };
+const ofWriter = {
+  pipeTo: writer => iter.pipeTo(unread, writer),
+  pipeToSync: writer => iter.pipeToSync(unread, writer),
+};
+const ofSocket = {
+  "http.Server": socket => http.createServer().emit("connection", socket),
+  assignSocket: socket => new http.ServerResponse({}).assignSocket(socket),
+  Http2Server: socket => http2.createServer().emit("connection", socket),
+  "http2.connect": socket => http2.connect("http://localhost", { createConnection: () => socket }),
+  "tls.Server": socket => tls.createServer(credentials).emit("connection", socket),
+  handleUpgrade: socket => new WebSocket.Server({ noServer: true }).handleUpgrade({ headers: {} }, socket),
+};
+
+function* callsOf(object) {
+  if (typeof object === "function") return yield ["()", object];
+  const seen = new Set();
+  const shared = [null, Object.prototype, EventEmitter.prototype];
+  for (let holder = object; !shared.includes(holder); holder = Object.getPrototypeOf(holder)) {
+    for (const key of Reflect.ownKeys(holder)) {
+      const isPublic =
+        typeof key === "string" ? !isNotTried.test(key) : key === Symbol.dispose || key === Symbol.asyncDispose;
+      if (!isPublic || seen.has(key)) continue;
+      seen.add(key);
+      const { value } = Object.getOwnPropertyDescriptor(holder, key);
+      if (typeof value === "function") yield [String(key), () => object[key](...(argumentsOf[key] ?? []))];
+    }
+  }
+  const adapters = [
+    object instanceof Readable && ofReadable,
+    object instanceof Stream && object.write && ofWritable,
+    object instanceof net.Socket && ofSocket,
+    iter && object.writevSync && ofWriter,
+    object instanceof WebSocket && { createWebSocketStream: WebSocket.createWebSocketStream },
+  ];
+  for (const [name, adapt] of adapters.flatMap(table => Object.entries(table || {})))
+    yield [`given to ${name}`, () => adapt(object)];
+}
+
+function stateOf(object, path = "", depth = 2, state = new Map()) {
+  for (const key of Reflect.ownKeys(object)) {
+    const { value } = Object.getOwnPropertyDescriptor(object, key);
+    const name = `${path}.${key.description ?? key}`;
+    state.set(name, value);
+    if (depth > 1 && value && typeof value === "object" && !types.isProxy(value) && !ArrayBuffer.isView(value))
+      stateOf(value, name, depth - 1, state);
+  }
+  return state;
+}
+
+/** The owner is blocked meanwhile, so that any change is the other thread's. `accepted` has more calls that need no refusal. */
+async function sweep(objects, accepted = /^$/) {
+  const problems = [];
+  await new Thread(async () => {
+    for (const [label, object] of Object.entries(objects)) {
+      const calls = [...callsOf(object)];
+      assert(calls.length > 0, label);
+      let before = stateOf(object);
+      for (const [name, call] of calls) {
+        let outcome = "is not refused";
+        (async () => call())().catch(error => (outcome = error));
+        await new Promise(setImmediate);
+        if (
+          !(outcome instanceof ConcurrentAccessError) &&
+          !changesNothing.test(name) &&
+          !accepted.test(`${label}.${name}`)
+        )
+          problems.push(`${label} ${name}: ${outcome}`);
+        const after = stateOf(object);
+        const changed = [...new Map([...before, ...after]).keys()].filter(
+          key => !Object.is(before.get(key), after.get(key)),
+        );
+        if (changed.length > 0) problems.push(`${label} ${name}: changes ${changed.slice(0, 3)}`);
+        before = after;
+      }
+    }
+    if (problems.length === 0) return;
+    console.error(problems.join("\n"));
+    process.exit(1);
+  }).join();
+}
+
+async function ofSockets(module, event) {
+  const server = module.createServer({ ...credentials, allowHalfOpen: true });
+  const client = module.connect({ host, port: await listen(server), ca: credentials.cert });
+  const [[socket]] = await Promise.all([once(server, event + "ion"), once(client, event)]);
+  await sweep({ client, server });
+  const received = [];
+  socket.on("data", chunk => received.push(chunk)).on("end", () => socket.end(Buffer.concat(received)));
+  same(await text(client.end("ab")), "ab");
+  await close(server);
+}
+
+async function ofHttp(module) {
+  const server = module.createServer(module === https ? credentials : {}).setTimeout(1e6);
+  const request = module.request({
+    host,
+    port: await listen(server),
+    method: "POST",
+    ca: credentials.cert,
+    agent: false,
+  });
+  request.write("a");
+  const [req, res] = await once(server, "request");
+  const body = req[Symbol.asyncIterator]();
+  same(String((await body.next()).value), "a");
+  await sweep(
+    { server, socket: req.socket, prependListener: () => req.socket.prependListener("data", noop) },
+    /server.setTimeout|socket.(setEncoding|resetAndDestroy)/,
+  );
+  if (module === http) await sweep({ request, req, res, body });
+  res.write("1");
+  const [response] = await once(request.end("b"), "response");
+  if (module === http) await sweep({ response, res });
+  res.end(`${await text(body)} ${req.socket.remoteAddress}`);
+  same([response.statusCode, await text(response)], [200, "1b " + host]);
+  if (module === https) same(server.getTicketKeys().length, 48);
+  await close(server);
+}
+
+async function ofHttp2(event, use) {
+  const server = http2.createServer();
+  const session = http2.connect(`http://${host}:${await listen(server)}`);
+  const request = session.request({ ":method": "POST" }).on("aborted", assert.fail);
+  request.write("a");
+  const [from, to] = await use(await once(server, event), { request, session });
+  from.on("aborted", assert.fail).pipe(to);
+  const [headers] = await once(request.end("b"), "response");
+  same([headers[":status"], await text(request)], [200, "ab"]);
+  await Promise.all([close(session), close(server)]);
+}
+
+const scenes = {
+  async stream() {
+    const [stream, gzip] = [new PassThrough(), zlib.createGzip()];
+    const unused = stream[Symbol.asyncIterator]();
+    stream.write("a");
+    await sweep({ stream, gzip, unused, "close(callback)": () => gzip.close(assert.fail) });
+    stream.end("b");
+    same(await pipeline(unused, gzip, zlib.createGunzip(), text), "ab");
+  },
+
+  async destroyedStream() {
+    const streams = { readable: new Readable().destroy(), writable: new Writable().destroy() };
+    await sweep(streams, /given to (stream.destroy|compose)/);
+    for (const stream of Object.values(streams))
+      await assert.rejects(stream[Symbol.asyncDispose](), { code: "ERR_STREAM_PREMATURE_CLOSE" });
+  },
+
+  async webStream() {
+    for (const stream of [new ReadableStream(), new WritableStream()]) {
+      await new Thread(() => {
+        const { signal } = new AbortController();
+        assert.throws(() => Stream.addAbortSignal(signal, stream), ConcurrentAccessError);
+        same(EventEmitter.getEventListeners(signal, "abort"), []);
+      }).asyncJoin();
+    }
+  },
+
+  async refusedCleanup() {
+    for (const wrap of [stream => stream, stream => stream.map(chunk => chunk), throughGenerator]) {
+      const file = require("node:fs").createReadStream(process.execPath).on("error", noop);
+      const closed = new Promise(resolve => file.on("close", resolve));
+      const chunks = wrap(file)[Symbol.asyncIterator]();
+      await chunks.next();
+      await assert.rejects(new Thread(async () => chunks.return()).asyncJoin(), ConcurrentAccessError);
+      assert(!file.destroyed);
+      await (wrap === throughGenerator ? file.destroy() : chunks.return());
+      await closed;
+    }
+
+    const lines = await new Thread(() => readline.createInterface(new PassThrough())).asyncJoin();
+    const closed = once(lines, "close");
+    assert.throws(() => lines.close(), ConcurrentAccessError);
+    await closed;
+  },
+
+  async net() {
+    await ofSockets(net, "connect");
+
+    const server = net.createServer(socket => socket.end("ab"));
+    const { promise, resolve } = Promise.withResolvers();
+    let reads = 0;
+    const onread = { buffer: Buffer.alloc(1), callback: () => (resolve(), ++reads > 1) };
+    const paused = net.connect({ host, port: await listen(server), onread });
+    await promise;
+    await sweep({ paused });
+    await Promise.all([once(paused.resume(), "close"), close(server)]);
+    same(reads, 2);
+  },
+
+  async tls() {
+    await ofSockets(tls, "secureConnect");
+  },
+
+  async http() {
+    await ofHttp(http);
+  },
+
+  async https() {
+    await ofHttp(https);
+  },
+
+  async http2() {
+    await ofHttp2("stream", async ([stream], ofClient) => {
+      await sweep({ ...ofClient, stream, serverSession: stream.session });
+      stream.respond();
+      return [stream, stream];
+    });
+  },
+
+  async http2Compat() {
+    await ofHttp2("request", async ([req, res]) => (await sweep({ req, res }), [req, res]));
+  },
+
+  async dgram() {
+    const [sender, receiver] = [dgram.createSocket("udp4"), dgram.createSocket("udp4")];
+    await once(receiver.bind(0, host), "listening");
+    await sweep({ sender, receiver });
+    sender.send("a", receiver.address().port, host);
+    same(String((await once(receiver, "message"))[0]), "a");
+    await Promise.all([close(sender), close(receiver)]);
+  },
+
+  async ws() {
+    const server = new WebSocket.Server({ port: 0, host });
+    await once(server, "listening");
+    const client = new WebSocket(`ws://${host}:${server.address().port}`);
+    const [[socket]] = await Promise.all([once(server, "connection"), once(client, "open")]);
+    await sweep({ client, socket, "server.close": () => server.close() });
+    client.send("a");
+    same(String((await once(socket, "message"))[0]), "a");
+    await Promise.all([close(client), close(server)]);
+  },
+
+  async readline() {
+    for (const { createInterface } of [readline, readline.promises]) {
+      for (const terminal of [false, true]) {
+        const input = new PassThrough();
+        const lines = createInterface({ input, output: new PassThrough(), terminal });
+        await sweep({ lines });
+        await sweep({ paused: lines.pause() });
+        input.end("a\nb\n");
+        same(await Array.fromAsync(lines.resume()), ["a", "b"]);
+      }
+    }
+    const output = new PassThrough();
+    const cursor = new readline.promises.Readline(output).cursorTo(0);
+    await sweep({ cursor });
+    await cursor.commit();
+    same(await text(output.end()), "\x1b[1G");
+  },
+
+  async undici() {
+    const server = http.createServer((_, response) => response.end("ab"));
+    const { body } = await require("undici").request(`http://${host}:${await listen(server)}`);
+    await sweep({ dump: () => body.dump() });
+    same(await new Thread(() => body.text()).asyncJoin(), "ab");
+    await close(server);
+  },
+
+  async quic() {
+    const quic = require("node:quic");
+    const accepted = Promise.withResolvers();
+    const identity = {
+      keys: [require("node:crypto").createPrivateKey(credentials.key)],
+      certs: [Buffer.from(credentials.cert)],
+    };
+    const server = await quic.listen(session => void (session.onstream = accepted.resolve), {
+      sni: { "*": identity },
+      alpn: "test",
+      endpoint: { address: host + ":0" },
+    });
+    const endpoint = new quic.QuicEndpoint();
+    const connect = () => quic.connect(address, { endpoint, alpn: "test", verifyPeer: "manual" });
+    const { address } = server;
+    const session = await connect();
+    const request = await session.createBidirectionalStream();
+    const { writer } = request;
+    await request.opened;
+    await writer.write("a");
+    const stream = await accepted.promise;
+    const batches = stream[Symbol.asyncIterator]();
+    await sweep({ server, session, stream, writer, batches, connect, "for await": () => textOfBatches(request) });
+    await writer.write("b");
+    await writer.end();
+    stream.setBody(await textOfBatches(batches));
+    same(await textOfBatches(request), "ab");
+    await session.close();
+    await Promise.all([endpoint.close(), server.close()]);
+  },
+
+  async callbacks() {
+    const construct = callback => void sweep({ callback }).then(() => callback());
+    await pipeline(["a"], new Writable({ construct, write: (_, __, done) => done() }));
+
+    const answer = (callback, ...args) => void setImmediate(() => new Thread(callback, ...args));
+
+    const socket = dgram.createSocket({ type: "udp4", lookup: (_, __, callback) => answer(callback, null, host, 4) });
+    await once(socket.bind(0), "listening");
+    socket.send("a", socket.address().port, "a.test");
+    same(String((await once(socket, "message"))[0]), "a");
+    await new Promise(resolve => socket.connect(socket.address().port, "a.test", resolve));
+    await close(socket);
+
+    require("node:dns").lookup = (_, __, callback) => answer(callback, new Error("not found"));
+    const unbound = dgram.createSocket("udp4").bind(0, "a.test");
+    const [{ message }, origin] = await once(process, "uncaughtException");
+    same([message, origin], ["not found", "uncaughtException"]);
+    await close(unbound);
+
+    const server = tls.createServer({ ...credentials, SNICallback: (_, callback) => answer(callback) }, peer =>
+      peer.end("a"),
+    );
+    const port = await listen(server);
+    const lookup = (_, { all }, callback) =>
+      answer(callback, null, ...(all ? [[{ address: host, family: 4 }]] : [host, 4]));
+    for (const autoSelectFamily of [false, true]) {
+      const client = tls.connect({
+        host: "localhost",
+        servername: "localhost",
+        port,
+        ca: credentials.cert,
+        lookup,
+        autoSelectFamily,
+      });
+      let lookups = 0;
+      same([await text(client.on("lookup", () => lookups++)), lookups], ["a", 1]);
+    }
+    await close(server);
+
+    let late;
+    await new Thread(
+      () => void net.connect({ host: "a.test", port, lookup: (_, __, callback) => (late = callback) }).destroy(),
+    ).asyncJoin();
+    late(new Error("ignored"));
+  },
+
+  async iter() {
+    const { compressGzip, decompressGzip } = process.getBuiltinModule("node:zlib/iter");
+    const { writer, readable } = iter.push();
+    const [near, far] = iter.duplex();
+    const classic = new PassThrough();
+    const [adapter, batches] = [iter.fromWritable(classic), iter.fromReadable(classic)];
+    const pulled = iter.pull("a", compressGzip(), decompressGzip());
+    const ofZlib = pulled[Symbol.asyncIterator]();
+    await sweep({ writer, near, adapter, batches, ofZlib, ondrain: () => iter.ondrain(writer) }, /adapter.\w+Sync/);
+    const ofStream = iter.pull(new PassThrough().end("a"))[Symbol.asyncIterator]();
+    const merged = iter.merge("a", new PassThrough().end());
+    await sweep({ ofStream, merged: () => iter.text(merged) });
+    const ending = Object.assign(new Writable({ final: noop }), { write: noop }).end();
+    await sweep({ end: () => iter.fromWritable(ending).end() });
+    const written = [writer, near.writer, adapter].map(writer => writer.write("a").then(() => writer.end()));
+    for (const source of [readable, far.readable, iter.fromReadable(classic), ofZlib, ofStream, merged])
+      same(await iter.text(source), "a");
+    same(await Promise.all(written), [1, 1, 1]);
+    same(await new Thread(iter.text, pulled).asyncJoin(), "a");
+  },
+
+  async iterOfEndedThread() {
+    const leave = create => new Thread(create).asyncJoin();
+    const ofPackage = members => Object.assign(new EventEmitter(), members);
+    for (const method of ["write", "end", "fail", Symbol.dispose, Symbol.asyncDispose]) {
+      const { writer, readable } = await leave(() => iter.push());
+      assert.throws(() => writer[method]("a"), ConcurrentAccessError);
+      await assert.rejects(iter.text(readable), ConcurrentAccessError);
+      if (method === "write") continue;
+
+      const { promise, resolve: destroy } = Promise.withResolvers();
+      const adapter = await leave(() => iter.fromWritable(ofPackage({ write: noop, destroy })));
+      assert.throws(() => adapter[method](), ConcurrentAccessError);
+      await promise;
+    }
+
+    const [near, far] = await leave(() => {
+      const channels = iter.duplex();
+      channels[0].writer.writeSync("a");
+      return channels;
+    });
+    await assert.rejects(near.close(), ConcurrentAccessError);
+    assert.throws(() => near.writer.fail(), ConcurrentAccessError);
+    await new Promise(setImmediate);
+    same(await iter.text(far.readable), "a");
+
+    const stream = ofPackage({ readable: true, pipe: noop, read: () => "a", destroy: () => (stream.destroyed = true) });
+    const batches = throughGenerator(iter.fromReadable(stream));
+    await leave(() => batches.next());
+    await batches.return();
+    assert(stream.destroyed);
+  },
+
+  async iterReaders() {
+    const lines = Array.from({ length: 500 }, (_, i) => `${i}\n`);
+    for (let round = 0; round < 4; round++) {
+      const { writer, readable } = iter.push({ highWaterMark: 4 });
+      async function write() {
+        for (const line of lines) await writer.write(line);
+        await writer.end();
+      }
+      same((await Promise.all([new Thread(iter.text, readable).asyncJoin(), write()]))[0], lines.join(""));
+    }
+
+    // merge() reads its signal before it looks at its queue.
+    const owner = Thread.current;
+    const { signal } = new AbortController();
+    signal.throwIfAborted = () => assert(Thread.current === owner);
+    const [first, second] = [iter.push(), iter.push()];
+    const merged = iter.merge(first.readable, second.readable, { signal })[Symbol.asyncIterator]();
+    await Promise.all([first.writer.write("a"), merged.next(), first.writer.end()]);
+    const [next] = new Thread(() => [merged.next()]).join();
+    await new Promise(setImmediate);
+    await Promise.all([second.writer.write("b"), second.writer.end()]);
+    same(Buffer.concat((await next).value).toString(), "b");
+    same(await new Thread(iter.text, merged).asyncJoin(), "");
+
+    const only = new PassThrough();
+    const ofOne = iter.merge(only)[Symbol.asyncIterator]();
+    await Promise.all([ofOne.next(), only.write("a")]);
+    only.end("b");
+    same(await new Thread(iter.text, ofOne).asyncJoin(), "b");
+
+    const sources = [new PassThrough(), new PassThrough()];
+    const feed = setInterval(() => sources.forEach(source => source.destroyed || source.write("a")), 1);
+    const left = iter.merge(...sources)[Symbol.asyncIterator]();
+    await left.next();
+    await new Thread(() => left.return()).asyncJoin();
+    clearInterval(feed);
+    assert(sources.every(source => source.destroyed));
+
+    async function* endless() {
+      for (;;) yield await new Promise(resolve => setImmediate(resolve, "a"));
+    }
+    await assert.rejects(
+      new Thread(iter.text, iter.merge(endless(), iter.from(new PassThrough()))).asyncJoin(),
+      ConcurrentAccessError,
+    );
+  },
+};
+
+const scene = scenes[process.argv[2]];
+(process.argv[3] === "a Thread" ? new Thread(scene).asyncJoin() : scene()).then(() => console.log("finished"));

@@ -454,6 +454,7 @@ const kFlushBuffers: Chunk[] = [];
 }
 
 ZlibBase.prototype.flush = function (this: $Node.ZlibBase, kind?: number | (() => void), callback?: () => void) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   if (typeof kind === "function" || (kind === undefined && !callback)) {
     callback = kind;
     kind = this._defaultFullFlushFlag;
@@ -474,6 +475,7 @@ ZlibBase.prototype.flush = function (this: $Node.ZlibBase, kind?: number | (() =
 };
 
 ZlibBase.prototype.close = function (this: $Node.ZlibBase, callback?: () => void) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   if (callback) finished(this, callback);
   this.destroy();
 };

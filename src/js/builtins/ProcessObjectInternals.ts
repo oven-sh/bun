@@ -332,6 +332,15 @@ export function getStdinStream(
     return ret;
   };
 
+  if (USES_THREADS) {
+    const { close } = stream;
+    stream.close = function (this: unknown, callback?: $Node.ErrorCallback) {
+      if (isOpen() && !isExiting())
+        require("internal/threads").checkCaller(openStream(), "The reader of process.stdin");
+      return close.$call(this, callback);
+    };
+  }
+
   function rethrowUncaught(err) {
     throw err;
   }

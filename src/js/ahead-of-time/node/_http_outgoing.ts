@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2640de46ee5556ff8664e6297cb9d61d10d6c28915fa7ee3a357d9118032e5e8.
+// Written against that file with the SHA-256 32a2b392add8c690fef5bb3ae2c50729bd41a462e6505428ccfdba9bebd567d6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -8,6 +8,7 @@
 const { Stream: streamOfProgram } = require("internal/stream");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
 const { Stream } = require("internal/streams/legacy");
 // The other text takes what lies under `Stream` on node:stream when it is loaded. Here the class above OutgoingMessage is written into the compiled program.
@@ -529,6 +530,7 @@ OutgoingMessage.prototype._renderHeaders = function _renderHeaders(this: $Node.O
 };
 
 OutgoingMessage.prototype.cork = function cork(this: $Node.OutgoingMessage) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this[kCorked]++;
   if (this[kSocket]) {
     this[kSocket].cork();
@@ -536,6 +538,7 @@ OutgoingMessage.prototype.cork = function cork(this: $Node.OutgoingMessage) {
 };
 
 OutgoingMessage.prototype.uncork = function uncork(this: $Node.OutgoingMessage) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this[kCorked]--;
   const socket = this[kSocket];
   try {
@@ -613,6 +616,7 @@ OutgoingMessage.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (callback) {
     this.on("timeout", callback);
   }
@@ -1857,6 +1861,7 @@ function storeOnMessageAsFirstHeaderDoes(message: $Node.OutgoingMessage, exchang
 }
 
 const outgoingSetHeader = function setHeader(this: $Node.OutgoingMessage, name: string, value: $Node.HttpHeaderValue) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("set");
   }
@@ -1884,6 +1889,7 @@ OutgoingMessage.prototype.setHeaders = function setHeaders(
   this: $Node.OutgoingMessage,
   headers: Iterable<[name: string, value: $Node.HttpHeaderValue]> & { keys?: unknown; get?: unknown },
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("set");
   }
@@ -1925,6 +1931,7 @@ OutgoingMessage.prototype.appendHeader = function appendHeader(
   name: string,
   value: $Node.HttpHeaderValue,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("append");
   }
@@ -2055,6 +2062,7 @@ OutgoingMessage.prototype.hasHeader = function hasHeader(this: $Node.OutgoingMes
 };
 
 OutgoingMessage.prototype.removeHeader = function removeHeader(this: $Node.OutgoingMessage, name: string) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   validateString(name, "name");
 
   if (this._header) {
@@ -2279,6 +2287,7 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(
   this: $Node.OutgoingMessage,
   headers: Record<string, $Node.HttpHeaderValue> | [name: string, value: $Node.HttpHeaderValue][],
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this._trailer = "";
   const keys = ObjectKeys(headers);
   const isArray = ArrayIsArray(headers);

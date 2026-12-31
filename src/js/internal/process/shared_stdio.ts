@@ -4,6 +4,77 @@ type Write = (data: unknown) => number | Promise<number>;
 const writeOutput: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink", 1);
 const writeError: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink", 1);
 
+const kAdded = Symbol("kAdded");
+
+/** What to add in place of `listener`, so that it runs on this thread whichever one has written. */
+function keptListener(stream: any, type: unknown, listener: any) {
+  if (typeof listener !== "function" || listener[kAdded] !== undefined) return listener;
+  const isError = type === "error";
+  if (!isError && type !== "drain" && type !== "finish" && type !== "close" && type !== "resize") return listener;
+  const threads = require("internal/threads");
+  const runsOnAnyThread = isError && threads.hearsErrorOnAnyThread(listener);
+
+  let isQueued = false;
+  function deliver(args: unknown[]) {
+    isQueued = false;
+    // emit() has counted the error as handled, so it goes even to a listener that has been removed since.
+    if (isError || stream.listenerCount(type, kept) !== 0) listener.$apply(stream, args);
+  }
+  function kept(...args: unknown[]) {
+    if (runsOnAnyThread || !threads.isOfAnotherThread(kept)) return listener.$apply(stream, args);
+    // A blocked thread would collect a task for each write.
+    if (isQueued) return;
+    isQueued = true;
+    threads.callOnThreadOf(kept, () => process.nextTick(deliver, args));
+  }
+  kept.listener = listener.listener ?? listener;
+  kept[kAdded] = listener;
+  threads.markAsOfThisThread(kept);
+  return kept;
+}
+
+function listenerToRemove(stream: any, type: unknown, listener: any) {
+  const all: any[] = stream.rawListeners(type);
+  let found: unknown;
+  for (let i = 0; i < all.length; i++) {
+    const kept = all[i];
+    const added = kept[kAdded];
+    if (added === undefined || (added !== listener && kept.listener !== listener)) continue;
+    // Other threads can have added the same function.
+    if (found === undefined || !require("internal/threads").isOfAnotherThread(kept)) found = kept;
+  }
+  return found ?? listener;
+}
+
+const ObjectDefineProperties = Object.defineProperties;
+const sharedStreams = new WeakSet<object>();
+const { add: WeakSetPrototypeAdd, has: WeakSetPrototypeHas } = WeakSet.prototype;
+
+function isShared(stream: object): boolean {
+  return WeakSetPrototypeHas.$call(sharedStreams, stream);
+}
+
+function keepListenersOnTheirThreads(stream: object): void {
+  WeakSetPrototypeAdd.$call(sharedStreams, stream);
+  const prototype = Object.getPrototypeOf(stream);
+  const method = (inherited: () => Function, replace: typeof keptListener) => ({
+    __proto__: null,
+    value(type: unknown, listener: unknown) {
+      return inherited().$call(this, type, replace(this, type, listener));
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+  ObjectDefineProperties(stream, {
+    on: method(() => prototype.on, keptListener),
+    addListener: method(() => prototype.addListener, keptListener),
+    prependListener: method(() => prototype.prependListener, keptListener),
+    off: method(() => prototype.off, listenerToRemove),
+    removeListener: method(() => prototype.removeListener, listenerToRemove),
+  });
+}
+
 /** What internal/fs/streams asks of a FileSink. No other write lands inside one. */
 function createSink(fd: number): any {
   const write = (data: unknown) => (fd === 1 ? writeOutput(data) : writeError(data));
@@ -232,6 +303,7 @@ function createStreamOfWorker(
   });
   takeOwnership(stream);
   require("internal/threads").markAsStandardOutput(stream);
+  keepListenersOnTheirThreads(stream);
   const prototype = Object.getPrototypeOf(stream);
   const { write, _write, _writev, _writableState: state, [kFlushSync]: completeWrite } = stream as any;
 
@@ -268,6 +340,12 @@ function createStreamOfWorker(
     return result;
   }
 
+  // Only its own thread's writes wait for 'drain', and that thread may be in join().
+  const getter = (get: () => unknown) => ({ __proto__: null, get, configurable: true });
+  ObjectDefineProperties(stream, {
+    writableNeedDrain: getter(() => !isOfAnotherThread(stream) && Reflect.get(prototype, "writableNeedDrain", stream)),
+    writableLength: getter(() => (isOfAnotherThread(stream) ? 0 : state.length)),
+  });
   stream.uncork = function (this: unknown) {
     if (!isOfAnotherThread(stream)) firstEntry = state.buffered[0];
     prototype.uncork.$call(this);
@@ -306,6 +384,8 @@ function createStreamOfWorker(
 
 export default {
   writeForConsole,
+  isShared,
+  keepListenersOnTheirThreads,
   createSink,
   createSinkOfConsole,
   warnOnce,

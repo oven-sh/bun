@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 581a4123bfe83b551335ea98da313d084a2a0050a454cef999c66f6e03f2f564.
+// Written against that file with the SHA-256 fbaaf6abb870ea844fb7f2dc1fe2273695e27f490c13311e27c7a169dad3204c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -357,6 +357,7 @@ Readable.prototype[EE.captureRejectionSymbol] = function (this: $Node.Readable, 
 };
 
 Readable.prototype[SymbolAsyncDispose] = function (this: $Node.Readable) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.readableEnded ? null : $makeAbortError();
@@ -1488,6 +1489,8 @@ const removingAllMethod = (Readable.prototype.removeAllListeners = function (
   this: $Node.Readable,
   ev?: $Node.EventName,
 ) {
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable"))
+    require("internal/threads").checkCaller(this, "A stream");
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {
@@ -1646,6 +1649,7 @@ function flow(stream: $Node.Readable) {
 // This is *not* part of the readable stream interface.
 // It is an ugly unfortunate mess of history.
 Readable.prototype.wrap = function (this: $Node.Readable, stream: $Node.LegacyReadable) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let paused = false;
 
   // TODO (ronag): Should this.destroy(err) emit
@@ -1770,7 +1774,9 @@ function streamToAsyncIterator(stream: $Node.Readable, options?: $Node.ReadableI
     stream = Readable.wrap(stream, { objectMode: true });
   }
 
-  const iter: $Node.ReadableIterator = createAsyncIterator(stream, options);
+  const iter: $Node.ReadableIterator = USES_THREADS
+    ? require("internal/threads").keepIteratorOf(stream, createAsyncIterator(stream, options))
+    : createAsyncIterator(stream, options);
   iter.stream = stream;
   return iter;
 }
@@ -1810,14 +1816,9 @@ async function* createAsyncIterator(stream: $Node.Readable, options?: $Node.Read
   function next(this: unknown, resolve: (value?: unknown) => void) {
     if (this === stream) {
       callback();
-      if (!USES_THREADS) callback = nop;
+      callback = nop;
     } else {
       callback = resolve;
-      // Any thread can wait for the end of a destroyed stream, so it looks again. A stale `callback` does nothing.
-      if (USES_THREADS) {
-        require("internal/threads").synchronize(stream);
-        if (error !== undefined) resolve();
-      }
     }
   }
 
@@ -1829,7 +1830,6 @@ async function* createAsyncIterator(stream: $Node.Readable, options?: $Node.Read
     IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS ? optionsForReadableSide(stream) : { writable: false },
     err => {
       error = err ? aggregateTwoErrors(error, err) : null;
-      if (USES_THREADS) require("internal/threads").synchronize(stream);
       callback();
       callback = nop;
     },

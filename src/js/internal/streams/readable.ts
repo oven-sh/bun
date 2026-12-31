@@ -318,6 +318,7 @@ Readable.prototype[EE.captureRejectionSymbol] = function (err) {
 };
 
 Readable.prototype[SymbolAsyncDispose] = function () {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.readableEnded ? null : $makeAbortError();
@@ -1122,6 +1123,8 @@ Readable.prototype.removeListener = function (ev, fn) {
 Readable.prototype.off = Readable.prototype.removeListener;
 
 Readable.prototype.removeAllListeners = function (ev) {
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable"))
+    require("internal/threads").checkCaller(this, "A stream");
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {
@@ -1242,6 +1245,7 @@ function flow(stream) {
 // This is *not* part of the readable stream interface.
 // It is an ugly unfortunate mess of history.
 Readable.prototype.wrap = function (stream) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let paused = false;
 
   // TODO (ronag): Should this.destroy(err) emit
@@ -1361,7 +1365,9 @@ function streamToAsyncIterator(stream, options?) {
     stream = Readable.wrap(stream, { objectMode: true });
   }
 
-  const iter: StreamAsyncIterator = createAsyncIterator(stream, options);
+  const iter: StreamAsyncIterator = USES_THREADS
+    ? require("internal/threads").keepIteratorOf(stream, createAsyncIterator(stream, options))
+    : createAsyncIterator(stream, options);
   iter.stream = stream;
   return iter;
 }
@@ -1372,14 +1378,9 @@ async function* createAsyncIterator(stream, options) {
   function next(resolve) {
     if (this === stream) {
       callback();
-      if (!USES_THREADS) callback = nop;
+      callback = nop;
     } else {
       callback = resolve;
-      // Any thread can wait for the end of a destroyed stream, so it looks again. A stale `callback` does nothing.
-      if (USES_THREADS) {
-        require("internal/threads").synchronize(stream);
-        if (error !== undefined) resolve();
-      }
     }
   }
 
@@ -1388,7 +1389,6 @@ async function* createAsyncIterator(stream, options) {
   let error: Error | null | undefined;
   const cleanup = eos(stream, { writable: false }, err => {
     error = err ? aggregateTwoErrors(error as Error, err) : null;
-    if (USES_THREADS) require("internal/threads").synchronize(stream);
     callback();
     callback = nop;
   });

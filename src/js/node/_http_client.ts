@@ -23,6 +23,7 @@ const {
   kSkipPendingData,
 } = require("node:_http_common");
 const { kUniqueHeaders, parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const {
@@ -538,6 +539,7 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader() {
 };
 
 ClientRequest.prototype.abort = function abort() {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this.aborted) {
     return;
   }
@@ -1095,6 +1097,7 @@ function listenSocketTimeout(req) {
 }
 
 ClientRequest.prototype.onSocket = function onSocket(socket, err) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   // Attach the error listener synchronously so that any errors emitted on
   // the socket before onSocketNT runs (e.g. from a blocklist check or other
   // next-tick error) are forwarded to the request and can be caught by the
@@ -1182,6 +1185,7 @@ function _deferToConnect(this: any, method, arguments_) {
 }
 
 ClientRequest.prototype.setTimeout = function setTimeout(msecs, callback) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this._ended) {
     return this;
   }
@@ -1215,10 +1219,12 @@ function setSocketTimeout(sock, msecs) {
 }
 
 ClientRequest.prototype.setNoDelay = function setNoDelay(noDelay) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this._deferToConnect("setNoDelay", [noDelay]);
 };
 
 ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(enable, initialDelay) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this._deferToConnect("setKeepAlive", [enable, initialDelay]);
 };
 

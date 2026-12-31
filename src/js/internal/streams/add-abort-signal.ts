@@ -23,6 +23,11 @@ function addAbortSignal(signal: AbortSignal, stream) {
   if (!isNodeStream(stream) && !isWebStream(stream)) {
     throw $ERR_INVALID_ARG_TYPE("stream", ["ReadableStream", "WritableStream", "Stream"], stream);
   }
+  if (USES_THREADS) {
+    const { checkCaller, checkGivenStream } = require("internal/threads");
+    if ($inheritsReadableStream(stream) || $inheritsWritableStream(stream)) checkCaller(stream, "A stream");
+    else checkGivenStream(stream);
+  }
   return addAbortSignalNoValidate(signal, stream);
 }
 

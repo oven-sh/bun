@@ -490,6 +490,7 @@ Writable.prototype.uncork = function () {
 };
 
 Writable.prototype.setDefaultEncoding = function setDefaultEncoding(encoding) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   // node::ParseEncoding() requires lower case.
   if (typeof encoding === "string") encoding = StringPrototypeToLowerCase.$call(encoding);
   if (!Buffer.isEncoding(encoding)) throw $ERR_UNKNOWN_ENCODING(encoding);
@@ -1112,6 +1113,7 @@ Writable.toWeb = function (streamWritable) {
 };
 
 Writable.prototype[SymbolAsyncDispose] = function () {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.writableFinished ? null : $makeAbortError();

@@ -2,6 +2,7 @@
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 
 const {
   ArrayFrom,
@@ -490,6 +491,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   setPrompt(prompt: string) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     this[kPrompt] = prompt;
   }
 
@@ -502,6 +504,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   setupHistoryManager(options: HistoryOptions) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     ReplHistory ??= require("internal/repl/history").ReplHistory;
     this.historyManager = new ReplHistory(this, options);
 
@@ -568,6 +571,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   prompt(preserveCursor?: boolean) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     if (this.paused) this.resume();
     if (this.terminal && process.env.TERM !== "dumb") {
       if (!preserveCursor) this.cursor = 0;
@@ -578,6 +582,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   [kQuestion](query: string, cb: (answer: string) => void) {
+    if (USES_THREADS) require("internal/threads").checkDestination(this.output);
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
@@ -687,6 +692,9 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   close() {
+    // "exit" listeners run on whichever thread exits.
+    if (USES_THREADS && !process._exiting)
+      require("internal/threads").checkCallerOrRelease(this, "A readline interface", lines => lines.close());
     if (this.closed) return;
     this.pause();
     if (this.terminal) {
@@ -701,6 +709,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void | Interface}
    */
   pause() {
+    if (USES_THREADS && !process._exiting) checkCaller(this, "A readline interface");
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
@@ -716,6 +725,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void | Interface}
    */
   resume() {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
@@ -739,6 +749,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   write(d: string | Uint8Array | null | undefined, key?: KeyLike) {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
@@ -1039,6 +1050,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   }
 
   clearLine() {
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     this[kMoveCursor](+Infinity);
     this[kWriteToOutput]("\r\n");
     this[kSetLine]("");

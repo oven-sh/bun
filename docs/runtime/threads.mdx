@@ -995,6 +995,12 @@ An open TLS connection is reset when its thread ends, so the peer can lose the l
 
 If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out. An unref'd socket doesn't keep it alive, so its peer can lose that output.
 
+A `Bun.serve()` WebSocket that you have closed goes on sending after its thread has ended, as long as the process keeps running. That doesn't apply to a `close()` in a listener that the end of the thread runs. On Windows the thread waits for the WebSocket instead. Elsewhere `join()` doesn't wait, and these limits apply:
+
+- The peer gets 16 seconds, and another second for each 16 KB that it takes, up to 32 seconds at a time. If it stalls, its unsent messages stay in memory until Bun drops the connection.
+- Bun discards the peer's input, at up to about 60 MB a second. That earns no time, so a peer with a long upload to finish before it reads can time out.
+- Such connections use at most a quarter of `ulimit -n`, and at most 10,000 descriptors on macOS. Past that, or if the process is out of descriptors, they are closed with their thread.
+
 An unref'd `Worker` is terminated when the thread that created it ends, even if the process goes on. The messages that it hasn't handled are lost, with no `"error"` or `"exit"` event. Create it on the main thread, or don't unref it: the thread, and its `asyncJoin()`, then wait until the `Worker` exits or is terminated.
 
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it before the thread ends. Using or closing it later, such as in a stream's callback, can hang or throw an uncaught `ConcurrentAccessError`.

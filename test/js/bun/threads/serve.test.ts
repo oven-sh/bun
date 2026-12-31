@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, tls, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tls, withoutAsanQuarantine } from "harness";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 
 const prelude = `
   import { edenGC, fullGC, heapStats, totalCompileTime } from "bun:jsc";
   import { once } from "node:events";
+  import { readSync } from "node:fs";
   import net from "node:net";
   import { connect as connectTLS } from "node:tls";
 
@@ -308,3 +309,238 @@ test.concurrent.each([
   },
   40_000,
 );
+
+// On Windows a WebSocket keeps its thread alive until it is closed.
+describe.concurrent.skipIf(isWindows)("a connection that is closing when the thread of its server ends", () => {
+  // Gives a client that has read nothing by the time the thread has been joined.
+  const leave = `
+    const payload = size => Buffer.alloc(size, "~" + [...Array(1000).keys()]);
+
+    async function leave({ size, isWebSocket, tls, unref }) {
+      const port = Promise.withResolvers();
+      const thread = new Thread(async () => {
+        const [data, sent] = [payload(size), Promise.withResolvers()];
+        const server = Bun.serve({
+          hostname: "127.0.0.1", port: 0, tls,
+          fetch: (request, server) => isWebSocket ? void server.upgrade(request) : (sent.resolve(), new Response(data)),
+          websocket: { open: ws => (ws.send(data), ws.close(1000, "bye")), message() {}, close: () => sent.resolve() },
+        });
+        port.resolve(server.port);
+        await sent.promise;
+        await (unref ? server.unref() : server.stop());
+      });
+      const socket = (tls ? connectTLS : net.connect)({ port: await port.promise, host: "127.0.0.1", rejectUnauthorized: false });
+      const headers = isWebSocket
+        ? ["Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA=="]
+        : ["Connection: close"];
+      await new Promise(resolve => socket.write(["GET / HTTP/1.1", "Host: a", ...headers, "", ""].join("\\r\\n"), resolve));
+      thread.join();
+      return socket;
+    }
+
+    // How many of these connections still have a descriptor at the server's end. Only on Linux.
+    async function countOpen(sockets) {
+      const address = port => "0100007F:" + port.toString(16).toUpperCase().padStart(4, "0");
+      const table = await Bun.file("/proc/net/tcp").text();
+      return sockets.filter(({ remotePort, localPort }) => {
+        const at = table.indexOf(address(remotePort) + " " + address(localPort));
+        return at >= 0 && table.substr(at, 150).split(/ +/)[8] !== "0";
+      }).length;
+    }
+
+    async function allClose(sockets) {
+      const ports = sockets.map(({ remotePort, localPort }) => ({ remotePort, localPort }));
+      for (const end = Date.now() + 70_000; Date.now() < end; await Bun.sleep(250)) if (!(await countOpen(ports))) return true;
+      return false;
+    }
+
+    async function read(socket) {
+      const all = Buffer.concat(await Array.fromAsync(socket));
+      const body = all.subarray(all.indexOf("~"), all.at(-7) === 0x88 ? -7 : undefined);
+      if (!body.equals(payload(body.length))) throw new Error("The bytes differ");
+      return { size: body.length, rest: all.toString("hex", all.indexOf("~") + body.length) };
+    }
+  `;
+  const closeFrame = "880503e8627965";
+
+  describe.each([
+    ["TCP", undefined],
+    ["TLS", tls],
+  ])("over %s", (_, tls) => {
+    test.each([{}, { unref: true }])("sends what a WebSocket has buffered %j", async how => {
+      const options = JSON.stringify({ size: 8e6, isWebSocket: true, tls, ...how });
+      expect(await run(`${leave}; return read(await leave(${options}));`)).toEqual({ size: 8e6, rest: closeFrame });
+    });
+
+    // The response has to fit the send buffer, or stop() waits for the client.
+    test.each(isLinux ? [true, false] : [true])("is not reset by late input (WebSocket: %p)", async isWebSocket => {
+      const result = await run(`${leave}
+        const socket = await leave(${JSON.stringify({ size: 5e5, isWebSocket, tls })});
+        socket.write(${isWebSocket} ? Buffer.of(0x89, 0x80, 0, 0, 0, 0) : "\\r\\n");
+        return read(socket);
+      `);
+      expect(result).toEqual({ size: 5e5, rest: isWebSocket ? closeFrame : "" });
+    });
+  });
+
+  test.skipIf(!isLinux)("is not reset by a late HTTP/2 frame", async () => {
+    const result = await run(`
+      const port = Promise.withResolvers();
+      const thread = new Thread(async () => {
+        const asked = Promise.withResolvers();
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, http2: true, fetch: () => (asked.resolve(), new Response(Buffer.alloc(5e5, "~"))) });
+        port.resolve(server.port);
+        await asked.promise;
+        const timer = setInterval(() => server.closeIdleConnections(), 1);
+        await server.stop();
+        clearInterval(timer);
+      });
+      const frame = (type, flags, stream, ...payload) => Buffer.of(0, 0, payload.length, type, flags, 0, 0, 0, stream, ...payload);
+      const [settings, windowUpdate, get] = [frame(4, 0, 0, 0, 4, 1, 0, 0, 0), frame(8, 0, 0, 1, 0, 0, 0), frame(1, 5, 1, 0x82, 0x86, 0x84, 0x41, 1, 97)];
+      const socket = net.connect(await port.promise, "127.0.0.1");
+      socket.write(Buffer.concat([Buffer.from("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n"), settings, windowUpdate, get]));
+      await thread.asyncJoin();
+      socket.write(windowUpdate);
+      let [rest, size, hasEnded] = [Buffer.concat(await Array.fromAsync(socket)), 0, false];
+      for (let end; rest.length; rest = rest.subarray(end)) {
+        end = 9 + rest.readUIntBE(0, 3);
+        if (rest[3] === 0) (size += rest.subarray(9, end).length), (hasEnded = rest[4] === 1);
+      }
+      return { size, hasEnded };
+    `);
+    expect(result).toEqual({ size: 5e5, hasEnded: true });
+  });
+
+  test("takes an upload that the peer finishes before it reads", async () => {
+    const result = await run(`${leave}
+      const socket = await leave({ size: 8e6, isWebSocket: true });
+      await new Promise(resolve => socket.write(Buffer.alloc(64e6), resolve));
+      return read(socket);
+    `);
+    expect(result).toEqual({ size: 8e6, rest: closeFrame });
+  });
+
+  test("takes an upload that goes on after the peer has read everything", async () => {
+    const result = await run(`${leave}
+      const [socket, chunks] = [await leave({ size: 12e6, isWebSocket: true }), []];
+      await once(socket.on("data", chunk => chunks.push(chunk)).end(Buffer.alloc(64e6)), "close");
+      return read(chunks);
+    `);
+    expect(result).toEqual({ size: 12e6, rest: closeFrame });
+  });
+
+  test("goes on sending to a peer that has ended its side", async () => {
+    const result = await run(`${leave}; return read((await leave({ size: 12e6, isWebSocket: true })).end());`);
+    expect(result).toEqual({ size: 12e6, rest: closeFrame });
+  });
+
+  test.each([3e6, 8e6])(
+    "does not time out while the peer reads %d bytes slowly",
+    async size => {
+      const result = await run(`${leave}
+      const socket = await leave({ size: ${size}, isWebSocket: true });
+      // 30 KB a second, for longer than a peer that never reads is kept. The socket itself would read far ahead.
+      const chunks = [socket.read() ?? Buffer.alloc(0)];
+      for (let start = performance.now(), total = 0; total < 750_000; ) {
+        Bun.sleepSync(100);
+        const chunk = Buffer.alloc(Math.ceil((performance.now() - start) * 30) - total);
+        total += chunk.length;
+        try {
+          chunks.push(chunk.subarray(0, readSync(socket._handle.fd, chunk)));
+        } catch (error) {
+          if (error.code !== "EAGAIN") throw error;
+        }
+      }
+      socket.write(Buffer.of(0x89, 0x80, 0, 0, 0, 0));
+      return read(chunks.concat(await Array.fromAsync(socket)));
+    `);
+      expect(result).toEqual({ size, rest: closeFrame });
+    },
+    60_000,
+  );
+
+  test("does not hide a deadlock", async () => {
+    const result = await run(`${leave}
+      const socket = await leave({ size: 8e6, isWebSocket: true });
+      const slept = Bun.sleep(1);
+      try {
+        new Thread(async () => await slept).join();
+      } catch (error) {
+        return [error.message, await read(socket)];
+      }
+    `);
+    expect(result).toEqual([expect.stringMatching(/deadlock/i), { size: 8e6, rest: closeFrame }]);
+  });
+
+  test.skipIf(!isLinux)(
+    "is one of a limited number, until it has closed",
+    async () => {
+      const source = `${prelude}; ${leave}
+      const sockets = [];
+      for (let i = 0; i < 36; i++) sockets.push(await leave({ size: 1, isWebSocket: true }));
+      const open = await countOpen(sockets);
+      await Promise.all([allClose(sockets), ...sockets.map(read)]);
+      console.log(open, (await read(await leave({ size: 8e6, isWebSocket: true }))).size);
+    `;
+      const cmd = ["sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "--useJSThreads", "-e", source];
+      await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1" }, stderr: "pipe" });
+      expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["32 8000000\n", "", 0]);
+    },
+    90_000,
+  );
+
+  test.skipIf(!isLinux)(
+    "times out if the peer never reads, reads too slowly or floods it",
+    async () => {
+      const result = await run(`${leave}
+      const sockets = [];
+      for (let i = 0; i < 3; i++) sockets.push((await leave({ size: 8e6, isWebSocket: true })).on("error", () => {}));
+      const [, slow, flooding] = sockets;
+      let [bytesRead, megabytes, seconds] = [0, 0, 0];
+      setInterval(() => { try { bytesRead += readSync(slow._handle.fd, Buffer.alloc(500)); } catch {} }, 100);
+      const [block, start] = [Buffer.alloc(1e6), performance.now()];
+      (function flood(error) { error || (megabytes++, (seconds = (performance.now() - start) / 1000), flooding.write(block, flood)); })();
+      // Bun reads at most 66 MB a second.
+      const isPaced = () => megabytes > 20 && megabytes / seconds < 100;
+      const other = await read(await leave({ size: 8e6, isWebSocket: true }));
+      return [other.size, await countOpen(sockets), await allClose(sockets), bytesRead > 0, isPaced()];
+    `);
+      expect(result).toEqual([8e6, 3, true, true, true]);
+    },
+    90_000,
+  );
+
+  test.skipIf(!isLinux)("is not reset while a handshake callback of that thread is blocked", async () => {
+    const result = await run(
+      `${leave}
+      const [hostname, tls, port] = ["127.0.0.1", ${JSON.stringify(tls)}, Promise.withResolvers()];
+      const other = serve("other", 0, tls).port;
+      const thread = new Thread(async () => {
+        const [asked, answer, held] = [Promise.withResolvers(), Promise.withResolvers(), {}];
+        await (async () => {
+          held.server = Bun.serve({ hostname, port: 0, tls, fetch: () => (asked.resolve(), new Response(payload(5e5))) });
+          port.resolve(held.server.port);
+          await asked.promise;
+          await held.server.stop();
+        })();
+        await Bun.connect({ hostname, port: other, tls: { rejectUnauthorized: false }, socket: {
+          open() {},
+          handshake(socket) {
+            held.server = null;
+            new Thread(async () => { for (let i = 0; i < 5; i++) Bun.gc(true), await new Promise(setImmediate); }).join();
+            socket.write(request);
+          },
+          data: (socket, data) => (answer.resolve(data.toString("latin1", 0, 12)), socket.end()),
+          close: () => answer.resolve(null),
+        } });
+        return answer.promise;
+      });
+      const socket = connectTLS({ host: hostname, port: await port.promise, rejectUnauthorized: false });
+      socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n\\r\\n");
+      return [await thread.asyncJoin(), (await read(socket)).size];
+    `,
+      { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    );
+    expect(result).toEqual(["HTTP/1.1 200", 5e5]);
+  });
+});

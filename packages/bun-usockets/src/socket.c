@@ -410,6 +410,14 @@ void us_socket_read_now(struct us_socket_t *s) {
 }
 #endif
 
+int us_socket_is_lingering(struct us_socket_t *s) {
+    return s->lingering;
+}
+
+int us_socket_take_output(struct us_socket_t *s, const struct us_iovec_t *last, void *out, int (*append)(void *, const struct us_iovec_t *)) {
+    return s->ssl ? us_internal_ssl_take_output(s, last, out, append) : append(out, last);
+}
+
 void us_socket_set_owner_holds_tail(struct us_socket_t *s) {
     s->owner_holds_tail = 1;
 }

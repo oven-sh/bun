@@ -533,7 +533,7 @@ An event listener runs on the thread that calls `emit()`, but `await events.once
 
 A `Thread` stays alive while its `Bun.build()` waits for a plugin's `setup()` or `onStart()`. If that promise never settles, the thread and the process never end. If the thread that would settle it calls `join()`, the build rejects with the same `Deadlock` error as an `import()` once every thread is blocked.
 
-Register a bundler plugin's callbacks from one thread at a time, or one can be lost. The thread of the build copies the `contents` of `onLoad()`, so don't reuse a buffer that another thread has answered with. What `share()` and `broadcast()` of `node:stream/iter` return is kept to its thread. `shareSync()` has no such check: use it on one thread at a time.
+Register a bundler plugin's callbacks from one thread at a time, or one can be lost. The thread of the build copies the `contents` of `onLoad()`, so don't reuse a buffer that another thread has answered with. What `share()` and `broadcast()` of `node:stream/iter` return is kept to its thread. So are the writers of `push()`, `duplex()` and `fromWritable()`, and an iterator of a `pull()` that reads a Node.js stream or uses `node:zlib/iter`. Any thread can read from `push()`, `duplex()` and `merge()`, but the read waits while the thread that created or started them is blocked. A `merge()` of Node.js streams has to be started by their thread. `shareSync()` has no such check: use it on one thread at a time.
 
 A callback on another thread may be about to handle an error. So if your thread has just settled a promise for other threads, or is running callbacks for one that they settled, Bun puts off reporting an unhandled rejection or a failed `Thread`. Your thread reports the error from its event loop, once those threads have finished that turn of theirs or begun to wait, and after its own waiting callbacks have run. It keeps running meanwhile, and later errors can be reported first.
 
@@ -952,6 +952,8 @@ A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive bet
 
 When a thread ends, an idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. On any other thread it's an ordinary error. While `fn` itself awaits such a socket, the thread and the socket stay, and `join()` and `asyncJoin()` wait for as long as the peer is silent.
 
+An unref'd `node:net` socket is closed when its thread ends. If its peer has sent something that wasn't read, or sends more, the connection is reset. The peer can then lose what it hasn't read yet, even after the callback of `write()` or `end()` has run. If the data must arrive, don't unref the socket.
+
 An open TLS connection is reset when its thread ends, so the peer can lose the last writes, even after their callbacks have run. That includes the responses of an unref'd server. If the data must arrive, don't unref the socket or the server, and close it when you're done.
 
 If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out. An unref'd socket doesn't keep it alive, so its peer can lose that output.
@@ -1212,12 +1214,14 @@ createServer(async (req, res) => {
 });
 ```
 
-Don't count on the `ConcurrentAccessError` to protect such an object from another thread:
+That includes methods that send nothing, such as `setHeader()`, `writeHead()` and `setTimeout()`. It also includes the iterator of a stream, a `readline` interface, the objects of `node:quic`, and a TLS server, which can only listen and get its certificates on the thread that created it. A refused method of a stream, a socket or an HTTP message changes nothing, so the owner can make the call instead. Any thread can call the callback that `lookup` or `SNICallback` receives.
 
-- A refused call can leave the object unusable by its owner. Examples are `close()` of an HTTP/2 session, a `WebSocketServer` or a QUIC endpoint, `abort()` of a request, and `end()` of an HTTP/2 response, whose client then never gets it.
+The `ConcurrentAccessError` doesn't cover everything:
+
 - `pipe()` and `pipeline()` accept a destination whose `write()` has been replaced, and the `process.stdout` and `process.stderr` of a `Worker`. If that `write()` calls the original, or the pipe ends the stream, the error comes later as an uncaught exception.
 - A `new Console(stream)` drops the messages that its stream refuses, and Bun prints one warning. With `ignoreErrors: false` it throws instead.
-- Some calls aren't refused, and change the object under its owner. They include `setTimeout()` of a socket or an HTTP message, `writeHead()` and `cork()` of an HTTP/1 message, `removeAllListeners()` of a stream, and `respondWithFile()`. After `setTimeout()` or `respondWithFile()`, the error can come later as an uncaught exception.
+- A refused `close()`, `destroy()` or `return()` leaves the object open, so close it on its own thread. A generator of yours that is refused has ended for every thread, and doesn't destroy the stream that it was reading. If the owner has ended, a stream stays open for good, but Bun closes a `readline` interface and fails a writer of `push()` or `fromWritable()`.
+- Most assignments, such as one to `statusCode`, aren't refused. Neither is adding or removing listeners, apart from `on()`, `once()` and `off()` for `"data"` and `"readable"`, and a `removeAllListeners()` that includes those.
 
 Make a new server object for each thread that listens, also if the one before it has closed its own.
 
@@ -1235,7 +1239,7 @@ A histogram from `monitorEventLoopDelay()` measures the event loop of the thread
 
 A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`. A thread that has begun to read a response with `WebAssembly.compileStreaming()` or `instantiateStreaming()` stays alive until the result settles. To give up on one, abort the `fetch()` through its signal, or call `controller.error()` on a stream of your own. In a program with threads, a stack trace can have an extra frame for the exported WebAssembly function that JavaScript called.
 
-`process.stdin` belongs to the first thread that reads it, which a `"data"` listener, `resume()`, `ref()` and `Bun.stdin.stream()` count as. From then on, call its methods only on that thread. On another thread, `unref()` throws a `ConcurrentAccessError`. So do `pause()` and `close()` of a `readline` interface while the stream is flowing. An `"exit"` listener on any thread may call those two. `pause()` and `destroy()` never release stdin from another thread, and can cause an uncaught `ConcurrentAccessError`.
+`process.stdin` belongs to the first thread that reads it, which a `"data"` listener, `resume()`, `ref()` and `Bun.stdin.stream()` count as. From then on, call its methods only on that thread. On another thread, `unref()` and `close()` throw a `ConcurrentAccessError`. So does `pause()` while the stream is flowing. An `"exit"` listener on any thread may call `pause()` and `close()`, also those of a `readline` interface. `pause()` and `destroy()` never release stdin from another thread, and can cause an uncaught `ConcurrentAccessError`.
 
 Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
 

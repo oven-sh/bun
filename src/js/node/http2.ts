@@ -27,6 +27,7 @@
  * Modifications were made to the original code.
  */
 const { isTypedArray } = require("node:util/types");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const storeUnderLock = USES_THREADS ? require("internal/threads").storeUnderLock : (undefined as never);
 const {
   hideFromStack,
@@ -792,6 +793,7 @@ class Http2ServerRequest extends Readable {
   }
 
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     if (!this[kState].closed) this[kStream].setTimeout(msecs, callback);
     return this;
   }
@@ -911,6 +913,7 @@ class Http2ServerResponse extends Stream {
   }
 
   setTrailer(name, value) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     validateString(name, "name");
     name = StringPrototypeToLowerCase.$call(StringPrototypeTrim.$call(name));
     assertValidHeader(name, value);
@@ -919,6 +922,7 @@ class Http2ServerResponse extends Stream {
   }
 
   addTrailers(headers) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     const keys = ObjectKeys(headers);
     let key = "";
     for (let i = 0; i < keys.length; i++) {
@@ -949,6 +953,7 @@ class Http2ServerResponse extends Stream {
   }
 
   removeHeader(name) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     validateString(name, "name");
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
 
@@ -964,6 +969,7 @@ class Http2ServerResponse extends Stream {
   }
 
   setHeader(name, value) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     validateString(name, "name");
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
 
@@ -986,6 +992,7 @@ class Http2ServerResponse extends Stream {
   }
 
   appendHeader(name, value) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     validateString(name, "name");
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
 
@@ -1035,11 +1042,13 @@ class Http2ServerResponse extends Stream {
   }
 
   flushHeaders() {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     const state = this[kState];
     if (!state.closed && !this[kStream].headersSent) this.writeHead(state.statusCode);
   }
 
   writeHead(statusCode, statusMessage?, headers?) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     const state = this[kState];
 
     // Node also bails on stream.closed: writeHead() after stream.close() must not send the
@@ -1115,6 +1124,7 @@ class Http2ServerResponse extends Stream {
   }
 
   write(chunk, encoding, cb?) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     const state = this[kState];
 
     if (typeof encoding === "function") {
@@ -1143,6 +1153,7 @@ class Http2ServerResponse extends Stream {
   }
 
   end(chunk, encoding, cb) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     const stream = this[kStream];
     const state = this[kState];
 
@@ -1189,6 +1200,7 @@ class Http2ServerResponse extends Stream {
   }
 
   destroy(err) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     if (this[kState].destroyed) return;
 
     this[kState].destroyed = true;
@@ -1196,11 +1208,13 @@ class Http2ServerResponse extends Stream {
   }
 
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     if (this[kState].closed) return;
     this[kStream].setTimeout(msecs, callback);
   }
 
   createPushResponse(headers, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     validateFunction(callback, "callback");
     if (this[kState].closed) {
       const error = $ERR_HTTP2_INVALID_STREAM();
@@ -1230,6 +1244,7 @@ class Http2ServerResponse extends Stream {
 
   // TODO doesn't support callbacks
   writeContinue() {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     const stream = this[kStream];
     if (stream.headersSent || this[kState].closed) return false;
     stream.additionalHeaders({
@@ -1239,6 +1254,7 @@ class Http2ServerResponse extends Stream {
   }
 
   writeInformation(statusCode, headers) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     if (
       typeof statusCode !== "number" ||
       (statusCode | 0) !== statusCode ||
@@ -1263,6 +1279,7 @@ class Http2ServerResponse extends Stream {
   }
 
   writeEarlyHints(hints) {
+    if (USES_THREADS) checkCaller(this, "An HTTP message");
     validateObject(hints, "hints");
     const headers = Object.create(null);
     const linkHeaderValue = validateLinkHeaderValue(hints.link);
@@ -1879,6 +1896,7 @@ abstract class Http2Session extends EventEmitter {
     return this[kGoawayLastStreamID] || 0;
   }
   goaway(code = NGHTTP2_NO_ERROR, lastStreamID = 0, opaqueData?) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     sendGoaway(this, code, lastStreamID, opaqueData);
   }
@@ -2532,6 +2550,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   }
 
   sendTrailers(headers?: HeadersObject | null) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     const session = this[bunHTTP2Session];
 
     if (this.destroyed || this.closed) {
@@ -2583,6 +2602,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   }
 
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     return setIdleTimeout.$call(this, msecs, callback, this[bunHTTP2Session], streamTimerExpired);
   }
 
@@ -2679,6 +2699,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     );
   }
   close(code?, callback?) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     if ((this[bunHTTP2StreamStatus] & StreamState.Closed) === 0) {
       const session = this[bunHTTP2Session];
       assertSession(session);
@@ -2946,6 +2967,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   }
 
   write(chunk, encoding?, callback?) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     // respond() (HEAD, 204, 304) and the peer's reset end the writable side themselves. A write() after that is dropped, unless the stream has an 'error' listener.
     const status = this[bunHTTP2StreamStatus];
     if ((status & StreamState.EndedForUser) !== 0 && this.listenerCount("error") === 0) {
@@ -2957,6 +2979,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   }
 
   end(chunk?, encoding?, callback?) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     const status = this[bunHTTP2StreamStatus];
     if (typeof callback === "undefined") {
       if (typeof chunk === "function") {
@@ -3425,6 +3448,7 @@ class ServerHttp2Stream extends Http2Stream {
     super._writev(data, callback);
   }
   pushStream(headers, options, callback) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     if (typeof options === "function") {
       callback = options;
       options = undefined;
@@ -3548,6 +3572,7 @@ class ServerHttp2Stream extends Http2Stream {
   }
 
   respondWithFile(path, headers?: HeadersObject | null, options?) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     if (this.destroyed || this.closed) {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
@@ -3598,6 +3623,7 @@ class ServerHttp2Stream extends Http2Stream {
     fs.open(path, "r", afterOpen.bind(this, options || {}, headers));
   }
   respondWithFD(fd, headers?: HeadersObject | null, options?) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     if (typeof fd !== "number") {
       // node accepts a FileHandle too; unwrap its descriptor.
       if (fd !== null && typeof fd === "object" && typeof fd.fd === "number") {
@@ -3672,6 +3698,7 @@ class ServerHttp2Stream extends Http2Stream {
     }
   }
   additionalHeaders(headers?: HeadersObject | null) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     if (this.destroyed || this.closed || this.session === undefined) {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
@@ -3726,6 +3753,7 @@ class ServerHttp2Stream extends Http2Stream {
     session[bunHTTP2Native]?.request(this.id, undefined, headers, sensitiveNames, undefined, true);
   }
   respond(headers?: HeadersObject | any[] | null, options?: any) {
+    if (USES_THREADS) checkCaller(this, "A stream");
     if (this.destroyed || this.closed || this.session === undefined) {
       throw $ERR_HTTP2_INVALID_STREAM();
     }
@@ -4577,6 +4605,7 @@ class ServerHttp2Session extends Http2Session {
     }
   }
   altsvc(alt: string, originOrStream) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     const MAX_LENGTH = 16382;
     const parser = this.#parser;
     if (this.destroyed || !parser) throw $ERR_HTTP2_INVALID_SESSION();
@@ -4618,6 +4647,7 @@ class ServerHttp2Session extends Http2Session {
     parser.altsvc(origin, alt, stream);
   }
   origin(...origins) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     const parser = this.#parser;
     if (this.destroyed || !parser) throw $ERR_HTTP2_INVALID_SESSION();
     let length = origins.length;
@@ -4659,6 +4689,8 @@ class ServerHttp2Session extends Http2Session {
     super();
     // node: a socket can only ever be bound to a single Http2Session
     // (ERR_HTTP2_SOCKET_BOUND is not in the native error-code registry; construct it directly).
+    if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
     if (socket[kBoundSession] !== undefined) {
       const err = new Error("The socket is already bound to an Http2Session");
       err.code = "ERR_HTTP2_SOCKET_BOUND";
@@ -4790,21 +4822,25 @@ class ServerHttp2Session extends Http2Session {
   }
 
   unref() {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     // Generic-stream sockets (e.g. duplexPair) have no unref; node treats it as a no-op.
     const socket = this[bunHTTP2Socket];
     if (typeof socket?.unref === "function") return socket.unref();
   }
   ref() {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     const socket = this[bunHTTP2Socket];
     if (typeof socket?.ref === "function") return socket.ref();
   }
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     // node's setStreamTimeout: the session owns its own unref'd idle timer under kTimeout
     // (refreshed on inbound frames and writes), it does not arm the socket's timeout.
     return setIdleTimeout.$call(this, msecs, callback, this, sessionTimerExpired);
   }
 
   ping(payload, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     if (typeof payload === "function") {
       callback = payload;
@@ -4830,6 +4866,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   setLocalWindowSize(windowSize) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
 
     validateWindowSize(windowSize);
@@ -4837,6 +4874,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   settings(settings: Settings, callback?) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     // node treats an omitted/undefined settings object as an empty update.
     if (settings === undefined) settings = {} as Settings;
@@ -4863,6 +4901,7 @@ class ServerHttp2Session extends Http2Session {
   // Gracefully closes the Http2Session, allowing any existing streams to complete on their own and preventing new Http2Stream instances from being created. Once closed, http2session.destroy() might be called if there are no open Http2Stream instances.
   // If specified, the callback function is registered as a handler for the 'close' event.
   close(callback?: (...args: any[]) => void) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.#closed || this.destroyed) return;
     this.#closed = true;
     this.#closeCalled = true;
@@ -4892,6 +4931,7 @@ class ServerHttp2Session extends Http2Session {
   }
 
   destroy(error: Error | number | undefined = NGHTTP2_NO_ERROR, code?: number) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     this.#finishClosingStreams();
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
@@ -5760,15 +5800,18 @@ class ClientHttp2Session extends Http2Session {
     return 1;
   }
   unref() {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     // Generic-stream sockets (e.g. duplexPair) have no unref; node treats it as a no-op.
     const socket = this[bunHTTP2Socket];
     if (typeof socket?.unref === "function") return socket.unref();
   }
   ref() {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     const socket = this[bunHTTP2Socket];
     if (typeof socket?.ref === "function") return socket.ref();
   }
   setNextStreamID(id) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
 
     validateNumber(id, "id");
@@ -5776,11 +5819,13 @@ class ClientHttp2Session extends Http2Session {
     this.#parser?.setNextStreamID(id);
   }
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     // node's setStreamTimeout: the session owns its own unref'd idle timer under kTimeout
     // (refreshed on inbound frames and writes), it does not arm the socket's timeout.
     return setIdleTimeout.$call(this, msecs, callback, this, sessionTimerExpired);
   }
   ping(payload, callback) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     if (typeof payload === "function") {
       callback = payload;
@@ -5806,6 +5851,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   setLocalWindowSize(windowSize) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
 
     validateWindowSize(windowSize);
@@ -5826,6 +5872,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   settings(settings: Settings, callback?) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.destroyed) throw $ERR_HTTP2_INVALID_SESSION();
     // node treats an omitted/undefined settings object as an empty update.
     if (settings === undefined) settings = {} as Settings;
@@ -5934,6 +5981,7 @@ class ClientHttp2Session extends Http2Session {
     let connectOnNextTick = false;
     if (typeof options?.createConnection === "function") {
       socket = options.createConnection(url, options);
+      if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
       this[bunHTTP2Socket] = socket;
       socket[kCarriesHttp2] = true;
 
@@ -6005,6 +6053,7 @@ class ClientHttp2Session extends Http2Session {
   // Gracefully closes the Http2Session, allowing any existing streams to complete on their own and preventing new Http2Stream instances from being created. Once closed, http2session.destroy() might be called if there are no open Http2Stream instances.
   // If specified, the callback function is registered as a handler for the 'close' event.
   close(callback?: (...args: any[]) => void) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     if (this.#closed || this.destroyed) return;
     this.#closed = true;
     this.#closeCalled = true;
@@ -6085,6 +6134,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   destroy(error?: Error | number | null, code?: number) {
+    if (USES_THREADS) checkCaller(this, "An HTTP/2 session");
     // Idempotent like Node's. `destroyed` reads this latch.
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js (Http2Session#destroy)
     if (this.#destroying) {
@@ -6661,6 +6711,7 @@ function closeAllSessions(server: Http2Server | Http2SecureServer) {
 }
 
 function connectionListener(socket: TLSSocket | Socket) {
+  if (USES_THREADS) require("internal/threads").checkGivenStream(socket);
   const options = this[bunSocketServerOptions] || {};
   if (socket.alpnProtocol === false || socket.alpnProtocol === "http/1.1") {
     if (options.allowHTTP1 === true) {

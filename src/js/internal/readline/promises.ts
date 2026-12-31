@@ -2,6 +2,7 @@
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 var __node_module__ = { exports: {} as Exports };
 
 const { ArrayPrototypeJoin, ArrayPrototypePush, Promise } = primordials;
@@ -23,6 +24,8 @@ class Readline {
 
   constructor(stream: $Node.Writable, options: { autoCommit?: boolean } | undefined = undefined) {
     if (!isWritable(stream)) throw new ERR_INVALID_ARG_TYPE("stream", "Writable", stream);
+    if (USES_THREADS) require("internal/threads").checkDestination(stream);
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.#stream = stream;
     if (options?.autoCommit != null) {
       validateBoolean(options.autoCommit, "options.autoCommit");
@@ -37,6 +40,7 @@ class Readline {
    * @returns {Readline} this
    */
   cursorTo(x: number, y: number | undefined = undefined) {
+    if (USES_THREADS) checkCaller(this, "A Readline");
     validateInteger(x, "x");
     if (y != null) validateInteger(y, "y");
 
@@ -54,6 +58,7 @@ class Readline {
    * @returns {Readline} this
    */
   moveCursor(dx: number, dy: number) {
+    if (USES_THREADS) checkCaller(this, "A Readline");
     if (dx || dy) {
       validateInteger(dx, "dx");
       validateInteger(dy, "dy");
@@ -86,6 +91,7 @@ class Readline {
    * @returns {Readline} this
    */
   clearLine(dir: number) {
+    if (USES_THREADS) checkCaller(this, "A Readline");
     validateInteger(dir, "dir", -1, 1);
 
     const data = dir < 0 ? kClearToLineBeginning : dir > 0 ? kClearToLineEnd : kClearLine;
@@ -99,6 +105,7 @@ class Readline {
    * @returns {Readline} this
    */
   clearScreenDown() {
+    if (USES_THREADS) checkCaller(this, "A Readline");
     if (this.#autoCommit) {
       process.nextTick(() => this.#stream.write(kClearScreenDown));
     } else {
@@ -114,6 +121,7 @@ class Readline {
    *   flushed to the associated `stream`.
    */
   commit() {
+    if (USES_THREADS) checkCaller(this, "A Readline");
     return new Promise<unknown>(resolve => {
       this.#stream.write(ArrayPrototypeJoin(this.#todo, ""), resolve);
       this.#todo = [];
@@ -126,6 +134,7 @@ class Readline {
    * @returns {Readline} this
    */
   rollback() {
+    if (USES_THREADS) checkCaller(this, "A Readline");
     this.#todo = [];
     return this;
   }

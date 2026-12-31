@@ -453,6 +453,7 @@ class BroadcastWriter {
   }
 
   constructor(broadcastImpl: BroadcastImpl) {
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.#broadcast = broadcastImpl;
 
     this.#broadcast[kOnBufferDrained] = () => {

@@ -251,7 +251,6 @@ function constructNT(stream) {
   let called = false;
 
   function onConstruct(err) {
-    if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;
@@ -280,6 +279,7 @@ function constructNT(stream) {
 
   try {
     stream._construct(err => {
+      if (USES_THREADS) require("internal/threads").checkCaller(stream, "A stream");
       ProcessNextTick(onConstruct, err);
     });
   } catch (err) {
@@ -312,6 +312,7 @@ function destroyer(stream, err) {
 
   // TODO: Remove isRequest branches.
   if (isServerRequest(stream)) {
+    if (USES_THREADS) require("internal/threads").checkGivenStream(stream);
     stream.socket = null;
     stream.destroy(err);
   } else if (isRequest(stream)) {

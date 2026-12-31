@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 64bce835e4663da8fa33fc18ebdd21112f4efe8da2af456b7af98d6709a73018.
+// Written against that file with the SHA-256 26f77a5845da4d537151bd9bd4c458ef13be70a448a1cb5d2e65a2d523d9dc12.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -26,6 +26,7 @@ const {
   prepareError,
 } = require("node:_http_common");
 const { parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const http = require("internal/http");
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
@@ -656,6 +657,7 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.C
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this.aborted) {
     return;
   }
@@ -1217,6 +1219,7 @@ ClientRequest.prototype.onSocket = function onSocket(
   socket: $Node.HttpClientSocket | null | undefined,
   err?: Error | null,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   // Attach the error listener synchronously so that any errors emitted on
   // the socket before onSocketNT runs (e.g. from a blocklist check or other
   // next-tick error) are forwarded to the request and can be caught by the
@@ -1321,6 +1324,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   if (this._ended) {
     return this;
   }
@@ -1354,6 +1358,7 @@ function setSocketTimeout(sock: $Node.HttpClientSocket, msecs: number) {
 }
 
 ClientRequest.prototype.setNoDelay = function setNoDelay(this: $Node.ClientRequest, noDelay?: boolean) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this._deferToConnect("setNoDelay", [noDelay]);
 };
 
@@ -1362,6 +1367,7 @@ ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(
   enable?: boolean,
   initialDelay?: number,
 ) {
+  if (USES_THREADS) checkCaller(this, "An HTTP message");
   this._deferToConnect("setKeepAlive", [enable, initialDelay]);
 };
 

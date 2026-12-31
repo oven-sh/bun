@@ -444,7 +444,12 @@ const cases = {
         const writer = fromWritable(process.stdout, { backpressure: "block" });
         assert(!writers.has(writer));
         writers.add(writer);
-        for (const chunk of chunks) await writer.write(chunk);
+        const first = writer.write(chunks[0]);
+        const listeners = process.stdout.rawListeners("error");
+        process.stdout.emit("drain");
+        assert(listeners.length > 0 && listeners.every(it => process.stdout.listenerCount("error", it) === 1));
+        await first;
+        for (const chunk of chunks.slice(1)) await writer.write(chunk);
       },
     }[process.argv[3]];
     const started = { count: 0 };
@@ -457,6 +462,7 @@ const cases = {
     await Promise.all([1, 2, 3, 4].map(() => new Thread(start)).map(thread => thread.join()));
     await pollUntil(() => heardOn.length > 0);
     assert.deepStrictEqual([...new Set(heardOn)], [0]);
+    assert.strictEqual(process.stdout.listenerCount("drain"), 1);
   },
 
   async "writes to a stdout that is closed"() {
@@ -470,6 +476,27 @@ const cases = {
       "exits from a blocked main thread's listener"() {
         process.stdout.on("error", ({ code }) => (report(code), process.exit(0)));
         new Thread(() => void setInterval(write, 1)).join();
+      },
+      async "is handled by once() although a Thread has a pipe"() {
+        process.stdout.once("error", ({ code }) => report(code));
+        new Thread(() => void new PassThrough().pipe(process.stdout)).join();
+        new Thread(() => void require("node:stream").prototype.pipe.call(new PassThrough(), process.stdout)).join();
+        await writeUntilError();
+      },
+      "is not hidden by the pipe of a blocked Thread"() {
+        process.on("unhandledRejection", ({ code }) => (report(code), process.exit(0)));
+        new Thread(() => {
+          new PassThrough().pipe(process.stdout);
+          new Thread(() => void setInterval(write, 1)).join();
+        });
+      },
+      "reaches a listener that is removed before its turn"() {
+        new Thread(() => {
+          const listener = ({ code }) => report(code);
+          process.stdout.on("error", listener);
+          new Thread(writeUntilError).join();
+          process.stdout.off("error", listener);
+        });
       },
       async "reaches the listener of a waiting Thread"() {
         await new Thread(async () => {
@@ -529,6 +556,38 @@ const cases = {
     assert.strictEqual(process.stdout.off("drain", listener).listenerCount("drain"), 0);
   },
 
+  async "the standard output can be copied and extended"() {
+    const copy = {};
+    for (const key in process.stdout) copy[key] = true;
+    assert(copy.on && copy.addListener && copy.prependListener && copy.off && copy.removeListener);
+    class Terminal extends require("node:tty").WriteStream {
+      on(type, listener) {
+        return this.addListener(type, listener);
+      }
+    }
+    const terminal = new Terminal(1);
+    const heardOn = new Promise(resolve => require("node:stream").finished(terminal, () => resolve(Thread.current.id)));
+    new Thread(() => terminal.emit("error", new Error())).join();
+    assert.strictEqual(await heardOn, 0);
+  },
+
+  async "the right listener of the standard output is removed"() {
+    const { stdout } = process;
+    const heardOn = [];
+    const listener = () => heardOn.push(Thread.current.id);
+    stdout.on("error", listener);
+    new Thread(() => void stdout.once("error", listener)).join();
+    stdout.off("error", listener).emit("error", new Error());
+    await pollUntil(() => heardOn.length > 0);
+    assert.notStrictEqual(heardOn[0], 0);
+
+    stdout.once("error", listener);
+    new Thread(() => stdout.emit("error", new Error())).join();
+    const [raw] = stdout.once("drain", listener).rawListeners("drain");
+    stdout.removeAllListeners("drain").on("drain", raw).emit("drain");
+    assert.deepStrictEqual([heardOn.length, stdout.listenerCount("error"), stdout.listenerCount("drain")], [3, 0, 0]);
+  },
+
   async "what a listener of the standard output throws for another thread's event is uncaught on its own"() {
     process.stdout.once("drain", () => assert.fail("thrown"));
     const uncaught = require("node:events").once(process, "uncaughtException");
@@ -540,6 +599,14 @@ const cases = {
   async "process.exit() does not wait for a blocked thread's listener of the standard output"() {
     process.stdout.on("drain", assert.fail);
     new Thread(() => (process.stdout.emit("drain"), process.exit(0))).join();
+  },
+
+  async "writes to stdout through a web stream"() {
+    const { Writable } = require("node:stream");
+    process.stdout.cork();
+    Writable.prototype.write.call(process.stdout, Buffer.alloc(100_000, "a"));
+    await new Thread(() => Writable.toWeb(process.stdout).getWriter().write("b")).join();
+    process.stdout.uncork();
   },
 
   async "stdout outlives the thread that made it"() {
@@ -707,6 +774,32 @@ const cases = {
     process.stdin.resume();
     process.on("exit", () => (process.exitCode = process.stdin.pause().isPaused() ? 0 : 2));
     setImmediate(() => new Thread(() => process.exit(3)));
+  },
+
+  async "open stdin: a listener of another thread's exit can close its readline interface"() {
+    const lines = require("node:readline").createInterface(process.stdin);
+    process.on("exit", () => (lines.close(), (process.exitCode = lines.closed ? 0 : 2)));
+    setImmediate(() => new Thread(() => process.exit(3)));
+  },
+
+  async "open stdin: only its reader can close() it"() {
+    const { stdin } = process;
+    stdin.resume();
+    refusesOtherThreads(() => stdin.close(assert.fail));
+    await require("node:events").once(stdin, "data");
+    await new Promise(resolve => stdin.close(resolve));
+    refusesOtherThreads(() => stdin.close(assert.fail));
+  },
+
+  async "the iterator of stdin refuses other threads and stays usable"() {
+    const chunks = process.stdin[Symbol.asyncIterator]();
+    process.stdin.unshift((await chunks.next()).value);
+    await assert.rejects(new Thread(async () => chunks.next()).asyncJoin(), {
+      name: "ConcurrentAccessError",
+      message:
+        "The iterator of a stream can only be used by the thread that created it. Make this call there, and pass only the data between threads",
+    });
+    assert.strictEqual(await text(chunks), "input");
   },
 
   async "open stdin: a thread can pause it during its reader's exit"() {

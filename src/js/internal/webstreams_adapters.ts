@@ -284,7 +284,11 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
         if (!streamWritable.writableObjectMode && isAnyArrayBuffer(chunk)) {
           chunk = new Uint8Array(chunk);
         }
-        const needDrainBefore = streamWritable.writableNeedDrain;
+        // Another thread's writes to process.stdout must not hold up this one.
+        const needDrainBefore =
+          USES_THREADS && require("internal/process/shared_stdio").isShared(streamWritable)
+            ? false
+            : streamWritable.writableNeedDrain;
         if (needDrainBefore || !streamWritable.write(chunk)) {
           backpressurePromise = PromiseWithResolvers();
           // write() may set writableNeedDrain; the post-write value is

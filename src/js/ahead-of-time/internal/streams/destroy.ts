@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7e716d85371e8b61d5432a85370828334f5733bde03b9a76e2d755999de77703.
+// Written against that file with the SHA-256 b2f54b53b32b4b01ce83f83c2437c92792198da379b3a09bd93db2b7077ef104.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -377,7 +377,6 @@ function constructNT(stream: $Node.StreamWithState) {
   let called = false;
 
   function onConstruct(err?: Error | null) {
-    if (USES_THREADS) checkOwner(stream, "A stream");
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;
@@ -406,6 +405,7 @@ function constructNT(stream: $Node.StreamWithState) {
 
   try {
     stream._construct!(err => {
+      if (USES_THREADS) require("internal/threads").checkCaller(stream, "A stream");
       ProcessNextTick(onConstruct, err);
     });
   } catch (err) {
@@ -438,6 +438,7 @@ function destroyer(stream: $Node.AnyStream | null | undefined, err?: Error | nul
 
   // TODO: Remove isRequest branches.
   if (isServerRequest(stream)) {
+    if (USES_THREADS) require("internal/threads").checkGivenStream(stream);
     stream.socket = null;
     stream.destroy!(err);
   } else if (isRequest(stream)) {

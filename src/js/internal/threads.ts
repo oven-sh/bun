@@ -221,6 +221,29 @@ function keepToThisThread(object: any): void {
   object.$owningThread = becomeOwner();
 }
 
+/** For an 'error' listener of process.stdout that looks for other listeners, and so has to run during emit(). */
+function allowOnAnyThread(listener: any): void {
+  listener.$owningThread = kOwnsNothing;
+}
+
+/** The main thread's listener often exits for EPIPE, while that thread is in join() of the writer. */
+function hearsErrorOnAnyThread(listener: any): boolean {
+  const owner = listener.$owningThread;
+  return owner === undefined ? !onSpawnedThread() : owner === kOwnsNothing;
+}
+
+/** A cache that threads share can answer on any of them. */
+function answeringHere<Lookup extends Function>(lookup: Lookup): Lookup {
+  return function (host: string, options: unknown, callback: Function) {
+    function answer(...args: unknown[]) {
+      if (isOfAnotherThread(answer)) callOnThreadOf(answer, () => process.nextTick(callback, ...args));
+      else callback(...args);
+    }
+    markAsOfThisThread(answer);
+    return lookup(host, options, answer);
+  } as Function as Lookup;
+}
+
 /** Its other users get the error too, as they could be waiting for the one that is refused. */
 function checkOwnerOrCancel(object: { cancel(reason: unknown): void }, what: string): void {
   try {
@@ -293,18 +316,6 @@ function refusesThisThread(stream: any): boolean {
   const owner = stream.$owningThread;
   if (owner === undefined || owner === currentThread().owner) return false;
   return isKeptToAnotherThread(stream, owner);
-}
-
-/** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
-function cannotIterate(stream: any): boolean {
-  try {
-    // process.stdin has a check of its own.
-    if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) return !stream.destroyed;
-    return refusesThisThread(stream) && !(stream.closed && stream._readableState.autoDestroy);
-  } catch {
-    // It is restricted.
-    return true;
-  }
 }
 
 /** Whether a stream of this thread emits it, or a server emits it with such a stream. */
@@ -431,7 +442,7 @@ function checksOwner(method: object): boolean {
 function checkDestination(stream: any): void {
   if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
   // The sink of a tty.WriteStream for one of these is shared.
-  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+  if (stream.fd !== 1 && stream.fd !== 2) checkCaller(stream, "A stream");
 }
 
 /** Like `failsForSecureContext`. */
@@ -443,6 +454,47 @@ function failsForWrappedStream(socket: any, stream: unknown): boolean {
     process.nextTick(() => socket.destroy(refusal));
     return true;
   }
+}
+
+const kPassTheData = "Make this call there, and pass only the data between threads";
+
+/** For the methods of a stream or a socket, and of what is built on one. */
+function checkCaller(object: any, what: string): void {
+  if (object?.$owningThread !== currentThread().owner) {
+    ("unlikely");
+    refuseOtherThreads(object, what, kPassTheData);
+  }
+}
+
+/** Once its Thread has ended nobody is left to close `marked`, so a refusal has its heir call `release`. */
+function checkCallerOrRelease<T extends object>(
+  marked: T,
+  what: string,
+  release: (marked: T, refusal: unknown) => void,
+): void {
+  try {
+    checkCaller(marked, what);
+  } catch (refusal) {
+    leavesCallToHeir(marked, () => release(marked, refusal), marked);
+    throw refusal;
+  }
+}
+
+/** For an argument, which can also be a stream of a package. Those have no thread. */
+function checkGivenStream(stream: any): void {
+  if (stream?.$owningThread !== undefined) checkCaller(stream, "A stream");
+}
+
+/** To this thread, because process.stdin has no `$owningThread` that tells its reader. */
+function keepIteratorOf<T extends AsyncGenerator>(stream: unknown, generator: T): T {
+  checkGivenStream(stream);
+  return keepGenerator(generator, "The iterator of a stream", kPassTheData);
+}
+
+/** For a Writer of node:stream/iter. pipeTo() then refuses another thread before it has read anything. */
+function keepWriter(writer: any): void {
+  keepToThisThread(writer);
+  markAsCheckingOwner(writer.write);
 }
 
 function checkSource(stream: any): void {
@@ -551,6 +603,9 @@ export default {
   leavesCallToItsThread,
   leavesCallToHeir,
   keepToThisThread,
+  allowOnAnyThread,
+  hearsErrorOnAnyThread,
+  answeringHere,
   checkOwnerOrCancel,
   onThisThread,
   withHandlersOnThisThread,
@@ -559,7 +614,6 @@ export default {
   thenHere,
   returnToThreadOf,
   refusesThisThread,
-  cannotIterate,
   isEventOfOwnStream,
   synchronize,
   mainThread,
@@ -588,6 +642,12 @@ export default {
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
   markAsCheckingOwner,
+  kPassTheData,
+  checkCaller,
+  checkCallerOrRelease,
+  checkGivenStream,
+  keepIteratorOf,
+  keepWriter,
   checkDestination,
   checkPipeline,
   guardListen,

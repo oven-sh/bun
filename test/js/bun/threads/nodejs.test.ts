@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, tempDir, tls } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { compiled, interpreted } from "./schedules";
 
 const fixture = join(import.meta.dir, "nodejs-fixture.cjs");
 const cases = Array.from(readFileSync(fixture, "utf8").matchAll(/^  async "(.+)"\(\) \{/gm), ([, name]) => name);
@@ -67,6 +68,13 @@ function testCases(command: () => string[]) {
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["", "", 0]);
   });
 
+  test.concurrent("a thread's web stream writes to stdout while the main thread is blocked", async () => {
+    expect(await run([...command(), "writes to stdout through a web stream"])).toEqual({
+      ...silent,
+      stdout: "b" + Buffer.alloc(100_000, "a"),
+    });
+  });
+
   test.concurrent("stdout outlives the thread that made it", async () => {
     expect(await run([...command(), "stdout outlives the thread that made it"])).toEqual({
       ...silent,
@@ -128,6 +136,9 @@ function testCases(command: () => string[]) {
     .skipIf(isWindows)
     .each([
       "exits from a blocked main thread's listener",
+      "is handled by once() although a Thread has a pipe",
+      "is not hidden by the pipe of a blocked Thread",
+      "reaches a listener that is removed before its turn",
       "reaches the listener of a waiting Thread",
       "reaches the adapter of an ended Thread",
       "reaches finished() of the main thread before the process ends",
@@ -154,6 +165,26 @@ function testCases(command: () => string[]) {
     expect(result.exitCode).toBe(0);
   });
 }
+
+describe.each([
+  ["from source", interpreted],
+  ["compiled", compiled],
+])("another thread's calls leave the owner's objects as they were, %s", (_, prepare) => {
+  const command = prepare("nodejs-owners-fixture.cjs");
+  const source = readFileSync(join(import.meta.dir, "nodejs-owners-fixture.cjs"), "utf8");
+  // A compiled program has no node:stream/iter.
+  const flags = prepare === compiled ? [] : ["--experimental-stream-iter"];
+  const scenes = Array.from(source.matchAll(/^  async (\w+)\(\) \{/gm), ([, name]) => name).filter(
+    name => prepare !== compiled || !name.startsWith("iter"),
+  );
+
+  describe.each(["the main thread", "a Thread"])("owned by %s", owner => {
+    test.concurrent.each(scenes)("%s", async scene => {
+      const [executable, ...args] = command();
+      expect(await run([executable, ...flags, ...args, scene, owner])).toEqual({ ...silent, stdout: "finished\n" });
+    });
+  });
+});
 
 describe("bun --useJSThreads", () => {
   testCases(() => [bunExe(), "--useJSThreads", fixture]);
@@ -200,6 +231,21 @@ describe("bun --useJSThreads", () => {
         added.promise.then(() => stdout.emit("drain"));`,
     };
     expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({ ...silent, stdout: "true\n" });
+  });
+
+  test.concurrent.each(["stdout", "stderr"])("a thread writes to the %s of its blocked Worker", async name => {
+    const files = {
+      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
+      "worker.js": `
+        process.${name}.write(Buffer.alloc(100_000, "a"));
+        new Thread(() => require("node:stream").Writable.toWeb(process.${name}).getWriter().write("b")).join();
+        new Thread(() => require("node:stream/promises").pipeline(["c"], process.${name}, { end: false })).join();
+        process.${name}.write(String(new Thread(() => process.${name}.writableLength).join()));`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
+      ...silent,
+      [name]: Buffer.alloc(100_000, "a") + "bc0",
+    });
   });
 
   test.concurrent("a thread can pipe to the stdout of its Worker", async () => {

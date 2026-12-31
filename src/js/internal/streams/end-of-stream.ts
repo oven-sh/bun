@@ -277,7 +277,8 @@ function eos(stream, options, callback?) {
   stream.on("end", onend);
   stream.on("finish", onfinish);
   if (options.error !== false) {
-    if (USES_THREADS && stream._isStdio) require("internal/threads").keepToThisThread(onerror);
+    if (USES_THREADS && ((stream as any).fd === 1 || (stream as any).fd === 2))
+      require("internal/threads").keepToThisThread(onerror);
     stream.on("error", onerror);
   }
   stream.on("close", onclose);

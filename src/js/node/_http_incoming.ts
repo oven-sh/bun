@@ -323,6 +323,7 @@ ObjectDefineProperty(IncomingMessage.prototype, "signal", {
 // underlying socket; the 'timeout' event itself reaches the request through
 // the server's socket timeout handling.
 IncomingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "An HTTP message");
   if (callback) this.on("timeout", callback);
   this.socket?.setTimeout(msecs);
   return this;

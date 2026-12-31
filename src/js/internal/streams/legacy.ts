@@ -66,6 +66,7 @@ function Stream(this: $Node.Stream, opts?: $Node.EventEmitterOptions) {
 $toClass(Stream, "Stream", EE);
 
 Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStream, options?: $Node.PipeOptions) {
+  if (USES_THREADS) require("internal/threads").checkDestination(dest);
   const source = this;
 
   function ondata(chunk: unknown) {
@@ -121,7 +122,9 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
 
   // Remove all the event listeners that were added.
   function cleanup() {
-    source.removeListener("data", ondata);
+    if (USES_THREADS && require("internal/threads").refusesThisThread(source))
+      require("internal/threads").callOnThreadOf(ondrain, () => source.removeListener("data", ondata));
+    else source.removeListener("data", ondata);
     dest.removeListener("drain", ondrain);
 
     source.removeListener("end", onend);
@@ -160,6 +163,7 @@ Stream.prototype.eventNames = function eventNames(this: $Node.Stream) {
 };
 
 function prependListener(emitter: $Node.EventEmitter, event: $Node.EventName, fn: $Node.Listener) {
+  if (USES_THREADS) require("internal/threads").allowOnAnyThread(fn);
   // Sadly this is not cacheable as some libraries bundle their own
   // event emitter implementation with them.
   if (typeof emitter.prependListener === "function") return emitter.prependListener(event, fn);

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e3cc654673e8e25b9b179aec62094e02f50f9b2733541706feb3219f6947908.
+// Written against that file with the SHA-256 c76eb38324990ea128ac5082ba3e653a13e630a7a445b79115e1396483d841c1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -331,6 +331,7 @@ Writable.prototype.uncork = function (this: $Node.Writable) {
 };
 
 Writable.prototype.setDefaultEncoding = function setDefaultEncoding(this: $Node.Writable, encoding: string) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   // node::ParseEncoding() requires lower case.
   if (typeof encoding === "string") encoding = StringPrototypeToLowerCase.$call(encoding);
   if (!Buffer.isEncoding(encoding)) throw $ERR_UNKNOWN_ENCODING(encoding);
@@ -1000,6 +1001,7 @@ Writable.toWeb = function (streamWritable) {
 };
 
 Writable.prototype[SymbolAsyncDispose] = function (this: $Node.Writable) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.writableFinished ? null : $makeAbortError();

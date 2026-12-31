@@ -441,6 +441,23 @@ const cases = {
     same(await (await ask("/static")).text(), "static");
   },
 
+  async "a thread reads the URL of a request that has been answered"() {
+    let request;
+    function handle(it) {
+      request = it;
+      if (it.method === "DELETE") throw new Error();
+      if (it.method === "PATCH") return new Response(Bun.file(process.execPath).slice(0, 1));
+      return it.method === "PUT" ? Promise.resolve(new Response()) : new Response();
+    }
+    using server = Bun.serve({ port: 0, routes: { "/route": handle }, fetch: handle, error: () => new Response() });
+    for (const url of [server.url + "route", server.url + "other?a"]) {
+      for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE"]) {
+        await (await fetch(url, { method })).text();
+        same([method, await onThread(() => request.url)], [method, url]);
+      }
+    }
+  },
+
   async "threads read a request while the server finishes with it"() {
     const shared = { request: null, isOver: false };
     const handle = request => {
@@ -453,7 +470,7 @@ const cases = {
       while (!Atomics.load(shared, "isOver")) {
         const request = Atomics.load(shared, "request");
         if (!request) continue;
-        assert([url, ""].includes(request.url));
+        same(request.url, url);
         try {
           same(request.headers.get("a"), "b");
           request.cookies.set("c", "d");

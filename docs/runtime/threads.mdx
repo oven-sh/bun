@@ -1026,6 +1026,8 @@ Bun.serve({
 });
 ```
 
+If the handler responds without waiting for the thread, `headers` and `cookies` can throw a `ConcurrentAccessError` there. Read `headers` in the handler first.
+
 A body that comes from the network or from a stream is read by the event loop of the thread that has it. The read waits while that thread is blocked, so it must wait with `asyncJoin()`. If it calls `join()` on the reader, or on a thread that waits for the reader in `join()`, the read rejects with an error that starts with `Deadlock`, and the body may have been used up. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. A download that nothing is reading is aborted when its thread ends. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
 
 Once a thread has the body, `bodyUsed` throws a `ConcurrentAccessError` on the others. That includes a server's `Request`. `headers`, `statusText` and `url` of a `Response` can throw then too, for example if its body is a stream, unless `fetch()` got it from the network. So can `headers` of a `Request` that was made without any. To keep them readable, read them once before you share the object. `status` and `ok` can always be read.

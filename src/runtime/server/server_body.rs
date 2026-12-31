@@ -2276,6 +2276,11 @@ impl<const SSL: bool> NewServer<SSL> {
             }
         }
 
+        if bun_jsc::js_threads::enabled() {
+            // The handler may give the request to a thread, and respond without waiting for it.
+            request.ensure_url();
+        }
+
         Some((request, ctx))
     }
 

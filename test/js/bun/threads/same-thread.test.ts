@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -307,6 +307,11 @@ test.concurrent.each([
     `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
      registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());`,
   ],
+  [
+    "a function that takes long to compile for the Thread that waits",
+    `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
+     globalThis.compile = new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`");`,
+  ],
 ])("a FinalizationRegistry that %s holds up is no deadlock", async (_, work) => {
   const source = `
     const { promise, resolve } = Promise.withResolvers();
@@ -316,84 +321,98 @@ test.concurrent.each([
     function work() {
       ${work}
     }
-    const waits = () => new Thread(async () => (await promise, "ok")).join();
+    const waits = () => new Thread(async () => {
+      if (globalThis.compile) registry.register(compile()), (globalThis.compile = null);
+      await promise;
+      return "ok";
+    }).join();
     const thread = new Thread(() => (work(), waits()));
     console.log(await thread.asyncJoin());`;
   expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
 });
 
-// Such code is installed although its thread waits in an event loop that nothing else wakes. Bun's own idle collections would do that later.
-test.concurrent.each([
-  [
-    "a Thread",
-    `const thread = new Thread(async () => {
-       const server = Bun.serve({ port: 0, fetch: () => new Response() });
-       setTimeout(letGo, 1);
-       await promise;
-       server.stop(true);
-     });
-     Atomics.wait(state, "isQuiet", 0);
-     // Only one, because what a collection leaves behind wakes the Thread. Nothing shows when the compiler has finished.
-     await Bun.sleep(600);
-     Bun.gc(true);
-     await thread.asyncJoin();`,
-  ],
-  [
-    "the main thread",
-    `new Thread(() => {
-       Atomics.wait(state, "isQuiet", 0);
-       while (!state.isOver) Bun.sleepSync(20), Bun.gc(true);
-     });
-     setTimeout(letGo, 1);
-     await promise;
-     state.isOver = true;`,
-  ],
-])("a FinalizationRegistry reports what finished code for %s in its event loop holds", async (_, main) => {
+// The compiler needs longer than one look for a deadlock waits for it.
+test("a compilation that takes very long is no deadlock", async () => {
+  const size = isDebug || isASAN ? 10_000 : 240_000;
   const source = `
     const { promise, resolve } = Promise.withResolvers();
     globalThis.registry = new FinalizationRegistry(resolve);
-    const state = { isQuiet: 0 };
-    function letGo() {
-      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
-      registry.register(strings());
-      Atomics.store(state, "isQuiet", 1);
-      Atomics.notify(state, "isQuiet");
-    }
-    const deadline = setTimeout(() => (console.log("still held"), process.exit(1)), 4000);
-    ${main}
-    clearTimeout(deadline);
-    console.log("ok");`;
-  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0" })).toEqual(ok);
-});
+    const thread = new Thread(() => {
+      const unused = Buffer.alloc(${size} * 17, "x.a = x.b + x(x);").toString();
+      registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());
+      return new Thread(async () => (await promise, "ok")).join();
+    });
+    console.log(await thread.asyncJoin());`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+}, 30_000);
 
-test.concurrent("finished code for the main thread is installed while that sleeps", async () => {
+// Each collection waits for the Thread that has deferred them, so a look takes longer than the time between two.
+// $vm is in a JavaScriptCore with assertions, which a debug build and an ASAN build link.
+test.concurrent.skipIf(!isDebug && !isASAN)(
+  "a deadlock is found although each look for it takes long",
+  async () => {
+    const source = `
+    new Thread(() => $vm.withCollectionsDeferred(() => Atomics.wait({ v: 0 }, "v", 0)));
+    await new Thread(() => new Thread(() => new Promise(() => {})).join()).asyncJoin();`;
+    expect(
+      await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useDollarVM: "1" }),
+    ).toEqual({ stdout: "", stderr: expect.stringContaining("error: Deadlock"), exitCode: 1 });
+  },
+  30_000,
+);
+
+// Until it is installed, the compilation keeps alive what the code refers to. Bun's own idle collections would install it later.
+test.concurrent("finished code for the main thread is installed while that waits in its event loop", async () => {
   const source = `
-    const state = { step: 0, target: null };
-    const step = n => (Atomics.store(state, "step", n), Atomics.notify(state, "step"));
-    const until = n => { for (let s; (s = Atomics.load(state, "step")) < n; ) Atomics.wait(state, "step", s); };
+    const state = { isCompiled: 0, target: null };
+    function compile(name) {
+      // Functions with the same source would share their code.
+      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\` //" + name);
+      state.target = strings();
+    }
+    // It is there before, because starting a Thread wakes the main thread.
     const watcher = new Thread(() => {
-      until(1);
+      Atomics.wait(state, "isCompiled", 0);
       const reference = new Thread(() => {
         const reference = new WeakRef(state.target);
         state.target = null;
         return reference;
       }).join();
-      const isHeld = () => new Thread(() => !!reference.deref()).join();
-      const deadline = performance.now() + 4000;
-      do Bun.sleepSync(20), Bun.gc(true);
-      while (isHeld() && performance.now() < deadline);
-      const result = isHeld() ? "still held" : "ok";
-      step(2);
-      return result;
+      // Nothing shows when the compiler has finished. There is only one look, because a collection leaves work that wakes the main thread too.
+      Bun.sleepSync(600);
+      Bun.gc(true);
+      return new Thread(() => (reference.deref() ? "still held" : "ok")).join();
     });
-    (() => {
-      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
-      state.target = strings();
-    })();
-    step(1);
-    until(2);
-    console.log(watcher.join());`;
-  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0" })).toEqual(ok);
+    setTimeout(compile, 1, "first");
+    // By then the first has been installed.
+    setTimeout(() => {
+      compile("second");
+      Atomics.store(state, "isCompiled", 1);
+      Atomics.notify(state, "isCompiled");
+    }, 150);
+    console.log(await watcher.asyncJoin());`;
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0", BUN_GC_TIMER_DISABLE: "1" };
+  expect(await runProgram({ "main.mjs": source }, env)).toEqual(ok);
+});
+
+test("beforeExit is not emitted again for each function that is compiled for a Thread that only waits for others", async () => {
+  const source = `
+    let count = 0;
+    process.on("beforeExit", () => count++).on("exit", () => console.log(count === 1 ? "ok" : count));
+    new Thread(async () => {
+      const unused = Buffer.alloc(30 * 17, "x.a = x.b + x(x);");
+      const functions = Array.from({ length: 20 }, (_, i) => new Function("n", "x", "for (let i = 0; i < n; i++); if (x) {" + unused + "} //" + i));
+      for (const func of functions) func(1);
+      const server = Bun.serve({ port: 0, fetch: () => new Response() });
+      await Bun.sleep(150);
+      for (const func of functions) func(600);
+      server.unref();
+      await new Promise(() => {});
+    });`;
+  const runs = Array.from({ length: isDebug || isASAN ? 4 : 12 }, () =>
+    runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" }),
+  );
+  for (const run of runs) expect(await run).toEqual(ok);
 });
 
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(

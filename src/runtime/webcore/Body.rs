@@ -1264,6 +1264,7 @@ impl Value {
     }
 
     /// To clone such a body turns it into a stream.
+    #[inline(always)]
     pub(crate) fn yields_bytes_once(&self) -> bool {
         matches!(self, Value::Blob(it) if it.store().is_some_and(blob::store_yields_bytes_once))
     }

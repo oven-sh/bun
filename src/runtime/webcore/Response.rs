@@ -710,6 +710,7 @@ impl Response {
         owned.clone_owned(owned.to_js(), cx)
     }
 
+    #[inline(always)]
     fn clone_owned(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
         let cloned = self.clone(cx)?;

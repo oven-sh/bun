@@ -359,7 +359,10 @@ impl AbortSignal {
     }
 
     /// Its JS object, if the stores of a timeout would go with it.
+    #[inline]
     pub fn object_with_stores(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        // Only `timeout()` and `any()` keep stores, and both make links.
+        self.links.get()?;
         let heap = JsHeap::from_global(global);
         let object = self.object(heap)?;
         let has_stores = js::async_context(object, heap).is_some()

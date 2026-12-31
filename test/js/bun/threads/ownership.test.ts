@@ -269,7 +269,7 @@ test.concurrent.each(["close", "end"])(
     const reason = await fetch(server.url, { signal, method: "POST", body }).catch(it => it);
     console.log(reason, Bun.peek(state.write));`;
     const result = await run([bunExe(), "--useJSThreads", "-e", code]);
-    expect(result).toEqual({ stdout: "pending\nreason 1\n", stderr: "", exitCode: 0 });
+    expect(result).toEqual({ stdout: "pending\nreason false\n", stderr: "", exitCode: 0 });
   },
 );
 

@@ -2508,8 +2508,9 @@ impl FetchTasklet {
         };
         if sink.ended.get() {
             // Script can write and close before another thread's abort gets here. No drain settles that write.
-            if jsc::js_threads::enabled() {
-                sink.pending.run();
+            // Without a reason the fetch has just ended, and the drain can still be queued.
+            if jsc::js_threads::enabled() && !reason.is_undefined() {
+                sink.pending.end();
             }
             return;
         }

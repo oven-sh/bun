@@ -557,6 +557,7 @@ ClientRequest.prototype.destroy = function destroy(err) {
     return this;
   }
   this.destroyed = true;
+  if (USES_THREADS) require("internal/threads").forgetQueuedRequest(this);
 
   // Close the http.client.request trace span if no response ever arrived
   // (req.destroy()/abort before headers); deduped by the per-request flag.
@@ -1113,6 +1114,8 @@ function listenSocketTimeout(req) {
 
 ClientRequest.prototype.onSocket = function onSocket(socket, err) {
   if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
+  // An agent of a package can take it out of the queue itself.
+  if (USES_THREADS) require("internal/threads").forgetQueuedRequest(this, socket);
   // Attach the error listener synchronously so that any errors emitted on
   // the socket before onSocketNT runs (e.g. from a blocklist check or other
   // next-tick error) are forwarded to the request and can be caught by the

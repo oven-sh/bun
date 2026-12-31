@@ -928,7 +928,7 @@ function onReadEnd(self, err?) {
       // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
       if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
         isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
-      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
+      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns, self.listenerCount(kReadError) !== 0);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
       const hadBytes = self.readableLength !== 0;
@@ -983,10 +983,20 @@ function isResetBehindEnd(self) {
   );
 }
 
+function isLeftHalfOpen(self: any): boolean {
+  if (!self[kended] || !self.allowHalfOpen || self.writableEnded || self.destroyed) return false;
+  // A pipe() into it has one until its source has ended.
+  if (self.listenerCount("unpipe") === 0) return false;
+  for (let socket = self; socket; socket = socket[kupgraded]) if (socket[kUserUnrefed]) return false;
+  return true;
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
   self[kHungUp] = self[kended];
+  if (USES_THREADS && require("internal/threads").isThreadEnding() && isLeftHalfOpen(self))
+    require("internal/threads").warnOnceOfCutOff("A half-open connection");
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
@@ -2981,7 +2991,11 @@ function lookupAndConnect(self, options) {
   $debug("connect: find host", host, addressType);
   $debug("connect: dns options", dnsopts);
   const lookup = USES_THREADS
-    ? require("internal/threads").answeringHere(optionsLookup || dns.lookup, () => self[kReconnects])
+    ? require("internal/threads").answeringHere(
+        optionsLookup || dns.lookup,
+        () => self[kReconnects],
+        () => self.connecting && !self[kUserUnrefed],
+      )
     : optionsLookup || dns.lookup;
 
   if (dnsopts.family !== 4 && dnsopts.family !== 6 && !localAddress && autoSelectFamily) {

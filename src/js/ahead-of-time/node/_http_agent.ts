@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 035f5ea34cdd95ed3d0fcff56b9be3c346143bf71ac374b441723401f35f43a3.
+// Written against that file with the SHA-256 7262802ecbb116d376ec4a7b518b69b105f121a5af37354a6e7e6c4d8576db82.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -211,6 +211,7 @@ function Agent(this: $Node.Agent, options?: $Node.AgentOptions): void {
         return;
       }
       const req = requests.shift()!;
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req, socket);
       const reqAsyncRes = req[kRequestAsyncResource];
       if (reqAsyncRes) {
         // Run request within the original async context.
@@ -430,6 +431,7 @@ Agent.prototype.addRequest = function addRequest(
     req[kRequestAsyncResource] = new (require("node:async_hooks").AsyncResource)("QueuedRequest");
 
     this.requests[name].push(req);
+    if (USES_THREADS) require("internal/threads").didQueueRequest(req);
 
     // It can take no pooled socket, and only maxTotalSockets blocks it: an idle socket gives up its slot.
     if (options[kPerRequestCheckServerIdentity]) destroyOneFreeSocket(this);
@@ -678,6 +680,7 @@ function onSocketCreatedForPending(
     const index = queue ? queue.indexOf(req) : -1;
     if (index !== -1) {
       queue.splice(index, 1);
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req);
       if (queue.length === 0) delete this.requests[queueName];
     }
     dropEmptySocketsEntry(this, queueName);

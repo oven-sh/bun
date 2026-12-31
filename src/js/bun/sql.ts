@@ -438,6 +438,11 @@ function abandonChildren(scope: Scope, err: Error | null) {
   children.clear();
 }
 
+function warnOfOpenTransaction(scope: Scope) {
+  if (scope.connection !== null && !scope.pool.closed && (scope.kind !== Kind.reservation || scope.children.size > 0))
+    require("internal/threads").warnOnceOfCutOff("An SQL transaction");
+}
+
 function onConnectionClosed(this: Scope, err: Error) {
   const connection = this.connection;
   if (connection === null) {
@@ -446,6 +451,7 @@ function onConnectionClosed(this: Scope, err: Error) {
   if (USES_THREADS && require("internal/threads").isThreadEnding() && !this.pool.closed) {
     const message = "Connection closed because its thread has ended. Await the transaction in the thread's function";
     err = withCause(this.pool.error("CONNECTION_CLOSED", message), err) as Error;
+    warnOfOpenTransaction(this);
   }
   abandon(this, err);
   if (this.kind === Kind.reservation) {
@@ -564,8 +570,10 @@ async function run(scope: Scope, callback: TransactionCallback) {
         USES_THREADS &&
         require("internal/threads").isOfAnotherThread(scope) &&
         result.some(query => query instanceof Query && require("internal/threads").refusesThisThread(query))
-      )
+      ) {
         await require("internal/threads").returnToThreadOf(scope);
+        if (require("internal/threads").isOfEndedThread(scope)) warnOfOpenTransaction(scope);
+      }
       result = await Promise.all(result);
     }
   } catch (error) {
@@ -574,6 +582,8 @@ async function run(scope: Scope, callback: TransactionCallback) {
   // Another thread has settled what the callback awaited.
   if (USES_THREADS && require("internal/threads").isOfAnotherThread(scope)) {
     await { then: (resolve: () => void) => require("internal/threads").callOnThreadOf(scope, resolve) };
+    // SQLite has no onConnectionClosed(): it is closed after its thread's last script.
+    if (require("internal/threads").isOfEndedThread(scope)) warnOfOpenTransaction(scope);
   }
   if (!isIdle(scope)) {
     const copies = abandonCopies(scope, scope);

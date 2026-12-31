@@ -821,6 +821,54 @@ const cases = {
     assert.strictEqual(await text(stream.end("b")), "ab");
   },
 
+  async "spawn() refuses a stream of another thread as the input"() {
+    const stream = new (require("node:stream").PassThrough)().end("abc");
+    const echo = [process.env.BUN_EXE, "-e", "Bun.stdin.text().then(console.log)"];
+    refusesOtherThreads(
+      () => Bun.spawn(echo, { stdin: process.stdin }),
+      () => Bun.spawn(echo, { stdin: stream }),
+      () => Bun.spawn(echo, { stdio: [stream, "ignore", "ignore"] }),
+      () => Bun.spawnSync(echo, { stdin: stream }),
+    );
+    const outputFor = stdin => Bun.spawn(echo, { stdin }).stdout.text();
+    assert.strictEqual(await outputFor(stream), "abc\n");
+    const ofOwnStream = () => outputFor(require("node:stream").Readable.from(["own"]));
+    assert.strictEqual(await new Thread(ofOwnStream).asyncJoin(), "own\n");
+  },
+
+  async "a child whose input is refused is killed, and the error is reported once"() {
+    const stream = new Thread(() => new (require("node:stream").PassThrough)()).join();
+    const reader = [process.env.BUN_EXE, "-e", "Bun.stdin.text()"];
+    const nextTurn = () => new Promise(setImmediate);
+    async function* chunks() {
+      yield "first";
+      await nextTurn();
+      yield* stream;
+    }
+    const pulled = () => new ReadableStream({ pull: controller => controller.enqueue(stream.read()) });
+    const rewritten = body => new HTMLRewriter().transform(new Response(body)).body;
+    const errors = [];
+    const spawn = stdin => Bun.spawn(reader, { stdin });
+    async function countKilled() {
+      await assert.rejects(Bun.write("output", new Response(chunks())), ConcurrentAccessError);
+      await assert.rejects(Bun.$`${reader} < ${new Response(chunks())}`.text(), ConcurrentAccessError);
+      const refusedAlready = [pulled(), rewritten(pulled())];
+      await nextTurn();
+      const inputs = [...refusedAlready, stream.map(chunk => chunk), pulled(), chunks(), rewritten(chunks())];
+      const children = inputs.map(spawn);
+      await Promise.all(children.map(child => child.exited));
+      return children.filter(child => child.signalCode === "SIGKILL").length;
+    }
+    process.on("unhandledRejection", error => errors.push(error.name));
+    try {
+      assert.deepStrictEqual(await Promise.all([countKilled(), new Thread(countKilled).asyncJoin()]), [6, 6]);
+      await pollUntil(() => errors.length >= 12);
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+    }
+    assert.deepStrictEqual(errors, Array(12).fill("ConcurrentAccessError"));
+  },
+
   async "an HTTP exchange refuses other threads and stays usable"() {
     const http = require("node:http");
     const server = http.createServer(async (req, res) => {

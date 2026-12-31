@@ -11,7 +11,7 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
   using dir = tempDir("threads-nodejs", files);
   await using proc = Bun.spawn({
     cmd,
-    env: { ...bunEnv, TLS_OPTIONS: JSON.stringify(tls), DATABASE_URL: ":memory:" },
+    env: { ...bunEnv, TLS_OPTIONS: JSON.stringify(tls), DATABASE_URL: ":memory:", BUN_EXE: bunExe() },
     cwd: String(dir),
     stdin: Buffer.from("input"),
     stderr: "pipe",

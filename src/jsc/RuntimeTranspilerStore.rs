@@ -582,6 +582,15 @@ pub(crate) extern "C" fn Bun__didFetchImport(vm: &VirtualMachine, key: &String) 
     }
 }
 
+/// ZigGlobalObject.cpp. The fetch of `key` is pending. A job or a held file has taken the importer, a plugin has not.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__importIsPending(vm: &VirtualMachine, key: &String) {
+    let store = &vm.transpiler_store;
+    if let (graph, Some(importer)) = store.take_importer() {
+        (store.import_order.borrow_mut()).add_pending(graph, key.clone(), importer);
+    }
+}
+
 /// ModuleLoader.cpp. The loader has fetched the CommonJS file `key`, without a job. Whether it has to wait: `Bun__holdCommonJSFile` is next.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__waitsForOtherImports(vm: &VirtualMachine, key: &String) -> bool {

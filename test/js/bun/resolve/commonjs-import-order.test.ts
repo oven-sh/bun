@@ -433,6 +433,72 @@ test.concurrent("a plugin imports a module while a file is asked for", async () 
   expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
 });
 
+describe.concurrent("a plugin answers later for a module", () => {
+  const plugin = (awaited: string) => `
+    Bun.plugin({
+      name: "later",
+      setup(build) {
+        build.onLoad({ filter: /\\.ts$/ }, async ({ path }) => {
+          await ${awaited};
+          return { contents: require("fs").readFileSync(path, "utf8"), loader: "ts" };
+        });
+      },
+    });
+  `;
+
+  test.each(["inner.ts", "outer.ts"])("what %s leads to waits for the files before it", async name => {
+    const result = await run(["--preload", "./plugin.js", "main.mjs"], {
+      "plugin.js": plugin("0"),
+      "main.mjs": `import "./long.mjs"; import "./a.cjs"; import "./${name}";`,
+      "long.mjs": `export {};` + long,
+      "outer.ts": `import "./inner.ts";`,
+      "inner.ts": `import "./b.cjs";`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b"),
+    });
+    expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+  });
+
+  // It isn't transpiled on another thread, unlike the other files.
+  test("what needs reflect-metadata waits for it", async () => {
+    const result = await run(["--preload", "./plugin.js", "main.mjs"], {
+      "plugin.js": plugin("0"),
+      "main.mjs": `import "./long.mjs"; import "reflect-metadata"; import "./service.ts";`,
+      "long.mjs": `export {};` + long,
+      "service.ts": `import "./container.cjs";`,
+      "container.cjs": says("container"),
+      "node_modules/reflect-metadata/package.json": `{ "name": "reflect-metadata" }`,
+      "node_modules/reflect-metadata/index.js": says("polyfill"),
+    });
+    expect(result).toEqual({ stdout: "polyfill container", stderr: "", exitCode: 0 });
+  });
+
+  test("what two modules of the last file lead to runs in order", async () => {
+    const result = await run(["--preload", "./plugin.js", "main.mjs"], {
+      "plugin.js": plugin("0"),
+      "main.mjs": `import "./app.mjs";`,
+      "app.mjs": `import "./first.ts"; import "./second.ts";`,
+      "first.ts": `import "./a.cjs";`,
+      "second.ts": `import "./b.cjs";`,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+    });
+    expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+  });
+
+  test("the plugin can wait for a file behind it", async () => {
+    const result = await run(["--preload", "./plugin.js", "main.mjs"], {
+      "plugin.js": plugin(`import("./b.cjs")`),
+      "main.mjs": `import "./a.cjs"; import "./module.ts"; import "./b.cjs";`,
+      "module.ts": `import "./c.cjs";`,
+      "a.cjs": says("a") + long,
+      "b.cjs": says("b"),
+      "c.cjs": says("c"),
+    });
+    expect(result).toEqual({ stdout: "a b c", stderr: "", exitCode: 0 });
+  });
+});
+
 test.concurrent("the test files of a run with --isolate", async () => {
   const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
   const files = {

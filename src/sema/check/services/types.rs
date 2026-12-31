@@ -356,6 +356,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
     pub fn is_related(&mut self, relation: Relation, source: TypeId, target: TypeId) -> bool {
         match relation {
             Relation::Assignable => self.c.is_assignable(source, target),
+            Relation::Identical => self.c.is_identical(source, target),
             Relation::SameTupleTarget => match (self.c.data(source), self.c.data(target)) {
                 (
                     TypeData::Tuple {

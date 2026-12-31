@@ -84,6 +84,8 @@
 //!   before. Where a long type is truncated. `typeof f` for a function with expando members.
 //! - [`Type::get_properties`] is in declaration order, own before inherited. TypeScript 7 sorts, TypeScript 6 uses
 //!   insertion order. Nothing should depend on it.
+//! - [`Type::get_properties`] of a union is what the constituent with the fewest properties has. TypeScript 6 reads the
+//!   first constituent, and which one that is depends on what was checked before: for `c ? { a: 1 } : {}` it lists `a`.
 //! - [`Signature::to_text`] prints a construct signature's `new` without being asked to.
 //! - [`Expr::resolved_signature`](crate::ast::Expr::resolved_signature) is `None` for a call of an `any` value, where
 //!   TypeScript has a signature without parameters that returns `any`. For an optional call, the signature returns what

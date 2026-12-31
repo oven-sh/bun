@@ -180,7 +180,8 @@ fn is_type_unchanged<'a>(
     if uncast == cast {
         return true;
     }
-    let tool = expression.file().language().tool();
+    let language = expression.file().language();
+    let tool = language.tool();
     // tsgolint's `utils.IsTypeFlagSet` checks the type's own flags. typescript-eslint's `isTypeFlagSet` also checks a
     // union's constituents.
     let has_flags = |ty: Type<'a>, flags: TypeFlags| match tool {
@@ -243,6 +244,9 @@ fn is_type_unchanged<'a>(
     have_same_type_arguments(uncast, cast)
         && are_mutually_assignable(uncast, cast)
         && has_same_properties(uncast, cast)
+        // typescript-eslint and tsgolint stop here. Types that pass aren't always the same: `{ a: A } | {}` and `object`
+        // are assignable to each other and the union lists no property, but a spread tells them apart.
+        && (!language.has_no_foreign_config() || uncast.is_identical_to(cast))
 }
 
 fn is_type_literal(ty: Type) -> bool {

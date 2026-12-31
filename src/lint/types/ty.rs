@@ -516,6 +516,12 @@ impl<'a> Type<'a> {
             .query(|q| q.is_related(Relation::Assignable, self.id, target.id))
     }
 
+    /// `isTypeIdenticalTo(type, target)`, which TypeScript's checker doesn't export.
+    pub fn is_identical_to(self, target: Type<'a>) -> bool {
+        self.file
+            .query(|q| q.is_related(Relation::Identical, self.id, target.id))
+    }
+
     /// `isDeeplyNestedType(type, stack, stack.length, max_depth)`, which ends TypeScript's comparisons: true if `stack`,
     /// the types around this one from the outermost on, has `max_depth` instantiations of the declaration that this is
     /// another instantiation of, each created later than the one before.

@@ -506,6 +506,8 @@ pub enum TypeTest {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Relation {
     Assignable,
+    /// `isTypeIdenticalTo`
+    Identical,
     /// `a.target === b.target` for two tuple types. TypeScript shares one target among all tuple
     /// types with the same element kinds and labels.
     SameTupleTarget,

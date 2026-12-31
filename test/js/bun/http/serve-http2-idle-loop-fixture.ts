@@ -112,9 +112,8 @@ if (args.redis) {
   const session = http2.connect("http://localhost", { createConnection: () => transport });
   await once(session, "connect");
   beforePublish = () => {
-    // WATCH waits for the reply to GET, so the client keeps its place in the queue.
+    // The client flushes first and leaves the queue, which moves the flush of the server into its place.
     redis.get("a").catch(() => {});
-    redis.send("WATCH", ["a"]).catch(() => {});
     // The session flushes second, through script.
     onWrite = () => {
       order.push("close");

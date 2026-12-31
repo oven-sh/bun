@@ -130,6 +130,88 @@ describe.skipIf(!isEnabled)("Valkey: Complex Operations", () => {
       expect(afterValue).toBe("after");
     });
 
+    test("a transaction issued as one batch gives the replies of one that awaits each step", async () => {
+      const prefix = ctx.generateKey("transaction-batch");
+      const [key, counter] = [`${prefix}-key`, `${prefix}-counter`];
+      const redis = ctx.redis;
+      expect(
+        await Promise.all([
+          redis.send("MULTI", []),
+          redis.set(key, "1"),
+          redis.incr(counter),
+          redis.send("EXEC", []),
+          redis.get(key),
+          redis.send("MULTI", []),
+          redis.set(key, "2"),
+          redis.send("DISCARD", []),
+          redis.get(key),
+        ]),
+      ).toEqual(["OK", "QUEUED", "QUEUED", ["OK", 1], "1", "OK", "QUEUED", "OK", "1"]);
+    });
+
+    test("a command that the server does not queue aborts a transaction issued as one batch", async () => {
+      const key = `${ctx.generateKey("transaction-abort")}-key`;
+      const redis = ctx.redis;
+      const message = (promise: Promise<unknown>) => promise.catch(error => error.message);
+      expect(
+        await Promise.all([
+          redis.send("MULTI", []),
+          message(redis.send("NOSUCHCOMMAND", [])),
+          redis.set(key, "1"),
+          message(redis.send("EXEC", [])),
+          redis.get(key),
+        ]),
+      ).toEqual([
+        "OK",
+        expect.stringContaining("unknown command"),
+        "QUEUED",
+        expect.stringContaining("EXECABORT"),
+        null,
+      ]);
+    });
+
+    test("a watched key decides a transaction issued as one batch", async () => {
+      const key = `${ctx.generateKey("transaction-watch")}-key`;
+      const redis = ctx.redis;
+      const other = createClient(ConnectionType.TCP);
+      try {
+        await redis.send("WATCH", [key]);
+        await other.set(key, "theirs");
+        expect(
+          await Promise.all([
+            redis.send("MULTI", []),
+            redis.set(key, "mine"),
+            redis.send("EXEC", []),
+            redis.get(key),
+            redis.send("WATCH", [key]),
+            redis.send("MULTI", []),
+            redis.set(key, "mine"),
+            redis.send("EXEC", []),
+            redis.send("UNWATCH", []),
+            redis.get(key),
+          ]),
+        ).toEqual(["OK", "QUEUED", null, "theirs", "OK", "OK", "QUEUED", ["OK"], "OK", "mine"]);
+      } finally {
+        other.close();
+      }
+    });
+
+    test("a refused AUTH behind another command gets its error, and no later reply is shifted", async () => {
+      const key = `${ctx.generateKey("refused-auth")}-key`;
+      const redis = ctx.redis;
+      await redis.set(key, "value");
+      const refused = (name: string) => redis.send(name, ["no-such-user", "wrong"]).catch(error => error.message);
+      expect(
+        await Promise.all([redis.get(key), refused("AUTH"), redis.get(key), refused("auth"), redis.get(key)]),
+      ).toEqual([
+        "value",
+        expect.stringContaining("WRONGPASS"),
+        "value",
+        expect.stringContaining("WRONGPASS"),
+        "value",
+      ]);
+    });
+
     test("should handle nested commands in transaction", async () => {
       const prefix = ctx.generateKey("transaction-nested");
       const hashKey = `${prefix}-hash`;

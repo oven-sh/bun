@@ -137,6 +137,7 @@ impl VirtualMachine {
     }
 
     /// `change` sets this VM's copy. It must not use the JavaScript heap.
+    #[optimize(size)]
     pub fn change_realm_settings(&self, change: impl FnOnce()) {
         let Some(group) = self.js_thread_group() else {
             return change();

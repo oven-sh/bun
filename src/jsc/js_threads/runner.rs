@@ -338,6 +338,7 @@ impl VirtualMachine {
     }
 
     /// Only a thread that has failed can turn its fatal error into success.
+    #[optimize(size)]
     pub(crate) fn store_exit_code(&self, code: u8) {
         if code == 0 {
             self.code_of_fatal_error.set(0);
@@ -446,6 +447,7 @@ impl VirtualMachine {
     }
 
     /// The errors that are still put off fail the run.
+    #[optimize(size)]
     pub fn end_test_file_for_js_threads(
         &self,
         is_last: bool,
@@ -625,6 +627,7 @@ impl VirtualMachine {
 
     /// Ends the process, or the Worker, from one of its threads. The `exit` listeners run here,
     /// unless they have run. The root does the rest, and this thread unwinds.
+    #[optimize(size)]
     pub fn exit_from_js_thread(&self) {
         // The main thread can be in a system call or in WebAssembly for any time.
         const PATIENCE: Duration = Duration::from_secs(1);
@@ -704,6 +707,7 @@ fn report_at_exit(vm: &VirtualMachine, report: &dyn Fn()) {
 
 /// For `process.exit()`, which errors that have been put off for other threads get ahead of.
 // HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
+#[optimize(size)]
 pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
     if vm.js_thread_group().is_some() && !vm.is_handling_uncaught_exception.get() {
         report_at_exit(vm, &|| vm.judge_deferred_errors());
@@ -873,6 +877,7 @@ fn huge_pages_are_off() -> bool {
 /// `group` is what `will_start_thread` returned, and `body` a `ScopedLambda<void()>` that creates
 /// and destroys this thread's `JSC::VM`.
 #[unsafe(no_mangle)]
+#[optimize(size)]
 unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body: *const c_void) {
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
@@ -1452,6 +1457,7 @@ pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
 }
 
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
+#[optimize(size)]
 pub fn will_destroy_vm(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
     // If its Threads have ended by themselves during the exit, no termination has done this.
@@ -1464,6 +1470,7 @@ pub fn will_destroy_vm(vm: &VirtualMachine) {
 
 /// An error of a task or an unhandled rejection that no listener of `process` took. As on the
 /// root's own thread, it ends the process or the Worker.
+#[optimize(size)]
 fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSValue) {
     let group = vm.js_thread_group().expect("a thread has a group");
     // Where it is not fatal, it does not stop this event loop either.
@@ -1582,6 +1589,7 @@ pub fn rejections_only_set_exit_code(vm: &VirtualMachine) -> bool {
 }
 
 /// This thread is exiting, and their own threads have not got to them. See `JSC::DeferredErrors`.
+#[optimize(size)]
 fn fail_for_overdue_errors(vm: &VirtualMachine, group: &Group) -> bool {
     let text = Bun__JSThreads__takeOverdueErrors(vm.global(), true);
     if text.is_undefined() {

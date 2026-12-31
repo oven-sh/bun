@@ -226,6 +226,10 @@ export const GuidesList = () => {
             title: "Using bun install with Artifactory",
             href: "/guides/install/jfrog-artifactory",
           },
+          {
+            title: "Using bun install with Depot Packages",
+            href: "/guides/install/depot-packages",
+          },
           { title: "Generate a yarn-compatible lockfile", href: "/guides/install/yarnlock" },
           {
             title: "Migrate from npm install to bun install",

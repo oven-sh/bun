@@ -1,0 +1,43 @@
+---
+title: Using bun install with Depot Packages
+sidebarTitle: Depot Packages with Bun
+mode: center
+---
+
+[Depot Packages](https://depot.dev/docs/packages/npm) is a hosted registry for private packages and cached dependencies. For npm packages, you can host private packages, cache packages from the public npm registry, or serve both from one Virtual repository.
+
+---
+
+### Configure with the Depot CLI
+
+This example routes all packages through a Virtual repository named `team`. Replace `<org-id>` with your Depot organization ID.
+
+```sh terminal icon="terminal"
+depot packages configure bun --org <org-id> --repository team
+```
+
+The command sets the registry and saves a token in your user `.npmrc`, which Bun reads.
+
+---
+
+### Configure with `.npmrc`
+
+Set the registry in your project's [`.npmrc`](/pm/npmrc):
+
+```ini .npmrc icon="settings"
+registry=https://packages.depot.dev/<org-id>/npm/team/
+```
+
+Keep the token reference in your user `~/.npmrc`, and set `DEPOT_TOKEN` before running `bun install`:
+
+```ini ~/.npmrc icon="settings"
+//packages.depot.dev/<org-id>/npm/team/:_authToken=${DEPOT_TOKEN}
+```
+
+To route only a private scope through Depot, replace the `registry=` line with a scoped entry. Other packages keep using the default registry.
+
+```ini .npmrc icon="settings"
+@acme:registry=https://packages.depot.dev/<org-id>/npm/internal/
+```
+
+To publish, point `publishConfig.registry` in `package.json` at a Private repository and run `bun publish`. See [Depot's npm docs](https://depot.dev/docs/packages/npm) for details.

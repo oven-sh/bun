@@ -2656,8 +2656,15 @@ pub(crate) fn watch_instead_of_hot_for_check(ctx: &mut command::ContextData) {
 #[cfg(windows)]
 pub(crate) fn become_watcher_manager(ctx: &command::ContextData) -> ! {
     // The child gets the same command line, so a relative `--cwd` starts where it did.
-    if let Some(cwd) = &ctx.original_cwd {
-        let _ = bun_sys::chdir(&bun_paths::Path::from(&cwd[..]));
+    if let Some(cwd) = &ctx.original_cwd
+        && let Err(error) = bun_sys::chdir(&bun_paths::Path::from(&cwd[..]))
+    {
+        Output::err(
+            error,
+            "Could not change directory to \"{}\"",
+            (bstr::BStr::new(cwd),),
+        );
+        Global::exit(1);
     }
     bun_sys::windows::become_watcher_manager()
 }

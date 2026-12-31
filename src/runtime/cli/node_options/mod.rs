@@ -891,6 +891,8 @@ fn node_options_from_env_files(exec_argv: &[&[u8]]) -> Option<Vec<u8>> {
     let mut found = None;
     let skips_optional = exec_argv.contains(&&b"--no-env-file"[..]);
     for setting in parse(exec_argv, Source::CommandLine).settings {
+        // The loader of the environment opens the file again and decides what a failure means.
+        #[cfg_attr(mordant, allow(error_taken_as_absent))]
         if let (name @ ("--env-file" | "--env-file-if-exists"), Value::Text(path)) =
             (setting.option.name, &setting.value)
             && (name == "--env-file" || !skips_optional)

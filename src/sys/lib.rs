@@ -3835,6 +3835,8 @@ mod windows_impl {
             && let [letter, COLON, ..] = cwd[..len]
         {
             let name = [b'='.into(), letter, COLON, 0];
+            // The directory has already changed.
+            #[cfg_attr(mordant, allow(result_let_go))]
             let _ = w::SetEnvironmentVariableW(
                 bun_core::WStr::from_slice_with_nul(&name),
                 Some(bun_core::WStr::from_buf(&cwd[..], len)),

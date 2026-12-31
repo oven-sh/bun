@@ -127,6 +127,7 @@ struct Supervisor {
     stamps: StringArrayHashMap<Stamp>,
     /// `--watch-path`, which takes the place of what the program reports.
     watched_paths: Vec<Path>,
+    unwatched_directories: Vec<(Path, bun_watcher::Error)>,
     /// The entry point and the env files.
     known_files: Vec<Path>,
     argv: Vec<ZBox>,
@@ -435,6 +436,8 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
         };
         let [a, b, c, d] = program.to_ne_bytes();
         let pipe = bun_sys::Fd::from_native(PIPE.load(Ordering::Relaxed));
+        // A signal handler has no other way to report.
+        #[cfg_attr(mordant, allow(failed_write_let_go))]
         let _ = bun_sys::write(pipe, &[signal as u8, a, b, c, d]);
     }
     let Ok([read_end, write_end]) = bun_sys::pipe() else {
@@ -452,6 +455,8 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
     spawn_thread(move || {
         let mut message = [0u8; 5];
         let pipe = File::from_fd(read_end);
+        // A blocking pipe whose two ends this process keeps open.
+        #[cfg_attr(mordant, allow(error_taken_as_absent))]
         while let Ok(5) = pipe.read(&mut message) {
             let [signal, program @ ..] = message;
             let program = i32::from_ne_bytes(program);
@@ -551,6 +556,13 @@ fn reap(child: &SpawnResult) -> Option<u32> {
 #[cfg(windows)]
 fn kill(child: &SpawnResult, signal: SignalCode) {
     use std::os::windows::io::AsRawHandle as _;
+    // Windows can only end a process. https://github.com/nodejs/node/blob/v26.12.1/src/process_wrap.cc#L366-L371
+    let signal = match signal {
+        SignalCode::SIGQUIT => signal,
+        _ => SignalCode::SIGKILL,
+    };
+    // Fails for a program that has exited, which `Event::Exited` reports.
+    #[cfg_attr(mordant, allow(result_let_go))]
     let _ = bun_sys::windows::process::kill(process_handle(child).as_raw_handle(), signal as _);
 }
 
@@ -636,6 +648,7 @@ impl Supervisor {
             .chain(env_files.map(absolute))
             .collect(),
             watched_paths,
+            unwatched_directories: Vec::new(),
             argv: argv.map(ZBox::from_bytes).collect(),
             environment: environment_for_child(inherited_fds.last().map_or(3, |fd| fd + 1)),
             inherited_fds,
@@ -660,6 +673,16 @@ impl Supervisor {
                 Global::exit(1);
             }
             if !self.watch_tree(&path) {
+                Global::exit(1);
+            }
+            if let Some((_, error)) =
+                (self.unwatched_directories.iter()).find(|(it, _)| it.as_bytes() == path.as_bytes())
+            {
+                Output::err(
+                    error.name(),
+                    "Failed to watch '{}'",
+                    (BStr::new(path.as_bytes()),),
+                );
                 Global::exit(1);
             }
         }
@@ -688,6 +711,14 @@ impl Supervisor {
     #[optimize(size)]
     fn start(&mut self) {
         self.run += 1;
+        // For each run, because a restart clears the screen. One only: EMFILE can hit thousands.
+        if let Some((directory, error)) = self.unwatched_directories.first() {
+            bun_core::warn!(
+                "{}: could not watch '{}', so some changes may be missed",
+                error.name(),
+                BStr::new(directory.as_bytes()),
+            );
+        }
         if self.watched_paths.is_empty() {
             self.stamps.clear();
         }
@@ -931,31 +962,62 @@ impl Supervisor {
         Ok(())
     }
 
+    #[optimize(size)]
+    fn record_unwatched(&mut self, directory: &[u8], error: bun_watcher::Error) {
+        use SystemErrno::{ENOENT, ENOTDIR};
+        if !matches!(error, bun_watcher::Error::Sys(ENOENT | ENOTDIR)) {
+            self.unwatched_directories
+                .push((Path::from(directory), error));
+        }
+    }
+
     /// False if the system has no watches left, which is reported.
     #[optimize(size)]
     fn watch_tree(&mut self, root: &[u8]) -> bool {
+        self.unwatched_directories
+            .retain(|(it, _)| !contains_path(root, it));
         let mut directories = vec![Path::from(root)];
         while let Some(directory) = directories.pop() {
-            let Ok(entries) = bun_sys::Dir::open(&directory) else {
-                if (self.watched_paths.iter()).any(|it| it.as_bytes() == directory.as_bytes()) {
-                    self.watch_file(&directory);
-                    let stamp = Stamp::of(&directory);
-                    self.stamps.get_or_put_value(&directory, stamp);
+            let entries = match bun_sys::Dir::open(&directory) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    // Only `root` can be something else than a directory.
+                    if directory.as_bytes() != root
+                        || bun_sys::stat(&directory)
+                            .is_ok_and(|it| bun_sys::S::ISDIR(it.st_mode as _))
+                    {
+                        self.record_unwatched(&directory, error.into());
+                    }
+                    if (self.watched_paths.iter()).any(|it| it.as_bytes() == directory.as_bytes()) {
+                        self.watch_file(&directory);
+                        let stamp = Stamp::of(&directory);
+                        self.stamps.get_or_put_value(&directory, stamp);
+                    }
+                    continue;
                 }
-                continue;
             };
-            if let Err(bun_watcher::Error::Sys(SystemErrno::ENOSPC)) =
-                self.watch_directory(&directory)
-            {
-                Output::err_generic(
-                    "ENOSPC: System limit for number of file watchers reached, watch '{}'",
-                    (BStr::new(directory.as_bytes()),),
-                );
-                Output::flush();
-                return false;
+            match self.watch_directory(&directory) {
+                Ok(()) => {}
+                Err(bun_watcher::Error::Sys(SystemErrno::ENOSPC)) => {
+                    Output::err_generic(
+                        "ENOSPC: System limit for number of file watchers reached, watch '{}'",
+                        (BStr::new(directory.as_bytes()),),
+                    );
+                    Output::flush();
+                    return false;
+                }
+                Err(error) => self.record_unwatched(&directory, error),
             }
             let mut entries = bun_sys::dir_iterator::iterate_owned(entries);
-            while let Ok(Some(entry)) = entries.next() {
+            loop {
+                let entry = match entries.next() {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.record_unwatched(&directory, error.into());
+                        break;
+                    }
+                };
                 let name = entry.name.slice_u8();
                 let path = Path::from_parts(&[&directory, name]);
                 let kind = match entry.kind() {

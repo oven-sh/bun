@@ -1,0 +1,2 @@
+[bun_lint]
+"result_let_go:src/lint/linter/schema/validate.rs" = 1

@@ -4,7 +4,9 @@ import { dlopen } from "bun:ffi";
 import { afterEach, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
 import {
+  chmodSync,
   copyFileSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -955,9 +957,10 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
   const nodeWatch = `--config-file=${join(import.meta.dir, "node-watch-config.json")}`;
   const watch = (dir: string, args: string[], env?: Record<string, string | undefined>) =>
     start(dir, [nodeWatch, ...args], env);
-  function start(dir: string, args: string[], env: Record<string, string | undefined> = {}) {
+  function start(dir: string, args: string[], env: Record<string, string | undefined> = {}, argv0?: string) {
     const proc = spawn({
       cmd: [bunExe(), ...args],
+      argv0,
       cwd: dir,
       env: { ...bunEnv, ...env },
       stdout: "pipe",
@@ -1426,6 +1429,68 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     await bun.waitFor("read 1\n");
     await bun.write("data/a.txt", "2");
     await bun.waitFor("read 2\n");
+  });
+
+  it("--watch-kill-signal=SIGHUP ends the program at once", async () => {
+    using dir = tempDir("watch-sighup", {
+      "main.js": `const text = require("fs").readFileSync("data/a.txt", "utf8");
+        console.log("read", text);
+        if (text === "1") setTimeout(() => console.log("survived"), 30_000);`,
+      "data/a.txt": "1",
+    });
+    // As `node`, no SIGKILL follows.
+    await using bun = start(String(dir), ["--watch-path=data", "--watch-kill-signal=SIGHUP", "main.js"], {}, "node");
+    await bun.waitFor("read 1\n");
+    await bun.write("data/a.txt", "2");
+    await bun.waitFor("read 2\n");
+    expect(bun.output()).not.toContain("survived");
+  });
+
+  describe.skipIf(isWindows || process.getuid?.() === 0)("--watch-path and a directory it cannot read", () => {
+    const files = {
+      "main.js": `console.log("read", require("fs").readFileSync("data/a.txt", "utf8"));`,
+      "data/a.txt": "1",
+    };
+    function lock(dir: string, mode: number) {
+      const path = join(realpathSync(dir), "data/locked");
+      mkdirSync(join(path, "deep"), { recursive: true });
+      chmodSync(path, mode);
+      return { path, [Symbol.dispose]: () => chmodSync(path, 0o700) };
+    }
+
+    it.each([
+      [".", 0o000],
+      ["deep", 0o600],
+    ])("warns for each run (%s)", async (name, mode) => {
+      using dir = tempDir("watch-path-unreadable", files);
+      using locked = lock(String(dir), mode);
+      await using bun = start(String(dir), ["run", "--watch-path=data", "main.js"]);
+      await bun.waitFor("read 1\n");
+      await bun.write("data/a.txt", "2");
+      await bun.waitFor("read 2\n");
+      bun.proc.kill();
+      const warning = `warn: EACCES: could not watch '${join(locked.path, name)}', so some changes may be missed\n`;
+      expect(await bun.proc.stderr.text()).toStartWith(warning + warning);
+    });
+
+    it("fails if the option names it", async () => {
+      using dir = tempDir("watch-path-unreadable", files);
+      using locked = lock(String(dir), 0);
+      await using bun = start(String(dir), ["run", "--watch-path=data/locked", "main.js"]);
+      expect(await bun.proc.stderr.text()).toBe(`EACCES: Failed to watch '${locked.path}'\n`);
+      expect(await bun.proc.exited).toBe(1);
+    });
+
+    it("does not take a file or a link to itself for one", async () => {
+      using dir = tempDir("watch-path-unreadable", files);
+      await using bun = start(String(dir), ["run", "--watch-path=data", "--watch-path=main.js", "main.js"]);
+      await bun.waitFor("read 1\n");
+      symlinkSync("loop", join(String(dir), "data/loop"));
+      await bun.write("data/a.txt", "2");
+      await bun.waitFor("read 2\n");
+      bun.proc.kill();
+      expect(await bun.proc.stderr.text()).toBe("");
+    });
   });
 
   const limitWatchesCommand = "echo 1 > /proc/sys/user/max_inotify_watches";

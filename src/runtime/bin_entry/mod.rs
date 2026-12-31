@@ -269,6 +269,8 @@ fn reject_untrusted_ipc_channel() {
 /// `Output` may not be set up yet.
 #[cfg(unix)]
 fn exit_with_raw_error(message: &[u8]) -> ! {
+    // Without stderr, the exit code is the report.
+    #[cfg_attr(mordant, allow(failed_write_let_go))]
     let _ = bun_sys::write(bun_sys::Fd::stderr(), message);
     // SAFETY: no precondition.
     unsafe { libc::_exit(1) }

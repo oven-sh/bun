@@ -2441,6 +2441,7 @@ impl Drop for VirtualMachine {
         self.auto_killer.clear();
         drop(self.test_isolation_state.at_retirement.take());
         drop(self.rare_data.take());
+        self.followed_signals.clear();
         let state = self.runtime_state.replace(core::ptr::null_mut());
         // SAFETY: the state that `init_runtime_state` returned, on the thread it ran on.
         unsafe { (runtime_hooks().deinit_runtime_state)(state) };

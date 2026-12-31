@@ -832,6 +832,77 @@ const cases = {
     same([...new Set(await results)], ["AbortError"]);
   },
 
+  async "a pipe that a thread abandons on a dependent signal is collected with its controller"() {
+    for (const wrap of [signal => signal, signal => AbortSignal.any([signal])]) {
+      const before = countSignals();
+      for (let i = 0; i < 200; i++) {
+        const controller = new AbortController();
+        const source = { cancel: () => controller.abort() };
+        const pipe = signal => void new ReadableStream(source).pipeTo(new WritableStream(), { signal: wrap(signal) });
+        await new Thread(pipe, AbortSignal.any([controller.signal])).asyncJoin();
+      }
+      same(Math.max(countSignals() - before, 100), 100);
+    }
+  },
+
+  async "a source lets go of a dependent signal that other threads no longer follow"() {
+    const shutdown = new AbortController();
+    const followBriefly = signal => void ((signal.onabort = () => {}), (signal.onabort = null));
+    async function share() {
+      const signal = AbortSignal.any([shutdown.signal]);
+      await new Thread(followBriefly, signal).asyncJoin();
+      return new WeakRef(signal);
+    }
+    for (const run of [share, () => onThread(share)]) {
+      const refs = [];
+      for (let i = 0; i < 400; i++) refs.push(await run());
+      await new Promise(setImmediate);
+      countSignals();
+      same(Math.max(refs.filter(it => it.deref()).length, 200), 200);
+    }
+    shutdown.abort();
+  },
+
+  async "a dependent signal that only another thread follows is kept by its sources"() {
+    const [controller, client, served] = [new AbortController(), new AbortController(), latch()];
+    const state = { heard: 0 };
+    const listen = signal => void (signal.onabort = () => Atomics.add(state, "heard", 1));
+    async function share(source) {
+      for (let i = 0; i < 5; i++) await new Thread(listen, AbortSignal.any([source()])).asyncJoin();
+    }
+    const neverAnswered = new Promise(() => {});
+    using server = Bun.serve({
+      port: 0,
+      fetch: request => (share(() => request.signal).then(served.open), neverAnswered),
+    });
+    const response = fetch(server.url, { signal: client.signal }).catch(() => {});
+    await served.opened();
+    await share(() => controller.signal);
+    await onThread(() => share(() => controller.signal));
+    await new Thread(signal => share(() => signal), AbortSignal.any([controller.signal])).asyncJoin();
+    await new Promise(setImmediate);
+    countSignals();
+    controller.abort();
+    client.abort();
+    await response;
+    for (const end = Date.now() + 20_000; state.heard < 20 && Date.now() < end;) await sleep(1);
+    same(state.heard, 20);
+  },
+
+  async "a dependent signal that only another thread follows is kept while its timeout is armed"() {
+    const listen = signal => void (signal.onabort = () => {});
+    async function share() {
+      const signal = AbortSignal.any([AbortSignal.timeout(1e9)]);
+      await new Thread(listen, signal).asyncJoin();
+      return new WeakRef(signal);
+    }
+    const refs = [];
+    for (let i = 0; i < 10; i++) refs.push(await share(), await onThread(share));
+    await new Promise(setImmediate);
+    countSignals();
+    same(refs.filter(it => it.deref()).length, 20);
+  },
+
   async "a timeout fires after its thread has ended, which does not wait for it"() {
     const state = { heard: 0 };
     const hear = () => (Atomics.add(state, "heard", 1), Atomics.notify(state, "heard"));

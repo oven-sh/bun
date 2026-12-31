@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import { join } from "node:path";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { names } from "./natives-fixture.js";
@@ -7,12 +7,12 @@ import { names } from "./natives-fixture.js";
 const fixture = join(import.meta.dir, "natives-fixture.js");
 const passed = { stdout: "done\n", stderr: "", exitCode: 0 };
 
-async function run(cmd: string[], files: Record<string, string> = {}) {
+async function run(cmd: string[], files: Record<string, string> = {}, env = {}) {
   using dir = tempDir("threads-natives", files);
   await using proc = Bun.spawn({
     cmd,
     cwd: String(dir),
-    env: { ...bunEnv, STEPS: isDebug ? "10" : "100", MAX_GROWTH_MB: isDebug || isASAN ? "200" : "100" },
+    env: { ...bunEnv, STEPS: isDebug ? "10" : "100", MAX_GROWTH_MB: isDebug || isASAN ? "200" : "100", ...env },
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -36,6 +36,62 @@ describe("bun --useJSThreads", () => {
       expect(stdout).toBe("500\n");
     },
   );
+
+  test.concurrent("Threads that follow a signal briefly do not pile up beside those that still follow it", async () => {
+    const script = `
+      import { heapStats } from "bun:jsc";
+      const { signal } = new AbortController();
+      const follow = () => void (signal.onabort = () => {});
+      function followBriefly(others) {
+        follow();
+        if (others) new Thread(followBriefly, others - 1).join();
+        signal.onabort = null;
+      }
+      for (let i = 0; i < 100; i++) await new Thread(follow).asyncJoin();
+      for (let i = 0; i < 250; i++) await new Thread(followBriefly, 7).asyncJoin();
+      Bun.gc(true);
+      console.log(heapStats().objectTypeCounts.AbortSignal);`;
+    const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const result = await run([bunExe(), "--useJSThreads", "-e", script], {}, env);
+    expect(result).toEqual({ ...passed, stdout: expect.stringMatching(/^\d+\n$/) });
+    expect(Number(result.stdout)).toBeLessThan(260);
+  });
+
+  // Only LeakSanitizer can tell.
+  test.concurrent.skipIf(!isASAN || !isLinux).each([
+    ["computes", "for (;;);"],
+    ["blocks", "Atomics.wait(state, 1, 1);"],
+    ["has returned", ""],
+  ])("terminating a Worker frees the node:http response of a Thread whose handler %s", async (_, rest) => {
+    const files = {
+      "worker.mjs": `
+        import { createServer } from "node:http";
+        import { workerData as state } from "node:worker_threads";
+        new Thread(() => {
+          const server = createServer(() => { Atomics.store(state, 1, 1); ${rest} });
+          server.listen(0, "127.0.0.1", () => Atomics.store(state, 0, server.address().port));
+        });`,
+      "main.mjs": `
+        import { Worker } from "node:worker_threads";
+        const state = new Int32Array(new SharedArrayBuffer(8));
+        const worker = new Worker("./worker.mjs", { workerData: state });
+        async function until(index) {
+          for (; !Atomics.load(state, index); await Bun.sleep(1))
+            if (performance.now() > 60_000) throw new Error("state " + index + " was not set");
+        }
+        await until(0);
+        const response = fetch("http://127.0.0.1:" + state[0]);
+        await Promise.race([until(1), response]);
+        await worker.terminate();
+        console.log(await response.catch(() => "done"));`,
+    };
+    const env = {
+      BUN_DESTRUCT_VM_ON_EXIT: "1",
+      ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=1`,
+      LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dir, "../../../leaksan.supp")}`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.mjs"], files, env)).toEqual(passed);
+  });
 
   test.concurrent("a collection in the getter of BlockList's rules does not wait for a thread in check()", async () => {
     const script = `

@@ -14,7 +14,7 @@ use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 use bun_threading::Guarded;
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
-use crate::bindgen::{JsHeap, JsLocal, JsScope};
+use crate::bindgen::{JsHeap, JsLocal, JsScope, WeakWrapper};
 use crate::js_threads::{Locker, Owner, alarms, job, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
@@ -27,7 +27,7 @@ pub(super) struct State {
     /// The JS object has its final `reason`.
     /// Released after `reason` is stored, for readers that acquire it without the lock.
     is_published: AtomicBool,
-    /// Only for the owner: as far as it knows, another thread follows it.
+    /// Only for the owner: as far as it knows, another thread follows it. See [`Hold`].
     is_followed_elsewhere: Cell<bool>,
     /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
     /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
@@ -66,9 +66,54 @@ impl FollowerCount {
     }
 }
 
-/// Those of one VM that have `is_followed_elsewhere`.
+/// Those of one VM that another thread follows.
 #[derive(Default)]
-pub(crate) struct FollowedSignals(RefCell<Vec<(Weak<AbortSignal>, Arc<FollowerCount>)>>);
+pub(crate) struct FollowedSignals(RefCell<Vec<(Hold, Arc<FollowerCount>)>>);
+
+impl FollowedSignals {
+    pub(crate) fn clear(&self) {
+        self.0.take();
+    }
+}
+
+/// How its owner keeps a signal alive for other threads.
+enum Hold {
+    /// `is_followed_elsewhere`, which counts as a listener.
+    Flag(Weak<AbortSignal>),
+    /// An abort algorithm that is not callable. With it a dependent signal is kept by its sources, and can be collected with them.
+    Algorithm(WeakWrapper<AbortSignalRef>, f64),
+}
+
+impl Hold {
+    fn new(signal: &AbortSignalRef, heap: &JsHeap<'_>) -> Self {
+        if (signal.links.get()).is_some_and(|links| links.is_dependent.get())
+            && let Some(object) = signal.object(heap)
+            && let Ok(id) = signal.add_abort_algorithm(object, heap, object.as_value().as_value())
+        {
+            return Self::Algorithm(object.downgrade(), id.to_js().as_number());
+        }
+        signal.across_threads.is_followed_elsewhere.set(true);
+        Self::Flag(Weak::clone(&signal.this))
+    }
+
+    /// True if it is over. Any Thread of the owner's VM.
+    fn try_end(&self, count: &FollowerCount, heap: &JsHeap<'_>) -> bool {
+        let is_over = count.try_reset();
+        match self {
+            Self::Flag(signal) => signal.upgrade().is_none_or(|signal| {
+                signal.across_threads.is_followed_elsewhere.set(!is_over);
+                signal.did_lose_observer();
+                is_over
+            }),
+            Self::Algorithm(object, id) => object.get(heap).is_none_or(|object| {
+                if is_over {
+                    (object.payload_guard()).remove_abort_algorithm(object, heap, *id);
+                }
+                is_over
+            }),
+        }
+    }
+}
 
 /// What a stand-in has.
 pub(super) struct Follower {
@@ -109,12 +154,16 @@ struct StandInsOfVm {
     /// `standInForSignal()` keeps them alive for as long as the signal.
     by_owner: ArrayHashMap<u64, JSValue>,
     next_to_reuse: usize,
+    looks_left: usize,
 }
 
 impl StandInsOfVm {
-    /// It looks at a few, so that their number stays in proportion to those that are needed.
+    /// It looks at a few on average, so that their number stays in proportion to those that are needed.
+    /// Looks are saved up, or each pass over a run of needed ones would add more.
     fn take_unneeded(&mut self, vm: &VirtualMachine) -> Option<JSValue> {
-        for _ in 0..self.by_owner.len().min(4) {
+        self.looks_left = (self.looks_left + 4).min(self.by_owner.len());
+        while self.looks_left > 0 {
+            self.looks_left -= 1;
             let index = self.next_to_reuse % self.by_owner.len();
             let stand_in = self.by_owner.values()[index];
             let is_followed = stand_in
@@ -142,6 +191,7 @@ impl State {
                 vm: vm.handle_ref().clone(),
                 by_owner: ArrayHashMap::default(),
                 next_to_reuse: 0,
+                looks_left: 0,
             });
             all.0.len() - 1
         });
@@ -435,18 +485,11 @@ fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
             Some(Weak::clone(&own.this))
         }
         News::Followed(count) => {
-            own.across_threads.is_followed_elsewhere.set(true);
+            let heap = JsHeap::from_global(VirtualMachine::get().global());
+            let hold = Hold::new(&own, heap);
             let mut followed = VirtualMachine::get().followed_signals.0.borrow_mut();
-            prune(&mut followed, |(signal, count)| {
-                let Some(signal) = signal.upgrade() else {
-                    return false;
-                };
-                let is_followed = !count.try_reset();
-                signal.across_threads.is_followed_elsewhere.set(is_followed);
-                signal.did_lose_observer();
-                is_followed
-            });
-            followed.push((Weak::clone(&own.this), count));
+            prune(&mut followed, |(hold, count)| !hold.try_end(count, heap));
+            followed.push((hold, count));
             None
         }
     };

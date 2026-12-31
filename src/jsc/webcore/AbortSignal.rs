@@ -615,6 +615,14 @@ impl AbortSignal {
         MarkedList::scope(|objects| {
             let this = Aborting::start(self.ref_(), &cx.heap, reason, objects);
             let dependents = this.links.get().map(|it| it.dependents.take());
+            // `publish` can collect, and the timeout that has kept them is gone.
+            if let Some(dependents) = &dependents
+                && js_threads::enabled()
+            {
+                (dependents.iter())
+                    .filter_map(|(_, it)| it.upgrade()?.object(&cx.heap))
+                    .for_each(|it| objects.push(it));
+            }
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
                 .map(|it| {

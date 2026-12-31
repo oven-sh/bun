@@ -78,17 +78,7 @@ impl INotifyWatcher {
         use bun_sys::linux::IN;
         let watch_file_mask =
             IN::EXCL_UNLINK | IN::MOVE_SELF | IN::DELETE_SELF | IN::MOVED_TO | IN::MODIFY;
-        let rc =
-            bun_sys::linux::inotify_add_watch(self.fd.fd().native(), pathname, watch_file_mask);
-        bun_core::scoped_log!(watcher, "inotify_add_watch({}) = {}", self.fd.fd(), rc);
-        if rc < 0 {
-            Err(
-                bun_sys::Error::from_code_int(bun_sys::last_errno(), bun_sys::Tag::watch)
-                    .with_path(pathname.as_bytes()),
-            )
-        } else {
-            Ok(rc)
-        }
+        self.add_watch(pathname, watch_file_mask)
     }
 
     pub(crate) fn watch_dir(&self, pathname: &ZStr) -> bun_sys::Result<EventListIndex> {
@@ -101,13 +91,16 @@ impl INotifyWatcher {
             | IN::ONLYDIR
             | IN::MOVED_TO
             | IN::MODIFY;
-        let rc = bun_sys::linux::inotify_add_watch(self.fd.fd().native(), pathname, watch_dir_mask);
+        self.add_watch(pathname, watch_dir_mask)
+    }
+
+    fn add_watch(&self, pathname: &ZStr, mask: u32) -> bun_sys::Result<EventListIndex> {
+        let rc = bun_sys::linux::inotify_add_watch(self.fd.fd().native(), pathname, mask);
+        let errno = bun_sys::last_errno();
         bun_core::scoped_log!(watcher, "inotify_add_watch({}) = {}", self.fd.fd(), rc);
         if rc < 0 {
-            Err(
-                bun_sys::Error::from_code_int(bun_sys::last_errno(), bun_sys::Tag::watch)
-                    .with_path(pathname.as_bytes()),
-            )
+            Err(bun_sys::Error::from_code_int(errno, bun_sys::Tag::watch)
+                .with_path(pathname.as_bytes()))
         } else {
             Ok(rc)
         }

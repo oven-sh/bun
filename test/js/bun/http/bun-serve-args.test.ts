@@ -138,6 +138,65 @@ describe("hostname and port works", () => {
   }
 });
 
+describe.concurrent("default port", () => {
+  const ignored = (variable: string) => `warn: ${variable} is ignored because it is not an integer from 0 to 65535\n`;
+  // No interface has this address, so nothing is bound and the error tells the port.
+  const printPort = (options = "") => `
+    try {
+      console.log(Bun.serve({ hostname: "192.0.2.1", fetch() {}, ${options} }).port);
+    } catch (error) {
+      console.log(error.port);
+    }
+    process.exit();
+  `;
+  async function run(env: Record<string, string>, ...args: string[]) {
+    using dir = tempDir("serve-port", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: { ...bunEnv, BUN_PORT: undefined, PORT: undefined, NODE_PORT: undefined, ...env },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test.each([
+    [{ PORT: "70000" }, 3000, ignored(`PORT="70000"`)],
+    [{ BUN_PORT: "4001 " }, 3000, ignored(`BUN_PORT="4001 "`)],
+    [{ PORT: "http://localhost:8080" }, 3000, ignored(`PORT="http://localhost:8080"`)],
+    [{ PORT: "a", NODE_PORT: "b" }, 3000, ignored(`PORT="a"`) + ignored(`NODE_PORT="b"`)],
+    [{}, 3000, ""],
+    [{ PORT: "" }, 3000, ""],
+    [{ BUN_PORT: "udp://10.0.0.1:53", PORT: "sctp://10.0.0.1:9", NODE_PORT: "tcp://10.0.0.1:80" }, 3000, ""],
+    [{ BUN_PORT: "a", PORT: "4002" }, 4002, ""],
+    [{ BUN_PORT: "4001", PORT: "4002", NODE_PORT: "a" }, 4001, ""],
+  ])("with %j is %d", async (env, port, stderr) => {
+    expect(await run(env, "-e", printPort())).toEqual({ stdout: `${port}\n`, stderr, exitCode: 0 });
+  });
+
+  test("warns once", async () => {
+    const script = `try { Bun.serve({ hostname: "192.0.2.1", fetch() {} }); } catch {}` + printPort();
+    expect(await run({ PORT: "a" }, "-e", script)).toEqual({
+      stdout: "3000\n",
+      stderr: ignored(`PORT="a"`),
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["--port", ["--port=4004", "-e", printPort()], "4004\n"],
+    ["the port option", ["-e", printPort("port: 4005")], "4005\n"],
+    ["a unix socket", ["-e", `Bun.serve({ unix: "a.sock", fetch() {} }).stop()`], ""],
+    ["reload()", ["-e", `Bun.serve({ port: 0, fetch() {} }).reload({ fetch() {} }).stop()`], ""],
+    ["--silent", ["--silent", "-e", printPort()], "3000\n"],
+    ["node:http", ["-e", `require("http").createServer().listen().close()`], ""],
+  ])("does not warn about PORT with %s", async (_, args, stdout) => {
+    expect(await run({ PORT: "a" }, ...args)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+});
+
 describe("Bun.serve error handling", () => {
   test("missing fetch handler throws", () => {
     // @ts-expect-error - Testing runtime behavior

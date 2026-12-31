@@ -12,7 +12,10 @@ use bun_sys::{self, Fd, File};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
-use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
+use crate::server::file_route::{
+    is_out_of_resources, status_for_preconditions, write_alt_svc, write_content_range, write_empty,
+    write_out_of_resources,
+};
 use crate::server::jsc::{JSGlobalObject, JsResult};
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
@@ -116,19 +119,19 @@ impl DirectoryRoute {
             resolve_subpath(req.url(), &route.url_prefix, &mut path_buf.0[..])
         else {
             bun_output::scoped_log!(DirectoryRoute, "reject {}", bstr::BStr::new(req.url()));
-            write_miss(&req, resp);
+            write_empty(&req, resp, 404);
             return;
         };
         let rel: &[u8] = &path_buf.0[..rel_len];
 
         let (file, stat, ext) = match route.open_subpath(rel, had_trailing_slash) {
-            Some(Subpath::File(f, s)) => (f, s, extension_for_mime(rel)),
-            Some(Subpath::DirectoryIndex(f, s)) => (f, s, &b"html"[..]),
-            Some(Subpath::RedirectSlash) => {
+            Ok(Some(Subpath::File(f, s))) => (f, s, extension_for_mime(rel)),
+            Ok(Some(Subpath::DirectoryIndex(f, s))) => (f, s, &b"html"[..]),
+            Ok(Some(Subpath::RedirectSlash)) => {
                 let mut loc = bun_paths::path_buffer_pool::get();
                 let n = build_slash_redirect(req.url(), &mut loc.0[..]);
                 if n == 0 {
-                    write_miss(&req, resp);
+                    write_empty(&req, resp, 404);
                     return;
                 }
                 req.set_yield(false);
@@ -137,9 +140,12 @@ impl DirectoryRoute {
                 resp.end(b"", resp.should_close_connection());
                 return;
             }
-            None => {
+            Err(err) if is_out_of_resources(&err) => {
+                return write_out_of_resources(&err, &req, resp);
+            }
+            Ok(None) | Err(_) => {
                 bun_output::scoped_log!(DirectoryRoute, "miss  {}", bstr::BStr::new(rel));
-                write_miss(&req, resp);
+                write_empty(&req, resp, 404);
                 return;
             }
         };
@@ -231,46 +237,43 @@ impl DirectoryRoute {
     /// URL had a trailing slash, otherwise ask the caller to 301-redirect to
     /// the slash form so the new request re-enters routing (the served
     /// resource's canonical URL may be owned by a more-specific route).
-    fn open_subpath(&self, rel: &[u8], had_trailing_slash: bool) -> Option<Subpath> {
-        let open_and_stat = |p: &[u8]| -> Option<(File, bun_sys::Stat)> {
+    fn open_subpath(
+        &self,
+        rel: &[u8],
+        had_trailing_slash: bool,
+    ) -> bun_sys::Result<Option<Subpath>> {
+        let open_and_stat = |p: &[u8]| -> bun_sys::Result<(File, bun_sys::Stat)> {
             let f = self.open_beneath(p)?;
-            let s = f.stat().ok()?;
-            Some((f, s))
+            let s = f.stat()?;
+            Ok((f, s))
         };
-        if rel.is_empty() {
-            let (f, s) = open_and_stat(b"index.html")?;
-            return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::DirectoryIndex(f, s));
+        // `/file/` is a miss (nginx, npm `send`): it would route past an exact `/file` handler in uWS.
+        if rel.is_empty() || had_trailing_slash {
+            let (f, s) = open_and_stat(&bun_paths::Path::from_parts(&[rel, b"index.html"]))?;
+            return Ok(bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
+                .then_some(Subpath::DirectoryIndex(f, s)));
         }
         let (file, stat) = open_and_stat(rel)?;
         let mode = stat.st_mode as bun_sys::Mode;
         if bun_sys::S::ISDIR(mode) {
-            drop(file);
-            if !had_trailing_slash {
-                return Some(Subpath::RedirectSlash);
-            }
-            let (f, s) = open_and_stat(&bun_paths::Path::from_parts(&[rel, b"index.html"]))?;
-            return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::DirectoryIndex(f, s));
+            return Ok(Some(Subpath::RedirectSlash));
         }
-        // Trailing slash on a regular file is a miss (nginx, npm `send`):
-        // `/file/` would route past an exact `/file` handler in uWS.
-        (bun_sys::S::ISREG(mode) && !had_trailing_slash).then_some(Subpath::File(file, stat))
+        Ok(bun_sys::S::ISREG(mode).then_some(Subpath::File(file, stat)))
     }
 
     /// Symlinks resolve as with `openat2(RESOLVE_IN_ROOT)`, whether or not the kernel has it. Windows follows them anywhere.
-    fn open_beneath(&self, rel: &[u8]) -> Option<File> {
+    fn open_beneath(&self, rel: &[u8]) -> bun_sys::Result<File> {
         let zrel: &bun_core::ZStr = &bun_paths::Path::from(rel);
         // NONBLOCK so opening a FIFO without a writer cannot block the event loop.
         let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
         #[cfg(not(windows))]
         let fd = {
             use bun_sys::beneath::{Symlinks, openat};
-            openat(self.root.fd(), zrel, flags, 0, Symlinks::FollowAsRoot).ok()?
+            openat(self.root.fd(), zrel, flags, 0, Symlinks::FollowAsRoot)?
         };
         #[cfg(windows)]
-        let fd = bun_sys::openat(self.root.fd(), zrel, flags, 0).ok()?;
-        Some(File::from_fd(fd))
+        let fd = bun_sys::openat(self.root.fd(), zrel, flags, 0)?;
+        Ok(File::from_fd(fd))
     }
 
     fn stat_cache_lookup(&self, rel: &[u8], stat: &bun_sys::Stat) -> (u64, [u8; 32], usize) {
@@ -321,12 +324,6 @@ enum Subpath {
     File(File, bun_sys::Stat),
     DirectoryIndex(File, bun_sys::Stat),
     RedirectSlash,
-}
-
-fn write_miss(req: &AnyRequest, resp: AnyResponse) {
-    req.set_yield(false);
-    write_status(resp, 404);
-    resp.end(b"", resp.should_close_connection());
 }
 
 /// `Location: {path}/{?query}` into `out`. `resolve_subpath` has already

@@ -1,5 +1,6 @@
 use core::cell::Cell;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_core::{StringView, strings};
 use bun_http::{Headers, Method};
@@ -8,7 +9,7 @@ use bun_http_types::ETag::StringPointer;
 use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
-use bun_sys::{self, Fd};
+use bun_sys::{self, E, Fd};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{
@@ -83,6 +84,40 @@ pub(crate) fn write_alt_svc(server: Option<AnyServer>, resp: AnyResponse) {
     {
         resp.write_header(b"alt-svc", alt_svc);
     }
+}
+
+/// The file can be there, and caches keep a 404. No name that a client sends to a directory route causes these.
+pub(crate) fn is_out_of_resources(err: &bun_sys::Error) -> bool {
+    matches!(err.get_errno(), E::EMFILE | E::ENFILE | E::ENOMEM)
+}
+
+/// The system looks for a descriptor before it looks for the file.
+#[cold]
+fn can_be_a_file(path: &[u8]) -> bool {
+    match bun_sys::stat(&bun_paths::Path::from(path)) {
+        Ok(stat) => !bun_sys::S::ISDIR(stat.st_mode as bun_sys::Mode),
+        Err(err) => is_out_of_resources(&err),
+    }
+}
+
+/// One warning and no `error()`: a client that holds many connections decides how often this runs.
+#[cold]
+pub(crate) fn write_out_of_resources(err: &bun_sys::Error, req: &AnyRequest, resp: AnyResponse) {
+    static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+    if !HAS_WARNED.swap(true, Ordering::Relaxed) {
+        bun_core::warn!(
+            "Bun.serve() answered 500 because a route could not open its file: {}",
+            err.without_path()
+        );
+        bun_core::Output::flush();
+    }
+    write_empty(req, resp, 500);
+}
+
+pub(crate) fn write_empty(req: &AnyRequest, resp: AnyResponse, status: u16) {
+    req.set_yield(false);
+    write_status(resp, status);
+    resp.end(b"", resp.should_close_connection());
 }
 
 /// What `FileRoute::serve` left for `on()` to do with the open fd.
@@ -236,9 +271,15 @@ impl FileRoute {
 
         let fd_result = bun_sys::open(&bun_paths::Path::from(path), open_flags, 0);
 
-        let Ok(fd) = fd_result else {
-            req.set_yield(true);
-            return;
+        let fd = match fd_result {
+            Ok(fd) => fd,
+            Err(err) if is_out_of_resources(&err) && can_be_a_file(path) => {
+                return write_out_of_resources(&err, &req, resp);
+            }
+            Err(_) => {
+                req.set_yield(true);
+                return;
+            }
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 

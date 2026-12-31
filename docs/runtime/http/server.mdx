@@ -185,6 +185,16 @@ PORT=4002 bun server.ts
 NODE_PORT=4002 bun server.ts
 ```
 
+Bun ignores a variable that doesn't hold a port. It warns you if nothing else sets the port.
+
+```sh terminal icon="terminal"
+PORT=70000 bun server.ts
+```
+
+```txt
+warn: PORT="70000" is ignored because it is not an integer from 0 to 65535
+```
+
 ---
 
 ## Unix domain sockets

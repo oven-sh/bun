@@ -1,7 +1,7 @@
 import { serve, type Server } from "bun";
 import { afterEach, describe, expect, it } from "bun:test";
-import { symlinkSync, utimesSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { chmodSync, symlinkSync, utimesSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isLinux, isRoot, isWindows, libcPathForDlopen, tempDir, tls } from "harness";
 import { join } from "path";
 
 const strace = isLinux ? Bun.which("strace") : null;
@@ -23,6 +23,54 @@ const canInjectOpenat2Error =
   Bun.spawnSync({
     cmd: [strace, ...straceInjectArgs("/dev/null"), bunExe(), "--version"],
     env: straceEnv,
+    stdout: "ignore",
+    stderr: "ignore",
+  }).exitCode === 0;
+
+// `refuse(code)` makes the kernel fail the routes' `open` on this thread. The last filter wins.
+const refuseOpen = /* js */ `
+  const { dlopen, ptr } = require("bun:ffi");
+  const { errno } = require("node:os").constants;
+  const fs = require("node:fs");
+  const { prctl } = dlopen(process.env.LIBC, {
+    prctl: { args: ["i32", "u64", "u64", "u64", "u64"], returns: "i32" },
+  }).symbols;
+  function filter(nr, arg, bits, code) {
+    const instructions = [
+      [0x20, 0, 0, 0], // A = nr
+      [0x15, 0, 4, nr], // A != nr: allow
+      [0x20, 0, 0, 16 + 8 * arg], // A = low half of args[arg]
+      [0x54, 0, 0, bits], // A &= bits
+      [0x15, 0, 1, bits], // A != bits: allow
+      [0x06, 0, 0, 0x00050000 | errno[code]],
+      [0x06, 0, 0, 0x7fff0000],
+    ];
+    const bytes = new DataView(new ArrayBuffer(instructions.length * 8));
+    instructions.forEach(([op, jt, jf, k], i) => {
+      bytes.setUint16(i * 8, op, true);
+      bytes.setUint8(i * 8 + 2, jt);
+      bytes.setUint8(i * 8 + 3, jf);
+      bytes.setUint32(i * 8 + 4, k, true);
+    });
+    const program = new DataView(new ArrayBuffer(16));
+    program.setUint16(0, instructions.length, true);
+    program.setBigUint64(8, BigInt(ptr(bytes)), true);
+    const PR_SET_NO_NEW_PRIVS = 38, PR_SET_SECCOMP = 22, SECCOMP_MODE_FILTER = 2n;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1n, 0n, 0n, 0n) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, BigInt(ptr(program)), 0n, 0n))
+      process.exit(3);
+  }
+  function refuse(code) {
+    const [openat, openat2] = process.arch === "x64" ? [257, 437] : [56, 437];
+    filter(openat2, 0, 0, code);
+    filter(openat, 2, fs.constants.O_NONBLOCK, code);
+  }
+`;
+const refuseEnv = { ...bunEnv, LIBC: isLinux ? libcPathForDlopen() : "" };
+const canRefuseSyscalls =
+  isLinux &&
+  Bun.spawnSync({
+    cmd: [bunExe(), "-e", refuseOpen + `refuse("EIO");`],
+    env: refuseEnv,
     stdout: "ignore",
     stderr: "ignore",
   }).exitCode === 0;
@@ -176,6 +224,21 @@ describe("Bun.serve() directory routes", () => {
     expect(fileSlash.status).toBe(404);
   });
 
+  // Root opens a directory whatever its mode, and Windows has no such mode.
+  it.skipIf(isWindows || isRoot)("serves index.html without opening its directory", async () => {
+    using dir = tempDir("serve-dir-index-unlisted", { "public/sub/index.html": "<h1>sub</h1>" });
+    const sub = join(String(dir), "public", "sub");
+    server = serve({ port: 0, routes: { "/*": { dir: join(String(dir), "public") } } });
+
+    chmodSync(sub, 0o111);
+    try {
+      const res = await fetch(`${server.url}sub/`);
+      expect([res.status, await res.text()]).toEqual([200, "<h1>sub</h1>"]);
+    } finally {
+      chmodSync(sub, 0o755);
+    }
+  });
+
   it("sets Content-Type case-insensitively by extension", async () => {
     using dir = tempDir("serve-dir-mime-case", {
       "public/photo.JPG": Buffer.alloc(8, 0).toString("binary"),
@@ -220,6 +283,149 @@ describe("Bun.serve() directory routes", () => {
       const miss = await fetch(`${server.url}${base}nope.txt`);
       expect(miss.status).toBe(404);
       expect(await miss.text()).toBe("");
+    });
+  });
+
+  // Guards the list of errors that give a 500.
+  it("no name that a client can send gives a 500", async () => {
+    using dir = tempDir("serve-dir-odd-names", { "a.txt": "a" });
+    server = serve({ port: 0, routes: { "/*": { dir: String(dir) } } });
+
+    const names = [
+      ...["a.txt/b", "a.txt.", "a.txt%20", "a.txt/..namedfork/rsrc", "%FF", "%ED%A0%80", "%01", "%3C", "%7C", "*"],
+      ...["CON", "nul", "COM1", "LPT1", "CONIN$", "$MFT", "$Extend/x", Buffer.alloc(1000, "a").toString()],
+    ];
+    const answers = await Promise.all(names.flatMap(name => [raw(`/${name}`), raw(`/${name}/`)]));
+    // Windows and macOS take some of these for other names of `a.txt`.
+    expect(answers.map(it => it.status).filter(status => status !== 404 && (isLinux || status !== 200))).toEqual([]);
+  });
+
+  describe.concurrent("when the system fails to open a file", () => {
+    const files = { "public/index.html": "", "public/a.txt": "", "public/sub/index.html": "" };
+    const options = /* js */ `{
+      port: 0,
+      hostname: "127.0.0.1",
+      routes: {
+        "/static/*": { dir: "public" },
+        "/file": Bun.file("public/a.txt"),
+        "/gone": Bun.file("public/b.txt"),
+        "/folder": Bun.file("public/sub"),
+      },
+      fetch: () => new Response("fallback"),
+      error: () => process.exit(2),
+    }`;
+    async function run(cmd: string[], env: Record<string, string | undefined>) {
+      using dir = tempDir("serve-dir-open-fails", files);
+      await using proc = Bun.spawn({ cmd, env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { answers: stdout && JSON.parse(stdout), stderr, exitCode };
+    }
+    const oneWarning = expect.stringMatching(
+      /^warn: Bun\.serve\(\) answered 500 because a route could not open its file: EMFILE: .*\r?\n$/,
+    );
+
+    it("answers 500 when no descriptor is left", async () => {
+      const expected = {
+        // On Windows a directory route uses handles, which this limit doesn't count.
+        ...(!isWindows && { "static/a.txt": "500 ", "static/b.txt": "500 " }),
+        file: "500 ",
+        gone: "200 fallback",
+        folder: "200 fallback",
+      };
+      const script = /* js */ `
+        const { closeSync, openSync } = require("node:fs");
+        const { devNull } = require("node:os");
+        using server = Bun.serve(${options});
+        const ask = path => fetch(server.url + path).then(async res => res.status + " " + (await res.text()));
+        // Opens the connection that the next requests use.
+        await ask("");
+        const held = [];
+        const answers = {};
+        for (const path of ${JSON.stringify(Object.keys(expected))}) {
+          try {
+            for (;;) held.push(openSync(devNull));
+          } catch {}
+          answers[path] = await ask(path);
+        }
+        held.forEach(closeSync);
+        console.log(JSON.stringify([answers, await ask("static/a.txt"), await ask("file")]));
+      `;
+      const lowLimit = isWindows ? [] : ["/bin/sh", "-c", 'ulimit -n 256 && exec "$@"', "sh"];
+      expect(await run([...lowLimit, bunExe(), "-e", script], bunEnv)).toEqual({
+        answers: [expected, "200 ", "200 "],
+        stderr: oneWarning,
+        exitCode: 0,
+      });
+    });
+
+    it.skipIf(!canRefuseSyscalls)("answers 500 only for a lack of resources", async () => {
+      const failures = ["EMFILE", "ENFILE", "ENOMEM"];
+      // A FUSE mount can answer a name that it doesn't like with `EIO`.
+      const misses = ["ENOENT", "EACCES", "EIO", "ESTALE", "ENOTCONN", "ETIMEDOUT", "ENXIO", "EBUSY", "EPERM"];
+      // After `EPERM`, the directory route does without `openat2`.
+      const codes = [...failures, ...misses, ...failures];
+      const script = /* js */ `
+        ${refuseOpen}
+        using server = Bun.serve(${options});
+        const ask = path => fetch(server.url + path).then(async res => res.status + " " + (await res.text()));
+        const answers = [];
+        for (const code of ${JSON.stringify(codes)}) {
+          refuse(code);
+          answers.push([code, await ask("static/a.txt"), await ask("file")]);
+        }
+        console.log(JSON.stringify(answers));
+      `;
+      expect(await run([bunExe(), "-e", script], refuseEnv)).toEqual({
+        answers: codes.map(code => (misses.includes(code) ? [code, "404 ", "200 fallback"] : [code, "500 ", "500 "])),
+        stderr: oneWarning,
+        exitCode: 0,
+      });
+    });
+
+    it.skipIf(!canRefuseSyscalls)("answers 500 if there is no memory to look for the file either", async () => {
+      const script = /* js */ `
+        ${refuseOpen}
+        using server = Bun.serve(${options});
+        const ask = path => fetch(server.url + path).then(res => res.status);
+        await ask("");
+        refuse("EMFILE");
+        const [newfstatat, statx] = process.arch === "x64" ? [262, 332] : [79, 291];
+        for (const nr of [newfstatat, statx]) filter(nr, 0, -100 >>> 0, "ENOMEM");
+        console.log(await ask("gone"));
+      `;
+      // LeakSanitizer needs `stat` to find its symbolizer.
+      const env = { ...refuseEnv, ...straceEnv };
+      expect(await run([bunExe(), "-e", script], env)).toEqual({ answers: 500, stderr: oneWarning, exitCode: 0 });
+    });
+
+    it.skipIf(!canRefuseSyscalls).each([
+      ["http", undefined],
+      ["https", "http1.1"],
+      ["https", "http2"],
+      ["https", "http3"],
+    ])("answers 500 over %s, protocol: %p", async (scheme, protocol) => {
+      const script = /* js */ `
+        ${refuseOpen}
+        using server = Bun.serve({
+          ...${options},
+          ...${JSON.stringify(scheme === "https" ? { tls, http2: true, http3: true } : {})},
+        });
+        refuse("EMFILE");
+        const answers = [];
+        for (const path of ["static/", "static/sub/", "static/a.txt", "file"]) {
+          for (const [method, body] of [["GET"], ["HEAD"], ["POST", "unread"]]) {
+            const init = { method, body, protocol: ${JSON.stringify(protocol)}, tls: { rejectUnauthorized: false } };
+            const res = await fetch(server.url + path, init);
+            answers.push(res.status + " " + (await res.text()));
+          }
+        }
+        console.log(JSON.stringify([answers, server.pendingRequests]));
+      `;
+      expect(await run([bunExe(), "-e", script], refuseEnv)).toEqual({
+        answers: [Array(12).fill("500 "), 0],
+        stderr: oneWarning,
+        exitCode: 0,
+      });
     });
   });
 

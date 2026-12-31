@@ -1273,6 +1273,28 @@ describe.concurrent.each(["local", "GitHub"])("what is in the destination of a %
     expect(await tree(join(String(dir), "proj"))).toEqual(template);
   });
 
+  it.skipIf(!isPosix).each([
+    ["fills in", "", []],
+    ["overwrites", "mine", ["--force"]],
+  ])("keeps a private file that it %s private", async (_, mine, args) => {
+    const files = { ".env": "KEY=", "package.json": "{}\n", "run.sh": "template", "group.sh": "template" };
+    const names = Object.keys(files);
+    using dir = tempDir("create-over-private", {
+      "bun-create/tpl": files,
+      "proj": Object.fromEntries(names.map(name => [name, mine])),
+    });
+    const proj = join(String(dir), "proj");
+    for (const name of names) {
+      chmodSync(join(String(dir), "bun-create", "tpl", name), name.endsWith(".sh") ? 0o755 : 0o644);
+      chmodSync(join(proj, name), name === "group.sh" ? 0o640 : 0o600);
+    }
+
+    expect(await createInProj(String(dir), files, ...args)).toEqual({ listed: [], exitCode: 0 });
+    expect(await tree(proj)).toEqual(files);
+    const modes = names.map(name => (statSync(join(proj, name)).mode & 0o777).toString(8));
+    expect(modes).toEqual(kind === "local" ? ["600", "600", "700", "750"] : ["600", "600", "600", "640"]);
+  });
+
   it.skipIf(isRoot).each(["new.txt", "README.md"])("lists a read-only %s, and --force replaces it", async name => {
     using dir = tempDir("create-over-read-only", { "bun-create/tpl": template, "proj": { [name]: "mine" } });
     chmodSync(join(String(dir), "proj", name), 0o444);
@@ -1789,4 +1811,22 @@ describe.each([
     expect(out + err).not.toMatch(unprintable);
     expect(exitCode).toBe(1);
   });
+});
+
+it.skipIf(!isPosix)("new files of a local template follow the umask", async () => {
+  using dir = tempDir("create-umask", { "bun-create/tpl": { "package.json": "{}\n", "run.sh": "template" } });
+  const templates = join(String(dir), "bun-create");
+  chmodSync(join(templates, "tpl", "package.json"), 0o666);
+  chmodSync(join(templates, "tpl", "run.sh"), 0o777);
+  await using proc = spawn({
+    cmd: ["sh", "-c", `umask 027 && exec "$0" create tpl proj --no-install --no-git`, bunExe()],
+    cwd: String(dir),
+    env: { ...env, BUN_CREATE_DIR: templates },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(exitCode, stderr).toBe(0);
+  const modeOf = (name: string) => (statSync(join(String(dir), "proj", name)).mode & 0o777).toString(8);
+  expect(["package.json", "run.sh"].map(modeOf)).toEqual(["640", "750"]);
 });

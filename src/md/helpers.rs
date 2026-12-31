@@ -453,6 +453,7 @@ pub fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
 pub(crate) fn generate_slug<'a>(
     text_buf: &'a mut Vec<u8>,
     slug_counts: &mut bun_collections::StringHashMap<u32>,
+    provisional: Option<&mut Vec<Box<[u8]>>>,
 ) -> &'a [u8] {
     let text_len = text_buf.len();
     let mut out_len: usize = 0;
@@ -482,6 +483,10 @@ pub(crate) fn generate_slug<'a>(
     // Trim trailing hyphens
     while out_len > 0 && text_buf[out_len - 1] == b'-' {
         out_len -= 1;
+    }
+
+    if let Some(provisional) = provisional {
+        provisional.push(Box::from(&text_buf[..out_len]));
     }
 
     // Deduplicate via slug_counts.
@@ -514,6 +519,10 @@ struct HeadingIds {
     in_heading: bool,
     text_buf: Vec<u8>,
     slug_counts: bun_collections::StringHashMap<u32>,
+    /// The keys of `slug_counts` that were counted since `begin_provisional`.
+    provisional: Option<Vec<Box<[u8]>>>,
+    /// No less than the length of the other keys.
+    slug_bytes: usize,
 }
 
 impl HeadingIdTracker {
@@ -564,7 +573,41 @@ impl HeadingIdTracker {
     pub fn leave_heading(&mut self) -> Option<&[u8]> {
         let ids = self.0.as_mut()?;
         ids.in_heading = false;
-        Some(generate_slug(&mut ids.text_buf, &mut ids.slug_counts))
+        if ids.provisional.is_none() {
+            ids.slug_bytes += ids.text_buf.len();
+        }
+        Some(generate_slug(
+            &mut ids.text_buf,
+            &mut ids.slug_counts,
+            ids.provisional.as_mut(),
+        ))
+    }
+
+    pub(crate) fn slug_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |ids| ids.slug_bytes)
+    }
+
+    pub(crate) fn begin_provisional(&mut self) {
+        if let Some(ids) = &mut self.0 {
+            ids.provisional = Some(Vec::new());
+        }
+    }
+
+    /// Back to what it was at `begin_provisional`.
+    pub(crate) fn discard_provisional(&mut self) {
+        let Some(ids) = &mut self.0 else {
+            return;
+        };
+        for slug in ids.provisional.take().into_iter().flatten() {
+            match ids.slug_counts.get_mut(&*slug) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => {
+                    ids.slug_counts.remove(&*slug);
+                }
+            }
+        }
+        ids.in_heading = false;
+        ids.text_buf.clear();
     }
 
     /// Call after using the slug to reset text buffer.

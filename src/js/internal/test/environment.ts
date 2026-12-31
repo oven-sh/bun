@@ -207,7 +207,11 @@ function acceptNativeAbortSignals(win: any) {
 
 // jsdom has no public, synchronous way to read a Blob's bytes.
 function blobImplGetter(requireFromTest: NodeJS.Require, win: any): (blob: unknown) => any {
-  const ids = ["jsdom/lib/generated/idl/utils.js", "jsdom/lib/jsdom/living/generated/utils.js"];
+  const ids = [
+    "jsdom/lib/generated/idl/webidl2js-api.js",
+    "jsdom/lib/generated/idl/utils.js",
+    "jsdom/lib/jsdom/living/generated/utils.js",
+  ];
   for (let i = 0; i < ids.length; i++) {
     try {
       const { implForWrapper } = requireFromTest(ids[i]);

@@ -2178,15 +2178,47 @@ describe.concurrent("test environment", () => {
 });
 
 describe.concurrent("test environment with the real", () => {
-  function project(files: Record<string, string>) {
+  function project(files: Record<string, string>, jsdomPackage = "jsdom") {
     const dir = tempDir("test-environment", files);
     mkdirSync(join(String(dir), "node_modules"));
-    for (const name of ["jsdom", "happy-dom"]) {
-      const target = dirname(Bun.resolveSync(`${name}/package.json`, import.meta.dir));
+    for (const [name, dependency] of [
+      ["jsdom", jsdomPackage],
+      ["happy-dom", "happy-dom"],
+    ] as const) {
+      const target = dirname(Bun.resolveSync(`${dependency}/package.json`, import.meta.dir));
       symlinkSync(target, join(String(dir), "node_modules", name), "junction");
     }
     return dir;
   }
+
+  test.each(["jsdom", "jsdom31"])("%s: Request accepts Blob and multipart File bodies", async jsdomPackage => {
+    using dir = project(
+      {
+        "body.test.js": `
+        import { expect, test } from "bun:test";
+
+        test("Blob", async () => {
+          const request = new Request("http://localhost/", { method: "POST", body: new Blob(["héllo"]) });
+          expect(await request.text()).toBe("héllo");
+        });
+
+        test("multipart File", async () => {
+          const body = new FormData();
+          body.append("file", new File(["hello"], "note.txt", { type: "text/plain" }));
+          const request = new Request("http://localhost/", { method: "POST", body });
+          const file = (await request.formData()).get("file");
+          expect(file.name).toBe("note.txt");
+          expect(await file.text()).toBe("hello");
+        });
+      `,
+      },
+      jsdomPackage,
+    );
+    const { stdout, stderr, exitCode } = await bunTest(String(dir), "--environment=jsdom");
+    expect(stdout).toEqual([]);
+    expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
 
   test.each(["jsdom", "happy-dom"])(
     "%s: with --isolate=modules a file sees nothing of the window before it",

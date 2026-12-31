@@ -1,9 +1,11 @@
 import type { Subprocess } from "bun";
 import { spawn } from "bun";
 import { afterEach, expect, it } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir, tmpdirSync } from "harness";
 import {
+  closeSync,
   copyFileSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -806,10 +808,10 @@ test("ready", () => console.log("ready", x, y));
   );
 }
 
-// A --watch reload is an execve of the same binary. Linux marks every fd
-// close-on-exec with close_range() first, macOS has no such sweep, so an fd
-// the watcher opened without O_CLOEXEC survives into the new image and the
-// watcher opens another one: one leaked directory fd per reload (#42700).
+// A --watch reload replaces the process image in the same pid. The watcher
+// once opened the directory without O_CLOEXEC, and the reload on macOS kept
+// it: one leaked directory fd per reload (#42700). The reload now closes
+// every fd, so the flag has its own test below.
 const watchCloexecFiles = {
   "dep.ts": `export const x = 1;`,
   "main.ts": `import { x } from "./dep";\nconsole.log("started", x);\nsetInterval(() => {}, 1e6);\n`,
@@ -864,9 +866,9 @@ it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
   },
 );
 
-// The flag itself. Linux hides the leak behind its close_range() sweep, so
-// this reads O_CLOEXEC from /proc for every fd the watcher holds instead of
-// counting fds across reloads.
+// The flag itself. The reload closes an fd without it, so this reads
+// O_CLOEXEC from /proc for every fd the watcher holds instead of counting
+// fds across reloads.
 it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXEC", async () => {
   using dir = tempDir("watch-cloexec", watchCloexecFiles);
   const cwd = realpathSync(String(dir));
@@ -894,4 +896,278 @@ it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXE
     "/dep.ts": [O_CLOEXEC],
     "/main.ts": [O_CLOEXEC],
   });
+});
+
+// Makes close_range(2) fail with ENOSYS on every thread of this process and
+// in the images that replace it, as on a kernel older than 5.11 or under a
+// seccomp policy that does not list it. The reload then has no single syscall
+// that marks every fd close-on-exec.
+const blockCloseRange = `
+function blockCloseRange() {
+  const { dlopen, ptr } = require("bun:ffi");
+  const { symbols } = dlopen(process.env.LIBC_PATH, {
+    prctl: { args: ["int", "u64", "u64", "u64", "u64"], returns: "int" },
+    syscall: { args: ["u64", "u64", "u64", "ptr"], returns: "i64" },
+  });
+  // struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; }
+  const filter = new DataView(new ArrayBuffer(4 * 8));
+  const instructions = [
+    [0x20, 0, 0, 0], // load the syscall number
+    [0x15, 0, 1, 436], // skip the next instruction unless it is close_range
+    [0x06, 0, 0, 0x00050000 | 38], // SECCOMP_RET_ERRNO | ENOSYS
+    [0x06, 0, 0, 0x7fff0000], // SECCOMP_RET_ALLOW
+  ];
+  instructions.forEach(([code, jt, jf, k], i) => {
+    filter.setUint16(i * 8, code, true);
+    filter.setUint8(i * 8 + 2, jt);
+    filter.setUint8(i * 8 + 3, jf);
+    filter.setUint32(i * 8 + 4, k, true);
+  });
+  // struct sock_fprog { u16 len; struct sock_filter *filter; }
+  const program = new BigUint64Array([BigInt(instructions.length), BigInt(ptr(filter))]);
+  const PR_SET_NO_NEW_PRIVS = 38, SECCOMP_SET_MODE_FILTER = 1, SECCOMP_FILTER_FLAG_TSYNC = 1;
+  const SYS_seccomp = process.arch === "x64" ? 317 : 277;
+  return (
+    symbols.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) === 0 &&
+    // The watcher thread makes the reload, so the filter goes on all threads.
+    symbols.syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, ptr(program)) === 0n
+  );
+}
+`;
+
+// The new image of a reload keeps stdin, stdout, stderr and the IPC channel,
+// and no other fd. Each image here holds three kinds of fd that are not
+// close-on-exec: 16 from libc open(2), which a native addon or bun:ffi calls,
+// the pty of a Bun.Terminal, and two that the parent passed on. macOS has no
+// close_range(2), and Linux runs here without it (#51666). The restart after
+// a crash is made in a signal handler and has its own way to close them.
+for (const trigger of ["a change", "a crash"] as const) {
+  it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
+    `--watch reload after ${trigger} closes the file descriptors of the image it replaces`,
+    async () => {
+      const source = (boot: string | number) => `${blockCloseRange}
+const blocked = process.platform === "linux" && blockCloseRange();
+const fs = require("node:fs");
+const { join } = require("node:path");
+const { dlopen } = require("bun:ffi");
+const libc = dlopen(process.env.LIBC_PATH, { open: { args: ["cstring", "int"], returns: "int" } });
+const marker = Buffer.from(join(import.meta.dir, "marker") + "\\0");
+globalThis.held = Array.from({ length: 16 }, () => libc.symbols.open(marker, 0));
+globalThis.terminal = new Bun.Terminal({ cols: 80, rows: 24 });
+const boot = ${boot};
+console.log("close_range blocked=" + blocked + " pid=" + process.pid + " boot " + boot + ".");
+if (${trigger === "a crash"} && boot === 1) {
+  fs.writeFileSync(join(import.meta.dir, "crashed"), "");
+  require("bun:internal-for-testing").crash_handler.segfault();
+}
+setInterval(() => {}, 1e6);
+`;
+      const bootAfterCrash = `fs.existsSync(join(import.meta.dir, "crashed")) ? 2 : 1`;
+      using dir = tempDir("watch-reload-fds", {
+        "app.js": source(trigger === "a crash" ? bootAfterCrash : 1),
+        "marker": "",
+        "passed-on": "",
+      });
+      const cwd = realpathSync(String(dir));
+      const passedOn = openSync(join(cwd, "passed-on"), "r");
+      try {
+        watchee = spawn({
+          cwd,
+          // The first flag skips a debug build's slow crash symbolication.
+          cmd: [bunExe(), "--debug-crash-handler-use-trace-string", "--watch", "--no-clear-screen", "app.js"],
+          env: {
+            ...bunEnv,
+            LIBC_PATH: libcPathForDlopen(),
+            BUN_CRASH_REPORT_URL: "",
+            BUN_ENABLE_CRASH_REPORTING: "0",
+          },
+          // The crash report goes to stderr.
+          stdio: ["ignore", "pipe", trigger === "a crash" ? "ignore" : "inherit", passedOn, passedOn],
+        });
+      } finally {
+        closeSync(passedOn);
+      }
+      const out = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", any>);
+
+      // What the image holds once it has opened its own fds. stdio is not
+      // counted: the test runner can itself run on a pty. Nor is the master
+      // side of the pty, which a container names /dev/pts/ptmx.
+      const held = () => {
+        const fds = openFds(watchee.pid).filter(({ fd }) => Number(fd) >= 3);
+        return {
+          marker: fds.filter(({ path }) => path === join(cwd, "marker")).length,
+          pty: fds.filter(({ path }) => /^\/dev\/(pts\/|ttys)\d/.test(path)).length,
+          passedOn: fds.filter(({ path }) => path === join(cwd, "passed-on")).length,
+        };
+      };
+
+      const boots: ReturnType<typeof held>[] = [];
+      if (trigger === "a crash") {
+        await out.waitFor("boot 2.\n");
+        boots.push(held());
+      } else {
+        for (let i = 1; i <= 3; i++) {
+          if (i > 1) save(join(cwd, "app.js"), source(i));
+          await out.waitFor(`boot ${i}.\n`);
+          boots.push(held());
+        }
+      }
+      out.release();
+
+      const line = (i: number) => `close_range blocked=${isLinux} pid=${watchee.pid} boot ${i}.`;
+      expect({ output: out.output().split("\n"), boots }).toEqual(
+        trigger === "a crash"
+          ? {
+              output: [line(1), line(2), ""],
+              boots: [{ marker: 16, pty: 1, passedOn: 0 }],
+            }
+          : {
+              output: [line(1), line(2), line(3), ""],
+              boots: [
+                { marker: 16, pty: 1, passedOn: 2 },
+                { marker: 16, pty: 1, passedOn: 0 },
+                { marker: 16, pty: 1, passedOn: 0 },
+              ],
+            },
+      );
+    },
+  );
+}
+
+// What three images of a watchee send over IPC: the first one, and the two
+// that follow a change of app.js. `source(i)` is the text of image `i`.
+async function ipcOfThreeBoots(source: (i: number) => string): Promise<string[]> {
+  using dir = tempDir("watch-ipc-reload", { "app.js": source(1) });
+
+  const messages: string[] = [];
+  let received = Promise.withResolvers<string>();
+  const closed = (why: string) => received.reject(new Error(`${why} after ${JSON.stringify(messages)}`));
+  watchee = spawn({
+    cmd: [bunExe(), "--watch", "--no-clear-screen", "app.js"],
+    cwd: String(dir),
+    env: { ...bunEnv, LIBC_PATH: libcPathForDlopen() },
+    stdio: ["ignore", "inherit", "inherit"],
+    ipc: message => received.resolve(String(message)),
+    onDisconnect: () => closed("the IPC channel closed"),
+    onExit: () => closed("the watchee exited"),
+  });
+
+  for (let i = 1; i <= 3; i++) {
+    messages.push(await received.promise);
+    if (i < 3) {
+      received = Promise.withResolvers<string>();
+      save(join(String(dir), "app.js"), source(i + 1));
+    }
+  }
+  return messages;
+}
+
+// Without close_range(2) the reload marks each fd close-on-exec in a loop.
+// The IPC channel is one of them and must lose the mark again.
+it.skipIf(!isLinux)("IPC to the parent survives a --watch reload when close_range is blocked", async () => {
+  const messages = await ipcOfThreeBoots(
+    i => `${blockCloseRange}
+process.send("boot ${i} close_range blocked=" + blockCloseRange());
+setInterval(() => {}, 1e6);
+`,
+  );
+  expect(messages).toEqual([
+    "boot 1 close_range blocked=true",
+    "boot 2 close_range blocked=true",
+    "boot 3 close_range blocked=true",
+  ]);
+});
+
+// macOS has no posix_spawn file action for an fd numbered OPEN_MAX (10240) or
+// more, so the reload cannot name such an IPC channel as an fd to keep.
+const highFd = 10300;
+
+function canOpenFd(fd: number): boolean {
+  if (isWindows) return false;
+  const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+  const libc = dlopen(libcPathForDlopen(), {
+    dup2: { args: ["int", "int"], returns: "int" },
+    close: { args: ["int"], returns: "int" },
+  });
+  try {
+    const opened = libc.symbols.dup2(1, fd) === fd;
+    if (opened) libc.symbols.close(fd);
+    return opened;
+  } finally {
+    libc.close();
+  }
+}
+
+it.skipIf(!canOpenFd(highFd))(`IPC to the parent survives a --watch reload on fd ${highFd}`, async () => {
+  // The first image moves the channel: each next image finds it on the high fd.
+  const messages = await ipcOfThreeBoots(
+    i => `
+const { dlopen } = require("bun:ffi");
+const libc = dlopen(process.env.LIBC_PATH, {
+  dup2: { args: ["int", "int"], returns: "int" },
+  getenv: { args: ["cstring"], returns: "cstring" },
+  setenv: { args: ["cstring", "cstring", "int"], returns: "int" },
+});
+const channel = Number(libc.symbols.getenv(Buffer.from("NODE_CHANNEL_FD\\0")));
+if (channel !== ${highFd}) {
+  libc.symbols.dup2(channel, ${highFd});
+  libc.symbols.setenv(Buffer.from("NODE_CHANNEL_FD\\0"), Buffer.from("${highFd}\\0"), 1);
+}
+process.send("boot ${i} channel=" + (channel === ${highFd} ? "high" : "low"));
+setInterval(() => {}, 1e6);
+`,
+  );
+  expect(messages).toEqual(["boot 1 channel=low", "boot 2 channel=high", "boot 3 channel=high"]);
+});
+
+// The reload names stdin, stdout and stderr as the fds to keep. macOS fails
+// an exec that names a closed fd.
+it.skipIf(isWindows)("--watch reloads when stdin is closed", async () => {
+  using dir = tempDir("watch-reload-closed-stdin", {
+    "app.js": `
+const fs = require("node:fs");
+fs.closeSync(0);
+let stdin = "open";
+try {
+  fs.fstatSync(0);
+} catch (error) {
+  stdin = error.code;
+}
+console.log("boot 1 stdin=" + stdin);
+setInterval(() => {}, 1e6);
+`,
+  });
+  watchee = spawn({
+    cmd: [bunExe(), "--watch", "--no-clear-screen", "app.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const out = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", "inherit">);
+  await out.waitFor("boot 1 stdin=");
+  save(join(String(dir), "app.js"), `console.log("boot 2"); setInterval(() => {}, 1e6);`);
+  await out.waitFor("boot 2\n");
+  out.release();
+  expect(out.output()).toBe("boot 1 stdin=EBADF\nboot 2\n");
+});
+
+// \`nohup bun --watch\`: the shell starts bun with SIGHUP ignored, and each
+// new image must start with it ignored too. A hangup ends an image that
+// starts with the default action.
+it.skipIf(isWindows)("--watch reload keeps an inherited ignored signal ignored", async () => {
+  const source = (i: number) =>
+    `process.kill(process.pid, "SIGHUP"); console.log("boot ${i} outlived SIGHUP"); setInterval(() => {}, 1e6);`;
+  using dir = tempDir("watch-reload-sigign", { "app.js": source(1) });
+  watchee = spawn({
+    cmd: ["sh", "-c", `trap "" HUP; exec "$0" --watch --no-clear-screen app.js`, bunExe()],
+    cwd: String(dir),
+    env: bunEnv,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const out = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", "inherit">);
+  await out.waitFor("boot 1 outlived SIGHUP\n");
+  save(join(String(dir), "app.js"), source(2));
+  await out.waitFor("boot 2 outlived SIGHUP\n");
+  out.release();
+  expect(out.output()).toBe("boot 1 outlived SIGHUP\nboot 2 outlived SIGHUP\n");
 });

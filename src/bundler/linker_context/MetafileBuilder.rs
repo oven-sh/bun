@@ -20,7 +20,8 @@
 //!         "path/to/file.js": { "bytesInOutput": 1200 }
 //!       },
 //!       "imports": [
-//!         { "path": "chunk.js", "kind": "import-statement" }
+//!         { "path": "chunk.js", "kind": "import-statement" },
+//!         { "path": "external", "kind": "require-call", "external": true }
 //!       ],
 //!       "exports": ["default", "foo"],
 //!       "entryPoint": "path/to/file.js"
@@ -43,6 +44,7 @@ use bun_paths::Path;
 use bun_ast::ExportsKind;
 use bun_ast::ImportKind;
 use bun_ast::{ImportRecord, ImportRecordFlags};
+use bun_js_printer::{ExternalImport, PrintResult};
 
 use crate::Graph::InputFileFlags;
 use crate::chunk::{
@@ -279,7 +281,8 @@ fn accurate_final_byte_count(
 fn output_for_chunk<'c>(
     c: &'c LinkerContext,
     chunk: &'c Chunk,
-    compile_results: &[CompileResult],
+    compile_results: &'c [CompileResult],
+    entry_tail_imports: &'c [ExternalImport],
     chunks: &'c [Chunk],
 ) -> crate::Result<Output<'c>> {
     let mut bytes_in_output = ArrayHashMap::<u32, usize>::new();
@@ -301,6 +304,29 @@ fn output_for_chunk<'c>(
             is_external: false,
         })
     });
+    // What the printers wrote, in the order of the code. esbuild does not merge the entries of one path either.
+    let mut imports: Vec<Import> = chunk_imports.collect();
+    let mut add_external = |path: &'c [u8], kind| {
+        imports.push(Import {
+            path,
+            kind,
+            is_external: true,
+        })
+    };
+    for result in compile_results {
+        match result {
+            CompileResult::Javascript {
+                result: PrintResult::Result(js),
+                ..
+            } => (js.external_imports.iter()).for_each(|it| add_external(&it.path, it.kind)),
+            CompileResult::Css {
+                result: Ok(css), ..
+            } => (css.external_imports.iter()).for_each(|it| add_external(&it.path, it.kind)),
+            // A page lists nothing: not its chunks, and so not the tags that it keeps either.
+            _ => {}
+        }
+    }
+    (entry_tail_imports.iter()).for_each(|it| add_external(&it.path, it.kind));
 
     let mut output = Output {
         path: &chunk.final_rel_path,
@@ -308,7 +334,7 @@ fn output_for_chunk<'c>(
         inputs: (bytes_in_output.keys().iter().zip(bytes_in_output.values()))
             .filter_map(|(&source_index, &bytes)| Some((input_path(c, source_index)?, bytes)))
             .collect(),
-        imports: chunk_imports.collect(),
+        imports,
         ..Default::default()
     };
     if chunk.entry_point.is_entry_point() {
@@ -578,11 +604,13 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     j.push_static(b"\n  },\n  \"outputs\": {");
 
     let mut outputs = Vec::new();
-    for (chunk, results) in c
-        .printed_chunks(chunks)
-        .filter(|(chunk, _)| !chunk.final_rel_path.is_empty())
-    {
-        output_for_chunk(c, chunk, results, chunks)?.write(&mut outputs, output_dir.as_ref())?;
+    let mut entry_tail_imports = c.entry_tail_imports.iter();
+    for (chunk, results) in c.printed_chunks(chunks) {
+        let tail_imports = entry_tail_imports.next().map_or(&[][..], |it| it);
+        if !chunk.final_rel_path.is_empty() {
+            output_for_chunk(c, chunk, results, tail_imports, chunks)?
+                .write(&mut outputs, output_dir.as_ref())?;
+        }
     }
     if assets_are_outputs(c) {
         // Files with the same name and contents have one output.
@@ -593,6 +621,10 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
             }
         }
     }
+    debug_assert!(
+        c.unique_key_prefix.is_empty() || !strings::contains(&outputs, c.unique_key_prefix),
+        "a placeholder is in the outputs of the metafile"
+    );
     j.push_owned(outputs.into_boxed_slice());
 
     j.push_static(b"\n  }\n}\n");

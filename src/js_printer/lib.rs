@@ -1463,6 +1463,8 @@ pub struct Options<'a> {
     pub target: bun_ast::Target,
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
+    /// Fill in `PrintResultSuccess::external_imports`.
+    pub lists_external_imports: bool,
     pub input_files_for_dev_server: Option<&'a [bun_ast::Source<'a>]>,
     pub wasm_file_for_dev_server: Option<DevServerWasmFile>,
     pub input_loader: Option<bun_ast::Loader>,
@@ -1560,6 +1562,7 @@ impl<'a> Default for Options<'a> {
             trivia: &Trivia::EMPTY,
             target: bun_ast::Target::Browser,
             module_info: None,
+            lists_external_imports: false,
             input_files_for_dev_server: None,
             wasm_file_for_dev_server: None,
             input_loader: None,
@@ -1669,6 +1672,15 @@ pub struct PrintResultSuccess {
     /// `keep_names`: the statements that name the top-level functions of `code`.
     pub function_names: Box<[u8]>,
     pub source_map: Option<SourceMap::Chunk>,
+    /// In the order of `code`. Empty without `Options::lists_external_imports`.
+    pub external_imports: Vec<ExternalImport>,
+}
+
+/// An import in the printed code of a module that is not in the bundle.
+pub struct ExternalImport {
+    pub path: Box<[u8]>,
+    /// What the code does, which is not always what the source did: a CommonJS bundle calls `require()` for an import statement.
+    pub kind: bun_ast::ImportKind,
 }
 
 // do not make this a packed struct
@@ -1816,6 +1828,7 @@ pub(crate) mod __gated_printer {
         pub(crate) was_lazy_export: bool,
         /// Only for [`Dialect::BunJs`].
         pub(crate) module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
+        pub(crate) external_imports: Vec<ExternalImport>,
 
         /// Arena for transient allocations during printing (rope flattening,
         /// UTF-16→UTF-8 transcoding).
@@ -3325,7 +3338,7 @@ pub(crate) mod __gated_printer {
 
                 self.print(b"(");
                 self.print_expr_comments_at_loc(record.range.loc);
-                self.print_import_record_path(record);
+                self.print_import_record_path(record, ImportKind::Require);
                 self.print(b")");
 
                 // A split `require()` of a module that is CommonJS at link
@@ -3373,7 +3386,7 @@ pub(crate) mod __gated_printer {
             if module_type != bundle_opts::Format::InternalBakeDev {
                 self.print_import_call_start(record.phase);
                 self.print_expr_comments(leading_interior_comments);
-                self.print_import_record_path(record);
+                self.print_import_record_path(record, ImportKind::Dynamic);
             } else {
                 self.print_dev_server_import_call_start(record.phase);
                 let path = &record.path;
@@ -4115,6 +4128,8 @@ pub(crate) mod __gated_printer {
 
                     self.print_space_before_identifier();
                     self.add_source_mapping(expr.loc);
+                    let record = self.import_record(e.import_record_index as usize);
+                    let path = record.path.text;
 
                     if let Some(require_ref) = self.options.require_ref {
                         self.print_symbol(require_ref);
@@ -4124,13 +4139,14 @@ pub(crate) mod __gated_printer {
                         self.print(b".requireResolve");
                     } else {
                         self.print(b"require.resolve");
+                        // The other two resolve through the runtime, as in esbuild. A file of the bundle is not external.
+                        if self.options.lists_external_imports && !record.source_index.is_valid() {
+                            self.list_external_import(path, ImportKind::RequireResolve);
+                        }
                     }
 
                     self.print(b"(");
-                    self.print_string_literal_utf8(
-                        self.import_record(e.import_record_index as usize).path.text,
-                        true,
-                    );
+                    self.print_string_literal_utf8(path, true);
                     self.print(b")");
 
                     if wrap {
@@ -6203,7 +6219,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     let import_record = self.import_record(s.import_record_index as usize);
-                    self.print_import_record_path(import_record);
+                    self.print_import_record_path(import_record, ImportKind::Stmt);
                     let printed_type = self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
@@ -6371,7 +6387,7 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_whitespacer(ws!(b"} from "));
-                    self.print_import_record_path(import_record);
+                    self.print_import_record_path(import_record, ImportKind::Stmt);
                     let printed_type = self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
@@ -6779,7 +6795,7 @@ pub(crate) mod __gated_printer {
                         // One statement cannot have both.
                         if !slice_of(s.items).is_empty() {
                             self.print_whitespacer(ws!(b" from "));
-                            self.print_import_record_path(record);
+                            self.print_import_record_path(record, ImportKind::Stmt);
                             self.print_import_attributes(record);
                             self.print_whitespacer(ws!(b"; import"));
                         } else if item_count > 0 {
@@ -6802,7 +6818,7 @@ pub(crate) mod __gated_printer {
                         self.print_whitespacer(ws!(b"from "));
                     }
 
-                    self.print_import_record_path(record);
+                    self.print_import_record_path(record, ImportKind::Stmt);
                     let printed_type = self.print_import_attributes(record);
                     self.print_semicolon_after_statement();
 
@@ -6983,7 +6999,12 @@ pub(crate) mod __gated_printer {
             is_supported.then_some(loader)
         }
 
-        pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {
+        /// `kind` is what the code around the path does with it.
+        pub(crate) fn print_import_record_path(
+            &mut self,
+            import_record: &ImportRecord,
+            kind: ImportKind,
+        ) {
             debug_assert!(self.dialect != Dialect::Json);
 
             if self.maps_every_token() && import_record.range.len > 0 {
@@ -6993,6 +7014,23 @@ pub(crate) mod __gated_printer {
             self.print(quote);
             self.print_string_characters_utf8(import_record.path.text, quote);
             self.print(quote);
+            if self.options.lists_external_imports {
+                self.list_external_import(import_record.path.text, kind);
+            }
+        }
+
+        /// `path` is what the printer wrote.
+        #[cold]
+        #[inline(never)]
+        fn list_external_import(&mut self, path: &[u8], kind: ImportKind) {
+            // Such a path stands for another output of the bundle: a chunk, or the copy of a file.
+            let placeholder = self.options.line_limit.unique_key_prefix;
+            if placeholder.is_empty() || !path.starts_with(placeholder) {
+                self.external_imports.push(ExternalImport {
+                    path: path.into(),
+                    kind,
+                });
+            }
         }
 
         #[inline]
@@ -7529,6 +7567,7 @@ pub(crate) mod __gated_printer {
                 is_in_class: false,
                 was_lazy_export: false,
                 module_info: None,
+                external_imports: Vec::new(),
             }
         }
 
@@ -8617,6 +8656,7 @@ pub fn print_with_writer<'a, W: WriterTrait>(
         function_names: code.split_off(code_len).into(),
         code: code.into(),
         source_map,
+        external_imports: core::mem::take(&mut printer.external_imports),
     })
 }
 

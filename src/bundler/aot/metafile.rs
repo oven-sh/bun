@@ -52,6 +52,7 @@ pub fn write_metafile(modules: &ModuleList, output: &MetafileOutput<'_>) -> Vec<
             input.code_byte_count
         );
     }
+    // `metafile_builder` lists the external imports that a printer wrote. No code is printed for this output.
     json.extend_from_slice(b"\n      },\n      \"imports\": [\n      ],\n      \"exports\": ");
     write_strings(&mut json, &modules.exports);
     json.extend_from_slice(b",\n      \"inlinedStrings\": ");

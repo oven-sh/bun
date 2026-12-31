@@ -5113,12 +5113,23 @@ declare module "bun" {
             bytesInOutput: number;
           };
         };
-        /** List of imports to other chunks */
+        /**
+         * The other chunks that this output loads. After them, each import in the code of this output of a
+         * module that is not in the bundle, in the order of the code, with `external: true`.
+         */
         imports: Array<{
-          /** Path to the imported chunk */
+          /**
+           * Path to the imported chunk. For an external import, the specifier as it is in the code. A
+           * relative specifier can equal a key of `outputs`, so read `external` before you look up `path`.
+           */
           path: string;
-          /** Type of import */
+          /**
+           * Type of import. For an external import, what the code of this output does: a CommonJS output
+           * calls `require()` for an `import` statement of the source, so the kind is `"require-call"`.
+           */
           kind: ImportKind;
+          /** Whether this import is external to the bundle */
+          external?: boolean;
         }>;
         /** List of exported names from this output */
         exports: string[];

@@ -1132,6 +1132,11 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     }
 
     c.graph.additional_output_files = assets_for_metafile;
+    if c.options.lists_external_imports {
+        c.entry_tail_imports = (outputs.iter_mut())
+            .map(|output| core::mem::take(&mut output.entry_tail_imports))
+            .collect();
+    }
     drop(outputs);
     if c.options.metafile {
         c.compile_results = compile_results;

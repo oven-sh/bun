@@ -482,7 +482,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     // Generate the exports for the entry point, if there are any.
     // This must happen before module_info serialization so the printer
     // can populate export entries in module_info.
-    let entry_point_tail = 'brk: {
+    let mut entry_point_tail = 'brk: {
         if chunk.is_entry_point() {
             let cross_chunk_exports: &[bun_ast::ClauseItem] = match &joined_cross_chunk_exports {
                 Some(items) => items.slice(),
@@ -513,6 +513,13 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
     // cross-chunk import specifiers (which use unique_key placeholders during
     // printing) can be resolved to actual paths.
     output.module_info = module_info;
+    if let CompileResult::Javascript {
+        result: PrintResult::Result(tail),
+        ..
+    } = &mut entry_point_tail
+    {
+        output.entry_tail_imports = core::mem::take(&mut tail.external_imports);
+    }
 
     let mut j = StringJoiner::default();
     j.watcher = Watcher {
@@ -815,7 +822,6 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
             );
         }
 
-        // TODO: metafile
         newline_before_comment = !compile_result.code().is_empty();
     }
     // An entry chunk whose code all lives in shared chunks has no compile results of its own.
@@ -1374,6 +1380,7 @@ pub(crate) fn generate_entry_point_tail_js(
         minify_syntax: c.options.minify_syntax,
         mangled_props: Some(&c.mangled_props),
         module_info,
+        lists_external_imports: c.options.lists_external_imports,
         ..Default::default()
     };
 

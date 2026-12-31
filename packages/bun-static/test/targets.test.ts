@@ -269,4 +269,25 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
     const collections = async (how: string) => +/collections: (\d+)/.exec(await $`./main ${how} 2>&1`.text())![1];
     expect(await collections("weak")).toBeLessThan((await collections("strong")) + 10);
   }, 600_000);
+
+  test.skipIf(isASAN)(
+    "the reviews of a cache with hits leave the free pages to the next turn",
+    async () => {
+      using program = await build(`${SETUP}
+        const keys = +process.argv[2];
+        function load(n) {
+          let row = map.get(n)?.deref();
+          if (!row) map.set(n, new WeakRef((row = make(n))));
+          return row;
+        }
+        for (let n = 0; n < 300; n++) {
+          last = Array.from({ length: 200 }, (_, k) => load(((n * 467) % keys) + k)).map(row => bytes(row.n)).length;
+          await turn();
+        }
+        console.log(process.resourceUsage().minorPageFault, last);`);
+      const faults = async (keys: number) => parseInt(await program.$`./main ${keys}`.text());
+      expect(await faults(400)).toBeLessThan(2 * (await faults(1e9)) + 60_000);
+    },
+    600_000,
+  );
 });

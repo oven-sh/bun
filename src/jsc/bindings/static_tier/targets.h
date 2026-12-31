@@ -242,10 +242,10 @@ INLINE B has_outgrown(i64 size, i64& least, B is_promising) {
   return is_promising || size > 2 * least + (48 << 20) || ceiling_bytes || (known_level.reserve && known_level.left < 2 * size);
 }
 // No WeakRef has shown its target in this turn, or the program has asked for it.
-static void dyn_review_targets(void) {
+static void review_targets(u32 reason) {
   Showings& s = showings;
   end_showings(), s.made = s.cleared = s.repeats = s.is_suspect = s.suspects_engine = is_review_overdue = false;
-  collect_all();
+  collect(FULLY | ON_REQUEST | reason);
   s.least_bytes = firm_bytes_of_both(), s.fruitless_reviews = s.cleared >= 64 ? 0 : std::min(s.fruitless_reviews + 1, 6u);
   if (i64 before = std::exchange(s.due_bytes, 0)) {
     // The callbacks have yet to let go.
@@ -253,6 +253,7 @@ static void dyn_review_targets(void) {
     s.vain_reviews = s.is_promising ? 0 : s.vain_reviews + 1;
   }
 }
+static void dyn_review_targets(void) { review_targets(0); }
 // Between two turns. Returns whether the engine has to collect too, and leaves the review to the caller then.
 static B review_targets_if_due(void) {
   Showings& s = showings;
@@ -264,7 +265,7 @@ static B review_targets_if_due(void) {
   if (has_grown || is_review_overdue || (s.made >= 64 && s.repeats > (full_work / 2 + (1 << 16)) << s.fruitless_reviews)) {
     // What the engine has is not reviewed.
     auto before = std::tuple(s.is_suspect, s.suspects_engine, s.least_bytes);
-    if (clears_targets = true, dyn_review_targets(); is_connected() && !has_grown) std::tie(s.is_suspect, s.suspects_engine, s.least_bytes) = before;
+    if (clears_targets = true, review_targets(AMID_WORK); is_connected() && !has_grown) std::tie(s.is_suspect, s.suspects_engine, s.least_bytes) = before;
   }
   return false;
 }

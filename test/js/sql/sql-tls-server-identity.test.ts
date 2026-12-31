@@ -157,6 +157,16 @@ describe.concurrent.each([
     });
   });
 
+  test("an Error with the code of a refused connection is passed on as it is", async () => {
+    await withServer(localhost, async server => {
+      const ErrorClass = scheme === "postgres" ? SQL.PostgresError : SQL.MySQLError;
+      const code = `ERR_${scheme.toUpperCase()}_CONNECTION_REFUSED`;
+      const pin = new ErrorClass("PIN_MISMATCH", { code } as any);
+      expect(await connect(server.url, { ca: localhost.ca, checkServerIdentity: () => pin })).toBe(pin);
+      expect(pin.message).toBe("PIN_MISMATCH");
+    });
+  });
+
   test("a TLS 1.3 server that it refuses does not get the client certificate", async () => {
     let handshakes = 0;
     await withServer({ ...localhost, requestCert: true, onSecure: () => handshakes++ }, async server => {

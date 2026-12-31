@@ -50,6 +50,8 @@ export const binding = b.namespace({
       foundRows: b.bool.loose,
       channelBinding: b.any,
       columnTransform: b.callable.optional,
+      scramPassword: b.any,
+      shownAddress: text,
     },
     returns: MySQLConnection,
     length: 2,

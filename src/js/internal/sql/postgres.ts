@@ -600,7 +600,7 @@ class ListenConnection {
               adapter.runUserCallback($getByIdDirect(adapter.connectionInfo, "onconnect"), null);
             }),
             adapter.ownerCallback(err => {
-              err = adapter.withAddress(err) ?? adapter.connectionClosedError();
+              err ??= adapter.connectionClosedError();
               if (live === null) {
                 const handshake = this.#handshake;
                 this.#handshake = null;

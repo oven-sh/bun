@@ -13,7 +13,6 @@ pub(crate) fn mysql_error_to_js(
     let code: &'static [u8] = match err {
         Error::ConnectionClosed => b"ERR_MYSQL_CONNECTION_CLOSED",
         Error::ConnectionFailed => b"ERR_MYSQL_CONNECTION_FAILED",
-        Error::ConnectionRefused => b"ERR_MYSQL_CONNECTION_REFUSED",
         Error::ConnectionTimedOut => b"ERR_MYSQL_CONNECTION_TIMEOUT",
         Error::LifetimeTimeout => b"ERR_MYSQL_LIFETIME_TIMEOUT",
         Error::IdleTimeout => b"ERR_MYSQL_IDLE_TIMEOUT",

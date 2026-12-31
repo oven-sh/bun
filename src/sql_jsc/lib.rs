@@ -25,6 +25,8 @@ pub mod shared {
     #[path = "CachedStructure.rs"]
     pub mod cached_structure;
 
+    pub(crate) mod connect_error;
+
     #[path = "ConnectionCtorArgs.rs"]
     pub mod connection_ctor_args;
 

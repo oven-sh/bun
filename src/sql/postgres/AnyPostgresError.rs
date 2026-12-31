@@ -12,7 +12,6 @@ pub enum AnyPostgresError {
     ChannelBindingRequired,
     ConnectionClosed,
     ConnectionFailed,
-    ConnectionRefused,
     CopyNotSupported,
     ExpectedRequest,
     InvalidBackendKeyData,

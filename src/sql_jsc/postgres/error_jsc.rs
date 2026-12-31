@@ -62,7 +62,6 @@ pub(crate) fn postgres_error_to_js_with_hint(
         ChannelBindingRequired => b"ERR_POSTGRES_CHANNEL_BINDING_REQUIRED",
         ConnectionClosed => b"ERR_POSTGRES_CONNECTION_CLOSED",
         ConnectionFailed => b"ERR_POSTGRES_CONNECTION_FAILED",
-        ConnectionRefused => b"ERR_POSTGRES_CONNECTION_REFUSED",
         CopyNotSupported => b"ERR_POSTGRES_COPY_NOT_SUPPORTED",
         ExpectedRequest => b"ERR_POSTGRES_EXPECTED_REQUEST",
         InvalidBackendKeyData => b"ERR_POSTGRES_INVALID_BACKEND_KEY_DATA",

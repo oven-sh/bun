@@ -1312,6 +1312,8 @@ fn fetch_impl(
             }
         }
 
+        credentials_with_options.credentials.path_syntax = bun_s3_signing::PathSyntax::Url;
+
         if let HTTPRequestBody::ReadableStream(ref readable_stream) = body {
             // we cannot direct stream to s3 we need to use multi part upload
             // `defer body.ReadableStream.deinit()` → Drop on `body` scope exit.

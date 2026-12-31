@@ -283,10 +283,6 @@ pub(crate) fn prefer_async_stack<'a>(
     }
 }
 
-pub(crate) fn code_without_prefix(error: Error) -> &'static str {
-    &error.code()["DNS_".len()..]
-}
-
 fn name_dns_exception(instance: JSValue, global_this: &JSGlobalObject) -> JsResult<JSValue> {
     let name = bstr::String::static_("DNSException").to_js(global_this)?;
     instance.put(global_this, b"name", name);
@@ -294,7 +290,7 @@ fn name_dns_exception(instance: JSValue, global_this: &JSGlobalObject) -> JsResu
 }
 
 fn system_error(this: Error, syscall: &'static [u8], hostname: Option<&[u8]>) -> SystemError {
-    let code = code_without_prefix(this);
+    let code = this.code_without_prefix();
     let name = BStr::new(syscall);
     SystemError {
         errno: match this {

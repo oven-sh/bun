@@ -279,9 +279,9 @@ test.concurrent.each([
 ])("a request that cannot be signed fails the upload of a native stream in %s", async (_, makeBody) => {
   const body = `
     ${makeBody}
-    const tooLongOnceEncoded = Buffer.alloc(400, "!").toString();
-    const result = await client
-      .write(tooLongOnceEncoded, body, { ...opts, queueSize: 1 })
+    const withoutBucket = new Bun.S3Client({ endpoint: server.url.origin, accessKeyId: "key", secretAccessKey: "secret" });
+    const result = await withoutBucket
+      .write("key", body, { ...opts, queueSize: 1 })
       .then(() => "resolved", e => "rejected: " + e.code);
     console.log(result);
   `;

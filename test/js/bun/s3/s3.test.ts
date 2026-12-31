@@ -1,10 +1,10 @@
 import type { S3File, S3Options } from "bun";
-import { S3Client, s3 as defaultS3, file, randomUUIDv7 } from "bun";
+import { s3 as defaultS3, file, randomUUIDv7, S3Client } from "bun";
 import { afterAll, describe, expect, it } from "bun:test";
 import { createHash, createHmac, randomUUID } from "crypto";
-import { bunEnv, bunExe, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, MAX_PATH_BYTES, tempDir, tempDirWithFiles } from "harness";
 import path from "path";
-import { serve, spawnServer, type S3Server } from "s3-server";
+import { DEFAULT_CREDENTIALS, serve, spawnServer, type CredentialOptions, type S3Server } from "s3-server";
 const s3 = (...args: Parameters<typeof defaultS3.file>) => defaultS3.file(...args);
 const S3 = (...args) => new S3Client(...args);
 
@@ -1267,7 +1267,7 @@ for (let credentials of allCredentials) {
           await Promise.all(
             [s3, (path, ...args) => S3(...args).file(path)].map(async fn => {
               let options = { ...s3Options, bucket: S3Bucket };
-              options.sessionToken = Buffer.alloc(4096, "a").toString();
+              options.sessionToken = Buffer.alloc(16 * 1024 + 1, "a").toString();
 
               try {
                 const s3file = fn(randomUUID(), options);
@@ -2341,5 +2341,206 @@ describe("object key separators", () => {
     expect(paths.map(path => new URL(client.presign(path)).pathname)).toEqual(paths.map(() => "/bucket/dir"));
     expect(["/dir", "\\dir", "dir\\"].map(path => client.file(path).name)).toEqual(["dir", "dir", "dir"]);
     expect(() => client.presign("/")).toThrow(expect.objectContaining({ code: "ERR_S3_INVALID_PATH" }));
+  });
+});
+
+// Each test has a server of its own, which checks the SigV4 signature of each request.
+describe.concurrent("long values", () => {
+  const fill = (bytes: number, text: string) => Buffer.alloc(bytes, text).toString();
+  const failed = (server: S3Server) =>
+    server.requests.filter(it => it.errorCode).map(it => `${it.operation}: ${it.errorCode}`);
+  // createBucket() stops at 63 bytes. Older buckets and those of other services have longer names.
+  const addBucket = (server: S3Server, name: string) => server.buckets.set(name, server.createBucket("short-name"));
+
+  it.each<{ name: string; key?: string; bucket?: string; credentials?: Partial<CredentialOptions> }>([
+    { name: "a key of 114 CJK characters", key: fill(114 * 3, "文") },
+    { name: "a key of 341 CJK characters", key: fill(341 * 3, "文") },
+    { name: "a key of 1,023 bytes in folders", key: fill(1023, "a b/") },
+    { name: "a key of 1,023 bytes with percent signs", key: fill(1023, "%20") },
+    { name: "a bucket of 255 bytes", bucket: fill(255, "b") },
+    { name: "a bucket of 255 bytes and a key of 1,023", bucket: fill(255, "b"), key: fill(1023, "k") },
+    { name: "a session token of 4,096 bytes", credentials: { sessionToken: fill(4096, "abcdefghijklmnopqrst+/=") } },
+    { name: "an access key of 4,096 bytes", credentials: { accessKeyId: fill(4096, "A") } },
+  ])("$name", async ({ key = "key", bucket = "bucket", credentials }) => {
+    await using server = serve({ credentials: { ...DEFAULT_CREDENTIALS, ...credentials } });
+    addBucket(server, bucket);
+    const client = new S3Client(server.clientOptions(bucket));
+
+    await client.write(key, "value");
+    const read = {
+      exists: await client.exists(key),
+      text: await client.file(key).text(),
+      stream: await new Response(client.file(key).stream()).text(),
+      list: (await client.list({ prefix: key })).contents?.map(it => it.key),
+      presigned: await (await fetch(client.presign(key))).text(),
+      redirect: await (await fetch(new Response(client.file(key)).headers.get("location")!)).text(),
+    };
+    await client.delete(key);
+
+    expect({ read, failed: failed(server) }).toEqual({
+      read: { exists: true, text: "value", stream: "value", list: [key], presigned: "value", redirect: "value" },
+      failed: [],
+    });
+  });
+
+  it("an endpoint with a path", async () => {
+    const [bucket, key] = [fill(255, "b"), fill(1023, "k")];
+    await using server = serve();
+    addBucket(server, bucket);
+    const endpoint = `${server.url}/${bucket}`;
+    const client = new S3Client({ ...server.clientOptions(), endpoint, virtualHostedStyle: true });
+
+    await client.write(key, "value");
+    expect(await (await fetch(client.presign(key))).text()).toBe("value");
+  });
+
+  it("a bucket in the host name has 63 bytes at most", () => {
+    const presign = (bucket: string) =>
+      new S3Client({ ...DEFAULT_CREDENTIALS, bucket, endpoint: "", virtualHostedStyle: true }).presign("key");
+
+    expect(new URL(presign(fill(63, "b"))).hostname).toStartWith(fill(63, "b") + ".s3.");
+    expect(() => presign(fill(64, "b"))).toThrow(expect.objectContaining({ code: "ERR_S3_INVALID_PATH" }));
+  });
+
+  it("the contentDisposition and the type of a presigned URL", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const contentDisposition = `attachment; filename*=UTF-8''${encodeURIComponent(fill(255, "文"))}`;
+    const type = `text/plain; name="${fill(255, "n")}"`;
+
+    await client.write("key", "value");
+    const responses = await Promise.all([
+      fetch(client.presign("key", { contentDisposition })),
+      fetch(client.presign("key", { type })),
+    ]);
+    expect([responses[0].headers.get("content-disposition"), responses[1].headers.get("content-type")]).toEqual([
+      contentDisposition,
+      type,
+    ]);
+  });
+
+  it.each([
+    ["contentDisposition", "content-disposition"],
+    ["contentEncoding", "content-encoding"],
+  ])("the %s of an upload", async (option, header) => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const write = (value: string) => client.write("key", "value", { [option]: value }).catch(error => error.code);
+    const value = fill(4096, "v");
+
+    expect([await write(value), await write(fill(128 * 1024, "v"))]).toEqual([5, "ERR_S3_INVALID_SIGNATURE"]);
+    expect(server.requests.map(it => [it.status, it.headers.get(header)])).toEqual([[200, value]]);
+  });
+
+  // A program can pass on what a client has sent, and signing copies it many times.
+  const presignLimits = {
+    type: "ERR_S3_INVALID_SIGNATURE",
+    contentDisposition: "ERR_S3_INVALID_SIGNATURE",
+    sessionToken: "ERR_S3_INVALID_SESSION_TOKEN",
+    bucket: "ERR_S3_INVALID_PATH",
+  };
+  it.each(Object.entries(presignLimits))("the %s of a presigned URL has 16 KiB at most", (option, code) => {
+    const longest = fill(16 * 1024, "a");
+    const others = Object.fromEntries(Object.keys(presignLimits).map(name => [name, longest]));
+    const client = new S3Client({ ...DEFAULT_CREDENTIALS, endpoint: "http://localhost" });
+    const presign = (value: string) => client.presign(fill(341 * 3, "文"), { ...others, [option]: value });
+
+    expect(presign(longest).split(longest)).toHaveLength(5);
+    expect(() => presign(longest + "a")).toThrow(expect.objectContaining({ code }));
+    expect(() => presign(longest.slice(2) + "!")).toThrow(expect.objectContaining({ code }));
+  });
+
+  it("the options of list()", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const prefix = fill(340 * 3, "文");
+
+    await Promise.all(["a", "b"].map(last => client.write(prefix + last, "value")));
+    const { contents } = await client.list({ prefix, startAfter: prefix + "a" });
+    expect(contents?.map(it => it.key)).toEqual([prefix + "b"]);
+  });
+
+  it("a multipart upload", async () => {
+    const credentials = { ...DEFAULT_CREDENTIALS, sessionToken: fill(4096, "t") };
+    await using server = serve({ buckets: ["bucket"], credentials });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const partSize = 5 * 1024 * 1024;
+
+    const writer = client.file(fill(341 * 3, "文")).writer({ partSize });
+    writer.write(Buffer.alloc(partSize + 1, "a"));
+    await writer.end();
+    expect(server.requests.map(it => `${it.operation}: ${it.status}`)).toEqual([
+      "CreateMultipartUpload: 200",
+      "UploadPart: 200",
+      "UploadPart: 200",
+      "CompleteMultipartUpload: 200",
+    ]);
+  });
+
+  // On macOS an argument of 1,024 bytes is refused as a path before it is read as a key.
+  it.skipIf(MAX_PATH_BYTES <= 1024)("a key can have 1,024 bytes before it is encoded", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const write = (key: string) => client.write(key, "value").catch(error => error.code);
+
+    expect(await Promise.all([write(fill(1024, "é")), write(fill(1024, "é") + "a"), write(fill(1025, "a"))])).toEqual([
+      5,
+      "ERR_S3_INVALID_PATH",
+      "ERR_S3_INVALID_PATH",
+    ]);
+  });
+
+  // The escapes in the URL are encoded again: "文" is sent as 15 bytes, and S3 takes "%E6%96%87" for the name.
+  it.each<[string, string, string, (server: S3Server) => S3Options | undefined]>([
+    ["the URL", "s3://bucket/", "", () => undefined],
+    ["the URL, 255 bytes", `s3://${fill(255, "b")}/`, "", () => ({})],
+    ["the options", "s3://", "dir/", () => ({ bucket: "bucket" })],
+    ["the endpoint", "s3://", "dir/", server => ({ endpoint: server.url + "/bucket", virtualHostedStyle: true })],
+  ])("fetch() with the bucket in %s", async (_, prefix, folder, options) => {
+    await using server = serve({ buckets: ["bucket"] });
+    addBucket(server, fill(255, "b"));
+    const fits = fill(68 * 3, "文") + fill(1024 - folder.length - 68 * 15, "a");
+    const keys = [fits, fits + "a", fill(113 * 3, "文")];
+    const { endpoint, accessKeyId, secretAccessKey } = server.clientOptions();
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--no-env-file",
+        "-e",
+        `// A refused upload of a stream also rejects a promise that nobody holds.
+        const unhandled = [];
+        process.on("unhandledRejection", error => unhandled.push(error.code));
+        process.on("exit", () => console.log("unhandled", ...unhandled));
+        const s3 = ${JSON.stringify(options(server))};
+        for (const url of ${JSON.stringify(keys.map(key => prefix + folder + key))}) {
+          const stream = new Response("value").body.pipeThrough(new TransformStream());
+          const results = [];
+          for (const init of [{ method: "PUT", body: "value" }, { method: "PUT", body: stream }, { method: "GET" }])
+            results.push(await fetch(url, { ...init, s3 }).then(it => it.status, it => it.code));
+          console.log(...results);
+        }`,
+      ],
+      env: {
+        ...Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/^(S3|AWS)_/.test(name))),
+        S3_ENDPOINT: endpoint,
+        S3_ACCESS_KEY_ID: accessKeyId,
+        S3_SECRET_ACCESS_KEY: secretAccessKey,
+      },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout: stdout.split("\n"), stderr, exitCode, sent: server.requests.map(it => it.key) }).toEqual({
+      stdout: [
+        "200 200 200",
+        "ERR_S3_INVALID_PATH 500 ERR_S3_INVALID_PATH",
+        "ERR_S3_INVALID_PATH 500 ERR_S3_INVALID_PATH",
+        "unhandled ERR_S3_INVALID_PATH ERR_S3_INVALID_PATH",
+        "",
+      ],
+      stderr: "",
+      exitCode: 0,
+      sent: Array(3).fill(folder + encodeURI(fits)),
+    });
   });
 });

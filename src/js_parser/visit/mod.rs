@@ -401,6 +401,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if restructure && !was_const && !self.macro_.refs.is_empty() {
                     self.options.features.minify_restructure = false;
                 }
+                // `s_local` leaves out "var require = require || fn", which reads nothing but "require"
+                let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
+                if self.leaves_out_var_require
+                    && matches!(decl.binding.data, BData::BIdentifier(id) if self.is_var_require(id.r#ref))
+                {
+                    self.enter_dead_clause();
+                }
                 self.visit_expr_as(
                     &mut val,
                     if matches!(decl.binding.data, BData::BObject(_)) {
@@ -409,6 +416,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         UsedAs::Initializer
                     },
                 );
+                (self.is_control_flow_dead, self.is_in_dead_clause) = was_dead;
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
@@ -1790,6 +1798,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let outlined_len = rc.outlined_len();
             let compiled = {
                 let arena = p.arena;
+                p.react_compiler_own_name =
+                    (pending.own_name).filter(|&r| Some(r) != pending.binding);
                 let host = &mut crate::react_compiler_host::ReactCompilerHost::new(p);
                 bun_react_compiler::maybe_compile_pending(
                     &mut rc,
@@ -1800,6 +1810,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     name,
                 )
             };
+            p.react_compiler_own_name = None;
             if !pending.is_top_level {
                 p.react_compiler_outlined_from_nested
                     .extend(rc.take_outlined_from(outlined_len));

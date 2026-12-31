@@ -130,7 +130,7 @@ pub mod postgres {
         pub mod new_reader;
         pub mod notice_response {
             /// Same wire format as `ErrorResponse` (length-prefixed list of
-            /// field messages), so it reuses the same decoder.
+            /// field messages).
             pub type NoticeResponse = super::error_response::ErrorResponse;
         }
         #[path = "NotificationResponse.rs"]

@@ -109,5 +109,7 @@ private:
     DECLARE_VISIT_CHILDREN;
 };
 
+void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer&);
+
 JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject);
 }

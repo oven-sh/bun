@@ -1,19 +1,22 @@
 //! `node:crypto` native binding — `pbkdf2`/`scrypt`/`random*`
 //! plus the `ExternJob` / `CryptoJob<Ctx>` work-pool plumbing.
 
+use core::ops::Deref;
+
 // `rust-argon2` exports its lib as crate `argon2`; alias past the `argon2` fn below.
 use ::argon2 as rust_argon2;
 use bun_boringssl as boringssl;
+use bun_boringssl::Secret;
 use bun_core::String as BunString;
+use bun_core::strings::{self, CodeUnits};
 use bun_jsc::bindgen::{self, BufferSource, Callable, JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::{
-    self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsPtr,
-    JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
+    self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsError,
+    JsPtr, JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
 };
 
 use crate::crypto::pbkdf2::{self, PBKDF2};
 use crate::generated_bindgen::node_crypto_binding::{RandomUUIDOptions, ScryptOptions};
-use crate::node::{StringOrBuffer, ThreadIsolated};
 
 // `&JSGlobalObject` is ABI-identical to a non-null pointer; remaining params
 // are by-value `JSValue`, so no caller-side preconditions remain.
@@ -755,8 +758,8 @@ impl Scrypt {
 /// ArrayBuffer's bytes under the job's ticket, which keeps their VM alive.
 pub(crate) struct ScryptJob {
     params: Scrypt,
-    password: ThreadIsolated<StringOrBuffer<'static>>,
-    salt: ThreadIsolated<StringOrBuffer<'static>>,
+    password: Secret,
+    salt: Secret,
     result: JsPtr<[u8]>,
     err: Option<u32>,
 }
@@ -773,9 +776,7 @@ impl JobContext for ScryptJob {
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         // SAFETY: `result` is `buf`'s backing store (kept by the Js side); VM alive under the ticket.
         let key = unsafe { this.result.under_ticket(done.ticket()) };
-        this.err = this
-            .params
-            .run_task_impl(this.password.slice(), this.salt.slice(), key);
+        this.err = this.params.run_task_impl(&this.password, &this.salt, key);
         Some(done)
     }
 
@@ -823,24 +824,55 @@ impl JobContext for ScryptJob {
     }
 }
 
-/// For a work-pool job: a string is thread-isolated, and the bytes of a buffer, as they are now, are copied.
-fn isolate_for_job<'a>(
+/// The bytes of a buffer as they are now, or a string in UTF-8.
+pub(crate) enum Password<'b> {
+    Borrowed(&'b [u8]),
+    Ascii(BunString),
+    Encoded(Secret),
+}
+
+impl<'b> Password<'b> {
+    pub(crate) fn new<'a>(heap: &'b JsHeap<'a>, input: StringOrJsBytes<'a>) -> JsResult<Self> {
+        let string = match input {
+            StringOrJsBytes::Bytes(bytes) => return Ok(Self::Borrowed(bytes.get(heap))),
+            StringOrJsBytes::String(string) => string,
+        };
+        let text = string.to_encoded_slice();
+        let len = text.utf8_byte_length();
+        if !text.is_16bit() && string.length() == len {
+            return Ok(Self::Ascii(string));
+        }
+        let mut utf8 = Secret::try_zeroed(len).ok_or(JsError::OutOfMemory)?;
+        let encoded = match text.code_units() {
+            CodeUnits::U8(latin1) => strings::copy_latin1_into_utf8(&mut utf8, latin1),
+            CodeUnits::U16(utf16) => strings::copy_utf16_into_utf8(&mut utf8, utf16),
+        };
+        debug_assert_eq!(encoded.written, len);
+        Ok(Self::Encoded(utf8))
+    }
+}
+
+impl Deref for Password<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Ascii(string) => string.to_encoded_slice().slice(),
+            Self::Encoded(bytes) => bytes,
+        }
+    }
+}
+
+pub(crate) fn copy_for_job<'a>(
     cx: &mut JsScope<'a>,
     input: StringOrJsBytes<'a>,
-) -> JsResult<ThreadIsolated<StringOrBuffer<'static>>> {
-    let bytes = match input {
-        StringOrJsBytes::String(string) => {
-            return Ok(StringOrBuffer::thread_isolated_string(cx.global(), string));
-        }
-        StringOrJsBytes::Bytes(bytes) => bytes.get(&cx.heap),
+) -> JsResult<Secret> {
+    let copy = match Password::new(&cx.heap, input)? {
+        Password::Encoded(bytes) => bytes,
+        other => Secret::try_copy(&other).ok_or(JsError::OutOfMemory)?,
     };
-    let mut copy = Vec::new();
-    if copy.try_reserve_exact(bytes.len()).is_err() {
-        return Err(cx.global().throw_out_of_memory());
-    }
-    copy.extend_from_slice(bytes);
     cx.global().vm().report_extra_memory(copy.len());
-    Ok(StringOrBuffer::owned_isolated(copy))
+    Ok(copy)
 }
 
 pub(crate) fn pbkdf2<'a>(
@@ -861,12 +893,12 @@ pub(crate) fn pbkdf2<'a>(
     };
     let digest = pbkdf2::digest_by_name(cx.global(), digest)?;
 
-    let password = isolate_for_job(cx, password)?;
-    let salt = isolate_for_job(cx, salt)?;
+    let password = copy_for_job(cx, password)?;
+    let salt = copy_for_job(cx, salt)?;
     let data = PBKDF2::new(
         cx.global(),
-        password.slice(),
-        salt.slice(),
+        &password,
+        &salt,
         iterations,
         keylen as usize,
         digest,
@@ -889,9 +921,9 @@ pub(crate) fn pbkdf2_without_digest<'a>(
         .throw_invalid_argument_type_value(b"digest", b"string", JSValue::UNDEFINED))
 }
 
-pub(crate) fn pbkdf2_sync(
-    heap: &JsHeap<'_>,
-    password: &[u8],
+pub(crate) fn pbkdf2_sync<'a>(
+    heap: &JsHeap<'a>,
+    password: StringOrJsBytes<'a>,
     salt: &[u8],
     iterations: u32,
     keylen: u32,
@@ -900,6 +932,7 @@ pub(crate) fn pbkdf2_sync(
     // SAFETY: it only allocates the result and throws, and nothing borrowed is read after a throw.
     let global_this = unsafe { heap.global() };
     let digest = pbkdf2::digest_by_name(global_this, digest)?;
+    let password = &Password::new(heap, password)?;
     let data = PBKDF2::new(
         global_this,
         password,
@@ -951,8 +984,8 @@ pub(crate) fn scrypt<'a>(
 ) -> JsResult<()> {
     let params = Scrypt::new(cx.global(), keylen, options)?;
 
-    let password = isolate_for_job(cx, password)?;
-    let salt = isolate_for_job(cx, salt)?;
+    let password = copy_for_job(cx, password)?;
+    let salt = copy_for_job(cx, salt)?;
     let cx = cx.js_thread();
     let global = cx.global();
     if params.keylen as usize > jsc::virtual_machine::synthetic_allocation_limit() {
@@ -997,9 +1030,9 @@ pub(crate) fn scrypt_with_defaults<'a>(
     )
 }
 
-pub(crate) fn scrypt_sync(
-    heap: &JsHeap<'_>,
-    password: &[u8],
+pub(crate) fn scrypt_sync<'a>(
+    heap: &JsHeap<'a>,
+    password: StringOrJsBytes<'a>,
     salt: &[u8],
     keylen: u32,
     options: &ScryptOptions,
@@ -1007,6 +1040,7 @@ pub(crate) fn scrypt_sync(
     // SAFETY: it only allocates the result and throws, and nothing borrowed is read after a throw.
     let global = unsafe { heap.global() };
     let ctx = Scrypt::new(global, keylen, options)?;
+    let password = &Password::new(heap, password)?;
     let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, ctx.keylen)?;
     if ctx.run_task_impl(password, salt, bytes).is_some() {
         return Err(global
@@ -1034,7 +1068,7 @@ fn argon2_variant(variant: u8) -> rust_argon2::Variant {
     }
 }
 
-impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
+impl<Bytes: Deref<Target = [u8]>> Argon2<Bytes> {
     fn new(
         message: Bytes,
         nonce: Bytes,
@@ -1066,11 +1100,11 @@ impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
             return;
         }
         let config = rust_argon2::Config {
-            ad: self.associated_data.as_ref(),
+            ad: &self.associated_data,
             hash_length: self.tag_length,
             lanes: self.parallelism,
             mem_cost: self.memory,
-            secret: self.secret.as_ref(),
+            secret: &self.secret,
             // Sequential like Bun.password (pwhash.rs): lanes determine
             // the output, not the thread count, so results match node,
             // which threads lanes via OpenSSL on its worker.
@@ -1079,7 +1113,7 @@ impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
             variant: self.variant,
             version: rust_argon2::Version::Version13,
         };
-        match rust_argon2::hash_raw(self.message.as_ref(), self.nonce.as_ref(), &config) {
+        match rust_argon2::hash_raw(&self.message, &self.nonce, &config) {
             Ok(hash) => self.output = hash,
             // `checkArgon2()` already rejected every parameter rust-argon2
             // rejects, so this is an allocation failure.
@@ -1096,7 +1130,7 @@ pub(crate) struct Argon2Js {
 
 /// `crypto.argon2` off the JS thread: every input is a copy, so the pool half
 /// owns plain memory and needs no `JsPtr`.
-impl JobContext for Argon2<Vec<u8>> {
+impl JobContext for Argon2<Secret> {
     type OffThread = Self;
     type Js = Argon2Js;
 
@@ -1144,51 +1178,55 @@ impl JobContext for Argon2<Vec<u8>> {
 
 pub(crate) fn argon2<'a>(
     cx: &mut JsScope<'a>,
-    message: Vec<u8>,
+    message: StringOrJsBytes<'a>,
     nonce: Vec<u8>,
     parallelism: u32,
     tag_length: u32,
     memory: u32,
     passes: u32,
-    secret: Vec<u8>,
+    secret: StringOrJsBytes<'a>,
     associated_data: Vec<u8>,
     variant: u8,
     callback: JsLocal<'a, Callable>,
-) {
+) -> JsResult<()> {
+    let (message, secret) = (copy_for_job(cx, message)?, copy_for_job(cx, secret)?);
     let cx = cx.js_thread();
     let global = cx.global();
     let callback = callback.to_js();
-    Job::<Argon2<Vec<u8>>>::schedule(
+    Job::<Argon2<Secret>>::schedule(
         &cx,
         Argon2::new(
             message,
-            nonce,
+            nonce.into(),
             parallelism,
             tag_length,
             memory,
             passes,
             secret,
-            associated_data,
+            associated_data.into(),
             variant,
         ),
         Argon2Js {
             callback: Strong::create(callback.with_async_context_if_needed(global), global),
         },
     );
+    Ok(())
 }
 
 pub(crate) fn argon2_sync<'a>(
     heap: &JsHeap<'a>,
-    message: &[u8],
+    message: StringOrJsBytes<'a>,
     nonce: &[u8],
     parallelism: u32,
     tag_length: u32,
     memory: u32,
     passes: u32,
-    secret: &[u8],
+    secret: StringOrJsBytes<'a>,
     associated_data: &[u8],
     variant: u8,
 ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+    let message: &[u8] = &Password::new(heap, message)?;
+    let secret: &[u8] = &Password::new(heap, secret)?;
     let mut ctx = Argon2::new(
         message,
         nonce,

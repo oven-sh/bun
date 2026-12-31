@@ -709,6 +709,7 @@ void ReadableStream__cancelWithReason(JSC::EncodedJSValue possibleReadableStream
 uint8_t ReadableStream__bodyFacts(JSC::EncodedJSValue possibleReadableStream); // userJS: no
 void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadableStream, uint8_t facts); // userJS: no
 bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
+JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue possibleReadableStream); // userJS: no
 void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
 void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
 JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject*); // userJS: no

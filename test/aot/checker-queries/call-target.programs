@@ -1925,6 +1925,18 @@ export type Renamed = ({ a: string }: { a: number }) => void;
 declare function fail(): never;
 //// diagnostic-class/style-sites/tsconfig.json
 ////= lines	"noUnusedLocals"	"noImplicitReturns"	true	"allowUnreachableCode"	false
+//// diagnostic-class/yield-in-a-decorator-of-a-parameter/main.queries.txt
+# The decorators of a generator's parameters run outside the generator, so they have no `yield` expression. A generator inside the decorator has its own.
+main.ts:2 diagnostic TS1163 = EarlyError StopsBuild
+main.ts:3 diagnostic TS1163 = EarlyError StopsBuild
+//// diagnostic-class/yield-in-a-decorator-of-a-parameter/main.ts
+declare const decorate: (value: unknown) => ParameterDecorator;
+class Method { *method(@decorate(yield 1) value: number) {} }
+class StaticMethod { static async *method(@decorate(yield 1) value: number) {} }
+class OwnGenerator { *method(@decorate(function* () { yield 1; }) value: number) { yield value; } }
+export { Method, OwnGenerator, StaticMethod };
+//// diagnostic-class/yield-in-a-decorator-of-a-parameter/tsconfig.json
+{ "compilerOptions": { "target": "esnext", "module": "preserve", "moduleResolution": "bundler", "types": [], "noEmit": true, "experimentalDecorators": true } }
 //// diagnostic-class/valid-javascript-sites.queries.txt
 # TypeScript's own rules on text that is valid JavaScript, that `bun run` rewrites or that TypeScript erases. None is an EarlyError.
 # `new.target` in a method or a field initializer.
@@ -2099,10 +2111,14 @@ const f = async () => { for (async of []) {} };
 class C { async m() { for (async of []) {} } }
 function f() { for (async of []) {} }
 //// early-errors/await-and-yield.accepted.cjs
-// In sloppy mode code, outside of async functions and generators, await and yield are names that may be declared.
+// In sloppy mode code, outside of async functions and generators, await and yield are names.
 function f() { var await; var yield; }
 function f(await, yield) {}
-var yield = 1;
+var yield = 1; yield;
+// The body of a function in the parameters of an arrow function has its own await and yield expressions.
+var f = (a = async () => await !b, c = function* () { yield; }) => a;
+var f = async (a = async () => { await b; }) => a;
+var f = (a = class { async m() { await !b; } static *n() { yield; } }) => a;
 //// early-errors/await-and-yield.accepted.js
 // await at the top level of a module and in async functions, yield in generators.
 await 1;
@@ -2114,11 +2130,22 @@ class C { async m() { await 1; } }
 class C { static { (async () => { await 1; })(); } }
 function* g() { yield; }
 //// early-errors/await-and-yield.rejected.cjs
-// No expression of code that is compiled has await or yield as a name.
-var yield = 1; yield;
-function f(await) { return await; }
-function f() { var yield = 1; return yield + 1; }
-(await) => await;
+// The parameters of an arrow function have no await and no yield expression, whatever is around it.
+var f = (a = await !b) => a;
+var f = (a = await {}) => a;
+var f = (a = await [b]) => a;
+var f = ({ a = await !b }) => a;
+var f = ({ [await !b]: a }) => a;
+var f = (a = { [await !b]: 1 }) => a;
+var f = (a = class { [await !b]() {} }) => a;
+var f = (a = class extends (await !b) {}) => a;
+var f = async (a = await !b) => a;
+async function f() { return (a = await (b)) => a; }
+async function f() { return (a = class { [await b]() {} }) => a; }
+function* g() { return (a = yield) => a; }
+function* g() { return ({ [yield]: a }) => a; }
+function* g() { return (a = { [yield* b]: 1 }) => a; }
+function* g() { return (a = class { [yield]() {} }) => a; }
 //// early-errors/await-and-yield.rejected.js
 // await and yield expressions outside of async and generator code or in parameters, and await and yield as names where they are reserved. The async arrow function is an argument, because bun run drops an unused one before JavaScriptCore reads it.
 function f() { await 1; }

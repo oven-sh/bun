@@ -24,12 +24,11 @@
 #include "BunClientData.h"
 #include "CallSite.h"
 #include "ErrorStackTrace.h"
+#include "NodeVM.h"
 #include "ObjectBindings.h"
 #include "headers-handwritten.h"
 
-#include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
-#include <wtf/Threading.h>
 
 using namespace JSC;
 using namespace WebCore;
@@ -49,6 +48,20 @@ static WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::Stri
     return header;
 }
 
+void ensureErrorHasStack(JSC::VM& vm, JSC::JSValue error)
+{
+    auto* instance = dynamicDowncast<ErrorInstance>(error);
+    if (!instance || instance->hasMaterializedErrorInfo() || !instance->realm()->stackTraceLimit())
+        return;
+    if (auto* frames = instance->stackTrace(); frames && !frames->isEmpty())
+        return;
+    JSValue messageValue = instance->getDirect(vm, JSC::Identifiers::messageAtom());
+    WTF::String message;
+    if (messageValue && messageValue.isString())
+        message = asString(messageValue)->tryGetValue()->get();
+    instance->putDirect(vm, JSC::Identifiers::stackAtom(), jsString(vm, stackTraceHeaderOnly(errorTypeName(instance->errorType()), message).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
+}
+
 // What the header does with a throw from the error's `name` (a getter, a Symbol, a toString): V8
 // propagates it to a caller of the default Error.prepareStackTrace, and describes it in the header of
 // the error.stack a prepareStackTrace callback sees.
@@ -59,7 +72,7 @@ enum class HeaderThrow : bool { Propagate,
 static WTF::String stackTraceHeaderName(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue nameValue = errorObject->get(lexicalGlobalObject, vm.propertyNames->name);
+    JSValue nameValue = errorObject->get(lexicalGlobalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (nameValue.isUndefined())
         return "Error"_s;
@@ -69,7 +82,7 @@ static WTF::String stackTraceHeaderName(JSC::VM& vm, JSC::JSGlobalObject* lexica
 static WTF::String stackTraceHeaderMessage(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue messageValue = errorObject->get(lexicalGlobalObject, vm.propertyNames->message);
+    JSValue messageValue = errorObject->get(lexicalGlobalObject, JSC::Identifiers::messageAtom());
     RETURN_IF_EXCEPTION(scope, {});
     if (messageValue.isUndefined())
         return emptyString();
@@ -149,9 +162,9 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     }
 
     if (sb.hasOverflowed()) [[unlikely]]
-        return jsString(vm, stackTraceHeaderOnly(name, message));
+        return jsString(vm, stackTraceHeaderOnly(name, message).releaseImpl());
 
-    return jsString(vm, sb.toString());
+    return jsString(vm, sb.toString().impl());
 }
 
 static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject, JSC::JSArray* callSites, JSValue prepareStackTrace)
@@ -168,7 +181,7 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     if (callsPrepareStackTrace) {
         // In Node, if you console.log(error.stack) inside Error.prepareStackTrace
         // it will display the stack as a formatted string, so we have to do the same.
-        putDirectOrThrow(lexicalGlobalObject, errorObject, vm.propertyNames->stack, stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
+        putDirectOrThrow(lexicalGlobalObject, errorObject, JSC::Identifiers::stackAtom(), stackStringValue, JSC::PropertyAttribute::DontEnum | 0);
         RETURN_IF_EXCEPTION(scope, {});
 
         JSC::MarkedArgumentBuffer arguments;
@@ -523,7 +536,11 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
 
     // Create the call sites (one per frame)
     Zig::createCallSitesFromFrames(globalObject, lexicalGlobalObject, stackTrace, callSites);
-    RETURN_IF_EXCEPTION(scope, {});
+    RETURN_IF_EXCEPTION(scope, (callSites.overflowCheckNotNeeded(), JSValue()));
+    if (callSites.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
+    }
 
     // We need to sourcemap it if it's a GlobalObject.
 
@@ -589,7 +606,7 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
         auto* callsite = uncheckedDowncast<CallSite>(callSites.at(i));
 
         if (!sourceURLForFrame.isEmpty())
-            callsite->setSourceURL(vm, jsString(vm, sourceURLForFrame));
+            callsite->setSourceURL(vm, jsString(vm, sourceURLForFrame.impl()));
 
         if (frame.remapped) {
             callsite->setLineNumber(frame.position.line());
@@ -597,7 +614,7 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
         }
     }
 
-    JSArray* callSitesArray = JSC::constructArray(globalObject, globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites);
+    JSArray* callSitesArray = JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites);
     RETURN_IF_EXCEPTION(scope, {});
 
     RELEASE_AND_RETURN(scope, formatStackTraceToJSValue(vm, globalObject, lexicalGlobalObject, errorObject, callSitesArray, prepareStackTrace));
@@ -640,7 +657,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
 
     String result = computeErrorInfoWithoutPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance);
     RETURN_IF_EXCEPTION(scope, {});
-    return jsString(vm, result);
+    return jsString(vm, result.impl());
 }
 
 static JSValue computeErrorInfoToJSValue(JSC::VM& vm, Vector<StackFrame>& stackTrace, OrdinalNumber& line, OrdinalNumber& column, String& sourceURL, JSObject* errorInstance)
@@ -666,23 +683,6 @@ static JSValue computeErrorInfoToJSValue(JSC::VM& vm, Vector<StackFrame>& stackT
 
 WTF::String computeErrorInfoWrapperToString(JSC::VM& vm, Vector<StackFrame>& stackTrace, unsigned int& line_in, unsigned int& column_in, String& sourceURL)
 {
-
-    // ErrorInstance::finalizeUnconditionally calls this from Heap::runEndPhase, which nulls
-    // the current thread's atom string table and runs on whichever thread conducts the GC.
-    // Releasing the last ref of an atom string there crashes in AtomStringImpl::remove(),
-    // so install the VM's table for the duration; the mutator is suspended for the whole
-    // end phase, so this is race-free (same as JSLock::didAcquireLock).
-    // https://github.com/oven-sh/bun/issues/17087
-    auto& thread = WTF::Thread::currentSingleton();
-    WTF::AtomStringTable* previousAtomStringTable = thread.atomStringTable();
-    bool needsVMAtomStringTable = previousAtomStringTable != vm.atomStringTable();
-    if (needsVMAtomStringTable) [[unlikely]]
-        thread.setCurrentAtomStringTable(vm.atomStringTable());
-    auto restoreAtomStringTable = WTF::makeScopeExit([&] {
-        if (needsVMAtomStringTable)
-            thread.setCurrentAtomStringTable(previousAtomStringTable);
-    });
-
     OrdinalNumber line = OrdinalNumber::fromOneBasedInt(line_in);
     OrdinalNumber column = OrdinalNumber::fromOneBasedInt(column_in);
 
@@ -838,7 +838,7 @@ JSC_DEFINE_CUSTOM_GETTER(errorInstanceLazyStackCustomGetter, (JSGlobalObject * g
             errorObject->setStackFrames(vm, {});
     }
     RETURN_IF_EXCEPTION(scope, {});
-    errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+    errorObject->putDirect(vm, JSC::Identifiers::stackAtom(), result, JSC::PropertyAttribute::DontEnum | 0);
     return JSValue::encode(result);
 }
 
@@ -847,7 +847,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
     auto& vm = JSC::getVM(globalObject);
     JSValue decodedValue = JSValue::decode(thisValue);
     if (auto* object = decodedValue.getObject()) {
-        object->putDirect(vm, vm.propertyNames->stack, JSValue::decode(value), JSC::PropertyAttribute::DontEnum | 0);
+        object->putDirect(vm, JSC::Identifiers::stackAtom(), JSValue::decode(value), JSC::PropertyAttribute::DontEnum | 0);
     }
 
     return true;
@@ -897,21 +897,21 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             String sourceURL;
             JSValue result = computeErrorInfoToJSValue(vm, stackTrace, line, column, sourceURL, errorObject);
             RETURN_IF_EXCEPTION(scope, {});
-            errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+            errorObject->putDirect(vm, JSC::Identifiers::stackAtom(), result, JSC::PropertyAttribute::DontEnum | 0);
         } else {
             // Not yet materialized — safe to install new frames with a lazy getter.
             if (!hasReplacedStackTrace)
                 instance->setStackFrames(vm, WTF::move(stackTrace));
 
             {
-                const auto& propertyName = vm.propertyNames->stack;
+                const auto& propertyName = JSC::Identifiers::stackAtom();
                 VM::DeletePropertyModeScope deleteScope(vm, VM::DeletePropertyMode::IgnoreConfigurable);
                 DeletePropertySlot slot;
                 JSObject::deleteProperty(instance, globalObject, propertyName, slot);
             }
             RETURN_IF_EXCEPTION(scope, {});
 
-            instance->putDirectCustomAccessor(vm, vm.propertyNames->stack, globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
+            instance->putDirectCustomAccessor(vm, JSC::Identifiers::stackAtom(), globalObject->m_lazyStackCustomGetterSetter.get(globalObject), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::CustomAccessor | 0);
         }
     } else {
         OrdinalNumber line;
@@ -919,7 +919,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         String sourceURL;
         JSValue result = computeErrorInfoToJSValue(vm, stackTrace, line, column, sourceURL, errorObject);
         RETURN_IF_EXCEPTION(scope, {});
-        putDirectOrThrow(globalObject, errorObject, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+        putDirectOrThrow(globalObject, errorObject, JSC::Identifiers::stackAtom(), result, JSC::PropertyAttribute::DontEnum | 0);
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -941,8 +941,8 @@ void createCallSitesFromFrames(Zig::GlobalObject* globalObject, JSC::JSGlobalObj
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool encounteredStrictFrame = false;
 
-    // TODO: is it safe to use CallSite structure from a different JSGlobalObject? This case would happen within a node:vm
-    JSC::Structure* callSiteStructure = globalObject->callSiteStructure();
+    auto* context = dynamicDowncast<Bun::NodeVMGlobalObject>(lexicalGlobalObject);
+    JSC::Structure* callSiteStructure = context ? context->callSiteStructure() : globalObject->callSiteStructure();
     size_t framesCount = stackTrace.size();
 
     for (size_t i = 0; i < framesCount; i++) {

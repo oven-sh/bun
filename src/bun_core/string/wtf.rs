@@ -31,6 +31,7 @@ unsafe extern "C" {
     /// SAFETY: as above.
     fn WTFStringImpl__tryCreateUninitialized16(length: usize) -> Option<WTFString>;
     safe fn WTFStringImpl__costDuringGC(this: &WTFStringImplStruct) -> usize;
+    safe fn WTFStringImpl__ownsCharacters(this: &WTFStringImplStruct) -> bool;
     safe fn WTFStringImpl__toWellFormed(this: WTFString) -> WTFString;
 }
 
@@ -47,8 +48,17 @@ impl WTFString {
         length: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>),
     ) -> Result<Self, AllocError> {
+        Ok(Self::try_latin1_if_filled(length, fill)?.expect("it is filled"))
+    }
+
+    /// `None` unless `fill` writes `length` characters.
+    #[inline]
+    pub fn try_latin1_if_filled(
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>),
+    ) -> Result<Option<Self>, AllocError> {
         if length == 0 {
-            return Ok(Self::empty());
+            return Ok(Some(Self::empty()));
         }
         // SAFETY: nothing else has the string, which has room for `length` characters. It is only returned if all are written.
         let (string, characters) = unsafe {
@@ -58,20 +68,28 @@ impl WTFString {
         };
         let mut characters = BorrowedBuf::from(characters);
         fill(characters.unfilled());
-        assert!(characters.len() == length);
-        Ok(string)
+        Ok((characters.len() == length).then_some(string))
     }
 
     /// As [`try_latin1_with`](Self::try_latin1_with).
     #[inline]
-    fn try_utf16_with(
+    pub fn try_utf16_with(
         length: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u16>),
     ) -> Result<Self, AllocError> {
+        Ok(Self::try_utf16_if_filled(length, fill)?.expect("it is filled"))
+    }
+
+    /// `None` unless `fill` writes `length` characters.
+    #[inline]
+    pub fn try_utf16_if_filled(
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u16>),
+    ) -> Result<Option<Self>, AllocError> {
         if length == 0 {
-            return Ok(Self::empty());
+            return Ok(Some(Self::empty()));
         }
-        // SAFETY: as in `try_latin1_with`.
+        // SAFETY: as in `try_latin1_if_filled`.
         let (string, characters) = unsafe {
             let string = WTFStringImpl__tryCreateUninitialized16(length).ok_or(AllocError)?;
             let start = string.m_ptr.utf16.cast_mut().cast::<MaybeUninit<u16>>();
@@ -79,8 +97,7 @@ impl WTFString {
         };
         let mut characters = BorrowedBuf::from(characters);
         fill(characters.unfilled());
-        assert!(characters.len() == length);
-        Ok(string)
+        Ok((characters.len() == length).then_some(string))
     }
 
     #[inline]
@@ -235,6 +252,22 @@ impl WTFString {
         }
         WTFStringImpl__toWellFormed(self)
     }
+
+    /// For a string that is kept and can be used as a property name many times. A 16-bit one with a Latin-1 text cannot
+    /// become the atom, so each use would look that up: it gives way to an 8-bit copy.
+    #[inline]
+    pub fn into_name(self) -> Self {
+        // To release a string that does not own its characters can run the finalizer of an addon.
+        if self.is_8bit() || !WTFStringImpl__ownsCharacters(&self) {
+            return self;
+        }
+        let text = EncodedSlice::utf16(self.utf16_slice());
+        if !text.is_latin1() {
+            return self;
+        }
+        let fill = |to: BorrowedCursor<'_, u8>| bun_highway::copy_u16_to_u8(self.utf16_slice(), to);
+        Self::try_latin1_with(text.len, fill).unwrap_or(self)
+    }
 }
 
 fn append_widened(to: BorrowedCursor<'_, u16>, latin1: &[u8]) {
@@ -242,7 +275,7 @@ fn append_widened(to: BorrowedCursor<'_, u16>, latin1: &[u8]) {
 }
 
 #[inline]
-fn append_mapped<T: Copy, U: Copy>(
+pub fn append_mapped<T: Copy, U: Copy>(
     mut to: BorrowedCursor<'_, U>,
     from: &[T],
     map: impl Fn(T) -> U,
@@ -261,7 +294,7 @@ fn append_mapped<T: Copy, U: Copy>(
 #[derive(Clone)]
 pub struct SharedString(WTFString);
 
-// SAFETY: it belongs to no VM. Its count is atomic, and `makeThreadShareable` has left one flag to set, which WTF sets atomically and Rust does not look at.
+// SAFETY: it belongs to no VM. All that is written in it is its state word, the count and the flags, which WTF and Rust read and write atomically.
 unsafe impl Send for SharedString {}
 // SAFETY: as above.
 unsafe impl Sync for SharedString {}

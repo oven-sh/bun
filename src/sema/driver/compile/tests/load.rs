@@ -665,6 +665,16 @@ fn specifiers_of_statements_come_first_and_each_specifier_once() {
 }
 
 #[test]
+fn source_phase_imports_have_no_specifier_to_resolve() {
+    let text = r#"
+        import source a from "./static";
+        import b from "./b";
+        export const c = import.source("./dynamic");
+    "#;
+    assert_eq!(specifiers_without_binding(text), Some(vec!["./b".into()]));
+}
+
+#[test]
 fn file_that_speaks_of_other_files_has_to_be_bound() {
     for text in [
         "const script = 1;",

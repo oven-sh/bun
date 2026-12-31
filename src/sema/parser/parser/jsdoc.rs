@@ -213,6 +213,8 @@ struct Outer<'a> {
     mark: Mark,
     src: &'a [u8],
     comments: Vec<Comment>,
+    literals: Vec<(u32, u32)>,
+    records_literals: bool,
     comment_directives: usize,
     ignore_comments: usize,
     context: u32,
@@ -829,6 +831,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             // `Lexer::reset` drops the comments after a mark, which would drop real comments for a mark taken inside
             // this one.
             comments: std::mem::take(&mut self.lx.comments),
+            literals: std::mem::take(&mut self.lx.literals),
+            records_literals: std::mem::replace(&mut self.lx.records_literals, false),
             comment_directives: self.lx.comment_directives.len(),
             ignore_comments: self.lx.ignore_comments.len(),
             context: self.context,
@@ -863,6 +867,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.lx.set_src(outer.src);
         self.lx.reset(outer.mark);
         self.lx.comments = outer.comments;
+        self.lx.literals = outer.literals;
+        self.lx.records_literals = outer.records_literals;
         self.lx
             .comment_directives
             .truncate(outer.comment_directives);

@@ -1,6 +1,7 @@
 use bun_lint::prelude::*;
 use bun_lint::types::TypeFlags;
 use bun_lint::types::tsutils::{is_thenable_type, union_constituents};
+use bun_lint::types::utils::is_certainly_void;
 
 /// Disallow the `void` operator except when used to discard a value.
 pub struct NoMeaninglessVoidOperator {
@@ -85,9 +86,13 @@ impl Rule for NoMeaninglessVoidOperator {
             union_constituents(arg_type).iter().all(|part| part.has_flags(flags))
         };
         if every_part_is(TypeFlags::VOID | TypeFlags::UNDEFINED) {
+            let is_safe = || {
+                matches!(node.parent(), Node::Stmt(parent) if parent.tag() == StmtTag::Expr)
+                    || is_certainly_void(unwrap_void_argument(argument))
+            };
             cx.report(node, MEANINGLESS_VOID_OPERATOR)
                 .data("type", arg_type.to_text())
-                .fix(|fixer| fix(fixer, node));
+                .fix_where_safe(is_safe, |fixer| fix(fixer, node));
         } else if self.check_never
             && every_part_is(TypeFlags::VOID | TypeFlags::UNDEFINED | TypeFlags::NEVER)
         {

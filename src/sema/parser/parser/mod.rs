@@ -235,6 +235,8 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) function_type_starts: Vec<(u32, u32, bool)>,
     /// See `try_type_arguments_in_expression`. Each entry is the position of a `<` and the context. Sorted.
     pub(crate) not_type_arguments: Vec<(u32, u32)>,
+    /// See `constraint_of_infer_type`. Each entry is the position of an `extends`, the context and `lists`. Sorted.
+    pub(crate) not_infer_constraints: Vec<(u32, u32, u32)>,
     pub(crate) declaration_scan: stmt::DeclarationScan,
     /// The token where `fail` was last called, and its position.
     failed_at: (T, u32),
@@ -451,6 +453,7 @@ pub(crate) fn run<'a>(
     }
     set_up_lexer(&mut lx, &options);
     lx.comments = std::mem::take(&mut file.comments);
+    lx.literals = std::mem::take(&mut file.literals);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow && options.language.is_javascript_code();
     let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
@@ -484,6 +487,7 @@ pub(crate) fn run<'a>(
     let (comment_directives, leading_comments) = (lx.comment_directives, lx.leading_comments);
     let ignore_comments = lx.ignore_comments;
     f.comments = lx.comments;
+    f.literals = lx.literals;
     if scratch.first_parse.stage == FirstParseStage::Recorded {
         scratch.recorded_first_parse = first_parse;
     }
@@ -545,6 +549,7 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     lx.recovers = options.recovers;
     lx.attach_comments = options.attach_comments;
     lx.family = options.dialect.family;
+    lx.records_literals = options.compiles;
     lx.records_html_opens =
         options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
     lx.accepts_legacy_octal = options.accepts_legacy_octal;
@@ -833,6 +838,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             not_arrows: Vec::new(),
             function_type_starts: Vec::new(),
             not_type_arguments: Vec::new(),
+            not_infer_constraints: Vec::new(),
             last_nullable_type: (TypeNodeId::NONE, 0),
             speculations: 0,
             has_reported: false,
@@ -1566,15 +1572,6 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             };
             self.flag_early_error(code, (pos, pos + 5), &[]);
         }
-    }
-
-    /// Call at an `await` or a `yield` that an expression has as a name. Code that is compiled can't, so no text is read as if
-    /// it stood behind a name that is an operator.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn refuse_name_of_operator(&mut self) {
-        let (name, at) = (self.token().text(), self.range_of_token());
-        self.error(1359, at, &[name]);
     }
 
     /// `isIdentifier`. Where the grammar requires a name, oxc's parser accepts `await` and `yield` in every context and

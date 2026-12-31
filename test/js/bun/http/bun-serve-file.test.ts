@@ -3143,3 +3143,36 @@ console.log(JSON.stringify({ status, later, pendingRequests: server.pendingReque
     expect(exitCode).toBe(0);
   },
 );
+
+test.concurrent("terminating a Worker during a conditional request to a file route does not abort", async () => {
+  using dir = tempDir("serve-file-worker-terminate", {
+    "fixture.js": `
+const date = "Sun, 06 Nov 1994 08:49:37 GMT";
+if (!Bun.isMainThread) {
+  const file = new Response(Bun.file(import.meta.path), { headers: { "Last-Modified": date } });
+  postMessage(Bun.serve({ port: 0, hostname: "127.0.0.1", routes: { "/file": file } }).port);
+} else {
+  const request = "GET /file HTTP/1.1\\r\\nHost: x\\r\\nIf-Modified-Since: " + date + "\\r\\n\\r\\n";
+  for (let i = 0; i < 3; i++) {
+    const worker = new Worker(import.meta.url);
+    const { data: port } = await new Promise(resolve => (worker.onmessage = resolve));
+    const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data: () => worker.terminate() } });
+    socket.write(Buffer.alloc(5000 * request.length, request));
+    await new Promise(resolve => worker.addEventListener("close", resolve));
+    socket.terminate();
+  }
+  console.log("ok");
+}
+`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("ok\n");
+  expect(exitCode).toBe(0);
+});

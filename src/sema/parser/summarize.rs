@@ -6,6 +6,7 @@ mod compile;
 
 pub use compile::{
     CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
+    parse_for_compile_with_literals,
 };
 
 use crate::parser::{FirstParseStage, ReparsePlace};
@@ -518,6 +519,9 @@ fn parse_into_arena<'s>(
     if how.drops_comments {
         file.comments.clear();
     }
+    // Few callers want them, so they don't go into the arena.
+    std::mem::swap(&mut scratch.literals, &mut file.literals);
+    file.literals.clear();
     let mut in_arena = Summary::InPlace(&mut file).into_arena(memory);
     if in_arena.kind == FileKind::Json {
         bun_sema::json::validate_json(&mut in_arena, text);

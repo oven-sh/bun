@@ -20,6 +20,7 @@ import {
 } from "harness";
 import { mkfifo } from "mkfifo";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
@@ -671,6 +672,44 @@ for (let [gcTick, label] of [
         expect(caught?.code).toBe("EPIPE");
         await proc.exited;
       });
+
+      it.skipIf(!isLinux)(
+        "stdin.end() resolves when the child read everything and its exit is seen first",
+        async () => {
+          using dir = tempDir("spawn-stdin-end", {});
+          await using proc = spawn({
+            cmd: ["sh", "-c", `until [ -s go ]; do sleep 0.01; done; head -c $(cat go); touch drained; cat`],
+            cwd: String(dir),
+            env: bunEnv,
+            stdin: "pipe",
+            stdout: "ignore",
+            stderr: "inherit",
+          });
+          // From an immediate, the loop polls before it runs the task that settles end().
+          await new Promise(resolve => setImmediate(resolve));
+          const chunk = Buffer.alloc(64 * 1024);
+          let taken = 0;
+          while (typeof proc.stdin.write(chunk) === "number") taken += chunk.length;
+          writeFileSync(join(String(dir), "go"), String(taken));
+          const blockUntil = (condition: () => boolean) => {
+            const deadline = performance.now() + 4000;
+            while (!condition() && performance.now() < deadline) Bun.sleepSync(1);
+            expect(condition()).toBe(true);
+          };
+          blockUntil(() => existsSync(join(String(dir), "drained")));
+          const ended = proc.stdin.end();
+          const isRunning = () => {
+            try {
+              return !readFileSync(`/proc/${proc.pid}/stat`, "utf8").includes(") Z ");
+            } catch {
+              return false; // Reaped by the waiter thread.
+            }
+          };
+          blockUntil(() => !isRunning());
+          expect(await ended).toBeNumber();
+          expect(await proc.exited).toBe(0);
+        },
+      );
 
       describe("pipe", () => {
         function huge() {
@@ -3097,4 +3136,32 @@ it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async
   expect(Buffer.concat(chunks).equals(new Uint8Array(createSequence().buffer))).toBe(true);
   expect(chunks.map(chunk => chunk.length)).toContain(128 * 1024);
   expect(await proc.exited).toBe(0);
+});
+
+// The child would start with an empty stdin and end without an error.
+it("throws for a slice of something that can't be read as stdin", async () => {
+  using dir = tempDir("spawn-stdin-unreadable-slice", { "folder/file.txt": "text", "secret.txt": "text" });
+  const codeOf = async (path: string) => {
+    try {
+      const proc = spawn({
+        cmd: [bunExe(), "--version"],
+        env: bunEnv,
+        stdin: Bun.file(path).slice(0, 2),
+        stdout: "ignore",
+      });
+      proc.kill();
+      await proc.exited;
+      return "none";
+    } catch (error: any) {
+      return error.code;
+    }
+  };
+  expect(await codeOf(join(String(dir), "folder"))).toBe("EISDIR");
+  const secret = join(String(dir), "secret.txt");
+  expect(await codeOf(secret)).toBe("none");
+  // Windows has no such mode, and root reads every file.
+  if (!isWindows && !isRoot) {
+    chmodSync(secret, 0);
+    expect(await codeOf(secret)).toBe("EACCES");
+  }
 });

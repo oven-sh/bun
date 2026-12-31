@@ -130,6 +130,9 @@ pub(crate) struct ParserSnapshot<'a> {
     log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
+    has_import_meta: bool,
+    has_with_scope: bool,
+    needs_jsx_import: NeedsJSXType,
     has_non_local_export_declare_inside_namespace: bool,
     should_fold_typescript_constant_expressions: bool,
     fn_or_arrow_data_parse: FnOrArrowDataParse,
@@ -243,7 +246,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
-    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
     pub(crate) leaves_out_var_require: bool,
     /// A `var require` that the file assigns.
     pub(crate) assigned_var_require: Ref,
@@ -333,6 +336,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
     pub(crate) is_module_initialized: bool,
+    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -364,14 +369,14 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
-    /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
+    /// keyed by the byte offset of the `:` and the parser state that the attempt reads (`memo_key` there), shifted left by one, with the low bit set
     /// when the attempt parsed an arrow function. The outcome depends only on the
-    /// source from that offset on, so the real parse that follows a discarded
+    /// key, so the real parse that follows a discarded
     /// attempt can reuse it. Without this memo every nested
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<u64>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -443,6 +448,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// See [`bun_react_compiler::PendingCompile`]. Set by `visit_func` /
     /// arrow-visit, consumed inside `visit_stmts` between visit and mangle.
     pub(crate) react_compiler_pending: Option<bun_react_compiler::PendingCompile>,
+    /// The `B` of `const A = function B() {}`, while the compiler has that function.
+    pub(crate) react_compiler_own_name: Option<Ref>,
+    /// The parameters with a type that props can't have.
+    pub(crate) react_compiler_non_props: bun_alloc::AstVec<bun_ast::Loc>,
     /// Compiled args/flags written by the `visit_stmts` hook for `visit_func` /
     /// arrow-visit to apply to the original `G::Fn` / `E::Arrow`.
     pub(crate) react_compiler_result: Option<bun_react_compiler::CompileResult>,
@@ -1601,6 +1610,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    /// After "var require = require || fn", a path can be one that only `fn` knows. Left to run time if it is not found.
+    fn may_require_own_path(&self) -> bool {
+        self.leaves_out_var_require && self.reassignments.has_var_require_with_fallback
+    }
+
     #[inline]
     pub(crate) fn transpose_require_resolve_known_string(
         &mut self,
@@ -1616,6 +1630,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
+        let handles_import_errors =
+            self.fn_or_arrow_data_visit.try_body_count != 0 || self.may_require_own_path();
         let import_record_index = self.add_import_record(
             ImportKind::RequireResolve,
             arg.loc,
@@ -1628,7 +1644,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .flags
             .set(
                 bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                self.fn_or_arrow_data_visit.try_body_count != 0,
+                handles_import_errors,
             );
         self.import_records_for_current_part
             .push(import_record_index);
@@ -1666,8 +1682,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let pathname = str_.string(self.arena);
                 let path = fs::Path::init(pathname);
 
+                let was_aliased_require = state.was_aliased_require || self.may_require_own_path();
                 let handles_import_errors =
-                    self.fn_or_arrow_data_visit.try_body_count != 0 || state.was_aliased_require;
+                    self.fn_or_arrow_data_visit.try_body_count != 0 || was_aliased_require;
 
                 // For unwrapping CommonJS into ESM to fully work
                 // we must also unwrap requires into imports.
@@ -1762,7 +1779,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
-                        state.was_aliased_require,
+                        was_aliased_require,
                     );
                 self.import_records_for_current_part
                     .push(import_record_index);
@@ -2829,7 +2846,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let assigns_require = var_require.is_some()
+            && (self.reassignments.assigns_require()
+                || (self.reassignments.has_var_require_with_fallback
+                    && self.options.is_without_commonjs_wrapper));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });
@@ -3519,17 +3539,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let bind = self.convert_expr_to_binding(expr, invalid_log);
-        if let Some(initial) = initializer {
-            let equals_range = self.source.range_of_operator_before(initial.loc, b"=");
-            if is_spread {
-                self.log().add_range_error(
-                    Some(self.source),
-                    equals_range,
-                    b"A rest argument cannot have a default initializer",
-                );
-            } else {
-                // p.markSyntaxFeature();
-            }
+        if is_spread && let Some(initial) = initializer {
+            invalid_log.push(InvalidLoc {
+                loc: self.source.range_of_operator_before(initial.loc, b"=").loc,
+                kind: crate::parser::InvalidLocTag::RestInitializer,
+            });
         }
         ExprBindingTuple {
             binding: bind,
@@ -7187,6 +7201,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
+            has_import_meta: self.has_import_meta,
+            has_with_scope: self.has_with_scope,
+            needs_jsx_import: self.needs_jsx_import,
             has_non_local_export_declare_inside_namespace: self
                 .has_non_local_export_declare_inside_namespace,
             should_fold_typescript_constant_expressions: self
@@ -7232,6 +7249,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;
+        self.has_import_meta = snapshot.has_import_meta;
+        self.has_with_scope = snapshot.has_with_scope;
+        self.needs_jsx_import = snapshot.needs_jsx_import;
         self.has_non_local_export_declare_inside_namespace =
             snapshot.has_non_local_export_declare_inside_namespace;
         self.should_fold_typescript_constant_expressions =
@@ -8678,6 +8698,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
             is_module_initialized: false,
+            module_require_hidden_from: bun_ast::Loc::EMPTY,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,
@@ -8696,6 +8717,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_candidate_name: None,
             react_compiler_in_react_hoc: false,
             react_compiler_pending: None,
+            react_compiler_own_name: None,
+            react_compiler_non_props: bun_alloc::AstAlloc::vec(),
             react_compiler_result: None,
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),

@@ -162,7 +162,7 @@ static JSC::JSValue toJS(JSC::VM& vm, JSC::JSGlobalObject* globalObject, DataCel
     }
     case DataCellTag::String: {
         if (cell.value.string) {
-            return jsString(vm, WTF::String(cell.value.string));
+            return jsString(vm, cell.value.string);
         }
         return jsEmptyString(vm);
     }
@@ -220,7 +220,7 @@ static JSC::JSValue toJS(JSC::VM& vm, JSC::JSGlobalObject* globalObject, DataCel
         uint32_t length = cell.value.array.length;
         for (uint32_t i = 0; i < length; i++) {
             JSValue result = toJS(vm, globalObject, cell.value.array.cells[i]);
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (args.overflowCheckNotNeeded(), JSValue()));
             args.append(result);
         }
         if (args.hasOverflowed()) [[unlikely]] {
@@ -505,6 +505,9 @@ extern "C" EncodedJSValue SQL__createStatementDescription(JSC::JSGlobalObject* g
     }
 
     if (columnValues->hasOverflowed() || columns.hasOverflowed() || types.hasOverflowed()) [[unlikely]] {
+        // `||` stops at the first buffer that has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+        columns.overflowCheckNotNeeded();
+        types.overflowCheckNotNeeded();
         throwOutOfMemoryError(globalObject, scope);
         return {};
     }

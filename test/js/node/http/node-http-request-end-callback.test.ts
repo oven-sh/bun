@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { tls as certificate } from "harness";
 import { once } from "node:events";
 import http, { type ClientRequest, type RequestOptions } from "node:http";
 import https from "node:https";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Writable } from "node:stream";
+import tls from "node:tls";
 
 /** Ends its request from final(), as the streams of HTTP clients like got do. */
 class RequestStream extends Writable {
@@ -112,6 +114,45 @@ it("the callback of end() is called without an error when the request is destroy
     request.destroy();
     await closed;
     expect(events).toEqual(["finish", [], "ECONNRESET"]);
+  } finally {
+    request.destroy();
+    for (const peer of peers) peer.destroy();
+    server.close();
+  }
+});
+
+it.each([
+  ["destroy(error)", "EBOOM"],
+  ["its signal", "ABORT_ERR"],
+])("an upload over https that is stopped by %s doesn't finish", async (how, code) => {
+  const peers: Socket[] = [];
+  const server = tls.createServer({ ...certificate, pauseOnConnect: true }, peer => {
+    peers.push(peer.on("error", () => {}));
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const abort = new AbortController();
+  const request = https.request({
+    host: "127.0.0.1",
+    port: (server.address() as AddressInfo).port,
+    method: "POST",
+    rejectUnauthorized: false,
+    signal: abort.signal,
+  });
+  try {
+    const events: unknown[] = [];
+    request.on("finish", () => events.push("finish"));
+    request.on("error", (error: NodeJS.ErrnoException) => events.push(error.code));
+    await once(request, "socket");
+    await once(request.socket!, "secureConnect");
+    // The peer doesn't read, so what the request writes waits behind this.
+    const filler = Buffer.alloc(1 << 20);
+    while (request.socket!.write(filler)) {}
+    request.end("body", (...args: unknown[]) => events.push(args));
+    const closed = failed(request);
+    if (how === "its signal") abort.abort();
+    else request.destroy(Object.assign(new Error("boom"), { code }));
+    await closed;
+    expect(events).toEqual([code]);
   } finally {
     request.destroy();
     for (const peer of peers) peer.destroy();

@@ -87,6 +87,7 @@ class GlobalObject;
 class VersionSqlite3;
 
 namespace Bun {
+class FFIPointerRoots;
 class StrongRootBlock;
 struct IsolatedInternalModule;
 
@@ -251,6 +252,8 @@ public:
     // Live size of the heap as measured by the most recent collection, eden or full.
     size_t heapSizeAfterLastCollection() const { return m_heapSizeAfterLastCollection.get(); }
 
+    Bun::FFIPointerRoots& ffiPointerRoots(JSC::VM&);
+
     // The VM's default (first) Zig::GlobalObject: what defaultGlobalObject(JSC::VM&) returns on threads whose thread-local
     // default is not this VM's, e.g. the collector thread running a collection's end phase. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* defaultGlobalObject { nullptr };
@@ -275,7 +278,7 @@ public:
     ALWAYS_INLINE bool isStoppingOrStopped(const JSC::VM& vm) const { return !scriptAllowed() || vm.executionForbidden(); }
     Bun::JSCTaskScheduler deferredWorkTimer;
 
-    // Of their long external strings that are alive, which stay on this thread. The last of them can outlive this.
+    // Of their long external strings that are alive, which no message shares. Only this thread touches it. The last of them can outlive this.
     const Box<HashCountedSet<const void*>> charactersOfAddons { Box<HashCountedSet<const void*>>::create() };
 
     // One slot per string of the executable's module-info string table,
@@ -375,6 +378,9 @@ private:
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 
     Bun::HeapSizeAfterLastCollection m_heapSizeAfterLastCollection;
+
+    // Made by the first `ptr()` of bun:ffi.
+    std::unique_ptr<Bun::FFIPointerRoots> m_ffiPointerRoots;
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;

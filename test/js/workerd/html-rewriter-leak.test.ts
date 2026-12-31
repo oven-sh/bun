@@ -713,6 +713,33 @@ test("never-settling handler promises on a file-backed input are abandoned", asy
   expect(results.every(m => m.includes("will never settle"))).toBe(true);
 });
 
+// The write collects the whole page first, and is all that holds the output stream until then.
+test("Bun.write() onto the page's own file rejects when the handler promise is collected", async () => {
+  const page = Buffer.alloc(1024 * 1024, "<p>a</p>").toString();
+  const names = ["0.html", "1.html", "2.html", "3.html"];
+  using dir = tempDir("hr-abandon-own-file", Object.fromEntries(names.map(name => [name, page])));
+
+  const settled: string[] = [];
+  for (const name of names) {
+    const file = `${dir}/${name}`;
+    const rewriter = new HTMLRewriter().on("p", {
+      async element() {
+        await new Promise(() => {});
+      },
+    });
+    Bun.write(file, rewriter.transform(new Response(Bun.file(file)))).then(
+      () => void settled.push("resolved"),
+      e => void settled.push(e.message),
+    );
+  }
+  for (let i = 0; i < 100 && settled.length < names.length; i++) {
+    Bun.gc(true);
+    await new Promise(r => setTimeout(r, 1));
+  }
+  expect(settled).toEqual(names.map(() => expect.stringContaining("will never settle")));
+  for (const name of names) expect((await Bun.file(`${dir}/${name}`).text()) === page).toBe(true);
+});
+
 // The abandon path with a realized output stream. Holding the reader keeps
 // the Transform cell reachable (reader -> stream -> NewSource `owner` slot),
 // so collecting the cell cannot be what detects the dead handler promise:

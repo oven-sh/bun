@@ -9,7 +9,6 @@ export const YAML = b.namespace({
       input: b.bytes({
         from: ["string", "buffer", "blob"],
         otherwise: "toString",
-        shared: "copied",
         held: "handle",
       }),
     },

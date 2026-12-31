@@ -310,5 +310,17 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function SavedHead ^<bun_runtime::webcore::request::SavedHead>::(header|to_headers)$
   cxx-function save_head ^<bun_runtime::webcore::request::Request>::save_head$
   c-function Bun__JSThreads__isNodeStreamOfAnotherThread
+  cxx-function WithThreads (^|\s)JSC::(getOwnPropertyNamesOfLazyObject|defineOwnNonIndexProperty|setIntegrityLevel|willSetLength|describeForStore|moveWholeElements|willDeleteElement|takeExistingAttributeChange)WithThreads[<(]
+  cxx-function WithThreads (^|\s)JSC::JSObject::(putOwnDataPropertyBatching|getDenseIndices|tryGetIndexQuickly|tryStoreToElement|tryPrepareToMoveHeader|putDirectIndex)WithThreads\(
+  cxx-function WithThreads (^|\s)JSC::(JSString::atomize|JSRopeString::convertToNonRope|RegExpObject::setLastIndex|JS(Map|Set)Iterator::nextWithAdvance|Heap::addReference|Structure::willChangeAttributes|JSArrayBuffer::ensureWrapper)WithThreads\(
+  cxx-function WithThreads (^|\s)JSC::AOT::(tryDefineOnPrototype|appendArray|ModuleNamespace::tryGetOwnProperty(Names|Slot))WithThreads\(
+  cxx-function PromiseWithThreads (^|\s)JSC::PromiseWithThreads::(addReaction|reject|then)\(
+  cxx-function MegamorphicCacheWithThreads (^|\s)JSC::MegamorphicCacheWithThreads::(reconcileWeakReferencesAtGCEnd|~MegamorphicCacheWithThreads)\(
+  cxx-function WithThreads (^|\s)(makeSystemError|Bun::makeFramelessStack|WebCore::handler)WithThreads[<(]
+  cxx-function tryWaitForLoopOfThread (^|\s)tryWaitForLoopOfThread\(
+  cxx-function js_threads ^bun_jsc::js_threads::(seats::(try_wait_without_polling|visit)|runner::(fail_for_overdue_errors|will_run_tasks))$
+  cxx-function Settings ^<bun_jsc::js_threads::(settings::Settings>::copy_to|settings::SharedSettings>::publish|loader::SharedLoaderSettings>::publish_extensions_of)$
+  cxx-function cancel_with_threads ^<bun_runtime::timer::\w+::\w+>::cancel_with_threads$
+  cxx-function AbortCatchUpTask ^<bun_jsc::webcore::abort_signal::across_threads::AbortCatchUpTask>::run$
   c-function Bun__JSThreads__excuseError Bun__JSThreads__isExcusedError
   c-function us_internal_async_wakeup_closable

@@ -1039,6 +1039,7 @@ impl BoxedTask for AbortCatchUpTask {
 }
 
 impl AbortCatchUpTask {
+    #[inline(never)]
     #[optimize(size)]
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         let outcome = match self {

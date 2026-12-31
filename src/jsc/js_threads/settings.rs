@@ -41,6 +41,7 @@ impl SharedSettings {
         }
     }
 
+    #[inline(never)]
     fn publish(&self, current: &mut Settings, vm: &VirtualMachine) {
         *current = Settings::of(vm);
         let version = self.version.fetch_add(1, Ordering::Release);
@@ -65,6 +66,7 @@ impl Settings {
         vm.default_verbose_fetch.set(self.verbose_fetch);
     }
 
+    #[inline(never)]
     fn copy_to(&self, vm: &VirtualMachine) {
         self.copy_flags_to(vm);
         let main = self.main.as_ref().map(|main| main.0.slice());

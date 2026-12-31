@@ -87,6 +87,7 @@ impl SharedLoaderSettings {
     }
 
     /// The caller holds `extensions_lock`.
+    #[inline(never)]
     fn publish_extensions_of(&self, vm: &VirtualMachine) {
         let extensions = extensions_of(vm);
         // Dropped outside the mutex: releasing a cell takes a lock of the heap.

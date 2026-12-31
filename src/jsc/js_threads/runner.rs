@@ -1640,6 +1640,7 @@ pub fn rejections_only_set_exit_code(vm: &VirtualMachine) -> bool {
 
 /// This thread is exiting, and their own threads have not got to them. See `JSC::DeferredErrors`.
 #[optimize(size)]
+#[inline(never)]
 fn fail_for_overdue_errors(vm: &VirtualMachine, group: &Group) -> bool {
     let text = Bun__JSThreads__takeOverdueErrors(vm.global(), true);
     if text.is_undefined() {

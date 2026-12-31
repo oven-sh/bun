@@ -857,6 +857,7 @@ const bundlerOptionNames = [
   "disallowCodeGenerationFromStrings",
   "drop",
   "dropLabels",
+  "dropRedundantImportsForTesting",
   "dts",
   "emitDCEAnnotations",
   "entry",

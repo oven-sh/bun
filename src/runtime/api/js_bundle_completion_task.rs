@@ -989,6 +989,7 @@ impl JSBundleCompletionTask {
         transpiler.options.css_target = config.css_target;
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
+        transpiler.options.drop_redundant_imports = config.drop_redundant_imports;
         transpiler.options.module_preload = config.module_preload;
         transpiler.options.type_check = match (config.dts, config.runs_external_code) {
             (true, true) => Some(check_types_and_emit_declarations_with_external_code),

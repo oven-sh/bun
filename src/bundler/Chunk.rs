@@ -1233,8 +1233,15 @@ impl Chunk<'_> {
         order.extend(0..chunk_indices.len() as u32);
         index_sort::sort_indices(order, &mut |a, b| {
             let (a, b) = (chunk_indices[a as usize], chunk_indices[b as usize]);
-            (evaluation_rank[a as usize], a).cmp(&(evaluation_rank[b as usize], b))
+            Self::cross_chunk_import_key(evaluation_rank, a)
+                .cmp(&Self::cross_chunk_import_key(evaluation_rank, b))
         });
+    }
+
+    /// What `sort_cross_chunk_imports` orders the `import` of chunk `other` by.
+    #[inline]
+    pub(crate) fn cross_chunk_import_key(evaluation_rank: &[u32], other: u32) -> (u32, u32) {
+        (evaluation_rank[other as usize], other)
     }
 }
 

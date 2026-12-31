@@ -1314,6 +1314,12 @@ pub struct BundleOptions<'a> {
     /// tests turn it off (`foldChunksForTesting: false`), to compare a bundle
     /// with and without folding.
     pub fold_chunks: bool,
+    /// Code splitting: an entry point's chunk has no bare import of a chunk
+    /// that its other imports evaluate at the same point
+    /// (`RedundantBareImports`). Only tests turn it off
+    /// (`dropRedundantImportsForTesting: false`), to compare a bundle with
+    /// and without those imports.
+    pub drop_redundant_imports: bool,
     /// `<link rel=modulepreload>` for split browser chunks (HTML + `import()`).
     pub module_preload: bool,
     /// `--check`, `check: true`: type checks the program when every file is parsed, before
@@ -1545,6 +1551,7 @@ impl<'a> BundleOptions<'a> {
             css_target: self.css_target,
             min_chunk_size: self.min_chunk_size,
             fold_chunks: self.fold_chunks,
+            drop_redundant_imports: self.drop_redundant_imports,
             module_preload: self.module_preload,
             type_check: self.type_check,
             custom_conditions: self.custom_conditions.clone(),
@@ -1776,6 +1783,7 @@ impl<'a> BundleOptions<'a> {
             css_target: None,
             min_chunk_size: None,
             fold_chunks: true,
+            drop_redundant_imports: true,
             module_preload: true,
             type_check: None,
             custom_conditions: transform.conditions.clone(),

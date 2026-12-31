@@ -1,2 +1,2 @@
 [bun_lint]
-"stringly_state:src/lint/context.rs" = 1
+"stringly_state:src/lint/context.rs" = 2

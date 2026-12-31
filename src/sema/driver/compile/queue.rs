@@ -67,6 +67,8 @@ fn queue_request<'a>(request: &CompileRequest<'a, '_>) -> Request<'a> {
         stops_like_tsc: false,
         uses_typescript_wording: false,
         after_file: None,
+        after_commit: None,
+        needs_program: None,
         #[cfg(test)]
         loaded: None,
     }

@@ -358,7 +358,7 @@ struct Finder<'a, 's> {
     comments_before_last_asked: Cell<usize>,
 }
 
-fn is_part_of_name(byte: u8) -> bool {
+pub fn is_part_of_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
 }
 

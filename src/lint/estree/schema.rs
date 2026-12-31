@@ -17,10 +17,15 @@
 //! A type's name is followed by the kinds of [`crate::ast`] nodes that a node of this type can be made from. See
 //! [`NodeType::listens_to`].
 
+use super::svelte::{
+    child, children, flag_of, generic_constraint, generic_default, generic_has, svelte_node,
+    text_value,
+};
 use super::value::{Emit, Nodes, Object, Sink, Value};
 use super::views::*;
 use super::vnode::{DottedName, Leaf, Part, VNode};
 use super::{Dialect, Field};
+use crate::ast::svelte::{Role as SvelteRole, SvelteFlags, SvelteKind};
 use crate::ast::{
     ExprKind, ExprTag, Flags, FnBody, FnKind, MappedModifier, MemberKind, ModuleName, Node,
     PatKind, PropKind, StmtKind, StmtTag, TypeKind, TypeTag, UnOp, VarDecl, VarKind,
@@ -80,6 +85,11 @@ macro_rules! estree_schema {
 
             pub(crate) const fn name(self) -> &'static str {
                 match self { $(NodeType::$name => stringify!($name)),* }
+            }
+
+            /// The key of a listener ESLint calls when leaving such a node.
+            pub(crate) const fn exit_name(self) -> &'static str {
+                match self { $(NodeType::$name => concat!(stringify!($name), ":exit")),* }
             }
 
             /// Returns its fields, except `type`, `range`, `loc` and `parent`. The fields that a traversal visits come
@@ -164,7 +174,10 @@ estree_schema! {
     // ───────────────────────────── statements ─────────────────────────────
 
     Program [NodeTags::FILE] (v) {
-        node Body = Nodes::stmts(v.file().body());
+        node Body = match v.part {
+            Part::Svelte(_) => children(v, SvelteRole::Body),
+            _ => Nodes::stmts(v.file().body()),
+        };
         data SourceType = source_type(v.file());
     }
     ExpressionStatement [StmtTag::Expr] (v) {
@@ -972,11 +985,26 @@ estree_schema! {
     }
     TSTypeParameter [NodeTags::TYPE_PARAM] (v) {
         part Name = v.with(Part::Name);
-        node Constraint = VNode::from_type(type_param(v)?.constraint()?);
-        node Default = VNode::from_type(type_param(v)?.default()?);
-        data Const = type_param(v)?.flags().contains(Flags::CONST);
-        data In = type_param(v)?.flags().contains(Flags::IN);
-        data Out = type_param(v)?.flags().contains(Flags::OUT);
+        node Constraint = match v.part {
+            Part::Generic => generic_constraint(v)?,
+            _ => VNode::from_type(type_param(v)?.constraint()?),
+        };
+        node Default = match v.part {
+            Part::Generic => generic_default(v)?,
+            _ => VNode::from_type(type_param(v)?.default()?),
+        };
+        data Const = match v.part {
+            Part::Generic => generic_has(v, b"const"),
+            _ => type_param(v)?.flags().contains(Flags::CONST),
+        };
+        data In = match v.part {
+            Part::Generic => generic_has(v, b"in"),
+            _ => type_param(v)?.flags().contains(Flags::IN),
+        };
+        data Out = match v.part {
+            Part::Generic => generic_has(v, b"out"),
+            _ => type_param(v)?.flags().contains(Flags::OUT),
+        };
     }
     TSAnyKeyword [TypeTag::Keyword, TypeTag::Error, TypeTag::JSDoc, TypeTag::Heritage] (v) {}
     TSUnknownKeyword [TypeTag::Keyword] (v) {}
@@ -1213,4 +1241,159 @@ estree_schema! {
     TSPublicKeyword [] (v) {}
     TSReadonlyKeyword [] (v) {}
     TSStaticKeyword [] (v) {}
+
+    // ───────────────────────────── svelte-eslint-parser's: see `svelte.rs` ─────────────────────────────
+
+    SvelteScriptElement [] (v) {
+        node Name = child(v, SvelteRole::Name);
+        node StartTag = child(v, SvelteRole::StartTag);
+        node Body = children(v, SvelteRole::Body);
+        node EndTag = child(v, SvelteRole::EndTag);
+    }
+    SvelteStyleElement [] (v) {
+        node Name = child(v, SvelteRole::Name);
+        node StartTag = child(v, SvelteRole::StartTag);
+        node Children = children(v, SvelteRole::Children);
+        node EndTag = child(v, SvelteRole::EndTag);
+    }
+    SvelteElement [] (v) {
+        node Name = child(v, SvelteRole::Name);
+        node StartTag = child(v, SvelteRole::StartTag);
+        node Children = children(v, SvelteRole::Children);
+        node EndTag = child(v, SvelteRole::EndTag);
+        data Kind = svelte_node(v)?.kind().name();
+    }
+    SvelteStartTag [] (v) {
+        node Attributes = children(v, SvelteRole::Attributes);
+        data SelfClosing = svelte_node(v)?.has(SvelteFlags::SELF_CLOSING);
+    }
+    SvelteEndTag [] (v) {}
+    SvelteName [] (v) {
+        data Name = svelte_node(v)?.text();
+    }
+    SvelteMemberExpressionName [] (v) {
+        node Object = child(v, SvelteRole::Object);
+        node Property = child(v, SvelteRole::Property);
+    }
+    SvelteLiteral [] (v) {
+        data Value = text_value(v)?;
+    }
+    SvelteMustacheTag [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+        data Kind = svelte_node(v)?.kind().name();
+    }
+    SvelteDebugTag [] (v) {
+        node Identifiers = children(v, SvelteRole::Identifiers);
+    }
+    SvelteConstTag [] (v) {
+        node Declarations = children(v, SvelteRole::Declarations);
+    }
+    SvelteDeclarationTag [] (v) {
+        node Declaration = child(v, SvelteRole::Declaration);
+    }
+    SvelteRenderTag [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+    }
+    SvelteIfBlock [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+        node Children = children(v, SvelteRole::Children);
+        node Else = child(v, SvelteRole::Else);
+        data Elseif = svelte_node(v)?.has(SvelteFlags::ELSE_IF);
+    }
+    SvelteElseBlock [] (v) {
+        node Children = children(v, SvelteRole::Children);
+        data Elseif = svelte_node(v)?.has(SvelteFlags::ELSE_IF);
+    }
+    SvelteEachBlock [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+        node Context = child(v, SvelteRole::Context);
+        node Index = child(v, SvelteRole::Index);
+        node Key = child(v, SvelteRole::Key);
+        node Children = children(v, SvelteRole::Children);
+        node Else = child(v, SvelteRole::Else);
+    }
+    SvelteAwaitBlock [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+        node Pending = child(v, SvelteRole::Pending);
+        node Then = child(v, SvelteRole::Then);
+        node Catch = child(v, SvelteRole::Catch);
+        data Kind = svelte_node(v)?.kind().name();
+    }
+    SvelteAwaitPendingBlock [] (v) {
+        node Children = children(v, SvelteRole::Children);
+    }
+    SvelteAwaitThenBlock [] (v) {
+        node Value = child(v, SvelteRole::Value);
+        node Children = children(v, SvelteRole::Children);
+        data AwaitThen = svelte_node(v)?.has(SvelteFlags::AWAIT_THEN);
+    }
+    SvelteAwaitCatchBlock [] (v) {
+        node Error = child(v, SvelteRole::Error);
+        node Children = children(v, SvelteRole::Children);
+        data AwaitCatch = svelte_node(v)?.has(SvelteFlags::AWAIT_CATCH);
+    }
+    SvelteKeyBlock [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+        node Children = children(v, SvelteRole::Children);
+    }
+    SvelteSnippetBlock [] (v) {
+        node Id = child(v, SvelteRole::Id);
+        node Params = children(v, SvelteRole::Params);
+        node Children = children(v, SvelteRole::Children);
+    }
+    SvelteAttribute [] (v) {
+        node Key = child(v, SvelteRole::Key);
+        node Value = children(v, SvelteRole::Value);
+        data Boolean = svelte_node(v)?.has(SvelteFlags::BOOLEAN);
+    }
+    SvelteShorthandAttribute [] (v) {
+        node Key = Some(child(v, SvelteRole::Value)?.with(Part::SvelteKey));
+        node Value = child(v, SvelteRole::Value);
+    }
+    SvelteSpreadAttribute [] (v) {
+        node Argument = child(v, SvelteRole::Argument);
+    }
+    SvelteAttachTag [] (v) {
+        node Expression = child(v, SvelteRole::Expression);
+    }
+    SvelteDirective [] (v) {
+        node Key = child(v, SvelteRole::Key);
+        node Expression = child(v, SvelteRole::Expression);
+        data Kind = svelte_node(v)?.kind().name();
+        data Intro = flag_of(v, &[SvelteKind::Transition], SvelteFlags::INTRO)?;
+        data Outro = flag_of(v, &[SvelteKind::Transition], SvelteFlags::OUTRO)?;
+        data Shorthand = flag_of(v, &[SvelteKind::Binding, SvelteKind::Class], SvelteFlags::SHORTHAND)?;
+    }
+    SvelteStyleDirective [] (v) {
+        node Key = child(v, SvelteRole::Key);
+        node Value = children(v, SvelteRole::Value);
+        data Shorthand = svelte_node(v)?.has(SvelteFlags::SHORTHAND);
+    }
+    SvelteSpecialDirective [] (v) {
+        node Key = child(v, SvelteRole::Key);
+        node Expression = child(v, SvelteRole::Expression);
+        data Kind = svelte_node(v)?.kind().name();
+    }
+    SvelteGenericsDirective [] (v) {
+        node Key = child(v, SvelteRole::Key);
+        node Params = children(v, SvelteRole::Params);
+    }
+    SvelteDirectiveKey [] (v) {
+        node Name = child(v, SvelteRole::Name);
+        data Modifiers = Value::Object(Object::Modifiers(svelte_node(v)?));
+    }
+    SvelteSpecialDirectiveKey [] (v) {}
+    SvelteText [] (v) {
+        data Value = text_value(v)?;
+    }
+    SvelteHTMLComment [] (v) {
+        data Value = text_value(v)?;
+    }
+    SvelteReactiveStatement [StmtTag::Labeled] (v) {
+        part Label = v.with(Part::Name);
+        node Body = VNode::from_stmt(of!(stmt v, StmtKind::Labeled { body, .. } => body));
+    }
+    SvelteFunctionBindingsExpression [] (v) {
+        node Expressions = children(v, SvelteRole::Expressions);
+    }
 }

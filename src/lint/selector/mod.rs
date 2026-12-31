@@ -47,7 +47,7 @@ pub use listen::sort_as_called;
 use crate::ast::Node;
 use crate::estree::{Dialect, NodeType, VNode};
 use crate::rule::NodeTags;
-use crate::span::{Span, Spanned};
+use crate::span::{Domain, Span, Spanned};
 use matcher::Matcher;
 use program::{Id, Op, Program, TypeSet};
 use std::cell::Cell;
@@ -130,14 +130,20 @@ impl<'a> EsNode<'a> {
         }
     }
 
-    /// ESTree's `range`, in bytes.
+    /// ESTree's `range`, in bytes, in the text that [`Spanned::domain`] says.
     #[inline]
     pub fn span(self) -> Span {
         self.node.span()
     }
 
+    #[inline]
+    pub(crate) fn packed(self) -> crate::estree::PackedVNode {
+        self.node.packed()
+    }
+
     /// Calls `visit` with each ESTree node that `node` produces, outer nodes before the ones inside them. Over all of a
-    /// file's nodes, that covers every ESTree node exactly once.
+    /// file's nodes, that covers every ESTree node exactly once, unless the file is a component's program: see
+    /// [`EsNode::for_each_in_component`].
     pub fn for_each_at(node: Node<'a>, mut visit: impl FnMut(EsNode<'a>)) {
         let dialect = Dialect::of(node.file());
         VNode::for_each_with_type_at(node, &mut |node, node_type| {
@@ -150,10 +156,27 @@ impl<'a> EsNode<'a> {
     }
 }
 
+impl EsNode<'_> {
+    /// The node's [`Diagnostic::twin`](crate::context::Diagnostic::twin).
+    pub(crate) fn twin(self) -> u8 {
+        let (_, span) = self.node.type_and_span();
+        self.node.twin(span)
+    }
+}
+
 impl Spanned for EsNode<'_> {
     #[inline]
     fn span(&self) -> Span {
         EsNode::span(*self)
+    }
+
+    #[inline]
+    fn domain(&self) -> Domain {
+        self.node.domain()
+    }
+
+    fn nesting(&self) -> Option<u8> {
+        self.node.svelte()?.nesting()
     }
 }
 
@@ -162,6 +185,16 @@ impl Spanned for EsNode<'_> {
 pub enum Phase {
     Enter,
     Exit,
+}
+
+/// ESLint's `attributeCount` and `identifierCount` of `source`, a listener key, as `analyzeParsedSelector` counts them
+/// in esquery's parse: including where [`Selector::parse`] rejects the parse, like a class that doesn't exist, which
+/// ESLint only throws on when it has to decide whether a node matches it. `None` if esquery can't parse it.
+pub(crate) fn specificity(source: &[u8]) -> Option<(u32, u32)> {
+    let (program, root) = parse::parse(source.strip_suffix(b":exit").unwrap_or(source)).ok()?;
+    let mut analysis = compile::Analysis::default();
+    analysis.analyze(&program, root);
+    Some((analysis.attribute_count, analysis.identifier_count))
 }
 
 /// A compiled selector: ESLint's `ESQueryParsedSelector`.

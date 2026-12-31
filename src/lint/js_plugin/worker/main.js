@@ -89,6 +89,7 @@ const LOAD_SETTINGS = 3;
 const DONE = "0";
 const FAILED = "1";
 const NEEDS_PLUGINS = "2";
+const NOT_INSTALLED = "5";
 const NEEDS_SETTINGS = "6";
 
 // The content of the message that is being handled.
@@ -102,6 +103,7 @@ const PRINTED = 19;
 const TYPES = 20;
 const TYPE_NAMES = 21;
 const WANTED_TYPE = 22;
+const LAZY_PART = 23;
 
 // What `evaluate-eslint.js` has written for a `RegExp`, and `write_option` for `NaN`.
 const revive = (_, value) =>
@@ -525,6 +527,10 @@ const SourceCode = native.sourceCode(native.TokenStore, [
   scopeManager,
   () => fileSettings.languageOptions.parserOptions,
   typedServices,
+  () => {
+    const { parser } = fileSettings;
+    return lazyPart("svelte").styleServicesForSvelte(parser, text, filename);
+  },
   oxlintScopeManager,
 ]);
 let sourceCode = new SourceCode();
@@ -700,6 +706,23 @@ function parsedSourceCode(textOrConfig, astIfNoConfig) {
   Object.setPrototypeOf(constructor, native.TokenStore);
   Object.defineProperty(SourceCode.prototype, "constructor", { value: constructor });
 }
+
+// The file of the `eslint` that is installed here. `null`: none is.
+const eslintPath = once(() => {
+  try {
+    return createRequire(nodePath.join(cwd, "noop.js")).resolve("eslint");
+  } catch {
+    return null;
+  }
+});
+
+// Makes `sourceCode instanceof SourceCode` true for the `SourceCode` of `eslint`, as it is under ESLint. A rule can load `eslint` as late
+// as in that expression, and `eslint` its class only when it is read, so the class is looked for each time the prototypes are gone
+// through. A class that is not loaded by then is not the one that is asked about.
+native.parentOfTokenStore.getPrototypeOf = target => {
+  const eslint = fileSettings?.freezes ? undefined : require.cache[eslintPath()]?.exports;
+  return (eslint && ifLoaded(eslint, "SourceCode")?.prototype) ?? target;
+};
 
 let filename = "";
 // The file on the disk, if `filename` is that of a block which a processor has found in it.
@@ -1039,8 +1062,28 @@ let groups = [];
 // The rule whose code is running, for the message of what it throws.
 let currentRule = null;
 let currentNode = null;
+let currentListening = null;
+// When ESLint calls a listener: `ReportedOn` in `eslint.js`.
+const ENTERING = 0;
+const LEAVING = 1;
+const LEAVING_CODE_PATH = 2;
+// The code path events that ESLint calls with the node last, and when.
+const CODE_PATH_EVENTS = new Map([
+  ["onCodePathStart", ENTERING],
+  ["onCodePathEnd", LEAVING_CODE_PATH],
+  ["onCodePathSegmentStart", ENTERING],
+  ["onCodePathSegmentEnd", LEAVING],
+  ["onCodePathSegmentLoop", ENTERING],
+  ["onUnreachableCodePathSegmentStart", ENTERING],
+  ["onUnreachableCodePathSegmentEnd", LEAVING],
+]);
+let fileIsSvelte = false;
 // `currentRule.rule.create()` is being called.
 let isCreating = false;
+// True while the returned value is checked and its listeners are read, which ESLint's `runRules` does outside of its
+// per-rule error reporting, so on a component a throw then is reported without a rule. On other files the rule is
+// named, and a request for types there is retried with them.
+let isReadingListeners = false;
 
 function addListeners(entry, listeners, canBeRefused) {
   for (const key of Object.keys(listeners)) {
@@ -1052,7 +1095,7 @@ function addListeners(entry, listeners, canBeRefused) {
       groupByKey.set(key, (group = []));
       groups.push(group);
     }
-    group.push({ entry, listener });
+    group.push({ entry, listener, key });
   }
 }
 
@@ -1104,9 +1147,12 @@ function traverse() {
     }
     const node = (currentNode = nodes[what]);
     for (let i = 0; i < group.length; i++) {
-      const { entry, listener } = group[i];
+      const { entry, listener, key } = group[i];
       currentRule = entry;
+      if (fileIsSvelte)
+        currentListening = { node, when: key.endsWith(":exit") ? LEAVING : ENTERING, selector: key, ofCodePath: false };
       listener(node);
+      currentListening = null;
     }
   }
 }
@@ -1262,10 +1308,12 @@ function openCodePaths() {
       else if (isStart(kind) && at >= included) replaceCurrentSegments(at);
     }
     const node = nodes[events[at + 1] >>> 3];
-    for (const { entry, listener } of calls) {
+    for (const { entry, listener, key } of calls) {
       currentRule = entry;
+      if (fileIsSvelte) currentListening = { node, when: CODE_PATH_EVENTS.get(key), selector: null, ofCodePath: true };
       if (kind === 6) listener(first, segments[events[at + 3]], node);
       else listener(first, node);
+      currentListening = null;
     }
     if (isLegacy) {
       if (kind === 1) open.pop();
@@ -1287,9 +1335,10 @@ function reset() {
   nodes = [];
   groupByKey = new Map();
   groups = [];
-  currentRule = currentNode = typed = null;
+  currentRule = currentNode = currentListening = typed = null;
   refusals = new Map();
-  isCreating = false;
+  fileIsSvelte = false;
+  isCreating = isReadingListeners = false;
   // Some are left if another rule's `create` or `before` threw. They aren't for the next file.
   afterHooks = [];
   resetScopes();
@@ -1299,6 +1348,7 @@ function reset() {
 function lint() {
   const { 0: flags, 1: plugins, 2: settingsId, 3: count, 4: pathLength, 5: physicalLength } = messageWords(6);
   const words = messageWords(6 + plugins + count);
+  fileIsSvelte = (flags & 4096) !== 0;
   // Only the plugins that have a rule which runs on the file, and which no module exports.
   const missing = Array.from(words.subarray(6, 6 + plugins)).filter(position => !loadedPlugins.has(position));
   if (missing.length > 0) return missing;
@@ -1325,9 +1375,21 @@ function lint() {
   const fileContext = fileSettings.freezes ? oxlintFileContext : new FileContext();
   // Only a rule that gets types can read too much from them.
   const asked = (flags & 512) !== 0 ? (typed ??= readTypes()).asked : null;
+  const { reportContext } = fileIsSvelte ? lazyPart("eslint") : {};
   for (let position = 0; position < count; position++) {
     const entry = entries[position];
     entry.position = entry.reporter.position = position;
+    entry.own.report = fileIsSvelte
+      ? (...args) => {
+          const context = reportContext(args, currentListening, sourceCode.visitorKeys);
+          native.reportContext(context ? JSON.stringify(context.on) : null);
+          try {
+            return entry.reporter.report(...args);
+          } finally {
+            native.reportContext(null);
+          }
+        }
+      : entry.reporter.report;
     currentRule = entry;
     // A new context for each file, and a new `sourceCode`, as in ESLint: plugins keep what they know about a file in a `WeakMap`
     // under one of them.
@@ -1345,11 +1407,15 @@ function lint() {
       listeners = {};
     }
     isCreating = false;
+    isReadingListeners = true;
     if (listeners === undefined || listeners === null) {
       throw new Error(`The create() function for rule '${entry.ruleId}' did not return an object.`);
     }
     addListeners(entry, listeners, asked !== null && asked.has(position));
+    isReadingListeners = false;
   }
+  // `create_on_block` in host.rs: only create the rules.
+  if ((flags & 8192) !== 0) return null;
   try {
     if (groups.length > 0) traverse();
   } finally {
@@ -1397,6 +1463,10 @@ let hasStarted = false;
 let measuresLoading = false;
 // The time that it took to load plugins and processors and that the other side has not been told.
 let loadingTime = 0;
+function countLoadingSince(started) {
+  loadingTime += performance.now() - started;
+}
+
 // The files that the other side has been told of.
 const countedModules = new Set();
 
@@ -1466,6 +1536,51 @@ function describeLoadError(error) {
 const lacksSomething =
   / is not (?:a |an |defined|iterable)|Cannot (?:access|destructure|find|read|set) |Can't find variable/;
 
+const LINT_WITH_ESLINT = 20;
+const COMPILE_SVELTE = 31;
+
+// By name: what the parts of the program return that few projects need. To parse one costs millions of instructions, so a realm does
+// it when it first needs the part.
+const lazyParts = new Map();
+// The global `eval`, which doesn't see the program's variables. A plugin can replace it.
+const evaluate = eval;
+
+function lazyPart(name) {
+  let part = lazyParts.get(name);
+  if (part === undefined) {
+    // What the parts use of the program. `cwd` doesn't change anymore.
+    const shared = {
+      CODE_PATH_EVENTS,
+      DONE,
+      ENTERING,
+      FAILED,
+      LEAVING,
+      LINT_WITH_ESLINT,
+      MESSAGE,
+      NOT_INSTALLED,
+      askForJson,
+      countLoadingSince,
+      createRequire,
+      cwd,
+      importAll,
+      load,
+      locatedPlugin,
+      messageOf,
+      messageText,
+      messageWords,
+      nodePath,
+      pathToFileURL,
+      program,
+      require,
+      ruleAt,
+    };
+    const source = `(function (${Object.keys(shared)}) {"use strict";${native.askText(LAZY_PART, name)}\n})\n//# sourceURL=bun-lint-plugins.js`;
+    part = evaluate(source)(...Object.values(shared));
+    lazyParts.set(name, part);
+  }
+  return part;
+}
+
 // What the other side calls, with what the message is. Returns the result, or a promise of it.
 function handle(kind) {
   if (!hasStarted) start();
@@ -1479,8 +1594,9 @@ function handle(kind) {
 }
 
 function respond(kind) {
+  if (kind >= COMPILE_SVELTE) return lazyPart("svelte").handleForSvelte();
   if (kind >= FORMAT_WITH_PRETTIER) return handleForPrettier();
-  if (kind >= LINT_WITH_ESLINT) return handleForEslint(kind);
+  if (kind >= LINT_WITH_ESLINT) return lazyPart("eslint").handleForEslint(kind);
   if (kind >= PREPROCESS) return handleForProcessor(kind);
   if (kind === LOAD_SETTINGS) {
     return loadSettings(askForJson(MESSAGE)).catch(error => FAILED + describeLoadError(error));
@@ -1511,6 +1627,7 @@ function respond(kind) {
     if (fileSettings?.freezes)
       return FAILED + JSON.stringify([currentRule?.position ?? null, saidByOxlint(error), line]);
     if (isCreating) return FAILED + JSON.stringify(thrownInCreate(error));
+    if (isReadingListeners && fileIsSvelte) return FAILED + JSON.stringify([null, messageOf(error), null]);
     return FAILED + JSON.stringify([currentRule?.position ?? null, messageOf(error), line]);
   } finally {
     reset();

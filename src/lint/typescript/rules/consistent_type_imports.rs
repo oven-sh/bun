@@ -649,6 +649,9 @@ impl Rule for ConsistentTypeImports {
         if !self.prefers_type_imports {
             return on.import_specs();
         }
+        if !file.has_decorators() {
+            return on.finish();
+        }
 
         // `parserOptions` only matter if there's no program to get the options from.
         let (experimental_decorators, emit_decorator_metadata) = match file.types() {

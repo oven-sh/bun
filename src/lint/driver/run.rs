@@ -6,10 +6,10 @@ use crate::discover::{self, Status, Target};
 use crate::doctor::{self, Modules};
 use crate::format::{self, Format};
 use crate::inferred::Inferred;
-use crate::lint::{Context, elapsed};
+use crate::lint::{Context, InProject, elapsed};
 use crate::results::{Counts, FileResult};
 use crate::suppressions::{self, Saved, Suppressions};
-use crate::typed::{self, Typed};
+use crate::typed::{self, LeftOut, Typed};
 use crate::{Linter, explain, fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort;
@@ -22,9 +22,10 @@ use bun_lint::linter::{
     FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
 };
 use bun_sema::resolve::ScriptKind;
-use bun_sema::util::FxHashSet;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -210,6 +211,10 @@ enum Needs {
     Engine,
     /// A rule or processor for which the engine has to run the config file and everything it imports.
     Configuration,
+    /// A Svelte component or module for which ESLint's parser can create a TypeScript program: for its
+    /// [residual](crate::svelte::Residual), or once a hosted rule asks for parser services. Each lane keeps its own
+    /// programs: see [`Work::typed`]. One of at least [`HEAVY`] bytes is a [`Needs::Program`].
+    Typed,
     /// A file of at least [`HEAVY`] bytes, which makes an engine's memory grow.
     Heavy,
     /// ESLint's own `Linter` with a parser that builds a TypeScript program, which takes gigabytes.
@@ -219,6 +224,13 @@ enum Needs {
 /// The files that are linted without types, as a work queue for the threads that have a VM.
 struct Files<'f> {
     heavy: &'f [&'f Target],
+    /// [`Needs::Typed`]. The lanes begin with them.
+    typed: Guarded<TypedFiles<'f>>,
+    /// The other VMs take them too, once `with_engine` is handed out. With `--fix` they don't, since all passes over a
+    /// file stay in one VM.
+    shares_typed: bool,
+    /// [`Work::most_realms`] while a thread checks the components.
+    early_realms: usize,
     /// Files that need a VM, largest first.
     with_engine: &'f [&'f Target],
     plain: &'f [&'f Target],
@@ -232,10 +244,47 @@ struct Files<'f> {
     lint: &'f (dyn Fn(&Target) + Sync),
 }
 
+/// The most VMs while a thread type-checks the components. The program takes as much memory as several VMs, and is freed
+/// after the check.
+const REALMS_DURING_CHECK: usize = 2;
+
+/// The typed files that haven't been taken.
+#[derive(Default)]
+struct TypedFiles<'f> {
+    /// Can be linted: largest first, or in the order in which they were checked.
+    ready: VecDeque<&'f Target>,
+    /// Components whose types aren't checked yet, by path.
+    unchecked: FxHashMap<&'f [u8], &'f Target>,
+}
+
 impl Files<'_> {
     fn lint_plain(&self) -> bool {
         let next = (self.plain).get(self.next_plain.fetch_add(1, Ordering::Relaxed));
         next.map(|target| (self.lint)(target)).is_some()
+    }
+
+    /// The component at `path` has been checked.
+    fn note_checked(&self, path: &[u8]) {
+        let mut typed = self.typed.lock();
+        if let Some(target) = typed.unchecked.remove(path) {
+            typed.ready.push_back(target);
+        }
+    }
+
+    /// Everything that can be checked has been. What's left is linted without the outcome of a check: a component that
+    /// can't be read, for example.
+    fn note_all_checked(&self) {
+        let mut typed = self.typed.lock();
+        let left = std::mem::take(&mut typed.unchecked);
+        let mut left: Vec<&Target> = left.into_values().collect();
+        bun_lint::utils::sort::sort_by(&mut left, |a, b| a.path.cmp(&b.path));
+        typed.ready.extend(left);
+    }
+
+    /// How many `with_engine` files were handed out.
+    fn handed_out(&self) -> usize {
+        // It also counts the calls that found none.
+        (self.handed_out.load(Ordering::Relaxed)).min(self.with_engine.len())
     }
 }
 
@@ -249,9 +298,31 @@ impl Work for Files<'_> {
         next.map(|target| (self.lint)(target)).is_some()
     }
 
+    fn has_typed(&self) -> bool {
+        let typed = self.typed.lock();
+        !typed.ready.is_empty() || !typed.unchecked.is_empty()
+    }
+
+    fn typed(&self) -> bool {
+        let (next, is_last) = {
+            let mut typed = self.typed.lock();
+            (typed.ready.pop_front(), typed.unchecked.is_empty())
+        };
+        let Some(target) = next else {
+            return !is_last;
+        };
+        (self.lint)(target);
+        true
+    }
+
     fn light(&self, realm: usize) -> bool {
         if self.handed_out.fetch_add(1, Ordering::Relaxed) >= self.with_engine.len() {
-            return self.lint_plain();
+            // Read once: if they're released right after this, the thread still has to come back for them.
+            if self.holds_typed() {
+                self.lint_plain();
+                return true;
+            }
+            return (self.shares_typed && self.typed()) || self.lint_plain();
         }
         // A VM never gives back the memory its largest file needed. So a few VMs work down from the largest files and the
         // rest work up from the smallest, until they meet.
@@ -270,23 +341,70 @@ impl Work for Files<'_> {
         self.handed_out.load(Ordering::Relaxed) < self.with_engine.len()
     }
 
+    fn holds_typed(&self) -> bool {
+        let typed = self.typed.lock();
+        typed.ready.is_empty() && !typed.unchecked.is_empty()
+    }
+
+    fn has_plain(&self) -> bool {
+        self.next_plain.load(Ordering::Relaxed) < self.plain.len()
+    }
+
+    fn most_realms(&self) -> usize {
+        match self.typed.lock().unchecked.is_empty() {
+            true => usize::MAX,
+            false => self.early_realms,
+        }
+    }
+
     fn can_have_helpers(&self, realm: usize) -> bool {
         self.realms_with_helpers.contains(&realm)
     }
 }
 
-fn needs(target: &Target) -> Needs {
+/// `typed_by_comments` holds the paths of the files whose comments make their residual typed
+/// ([`crate::svelte::is_typed_by_comments`]).
+fn needs(target: &Target, typed_by_comments: &FxHashSet<&[u8]>) -> Needs {
     let Status::Matched(config) = &target.status else {
         return Needs::Nothing;
     };
-    let mut on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
+    // On a natively linted component, ESLint runs only the rules that only it can run, plus every other JavaScript
+    // plugin rule. It's only asked for a TypeScript program for the ones that read types. If it runs none, the
+    // JavaScript plugin rules run in a native engine.
+    let is_component = crate::svelte::is_native(&target.path, config);
+    let residual = match is_component {
+        true => crate::svelte::Residual::of(config),
+        false => (crate::svelte::is_script(&target.path, config))
+            .then(|| crate::svelte::Residual::for_script(config))
+            .flatten(),
+    };
+    let has_hosted_rules = is_component && crate::svelte::has_hosted_rules(config);
+    match &residual {
+        _ if typed_by_comments.contains(&target.path[..]) => {
+            return Needs::Typed.or_program(target);
+        }
+        None if is_component && !has_hosted_rules => return Needs::Nothing,
+        Some(residual) if residual.is_typed => return Needs::Typed.or_program(target),
+        // A hosted rule that asks for parser services runs in ESLint, which then creates a program.
+        _ if has_hosted_rules && config.language.wants_types => {
+            return Needs::Typed.or_program(target);
+        }
+        _ => {}
+    }
     let route = target.route();
     if route == Route::Language {
         return Needs::Nothing;
     }
-    if route != Route::Native && config.language.wants_types {
+    if route != Route::Native && config.language.wants_types && !is_component {
         return Needs::Program;
     }
+    needs_for_rules(target, config)
+}
+
+/// What the JavaScript rules of `config` need.
+fn needs_for_rules(target: &Target, config: &ResolvedConfig) -> Needs {
+    let mut on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
+    let route = target.route();
     let processor = config
         .processor_location
         .as_ref()
@@ -326,6 +444,14 @@ fn may_be_handed_back(target: &Target) -> bool {
 }
 
 impl Needs {
+    /// A typed file of at least [`HEAVY`] bytes stays with the first engine, as a program does.
+    fn or_program(self, target: &Target) -> Needs {
+        match target.size >= HEAVY as u64 {
+            true => Needs::Program,
+            false => self,
+        }
+    }
+
     fn or_heavy(self, target: &Target) -> Needs {
         match target.size >= HEAVY as u64 {
             true => Needs::Heavy,
@@ -714,6 +840,10 @@ impl Run<'_> {
         if let Some(error) = config.error.as_ref().filter(|_| route != Route::Eslint) {
             return Err(Fatal(invalid_config(loader, &loaded, error)));
         }
+        let outside = (context.svelte)
+            .config_outside_components(&path, config, context.cwd)
+            .filter(|_| route == Route::Native);
+        let config = outside.as_ref().unwrap_or(config);
         if route == Route::Unsupported && config.route_without_processor(&path) == Route::Eslint {
             context.needs_eslint.lock().push((path, loaded.flavor));
             return Ok(Linted {
@@ -740,6 +870,25 @@ impl Run<'_> {
             return Ok(Linted {
                 results: vec![result],
                 files: 1,
+                listed: None,
+            });
+        }
+        if crate::svelte::route(&path, config) == Some(true) && crate::svelte::is_reproduced(&text)
+        {
+            let file = (display_path, &path[..]);
+            let result = context.lint_component(&loaded, file, text, config, &on_circular_fixes);
+            return Ok(Linted {
+                files: usize::from(result.is_some()),
+                results: result.into_iter().collect(),
+                listed: None,
+            });
+        }
+        if let Some(config) = context.svelte.config_for_script(&path, config) {
+            let file = (display_path, &path[..]);
+            let result = context.lint_script(&loaded, file, text, &config, &on_circular_fixes);
+            return Ok(Linted {
+                files: usize::from(result.is_some()),
+                results: result.into_iter().collect(),
                 listed: None,
             });
         }
@@ -778,7 +927,7 @@ impl Run<'_> {
                 text: Some(text.clone()),
             };
             if let Some(Some(result)) =
-                typed::lint(context, self.environment, &[file], &on_circular_fixes).pop()
+                typed::lint(context, self.environment, &[file], None, &on_circular_fixes).pop()
             {
                 return Ok(Linted {
                     results: vec![result],
@@ -792,6 +941,7 @@ impl Run<'_> {
                 &path,
                 text.clone(),
                 config,
+                None,
                 &on_circular_fixes,
             );
             let file = Typed {
@@ -800,7 +950,7 @@ impl Run<'_> {
                 text: Some(text.clone()),
             };
             let result = without_types.or_else(|| {
-                typed::lint(context, self.environment, &[file], &on_circular_fixes).pop()?
+                typed::lint(context, self.environment, &[file], None, &on_circular_fixes).pop()?
             });
             if let Some(result) = result {
                 return Ok(Linted {
@@ -891,6 +1041,17 @@ impl Run<'_> {
         });
         if let Some(error) = invalid {
             return Err(Fatal(error));
+        }
+        for target in &mut targets {
+            let outside = match &target.status {
+                Status::Matched(config) if target.route() == Route::Native => {
+                    (context.svelte).config_outside_components(&target.path, config, context.cwd)
+                }
+                _ => None,
+            };
+            if let Some(config) = outside {
+                target.status = Status::Matched(config);
+            }
         }
         let (supported, unsupported): (Vec<Target>, Vec<Target>) =
             targets
@@ -995,9 +1156,36 @@ impl Run<'_> {
             };
             loader.warn(&[b"Skipped ", &count, rules, remedy, them]);
         }
+        // The components' typed programs are checked together. If one is rejected, ESLint lints the component with
+        // types.
+        let components = crate::svelte::components_wanting_types(&supported, &|target, config| {
+            loader.wants_types(&target.loaded, config)
+        });
+        let prefill = |on_kept: Option<&(dyn Fn(&[u8]) + Sync)>| {
+            let for_each =
+                |count: usize, work: &(dyn Fn(usize) + Sync)| pool.for_each(count, 1, work);
+            context.prefill_types_of(&components, &for_each, on_kept)
+        };
+        // A program is only created on a lane, so these are found before any file is linted.
+        let mut typed_by_comments: FxHashSet<&[u8]> = (supported.iter())
+            .filter(|it| crate::svelte::is_typed_by_comments(it, self.options.inline_config))
+            .map(|it| &it.path[..])
+            .collect();
+        // A rejected component is a typed file. If each of them is one anyway, nothing before the linting depends on which
+        // are rejected, so they're checked later.
+        let defers = !(self.options.fix || self.options.fix_dry_run)
+            && !components.is_empty()
+            && (components.iter()).all(|(it, _)| needs(it, &typed_by_comments) == Needs::Typed);
+        if !defers {
+            let refused = prefill(None);
+            let refused = supported.iter().filter(|it| refused.contains(&it.path));
+            typed_by_comments.extend(refused.map(|it| &it.path[..]));
+        }
+        let needs = |target: &Target| needs(target, &typed_by_comments);
         let with_engine = (supported.iter()).filter(|it| needs(it) != Needs::Nothing);
-        let shared = with_engine.clone().filter(|it| needs(it) < Needs::Heavy);
+        let shared = with_engine.clone().filter(|it| needs(it) < Needs::Typed);
         let size: u64 = shared.map(|it| it.size).sum();
+        let typed = (without_types.iter()).filter(|it| needs(it) == Needs::Typed);
         // Files that a rule may hand back to its package's JavaScript version.
         let may_need_realm =
             (supported.iter()).filter(|it| may_be_handed_back(it) && it.size < HEAVY as u64);
@@ -1014,20 +1202,33 @@ impl Run<'_> {
             .map(|it| &*it.configured.rule);
         let has_memory_to_spare = (context.js_plugins).expect_rules(on, loads_more);
         let count = with_engine.count() + may_need_realm.clone().count();
-        (context.js_plugins).expect(count, size, pool.threads());
+        (context.js_plugins).expect(count, size, typed.count(), pool.threads());
         (context.js_plugins).may_need_realm(may_need_realm.map(|it| it.size).sum());
         let mut in_no_program: FxHashSet<&[u8]> = FxHashSet::default();
+        // These wait for types only if a rule asks for them.
+        let mut in_project: FxHashMap<&[u8], InProject> = FxHashMap::default();
         if !with_types.is_empty() {
             if !is_oxlint {
                 loader.advise_about_typescript();
             }
             let (targets, files): (Vec<&Target>, Vec<Typed>) = with_types.into_iter().unzip();
-            let linted = typed::lint(context, self.environment, &files, &on_circular_fixes);
+            let mut left_out = LeftOut::new(Vec::new());
+            let linted = typed::lint(
+                context,
+                self.environment,
+                &files,
+                (!(self.options.fix || self.options.fix_dry_run)).then_some(&left_out),
+                &on_circular_fixes,
+            );
+            let left_out = std::mem::take(left_out.get_mut()).into_iter();
+            in_project.extend(left_out.map(|(index, it)| (&targets[index].path[..], it)));
             for (target, result) in targets.into_iter().zip(linted) {
                 match result {
                     Some(result) => results.push(result),
                     None => {
-                        in_no_program.insert(&target.path);
+                        if !in_project.contains_key(&target.path[..]) {
+                            in_no_program.insert(&target.path);
+                        }
                         without_types.push(target);
                     }
                 }
@@ -1035,6 +1236,12 @@ impl Run<'_> {
             results.append(&mut context.invalid_tsconfigs.lock().results);
         }
         phases.checking = started.elapsed().as_secs_f64();
+        let needs = |target: &Target| match &target.status {
+            Status::Matched(config) if in_project.contains_key(&target.path[..]) => {
+                needs_for_rules(target, config)
+            }
+            _ => needs(target),
+        };
 
         let started = Instant::now();
         // Slowest first, so no thread starts a slow file when the others are nearly done: files that need JavaScript,
@@ -1044,16 +1251,27 @@ impl Run<'_> {
         });
         let count = |least: Needs| without_types.partition_point(|target| needs(target) >= least);
         let (with_engine, plain) = without_types.split_at(count(Needs::Engine));
-        let (programs, heavy) = (count(Needs::Program), count(Needs::Heavy));
+        let programs = count(Needs::Program);
+        let (heavy_end, typed_end) = (count(Needs::Heavy), count(Needs::Typed));
         let realms = realms_for(size, pool.threads());
         let sharing = realms.min(context.js_plugins.realms_that_fit());
         let is_linted_once = |it: &&Target| it.route() == Route::Native && it.framework().is_none();
-        let with_extra = realms + usize::from(heavy > 0) + usize::from(has_memory_to_spare);
+        // Helpers are for files that are linted in one pass. A Svelte file can also have a residual for ESLint.
+        let has_svelte = supported.iter().any(|it| match &it.status {
+            Status::Matched(config) => {
+                crate::svelte::is_native(&it.path, config)
+                    || crate::svelte::is_script(&it.path, config)
+            }
+            _ => false,
+        });
+        let with_extra = realms + usize::from(heavy_end > 0) + usize::from(has_memory_to_spare);
         // They take a few megabytes.
         let can_have_helpers = (has_memory_to_spare || size >= 1 << 20)
             && realms < 5
             && 3 * with_extra <= pool.threads()
             && !(self.options.fix || self.options.fix_dry_run)
+            && typed_end == heavy_end
+            && !has_svelte
             && with_engine.iter().all(is_linted_once);
         // Two such files at once would take more.
         let has_huge = with_engine.first().is_some_and(|it| it.size >= 1 << 20);
@@ -1061,8 +1279,20 @@ impl Run<'_> {
             true => usize::from(has_huge)..with_extra,
             false => 0..0,
         };
-        let heavy = programs + count_for_one_realm(&with_engine[programs..heavy], size, sharing);
-        let (heavy, with_engine) = with_engine.split_at(heavy);
+        // The files that build a program stay with the first engine. Of the other heavy ones, those that don't fit there go
+        // to every engine, before the light files.
+        let kept = programs + count_for_one_realm(&with_engine[programs..heavy_end], size, sharing);
+        let heavy = &with_engine[..kept];
+        let typed = &with_engine[heavy_end..typed_end];
+        let with_engine: Vec<&Target> = (with_engine[kept..heavy_end].iter())
+            .chain(&with_engine[typed_end..])
+            .copied()
+            .collect();
+        let with_engine = &with_engine[..];
+        debug_assert_eq!(
+            heavy.len() + typed.len() + with_engine.len() + plain.len(),
+            without_types.len()
+        );
         pool.expect_files(without_types.iter().map(|it| it.size).sum());
         let (mut results, mut failure) = (Guarded::new(results), Guarded::new(None));
         // The files on which a JavaScript rule asks for types, if their config turns types on.
@@ -1076,7 +1306,8 @@ impl Run<'_> {
         };
         let lint = |target: &Target| {
             let waiting = can_get_types(target).then_some(&waiting_for_types);
-            match context.lint_file(target, &on_circular_fixes, waiting) {
+            let project = in_project.get(&target.path[..]);
+            match context.lint_file(target, project, &on_circular_fixes, waiting) {
                 Ok(Some(result)) => results.lock().push(result),
                 Ok(None) => {}
                 Err(error) => {
@@ -1084,8 +1315,28 @@ impl Run<'_> {
                 }
             }
         };
+        // One thread checks the components while the VMs lint the other files, and those that are checked. A Svelte module's
+        // rules run where those of the other files do, so it can't be held back.
+        let is_component = |it: &&Target| match &it.status {
+            Status::Matched(config) => crate::svelte::is_native(&it.path, config),
+            _ => false,
+        };
+        let overlaps = defers && pool.threads() >= 2 && typed.iter().all(is_component);
+        let typed_files = match overlaps {
+            true => TypedFiles {
+                unchecked: typed.iter().map(|it| (&it.path[..], *it)).collect(),
+                ..TypedFiles::default()
+            },
+            false => TypedFiles {
+                ready: typed.iter().copied().collect(),
+                ..TypedFiles::default()
+            },
+        };
         let files = Files {
             heavy,
+            typed: Guarded::new(typed_files),
+            shares_typed: !(self.options.fix || self.options.fix_dry_run),
+            early_realms: REALMS_DURING_CHECK.min(pool.threads() - 1),
             with_engine,
             plain,
             next_heavy: AtomicUsize::new(0),
@@ -1095,11 +1346,18 @@ impl Run<'_> {
             realms_with_helpers,
             lint: &lint,
         };
-        let workers = match heavy.is_empty() && with_engine.is_empty() {
+        let workers = match heavy.is_empty() && typed.is_empty() && with_engine.is_empty() {
             true => pool.threads_for(plain.iter().map(|it| it.size).sum()),
             false => pool.threads(),
         };
-        let mut lint_plain = || {
+        // How long the components' check took, if it's part of the time since `started`.
+        let mut checking = 0.0;
+        if defers && !overlaps {
+            let started = Instant::now();
+            prefill(None);
+            checking = started.elapsed().as_secs_f64();
+        }
+        let lint_plain = || {
             pool.for_each(workers, 1, &|worker| {
                 // Not on a thread that starts late
                 if worker + 1 == workers.min(8)
@@ -1112,19 +1370,36 @@ impl Run<'_> {
                 while worker + context.js_plugins.busy() < pool.threads() && files.lint_plain() {}
             });
         };
-        match heavy.is_empty() && with_engine.is_empty() {
+        let mut early = None;
+        let mut meanwhile = || {
+            if overlaps {
+                let started = Instant::now();
+                let refused = prefill(Some(&|path| {
+                    files.note_checked(path);
+                    context.js_plugins.wake();
+                }));
+                checking = started.elapsed().as_secs_f64();
+                early = Some((files.handed_out(), refused.len()));
+                files.note_all_checked();
+                context.js_plugins.wake();
+            }
+            lint_plain();
+        };
+        match heavy.is_empty() && typed.is_empty() && with_engine.is_empty() {
             true => lint_plain(),
             // No VM could start. Lint them here anyway, so that each one fails with the reason.
             false
                 if (context.js_plugins)
-                    .work_off(&files, &mut lint_plain)
+                    .work_off(&files, &mut meanwhile)
                     .is_err() =>
             {
                 files.finish_here();
             }
             false => {}
         }
-        phases.linting = started.elapsed().as_secs_f64();
+        phases.linting = started.elapsed().as_secs_f64() - checking;
+        phases.checking += checking;
+        phases.early = early;
         // Nothing below puts a file aside again: a file that has types doesn't wait for them, and the last resort has no
         // list to add to.
         let waiting = std::mem::take(&mut *waiting_for_types.lock());
@@ -1144,11 +1419,11 @@ impl Run<'_> {
                 text: None,
             });
             let files: Vec<Typed> = files.collect();
-            let linted = typed::lint(context, self.environment, &files, &on_circular_fixes);
+            let linted = typed::lint(context, self.environment, &files, None, &on_circular_fixes);
             for (&(target, _), result) in waiting.iter().zip(linted) {
                 // A file that's in no program is linted without the rule.
                 let result = result.map_or_else(
-                    || context.lint_file(target, &on_circular_fixes, None),
+                    || context.lint_file(target, None, &on_circular_fixes, None),
                     |it| Ok(Some(it)),
                 )?;
                 results.get_mut().extend(result);
@@ -1204,6 +1479,7 @@ impl Run<'_> {
             bun_lint_unicorn::RULES,
             bun_lint_react::RULES,
             bun_lint_jest::RULES,
+            bun_lint_svelte::RULES,
             bun_lint_json::RULES,
             bun_lint_markdown::RULES,
         ])
@@ -1334,6 +1610,7 @@ impl Run<'_> {
         let broken_fixes = Guarded::new(Vec::new());
         let handed_back = Guarded::new(Vec::new());
         let (unread, needs_eslint) = (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
+        let svelte = crate::svelte::Shared::default();
         let formatter =
             crate::fmt::ForRules::new(environment, options.bun_format_defaults.as_deref());
         let only = (options.only.as_ref()).map(|it| git::Files::read(it, environment, true));
@@ -1378,6 +1655,8 @@ impl Run<'_> {
             formatter: &formatter,
             inferred: inferred.as_ref(),
             timing: &timing,
+            svelte: &svelte,
+            environment,
         };
         if let Some(file) = &options.print_config {
             let file_name: &[u8] = match file.is_empty() {
@@ -2140,6 +2419,12 @@ impl Run<'_> {
             self.out.stderr,
             "\n  linted without the name filter: {without_filter} files\n  linted with types: {with_types} files"
         );
+        if let Some((files, refused)) = phases.early {
+            let _ = writeln!(
+                self.out.stderr,
+                "  started during the type check of components: {files} files, refused components: {refused}"
+            );
+        }
     }
 }
 
@@ -2210,6 +2495,9 @@ struct Phases {
     checking: f64,
     linting: f64,
     formatting: f64,
+    /// If the components were type-checked while other files were linted: how many of those had been handed out by the
+    /// end of it, and how many components were rejected.
+    early: Option<(usize, usize)>,
 }
 
 /// Tells the user that the files at `paths` weren't linted. `because` is the reason, worded for one file and for

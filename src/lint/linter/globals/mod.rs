@@ -163,8 +163,7 @@ fn globals_ecma_version(language: &LanguageOptions) -> u32 {
 }
 
 /// ESLint's `configGlobals` in key order: what each ECMAScript version adds, what `sourceType: "commonjs"` defines,
-/// then `languageOptions.globals`. An existing entry keeps its position and gets the later setting. The entries of
-/// `languageOptions.globals` are sorted by name, because the config's order isn't kept.
+/// then `languageOptions.globals`. An existing entry keeps its position and gets the later setting.
 pub fn config_globals_in_order(language: &LanguageOptions) -> Vec<(Cow<'static, [u8]>, Global)> {
     let mut all: Vec<(Cow<'static, [u8]>, Global)> =
         Vec::with_capacity(80 + language.globals.len());
@@ -188,12 +187,15 @@ pub fn config_globals_in_order(language: &LanguageOptions) -> Vec<(Cow<'static, 
         add(tables::COMMONJS.0, tables::COMMONJS.1);
     }
     let defined = all.len();
-    for (name, setting) in language.globals.iter() {
+    for (name, setting) in language.globals_in_order() {
         match all.iter_mut().take(defined).find(|it| *it.0 == **name) {
             Some(existing) => existing.1 = *setting,
             None => all.push((Cow::Owned(name.to_vec()), *setting)),
         }
     }
+    crate::utils::sort::sort_by_cached_key(&mut all, |it| {
+        bun_core::fmt::js_array_index(&it.0).unwrap_or(u32::MAX)
+    });
     all
 }
 
@@ -210,6 +212,8 @@ pub struct ConfigGlobals {
     libs: Box<[u8]>,
     /// The names that the libraries define, in typescript-eslint's order.
     lib_order: Box<[u16]>,
+    /// A hash of `libs` and `lib_order`.
+    libs_hash: u64,
 }
 
 impl ConfigGlobals {
@@ -251,7 +255,10 @@ impl ConfigGlobals {
         });
         shadowed_by_off.dedup_by(|a, b| a.0 == b.0);
         let (libs, lib_order) = Self::libs(language);
+        let mut lib_bytes = libs.to_vec();
+        lib_bytes.extend(lib_order.iter().flat_map(|it| it.to_le_bytes()));
         ConfigGlobals {
+            libs_hash: bun_wyhash::hash(&lib_bytes),
             settings,
             shadowed_by_off,
             libs,
@@ -335,36 +342,19 @@ impl ConfigGlobals {
 }
 
 impl LanguageOptions {
-    /// The number of names [`Self::lib_name`] knows.
-    pub fn lib_name_count() -> usize {
-        tables::NAME_ENDS.len()
+    /// A hash of what TypeScript's libraries define.
+    pub fn libs_hash(&self) -> u64 {
+        self.config_globals().libs_hash
     }
 
-    /// The name with the number `id`. Empty if there is none.
-    pub fn lib_name(id: usize) -> &'static [u8] {
-        name_at(id)
-    }
-
-    /// The [`Self::lib_variable_entries`] entry for `name`.
-    pub fn lib_variable_entry(&self, name: &[u8]) -> Option<u32> {
-        let id = id_of(name)?;
-        let flags = (self.config_globals().libs[id / 4] >> (id % 4 * 2)) & 3;
-        (flags != 0).then_some((id as u32) << 2 | u32::from(flags))
-    }
-
-    /// [`Self::lib_variables`] as numbers: the name's number `<< 2`, plus 1 if it's a type and 2 if it's a value.
-    pub fn lib_variable_entries(&self) -> impl Iterator<Item = u32> + '_ {
-        let ConfigGlobals {
-            libs, lib_order, ..
-        } = self.config_globals();
-        lib_order.iter().map(move |&id| {
-            let flags = (libs[usize::from(id) / 4] >> (id % 4 * 2)) & 3;
-            u32::from(id) << 2 | u32::from(flags)
-        })
+    /// Whether TypeScript's libraries define `name` as a type, and as a value. `None` if they don't define it.
+    pub fn lib_variable(&self, name: &[u8]) -> Option<(bool, bool)> {
+        let flags = self.config_globals().lib(name);
+        (flags != 0).then_some((flags & TYPE != 0, flags & VALUE != 0))
     }
 
     /// The variables that TypeScript's libraries define, in typescript-eslint's order: the name, whether it's a type,
-    /// whether it's a value.
+    /// whether it's a value. [`Self::lib_variable`] also knows the `const` of `x as const`, which comes after them.
     pub fn lib_variables(&self) -> impl Iterator<Item = (&'static [u8], bool, bool)> + '_ {
         let ConfigGlobals {
             libs, lib_order, ..

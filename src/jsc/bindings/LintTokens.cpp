@@ -19,6 +19,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/ObjectInitializationScope.h>
 #include <JavaScriptCore/ParseInt.h>
+#include <JavaScriptCore/ProxyObject.h>
 #include <wtf/text/MakeString.h>
 
 namespace Bun {
@@ -169,7 +170,9 @@ JSObject* createToken(JSGlobalObject* globalObject, LintHost* host, LintTokenLis
     bool isRegex = kind == LintTokenKind::RegularExpression;
     bool isComment = &list == &state.comments;
     LintTokenShape::Kind shapeKind;
-    if (host->isOxlint())
+    if (kind >= LintTokenKind::HTMLText)
+        shapeKind = LintTokenShape::SvelteToken;
+    else if (host->isOxlint())
         shapeKind = isComment ? LintTokenShape::OxlintComment : LintTokenShape::OxlintToken;
     else if (!host->isEspree() && host->hasStartEnd())
         shapeKind = isRegex ? LintTokenShape::TypeScriptRegexWithStartEnd : LintTokenShape::TypeScriptTokenWithStartEnd;
@@ -1377,6 +1380,10 @@ constexpr ASCIILiteral tokenTypeNames[lintTokenKindCount] = {
     "Line"_s,
     "Block"_s,
     "Shebang"_s,
+    "HTMLText"_s,
+    "HTMLIdentifier"_s,
+    "HTMLComment"_s,
+    "MustacheKeyword"_s,
 };
 
 } // namespace
@@ -1526,6 +1533,7 @@ void initializeShapes(VM& vm, JSGlobalObject* globalObject, LintHost* host)
     JSCell* oxlintLoc = createGetter(globalObject, "get loc"_s, jsLintOxlintLoc);
     initializeShape(vm, globalObject, host, LintTokenShape::OxlintToken, createClass(vm, globalObject, "Token"_s, 0), oxlintLoc, { typeKey, valueKey, regexKey, startKey, endKey, rangeKey, locKey });
     initializeShape(vm, globalObject, host, LintTokenShape::OxlintComment, createClass(vm, globalObject, "Comment"_s, 0), oxlintLoc, { typeKey, valueKey, startKey, endKey, rangeKey, locKey });
+    initializeShape(vm, globalObject, host, LintTokenShape::SvelteToken, objectPrototype, otherLoc, { typeKey, valueKey, rangeKey, locKey });
 }
 
 } // namespace
@@ -1549,7 +1557,14 @@ void LintTokenState::finishCreation(VM& vm, JSGlobalObject* globalObject, LintHo
     initializeList(0, "comments"_s, "get comments"_s, jsLintComments, lintProgramComments);
     initializeList(1, "tokens"_s, "get tokens"_s, jsLintTokens, lintProgramTokens);
 
-    JSObject* prototype = constructEmptyObject(globalObject);
+    // The proxy is there from the start: to put one above an object that is a prototype already makes all arrays of the realm slow
+    // (JSGlobalObject::haveABadTime).
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSObject* handler = constructEmptyObject(globalObject);
+    parentHandler.set(vm, host, handler);
+    JSObject* parent = ProxyObject::create(globalObject, globalObject->objectPrototype(), handler);
+    scope.assertNoException();
+    JSObject* prototype = constructEmptyObject(globalObject, parent);
     auto* store = LintTokenStoreConstructor::create(vm, globalObject, prototype);
     prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), store, static_cast<unsigned>(PropertyAttribute::DontEnum));
     for (auto& method : methods)
@@ -1575,7 +1590,9 @@ void LintTokenState::reset()
 void addLintTokenFunctions(JSGlobalObject* globalObject, JSObject* native)
 {
     VM& vm = globalObject->vm();
-    Bun::putDirectNamed(vm, native, "TokenStore"_s, LintHost::from(globalObject)->tokens.constructor.get());
+    LintTokenState& state = LintHost::from(globalObject)->tokens;
+    Bun::putDirectNamed(vm, native, "TokenStore"_s, state.constructor.get());
+    Bun::putDirectNamed(vm, native, "parentOfTokenStore"_s, state.parentHandler.get());
 }
 
 } // namespace Bun

@@ -1,5 +1,6 @@
 //! The report for one file: ESLint's `LintResult`.
 
+use crate::configs::Loaded;
 use bun_lint::context::Severity;
 use bun_lint::linter::{LintMessage, ResolvedConfig};
 use bun_lint::source::LineStarts;
@@ -48,6 +49,11 @@ pub(crate) struct Linted {
     pub(crate) has_source: bool,
     /// [`LintResult::run_keys`](bun_lint::linter::LintResult::run_keys), for when the file is linted again.
     pub(crate) run_keys: Vec<(u64, u128)>,
+    /// [`LintResult::processed`](bun_lint::linter::LintResult::processed), for when the file is linted again.
+    pub(crate) processed: Vec<LintMessage>,
+    /// For a natively linted component, the source its config was loaded from, so it can be linted again the same way
+    /// as the first time if ESLint lints it.
+    pub(crate) loaded: Option<Arc<Loaded>>,
 }
 
 pub(crate) struct FileResult {

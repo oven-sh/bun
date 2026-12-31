@@ -2079,6 +2079,8 @@ fn run_one(
             stops_like_tsc: false,
             uses_typescript_wording: true,
             after_file,
+            after_commit: None,
+            needs_program: None,
         };
         let began = std::time::Instant::now();
         let report = Report::default();
@@ -2429,6 +2431,8 @@ fn compare_task_groupings(projects: &[String], lib_dir: &str, threads: usize) ->
             stops_like_tsc: true,
             uses_typescript_wording: false,
             after_file: None,
+            after_commit: None,
+            needs_program: None,
         };
         bun_sema_driver::check_then(&request, |report| {
             let mut printed = Vec::new();

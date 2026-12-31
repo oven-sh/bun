@@ -33,8 +33,13 @@ enum class LintTokenKind : uint8_t {
     Line,
     Block,
     Shebang,
+    // svelte-eslint-parser's, in the markup of a component.
+    HTMLText,
+    HTMLIdentifier,
+    HTMLComment,
+    MustacheKeyword,
 };
-static constexpr size_t lintTokenKindCount = 15;
+static constexpr size_t lintTokenKindCount = 19;
 
 // How the object for a token or a comment is laid out. It's what the parser of the real tool makes, which depends on the kind.
 struct LintTokenShape {
@@ -50,8 +55,10 @@ struct LintTokenShape {
         TypeScriptRegexWithStartEnd,
         OxlintToken,
         OxlintComment,
+        // What svelte-eslint-parser makes of the markup.
+        SvelteToken,
     };
-    static constexpr size_t kindCount = 10;
+    static constexpr size_t kindCount = 11;
 
     JSC::WriteBarrier<JSC::Structure> structure;
     // What's in `loc`. With ESLint a CustomGetterSetter, which the location replaces when it's first read. oxlint has a getter.
@@ -111,6 +118,8 @@ struct LintTokenState {
 
     // Built once.
     JSC::WriteBarrier<JSC::JSObject> constructor;
+    // Of the proxy that `TokenStore.prototype` inherits from.
+    JSC::WriteBarrier<JSC::JSObject> parentHandler;
     JSC::WriteBarrier<JSC::Structure> instanceStructure;
     std::array<LintTokenShape, LintTokenShape::kindCount> shapes;
     std::array<LintLocShape, LintLocShape::kindCount> locShapes;
@@ -156,6 +165,7 @@ template<typename Visitor>
 void LintTokenState::visit(Visitor& visitor)
 {
     visitor.append(constructor);
+    visitor.append(parentHandler);
     visitor.append(instanceStructure);
     for (auto& shape : shapes) {
         visitor.append(shape.structure);
@@ -208,7 +218,7 @@ JSC_DECLARE_HOST_FUNCTION(jsLintIsSpaceBetweenTokens);
 JSC_DECLARE_HOST_FUNCTION(jsLintGetTokenOrCommentBefore);
 JSC_DECLARE_HOST_FUNCTION(jsLintGetTokenOrCommentAfter);
 
-// Adds `TokenStore` to `native`.
+// Adds `TokenStore` to `native`, and `parentOfTokenStore`, the handler of the proxy that its prototype inherits from.
 void addLintTokenFunctions(JSC::JSGlobalObject*, JSC::JSObject* native);
 
 } // namespace Bun

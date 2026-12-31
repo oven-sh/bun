@@ -922,6 +922,28 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.f[alias].stmt = statement;
                 statement
             }
+            Goal::Pattern => {
+                let base = self.s.var_decls.len();
+                let pat = self.identifier_or_pattern();
+                self.declare_pattern(pat, Declares::Lexical);
+                self.s.var_decls.push(VarDecl {
+                    pat,
+                    ty: TypeNodeId::NONE,
+                    init: ExprId::NONE,
+                    kind: VarKind::Let,
+                    flags: Flags::empty(),
+                    loc: TextRange {
+                        pos: start.pos,
+                        end: self.prev_end(),
+                    },
+                });
+                let declarations = take_span!(self, var_decls, base);
+                self.add_stmt(StmtKind::Var(declarations), start, Span::EMPTY)
+            }
+            Goal::Parameters => {
+                let function = self.arrow_function_of_parameters();
+                self.add_stmt(StmtKind::Expr(function), start, Span::EMPTY)
+            }
         };
         self.end = (self.prev_end(), self.lx.end);
         self.lx.stop();

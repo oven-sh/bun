@@ -1777,6 +1777,280 @@ describe.concurrent("scopes in JavaScript plugins", () => {
     timeout,
   );
 
+  // The configured globals of the next two tests. The code mentions each in another way, or not at all.
+  const configuredGlobals = {
+    zebra: "readonly",
+    apple: "writable",
+    WeakRef: "writable",
+    Map: "off",
+    read: "readonly",
+    declared: "writable",
+    commented: "readonly",
+    turnedOff: "readonly",
+    WeakSet: "readonly",
+    "été": "readonly",
+    10: "readonly",
+    last: "writable",
+  };
+  const mentions = `/* global commented:writable, turnedOff:off, WeakSet:off, own:writable */\nvar declared = read;\n`;
+  const lintGlobals = async (operations: string, order: string[]) => {
+    const config = `
+      const names = ${JSON.stringify([...Object.keys(configuredGlobals), "own"])};
+      const show = it =>
+        it && [
+          it.name, it.constructor.name, it.writeable, it.eslintImplicitGlobalSetting, it.eslintExplicitGlobal, it.eslintUsed, it.isTypeVariable, it.isValueVariable,
+          it.eslintExplicitGlobalComments?.length, it.defs.length, it.identifiers.length, it.references.length, it.scope.type,
+        ].join(" ");
+      const operations = ${operations};
+      const rule = name => ({
+        create: context => ({
+          Program(node) {
+            const scope = context.sourceCode.scopeManager.globalScope;
+            context.report({ node, message: JSON.stringify(operations[name](scope, context.sourceCode)) });
+          },
+        }),
+      });
+      const own = { rules: Object.fromEntries(Object.keys(operations).map(name => [name, rule(name)])) };
+      module.exports = Object.keys(operations).flatMap(name => [
+        {
+          files: [name + ".*", name + "-*"],
+          plugins: { own },
+          rules: { ["own/" + name]: "error" },
+          languageOptions: { sourceType: "script", globals: ${JSON.stringify(configuredGlobals)} },
+        },
+        { files: ["**/*.ts"], languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } } } },
+      ]);`;
+    const { raw, exitCode } = await lint(
+      { "eslint.config.cjs": config, ...Object.fromEntries(order.map(name => [name, mentions])) },
+      ["-f", "json", "--threads=1", ...order],
+    );
+    expect(exitCode).toBe(1);
+    const results: { filePath: string; messages: { message: string }[] }[] = JSON.parse(raw);
+    return Object.fromEntries(results.map(it => [basename(it.filePath), JSON.parse(it.messages[0].message)]));
+  };
+
+  // The expected output is what ESLint 10.16.0 with @typescript-eslint/parser 8.74.0 reports.
+  test(
+    "configured globals are the same whether or not the file mentions them, and however a rule reaches them",
+    async () => {
+      const operations = `{
+        listed: it => it.variables.filter(it => names.includes(it.name)).map(show),
+        asked: it => names.map(name => [it.set.has(name), show(it.set.get(name)) ?? null]),
+        iterated: it => [
+          [...it.set.keys()].join() === it.variables.map(it => it.name).join(),
+          [...it.set.values()].every((variable, index) => variable === it.variables[index]),
+          new Set(it.variables).size === it.set.size,
+        ],
+        askedThenListed: it => {
+          const [zebra, last] = [it.set.get("zebra"), it.set.get("last")];
+          return [zebra === it.set.get("zebra"), it.variables.includes(zebra), it.variables.at(-2) === last, [...it.set.values()].includes(zebra)];
+        },
+        listedThenAsked: it => {
+          const all = it.variables;
+          return [names.every(name => it.set.get(name) === all.find(it => it.name === name)), it.set.size === all.length, it.variables === all];
+        },
+        keys: it => [Object.keys(it.set.get("zebra")).join(), Object.keys(it.set.get("read")).join()],
+        used: (it, sourceCode) => [sourceCode.markVariableAsUsed("zebra"), it.set.get("zebra").eslintUsed, it.set.get("apple").eslintUsed ?? false],
+      }`;
+      const names = ["listed", "asked", "iterated", "askedThenListed", "listedThenAsked", "keys", "used"];
+      const found = await lintGlobals(
+        operations,
+        names.flatMap(name => [`${name}.js`, `${name}.ts`]),
+      );
+      const espree = [
+        "declared Variable true writable false     1 1 1 global",
+        "10 Variable false readonly false     0 0 0 global",
+        "WeakRef Variable true writable false     0 0 0 global",
+        "zebra Variable false readonly false     0 0 0 global",
+        "apple Variable true writable false     0 0 0 global",
+        "read Variable false readonly false     0 0 1 global",
+        "commented Variable true readonly true    1 0 0 0 global",
+        "été Variable false readonly false     0 0 0 global",
+        "last Variable true writable false     0 0 0 global",
+        "own Variable true  true    1 0 0 0 global",
+      ];
+      const typescript = [
+        "Map ImplicitLibVariable false readonly  false true true  0 0 0 global",
+        "WeakSet ImplicitLibVariable false readonly  false true true  0 0 0 global",
+        "WeakRef ImplicitLibVariable true writable false false true true  0 0 0 global",
+        "declared Variable true writable false false false true  1 1 1 global",
+        "10 Variable false readonly false false true true  0 0 0 global",
+        "zebra Variable false readonly false false true true  0 0 0 global",
+        "apple Variable true writable false false true true  0 0 0 global",
+        "read Variable false readonly false false true true  0 0 1 global",
+        "commented Variable true readonly true false true true 1 0 0 0 global",
+        "été Variable false readonly false false true true  0 0 0 global",
+        "last Variable true writable false false true true  0 0 0 global",
+        "own Variable true  true false true true 1 0 0 0 global",
+      ];
+      const asked = (listed: string[]) =>
+        [...Object.keys(configuredGlobals), "own"].map(name => {
+          const line = listed.find(it => it.startsWith(name + " "));
+          return [line !== undefined, line ?? null];
+        });
+      const settings = "eslintImplicitGlobalSetting,eslintExplicitGlobal,eslintExplicitGlobalComments,writeable";
+      const [espreeKeys, typescriptKeys] = [
+        `name,identifiers,references,defs,tainted,stack,scope,${settings}`,
+        `$id,defs,eslintUsed,identifiers,name,references,scope,${settings}`,
+      ];
+      expect(found).toEqual({
+        "listed.js": espree,
+        "listed.ts": typescript,
+        "asked.js": asked(espree),
+        "asked.ts": asked(typescript),
+        "iterated.js": [true, true, true],
+        "iterated.ts": [true, true, true],
+        "askedThenListed.js": [true, true, true, true],
+        "askedThenListed.ts": [true, true, true, true],
+        "listedThenAsked.js": [true, true, true],
+        "listedThenAsked.ts": [true, true, true],
+        "keys.js": [espreeKeys, espreeKeys],
+        "keys.ts": [typescriptKeys, typescriptKeys],
+        "used.js": [true, true, false],
+        "used.ts": [true, true, false],
+      });
+    },
+    timeout,
+  );
+
+  test(
+    "a plugin can write to a global variable that the file doesn't mention, and the next file has new ones",
+    async () => {
+      const operations = `{
+        arrays: it => {
+          const [zebra, apple] = [it.set.get("zebra"), it.set.get("apple")];
+          zebra.defs.push("def");
+          zebra.references[0] = "reference";
+          zebra.identifiers.unshift("one", "two");
+          apple.defs.length = 2;
+          apple.identifiers.splice(0, 0, 1);
+          const of = it => [it.defs, it.identifiers, it.references];
+          const others = it.variables.filter(other => other !== zebra && other !== apple && !["declared", "read"].includes(other.name));
+          return [of(it.set.get("zebra")), of(it.set.get("apple")).map(it => it.length), others.flatMap(of).flat().length, new Set(it.variables.flatMap(of)).size === it.variables.length * 3];
+        },
+        properties: it => {
+          const zebra = it.set.get("zebra");
+          Object.assign(zebra, { writeable: "mine", eslintUsed: true, extra: 1 });
+          delete zebra.name;
+          const same = it.variables.filter(it => it.extra === 1);
+          return [same.length, same[0] === zebra, it.set.get("zebra") === zebra, show(it.set.get("apple"))];
+        },
+        set: it => {
+          const size = it.set.size;
+          it.set.delete("apple");
+          it.set.set("zebra", 1).set("mine", 2);
+          return [it.set.size - size, it.set.has("apple"), it.set.get("zebra"), it.set.get("mine"), it.variables.length - size, it.variables.filter(it => ["zebra", "apple"].includes(it.name)).map(show)];
+        },
+        setAfterVariables: it => {
+          const size = it.variables.length;
+          it.variables.length = 0;
+          it.set.delete("last");
+          return [it.set.size - size, it.set.has("last"), show(it.set.get("zebra")), it.variables.length];
+        },
+        kept: (() => {
+          const [seen, sizes] = [new WeakSet(), []];
+          let last;
+          return it => {
+            const all = it.variables.flatMap(it => [it, it.defs, it.identifiers, it.references]);
+            const known = all.filter(it => seen.has(it)).length;
+            all.forEach(it => seen.add(it));
+            const before = last && [last.name, last.kept, last.scope === it, last.defs];
+            last = it.set.get("zebra");
+            const now = [last.kept, last.scope === it, [...last.defs]];
+            last.kept = sizes.push(all.length);
+            last.defs.push(last.kept);
+            return [sizes.length, known, before ?? null, now];
+          };
+        })(),
+      }`;
+      const names = ["arrays", "properties", "set", "setAfterVariables"];
+      const files = [
+        ...names.flatMap(name => [`${name}.js`, `${name}.ts`]),
+        ...["1.js", "2.js", "3.ts", "4.ts"].map(it => "kept-" + it),
+      ];
+      const {
+        "kept-1.js": kept1,
+        "kept-2.js": kept2,
+        "kept-3.ts": kept3,
+        "kept-4.ts": kept4,
+        ...found
+      } = await lintGlobals(operations, files);
+      const [zebra, apple] = ["zebra Variable false readonly false", "apple Variable true writable false"];
+      const [espree, typescript] = ["     0 0 0 global", " false true true  0 0 0 global"];
+      const arrays = [[["def"], ["one", "two"], ["reference"]], [2, 1, 0], 0, true];
+      expect(found).toEqual({
+        "arrays.js": arrays,
+        "arrays.ts": arrays,
+        "properties.js": [1, true, true, apple + espree],
+        "properties.ts": [1, true, true, apple + typescript],
+        "set.js": [0, false, 1, 2, 0, [zebra + espree, apple + espree]],
+        "set.ts": [0, false, 1, 2, 0, [zebra + typescript, apple + typescript]],
+        "setAfterVariables.js": [-1, false, zebra + espree, 0],
+        "setAfterVariables.ts": [-1, false, zebra + typescript, 0],
+      });
+      const fresh = [null, true, []];
+      expect([kept1, kept2, kept3, kept4].sort((a, b) => a[0] - b[0])).toEqual([
+        [1, 0, null, fresh],
+        [2, 0, ["zebra", 1, false, [1]], fresh],
+        [3, 0, ["zebra", 2, false, [2]], fresh],
+        [4, 0, ["zebra", 3, false, [3]], fresh],
+      ]);
+    },
+    timeout,
+  );
+
+  // The expected output is what ESLint 10.16.0 with @typescript-eslint/parser 8.74.0 reports.
+  test(
+    "a configured global named const is the variable that typescript-eslint defines for `as const`",
+    async () => {
+      const config = `
+        const rule = {
+          create: ({ sourceCode, report }) => ({
+            Program(node) {
+              const { variables, set } = sourceCode.scopeManager.globalScope;
+              const it = set.get("const");
+              const at = variables.indexOf(it);
+              report({
+                node,
+                message: JSON.stringify([
+                  variables[at - 1]?.name, variables[at + 1]?.name, variables.filter(it => it.name === "const").length,
+                  it.constructor.name, it.isTypeVariable, it.isValueVariable, it.writeable, it.eslintImplicitGlobalSetting, it.eslintExplicitGlobal, it.references.length,
+                ]),
+              });
+            },
+          }),
+        };
+        module.exports = [
+          {
+            files: ["**/*.ts"],
+            plugins: { own: { rules: { rule } } },
+            rules: { "own/rule": "error" },
+            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, globals: { const: "readonly" } },
+          },
+        ];`;
+      const files = {
+        "comment.ts": "/* global const:writable */ export let a = 1;\n",
+        "unused.ts": "export let a = 1;\n",
+        "used.ts": "export const a = [1] as const;\n",
+      };
+      const { raw, exitCode } = await lint({ "eslint.config.cjs": config, ...files }, [
+        "-f",
+        "json",
+        ...Object.keys(files),
+      ]);
+      const results: { filePath: string; messages: { message: string }[] }[] = JSON.parse(raw);
+      const found = results.map(it => [basename(it.filePath), JSON.parse(it.messages[0].message)]);
+      const place = ["ParameterDecorator", "constructor", 1, "ImplicitLibVariable", true, false];
+      expect(Object.fromEntries(found)).toEqual({
+        "comment.ts": [...place, true, "readonly", true, 0],
+        "unused.ts": [...place, false, "readonly", false, 0],
+        "used.ts": [...place, false, "readonly", false, 1],
+      });
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
   // The ids are what oxlint 1.87.0 passes to the rule, with one run per row, because it rejects two plugins with the
   // same name in one run.
   test(

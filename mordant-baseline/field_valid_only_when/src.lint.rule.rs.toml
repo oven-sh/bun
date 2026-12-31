@@ -1,0 +1,2 @@
+[bun_lint]
+"field_valid_only_when:src/lint/rule.rs" = 1

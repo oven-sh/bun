@@ -104,6 +104,7 @@ pub(crate) struct Listener {
     /// True if the selector isn't just a type name. On the same node, ESLint calls such listeners after the plain type
     /// names.
     is_complex_selector: bool,
+    selector: &'static str,
 }
 
 impl Listener {
@@ -124,6 +125,7 @@ impl Listener {
             within: Within::Anything,
             phase,
             is_complex_selector,
+            selector,
         }
     }
 
@@ -250,7 +252,7 @@ fn submit<'a, 'c>(
     document: &'c Document<'c>,
     reports: &mut Vec<Report>,
     node: Node<'c>,
-    (phase, is_complex_selector): (Phase, bool),
+    (phase, is_complex_selector, selector): (Phase, bool, &'static str),
 ) {
     let kind = node.kind();
     for it in reports.drain(..) {
@@ -273,7 +275,7 @@ fn submit<'a, 'c>(
             (Kind::Root, Phase::Exit) => report.at_the_end(),
             (_, Phase::Exit) => report.listened_on(node.span()).when(When::Leaving),
             (_, Phase::Enter) if is_complex_selector => {
-                report.listened_on(node.span()).by_selector()
+                report.listened_on(node.span()).by_selector(selector)
             }
             (_, Phase::Enter) => report.listened_on(node.span()),
         };
@@ -383,7 +385,7 @@ fn walk_for<'c>(document: &'c Document<'c>, listeners: &[Listener], rule: &mut d
                     document,
                     &mut context.reports,
                     node,
-                    (phase, listener.is_complex_selector),
+                    (phase, listener.is_complex_selector, listener.selector),
                 );
             }
             if let Err(error) = thrown {

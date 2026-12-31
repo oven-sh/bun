@@ -1,6 +1,6 @@
 //! Values that a [`Config`](super::Config) computes once and shares between threads.
 
-use crate::js_plugin::{Configured, Rule};
+use crate::js_plugin::{Configured, FileSettings, Rule};
 use crate::language::GlobalsFromOptions;
 use crate::linter::resolved::ResolvedConfig;
 use crate::options::Json;
@@ -15,6 +15,8 @@ pub(super) struct Cache {
     resolved: RwLock<Resolved>,
     /// The configured JavaScript plugin rules, keyed by the options as written.
     js_rules: RwLock<JsInstances>,
+    /// All different.
+    js_settings: RwLock<Vec<Arc<FileSettings>>>,
     /// Indexed by a rule's index in the registry: the options known to pass its schema.
     valid: RwLock<Vec<Vec<Arc<[Json]>>>>,
     /// Keyed by `$env` and `globals` in `languageOptions`.
@@ -26,6 +28,7 @@ impl Default for Cache {
         Cache {
             resolved: RwLock::new(Vec::new()),
             js_rules: RwLock::new(Vec::new()),
+            js_settings: RwLock::new(Vec::new()),
             valid: RwLock::new(Vec::new()),
             globals: RwLock::new(Vec::new()),
         }
@@ -111,6 +114,18 @@ impl Cache {
         }
         let made = make();
         rules.push((Arc::clone(options), Arc::clone(&made)));
+        made
+    }
+
+    /// Returns `made`, or the equal settings of another config. Many configs only differ in their rules, and a realm keeps
+    /// a copy of each.
+    pub(super) fn js_settings(&self, made: FileSettings) -> Arc<FileSettings> {
+        let mut all = self.js_settings.write();
+        if let Some(found) = all.iter().find(|it| it.has_same_data(&made)) {
+            return Arc::clone(found);
+        }
+        let made = Arc::new(made);
+        all.push(Arc::clone(&made));
         made
     }
 }

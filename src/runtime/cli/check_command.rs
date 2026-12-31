@@ -544,6 +544,8 @@ fn request<'a>(
         stops_like_tsc: true,
         uses_typescript_wording: false,
         after_file: None,
+        after_commit: None,
+        needs_program: None,
     }
 }
 

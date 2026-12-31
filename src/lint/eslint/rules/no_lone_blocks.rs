@@ -93,7 +93,7 @@ fn check<'a>(block: Stmt<'a>, body: List<'a, Stmt<'a>>, cx: &mut Cx<'a, NoLoneBl
         },
         Node::Func(func) if func.body_statements().is_some_and(has_one) => Placement::OnlyChild,
         Node::Func(_) => Placement::AmongSiblings,
-        Node::File(_) => Placement::Unnested,
+        parent @ Node::File(_) if ast_utils::is_program(parent) => Placement::Unnested,
         Node::Case(case) if !has_one(case.body()) => Placement::Unnested,
         _ => return,
     };

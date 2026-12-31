@@ -1,0 +1,10 @@
+[package]
+name = "bun_lint_lanes"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true

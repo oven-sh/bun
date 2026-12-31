@@ -27,11 +27,23 @@ enum Side {
 }
 
 /// A node's children, in visitor key order.
-struct Children<'a> {
+pub(super) struct Children<'a> {
     node: VNode<'a>,
     entries: std::slice::Iter<'static, FieldEntry>,
     list: Option<Nodes<'a>>,
     dialect: Dialect,
+}
+
+impl<'a> Children<'a> {
+    /// `node_type` must be `node`'s type.
+    pub(super) fn new(node: VNode<'a>, node_type: NodeType, dialect: Dialect) -> Children<'a> {
+        Children {
+            node,
+            entries: node_type.fields().iter(),
+            list: None,
+            dialect,
+        }
+    }
 }
 
 impl<'a> Iterator for Children<'a> {
@@ -63,7 +75,7 @@ impl<'s, 'a> Matcher<'s, 'a> {
         if self.limit == Some(node) {
             return None;
         }
-        node.parent()
+        node.parent_in_component()
     }
 
     /// Loops over nodes check this before each node. Otherwise every enclosing `:has()` would
@@ -74,12 +86,7 @@ impl<'s, 'a> Matcher<'s, 'a> {
     }
 
     fn children(&self, node: VNode<'a>, node_type: NodeType) -> Children<'a> {
-        Children {
-            node,
-            entries: node_type.fields().iter(),
-            list: None,
-            dialect: self.dialect,
-        }
+        Children::new(node, node_type, self.dialect)
     }
 
     /// `getPath`

@@ -1093,7 +1093,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if !allow_return_type && has_return_colon && self.token() != T::Colon {
             return None;
         }
+        // Once its `=>` is read, TypeScript keeps an arrow function whatever its body is, and reports any errors in it.
         if self.has_failed() {
+            self.keep_failure();
             return None;
         }
         if self.options.language.is_javascript() {
@@ -1125,6 +1127,34 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.function_jsdoc(func, start);
         }
         Some(self.finish_expr(ExprKind::Fn(func), start))
+    }
+
+    /// Parses type parameters and parameters without the rest of a function: see `Goal::Parameters`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn arrow_function_of_parameters(&mut self) -> ExprId {
+        let start = self.pos();
+        let type_params = self.type_parameters();
+        let (this_param, params) = self.parameters(0);
+        let (body, end) = (FnBody::Block(IdList::EMPTY), self.prev_end());
+        let strictness = self.strictness_of_body(body);
+        let func = self.f.add_fn(Func {
+            kind: FnKind::Arrow,
+            flags: Flags::empty(),
+            name: Atom::NONE,
+            name_pos: start,
+            type_params,
+            params,
+            this_param,
+            ret: TypeNodeId::NONE,
+            body,
+            anchor: end,
+            start,
+            text_start: start,
+            strictness,
+        });
+        self.f.body_starts.push((func, end));
+        self.finish_expr(ExprKind::Fn(func), start)
     }
 
     /// `typeHasArrowFunctionBlockingParseError`, for a type in which an error was reported.

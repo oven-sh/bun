@@ -55,6 +55,7 @@ const crates = [
   "bun_http_types",
   "bun_icu",
   "bun_icu_data",
+  "bun_lint_lanes",
   "bun_lint_react_compiler",
   "bun_malloc",
   "bun_md",

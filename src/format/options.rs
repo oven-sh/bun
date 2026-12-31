@@ -157,6 +157,10 @@ pub enum Goal {
     /// A `let`, `const` or `var`.
     Declaration,
     Type,
+    /// A destructuring pattern.
+    Pattern,
+    /// A function's parameters, with the type parameters before them.
+    Parameters,
 }
 
 /// The language that embedded code is parsed as.

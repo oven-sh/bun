@@ -62,6 +62,9 @@ pub struct Plugin {
     /// `{ module, export }`: the file it's in, with the path as Node.js writes it, and where it is in that file's
     /// exports. `None` for a plugin that was found in a config.
     pub location: Option<Json>,
+    /// The file of the module it's found in, with the path as Node.js writes it, if there is one, including for a
+    /// module a config has imported.
+    pub module: Option<Box<[u8]>>,
     /// `meta.name@meta.version`, as ESLint prints a plugin.
     pub id: Option<Box<[u8]>>,
     /// It has none of a plugin's properties: no `meta`, no `rules`.
@@ -88,6 +91,12 @@ impl Rule {
     /// JSON: the module that exports the rule itself, if there is one.
     pub(crate) fn location(&self) -> Option<&[u8]> {
         self.about().location.as_deref()
+    }
+
+    /// The file of that module, with the path as Node.js writes it.
+    pub fn module(&self) -> Option<Vec<u8>> {
+        let location = crate::json::parse(self.location()?)?;
+        Some(location.get(b"module")?.as_str()?.to_vec())
     }
 }
 
@@ -199,7 +208,7 @@ impl FileSettings {
         language: &LanguageOptions,
         sources: &[&Json],
         parser: Option<&Json>,
-    ) -> Arc<FileSettings> {
+    ) -> FileSettings {
         let sources = has_non_json_value(&language.settings).then(|| {
             let sources = sources.iter().map(|it| (*it).clone());
             let mut sources_json = Vec::new();
@@ -208,19 +217,19 @@ impl FileSettings {
         });
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let string = |text: &[u8]| Json::String(text.to_vec());
-        // oxlint only puts the entries of `globals` itself there.
-        let config_globals = match language.tool() {
-            Tool::Oxlint => &language.own_globals,
-            Tool::Eslint => &language.globals,
-        };
-        let globals = config_globals.iter().map(|(name, setting)| {
+        let global = |(name, setting): &(Box<[u8]>, Global)| {
             let setting: &[u8] = match setting {
                 Global::Readonly => b"readonly",
                 Global::Writable => b"writable",
                 Global::Off => b"off",
             };
             (name.to_vec(), string(setting))
-        });
+        };
+        // oxlint only adds the `globals` entries themselves there.
+        let globals = match language.tool() {
+            Tool::Oxlint => language.own_globals.iter().map(global).collect(),
+            Tool::Eslint => language.globals_in_order().map(global).collect(),
+        };
         let source_type: &[u8] = match language.source_type {
             SourceType::Module => b"module",
             SourceType::Script => b"script",
@@ -232,7 +241,7 @@ impl FileSettings {
                 Json::Number(f64::from(language.ecma_version)),
             ),
             (b"sourceType".to_vec(), string(source_type)),
-            (b"globals".to_vec(), Json::Object(globals.collect())),
+            (b"globals".to_vec(), Json::Object(globals)),
             (
                 b"parserOptions".to_vec(),
                 match &language.parser_options {
@@ -265,14 +274,12 @@ impl FileSettings {
             }
         };
         let globals = match language.tool() {
-            Tool::Oxlint => {
-                ConfiguredGlobals::new(language.oxlint_plugin_globals(), std::iter::empty())
-            }
+            Tool::Oxlint => ConfiguredGlobals::new(language.oxlint_plugin_globals()),
             Tool::Eslint => {
                 let globals = config_globals_in_order(language)
                     .into_iter()
                     .map(|(name, setting)| (name.into_owned().into(), setting));
-                ConfiguredGlobals::new(globals.collect(), language.lib_variables())
+                ConfiguredGlobals::new(globals.collect())
             }
         };
         let all_globals = globals
@@ -292,11 +299,16 @@ impl FileSettings {
         ]);
         let mut json = Vec::new();
         write_json(&mut json, &all);
-        Arc::new(FileSettings {
+        FileSettings {
             id,
             json: json.into(),
             globals,
             sources,
-        })
+        }
+    }
+
+    /// True if rules can't tell the two apart.
+    pub(crate) fn has_same_data(&self, other: &FileSettings) -> bool {
+        self.json == other.json && self.sources == other.sources
     }
 }

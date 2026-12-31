@@ -285,6 +285,8 @@ fn emit_declarations(
                 ..Default::default()
             },
             after_file: Some(&emit),
+            after_commit: None,
+            needs_program: None,
             ..request(
                 cwd,
                 project,
@@ -514,6 +516,8 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
             ..Default::default()
         },
         after_file: Some(&|checker, file| drop(describe_value(checker, file))),
+        after_commit: None,
+        needs_program: None,
         ..request(cwd, Some(&project), &paths, &[], 0, None)
     };
     let provided = Provided {

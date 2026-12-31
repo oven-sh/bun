@@ -1,0 +1,2 @@
+[bun_lint]
+"wide_table:src/lint/svelte/known_css_properties.rs" = 1

@@ -384,6 +384,12 @@ describe("util", () => {
   it("format", () => {
     expect(util.format("%s:%s", "foo")).toBe("foo:%s");
   });
+  it("inspect with numericSeparator keeps the sign of negative fractions", () => {
+    const values = [0.1234, -0.12, -0.123, -0.1234, -1.2345, -1234.5678, -0];
+    expect(util.inspect(values, { numericSeparator: true })).toBe(
+      "[ 0.123_4, -0.12, -0.123, -0.123_4, -1.234_5, -1_234.567_8, -0 ]",
+    );
+  });
   it("the first inspect does not call a replaced Function.prototype.bind", async () => {
     await using proc = Bun.spawn({
       cmd: [

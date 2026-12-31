@@ -69,7 +69,6 @@ const MathFloor = Math.floor;
 const MathMax = Math.max;
 const MathRound = Math.round;
 const MathSqrt = Math.sqrt;
-const MathTrunc = Math.trunc;
 const NumberIsFinite = Number.isFinite;
 const NumberIsNaN = Number.isNaN;
 const NumberParseFloat = Number.parseFloat;
@@ -2152,19 +2151,19 @@ function formatNumber(fn: Stylize, number: number, numericSeparator: boolean) {
     }
     return fn(`${number}`, "number");
   }
-  const integer = MathTrunc(number);
-  const string = String(integer);
-  if (integer === number) {
-    if (!NumberIsFinite(number) || StringPrototypeIncludes.$call(string, "e")) {
-      return fn(string, "number");
-    }
-    return fn(`${addNumericSeparator(string)}`, "number");
+  if (ObjectIs(number, -0)) {
+    return fn("-0", "number");
   }
-  if (NumberIsNaN(number)) {
+  const string = String(number);
+  if (!NumberIsFinite(number) || StringPrototypeIncludes.$call(string, "e")) {
     return fn(string, "number");
   }
+  const dotIndex = StringPrototypeIndexOf.$call(string, ".");
+  if (dotIndex === -1) {
+    return fn(`${addNumericSeparator(string)}`, "number");
+  }
   return fn(
-    `${addNumericSeparator(string)}.${addNumericSeparatorEnd(StringPrototypeSlice.$call(String(number), string.length + 1))}`,
+    `${addNumericSeparator(StringPrototypeSlice.$call(string, 0, dotIndex))}.${addNumericSeparatorEnd(StringPrototypeSlice.$call(string, dotIndex + 1))}`,
     "number",
   );
 }

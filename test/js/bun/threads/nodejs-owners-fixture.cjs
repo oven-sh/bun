@@ -223,6 +223,36 @@ async function ofHttp2(event, use) {
   await Promise.all([close(session), close(server)]);
 }
 
+const rounds = Number(process.env.ROUNDS ?? 1);
+const denial = new Error("denied");
+const hasEnded = /^ConcurrentAccessError: The thread of this socket ended before the callback was called/;
+const callElsewhere = (callback, ...args) => void new Thread(callback, ...args).join();
+const answerLater = (callback, ...args) => void setImmediate(() => new Thread(callback, ...args));
+const found = ({ all }) => (all ? [null, [{ address: host, family: 4 }]] : [null, host, 4]);
+
+/** "connected", or the error. */
+function outcomeOf(client, event) {
+  const outcome = new Promise(resolve => client.on("error", resolve).on(event, () => resolve("connected")));
+  return outcome.finally(() => client.destroy());
+}
+
+const shakeHands = options =>
+  outcomeOf(tls.connect({ host, servername: "localhost", ca: credentials.cert, ...options }), "secureConnect");
+
+function serversWith(SNICallback) {
+  const options = { ...credentials, SNICallback };
+  const wrapper = net.createServer(socket => {
+    const secure = new tls.TLSSocket(socket.on("error", noop), { isServer: true, ...options });
+    secure.on("error", () => secure.destroy()).resume();
+  });
+  return [
+    tls.createServer(options, peer => peer.on("error", noop).resume()),
+    https.createServer(options),
+    http2.createSecureServer({ ...options, allowHTTP1: true }),
+    wrapper,
+  ];
+}
+
 const scenes = {
   async stream() {
     const [stream, gzip] = [new PassThrough(), zlib.createGzip()];
@@ -386,28 +416,30 @@ const scenes = {
   async callbacks() {
     const construct = callback => void sweep({ callback }).then(() => callback());
     await pipeline(["a"], new Writable({ construct, write: (_, __, done) => done() }));
+  },
 
-    const answer = (callback, ...args) => void setImmediate(() => new Thread(callback, ...args));
-
-    const socket = dgram.createSocket({ type: "udp4", lookup: (_, __, callback) => answer(callback, null, host, 4) });
+  async lookupOfDgram() {
+    const socket = dgram.createSocket({ type: "udp4", lookup: (_, __, callback) => answerLater(callback, null, host, 4) });
     await once(socket.bind(0), "listening");
     socket.send("a", socket.address().port, "a.test");
     same(String((await once(socket, "message"))[0]), "a");
     await new Promise(resolve => socket.connect(socket.address().port, "a.test", resolve));
     await close(socket);
 
-    require("node:dns").lookup = (_, __, callback) => answer(callback, new Error("not found"));
+    require("node:dns").lookup = (_, __, callback) => answerLater(callback, new Error("not found"));
     const unbound = dgram.createSocket("udp4").bind(0, "a.test");
     const [{ message }, origin] = await once(process, "uncaughtException");
     same([message, origin], ["not found", "uncaughtException"]);
     await close(unbound);
+  },
 
-    const server = tls.createServer({ ...credentials, SNICallback: (_, callback) => answer(callback) }, peer =>
+  async lookupAndSNI() {
+    const server = tls.createServer({ ...credentials, SNICallback: (_, callback) => answerLater(callback) }, peer =>
       peer.end("a"),
     );
     const port = await listen(server);
     const lookup = (_, { all }, callback) =>
-      answer(callback, null, ...(all ? [[{ address: host, family: 4 }]] : [host, 4]));
+      answerLater(callback, null, ...(all ? [[{ address: host, family: 4 }]] : [host, 4]));
     for (const autoSelectFamily of [false, true]) {
       const client = tls.connect({
         host: "localhost",
@@ -427,6 +459,208 @@ const scenes = {
       () => void net.connect({ host: "a.test", port, lookup: (_, __, callback) => (late = callback) }).destroy(),
     ).asyncJoin();
     late(new Error("ignored"));
+  },
+
+  async firstAnswerOfSNI() {
+    const orders = [
+      [false, answer => (callElsewhere(answer, denial), answer(null))],
+      [false, answer => (answer(denial), callElsewhere(answer, null))],
+      [true, answer => (callElsewhere(answer, null), answer(denial))],
+      [false, answer => callElsewhere(() => answer(null, Thread.restrict({})))],
+    ];
+    let respond;
+    for (const server of serversWith((_, answer) => respond(answer))) {
+      const port = await listen(server);
+      for (let round = 0; round < rounds; round++) {
+        for (const [connects, order] of orders) {
+          for (respond of [order, answer => setImmediate(order, answer)])
+            same((await shakeHands({ port })) === "connected", connects, String(order));
+        }
+      }
+      await close(server);
+    }
+  },
+
+  async denialWhileSNICallbackReturns() {
+    const box = { answer: null, isDone: false };
+    const denier = new Thread(() => {
+      while (!Atomics.load(box, "isDone")) Atomics.exchange(box, "answer", null)?.("denied");
+    });
+    function SNICallback(_, answer) {
+      Atomics.store(box, "answer", answer);
+      for (let turns = Math.random() * 30; turns > 0; turns--) Atomics.load(box, "isDone");
+    }
+    try {
+      for (const server of serversWith(SNICallback)) {
+        const port = await listen(server);
+        for (let i = 0; i < 20 * rounds; i++) assert.notStrictEqual(await shakeHands({ port }), "connected");
+        await close(server);
+      }
+    } finally {
+      Atomics.store(box, "isDone", true);
+      denier.join();
+    }
+  },
+
+  async answerOfSNIForEndedThread() {
+    let answer;
+    const [outcome] = await new Thread(async () => {
+      const asked = Promise.withResolvers();
+      const [near, far] = Stream.duplexPair();
+      const SNICallback = (_, callback) => asked.resolve(callback);
+      const secure = new tls.TLSSocket(far, { isServer: true, ...credentials, SNICallback });
+      const outcome = new Promise(resolve => secure.on("error", resolve).on("close", resolve).on("secure", () => resolve("completed")));
+            shakeHands({ socket: near });
+      answer = await asked.promise;
+      return [outcome];
+    }).asyncJoin();
+    answer(null);
+    same(String(await outcome), "Error: socket hang up");
+  },
+
+  async denialOfLookup() {
+    let accepted = 0;
+    const server = net.createServer(peer => (accepted++, peer.destroy()));
+    const port = await listen(server);
+    const udp = dgram.createSocket("udp4");
+    await once(udp.bind(0, host), "listening");
+    const message = once(udp, "message");
+    const orders = [
+      (answer, address) => (callElsewhere(answer, denial), answer(...address)),
+      (answer, address) => (answer(denial), answer(...address)),
+      (answer, address) => (answer(denial), callElsewhere(answer, ...address)),
+      (answer, address) => (callElsewhere(answer, ...address), answer(denial)),
+      (answer, address) => (callElsewhere(answer, ...address), callElsewhere(answer, denial)),
+    ];
+    for (let round = 0; round < rounds; round++) {
+      for (const order of orders) {
+        const lookup = (name, options, answer) =>
+          name === host ? answer(...found(options)) : setImmediate(order, answer, found(options));
+        for (const autoSelectFamily of [false, true]) {
+          for (const connect of [net.connect, tls.connect, http.get])
+            same(await outcomeOf(connect({ host: "a.test", port, lookup, autoSelectFamily }), "connect"), denial);
+        }
+        const socket = dgram.createSocket({ type: "udp4", lookup });
+        same(await once(socket.bind(0, "a.test"), "error"), [denial]);
+        await once(socket.bind(0, host), "listening");
+        same(await new Promise(resolve => socket.send("denied", udp.address().port, "a.test", resolve)), denial);
+        same(await new Promise(resolve => socket.connect(udp.address().port, "a.test", resolve)), denial);
+        assert.throws(() => socket.remoteAddress(), { code: "ERR_SOCKET_DGRAM_NOT_CONNECTED" });
+        await close(socket);
+      }
+    }
+    udp.send("last", udp.address().port, host);
+    await once(net.connect({ host, port }).resume(), "close");
+    same([accepted, String((await message)[0])], [1, "last"]);
+    await Promise.all([close(server), close(udp)]);
+  },
+
+  async errorOfLookupAfterAddress() {
+    const received = [];
+    const server = net.createServer(peer => peer.on("error", noop).on("data", chunk => received.push(chunk)));
+    const port = await listen(server);
+    for (let round = 0; round < rounds; round++) {
+      for (const between of [noop, callElsewhere]) {
+        const lookup = (_, options, answer) => setImmediate(() => (answer(...found(options)), between(answer, denial), answer(denial)));
+        for (const autoSelectFamily of [false, true]) {
+          const client = net.connect({ host: "a.test", port, lookup, autoSelectFamily });
+          same(await outcomeOf(client.end("a"), "connect"), denial);
+        }
+      }
+    }
+    await close(server);
+    same(received, []);
+  },
+
+  async lookupOfThreadThatOnlyAwaits() {
+    const server = net.createServer(peer => peer.destroy());
+    const port = await listen(server);
+    for (let round = 0; round < rounds; round++) {
+      for (const connect of [
+        lookup => outcomeOf(net.connect({ host: "a.test", port, lookup }), "connect"),
+        lookup => {
+          const socket = dgram.createSocket({ type: "udp4", lookup });
+          return once(socket.bind(0, "a.test"), "listening").then(() => (socket.close(), "connected"));
+        },
+      ]) {
+        const { promise, resolve } = Promise.withResolvers();
+        const thread = new Thread(connect, (_, options, answer) => resolve(() => answer(...found(options))));
+        setImmediate(await promise);
+        same(await thread.asyncJoin(), "connected");
+      }
+    }
+    await close(server);
+  },
+
+  async addressesOfLookupAreCopied() {
+    const server = net.createServer(peer => peer.destroy());
+    const port = await listen(server);
+    function lookup(_, options, answer) {
+      const [, addresses] = found(options);
+      callElsewhere(answer, null, addresses);
+      addresses[0].address = "changed";
+    }
+    for (let round = 0; round < rounds; round++)
+      same(await outcomeOf(net.connect({ host: "a.test", port, lookup, autoSelectFamily: true }), "connect"), "connected");
+    await close(server);
+  },
+
+  async lookupOfEarlierConnection() {
+    const server = net.createServer(peer => peer.destroy());
+    const port = await listen(server);
+    for (let round = 0; round < rounds; round++) {
+      for (const autoSelectFamily of [false, true]) {
+        const options = { host: "a.test", port, autoSelectFamily };
+        let allow;
+        const client = net.connect({ ...options, lookup: (_, it, answer) => (allow = () => answer(...found(it))) });
+        await once(client.destroy(), "close");
+        callElsewhere(allow);
+        client.connect({ ...options, lookup: (_, __, answer) => callElsewhere(answer, denial) });
+        same(await outcomeOf(client, "connectionAttempt"), denial);
+      }
+    }
+    await close(server);
+  },
+
+  async lookupOfEndedThread() {
+    const server = net.createServer(peer => peer.destroy());
+    const port = await listen(server);
+    for (let round = 0; round < rounds; round++) {
+      let allow;
+      const lookup = (name, options, answer) => name === host ? answer(...found(options)) : (allow = () => answer(...found(options)));
+      await new Thread(async () => {
+        const socket = dgram.createSocket({ type: "udp4", lookup });
+        await new Promise(resolve => socket.bind(0, host, resolve));
+        socket.send("dropped without an error", port, "a.test");
+        await close(socket);
+      }).asyncJoin();
+      allow();
+      for (const start of [
+        done => net.connect({ host: "a.test", port, lookup }).on("error", done).on("connectionAttempt", done),
+        done => dgram.createSocket({ type: "udp4", lookup }).on("error", done).bind(0, "a.test", done),
+      ]) {
+        const { promise, resolve } = Promise.withResolvers();
+        await new Thread(start, resolve).asyncJoin();
+        allow();
+        assert.match(String(await promise), hasEnded);
+      }
+    }
+    await close(server);
+  },
+
+  async lookupOfHeir() {
+    const server = net.createServer(peer => peer.destroy());
+    const port = await listen(server);
+    const lookup = (_, options, answer) => callElsewhere(answer, ...found(options));
+    async function pull(controller) {
+      controller.enqueue(String(await outcomeOf(net.connect({ host: "a.test", port, lookup }), "connect")));
+      controller.close();
+    }
+    for (let round = 0; round < rounds; round++) {
+      const connectsWhenRead = new Thread(() => new Response(new ReadableStream({ pull }, { highWaterMark: 0 })));
+      same(await (await connectsWhenRead.asyncJoin()).text(), "connected");
+    }
+    await close(server);
   },
 
   async iter() {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 88feb706acae20efb346e18da1cb93a8e59ccae3dddb701f54aaa6c68e36adbf.
+// Written against that file with the SHA-256 d9c8f0cd1f3c506fe8d720ae662548139bdb659e360798697e3fb28bbf877ddc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -645,6 +645,15 @@ const checkServerIdentityInHandshake: (socket: SocketHandle, inHandshake: boolea
   "socket_body.bind.ts",
   "checkServerIdentityInHandshake",
 );
+const acceptConnectSpan = $bindgen("socket_body.bind.ts", "acceptConnectSpan") as (
+  socket: SocketHandle,
+  isAuthorized: boolean,
+  authorizationError: unknown,
+) => void;
+const refuseConnectSpan = $bindgen("socket_body.bind.ts", "refuseConnectSpan") as (
+  socket: SocketHandle,
+  error: unknown,
+) => void;
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight: (socket: SocketHandle) => void = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk: (socket: SocketHandle, identityHint: string) => boolean = $bindgen("socket_body.bind.ts", "usePsk");
@@ -1109,6 +1118,7 @@ function onClientHandshake(
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1107
   try {
     if (self[kStandaloneWrap]) {
+      acceptConnectSpan(socket, !verifyError, verifyError?.code);
       finishStandaloneWrap(self, verifyError);
       return;
     }
@@ -1139,6 +1149,7 @@ function onClientHandshake(
         self.authorized = false;
         self.authorizationError = verifyError.code || verifyError.message;
         if (rejectUnauthorized ?? self._rejectUnauthorized) {
+          refuseConnectSpan(socket, verifyError);
           self.destroy(verifyError);
           // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1686-L1688
           self.emit("secure", self);
@@ -1150,6 +1161,7 @@ function onClientHandshake(
     } else {
       self.authorized = true;
     }
+    acceptConnectSpan(socket, self.authorized, self.authorizationError);
     self[kSessionAccepted] = true;
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1697-L1698
     self.secureConnecting = false;

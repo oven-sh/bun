@@ -103,7 +103,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketClose, (JSC::JSGlobalObje
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketLeaveHttp, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
-    return JSValue::encode(JSC::jsBoolean(thisObject && thisObject->leaveHttp(callFrame->argument(0).isTrue())));
+    bool restOfReadTaken = callFrame->argument(0).isTrue();
+    // Only ws.handleUpgrade() leaves the rest of the read.
+    if (auto* response = thisObject && !restOfReadTaken ? thisObject->currentResponse() : nullptr) {
+        Bun__NodeHTTPResponse_switchesProtocols(response->wrapped());
+    }
+    return JSValue::encode(JSC::jsBoolean(thisObject && thisObject->leaveHttp(restOfReadTaken)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketLeaveHttpAfterBody, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

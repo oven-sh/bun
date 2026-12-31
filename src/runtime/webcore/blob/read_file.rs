@@ -21,6 +21,7 @@ use bun_jsc::{AnyPromise, JSGlobalObject, JSPromiseStrong, JSValue, JsResult, Sy
 use bun_ptr::RefPtr;
 #[cfg(not(windows))]
 use bun_sys::Fd;
+use bun_telemetry_jsc::{NativeSpan, fs as traced_fs};
 
 #[cfg(windows)]
 pub(crate) use super::windows::ReadFile;
@@ -41,12 +42,16 @@ pub(crate) struct NewReadFileHandler<F: ReadFileToJs> {
     pub(crate) context: Blob,
     pub(crate) promise: JSPromiseStrong,
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
+    span: NativeSpan,
     _f: PhantomData<F>,
 }
 
 impl<F: ReadFileToJs> NewReadFileHandler<F> {
     pub(crate) fn new(context: Blob, global_this: &JSGlobalObject) -> Self {
         Self {
+            span: traced_fs::begin(global_this, "read", "", || {
+                context.store.get().as_ref()?.get_path()
+            }),
             context,
             promise: JSPromiseStrong::default(),
             global_this: bun_ptr::BackRef::new(global_this),
@@ -69,9 +74,11 @@ impl<F: ReadFileToJs> ReadFileCompletion for NewReadFileHandler<F> {
             context: blob,
             mut promise,
             global_this,
+            span,
             ..
         } = *{ self };
         let global_this = global_this.get();
+        span.settle(maybe_bytes.as_ref().err().map(|err| &**err));
         let promise = promise.swap();
         match maybe_bytes {
             Ok(bytes) => {

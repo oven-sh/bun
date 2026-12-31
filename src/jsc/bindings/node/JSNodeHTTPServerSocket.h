@@ -20,6 +20,7 @@ struct SocketHandleRef {
 };
 
 void Bun__NodeHTTPResponse_takeBackConnection(void* zigResponse, JSC::EncodedJSValue jsValue);
+void Bun__NodeHTTPResponse_switchesProtocols(void* zigResponse);
 size_t Bun__NodeHTTPResponse_bytesWritten(void* zigResponse);
 void Bun__NodeHTTPSocket__addBytesWritten(const SocketHandleRef&, uint64_t bytes);
 }

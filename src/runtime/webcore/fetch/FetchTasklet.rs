@@ -42,6 +42,9 @@ use crate::webcore::{
     AbortSignal, BlobExt as _, ByteStream, DrainResult, InternalBlob, Response, SinkHandle,
 };
 use bun_jsc::AbortSignalRef;
+use bun_telemetry_jsc::{
+    Aborted, Failed, Instrument, NativeSpan, Outcome, Thrown, http_client as traced,
+};
 
 // `bun_event_loop::JsResult` (cycle-broken erased error) — used by
 // ConcurrentTask callbacks at the tier-3 layer.
@@ -130,6 +133,7 @@ struct Progress {
     scheduled_response_buffer: MutableString,
     /// Body bytes received that the garbage collector hasn't been told about.
     unreported_body_bytes: usize,
+    span: Cell<NativeSpan>,
 }
 
 impl Progress {
@@ -200,6 +204,16 @@ enum Waiting {
     Abort,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+enum Update {
+    #[default]
+    Idle,
+    /// This thread holds the `progress` lock, and script may run.
+    Running,
+    /// And that script has let go of the body.
+    RunningAndLetGo,
+}
+
 /// What becomes of `scheduled_response_buffer` after a delivery, failed or not.
 enum ScheduledBuffer {
     Reset,
@@ -223,6 +237,8 @@ pub struct FetchTasklet {
     pub(crate) request_body_streaming_buffer: RefCell<Option<RefPtr<ThreadSafeStreamBuffer>>>,
 
     is_held_body_reported: Cell<bool>,
+    update: Cell<Update>,
+    began_with_span: bool,
     /// response weak ref we need this to track the response JS lifetime
     response: RefCell<jsc::Weak<FetchTasklet>>,
     /// native response ref if we still need it when JS is discarted
@@ -747,6 +763,7 @@ impl FetchTasklet {
             Some(None) => {
                 // `FetchTrace::publish` is a function of the realm's and keeps it alive.
                 debug_assert!(this.trace.get().is_none());
+                this.end_span(&this.progress.lock(), false, None);
                 this.abandon_response_body();
                 return Ok(());
             }
@@ -876,6 +893,8 @@ impl FetchTasklet {
             }
             return Ok(());
         }
+        self.update.set(Update::Running);
+        let running = scopeguard::guard((), |()| self.update.set(Update::Idle));
 
         if self.is_waiting_request_stream_start.get() && progress.result.can_stream {
             if progress.result.protocol != http::Protocol::Http1_1
@@ -910,9 +929,17 @@ impl FetchTasklet {
             }
         }
 
+        if is_done && progress.result.is_success() && !self.abort_reason.has() {
+            self.end_span(progress, false, None);
+        }
         let mut unread_bytes = 0;
         let has_response = self.waiting.get() == Some(Waiting::Body);
         let result = self.deliver_progress(progress, vm, &mut unread_bytes);
+        if is_done {
+            self.end_span(progress, false, None);
+        } else if self.update.get() == Update::RunningAndLetGo {
+            self.end_span_of_unwanted_body(progress);
+        }
         if !is_done && self.realm.get().is_none() && !self.promise.read(|it| it.has_value()) {
             let global = self.global_this;
             (self.realm).get_or_init(|| jsc::Weak::create_passive(global.to_js_value(), &global));
@@ -924,6 +951,7 @@ impl FetchTasklet {
         if is_done && progress.result.fail.is_some() && self.trace.get().is_some() {
             *failed = Some(core::mem::take(progress));
         }
+        drop(running);
         drop(lock);
         // The HTTP layer will not drain the request body again.
         if is_done {
@@ -1070,8 +1098,10 @@ impl FetchTasklet {
         if success && self.abort_reason.has() {
             let promise = promise_value.as_any_promise().unwrap();
             let tracker = self.tracker;
+            let signal_aborted = self.signal_aborted();
             // get_abort_error consumes abort_reason and clears the signal handler.
             let mut err = self.get_abort_error(progress).unwrap();
+            self.end_span(progress, signal_aborted, Some(&err));
             promise_value.ensure_still_alive();
             let r = promise.reject_with_async_stack(&global_this, err.to_js(&global_this));
             drop(err);
@@ -1243,15 +1273,95 @@ impl FetchTasklet {
         self.abort_handle.unfollow();
     }
 
+    #[inline]
+    fn end_span(
+        &self,
+        progress: &Progress,
+        signal_aborted: bool,
+        rejection: Option<&BodyValueError>,
+    ) {
+        progress.span.take().end_with(|r| {
+            let (result, response) = (&progress.result, progress.metadata.as_ref());
+            traced::Exchange {
+                method: match self.method {
+                    http::MethodRef::Known(method) => method.as_str().as_bytes(),
+                    http::MethodRef::Token(token) => {
+                        &self.headers_buf[token.offset as usize..][..token.length as usize]
+                    }
+                },
+                url: &self.url_proxy_buffer[..self.url_len],
+                status: response.map_or(0, |r| r.status_code() as u16),
+                protocol_version: response.map_or("", |r| r.http_version()).as_bytes(),
+            }
+            .record(r);
+            let code = result.fail.map_or("", |fail| fail.name()).as_bytes();
+            match rejection {
+                None if code.is_empty() => {}
+                // The whole response had arrived.
+                _ if self.is_held_body_reported.get() && result.is_abort() => {}
+                Some(BodyValueError::SystemError(e) | BodyValueError::SystemTypeError(e)) => {
+                    e.record(r)
+                }
+                Some(BodyValueError::Message(text) | BodyValueError::TypeError(text)) => {
+                    Failed(code, &text.to_utf8()).record(r)
+                }
+                Some(BodyValueError::JSValue(error)) if let Some(error) = error.get() => {
+                    if signal_aborted {
+                        Aborted(&self.global_this, error).record(r)
+                    } else {
+                        Thrown(&self.global_this, error).record(r)
+                    }
+                }
+                Some(BodyValueError::AbortReason(jsc::CommonAbortReason::Timeout)) => {
+                    Failed(b"TimeoutError", b"The operation timed out.").record(r)
+                }
+                // The caller aborted, or let go of the body.
+                _ if result.abort_reason() == Some(jsc::CommonAbortReason::UserAbort) => {}
+                _ => Failed(code, b"").record(r),
+            }
+        });
+    }
+
+    /// The caller goes on without the last update, and may flush or exit before it comes.
+    fn on_let_go_of_body(&self) {
+        if !self.began_with_span || self.waiting.get() != Some(Waiting::Body) {
+            return;
+        }
+        if self.update.get() == Update::Idle {
+            self.end_span_of_unwanted_body(&self.progress.lock());
+        } else {
+            self.update.set(Update::RunningAndLetGo);
+        }
+    }
+
+    #[cold]
+    fn end_span_of_unwanted_body(&self, progress: &Progress) {
+        let result = &progress.result;
+        if result.is_success() && (!result.has_more || self.is_held_body_reported.get()) {
+            // The whole response had arrived.
+            return self.end_span(progress, false, None);
+        }
+        let global = &self.global_this;
+        let reason = (self.abort_reason.get())
+            .or_else(|| self.abort_signal()?.reason_if_aborted(global))
+            .map(|reason| BodyValueError::JSValue(StrongOptional::create(reason, global)));
+        let err = reason.or_else(|| result.fail.map(|_| self.error_of_result(progress)));
+        self.end_span(progress, self.signal_aborted(), err.as_ref());
+    }
+
     fn on_reject(&self, progress: &Progress) -> BodyValueError {
         debug_assert!(progress.result.fail.is_some());
         bun_output::scoped_log!(FetchTasklet, "onReject");
 
+        let signal_aborted = self.signal_aborted();
         if let Some(err) = self.get_abort_error(progress) {
+            self.end_span(progress, signal_aborted, Some(&err));
             return err;
         }
 
         let err = self.error_of_result(progress);
+        // `traced` makes a `JSValue` of it.
+        self.end_span(progress, signal_aborted, Some(&err));
         self.traced(progress, err)
     }
 
@@ -1677,6 +1787,7 @@ impl FetchTasklet {
         if self.trace.get().is_some() {
             self.stay_alive_until_done();
         }
+        self.on_let_go_of_body();
         self.abort_task();
         self.abandon_response_body();
     }
@@ -1944,20 +2055,31 @@ impl FetchTasklet {
 
     fn get(
         cx: &bun_jsc::JsThread<'_>,
-        fetch_options: FetchOptions,
+        mut fetch_options: FetchOptions,
         promise: jsc::JSPromiseStrong,
     ) -> (RefPtr<FetchTasklet>, Box<AsyncHTTP<'static>>) {
+        let span = traced::begin(
+            cx.global(),
+            Instrument::HttpClient,
+            &mut fetch_options.headers,
+        );
+        let began_with_span = span.is_some();
         let mut fetch_tasklet = Box::new(FetchTasklet {
             sink: Default::default(),
             async_http_id: Default::default(),
             method: fetch_options.method,
-            progress: Default::default(),
+            progress: Guarded::new(Progress {
+                span: span.into(),
+                ..Default::default()
+            }),
             http_state: Default::default(),
             global_this: GlobalRef::from(cx.global()),
             realm: Default::default(),
             request_body: fetch_options.body.into(),
             request_body_streaming_buffer: Default::default(),
             is_held_body_reported: Default::default(),
+            update: Default::default(),
+            began_with_span,
             response: Default::default(),
             native_response: JsCell::new(None),
             response_stream: Default::default(),
@@ -2117,6 +2239,7 @@ impl FetchTasklet {
         bun_output::scoped_log!(FetchTasklet, "abortListener");
         reason.ensure_still_alive();
         self.set_abort_reason(reason);
+        self.on_let_go_of_body();
         self.abort_task();
         if let Some(trace) = self.trace.get() {
             // The body is rejected before the last update.
@@ -2518,6 +2641,15 @@ impl http::RequestOwner for HttpThreadState {
             result.has_more,
             result.body.len()
         );
+
+        // A held body may wait for as long as it takes to be collected. It can still turn out to be damaged.
+        let ends_span = match progress.result.left_transport {
+            true => !result.is_success() && !result.is_abort(),
+            false => !result.has_more || result.left_transport,
+        };
+        if ends_span {
+            progress.span.get_mut().stop_clock();
+        }
 
         let prev_metadata = progress.result.metadata.take();
         let prev_cert_info = progress.result.certificate_info.take();

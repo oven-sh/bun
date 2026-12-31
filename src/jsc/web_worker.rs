@@ -1137,6 +1137,9 @@ fn on_unhandled_rejection(
     let after_exit = if matches!(worker.options.kind, WorkerKind::Node) {
         Some(report)
     } else {
+        virtual_machine::flush_telemetry(
+            virtual_machine::TelemetryFlush::WhileFunctionsCanBeCalled,
+        );
         worker.mailbox.report(report);
         None
     };
@@ -1146,6 +1149,7 @@ fn on_unhandled_rejection(
     // and its processIsExiting guard stops shutdown() from running them twice.
     vm.exit_handler.exit_code.set(1);
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
+    virtual_machine::flush_telemetry(virtual_machine::TelemetryFlush::AtExit);
     if let Some(report) = after_exit {
         worker.mailbox.report(report);
     }

@@ -293,6 +293,8 @@ const upgradeDuplexToTLS = $bindgen("socket_body.bind.ts", "upgradeDuplexToTLS")
 // tls.connect({ socket }) upgrade: hostname policy stays with this JS layer.
 const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred");
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
+const acceptConnectSpan = $bindgen("socket_body.bind.ts", "acceptConnectSpan");
+const refuseConnectSpan = $bindgen("socket_body.bind.ts", "refuseConnectSpan");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
@@ -721,6 +723,7 @@ function onClientHandshake(self, socket, success, verifyError) {
   // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1107
   try {
     if (self[kStandaloneWrap]) {
+      acceptConnectSpan(socket, !verifyError, verifyError?.code);
       finishStandaloneWrap(self, verifyError);
       return;
     }
@@ -751,6 +754,7 @@ function onClientHandshake(self, socket, success, verifyError) {
         self.authorized = false;
         self.authorizationError = verifyError.code || verifyError.message;
         if (rejectUnauthorized ?? self._rejectUnauthorized) {
+          refuseConnectSpan(socket, verifyError);
           self.destroy(verifyError);
           // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1686-L1688
           self.emit("secure", self);
@@ -762,6 +766,7 @@ function onClientHandshake(self, socket, success, verifyError) {
     } else {
       self.authorized = true;
     }
+    acceptConnectSpan(socket, self.authorized, self.authorizationError);
     self[kSessionAccepted] = true;
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1697-L1698
     self.secureConnecting = false;

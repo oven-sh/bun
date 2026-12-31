@@ -189,6 +189,7 @@ impl Environment {
             vm.set_main(Some(path));
             vm.ensure_debugger(true);
             let hooks = runtime_hooks();
+            (hooks.start_telemetry)();
             let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;
             let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {

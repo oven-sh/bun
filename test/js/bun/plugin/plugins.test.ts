@@ -876,6 +876,39 @@ it("recursion throws stack overflow at entry point", () => {
   expect(result.stderr.toString()).toContain("RangeError: Maximum call stack size exceeded.");
 });
 
+it.concurrent("onResolve preserves the query and module identity of a file URL", async () => {
+  using dir = tempDir("plugin-file-url-query", {
+    "real file.mjs": "export const url = import.meta.url;",
+    "entry.mjs": `
+      const target = new URL("./real file.mjs", import.meta.url);
+      Bun.plugin({
+        name: "file-url-query",
+        setup(build) {
+          build.onResolve({ filter: /^alias-[ab]$/ }, ({ path }) => ({
+            path: target.href + "?variant=" + path.at(-1),
+            namespace: "file",
+          }));
+        },
+      });
+      const a = await import("alias-a");
+      const b = await import("alias-b");
+      console.log(JSON.stringify([a.url, b.url, a === b, a === await import(target.href + "?variant=a")]));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "entry.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const target = Bun.pathToFileURL(resolve(String(dir), "real file.mjs")).href;
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual([target + "?variant=a", target + "?variant=b", false, true]);
+  expect(exitCode).toBe(0);
+});
+
 it.concurrent("onResolve can redirect a specifier to a real file in the file namespace", async () => {
   using dir = tempDir("plugin-onresolve-file-namespace", {
     "real.js": `export const value = "redirected";`,

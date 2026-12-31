@@ -472,3 +472,5 @@ controller.signal.addEventListener("abort", event => {
 controller.signal.removeEventListener("abort", event => {
   expectType(event).is<Event>();
 });
+
+expectType(Bun.$.raw("| wc -c")).is<Bun.$.ShellRaw>();

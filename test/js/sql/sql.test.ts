@@ -12634,7 +12634,7 @@ describe("shared createInstance validation (no server)", () => {
   test.concurrent.each(["postgres", "mysql"] as const)(
     "%s: rejects tls that is neither a boolean nor an object",
     async adapter => {
-      // A truthy non-boolean/non-object upgrades sslMode to `require` in JS and
+      // A truthy non-boolean/non-object upgrades sslMode to `verify-full` in JS and
       // reaches the native parser as-is. The constructor throws synchronously,
       // and createPooledConnectionHandle defers onClose via process.nextTick so
       // the pending query rejects cleanly instead of hanging (see #32145).

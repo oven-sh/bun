@@ -27,9 +27,9 @@ pub(crate) use super::subproc; // declared once in `shell/mod.rs`
 // (still-draft) JSC bridge below. This file keeps the JSC-coupled half
 // (ShellErr, GlobalJS/Mini, shell_cmd_from_js, ShellSrcBuilder, TestingAPIs).
 pub(crate) use bun_shell_parser::parse::{
-    IfClauseTok, LEX_JS_OBJREF_PREFIX, LEX_JS_REF_TERMINATOR, LEX_JS_STRING_PREFIX, LexerAscii,
-    LexerUnicode, ParseError, Parser, Token, ast, is_if_clause_keyword_bunstr, needs_escape_bunstr,
-    needs_escape_utf8_ascii_latin1,
+    LEX_JS_OBJREF_PREFIX, LEX_JS_PATH_PREFIX, LEX_JS_REF_TERMINATOR, LEX_JS_STRING_PREFIX,
+    LexerAscii, LexerUnicode, ParseError, Parser, Token, ast, is_if_clause_keyword_bunstr,
+    needs_escape_bunstr,
 };
 
 // ───────────────────────────── ShellErr ─────────────────────────────
@@ -342,7 +342,7 @@ pub(crate) fn handle_template_value(
                                 .throw());
                         }
 
-                        if !builder.append_utf8::<true>(path) {
+                        if !builder.append_path(path) {
                             return Err(global.throw(format_args!(
                                 "Shell script string contains invalid UTF-16"
                             )));
@@ -433,27 +433,13 @@ pub(crate) fn handle_template_value(
             return Ok(());
         }
 
-        if template_value.is_object() {
-            if let Some(maybe_str) = template_value.get_own_truthy(global, "raw")? {
-                let bunstr = maybe_str.to_bun_string(global)?;
-
-                // Check for null bytes in shell argument (security: prevent null byte injection)
-                if bunstr.index_of_ascii_char(0).is_some() {
-                    return Err(global
-                        .err(jsc::ErrorCode::INVALID_ARG_VALUE, format_args!(
-                            "The shell argument must be a string without null bytes. Received \"{}\"",
-                            bunstr
-                        ))
-                        .throw());
-                }
-
-                if !builder.append_bun_str::<false>(bunstr) {
-                    return Err(
-                        global.throw(format_args!("Shell script string contains invalid UTF-16"))
-                    );
-                }
-                return Ok(());
+        if let Some(source) = crate::shell::ShellRaw::source_of(template_value) {
+            if !builder.append_js_value_str::<false>(source)? {
+                return Err(
+                    global.throw(format_args!("Shell script string contains invalid UTF-16"))
+                );
             }
+            return Ok(());
         }
 
         // Spec `JSValue.isPrimitive()` — `!isObject()` (covers number/bool/null/undef/symbol).
@@ -466,13 +452,26 @@ pub(crate) fn handle_template_value(
             return Ok(());
         }
 
+        let has_raw = template_value.get_own_truthy(global, "raw")?.is_some();
         if template_value.implements_to_string(global)? {
-            if !builder.append_js_value_str::<true>(template_value)? {
-                return Err(
-                    global.throw(format_args!("Shell script string contains invalid UTF-16"))
-                );
+            let text = template_value.to_js_string(global)?.to_js();
+            // Another realm's `Object.prototype.toString` counts as implemented.
+            if !(has_raw && text.to_bun_string(global)?.eq_ascii(b"[object Object]")) {
+                if !builder.append_js_value_str::<true>(text)? {
+                    return Err(
+                        global.throw(format_args!("Shell script string contains invalid UTF-16"))
+                    );
+                }
+                return Ok(());
             }
-            return Ok(());
+        }
+
+        if has_raw {
+            return Err(global
+                .err(jsc::ErrorCode::INVALID_ARG_TYPE, format_args!(
+                    "A {{ raw }} object cannot be used in a shell command. To insert a trusted string without escaping, use Bun.$.raw(string)"
+                ))
+                .throw());
         }
 
         return Err(global.throw(format_args!(
@@ -545,7 +544,7 @@ impl<'a> ShellSrcBuilder<'a> {
                 || is_if_clause_keyword_bunstr(&bunstr)
                 || self.outbuf_ends_with_var_ref()
             {
-                self.append_js_str_ref(bunstr);
+                self.append_js_str_ref(LEX_JS_STRING_PREFIX, bunstr);
                 return true;
             }
         }
@@ -562,23 +561,11 @@ impl<'a> ShellSrcBuilder<'a> {
     }
 
     #[must_use]
-    pub(crate) fn append_utf8<const ALLOW_ESCAPE: bool>(&mut self, utf8: &[u8]) -> bool {
-        let invalid = simdutf::validate::utf8(utf8);
-        // Note: the name `invalid` is misleading — it holds the validity bool.
-        if !invalid {
+    fn append_path(&mut self, path: &[u8]) -> bool {
+        if !simdutf::validate::utf8(path) {
             return false;
         }
-        if ALLOW_ESCAPE {
-            if needs_escape_utf8_ascii_latin1(utf8)
-                || IfClauseTok::from_text(utf8).is_some()
-                || self.outbuf_ends_with_var_ref()
-            {
-                self.append_js_str_ref(BunString::clone_utf8(utf8));
-                return true;
-            }
-        }
-
-        self.append_utf8_impl(utf8);
+        self.append_js_str_ref(LEX_JS_PATH_PREFIX, BunString::clone_utf8(path));
         true
     }
 
@@ -610,13 +597,13 @@ impl<'a> ShellSrcBuilder<'a> {
         *self.outbuf = strings::allocate_latin1_into_utf8_with_list(buf, len, latin1);
     }
 
-    pub(crate) fn append_js_str_ref(&mut self, bunstr: BunString) {
+    pub(crate) fn append_js_str_ref(&mut self, prefix: &[u8], bunstr: BunString) {
         let idx = self.jsstrs_to_escape.len();
         let mut cursor = std::io::Cursor::new(&mut self.jsstr_ref_buf[..]);
         write!(
             cursor,
             "{}{}{}",
-            bstr::BStr::new(LEX_JS_STRING_PREFIX),
+            bstr::BStr::new(prefix),
             idx,
             LEX_JS_REF_TERMINATOR as char
         )

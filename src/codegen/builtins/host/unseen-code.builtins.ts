@@ -183,6 +183,7 @@ const prototypesWithoutConstructor = [
   "%S3File%.prototype",
   "%ScopeFunctions%.prototype",
   "%ShellInterpreter%.prototype",
+  "%ShellRaw%.prototype",
   "%StatWatcher%.prototype",
   "%Subprocess%.prototype",
   "%TCPSocket%.prototype",

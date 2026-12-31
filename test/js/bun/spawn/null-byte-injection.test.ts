@@ -162,8 +162,8 @@ describe("null byte injection protection", () => {
       expect(() => $`echo ${args}`).toThrow(/must be a string without null bytes/);
     });
 
-    test("throws error when object with raw property contains null byte", () => {
-      const raw = { raw: "test\0value" };
+    test("throws error when $.raw() contains null byte", () => {
+      const raw = $.raw("test\0value");
       expect(() => $`echo ${raw}`).toThrow(/must be a string without null bytes/);
     });
 

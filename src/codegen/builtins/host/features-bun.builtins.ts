@@ -238,7 +238,7 @@ export default b.declarations(
   extendAll(["Secrets"], ...withMembers("Bun.secrets", "delete", "get", "set")),
 
   extendAll(["Shell", "ChildProcess", "Buffer"], "Bun.$", "%ShellInterpreter%"),
-  extendAll(["Shell"], "%ParsedShellScript%"),
+  extendAll(["Shell"], "%ParsedShellScript%", "%ShellRaw%"),
 
   extendAll(["Color"], "Bun.color"),
   extendAll(["Markdown", "StringHTML"], ...withMembers("Bun.markdown", "ansi", "html", "react", "render")),

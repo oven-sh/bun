@@ -474,3 +474,22 @@ test.concurrent("the working directory makes no difference", async () => {
   }
   expect(executables[0].equals(executables[1])).toBe(true);
 });
+
+// #51889: the same path imported as code and as a file. Describing the Worker
+// named outside the root used to panic with "index 3 in a list of 2".
+test.concurrent("a file imported both as code and as a file does not panic the build", async () => {
+  using dir = tempDir("aot-guessed-worker-files", {
+    "worker.js": 'console.log("worker");\n',
+    "site/entry.ts":
+      'import asset from "./page.js" with { type: "file" };\nconsole.log(asset);\nif (process.env.LIVE) (await import("./page.js")).run(process.env.LIVE);\n',
+    "site/page.js":
+      'export function run(name) { return new Worker(name); }\nexport const value = "../worker.js";\nconsole.log(value);\n',
+  });
+  const { stderr, exitCode } = await run(
+    [bunExe(), "build", "entry.ts", "--compile", "--aot", "--outfile", "demo"],
+    join(String(dir), "site"),
+    env,
+  );
+  expect(stderr).not.toContain("panic");
+  expect(exitCode).toBe(0);
+});

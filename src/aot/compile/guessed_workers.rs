@@ -68,6 +68,25 @@ fn find_file_named(files: &Files<'_>, name: &[u8]) -> Option<FileId> {
     compiled.find(|&file| files.file_name(file) == name)
 }
 
+/// The compiled file that `name` was written in, for an expression `at` in it.
+/// One path can be compiled more than once, for example as a module and again as
+/// the bytes of an import with `{ type: "file" }`. Looking the name up alone can
+/// return the other copy, whose expression list does not hold `at`, and locating
+/// that expression then panics (#51889). Prefer a copy whose expressions include `at`.
+fn find_file_written_in(files: &Files<'_>, name: &[u8], at: ExprId) -> Option<FileId> {
+    let mut fallback = None;
+    for &file in files.compiled_files() {
+        if files.file_name(file) != name {
+            continue;
+        }
+        if at.idx() < files.hir(file).exprs.len() {
+            return Some(file);
+        }
+        fallback.get_or_insert(file);
+    }
+    fallback
+}
+
 fn describe_place(
     view: ProgramView<'_, '_>,
     project_root: &[u8],
@@ -75,10 +94,15 @@ fn describe_place(
     at: ExprId,
 ) -> Vec<u8> {
     let files = view.files();
+    let path = compute_display_path(project_root, to_native(files.file_name(file)));
+    // No copy of the file holds this expression: name the file without a position
+    // instead of indexing past the end of its expression list.
+    if at.idx() >= files.hir(file).exprs.len() {
+        return path;
+    }
     let span = Span::of_node(files.hir(file), file, NodeData::Expr(at));
     let unplaced = new_driver_diagnostic(0, Category::Message, Vec::new(), &[]);
     let placed = SpanLocator::new(view).locate(span, unplaced);
-    let path = compute_display_path(project_root, to_native(files.file_name(file)));
     [
         &path[..],
         format!(":{}:{}", placed.line, placed.column).as_bytes(),
@@ -109,7 +133,8 @@ pub(super) fn describe_excluded_names(
             name.because == because && find_file_named(view.files(), &name.leads_to).is_none()
         });
         let listed = of_reason.filter_map(|name| {
-            let file = find_file_named(view.files(), &name.written_in)?;
+            let file =
+                find_file_written_in(view.files(), &name.written_in, ExprId(name.written_at))?;
             let place = describe_place(view, project_root, file, ExprId(name.written_at));
             let leads_to = compute_display_path(project_root, to_native(&name.leads_to));
             Some(

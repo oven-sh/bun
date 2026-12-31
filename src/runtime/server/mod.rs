@@ -2474,13 +2474,6 @@ impl AnyServer {
         any_server_dispatch!(self, |s| s.context.get())
     }
 
-    /// Shared borrow of the per-process `JSGlobalObject`. Routes through
-    /// [`NewServer::global_this`].
-    #[inline]
-    pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
-        any_server_dispatch!(self, |s| s.global_this())
-    }
-
     #[inline]
     pub(crate) fn config(&self) -> &ServerConfig {
         any_server_dispatch!(self, |s| s.config.get())

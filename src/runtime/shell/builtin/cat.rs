@@ -34,7 +34,8 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &mut Vec<Arg>) 
     }
     let stdin = core::mem::replace(stdin, BuiltinInput::Ignore);
     let input = match &stdin {
-        BuiltinInput::ArrayBuf { buf } => buf.slice(),
+        // SAFETY: `finish` copies the bytes and returns the next step without running JS.
+        BuiltinInput::ArrayBuf { buf } => unsafe { buf.current_slice() },
         BuiltinInput::Blob(blob) => blob.shared_view(),
         BuiltinInput::Fd(_) | BuiltinInput::Ignore => b"",
     };

@@ -116,6 +116,7 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     const payload = makePayload(CHUNK_SIZE);
     const expectedHash = sha1(payload);
     let detachedWhilePending: boolean | undefined;
+    let detachedAfterDrain: boolean | undefined;
     let moved: ArrayBuffer | undefined;
     let handlerError: unknown;
     const serverReady = Promise.withResolvers<void>();
@@ -125,9 +126,12 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
         res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(CHUNK_SIZE) });
         res.write(payload);
         moved = payload.buffer.transfer();
+        new Uint8Array(moved).fill(0);
         detachedWhilePending = payload.buffer.detached;
         serverReady.resolve();
         await once(res, "drain");
+        payload.buffer.transfer();
+        detachedAfterDrain = payload.buffer.detached;
         res.end();
       } catch (e) {
         handlerError = e;
@@ -154,6 +158,7 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     expect(body.length).toBe(CHUNK_SIZE);
     expect(sha1(body)).toBe(expectedHash);
     expect(detachedWhilePending).toBe(false);
+    expect(detachedAfterDrain).toBe(true);
     expect(moved?.byteLength).toBe(CHUNK_SIZE);
   });
 

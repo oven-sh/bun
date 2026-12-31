@@ -6,6 +6,7 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/GenericTypedArrayViewInlines.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSCellButterfly.h>
 #include <JavaScriptCore/JSDataView.h>
 #include <JavaScriptCore/JSGenericTypedArrayViewInlines.h>
 #include <JavaScriptCore/JSTypedArrays.h>
@@ -32,7 +33,19 @@ extern "C" bool JSC__JSArrayBufferView__isResizableOrGrowableShared(JSArrayBuffe
 extern "C" bool JSC__JSArrayBufferView__isOutOfBounds(JSArrayBufferView* view) { return view->isOutOfBounds(); }
 extern "C" bool JSC__JSArrayBufferView__isAutoLength(JSArrayBufferView* view) { return view->isAutoLength(); }
 extern "C" bool JSC__JSArrayBufferView__hasArrayBuffer(JSArrayBufferView* view) { return view->hasArrayBuffer(); }
+extern "C" bool JSC__JSArrayBufferView__isFastTypedArray(JSArrayBufferView* view) { return view->mode() == FastTypedArray; }
 extern "C" JSArrayBuffer* JSC__JSArrayBufferView__buffer(JSArrayBufferView* view, JSGlobalObject* globalObject) { return view->possiblySharedJSBuffer(globalObject); }
+
+// Only call this for an `outCellToRoot` of `Bun__JSArray__collectBufferSpans`.
+extern "C" void Bun__unpinBufferSpans(EncodedJSValue v)
+{
+    JSCell* cell = JSValue::decode(v).asCell();
+    if (cell->type() != JSCellButterflyType)
+        return static_cast<JSArrayBufferView*>(cell)->unpinStorage();
+    auto* butterfly = static_cast<JSCellButterfly*>(cell);
+    for (unsigned i = 0; i < butterfly->length(); i++)
+        static_cast<JSArrayBufferView*>(butterfly->get(i).asCell())->unpinStorage();
+}
 
 static std::span<const uint8_t> contentsOf(JSObject* bufferOrView)
 {

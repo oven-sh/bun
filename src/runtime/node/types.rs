@@ -12,7 +12,7 @@ use bun_sys::{self, Fd, IoVec, IoVecMut, Mode, O};
 use crate::node::util::validators;
 use crate::webcore::{Blob, Request, Response};
 
-use jsc::PinnedArrayBuffer;
+use jsc::{PinnedArrayBuffer, StrongArrayBufferPinList, collect_buffer_spans};
 
 // `jsc.ArgumentsSlice` — cursor over CallFrame args.
 pub(crate) use jsc::ArgumentsSlice;
@@ -182,14 +182,7 @@ pub(crate) enum StringOrBuffer<'a> {
     Utf8(Utf8Bytes<'a>),
     /// A JS buffer borrowed for a synchronous call.
     Buffer(jsc::ArrayBuffer),
-    /// A JS buffer parsed for an async call: pinned and GC-rooted until this drops.
     PinnedBuffer(PinnedArrayBuffer),
-}
-
-impl Default for StringOrBuffer<'_> {
-    fn default() -> Self {
-        Self::EMPTY
-    }
 }
 
 impl<'a> StringOrBuffer<'a> {
@@ -228,7 +221,7 @@ impl StringOrBuffer<'static> {
     }
 
     /// `value` is ArrayBuffer-like (the caller checked): borrowed for `Sync`,
-    /// [`PinnedArrayBuffer::root_read_only`] for `Async`.
+    /// [`PinnedArrayBuffer::pin_or_copy`] for `Async`.
     pub(crate) fn buffer_from_js(
         global: &JSGlobalObject,
         value: JSValue,
@@ -239,7 +232,7 @@ impl StringOrBuffer<'static> {
                 global, value,
             )));
         }
-        match PinnedArrayBuffer::root_read_only(global, value) {
+        match PinnedArrayBuffer::pin_or_copy(global, value) {
             Some(buffer) => Ok(Self::PinnedBuffer(buffer)),
             None => Err(global.throw_out_of_memory()),
         }
@@ -846,22 +839,16 @@ impl PathLikeExt for PathLike<'_> {
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
                 let mut buffer = if arguments.will_be_async() {
-                    PinnedArrayBuffer::root(ctx, arg)
+                    PinnedArrayBuffer::pin_or_copy(ctx, arg)
                 } else {
-                    PinnedArrayBuffer::pin(ctx, arg)
+                    PinnedArrayBuffer::pin_or_copy_without_gc_accounting(ctx, arg)
                 }
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
-                // The path is read after this call returns. By then a later argument's getter can
-                // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                let is_ok =
-                    if cfg!(windows) && will_be_async && buffer.slice().len() < MAX_PATH_BYTES {
-                        buffer.snapshot(ctx)
-                    } else if will_be_async {
-                        buffer.copy_if_freeable_while_pinned(ctx)
-                    } else {
-                        buffer.copy_for_call_if_freeable_while_pinned()
-                    };
-                if !is_ok {
+                if cfg!(windows)
+                    && will_be_async
+                    && buffer.slice().len() < MAX_PATH_BYTES
+                    && !buffer.snapshot(ctx)
+                {
                     return Err(ctx.throw_out_of_memory());
                 }
                 Valid::path_buffer(buffer.slice(), ctx)?;
@@ -1111,173 +1098,84 @@ impl Valid {
 
 // ──────────────────────────────────────────────────────────────────────────
 
-pub(crate) struct VectorArrayBuffer {
-    pub value: JSValue,
+pub(crate) struct VectorArrayBuffer<const WRITABLE: bool = false> {
     /// Initialized bytes, which live as long as `self`.
     buffers: Vec<IoVecMut<'static>>,
-    /// The collected elements, in order. Rooted (and their backing stores
-    /// pinned), along with `value`, from `from_js(.., pin: true)` until drop.
-    pub(crate) views: Vec<JSValue>,
+    _pins: Option<StrongArrayBufferPinList>,
     /// The pinned elements over a non-shared `WebAssembly.Memory`. A pin doesn't stop `grow()`
     /// from freeing the memory's block.
-    wasm: Vec<WasmElement>,
-    pinned: bool,
+    wasm: Vec<WasmElement<WRITABLE>>,
 }
 
-struct WasmElement {
+type VectorArrayBufferMut = VectorArrayBuffer<true>;
+
+struct WasmElement<const WRITABLE: bool> {
     /// Its position in `buffers`.
     index: usize,
-    view: JSValue,
     /// The native bytes its iovec points to.
-    native: Option<PinnedArrayBuffer>,
+    native: PinnedArrayBuffer<WRITABLE>,
 }
 
-impl Drop for VectorArrayBuffer {
-    /// Releases the roots and pins taken by `from_js(.., pin: true)` (JS thread).
-    fn drop(&mut self) {
-        if !self.pinned {
-            return;
-        }
-        for view in &self.views {
-            view.unpin_array_buffer();
-            view.unprotect();
-        }
-        self.value.unprotect();
-    }
-}
-
-unsafe extern "C" {
-    fn Bun__JSArray__collectBufferSpans(
-        global_object: &JSGlobalObject,
-        value: JSValue,
-        pin_buffers: bool,
-        ctx: *mut std::ffi::c_void,
-        append: unsafe extern "C" fn(
-            ctx: *mut std::ffi::c_void,
-            element: JSValue,
-            data: *mut u8,
-            byte_len: usize,
-            is_wasm_memory: bool,
-        ),
-    ) -> i32;
-}
-
-unsafe extern "C" fn append_buffer_span(
-    ctx: *mut std::ffi::c_void,
-    element: JSValue,
-    data: *mut u8,
-    byte_len: usize,
-    is_wasm_memory: bool,
-) {
-    // SAFETY: `ctx` is the `&mut VectorArrayBuffer` passed to
-    // `Bun__JSArray__collectBufferSpans` by `from_js` below, alive for the
-    // duration of the call.
-    let out = unsafe { &mut *ctx.cast::<VectorArrayBuffer>() };
-    let (data, byte_len) = if data.is_null() || byte_len == 0 {
-        (core::ptr::dangling_mut(), 0)
-    } else {
-        (data, byte_len)
-    };
-    if is_wasm_memory {
-        out.wasm.push(WasmElement {
-            index: out.buffers.len(),
-            view: element,
-            native: None,
-        });
-    }
-    // SAFETY: the backing store of `element`. It is pinned, or no JS runs before the I/O. See `from_js`.
-    out.buffers
-        .push(unsafe { IoVecMut::from_raw(data, byte_len) });
-    out.views.push(element);
-}
-
-impl VectorArrayBuffer {
+impl<const WRITABLE: bool> VectorArrayBuffer<WRITABLE> {
     /// Collect an array of ArrayBufferViews into iovecs. Every element is read
     /// before any raw pointer is taken, so user code run by an indexed read (a
     /// getter, a proxy trap) cannot free a backing store that has already been
     /// captured.
     ///
-    /// `pin` is required when the spans outlive this call (async I/O): `val` and
-    /// each element are rooted and each backing store is pinned against detach
-    /// until the value drops. `read` says whether the I/O writes to the spans; if so, call
-    /// [`write_back`](Self::write_back) after it.
+    /// `pin` is required when the spans outlive this call (async I/O): each element is pinned and rooted until drop.
     pub(crate) fn from_js(
         global_object: &JSGlobalObject,
         val: JSValue,
         pin: bool,
-        read: bool,
-    ) -> JsResult<VectorArrayBuffer> {
-        let mut out = VectorArrayBuffer {
-            value: val,
-            buffers: Vec::new(),
-            views: Vec::new(),
-            wasm: Vec::new(),
-            pinned: false,
+    ) -> JsResult<Self> {
+        let (mut buffers, mut wasm) = (Vec::new(), Vec::new());
+        let append = |element, mut bytes: *mut [u8], is_wasm_memory, remaining_count| {
+            if buffers.try_reserve(remaining_count).is_err() {
+                return false;
+            }
+            if is_wasm_memory {
+                // SAFETY: an iovec is only passed to system calls.
+                let native = unsafe {
+                    PinnedArrayBuffer::pin_range_for_syscalls_only(
+                        global_object,
+                        element,
+                        0,
+                        bytes.len(),
+                    )
+                };
+                let Some(mut native) = native else {
+                    return false;
+                };
+                bytes = native.as_mut_ptr();
+                let index = buffers.len();
+                wasm.push(WasmElement { index, native });
+            } else if bytes.is_null() || bytes.is_empty() {
+                bytes = &mut [];
+            }
+            // SAFETY: `wasm` owns the bytes until `write_back`, which clears `buffers`, or `_pins` pins them, or
+            // no JS runs before the I/O. Only system calls access them.
+            buffers.push(unsafe { IoVecMut::from_raw(bytes.cast(), bytes.len()) });
+            true
         };
-        bun_jsc::validation_scope!(scope, global_object);
-        // SAFETY: `out` outlives the call; the callback only dereferences the
-        // ctx pointer it is handed.
-        let status = unsafe {
-            Bun__JSArray__collectBufferSpans(
-                global_object,
-                val,
-                pin,
-                (&raw mut out).cast(),
-                append_buffer_span,
-            )
-        };
-        scope.assert_exception_presence_matches(status == -1);
-        if pin {
-            // The C++ side already pinned each backing store; root the views
-            // themselves so a getter-returned element that is not reachable
-            // from `value` survives until completion. Set `pinned` even on
-            // failure so `Drop` balances the elements collected before the error.
-            out.pinned = true;
-            for view in &out.views {
-                view.protect();
-            }
-            val.protect();
-        }
-        match status {
-            0 => {
-                for element in &mut out.wasm {
-                    let pinned = if read {
-                        PinnedArrayBuffer::root(global_object, element.view).map(|mut pinned| {
-                            let len = pinned.byte_len;
-                            pinned.write_to_scratch_if_wasm(0, len);
-                            pinned
-                        })
-                    } else {
-                        PinnedArrayBuffer::root_read_only(global_object, element.view)
-                    };
-                    let Some(pinned) = pinned else {
-                        return Err(global_object.throw_out_of_memory());
-                    };
-                    let mut bytes: jsc::ArrayBuffer = *pinned;
-                    let bytes = bytes.byte_slice_mut();
-                    // SAFETY: `pinned` keeps the bytes until `write_back`, which clears `buffers`.
-                    out.buffers[element.index] =
-                        unsafe { IoVecMut::from_raw(bytes.as_mut_ptr(), bytes.len()) };
-                    element.native = Some(pinned);
-                }
-                Ok(out)
-            }
-            -1 => Err(jsc::JsError::Thrown),
-            2 => Err(global_object.throw_out_of_memory()),
-            _ => {
-                Err(global_object
-                    .throw_invalid_arguments(format_args!("Expected ArrayBufferView[]")))
-            }
-        }
+        let pins = collect_buffer_spans(global_object, val, pin, append)?;
+        Ok(VectorArrayBuffer {
+            buffers,
+            _pins: pins,
+            wasm,
+        })
     }
+}
 
-    pub(crate) fn writable(&self) -> &[IoVecMut<'_>] {
-        &self.buffers
-    }
-
+impl VectorArrayBuffer {
     pub(crate) fn readable(&self) -> &[IoVec<'_>] {
         // SAFETY: see `buffers`.
         unsafe { IoVecMut::assume_init(&self.buffers) }
+    }
+}
+
+impl VectorArrayBufferMut {
+    pub(crate) fn writable(&self) -> &[IoVecMut<'_>] {
+        &self.buffers
     }
 
     /// Runs on the JS thread after a read of `bytes_read` bytes, which filled the spans in order.
@@ -1290,9 +1188,7 @@ impl VectorArrayBuffer {
                 .map(IoVecMut::size)
                 .sum::<usize>();
             counted = element.index;
-            if let Some(pinned) = &mut element.native {
-                pinned.write_back(bytes_read.saturating_sub(start));
-            }
+            element.native.write_back(bytes_read.saturating_sub(start));
         }
         self.buffers.clear();
     }

@@ -32,7 +32,7 @@ export const NodeHTTPResponse = b.class({
   finalize: true,
   types: [table.exactType("$Node.NodeHTTPResponse"), table.exactType("$Bindgen.NodeHTTPResponse")],
   lockedMembers: ["prototype"],
-  internalFields: ["onAborted", "onWritable", "onData", "pendingWriteBuffer"],
+  internalFields: ["onAborted", "onWritable", "onData"],
   proto: {
     abort: { capability: "js" },
     bufferedAmount: { getter: b.u64, pure: true },

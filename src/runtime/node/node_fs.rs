@@ -16,7 +16,10 @@ use bun_io::JsKeepAlive;
 use bun_jsc::AbortSignal;
 use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
+use bun_jsc::{
+    ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, PinnedArrayBufferMut,
+    StringJsc as _,
+};
 use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
 use bun_standalone_graph::compiled_program::SourcePathKind;
 use bun_sys::FdExt as _;
@@ -1606,7 +1609,7 @@ mod _async_tasks {
                 sync_error_buf: POOL_PATH_BUF.take(),
                 vm: None,
             };
-            this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &mut this.args, Flavor::Async);
             // The buffer never shrinks, so one that grew for a path too long to open is not kept.
             if let Ok(path) = node_fs.sync_error_buf.check_len() {
                 POOL_PATH_BUF.set(path);
@@ -2644,7 +2647,7 @@ pub(crate) mod args {
     /// Shared layout for `fs.writev` / `fs.readv` arguments.
     pub(crate) struct FdVectorIo<const READ: bool> {
         pub(crate) fd: FD,
-        pub(crate) buffers: VectorArrayBuffer,
+        pub(crate) buffers: VectorArrayBuffer<READ>,
         pub(crate) position: Option<u64>, // u52
     }
     impl<const READ: bool> FdVectorIo<READ> {
@@ -2661,7 +2664,6 @@ pub(crate) mod args {
                 // The iovec pointers outlive this call on the async path; root
                 // each element and pin its backing store until completion.
                 arguments.will_be_async(),
-                READ,
             )?;
             let position: Option<u64> = arguments
                 .next_eat()
@@ -3560,24 +3562,9 @@ pub(crate) mod args {
     /// @since v0.0.2
     pub(crate) struct Write<'a> {
         pub(crate) fd: FD,
+        /// The range to write.
         pub(crate) buffer: StringOrBuffer<'a>,
-        // pub buffer_val: JSValue,
-        pub offset: u64,
-        pub(crate) length: u64,
         pub(crate) position: Option<ReadPosition>,
-        pub(crate) encoding: Encoding,
-    }
-    impl Default for Write<'_> {
-        fn default() -> Self {
-            Self {
-                fd: FD::INVALID,
-                buffer: StringOrBuffer::default(),
-                offset: 0,
-                length: u64::MAX,
-                position: None,
-                encoding: Encoding::Buffer,
-            }
-        }
     }
     impl Write<'static> {
         pub(crate) fn from_js(
@@ -3593,11 +3580,9 @@ pub(crate) mod args {
             } else {
                 Flavor::Sync
             };
-            let buffer = if flavor == Flavor::Async && bv.js_type().is_array_buffer_like() {
-                // Bytes that can be freed while pinned are copied below, once `offset` and `length` say which ones.
-                StringOrBuffer::PinnedBuffer(
-                    PinnedArrayBuffer::root(ctx, bv).ok_or_else(|| ctx.throw_out_of_memory())?,
-                )
+            let mut buffer = if bv.js_type().is_array_buffer_like() {
+                // An async call pins it below, once `offset` and `length` say which bytes.
+                StringOrBuffer::buffer_from_js(ctx, bv, Flavor::Sync)?
             } else {
                 StringOrBuffer::from_js_maybe_async(ctx, bv, flavor, StringObjects::Allow)?
                     .ok_or_else(|| {
@@ -3615,30 +3600,19 @@ pub(crate) mod args {
                     bv,
                 ));
             }
-            let encoding = match buffer {
-                StringOrBuffer::Buffer(_) | StringOrBuffer::PinnedBuffer(_) => Encoding::Buffer,
-                _ => Encoding::Utf8,
-            };
-            // `Drop for StringOrBuffer`
-            // on `args.buffer` releases the slice on any `?`-propagated JsError.
-            let mut args = Write {
-                fd,
-                buffer,
-                encoding,
-                ..Default::default()
-            };
+            let (mut offset, mut byte_len, mut position) = (0, usize::MAX, None);
             arguments.eat();
             'parse: {
                 let Some(mut current) = arguments.next() else {
                     break 'parse;
                 };
-                match &args.buffer {
+                match &buffer {
                     // fs.write(fd, buffer[, offset[, length[, position]]], callback)
-                    StringOrBuffer::Buffer(_) | StringOrBuffer::PinnedBuffer(_) => {
+                    StringOrBuffer::Buffer(view) => {
                         if current.is_undefined_or_null() || current.is_function() {
                             break 'parse;
                         }
-                        args.offset = u64::try_from(validators::validate_integer(
+                        offset = u64::try_from(validators::validate_integer(
                             ctx,
                             current,
                             "offset",
@@ -3648,11 +3622,11 @@ pub(crate) mod args {
                         arguments.eat();
                         // Node bounds `offset` by the buffer whether or not a
                         // `length` follows (`length` defaults to the rest).
-                        let buf_len = args.buffer.slice().len();
+                        let buf_len = view.byte_len;
                         let max_offset = buf_len as i64;
-                        if args.offset as i64 > max_offset {
+                        if offset as i64 > max_offset {
                             return Err(ctx.throw_range_error(
-                                args.offset as f64,
+                                offset as f64,
                                 bun_jsc::RangeErrorOptions {
                                     field_name: b"offset",
                                     max: max_offset,
@@ -3668,8 +3642,8 @@ pub(crate) mod args {
                             break 'parse;
                         }
                         let length = current.to_int64();
-                        let max_len = ((buf_len as u64 - args.offset) as i64).min(i32::MAX as i64);
-                        args.length = match u64::try_from(length) {
+                        let max_len = ((buf_len as u64 - offset) as i64).min(i32::MAX as i64);
+                        byte_len = match usize::try_from(length) {
                             Ok(valid) if length <= max_len => valid,
                             _ => {
                                 return Err(ctx.throw_range_error(
@@ -3691,15 +3665,15 @@ pub(crate) mod args {
                         if !(current.is_number() || current.is_big_int()) {
                             break 'parse;
                         }
-                        if let Some(position @ 0..) = i52::offset_from_js(current) {
-                            args.position = Some(position);
+                        if let Some(valid @ 0..) = i52::offset_from_js(current) {
+                            position = Some(valid);
                         }
                         arguments.eat();
                     }
                     // fs.write(fd, string[, position[, encoding]], callback)
                     _ => {
-                        if let Some(position @ 0..) = i52::offset_from_js(current) {
-                            args.position = Some(position);
+                        if let Some(valid @ 0..) = i52::offset_from_js(current) {
+                            position = Some(valid);
                         }
                         // Node consumes the position slot whatever its type
                         // (null, undefined, a non-number); the encoding is
@@ -3710,60 +3684,68 @@ pub(crate) mod args {
                         };
                         current = next;
                         if current.is_string() {
-                            args.encoding = Encoding::assert(current, ctx, args.encoding)?;
+                            let encoding = Encoding::assert(current, ctx, Encoding::Utf8)?;
                             arguments.eat();
                             // `bv` was converted to UTF-8 before the encoding
                             // argument was parsed; re-encode it now. Node
                             // treats the "buffer" encoding name as UTF-8 here.
-                            if !matches!(args.encoding, Encoding::Utf8 | Encoding::Buffer) {
+                            if !matches!(encoding, Encoding::Utf8 | Encoding::Buffer) {
                                 if let Some(encoded) =
                                     StringOrBuffer::from_js_with_encoding_maybe_async(
                                         ctx,
                                         bv,
-                                        args.encoding,
+                                        encoding,
                                         flavor,
                                         StringObjects::Allow,
                                     )?
                                 {
-                                    args.buffer = encoded;
+                                    buffer = encoded;
                                 }
                             }
                         }
                     }
                 }
             }
-            if let StringOrBuffer::PinnedBuffer(pinned) = &mut args.buffer {
-                pinned.narrow(args.offset as usize, args.length as usize);
-                args.offset = 0;
-                if !pinned.copy_if_freeable_while_pinned(ctx) {
-                    return Err(ctx.throw_out_of_memory());
+            let buffer = match buffer {
+                StringOrBuffer::Buffer(_) if flavor == Flavor::Async => {
+                    StringOrBuffer::PinnedBuffer(
+                        PinnedArrayBuffer::pin_or_copy_range(ctx, bv, offset as usize, byte_len)
+                            .ok_or_else(|| ctx.throw_out_of_memory())?,
+                    )
                 }
-            }
-            Ok(args)
+                StringOrBuffer::Buffer(mut view) => {
+                    view.narrow(offset as usize, byte_len);
+                    StringOrBuffer::Buffer(view)
+                }
+                string => string,
+            };
+            Ok(Write {
+                fd,
+                buffer,
+                position,
+            })
         }
     }
 
-    /// `fs.read`'s target: borrowed for a sync call, pinned and rooted for an async one.
+    /// `fs.read`'s target: borrowed for a sync call, pinned and rooted for an async one of nonzero length.
     pub(crate) enum ReadBuffer {
         Buffer(ArrayBuffer),
-        PinnedBuffer(PinnedArrayBuffer),
+        PinnedBuffer(PinnedArrayBufferMut),
     }
-    impl core::ops::Deref for ReadBuffer {
-        type Target = ArrayBuffer;
+    impl ReadBuffer {
         #[inline]
-        fn deref(&self) -> &ArrayBuffer {
+        pub(super) fn slice_mut(&mut self) -> &mut [u8] {
             match self {
-                Self::Buffer(buffer) => buffer,
-                Self::PinnedBuffer(buffer) => buffer,
+                Self::Buffer(buffer) => buffer.slice_mut(),
+                Self::PinnedBuffer(buffer) => buffer.slice_mut(),
             }
         }
     }
 
     pub(crate) struct Read {
         pub(crate) fd: FD,
-        pub(crate) buffer: ReadBuffer,
-        pub offset: u64,
-        pub(crate) length: u64,
+        /// The range to fill.
+        pub(super) buffer: ReadBuffer,
         pub(crate) position: Option<ReadPosition>,
     }
     impl Read {
@@ -3795,7 +3777,7 @@ pub(crate) mod args {
             // } else {
             //   validateInteger(offset, 'offset', 0);
             // }
-            let mut offset: u64 = if offset_value.is_undefined_or_null() {
+            let offset: u64 = if offset_value.is_undefined_or_null() {
                 0
             } else {
                 u64::try_from(validators::validate_integer(
@@ -3814,20 +3796,13 @@ pub(crate) mod args {
                 0.0
             };
             // `to_number` can run JS that detaches the buffer, so the view is read after it.
-            let mut buffer = if arguments.will_be_async() {
-                ReadBuffer::PinnedBuffer(
-                    PinnedArrayBuffer::root(ctx, buffer_value)
-                        .ok_or_else(|| ctx.throw_out_of_memory())?,
+            let mut view = buffer_value.as_array_buffer(ctx).ok_or_else(|| {
+                ctx.throw_invalid_argument_type_value2(
+                    b"buffer",
+                    b"an instance of Buffer, TypedArray, or DataView",
+                    buffer_value,
                 )
-            } else {
-                ReadBuffer::Buffer(buffer_value.as_array_buffer(ctx).ok_or_else(|| {
-                    ctx.throw_invalid_argument_type_value2(
-                        b"buffer",
-                        b"an instance of Buffer, TypedArray, or DataView",
-                        buffer_value,
-                    )
-                })?)
-            };
+            })?;
 
             //   if (length === 0) {
             //     return process.nextTick(function tick() {
@@ -3837,14 +3812,12 @@ pub(crate) mod args {
             if length_float == 0.0 {
                 return Ok(Read {
                     fd,
-                    buffer,
-                    length: 0,
-                    offset: 0,
+                    buffer: ReadBuffer::Buffer(ArrayBuffer::default()),
                     position: None,
                 });
             }
 
-            let buf_len = buffer.slice().len();
+            let buf_len = view.slice().len();
             if buf_len == 0 {
                 return Err(validators::throw_err_invalid_arg_value(
                     ctx,
@@ -3895,7 +3868,7 @@ pub(crate) mod args {
                     },
                 ));
             }
-            let length: u64 = length_int as u64;
+            let (offset, length) = (offset as usize, length_int as usize);
 
             // if (position == null) {
             //   position = -1;
@@ -3945,17 +3918,25 @@ pub(crate) mod args {
                 None
             };
 
-            if let ReadBuffer::PinnedBuffer(pinned) = &mut buffer
-                && pinned.write_to_scratch_if_wasm(offset as usize, length as usize)
-            {
-                offset = 0;
-            }
+            let buffer = if arguments.will_be_async() {
+                // SAFETY: `NodeFS::read` only passes the bytes to a system call.
+                let pinned = unsafe {
+                    PinnedArrayBufferMut::pin_range_for_syscalls_only(
+                        ctx,
+                        buffer_value,
+                        offset,
+                        length,
+                    )
+                };
+                ReadBuffer::PinnedBuffer(pinned.ok_or_else(|| ctx.throw_out_of_memory())?)
+            } else {
+                view.narrow(offset, length);
+                ReadBuffer::Buffer(view)
+            };
 
             Ok(Read {
                 fd,
                 buffer,
-                offset,
-                length,
                 position,
             })
         }
@@ -5624,17 +5605,9 @@ impl NodeFS {
         .map(sys::File::from_fd)
     }
 
-    fn read_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
+    fn read_inner(&mut self, args: &mut args::Read) -> Maybe<ret::Read> {
         debug_assert!(args.position.is_none());
-        // `ArrayBuffer` is a `Copy` descriptor over JSC-owned heap bytes; copy the
-        // descriptor locally and use the existing safe `byte_slice_mut` accessor
-        // instead of rebuilding a `&mut [u8]` from a `&[u8]` borrow by hand.
-        let mut view = *args.buffer;
-        let mut buf = view.byte_slice_mut();
-        let off = (args.offset as usize).min(buf.len());
-        buf = &mut buf[off..];
-        let l = (args.length as usize).min(buf.len());
-        buf = &mut buf[..l];
+        let buf = args.buffer.slice_mut();
         match read_descriptor(args.fd, BorrowedBuf::from(buf).unfilled()) {
             Err(err) => Err(err),
             Ok(amt) => Ok(ret::Read {
@@ -5643,15 +5616,8 @@ impl NodeFS {
         }
     }
 
-    fn pread_inner(&mut self, args: &args::Read, position: i64) -> Maybe<ret::Read> {
-        // See `read_inner` — copy the `ArrayBuffer` descriptor and use its safe accessor.
-        let mut view = *args.buffer;
-        let mut buf = view.byte_slice_mut();
-        let off = (args.offset as usize).min(buf.len());
-        buf = &mut buf[off..];
-        let l = (args.length as usize).min(buf.len());
-        buf = &mut buf[..l];
-        match sys::pread(args.fd, buf, position) {
+    fn pread_inner(&mut self, args: &mut args::Read, position: i64) -> Maybe<ret::Read> {
+        match sys::pread(args.fd, args.buffer.slice_mut(), position) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -5664,10 +5630,8 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn read(&mut self, args: &args::Read, _: Flavor) -> Maybe<ret::Read> {
-        let len1 = args.buffer.slice().len();
-        let len2 = args.length;
-        if len1 == 0 || len2 == 0 {
+    pub(crate) fn read(&mut self, args: &mut args::Read, _: Flavor) -> Maybe<ret::Read> {
+        if args.buffer.slice_mut().is_empty() {
             return Ok(ret::Read { bytes_read: 0 });
         }
         if let Some(position) = args.position {
@@ -5708,12 +5672,7 @@ impl NodeFS {
     }
 
     fn write_inner(&mut self, args: &args::Write) -> Maybe<ret::Write> {
-        let mut buf = args.buffer.slice();
-        let off = (args.offset as usize).min(buf.len());
-        buf = &buf[off..];
-        let l = (args.length as usize).min(buf.len());
-        buf = &buf[..l];
-        match sys::write(args.fd, buf) {
+        match sys::write(args.fd, args.buffer.slice()) {
             Err(err) => Err(err),
             Ok(amt) => Ok(ret::Write {
                 bytes_written: amt as u64,
@@ -5722,12 +5681,7 @@ impl NodeFS {
     }
 
     fn pwrite_inner(&mut self, args: &args::Write, position: i64) -> Maybe<ret::Write> {
-        let mut buf = args.buffer.slice();
-        let off = (args.offset as usize).min(buf.len());
-        buf = &buf[off..];
-        let l = (args.length as usize).min(buf.len());
-        buf = &buf[..l];
-        match sys::pwrite(args.fd, buf, position) {
+        match sys::pwrite(args.fd, args.buffer.slice(), position) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -8032,7 +7986,7 @@ impl NodeFS {
     #[inline]
     pub(crate) fn dispatch<R, A: FsArgument, const F: NodeFSFunctionEnum>(
         &mut self,
-        args: &A,
+        args: &mut A,
         flavor: Flavor,
     ) -> Maybe<R>
     where
@@ -8053,7 +8007,7 @@ pub(crate) struct Op<const F: NodeFSFunctionEnum>;
 /// `async_::*` has exactly one impl, so the `where Op<{F}>: NodeFSDispatch<R, A>`
 /// bound is always satisfied at every monomorphised call site.
 pub(crate) trait NodeFSDispatch<R, A> {
-    fn run(fs: &mut NodeFS, args: &A, flavor: Flavor) -> Maybe<R>;
+    fn run(fs: &mut NodeFS, args: &mut A, flavor: Flavor) -> Maybe<R>;
 }
 
 macro_rules! node_fs_ops {
@@ -8063,7 +8017,7 @@ macro_rules! node_fs_ops {
         $(
             impl NodeFSDispatch<$Ret, $Args> for Op<{ NodeFSFunctionEnum::$Variant }> {
                 #[inline]
-                fn run(fs: &mut NodeFS, args: &$Args, flavor: Flavor) -> Maybe<$Ret> {
+                fn run(fs: &mut NodeFS, args: &mut $Args, flavor: Flavor) -> Maybe<$Ret> {
                     fs.$method(args, flavor)
                 }
             }

@@ -19,7 +19,7 @@ struct SocketHandleRef {
     void* handle;
 };
 
-void Bun__NodeHTTPResponse_takeBackConnection(void* zigResponse, JSC::EncodedJSValue jsValue);
+void Bun__NodeHTTPResponse_takeBackConnection(void* zigResponse);
 size_t Bun__NodeHTTPResponse_bytesWritten(void* zigResponse);
 void Bun__NodeHTTPSocket__addBytesWritten(const SocketHandleRef&, uint64_t bytes);
 }
@@ -79,7 +79,7 @@ public:
     void setCurrentResponse(JSC::VM& vm, JSNodeHTTPResponse* response)
     {
         if (auto* replaced = m_currentResponse.get(); replaced != nullptr && replaced != response) {
-            Bun__NodeHTTPResponse_takeBackConnection(replaced->wrapped(), JSC::JSValue::encode(replaced));
+            Bun__NodeHTTPResponse_takeBackConnection(replaced->wrapped());
             if (m_socketHandle) {
                 Bun__NodeHTTPSocket__addBytesWritten(socketHandleRef(), Bun__NodeHTTPResponse_bytesWritten(replaced->wrapped()));
             }

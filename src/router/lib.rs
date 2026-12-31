@@ -877,7 +877,7 @@ pub mod pattern {
     impl Pattern {
         /// Match a filesystem route pattern to a URL path.
         pub(crate) fn match_<const ALLOW_OPTIONAL_CATCH_ALL: bool>(
-            // `path` must be lowercased and have no leading slash
+            // `path` must not have a leading slash
             path: &[u8],
             // case-sensitive, must not have a leading slash
             name: &[u8],
@@ -895,17 +895,21 @@ pub mod pattern {
             };
             let mut offset: RoutePathInt = 0;
             let mut path_ = path;
+            let (mut is_exact, mut is_lowercase) = (true, true);
             while (offset as usize) < name.len() {
                 let mut pattern = Pattern::init(match_name, offset).expect("unreachable");
                 offset = pattern.len;
 
                 match pattern.value {
                     Value::Static(text) => {
-                        let text = &match_name[text.offset().into()..][..text.len().into()];
+                        let exact = &name[text.offset().into()..][..text.len().into()];
+                        let lowercase = &match_name[text.offset().into()..][..text.len().into()];
                         let segment = &path_
                             [0..strings::index_of_char_usize(path_, b'/').unwrap_or(path_.len())];
+                        is_exact &= exact == segment;
+                        is_lowercase &= lowercase == segment;
                         // An empty pattern matches no segment.
-                        if text.is_empty() || text != segment {
+                        if exact.is_empty() || !(is_exact || is_lowercase) {
                             params.clear(); // shrinkRetainingCapacity(0)
                             return false;
                         }

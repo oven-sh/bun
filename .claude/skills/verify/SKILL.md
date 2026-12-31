@@ -25,18 +25,14 @@ For worker/subprocess-shaped changes, spawn a subprocess (still `-e`) so worker 
 
 ## Gotchas
 
-- **A `src/js/**` edit can silently not reach the binary.** `bundle-modules`
-  regenerates `build/<cfg>/codegen/InternalModuleRegistryConstants.h`, but the C++
-  TU that embeds it is not always recompiled, so the build succeeds while the
-  binary still runs the OLD JS. Gate on the binary, not the build: ask the binary
-  you just built — `bun bd -e 'console.log(<Class>.toString().includes("<new-id>"))'`
-  (or run `./build/<cfg>/bun` directly). Plain `bun` is the system Bun on $PATH and
-  never has your edit, so it answers about the wrong binary.
-  If false, `touch src/jsc/bindings/InternalModuleRegistry.cpp` and rebuild.
-- **Prefix every `bun bd` with `PATH="$HOME/.cargo/bin:$PATH"`** — Homebrew's `rust`
-  formula shadows the pinned nightly, and `bun bd` dies with `the option 'Z' is only
-  accepted on the nightly compiler`. `bun bd` re-runs cargo on every invocation, so
-  this is needed for follow-up runs too, not just the first build.
+- **Verify a `src/js/**` edit actually reached the binary.** Local debug builds
+  load bundled JS from `build/debug/js/` via `BUN_DYNAMIC_JS_LOAD_PATH` (release
+  and CI builds embed `InternalModuleRegistryConstants.bin` via
+  `InternalModuleRegistryConstants.S`), so re-run `bun bd` after editing
+  `src/js/**` before driving `./build/debug/bun-debug` directly. Gate on the
+  binary, not just the build: ask `./build/debug/bun-debug` —
+  `bun bd -e 'console.log(<Class>.toString().includes("<new-id>"))'` — rather than
+  plain `bun` (the system Bun on `$PATH`, which never has your edit).
 - `node:cluster` changes can't be driven with `-e`: `cluster.fork()` re-execs `argv[1]`, so workers need a real file on disk. Write a scratch script and run `./build/debug/bun-debug <file>`.
 - Only one `bun bd` per worktree at a time — a second one says so and waits for the first one's build. Build once, then drive `./build/debug/bun-debug` directly under `timeout`.
 - `BUN_DEBUG_QUIET_LOGS=1` suppresses debug-build log spam.

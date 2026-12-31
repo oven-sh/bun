@@ -2880,7 +2880,8 @@ describe.concurrent("bun lint with an .oxlintrc.json", () => {
 
   test("--fix fixes the scripts in place", async () => {
     const result = await lint(scripts, ["--fix", "-f", "json"], ["a.vue", "b.svelte", "c.astro", "d.vue"]);
-    // These are the exact bytes oxlint 1.87 writes.
+    // These are the exact bytes oxlint 1.87 writes, except that it writes `const` for a top-level `var` in a.vue and
+    // b.svelte, which the template can assign to, and rewrites `export var`.
     expect(result.files).toMatchInlineSnapshot(`
       {
         "a.vue": 
@@ -2890,7 +2891,7 @@ describe.concurrent("bun lint with an .oxlintrc.json", () => {
       </template>
 
       <script lang="ts">
-      const a: number = 1;
+      let a: number = 1;
       debugger;
       export default { name: "a" };
       </script>
@@ -2898,7 +2899,7 @@ describe.concurrent("bun lint with an .oxlintrc.json", () => {
       <script setup lang="ts" generic="T extends Record<string, string>">
       import { ref } from "vue";
       const props = defineProps<{ x: number }>();
-      let msg = ref("é"); const unused = 2;
+      let msg = ref("é"); let unused = 2;
       if (msg.value == "1") undefinedThing();
       // oxlint-disable-next-line no-debugger
       debugger;
@@ -2911,13 +2912,13 @@ describe.concurrent("bun lint with an .oxlintrc.json", () => {
       ,
         "b.svelte": 
       "<script module lang="ts">
-        export const m: number = 1;
+        export var m: number = 1;
       </script>
       <script-like>var no = 1;</script-like>
       <script>
         let count = 0;
         $: doubled = count * 2;
-        const v = 1; debugger;
+        let v = 1; debugger;
       </script>
       <button on:click={() => count == 1}>{doubled}</button>
       "

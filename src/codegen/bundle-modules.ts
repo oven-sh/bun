@@ -27,7 +27,7 @@ import { createInternalModuleRegistry, idToEnumName } from "./internal-module-re
 import { encodeLazyFunctionTable, findLazyFunctions } from "./lazy-function-table.ts";
 import { recordedPointer, removableFeatures } from "./removable-entry-points.ts";
 import { assertNoDestructuredGlobalThis, assertNoStoredFunctionBehindComma, definesFor } from "./replacements.ts";
-import { encodeTextPatch } from "./text-patch.ts";
+import { dictionaryOfTextPatches, encodeTextPatch } from "./text-patch.ts";
 
 const options = readOptions({
   debug: "flag",
@@ -449,12 +449,16 @@ for (const id of jsModules) {
   lazyFunctionTableOffsets.push(lazyFunctionTable.length);
 }
 
+const dictionaryForThreads = dictionaryOfTextPatches(
+  jsModules.map(id => [outputs.get(id)!, outputsWithThreads.get(id) ?? outputs.get(id)!]),
+);
 const patchesForThreads: number[] = [];
 const patchesForThreadsOffsets = [0];
 for (const id of jsModules) {
   const source = outputs.get(id)!;
   const withThreads = outputsWithThreads.get(id) ?? source;
-  if (withThreads !== source) patchesForThreads.push(...encodeTextPatch(source, checkAscii(withThreads)));
+  if (withThreads !== source)
+    patchesForThreads.push(...encodeTextPatch(source, checkAscii(withThreads), dictionaryForThreads));
   patchesForThreadsOffsets.push(patchesForThreads.length);
 }
 
@@ -540,6 +544,7 @@ static constexpr uint32_t lazyFunctionTableOffsets[moduleCount + 1] = { ${lazyFu
 static constexpr uint8_t lazyFunctionTable[] = { ${lazyFunctionTable.concat(0).join(",")} };
 
 static constexpr uint32_t patchesForThreadsOffsets[moduleCount + 1] = { ${patchesForThreadsOffsets.join(",")} };
+static constexpr uint8_t dictionaryForThreads[] = { ${[0, ...Buffer.from(dictionaryForThreads)].join(",")} };
 static constexpr uint8_t patchesForThreads[] = { ${patchesForThreads.concat(0).join(",")} };
 
 #ifdef BUN_DYNAMIC_JS_LOAD_PATH

@@ -1036,6 +1036,17 @@ describe("Bun.build", () => {
     Bun.gc(true);
   });
 
+  test('a warning has the level "warn"', async () => {
+    using dir = tempDir("build-warning-level", {
+      "entry.js": `import * as lib from "./lib.js"; console.log(lib.missing);`,
+      "lib.js": `export const present = 1;`,
+    });
+    const build = await Bun.build({ entrypoints: [join(String(dir), "entry.js")] });
+    expect(build.logs.map(log => [log.name, log.level, log.message])).toEqual([
+      ["BuildMessage", "warn", expect.stringContaining('Import "missing" will always be undefined')],
+    ]);
+  });
+
   test("errors are thrown", async () => {
     Bun.gc(true);
     try {

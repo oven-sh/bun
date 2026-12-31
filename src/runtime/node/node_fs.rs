@@ -2350,6 +2350,11 @@ mod _async_tasks {
 
     pub(crate) struct ResultListEntry {
         pub(crate) next: bun_threading::Link<ResultListEntry>, // INTRUSIVE: UnboundedQueue link
+        /// Relative path of the directory this batch came from (empty for the
+        /// scan root). Each subtask scans exactly one directory, so sorting
+        /// batches by this key at join time makes the result order stable
+        /// regardless of the order the thread pool finished the subtasks in.
+        pub(crate) dir_path: Box<[u8]>,
         pub value: ResultListEntryValue,
     }
 
@@ -2472,7 +2477,10 @@ mod _async_tasks {
                             self.has_error.store(true, Ordering::Relaxed);
                         }
                         Ok(()) => {
-                            self.write_results::<$T>(&mut entries);
+                            self.write_results::<$T>(
+                                &mut entries,
+                                subdir.map_or(&b""[..], ZStr::as_bytes),
+                            );
                         }
                     }
                 }};
@@ -2484,7 +2492,7 @@ mod _async_tasks {
             }
         }
 
-        fn write_results<T: IntoResultListEntry>(&self, result: &mut Vec<T>) {
+        fn write_results<T: IntoResultListEntry>(&self, result: &mut Vec<T>, dir_path: &[u8]) {
             if !result.is_empty() {
                 // `result` is already a heap `Vec`, so cloning would be a redundant
                 // alloc+memcpy; just take ownership and trim the over-reservation
@@ -2496,6 +2504,7 @@ mod _async_tasks {
                 // `IntoResultListEntry::into_variant` (trait dispatch on `T`).
                 self.result_list_queue.push(Box::new(ResultListEntry {
                     next: bun_threading::Link::new(),
+                    dir_path: dir_path.to_vec().into_boxed_slice(),
                     value: ResultListEntryValue::from_vec(clone),
                 }));
             }
@@ -2510,7 +2519,17 @@ mod _async_tasks {
                 let count = self.result_list_count.load(Ordering::Relaxed);
                 state.result_list.reserve_exact(count);
             }
-            for mut entry in self.result_list_queue.pop_batch() {
+            // A subtask scans exactly one directory, so every queued batch belongs
+            // to a single directory. The thread pool finishes subtasks in whatever
+            // order they land, which made the joined order vary between calls
+            // (oven-sh/bun#51735). Joining batches sorted by their directory's
+            // relative path keeps the result order stable for an unchanged tree;
+            // the empty root path sorts before every subdirectory.
+            let mut batch: Vec<Box<ResultListEntry>> = self.result_list_queue.pop_batch().collect();
+            if success {
+                batch.sort_by(|a, b| a.dir_path.cmp(&b.dir_path));
+            }
+            for mut entry in batch {
                 if success {
                     state.result_list.append_from(&mut entry.value);
                 }

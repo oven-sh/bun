@@ -963,6 +963,30 @@ describe("bunshell", () => {
       .stdout("\n/Documents\n")
       .runAsTest("empty $HOME or $USERPROFILE");
 
+    describe("escaped with a backslash", () => {
+      test.each([
+        ["echo \\~", "~"],
+        ["echo \\~ a \\~/b", "~ a ~/b"],
+        ["echo \\~/é", "~/é"],
+        ["echo {\\~,\\~/a}", "~ ~/a"],
+        ["echo \\~$HOME", "~/h"],
+        ["echo \\~~ \\~\\~ a\\~", "~~ ~~ a~"],
+        ["echo $(echo \\~)", "~"],
+        ["echo \\~;echo ~", "~\n/h"],
+        ['echo "\\~"', "\\~"],
+      ])("%s", async (script, expected) => {
+        const env = { ...bunEnv, HOME: "/h", USERPROFILE: "/h" };
+        expect(await $`${{ raw: script }}`.env(env).text()).toBe(expected + "\n");
+      });
+
+      test("names a directory called ~ and not the home directory", async () => {
+        using dir = tempDir("shell-escaped-tilde", { "home/file": "home", "~/file": "literal" });
+        const home = join(String(dir), "home");
+        const env = { ...bunEnv, HOME: home, USERPROFILE: home };
+        expect(await $`cat \~/file`.cwd(String(dir)).env(env).text()).toBe("literal");
+      });
+    });
+
     describe("modified $HOME or $USERPROFILE", async () => {
       TestBuilder.command`HOME=lmao USERPROFILE=lmao && echo ~`.stdout("lmao\n").runAsTest("1");
 

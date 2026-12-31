@@ -2720,16 +2720,13 @@ const cases = {
     assert.strictEqual(await text(hash.setEncoding("hex").end()), "d41d8cd98f00b204e9800998ecf8427e");
   },
 
-  async "readline reads an ended Thread's hash that is not a stream yet"() {
-    function read(hash) {
-      const lines = Array.fromAsync(require("node:readline").createInterface({ input: hash }));
-      hash.setEncoding("hex").end();
-      return lines;
-    }
+  async "readline always refuses an ended Thread's hash that is not a stream yet"() {
+    const read = input => require("node:readline").createInterface({ input });
+    const refusal = { name: "ConcurrentAccessError", message: /thread has ended/ };
     await race(async () => {
       for (let i = 0; i < 10; i++) {
         const hash = await new Thread(() => require("node:crypto").createHash("md5")).asyncJoin();
-        assert.deepStrictEqual(await new Thread(read, hash).asyncJoin(), ["d41d8cd98f00b204e9800998ecf8427e"]);
+        await assert.rejects(new Thread(read, hash).asyncJoin(), refusal);
       }
     });
   },

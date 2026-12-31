@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/duplex.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ced1301f31167017737aa2193436260e71115b9f2f3e9052138daed18e2bfa16.
+// Written against that file with the SHA-256 326bdcbe7dd14dbcca22ef3df37b96dd94d5c16167aa33cc9aeb2505eaa51193.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a duplex stream is just a stream that is both readable and writable.
@@ -100,6 +100,7 @@ function Duplex(this: $Node.Duplex, options?: $Node.DuplexOptions): void {
   this._events ??= preallocatedEvents();
 
   if (USES_THREADS) this.$owningThread = becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   const StateOfReadables = Readable.ReadableState;
   this._readableState =
     StateOfReadables === ReadableState

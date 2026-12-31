@@ -550,6 +550,15 @@ const cases = {
     assert.throws(() => process.stdout.emit("error", new Error("of the pipe")), /of the pipe/);
     process.stdout.write = write;
   },
+
+  async "a Console whose write has succeeded does not ignore a later error of stdout"() {
+    const { write } = process.stdout;
+    process.stdout.write = (_, callback) => callback();
+    new Console(process.stdout).log("succeeds");
+    process.stdout.write = write;
+    await new Promise(setImmediate);
+    assert.throws(() => process.stdout.emit("error", new Error("later")), /later/);
+  },
 };
 
 const name = process.argv[2];

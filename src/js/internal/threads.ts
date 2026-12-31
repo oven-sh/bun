@@ -237,17 +237,23 @@ function keepToThisThread(object: any): void {
   object.$owningThread = becomeOwner();
 }
 
-const newWatchForEnd = (): { hasBegunToEnd?: () => boolean } => ({ hasBegunToEnd: undefined });
+type WatchForEnd = { timer: any; users: number };
+const newSlotOfWatch = (): { watch?: WatchForEnd } => ({ watch: undefined });
+function doNothing() {}
 
 /** A task revives a Thread that is ending, but not the unref'd timers that it has canceled, such as that of a socket. */
-function watchForEnd(): () => boolean {
-  const watch = ofThread(newWatchForEnd);
-  if (watch.hasBegunToEnd === undefined || watch.hasBegunToEnd()) {
-    let timer: any = setTimeout(() => (timer = watch.hasBegunToEnd = undefined), 2 ** 31 - 1);
-    timer.unref?.();
-    watch.hasBegunToEnd = () => timer?._destroyed === true;
-  }
-  return watch.hasBegunToEnd;
+function watchForEnd(): WatchForEnd {
+  const slot = ofThread(newSlotOfWatch);
+  let { watch } = slot;
+  if (watch === undefined || watch.timer._destroyed)
+    watch = slot.watch = { timer: setInterval(doNothing, 2 ** 31 - 1).unref(), users: 0 };
+  watch.users++;
+  return watch;
+}
+
+/** No deadlock is reported while a Thread has a timer. */
+function stopWatching(watch: WatchForEnd): void {
+  if (--watch.users === 0) clearInterval(watch.timer);
 }
 
 type Answer = (error: unknown, result?: any, family?: unknown) => void;
@@ -316,13 +322,20 @@ function answeringHere<Lookup extends Function>(lookup: Lookup, connection?: () 
   return function (host: string, options: any, callback: Answer) {
     const { all } = options;
     const askedFor = connection?.();
-    const hasBegunToEnd = connection && onSpawnedThread() ? watchForEnd() : undefined;
-    const answer = answerHere((error, result, family) => {
+    let watch: WatchForEnd | undefined;
+    let isAnswered = false;
+    const deliver: Answer = (error, result, family) => {
       if (connection?.() === askedFor) callback(error, result, family);
-    }, hasBegunToEnd);
-    return lookup(host, options, (error: unknown, result: any, family: unknown) =>
+      isAnswered = true;
+      if (watch !== undefined) stopWatching(watch);
+      watch = undefined;
+    };
+    const answer = answerHere(deliver, () => watch?.timer._destroyed === true);
+    const returned = lookup(host, options, (error: unknown, result: any, family: unknown) =>
       answer(error, all && !error && $isObject(result) ? copyAddresses(result as any) : result, family),
     );
+    if (!isAnswered && connection && onSpawnedThread()) watch = watchForEnd();
+    return returned;
   } as Function as Lookup;
 }
 
@@ -527,7 +540,7 @@ function takeLateCalls(stream: any): void {
   try {
     stream.$takesLateCalls = marked;
   } catch {
-    // It is sealed, and goes on refusing them.
+    // It is frozen, and goes on refusing them.
   }
 }
 
@@ -571,7 +584,7 @@ function checkOwnerOrLeaveCallToIt(
 }
 
 /** Called on a stream whose write was in flight when it was destroyed. A net.Socket may have connected again, and still counts that write. */
-function finishLateWrite(this: any, error: unknown, callback: (error?: unknown) => void): void {
+function finishLateWrite(this: any, error: any, callback: $Node.ErrorCallback): void {
   const state = this._writableState;
   if (state.destroyed) return callback(error);
   if (!state.writing) return;
@@ -629,20 +642,14 @@ function exemptFromOwnerCheck(object: object, checkIsReader?: (takes: boolean) =
 /** Before an adapter adds a listener, which would stay after a later refusal and run on the stream's thread. */
 function checkWrapped(stream: any, takesStdin = false): void {
   if (!stream) return;
-  if (refusesThisThread(stream) || isHashOfAnotherThread(stream))
+  if (refusesThisThread(stream))
     throwConcurrentAccessError(
       "This stream belongs to another thread. Wrap it there, and pass the data between the threads",
+      stream,
+      stream.$owningThread,
     );
   const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
   if (typeof checkIsReader === "function") checkIsReader(takesStdin);
-}
-
-/** Or a cipher. It has no `$owningThread`, and its first use as a stream can take it. */
-function isHashOfAnotherThread(stream: any): boolean {
-  if (stream.$owningThread !== undefined || !(stream instanceof require("internal/streams/lazy_transform")))
-    return false;
-  takeOwnership(stream);
-  return isOfAnotherThread(stream);
 }
 
 function checkWriter(stream: any): void {
@@ -687,14 +694,7 @@ function checkEndOfPipe(stream: any): void {
 
 /** process.stdout or process.stderr. */
 function isSharedOutput(stream: any): boolean {
-  if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream) === true) return true;
-  return WeakMapPrototypeGet.$call(outputsOfWorker, stream) === true;
-}
-
-const outputsOfWorker = new SafeWeakMap<object, true>();
-
-function markAsOutputOfWorker(stream: object): void {
-  WeakMapPrototypeSet.$call(outputsOfWorker, stream, true);
+  return WeakMapPrototypeGet.$call(standardOutputs, stream._writableState) === true;
 }
 
 /** Like `failsForSecureContext`. */
@@ -938,7 +938,8 @@ function findDueAbort(work: any): Signals | undefined {
 }
 
 function callAfterAbort(entry: Signals, call: () => void): void {
-  if (entry.calls !== undefined) return void $arrayPush(entry.calls, call);
+  const earlier = entry.calls;
+  if (earlier !== undefined) return void $arrayPush(earlier, call);
   const calls = (entry.calls = [call]);
   const callAll = () => {
     entry.calls = undefined;
@@ -1059,13 +1060,9 @@ function markAsStandardOutput(stream: any): void {
 /** finished() tests a stream's state and then listens, so it would miss what the stream's thread does in between. */
 function checkForFinished(stream: any): void {
   const owner = stream?.$owningThread;
-  if (owner === undefined && !$inheritsReadableStream(stream) && !$inheritsWritableStream(stream)) {
-    if (!(stream instanceof require("internal/streams/lazy_transform"))) return;
-    // As its first use as a stream does.
-    takeOwnership(stream);
-  }
+  if (owner === undefined && !$inheritsReadableStream(stream) && !$inheritsWritableStream(stream)) return;
   if (owner === currentThread().owner || !isOfAnotherThread(stream, owner)) return;
-  if (WeakMapPrototypeGet.$call(standardOutputs, stream._writableState)) return;
+  if (isSharedOutput(stream)) return;
   throwConcurrentAccessError(
     WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)
       ? "finished() can't wait for process.stdin on a Thread. Use pipeline() on the thread that reads it"
@@ -1155,7 +1152,6 @@ export default {
   keepGenerator,
   keepGeneratorsOf,
   isSharedOutput,
-  markAsOutputOfWorker,
   checkOwnerUnlessDestroyed,
   checkOwnerOrLeaveCallToIt,
   takeLateCalls,

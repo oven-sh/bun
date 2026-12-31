@@ -418,23 +418,29 @@ const cases = {
   },
 
   async "a late callback waits for a busy Thread without an event loop"() {
-    const state = { done: null, isDestroyed: false, isCalled: false, isBusy: true };
-    const seen = [];
-    const thread = new Thread(() => {
-      const it = new Writable({ write: (chunk, encoding, done) => void (state.done = done) });
-      it.write("a", () => seen.push([Thread.current, state.isBusy]));
-      it.destroy();
-      Atomics.store(state, "isDestroyed", true);
-      while (!Atomics.load(state, "isCalled"));
-      for (const end = performance.now() + 20; performance.now() < end;);
-      state.isBusy = false;
-    });
-    while (!Atomics.load(state, "isDestroyed")) await Bun.sleep(1);
-    state.done();
-    Atomics.store(state, "isCalled", true);
-    await thread.asyncJoin();
-    for (const end = Date.now() + 10_000; !seen.length && Date.now() < end;) await Bun.sleep(1);
-    assert.deepStrictEqual(seen, [[thread, false]]);
+    for (const [busyFor, prepare] of [
+      [20, ignore],
+      [0, ignore],
+      [0, Object.seal],
+    ]) {
+      const state = { done: null, isDestroyed: false, isCalled: false, isBusy: true };
+      const seen = [];
+      const thread = new Thread(() => {
+        const it = new Writable({ write: (chunk, encoding, done) => void (state.done = done) });
+        it.write("a", () => seen.push([Thread.current.id, state.isBusy]));
+        prepare(it);
+        it.destroy();
+        Atomics.store(state, "isDestroyed", true);
+        while (!Atomics.load(state, "isCalled"));
+        for (const end = performance.now() + busyFor; performance.now() < end;);
+        state.isBusy = false;
+      });
+      while (!Atomics.load(state, "isDestroyed")) await Bun.sleep(1);
+      state.done();
+      Atomics.store(state, "isCalled", true);
+      await thread.asyncJoin();
+      assert.deepStrictEqual(seen, [[thread.id, false]]);
+    }
   },
 
   async "a late callback finds the Thread of a stream with a state of another kind"() {
@@ -509,15 +515,15 @@ const cases = {
     const isReady = Promise.withResolvers();
     const make = () => {
       const calls = [];
-      const sealed = new Writable({ write: (chunk, encoding, done) => void calls.push(done) });
-      sealed.write("a");
-      Object.seal(sealed).destroy();
-      assert.ok(sealed.destroyed);
-      // It inherits what another Thread's stream has for them.
+      const frozen = new Writable({ write: (chunk, encoding, done) => void calls.push(done) });
+      frozen.write("a");
+      Object.freeze(frozen).destroy();
+      assert.ok(frozen.destroyed);
+      // Its prototype takes them, on another Thread.
       const heir = new Writable({ write: (chunk, encoding, done) => void calls.push(done) });
       heir.write("a");
       const ofAnother = new Thread(() => [new Writable({ write: ignore }).destroy()]).join()[0];
-      Object.seal(Object.setPrototypeOf(heir, ofAnother));
+      Object.freeze(Object.setPrototypeOf(heir, ofAnother));
       Writable.prototype.destroy.call(heir);
       const flagged = new Readable({ read: ignore });
       flagged._readableState.destroyed = true;

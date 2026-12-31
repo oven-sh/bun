@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { compiled, interpreted } from "./schedules";
@@ -178,6 +178,43 @@ describe.each([
 
 describe("bun --useJSThreads", () => {
   testCases(() => [bunExe(), "--useJSThreads", fixture]);
+
+  async function expectWritersToFail(declaration: string, output: string, code: string) {
+    const program = `
+      async function write() {
+        try {
+          ${declaration} writer = require("node:stream/iter").fromWritable(process.stdout, { backpressure: "block" });
+          for (;;) await writer.write("a");
+        } catch (error) { return error.code; }
+      }
+      console.error(await new Thread(write).asyncJoin(), await new Thread(write).asyncJoin());`;
+    const bun = [bunExe(), "--useJSThreads", "--experimental-stream-iter", "--no-warnings", "-e", program];
+    const result = await run(["sh", "-c", `{ "$@"; echo $? >&2; } ${output}`, "sh", ...bun]);
+    expect(result).toEqual({ ...silent, stderr: `${code} ${code}\n0\n` });
+  }
+
+  test.concurrent.skipIf(isWindows).each(["const", "await using"])(
+    "each Thread's Writer of stdout hears of a closed pipe, with %s",
+    declaration => expectWritersToFail(declaration, "| true", "EPIPE"),
+  );
+
+  test.concurrent.skipIf(!isLinux)("each Thread's Writer of stdout hears of a full disk", () =>
+    expectWritersToFail("await using", "> /dev/full", "ENOSPC"),
+  );
+
+  test.concurrent.each(["answer(error)", "setImmediate(answer, error)"])(
+    "a deadlock is reported after a Thread's lookup has called %s",
+    async call => {
+      const code = `
+      const error = new Error("unknown"), lookup = (host, options, answer) => ${call};
+      new Thread(async () => {
+        await new Promise(resolve => require("node:net").connect({ host: "a.test", port: 1, lookup }).on("error", resolve));
+        await new Promise(resolve => (globalThis.resolve = resolve));
+      }).join();`;
+      const result = await run([bunExe(), "--useJSThreads", "-e", code]);
+      expect(result).toMatchObject({ stderr: expect.stringContaining("Deadlock"), exitCode: 1 });
+    },
+  );
 
   test.concurrent("a thread is the first to load node:worker_threads, and a thread of its Worker prints", async () => {
     const files = {

@@ -255,7 +255,7 @@ const scenes = {
 
   async destroyedStream() {
     const streams = { readable: new Readable().destroy(), writable: new Writable().destroy() };
-    await sweep(streams, /given to (stream.destroy|compose)/);
+    await sweep(streams, /given to (stream.destroy|compose)|^\w+\.(destroy|push)$/);
     for (const stream of Object.values(streams))
       await assert.rejects(stream[Symbol.asyncDispose](), { code: "ERR_STREAM_PREMATURE_CLOSE" });
   },
@@ -349,14 +349,20 @@ const scenes = {
     lines.close();
   },
 
+  async linesOfThreadWithoutEventLoop() {
+    await new Thread(() => {
+      const lines = readline.createInterface(new Readable({ read: noop }))[Symbol.asyncIterator]();
+      assert.throws(() => new Thread(() => void lines.next()).join(), ConcurrentAccessError);
+    }).asyncJoin();
+  },
+
   async readlineOfStreamOfPackage() {
     const input = Object.assign(new EventEmitter(), { pause: noop, resume: noop });
     const lines = readline.createInterface(input)[Symbol.asyncIterator]();
     callElsewhere(() => input.emit("data", Buffer.alloc(2 * 1100, "a\n")));
-    await new Thread(async () => {
-      for (let i = 0; i < 1100; i++) same((await lines.next()).value, "a");
-      input.emit("end");
-    }).asyncJoin();
+    assert.throws(() => callElsewhere(() => lines.next()), ConcurrentAccessError);
+    for (let i = 0; i < 1100; i++) same((await lines.next()).value, "a");
+    callElsewhere(() => input.emit("end"));
     assert((await lines.next()).done);
 
     for (const terminal of [false, true]) {
@@ -404,7 +410,7 @@ const scenes = {
   async tlsServerNamesAlternative() {
     const server = tls.createServer(credentials);
     assert.throws(() => callElsewhere(() => server.setSecureContext(credentials)), {
-      message: "A TLS server can only be used by the thread that created it. Create the server on this thread",
+      message: /^A TLS server can only be used by the thread that created it\. Create the server on this thread/,
     });
   },
 
@@ -791,6 +797,25 @@ const scenes = {
       }
     }
     await close(server);
+  },
+
+  async overlappingLookups() {
+    const server = net.createServer(peer => peer.on("error", noop).resume());
+    const [port, answers] = [await listen(server), []];
+    const lookup = (_, options, answer) => answers.push(() => answer(...found(options)));
+    for (const client of [0, 1].map(() => net.connect({ host: "a.test", port, lookup }))) {
+      callElsewhere(answers.shift());
+      await once(client, "connect");
+      client.destroy();
+    }
+    await close(server);
+  },
+
+  async unansweredLookups() {
+    for (let i = 0; i < 200; i++) net.connect({ host: "a.test", port: 1, lookup: noop }).destroy();
+    await new Promise(setImmediate);
+    Bun.gc(true);
+    assert((require("bun:jsc").heapStats().objectTypeCounts.Timeout ?? 0) < 100);
   },
 
   async repeatedAnswerForEndedThread() {

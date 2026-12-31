@@ -1230,6 +1230,7 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         vm.event_loop().release_pending_immediates();
     }
     seats::try_release(true);
+    // Nothing may park after the release: an heir could start, and this Thread may yet get mail.
     vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
     vm.event_loop().entered_event_loop_count.set(1);

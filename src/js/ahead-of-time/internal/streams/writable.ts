@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5967a7be4e1f6da102de3ef4a821609fb012ffcfebda660e679b2dafee0cb64a.
+// Written against that file with the SHA-256 82cc805517aca9571849af476e0ef0feedcde6bc61eda374682eb5cf1bf2df86.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -185,6 +185,7 @@ function Writable(this: $Node.Writable, options?: $Node.WritableOptions): void {
   this._events ??= preallocatedEvents();
 
   if (USES_THREADS) this.$owningThread = becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._writableState = new WritableState(options, this, false);
 
   if (options) {

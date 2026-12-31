@@ -619,7 +619,7 @@ export function createConsoleConstructor(console: Console) {
         // from becoming an uncaught exception, but since the handler is
         // removed after the event, non-console.* writes won't be affected.
         // we are only adding noop if there is no one else listening for 'error'
-        if (USES_THREADS && stream._isStdio) {
+        if (USES_THREADS && err && stream._isStdio) {
           require("internal/process/shared_stdio").ignoreNextError(stream, noop);
         } else if (stream.listenerCount("error") === 0) {
           stream.once("error", noop);

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 30de5babe09cdacb0426b7d0656154f363a1787cebfc6c4186de6c2ab0eec1df.
+// Written against that file with the SHA-256 c0406bb78c84695b7677a88c32e8cbe926565d98c5fcd9a3155e63b418952f26.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -269,6 +269,7 @@ function Readable(this: $Node.Readable, options?: $Node.ReadableOptions): void {
   this._events ??= preallocatedEvents() as unknown as $Node.Events;
 
   if (USES_THREADS) this.$owningThread = becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {

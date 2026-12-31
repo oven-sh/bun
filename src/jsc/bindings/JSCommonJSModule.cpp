@@ -1859,7 +1859,7 @@ static JSValue exportsOfRequiredNamespace(JSGlobalObject* globalObject, JSValue 
     return moduleExports.isUndefinedOrNull() ? moduleNamespace : moduleExports;
 }
 
-// JSMap::set() would inline 4 KB.
+// JSMap::set() would inline 4 KB. Only for threads: other programs do not pay for the call.
 static void addToRequireMap(JSGlobalObject* globalObject, JSMap* requireMap, JSValue key, JSValue module)
 {
     JSC__JSMap__set(requireMap, globalObject, JSValue::encode(key), JSValue::encode(module));
@@ -2203,7 +2203,7 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
         JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
 
     if (addsToRequireMap && !isReplacedByProgram(globalObject, entry)) [[likely]] {
-        addToRequireMap(globalObject, requireMapOf(globalObject, graph), filename, moduleObject);
+        requireMapOf(globalObject, graph)->set(globalObject, filename, moduleObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     return moduleObject;

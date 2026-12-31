@@ -358,6 +358,7 @@ function Writable(options): void {
   };
 
   if (USES_THREADS) this.$owningThread = require("internal/threads").becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._writableState = new WritableState(options, this, false);
 
   if (options) {

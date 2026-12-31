@@ -319,7 +319,6 @@ function createStreamOfWorker(
     if (typeof callback === "function") process.nextTick(callback, null);
     return true;
   };
-  require("internal/threads").markAsOutputOfWorker(stream);
   return stream;
 }
 

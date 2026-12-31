@@ -288,7 +288,7 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
           chunk = new Uint8Array(chunk);
         }
         // With threads, another one can have filled the stream.
-        const needDrainBefore = !USES_THREADS && streamWritable.writableNeedDrain;
+        const needDrainBefore = USES_THREADS ? false : streamWritable.writableNeedDrain;
         if (needDrainBefore || !streamWritable.write(chunk)) {
           backpressurePromise = PromiseWithResolvers();
           // write() may set writableNeedDrain; the post-write value is

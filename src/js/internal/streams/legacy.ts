@@ -15,7 +15,7 @@ declare global {
     interface Stream extends EventEmitter {
       /** Only with threads: `becomeOwner` of internal/threads. */
       $owningThread?: number;
-      /** Only with threads: `takeLateCalls` of internal/threads. */
+      /** Only with threads: `takeLateCalls` of internal/threads. Constructors declare it, as compiled code adds a property slowly. */
       $takesLateCalls?: { owner: number };
       /** The destination is whatever has `write()`, `end()` and emits: a `Writable`, a response of node:http, an old-style stream. */
       pipe<T extends AnyStream>(destination: T, options?: PipeOptions): T;

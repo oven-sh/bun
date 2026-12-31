@@ -485,6 +485,8 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
       unfinished++;
       return writable.write(bytes, err => {
         if (--unfinished === 0 && !err && waiters.length === 0) cleanup();
+        // After the 'error' event, unless another thread's write has had it.
+        if (err) process.nextTick(process.nextTick, () => unfinished === 0 && cleanup(err));
       });
     };
   }
@@ -532,7 +534,8 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
   function waitForDrain() {
     const { promise, resolve, reject } = PromiseWithResolvers<void>();
     if (USES_THREADS) require("internal/threads").lock(writer);
-    $arrayPush(waiters, { __proto__: null, resolve, reject });
+    if (USES_THREADS) $arrayPush(waiters, { __proto__: null, resolve, reject });
+    else waiters.push({ __proto__: null, resolve, reject });
     if (USES_THREADS) require("internal/threads").unlock(writer);
     installListeners();
     return promise;
@@ -739,8 +742,7 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
       return Promise.resolve(true);
     }
     const { promise, resolve } = PromiseWithResolvers();
-    if (USES_THREADS) require("internal/threads").lock(writer);
-    $arrayPush(waiters, {
+    const waiter: DrainWaiter = {
       __proto__: null,
       resolve() {
         resolve(true);
@@ -748,7 +750,10 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
       reject() {
         resolve(false);
       },
-    });
+    };
+    if (USES_THREADS) require("internal/threads").lock(writer);
+    if (USES_THREADS) $arrayPush(waiters, waiter);
+    else waiters.push(waiter);
     if (USES_THREADS) require("internal/threads").unlock(writer);
     installListeners();
     return promise;

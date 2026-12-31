@@ -8,12 +8,12 @@ use crate::ErrorKind::{InvalidAccess, Operation};
 use crate::ec::CURVE_MISMATCH;
 use crate::error::OrFail as _;
 use crate::key::Material;
-use crate::{Algorithm, Hash, Key, KeyType, Result, Secret, Source};
+use crate::{Algorithm, Hash, Key, KeyType, Result, Secret, SecretSource, Source};
 
 /// The limit of OpenSSL, and so of Node.js.
 const MAX_INFO_LEN: usize = 1024;
 
-pub enum DeriveParams<S> {
+pub enum DeriveParams<S, HkdfSalt = S> {
     /// ECDH and X25519.
     Agreement {
         public: Arc<Key>,
@@ -21,7 +21,7 @@ pub enum DeriveParams<S> {
     Hkdf {
         hash: Hash,
         info: S,
-        salt: S,
+        salt: HkdfSalt,
     },
     Pbkdf2 {
         hash: Hash,
@@ -42,6 +42,28 @@ impl<S> DeriveParams<S> {
             _ => return false,
         };
         bits.is_none_or(|it| it as usize <= len * 8)
+    }
+}
+
+impl<S: Source> DeriveParams<S> {
+    pub fn copy(self) -> Result<DeriveParams<Vec<u8>, Secret>> {
+        Ok(match self {
+            Self::Agreement { public } => DeriveParams::Agreement { public },
+            Self::Hkdf { hash, info, salt } => DeriveParams::Hkdf {
+                hash,
+                info: info.copy()?,
+                salt: salt.copy_secret()?,
+            },
+            Self::Pbkdf2 {
+                hash,
+                iterations,
+                salt,
+            } => DeriveParams::Pbkdf2 {
+                hash,
+                iterations,
+                salt: salt.copy()?,
+            },
+        })
     }
 }
 
@@ -72,7 +94,7 @@ pub struct Derivation {
 impl Derivation {
     pub fn new(
         key: Arc<Key>,
-        params: DeriveParams<impl Source>,
+        params: DeriveParams<impl Source, impl SecretSource>,
         bits: Option<u32>,
     ) -> Result<Self> {
         let len = || match bits {
@@ -107,7 +129,7 @@ impl Derivation {
                     hash,
                     len,
                     info,
-                    salt: salt.copy()?.into(),
+                    salt: salt.copy_secret()?,
                 }
             }
             DeriveParams::Pbkdf2 {

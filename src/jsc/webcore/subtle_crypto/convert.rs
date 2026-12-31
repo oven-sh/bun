@@ -1,5 +1,7 @@
 //! The types of WebIDL that the arguments and the results have.
 
+use std::alloc::Global;
+
 use bun_alloc::AllocError;
 use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
 use bun_webcrypto::ErrorKind::Operation;
@@ -132,8 +134,9 @@ impl<'a> Buffer<'a> {
 
 impl Source for Buffer<'_> {
     fn copy(self) -> webcrypto::Result<Vec<u8>> {
-        let (mut bytes, len) = (Vec::new(), self.len());
-        Operation.unless(bytes.try_reserve_exact(len).is_ok(), TOO_LARGE)?;
+        let len = self.len();
+        let mut bytes =
+            Vec::try_with_capacity_in(len, Global).map_err(|_| Operation.with(TOO_LARGE))?;
         self.0.append_bytes_to(&mut bytes, len);
         Ok(bytes)
     }

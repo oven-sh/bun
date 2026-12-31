@@ -7,6 +7,7 @@ import {
   isASAN,
   isDebug,
   isWindows,
+  nodeExeAtLeast,
   tempDir,
   withoutAsanQuarantine,
 } from "harness";
@@ -14,7 +15,9 @@ import {
   createCipheriv,
   createDiffieHellman,
   createECDH,
+  createHash,
   createPrivateKey,
+  createPublicKey,
   createSecretKey,
   generateKeyPairSync,
   hkdfSync,
@@ -367,6 +370,46 @@ describe("oversized inputs", () => {
       });
     }
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.each([
+  { runtime: "bun", exe: bunExe() },
+  // 24.20 checks the length of `info` before it reads the second algorithm.
+  { runtime: "node", exe: nodeExeAtLeast("26.12.0") },
+])("$runtime", ({ runtime, exe }) => {
+  it.concurrent.skipIf(!exe)("deriveKey and unwrapKey while other script runs", async () => {
+    await using proc = Bun.spawn({
+      cmd: [exe!, join(import.meta.dir, "copied-members-fixture.mjs")],
+      env: { ...bunEnv, NODE_NO_WARNINGS: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+
+    const both = (result: string) => ({ overwritten: result, detached: result });
+    const secret = both("05050505050505050505050505050505");
+    const tooLong = both("OperationError: algorithm.info must be at most 1024 bytes");
+    const unknown = both("NotSupportedError: Unrecognized algorithm name, no script");
+    expect(JSON.parse(stdout)).toEqual({
+      "deriveKey PBKDF2 salt[8]": both("60b95f36d8861995c5e6225b3dcc288a"),
+      "deriveKey PBKDF2 salt[8] from hash": "9b378574a42e2e9ec727c9284175e8e7",
+      "deriveKey HKDF salt[8]": both("94cfb5987142541ea82f125c15194d11"),
+      "deriveKey HKDF salt[8] from hash": "53afcdb7b3f2a08f267483ef910bec5c",
+      "deriveKey HKDF info[8]": both("94cfb5987142541ea82f125c15194d11"),
+      "deriveKey HKDF info[1024]": both("4ca29f5db08139061a1028734ba2ebbc"),
+      "deriveKey HKDF info[1025]": tooLong,
+      "deriveKey HKDF info[2048]": tooLong,
+      "unwrapKey AES-GCM iv[12]": secret,
+      "unwrapKey AES-GCM additionalData[4]": secret,
+      "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
+      "unwrapKey ChaCha20-Poly1305 additionalData[4]": secret,
+      "unwrapKey AES-CBC iv[16]": secret,
+      "unwrapKey AES-CFB-8 iv[16]": runtime === "bun" ? secret : unknown,
+      "unwrapKey AES-CTR counter[16]": secret,
+      "unwrapKey RSA-OAEP label[4]": secret,
+    });
   });
 });
 
@@ -1897,6 +1940,92 @@ describe.each([
   });
 });
 
+describe("the name of an algorithm", () => {
+  const in16Bits = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+  const cases = (name: string) => [name, name.toLowerCase(), name.toUpperCase()];
+  const spellings = (name: string): any[] => [
+    ...cases(name),
+    ...cases(name).map(in16Bits),
+    name.slice(0, 2) + name.slice(2),
+    `(${name})`.slice(1, -1),
+  ];
+  const objects = (name: string): any[] => [new String(name), [name], { toString: () => name }];
+  const spki = { type: "spki", format: "der" } as const;
+  const modulus = Buffer.alloc(128, 0xff).toString("base64url");
+  const rsa = createPublicKey({ key: { kty: "RSA", n: modulus, e: "AQAB" }, format: "jwk" }).export(spki);
+  const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export(spki);
+  const [bytes32, bytes64] = [new Uint8Array(32).fill(9), new Uint8Array(64).fill(9)];
+  const keyed: [name: string, format: string, data: Uint8Array, usages: string[]][] = [
+    ["HMAC", "raw", bytes32, ["sign"]],
+    ["AES-GCM", "raw", bytes32, ["encrypt"]],
+    ["AES-CBC", "raw", bytes32, ["encrypt"]],
+    ["AES-CTR", "raw", bytes32, ["encrypt"]],
+    ["AES-CFB-8", "raw", bytes32, ["encrypt"]],
+    ["AES-KW", "raw", bytes32, ["wrapKey"]],
+    ["ChaCha20-Poly1305", "raw-secret", bytes32, ["encrypt"]],
+    ["HKDF", "raw", bytes32, ["deriveBits"]],
+    ["PBKDF2", "raw", bytes32, ["deriveBits"]],
+    ["ECDSA", "spki", ec, ["verify"]],
+    ["ECDH", "spki", ec, []],
+    ["Ed25519", "raw", bytes32, ["verify"]],
+    ["X25519", "raw", bytes32, []],
+    ["RSASSA-PKCS1-v1_5", "spki", rsa, ["verify"]],
+    ["RSA-PSS", "spki", rsa, ["verify"]],
+    ["RSA-OAEP", "spki", rsa, ["encrypt"]],
+    ["ML-DSA-44", "raw-seed", bytes32, ["sign"]],
+    ["ML-DSA-65", "raw-seed", bytes32, ["sign"]],
+    ["ML-DSA-87", "raw-seed", bytes32, ["sign"]],
+    ["ML-KEM-768", "raw-seed", bytes64, ["decapsulateBits"]],
+    ["ML-KEM-1024", "raw-seed", bytes64, ["decapsulateBits"]],
+  ];
+  const hashes = ["SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA3-512"];
+  const importAs = (name: string, [, format, data, usages]: (typeof keyed)[number]) =>
+    crypto.subtle.importKey(format as any, data, { name, hash: "SHA-256", namedCurve: "P-256" }, false, usages as any);
+
+  it.each(keyed)("%s is found in any case", async (...row) => {
+    expect(in16Bits(row[0])).toBeUTF16String();
+    const keys = await Promise.all([...spellings(row[0]), ...objects(row[0])].map(name => importAs(name, row)));
+    expect(keys.map(key => key.algorithm.name)).toEqual(Array(11).fill(row[0]));
+  });
+
+  it.each(hashes)("%s is found in any case", async name => {
+    const digests = await Promise.all(spellings(name).map(it => crypto.subtle.digest(it, bytes32)));
+    const expected = createHash(name.replace("SHA-", "SHA")).update(bytes32).digest("hex");
+    expect(digests.map(it => Buffer.from(it).toString("hex"))).toEqual(Array(8).fill(expected));
+  });
+
+  it("RSAES-PKCS1-v1_5 is found in any case, and refused", async () => {
+    const refusals = spellings("RSAES-PKCS1-v1_5").map(name =>
+      importAs(name, ["", "spki", rsa, ["encrypt"]]).catch(String),
+    );
+    expect(await Promise.all(refusals)).toEqual(
+      Array(8).fill("NotSupportedError: RSAES-PKCS1-v1_5 support is deprecated"),
+    );
+  });
+
+  it("has to match in full, and only ASCII letters have a case", async () => {
+    const nearly = (name: string) => [
+      name.slice(0, -1),
+      name + "\0",
+      " " + name,
+      // What a bit, or a rule of Unicode, would fold into a character of the name.
+      ...[...name].flatMap((char, i) =>
+        [0x20, 0x80, 0x100]
+          .map(bit => String.fromCharCode(char.charCodeAt(0) ^ bit))
+          .concat({ K: ["\u212a"], S: ["\u017f"] }[char] ?? [])
+          .filter(other => !/[a-z]/i.test(other))
+          .map(other => name.slice(0, i) + other + name.slice(i + 1)),
+      ),
+    ];
+    const isFound = (name: string) =>
+      SubtleCrypto.supports("digest", name) ||
+      SubtleCrypto.supports("importKey", { name, hash: "SHA-256", namedCurve: "P-256" });
+    const names = [...keyed.map(row => row[0]), ...hashes];
+    expect(names.filter(isFound)).toEqual(names);
+    expect(names.flatMap(nearly).filter(isFound)).toEqual([]);
+  });
+});
+
 describe("key_ops of a JWK", () => {
   const jwk = { kty: "oct", k: "AAAAAAAAAAAAAAAAAAAAAA", alg: "A128GCM", ext: true };
   const importKey = (key_ops: unknown) =>
@@ -2201,6 +2330,38 @@ describe.concurrent.skipIf(!isASAN)("when no allocation can exceed 4 MiB", () =>
     expect(await runScript(script, { env })).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
   });
 
+  it("supports() throws for a name whose parts cannot be joined", async () => {
+    const script = `
+      const half = Buffer.alloc(3 << 20, "a").toString("latin1");
+      try {
+        console.log(SubtleCrypto.supports("digest", half + half));
+      } catch (error) {
+        console.log(String(error));
+      }
+    `;
+    // JavaScriptCore has its own allocator otherwise.
+    expect(await runScript(script, { env: { ...env, Malloc: "1" } })).toEqual({
+      stdout: "RangeError: Out of memory\n",
+      stderr: expect.stringContaining("failed to allocate"),
+      exitCode: 0,
+    });
+  });
+
+  it("deriveKey() rejects a salt that cannot be copied", async () => {
+    const script = `
+      const salt = new WebAssembly.Memory({ initial: 80 }).buffer;
+      const base = await crypto.subtle.importKey("raw", new Uint8Array(8), "PBKDF2", false, ["deriveKey"]);
+      const algorithm = { name: "PBKDF2", hash: "SHA-256", iterations: 1, salt };
+      const key = crypto.subtle.deriveKey(algorithm, base, { name: "AES-GCM", length: 128 }, false, ["encrypt"]);
+      key.catch(error => console.log(String(error)));
+    `;
+    expect(await runScript(script, { env })).toEqual({
+      stdout: "OperationError: Input data is too large\n",
+      stderr: expect.stringContaining("failed to allocate 0x500000 bytes"),
+      exitCode: 0,
+    });
+  });
+
   it("importKey() rejects a key_ops that repeats itself and is too long to sort", async () => {
     const script = `
       const jwk = { kty: "oct", k: "AQID", key_ops: new Array(263_000).fill("x") };
@@ -2264,7 +2425,7 @@ describe.concurrent("a failure rejects no promise of a Bun.ModuleGraph", () => {
     expect(await runScript(script)).toEqual({ stdout: "setter\npending\n", stderr: "", exitCode: 0 });
   });
 
-  it("that is disposed before unwrapKey converts the JWK, and is uncaught", async () => {
+  it("that is disposed before unwrapKey converts the JWK, and is not uncaught", async () => {
     const script = `${prelude}
       process.on("uncaughtException", error => console.log("uncaught", error.name));
       const unwrap = () =>
@@ -2273,7 +2434,7 @@ describe.concurrent("a failure rejects no promise of a Bun.ModuleGraph", () => {
       graph.run(unwrap);
       graph.dispose();
     `;
-    expect(await runScript(script)).toEqual({ stdout: "TypeError\nuncaught TypeError\n", stderr: "", exitCode: 0 });
+    expect(await runScript(script)).toEqual({ stdout: "TypeError\n", stderr: "", exitCode: 0 });
   });
 });
 
@@ -2468,6 +2629,7 @@ describe.concurrent.skipIf(isDebug && !isASAN)("Buffer.allocUnsafeSlow()", () =>
     ["BroadcastChannel", "pkcs8"],
     ["wrapKey", "raw"],
     ["unwrapKey", "jwk"],
+    ["deriveKey that is refused", "raw"],
     ["createHmac", "raw"],
     ["KeyObject.export", "raw"],
     ["createSecretKey", "raw"],

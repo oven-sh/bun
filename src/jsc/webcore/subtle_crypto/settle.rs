@@ -197,13 +197,8 @@ impl JobContext for Pending {
             if WeakDomContext::of_realm(&cx.heap).is_js_execution_forbidden() {
                 return Ok(());
             }
-            match work.into_js(cx, this.import.as_ref()) {
-                // With no promise to reject, what the conversion of a JWK throws is uncaught.
-                Err(Failure::Js(error)) if this.import.is_some() && this.caller.is_stopped() => {
-                    Err(error.into_js_error(cx.global()))
-                }
-                result => settle(cx, this.promise.value(), &this.caller, result),
-            }
+            let result = work.into_js(cx, this.import.as_ref());
+            settle(cx, this.promise.value(), &this.caller, result)
         })
     }
 }

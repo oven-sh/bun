@@ -129,6 +129,12 @@ const operations = {
   "BroadcastChannel": async () => post(new BroadcastChannel("key"), new BroadcastChannel("key"), await load()),
   "wrapKey": async () => subtle.wrapKey("jwk", await load(true), wrappingKey, gcm),
   "unwrapKey": load,
+  async "deriveKey that is refused"() {
+    const base = await subtle.importKey("raw", new Uint8Array(8), "HKDF", false, ["deriveKey"]);
+    const hkdf = { name: "HKDF", hash: "SHA-256", info: new Uint8Array(), salt: keep(Buffer.from(hex, "hex")) };
+    const error = await subtle.deriveKey(hkdf, base, "unknown", false, ["encrypt"]).catch(error => error);
+    if (error.name !== "NotSupportedError") throw error;
+  },
   "createHmac": async () => node.createHmac("sha256", await load()),
   "KeyObject.export": async () => keep((await keyObject()).export()),
   "createSecretKey": () => keep(node.createSecretKey(hex, "hex")),

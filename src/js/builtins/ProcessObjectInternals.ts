@@ -233,7 +233,7 @@ export function getStdinStream(
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream = new ReadStream(null, { fd, autoClose: false });
-  if (USES_THREADS) require("internal/threads").shareStandardInput(stream);
+  if (USES_THREADS) require("internal/threads").shareStandardInput(stream, checkIsReader);
 
   const originalOn = stream.on;
 

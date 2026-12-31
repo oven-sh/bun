@@ -140,7 +140,7 @@ export default function compose(...streams) {
 
     const toRead = isTransformStream(tail) ? tail.readable : tail;
 
-    eos(toRead, () => {
+    (USES_THREADS ? require("internal/threads").eosHere(eos) : eos)(toRead, () => {
       if (onfinish) {
         const cb = onfinish;
         onfinish = null;

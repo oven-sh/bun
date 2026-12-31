@@ -85,7 +85,7 @@ class ThreadState {
 }
 
 const mainThread = new ThreadState(undefined);
-const objectsOfEveryThread = new SafeWeakMap<object, true>();
+const objectsOfEveryThread = new SafeWeakMap<object, true | (() => void)>();
 
 function currentThread(): ThreadState {
   const context: any = $asyncContext;
@@ -236,6 +236,11 @@ function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void
   const kept = (argument?: unknown) => void (leavesCallToItsThread(kept, argument) || fn(argument));
   markAsOfThisThread(kept);
   return kept;
+}
+
+/** Like `eos`, but the callback runs on this thread. `checkDestination` lets some streams of other threads pass. */
+function eosHere<S>(eos: (stream: S, callback: $Node.ErrorCallback) => () => void): typeof eos {
+  return (stream, callback) => eos(stream, onThisThread(callback));
 }
 
 /** Like `then`, but the handlers run on the thread that adds them. */
@@ -389,13 +394,22 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
 }
 
 /** Its reader is whoever comes first. A refusal must not depend on that, so there it is the main thread's. */
-function shareStandardInput(stream: any): void {
-  exemptFromOwnerCheck(stream);
+function shareStandardInput(stream: any, checkIsReader: () => void): void {
+  exemptFromOwnerCheck(stream, checkIsReader);
   stream.$owningThread = 0;
 }
 
-function exemptFromOwnerCheck(object: object): void {
-  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
+function exemptFromOwnerCheck(object: object, checkIsReader?: () => void): void {
+  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, checkIsReader ?? true);
+}
+
+/** Throws what a 'data' listener would. Call it before adding any other, which would stay and run on the stream's thread. */
+function checkReader(stream: any): void {
+  if (!stream) return;
+  // A Proxy has no `$owningThread`.
+  if (refusesThisThread(stream) || checksOwner(stream.pipe)) checkOwner(stream, "A stream");
+  const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+  if (typeof checkIsReader === "function") checkIsReader();
 }
 
 const methodsThatCheckOwner = new SafeWeakMap<object, true>();
@@ -568,6 +582,7 @@ export default {
   keepToThisThread,
   checkOwnerOrCancel,
   onThisThread,
+  eosHere,
   withHandlersOnThisThread,
   here,
   iterateHere,
@@ -606,6 +621,7 @@ export default {
   exemptFromOwnerCheck,
   shareStandardInput,
   markAsCheckingOwner,
+  checkReader,
   checkDestination,
   checkPipeline,
   guardListen,

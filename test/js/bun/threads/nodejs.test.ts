@@ -164,6 +164,42 @@ describe("bun --useJSThreads", () => {
     });
   });
 
+  // A compiled program cannot replace Promise.withResolvers.
+  test.concurrent.each([
+    ["event", 'using _ = setInterval(() => fs.appendFileSync("watched/file", "a"), 1); await queued.promise;', "file"],
+    ["abort", "controller.abort();", "AbortError"],
+    ["return()", "changes.return();", "done"],
+  ])("a thread that is about to wait for another thread's watcher gets its %s", async (_, meanwhile, result) => {
+    const source = `
+      const fs = require("node:fs");
+      const [arrived, queued] = [Promise.withResolvers(), Promise.withResolvers()];
+      const gate = { isOpen: false };
+      fs.mkdirSync("watched");
+      const ignore = name => name !== "file" || gate.isOpen || (queued.resolve(), false);
+      const controller = new AbortController();
+      const changes = fs.promises.watch("watched", { ignore, signal: controller.signal })[Symbol.asyncIterator]();
+      // next() calls this between finding no event and waiting for one.
+      const { withResolvers } = Promise;
+      Promise.withResolvers = function () {
+        arrived.resolve();
+        Atomics.wait(gate, "isOpen", false);
+        return withResolvers.call(this);
+      };
+      const next = new Thread(() => changes.next()).asyncJoin();
+      await arrived.promise;
+      Promise.withResolvers = withResolvers;
+      { ${meanwhile} }
+      await new Promise(setImmediate);
+      Atomics.store(gate, "isOpen", true);
+      Atomics.notify(gate, "isOpen");
+      console.log(await next.then(({ done, value }) => (done ? "done" : value.filename), error => error.name));
+      changes.return();`;
+    expect(await run([bunExe(), "--useJSThreads", "main.mjs"], { "main.mjs": source })).toEqual({
+      ...silent,
+      stdout: result + "\n",
+    });
+  });
+
   test.concurrent("a thread can pipe to the stdout of its Worker", async () => {
     const files = {
       "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,

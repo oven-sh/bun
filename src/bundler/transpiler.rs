@@ -229,6 +229,12 @@ impl<'a> Transpiler<'a> {
         }
     }
 
+    /// For `bun build` and `Bun.build()`. See [`bun_resolver::options::BundleOptions::external_by_text`].
+    pub fn match_external_paths_by_text(&mut self) {
+        self.options.external_by_text = true;
+        self.resolver.opts.external_by_text = true;
+    }
+
     /// The defines of [`Self::for_worker`] point into the arena of the transpiler that has loaded them.
     pub fn load_own_defines(&mut self) -> crate::Result<()> {
         self.options.defines_loaded = false;
@@ -975,6 +981,7 @@ pub(crate) fn resolver_bundle_options_subset(
         main_fields: src.main_fields.clone(),
         main_fields_is_default: src.transform_options.main_fields.is_empty(),
         mark_builtins_as_external: src.mark_builtins_as_external,
+        external_by_text: src.external_by_text,
         polyfill_node_globals: src.polyfill_node_globals,
         install_preference: src.install_preference,
         preserve_symlinks: false,

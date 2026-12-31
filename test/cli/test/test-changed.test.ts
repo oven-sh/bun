@@ -250,6 +250,21 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
+  // In `bun build` a path in `external` also names an import by its text. `bun test` loads the file that the import resolves to.
+  test("a bunfig.toml `external` with the text of an import of another directory keeps the dependency", async () => {
+    using dir = tempDir("test-changed-external-text", {
+      ...fixture,
+      // The path is <root>/helper. src/util.ts imports "./helper", which is src/helper.ts.
+      "bunfig.toml": `external = ["./helper"]\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "src", "helper.ts"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, names)).toEqual(["a.test.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
   test("a path with BUN_ENV in it selects the test", async () => {
     using dir = tempDir("test-changed-bun-env-path", {
       "config/staging.js": `module.exports = { port: 3000 };\n`,

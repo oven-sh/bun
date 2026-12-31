@@ -180,6 +180,9 @@ bitflags::bitflags! {
         /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
         const IS_PRELOADED_WORKER = 1 << 24;
 
+        /// An `import()` that an `import.meta.glob()` became. Like the path of `IS_FROM_GLOB`, its path is made of the name of a file.
+        const IS_FROM_LAZY_GLOB = 1 << 14;
+
         /// An import statement that an eager `import.meta.glob()` became.
         const IS_FROM_GLOB = 1 << 25;
 

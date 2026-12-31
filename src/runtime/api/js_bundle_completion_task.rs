@@ -1253,6 +1253,7 @@ impl JSBundleCompletionTask {
             return compile_ahead_of_time::finish_compilation(config, compiled, log);
         }
 
+        transpiler.match_external_paths_by_text();
         let mut bv2 = BundleV2::init(transpiler, None, heap, event_loop, worker_pool, heap);
         bv2.plugins = plugins;
         bv2.plugin_context = self.context;

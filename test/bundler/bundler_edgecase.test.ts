@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -2299,6 +2299,201 @@ describe("bundler", () => {
     target: "bun",
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("h(");
+    },
+  });
+  // A path in `external` names an import that spells the same text, whichever directory the importer is in, and
+  // whether or not a file is there.
+  for (const backend of ["cli", "api"] as const) {
+    itBundled(`edgecase/ExternalPathMatchesImportAsWritten+${backend}`, {
+      backend,
+      files: {
+        "/src/entry.js": /* js */ `
+          import present from "./present.mjs";
+          export { routes } from "./missing.mjs";
+          export { up } from "../up.mjs";
+          export { inPackage } from "pkg";
+          export const required = () => require("./required.cjs");
+          export const dynamic = () => import("./dynamic.mjs");
+          export const resolved = () => require.resolve("./resolved.cjs");
+          export { present };
+        `,
+        "/src/present.mjs": `export default "bundled";`,
+        "/src/required.cjs": `module.exports = "bundled";`,
+        // A package spells its own files.
+        "/node_modules/pkg/index.js": `export { inPackage } from "./present.mjs";`,
+        "/node_modules/pkg/present.mjs": `export const inPackage = "of the package";`,
+      },
+      entryPoints: ["/src/entry.js"],
+      external: ["./present.mjs", "./missing.mjs", "../up.mjs", "./required.cjs", "./dynamic.mjs", "./resolved.cjs"],
+      target: "bun",
+      onAfterBundle(api) {
+        const out = api.readFile("/out.js");
+        expect(out).not.toContain("bundled");
+        expect(out).toContain(`inPackage = "of the package"`);
+        expect(out.match(/\w+[ (]"\.[^"]+"/g)).toEqual([
+          `from "./present.mjs"`,
+          `from "./missing.mjs"`,
+          `from "../up.mjs"`,
+          `__require("./required.cjs"`,
+          `import("./dynamic.mjs"`,
+          `resolve("./resolved.cjs"`,
+        ]);
+      },
+    });
+  }
+  // An absolute path is compared as the import spells it, before `.` and `..` are taken out of it.
+  (isWindows ? itBundled.skip : itBundled)("edgecase/ExternalAbsolutePathMatchesImportAsWritten", {
+    files: {
+      "/src/entry.js": `export { absolute } from "{{root}}/src/./absolute.mjs";`,
+      "/src/absolute.mjs": `export const absolute = "bundled";`,
+    },
+    entryPoints: ["/src/entry.js"],
+    external: ["{{root}}/src/./absolute.mjs"],
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).not.toContain("bundled");
+      expect(out).toContain(`from "${api.root}/src/./absolute.mjs"`);
+    },
+  });
+  // A command line on Windows has `.\lib.js` where an import has "./lib.js".
+  (isWindows ? itBundled : itBundled.skip)("edgecase/ExternalPathWithBackslashMatchesImportOnWindows", {
+    files: {
+      "/src/entry.js": `import value from "./lib.js";\nconsole.log(value);`,
+      "/src/lib.js": `export default "bundled";`,
+    },
+    entryPoints: ["/src/entry.js"],
+    external: [".\\lib.js"],
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).not.toContain("bundled");
+      expect(out).toContain(`from "./lib.js"`);
+    },
+  });
+  // `import.meta.glob()` makes a specifier of the name of each file. No source spells it, so only the file's path can be external.
+  itBundled("edgecase/ExternalPathDoesNotNameFileOfGlobByText", {
+    files: {
+      "/src/entry.js": /* js */ `
+        import { eager, lazy } from "./locales/index.js";
+        const late = await lazy["./config.json"]();
+        console.log(eager["./config.json"].default.from, late.default.from);
+      `,
+      "/src/locales/index.js": /* js */ `
+        export const eager = import.meta.glob("./*.json", { eager: true });
+        export const lazy = import.meta.glob("./*.json");
+      `,
+      "/src/locales/config.json": `{ "from": "src/locales" }`,
+    },
+    entryPoints: ["/src/entry.js"],
+    external: ["./config.json"],
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "src/locales src/locales" },
+  });
+  itBundled("edgecase/ExternalPathMatchesCSSImportAsWritten", {
+    files: {
+      "/src/entry.css": `@import "./theme.css";\n.a { background: url("./image.png"); }\n.b { background: url("./missing.png"); }`,
+      "/src/theme.css": `.bundled { color: red; }`,
+      "/src/image.png": `bundled`,
+    },
+    entryPoints: ["/src/entry.css"],
+    external: ["./theme.css", "./image.png", "./missing.png"],
+    outdir: "/out",
+    onAfterBundle(api) {
+      const css = api.readFile("/out/entry.css");
+      expect(css).not.toContain("bundled");
+      expect(css.match(/"[^"]+"/g)).toEqual([`"./theme.css"`, `"./image.png"`, `"./missing.png"`]);
+      expect(readdirSync(join(api.root, "out"))).toEqual(["entry.css"]);
+    },
+  });
+  // On POSIX a style sheet reads `\` as `/`, so the entry names both spellings of the path.
+  (isWindows ? itBundled.skip : itBundled)("edgecase/ExternalPathMatchesCSSImportSpelledWithBackslash", {
+    files: {
+      "/src/entry.css": `@import "./dir\\\\theme.css";\n.a { background: url("./dir/image.png"); }`,
+      "/src/dir/theme.css": `.bundled { color: red; }`,
+      "/src/dir/image.png": `bundled`,
+    },
+    entryPoints: ["/src/entry.css"],
+    external: ["./dir\\theme.css", "./dir\\image.png"],
+    outdir: "/out",
+    onAfterBundle(api) {
+      const css = api.readFile("/out/entry.css");
+      expect(css).not.toContain("bundled");
+      expect(css.match(/"[^"]+"/g)).toEqual([`"./dir\\\\theme.css"`, `"./dir/image.png"`]);
+    },
+  });
+  // Only the same bytes are the same text. What is left of an import without its `?query` or `#hash` is not its text.
+  itBundled("edgecase/ExternalPathIsNotMatchedByAnotherSpelling", {
+    files: {
+      "/src/entry.js": /* js */ `
+        import a from "././lib.js";
+        import b from "./sub/../lib.js";
+        import c from "./lib";
+        import d from "./lib.js?query";
+        import e from "./lib.js#hash";
+        console.log(a, b, c, d, e);
+      `,
+      "/src/lib.js": `export default "bundled";`,
+      "/src/entry.css": `.a { background: url("./image.png?query"); }`,
+      "/src/image.png": `an image`,
+    },
+    entryPoints: ["/src/entry.js", "/src/entry.css"],
+    external: ["./lib.js", "./image.png"],
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(new Bun.Transpiler().scanImports(api.readFile("/out/entry.js"))).toEqual([]);
+      expect(api.readFile("/out/entry.css")).toContain(`url("data:image/png;base64,`);
+    },
+    run: { file: "/out/entry.js", stdout: "bundled bundled bundled bundled bundled" },
+  });
+  itBundled("edgecase/ExternalPathAsWrittenYieldsToOnResolve", {
+    files: {
+      "/src/entry.js": `import value from "./lib.js";\nconsole.log(value);`,
+      "/src/other.js": `export default "from the plugin";`,
+    },
+    entryPoints: ["/src/entry.js"],
+    external: ["./lib.js"],
+    plugins(build) {
+      build.onResolve({ filter: /lib\.js$/ }, args => ({ path: join(args.importer, "../other.js") }));
+    },
+    run: { stdout: "from the plugin" },
+  });
+  // The build runs a macro, so it needs the file that the import resolves to.
+  itBundled("edgecase/ExternalPathAsWrittenDoesNotNameMacro", {
+    files: {
+      "/src/entry.ts": /* js */ `
+        import { withExtension } from "./macro.ts" with { type: "macro" };
+        import { withoutExtension } from "./other" with { type: "macro" };
+        console.log(withExtension(), withoutExtension());
+      `,
+      "/src/macro.ts": `export const withExtension = () => "src/macro.ts";`,
+      "/src/other.ts": `export const withoutExtension = () => "src/other.ts";`,
+    },
+    entryPoints: ["/src/entry.ts"],
+    external: ["./macro.ts", "./other"],
+    target: "bun",
+    run: { stdout: "src/macro.ts src/other.ts" },
+  });
+  // The page's script is resolved by the build's second transpiler, for the browser.
+  itBundled("edgecase/ExternalPathMatchesImportAsWrittenInPageOfServer", {
+    backend: "api",
+    files: {
+      "/src/server.js": `import page from "./index.html";\nconsole.log(typeof page);`,
+      "/src/index.html": `<script type="module" src="./client.js"></script>`,
+      "/src/client.js": `import "./lib.js";\nconsole.log("client");`,
+      "/src/lib.js": `console.log("bundled");`,
+    },
+    entryPoints: ["/src/server.js"],
+    external: ["./lib.js"],
+    target: "bun",
+    outdir: "/out",
+    onAfterBundle(api) {
+      const scripts = readdirSync(join(api.root, "out"), { recursive: true })
+        .filter(name => String(name).endsWith(".js"))
+        .map(name => api.readFile("/out/" + name));
+      const client = scripts.filter(script => script.includes(`"client"`));
+      expect(client.map(script => new Bun.Transpiler().scanImports(script))).toEqual([
+        [{ kind: "import-statement", path: "./lib.js" }],
+      ]);
+      expect(scripts.filter(script => script.includes("bundled"))).toEqual([]);
     },
   });
   // `bun build --compile --aot` resolves entry points with a resolver of its own, to the same answers.

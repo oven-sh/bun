@@ -3536,6 +3536,20 @@ declare module "bun" {
     root?: string; // project root
     plugins?: BunPlugin[];
     // manifest?: boolean; // whether to return manifest
+    /**
+     * Imports to leave out of the bundle. The output keeps each one as it is
+     * written.
+     *
+     * - A package name, such as `"react"`, also matches its subpaths.
+     * - An entry with one `*`, such as `"*.png"`, matches the text of an import.
+     * - A path, such as `"./config.js"`, matches an import written with the
+     *   same text in any file outside `node_modules`. It also matches an
+     *   import whose path, joined with the directory of the importing file,
+     *   is that path. The entry is relative to the working directory. No
+     *   extension is added, so `import "../config"` does not match.
+     *
+     * @default []
+     */
     external?: string[];
     /**
      * Control whether dynamic `import()`, `require()`, or `require.resolve()` specifiers (non-literal

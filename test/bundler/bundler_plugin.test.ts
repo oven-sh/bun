@@ -2546,6 +2546,30 @@ describe("bundler", () => {
         expect(results).toMatchObject(expected as object);
       });
 
+      test("a path in `external` names a specifier by its text, and not what is left without the query", async () => {
+        let results: unknown;
+        let directory = "";
+        await build(
+          { "src/entry.js": ``, "src/lib.js": `` },
+          (build, root) => {
+            directory = join(root, "src");
+            build.onLoad({ filter: /entry\.js$/ }, async () => {
+              const options = { kind: "import-statement", resolveDir: directory } as const;
+              const specifiers = ["./lib.js", "./missing.js", "./lib.js?query", "./lib"];
+              results = await Promise.all(specifiers.map(path => build.resolve(path, options)));
+              return { contents: "" };
+            });
+          },
+          { external: ["./lib.js", "./missing.js"] },
+        );
+        expect(results).toMatchObject([
+          { path: "./lib.js", namespace: "", external: true },
+          { path: "./missing.js", namespace: "", external: true },
+          { path: join(directory, "lib.js"), namespace: "file", suffix: "?query", external: false },
+          { path: join(directory, "lib.js"), namespace: "file", external: false },
+        ]);
+      });
+
       test("returning a failure fails the import", async () => {
         expect((await build({ "entry.js": `import "./missing"` }, resolveEverything)).logs).toEqual([
           `entry.js:1:8 error Could not resolve: "./missing"`,

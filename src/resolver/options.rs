@@ -23,6 +23,9 @@ pub enum Packages {
 pub struct ExternalModules {
     pub patterns: Vec<WildcardPattern>,
     pub abs_paths: StringSet,
+    /// The path entries as the option spells them, and as an `import` spells the same path.
+    /// Each has its absolute path in `abs_paths`, so the resolver looks here only where that set has a path.
+    pub exact: StringSet,
     pub node_modules: StringSet,
     /// The build is for Node.js. That goes for its pages too, although their target is the browser.
     pub node_builtins: bool,
@@ -61,6 +64,7 @@ impl Clone for ExternalModules {
         Self {
             patterns: self.patterns.clone(),
             abs_paths: self.abs_paths.clone(),
+            exact: self.exact.clone(),
             node_modules: self.node_modules.clone(),
             node_builtins: self.node_builtins,
         }
@@ -235,6 +239,10 @@ pub struct BundleOptions {
     /// bundler projects this flag explicitly instead.
     pub main_fields_is_default: bool,
     pub mark_builtins_as_external: bool,
+    /// `bun build` and `Bun.build()` set it: a path in `external` also names an import that spells the same path.
+    /// Off where the result is loaded. A top-level `external` in bunfig.toml reaches `bun run`, `bun test` and the
+    /// dev server too. Off under `--aot`, whose loader makes specifiers of file names.
+    pub external_by_text: bool,
     pub polyfill_node_globals: bool,
     pub install_preference: bun_options_types::offline_mode::OfflineMode,
     /// For the whole process: directories are cached without their real paths.

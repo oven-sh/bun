@@ -3990,6 +3990,7 @@ pub mod bv2_impl {
             let entry_points = core::mem::take(&mut transpiler.options.entry_points);
             // The linker's `destination_dir` reads the first one.
             transpiler.options.entry_points = entry_points.iter().take(1).cloned().collect();
+            transpiler.match_external_paths_by_text();
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
             this.unique_key = generate_unique_key();
             this.bun_watcher

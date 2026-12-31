@@ -1,6 +1,6 @@
 //! What the bundler adds to the resolver, which it shares with the runtime.
 
-use bun_ast::{ImportKind, ImportRecord, Loader, SideEffects};
+use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, Loader, SideEffects};
 use bun_core::strings;
 use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
@@ -43,15 +43,22 @@ pub(crate) fn resolve_import<'a>(
 ) -> Result<ResolveResult<'a>, Error> {
     let resolver = &mut transpiler.resolver;
     resolver.esm_failure = None;
-    let mut result =
-        match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
-            // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
-            Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
-                resolve_without_suffix(transpiler, arena, source_dir, record)
-                    .ok_or(Error::ModuleNotFound)?
-            }
-            result => result?,
-        };
+    let from_glob = ImportRecordFlags::IS_FROM_GLOB | ImportRecordFlags::IS_FROM_LAZY_GLOB;
+    let (specifier, kind) = (record.path.text, record.kind);
+    let resolved = if record.flags.intersects(from_glob) {
+        // The path is made of the name of a file that the glob found. No source spells it.
+        (resolver.for_derived_specifier()).resolve_with_framework(source_dir, specifier, kind)
+    } else {
+        resolver.resolve_with_framework(source_dir, specifier, kind)
+    };
+    let mut result = match resolved {
+        // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
+        Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
+            resolve_without_suffix(transpiler, arena, source_dir, record)
+                .ok_or(Error::ModuleNotFound)?
+        }
+        result => result?,
+    };
 
     if result.flags.is_external() && is_bare_import_of_unknown_builtin(record) {
         result.primary_side_effects_data = SideEffects::HasSideEffects;
@@ -177,10 +184,9 @@ fn resolve_without_suffix<'a>(
         Some((path, query)) => (&*arena.alloc_slice_copy(&path), query),
         None => split_suffix(record.path.text)?,
     };
-    let mut result = (transpiler
-        .resolver
-        .resolve(source_dir, import_path, record.kind))
-    .ok()?;
+    let mut result = (transpiler.resolver.for_derived_specifier())
+        .resolve(source_dir, import_path, record.kind)
+        .ok()?;
     if suffix.is_empty() {
         return Some(result);
     }

@@ -34,7 +34,6 @@ use bun_removable_features::{Feature, call_removable_or};
 use bun_resolver::package_json::{MacroMap, PackageJSON};
 use bun_resolver::tsconfig_json::TSConfigJSON;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
-use bun_collections::ArrayHashMapExt;
 use bun_core::scoped::SetForScope;
 use bun_core::{EncodedSlice, String as BunString, StringView};
 use bun_options_types::schema::api;

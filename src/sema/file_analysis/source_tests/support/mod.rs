@@ -110,12 +110,6 @@ impl Fold<'static> {
     };
 }
 
-impl Default for Fold<'_> {
-    fn default() -> Self {
-        Fold::NONE
-    }
-}
-
 pub(crate) struct Analyzed<'s> {
     pub(crate) workspace: Workspace<'s>,
     pub(crate) hir: File<'s>,

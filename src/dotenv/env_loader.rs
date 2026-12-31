@@ -2,7 +2,7 @@ use core::cell::{Cell, OnceCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
+use bun_collections::{GetOrPutResult, StringSet};
 use bun_core::fmt::quote;
 use bun_core::{self, Output};
 use bun_core::{CStringList, ZStr, strings, zstr};

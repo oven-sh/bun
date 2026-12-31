@@ -282,7 +282,7 @@ Reading an inherited property takes several steps: look in the object, get its p
 
 On ARM64, plain reads of different elements of an array, or of an element and its `length`, can happen out of order, as with a `SharedArrayBuffer`. While another thread calls a method such as `shift()` or `reverse()`, one read can see the array after the call and the next can see it before. A single element never goes back to an older value. A read that races with the call can return `undefined`, but never memory from outside the array. Hold a `Lock` if several reads have to agree.
 
-If two threads each change a `Map` or `Set` and then call `get()` or `has()` on the other's, at least one sees the other's change. If they iterate instead, both can miss it, so hold a `Lock`.
+If two threads each change a `Map` or `Set` and then call `get()` or `has()` on the other's, at least one sees the other's change. If either one iterates instead, both can miss it, so hold a `Lock`.
 
 `Object.freeze()` and `Object.seal()` are a single step for a plain object. For other objects, such as a `Proxy`, an `Error` or `globalThis`, each property can be a step of its own, so another thread can still change or delete one that they haven't reached. They keep that change, except in the cases under [Limits](#limits).
 

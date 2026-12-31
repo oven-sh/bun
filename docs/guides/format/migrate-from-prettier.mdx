@@ -108,7 +108,7 @@ The plugin's options are those of 4.1.1: `svelteSortOrder`, `svelteAllowShorthan
 
 With `rangeStart` or `rangeEnd`, a Svelte file is left unchanged, like an HTML or CSS file, because Prettier can't format part of one.
 
-To leave Svelte files alone, set [`svelte = false` in `bunfig.toml`](/runtime/bunfig#format-svelte).
+To leave Svelte files alone, set [`svelte = false` in `bunfig.toml`](/runtime/bunfig#fmt-svelte).
 
 `package.json` keys are sorted the way `prettier-plugin-packagejson` 3.0.2 sorts them with `sort-package-json` 3.7.1, and `packageSortOrder` is supported.
 
@@ -141,7 +141,7 @@ error: 3 files were not formatted because the Prettier config uses plugins that 
 
 ---
 
-You don't have to keep `.prettierrc`. Move the options to [`bunfig.toml`](/format#options), under the same names, and delete the file. `overrides` become [`[[fmt.overrides]]`](/runtime/bunfig#format-overrides).
+You don't have to keep `.prettierrc`. Move the options to [`bunfig.toml`](/format#options), under the same names, and delete the file. `overrides` become [`[[fmt.overrides]]`](/runtime/bunfig#fmt-overrides).
 
 ```toml bunfig.toml icon="settings"
 [fmt]

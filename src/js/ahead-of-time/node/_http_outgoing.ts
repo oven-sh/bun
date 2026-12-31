@@ -2368,11 +2368,7 @@ OutgoingMessage.prototype.end = function end(
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
-  if (
-    USES_THREADS &&
-    (this as any)?.$abortSignals &&
-    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
-  )
+  if (USES_THREADS && (this as any)?.$abortSignals && require("internal/threads").withholdsEndOfMessage(this, chunk))
     return this;
   if (typeof chunk === "function") {
     callback = chunk;

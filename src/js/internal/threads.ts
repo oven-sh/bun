@@ -795,35 +795,40 @@ function putsOff(work: object, method: Function, a?: unknown, b?: unknown): bool
   return true;
 }
 
-/** The same for `_final()` and "finish" of a Writable. */
-function withholdsFinal(stream: object, state: any, finishMaybe: Function): boolean {
+/** The same for `_final()` and "finish" of a Writable, or for an end that would go with its last write. */
+function withholdsFinal(stream: any, state: any, finishMaybe?: Function): boolean {
   const entry = findDueAbort(stream);
   if (entry === undefined || state.finalCalled) return false;
-  if (!entry.isEndWithheld) {
-    callAfterAbort(entry, () => {
-      entry.isEndWithheld = false;
-      finishMaybe(stream, state, true);
-    });
-  }
+  callAfterAbort(entry, () => {
+    entry.isEndWithheld = false;
+    if (state.errored) destroyForAbort(stream, entry);
+    else finishMaybe?.(stream, state, true);
+  });
   return (entry.isEndWithheld = true);
 }
 
-/** The same for `end()` of an HTTP message, which counts as ended from now on, and never as finished. */
-function withholdsEndOfMessage(message: any, chunk: unknown, encoding: unknown, callback: unknown): boolean {
+/**
+ * The same for `end()` of an HTTP message, which counts as ended from now on, and never as finished.
+ * As for a destroyed one, its callback is not called: programs take that for success.
+ */
+function withholdsEndOfMessage(message: any, chunk: unknown): boolean {
   const entry = findDueAbort(message);
   if (entry === undefined || message.finished || message.destroyed) return false;
   const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
-  if (typeof chunk === "function") callback = chunk;
-  else if (chunk && typeof chunk !== "string" && !isArrayBufferView(chunk) && !isAnyArrayBuffer(chunk)) return false;
-  else if (typeof encoding === "function") callback = encoding;
+  const isBytes = isArrayBufferView(chunk) || isAnyArrayBuffer(chunk);
+  if (chunk && typeof chunk !== "string" && typeof chunk !== "function" && !isBytes) return false;
   if (!message.headersSent) message._implicitHeader();
   callAfterAbort(entry, () => {
-    const error = $makeAbortError(undefined, { cause: entry.signal.reason });
-    // An "error" meanwhile, such as that of a write after the end, has removed the listener that would do this.
-    if (!message.destroyed) message.destroy(error);
-    if (typeof callback === "function") process.nextTick(callback, error);
+    destroyForAbort(message, entry);
+    // This fails the corked writes. Any earlier it would send them, which can complete the message.
+    for (let corks = message.writableCorked; corks > 0; corks--) message.uncork();
   });
   return (entry.isEndWithheld = message.finished = true);
+}
+
+/** An "error" meanwhile, such as that of a write after the end, has removed the listener that would do this. */
+function destroyForAbort(work: any, entry: Signals): void {
+  if (!work.destroyed) work.destroy($makeAbortError(undefined, { cause: entry.signal.reason }));
 }
 
 function isEndWithheld(work: any): boolean {
@@ -852,6 +857,17 @@ function putsOffInput(request: any, listener: Function, socket: object, data?: u
 function dueAbortOf(work: object): Promise<void> | undefined {
   const entry = findDueAbort(work);
   return entry && new Promise(resolve => callAfterAbort(entry, resolve));
+}
+
+/** Only if `isAbortDue`. It is resolved once this thread's listeners have run. */
+function waitForDueAbort(signal: AbortSignal): Promise<unknown> {
+  const { promise, resolve } = Promise.withResolvers();
+  signal.addEventListener(
+    "abort",
+    resolve,
+    require("internal/shared").resistStopPropagation({ __proto__: null, once: true }),
+  );
+  return promise;
 }
 
 /** For a callback that a listener of the signal, which this thread has added, calls with an error. It ignores a success until then. */
@@ -923,6 +939,7 @@ export default {
   isEndWithheld,
   errorForWithheldEnd,
   dueAbortOf,
+  waitForDueAbort,
   unlessAbortIsDue,
   callOnThreadOf,
   leavesCallToItsThread,

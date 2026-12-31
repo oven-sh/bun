@@ -453,6 +453,50 @@ const cases = {
     });
   },
 
+  async "finished() refuses a stream of another thread before it listens"() {
+    const { PassThrough, finished, promises } = require("node:stream");
+    const { getEventListeners } = require("node:events");
+    assert.strictEqual(require("node:util").promisify(finished), promises.finished);
+    const isRefused = (stream, message = /share the promise/) =>
+      new Thread(async () => {
+        const refusal = { name: "ConcurrentAccessError", message };
+        const { signal } = new AbortController();
+        assert.throws(() => finished(stream, assert.fail), refusal);
+        assert.throws(() => finished(stream, { signal }, assert.fail), refusal);
+        await assert.rejects(promises.finished(stream, { signal }), refusal);
+        assert.deepStrictEqual(getEventListeners(signal, "abort"), []);
+      }).asyncJoin();
+    await isRefused(require("node:crypto").createHash("sha256"));
+    const file = require("node:fs").createReadStream(process.execPath);
+    refusesOtherThreads(() => file.close(assert.fail));
+    await new Promise(resolve => file.close(resolve));
+    await isRefused(process.stdin, /Use pipeline/);
+    finished(process.stdin, assert.fail)();
+    await race(async () => {
+      const message = new (require("node:http").OutgoingMessage)();
+      for (const other of [new ReadableStream(), new WritableStream(), message]) await isRefused(other);
+      const stream = new PassThrough();
+      await isRefused(stream);
+      assert.strictEqual(stream.listenerCount("close") + stream.listenerCount("error"), 0);
+      const called = new Promise(resolve => finished(stream, resolve));
+      const shared = promises.finished(stream.end().resume());
+      assert.deepStrictEqual(await Promise.all([called, new Thread(() => shared).asyncJoin()]), [undefined, undefined]);
+      await isRefused(stream);
+      for (const output of [
+        process.stdout,
+        process.stderr,
+        new Proxy(process.stdout, {}),
+        Object.create(process.stdout),
+      ])
+        finished(output, assert.fail)();
+    });
+  },
+
+  async "reduce() of the standard input on a thread rejects for its signal"() {
+    const reduce = () => process.stdin.reduce(assert.fail, "", { signal: AbortSignal.abort() });
+    await assert.rejects(new Thread(reduce).asyncJoin(), { name: "AbortError" });
+  },
+
   async "finished() calls back once when threads emit an error of the standard output together"() {
     const { finished } = require("node:stream");
     const error = new Error("of stdout");
@@ -786,6 +830,54 @@ const cases = {
     written[0]();
     await finished;
     assert.strictEqual(await text(stream.end("b")), "ab");
+  },
+
+  async "spawn() refuses a stream of another thread as the input"() {
+    const stream = new (require("node:stream").PassThrough)().end("abc");
+    const echo = [process.env.BUN_EXE, "-e", "Bun.stdin.text().then(console.log)"];
+    refusesOtherThreads(
+      () => Bun.spawn(echo, { stdin: process.stdin }),
+      () => Bun.spawn(echo, { stdin: stream }),
+      () => Bun.spawn(echo, { stdio: [stream, "ignore", "ignore"] }),
+      () => Bun.spawnSync(echo, { stdin: stream }),
+    );
+    const outputFor = stdin => Bun.spawn(echo, { stdin }).stdout.text();
+    assert.strictEqual(await outputFor(stream), "abc\n");
+    const ofOwnStream = () => outputFor(require("node:stream").Readable.from(["own"]));
+    assert.strictEqual(await new Thread(ofOwnStream).asyncJoin(), "own\n");
+  },
+
+  async "a child whose input is refused is killed, and the error is reported once"() {
+    const stream = new Thread(() => new (require("node:stream").PassThrough)()).join();
+    const reader = [process.env.BUN_EXE, "-e", "Bun.stdin.text()"];
+    const nextTurn = () => new Promise(setImmediate);
+    async function* chunks() {
+      yield "first";
+      await nextTurn();
+      yield* stream;
+    }
+    const pulled = () => new ReadableStream({ pull: controller => controller.enqueue(stream.read()) });
+    const rewritten = body => new HTMLRewriter().transform(new Response(body)).body;
+    const errors = [];
+    const spawn = stdin => Bun.spawn(reader, { stdin });
+    async function countKilled() {
+      await assert.rejects(Bun.write("output", new Response(chunks())), ConcurrentAccessError);
+      await assert.rejects(Bun.$`${reader} < ${new Response(chunks())}`.text(), ConcurrentAccessError);
+      const refusedAlready = [pulled(), rewritten(pulled())];
+      await nextTurn();
+      const inputs = [...refusedAlready, stream.map(chunk => chunk), pulled(), chunks(), rewritten(chunks())];
+      const children = inputs.map(spawn);
+      await Promise.all(children.map(child => child.exited));
+      return children.filter(child => child.signalCode === "SIGKILL").length;
+    }
+    process.on("unhandledRejection", error => errors.push(error.name));
+    try {
+      assert.deepStrictEqual(await Promise.all([countKilled(), new Thread(countKilled).asyncJoin()]), [6, 6]);
+      await pollUntil(() => errors.length >= 12);
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+    }
+    assert.deepStrictEqual(errors, Array(12).fill("ConcurrentAccessError"));
   },
 
   async "an HTTP exchange refuses other threads and stays usable"() {
@@ -1618,6 +1710,72 @@ const cases = {
       const lines = await Array.fromAsync(require("node:readline").createInterface({ input }));
       assert.deepStrictEqual(lines, Array(2000).fill(word));
     });
+  },
+
+  async "another thread cannot listen for the lines of a readline interface"() {
+    const { PassThrough } = require("node:stream");
+    const adders = ["on", "addListener", "once", "prependListener", "prependOnceListener"];
+    const refusesListeners = lines =>
+      refusesOtherThreads(
+        () => lines[Symbol.asyncIterator](),
+        () => require("node:events").on(lines, "line"),
+        ...adders.map(name => () => lines[name]("line", () => {})),
+      );
+    await race(async () => {
+      for (const { createInterface } of [require("node:readline"), require("node:readline/promises")]) {
+        const lines = createInterface({ input: new PassThrough().end("a\nb\n") });
+        refusesListeners(lines);
+        assert.strictEqual(lines.listenerCount("line"), 0);
+        assert.strictEqual(new Thread(() => lines.on("close", () => {})).join(), lines);
+        const heard = [];
+        lines.pause();
+        refusesListeners(lines);
+        lines.on("line", line => heard.push(line)).resume();
+        await require("node:events").once(lines, "close");
+        assert.deepStrictEqual(heard, ["a", "b"]);
+        refusesListeners(lines);
+      }
+    });
+    require("node:fs").writeFileSync("lines", "a\nb\n");
+    const lines = (await require("node:fs/promises").open("lines")).readLines();
+    refusesListeners(lines);
+    const iterator = lines[Symbol.asyncIterator]();
+    assert.strictEqual((await iterator.next()).value, "a");
+    refusesOtherThreads(
+      () => iterator.next(),
+      () => iterator.return(),
+      () => iterator.throw(new Error()),
+    );
+    refusesListeners(lines);
+    assert.deepStrictEqual(await Array.fromAsync(lines), ["b"]);
+  },
+
+  async "a loop over the lines of a readline interface outlives its thread"() {
+    for (const last of ["b", undefined]) {
+      const job = Promise.withResolvers();
+      const heard = [];
+      async function read() {
+        const input = new (require("node:stream").PassThrough)().end("a\nb\nc\n");
+        for await (const line of require("node:readline").createInterface({ input })) {
+          await job.promise;
+          heard.push(line);
+          if (line === last) break;
+        }
+      }
+      const { loop } = await new Thread(() => ({ loop: read() })).asyncJoin();
+      job.resolve();
+      await loop;
+      assert.strictEqual(heard.join(""), last ? "ab" : "abc");
+    }
+    const rest = Promise.withResolvers();
+    const unfinished = await new Thread(() => {
+      const input = require("node:stream").Readable.from(["a\n", rest.promise]);
+      return require("node:readline").createInterface({ input })[Symbol.asyncIterator]();
+    }).asyncJoin();
+    assert.strictEqual((await unfinished.next()).value, "a");
+    const waiting = unfinished.next();
+    rest.resolve("b\n");
+    assert.strictEqual((await waiting).value, "b");
   },
 
   async "no built-in module changes the stack traces of other threads"() {

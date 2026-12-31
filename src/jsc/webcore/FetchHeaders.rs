@@ -490,7 +490,7 @@ impl HeadersRef {
     }
 
     #[inline]
-    fn of_message<'f>(fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) -> Self {
+    pub fn of_message<'f>(fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) -> Self {
         let this = Self::create_empty();
         this.list.borrow_mut().append_message(fields);
         this

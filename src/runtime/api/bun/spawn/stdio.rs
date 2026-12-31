@@ -404,6 +404,13 @@ impl Stdio {
             return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor);
         }
 
+        if i == 0 && bun_jsc::js_threads::is_node_stream_of_another_thread(cx.global(), value)? {
+            return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+                cx.global(),
+                "stdin is a stream of another thread. Spawn the child on that thread, or use \"inherit\" in place of process.stdin",
+            ));
+        }
+
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
             let mut stream = stream_;
             if let Some(blob) = stream.to_any_blob(cx.global()) {

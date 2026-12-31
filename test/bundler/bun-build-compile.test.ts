@@ -106,6 +106,41 @@ describe("Bun.build compile", () => {
     }
   });
 
+  const host = `bun-${isWindows ? "windows" : process.platform}-${process.arch}${isMusl ? "-musl" : ""}`;
+  test.concurrent.each([
+    ["--compile", 8, "src/last.js", "./w0.js"],
+    ["--compile", 9, "src/last.js", "./src/w0.js"],
+    // "./x.js" is as long as "./src/".
+    ["--compile", 9, "x.js", "./w0.js"],
+    [{ compile: { outfile: "app" } }, 9, "src/last.js", "./src/w0.js"],
+    [{ target: host }, 9, "src/last.js", "./src/w0.js"],
+  ] as const)("%j with %d entry points up to %s still embeds %s", async (how, count, last, worker) => {
+    const workers = [...Array.from({ length: count - 2 }, (_, i) => `src/w${i}.js`), last];
+    using dir = tempDir("build-compile-root", {
+      "src/app.js": `new Worker(${JSON.stringify(worker)});`,
+      ...Object.fromEntries(workers.map(name => [name, `console.log("embedded");`])),
+      "away": {},
+    });
+    const entrypoints = ["src/app.js", ...workers].map(name => `./${name}`);
+    const args =
+      how === "--compile"
+        ? ["build", how, ...entrypoints]
+        : ["-e", `await Bun.build(${JSON.stringify({ entrypoints, ...how })})`];
+    await using build = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    expect(await build.exited).toBe(0);
+
+    const cmd = [join(String(dir), isWindows ? "app.exe" : "app")];
+    await using proc = Bun.spawn({ cmd, cwd: join(String(dir), "away"), env: bunEnv, stderr: "inherit" });
+    expect(await proc.stdout.text()).toBe("embedded\n");
+    expect(await proc.exited).toBe(0);
+  });
+
   test.concurrent.each([
     ["..", {}, "app/src/out/dist"],
     // On POSIX the name is that of the directory, which `/` does not have.

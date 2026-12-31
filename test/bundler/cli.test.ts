@@ -469,11 +469,8 @@ test("log with an entry point below --root and an asset", async () => {
   expect(exitCode).toBe(0);
 });
 
-test.skipIf(isWindows).each([
-  ["a", "long-name.js  16 bytes"],
-  ["a-b", "long-name.js   16 bytes"],
-])("log with nine outputs, the first below %s", async (first, row) => {
-  const names = [...Array.from({ length: 8 }, (_, i) => `${i ? "a-b" : first}/x${i}`), "long-name"];
+test.skipIf(isWindows)("log with nine outputs", async () => {
+  const names = [...Array.from({ length: 8 }, (_, i) => `${i ? "a-b" : "a"}/x${i}`), "long-name"];
   using dir = tempDir("build-log-nine", Object.fromEntries(names.map(name => [`${name}.js`, "console.log(1);"])));
   await using proc = Bun.spawn({
     cmd: [bunExe(), "build", ...names.map(name => `./${name}.js`), "--root=.", "--outdir=out", "--minify"],
@@ -481,8 +478,55 @@ test.skipIf(isWindows).each([
     cwd: String(dir),
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toContain(row);
+  expect(stdout).toContain("long-name.js   16 bytes");
   expect(exitCode).toBe(0);
+});
+
+test.concurrent.each(["./missing.ts", "./missing/a.ts", "data:image/png,", "#node/fs"])(
+  "--no-bundle fails without a file: %s",
+  async missing => {
+    using dir = tempDir("no-bundle-missing", { "package.json": `{ "imports": { "#node/fs": "fs" } }` });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--target=bun", missing, "--outdir=out"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr: stderr.split('"')[0] }).toEqual({ stdout: "", stderr: "Could not find the entry point " });
+    expect(exitCode).toBe(1);
+  },
+);
+
+test.concurrent.skipIf(!isWindows)("entry points without a drive are named from their folder", async () => {
+  using dir = tempDir("build-without-drive", { "src/a.js": "a();", "src/b.js": "b();" });
+  const src = path.join(String(dir), "src").slice("C:".length);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", path.join(src, "a.js"), path.join(src, "b.js"), "--outdir=out"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(fs.readdirSync(path.join(String(dir), "out")).sort()).toEqual(["a.js", "b.js"]);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("--sourcemap without --outdir creates no folder for the file of a package", async () => {
+  using dir = tempDir("sourcemap-beside-package", { "node_modules/pkg/a.js": "a();" });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "pkg/a.js", "--sourcemap"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe(`error: could not open the root directory "pkg": ENOENT\n`);
+  expect(fs.readdirSync(String(dir))).toEqual(["node_modules"]);
+  expect(exitCode).toBe(1);
 });
 
 test.each([

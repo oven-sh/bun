@@ -25,7 +25,7 @@ use bun_options_types::trim::TrimRequest;
 use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
-use crate::cli::build_command::name_of_program_file;
+use crate::cli::build_command::{has_only_html_entry_points, name_of_program_file};
 use crate::cli::compile_command::RequestOrigin;
 use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
@@ -1579,15 +1579,27 @@ pub(crate) mod js_bundler {
                         }
                     }
 
+                    let compiles = this.compile.is_some()
+                        || config.get_boolean_loose(global_this, "compile")? == Some(true);
+                    let is_standalone_html =
+                        this.target == Target::Browser && has_only_html_entry_points(entry_points);
+                    let default_root_dir = match compiles && !is_standalone_html {
+                        true => options::default_root_dir_of_executable,
+                        false => options::default_root_dir,
+                    };
                     break 'brk Utf8Bytes::Borrowed(match entry_points {
                         [dir] if is_own_root_dir(dir) => bun_paths::without_trailing_sep(dir),
-                        _ => Some(options::default_root_dir(entry_points))
+                        _ => Some(default_root_dir(entry_points))
                             .filter(|root| !bun_core::strings::contains_char(root, b'*'))
-                            .unwrap_or_else(|| options::default_root_dir(entry_files.keys())),
+                            .unwrap_or_else(|| default_root_dir(entry_files.keys())),
                     });
                 };
 
-                let dir = match bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()) {
+                let opened = match is_root_written {
+                    true => bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()),
+                    false => options::open_default_root_dir(path.slice()),
+                };
+                let dir = match opened {
                     Ok(d) => bun_sys::File::from_fd(d),
                     Err(err) => {
                         let message = format!(

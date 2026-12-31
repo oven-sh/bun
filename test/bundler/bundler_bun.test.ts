@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect } from "bun:test";
 import { isWindows } from "harness";
-import { itBundled } from "./expectBundled";
+import { type BundlerTestInput, itBundled } from "./expectBundled";
 
 const nestedFunctions = /* js */ `
   export function outer() {
@@ -471,6 +471,38 @@ error: Hello World`,
         stdout: "SUCCESS",
       },
     });
+    for (const [name, options, stdout] of [
+      ["ByDefault", {}, "production"],
+      ["WithAnotherNodeEnv", { define: { "process.env.NODE_ENV": '"staging"' } }, "production"],
+      ["WithNodeEnvReadAtRunTime", { define: { "process.env.NODE_ENV": "globalThis.mode" } }, "default"],
+      ["InDevelopment", { development: true }, "development"],
+      ["WithDevelopmentCondition", { conditions: ["development"] }, "development"],
+      // Only the CLI leaves process.env.NODE_ENV in the bundle.
+      ["WithEnvDisabled", { dotenv: "disable" }, backend === "cli" ? "default" : "production"],
+      // Bun 1.4 matched neither condition for these.
+      ["WithProductionDefine", { define: { "process.env.NODE_ENV": '"production"' } }, "default"],
+      ...(backend === "cli"
+        ? ([
+            ["WithProductionNodeEnv", { env: { NODE_ENV: "production" } }, "default"],
+            ["WithProductionFlag", { production: true }, "default"],
+          ] as const)
+        : []),
+    ] satisfies (readonly [string, Partial<BundlerTestInput>, string])[]) {
+      itBundled("bun/ExportsConditionsProduction" + name + backend.toUpperCase(), {
+        files: {
+          "src/entry.js": `import 'pkg1'; require('pkg1')`,
+          "node_modules/pkg1/package.json": JSON.stringify({
+            exports: { production: "./production.js", development: "./development.js", default: "./default.js" },
+          }),
+          "node_modules/pkg1/production.js": `console.log('production')`,
+          "node_modules/pkg1/development.js": `console.log('development')`,
+          "node_modules/pkg1/default.js": `console.log('default')`,
+        },
+        backend,
+        ...options,
+        run: { stdout },
+      });
+    }
     itBundled("bun/ExportsConditionsDevelopmentInProduction" + backend.toUpperCase(), {
       files: {
         "src/entry.js": `import 'pkg1'`,

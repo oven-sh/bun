@@ -2099,6 +2099,9 @@ pub struct Env {
     /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
     pub node_env: ForceNodeEnv,
 
+    /// What `NODE_ENV` of the process or a define says, whatever the mode.
+    pub(crate) is_node_env_production: bool,
+
     /// `Bun.serve` builds this for a browser, so `import.meta.env` has what `process.env` has.
     pub is_for_served_page: bool,
 
@@ -2114,6 +2117,7 @@ impl Default for Env {
             files: Box::default(),
             disable_default_env_files: false,
             node_env: ForceNodeEnv::Unspecified,
+            is_node_env_production: false,
             is_for_served_page: false,
             later_define_keys: Box::default(),
         }

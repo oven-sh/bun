@@ -2386,8 +2386,7 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
 }
 #define ssl_close us_internal_ssl_close
 
-int us_socket_take_output(struct us_socket_t *s, const struct us_iovec_t *last, void *out, int (*append)(void *, const struct us_iovec_t *)) {
-  if (!s->ssl) return append(out, last);
+int us_internal_ssl_take_output(struct us_socket_t *s, const struct us_iovec_t *last, void *out, int (*append)(void *, const struct us_iovec_t *)) {
   if (s->ssl_in_use || SSL_in_init(s_ssl(s))) return 0;
   struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)s->group->loop->data.ssl_data;
   ssl_flush_write_batch(loop_ssl_data, s);

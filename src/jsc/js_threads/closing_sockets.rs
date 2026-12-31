@@ -49,6 +49,7 @@ fn back_off() {
     std::thread::sleep(core::time::Duration::from_millis(1));
 }
 
+#[inline(never)]
 pub(crate) fn take_from_loop(loop_: &Loop) {
     let mut sockets = Vec::new();
     let mut next = loop_.internal_loop_data.head();
@@ -60,6 +61,7 @@ pub(crate) fn take_from_loop(loop_: &Loop) {
     take(sockets);
 }
 
+#[inline(never)]
 pub fn take_from_group(group: &SocketGroup) {
     take(group.closing_sockets());
 }

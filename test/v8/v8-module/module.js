@@ -39,6 +39,81 @@ module.exports = debugMode => {
       }
     },
 
+    test_v8_cpu_profiler_idle() {
+      const { start_cpu_profile: start, stop_cpu_profile_and_log_idle_node: stop } = nativeModule;
+      const steps = [
+        () => start("first"),
+        // How @datadog/pprof restarts.
+        () => (start("second"), stop("first")),
+        () => (start("third"), stop("second")),
+        () => start("started between two waits"),
+        () => stop("started between two waits"),
+        () => (start("started after the wait"), stop("started after the wait"), nativeModule.dispose_cpu_profiler()),
+      ];
+      // These timers are the waits being profiled.
+      (function next(delay) {
+        setTimeout(() => {
+          steps.shift()();
+          if (steps.length) next(250);
+        }, delay);
+      })(0);
+    },
+
+    test_v8_cpu_profiler_keeps_samples_across_another_stop() {
+      const { start_cpu_profile: start, stop_cpu_profile_and_log_idle_node: stop } = nativeModule;
+      start("outer");
+      start("inner");
+      // This timer is the wait being profiled.
+      setTimeout(() => (stop("inner"), stop("outer"), nativeModule.dispose_cpu_profiler()), 500);
+    },
+
+    test_v8_cpu_profiler_max_samples() {
+      nativeModule.start_cpu_profile_of_three_samples("profile");
+      // This timer is the wait being profiled.
+      setTimeout(() => nativeModule.finish_cpu_profile_and_log_counts(), 500);
+    },
+
+    test_v8_cpu_profiler_program_in_uv_timer() {
+      nativeModule.start_cpu_profile("profile");
+      nativeModule.finish_cpu_profile_in_uv_timer();
+    },
+
+    test_v8_cpu_profiler_program_in_uv_after_work() {
+      nativeModule.start_cpu_profile("profile");
+      nativeModule.finish_cpu_profile_in_uv_after_work();
+    },
+
+    test_v8_cpu_profiler_callers(name, key) {
+      class Subclass extends Promise {}
+      const object = nativeModule.create_object_with_slow_accessor(key);
+      (async () => {
+        for (let attempt = 0; attempt < 40; attempt++) {
+          nativeModule.start_cpu_profile("profile");
+          await Subclass.resolve().finally(function cleanup() {
+            object[key] = object[key];
+          });
+          if (nativeModule.stop_cpu_profile_and_log_callers(name)) break;
+        }
+        nativeModule.dispose_cpu_profiler();
+      })();
+    },
+
+    test_v8_cpu_profiler_program_between_calls() {
+      function busy() {
+        const end = performance.now() + 50;
+        while (performance.now() < end);
+      }
+      nativeModule.start_cpu_profile("profile");
+      busy();
+      nativeModule.spin_in_uv_after_work();
+      const interval = setInterval(() => {
+        if (!nativeModule.has_spun_in_uv_after_work()) return;
+        clearInterval(interval);
+        busy();
+        nativeModule.finish_cpu_profile();
+      }, 1);
+    },
+
     test_v8_value_to_int32() {
       const cases = [
         ["int", 42],
@@ -260,6 +335,61 @@ module.exports = debugMode => {
       console.log("getter holder is the object:", obj.holder === obj);
       obj.holder = 1;
       console.log("setter holder is the object:", nativeModule.global_get() === obj);
+    },
+
+    native_accessor_of_two_instances() {
+      const [first, second] = nativeModule.create_two_objects_with_holder_accessor();
+      console.log("each is its own holder:", first.holder === first && second.holder === second);
+      const { get, set } = Object.getOwnPropertyDescriptor(first, "holder");
+      const other = Object.getOwnPropertyDescriptor(second, "holder");
+      console.log("nothing was made twice:", get === other.get && set === other.set);
+    },
+
+    template_property_with_index_as_key() {
+      for (const [name, attributes] of Object.entries({ None: 0, ReadOnly: 1, DontEnum: 2, DontDelete: 4 })) {
+        const results = new Set();
+        for (const key of [5, 2 ** 32 - 2, 2 ** 32 - 1, "key"]) {
+          for (const value of [`${key}`, undefined]) {
+            for (const target of nativeModule.create_from_templates_with_property(`${key}`, attributes, value)) {
+              const read = target[key] === `${key}`;
+              const listed = Object.keys(target).includes(`${key}`);
+              const written = Reflect.set(target, key, "other");
+              const deleted = Reflect.deleteProperty(target, key);
+              results.add(JSON.stringify({ read, listed, written, deleted }));
+            }
+          }
+        }
+        console.log(name, ...results);
+      }
+    },
+
+    template_property_with_key_of_another_type() {
+      const symbol = Symbol("key");
+      for (const isAccessor of [false, true]) {
+        for (const [key, name] of [
+          [5, "5"],
+          [undefined, "undefined"],
+          [{ toString: () => "object" }, "object"],
+          [{ toString: () => symbol }, symbol],
+        ]) {
+          const targets = nativeModule.create_from_templates_with_property(key, 0, isAccessor ? undefined : name);
+          console.log(...targets.map(target => target[name] === name));
+        }
+      }
+    },
+
+    template_property_converts_its_key_once() {
+      for (const value of ["value", undefined]) {
+        let conversions = 0;
+        const counts = { toString: () => ++conversions };
+        const [first, second] = nativeModule.create_from_templates_with_property(counts, 0, value);
+        console.log(Object.keys(first).join(), Object.keys(second).join());
+        try {
+          nativeModule.create_from_templates_with_property(Object.create(null), 0, value);
+        } catch (error) {
+          console.log(error.name);
+        }
+      }
     },
 
     // Bun only: V8 itself installs a native data property as a data property, so Bun is the one

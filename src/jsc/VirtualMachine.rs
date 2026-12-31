@@ -1896,6 +1896,9 @@ impl VirtualMachine {
                 if !self.script_allowed() {
                     return;
                 }
+                if let Some(worker) = self.worker_ref() {
+                    worker.mailbox.discard_dropped_cpu_profiles(self.jsc_vm());
+                }
                 self.auto_tick_active();
                 dispatch = true;
             }
@@ -1916,8 +1919,7 @@ impl VirtualMachine {
         }
     }
 
-    /// Writes each configured profile once. The sampling report is written first because
-    /// `stopCPUProfiler` clears its traces.
+    /// Writes each configured profile once.
     pub fn write_profiles(&self) {
         if let Some(directory) = self.sampling_profiler_directory.take() {
             if let Err(e) =

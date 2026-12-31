@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "BunCPUProfiler.h"
 #include "FFIPointerRoots.h"
 #include "WebCoreJSBuiltins.h"
 

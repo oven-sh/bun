@@ -2,6 +2,7 @@
 
 #include "BunClientData.h"
 #include "../V8PropertyCallbackInfo.h"
+#include <JavaScriptCore/GetterSetter.h>
 
 namespace v8 {
 namespace shim {
@@ -19,11 +20,12 @@ struct TemplateProperty {
 // Template::SetNativeDataProperty.
 struct TemplateAccessor {
     JSC::WriteBarrier<JSC::Unknown> name;
-    JSC::WriteBarrier<JSC::Unknown> data;
-    AccessorNameGetterCallback getter { nullptr };
-    AccessorNameSetterCallback setter { nullptr };
+    JSC::WriteBarrier<JSC::GetterSetter> getterSetter;
     unsigned attributes { 0 };
 };
+
+// All the instances of the template share it.
+JSC::GetterSetter* createTemplateGetterSetter(JSC::JSGlobalObject*, JSC::JSValue name, AccessorNameGetterCallback, AccessorNameSetterCallback, JSC::JSValue data);
 
 // Install the recorded properties and native-data accessors of a template onto
 // a JSC object (the prototype object from GetFunction, or an instance from

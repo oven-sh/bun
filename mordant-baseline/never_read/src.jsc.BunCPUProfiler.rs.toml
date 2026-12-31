@@ -1,2 +1,0 @@
-[bun_jsc]
-"never_read:src/jsc/BunCPUProfiler.rs" = 1

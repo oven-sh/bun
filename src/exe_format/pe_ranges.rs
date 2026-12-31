@@ -167,17 +167,22 @@ pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> 
     write_sections_behind_table(file, &headers, new_sections, count)
 }
 
-/// Lays the data of the sections anew, so that the section at `index` grows to `size` bytes in the file.
-pub(crate) fn make_room_behind_section(
+/// Lays the data of the sections anew, with `raw_size` bytes in the file for the section at `address`.
+pub(crate) fn resize_data_of_section(
     file: &mut PEFile,
-    index: usize,
-    size: u32,
+    address: u32,
+    raw_size: u32,
     free_slots: usize,
 ) -> Result<(), Error> {
     let headers = read_checked_headers(file)?;
     let mut new_sections = create_new_sections(&headers, &[])?;
-    new_sections[index].header.size_of_raw_data =
-        align_up_u32(size, headers.optional.file_alignment)?;
+    let section = (new_sections.iter_mut())
+        .find(|section| section.header.virtual_address == address)
+        .ok_or(pe::Error::InvalidPEFile)?;
+    let start = section.header.pointer_to_raw_data as usize;
+    let kept = raw_size.min(section.header.size_of_raw_data) as usize;
+    section.parts = vec![(0, start..start + kept)];
+    section.header.size_of_raw_data = raw_size;
     write_sections_behind_table(file, &headers, new_sections, free_slots)
 }
 
@@ -273,6 +278,11 @@ pub(crate) fn effective_virtual_size(section: &SectionHeader) -> u32 {
     }
 }
 
+pub(crate) fn size_of_pages(headers: &Headers, section: &SectionHeader) -> Result<u32, pe::Error> {
+    let size = effective_virtual_size(section).max(1);
+    align_up_u32(size, headers.optional.section_alignment)
+}
+
 pub(crate) fn widen_address_range(address: u32, size: u32) -> AddressRange {
     let start = u64::from(address);
     let end = start + u64::from(size);
@@ -322,14 +332,13 @@ fn check(pe: &[u8], headers: &Headers) -> Result<(), Error> {
 }
 
 fn check_section_addresses(headers: &Headers) -> Result<(), Error> {
-    let alignment = headers.optional.section_alignment;
     let mut expected_address: Option<u32> = None;
     for section in &headers.sections {
         let address = section.virtual_address;
         if expected_address.is_some_and(|expected| expected != address) {
             return Err(ImageError::MalformedHeaders.into());
         }
-        let size = align_up_u32(effective_virtual_size(section).max(1), alignment)?;
+        let size = size_of_pages(headers, section)?;
         expected_address = Some(address.checked_add(size).ok_or(pe::Error::Overflow)?);
     }
     Ok(())
@@ -423,7 +432,7 @@ fn find_required_ranges(pe: &[u8], headers: &Headers) -> Result<Vec<AddressRange
     Ok(required)
 }
 
-fn is_hole(section: &SectionHeader) -> bool {
+pub(crate) fn is_hole(section: &SectionHeader) -> bool {
     section.name == REMOVED_SECTION_NAME && section.size_of_raw_data == 0
 }
 
@@ -843,7 +852,7 @@ pub(crate) fn find_function_table(headers: &Headers) -> Result<Option<FunctionTa
 }
 
 /// The section holds the table and nothing else.
-fn is_function_table(section: &SectionHeader, headers: &Headers) -> bool {
+pub(crate) fn is_function_table(section: &SectionHeader, headers: &Headers) -> bool {
     find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION).is_some_and(|directory| {
         directory.virtual_address == section.virtual_address
             && directory.size == effective_virtual_size(section)

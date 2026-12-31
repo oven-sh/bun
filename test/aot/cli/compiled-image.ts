@@ -13,11 +13,11 @@ export const imageHeader = {
   executableSize: 64,
   formatVersion: 72,
   sections: 112,
-  numberOfSections: 28,
-  ffiCodeSize: 368,
-  constantsOffset: 376,
-  constantsSize: 380,
-  flags: 384,
+  numberOfSections: 29,
+  ffiCodeSize: 376,
+  constantsOffset: 384,
+  constantsSize: 388,
+  flags: 392,
 } as const;
 
 /** Byte offsets of members of JSC::AOT::ProgramTables (aot/object/AOTProgramTables.h in WebKit), and which section of the image it is. */

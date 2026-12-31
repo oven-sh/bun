@@ -787,24 +787,59 @@ fn record(
     });
 }
 
+/// The addresses in JSC's opcode map, on x64. Only Linux has a symbol for each handler, but the
+/// `llint_*_entry` functions (macro `entry` in LowLevelInterpreter.asm) load each with a `lea`.
+fn llint_opcode_map(bytes: &[u8], sec_addr: u64, syms: &[Sym]) -> Vec<u64> {
+    let section = sec_addr..sec_addr + bytes.len() as u64;
+    syms.iter()
+        .filter(|s| s.name.starts_with("llint_") && s.name.ends_with("_entry"))
+        .filter(|s| section.contains(&s.addr))
+        .flat_map(|s| {
+            let code = &bytes[(s.addr - sec_addr) as usize..];
+            Decoder::with_ip(64, code, s.addr, DecoderOptions::NONE)
+                .into_iter()
+                .take_while(|insn| {
+                    !matches!(
+                        insn.mnemonic(),
+                        Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::INVALID
+                    )
+                })
+        })
+        .filter(|insn| insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand())
+        .map(|insn| insn.ip_rel_memory_address())
+        .filter(|addr| section.contains(addr))
+        .collect()
+}
+
+fn has_llint(syms: &[Sym]) -> bool {
+    syms.iter().any(|s| s.name == "jsc_llint_begin")
+}
+
 /// x64 decode + classify. iced provides exact per-instruction CpuidFeature.
-fn scan_x86_64(bytes: &[u8], sec_addr: u64, syms: &[Sym], allowlist: &Allowlist) -> ScanResult {
+fn scan_x86_64(
+    bytes: &[u8],
+    sec_addr: u64,
+    syms: &[Sym],
+    opcode_map: &[u64],
+    allowlist: &Allowlist,
+) -> ScanResult {
     let mut violations = Buckets::new();
     let mut allowlisted = Buckets::new();
     let mut total_insns = 0u64;
 
-    // Linear sweep, resynchronised at every symbol start. iced handles
+    // Linear sweep, resynchronised at every start. iced handles
     // variable-length encoding; on undecodable bytes it returns Code::INVALID
     // and we skip. Data in .text (JSC's LLInt puts a 4-byte opcode id in front
     // of every llint_op_* label; hand-written asm occasionally has constants
     // after a ret) desyncs a pure linear sweep, and what the following bytes
-    // then decode as depends on link layout. Every symbol start is a real
-    // instruction boundary, so an instruction that would straddle one is
-    // garbage: drop it and restart decoding at the symbol.
+    // then decode as depends on link layout. The start of a symbol or of a
+    // handler is a real instruction boundary, so an instruction that would
+    // straddle one is garbage: drop it and restart decoding there.
     let sec_end = sec_addr + bytes.len() as u64;
     let mut starts: Vec<u64> = syms
         .iter()
         .map(|s| s.addr)
+        .chain(opcode_map.iter().copied())
         .filter(|&a| a > sec_addr && a < sec_end)
         .collect();
     starts.sort_unstable();
@@ -1114,6 +1149,7 @@ fn run() -> Result<bool, String> {
     let mut allowlisted = Buckets::new();
     let mut total_insns: u64 = 0;
     let mut text_sections = 0;
+    let mut opcode_map_len = 0;
 
     for section in file.sections() {
         if section.kind() != SectionKind::Text {
@@ -1126,7 +1162,9 @@ fn run() -> Result<bool, String> {
 
         let res = match arch {
             object::Architecture::X86_64 => {
-                scan_x86_64(bytes, section.address(), &syms, &allowlist)
+                let opcode_map = llint_opcode_map(bytes, section.address(), &syms);
+                opcode_map_len += opcode_map.len();
+                scan_x86_64(bytes, section.address(), &syms, &opcode_map, &allowlist)
             }
             object::Architecture::Aarch64 => {
                 scan_aarch64(bytes, section.address(), &syms, &allowlist, &data_ranges)
@@ -1152,6 +1190,10 @@ fn run() -> Result<bool, String> {
         "decoded {} instructions across {} text section(s)",
         total_insns, text_sections
     );
+    let is_x64 = arch == object::Architecture::X86_64;
+    if is_x64 {
+        eprintln!("read {} entries of the LLInt's opcode map", opcode_map_len);
+    }
     eprintln!();
 
     // ------- Report -------
@@ -1238,6 +1280,18 @@ fn run() -> Result<bool, String> {
     println!("  allowlisted: {} symbols", allowlisted.len());
     println!("  stale allowlist entries: {}", stale.len());
 
+    if is_x64 && opcode_map_len == 0 && has_llint(&syms) {
+        let lost = format!(
+            "{}: no llint_*_entry function loads an address with `lea`, so the LLInt was swept blind\n\
+             note: make llint_opcode_map() follow macro `entry` in LowLevelInterpreter.asm",
+            args.binary.display()
+        );
+        if violations.is_empty() {
+            return Err(lost);
+        }
+        eprintln!("error: {lost}");
+    }
+
     if violations.is_empty() {
         println!("  PASS");
         Ok(true)
@@ -1286,6 +1340,58 @@ mod tests {
         ));
         assert!(!is_listed("_RNvCs2b_3bar3run"));
         assert!(!is_listed("plain_too"));
+    }
+
+    #[test]
+    fn llint_handlers_without_symbols_are_decoded_from_their_start() {
+        const BASE: u64 = 0x1000;
+        let mut text = Vec::new();
+        let mut syms = Vec::new();
+        let rip_relative = |text: &mut Vec<u8>, opcode: u8, target: u64| {
+            let next = BASE + text.len() as u64 + 7;
+            text.extend([0x48, opcode, 0x0d]);
+            text.extend((target.wrapping_sub(next) as u32).to_le_bytes());
+        };
+        let (lea, mov) = (0x8d, 0x8b);
+
+        text.extend([0x1d, 0x03, 0x00, 0x00]); // An id. As `sbb` it takes the next byte too.
+        text.extend([0xe8, 0xc5, 0xf9, 0x56, 0xff]); // `call`. Its displacement reads as `vorpd`.
+        text.extend([0x1d, 0x03, 0x00, 0x00]);
+        text.extend([0xc5, 0xfb, 0x58, 0xc1, 0xc3]); // `vaddsd`, `ret`
+        let (calls, adds, neither) = (BASE + 4, BASE + 13, BASE + 1);
+        let ends: [(&str, u64, &[u8]); 5] = [
+            ("llint_entry", calls, &[0xc3]),
+            ("llint_a_entry", adds, &[0xeb, 0x00]),
+            ("llint_b_entry", adds, &[0x06, 0x90]),
+            ("llint_entry_osr", neither, &[0xc3]),
+            ("ipint_catch_entry", neither, &[0xc3]),
+        ];
+        let mut add = |name: &str, addr: u64, end: u64| {
+            let name = name.into();
+            syms.push(Sym { addr, end, name });
+        };
+        add("handlers", BASE, BASE + text.len() as u64);
+        for (name, target, end) in ends {
+            let addr = BASE + text.len() as u64;
+            rip_relative(&mut text, lea, target);
+            rip_relative(&mut text, lea, 0x9000);
+            rip_relative(&mut text, mov, neither);
+            text.extend([0x48, 0x8d, 0x88, 0x01, 0x10, 0x00, 0x00]); // `lea 0x1001(%rax), %rcx`
+            text.extend(end);
+            rip_relative(&mut text, lea, neither);
+            add(name, addr, BASE + text.len() as u64);
+        }
+        add("llint_in_another_section_entry", 0x9000, 0x9001);
+
+        let hits = |opcode_map: &[u64]| -> Vec<(u64, &str)> {
+            let scan = scan_x86_64(&text, BASE, &syms, opcode_map, &Allowlist::new());
+            let hits = scan.violations.values().flat_map(|report| &report.hits);
+            hits.map(|hit| (hit.ip, hit.mnemonic)).collect()
+        };
+        let opcode_map = llint_opcode_map(&text, BASE, &syms);
+        assert_eq!(opcode_map, [calls, adds, adds]);
+        assert_eq!(hits(&[]), [(calls + 1, "Vorpd")]);
+        assert_eq!(hits(&opcode_map), [(adds, "Vaddsd")]);
     }
 
     #[test]

@@ -58,7 +58,7 @@ void ObjectTemplate::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     }
     for (auto& acc : tmp->m_accessors) {
         visitor.append(acc.name);
-        visitor.append(acc.data);
+        visitor.append(acc.getterSetter);
     }
 }
 
@@ -86,18 +86,18 @@ void ObjectTemplate::addProperty(JSC::VM& vm, JSC::JSValue name, JSC::JSValue va
     prop.attributes = attributes;
     WTF::Locker locker { cellLock() };
     m_properties.append(WTF::move(prop));
+    vm.writeBarrier(this);
 }
 
 void ObjectTemplate::addAccessor(JSC::VM& vm, JSC::JSValue name, AccessorNameGetterCallback getter, AccessorNameSetterCallback setter, JSC::JSValue data, unsigned attributes)
 {
     TemplateAccessor acc;
     acc.name.set(vm, this, name);
-    acc.data.set(vm, this, data);
-    acc.getter = getter;
-    acc.setter = setter;
+    acc.getterSetter.set(vm, this, createTemplateGetterSetter(globalObject(), name, getter, setter, data));
     acc.attributes = attributes;
     WTF::Locker locker { cellLock() };
     m_accessors.append(WTF::move(acc));
+    vm.writeBarrier(this);
 }
 
 } // namespace shim

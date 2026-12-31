@@ -15,6 +15,7 @@
 #include <JavaScriptCore/FunctionCodeBlock.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSCallee.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSMap.h>
@@ -35,6 +36,7 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/SourceOrigin.h>
+#include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <JavaScriptCore/SymbolTableInlines.h>
@@ -4917,6 +4919,54 @@ static String callerPath(JSC::VM& vm, JSC::CallFrame* callframe)
     JSC::SourceOrigin sourceOrigin = callframe->callerSourceOrigin(vm);
     const URL& url = sourceOrigin.url();
     return !sourceOrigin.isNull() && url.isValid() && url.protocolIsFile() ? url.fileSystemPath() : String("."_s);
+}
+
+extern "C" BunString Bun__afterEachRegistrationModule(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    if (vm.hasCompiledCode())
+        return {};
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    const auto& plugins = globalObject->onLoadPlugins;
+    String module;
+    JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) {
+        auto* code = visitor->codeBlock();
+        if (!code)
+            return WTF::IterationStatus::Continue;
+        const URL& url = code->source().provider()->sourceOrigin().url();
+        if (!url.protocolIsFile())
+            return WTF::IterationStatus::Continue;
+        String key;
+        if (code->codeType() == JSC::ModuleCode) {
+            auto* callee = uncheckedDowncast<JSC::JSCallee>(visitor->callFrame()->jsCallee());
+            auto* environment = uncheckedDowncast<JSC::JSModuleEnvironment>(callee->scope());
+            key = environment->moduleRecord()->moduleKey().string();
+        } else {
+            if (!visitor->callee().isCell())
+                return WTF::IterationStatus::Continue;
+            key = Bun::runningCommonJSModuleKey(globalObject, loader, visitor->callee().asCell());
+            if (scope.exception())
+                return WTF::IterationStatus::Done;
+            if (key.isNull())
+                return WTF::IterationStatus::Continue;
+        }
+        if (plugins.testFileOfModule.get(key) == plugins.testFile)
+            module = WTF::move(key);
+        return WTF::IterationStatus::Done;
+    });
+    RETURN_IF_EXCEPTION(scope, BunString {});
+    return Bun::toStringRef(module).leak();
+}
+
+extern "C" void Bun__evictTestHookModules(Zig::GlobalObject* globalObject, const BunString* paths, size_t count)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    Vector<String> modules;
+    for (size_t i = 0; i < count; ++i)
+        modules.append(paths[i].toWTFString());
+    RELEASE_AND_RETURN(scope, evictModulesAndTheirImporters(globalObject, WTF::move(modules)));
 }
 
 #if ENABLE(AOT)

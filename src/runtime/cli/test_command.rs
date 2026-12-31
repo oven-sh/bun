@@ -3739,8 +3739,8 @@ impl TestCommand {
         global: &jsc::JSGlobalObject,
         file_path: &[u8],
         next_load_shares_global: bool,
-        runs_again: bool,
-    ) {
+        rerun: Option<&bun_test::BunTest>,
+    ) -> jsc::JsResult<()> {
         unsafe extern "C" {
             safe fn JSMock__replaceModuleOfTestFile(
                 global: &jsc::JSGlobalObject,
@@ -3751,10 +3751,11 @@ impl TestCommand {
         bun_jsc::cpp::JSMock__forgetPendingModulePatches(global);
         bun_jsc::cpp::JSMock__undoModuleMocksOfTestFile(global, next_load_shares_global);
         if !next_load_shares_global {
-            return;
+            return Ok(());
         }
-        if runs_again {
+        if let Some(buntest) = rerun {
             JSMock__willRunTestFileAgain(global, &bun::StringView::from_bytes(file_path));
+            buntest.evict_imported_after_each_modules(global)?;
         }
         // Wait for in-flight modules to load and be evicted, or the next file would get them with this file's mocks.
         // Uses the hook timeout. A leaked timer or server keeps the loop alive, so a load that never settles would
@@ -3774,6 +3775,7 @@ impl TestCommand {
         }
         // Also evict the test file: it holds its own copies of the mock's importers.
         JSMock__replaceModuleOfTestFile(global, &bun::StringView::from_bytes(file_path));
+        Ok(())
     }
 
     /// Returns a description for the error, and the step's identity so the caller can tell if the runner moved on.
@@ -4018,13 +4020,18 @@ impl TestCommand {
             if next_load_shares_global {
                 crate::test_runner::timers::fake_timers::on_test_file_end(vm.global());
             }
+            let rerun = if !failed_to_load && repeat_index + 1 < repeat_count {
+                bun_test_root.clone_active_file()
+            } else {
+                None
+            };
             Self::undo_module_mocks(
                 vm,
                 global,
                 file_path,
                 next_load_shares_global,
-                !failed_to_load && repeat_index + 1 < repeat_count,
-            );
+                rerun.as_deref(),
+            )?;
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
 

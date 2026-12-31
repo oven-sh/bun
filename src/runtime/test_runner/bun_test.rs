@@ -261,6 +261,12 @@ pub(crate) mod js_fns {
                     if fixtures.is_some() {
                         bun_test.expect_file_scoped_fixtures();
                     }
+                    if matches!(hook_tag, HookTag::AfterEach)
+                        && bun_test.is_loading.get()
+                        && bun_test.reporter.repeat_count > 1
+                    {
+                        bun_test.record_imported_after_each(global_this)?;
+                    }
                     bun_test.active_scope().append_hook(
                         &bun_test.entries,
                         hook_tag,
@@ -625,6 +631,7 @@ pub(crate) struct BunTest {
     unhandled_failure: Cell<Option<TestFailure>>,
     /// True until `TestCommand::run` starts the runner, because the file's module may still be registering tests.
     pub(crate) is_loading: Cell<bool>,
+    imported_after_each_modules: Cell<Vec<bun_core::String>>,
     /// Callback-less entry that runs last in the file. `defer_to_file_end` links its entries after it.
     file_end: OnceCell<SequenceEntryId>,
     pub(crate) unclaimed: super::expect::expect_deferred::Unclaimed,
@@ -649,6 +656,42 @@ enum Settlement {
 }
 
 impl BunTest {
+    fn record_imported_after_each(&self, global: &JSGlobalObject) -> JsResult<()> {
+        unsafe extern "C" {
+            safe fn Bun__afterEachRegistrationModule(global: &JSGlobalObject) -> bun_core::String;
+        }
+        let module =
+            jsc::from_js_host_call_generic(global, || Bun__afterEachRegistrationModule(global))?;
+        if !module.is_empty() && !module.eql_utf8(self.file.path) {
+            self.imported_after_each_modules.with_taken(|modules| {
+                if !modules.iter().any(|previous| previous.eql(&module)) {
+                    modules.push(module);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evict_imported_after_each_modules(
+        &self,
+        global: &JSGlobalObject,
+    ) -> JsResult<()> {
+        unsafe extern "C" {
+            safe fn Bun__evictTestHookModules(
+                global: &JSGlobalObject,
+                paths: *const bun_core::String,
+                count: usize,
+            );
+        }
+        let modules = self.imported_after_each_modules.take();
+        if modules.is_empty() {
+            return Ok(());
+        }
+        jsc::from_js_host_call_generic(global, || {
+            Bun__evictTestHookModules(global, modules.as_ptr(), modules.len())
+        })
+    }
+
     fn init(
         preload: Rc<Preload>,
         generation: u32,
@@ -688,6 +731,7 @@ impl BunTest {
             recording_target: Cell::new(None),
             unhandled_failure: Cell::new(None),
             is_loading: Cell::new(true),
+            imported_after_each_modules: Cell::default(),
             file_end: OnceCell::new(),
             unclaimed: Default::default(),
         }

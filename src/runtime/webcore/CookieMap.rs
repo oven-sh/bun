@@ -12,7 +12,7 @@ use bun_jsc::bindgen::{
 use bun_jsc::js_object::Identifier;
 use bun_jsc::webcore::webidl::{self, IterationKind, Pair, Removed, StringType};
 use bun_jsc::{JSArray, JSGlobalObject, JSObject, JSString, JsResult};
-use bun_ptr::{CellRefCounted, RefPtr};
+use bun_ptr::{RefCount, RefCounted, RefPtr};
 use bun_url::uri_component;
 use bun_uws::AnyResponse;
 
@@ -131,13 +131,13 @@ fn convert_record<'a>(
 }
 
 /// To release a string can run the finalizer of an addon, so none is while the cell is borrowed.
-#[derive(CellRefCounted)]
+#[derive(RefCounted)]
 struct SharedCookies {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     cookies: RefCell<Cookies>,
 }
 
-const _: () = assert!(size_of::<SharedCookies>() == 48);
+const _: () = assert!(size_of::<SharedCookies>() == if cfg!(debug_assertions) { 56 } else { 48 });
 
 #[derive(Clone)]
 pub(crate) struct CookieMapRef(RefPtr<SharedCookies>);
@@ -175,7 +175,7 @@ pub(crate) struct CookieMap {
 
 impl CookieMap {
     fn new(cookies: Cookies) -> Self {
-        let (ref_count, cookies) = (Cell::new(1), RefCell::new(cookies));
+        let (ref_count, cookies) = (RefCount::init(), RefCell::new(cookies));
         let cookies = CookieMapRef(RefPtr::new(SharedCookies { ref_count, cookies }));
         Self { cookies }
     }

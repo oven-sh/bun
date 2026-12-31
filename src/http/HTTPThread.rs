@@ -7,7 +7,7 @@ use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::ArrayHashMap;
 use bun_core::{self, Output};
 use bun_errno::SystemErrno;
-use bun_ptr::RefPtr;
+use bun_ptr::{AliasableBox, RefPtr};
 use bun_threading::{Guarded, UnboundedQueue};
 use bun_uws as uws;
 
@@ -120,7 +120,7 @@ pub struct HttpThread {
 
     /// Custom TLS contexts with no ref left, see
     /// `HTTPContext::destroy_between_ticks`.
-    pub(crate) dead_ssl_contexts: Vec<NonNull<NewHttpContext<true>>>,
+    pub(crate) dead_ssl_contexts: Vec<AliasableBox<NewHttpContext<true>>>,
 
     pub(crate) timer: Instant,
     pub(crate) lazy_compressor: Option<CompressorState>,
@@ -134,28 +134,8 @@ pub struct HttpThread {
 impl HttpThread {
     fn new() -> Self {
         Self {
-            http_context: NewHttpContext::<false> {
-                ref_count: Cell::new(1),
-                pending_sockets: crate::http_context::LazyPool::new(),
-                pending_unix_sockets: crate::http_context::LazyPool::new(),
-                park_seq: 0,
-                group: uws::SocketGroup::default(),
-                secure: None,
-                active_h2_sessions: Vec::new(),
-                pending_h2_connects: Vec::new(),
-                session_cache: crate::session_cache::SessionCache::new(),
-            },
-            https_context: NewHttpContext::<true> {
-                ref_count: Cell::new(1),
-                pending_sockets: crate::http_context::LazyPool::new(),
-                pending_unix_sockets: crate::http_context::LazyPool::new(),
-                park_seq: 0,
-                group: uws::SocketGroup::default(),
-                secure: None,
-                active_h2_sessions: Vec::new(),
-                pending_h2_connects: Vec::new(),
-                session_cache: crate::session_cache::SessionCache::new(),
-            },
+            http_context: NewHttpContext::new(),
+            https_context: NewHttpContext::new(),
             lazy_https_init: None,
             deferred_tasks: Vec::new(),
             has_pending_queued_abort: false,
@@ -351,17 +331,7 @@ impl HttpThread {
         if let Some(ctx) = &entry.tcp {
             return Ok(ctx.clone());
         }
-        let ctx = RefPtr::new(NewHttpContext::<true> {
-            ref_count: Cell::new(1),
-            pending_sockets: crate::http_context::LazyPool::new(),
-            pending_unix_sockets: crate::http_context::LazyPool::new(),
-            park_seq: 0,
-            group: uws::SocketGroup::default(),
-            secure: None,
-            active_h2_sessions: Vec::new(),
-            pending_h2_connects: Vec::new(),
-            session_cache: crate::session_cache::SessionCache::new(),
-        });
+        let ctx = RefPtr::new(NewHttpContext::<true>::new());
         // `init_with_config` fails before `group.init()` runs, which `impl Drop for HTTPContext` tolerates.
         https_context_mut(&ctx)
             .init_with_config(tls.get())
@@ -721,10 +691,7 @@ impl HttpThread {
         // One at a time: a context's `Drop` closes its sockets, and a close
         // handler is free to drop the last ref of another context.
         while let Some(ctx) = self.dead_ssl_contexts.pop() {
-            // SAFETY: `HTTPContext::destroy_between_ticks` pushed it at
-            // refcount zero, so this is the sole owner of the `RefPtr::new`
-            // allocation.
-            unsafe { bun_core::heap::destroy(ctx.as_ptr()) };
+            drop(ctx);
         }
     }
 
@@ -815,8 +782,6 @@ fn assert_request_sockets_alive(thread: &HttpThread) {
         }
     }
 }
-
-use core::cell::Cell;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // init / on_start / process_events — uses `bun_event_loop::MiniEventLoop`

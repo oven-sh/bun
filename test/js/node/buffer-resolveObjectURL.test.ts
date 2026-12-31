@@ -1,5 +1,6 @@
 import { Blob, resolveObjectURL } from "buffer";
 import { expect, test } from "bun:test";
+import { bunEnv, bunExe } from "harness";
 import { URL } from "url";
 
 // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/blob.js#L441
@@ -48,6 +49,42 @@ test("buffer.resolveObjectURL args", async () => {
     ),
   ).toBeUndefined();
   URL.revokeObjectURL(id);
+});
+
+test("buffer.resolveObjectURL in a Worker returns a writable S3 file", async () => {
+  const uploads: string[] = [];
+  using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      uploads.push(`${req.method} ${new URL(req.url).pathname} ${await req.text()}`);
+      return new Response();
+    },
+  });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const options = { accessKeyId: "a", secretAccessKey: "b", bucket: "bucket", endpoint: "${server.url}" };
+      const worker = new Worker(URL.createObjectURL(new Blob([\`onmessage = async ({ data }) => {
+        const writer = require("node:buffer").resolveObjectURL(data).writer();
+        writer.write("hello");
+        postMessage(await writer.end());
+      };\`])));
+      worker.onmessage = ({ data }) => {
+        console.log(data);
+        worker.terminate();
+      };
+      worker.postMessage(URL.createObjectURL(Bun.s3.file("key", options)));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, uploads }).toEqual({ stdout: "5\n", stderr: "", uploads: ["PUT /bucket/key hello"] });
+  expect(exitCode).toBe(0);
 });
 
 test("buffer.resolveObjectURL is not a constructor", () => {

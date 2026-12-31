@@ -7,7 +7,7 @@ use bun_collections::smallvec::SmallVec;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::{EncodedSlice, String, Utf8Bytes, WTFString, WTFStringImplExt as _};
 use bun_http_types::{RELAXED_CONTENT, TOKEN};
-use bun_ptr::{CellRefCounted, RefPtr};
+use bun_ptr::{RefCount, RefCounted, RefPtr};
 use bun_sort::{SharedSort as _, SortByText as _, TextPart};
 use bun_uws::{AnyRequest, AnyResponse};
 
@@ -449,9 +449,9 @@ impl HeadersInit {
 }
 
 /// To release a string can run the finalizer of an addon, so none is while `list` is borrowed.
-#[derive(CellRefCounted)]
+#[derive(RefCounted)]
 pub struct FetchHeaders {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     list: RefCell<List>,
     changes: Cell<u64>,
     /// How many of the changes were not asked for by JavaScript.
@@ -460,7 +460,7 @@ pub struct FetchHeaders {
     body_facts: Cell<BodyFacts>,
 }
 
-const _: () = assert!(size_of::<FetchHeaders>() == 96);
+const _: () = assert!(size_of::<FetchHeaders>() == if cfg!(debug_assertions) { 104 } else { 96 });
 
 #[derive(Clone)]
 pub struct HeadersRef(RefPtr<FetchHeaders>);
@@ -477,7 +477,7 @@ impl HeadersRef {
     #[inline]
     pub fn create_empty() -> Self {
         Self(RefPtr::new(FetchHeaders {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             list: RefCell::default(),
             changes: Cell::new(0),
             native_removals: Cell::new(0),

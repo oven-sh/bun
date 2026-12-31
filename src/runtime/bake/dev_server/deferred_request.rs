@@ -163,12 +163,27 @@ pub(crate) struct ResponseAndMethod {
 }
 
 /// A client script request waiting for the in-flight bundle to finish, even if that bundle doesn't include its route.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct DeferredScriptRequest {
-    pub(super) ref_count: ::core::cell::Cell<u32>,
+    ref_count: bun_ptr::RefCount<Self>,
     pub(super) route_bundle_index: route_bundle::Index,
     /// Parsed from the request URL.
     pub(super) generation: u32,
     /// `None` once the client has disconnected.
     pub(super) response: ::core::cell::Cell<Option<ResponseAndMethod>>,
+}
+
+impl DeferredScriptRequest {
+    pub(super) fn new(
+        route_bundle_index: route_bundle::Index,
+        generation: u32,
+        response: ResponseAndMethod,
+    ) -> bun_ptr::RefPtr<Self> {
+        bun_ptr::RefPtr::new(Self {
+            ref_count: bun_ptr::RefCount::init(),
+            route_bundle_index,
+            generation,
+            response: Cell::new(Some(response)),
+        })
+    }
 }

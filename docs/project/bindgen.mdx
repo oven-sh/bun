@@ -1107,7 +1107,7 @@ impl FetchSession {
 }
 ```
 
-- The struct is intrusively refcounted: `bun_ptr::CellRefCounted`, `RefCounted` or `ThreadSafeRefCounted`.
+- The struct is intrusively refcounted: `bun_ptr::RefCounted` or `ThreadSafeRefCounted`.
 - `mutates: true` is an error.
 - `construct` returns a `RefPtr<Self>`, which the object takes over.
 - A member is lent the object's ref. It takes `&self`, or `self: &RefPtr<Self>` if it keeps a `clone()`. An argument is

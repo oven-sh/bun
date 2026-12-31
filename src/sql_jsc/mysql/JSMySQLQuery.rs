@@ -10,7 +10,7 @@ use crate::shared::query_ctor_args;
 use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSArray, JsCell};
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::{BackRef, RefCount, RefPtr};
 use bun_sql::mysql::protocol::any_mysql_error::{self as AnyMySQLError};
 use bun_sql::mysql::protocol::column_definition41::ColumnDefinition41;
 use bun_sql::mysql::protocol::prepared_statement::{Execute, set_statement_id};
@@ -27,10 +27,10 @@ use crate::mysql::protocol::result_set::Protocol;
 bun_core::define_scoped_log!(debug, MySQLQuery, visible);
 
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct JSMySQLQuery {
     pub(crate) this_value: JsRef,
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     global_object: BackRef<JSGlobalObject>,
     query: bun_core::String,
     state: JsCell<State>,
@@ -120,7 +120,7 @@ impl JSMySQLQuery {
 
         let this = RefPtr::new(Self {
             this_value: JsRef::empty(),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             global_object: BackRef::new(global_this),
             query,
             state: JsCell::new(State::New),

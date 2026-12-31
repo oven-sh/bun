@@ -2253,7 +2253,7 @@ mod _async_tasks {
     pub(crate) struct AsyncReaddirRecursiveTask {
         pub(crate) tag: ret::ReaddirTag,
         pub(crate) encoding: Encoding,
-        pub(crate) subtask_count: AtomicUsize,
+        subtask_count: AtomicUsize,
 
         /// Set once `pending_err` is. From then on `enqueue` schedules nothing
         /// and a subtask that starts skips its directory, so the scan settles as

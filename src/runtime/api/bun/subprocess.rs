@@ -679,7 +679,7 @@ impl Subprocess {
             self.update_flags(|f| f.insert(Flags::HAS_STDIN_DESTRUCTOR_CALLED));
 
             // Detach the source first so onAttachedProcessExit's sync FileSink.onClose cannot
-            // re-enter Writable.onClose → pipe.deref() on the still-running pipe.
+            // re-enter Writable.onClose and release the still-running pipe.
             self.detach_stdin_source(&pipe);
             pipe.on_attached_process_exit(status);
         }

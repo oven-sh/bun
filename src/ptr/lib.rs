@@ -44,13 +44,13 @@ pub use tagged_pointer::TaggedPtr;
 
 pub mod ref_count;
 pub use ref_count::{
-    AnyRefCounted, Attached, CellRefCounted, Detach, RefCount, RefCounted, RefPtr,
-    ThreadSafeRefCount, ThreadSafeRefCounted,
+    AnyRefCounted, Attached, Detach, RefCount, RefCounted, RefPtr, ThreadSafeRefCount,
+    ThreadSafeRefCounted,
 };
 // Derive macros — same names as the traits (separate namespace). The derives
 // expand to `::bun_ptr::…` paths, so this crate is the canonical re-export
-// point: `#[derive(bun_ptr::CellRefCounted)]`.
-pub use bun_core_macros::{CellRefCounted, RefCounted, ThreadSafeRefCounted};
+// point: `#[derive(bun_ptr::RefCounted)]`.
+pub use bun_core_macros::{RefCounted, ThreadSafeRefCounted};
 
 pub mod parent_ref;
 pub use parent_ref::ParentRef;

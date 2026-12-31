@@ -4,7 +4,7 @@ use crate::shared::cached_structure::{CachedStructure, column_name_to_js, descri
 use crate::shared::sql_data_cell::{Flags as DataCellFlags, dedupe_columns};
 
 use bun_jsc::JsCell;
-use bun_ptr::{CellRefCounted as _, RefPtr};
+use bun_ptr::RefPtr;
 use bun_sql::postgres::pipeline::Statement;
 use bun_sql::postgres::postgres_protocol as protocol;
 use bun_sql::postgres::postgres_types::int4;
@@ -152,7 +152,7 @@ impl StatementCache {
         if let Some(i) = self
             .discarded
             .iter()
-            .position(|statement| statement.ref_count().get() == 1)
+            .position(|statement| statement.has_one_ref())
         {
             return Some(self.discarded.swap_remove(i));
         }

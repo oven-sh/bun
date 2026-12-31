@@ -402,7 +402,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     closing: uws::SocketCell<SSL>,
 
     pub(crate) flags: Cell<Flags>,
-    pub(crate) ref_count: bun_ptr::RefCount<Self>,
+    ref_count: bun_ptr::RefCount<Self>,
     /// The callbacks this socket dispatches to: shared with its listener and
     /// sibling sockets (server), or with its own reconnects and TLS twin
     /// (client). `None` once the socket has gone idle or been detached, which
@@ -590,7 +590,7 @@ impl TLSSocket {
 /// Who a read or a drain goes to.
 pub(super) enum Consumer<const SSL: bool> {
     Js(RefPtr<NewSocket<SSL>>),
-    /// Takes a `keepalive()` before it runs JS.
+    /// Takes a `ref_guard()` before it runs JS.
     H2(bun_ptr::BackRef<H2FrameParser>),
     /// A drain, while a write of the socket's own is pending.
     JsThenH2(RefPtr<NewSocket<SSL>>),
@@ -1015,7 +1015,8 @@ impl<const SSL: bool> NewSocket<SSL> {
 
     /// For who is lent only `&self`: the `node:http2` parser, and what a write leads to.
     pub(crate) fn ref_guard(&self) -> RefPtr<Self> {
-        // SAFETY: `self` is the live heap allocation.
+        // SAFETY: only `new` makes a value, inside `RefPtr::new`. `Drop` calls this only if the socket is open, and
+        // the `SocketOwnerRef` of an open socket owns a ref.
         unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
     }
 

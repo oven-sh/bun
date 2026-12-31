@@ -103,7 +103,7 @@ unsafe impl ExternalSharedDescriptor for bun_alloc::WTFStringImplStruct {
         unsafe { (*this).r#ref() }
     }
     unsafe fn ext_deref(this: *mut Self) {
-        // SAFETY: caller guarantees `this` is a live WTFStringImpl.
+        // SAFETY: caller guarantees `this` is a live WTFStringImpl, and owns the reference.
         unsafe { (*this).deref() }
     }
 }

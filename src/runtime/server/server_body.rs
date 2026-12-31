@@ -37,7 +37,7 @@ use bun_jsc::{
 };
 use bun_paths as paths;
 use bun_paths::Path;
-use bun_ptr::{OptionCellExt as _, RefPtr};
+use bun_ptr::{OptionCellExt as _, RefCount, RefPtr};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph;
@@ -67,7 +67,7 @@ pub(super) use super::html_bundle::{self as html_bundle, HTMLBundle};
 pub(super) use super::any_request_context::AnyRequestContext;
 pub(super) use super::file_route::FileRoute;
 pub(super) use super::node_http_response::NodeHTTPResponse;
-pub(super) use super::request_context::{Dispatch, UpgradeState};
+pub(super) use super::request_context::{DispatchGuard, UpgradeState};
 pub(super) use super::server_config::{self as server_config, ServerConfig};
 pub(super) use super::server_web_socket::ServerWebSocket;
 pub(super) use super::static_route::StaticRoute;
@@ -485,13 +485,13 @@ pub(crate) struct ServerInitContext<'a> {
 
 // ─── ServePlugins ────────────────────────────────────────────────────────────
 /// State machine to handle loading plugins asynchronously. This structure is not thread-safe.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct ServePlugins {
     state: RefCell<ServePluginsState>,
     loaded: OnceCell<JSBundler::OwnedPlugin>,
     /// Server whose DevServer is waiting for the plugins to load.
     dev_server: Cell<Option<super::AnyServer>>,
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
 }
 
 // Reference count is incremented while there are other objects waiting on plugin loads.
@@ -525,7 +525,7 @@ pub(crate) enum ServePluginsCallback<'a> {
 impl ServePlugins {
     pub(crate) fn init(plugins: Box<[Box<[u8]>]>) -> RefPtr<ServePlugins> {
         RefPtr::new(ServePlugins {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             state: RefCell::new(ServePluginsState::Unqueued(plugins)),
             loaded: OnceCell::new(),
             dev_server: Cell::new(None),
@@ -542,7 +542,7 @@ impl ServePlugins {
         let mut promise = jsc::JSPromiseStrong::default();
         promise.set(global, setup);
         let this = RefPtr::new(ServePlugins {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             state: RefCell::new(ServePluginsState::Pending {
                 promise,
                 plugin: Some(plugin),
@@ -767,27 +767,29 @@ impl Drop for ServePlugins {
     }
 }
 
-pub(crate) fn on_resolve_plugins(
+/// SAFETY: `context` is the pointer from `RefPtr::into_raw` that was passed to `.then()`. This adopts that ref.
+pub(crate) unsafe fn on_resolve_plugins(
     _: &mut JsScope<'_>,
     plugins_result: JsLocal<'_>,
     context: *mut ServePlugins,
 ) {
     ctx_log!("onResolve");
 
-    // SAFETY: `context` is the pointer from `RefPtr::into_raw` that was passed to `.then()`. This adopts that ref.
+    // SAFETY: fn contract.
     let plugins = unsafe { RefPtr::from_raw(context) };
     plugins_result.to_js().ensure_still_alive();
     plugins.handle_on_resolve();
 }
 
-pub(crate) fn on_reject_plugins(
+/// SAFETY: as [`on_resolve_plugins`].
+pub(crate) unsafe fn on_reject_plugins(
     cx: &mut JsScope<'_>,
     error_js: JsLocal<'_>,
     context: *mut ServePlugins,
 ) {
     ctx_log!("onReject");
 
-    // SAFETY: `context` is the pointer from `RefPtr::into_raw` that was passed to `.then()`. This adopts that ref.
+    // SAFETY: fn contract.
     let plugins = unsafe { RefPtr::from_raw(context) };
     plugins.handle_on_reject(cx.global(), error_js.to_js());
 }
@@ -1216,11 +1218,7 @@ impl<const SSL: bool> NewServer<SSL> {
             )));
         }
 
-        let Some(upgrader_ptr) = request
-            .request_context
-            .get()
-            .get::<ServerRequestContext<SSL, false>>()
-        else {
+        let Some(upgrader_ptr) = request.request_context.get().get::<SSL, false>() else {
             return Ok(false);
         };
         // SAFETY: tagged pointer just matched this monomorphization.
@@ -1234,14 +1232,13 @@ impl<const SSL: bool> NewServer<SSL> {
             return Ok(false);
         };
 
-        let Some(resp) = upgrader.resp.get() else {
-            return Ok(false);
-        };
-
         // Keep the upgrader alive across option getters below, which run
         // arbitrary user JS. A re-entrant server.upgrade(req) from a getter
         // would otherwise be able to deref this context out from under us.
-        let _upgrader_ref = upgrader.ref_guard();
+        let (Some(resp), Some(_upgrader_ref)) = (upgrader.resp.get(), upgrader.try_ref_guard())
+        else {
+            return Ok(false);
+        };
 
         // Validate the handshake against `request.headers`, never the raw uWS request.
         // Copy the values, because the option getters below can modify the headers.
@@ -2069,7 +2066,7 @@ impl<const SSL: bool> NewServer<SSL> {
     fn handle_request<const MUX: bool>(
         &self,
         request: &DispatchedRequest<'_>,
-        ctx: Dispatch<SSL, MUX>,
+        ctx: DispatchGuard<SSL, MUX>,
         req: uws::AnyRequest,
         response_value: JSValue,
     ) {
@@ -2098,7 +2095,7 @@ impl<const SSL: bool> NewServer<SSL> {
         resp: uws::AnyResponse,
         method: Option<http::Method>,
         upgrade_ctx: Option<&WebSocketUpgradeContext>,
-    ) -> Option<(RefPtr<Request>, Dispatch<SSL, MUX>)> {
+    ) -> Option<(RefPtr<Request>, DispatchGuard<SSL, MUX>)> {
         debug_assert!(match resp {
             uws::AnyResponse::SSL(_) => SSL && !MUX,
             uws::AnyResponse::TCP(_) => !SSL && !MUX,

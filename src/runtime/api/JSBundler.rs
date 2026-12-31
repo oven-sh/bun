@@ -35,9 +35,9 @@ use bun_bundler_jsc::options_jsc::{compile_target_from_js, compile_target_from_s
 
 pub(crate) mod js_bundler {
     use super::*;
-    use crate::api::native_promise_context;
+    use crate::api::native_promise_context::{self, Claim};
     use bun_core::Utf8Bytes;
-    use bun_ptr::RefPtr;
+    use bun_ptr::{RefCount, RefPtr};
     use core::ptr::NonNull;
 
     type OwnedString = MutableString;
@@ -2138,10 +2138,10 @@ pub(crate) mod js_bundler {
 
     /// `bundle_thread` knows of a call that waits for `setup()` until that settles, can't settle any more, or the context of the caller stops.
     // (Aligned for `NativePromiseContext`, which packs its tag into the pointer's low bits.)
-    #[derive(bun_ptr::CellRefCounted)]
+    #[derive(bun_ptr::RefCounted)]
     #[repr(align(16))]
     pub(crate) struct ParkedBuild {
-        ref_count: core::cell::Cell<u32>,
+        ref_count: RefCount<Self>,
         call: u64,
         abort_handle: jsc::AbortHandleOf<Self>,
     }
@@ -2160,7 +2160,7 @@ pub(crate) mod js_bundler {
     impl ParkedBuild {
         fn new(context: &jsc::ScriptExecutionContext) -> RefPtr<Self> {
             let parked = RefPtr::new(ParkedBuild {
-                ref_count: core::cell::Cell::new(1),
+                ref_count: RefCount::init(),
                 call: park(),
                 abort_handle: jsc::AbortHandle::for_owner::<ParkedBuild>(),
             });
@@ -2212,7 +2212,7 @@ pub(crate) mod js_bundler {
         let pending = JSValue::create_array_from_slice(global, &pending)?;
         setup.then_with_value(
             global,
-            native_promise_context::create(global, parked, pending),
+            native_promise_context::create(global, Claim::ParkedBuild(parked), pending),
             Bun__JSBundler__onResolveSetup,
             Bun__JSBundler__onRejectSetup,
         );

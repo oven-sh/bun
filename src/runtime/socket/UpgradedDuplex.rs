@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, host_fn};
-use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
+use bun_ptr::{AliasableBox, OptionCellExt as _, RefCount, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
     SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport, us_bun_verify_error_t,
@@ -35,11 +35,11 @@ bun_output::declare_scope!(UpgradedDuplex, visible);
 /// Live engines, read by `bun:internal-for-testing` leak tests.
 pub(crate) static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 #[ref_count(destroy_box = Self::queue_free)]
 pub(crate) struct UpgradedDuplex {
     /// One ref for the open connection, one for the queued `start_tls` and one per entry point on the stack ([`Self::keep_alive`]). At zero the free is queued.
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     handle: bun_uws::TransportHandle,
     connection_ref: Cell<Option<RefPtr<Self>>>,
     /// The socket that hears this engine's events. `None` once it heard its close or its connect error.
@@ -147,7 +147,7 @@ impl UpgradedDuplex {
             self.ref_count.get() > 0,
             "UpgradedDuplex entered after its last ref was released"
         );
-        // SAFETY: `self` is the live heap allocation.
+        // SAFETY: unchecked invariant of this type: `connection_ref`, the queued `start_tls` or a guard owns a ref.
         unsafe { RefPtr::init_ref(std::ptr::from_ref(self).cast_mut()) }
     }
 
@@ -470,7 +470,7 @@ impl UpgradedDuplex {
         // No poll ref: the stream's events drive this engine, so like node's TLSWrap over a JS stream it doesn't hold the loop open.
         tls.mark_active();
         let this = bun_core::heap::into_raw(Box::new(UpgradedDuplex {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             handle: Default::default(),
             connection_ref: Cell::new(None),
             tls: SocketOwnerRef::new(Some(tls)),

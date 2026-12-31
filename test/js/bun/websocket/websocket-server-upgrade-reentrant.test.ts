@@ -172,6 +172,48 @@ for (const via of ["data", "headers"] as const) {
   });
 }
 
+test.concurrent.each([
+  ["in the tick of the request", ""],
+  ["in a later tick", "await new Promise(setImmediate);"],
+])("server.upgrade() nested 300 deep %s upgrades the request once", async (_, wait) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const results = [];
+      let depth = 0;
+      const server = Bun.serve({
+        port: 0,
+        async fetch(req, server) {
+          ${wait}
+          const options = {
+            get data() {
+              if (++depth < 300) results.push(server.upgrade(req, options));
+            },
+          };
+          results.push(server.upgrade(req, options));
+        },
+        websocket: { open: ws => ws.send("hello"), message() {} },
+      });
+      const ws = new WebSocket(server.url.href.replace("http", "ws"));
+      ws.onmessage = e => {
+        console.log(e.data, results.length, results.lastIndexOf(true));
+        ws.close();
+      };
+      ws.onclose = () => server.stop(true);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // Only the innermost call, which returns first, upgrades.
+  expect({ stdout, stderr }).toEqual({ stdout: "hello 300 0\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
 // When server.upgrade() runs while uws is dispatching a request, uws flags the
 // connection it's parsing as upgraded. It used to set that flag for ANY upgrade
 // during the dispatch, including one for a request from a different connection

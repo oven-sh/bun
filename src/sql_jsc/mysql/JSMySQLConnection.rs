@@ -20,7 +20,7 @@ use bun_core::fmt::ConnTimeoutKind;
 use bun_core::scoped::ScopedFlag as _;
 use bun_core::strings;
 use bun_jsc::rare_data::SocketGroups;
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::{BackRef, RefCount, RefPtr};
 use bun_sql::mysql::auth_method::Transport;
 use bun_sql::mysql::mysql_request;
 use bun_sql::mysql::protocol::any_mysql_error::Error as AnyMySQLErrorT;
@@ -45,9 +45,9 @@ const MAX_PIPELINE_SIZE: usize = u16::MAX as usize; // about 64KB per connection
 
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
 /// `MySQLConnection`, declared in `JSMySQLConnection.bind.ts`.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct JSMySQLConnection {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     pub(crate) js_value: JsRef,
     global_object: GlobalRef,
     vm: BackRef<VirtualMachine>,
@@ -385,7 +385,7 @@ impl JSMySQLConnection {
         }
 
         let this = RefPtr::new(JSMySQLConnection {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             js_value: JsRef::empty(),
             global_object: GlobalRef::from(global_object),
             vm: BackRef::new(VirtualMachine::get()),

@@ -2757,7 +2757,7 @@ impl NodeHTTPResponse {
     /// Hold a ref on `self` for the guard's lifetime (across re-entrant JS).
     #[inline]
     fn ref_guard(&self) -> RefPtr<Self> {
-        // SAFETY: `self` is the live heap allocation.
+        // SAFETY: the only constructor makes the value inside `RefPtr::new`, and `Drop` does not call this.
         unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
     }
 }

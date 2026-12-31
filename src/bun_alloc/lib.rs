@@ -678,8 +678,10 @@ impl WTFStringImplStruct {
     ///
     /// The write is a compare-exchange and not a subtract because its failure tells that another thread is at the same count. WTF makes a name that threads keep meeting at immortal, and it has to see the meetings for that.
     /// `Release` matches WebKit's compare-exchange, which `hasOneRef()` and `~StringImpl()` acquire.
+    ///
+    /// SAFETY: the caller owns one reference, which this releases.
     #[inline]
-    pub fn deref(&self) {
+    pub unsafe fn deref(&self) {
         let state = self.m_state.load(Ordering::Relaxed);
         let count = Self::ref_count_half(state);
         if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
@@ -821,7 +823,8 @@ mod wtf_string_impl_tests {
     fn deref(state: u64) -> (u64, Option<u64>) {
         let string = string_with(state);
         STATE_IN_SLOW_CASE.set(None);
-        string.deref();
+        // SAFETY: the test owns the string, and the stand-in for C++ frees nothing.
+        unsafe { string.deref() };
         (
             string.m_state.load(Ordering::Relaxed),
             STATE_IN_SLOW_CASE.take(),
@@ -868,7 +871,8 @@ mod wtf_string_impl_tests {
             while !have_met.load(Ordering::Relaxed) && Instant::now() < deadline {
                 for _ in 0..1000 {
                     string.0.r#ref();
-                    string.0.deref();
+                    // SAFETY: releases the reference taken on the line above.
+                    unsafe { string.0.deref() };
                 }
                 if STATE_IN_SLOW_CASE.take().is_some() {
                     have_met.store(true, Ordering::Relaxed);

@@ -51,7 +51,7 @@ pub(crate) struct JSTranspiler {
     // address is stable across the move into `Box<JSTranspiler>` —
     // `transpiler.arena` holds a `&'static Arena` pointing into it.
     pub(crate) _arena: Box<Arena>,
-    pub(crate) ref_count: bun_ptr::RefCount<JSTranspiler>,
+    ref_count: bun_ptr::RefCount<JSTranspiler>,
 }
 
 fn default_transform_options() -> api::TransformOptions {

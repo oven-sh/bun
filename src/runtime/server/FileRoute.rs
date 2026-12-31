@@ -6,7 +6,7 @@ use bun_http::{Headers, Method};
 use bun_http_types::ETag;
 use bun_http_types::ETag::StringPointer;
 use bun_io::FileType;
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
@@ -25,9 +25,9 @@ use crate::webcore::blob::store::Data as StoreData;
 use crate::webcore::body::Value as BodyValue;
 use crate::webcore::{Blob, FetchHeaders, Response};
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct FileRoute {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     server: Cell<Option<AnyServer>>,
     blob: Blob,
     headers: Headers,
@@ -134,7 +134,7 @@ impl FileRoute {
 
     fn new(blob: Blob, headers: Headers, server: Option<AnyServer>, status_code: u16) -> FileRoute {
         FileRoute {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             server: Cell::new(server),
             has_last_modified_header: headers.get(b"last-modified").is_some(),
             has_content_range_header: headers.get(b"content-range").is_some(),

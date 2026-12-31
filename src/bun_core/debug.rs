@@ -618,7 +618,7 @@ pub unsafe fn return_address_of_frame(fp: usize) -> usize {
 pub(crate) fn capture_current(first_address: Option<usize>, out: &mut [usize]) -> usize {
     // Miri can neither execute `frame_address`'s inline asm nor follow the
     // frame-pointer chain it returns. An empty trace keeps the debug-only
-    // `StoredTrace` captures on the refcount paths interpretable. `cfg!` rather
+    // `StoredTrace` captures of `ThreadLock` interpretable. `cfg!` rather
     // than `#[cfg]` so the walk below stays compiled.
     if cfg!(miri) {
         return 0;

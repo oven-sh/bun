@@ -7,7 +7,7 @@ use bun_threading::{Guarded, Mutex};
 pub struct ThreadSafeStreamBuffer {
     buffer: Guarded<StreamBuffer>,
     /// Intrusive atomic refcount: 1 for main thread and 1 for http thread.
-    pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<ThreadSafeStreamBuffer>,
+    ref_count: bun_ptr::ThreadSafeRefCount<ThreadSafeStreamBuffer>,
 }
 
 impl ThreadSafeStreamBuffer {

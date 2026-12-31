@@ -15,7 +15,7 @@ use bun_collections::ByteVecExt;
 use bun_collections::smallvec::SmallVec;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_ptr::{
-    AsCtxPtr as _, Attached, BackRef, Detach, DetachablePtr, OptionCellExt as _, RefPtr,
+    AsCtxPtr as _, Attached, BackRef, Detach, DetachablePtr, OptionCellExt as _, RefCount, RefPtr,
     VecCellExt as _,
 };
 use bun_sys::Error as SysError;
@@ -370,7 +370,7 @@ impl bun_event_loop::Taskable for RewriterPipeBackgroundPull {
 }
 
 /// One `transform()`: the sink of its input and the producer of its output (`HTMLRewriterTransform` in JS).
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 #[repr(align(16))] // `DeferredDerefTask` packs a 4-bit tag into a pointer to this.
 pub struct RewriterPipe {
     global: GlobalRef,
@@ -403,7 +403,7 @@ pub struct RewriterPipe {
     /// The `flush(true)` promise of a JS source.
     pending_flush: WritablePending,
 
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// The JS-pump controller's ref, until it detaches.
     pump_ref: Cell<Option<PipePin>>,
 }
@@ -413,7 +413,7 @@ impl RewriterPipe {
     const HIGH_WATER_MARK: BlobSizeType = 16384;
 
     fn ref_guard(&self) -> RefPtr<Self> {
-        // SAFETY: `self` is the live heap allocation.
+        // SAFETY: only `init` makes a value, inside `RefPtr::new`, and no `Drop` calls this.
         unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
     }
 
@@ -581,7 +581,7 @@ impl RewriterPipe {
             response: result.clone(),
             free_end_tag_slots: JsCell::new(Vec::new()),
             pending_flush: WritablePending::default(),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             pump_ref: Cell::new(None),
         });
         let this = BackRef::new(&*pipe);
@@ -1265,7 +1265,8 @@ impl RewriterPipe {
             return self.abandon_suspension();
         };
         let cell = self.cell.get_or_undefined();
-        let context = native_promise_context::create(&self.global, self.ref_guard(), cell);
+        let claim = Claim::HTMLRewriterSuspension(self.ref_guard());
+        let context = native_promise_context::create(&self.global, claim, cell);
         promise.then_with_value(
             &self.global,
             context,
@@ -1867,9 +1868,9 @@ fn opt_string_to_js_or_null(s: Option<String>, global: &JSGlobalObject) -> JsRes
 // ──────────────────────────── units ──────────────────────────────────────
 
 /// The classes of `html_rewriter.bind.ts` that hold nothing but the lent unit.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct Unit<R> {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     raw: DetachablePtr<R>,
 }
 
@@ -1884,7 +1885,7 @@ impl<R> Unit<R> {
     fn lend<T>(unit: &mut T) -> RefPtr<Self> {
         const { assert!(size_of::<T>() == size_of::<R>()) };
         RefPtr::new(Self {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             raw: DetachablePtr::new(core::ptr::from_mut(unit).cast()),
         })
     }
@@ -1984,9 +1985,9 @@ impl EndTag {
 
 // ───────────────────────── AttributeIterator ─────────────────────────────
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct AttributeIterator {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Read through on every `next()`, so it follows a suspension.
     element: Cell<Option<BackRef<Element>>>,
     index: Cell<usize>,
@@ -2033,9 +2034,9 @@ impl AttributeIterator {
 
 // ──────────────────────────── Element ────────────────────────────────────
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct Element {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     raw: DetachablePtr<RawElement>,
     attribute_iterators: JsCell<Vec<Attached<AttributeIterator>>>,
     /// Lends `raw`.
@@ -2045,7 +2046,7 @@ pub(crate) struct Element {
 impl Element {
     fn lend(element: &mut lol::Element<'_, '_>, pipe: BackRef<RewriterPipe>) -> RefPtr<Self> {
         RefPtr::new(Element {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             raw: DetachablePtr::new(core::ptr::from_mut(element).cast()),
             attribute_iterators: JsCell::new(Vec::new()),
             pipe: Cell::new(Some(pipe)),
@@ -2206,7 +2207,7 @@ impl Element {
         }
 
         let attr_iter = RefPtr::new(AttributeIterator {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             element: Cell::new(Some(BackRef::new(self))),
             index: Cell::new(0),
         });

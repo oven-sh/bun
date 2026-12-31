@@ -26,7 +26,7 @@ use bun_io::{
 };
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, SysErrorJsc};
-use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
+use bun_ptr::{AliasableBox, OptionCellExt as _, RefCount, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
@@ -45,12 +45,12 @@ use crate::jsc_hooks::timer_all;
 /// Live pipes, read by `bun:internal-for-testing` leak tests: `heapStats()` only sees the JS wrappers.
 pub(crate) static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 #[ref_count(destroy_box = Self::queue_free)]
 pub(crate) struct WindowsNamedPipe {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Held until the pipe closes, or fails to open.
-    pub(super) self_ref: Cell<Option<RefPtr<Self>>>,
+    self_ref: Cell<Option<RefPtr<Self>>>,
     handle: uws::TransportHandle,
     /// `on_close` and `fail_connect` hand it to the socket's last event.
     socket: OwnedSocket,
@@ -60,7 +60,7 @@ pub(crate) struct WindowsNamedPipe {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// Set before the pipe opens and freed with `self`: a `handle_traffic` frame can be on the stack when the pipe closes.
     wrapper: OnceCell<SSLWrapper>,
-    pub(crate) root: Cell<*mut WindowsNamedPipe>,
+    root: Cell<*mut WindowsNamedPipe>,
     pending_connect: Cell<Option<PipeConnect>>,
     /// The per-thread VM singleton outlives this struct (it is torn down only
     /// at thread exit, after every named pipe is closed), so `&'static` is the
@@ -176,7 +176,7 @@ impl WindowsNamedPipe {
     ///
     /// [`on_close`]: Self::on_close
     fn keep_alive(&self) -> RefPtr<Self> {
-        // SAFETY: `root_ptr` is the live heap allocation.
+        // SAFETY: unchecked invariant of this type: `self_ref`, `inflight_write_ref` or a guard owns a ref.
         unsafe { RefPtr::init_ref(self.root_ptr()) }
     }
 
@@ -346,7 +346,7 @@ impl WindowsNamedPipe {
     pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
         let global_this = GlobalRef::from(cx.global());
         let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipe {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             self_ref: Cell::new(None),
             handle: Default::default(),
             socket,

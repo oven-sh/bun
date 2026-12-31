@@ -18,7 +18,7 @@ use bun_core::strings;
 use bun_core::{self};
 use bun_io::KeepAlive;
 use bun_jsc::rare_data::SocketGroups;
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::{BackRef, RefCount, RefPtr};
 use bun_uws as uws;
 use std::rc::Rc;
 
@@ -70,10 +70,10 @@ mod copy_stream;
 use crate::jsc::verify_error_to_js;
 
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct PostgresSQLConnection {
     socket: uws::AnySocketCell,
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
 
     handshake: JsCell<Handshake>,
     pipeline: JsCell<Pipeline>,
@@ -813,7 +813,7 @@ fn open(
 
     let this = RefPtr::new(PostgresSQLConnection {
         socket: Default::default(),
-        ref_count: Cell::new(1),
+        ref_count: RefCount::init(),
         handshake: JsCell::new(Handshake::new(
             params.strings,
             params.ssl_mode,

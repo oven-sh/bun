@@ -9,14 +9,17 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use bun_core::ThreadLock;
+use crate::AliasableBox;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Host-type traits (field projection + destructor)
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Implemented by types that embed a [`RefCount`] field.
-pub trait RefCounted: Sized {
+///
+/// SAFETY: `get_ref_count` projects to one aligned field of `*this`. `destroy` accepts every `Box<Self>` that can
+/// exist.
+pub unsafe trait RefCounted: Sized {
     /// Locate the embedded `RefCount` field.
     ///
     /// # Safety
@@ -33,12 +36,22 @@ pub trait RefCounted: Sized {
     /// Called when the refcount reaches zero.
     ///
     /// # Safety
-    /// `this` must point to a live `Self` with `raw_count == 0`.
-    unsafe fn destructor(this: *mut Self);
+    /// `this` must point to a live `Self` with `raw_count == 0`, in a `Box` allocation unless this is overridden.
+    #[inline]
+    unsafe fn destroy(this: *mut Self) {
+        // SAFETY: caller contract — sole owner of a Box-allocated `Self`.
+        Self::destroy_box(unsafe { AliasableBox::from_non_null(NonNull::new_unchecked(this)) });
+    }
+
+    /// Called by the default `destroy`, which only pool-allocated types override.
+    #[inline]
+    fn destroy_box(_this: AliasableBox<Self>) {}
 }
 
 /// Implemented by types that embed a [`ThreadSafeRefCount`] field.
-pub trait ThreadSafeRefCounted: Sized {
+///
+/// SAFETY: `get_ref_count` projects to one aligned field of `*this`.
+pub unsafe trait ThreadSafeRefCounted: Sized {
     /// Locate the embedded `ThreadSafeRefCount` field.
     ///
     /// # Safety
@@ -53,25 +66,23 @@ pub trait ThreadSafeRefCounted: Sized {
     unsafe fn get_ref_count(this: *mut Self) -> *mut ThreadSafeRefCount<Self>;
 
     /// Called when the refcount reaches zero.
-    ///
-    /// # Safety
-    /// `this` must point to a live `Self` with `raw_count == 0`.
     #[inline]
-    unsafe fn destructor(this: *mut Self) {
-        // Default: the allocation came from `heap::alloc` / `Box::into_raw`;
-        // reclaim and drop. Override for pooled / arena-backed types.
-        // SAFETY: caller contract — sole owner of a Box-allocated `Self`.
-        drop(unsafe { Box::from_raw(this) });
-    }
+    fn destroy_box(_this: AliasableBox<Self>) {}
 }
 
 /// Unifying trait so `RefPtr<T>` works with either ref-count flavor.
-pub trait AnyRefCounted: Sized {
+///
+/// SAFETY: `*this` stays alive until `rc_deref` has released the initial ref and that of each `rc_ref`.
+pub unsafe trait AnyRefCounted: Sized {
+    /// Sets the refcount to 1.
+    ///
+    /// SAFETY: `this` points to a live `Self` in a `Box` allocation, which the caller owns and transfers to the ref.
+    unsafe fn rc_reset(this: *mut Self);
     /// # Safety
     /// `this` must point to a live `Self`.
     unsafe fn rc_ref(this: *mut Self);
     /// # Safety
-    /// `this` must point to a live `Self` and the caller must own one ref.
+    /// `this` must point to a live `Self`, in a `Box` allocation or in what `destroy` frees. The caller owns one ref.
     unsafe fn rc_deref(this: *mut Self);
     /// # Safety
     /// `this` must point to a live `Self`.
@@ -80,8 +91,7 @@ pub trait AnyRefCounted: Sized {
     ///
     /// # Safety
     /// `this` must point to a live `Self`.
-    #[inline]
-    unsafe fn rc_assert_valid(_this: *const Self) {}
+    unsafe fn rc_assert_valid(this: *const Self);
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -99,23 +109,17 @@ pub trait AnyRefCounted: Sized {
 /// Avoid reference counting when an object only has one owner.
 ///
 /// ```ignore
+/// #[derive(RefCounted)]
 /// struct Thing {
 ///     ref_count: RefCount<Thing>,
 ///     other_field: u32,
 /// }
-/// impl RefCounted for Thing {
-///     unsafe fn get_ref_count(this: *mut Self) -> *mut RefCount<Self> {
-///         unsafe { &raw mut (*this).ref_count }
-///     }
-///     unsafe fn destructor(this: *mut Self) {
-///         println!("deinit {}", unsafe { (*this).other_field });
-///         drop(unsafe { heap::take(this) });
-///     }
-/// }
 /// ```
 pub struct RefCount<T: RefCounted> {
     raw_count: Cell<u32>,
-    thread: ThreadLock,
+    /// Truncated on macOS, so that the size is the same on every platform.
+    #[cfg(debug_assertions)]
+    owning_thread: u32,
     #[cfg(debug_assertions)]
     debug: DebugData,
     _phantom: PhantomData<*const T>,
@@ -125,7 +129,8 @@ impl<T: RefCounted> RefCount<T> {
     pub fn init() -> Self {
         Self {
             raw_count: Cell::new(1),
-            thread: ThreadLock::init_locked_if_non_comptime(),
+            #[cfg(debug_assertions)]
+            owning_thread: bun_core::thread_id::current() as u32,
             #[cfg(debug_assertions)]
             debug: DebugData::empty(),
             _phantom: PhantomData,
@@ -148,12 +153,12 @@ impl<T: RefCounted> RefCount<T> {
             count.raw_count.get(),
             count.raw_count.get() + 1,
         );
-        count.assert_single_threaded();
+        count.assert_owning_thread();
         count.raw_count.set(count.raw_count.get() + 1);
     }
 
     /// # Safety
-    /// `self_` must point to a live `T`.
+    /// `self_` must point to a live `T`, in a `Box` allocation or in what `destroy` frees. The caller owns one ref.
     pub unsafe fn deref(self_: *mut T) {
         // SAFETY: caller contract
         let count = unsafe { &*T::get_ref_count(self_) };
@@ -165,20 +170,20 @@ impl<T: RefCounted> RefCount<T> {
             count.raw_count.get(),
             count.raw_count.get() - 1,
         );
-        count.assert_single_threaded();
+        count.assert_owning_thread();
         count.raw_count.set(count.raw_count.get() - 1);
         if count.raw_count.get() == 0 {
             #[cfg(debug_assertions)]
             count.debug.deinit();
             // SAFETY: raw_count == 0, sole owner
-            unsafe { T::destructor(self_) };
+            unsafe { T::destroy(self_) };
         }
     }
 
     // utility functions
 
-    pub fn has_one_ref(&self) -> bool {
-        self.assert_single_threaded();
+    fn has_one_ref(&self) -> bool {
+        self.assert_owning_thread();
         self.raw_count.get() == 1
     }
 
@@ -191,8 +196,13 @@ impl<T: RefCounted> RefCount<T> {
         assert!(self.raw_count.get() == 0);
     }
 
-    fn assert_single_threaded(&self) {
-        self.thread.lock_or_assert();
+    fn assert_owning_thread(&self) {
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            self.owning_thread,
+            bun_core::thread_id::current() as u32,
+            "`RefCount` used on another thread"
+        );
     }
 
     #[inline]
@@ -202,7 +212,18 @@ impl<T: RefCounted> RefCount<T> {
     }
 }
 
-impl<T: RefCounted> AnyRefCounted for T {
+// SAFETY: forwards to `RefCount`.
+unsafe impl<T: RefCounted> AnyRefCounted for T {
+    unsafe fn rc_reset(this: *mut Self) {
+        // SAFETY: caller contract — `this` points to a live T
+        let count = unsafe { &*T::get_ref_count(this) };
+        debug_assert!(count.get() <= 1);
+        count.assert_owning_thread();
+        count.raw_count.set(1);
+        // Relaxed: no other thread has a ref.
+        #[cfg(debug_assertions)]
+        count.debug.magic.store(MAGIC_VALID, Ordering::Relaxed);
+    }
     unsafe fn rc_ref(this: *mut Self) {
         // SAFETY: caller contract — `this` points to a live T
         unsafe { RefCount::<T>::ref_(this) }
@@ -271,7 +292,7 @@ impl<T: ThreadSafeRefCounted> ThreadSafeRefCount<T> {
     }
 
     /// # Safety
-    /// `self_` must point to a live `T`.
+    /// `self_` must point to a live `T` in a `Box` allocation and the caller must own one ref.
     pub unsafe fn deref(self_: *mut T) {
         // SAFETY: caller contract
         let count = unsafe { &*T::get_ref_count(self_) };
@@ -288,8 +309,8 @@ impl<T: ThreadSafeRefCounted> ThreadSafeRefCount<T> {
         if old_count == 1 {
             #[cfg(debug_assertions)]
             count.debug.deinit();
-            // SAFETY: last ref dropped
-            unsafe { T::destructor(self_) };
+            // SAFETY: last ref dropped, so this is the sole owner of the `Box` allocation.
+            T::destroy_box(unsafe { AliasableBox::from_non_null(NonNull::new_unchecked(self_)) });
         }
     }
 
@@ -316,95 +337,6 @@ impl<T: ThreadSafeRefCounted> ThreadSafeRefCount<T> {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// CellRefCounted — lightweight intrusive refcount over a raw `Cell<u32>`
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Lightweight intrusive refcount trait for types that embed a bare
-/// `ref_count: Cell<u32>` field (no [`RefCount<Self>`] wrapper, no debug
-/// canary, no thread-lock).
-///
-/// Implementors supply only [`ref_count`] and [`destroy`]; the trait provides
-/// `ref_()`/`deref()` with the canonical inc/dec/destroy-at-zero logic.
-///
-/// Use `#[derive(CellRefCounted)]` to derive this trait together with the
-/// [`AnyRefCounted`] bridge (so [`RefPtr`] accepts the type)
-/// and inherent `ref_()`/`deref()` forwarders (so existing call sites that
-/// invoke them as inherent methods keep compiling without importing the
-/// trait).
-///
-/// # Safety
-/// Single-threaded only (`Cell<u32>` is `!Sync`). The implementor guarantees
-/// that every live `*mut Self` reaching `deref` originated from an allocation
-/// that `destroy` knows how to free.
-///
-/// [`ref_count`]: CellRefCounted::ref_count
-/// [`destroy`]: CellRefCounted::destroy
-pub unsafe trait CellRefCounted: Sized {
-    /// Locate the embedded `Cell<u32>` refcount field.
-    fn ref_count(&self) -> &Cell<u32>;
-
-    /// Raw-pointer projection to the embedded refcount. Unlike [`ref_count`],
-    /// this never materialises a whole-struct `&Self`, so it is sound to call
-    /// from contexts where another live borrow (e.g. a `&mut` on a sibling
-    /// field) overlaps `*this` under Stacked Borrows. The derive supplies this
-    /// via `addr_of!((*this).#field)`.
-    ///
-    /// # Safety
-    /// `this` must point to a live `Self` for the chosen `'a`.
-    ///
-    /// [`ref_count`]: CellRefCounted::ref_count
-    unsafe fn ref_count_raw<'a>(this: *const Self) -> &'a Cell<u32>;
-
-    /// Called exactly once when the refcount reaches zero.
-    ///
-    /// The default reclaims the allocation as a `Box<Self>` (i.e.
-    /// `drop(heap::take(this))`); override only when the allocation came from
-    /// somewhere other than `heap::alloc` / `Box::into_raw`, or when extra
-    /// teardown must run before field `Drop` impls.
-    ///
-    /// # Safety
-    /// `this` points to a live `Self` whose refcount just hit zero; no other
-    /// alias remains. Callee takes ownership and frees the allocation.
-    #[inline]
-    unsafe fn destroy(this: *mut Self) {
-        // SAFETY: caller contract — sole owner of a Box-allocated `Self`.
-        drop(unsafe { Box::from_raw(this) });
-    }
-
-    /// Increment the intrusive refcount.
-    #[inline]
-    fn ref_(&self) {
-        let rc = self.ref_count();
-        rc.set(rc.get() + 1);
-    }
-
-    /// Decrement the intrusive refcount; runs [`destroy`](Self::destroy) when
-    /// it reaches zero.
-    ///
-    /// Takes a raw `*mut Self` (not `&self`) so the pointer retains the full
-    /// write provenance from `heap::alloc`; routing through `&self` and
-    /// casting back to `*mut` would be UB under Stacked Borrows when
-    /// `heap::take` reclaims the allocation in `destroy`.
-    ///
-    /// # Safety
-    /// `this` must point to a live `Self` and the caller must own one ref.
-    /// After this call `this` may be dangling.
-    #[inline]
-    unsafe fn deref(this: *mut Self) {
-        // SAFETY: caller contract — `this` is live. Project to the `Cell<u32>`
-        // only via `ref_count_raw` (no `&Self` formed), so this is sound even
-        // when a `&mut` on a sibling field is live in a parent frame.
-        let rc = unsafe { Self::ref_count_raw(this) };
-        let n = rc.get() - 1;
-        rc.set(n);
-        if n == 0 {
-            // SAFETY: refcount reached zero; no other holders.
-            unsafe { Self::destroy(this) };
-        }
-    }
-}
-
 // A blanket `impl<T: ThreadSafeRefCounted> AnyRefCounted for T` would overlap
 // with the `RefCounted` blanket above (Rust forbids overlapping blanket impls).
 // Instead, thread-safe hosts opt in via `#[derive(ThreadSafeRefCounted)]`,
@@ -414,8 +346,7 @@ pub unsafe trait CellRefCounted: Sized {
 // RefPtr
 // ──────────────────────────────────────────────────────────────────────────
 
-/// An owned strong reference to an intrusively refcounted `T` (`RefCount`,
-/// `ThreadSafeRefCount`, or `CellRefCounted`).
+/// An owned strong reference to an intrusively refcounted `T` (`RefCount` or `ThreadSafeRefCount`).
 ///
 /// Holding a `RefPtr` *is* holding one ref: `Drop` releases it (destroying `T`
 /// if it was the last), `Clone` takes another. To hand the ref to a raw-pointer
@@ -442,17 +373,22 @@ unsafe impl<T: AnyRefCounted + Send + Sync> Send for RefPtr<T> {}
 unsafe impl<T: AnyRefCounted + Send + Sync> Sync for RefPtr<T> {}
 
 impl<T: AnyRefCounted> RefPtr<T> {
-    /// Allocate `value` on the heap and own its initial ref (its embedded count
-    /// starts at 1).
+    /// Allocate `value` on the heap and own its only ref.
     #[inline]
     pub fn new(value: T) -> Self {
         Box::new(value).into()
     }
 
+    #[inline]
+    pub fn has_one_ref(&self) -> bool {
+        // SAFETY: we own a ref, so the pointee is live.
+        unsafe { T::rc_has_one_ref(self.0.as_ptr()) }
+    }
+
     /// Take a new ref on `*raw_ptr`.
     ///
     /// # Safety
-    /// `raw_ptr` must point to a live `T`.
+    /// `raw_ptr` must point to a `T` that another ref keeps alive.
     #[inline]
     pub unsafe fn init_ref(raw_ptr: *mut T) -> Self {
         // SAFETY: caller contract
@@ -468,7 +404,7 @@ impl<T: AnyRefCounted> RefPtr<T> {
     /// semantics).
     ///
     /// # Safety
-    /// `raw_ptr` must point to a live `T` and the caller must own one ref.
+    /// `raw_ptr` must point to a live `T`, in a `Box` allocation or in what `destroy` frees. The caller owns one ref.
     #[inline]
     pub unsafe fn from_raw(raw_ptr: *mut T) -> Self {
         // SAFETY: caller contract
@@ -540,17 +476,17 @@ impl<T: AnyRefCounted + ThreadSafeRefCounted> RefPtr<T> {
 impl<T: AnyRefCounted> From<Box<T>> for RefPtr<T> {
     #[inline]
     fn from(value: Box<T>) -> Self {
-        crate::AliasableBox::from(value).into()
+        AliasableBox::from(value).into()
     }
 }
 
 /// Pointers into the value stay valid.
-impl<T: AnyRefCounted> From<crate::AliasableBox<T>> for RefPtr<T> {
+impl<T: AnyRefCounted> From<AliasableBox<T>> for RefPtr<T> {
     #[inline]
-    fn from(value: crate::AliasableBox<T>) -> Self {
+    fn from(value: AliasableBox<T>) -> Self {
         let ptr = value.into_non_null();
-        // SAFETY: it was owned up to here, so it is live.
-        debug_assert!(unsafe { T::rc_has_one_ref(ptr.as_ptr()) });
+        // SAFETY: the allocation that `value` owned. A value moved out of a destroyed object has a count of 0.
+        unsafe { T::rc_reset(ptr.as_ptr()) };
         Self(ptr)
     }
 }
@@ -677,6 +613,7 @@ mod tests {
 
     // ── RefCount (single-threaded) ────────────────────────────────────────
 
+    #[derive(crate::RefCounted)]
     struct Thing {
         ref_count: RefCount<Thing>,
         payload: Box<u32>,
@@ -697,18 +634,6 @@ mod tests {
         }
     }
 
-    impl RefCounted for Thing {
-        unsafe fn get_ref_count(this: *mut Self) -> *mut RefCount<Self> {
-            // SAFETY: caller contract — `this` is in-bounds of a `Thing`
-            // allocation. Pure field projection, no read.
-            unsafe { &raw mut (*this).ref_count }
-        }
-        unsafe fn destructor(this: *mut Self) {
-            // SAFETY: caller contract — refcount hit zero, sole owner.
-            drop(unsafe { bun_core::heap::take(this) });
-        }
-    }
-
     #[test]
     fn ref_count_ref_deref_destroys_at_zero() {
         let _serial = serial();
@@ -721,7 +646,7 @@ mod tests {
             RefCount::<Thing>::deref(t);
             assert!((*RefCounted::get_ref_count(t)).has_one_ref());
             assert_eq!(*(*t).payload, 7);
-            // Last ref: runs `destructor`, freeing the allocation.
+            // Last ref: runs `destroy`, freeing the allocation.
             RefCount::<Thing>::deref(t);
         }
         assert_eq!(drops(), before + 1);
@@ -846,7 +771,7 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(drops(), before);
-        // SAFETY: the initial ref; last one out runs `destructor`.
+        // SAFETY: the initial ref; last one out runs `destroy_box`.
         unsafe { ThreadSafeRefCount::<Shared>::deref(s) };
         assert_eq!(drops(), before + 1);
     }
@@ -867,49 +792,31 @@ mod tests {
         assert_eq!(drops(), before + 1);
     }
 
-    // ── CellRefCounted ────────────────────────────────────────────────────
-
-    struct Light {
-        ref_count: Cell<u32>,
-        payload: Box<u32>,
+    #[derive(crate::RefCounted)]
+    #[ref_count(destroy_box = Self::recycle)]
+    struct Recycled {
+        ref_count: RefCount<Recycled>,
+        recycled: std::rc::Rc<Cell<Option<RefPtr<Recycled>>>>,
     }
 
-    impl Drop for Light {
-        fn drop(&mut self) {
-            DROPS.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    // SAFETY: every `*mut Light` reaching `deref` came from `Box::into_raw`,
-    // which the default `destroy` reclaims.
-    unsafe impl CellRefCounted for Light {
-        fn ref_count(&self) -> &Cell<u32> {
-            &self.ref_count
-        }
-        unsafe fn ref_count_raw<'a>(this: *const Self) -> &'a Cell<u32> {
-            // SAFETY: caller contract — `this` is live. Field projection only;
-            // no whole-struct `&Self` is formed.
-            unsafe { &*(&raw const (*this).ref_count) }
+    impl Recycled {
+        fn recycle(mut this: AliasableBox<Self>) {
+            let recycled = core::mem::take(&mut this.recycled);
+            if std::rc::Rc::strong_count(&recycled) > 1 {
+                recycled.set(Some(this.into()));
+            }
         }
     }
 
     #[test]
-    fn cell_ref_counted_destroys_at_zero() {
-        let _serial = serial();
-        let before = drops();
-        let l = bun_core::heap::into_raw(Box::new(Light {
-            ref_count: Cell::new(1),
-            payload: Box::new(11),
+    fn ref_ptr_from_recycled_box_has_one_ref() {
+        let recycled = std::rc::Rc::default();
+        drop(RefPtr::new(Recycled {
+            ref_count: RefCount::init(),
+            recycled: std::rc::Rc::clone(&recycled),
         }));
-        // SAFETY: `l` is live.
-        unsafe {
-            (*l).ref_();
-            assert_eq!((*l).ref_count.get(), 2);
-            CellRefCounted::deref(l);
-            assert_eq!(*(*l).payload, 11);
-            assert_eq!(drops(), before);
-            CellRefCounted::deref(l);
-        }
-        assert_eq!(drops(), before + 1);
+        let recycled = recycled.take().unwrap();
+        drop(recycled.clone());
+        assert!(recycled.has_one_ref());
     }
 }

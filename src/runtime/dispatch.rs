@@ -216,9 +216,7 @@ pub(crate) fn run_task(
         task_tag::H2HeldInput => task_arm!(
             task,
             [Sockets],
-            |parser: crate::api::H2FrameParser| -> JsResult<()> {
-                crate::api::H2FrameParser::run_held_input_task(parser)
-            }
+            |parser: crate::api::H2FrameParser| -> JsResult<()> { parser.read_held_input() }
         )?,
         task_tag::BundleV2PluginResolve => in_features!(
             [Bundler],

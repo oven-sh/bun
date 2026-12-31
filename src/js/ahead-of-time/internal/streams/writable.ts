@@ -643,6 +643,7 @@ Writable.prototype.end = function (
   cb?: WriteCallback,
 ) {
   if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS) require("internal/threads").checkAbort(this);
   const state: WritableState = this._writableState;
 
   if (typeof chunk === "function") {

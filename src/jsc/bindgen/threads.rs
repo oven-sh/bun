@@ -16,6 +16,17 @@ unsafe extern "C" {
     fn Bun__Bindgen__resumeLocks(token: u32);
 }
 
+impl<'a> JsLocal<'a> {
+    /// Like the receiver of a member with `threads: "any"`: of another VM's, only `across_threads` may be used.
+    #[inline]
+    pub(crate) fn as_signal_of_any_thread(self) -> Option<JsWrapper<'a, webcore::AbortSignalRef>> {
+        let is_signal =
+            crate::generated_bindgen::event_target::js_AbortSignal::is_instance(self.to_js());
+        // SAFETY: it has that class, and lives as long as `self`.
+        is_signal.then(|| unsafe { super::JsHandle::from_raw(self.to_js()) })
+    }
+}
+
 impl JSValue {
     /// Whether it is a cell that another thread has allocated.
     #[inline]

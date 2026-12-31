@@ -251,6 +251,12 @@ void JSStreamPipeToOperation::checkClosingMustBePropagatedForward(JSGlobalObject
 {
     if (source()->m_state != ReadableStreamState::Closed)
         return;
+    // The source may have stopped early because of another thread's abort.
+    if (threadsEnabled() && signal()) [[unlikely]] {
+        JSValue reason = downcast<Bun::Bindgen::Generated::JSAbortSignal>(signal())->undeliveredReason(globalObject);
+        if (!reason.isUndefined())
+            return onSignalAbort(globalObject, reason);
+    }
     if (!m_preventClose)
         shutdownWithAction(globalObject, ShutdownAction::CloseDestinationWithErrorPropagation, jsUndefined(), false);
     else

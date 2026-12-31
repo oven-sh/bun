@@ -200,6 +200,7 @@ async function pumpToNode(
 
     if (end) {
       if (USES_THREADS && refusesThisThread(writable)) await require("internal/threads").returnToThreadOf(resume);
+      if (USES_THREADS) require("internal/threads").checkAbort(finish);
       writable.end!();
       await wait();
     }
@@ -304,7 +305,14 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
 
   function finish(err?: Error | null) {
     if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
+    if (USES_THREADS && !err) require("internal/threads").checkAbort(finish);
     finishImpl(err, --finishCount === 0);
+  }
+  if (USES_THREADS && outerSignal) {
+    const fail = (cause: unknown) => { if (!error && finishCount > 0) finishImpl($makeAbortError(undefined, { cause })); };
+    for (const work of [finish, ...streams.slice(0, -1).filter(it => isNodeStream(it))]) {
+      require("internal/threads").addAbortCheck(work as object, outerSignal, fail);
+    }
   }
   if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 

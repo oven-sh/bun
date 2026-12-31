@@ -38,7 +38,65 @@ pub(super) struct State {
 }
 
 #[derive(Default)]
-struct StandIns(Vec<StandInsOfVm>, Arc<FollowerCount>);
+struct StandIns(Vec<StandInsOfVm>, Arc<FollowerCount>, Notices);
+
+/// The abort of one signal, for those that it will reach through the event loops of other threads.
+#[derive(Default)]
+struct Notice {
+    /// No other lock is taken under this one.
+    reason: Guarded<Option<Strong>>,
+    /// Relaxed: it only keeps lists short.
+    is_abandoned: AtomicBool,
+}
+
+/// Dropped when the signal is published, so a reason is only rooted while it is on its way.
+#[derive(Default)]
+struct Notices {
+    own: Option<Arc<Notice>>,
+    /// Of all that abort this signal, however indirectly.
+    of_sources: Vec<Arc<Notice>>,
+}
+
+impl Drop for Notices {
+    fn drop(&mut self) {
+        if let Some(own) = &self.own {
+            own.is_abandoned.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// For a new stand-in or dependent, which no other thread can reach yet.
+#[inline(never)]
+pub(super) fn follow_notices<'a>(
+    heap: &JsHeap<'a>,
+    new: &AbortSignal,
+    sources: &mut dyn Iterator<Item = Object<'a>>,
+    is_stand_in: bool,
+) {
+    let (mut list, mut known) = (Vec::new(), HashMap::<usize, ()>::default());
+    for source in sources {
+        let _locker = Locker::cell(source.to_js());
+        if let Some(reason) = published_reason(heap, source) {
+            let notice = Notice::default();
+            *notice.reason.lock() = Some(reason.to_strong(heap));
+            list.push(Arc::new(notice));
+            continue;
+        }
+        let state = &source.payload_guard().across_threads;
+        let mut all = state.stand_ins.take().unwrap_or_default();
+        // A timeout that has no JS object is only published by its dependents, which a stand-in hears from later.
+        let own = (is_stand_in || all.2.of_sources.is_empty())
+            .then(|| Arc::clone(all.2.own.get_or_insert_default()));
+        list.extend((all.2.of_sources.iter().cloned().chain(own)).filter(|it| {
+            !it.is_abandoned.load(Ordering::Relaxed)
+                && known.insert(Arc::as_ptr(it).addr(), ()).is_none()
+        }));
+        state.stand_ins.set(Some(all));
+    }
+    let mut all = Box::<StandIns>::default();
+    all.2.of_sources = list;
+    new.across_threads.stand_ins.set(Some(all));
+}
 
 /// How many stand-ins of a signal are followed. Its owner keeps a signal alive that can abort by itself while someone would notice.
 #[derive(Default)]
@@ -150,6 +208,14 @@ impl State {
         result
     }
 
+    fn reason_of_source(&self) -> Option<JSValue> {
+        let all = self.stand_ins.take()?;
+        let reason =
+            (all.2.of_sources.iter()).find_map(|it| it.reason.lock().as_ref().map(Strong::get));
+        self.stand_ins.set(Some(all));
+        reason
+    }
+
     #[inline]
     pub(super) fn is_published(&self) -> bool {
         self.is_published.load(Ordering::Acquire)
@@ -230,8 +296,13 @@ pub(super) fn publish<'a>(
         return Some(earlier);
     }
     js::set_reason(signal, heap, reason);
+    let mut stand_ins = state.stand_ins.take();
+    let mut notices = (stand_ins.as_mut()).map(|it| core::mem::take(&mut it.2));
+    if let Some(own) = notices.as_mut().and_then(|it| it.own.take()) {
+        let reason = reason.to_strong(heap);
+        *own.reason.lock() = Some(reason);
+    }
     state.is_published.store(true, Ordering::Release);
-    let stand_ins = state.stand_ins.take();
     let mut owners = Vec::new();
     for it in stand_ins.iter().flat_map(|all| &all.0) {
         for (&id, &stand_in) in it.by_owner.keys().iter().zip(it.by_owner.values()) {
@@ -299,7 +370,39 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
     reason_for_consumer(&cx.heap, own).map_or(Ok(()), |reason| signal.abort_with(cx, reason))
 }
 
+/// The reason of an abort that script can know of, even if it has other event loops to pass before it gets to `signal`.
+#[inline(never)]
+pub(super) fn reason_on_its_way<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Option<JsLocal<'a>> {
+    let _locker = Locker::cell(signal.to_js());
+    published_reason(heap, signal).or_else(|| {
+        (signal.payload_guard().across_threads.reason_of_source()).map(|it| JsLocal::new(heap, it))
+    })
+}
+
 impl AbortSignal {
+    /// See [`reason_on_its_way`]. Work that follows a signal asks before it succeeds, since its input may have been cut short.
+    #[cold]
+    #[inline(never)]
+    pub fn reason_on_its_way(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        let heap = JsHeap::from_global(global);
+        // Without a JS object no other thread can reach it. With one, it can be a stand-in that has been taken over.
+        let Some(value) = self.this_value.try_get() else {
+            return self.across_threads.reason_of_source();
+        };
+        reason_on_its_way(heap, JsLocal::new(heap, value).as_signal_of_any_thread()?)
+            .map(JsLocal::to_js)
+    }
+
+    /// Only those that call no script.
+    #[cold]
+    pub fn abort_silent_followers_if_due(&self, global: &JSGlobalObject) {
+        if !self.aborted()
+            && let Some(reason) = self.reason_on_its_way(global)
+        {
+            self.followers.abort(reason, || true);
+        }
+    }
+
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.
     pub(super) fn is_followed(&self) -> bool {
         self.has_listener()
@@ -322,6 +425,21 @@ impl AbortSignalRef {
             state.did_answer(object, aborted);
         }
         aborted
+    }
+
+    /// `undefined` unless there is one that this thread's listeners have yet to hear of.
+    pub(crate) fn undelivered_reason<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> JsLocal<'a> {
+        let is_undelivered = |_: &JsLocal<'a>| {
+            (JsLocal::new(heap, this.to_js().or_stand_in()).as_signal_of_any_thread())
+                .is_some_and(|it| !it.payload_guard().aborted())
+        };
+        reason_on_its_way(heap, this)
+            .filter(is_undelivered)
+            .unwrap_or(JsLocal::UNDEFINED)
     }
 
     /// One that need not be kept alive again, or else `undefined`.
@@ -351,6 +469,12 @@ impl AbortSignalRef {
     ) -> Object<'a> {
         let stand_in = AbortSignal::in_context(WeakDomContext::current(heap)).object_in(heap);
         EventTarget::stand_in_for(stand_in.base(), heap, original.base());
+        follow_notices(
+            heap,
+            &stand_in.payload_guard(),
+            &mut [original].into_iter(),
+            true,
+        );
         let state = &self.across_threads;
         let locker = Locker::cell(original.to_js());
         let reason = published_reason(heap, original);

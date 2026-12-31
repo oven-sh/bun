@@ -2464,6 +2464,7 @@ function setupRequestEndAndSignal(req: Http2Stream, options: any, signal: AbortS
   } else if (signal) {
     addAbortListener ??= require("internal/abort_listener").addAbortListener;
     const disposable = addAbortListener(signal, abortRequestStream.bind(req, signal));
+    if (USES_THREADS) {require("internal/threads").addAbortCheck(req, signal, cause => req.destroy($makeAbortError(undefined, { cause })));}
     req.once("close", disposable[Symbol.dispose]);
     req[bunHTTP2StreamStatus] |= StreamState.HasSignal;
   }

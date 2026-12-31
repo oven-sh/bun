@@ -447,6 +447,15 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsUndeliveredReason"), {
+    args: { signal: b.any },
+    returns: b.any,
+    capability: "heap",
+    uses: { signal: b.retainedByNativeCode },
+    reads: externalState,
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsExcuseError"), {
     args: { error: b.any },
     returns: b.undefined,

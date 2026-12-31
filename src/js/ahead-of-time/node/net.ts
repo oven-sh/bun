@@ -2389,6 +2389,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
       // goes away first (mirrors node's addAbortSignal + eos cleanup).
       addAbortListener ??= require("internal/abort_listener").addAbortListener;
       const disposable = addAbortListener(signal, destroyWhenAborted.bind(this));
+    if (USES_THREADS) {const check = require("internal/threads").addAbortCheck(this, signal, reason => destroyWhenAborted.$call(this, { target: { reason } })); this.once("close", () => (check.signal = undefined));}
       this.once("close", disposable[Symbol.dispose]);
     }
   }

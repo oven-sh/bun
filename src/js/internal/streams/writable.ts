@@ -763,6 +763,7 @@ Writable.prototype._writev = null;
 
 Writable.prototype.end = function (chunk, encoding, cb) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) require("internal/threads").checkAbort(this);
   const state = this._writableState;
 
   if (typeof chunk === "function") {

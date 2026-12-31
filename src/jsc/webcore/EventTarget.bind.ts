@@ -121,6 +121,7 @@ export const AbortSignal = b.class({
   calledFromCpp: {
     findStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     createStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
+    undeliveredReason: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     isAborted: { returns: b.bool, capability: "heap", passThis: true, rustName: "is_aborted_for_consumer" },
     abortReason: { returns: b.any, capability: "heap", passThis: true, rustName: "reason_for_consumer" },
     /** It returns the `id`, which is not 0. */

@@ -1427,6 +1427,11 @@ fn spawn_maybe_sync(
     // Adding the abort listener may call the onAbortSignal callback immediately if it was already aborted
     // Therefore, we must do this at the very end.
     if let Some(signal) = abort_signal.take() {
+        if bun_core::js_threads::enabled()
+            && let Writable::Pipe(pipe) = subprocess.stdin.get()
+        {
+            pipe.signal_of_child.set(Some(signal.ref_()));
+        }
         subprocess.abort_handle.set_aborts_silently();
         // SAFETY: `subprocess_ptr` is live and heap-pinned.
         unsafe { bun_jsc::AbortHandle::follow_owner(subprocess_ptr, signal) };

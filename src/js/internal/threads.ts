@@ -19,6 +19,8 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
 /** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
 const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
+/** `undefined` unless another thread has aborted it, or a source of it, and this thread's listeners have yet to run. */
+const undeliveredReason: (signal: unknown) => unknown = $newCppFunction("InternalThreads.cpp", "jsUndeliveredReason", 1);
 /** In a task of its event loop. If it is a `resolve` function, what is awaiting that goes on there. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
@@ -491,6 +493,25 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
+const kAbortCheck = Symbol("kAbortCheck");
+type AbortCheck = { signal: unknown; fail: (reason: unknown) => void; next: AbortCheck | undefined };
+type HasAbortCheck = { [kAbortCheck]?: AbortCheck };
+
+/** For `checkAbort`. `fail` does what the listener of the signal would. */
+function addAbortCheck(work: object, signal: unknown, fail: AbortCheck["fail"]): AbortCheck {
+  return ((work as HasAbortCheck)[kAbortCheck] = { signal, fail, next: (work as HasAbortCheck)[kAbortCheck] });
+}
+
+/** Before `work` ends well. Its input may have been cut short because of an abort that has not reached this thread yet. */
+function checkAbort(work: object): void {
+  for (let check = (work as HasAbortCheck)[kAbortCheck]; check !== undefined; check = check.next) {
+    const reason = undeliveredReason(check.signal);
+    if (reason === undefined) continue;
+    check.signal = undefined;
+    check.fail(reason);
+  }
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -503,6 +524,9 @@ export default {
   markAsOfThisThread,
   isOfAnotherThread,
   followSignal,
+  undeliveredReason,
+  addAbortCheck,
+  checkAbort,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,

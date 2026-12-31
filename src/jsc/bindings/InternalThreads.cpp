@@ -272,6 +272,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject*, CallFrame* callFrame)
     return encodedJSUndefined();
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsUndeliveredReason, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
+    return JSValue::encode(threadsEnabled() && signal ? signal->undeliveredReason(globalObject) : jsUndefined());
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();

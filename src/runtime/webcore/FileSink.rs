@@ -79,6 +79,8 @@ pub(crate) struct FileSink {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
+    /// With threads, for the stdin of a child.
+    pub(crate) signal_of_child: Cell<Option<bun_jsc::AbortSignalRef>>,
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
@@ -446,6 +448,17 @@ impl FileSink {
             self.release_pipe();
         }
         self.writer.end(self);
+    }
+
+    /// Before it can take the end of its input for the whole, which another thread's abort may have cut short.
+    #[inline]
+    fn kill_child_if_aborted(&self) {
+        if bun_core::js_threads::enabled()
+            && let Some(signal) = self.signal_of_child.take()
+            && let Some(global) = self.js_global()
+        {
+            signal.abort_silent_followers_if_due(global);
+        }
     }
 
     fn settle_stream_done(&self) {
@@ -998,6 +1011,7 @@ impl FileSink {
 
     /// The source is done; `err` settles a piped stream. A failed ByteStream closes without a flush.
     pub(crate) fn end_from_stream(&self, err: Option<streams::StreamError>) {
+        self.kill_child_if_aborted();
         let is_byte_stream = matches!(self.source.get(), streams::SourceHandle::ByteStream(_));
         if is_byte_stream {
             // Source drove this call and already cleared its own `sink` field;
@@ -1034,6 +1048,7 @@ impl FileSink {
     }
 
     pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
+        self.kill_child_if_aborted();
         if self.done.get() {
             return self.take_auto_flush_error();
         }
@@ -1090,6 +1105,7 @@ impl FileSink {
     }
 
     pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
+        self.kill_child_if_aborted();
         if self.done.get() {
             if self.pending.is_pending() {
                 return sys::Result::Ok(self.pending.promise(cx));
@@ -1360,6 +1376,7 @@ impl FileSink {
             js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),
             closes_with_test_file: Cell::new(false),
+            signal_of_child: Cell::new(None),
         }
     }
 }
@@ -1412,6 +1429,7 @@ impl FileSink {
 impl FileSink {
     /// The JS pump finished: flush what it wrote and end. Does not ref or unref.
     fn handle_resolve_stream(&self, global_this: &JSGlobalObject) {
+        self.kill_child_if_aborted();
         if let Some(stream) = self.pipe.stream() {
             stream.done();
         }

@@ -413,8 +413,7 @@ impl AbortSignal {
         if !js_threads::enabled() {
             return None;
         }
-        let heap = JsHeap::from_global(global);
-        across_threads::reason_for_consumer(heap, self.object(heap)?).map(JsLocal::to_js)
+        self.reason_on_its_way(global)
     }
 
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
@@ -932,8 +931,8 @@ impl AbortSignalRef {
                 sources.push(source.ok_or_else(|| not_a_signal(cx, sources.len(), item))?);
                 JsResult::Ok(())
             })?;
-            let sources =
-                || (0..sources.len()).filter_map(|it| Some(sources.get(it)?.payload_guard()));
+            let objects = || (0..sources.len()).filter_map(|it| sources.get(it));
+            let sources = || objects().map(JsWrapper::payload_guard);
             let signal = AbortSignal::in_context(context);
             let object = signal.object_in(&cx.heap);
             if let Some(aborted) = sources().find(|it| it.aborted()) {
@@ -943,6 +942,9 @@ impl AbortSignalRef {
                 return Ok(object);
             }
             signal.links().is_dependent.set(true);
+            if js_threads::enabled() {
+                across_threads::follow_notices(&cx.heap, &signal, &mut objects(), false);
+            }
             for source in sources() {
                 signal.add_source(&source);
             }

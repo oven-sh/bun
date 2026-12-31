@@ -287,7 +287,7 @@ class H2FrameParser {
     }
     for (const weak of this.#unread) if (isInUse(weak.deref())) return;
     // A pipe may write once more to a stream that is being cancelled.
-    for (const { context } of this.#queued) if (isInUse(context)) context.on("error", () => {});
+    for (const { context } of [...this.#stalled, ...this.#queued]) if (isInUse(context)) context.on("error", () => {});
     this.#tell(this.#handlers.write, Buffer.alloc(0), true);
   }
   #reject() {

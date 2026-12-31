@@ -127,6 +127,8 @@ pub(crate) struct EmbeddedScript<'h> {
     pub(crate) filter: &'h RuleFilter<'h>,
     /// [`File::is_later_script`]
     pub(crate) is_later: bool,
+    /// [`File::is_shared_with_page`]
+    pub(crate) is_classic: bool,
 }
 
 /// Overrides for linting a text differently from a plain file.
@@ -384,7 +386,7 @@ impl Context<'_, '_> {
             rules: Which::None,
             ..How::default()
         };
-        let result = match Framework::of(path).filter(|_| config.language.is_oxlint()) {
+        let result = match Framework::linted_with(path, config.language.flavor) {
             Some(framework) => {
                 self.verify_scripts_filtered(framework, path, text, config, Some(&no_rule))
             }
@@ -517,7 +519,7 @@ impl Context<'_, '_> {
             again: Some(again),
             ..How::default()
         };
-        let framework = Framework::of(&path).filter(|_| config.language.is_oxlint());
+        let framework = Framework::linted_with(&path, config.language.flavor);
         let mut linted = match framework {
             // Its scripts are linted one by one, so all the rules run again.
             Some(framework) => self.verify_scripts(framework, &path, &text, &config),
@@ -604,6 +606,7 @@ impl Context<'_, '_> {
                     file.set_inferred_globals(inferred);
                 }
                 file.set_later_script(as_what.script.is_some_and(|it| it.is_later));
+                file.set_classic_script(as_what.script.is_some_and(|it| it.is_classic));
                 then(Some(&file));
             },
         );

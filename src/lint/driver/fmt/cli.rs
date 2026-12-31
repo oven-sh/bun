@@ -62,6 +62,10 @@ const OPTIONS: &[Param] = &[
         "--svelte                        Format Svelte components <d>(default without a Prettier or oxfmt config)<r>"
     ),
     clap::param!("--no-svelte                     Do not format Svelte components"),
+    clap::param!(
+        "--astro                         Format Astro components <d>(default without a Prettier or oxfmt config)<r>"
+    ),
+    clap::param!("--no-astro                      Do not format Astro components"),
 ];
 
 const FILES: &[Param] = &[
@@ -451,6 +455,7 @@ pub(crate) fn option_of(flag: &[u8]) -> Option<&'static [u8]> {
         b"sort-package-json" => b"sortPackageJson",
         b"jsdoc" => b"jsdoc",
         b"svelte" => b"svelte",
+        b"astro" => b"astro",
         b"insert-final-newline" => b"insertFinalNewline",
         _ => return None,
     })

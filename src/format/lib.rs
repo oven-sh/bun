@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 // `#[optimize(size)]` is for code that only `--debug-check` runs: it roughly halves its size, and its speed doesn't matter.
 
+pub mod astro;
 pub mod css;
 pub mod cursor;
 mod front_matter;

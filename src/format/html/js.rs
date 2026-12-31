@@ -106,6 +106,7 @@ pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> Forma
         check_ignore_pragma: false,
         is_in_markdown: false,
         mdx: None,
+        astro_template: None,
         sort_imports: None,
         jsdoc: None,
         ..options.clone()
@@ -802,6 +803,45 @@ pub(crate) fn write_angular_expression(
         });
         let context = JsFormatContext::new(file, options.clone(), &NO_COMMENTS);
         f.write_embedded(context, source, |f| write_hugged(wrapper, &content, f));
+        is_written = true;
+    });
+    is_written
+}
+
+/// Writes the template of an Astro component, lowered to `code`: a fragment in parentheses. The printer reads names and
+/// text from `display`, and `marks` say what isn't printed as JSX. Returns false if `code` doesn't parse.
+pub(crate) fn write_astro_template(
+    f: &mut Formatter<'_>,
+    code: &[u8],
+    display: &[u8],
+    marks: std::sync::Arc<crate::astro::template::Marks>,
+) -> bool {
+    let Some(parse) = Parse::from_formatter(f) else {
+        return false;
+    };
+    let options = FormatOptions {
+        astro_template: Some(marks),
+        filepath: f.options().filepath.clone(),
+        // For the scripts in the template.
+        sort_imports: f.options().sort_imports.clone(),
+        ..options_in_html(f.options(), InHtml::default())
+    };
+    let mut is_written = false;
+    parse.module(EXPRESSION_TSX, code, &mut |file| {
+        let Some(e) = expression_of(file).filter(|_| !file.has_parse_errors()) else {
+            return;
+        };
+        let ExprKind::Jsx(jsx) = e.kind() else {
+            return;
+        };
+        let Some(source) = file.extension(|| display.to_vec()) else {
+            return;
+        };
+        let comments = comments::for_file(file, &options);
+        let context = JsFormatContext::new(file, options.clone(), comments);
+        f.write_embedded(context, &source[..], |f| {
+            crate::js::print::jsx::write_astro_root(e, jsx, f);
+        });
         is_written = true;
     });
     is_written

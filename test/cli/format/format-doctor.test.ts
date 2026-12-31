@@ -40,11 +40,11 @@ const ugly = "const a = {b:1}\n";
 
 const prettier = {
   ...installed("prettier"),
-  ...installed("prettier-plugin-astro"),
+  ...installed("prettier-plugin-apex"),
   ...installed("@ianvs/prettier-plugin-sort-imports"),
   "package.json": dependencies(
     "prettier",
-    "prettier-plugin-astro",
+    "prettier-plugin-apex",
     "prettier-plugin-svelte",
     "@ianvs/prettier-plugin-sort-imports",
     "eslint-config-prettier",
@@ -52,13 +52,13 @@ const prettier = {
   ),
   ".prettierrc": JSON.stringify({
     semi: false,
-    plugins: ["@ianvs/prettier-plugin-sort-imports", "prettier-plugin-astro"],
+    plugins: ["@ianvs/prettier-plugin-sort-imports", "prettier-plugin-apex"],
   }),
   ".editorconfig": "root = true\n[*]\nindent_size = 2\n",
   "src/a.js": ugly,
   "src/b.ts": ugly,
-  "src/c.astro": "<p>c</p>\n",
-  "src/d.astro": "<p>d</p>\n",
+  "src/c.apex": "<p>c</p>\n",
+  "src/d.apex": "<p>d</p>\n",
 };
 
 describe.concurrent("bun fmt --doctor", () => {
@@ -69,13 +69,13 @@ describe.concurrent("bun fmt --doctor", () => {
 Also .editorconfig
 
     4 files are formatted natively
-    2 files go to your installed Prettier: 2 *.astro
+    2 files go to your installed Prettier: 2 *.apex
 
 Built-in plugins: @ianvs/prettier-plugin-sort-imports
-Plugins that use your installed Prettier: prettier-plugin-astro
+Plugins that use your installed Prettier: prettier-plugin-apex
 
 You can remove: prettier-plugin-svelte
-Still needed:   @ianvs/prettier-plugin-sort-imports, prettier, prettier-plugin-astro (some files go to them)
+Still needed:   @ianvs/prettier-plugin-sort-imports, prettier, prettier-plugin-apex (some files go to them)
 Not checked:    other tools' configs, CI files, Git hooks
 `);
     expect(isUntouched).toBe(true);
@@ -86,10 +86,10 @@ Not checked:    other tools' configs, CI files, Git hooks
     const { stdout, exitCode } = await doctor(prettier, ["-f", "json"]);
     expect(JSON.parse(stdout)).toEqual({
       config: { path: ".prettierrc", kind: "prettier", nested: [], editorconfig: true, bunfig: null },
-      files: { formatted: 4, by_prettier: { "*.astro": 2 }, not_formatted: {}, left_for_plugins: 0 },
+      files: { formatted: 4, by_prettier: { "*.apex": 2 }, not_formatted: {}, left_for_plugins: 0 },
       plugins: {
         built_in: ["@ianvs/prettier-plugin-sort-imports"],
-        by_prettier: ["prettier-plugin-astro"],
+        by_prettier: ["prettier-plugin-apex"],
         not_supported: [],
         not_installed: [],
       },
@@ -99,7 +99,7 @@ Not checked:    other tools' configs, CI files, Git hooks
         needed: [
           { name: "@ianvs/prettier-plugin-sort-imports", reason: "files", by: null },
           { name: "prettier", reason: "files", by: null },
-          { name: "prettier-plugin-astro", reason: "files", by: null },
+          { name: "prettier-plugin-apex", reason: "files", by: null },
         ],
         not_checked: ["other tools' configs", "CI files", "Git hooks"],
       },
@@ -297,23 +297,23 @@ Not checked:    other tools' configs, CI files, Git hooks
   );
 
   test("built-in plugins are still needed if the installed Prettier formats another language", async () => {
-    const plugins = ["prettier-plugin-astro", "prettier-plugin-packagejson", "prettier-plugin-svelte"];
+    const plugins = ["prettier-plugin-apex", "prettier-plugin-packagejson", "prettier-plugin-svelte"];
     const { stdout, exitCode } = await doctor({
       ...Object.assign({}, ...["prettier", ...plugins].map(installed)),
       "package.json": dependencies("prettier", ...plugins),
       ".prettierrc.json": JSON.stringify({ plugins }),
-      "a.astro": "<p>a</p>\n",
+      "a.apex": "<p>a</p>\n",
       "b.svelte": "<p>b</p>\n",
     });
     expect(stdout).toBe(`Using .prettierrc.json (Prettier config)
 
     3 files are formatted natively
-    1 file goes to your installed Prettier: 1 *.astro
+    1 file goes to your installed Prettier: 1 *.apex
 
 Built-in plugins: prettier-plugin-packagejson, prettier-plugin-svelte
-Plugins that use your installed Prettier: prettier-plugin-astro
+Plugins that use your installed Prettier: prettier-plugin-apex
 
-Still needed:   prettier, prettier-plugin-astro, prettier-plugin-packagejson, prettier-plugin-svelte (some files go to them)
+Still needed:   prettier, prettier-plugin-apex, prettier-plugin-packagejson, prettier-plugin-svelte (some files go to them)
 `);
     expect(exitCode).toBe(0);
   });
@@ -321,42 +321,42 @@ Still needed:   prettier, prettier-plugin-astro, prettier-plugin-packagejson, pr
   test("lists unsupported plugins and plugins that aren't installed", async () => {
     const project = {
       ...installed("prettier"),
-      "package.json": dependencies("prettier", "prettier-plugin-css-order", "prettier-plugin-astro"),
-      ".prettierrc.json": JSON.stringify({ plugins: ["prettier-plugin-astro"] }),
+      "package.json": dependencies("prettier", "prettier-plugin-css-order", "prettier-plugin-apex"),
+      ".prettierrc.json": JSON.stringify({ plugins: ["prettier-plugin-apex"] }),
       "styled/.prettierrc.json": JSON.stringify({ plugins: ["prettier-plugin-css-order"] }),
       "styled/a.js": ugly,
-      "b.astro": "<p>b</p>\n",
+      "b.apex": "<p>b</p>\n",
     };
     const [text, { stdout, exitCode }] = await Promise.all([doctor(project), doctor(project, ["-f", "json"])]);
     expect(text.stdout).toStartWith(`Using .prettierrc.json (Prettier config)
 Also styled/.prettierrc.json
 
     2 files are formatted natively
-    1 file cannot be formatted: 1 *.astro
+    1 file cannot be formatted: 1 *.apex
     2 files are skipped because a plugin is not supported
         Use --allow-unsupported to format them without it
 
-Plugins that use your installed Prettier: prettier-plugin-astro
+Plugins that use your installed Prettier: prettier-plugin-apex
 Plugins that are not supported: prettier-plugin-css-order
-Not installed: prettier-plugin-astro
+Not installed: prettier-plugin-apex
 
-Still needed:   prettier, prettier-plugin-astro (some files go to them)
+Still needed:   prettier, prettier-plugin-apex (some files go to them)
                 prettier-plugin-css-order (the skipped files need it)
 `);
     const { config, files, plugins, packages } = JSON.parse(stdout);
     expect(config.nested).toEqual(["styled/.prettierrc.json"]);
-    expect(files).toEqual({ formatted: 2, by_prettier: {}, not_formatted: { "*.astro": 1 }, left_for_plugins: 2 });
+    expect(files).toEqual({ formatted: 2, by_prettier: {}, not_formatted: { "*.apex": 1 }, left_for_plugins: 2 });
     expect(plugins).toEqual({
       built_in: [],
-      by_prettier: ["prettier-plugin-astro"],
+      by_prettier: ["prettier-plugin-apex"],
       not_supported: ["prettier-plugin-css-order"],
-      not_installed: ["prettier-plugin-astro"],
+      not_installed: ["prettier-plugin-apex"],
     });
     expect(packages).toEqual({
       removable: [],
       needed: [
         { name: "prettier", reason: "files", by: null },
-        { name: "prettier-plugin-astro", reason: "files", by: null },
+        { name: "prettier-plugin-apex", reason: "files", by: null },
         { name: "prettier-plugin-css-order", reason: "skipped_files", by: null },
       ],
       not_checked: ["other tools' configs", "CI files", "Git hooks"],

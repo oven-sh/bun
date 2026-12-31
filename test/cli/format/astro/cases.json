@@ -1,0 +1,311 @@
+[
+ {
+  "name": "elements, text and attributes",
+  "options": {},
+  "input": "<div   class=\"a  b\"   id=x data-y='z'>some   text <b>bold</b>, <i>italic</i>\nand more text that goes on and on until the line is longer than eighty characters wide</div>\n<p>a</p><p>b</p>\n<span>a</span><span>b</span> <span>c</span>\n<img src=\"a.png\" alt=\"\"><br><input disabled value=\"x\">\n<Card a={1} b=\"two\" {c} {...rest} />\n<Card></Card>\n<a href=\"x\"\n>y</a\n>\n",
+  "prettier": "<div class=\"a b\" id=\"x\" data-y=\"z\">\n  some text <b>bold</b>, <i>italic</i>\n  and more text that goes on and on until the line is longer than eighty\n  characters wide\n</div>\n<p>a</p>\n<p>b</p>\n<span>a</span>\n<span>b</span> <span>c</span>\n<img src=\"a.png\" alt=\"\" />\n<br />\n<input disabled value=\"x\" />\n<Card a={1} b=\"two\" {c} {...rest} />\n<Card />\n<a href=\"x\">y</a>\n"
+ },
+ {
+  "name": "frontmatter",
+  "options": {},
+  "input": "---\nimport   Card from \"./Card.astro\"\nimport {b,a} from './x'\nconst {title=\"Hello\",items=[]}=Astro.props\nif(!title){return Astro.redirect('/404')}\n---\n<Card title={title}/>\n",
+  "prettier": "---\nimport Card from \"./Card.astro\";\nimport { b, a } from \"./x\";\nconst { title = \"Hello\", items = [] } = Astro.props;\nif (!title) {\n  return Astro.redirect(\"/404\");\n}\n---\n\n<Card title={title} />\n"
+ },
+ {
+  "name": "empty frontmatter",
+  "options": {},
+  "input": "---\n---\n<p>a</p>\n",
+  "prettier": "---\n---\n\n<p>a</p>\n"
+ },
+ {
+  "name": "frontmatter only",
+  "options": {},
+  "input": "---\nconst a   = 1\n---\n",
+  "prettier": "---\nconst a = 1;\n---\n"
+ },
+ {
+  "name": "frontmatter with a comment only",
+  "options": {},
+  "input": "---\n// nothing here\n---\n\n<p>a</p>\n",
+  "prettier": "---\n// nothing here\n---\n\n<p>a</p>\n"
+ },
+ {
+  "name": "frontmatter with a type",
+  "options": {},
+  "input": "---\ninterface Props { title:string; tags?:string[] }\ntype Size = 'small'|'large'\nconst { title, tags = [] } = Astro.props as Props\nexport async function getStaticPaths(){ return [{params:{slug:'a'}}] }\n---\n<h1>{title}</h1>\n",
+  "prettier": "---\ninterface Props {\n  title: string;\n  tags?: string[];\n}\ntype Size = \"small\" | \"large\";\nconst { title, tags = [] } = Astro.props as Props;\nexport async function getStaticPaths() {\n  return [{ params: { slug: \"a\" } }];\n}\n---\n\n<h1>{title}</h1>\n"
+ },
+ {
+  "name": "no frontmatter and a doctype",
+  "options": {},
+  "input": "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Page</title></head><body><slot/></body></html>\n",
+  "prettier": "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <title>Page</title>\n  </head>\n  <body>\n    <slot />\n  </body>\n</html>\n"
+ },
+ {
+  "name": "text that wraps keeps its spaces",
+  "options": {},
+  "input": "<p>Dear reader, your order from the little shop at the end of the lane has been packed and will be with you before the weekend, <a href=\"/track\">follow it here</a> or <strong>call us</strong>.</p>\n",
+  "prettier": "<p>\n  Dear reader, your order from the little shop at the end of the lane has been\n  packed and will be with you before the weekend,{\" \"}\n  <a href=\"/track\">follow it here</a> or <strong>call us</strong>.\n</p>\n"
+ },
+ {
+  "name": "inline elements around a line break",
+  "options": {},
+  "input": "<p>\n  one <em>two</em>\n  <strong>three</strong> four<code>five</code>six\n</p>\n<p><span>a</span> <span>b</span><span>c</span></p>\n",
+  "prettier": "<p>\n  one <em>two</em>\n  <strong>three</strong> four<code>five</code>six\n</p>\n<p>\n  <span>a</span> <span>b</span>\n  <span>c</span>\n</p>\n"
+ },
+ {
+  "name": "expressions",
+  "options": {},
+  "input": "<ul>{items.map((item)=><li class=\"item\">{item.name}</li>)}</ul>\n{show&&<p>shown</p>}\n{show?<p>yes</p>:<p>no</p>}\n<p>{ count }  items, {count>1?'many':'one'}</p>\n{\n  // a comment\n  list.length > 0 && <List items={list} />\n}\n",
+  "prettier": "<ul>\n  {items.map((item) => (\n    <li class=\"item\">{item.name}</li>\n  ))}\n</ul>\n{show && <p>shown</p>}\n{show ? <p>yes</p> : <p>no</p>}\n<p>\n  {count} items, {count > 1 ? \"many\" : \"one\"}\n</p>\n{\n  // a comment\n  list.length > 0 && <List items={list} />\n}\n"
+ },
+ {
+  "name": "expression with several roots",
+  "options": {},
+  "input": "{ok && <dt>term</dt><dd>description</dd>}\n{items.map(item => { const label = item.label.trim(); return <li>{label}</li><li>next</li> })}\n",
+  "prettier": "{ok && (\n  <>\n    <dt>term</dt>\n    <dd>description</dd>\n  </>\n)}\n{items.map((item) => {\n  const label = item.label.trim();\n  return (\n    <>\n      <li>{label}</li>\n      <li>next</li>\n    </>\n  );\n})}\n"
+ },
+ {
+  "name": "expression with a block body",
+  "options": {},
+  "input": "<div>\n{rows.map((row,index)=>{\nconst even=index%2===0\nreturn <tr class={even?'even':'odd'}><td>{row.a}</td><td>{row.b}</td></tr>\n})}\n</div>\n",
+  "prettier": "<div>\n  {rows.map((row, index) => {\n    const even = index % 2 === 0;\n    return (\n      <tr class={even ? \"even\" : \"odd\"}>\n        <td>{row.a}</td>\n        <td>{row.b}</td>\n      </tr>\n    );\n  })}\n</div>\n"
+ },
+ {
+  "name": "nested expressions and long attributes",
+  "options": {},
+  "input": "<Layout title={`${site.title} | ${page.title}`} description=\"A description that is long enough to push the attributes of this element on to lines of their own\" {...props}>\n<Fragment slot=\"head\"><link rel=\"stylesheet\" href={href} /></Fragment>\n{groups.map(group=><section><h2>{group.title}</h2>{group.items.map(item=><Item {...item} active={item.id===current}/>)}</section>)}\n</Layout>\n",
+  "prettier": "<Layout\n  title={`${site.title} | ${page.title}`}\n  description=\"A description that is long enough to push the attributes of this element on to lines of their own\"\n  {...props}\n>\n  <Fragment slot=\"head\">\n    <link rel=\"stylesheet\" href={href} />\n  </Fragment>\n  {groups.map((group) => (\n    <section>\n      <h2>{group.title}</h2>\n      {group.items.map((item) => (\n        <Item {...item} active={item.id === current} />\n      ))}\n    </section>\n  ))}\n</Layout>\n"
+ },
+ {
+  "name": "directives and special attributes",
+  "options": {},
+  "input": "<Counter client:load count={0} />\n<Chart client:visible={{rootMargin:\"200px\"}} data={data}/>\n<div class:list={['a',{b:on},size]} set:html={html} />\n<p set:text={text}></p>\n<input type=\"checkbox\" checked={done} disabled />\n<a href=`/${slug}`>template</a>\n<div data-a='single' data-b=\"it's\" data-c='say \"hi\"'></div>\n<svg viewBox=\"0 0 10 10\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><path d=\"M0 0h10\" /></svg>\n",
+  "prettier": "<Counter client:load count={0} />\n<Chart client:visible={{ rootMargin: \"200px\" }} data={data} />\n<div class:list={[\"a\", { b: on }, size]} set:html={html} />\n<p set:text={text} />\n<input type=\"checkbox\" checked={done} disabled />\n<a href=`/${slug}`>template</a>\n<div data-a=\"single\" data-b=\"it's\" data-c='say \"hi\"'></div>\n<svg viewBox=\"0 0 10 10\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n  <path d=\"M0 0h10\" />\n</svg>\n"
+ },
+ {
+  "name": "shorthand attributes",
+  "options": {},
+  "input": "<Card {title} href={href} items={items} {...rest} />\n<a href={href}>x</a>\n",
+  "prettier": "<Card {title} href={href} items={items} {...rest} />\n<a href={href}>x</a>\n"
+ },
+ {
+  "name": "shorthand attributes allowed",
+  "options": {
+   "astroAllowShorthand": true
+  },
+  "input": "<Card {title} href={href} items={items} {...rest} />\n<a href={href}>x</a>\n",
+  "prettier": "<Card {title} {href} {items} {...rest} />\n<a {href}>x</a>\n"
+ },
+ {
+  "name": "skipped frontmatter",
+  "options": {
+   "astroSkipFrontmatter": true
+  },
+  "input": "---\nconst   a=1\n---\n<p   >{a}</p>\n",
+  "prettier": "---\nconst   a=1\n---\n\n<p>{a}</p>\n"
+ },
+ {
+  "name": "script",
+  "options": {},
+  "input": "<button id=\"b\">Go</button>\n<script>\nconst b=document.getElementById('b')\nb?.addEventListener(\"click\",()=>{console.log('go')})\n</script>\n<script is:inline>window.x={a:1}</script>\n<script type=\"module\" src=\"/a.js\"></script>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"Thing\",\"name\":\"a\"}</script>\n<script type=\"text/partytown\">let   y = 2</script>\n<script define:vars={{ a, b }}>console.log(a,b)</script>\n",
+  "prettier": "<button id=\"b\">Go</button>\n<script>\n  const b = document.getElementById(\"b\");\n  b?.addEventListener(\"click\", () => {\n    console.log(\"go\");\n  });\n</script>\n<script is:inline>\n  window.x = { a: 1 };\n</script>\n<script type=\"module\" src=\"/a.js\"></script>\n<script type=\"application/ld+json\">\n  { \"@context\": \"https://schema.org\", \"@type\": \"Thing\", \"name\": \"a\" }\n</script>\n<script type=\"text/partytown\">\n  let y = 2;\n</script>\n<script define:vars={{ a, b }}>\n  console.log(a, b);\n</script>\n"
+ },
+ {
+  "name": "style",
+  "options": {},
+  "input": "<p class=\"a\">a</p>\n<style>\n.a{color:red;margin:0 auto}\n@media (min-width:600px){.a{color:blue}}\n/* a comment\n\n   with an empty line */\n:global(.b)>p{padding:0}\n</style>\n<style lang=\"scss\">\n$gap:4px;\n.a{&:hover{color:red}.b{margin:$gap}}\n</style>\n<style is:global define:vars={{color}}>\nbody{color:var(--color)}\n</style>\n<style is:inline>a{b:c}</style>\n",
+  "prettier": "<p class=\"a\">a</p>\n<style>\n  .a {\n    color: red;\n    margin: 0 auto;\n  }\n  @media (min-width: 600px) {\n    .a {\n      color: blue;\n    }\n  }\n  /* a comment\n\n     with an empty line */\n  :global(.b) > p {\n    padding: 0;\n  }\n</style>\n<style lang=\"scss\">\n  $gap: 4px;\n  .a {\n    &:hover {\n      color: red;\n    }\n    .b {\n      margin: $gap;\n    }\n  }\n</style>\n<style is:global define:vars={{ color }}>\n  body {\n    color: var(--color);\n  }\n</style>\n<style is:inline>\n  a {\n    b: c;\n  }\n</style>\n"
+ },
+ {
+  "name": "empty script and style",
+  "options": {},
+  "input": "<script></script>\n<style></style>\n<p></p>\n",
+  "prettier": "<script></script>\n<style></style>\n<p></p>\n"
+ },
+ {
+  "name": "comments",
+  "options": {},
+  "input": "<!-- a comment -->\n<div><!--inside--><p>a</p>\n<!--\n  several\n  lines\n--></div>\n{/* a JavaScript comment */}\n<p>a<!-- between -->b</p>\n",
+  "prettier": "<!-- a comment -->\n<div>\n  <!--inside-->\n  <p>a</p>\n  <!--\n  several\n  lines\n-->\n</div>\n{/* a JavaScript comment */}\n<p>a<!-- between -->b</p>\n"
+ },
+ {
+  "name": "prettier-ignore",
+  "options": {},
+  "input": "<!-- prettier-ignore -->\n<div   class=\"a\"   >kept   as   is</div>\n<div   class=\"b\"   >not   kept</div>\n{/* prettier-ignore */}\n<span   >kept</span>\n",
+  "prettier": "<!-- prettier-ignore -->\n<div   class=\"a\"   >kept   as   is</div>\n<div class=\"b\">not kept</div>\n{/* prettier-ignore */}\n<span   >kept</span>\n"
+ },
+ {
+  "name": "pre, textarea and raw",
+  "options": {},
+  "input": "<pre>\n  kept   as\n     written\n</pre>\n<textarea>\n  also   kept </textarea>\n<Code is:raw>{not an expression}  <b>  raw  </b></Code>\n<p is:raw>   {curly}   </p>\n",
+  "prettier": "<pre>\n  kept   as\n     written\n</pre>\n<textarea>\n  also   kept </textarea>\n<Code is:raw>{not an expression}  <b>  raw  </b></Code>\n<p is:raw>   {curly}   </p>\n"
+ },
+ {
+  "name": "void and self-closing elements",
+  "options": {},
+  "input": "<br><hr/><img src=\"a.png\"><input><meta name=\"a\" content=\"b\"><link rel=\"x\" href=\"y\">\n<div/><span />\n<Card/>\n<path d=\"M0 0\"/>\n",
+  "prettier": "<br />\n<hr />\n<img src=\"a.png\" />\n<input />\n<meta name=\"a\" content=\"b\" />\n<link rel=\"x\" href=\"y\" />\n<div />\n<span />\n<Card />\n<path d=\"M0 0\" />\n"
+ },
+ {
+  "name": "fragments and slots",
+  "options": {},
+  "input": "<Fragment><p>a</p><p>b</p></Fragment>\n<><p>c</p></>\n<slot name=\"header\"><h1>Default</h1></slot>\n<slot />\n<Card><p slot=\"footer\">footer</p><Fragment slot=\"aside\" set:html={aside}/></Card>\n",
+  "prettier": "<Fragment>\n  <p>a</p>\n  <p>b</p>\n</Fragment>\n<>\n  <p>c</p>\n</>\n<slot name=\"header\">\n  <h1>Default</h1>\n</slot>\n<slot />\n<Card>\n  <p slot=\"footer\">footer</p>\n  <Fragment slot=\"aside\" set:html={aside} />\n</Card>\n"
+ },
+ {
+  "name": "components and dynamic tags",
+  "options": {},
+  "input": "<Tag class=\"a\">x</Tag>\n<ui.Button variant=\"primary\" on:click={go}>Press</ui.Button>\n<Layout><Header slot=\"header\" /><main><Article {...post}><Fragment slot=\"title\">{post.title}</Fragment></Article></main></Layout>\n<custom-element some-attr=\"1\"><p>inside</p></custom-element>\n",
+  "prettier": "<Tag class=\"a\">x</Tag>\n<ui.Button variant=\"primary\" on:click={go}>\n  Press\n</ui.Button>\n<Layout>\n  <Header slot=\"header\" />\n  <main>\n    <Article {...post}>\n      <Fragment slot=\"title\">{post.title}</Fragment>\n    </Article>\n  </main>\n</Layout>\n<custom-element some-attr=\"1\">\n  <p>inside</p>\n</custom-element>\n"
+ },
+ {
+  "name": "block elements in text",
+  "options": {},
+  "input": "<div>text before<p>paragraph</p>text after <span>inline</span><div>block</div></div>\n<ul><li>one</li><li>two <b>bold</b></li>\n<li>\n\nthree\n\n</li></ul>\n<button type=\"button\">   Press   </button>\n<label>Name <input name=\"n\"></label>\n",
+  "prettier": "<div>\n  text before<p>paragraph</p>text after <span>inline</span>\n  <div>block</div>\n</div>\n<ul>\n  <li>one</li>\n  <li>\n    two <b>bold</b>\n  </li>\n  <li>three</li>\n</ul>\n<button type=\"button\">Press</button>\n<label>\n  Name <input name=\"n\" />\n</label>\n"
+ },
+ {
+  "name": "empty lines between elements",
+  "options": {},
+  "input": "<h1>a</h1>\n\n\n<p>b</p>\n\n<p>c</p>\n<div>\n\n<p>d</p>\n\n\n\n<p>e</p>\n\n</div>\n",
+  "prettier": "<h1>a</h1>\n\n<p>b</p>\n\n<p>c</p>\n<div>\n  <p>d</p>\n\n  <p>e</p>\n</div>\n"
+ },
+ {
+  "name": "attributes on several lines",
+  "options": {},
+  "input": "<a\n  class=\"one two\"\n\n  href=\"/somewhere\"\n  target=\"_blank\"\n  rel=\"noopener\"\n>link</a>\n<input type=\"text\" name=\"a-long-name\" placeholder=\"A placeholder that is long\" required autocomplete=\"off\" value={value} />\n",
+  "prettier": "<a\n  class=\"one two\"\n\n  href=\"/somewhere\"\n  target=\"_blank\"\n  rel=\"noopener\"\n>\n  link\n</a>\n<input\n  type=\"text\"\n  name=\"a-long-name\"\n  placeholder=\"A placeholder that is long\"\n  required\n  autocomplete=\"off\"\n  value={value}\n/>\n"
+ },
+ {
+  "name": "entities and special characters",
+  "options": {},
+  "input": "<p>&copy; 2020 &mdash; a &lt; b &amp;&amp; c &gt; d &nbsp;end</p>\n<p>curly &#123; and &#125; \"quotes\" 'single' > and it's</p>\n<p>émoji 🎉 and ünïcödé</p>\n",
+  "prettier": "<p>&copy; 2020 &mdash; a &lt; b &amp;&amp; c &gt; d &nbsp;end</p>\n<p>curly &#123; and &#125; \"quotes\" 'single' > and it's</p>\n<p>émoji 🎉 and ünïcödé</p>\n"
+ },
+ {
+  "name": "tables and lists",
+  "options": {},
+  "input": "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>{rows.map(r=><tr><td>{r.a}</td><td>{r.b}</td></tr>)}</tbody></table>\n<dl><dt>t</dt><dd>d</dd></dl>\n<select name=\"s\"><option value=\"1\" selected>One</option><option value=\"2\">Two</option></select>\n",
+  "prettier": "<table>\n  <thead>\n    <tr>\n      <th>A</th>\n      <th>B</th>\n    </tr>\n  </thead>\n  <tbody>\n    {rows.map((r) => (\n      <tr>\n        <td>{r.a}</td>\n        <td>{r.b}</td>\n      </tr>\n    ))}\n  </tbody>\n</table>\n<dl>\n  <dt>t</dt>\n  <dd>d</dd>\n</dl>\n<select name=\"s\">\n  <option value=\"1\" selected>\n    One\n  </option>\n  <option value=\"2\">Two</option>\n</select>\n"
+ },
+ {
+  "name": "head elements",
+  "options": {},
+  "input": "---\nconst { title } = Astro.props\n---\n<html><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width\" /><title>{title}</title><link rel=\"icon\" href=\"/favicon.svg\" /><style>body{margin:0}</style><script>console.log(1)</script></head><body><slot /></body></html>\n",
+  "prettier": "---\nconst { title } = Astro.props;\n---\n\n<html>\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width\" />\n    <title>{title}</title>\n    <link rel=\"icon\" href=\"/favicon.svg\" />\n    <style>\n      body {\n        margin: 0;\n      }\n    </style>\n    <script>\n      console.log(1);\n    </script>\n  </head>\n  <body>\n    <slot />\n  </body>\n</html>\n"
+ },
+ {
+  "name": "await, generics and other TypeScript in frontmatter",
+  "options": {},
+  "input": "---\nimport type { Post } from '../types'\nconst posts = (await Astro.glob<Post>('../posts/*.md')).filter(p=>!p.frontmatter.draft).sort((a,b)=>+new Date(b.frontmatter.date)-+new Date(a.frontmatter.date))\nconst first = posts[0]!\nenum Kind { A, B }\n---\n<p>{first.frontmatter.title as string}</p>\n<p>{posts.length satisfies number}</p>\n",
+  "prettier": "---\nimport type { Post } from \"../types\";\nconst posts = (await Astro.glob<Post>(\"../posts/*.md\"))\n  .filter((p) => !p.frontmatter.draft)\n  .sort(\n    (a, b) => +new Date(b.frontmatter.date) - +new Date(a.frontmatter.date),\n  );\nconst first = posts[0]!;\nenum Kind {\n  A,\n  B,\n}\n---\n\n<p>{first.frontmatter.title as string}</p>\n<p>{posts.length satisfies number}</p>\n"
+ },
+ {
+  "name": "strings and template literals in expressions",
+  "options": {},
+  "input": "<p class={`a ${b ? \"c\" : 'd'} e`}>{\"a string\"} {'single'} {`template ${x}`}</p>\n<p title={\"it's\"} alt='say \"x\"'>{\"<not a tag>\"}</p>\n<p>{a < b ? \"less\" : \"more\"} {x > 1 && <b>big</b>}</p>\n",
+  "prettier": "<p class={`a ${b ? \"c\" : \"d\"} e`}>\n  {\"a string\"} {\"single\"} {`template ${x}`}\n</p>\n<p title={\"it's\"} alt='say \"x\"'>\n  {\"<not a tag>\"}\n</p>\n<p>\n  {a < b ? \"less\" : \"more\"} {x > 1 && <b>big</b>}\n</p>\n"
+ },
+ {
+  "name": "single quotes and no semicolons",
+  "options": {
+   "singleQuote": true,
+   "semi": false
+  },
+  "input": "---\nimport a from \"./a\"\nconst b = \"it's\"; const c = 'say \"x\"'\n---\n<p class=\"x\" title='y'>{a(\"z\")}</p>\n<script>const d = \"e\";</script>\n<style>a::before{content:\"x\"}</style>\n",
+  "prettier": "---\nimport a from './a'\nconst b = \"it's\"\nconst c = 'say \"x\"'\n---\n\n<p class=\"x\" title=\"y\">\n  {a('z')}\n</p>\n<script>\n  const d = 'e'\n</script>\n<style>\n  a::before {\n    content: 'x';\n  }\n</style>\n"
+ },
+ {
+  "name": "tabs and a narrow width",
+  "options": {
+   "useTabs": true,
+   "printWidth": 40
+  },
+  "input": "---\nconst { items } = Astro.props\n---\n<ul class=\"list\">{items.map(item=><li><a href={item.href}>{item.label}</a> and some more text here</li>)}</ul>\n<style>\nul{margin:0}\n</style>\n",
+  "prettier": "---\nconst { items } = Astro.props;\n---\n\n<ul class=\"list\">\n\t{items.map((item) => (\n\t\t<li>\n\t\t\t<a href={item.href}>\n\t\t\t\t{item.label}\n\t\t\t</a>{\" \"}\n\t\t\tand some more text here\n\t\t</li>\n\t))}\n</ul>\n<style>\n\tul {\n\t\tmargin: 0;\n\t}\n</style>\n"
+ },
+ {
+  "name": "wide",
+  "options": {
+   "printWidth": 120,
+   "tabWidth": 4
+  },
+  "input": "<p>Some text that is long enough to wrap at eighty characters but that fits within one hundred and twenty.</p>\n<Card title=\"A title\" description=\"A description\" href=\"/a/link/somewhere\" class=\"some classes\" />\n",
+  "prettier": "<p>Some text that is long enough to wrap at eighty characters but that fits within one hundred and twenty.</p>\n<Card title=\"A title\" description=\"A description\" href=\"/a/link/somewhere\" class=\"some classes\" />\n"
+ },
+ {
+  "name": "bracketSameLine and singleAttributePerLine",
+  "options": {
+   "bracketSameLine": true,
+   "singleAttributePerLine": true
+  },
+  "input": "<Card title=\"A title\" description=\"A description\" href=\"/a/link/somewhere\" class=\"some classes\">text</Card>\n<a href=\"a\" class=\"b\">c</a>\n",
+  "prettier": "<Card\n  title=\"A title\"\n  description=\"A description\"\n  href=\"/a/link/somewhere\"\n  class=\"some classes\">\n  text\n</Card>\n<a\n  href=\"a\"\n  class=\"b\">\n  c\n</a>\n"
+ },
+ {
+  "name": "jsxSingleQuote",
+  "options": {
+   "jsxSingleQuote": true
+  },
+  "input": "<p class=\"a\" title='b'>{c}</p>\n",
+  "prettier": "<p class='a' title='b'>\n  {c}\n</p>\n"
+ },
+ {
+  "name": "carriage returns",
+  "options": {},
+  "input": "---\r\nconst a = 1\r\n---\r\n<p   >{a}</p>\r\n<style>\r\na{b:c}\r\n</style>\r\n",
+  "prettier": "---\nconst a = 1;\n---\n\n<p>{a}</p>\n<style>\n  a {\n    b: c;\n  }\n</style>\n"
+ },
+ {
+  "name": "a file that starts with a byte order mark",
+  "options": {},
+  "input": "﻿---\nconst a=1\n---\n<p>{a}</p>\n",
+  "prettier": "﻿---\nconst a = 1;\n---\n\n<p>{a}</p>\n"
+ },
+ {
+  "name": "text only",
+  "options": {},
+  "input": "Just some   text\non two lines.\n",
+  "prettier": "Just some text on two lines.\n"
+ },
+ {
+  "name": "an empty file",
+  "options": {},
+  "input": "",
+  "prettier": ""
+ },
+ {
+  "name": "markup inside an attribute expression",
+  "options": {},
+  "input": "<Card icon={<Icon name=\"a\"/>} render={()=><p>a</p>} items={[<b>1</b>,<i>2</i>]} />\n",
+  "prettier": "<Card\n  icon={<Icon name=\"a\" />}\n  render={() => <p>a</p>}\n  items={[<b>1</b>, <i>2</i>]}\n/>\n"
+ },
+ {
+  "name": "spaces inside inline elements",
+  "options": {},
+  "input": "<p>a<b> b </b>c <i>d</i> , e <span> f</span><span>g </span>h</p>\n<a href=\"x\"> padded </a>\n",
+  "prettier": "<p>\n  a<b> b </b>c <i>d</i> , e <span> f</span>\n  <span>g </span>h\n</p>\n<a href=\"x\"> padded </a>\n"
+ },
+ {
+  "name": "long text with expressions",
+  "options": {},
+  "input": "<p>Hello {name}, you have {count} new {count === 1 ? 'message' : 'messages'} since {formatDate(lastVisit)} and {other} more.</p>\n",
+  "prettier": "<p>\n  Hello {name}, you have {count} new {count === 1 ? \"message\" : \"messages\"}{\" \"}\n  since {formatDate(lastVisit)} and {other} more.\n</p>\n"
+ },
+ {
+  "name": "unclosed expression",
+  "options": {},
+  "input": "<p>{a</p>\n"
+ },
+ {
+  "name": "unclosed element",
+  "options": {},
+  "input": "<div><p>a</div>\n"
+ },
+ {
+  "name": "syntax error in frontmatter",
+  "options": {},
+  "input": "---\nconst = 1\n---\n<p>a</p>\n"
+ }
+]

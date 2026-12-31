@@ -123,11 +123,14 @@ const NAMES: [(&[u8], Flavor, Syntax); 10] = [
 /// as ESLint does with a rule's own `meta.defaultOptions`. That goes for the presets below, bunfig.toml, `--rule` and
 /// `/* eslint */` comments.
 ///
+/// An `.astro` file gets the rules of a `.ts` file. typescript-eslint's `eslint-recommended` config only matches
+/// TypeScript's own extensions, so its rules are repeated for `**/*.astro`. Astro allows `return` in the frontmatter.
+///
 /// `react/jsx-uses-react` reports nothing. In a file with JSX it keeps `no-unused-vars` quiet about `React`, or about
 /// the `h` of a `@jsx h` comment. It's an error so that `--quiet` doesn't skip it.
 const BUILT_IN: &[u8] = br#"[
     { "ignores": ["**/.git/", "**/*.min.js"] },
-    { "files": ["**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}"] },
+    { "files": ["**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,astro}"] },
     {
         "$defaultOptions": true,
         "rules": {
@@ -186,7 +189,7 @@ const BUILT_IN: &[u8] = br#"[
         "languageOptions": TEST_GLOBALS
     },
     {
-        "files": ["**/*.{ts,mts,cts,tsx}"],
+        "files": ["**/*.{ts,mts,cts,tsx,astro}"],
         "extends": ["typescript-eslint/TYPESCRIPT"],
         "$severityByKind": true,
         "rules": {
@@ -195,6 +198,23 @@ const BUILT_IN: &[u8] = br#"[
         }
     },
     { "files": ["**/*.cts"], "languageOptions": { "sourceType": "commonjs" } },
+    {
+        "files": ["**/*.astro"],
+        "$severityByKind": true,
+        "languageOptions": {
+            "$env": { "astro": true },
+            "globals": { "Fragment": "readonly" },
+            "parserOptions": { "ecmaFeatures": { "globalReturn": true } }
+        },
+        "rules": {
+            "constructor-super": "off", "getter-return": "off", "no-class-assign": "off", "no-const-assign": "off",
+            "no-dupe-args": "off", "no-dupe-class-members": "off", "no-dupe-keys": "off", "no-func-assign": "off",
+            "no-import-assign": "off", "no-new-native-nonconstructor": "off", "no-new-symbol": "off",
+            "no-obj-calls": "off", "no-redeclare": "off", "no-setter-return": "off", "no-this-before-super": "off",
+            "no-undef": "off", "no-unreachable": "off", "no-unsafe-negation": "off", "no-var": "error",
+            "no-with": "off", "prefer-const": "error", "prefer-rest-params": "error", "prefer-spread": "error"
+        }
+    },
     {
         "files": ["**/*.{js,jsx,ts,tsx}"],
         "ignores": ["**/*.d.ts"],
@@ -421,9 +441,9 @@ pub(crate) struct ForEslint {
 }
 
 impl Loaded {
-    /// The [`Framework`] of the file at `path`, if its embedded scripts are what gets linted, as oxlint does.
+    /// The [`Framework`] of the file at `path`, if its embedded scripts are what gets linted.
     pub(crate) fn framework(&self, path: &[u8]) -> Option<Framework> {
-        Framework::of(path).filter(|_| self.flavor == Flavor::Oxlint)
+        Framework::linted_with(path, self.flavor)
     }
 
     /// How the file at `path`, whose configuration is `config`, is linted. oxlint has no processors.

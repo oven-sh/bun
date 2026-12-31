@@ -38,7 +38,7 @@ warn: 'tax' is never reassigned. Use 'const' instead.  prefer-const
 Linted 1 file [5.17ms]
 ```
 
-`bun lint` checks every `.js`, `.jsx`, `.ts`, and `.tsx` file in the current directory (plus the `.mjs`, `.cjs`, `.mts`, `.cts` variants). It skips `node_modules` and anything in your `.gitignore` or `.git/info/exclude`.
+`bun lint` checks every `.js`, `.jsx`, `.ts`, `.tsx`, and `.astro` file in the current directory (plus the `.mjs`, `.cjs`, `.mts`, `.cts` variants). It skips `node_modules` and anything in your `.gitignore` or `.git/info/exclude`.
 
 To lint specific files, pass paths or globs.
 
@@ -190,6 +190,51 @@ sourceType = "commonjs"
 ```
 
 Next to an `eslint.config.js`, ESLint's defaults apply instead: `.js` and `.mjs` files are modules and `.cjs` files are CommonJS, unless `languageOptions.sourceType` says otherwise.
+
+## Astro components
+
+In an `.astro` file, `bun lint` checks the component script between the `---` fences, the template, and the code in each `<script>` tag. A report gives the line and column in the `.astro` file, and `--fix` changes the code in place.
+
+```astro src/components/List.astro
+---
+import Card from "./Card.astro";
+import Badge from "./Badge.astro"; // 'Badge' is defined but never used
+const { items } = Astro.props;
+let count = 0;
+---
+
+<Card>
+  {items.map((item) => <li onclick={() => { debugger; }}>{item}{count++}</li>)}
+  <img src="/logo.png" />
+</Card>
+```
+
+The component script and the template are one program:
+
+- A name counts as used when the template reads it: as a component tag, in an `{expression}`, in an attribute, as `{shorthand}` or `{...spread}`, or in `define:vars`. So `no-unused-vars`, `prefer-const` and `no-undef` are as accurate as in a `.tsx` file.
+- Every rule checks the code in the template's expressions, like the `debugger` above.
+- The `jsx-a11y` rules you turn on check the template's elements, like the `<img>` without `alt`. They read HTML's attribute names, so `class`, `for` and `onclick` are fine.
+- So do the rules of `eslint-plugin-react` that are about markup, such as `react/jsx-no-target-blank`, `react/button-has-type` and `react/jsx-no-duplicate-props`. The ones about React itself, like `react/jsx-key` and `react/no-unknown-property`, don't run on a component. Nor does `import/exports-last`, since the template always follows the component script.
+- An `eslint-disable` comment works in the component script, in an expression, and as an HTML comment (`<!-- eslint-disable-next-line jsx-a11y/alt-text -->`).
+
+A `<script>` is checked on its own, as TypeScript, because the browser runs it separately. In a script with `define:vars`, `no-undef` is off: Astro declares those names before the script's code.
+
+Astro leaves a script with `is:inline`, or with any attribute other than `src`, in the page as it is. Unless it has `type="module"` or `define:vars`, the browser runs it as a classic script: its top-level variables are shared with the page's other scripts, and it runs once for each use of the component. So `no-unused-vars` is off in such a script, and `no-var`, `prefer-const` and `no-unassigned-vars` skip its top-level variables. Inside a function they report as usual.
+
+```astro
+<script is:inline>
+  var count = 0; // not reported: a second copy of this script may declare it again
+  let label = "none"; // not reported: another script may assign it
+  function update() {
+    var next = count + 1; // Unexpected var, use let or const instead.
+    return next;
+  }
+</script>
+```
+
+`Astro` and `Fragment` are globals, a top-level `return` is allowed, and an `interface Props` or `type Props` is used. Type-aware rules don't run in `.astro` files. A component whose template `bun lint` can't read still has its component script and scripts checked, without `no-unused-vars`.
+
+With an `.oxlintrc.json`, `bun lint` does what oxlint does: it checks the component script and the scripts with that config's rules, not the template. The template is read only with Bun's own rules, so a project that keeps an `.oxlintrc.json` in a package gets it by putting `[lint.rules]` in the `bunfig.toml` of the directory above and running `bun lint --disable-nested-config` there. The same goes for the scripts of `.vue` and `.svelte` files. With an `eslint.config.js`, `.astro` files are linted only if that config matches them.
 
 ## Disable a rule in code
 

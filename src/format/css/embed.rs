@@ -78,6 +78,9 @@ struct Writer<'a> {
     /// The writer is inside an item of a `fill`, with no group in between.
     is_directly_in_fill: bool,
     is_in_line_suffix: bool,
+    /// The style sheet is the content of a `<style>` whose line breaks, even those inside a string or a comment, are
+    /// followed by the indentation of the element's content. This is how many levels deeper the writer is.
+    depth_below_root: Option<u32>,
 }
 
 /// True if `doc` has a `breakParent` that isn't inside one of its groups.
@@ -136,6 +139,20 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// `dedentToRoot(hardline)` under a `markAsRoot` around the whole style sheet.
+    fn write_line_at_root(&mut self, f: &mut Formatter<'a>) {
+        use crate::ir::element::DedentMode::Level;
+        let depth = self.depth_below_root.unwrap_or(0);
+        for _ in 0..depth {
+            f.write_element(FormatElement::Tag(Tag::StartDedent(Level)));
+        }
+        f.write_element(FormatElement::Line(LineMode::Hard));
+        f.write_element(FormatElement::ExpandParent);
+        for _ in 0..depth {
+            f.write_element(FormatElement::Tag(Tag::EndDedent(Level)));
+        }
+    }
+
     fn write_between(&mut self, start: Tag, contents: &Doc<'_>, end: Tag, f: &mut Formatter<'a>) {
         f.write_element(FormatElement::Tag(start));
         self.write(contents, f);
@@ -147,6 +164,30 @@ impl<'a> Writer<'a> {
             return;
         }
         match doc {
+            Doc::Text(text) if self.depth_below_root.is_some() => {
+                let lines: Vec<&[u8]> = bun_core::strings::split(text, b"\n").collect();
+                let mut index = 0;
+                while index < lines.len() {
+                    let line = lines[index];
+                    let after = index + 1;
+                    let blank = (lines[after..].iter().take_while(|it| it.is_empty()).count())
+                        .min(lines.len().saturating_sub(after + 1));
+                    if blank == 0 {
+                        self.write_string(line, f);
+                    } else {
+                        // A line break on an empty line prints nothing, so the empty lines are part of the text.
+                        let line = line.trim_ascii_end();
+                        let mut with_empty_lines = Vec::with_capacity(line.len() + blank + 1);
+                        with_empty_lines.extend_from_slice(line);
+                        with_empty_lines.resize(line.len() + blank + 1, b'\n');
+                        f.write_text(&with_empty_lines, None);
+                    }
+                    index = after + blank;
+                    if index < lines.len() {
+                        self.write_line_at_root(f);
+                    }
+                }
+            }
             // Only a string with a placeholder in it gets split.
             Doc::Text(text) if !self.has_placeholders || find_placeholder(text).is_none() => {
                 self.write_string(text, f)
@@ -216,11 +257,17 @@ impl<'a> Writer<'a> {
                 }
             }
             Doc::Indent(contents) => {
-                self.write_between(Tag::StartIndent, contents, Tag::EndIndent, f)
+                let depth = self.depth_below_root;
+                self.depth_below_root = depth.map(|it| it + 1);
+                self.write_between(Tag::StartIndent, contents, Tag::EndIndent, f);
+                self.depth_below_root = depth;
             }
             Doc::Dedent(contents) => {
                 use crate::ir::element::DedentMode::Level;
+                let depth = self.depth_below_root;
+                self.depth_below_root = depth.map(|it| it.saturating_sub(1));
                 self.write_between(Tag::StartDedent(Level), contents, Tag::EndDedent(Level), f);
+                self.depth_below_root = depth;
             }
             // Style sheets never produce these.
             Doc::Align(_, contents) | Doc::DedentToRoot(contents) | Doc::MarkAsRoot(contents) => {
@@ -288,6 +335,9 @@ impl<'a> Writer<'a> {
             Doc::Line(Line::Space) => f.write_element(FormatElement::Line(LineMode::SoftOrSpace)),
             Doc::Line(Line::Soft) => f.write_element(FormatElement::Line(LineMode::Soft)),
             Doc::Line(Line::Hard) => f.write_element(FormatElement::Line(LineMode::Hard)),
+            Doc::Line(Line::Literal) if self.depth_below_root.is_some() => {
+                self.write_line_at_root(f)
+            }
             Doc::Line(Line::Literal) => f.write_text(b"\n", None),
             // Style sheets never produce it.
             Doc::KeepTrailingWhitespace => {}
@@ -302,6 +352,20 @@ pub(crate) fn write_document(document: &Doc<'_>, f: &mut Formatter<'_>) {
         template: None,
         is_directly_in_fill: false,
         is_in_line_suffix: false,
+        depth_below_root: None,
+    };
+    writer.write(document, f);
+}
+
+/// The same for the content of a `<style>` in an Astro component, where every line of the style sheet starts at the
+/// indentation of the content.
+pub(crate) fn write_document_at_root(document: &Doc<'_>, f: &mut Formatter<'_>) {
+    let mut writer = Writer {
+        has_placeholders: false,
+        template: None,
+        is_directly_in_fill: false,
+        is_in_line_suffix: false,
+        depth_below_root: Some(0),
     };
     writer.write(document, f);
 }
@@ -358,6 +422,7 @@ fn print_embed_css<'a>(
             template: Some(template),
             is_directly_in_fill: false,
             is_in_line_suffix: false,
+            depth_below_root: None,
         };
         writer.write(&document, f);
         f.write_element(FormatElement::Tag(Tag::EndIndent));

@@ -13,6 +13,7 @@ use core::ptr;
 
 use bun_core::{ZBox, ZStr};
 
+use crate::udp::sockaddr_storage;
 use crate::{
     ConnectingSocket, InternalSocket, LIBUS_SOCKET_DESCRIPTOR, ListenSocket, Loop,
     NewSocketHandler, OwnedListenSocket, SocketKind, SslCtx, us_bun_verify_error_t, us_socket_t,
@@ -100,6 +101,12 @@ impl core::ops::Deref for InitializedGroup<'_> {
 #[derive(Clone, Copy)]
 pub enum ConnectTarget<'a> {
     Host(&'a [u8], c_int, Option<(&'a ZStr, u16)>),
+    /// Never reaches the resolver. Only a connect to one address binds to `local`.
+    Addresses {
+        addresses: &'a [sockaddr_storage],
+        port: c_int,
+        local: Option<&'a sockaddr_storage>,
+    },
     Unix(&'a [u8]),
     Fd {
         fd: LIBUS_SOCKET_DESCRIPTOR,
@@ -271,6 +278,30 @@ impl SocketGroup {
                     }
                     ptr.cast()
                 }
+                ConnectTarget::Addresses {
+                    addresses,
+                    port,
+                    local,
+                } => {
+                    assert!(!addresses.is_empty());
+                    let mut has_dns_resolved: c_int = 0;
+                    let ptr = us_socket_group_connect_addresses(
+                        self,
+                        kind,
+                        ssl_ctx,
+                        addresses.as_ptr(),
+                        addresses.len(),
+                        port,
+                        local,
+                        options,
+                        EXT_SIZE,
+                        &raw mut has_dns_resolved,
+                    );
+                    if has_dns_resolved == 0 && !ptr.is_null() {
+                        return InternalSocket::Connecting(&*ptr.cast());
+                    }
+                    ptr.cast()
+                }
                 ConnectTarget::Unix(path) => {
                     let (path, len) = (path.as_ptr(), path.len());
                     us_socket_group_connect_unix(self, kind, ssl_ctx, path, len, options, EXT_SIZE)
@@ -375,6 +406,18 @@ unsafe extern "C" {
         port: c_int,
         local_host: *const c_char,
         local_port: c_int,
+        options: c_int,
+        socket_ext_size: c_int,
+        is_connecting: *mut c_int,
+    ) -> *mut c_void;
+    fn us_socket_group_connect_addresses(
+        group: *const SocketGroup,
+        kind: u8,
+        ssl_ctx: Option<&SslCtx>,
+        addresses: *const sockaddr_storage,
+        count: usize,
+        port: c_int,
+        local_address: Option<&sockaddr_storage>,
         options: c_int,
         socket_ext_size: c_int,
         is_connecting: *mut c_int,

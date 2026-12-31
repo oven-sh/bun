@@ -195,6 +195,7 @@ struct us_loop_t;
 struct us_poll_t;
 struct us_udp_socket_t;
 struct us_udp_packet_buffer_t;
+struct sockaddr_storage;
 
 /* BoringSSL/OpenSSL forward decls so the API can be typed without dragging in
  * the OpenSSL headers. These match openssl/base.h's `typedef struct ssl_ctx_st
@@ -469,6 +470,13 @@ void *us_socket_group_connect(us_socket_group_r group, unsigned char kind,
     const char *local_host, int local_port, int options,
     int socket_ext_size, int *is_connecting)
     __attribute__((nonnull(1, 4, 10)));  /* ssl_ctx, local_host nullable */
+/* The same, to one of `addresses` (at least one; their ports are not read). The resolver is not asked.
+ * Only a connect to one address binds to `local_address`. */
+void *us_socket_group_connect_addresses(us_socket_group_r group, unsigned char kind,
+    struct ssl_ctx_st *ssl_ctx, const struct sockaddr_storage *addresses, size_t count, int port,
+    const struct sockaddr_storage *local_address, int options,
+    int socket_ext_size, int *is_connecting)
+    __attribute__((nonnull(1, 4, 10)));  /* ssl_ctx, local_address nullable */
 struct us_socket_t *us_socket_group_connect_unix(us_socket_group_r group,
     unsigned char kind, struct ssl_ctx_st *ssl_ctx,
     const char *server_path, size_t pathlen, int options, int socket_ext_size)

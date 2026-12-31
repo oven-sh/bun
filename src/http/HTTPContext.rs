@@ -10,7 +10,7 @@ use crate::request_trace::Endpoints;
 use crate::ssl_config::{self, SSLConfig};
 use crate::{
     self as http, AlpnOffer, AsyncHTTP, HTTPCertError, HTTPClient, InFlightRequest, InitError,
-    NextStep, ProxyTunnel, get_cert_error_from_no, h2,
+    NextStep, Peer, ProxyTunnel, get_cert_error_from_no, h2,
 };
 use bun_boringssl::ssl_ctx_setup;
 use bun_boringssl_sys::OwnedSslCtx;
@@ -217,10 +217,8 @@ pub struct PooledSocket<const SSL: bool> {
     /// the hostname the handshake verified (`hostname_buf` is the path).
     pub(crate) target_hostname: Box<[u8]>,
     pub(crate) target_port: u16,
-    /// Hash of the effective Proxy-Authorization value so that tunnels
-    /// established with different credentials are not cross-shared.
-    /// 0 = no proxy auth.
-    pub(crate) proxy_auth_hash: u64,
+    /// `HTTPClient::route_hash`.
+    pub(crate) route_hash: u64,
     /// HTTP/2 connection state (HPACK tables, server SETTINGS) when
     /// this socket negotiated "h2". Owned by the pool while parked.
     pub(crate) h2_session: Option<RefPtr<h2::ClientSession>>,
@@ -292,7 +290,7 @@ struct PoolKey<'a> {
     want_tunnel: bool,
     target_hostname: &'a [u8],
     target_port: u16,
-    proxy_auth_hash: u64,
+    route_hash: u64,
     want_h2: AlpnOffer,
     transport: Transport,
     pool_id: u64,
@@ -629,7 +627,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         tunnel: Option<Box<ProxyTunnel>>,
         target_hostname: &[u8],
         target_port: u16,
-        proxy_auth_hash: u64,
+        route_hash: u64,
         h2_session: Option<RefPtr<h2::ClientSession>>,
         unix_path: &[u8],
         pool: crate::PoolOptions,
@@ -678,7 +676,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     Box::default()
                 },
                 target_port,
-                proxy_auth_hash,
+                route_hash,
                 h2_session,
                 pool_id: pool.id,
                 idle_timeout_ms: pool.idle_timeout_ms_or_default(),
@@ -775,7 +773,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         want_tunnel: bool,
         target_hostname: &[u8],
         target_port: u16,
-        proxy_auth_hash: u64,
+        route_hash: u64,
         want_h2: AlpnOffer,
         transport: Transport,
         pool_id: u64,
@@ -792,7 +790,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             want_tunnel,
             target_hostname,
             target_port,
-            proxy_auth_hash,
+            route_hash,
             want_h2,
             transport,
             pool_id,
@@ -816,7 +814,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
             want_tunnel,
             target_hostname,
             target_port,
-            proxy_auth_hash,
+            route_hash,
             want_h2,
             transport,
             pool_id,
@@ -839,8 +837,13 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 continue;
             }
 
+            let required_for_last_handshake = if want_tunnel {
+                required_for_target
+            } else {
+                required_for_socket
+            };
             if socket.did_have_handshaking_error_while_reject_unauthorized_is_false
-                && required_for_target > PeerVerification::None
+                && required_for_last_handshake > PeerVerification::None
             {
                 continue;
             }
@@ -861,7 +864,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 continue;
             }
 
-            if socket.proxy_auth_hash != proxy_auth_hash {
+            if socket.route_hash != route_hash {
                 continue;
             }
 
@@ -1010,7 +1013,10 @@ impl<const SSL: bool> HTTPContext<SSL> {
     }
 
     fn on_connecting(mut client: InFlightRequest, connected: Option<HTTPSocket<SSL>>) {
-        client.trace(|_| crate::request_trace::Event::Connecting);
+        // `wait_for_lookup` has reported it.
+        if client.state.resolved.is_none() {
+            client.trace(|_| crate::request_trace::Event::Connecting);
+        }
         let Some(socket) = connected else {
             client.record_socket_open_errno();
             return client.fail(crate::Error::FailedToOpenSocket);
@@ -1067,17 +1073,13 @@ impl<const SSL: bool> HTTPContext<SSL> {
             let url = client.url.get();
             let want_tunnel = client.http_proxy().is_some() && url.is_https();
             let target_port: u16 = if want_tunnel { url.get_port_auto() } else { 0 };
-            let proxy_auth_hash: u64 = if want_tunnel {
-                client.proxy_auth_hash()
-            } else {
-                0
-            };
+            let route_hash = client.route_hash(want_tunnel);
             while let Some(mut found) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),
                 client.connected_url().hostname,
                 port,
-                client.tls_props.as_deref(),
+                client.tls_props_of(Peer::Socket).map(|tls| &**tls),
                 want_tunnel,
                 // CONNECT TCP target (writeProxyConnect line 346).
                 if want_tunnel {
@@ -1086,7 +1088,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     b""
                 },
                 target_port,
-                proxy_auth_hash,
+                route_hash,
                 if SSL {
                     client.alpn_offer()
                 } else {
@@ -1130,7 +1132,11 @@ impl<const SSL: bool> HTTPContext<SSL> {
 
         bun_removable_features::call_removable!(HttpClient, Abort, need_socket_handlers);
         let hostname = client.connected_url().hostname;
-        let target = uws::ConnectTarget::Host(hostname, port as c_int, None);
+        let target = match &client.state.resolved {
+            Some(resolved) => resolved.target(port),
+            None if client.flags.asks_owner_for_addresses => return client.wait_for_lookup(port),
+            None => uws::ConnectTarget::Host(hostname, port as c_int, None),
+        };
         let connected = Self::open(&self.group, self.secure.as_deref(), target);
         if SSL {
             if connected.is_some() && client.can_offer_h2() {
@@ -1334,7 +1340,9 @@ impl<const SSL: bool> Handler<SSL> {
             client.flags.did_have_handshaking_error = handshake_error.error_no != 0;
             if handshake_success {
                 // only reject the connection if reject_unauthorized == true
-                if client.flags.reject_unauthorized && client.flags.did_have_handshaking_error {
+                if client.rejects_unauthorized(Peer::Socket)
+                    && client.flags.did_have_handshaking_error
+                {
                     return client.close_and_fail::<SSL>(
                         get_cert_error_from_no(handshake_error.error_no),
                         socket,
@@ -1348,7 +1356,7 @@ impl<const SSL: bool> Handler<SSL> {
                 ) {
                     return Continue(());
                 }
-                if client.wants_server_identity_check() {
+                if client.wants_server_identity_check(Peer::Socket) {
                     // SAFETY: the native handle on a TLS socket is `*mut SSL`,
                     // live and non-null after the handshake completes.
                     let ssl = unsafe {
@@ -1357,8 +1365,8 @@ impl<const SSL: bool> Handler<SSL> {
                             .expect("TLS socket has native handle after handshake")
                             .cast::<bun_boringssl_sys::SSL>()
                     };
-                    client.check_server_identity::<SSL>(socket, ssl, true)?;
-                    if client.flags.reject_unauthorized {
+                    client.check_server_identity::<SSL>(socket, ssl, Peer::Socket)?;
+                    if client.rejects_unauthorized(Peer::Socket) {
                         // Peer chain + hostname verified: let the session sink
                         // flush its pending TLS 1.2 ticket (parked before this
                         // dispatch) and cache later TLS 1.3 tickets directly.

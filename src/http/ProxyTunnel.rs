@@ -10,7 +10,7 @@ use crate::http_cert_error::HTTPCertError;
 use crate::http_context::{HTTPSocket, PeerVerification};
 use crate::internal_state::{HTTPStage, TransportEnd, WaitingFor};
 use crate::ssl_wrapper::{Handler as SSLWrapperHandler, SSLWrapper};
-use crate::{AlpnOffer, HTTPClient, NextStep};
+use crate::{AlpnOffer, HTTPClient, NextStep, Peer};
 
 bun_core::declare_scope!(http_proxy_tunnel, visible);
 
@@ -173,7 +173,7 @@ fn on_tunnel_handshake(
         // handshake completed but we may have ssl errors
         client.flags.did_have_handshaking_error = handshake_error.error_no != 0;
         // only reject the connection if reject_unauthorized == true
-        if client.flags.reject_unauthorized && client.flags.did_have_handshaking_error {
+        if client.rejects_unauthorized(Peer::Target) && client.flags.did_have_handshaking_error {
             return Err(crate::get_cert_error_from_no(handshake_error.error_no));
         }
         Ok(first_report)
@@ -189,7 +189,7 @@ fn on_tunnel_handshake(
         });
         Err(
             if handshake_error.error_no <= 0
-                || (client.flags.reject_unauthorized && peer_sent_certificate)
+                || (client.rejects_unauthorized(Peer::Target) && peer_sent_certificate)
             {
                 crate::handshake_failure(handshake_error.error_no)
             } else {
@@ -237,7 +237,7 @@ impl<const IS_SSL: bool> SSLWrapperHandler for ClientHandler<'_, '_, IS_SSL> {
             Err(err) => return self.fail(err),
         }
         let client = &mut *self.client;
-        if client.wants_server_identity_check() {
+        if client.wants_server_identity_check(Peer::Target) {
             let Some(ssl_ptr) = self.wrapper.ssl() else {
                 return;
             };
@@ -245,7 +245,7 @@ impl<const IS_SSL: bool> SSLWrapperHandler for ClientHandler<'_, '_, IS_SSL> {
             // SAFETY: `ssl_ptr` is the live SSL handle from the tunnel's
             // SSLWrapper for the open inner TLS connection (NonNull invariant).
             let ssl = unsafe { &mut *ssl_ptr.as_ptr() };
-            let flow = client.check_server_identity(self.socket, ssl, false);
+            let flow = client.check_server_identity(self.socket, ssl, Peer::Target);
             if flow.is_break() {
                 scoped_log!(
                     http_proxy_tunnel,
@@ -382,11 +382,11 @@ impl ProxyTunnel {
     /// Gives `this` a tunnel, and returns its wrapper.
     fn create(this: &mut HTTPClient) -> Result<SSLWrapper, Error> {
         // The context a direct connection with these options uses.
-        let ssl_ctx = crate::http_thread().ssl_ctx_for(this.tls_props.as_ref())?;
+        let ssl_ctx = crate::http_thread().ssl_ctx_for(this.tls_props_of(Peer::Target))?;
         let wrapper = SSLWrapper::init_with_ctx(ssl_ctx, TlsRole::Client);
         wrapper.enable_server_identity_check();
         // The inner connection's form of the `set_inline_reject` call in `HTTPClient::configure_tls`.
-        if this.flags.reject_unauthorized {
+        if this.rejects_unauthorized(Peer::Target) {
             wrapper.set_inline_reject();
         }
         LIVE_TUNNELS.fetch_add(1, Ordering::Relaxed);

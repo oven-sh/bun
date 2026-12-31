@@ -200,6 +200,8 @@ extern unsigned int us_dispatch_psk(struct ssl_st *ssl, const char *peer_name, c
 extern struct us_socket_t *us_dispatch_ssl_raw_tap(us_socket_r s, char *data, int length);
 
 extern int Bun__addrinfo_get(struct us_loop_t* loop, const char* host, uint16_t port,  struct addrinfo_request** ptr);
+/* A request that has `addresses` as its result and is not in the cache. */
+extern struct addrinfo_request *Bun__addrinfo_fromAddresses(const struct sockaddr_storage* addresses, size_t count);
 /* Fills *out when host is a numeric address (incl. inet_aton shorthand and %zone); 0 when it is a name. */
 extern int Bun__parseIpAddress(const char* host, uint16_t port, struct sockaddr_storage* out);
 extern void Bun__addrinfo_set(struct addrinfo_request* ptr, struct us_connecting_socket_t* socket);

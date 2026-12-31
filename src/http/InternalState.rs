@@ -3,6 +3,7 @@ use bun_core::MutableString;
 use bun_http1::{ChunkedDecoder, ResponseParser};
 use bun_zlib::inflate;
 
+use crate::lookup::{LookupRequest, Resolved};
 use crate::{
     CertificateInfo, Decompressor, Encoding, HTTPRequestBody, HTTPResponseMetadata,
     UnfinishedStream,
@@ -78,6 +79,9 @@ pub struct InternalState<'a> {
     pub(crate) request_stage: HTTPStage,
     pub(crate) response_stage: HTTPStage,
     pub(crate) certificate_info: Option<CertificateInfo>,
+    pub(crate) lookup_request: Option<Box<LookupRequest>>,
+    /// The answer to it, which is good for this attempt only.
+    pub(crate) resolved: Option<Box<Resolved>>,
 }
 
 /// The answer from the JS thread that a request is parked for.
@@ -94,6 +98,8 @@ pub(crate) enum WaitingFor {
     CertCheck,
     /// See [`crate::request_trace::Event::Redirect`].
     NextHopHeaders,
+    /// See [`LookupRequest`].
+    Lookup,
 }
 
 // Struct-of-bools so the
@@ -178,6 +184,8 @@ impl Default for InternalState<'_> {
             request_stage: HTTPStage::Pending,
             response_stage: HTTPStage::Pending,
             certificate_info: None,
+            lookup_request: None,
+            resolved: None,
         }
     }
 }

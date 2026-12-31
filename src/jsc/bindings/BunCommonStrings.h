@@ -32,6 +32,7 @@
     macro(envNoProxy, "no_proxy") \
     macro(fetchOptionCompress, "compress") \
     macro(fetchOptionDecompress, "decompress") \
+    macro(fetchOptionDispatcher, "dispatcher") \
     macro(fetchOptionKeepalive, "keepalive") \
     macro(fetchOptionMaxRedirects, "maxRedirects") \
     macro(fetchOptionProtocol, "protocol") \

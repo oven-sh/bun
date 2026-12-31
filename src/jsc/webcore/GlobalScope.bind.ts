@@ -7,7 +7,7 @@ export default b.module({ rustPath: "crate::webcore::global_scope" });
 
 const ofRealm = { static: true, capability: "heap" } as const;
 
-/** What the global object has as a target of events, as that of a worker, and for `Bun.serve()` and `bun:sql`. Script never gets it. */
+/** What the global object has as a target of events, as that of a worker, and for `Bun.serve()`, `fetch()` and `bun:sql`. Script never gets it. */
 export const GlobalScope = b.class({
   rustPath: "crate::webcore::GlobalScope",
   internalFields: {
@@ -17,6 +17,8 @@ export const GlobalScope = b.class({
     stdioPorts: b.object,
     parentPort: b.instance(() => MessagePort),
     requestParamsPrototype: b.object,
+    dispatcherResolver: b.object,
+    globalDispatcher: b.object,
     postgresResolveQuery: b.object,
     postgresRejectQuery: b.object,
     postgresArrayLiteral: b.object,

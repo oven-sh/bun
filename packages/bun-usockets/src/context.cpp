@@ -545,27 +545,14 @@ static bool try_parse_ip(const char *ip_str, int port, struct sockaddr_storage *
     return Bun__parseIpAddress(ip_str, (uint16_t) port, storage) != 0;
 }
 
-void *us_socket_group_connect(struct us_socket_group_t *group, unsigned char kind,
-        struct ssl_ctx_st *ssl_ctx, const char *host, int port,
-        const char *local_host, int local_port, int options,
+/* Takes the caller's ref on `ai_req`. */
+static void *us_socket_group_connect_addrinfo(struct us_socket_group_t *group, unsigned char kind,
+        struct ssl_ctx_st *ssl_ctx, struct addrinfo_request *ai_req, bool has_result, int port,
+        struct sockaddr_storage *local_addr, int options,
         int socket_ext_size, int *has_dns_resolved) {
     struct us_loop_t *loop = group->loop;
 
-    /* The local address is always a literal IP (Node validates it as one). */
-    struct sockaddr_storage local_addr_storage;
-    struct sockaddr_storage *local_addr = NULL;
-    if (local_host && try_parse_ip(local_host, local_port, &local_addr_storage)) {
-        local_addr = &local_addr_storage;
-    }
-
-    struct sockaddr_storage addr;
-    if (try_parse_ip(host, port, &addr)) {
-        *has_dns_resolved = 1;
-        return us_socket_group_connect_resolved_dns(group, kind, ssl_ctx, &addr, local_addr, options, socket_ext_size);
-    }
-
-    struct addrinfo_request *ai_req;
-    if (Bun__addrinfo_get(loop, host, (uint16_t)port, &ai_req) == 0) {
+    if (has_result) {
         struct addrinfo_result result = Bun__addrinfo_getRequestResult(ai_req);
         /* A cached resolver failure falls through to the connecting-socket path
          * below (same as a multi-address result) so it is reported through the
@@ -608,6 +595,38 @@ void *us_socket_group_connect(struct us_socket_group_t *group, unsigned char kin
     Bun__addrinfo_set(ai_req, c);
 
     return c;
+}
+
+void *us_socket_group_connect(struct us_socket_group_t *group, unsigned char kind,
+        struct ssl_ctx_st *ssl_ctx, const char *host, int port,
+        const char *local_host, int local_port, int options,
+        int socket_ext_size, int *has_dns_resolved) {
+    /* The local address is always a literal IP (Node validates it as one). */
+    struct sockaddr_storage local_addr_storage;
+    struct sockaddr_storage *local_addr = NULL;
+    if (local_host && try_parse_ip(local_host, local_port, &local_addr_storage)) {
+        local_addr = &local_addr_storage;
+    }
+
+    struct sockaddr_storage addr;
+    if (try_parse_ip(host, port, &addr)) {
+        *has_dns_resolved = 1;
+        return us_socket_group_connect_resolved_dns(group, kind, ssl_ctx, &addr, local_addr, options, socket_ext_size);
+    }
+
+    struct addrinfo_request *ai_req;
+    bool has_result = Bun__addrinfo_get(group->loop, host, (uint16_t)port, &ai_req) == 0;
+    return us_socket_group_connect_addrinfo(group, kind, ssl_ctx, ai_req, has_result, port, local_addr, options, socket_ext_size, has_dns_resolved);
+}
+
+void *us_socket_group_connect_addresses(struct us_socket_group_t *group, unsigned char kind,
+        struct ssl_ctx_st *ssl_ctx, const struct sockaddr_storage *addresses, size_t count, int port,
+        const struct sockaddr_storage *local_address, int options,
+        int socket_ext_size, int *has_dns_resolved) {
+    struct sockaddr_storage local_addr;
+    if (local_address) local_addr = *local_address;
+    struct addrinfo_request *ai_req = Bun__addrinfo_fromAddresses(addresses, count);
+    return us_socket_group_connect_addrinfo(group, kind, ssl_ctx, ai_req, true, port, local_address ? &local_addr : NULL, options, socket_ext_size, has_dns_resolved);
 }
 
 struct us_socket_t *us_socket_group_connect_unix(struct us_socket_group_t *group,

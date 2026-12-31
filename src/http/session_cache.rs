@@ -155,7 +155,7 @@ unsafe extern "C" {
 /// the JS `checkServerIdentity` path are excluded because [`arm`] only runs
 /// after the native identity check in `on_handshake`; neither reaches it.
 pub(crate) fn eligible(client: &crate::HTTPClient<'_>) -> bool {
-    client.flags.reject_unauthorized
+    client.rejects_unauthorized(crate::Peer::Socket)
         && !client.signals.get(signals::Field::CertErrors)
         && !bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_FETCH_TLS_SESSION_CACHE
             .get()

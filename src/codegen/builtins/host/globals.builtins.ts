@@ -582,6 +582,8 @@ const requestOptionNames = [
   "level",
   "maxRedirects",
   "session",
+  "dispatcher",
+  "dispatch",
   "protocol",
   "verbose",
   "unix",

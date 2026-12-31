@@ -43,6 +43,9 @@ pub(crate) use self::fetch_session::FetchSession;
 pub(crate) mod request_init;
 use self::request_init::{HeadersInit, InitSources, Input, flag};
 
+#[path = "fetch/dispatcher.rs"]
+pub(crate) mod dispatcher;
+
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
 
@@ -298,6 +301,10 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
     if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
+    // Only script can tell whether the dispatcher lets a request dial it.
+    if dispatcher::global_dispatcher(global_object).is_some() {
+        return Ok(());
+    }
     http::async_http::preconnect(href.into(), crate::socket::http_client_defaults(vm));
     Ok(())
 }
@@ -332,7 +339,16 @@ pub(crate) fn fetch(
     input: JsLocal<'_>,
     init: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    fetch_impl(cx.global(), input.to_js(), init.to_js(), None)
+    fetch_impl(cx.global(), input.to_js(), init.to_js(), Entry::Fetch)
+}
+
+pub(crate) fn fetch_without_dispatcher(
+    cx: &mut JsScope<'_>,
+    input: JsLocal<'_>,
+    init: JsLocal<'_>,
+) -> JsResult<JSValue> {
+    let entry = Entry::WithoutDispatcher;
+    fetch_impl(cx.global(), input.to_js(), init.to_js(), entry)
 }
 
 /// What `session.fetch` is bound from: `fetch()` with `this` as its session.
@@ -342,12 +358,16 @@ pub(crate) fn session_fetch(
     input: JsLocal<'_>,
     init: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    fetch_impl(
-        cx.global(),
-        input.to_js(),
-        init.to_js(),
-        Some(this_value.to_js()),
-    )
+    let entry = Entry::Session(this_value.to_js());
+    fetch_impl(cx.global(), input.to_js(), init.to_js(), entry)
+}
+
+#[derive(Copy, Clone)]
+enum Entry {
+    Fetch,
+    WithoutDispatcher,
+    /// `session.fetch()`: the session, which a `session` in the init does not replace.
+    Session(JSValue),
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -384,8 +404,7 @@ fn fetch_impl(
     ctx: &JSGlobalObject,
     first_arg: JSValue,
     options: JSValue,
-    // `session.fetch()`: the session, which a `session` in the init does not replace.
-    bound_session: Option<JSValue>,
+    entry: Entry,
 ) -> JsResult<JSValue> {
     let context = ctx.bun_vm().context_of_caller();
     // What script of a disposed `Bun.ModuleGraph` starts does not start, and reports nothing: no
@@ -565,9 +584,9 @@ fn fetch_impl(
     )?;
 
     // "session: Bun.FetchSession"
-    let session_hold: Option<fetch_session::SessionHold> = match bound_session {
-        Some(bound) => Some(fetch_session::SessionHold::from_js(global_this, bound)?),
-        None => sources.option(
+    let mut session_hold: Option<fetch_session::SessionHold> = match entry {
+        Entry::Session(bound) => Some(fetch_session::SessionHold::from_js(global_this, bound)?),
+        Entry::Fetch | Entry::WithoutDispatcher => sources.option(
             global_this,
             jsc::CommonString::FetchOptionSession,
             |value| {
@@ -578,7 +597,35 @@ fn fetch_impl(
             },
         )?,
     };
+
+    // "dispatcher: undici.Dispatcher"
+    let mut request_has_dispatcher = false;
+    if url_type == URLType::Remote && !matches!(entry, Entry::WithoutDispatcher) {
+        let given = sources.member(
+            |object| dispatcher::member(global_this, object),
+            |_| Ok(Request::dispatcher(first_arg)),
+        )?;
+        let mut route = match given {
+            Some(given) => dispatcher::route_of(global_this, given, &href)?,
+            None => dispatcher::Route::NotADispatcher,
+        };
+        request_has_dispatcher = !matches!(route, dispatcher::Route::NotADispatcher);
+        if !request_has_dispatcher
+            && session_hold.is_none()
+            && let Some(global_dispatcher) = dispatcher::global_dispatcher(global_this)
+        {
+            route = dispatcher::route_of(global_this, global_dispatcher, &href)?;
+        }
+        if let dispatcher::Route::Session(of_dispatcher) = route
+            && session_hold.replace(of_dispatcher).is_some()
+        {
+            return Err(global_this.throw_invalid_arguments(format_args!(
+                "fetch: cannot use a 'dispatcher' with a 'session'"
+            )));
+        }
+    }
     let session = session_hold.as_ref();
+    let dispatcher_options = session.and_then(|session| session.dispatcher());
 
     // "tls: TLSConfig". A request's `tls` replaces its session's as a whole.
     let mut request_has_tls = false;
@@ -717,6 +764,9 @@ fn fetch_impl(
     let mut proxy_headers: Option<Headers> = None;
     let mut proxy_direct = false;
     let mut proxy_respects_no_proxy = true;
+    let mut proxy_per_scheme: Option<http::ProxySettings<'static>> = None;
+    let mut proxy_per_scheme_has_options = false;
+    let request_has_proxy;
     {
         let proxy_option: Option<fetch_session::ProxyOption> = sources.option(
             global_this,
@@ -728,6 +778,7 @@ fn fetch_impl(
                 })
             },
         )?;
+        request_has_proxy = proxy_option.is_some();
         // The request's own `unix` or `proxy` wins over whichever of the two
         // its session names; they cannot be combined.
         if let Some(session) = session {
@@ -741,7 +792,13 @@ fn fetch_impl(
             }
         }
         let proxy_option = match (proxy_option, session.and_then(|c| c.proxy())) {
-            (None, Some(fetch_session::ProxyOption::Explicit { .. })) if request_has_unix => None,
+            (
+                None,
+                Some(
+                    fetch_session::ProxyOption::Explicit { .. }
+                    | fetch_session::ProxyOption::PerScheme { .. },
+                ),
+            ) if request_has_unix => None,
             (None, Some(from_session)) => Some(from_session.clone()),
             (own, _) => own,
         };
@@ -765,8 +822,50 @@ fn fetch_impl(
                 proxy_headers = headers;
                 proxy_respects_no_proxy = respect_no_proxy;
             }
+            Some(fetch_session::ProxyOption::PerScheme {
+                http,
+                https,
+                no_proxy,
+                headers,
+                falls_back_to_env,
+            }) => {
+                proxy_per_scheme_has_options = !falls_back_to_env || no_proxy.is_some();
+                let env = vm.env_loader();
+                let [env_http, env_https] = if falls_back_to_env {
+                    env.proxy_env_for_both_schemes()
+                } else {
+                    [None; 2]
+                };
+                proxy_per_scheme = http::ProxySettings::new(
+                    (!http.is_empty()).then_some(&*http).or(env_http),
+                    (!https.is_empty()).then_some(&*https).or(env_https),
+                    no_proxy.as_deref().unwrap_or_else(|| env.no_proxy_list()),
+                );
+                proxy_direct = proxy_per_scheme.is_none();
+                proxy_headers = headers;
+            }
         }
     }
+
+    let proxied_tls = dispatcher_options.and_then(|options| {
+        let proxy_tls = options.proxy_tls.as_ref().filter(|_| !request_has_proxy);
+        let tunneled_tls = options.tunneled_tls.as_ref().filter(|_| !request_has_tls);
+        Some(Box::new(http::ProxiedTls {
+            proxy: match proxy_tls {
+                Some(tls) => tls.for_peer(vm),
+                // It is for both ends, as without a dispatcher.
+                None if request_has_tls => return None,
+                None => fetch_session::SessionTls::default().for_peer(vm),
+            },
+            target: tunneled_tls.map_or_else(
+                || http::PeerTls {
+                    props: ssl_config.clone(),
+                    reject_unauthorized,
+                },
+                |tls| tls.for_peer(vm),
+            ),
+        }))
+    });
 
     let pool = session.map(|c| c.pool()).unwrap_or_default();
 
@@ -1081,6 +1180,16 @@ fn fetch_impl(
         )?);
     }
 
+    // A tunnel would take it to the target: https://github.com/nodejs/undici/blob/v7.30.3/lib/dispatcher/proxy-agent.js#L233-L235
+    // The first hop decides: a redirect to another origin drops the header.
+    if let Some(session) = session.filter(|_| dispatcher_options.is_some() && !request_has_proxy)
+        && (proxy.is_some() || (proxy_per_scheme.as_ref()).is_some_and(|it| it.applies_to(&url)))
+        && (headers.as_ref()).is_some_and(|h| h.get(b"proxy-authorization").is_some())
+    {
+        let err = dispatcher::Refusal::ProxyAuthorization.to_js(global_this, session)?;
+        return reject_before_send(global_this, &body, err);
+    }
+
     // Userinfo in the URL is the request's credentials, like curl and
     // `node:http`; an explicit Authorization header wins.
     if !(url.username.is_empty() && url.password.is_empty())
@@ -1325,6 +1434,18 @@ fn fetch_impl(
                 )
                 .to_js());
             }
+            // The upload makes requests of its own, which take the URL of a proxy and nothing else.
+            if let Some(session) = session.filter(|_| dispatcher_options.is_some())
+                && (request_has_dispatcher
+                    || session.lookup().is_some()
+                    || session.needs_tls_options()
+                    || !unix_socket_path.is_empty()
+                    || proxy_headers.is_some()
+                    || proxy_per_scheme_has_options)
+            {
+                let err = dispatcher::Refusal::S3Stream.to_js(global_this, session)?;
+                return reject_before_send(global_this, &body, err);
+            }
             let promise = jsc::JSPromiseStrong::init(global_this);
             let promise_value = promise.value();
 
@@ -1445,6 +1566,7 @@ fn fetch_impl(
 
     let promise_val = promise.value();
 
+    let lookup = session.and_then(|session| session.lookup());
     let url_len = url.href.len();
     let mut request_headers = headers.take().unwrap_or_default();
     let fetch_options = FetchOptions {
@@ -1465,6 +1587,8 @@ fn fetch_impl(
             fetch_tasklet::ProxyPolicy::Explicit {
                 respect_no_proxy: proxy_respects_no_proxy,
             }
+        } else if let Some(settings) = proxy_per_scheme {
+            fetch_tasklet::ProxyPolicy::PerScheme(settings)
         } else if proxy_direct {
             fetch_tasklet::ProxyPolicy::Direct
         } else {
@@ -1474,6 +1598,7 @@ fn fetch_impl(
         url_proxy_buffer: url_proxy_buffer.into_boxed_slice(),
         signal,
         ssl_config: ssl_config.take(),
+        proxied_tls,
         upgraded_connection,
         forced_protocol,
         compress,
@@ -1485,6 +1610,12 @@ fn fetch_impl(
         unix_socket_path: core::mem::take(&mut unix_socket_path),
         pool,
         bypass_pool,
+        lookup: lookup.map_or_else(jsc::strong::Optional::empty, |lookup| {
+            let lookup = lookup.with_async_context_if_needed(global_this);
+            jsc::strong::Optional::create(lookup, global_this)
+        }),
+        pins_unix_socket: dispatcher_options.is_some() && !request_has_unix,
+        pins_origin: dispatcher_options.is_some_and(|options| options.pins_origin),
         fetch_session: session_hold,
         session_check_server_identity,
     };

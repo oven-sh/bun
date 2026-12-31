@@ -13,6 +13,7 @@ use bun_jsc::{
     self as jsc, JSGlobalObject, JSValue, JsCell, JsError, JsRef, JsResult, URLJsc as _,
 };
 use bun_ptr::RefPtr;
+use bun_url::HttpScheme;
 use bun_uws::TlsRole;
 
 use super::request_init::HeadersInit;
@@ -31,6 +32,17 @@ pub(crate) enum ProxyOption {
         headers: Option<Headers>,
         /// `false` sends every request through the proxy, `NO_PROXY` or not.
         respect_no_proxy: bool,
+    },
+    /// undici's `EnvHttpProxyAgent`.
+    PerScheme {
+        /// Empty for none.
+        http: Box<[u8]>,
+        https: Box<[u8]>,
+        /// `None` is that of the environment of the request.
+        no_proxy: Option<Box<[u8]>>,
+        headers: Option<Headers>,
+        /// A scheme without a proxy gets the one that a request without a dispatcher gets.
+        falls_back_to_env: bool,
     },
 }
 
@@ -140,14 +152,7 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
     }
     // `href_from_js` accepts a string or a `URL` and is the sole validator.
     let href = proxy_href(global, url_arg)?;
-    let mut headers = None;
-    if let Some(headers_value) = proxy_arg.get(global, "headers")? {
-        if !headers_value.is_undefined_or_null()
-            && let Some(fetch_headers) = HeadersInit::from_js(global, headers_value)?
-        {
-            headers = Some(from_fetch_headers(global, Some(fetch_headers.get()), None)?);
-        }
-    }
+    let headers = parse_proxy_headers(global, proxy_arg)?;
     let respect_no_proxy = proxy_arg
         .get_boolean_strict(global, "respectNoProxy")?
         .unwrap_or(true);
@@ -158,18 +163,109 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
     }))
 }
 
+fn parse_proxy_headers(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResult<Option<Headers>> {
+    if let Some(headers) = proxy_arg.get(global, "headers")?
+        && !headers.is_undefined_or_null()
+        && let Some(headers) = HeadersInit::from_js(global, headers)?
+    {
+        return from_fetch_headers(global, Some(headers.get()), None).map(Some);
+    }
+    Ok(None)
+}
+
+/// https://github.com/nodejs/undici/blob/v7.30.3/lib/dispatcher/env-http-proxy-agent.js#L26-L38
+fn parse_proxy_per_scheme(global: &JSGlobalObject, options: JSValue) -> JsResult<ProxyOption> {
+    let string = |name: &'static str| -> JsResult<Option<Box<[u8]>>> {
+        Ok(match options.get(global, name)? {
+            Some(value) => Some(value.to_bun_string(global)?.to_owned_slice().into()),
+            None => None,
+        })
+    };
+    let (http, https, no_proxy) = (string("http")?, string("https")?, string("noProxy")?);
+    let headers = parse_proxy_headers(global, options)?;
+    let falls_back_to_env = options.get_boolean_strict(global, "fallsBackToEnv")? == Some(true);
+    let env = global.bun_vm().env_loader();
+    let from_env = |scheme| env.scheme_proxy(scheme).unwrap_or_default().into();
+    let http: Box<[u8]> = http.unwrap_or_else(|| from_env(HttpScheme::Http));
+    let https: Box<[u8]> = https.unwrap_or_else(|| from_env(HttpScheme::Https));
+    Ok(ProxyOption::PerScheme {
+        https: if https.is_empty() {
+            http.clone()
+        } else {
+            https
+        },
+        http,
+        no_proxy,
+        headers,
+        falls_back_to_env,
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct SessionTls {
+    given: Option<http::ssl_config::Builder>,
+    /// `given` resolved at a `tls_defaults_version()`.
+    resolved: JsCell<Option<(u64, http::ssl_config::SharedPtr)>>,
+    reject_unauthorized: Option<bool>,
+}
+
+impl From<TlsOption> for SessionTls {
+    fn from(parsed: TlsOption) -> Self {
+        Self {
+            given: parsed.given,
+            resolved: JsCell::new(None),
+            reject_unauthorized: parsed.reject_unauthorized,
+        }
+    }
+}
+
+impl SessionTls {
+    fn ssl_config(&self, vm: &VirtualMachine) -> Option<http::ssl_config::SharedPtr> {
+        let given = self.given.as_ref()?;
+        let version = vm.tls_defaults_version();
+        if let Some((resolved_at, config)) = self.resolved.get()
+            && *resolved_at == version
+        {
+            return Some(config.clone());
+        }
+        let config = resolve_tls(vm, given.clone());
+        self.resolved.set(Some((version, config.clone())));
+        Some(config)
+    }
+
+    /// False for `rejectUnauthorized: false` alone: a connection made without it only checks more.
+    fn is_needed(&self) -> bool {
+        (self.given.as_ref()).is_some_and(|given| given.requires_custom_request_ctx)
+            || self.reject_unauthorized == Some(true)
+    }
+
+    pub(crate) fn for_peer(&self, vm: &VirtualMachine) -> http::PeerTls {
+        http::PeerTls {
+            props: (self.ssl_config(vm)).or_else(|| crate::socket::http_client_defaults(vm)),
+            reject_unauthorized: (self.reject_unauthorized)
+                .unwrap_or_else(|| vm.get_tls_reject_unauthorized()),
+        }
+    }
+}
+
+/// What the session of an undici dispatcher has, and no `new Bun.FetchSession()`.
+pub(crate) struct DispatcherOptions {
+    pub(crate) proxy_tls: Option<SessionTls>,
+    /// For a target behind a proxy, in place of the session's `tls`.
+    pub(crate) tunneled_tls: Option<SessionTls>,
+    pub(crate) pins_origin: bool,
+}
+
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct FetchSession {
     pool: http::PoolOptions,
     keep_alive: bool,
-    tls: Option<http::ssl_config::Builder>,
-    /// `tls` resolved at a `tls_defaults_version()`.
-    ssl_config: JsCell<Option<(u64, http::ssl_config::SharedPtr)>>,
-    reject_unauthorized: Option<bool>,
+    tls: SessionTls,
     proxy: Option<ProxyOption>,
     unix: Box<[u8]>,
+    dispatcher: Option<Box<DispatcherOptions>>,
     /// Whether a request ever named this session, so its pool can hold sockets.
     used: Cell<bool>,
     /// The wrapper. Strong while a `SessionHold` exists: a request parks its
@@ -217,20 +313,10 @@ impl SessionHold {
         self.session().keep_alive
     }
     pub(crate) fn ssl_config(&self, vm: &VirtualMachine) -> Option<http::ssl_config::SharedPtr> {
-        let session = self.session();
-        let given = session.tls.as_ref()?;
-        let version = vm.tls_defaults_version();
-        if let Some((resolved_at, config)) = session.ssl_config.get()
-            && *resolved_at == version
-        {
-            return Some(config.clone());
-        }
-        let config = resolve_tls(vm, given.clone());
-        session.ssl_config.set(Some((version, config.clone())));
-        Some(config)
+        self.session().tls.ssl_config(vm)
     }
     pub(crate) fn reject_unauthorized(&self) -> Option<bool> {
-        self.session().reject_unauthorized
+        self.session().tls.reject_unauthorized
     }
     pub(crate) fn proxy(&self) -> Option<&ProxyOption> {
         self.session().proxy.as_ref()
@@ -240,6 +326,25 @@ impl SessionHold {
     }
     pub(crate) fn check_server_identity(&self) -> Option<JSValue> {
         js::check_server_identity_get_cached(self.session().this_value.try_get()?)
+    }
+    pub(crate) fn needs_tls_options(&self) -> bool {
+        let is_needed = |tls: &Option<SessionTls>| tls.as_ref().is_some_and(SessionTls::is_needed);
+        self.session().tls.is_needed()
+            || self.check_server_identity().is_some()
+            || (self.dispatcher())
+                .is_some_and(|it| is_needed(&it.proxy_tls) || is_needed(&it.tunneled_tls))
+    }
+    pub(crate) fn tunneled_check_server_identity(&self) -> Option<JSValue> {
+        js::tunneled_check_server_identity_get_cached(self.session().this_value.try_get()?)
+    }
+    pub(crate) fn make_refusal(&self) -> Option<JSValue> {
+        js::make_refusal_get_cached(self.session().this_value.try_get()?)
+    }
+    pub(crate) fn dispatcher(&self) -> Option<&DispatcherOptions> {
+        self.session().dispatcher.as_deref()
+    }
+    pub(crate) fn lookup(&self) -> Option<JSValue> {
+        js::lookup_get_cached(self.session().this_value.try_get()?)
     }
 }
 
@@ -258,11 +363,7 @@ impl FetchSession {
         self.ref_count.get() == 2
     }
 
-    pub(crate) fn constructor<'a>(
-        cx: &mut JsScope<'a>,
-        structure: JsStructure<'a, Self>,
-        init: JsLocal<'a>,
-    ) -> JsResult<JsWrapper<'a, Self>> {
+    fn new(cx: &mut JsScope<'_>) -> Box<Self> {
         let mut this = Box::new(FetchSession {
             pool: http::PoolOptions {
                 id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
@@ -270,27 +371,83 @@ impl FetchSession {
                 max_idle_sockets: 0,
             },
             keep_alive: true,
-            tls: None,
-            ssl_config: JsCell::new(None),
-            reject_unauthorized: None,
+            tls: SessionTls::default(),
             proxy: None,
             unix: Box::default(),
+            dispatcher: None,
             used: Cell::new(false),
             this_value: JsRef::empty(),
             ref_count: Cell::new(1),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FetchSession>(),
         });
         // SAFETY: a heap allocation at its final address; its `Drop` (with the last ref, or when
-        // this constructor fails) disarms the handle.
+        // the options are refused) disarms the handle.
         unsafe {
             bun_jsc::AbortHandle::arm_owner(&raw mut *this, cx.js_thread().context());
         }
+        this
+    }
+
+    pub(crate) fn constructor<'a>(
+        cx: &mut JsScope<'a>,
+        structure: JsStructure<'a, Self>,
+        init: JsLocal<'a>,
+    ) -> JsResult<JsWrapper<'a, Self>> {
+        let mut this = Self::new(cx);
         let check_server_identity = Self::parse_options(&mut this, cx.global(), init.to_js())?;
 
         let this_value = structure.create(&cx.heap, RefPtr::from(this));
         this_value.set_js_ref_weak();
         if let Some(callback) = check_server_identity {
             js::check_server_identity_set_cached(this_value.to_js(), cx.global(), callback);
+        }
+        Ok(this_value)
+    }
+
+    /// `options` is a `SessionOptions` of `thirdparty/undici.ts`.
+    pub(crate) fn for_dispatcher(cx: &mut JsScope<'_>, options: JSValue) -> JsResult<JSValue> {
+        let mut this = Self::new(cx);
+        let global = cx.global();
+        let check_server_identity = Self::parse_options(&mut this, global, options)?;
+        let tls = |name: &'static str| match options.get(global, name)? {
+            Some(tls) => parse_tls(global, tls).map(Some),
+            None => Ok(None),
+        };
+        let (proxy_tls, tunneled_tls) = (tls("proxyTls")?, tls("tunneledTls")?);
+        let tunneled_check_server_identity =
+            (tunneled_tls.as_ref()).and_then(|tls| tls.check_server_identity);
+        this.dispatcher = Some(Box::new(DispatcherOptions {
+            proxy_tls: proxy_tls.map(Into::into),
+            tunneled_tls: tunneled_tls.map(Into::into),
+            pins_origin: options.get_boolean_strict(global, "pinsOrigin")? == Some(true),
+        }));
+        if let Some(proxies) = options.get(global, "proxyPerScheme")? {
+            this.proxy = Some(parse_proxy_per_scheme(global, proxies)?);
+        }
+        let lookup = options.get(global, "lookup")?;
+        let make_refusal = options.get(global, "makeRefusal")?;
+        if lookup.is_some() || check_server_identity.is_some() {
+            // Many programs make an agent for each request: https://github.com/nodejs/undici/blob/v7.30.3/lib/dispatcher/client.js#L253
+            this.pool.idle_timeout_ms = 4000;
+        } else {
+            // The pool compares all the other options.
+            this.pool = http::PoolOptions::default();
+        }
+
+        let this_value = js::create(&cx.heap, RefPtr::from(this));
+        this_value.set_js_ref_weak();
+        let (this_value, global) = (this_value.to_js(), cx.global());
+        if let Some(callback) = check_server_identity {
+            js::check_server_identity_set_cached(this_value, global, callback);
+        }
+        if let Some(callback) = tunneled_check_server_identity {
+            js::tunneled_check_server_identity_set_cached(this_value, global, callback);
+        }
+        if let Some(lookup) = lookup {
+            js::lookup_set_cached(this_value, global, lookup);
+        }
+        if let Some(make_refusal) = make_refusal {
+            js::make_refusal_set_cached(this_value, global, make_refusal);
         }
         Ok(this_value)
     }
@@ -314,9 +471,8 @@ impl FetchSession {
         if let Some(tls) = options.get(global, "tls")? {
             if tls.is_object() {
                 let parsed = parse_tls(global, tls)?;
-                this.tls = parsed.given;
-                this.reject_unauthorized = parsed.reject_unauthorized;
                 check_server_identity = parsed.check_server_identity;
+                this.tls = parsed.into();
             } else if !tls.is_undefined_or_null() {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "FetchSession: 'tls' must be an object"
@@ -415,7 +571,8 @@ impl FetchSession {
     /// Close this session's idle keep-alive connections. Requests in flight
     /// finish, and the session stays usable.
     pub(crate) fn close(&self) {
-        if self.used.get() && http::http_thread::is_initialized() {
+        let has_own_pool = self.pool.id != http::PoolOptions::default().id;
+        if has_own_pool && self.used.get() && http::http_thread::is_initialized() {
             http::HTTPThread::schedule_pool_close(self.pool.id);
         }
     }

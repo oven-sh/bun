@@ -6,6 +6,7 @@ use bun_core::{MutableString, String as BunString};
 use bun_event_loop::{ConcurrentTask::ConcurrentTask, Task, Taskable};
 use bun_http as http;
 use bun_http::Method;
+use bun_http::lookup::LookupRequest;
 use bun_http::request_trace::Event as TraceEvent;
 use bun_http::{
     AsyncHTTP, CertificateInfo, FetchRedirect, HTTPClientResult, HTTPResponseMetadata, Headers,
@@ -31,6 +32,7 @@ use crate::generated_bindgen::fetch_tasklet::{
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::blob::{Any as AnyBlob, Blob, SizeType as BlobSizeType, Store as BlobStore};
 use crate::webcore::body::{self, Body, Value as BodyValue, ValueError as BodyValueError};
+use crate::webcore::fetch::dispatcher::Refusal;
 use crate::webcore::fetch::fetch_request_body_sink::FetchRequestBodySink;
 use crate::webcore::fetch::fetch_trace::{self, FetchTrace};
 use crate::webcore::readable_stream::{NativeRef, ReadableStream, Strong as ReadableStreamStrong};
@@ -262,7 +264,10 @@ pub struct FetchTasklet {
     pub(crate) fetch_session: Option<super::fetch_session::SessionHold>,
     /// The session has the callback, and holds it; `fetch_session` holds the session.
     pub(crate) session_check_server_identity: bool,
-    pub(crate) reject_unauthorized: bool,
+    /// The session's, in the async context of the caller of `fetch()`, until nothing is left to dial.
+    lookup: StrongOptional,
+    /// What it last returned: an object with `cancel()` while the lookup is pending, and an `error` if it failed.
+    lookup_outcome: StrongOptional,
     /// True for upgraded connections, HTTP/2 (DATA frames) and `Content-Length` framing.
     skip_chunked_framing: Cell<bool>,
     pub(crate) unix_socket_path: Box<[u8]>,
@@ -769,6 +774,7 @@ impl FetchTasklet {
             None
         };
         let is_done = !progress.result.has_more;
+        let lookup_request = progress.result.lookup_request.take();
         // Cloned: the HTTP thread can take the stored ref once the lock is released.
         let mut next_update = (!is_done).then(|| JsThreadRef(this.clone()));
         if deferred_failure.is_none() {
@@ -781,11 +787,60 @@ impl FetchTasklet {
             this.deferred_failure.set(deferred_failure);
             vm.event_loop().enqueue_task(Task::new::<Self>(update));
         }
-        result?;
-        if this.trace.get().is_some() {
-            // What this update settled is heard of after this task.
-            this.publish_trace_events()?;
-            this.publish_trace_error(failed.as_ref())?;
+        let result = result.and_then(|()| {
+            if this.trace.get().is_some() {
+                // What this update settled is heard of after this task.
+                this.publish_trace_events()?;
+                this.publish_trace_error(failed.as_ref())?;
+            }
+            if this.lookup.has() && !this.promise.read(|it| it.has_value()) {
+                this.end_lookups()?;
+            }
+            match &lookup_request {
+                Some(request) => this.start_lookup(request),
+                None => Ok(()),
+            }
+        });
+        if result.is_err() && lookup_request.is_some() {
+            this.abort_task();
+        }
+        result
+    }
+
+    /// The stores of their async context may lead to the Response, whose collection ends the request.
+    fn end_lookups(&self) -> JsResult<()> {
+        let global = self.global_this;
+        self.lookup.clear();
+        if let Some(outcome) = self.lookup_outcome.try_swap()
+            && global.bun_vm().script_allowed()
+            && let Some(cancel) = outcome.get(&global, "cancel")?
+        {
+            cancel.call(&global, JSValue::UNDEFINED, &[])?;
+        }
+        Ok(())
+    }
+
+    /// Must be called without the `progress` lock held. The answer comes through `dispatcher::answer_lookup`.
+    fn start_lookup(&self, request: &LookupRequest) -> JsResult<()> {
+        let global = self.global_this;
+        let mut outcome = JSValue::UNDEFINED;
+        if let (Some(lookup), Some(id)) = (self.lookup.get(), self.async_http_id.get())
+            && global.bun_vm().script_allowed()
+            && !self.signal_store.aborted.load(Ordering::Relaxed)
+        {
+            let arguments = [
+                JSValue::js_number(id as f64),
+                bun_string_jsc::create_utf8_for_js(&global, &request.hostname)?,
+                JSValue::js_number(request.port.into()),
+                JSValue::js_boolean(request.is_proxy),
+            ];
+            outcome = lookup.call(&global, JSValue::UNDEFINED, &arguments)?;
+        }
+        if outcome.is_object() {
+            self.lookup_outcome.set(&global, outcome);
+        } else {
+            // Nobody was called, so nobody answers.
+            self.abort_transport();
         }
         Ok(())
     }
@@ -994,10 +1049,9 @@ impl FetchTasklet {
         // failure) and would otherwise be dropped, leaving the socket parked
         // until the idle timeout.
         if let Some(certificate_info) = progress.result.certificate_info.take() {
-            // With `rejectUnauthorized: false` the callback still runs, like
-            // Node's, but its verdict is not enforced.
             let verdict = self.run_check_server_identity(&certificate_info);
-            if self.reject_unauthorized && !self.enforce_server_identity_verdict(progress, verdict)
+            if certificate_info.is_verdict_enforced
+                && !self.enforce_server_identity_verdict(progress, verdict)
             {
                 bun_output::scoped_log!(FetchTasklet, "onProgressUpdate: aborted due certError");
                 drop(certificate_info);
@@ -1138,7 +1192,8 @@ impl FetchTasklet {
         &self,
         certificate_info: &CertificateInfo,
     ) -> Result<(), Option<JSValue>> {
-        let Some(check_server_identity) = self.check_server_identity_callback() else {
+        let callback = self.check_server_identity_callback(certificate_info.is_tunneled);
+        let Some(check_server_identity) = callback else {
             return Err(None);
         };
         check_server_identity.ensure_still_alive();
@@ -1211,12 +1266,15 @@ impl FetchTasklet {
     }
 
     /// The request's own `checkServerIdentity`, else its session's.
-    fn check_server_identity_callback(&self) -> Option<JSValue> {
+    fn check_server_identity_callback(&self, is_tunneled: bool) -> Option<JSValue> {
         self.check_server_identity.get().or_else(|| {
             if !self.session_check_server_identity {
                 return None;
             }
-            self.fetch_session.as_ref()?.check_server_identity()
+            let session = self.fetch_session.as_ref()?;
+            (session.tunneled_check_server_identity())
+                .filter(|_| is_tunneled)
+                .or_else(|| session.check_server_identity())
         })
     }
 
@@ -1275,6 +1333,26 @@ impl FetchTasklet {
                     .unwrap_or_else(|e| global_this.take_exception(e));
                 return BodyValueError::JSValue(StrongOptional::create(error, &global_this));
             }
+        }
+
+        if fail == http::Error::LookupFailed
+            && let Some(outcome) = self.lookup_outcome.get()
+        {
+            let global_this = self.global_this;
+            let error = (outcome.get(&global_this, "error"))
+                .unwrap_or_else(|e| Some(global_this.take_exception(e)));
+            if let Some(error) = error {
+                return BodyValueError::JSValue(StrongOptional::create(error, &global_this));
+            }
+        }
+
+        if fail == http::Error::RedirectLeavesOrigin
+            && let Some(session) = &self.fetch_session
+        {
+            let global_this = self.global_this;
+            let error = (Refusal::Origin.to_js(&global_this, session))
+                .unwrap_or_else(|e| global_this.take_exception(e));
+            return BodyValueError::JSValue(StrongOptional::create(error, &global_this));
         }
 
         if fail == http::Error::RequestBodyLengthMismatch {
@@ -1978,7 +2056,8 @@ impl FetchTasklet {
             check_server_identity: fetch_options.check_server_identity,
             fetch_session: fetch_options.fetch_session,
             session_check_server_identity: fetch_options.session_check_server_identity,
-            reject_unauthorized: fetch_options.reject_unauthorized,
+            lookup: fetch_options.lookup,
+            lookup_outcome: Default::default(),
             skip_chunked_framing: fetch_options.upgraded_connection.into(),
             unix_socket_path: fetch_options.unix_socket_path,
             waiting: Cell::new(None),
@@ -1995,8 +2074,10 @@ impl FetchTasklet {
         // hop (`HTTPClient::reevaluate_proxy_for_redirect`). `ProxySettings`
         // owns copies of the env values, so a later `process.env.HTTP_PROXY =
         // ...` on the JS thread cannot invalidate them mid-request.
+        let has_explicit_proxy = matches!(fetch_options.proxy, ProxyPolicy::Explicit { .. });
         let proxy_settings = match fetch_options.proxy {
             ProxyPolicy::Direct => None,
+            ProxyPolicy::PerScheme(settings) => Some(settings),
             ProxyPolicy::Explicit { respect_no_proxy } => {
                 let href = &fetch_tasklet.url_proxy_buffer[fetch_options.url_len..];
                 http::ProxySettings::from_explicit(href, env, respect_no_proxy)
@@ -2026,7 +2107,7 @@ impl FetchTasklet {
         // The callback keeps a request on HTTP/1.1. Under `rejectUnauthorized:
         // false` its verdict is not enforced, so a request pinned to h2/h3
         // goes ahead without it.
-        let advisory_on_pinned_protocol = !fetch_tasklet.reject_unauthorized
+        let advisory_on_pinned_protocol = !fetch_options.reject_unauthorized
             && matches!(
                 fetch_options.forced_protocol,
                 Some(http::Protocol::Http2 | http::Protocol::Http3)
@@ -2064,6 +2145,7 @@ impl FetchTasklet {
                 reject_unauthorized: Some(fetch_options.reject_unauthorized),
                 verbose: Some(fetch_options.verbose),
                 tls_props: fetch_options.ssl_config,
+                proxied_tls: fetch_options.proxied_tls,
                 compress: fetch_options.compress,
                 pool: fetch_options.pool,
                 bypass_pool: fetch_options.bypass_pool,
@@ -2076,6 +2158,9 @@ impl FetchTasklet {
         http.client.flags.is_streaming_request_body = is_stream;
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
         http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
+        http.client.flags.asks_owner_for_addresses = fetch_tasklet.lookup.has();
+        http.client.flags.pins_unix_socket = fetch_options.pins_unix_socket;
+        http.client.flags.pins_origin = fetch_options.pins_origin;
         if fetch_options.upgraded_connection {
             http.client.expect_upgrade();
         }
@@ -2102,7 +2187,7 @@ impl FetchTasklet {
 
         if let Some(sendfile) = sendfile {
             debug_assert!(url_is_http);
-            debug_assert!(!matches!(fetch_options.proxy, ProxyPolicy::Explicit { .. }));
+            debug_assert!(!has_explicit_proxy);
             http.request_body = http::HTTPRequestBody::Sendfile(sendfile);
         }
 
@@ -2702,11 +2787,15 @@ pub(crate) struct FetchOptions {
     pub(crate) check_server_identity: StrongOptional,
     pub(crate) unix_socket_path: Box<[u8]>,
     pub(crate) ssl_config: Option<http::ssl_config::SharedPtr>,
+    pub(crate) proxied_tls: Option<Box<http::ProxiedTls>>,
     pub(crate) upgraded_connection: bool,
     pub(crate) forced_protocol: Option<http::Protocol>,
     pub(crate) compress: Option<http::compress_body::CompressOption>,
     pub(crate) pool: http::PoolOptions,
     pub(crate) bypass_pool: bool,
+    pub(crate) lookup: StrongOptional,
+    pub(crate) pins_unix_socket: bool,
+    pub(crate) pins_origin: bool,
     pub(crate) fetch_session: Option<super::fetch_session::SessionHold>,
     /// The session has the callback, and holds it; `fetch_session` holds the session.
     pub(crate) session_check_server_identity: bool,
@@ -2720,7 +2809,10 @@ pub(crate) enum ProxyPolicy {
     Direct,
     /// The rest of `url_proxy_buffer`, for every hop `NO_PROXY` does not
     /// exempt when it is respected.
-    Explicit { respect_no_proxy: bool },
+    Explicit {
+        respect_no_proxy: bool,
+    },
+    PerScheme(http::ProxySettings<'static>),
 }
 
 pub(crate) struct FetchTaskletPromiseSettle {

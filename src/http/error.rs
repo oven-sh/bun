@@ -43,6 +43,8 @@ pub enum Error {
     ConnectionClosed,
     #[error("DNSResolveFailed")]
     DNSResolveFailed,
+    #[error("LookupFailed")]
+    LookupFailed,
     #[error("ConnectionRefused")]
     ConnectionRefused,
     #[error("TooManyRedirects")]
@@ -71,6 +73,8 @@ pub enum Error {
     UnsupportedRedirectProtocol,
     #[error("RedirectURLInvalid")]
     RedirectURLInvalid,
+    #[error("RedirectLeavesOrigin")]
+    RedirectLeavesOrigin,
     #[error("UnexpectedRedirect")]
     UnexpectedRedirect,
     #[error("ShortRead")]
@@ -277,6 +281,7 @@ impl Error {
             Self::HTTP2Unsupported => "HTTP2Unsupported",
             Self::ConnectionClosed => "ConnectionClosed",
             Self::DNSResolveFailed => "DNSResolveFailed",
+            Self::LookupFailed => "LookupFailed",
             Self::ConnectionRefused => "ConnectionRefused",
             Self::TooManyRedirects => "TooManyRedirects",
             Self::HTTP3Unsupported => "HTTP3Unsupported",
@@ -291,6 +296,7 @@ impl Error {
             Self::RequestBodyLengthMismatch => "RequestBodyLengthMismatch",
             Self::UnsupportedRedirectProtocol => "UnsupportedRedirectProtocol",
             Self::RedirectURLInvalid => "RedirectURLInvalid",
+            Self::RedirectLeavesOrigin => "RedirectLeavesOrigin",
             Self::UnexpectedRedirect => "UnexpectedRedirect",
             Self::ShortRead => "ShortRead",
             Self::HTTP3HandshakeFailed => "HTTP3HandshakeFailed",

@@ -156,13 +156,15 @@ impl<'a> Expansion<'a> {
                     ast::Atom::Simple(s) => s,
                     ast::Atom::Compound(c) => &c.atoms[me.word_idx as usize],
                 };
+                let expand_tilde = matches!(simple, ast::SimpleAtom::Tilde)
+                    && Self::tilde_is_home(atom, me.word_idx as usize);
                 let Some(sub) = Self::expand_simple_no_io(
                     &interp.envs[me.base.shell],
                     simple,
                     &mut me.current_out,
                     &mut me.meta_offsets,
                     &mut me.has_quoted_empty,
-                    true,
+                    expand_tilde,
                     &mut interp.var_argv,
                 ) else {
                     me.word_idx += 1;
@@ -407,6 +409,52 @@ impl<'a> Expansion<'a> {
         );
         ShellGlobTask::create_and_schedule(interp, this, walker);
         Yield::suspended()
+    }
+
+    /// Braces expand before `~` does: it is the home directory in `{a,~/b}`, but not in `a{,~}` or `{~1,~2}`.
+    fn tilde_is_home(word: &ast::Atom, idx: usize) -> bool {
+        let ast::Atom::Compound(compound) = word else {
+            return true;
+        };
+        word.has_brace_expansion()
+            && Self::adjacent_in_variant(compound.atoms.iter().take(idx).rev(), -1).is_none()
+            && match Self::adjacent_in_variant(compound.atoms.iter().skip(idx + 1), 1) {
+                Some(ast::SimpleAtom::Text([first, ..])) => bun_paths::is_sep(*first),
+                Some(
+                    ast::SimpleAtom::Asterisk
+                    | ast::SimpleAtom::DoubleAsterisk
+                    | ast::SimpleAtom::Comma,
+                ) => false,
+                _ => true,
+            }
+    }
+
+    /// The first of `atoms` that is not the rest of an enclosing brace group. `direction` is -1 if they run backwards.
+    fn adjacent_in_variant<'s, 'ast>(
+        mut atoms: impl Iterator<Item = &'s ast::SimpleAtom<'ast>>,
+        direction: i32,
+    ) -> Option<&'s ast::SimpleAtom<'ast>> {
+        let depth_change = |atom: &ast::SimpleAtom| match atom {
+            ast::SimpleAtom::BraceBegin => direction,
+            ast::SimpleAtom::BraceEnd => -direction,
+            _ => 0,
+        };
+        while let Some(atom) = atoms.next() {
+            let leaves_group = match atom {
+                ast::SimpleAtom::Comma => {
+                    let mut depth = 0;
+                    atoms.any(|skipped| {
+                        depth += depth_change(skipped);
+                        depth < 0
+                    })
+                }
+                _ => depth_change(atom) < 0,
+            };
+            if !leaves_group {
+                return Some(atom);
+            }
+        }
+        None
     }
 
     /// Appends the no-IO expansion of

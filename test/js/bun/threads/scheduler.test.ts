@@ -1438,10 +1438,17 @@ test.concurrent.skipIf(!canPreload || isMusl)(
   },
 );
 
+const notifiedByRoot = `(
+  setInterval(() => Atomics.notify(state, "done"), 100).unref(),
+  () => { while (!Atomics.load(state, "done")) Atomics.wait(state, "done", 0); }
+)`;
+
 test.skipIf(!isLinux).each([
   ["computes and none waits", `() => { while (!Atomics.load(state, "done")); }`, false],
   ["keeps sleeping", `() => { while (!Atomics.load(state, "done")) Bun.sleepSync(2); }`, false],
   ["sleeps during a join()", `() => { while (!Atomics.load(state, "done")) Bun.sleepSync(2); }`, true],
+  // A Thread that is woken while no core is free ends the doze.
+  ...(availableParallelism() < 2 ? [] : [["is notified now and then", notifiedByRoot, false]]),
   ["sleeps for longer", `() => { while (!Atomics.load(state, "done")) Bun.sleepSync(16); }`, false],
   ["keeps awaiting a timer", `async () => { while (!Atomics.load(state, "done")) await Bun.sleep(2); }`, false],
 ])("the monitor seldom wakes while a Thread %s", async (_, body, joins) => {
@@ -1480,6 +1487,8 @@ const manyDormantThreads = `
   for (let i = 0; i < 8; i++) new Thread(async () => { Atomics.add(dormant, "count", 1); await new Promise(() => {}); });
   while (Atomics.load(dormant, "count") < 8) await Bun.sleep(1);`;
 
+// Elsewhere these times would measure the system's time slices, which can be longer than the limits.
+const monitorDozes = !isWindows;
 // Nothing can run beside a Thread that spins then, until its time slice ends.
 const hasOneCore = availableParallelism() < 2;
 const spinForNewThread = `new Thread(() => Atomics.store(state, "value", 1)); while (!Atomics.exchange(state, "value", 0));`;
@@ -1509,17 +1518,18 @@ test.each([
     WTF_numberOfProcessorCores: "1",
   });
   expect(result).toEqual({ stdout: expect.stringMatching(/^[\d.]+\n$/), stderr: "", exitCode: 0 });
-  expect(Number(result.stdout), dependsOnLoad).toBeLessThan(22);
+  if (monitorDozes) expect(Number(result.stdout), dependsOnLoad).toBeLessThan(22);
 });
 
 describe("a monitor that dozes", () => {
-  async function lowerQuartile(body: string, cores: number) {
+  // Load only adds time, and a wait for the monitor would be in nearly every round.
+  async function lowTime(body: string, cores: number) {
     const script = `
       const now = () => performance.now(), state = { value: 0 }, times = [];
       const spin = ms => { for (const end = now() + ms; now() < end;); };
       const nap = count => { while (count--) Bun.sleepSync(1); };
       ${body}
-      console.log(Math.round(times.sort((a, b) => a - b)[times.length >> 2]));
+      console.log(Math.round(times.sort((a, b) => a - b)[times.length >> 3]));
       process.exit();`;
     const result = await run([bunExe(), "--no-warnings", "--useJSThreads", "-e", script], {
       WTF_numberOfProcessorCores: String(cores),
@@ -1528,32 +1538,47 @@ describe("a monitor that dozes", () => {
     return Number(result.stdout);
   }
 
-  test("finds a deadlock while old deadlines pass", async () => {
-    const body = `
-      const started = { count: 0 };
-      for (let i = 0; i < 40; i++) new Thread(() => {
-        Atomics.add(started, "count", 1);
-        Atomics.wait(state, "value", 0);
-        Atomics.wait(state, "value", 1, 100 + 35 * i);
-        Atomics.wait({ value: 0 }, "value", 0);
-      });
-      while (Atomics.load(started, "count") < 40) nap(1);
-      const last = new Thread(async () => {
-        for (const value of [1, 2]) {
-          Atomics.store(state, "value", value);
-          Atomics.notify(state, "value");
-          nap(30);
-        }
-        state.start = now();
-        await new Promise(() => {});
-      });
+  // With twice as many Threads, the tests below pass whatever the monitor does during a doze.
+  const deadlockAmongOldDeadlines = `
+    const started = { count: 0 };
+    for (let i = 0; i < 40; i++) new Thread(() => {
+      Atomics.add(started, "count", 1);
+      Atomics.wait(state, "value", 0);
+      Atomics.wait(state, "value", 1, 100 + 35 * i);
+      Atomics.wait({ value: 0 }, "value", 0);
+    });
+    while (Atomics.load(started, "count") < 40) nap(1);
+    const last = new Thread(async () => {
+      Atomics.add(started, "count", 1);
+      for (const value of [1, 2]) {
+        Atomics.store(state, "value", value);
+        Atomics.notify(state, "value");
+        nap(30);
+      }
+      state.start = now();
+      await new Promise(() => {});
+    });
+    while (Atomics.load(started, "count") <= 40) nap(1);`;
+
+  test("tells a blocked root of a deadlock while old deadlines pass", async () => {
+    const body = `${deadlockAmongOldDeadlines}
       try {
         last.join();
       } catch (error) {
         if (!error.message.startsWith("Deadlock")) throw error;
         times.push(now() - state.start);
       }`;
-    expect(await lowerQuartile(body, 16), dependsOnLoad).toBeLessThan(600);
+    expect(await lowTime(body, 16), dependsOnLoad).toBeLessThan(600);
+  });
+
+  // It collects first, which takes too long in a slow build.
+  test.skipIf(isDebug || isASAN)("tells an idle root of a deadlock while old deadlines pass", async () => {
+    const body = `${deadlockAmongOldDeadlines}
+      new Thread(() => last.join());
+      const error = await new Promise(resolve => process.once("uncaughtException", resolve));
+      if (!error.message.startsWith("Deadlock")) throw error;
+      times.push(now() - state.start);`;
+    expect(await lowTime(body, 16), dependsOnLoad).toBeLessThan(1100);
   });
 
   // Threads spin for each other, and the limits are too tight for the timers of other systems and for slow builds.
@@ -1574,7 +1599,7 @@ describe("a monitor that dozes", () => {
           times.push(now() - start);
         }
       }).join();`;
-    expect(await lowerQuartile(body, 3), dependsOnLoad).toBeLessThan(15);
+    expect(await lowTime(body, 3), dependsOnLoad).toBeLessThan(15);
   });
 
   test.skipIf(isTooSlow)("knows since when a carrier has been running", async () => {
@@ -1595,7 +1620,7 @@ describe("a monitor that dozes", () => {
         times.push(now() - start);
         Atomics.store(bell, "value", 0);
       }`;
-    expect(await lowerQuartile(body, 1), dependsOnLoad).toBeLessThan(8);
+    expect(await lowTime(body, 1), dependsOnLoad).toBeLessThan(8);
   });
 });
 
@@ -1643,11 +1668,11 @@ test.each([
     WTF_numberOfProcessorCores: "1",
   });
   expect(result).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
-  expect(Number(result.stdout), dependsOnLoad).toBeLessThan(60);
+  if (monitorDozes) expect(Number(result.stdout), dependsOnLoad).toBeLessThan(60);
 });
 
 test.skipIf(!isLinux)("the monitor wakes for a joiner that becomes ready after a long run", async () => {
-  // The monitor looks by itself after 100 and 200 ms, so the second part runs between two looks.
+  // The second part is shorter than the time between two looks. The next test rules out that one falls into it.
   const script = `
     const spin = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
     await new Thread(() => {

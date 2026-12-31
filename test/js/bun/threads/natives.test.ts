@@ -7,12 +7,12 @@ import { names } from "./natives-fixture.js";
 const fixture = join(import.meta.dir, "natives-fixture.js");
 const passed = { stdout: "done\n", stderr: "", exitCode: 0 };
 
-async function run(cmd: string[], files: Record<string, string> = {}) {
+async function run(cmd: string[], files: Record<string, string> = {}, env = {}) {
   using dir = tempDir("threads-natives", files);
   await using proc = Bun.spawn({
     cmd,
     cwd: String(dir),
-    env: { ...bunEnv, STEPS: isDebug ? "10" : "100", MAX_GROWTH_MB: isDebug || isASAN ? "200" : "100" },
+    env: { ...bunEnv, STEPS: isDebug ? "10" : "100", MAX_GROWTH_MB: isDebug || isASAN ? "200" : "100", ...env },
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -36,6 +36,26 @@ describe("bun --useJSThreads", () => {
       expect(stdout).toBe("500\n");
     },
   );
+
+  test.concurrent("Threads that follow a signal briefly do not pile up beside those that still follow it", async () => {
+    const script = `
+      import { heapStats } from "bun:jsc";
+      const { signal } = new AbortController();
+      const follow = () => void (signal.onabort = () => {});
+      function followBriefly(others) {
+        follow();
+        if (others) new Thread(followBriefly, others - 1).join();
+        signal.onabort = null;
+      }
+      for (let i = 0; i < 100; i++) await new Thread(follow).asyncJoin();
+      for (let i = 0; i < 250; i++) await new Thread(followBriefly, 7).asyncJoin();
+      Bun.gc(true);
+      console.log(heapStats().objectTypeCounts.AbortSignal);`;
+    const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    const result = await run([bunExe(), "--useJSThreads", "-e", script], {}, env);
+    expect(result).toEqual({ ...passed, stdout: expect.stringMatching(/^\d+\n$/) });
+    expect(Number(result.stdout)).toBeLessThan(260);
+  });
 
   test.concurrent("a collection in the getter of BlockList's rules does not wait for a thread in check()", async () => {
     const script = `

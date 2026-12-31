@@ -214,7 +214,8 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     JSC::JSGlobalObject* realm = JSC::asObject(cell)->realm();
     JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm);
     JSC::JSValue standIn = standIns->get(cell);
-    if (standIn.isUndefined()) {
+    // Another Thread can take over that of a signal once this one's event loop has ended, and tasks of the engine still run then.
+    if (standIn.isUndefined() || (signal && !belongsToThisThread(standIn.asCell()))) {
         // Performance has ownerMayMove for the sake of the realm's instance.
         becomeOwner(vm);
         if (isRedisClient)

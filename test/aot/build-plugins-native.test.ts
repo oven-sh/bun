@@ -71,6 +71,15 @@ build.onResolve({ filter: /^virtual:/ }, (args: any) => ({ path: args.path.slice
 build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: 'export const a = "quiet virtual";', loader: "js" }));`,
       ],
     },
+    "onBeforeParse that only reads a file leaves its import's type alone": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport text from "./a.data" with { type: "text" }; import json from "./b.data" with { type: "json" }; console.log(text, json.b);`,
+        "a.data": "quiet text",
+        "b.data": `{ "b": "quiet json" }`,
+      },
+      plugins: [`${napiModule} build.onBeforeParse({ filter: /.*/ }, { napiModule, symbol: "peek" });`],
+      prints: "quiet text quiet json\n",
+    },
     "the external value, and how many files the plugin sees": {
       files,
       plugins: [

@@ -346,7 +346,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 server_file_string: jsc::StrongOptional::empty(),
             });
 
-            dev.graphs.route_lookup.put(
+            dev.graphs.add_route_of_file(
                 server_file,
                 RouteIndexAndRecurseFlag::new(router::Type::root_route_index(type_index), true),
             );
@@ -359,6 +359,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
     // line saying the server is ready shows quicker, and route errors show up
     // after that line.
     dev.scan_initial_routes()?;
+    dev.add_client_pages_outside_of_their_router();
 
     debug_assert!(dev.magic == Magic::Valid);
 
@@ -541,6 +542,30 @@ impl DevServer {
         Ok(())
     }
 
+    /// A page that is a symlink, or in a symlinked folder, has the path of the file it leads to. The
+    /// folder of its router does not hold that path.
+    fn add_client_pages_outside_of_their_router(&mut self) {
+        let mut view = self.framework.as_bundler_view();
+        let framework = Arc::get_mut(&mut view).expect("a new view has one owner");
+        let keys = self.graphs.server.bundled_files.keys();
+        let mut added = false;
+        for route in &self.router.routes {
+            let ty = self.router.type_ptr_const(route.r#type);
+            if !ty.client_pages {
+                continue;
+            }
+            for file in [route.file_page, route.file_layout].into_iter().flatten() {
+                let index = from_opaque_file_id::<{ bake::Side::Server }>(file);
+                added |= framework.add_client_page(&ty.abs_root, &keys[index.get() as usize]);
+            }
+        }
+        if added {
+            for transpiler in self.transpilers_mut() {
+                transpiler.options.framework = Some(Arc::clone(&view));
+            }
+        }
+    }
+
     /// Deferred one tick so that the server can be up faster
     fn scan_initial_routes(&mut self) -> crate::Result<()> {
         self.router.scan_all(
@@ -548,6 +573,11 @@ impl DevServer {
             router::InsertionContext::wrap(&mut self.graphs),
         )?;
         Ok(())
+    }
+
+    /// Whether the framework has file system routers. Then the dev server has the "/*" handler.
+    pub(crate) fn has_pages(&self) -> bool {
+        !self.framework.file_system_router_types.is_empty()
     }
 
     /// Returns true if a catch-all handler was attached.
@@ -569,9 +599,7 @@ impl DevServer {
                 router.route_raw($method, $pattern, dev, |dev, req, resp| {
                     // SAFETY: the server clears the routes, or destroys the app, before it drops `dev`.
                     // Every handler takes `&mut DevServer`, so this borrow adds no aliasing requirement to theirs.
-                    let result = on_dev_route::<SSL, { $id }>(unsafe { &mut *dev }, req, resp);
-                    // Reports a pending exception from bundling for a framework request handler.
-                    crate::dispatch::fold(result)
+                    on_dev_route::<SSL, { $id }>(unsafe { &mut *dev }, req, resp)
                 })
             };
         }
@@ -607,8 +635,13 @@ impl DevServer {
 
         // Only attach a catch-all handler if the framework has filesystem
         // router types. Otherwise, this can just be Bun.serve's default handler.
-        if !self.framework.file_system_router_types.is_empty() {
-            route!(None, b"/*", DevHandlerId::Request);
+        if self.has_pages() {
+            router.route_raw(None, b"/*", dev, |dev, req, resp| {
+                // SAFETY: as for the routes above. Nothing borrows `dev` between requests.
+                let result = unsafe { on_request(dev, req, AnyResponse::from(resp)) };
+                // Reports a pending exception from bundling for a framework request handler.
+                crate::dispatch::fold(result)
+            });
             true
         } else {
             false

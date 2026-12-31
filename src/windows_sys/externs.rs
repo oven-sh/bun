@@ -20,7 +20,7 @@ pub type WORD = c_ushort;
 pub type DWORD = c_ulong;
 type DWORD_PTR = usize;
 pub type UINT = c_uint;
-pub type ULONG = c_ulong;
+pub type ULONG = u32;
 pub type LARGE_INTEGER = i64;
 pub type WCHAR = u16;
 /// A `safe fn` may take one if a bad value fails the call, and the call neither closes nor keeps it.
@@ -471,9 +471,7 @@ pub struct FILE_FS_ATTRIBUTE_INFORMATION {
 /// In `FILE_FS_DEVICE_INFORMATION::Characteristics` (`wdm.h`).
 pub const FILE_REMOTE_DEVICE: ULONG = 0x10;
 
-// Layout asserts against the C headers (checked via clang on Windows). Gated on
-// `windows` because this crate is also compiled on LP64 targets where
-// `c_ulong` is 64-bit, which perturbs these offsets.
+// Layout asserts against the C headers (checked via clang on Windows).
 #[cfg(windows)]
 const _: () = {
     assert!(core::mem::size_of::<FILE_ALL_INFORMATION>() == 104);

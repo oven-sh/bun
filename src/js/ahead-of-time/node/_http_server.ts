@@ -5858,6 +5858,12 @@ ServerResponse.prototype.end = function (
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    (this as any)?.$abortSignals &&
+    require("internal/threads").putsOffOutput(this, ServerResponse.prototype.end, chunk, encoding, callback)
+  )
+    return this;
   const exchange = this.$exchange;
   // The short road is for a response as its class made it: no field of it has become an accessor, so what is read off it below runs no code of the program.
   if (
@@ -6097,6 +6103,14 @@ ServerResponse.prototype.write = function (
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    (this as any)?.$abortSignals &&
+    require("internal/threads").putsOffOutput(this, ServerResponse.prototype.write, chunk, encoding, callback)
+  ) {
+    this[kNeedDrain] = true;
+    return false;
+  }
   const exchange = this.$exchange;
   if (
     exchange === undefined ||

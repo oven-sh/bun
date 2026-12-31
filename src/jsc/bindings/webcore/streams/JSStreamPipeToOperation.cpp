@@ -247,9 +247,23 @@ void JSStreamPipeToOperation::checkErrorsMustBePropagatedBackward(JSGlobalObject
         shutdown(globalObject, storedError, true);
 }
 
+// The source may have stopped early because of another thread's abort, whose task ends the pipe.
+static ALWAYS_INLINE bool isAbortDue(JSGlobalObject* globalObject, JSStreamPipeToOperation* op)
+{
+    return threadsEnabled() && op->signal() && downcast<Bun::Bindgen::Generated::JSAbortSignal>(op->signal())->isAbortDue(globalObject, false);
+}
+
+// It could be the one that completes a message. A stream that outlives the pipe must not miss it.
+static ALWAYS_INLINE bool dropsChunkForAbort(JSGlobalObject* globalObject, JSStreamPipeToOperation* op)
+{
+    return isAbortDue(globalObject, op) && !op->m_shuttingDown && !op->m_preventAbort && !op->m_preventCancel;
+}
+
 void JSStreamPipeToOperation::checkClosingMustBePropagatedForward(JSGlobalObject* globalObject)
 {
     if (source()->m_state != ReadableStreamState::Closed)
+        return;
+    if (isAbortDue(globalObject, this)) [[unlikely]]
         return;
     if (!m_preventClose)
         shutdownWithAction(globalObject, ShutdownAction::CloseDestinationWithErrorPropagation, jsUndefined(), false);
@@ -474,7 +488,7 @@ static void pipeChunkDeferredWrite(JSGlobalObject* globalObject, JSStreamPipeToO
         // A dequeued chunk must still be written if a shutdown merely began (the
         // shutdown waits on currentWrite); only a finalized op or a replaced writer
         // makes the write invalid.
-        if (op->m_finalized || op->writer() != writer)
+        if (op->m_finalized || op->writer() != writer || dropsChunkForAbort(globalObject, op))
             return;
         auto* nextWrite = writableStreamDefaultWriterWrite(globalObject, writer, next);
         RETURN_IF_EXCEPTION(scope, );
@@ -603,7 +617,7 @@ void pipeToReadRequestChunkSteps(JSGlobalObject* globalObject, JSStreamPipeToOpe
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     op->m_readInFlight = false;
-    if (op->m_finalized)
+    if (op->m_finalized || WebCore::dropsChunkForAbort(globalObject, op))
         return;
     auto* writer = op->writer();
     auto* runtime = JSStreamsRuntime::from(globalObject);

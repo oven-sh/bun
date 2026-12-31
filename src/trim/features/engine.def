@@ -294,6 +294,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function jsCreateSQLChangesTuple (^|\s)WebCore::jsCreateSQLChangesTuple\(
   cxx-function jsStoreIfEmpty (^|\s)Bun::jsStoreIfEmpty\(
   cxx-function jsFollowSignal (^|\s)Bun::jsFollowSignal\(
+  cxx-function jsIsAbortDue (^|\s)Bun::jsIsAbortDue\(
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$
   cxx-function across_threads ^bun_jsc::webcore::abort_signal::across_threads::(did_create_object|did_(gain|lose)_observer|run_backlog|tell)$
   cxx-function alarms ^bun_jsc::js_threads::alarms::(try_set|cancel_all)$

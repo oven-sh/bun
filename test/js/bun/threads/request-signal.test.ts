@@ -8,7 +8,7 @@ describe.each(["request.clone()", "new Request(request)"])(
       const code = `
       const [controller, later, state] = [new AbortController(), new AbortController(), {}];
       const [{ signal }, on] = [controller, fn => new Thread(fn).asyncJoin()];
-      using server = Bun.serve({ port: 0, fetch: () => new Promise(() => (state.hasBegun = true)) });
+      using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Promise(() => (state.hasBegun = true)) });
       const { href } = server.url;
       async function until(key) {
         for (; !state[key]; await Bun.sleep(1)) if (performance.now() > 60_000) throw new Error(key + " was not set");

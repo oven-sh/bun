@@ -669,6 +669,7 @@ async function once(emitter, type, options = kEmptyObject) {
     $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
   };
   const resolver = (...args) => {
+    if (USES_THREADS && wait.isAbortDue(signal)) return;
     if (USES_THREADS) wait.end();
     if (typeof emitter.removeListener === "function") {
       emitter.removeListener("error", errorListener);
@@ -815,7 +816,11 @@ function on(emitter, event, options = kEmptyObject) {
   const closeEvents = options?.close;
   if (closeEvents?.length) {
     for (let i = 0; i < closeEvents.length; i++) {
-      addEventListener(emitter, closeEvents[i], closeHandler);
+      addEventListener(
+        emitter,
+        closeEvents[i],
+        USES_THREADS && signal ? () => sharedQueue.isAbortDue(signal) || closeHandler() : closeHandler,
+      );
     }
   }
 

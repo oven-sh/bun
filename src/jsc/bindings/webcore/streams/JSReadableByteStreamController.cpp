@@ -4,6 +4,7 @@
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
 #include "ErrorCode.h"
+#include "InternalThreads.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
@@ -616,6 +617,11 @@ void readableByteStreamControllerClose(JSGlobalObject* globalObject, JSReadableB
     JSReadableStream* stream = controller->m_stream.get();
     if (controller->m_closeRequested || stream->m_state != ReadableStreamState::Readable)
         return;
+    if (threadsEnabled() && Bun::isAbortDueForWebStream(globalObject, stream)) [[unlikely]] {
+        // It stays readable, but pulls no more.
+        controller->m_started = false;
+        return;
+    }
     if (controller->m_queue.totalSize() > 0) {
         controller->m_closeRequested = true;
         return;
@@ -1065,6 +1071,9 @@ void readableByteStreamControllerRespond(JSGlobalObject* globalObject, JSReadabl
     } else {
         ASSERT(state == ReadableStreamState::Readable);
         if (!bytesWritten) {
+            // Its close() was ignored.
+            if (threadsEnabled() && Bun::isAbortDueForWebStream(globalObject, controller->m_stream.get()))
+                return;
             throwTypeError(globalObject, scope, "A readable byte stream's BYOB request cannot be responded to with 0 bytes written"_s);
             return;
         }
@@ -1186,6 +1195,9 @@ void readableByteStreamControllerRespondWithNewView(JSGlobalObject* globalObject
     } else {
         ASSERT(state == ReadableStreamState::Readable);
         if (!viewByteLength) {
+            // Its close() was ignored.
+            if (threadsEnabled() && Bun::isAbortDueForWebStream(globalObject, controller->m_stream.get()))
+                return;
             throwTypeError(globalObject, scope, "A readable byte stream's BYOB request cannot be responded to with a zero-length view"_s);
             return;
         }

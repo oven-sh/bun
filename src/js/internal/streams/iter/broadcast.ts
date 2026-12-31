@@ -586,6 +586,10 @@ class BroadcastWriter {
   end(_options) {
     if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (this.#isClosed()) return this.#closed;
+    if (USES_THREADS) {
+      const abort = require("internal/threads").dueAbortOf(this);
+      if (abort) return abort.$then(() => this.end(_options));
+    }
     this.#closed = Promise.resolve(this.#totalBytes);
     this.#broadcast[kEnd]();
     this.#resolvePendingDrains(false);
@@ -595,6 +599,7 @@ class BroadcastWriter {
   endSync() {
     if (USES_THREADS) require("internal/threads").checkOwnerOrCancel(this.#broadcast, "A broadcast");
     if (this.#closed) return this.#totalBytes;
+    if (USES_THREADS && require("internal/threads").findDueAbort(this)) return -1;
     this.#closed = Promise.resolve(this.#totalBytes);
     this.#broadcast[kEnd]();
     this.#resolvePendingDrains(false);
@@ -745,6 +750,7 @@ function broadcast(options: BroadcastOptions = { __proto__: null }) {
 
   if (signal) {
     onBroadcastCancel(broadcastImpl, signal);
+    if (USES_THREADS) require("internal/threads").stopsWithSignal(writer, signal);
   }
 
   return { __proto__: null, writer, broadcast: broadcastImpl };

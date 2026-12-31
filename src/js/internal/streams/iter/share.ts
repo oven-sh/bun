@@ -339,6 +339,10 @@ class ShareImpl {
           : this.#sourceIterator.next());
 
         if (result.done) {
+          if (USES_THREADS) {
+            const abort = require("internal/threads").dueAbortOf(this);
+            if (abort) await abort;
+          }
           this.#sourceExhausted = true;
         } else {
           this.#buffer.push(result.value);
@@ -668,6 +672,7 @@ function share(source, options: ShareOptions = { __proto__: null }) {
 
   if (signal) {
     onShareCancel(shareImpl, signal);
+    if (USES_THREADS) require("internal/threads").stopsWithSignal(shareImpl, signal);
   }
 
   return shareImpl;

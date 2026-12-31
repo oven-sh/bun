@@ -1139,10 +1139,18 @@ class Http2ServerResponse extends Stream {
 
     const stream = this[kStream];
     if (!stream.headersSent) this.writeHead(state.statusCode);
+    // The stream holds it back if an abort is due.
+    if (USES_THREADS && (this as any).$abortSignals) (stream as any).$abortSignals ??= (this as any).$abortSignals;
     return stream.write(chunk, encoding, cb);
   }
 
   end(chunk, encoding, cb) {
+    if (
+      USES_THREADS &&
+      (this as any)?.$abortSignals &&
+      require("internal/threads").putsOffOutput(this, Http2ServerResponse.prototype.end, chunk, encoding, cb)
+    )
+      return this;
     const stream = this[kStream];
     const state = this[kState];
 
@@ -2379,6 +2387,7 @@ function setupRequestEndAndSignal(req: Http2Stream, options: any, signal: AbortS
   } else if (signal) {
     addAbortListener ??= require("internal/abort_listener").addAbortListener;
     const disposable = addAbortListener(signal, abortRequestStream.bind(req, signal));
+    if (USES_THREADS) require("internal/threads").stopsWithSignal(req, signal);
     req.once("close", disposable[Symbol.dispose]);
     req[bunHTTP2StreamStatus] |= StreamState.HasSignal;
   }

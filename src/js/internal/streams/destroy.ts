@@ -40,6 +40,7 @@ function checkError(err, w, r) {
 // unfortunately might be used by modules.
 function destroy(err, cb) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS && !err && this?.$abortSignals) err = require("internal/threads").errorForWithheldEnd(this) ?? err;
   const r = this._readableState;
   const w = this._writableState;
   // With duplex streams we use the writable side for state.

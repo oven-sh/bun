@@ -17,6 +17,9 @@ enum class IsInStaticTable : bool { No,
     Yes };
 JSC::JSValue defineIfStillLazy(JSC::JSObject* holder, JSC::PropertyName, JSC::JSValue, unsigned attributes, IsInStaticTable = IsInStaticTable::No);
 
+// With threads, before it closes: a task is about to error it, for a signal of addAbortSignal() that another thread has aborted.
+bool isAbortDueForWebStream(JSC::JSGlobalObject*, JSC::JSObject*);
+
 void throwIfRestrictedToAnotherThread(JSC::JSGlobalObject*, JSC::JSObject*);
 
 // For a setter that calls putDirect(), which does not ask whether another thread has restricted the object.
@@ -36,6 +39,7 @@ JSC_DECLARE_HOST_FUNCTION(jsTakeOwnership);
 JSC_DECLARE_HOST_FUNCTION(jsMarkAsOfThisThread);
 JSC_DECLARE_HOST_FUNCTION(jsIsOfEndedThread);
 JSC_DECLARE_HOST_FUNCTION(jsFollowSignal);
+JSC_DECLARE_HOST_FUNCTION(jsIsAbortDue);
 JSC_DECLARE_HOST_FUNCTION(jsCallOnThreadOf);
 JSC_DECLARE_HOST_FUNCTION(jsThrowConcurrentAccessError);
 JSC_DECLARE_HOST_FUNCTION(jsBecomeOwner);

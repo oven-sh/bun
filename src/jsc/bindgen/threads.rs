@@ -9,11 +9,45 @@ use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, js_threads, webcore
 
 unsafe extern "C" {
     fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
+    fn Bun__Bindgen__keepStandIns(
+        signal: JSValue,
+        stand_ins: *const JSValue,
+        count: usize,
+        replaces: bool,
+    );
+    safe fn Bun__Bindgen__queueAbortCatchUp(global: &JSGlobalObject);
     safe fn Bun__Bindgen__belongsToAnotherThread(value: JSValue) -> bool;
     fn Bun__Bindgen__takeOwnership(global: &JSGlobalObject, cell: JSValue);
     fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
     safe fn Bun__Bindgen__suspendLocks() -> u32;
     fn Bun__Bindgen__resumeLocks(token: u32);
+}
+
+impl<'a> JsLocal<'a> {
+    /// Like the receiver of a member with `threads: "any"`: of another VM's, only `across_threads` may be used.
+    #[inline]
+    pub(crate) fn as_signal_of_any_thread(self) -> Option<JsWrapper<'a, webcore::AbortSignalRef>> {
+        let is_signal =
+            crate::generated_bindgen::event_target::js_AbortSignal::is_instance(self.to_js());
+        // SAFETY: it has that class, and lives as long as `self`.
+        is_signal.then(|| unsafe { super::JsHandle::from_raw(self.to_js()) })
+    }
+}
+
+impl JsWrapper<'_, webcore::AbortSignalRef> {
+    /// For as long as the signal lives. `replaces` those of this VM that it has kept so far.
+    pub(crate) fn keep_stand_ins(self, stand_ins: &[JSValue], replaces: bool) {
+        // SAFETY: it is an object, and the slice is only read.
+        unsafe {
+            Bun__Bindgen__keepStandIns(self.to_js(), stand_ins.as_ptr(), stand_ins.len(), replaces)
+        }
+    }
+}
+
+impl JsHeap<'_> {
+    pub(crate) fn queue_abort_catch_up(&self) {
+        Bun__Bindgen__queueAbortCatchUp(self.global_object());
+    }
 }
 
 impl JSValue {

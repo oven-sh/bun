@@ -2125,6 +2125,14 @@ OutgoingMessage.prototype.write = function write(
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    (this as any)?.$abortSignals &&
+    require("internal/threads").putsOffOutput(this, write, chunk, encoding, callback)
+  ) {
+    this[kNeedDrain] = true;
+    return false;
+  }
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -2358,6 +2366,12 @@ OutgoingMessage.prototype.end = function end(
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    (this as any)?.$abortSignals &&
+    require("internal/threads").putsOffOutput(this, end, chunk, encoding, callback)
+  )
+    return this;
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;

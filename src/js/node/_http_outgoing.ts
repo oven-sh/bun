@@ -999,6 +999,14 @@ ObjectDefineProperty(OutgoingMessage.prototype, "writableNeedDrain", {
 const crlf_buf = Buffer.from("\r\n");
 OutgoingMessage.prototype.write = function write(chunk, encoding, callback) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    this?.$abortSignals &&
+    require("internal/threads").putsOffOutput(this, write, chunk, encoding, callback)
+  ) {
+    this[kNeedDrain] = true;
+    return false;
+  }
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -1212,6 +1220,12 @@ function onFinish(outmsg, err?) {
 
 OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    this?.$abortSignals &&
+    require("internal/threads").putsOffOutput(this, end, chunk, encoding, callback)
+  )
+    return this;
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;

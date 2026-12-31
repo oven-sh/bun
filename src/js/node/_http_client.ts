@@ -677,6 +677,12 @@ function socketErrorListenerInner(err) {
 }
 
 function socketOnEnd() {
+  if (
+    USES_THREADS &&
+    this._httpMessage?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnEnd, this)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnEndInner, this);
 }
 
@@ -699,6 +705,12 @@ function socketOnEndInner() {
 }
 
 function socketOnData(d) {
+  if (
+    USES_THREADS &&
+    this._httpMessage?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnData, this, d)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnDataInner, this, d);
 }
 

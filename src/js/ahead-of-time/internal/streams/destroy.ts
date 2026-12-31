@@ -88,6 +88,8 @@ function checkError(err: Error | null | undefined, w: WritableState | undefined,
 // unfortunately might be used by modules.
 const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null, cb?: $Node.ErrorCallback) {
   if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS && !err && (this as any)?.$abortSignals)
+    err = require("internal/threads").errorForWithheldEnd(this) ?? err;
   const r: ReadableState | undefined = this._readableState;
   const w: WritableState | undefined = this._writableState;
   // With duplex streams we use the writable side for state.

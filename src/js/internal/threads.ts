@@ -17,8 +17,21 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   1,
 );
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
-/** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
-const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
+/**
+ * Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event.
+ * `inner` is a signal that a listener of this one is to abort, so that an abort is due for both.
+ */
+const followSignal: (signal: unknown, inner?: unknown) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsFollowSignal",
+  2,
+);
+/** Another thread has aborted it, and a task is about to call the listener that the caller has, on this thread or on another. */
+const isAbortDue: (signal: unknown, onAnotherThread?: boolean) => boolean = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsIsAbortDue",
+  2,
+);
 /** In a task of its event loop. If it is a `resolve` function, what is awaiting that goes on there. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
@@ -491,6 +504,108 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
+type Signals = {
+  signal: AbortSignal;
+  next: Signals | undefined;
+  /** What waits for the abort to reach this thread. */
+  calls: (() => void)[] | undefined;
+  hasHeldWrites: boolean;
+};
+
+/** For `putsOff`, once a listener of the signal is there to stop `work`. */
+function stopsWithSignal(work: any, signal: AbortSignal): Signals {
+  const entry = { signal, next: work.$abortSignals, calls: undefined, hasHeldWrites: false };
+  const isShared = work._isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
+  if (!isShared && Object.isExtensible(work)) work.$abortSignals = entry;
+  return entry;
+}
+
+/** Also while the listeners run, if calls are waiting, which later ones must not overtake. */
+function findDueAbort(work: any): Signals | undefined {
+  let entry: Signals | undefined = work.$abortSignals;
+  while (entry !== undefined && entry.calls === undefined && !isAbortDue(entry.signal)) entry = entry.next;
+  return entry;
+}
+
+function callAfterAbort(entry: Signals, call: () => void): void {
+  if (entry.calls !== undefined) return void $arrayPush(entry.calls, call);
+  const calls = (entry.calls = [call]);
+  const callAll = () => {
+    entry.calls = undefined;
+    for (let i = 0; i < calls.length; i++) {
+      try {
+        calls[i]();
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  };
+  const options = require("internal/shared").resistStopPropagation({ __proto__: null, once: true });
+  entry.signal.addEventListener("abort", callAll, options);
+}
+
+/**
+ * Before `work` commits to its input, which may have been cut short because of an abort that has not reached this thread yet.
+ * Then `method` is called after that listener, which can't run here: the caller may be in the middle of something, or hold a Lock.
+ */
+function putsOff(work: object, method: Function, a?: unknown, b?: unknown): boolean {
+  const entry = findDueAbort(work);
+  if (entry === undefined) return false;
+  callAfterAbort(entry, () => void method.$call(work, a, b));
+  return true;
+}
+
+/** The same for a Writable, which buffers until `goOn`. Any chunk can be the one that completes a message. */
+function holdsWrites(stream: object, goOn: (stream: any) => void): boolean {
+  const entry = findDueAbort(stream);
+  if (entry === undefined) return false;
+  if (!entry.hasHeldWrites) callAfterAbort(entry, () => goOn(stream));
+  return (entry.hasHeldWrites = true);
+}
+
+/** The same for `write()` and `end()` of an HTTP message, which the abort destroys. What is not a chunk throws at once. */
+function putsOffOutput(message: any, method: Function, chunk: unknown, encoding: unknown, callback: unknown): boolean {
+  const entry = findDueAbort(message);
+  if (entry === undefined) return false;
+  const isBytes = ArrayBuffer.isView(chunk) || chunk instanceof ArrayBuffer;
+  if (chunk && !isBytes && typeof chunk !== "string" && typeof chunk !== "function") return false;
+  callAfterAbort(entry, () => {
+    try {
+      method.$call(message, chunk, encoding, callback);
+    } catch (error) {
+      message.destroy(error);
+    }
+  });
+  return true;
+}
+
+/** For `destroy()` without an error, after which a stream whose "end" is put off would emit neither that nor "error". */
+function errorForWithheldEnd(stream: any): Error | undefined {
+  const state = stream._readableState;
+  const entry = state?.ended && !state.endEmitted && state.length === 0 ? findDueAbort(stream) : undefined;
+  return entry && $makeAbortError(undefined, { cause: entry.signal.reason });
+}
+
+/** `putsOff` for a listener of the socket of `request`, whose peer may be a thread that has seen the abort. */
+function putsOffInput(request: any, listener: Function, socket: object, data?: unknown): boolean {
+  return putsOff(request, () => request.destroyed || listener.$call(socket, data));
+}
+
+/** The same for an async function, which awaits the result if there is one. */
+function dueAbortOf(work: object): Promise<void> | undefined {
+  const entry = findDueAbort(work);
+  return entry && new Promise(resolve => callAfterAbort(entry, resolve));
+}
+
+/** For a callback that a listener of the signal, which this thread has added, calls with an error. It ignores a success until then. */
+function unlessAbortIsDue(signal: AbortSignal, callback: Function): (...args: any[]) => void {
+  function wrapper(this: unknown, ...args: unknown[]) {
+    if (args[0] || !isAbortDue(signal, isOfAnotherThread(wrapper))) callback.$apply(this, args);
+  }
+  markAsOfThisThread(wrapper);
+  return wrapper;
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -503,6 +618,16 @@ export default {
   markAsOfThisThread,
   isOfAnotherThread,
   followSignal,
+  isAbortDue,
+  stopsWithSignal,
+  putsOff,
+  findDueAbort,
+  holdsWrites,
+  putsOffOutput,
+  errorForWithheldEnd,
+  putsOffInput,
+  dueAbortOf,
+  unlessAbortIsDue,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,

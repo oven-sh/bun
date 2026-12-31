@@ -2196,6 +2196,12 @@ function endReadable(stream: $Node.Readable) {
 
 function endReadableNT(state: ReadableState, stream: $Node.Readable): void {
   $debug("endReadableNT");
+  if (
+    USES_THREADS &&
+    (stream as any)?.$abortSignals &&
+    require("internal/threads").putsOff(stream, endReadableNT, state, stream)
+  )
+    return;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (Flag.Errored | Flag.CloseEmitted | Flag.EndEmitted)) === 0 && state.length === 0) {

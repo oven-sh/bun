@@ -995,6 +995,7 @@ async function once(emitter: EmitterOrTarget, type: $Node.EventName, options: On
     $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
   };
   const resolver = (...args: unknown[]) => {
+    if (USES_THREADS && wait.isAbortDue(signal)) return;
     if (USES_THREADS) wait.end();
     if (typeof emitter.removeListener === "function") {
       emitter.removeListener("error", errorListener);
@@ -1161,7 +1162,11 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   const closeEvents = options?.close;
   if (closeEvents?.length) {
     for (let i = 0; i < closeEvents.length; i++) {
-      addEventListener(emitter, closeEvents[i], closeHandler);
+      addEventListener(
+        emitter,
+        closeEvents[i],
+        USES_THREADS && signal ? () => sharedQueue.isAbortDue(signal) || closeHandler() : closeHandler,
+      );
     }
   }
 

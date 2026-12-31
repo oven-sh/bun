@@ -312,6 +312,7 @@ function eos(stream, options, callback?) {
       disposable[SymbolDispose]();
       originalCallback.$apply(stream, args);
     });
+    if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
   }
 
   return cleanup;
@@ -342,6 +343,7 @@ function eosWeb(stream, options, callback) {
         disposable[SymbolDispose]();
         originalCallback.$apply(stream, args);
       });
+      if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
     }
   }
   const resolverFn = (...args) => {

@@ -795,6 +795,12 @@ function socketErrorListenerInner(this: $Node.HttpClientSocket, err: Error) {
 }
 
 function socketOnEnd(this: $Node.HttpClientSocket) {
+  if (
+    USES_THREADS &&
+    (this._httpMessage as any)?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnEnd, this)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnEndInner, this);
 }
 
@@ -817,6 +823,12 @@ function socketOnEndInner(this: $Node.HttpClientSocket) {
 }
 
 function socketOnData(this: $Node.HttpClientSocket, d: Buffer) {
+  if (
+    USES_THREADS &&
+    (this._httpMessage as any)?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnData, this, d)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnDataInner, this, d);
 }
 

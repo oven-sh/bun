@@ -131,10 +131,6 @@ function duplex(options: DuplexOptions = { __proto__: null }) {
       abortBoth();
     } else {
       signal.addEventListener("abort", abortBoth, { __proto__: null, once: true });
-      if (USES_THREADS) {
-        require("internal/threads").stopsWithSignal(aWriter, signal);
-        require("internal/threads").stopsWithSignal(bWriter, signal);
-      }
     }
   }
 

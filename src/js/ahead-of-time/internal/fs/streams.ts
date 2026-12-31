@@ -916,9 +916,6 @@ function writeFast(
   // The engine's errors quote the source of the expression that failed. A compiled frame has none, so what they say of a receiver that is no stream is written out.
   if (IS_COMPILED_AHEAD_OF_TIME && this == null)
     throw new TypeError(`${this} is not an object (evaluating 'kWriteMonkeyPatchDefense')`);
-  // Writable holds it back, and no later chunk may overtake it.
-  if (USES_THREADS && (this as any)?.$abortSignals && require("internal/threads").findDueAbort(this))
-    this[kWriteMonkeyPatchDefense] = true;
   if (this[kWriteMonkeyPatchDefense]) return writablePrototypeWrite.$call(this, data, encoding as string, cb);
 
   // After end()/destroy() the Writable contract requires write() to fail with

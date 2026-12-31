@@ -17,19 +17,18 @@ async function run(cmd: string[], env = {}) {
   return { stdout, stderr, exitCode };
 }
 
-function testCases(command: () => string[], cases = names) {
+function testCases(command: () => string[]) {
   describe.each([
     ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
     ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
   ])("%s", (_, env) => {
-    test.concurrent.each(cases)("%s", async name => {
+    test.concurrent.each(names)("%s", async name => {
       expect(await run([...command(), name], env)).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
     });
   });
 }
 
-describe("bun --useJSThreads", () =>
-  testCases(() => [bunExe(), "--useJSThreads", "--experimental-stream-iter", "--no-warnings", fixture]));
+describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
@@ -43,7 +42,5 @@ describe("bun compile", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  // A compiled program has no node:stream/iter.
-  const cases = names.filter(it => !it.includes("stream/iter"));
-  testCases(() => [executable], cases);
+  testCases(() => [executable]);
 });

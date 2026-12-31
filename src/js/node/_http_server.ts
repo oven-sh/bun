@@ -3919,7 +3919,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
   if (
     USES_THREADS &&
     this?.$abortSignals &&
-    require("internal/threads").putsOffOutput(this, ServerResponse.prototype.end, chunk, encoding, callback)
+    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
   )
     return this;
   const handle = this[kHandle];
@@ -4078,14 +4078,6 @@ function flushPendingFinish(this: any) {
 
 ServerResponse.prototype.write = function (chunk, encoding, callback) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
-  if (
-    USES_THREADS &&
-    this?.$abortSignals &&
-    require("internal/threads").putsOffOutput(this, ServerResponse.prototype.write, chunk, encoding, callback)
-  ) {
-    this[kNeedDrain] = true;
-    return false;
-  }
   const handle = this[kHandle];
   // So does a late write().
   if (!handle || this.finished || this.destroyed) {
@@ -4263,6 +4255,7 @@ Object.defineProperty(ServerResponse.prototype, "writableNeedDrain", {
 
 Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get() {
+    if (USES_THREADS && this.$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
     // Like Node, nothing is left to write once the socket is gone.

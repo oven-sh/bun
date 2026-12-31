@@ -6,7 +6,6 @@
 #include "DOMIsoSubspaces.h"
 #include "ErrorCode.h"
 #include "helpers.h"
-#include "InternalThreads.h"
 #include "JSDOMBinding.h"
 #include "JSDOMGlobalObject.h"
 #include "JSDirectStreamSource.h"
@@ -709,9 +708,6 @@ static void deliverDirectError(JSGlobalObject* globalObject, JSDirectStreamContr
 static JSValue callDirectPull(JSC::VM& vm, JSGlobalObject* globalObject, JSDirectStreamController* controller)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
-    // onClose() may have ignored the end of the source.
-    if (threadsEnabled() && controller->m_stream && Bun::isAbortDueForWebStream(globalObject, controller->m_stream.get())) [[unlikely]]
-        return {};
     StreamAsyncContextScope asyncContextScope(globalObject, controller->m_stream.get());
     auto* source = controller->m_source.get();
     JSObject* pullFunction = source ? source->pullFunction() : nullptr;
@@ -885,8 +881,6 @@ void JSDirectStreamController::onClose(JSGlobalObject* globalObject, JSValue rea
         handleError(globalObject, reason);
         RELEASE_AND_RETURN(scope, );
     }
-    if (threadsEnabled() && Bun::isAbortDueForWebStream(globalObject, stream)) [[unlikely]]
-        return;
     // No "Closing" stream state exists: m_closed set here is what blocks re-entry.
     m_closed = true;
     auto* source = m_source.get();

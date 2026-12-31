@@ -1175,19 +1175,12 @@ fn spawn_maybe_sync(
         _ => None,
     };
 
-    // Another thread's abort can end the stream before the child can be killed, which must not see the end until then.
+    // The stream can end before its sink has `signal_of_child`.
     let open_stdin = (spawned_stdin.as_ref())
         .filter(|_| {
             abort_signal.is_some() && stdin_stream.is_some() && bun_core::js_threads::enabled()
         })
-        .and_then(|it| {
-            // A `File` does not close 0, 1 or 2.
-            #[cfg(unix)]
-            let fd = bun_sys::dup_at_least(it.fd(), 3);
-            #[cfg(windows)]
-            let fd = bun_sys::dup(it.fd());
-            fd.ok().map(bun_sys::File::from_fd)
-        });
+        .and_then(|it| crate::webcore::file_sink::keep_open(it.fd()));
 
     // SAFETY: the `Ok` arm stores it in `subprocess.stdin`.
     match unsafe {
@@ -1449,10 +1442,8 @@ fn spawn_maybe_sync(
         subprocess.abort_handle.set_aborts_silently();
         // SAFETY: `subprocess_ptr` is live and heap-pinned.
         unsafe { bun_jsc::AbortHandle::follow_owner(subprocess_ptr, signal) };
-        if let Some(_stdin) = open_stdin
-            && let Some(signal) = subprocess.abort_handle.signal()
-        {
-            signal.ref_().abort_silent_followers_if_behind(cx.global());
+        if let (Some(stdin), Some(signal)) = (open_stdin, subprocess.abort_handle.signal()) {
+            signal.close_after_abort(stdin);
         }
     }
 

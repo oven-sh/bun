@@ -51,13 +51,7 @@ function addAbortSignalNoValidate(signal: AbortSignal, stream) {
     addAbortListener ??= require("internal/abort_listener").addAbortListener;
     const disposable = addAbortListener(signal, onAbort);
     eos(stream, disposable[SymbolDispose]);
-    if (USES_THREADS) {
-      if (isNodeStream(stream)) require("internal/threads").stopsWithSignal(stream, signal);
-      else if (stream[kControllerErrorFunction] === undefined && Object.isExtensible(stream)) {
-        // For isAbortDueForWebStream().
-        $putByIdDirectPrivate(stream, "signal", [signal, ...($getByIdDirectPrivate(stream, "signal") ?? [])]);
-      }
-    }
+    if (USES_THREADS && isNodeStream(stream)) require("internal/threads").stopsWithSignal(stream, signal);
   }
   return stream;
 }

@@ -74,10 +74,12 @@ const consumers = {
   readFile: signal => fs.promises.readFile("missing", { signal }),
   spawn: signal => Bun.spawn([process.execPath], { signal }),
   spawnSync: signal => Bun.spawnSync([process.execPath], { signal }),
-  pipeTo: signal => new Response("a").body.pipeTo(new WritableStream(), { signal }),
-  sleep: signal => sleep(1, undefined, { signal }),
+  pipeTo: signal => new Response("a").body.pipeTo(new WritableStream({ write: () => server.requests++ }), { signal }),
+  sleep: signal => sleep(1e6, undefined, { signal }),
   throwIfAborted: signal => signal.throwIfAborted(),
 };
+
+const thatWait = ["fetch", "fetch of a Request", "fetch with any()", "pipeTo", "sleep"];
 
 const server = { url: "", requests: 0 };
 function serve(respond = () => new Response()) {
@@ -119,7 +121,7 @@ async function uploadOfHeir(polls) {
       await until(() => state.hasBegun);
       state.isWaiting = true;
       if (!polls) return await until(() => state.reason);
-      while (!copy.signal.aborted) Bun.sleepSync(1);
+      for (; !copy.signal.aborted; Bun.sleepSync(5)) await Bun.sleep(0);
     }
     return () => {
       if (polls) copy = request.clone();
@@ -224,15 +226,6 @@ const cases = {
     await until(() => state.reason === "reason");
   },
 
-  async "a Request has the signal that it was given"() {
-    const { signal } = new AbortController();
-    let request = await onThread(requestWith, signal);
-    for (const copy of [it => it.clone(), it => new Request(it), it => new Request(it, { method: "PUT" })]) {
-      request = await onThread(copy, request);
-      assert(request.signal === signal && request.clone().signal === signal, String(copy));
-    }
-  },
-
   async "a cancelled Request of another Thread is not sent"() {
     using _ = serve();
     for (const run of [onThread, (fn, signal) => onThread(() => ((signal.onabort = ignore), fn())), fn => fn()]) {
@@ -251,19 +244,6 @@ const cases = {
     }
   },
 
-  async "a listener that a signal removes is not called after another thread's abort"() {
-    const check = controller => {
-      const [target, calls] = [new EventTarget(), []];
-      target.addEventListener("event", () => calls.push(1), { signal: controller.signal });
-      target.addEventListener("event", () => calls.push(2), { signal: AbortSignal.any([controller.signal]) });
-      abortElsewhere(controller);
-      target.dispatchEvent(new Event("event"));
-      same(calls, []);
-    };
-    check(new AbortController());
-    await onThread(check, new AbortController());
-  },
-
   async "a listener that is added after a failed call and an await gets the event, once"() {
     const check = async (controller, derive) => {
       const [signal, heard] = [derive(controller.signal), []];
@@ -276,7 +256,7 @@ const cases = {
       await new Promise(setImmediate);
       same(heard, ["before", "after"]);
     };
-    for (const derive of [it => it, derivations["any()"], it => new Thread(derivations["any()"], it).join()]) {
+    for (const derive of [it => it, it => new Thread(derivations["any()"], it).join()]) {
       await check(new AbortController(), derive);
       await onThread(check, new AbortController(), derive);
     }
@@ -364,27 +344,61 @@ const cases = {
     shutdown.abort();
   },
 
-  async "a listener can be added again once the signal that removes it is aborted"() {
-    const [controller, target] = [new AbortController(), new EventTarget()];
-    let calls = 0;
-    const listener = () => calls++;
-    target.addEventListener("event", listener, { signal: controller.signal });
-    abortElsewhere(controller);
-    target.addEventListener("event", listener);
-    target.dispatchEvent(new Event("event"));
-    await Bun.sleep(1);
-    target.dispatchEvent(new Event("event"));
-    same(calls, 2);
+  async "a dependent of a timeout is collected once other threads no longer follow it"() {
+    for (const use of [followBriefly, requestWith]) {
+      for (let i = 1; i <= 1000; i++) {
+        use(new Thread(derivations["any()"], AbortSignal.timeout(1e9)).join());
+        if (i % 50 === 0) await Bun.sleep(1).then(() => Bun.gc(true));
+      }
+      await until(() => countSignals() < 2000);
+    }
   },
 
-  async "any() of a dependent that has been read as aborted fires no event"() {
+  async "an heir's pipe is aborted after its event loop has ended"() {
     const [controller, state] = [new AbortController(), {}];
+    const { signal } = controller;
+    using _ = serveUpload(state);
+    async function* rows() {
+      yield "half";
+      await until(() => state.hasBegun);
+      abortElsewhere(controller);
+      await fetch(server.url, { signal }).catch(ignore);
+    }
+    const run = await leaveToHeir(() => () => {
+      signal.onabort = ignore;
+      afterEventLoop(() => {
+        const body = ReadableStream.from(rows()).pipeThrough(new TransformStream(), { signal });
+        fetch(server.url, { method: "POST", body }).catch(ignore);
+      });
+    });
+    run();
+    await until(() => state.outcome);
+    same(state.outcome, "cut");
+  },
+
+  async "a listener of a Request's signal lives as long as the signal that it was given"() {
+    const [kept, state] = [new AbortController(), {}];
+    await onThread(() => void (requestWith(kept.signal).signal.onabort = () => (state.heard = true)));
+    for (let i = 0; i < 300; i++) {
+      await onThread(it => void (requestWith(it.signal).signal.onabort = () => it), new AbortController());
+    }
+    await until(() => countSignals() < 150);
+    kept.abort();
+    await until(() => state.heard);
+  },
+
+  async "a thread's Requests with another thread's signal have one signal"() {
+    await onThread(it => assert(requestWith(it).signal === requestWith(it).signal), new AbortController().signal);
+  },
+
+  async "an upload to S3 does not start after an abort"() {
+    using _ = serve();
+    const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal]);
     abortElsewhere(controller);
-    assert(signal.aborted);
-    AbortSignal.any([signal]).onabort = () => (state.heard = true);
-    await Bun.sleep(1);
-    same(state, {});
+    const s3 = { endpoint: server.url, accessKeyId: "a", secretAccessKey: "b" };
+    const result = fetch("s3://bucket/key", { method: "PUT", body: ReadableStream.from(["a"]), signal, s3 });
+    same([await result.catch(it => it), server.requests], ["reason", 0]);
   },
 
   async "a check is remembered however many follow it"() {
@@ -645,10 +659,10 @@ for (const [name, derive] of Object.entries(derivations)) {
       abortElsewhere(controller);
       const error = await Promise.try(consumers[consumer], signal).then(ignore, it => it);
       assert(error === "reason" || error?.name === "AbortError" || error?.code === "EINTR", `${consumer}: ${error}`);
-      same([signal.reason, AbortSignal.any([signal]).reason], ["reason", "reason"]);
     };
     for (const consumer in consumers) {
-      await onThread(it => check(consumer, it, derive(it.signal)), new AbortController());
+      if (thatWait.includes(consumer))
+        await onThread(it => check(consumer, it, derive(it.signal)), new AbortController());
       const controller = new AbortController();
       await using maker = await onBlockedThread(() => derive(controller.signal));
       await onThread(check, consumer, controller, maker.value);
@@ -667,7 +681,9 @@ for (const [name, derive] of Object.entries(derivations)) {
           any.aborted,
       "new any()": signal => () => AbortSignal.any([signal]).aborted,
     };
-    for (const consumer in consumers) {
+    for (const consumer of [...thatWait, "readFile", "writeFile"]) {
+      // These go by the signal that the Request was given.
+      if (!name.startsWith("any()") && ["fetch", "fetch of a Request", "pipeTo"].includes(consumer)) continue;
       for (const condition in conditions) {
         const controller = new AbortController();
         const retry = async passed => {
@@ -683,6 +699,28 @@ for (const [name, derive] of Object.entries(derivations)) {
         await onThread(retry, await onThread(derive, controller.signal));
       }
     }
+  };
+
+  cases[`the signal of ${name} is aborted together with its listeners on its own thread`] = async () => {
+    await onThread(async controller => {
+      const [early, heard] = [derive(controller.signal), []];
+      abortElsewhere(controller);
+      const all = [early, derive(early)];
+      assert(derive(controller.signal).aborted);
+      for (const signal of all) {
+        same([signal.aborted, signal.reason, signal.throwIfAborted()], [false, undefined, undefined]);
+        signal.addEventListener("abort", () => heard.push(signal.reason));
+      }
+      await until(() => all.some(it => it.aborted));
+      same(heard, ["reason", "reason"]);
+    }, new AbortController());
+  };
+
+  cases[`the signal of ${name} is aborted on its own thread once another has stopped because of it`] = async () => {
+    await onThread(controller => {
+      const signal = derive(controller.signal);
+      same([new Thread(() => (controller.abort("reason"), signal.aborted)).join(), signal.reason], [true, "reason"]);
+    }, new AbortController());
   };
 
   cases[`the signal of ${name} fires if the abort came just after a check`] = async () => {

@@ -6,9 +6,12 @@
 //! Script never sees a stand-in, and its owner never changes. Of another thread's signal only [`State`] is used.
 //!
 //! Until that task has run, the thread *is behind*. A source that polls `aborted` then ends early, so work that was
-//! given the signal holds back its ordinary end. It leaves the failure to the task: script may be under a Lock.
+//! given the signal holds back its ordinary end, but no write or event. It leaves the failure to the task: script may
+//! be under a Lock. Code that only listens can't hold back, so a signal of `any()` *reads late* on its own thread:
+//! script sees it aborted when the task calls its listeners, and no call is refused before that. That ends
+//! when another thread uses it, since what that one has seen must hold for the owner too.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
@@ -32,8 +35,8 @@ pub(super) struct State {
     is_published: AtomicBool,
     /// Only for the owner: as far as it knows, another thread follows it.
     is_followed_elsewhere: Cell<bool>,
-    /// Only for the owner, of a signal of `any()`.
-    was_read_as_aborted: Cell<bool>,
+    /// Of a signal of `any()`. Relaxed: it only matters to an owner that has synchronized with that thread.
+    is_used_elsewhere: AtomicBool,
     shared: OnceLock<Box<Shared>>,
 }
 
@@ -75,6 +78,7 @@ impl Root {
     }
 
     /// Under one lock, so that a thread that has seen a stamp sees all lower ones.
+    #[optimize(size)]
     fn set_stamp(&self) {
         static LAST: Guarded<u64> = Guarded::new(0);
         let mut last = LAST.lock();
@@ -82,6 +86,7 @@ impl Root {
         self.stamp.store(*last, Ordering::Release);
     }
 
+    #[inline(never)]
     fn object<'a>(&self, heap: &JsHeap<'a>) -> Option<Object<'a>> {
         self.object
             .lock()
@@ -90,6 +95,7 @@ impl Root {
             .as_signal_of_any_thread()
     }
 
+    #[optimize(size)]
     fn set_object(&self, object: Option<Object<'_>>) {
         let new = object.map(|it| WeakValue::new(it.as_value().as_value()));
         let _old = core::mem::replace(&mut *self.object.lock(), new);
@@ -122,9 +128,16 @@ impl FollowerCount {
     }
 }
 
-/// Those of one VM that have `is_followed_elsewhere`.
+/// Those of one VM.
 #[derive(Default)]
-pub(crate) struct FollowedSignals(RefCell<Vec<(Weak<AbortSignal>, Arc<Root>)>>);
+pub(crate) struct FollowedSignals {
+    /// They have `is_followed_elsewhere`.
+    elsewhere: RefCell<Vec<(Weak<AbortSignal>, Arc<Root>)>>,
+    maybe_idle: OnceCell<MaybeIdle>,
+}
+
+/// Stand-ins for `unlist_idle` to look at. The sweeper adds some, and can't change a signal's list itself.
+type MaybeIdle = Rc<RefCell<Vec<Weak<AbortSignal>>>>;
 
 /// What a stand-in has.
 pub(super) struct Follower {
@@ -132,24 +145,35 @@ pub(super) struct Follower {
     /// With its original and all of `roots`.
     is_listed: Cell<bool>,
     is_counted: Cell<bool>,
+    is_of_dependent: bool,
+    /// What `for_request` has given.
+    of_requests: RefCell<Weak<AbortSignal>>,
+    maybe_idle: MaybeIdle,
+    is_in_maybe_idle: Cell<bool>,
+}
+
+impl Follower {
+    #[inline(never)]
+    fn may_be_idle(&self, stand_in: &AbortSignal) {
+        if !self.is_in_maybe_idle.replace(true) {
+            self.maybe_idle
+                .borrow_mut()
+                .push(Weak::clone(&stand_in.this));
+        }
+    }
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn did_gain_observer(signal: &AbortSignal) {
-    let (follower, state) = (signal.follower(), &signal.across_threads);
-    let is_news = follower.map_or_else(|| state.is_published(), |it| !it.is_counted.get());
-    if !is_news || signal.aborted() || !signal.is_followed() {
+    let Some(follower) = signal.follower() else {
+        return;
+    };
+    if follower.is_counted.get() || signal.aborted() || !signal.is_followed() {
         return;
     }
     let heap = JsHeap::from_global(VirtualMachine::get().global());
     let Some(object) = signal.object_of_any_thread(heap) else {
-        return;
-    };
-    let Some(follower) = follower else {
-        // See the end of `link_dependent`.
-        if !signal.links().is_in_backlog.get() && state.has_missed_abort() {
-            tell(&[object.to_js()], &News::Aborted);
-        }
         return;
     };
     follower.is_counted.set(true);
@@ -169,6 +193,7 @@ pub(super) fn did_lose_observer(signal: &AbortSignal) {
         && follower.is_counted.take()
     {
         follower.roots.iter().for_each(|it| it.followers.remove());
+        follower.may_be_idle(signal);
     }
 }
 
@@ -186,6 +211,7 @@ struct StandInsOfVm {
 
 impl StandInsOfVm {
     /// One that is used again lists itself again.
+    #[optimize(size)]
     fn prune(&mut self, of: Object<'_>) {
         // `publish` relies on the list to keep them alive.
         if of.payload_guard().across_threads.is_published() {
@@ -194,14 +220,28 @@ impl StandInsOfVm {
         for &stand_in in core::mem::take(&mut self.all).values() {
             let signal =
                 (stand_in.payload_in_this_vm(js::from_js_of_any_thread)).expect("a signal");
+            // Its thread can still listen between the abort and its task, and it keeps nothing else alive.
+            let is_of_live_thread = || {
+                signal.follower().is_some_and(|it| !it.is_of_dependent)
+                    && VirtualMachine::get()
+                        .owners
+                        .has_event_loop(Owner::of(stand_in).id)
+            };
             // One reference is its JS object's. Any other is about to follow it.
-            if !signal.aborted() && (signal.is_followed() || Rc::strong_count(&signal.0) > 1) {
+            if !signal.aborted()
+                && (signal.is_followed() || Rc::strong_count(&signal.0) > 1 || is_of_live_thread())
+            {
                 self.all.put(stand_in.0, stand_in);
             } else if let Some(follower) = signal.follower() {
                 follower.is_listed.set(false);
             }
         }
-        self.by_owner.retain(|_, it| self.all.contains(&it.0));
+        // `retain` would leave tombstones, which each miss then has to scan.
+        for (&owner, &it) in core::mem::take(&mut self.by_owner).iter() {
+            if self.all.contains(&it.0) {
+                self.by_owner.insert(owner, it);
+            }
+        }
         self.length_to_prune_at = self.all.len() * 2 + 2;
         self.finished = 0;
         of.keep_stand_ins(self.all.values(), true);
@@ -209,6 +249,7 @@ impl StandInsOfVm {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn with_stand_ins(signal: Object<'_>, change: &mut dyn FnMut(&mut StandInsOfVm)) {
     let (vm, state) = (
         VirtualMachine::get().handle_ref(),
@@ -232,6 +273,7 @@ fn with_stand_ins(signal: Object<'_>, change: &mut dyn FnMut(&mut StandInsOfVm))
 
 /// Afterwards it is told of the abort, even if that has happened.
 #[inline(never)]
+#[optimize(size)]
 fn ensure_listed<'a>(heap: &JsHeap<'a>, stand_in: Object<'a>) {
     // The reference keeps it from being pruned meanwhile.
     let own = stand_in.payload_guard().ref_();
@@ -259,28 +301,40 @@ fn ensure_listed<'a>(heap: &JsHeap<'a>, stand_in: Object<'a>) {
         });
     }
     follower.is_listed.set(true);
+    follower.may_be_idle(&own);
     if original.payload_guard().across_threads.is_aborted() {
         tell(&[stand_in.to_js()], &News::Aborted);
     }
 }
 
-/// It is aborted, or has lost a listener. A root that lives long must not keep all that a burst of work has listed.
+/// A root that lists an idle stand-in keeps its original alive, and through that itself, if it is a timeout.
 #[inline(never)]
-pub(super) fn may_be_finished(heap: &JsHeap<'_>, signal: &AbortSignal) {
-    const FEW: usize = 16;
-    let Some(follower) = signal
-        .follower()
-        .filter(|it| it.roots.len() > 1 && !it.is_counted.get())
-    else {
+#[optimize(size)]
+fn unlist_idle(heap: &JsHeap<'_>) {
+    /// So that one that is followed again and again stays listed.
+    const BATCH: usize = 64;
+    let all = VirtualMachine::get().followed_signals.maybe_idle.get();
+    let Some(all) = all.filter(|it| it.borrow().len() >= BATCH) else {
         return;
     };
-    for root in follower.roots.iter().filter_map(|it| it.object(heap)) {
-        with_stand_ins(root, &mut |list| {
-            list.finished += 1;
-            if list.finished > FEW.max(list.all.len() / 2) {
-                list.prune(root);
-            }
+    for stand_in in all.take() {
+        // `prune` would keep it for the sake of this reference.
+        let idle = stand_in.upgrade().and_then(|it| {
+            let follower = it.follower()?;
+            follower.is_in_maybe_idle.set(false);
+            // So that a short list is pruned though it has idle ones of live threads.
+            let weight = if follower.is_of_dependent { 16 } else { 1 };
+            (!follower.is_counted.get()).then(|| (follower.roots.clone(), weight))
         });
+        let (roots, weight) = idle.unwrap_or_default();
+        for root in roots.iter().filter_map(|it| it.object(heap)) {
+            with_stand_ins(root, &mut |list| {
+                list.finished += weight;
+                if list.finished * 2 >= list.all.len() {
+                    list.prune(root);
+                }
+            });
+        }
     }
 }
 
@@ -301,6 +355,19 @@ impl State {
 
     fn is_dependent(&self) -> bool {
         self.shared.get().is_some_and(|it| it.roots.get().is_some())
+    }
+
+    /// It counts as a use by this thread.
+    #[inline(never)]
+    fn reads_late(&self, object: JSValue) -> bool {
+        if !self.is_dependent() || self.is_used_elsewhere.load(Ordering::Relaxed) {
+            return false;
+        }
+        let is_own = !object.belongs_to_another_thread();
+        if !is_own {
+            self.is_used_elsewhere.store(true, Ordering::Relaxed);
+        }
+        is_own
     }
 
     fn is_aborted(&self) -> bool {
@@ -324,9 +391,6 @@ impl State {
     pub(super) fn did_answer(&self, object: JSValue, aborted: bool) {
         if aborted {
             self.id().into_iter().for_each(job::forget);
-            if !self.is_published() && !object.belongs_to_another_thread() {
-                self.was_read_as_aborted.set(true);
-            }
         } else if object.belongs_to_another_thread() {
             self.expect_event();
         }
@@ -350,8 +414,10 @@ impl State {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn roots_of(signal: Object<'_>) -> Box<[Arc<Root>]> {
     let state = &signal.payload_guard().across_threads;
+    state.reads_late(signal.to_js());
     if state.roots().is_none() {
         #[expect(
             clippy::arc_with_non_send_sync,
@@ -369,6 +435,7 @@ fn roots_of(signal: Object<'_>) -> Box<[Arc<Root>]> {
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn published_reason<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Option<JsLocal<'a>> {
     let state = &signal.payload_guard().across_threads;
     if !state.is_aborted() {
@@ -384,19 +451,38 @@ pub(super) fn published_reason<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Opt
     Some(js::reason(holder, heap).unwrap_or(JsLocal::UNDEFINED))
 }
 
+#[inline(never)]
 fn original_or_self<'a>(heap: &JsHeap<'a>, own: Object<'a>) -> Object<'a> {
     (EventTarget::original_of(own.base(), heap).and_then(JsLocal::as_signal_of_any_thread))
         .unwrap_or(own)
 }
 
-/// The reason if `own`, or the signal it stands in for, is aborted, also before the task that aborts it here has run.
+/// The reason if `own`, or the signal it stands in for, reads as aborted, also before the task that aborts it here has run.
 #[inline(never)]
 pub(super) fn reason_for_consumer<'a>(heap: &JsHeap<'a>, own: Object<'a>) -> Option<JsLocal<'a>> {
-    published_reason(heap, original_or_self(heap, own)).inspect(|_| did_refuse(heap))
+    // A `Request` stands for the signal that it was given.
+    if own
+        .payload_guard()
+        .links
+        .get()
+        .is_some_and(|it| it.is_of_request.get())
+    {
+        return published_reason(heap, own);
+    }
+    visible_reason(heap, original_or_self(heap, own))
+}
+
+/// As script on this thread sees it.
+#[inline(never)]
+pub(super) fn visible_reason<'a>(heap: &JsHeap<'a>, object: Object<'a>) -> Option<JsLocal<'a>> {
+    let signal = object.payload_guard();
+    published_reason(heap, object)
+        .filter(|_| signal.aborted() || !signal.across_threads.reads_late(object.to_js()))
 }
 
 /// Gives the reason that counts, since another thread can have come first.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn publish<'a>(
     heap: &JsHeap<'a>,
     signal: Object<'a>,
@@ -441,6 +527,7 @@ pub(super) fn publish<'a>(
 }
 
 /// `controller.abort()` on a thread other than the owner.
+#[optimize(size)]
 pub(in crate::webcore) fn abort<'a>(
     cx: &mut JsScope<'a>,
     signal: Object<'a>,
@@ -476,7 +563,7 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
             return value;
         };
         let own = of_this_thread(heap, signal);
-        match reason_for_consumer(heap, own) {
+        match visible_reason(heap, signal) {
             Some(reason) if !own.payload_guard().aborted() => {
                 AbortSignalRef::abort(heap, reason).to_js()
             }
@@ -493,66 +580,98 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
 
 /// The rest of `AbortSignal.any()`. `object` is new, and `sources` are of any thread.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn link_dependent<'a>(
-    cx: &mut JsScope<'a>,
+    heap: &JsHeap<'a>,
     object: Object<'a>,
     sources: MarkedList<'_, Object<'a>>,
 ) -> Result<'a, ()> {
-    let (signal, heap) = (object.payload_guard(), &cx.heap);
-    let sources = || (0..sources.len()).filter_map(|it| sources.get(it));
-    let aborted = || sources().filter(|it| it.payload_guard().across_threads.is_aborted());
-    let mut roots = Vec::new();
-    if aborted().next().is_none() {
-        for root in sources().flat_map(roots_of) {
-            let count = || signal.links().live_sources.get();
-            if let Some(source) = root.object(heap).map(|it| of_this_thread(heap, it)) {
-                let before = count();
-                signal.add_source(&source.payload_guard());
-                roots.extend((count() > before).then_some(root));
+    let (signal, mut roots) = (object.payload_guard(), Vec::new());
+    for source in (0..sources.len()).filter_map(|it| sources.get(it)) {
+        if !source.payload_guard().across_threads.is_aborted() {
+            for root in roots_of(source) {
+                let count = || signal.links().live_sources.get();
+                let own = root
+                    .object(heap)
+                    .map(|it| of_this_thread(heap, it).payload_guard());
+                if let Some(own) = own.filter(|it| !it.aborted()) {
+                    let before = count();
+                    signal.add_source(&own);
+                    roots.extend((count() > before).then_some(root));
+                }
             }
         }
+        // Also for an abort that came meanwhile, and may not have found it.
+        if let Some(reason) = published_reason(heap, source) {
+            let reason = publish(heap, object, reason);
+            // One that this thread has made is about to abort it, also if it no longer reads late.
+            let of_source = source.payload_guard();
+            of_source.across_threads.reads_late(source.to_js());
+            if source.to_js().belongs_to_another_thread()
+                || of_source.aborted()
+                || !of_source.across_threads.is_dependent()
+            {
+                signal.leave_sources();
+                signal.is_aborted.store(true, Ordering::Relaxed);
+                signal.set_reason(heap, reason);
+                return Ok(());
+            }
+            signal.add_source(&of_source);
+        }
     }
-    // Again, since an abort that came meanwhile may not have found it.
-    let Some(reason) = aborted().find_map(|it| published_reason(heap, it)) else {
-        signal.links().is_dependent.set(true);
-        signal
-            .across_threads
-            .shared()
-            .roots
-            .get_or_init(|| roots.into());
-        return signal.keep_stores_of_sources(object, heap);
-    };
-    let is_unexpected = |source: Object<'a>| {
-        let state = &source.payload_guard().across_threads;
-        let is_own = !source.to_js().belongs_to_another_thread();
-        state.has_missed_abort()
-            || (is_own
-                && state.is_dependent()
-                && !state.is_published()
-                && !state.was_read_as_aborted.get())
-    };
-    if !aborted().all(is_unexpected) {
-        return Ok(signal.abort_with(cx, reason).map_err(Stopped::from)?);
+    signal.links().is_dependent.set(true);
+    (signal.across_threads.shared().roots).get_or_init(|| roots.into());
+    signal.keep_stores_of_sources(object, heap)
+}
+
+/// `publish` can collect, and the timeout that has kept them is gone.
+#[inline(never)]
+pub(super) fn keep_dependents<'a>(
+    heap: &JsHeap<'a>,
+    signal: &AbortSignal,
+    objects: MarkedList<'_, Object<'a>>,
+) {
+    if let Some(links) = signal.links.get() {
+        (links.dependents.borrow().iter())
+            .filter_map(|(_, it)| it.upgrade()?.object(heap))
+            .for_each(|it| objects.push(it));
     }
-    // This thread could not know. It gets the event if it listens before it has read `aborted`.
-    signal.leave_sources();
-    signal.links().was_created_aborted.set(true);
-    publish(heap, object, reason);
-    signal.across_threads.expect_event();
-    Ok(())
+}
+
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn did_change_listeners<'a>(heap: &JsHeap<'a>, object: Object<'a>) {
+    let signal = object.payload_guard();
+    if let Some(links) = signal
+        .links
+        .get()
+        .filter(|it| it.is_of_request.get() && !signal.aborted())
+    {
+        let id = &links.algorithm_for_listeners;
+        if !signal.has_js_listener.get() {
+            signal.remove_abort_algorithm(object, heap, id.take() as f64);
+        } else if id.get() == 0
+            && (signal.add_abort_algorithm(object, heap, object.as_value().as_value())).is_ok()
+        {
+            id.set(links.last_id.get());
+            signal.did_lose_observer();
+        }
+    }
+    unlist_idle(heap);
 }
 
 /// Brings a signal or a stand-in of this thread up to date with what is published.
+#[optimize(size)]
 fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
     let signal = own.payload_guard().ref_();
     let reason = published_reason(&cx.heap, original_or_self(&cx.heap, own));
     let outcome = reason.map_or(Ok(()), |reason| signal.abort_with(cx, reason));
-    may_be_finished(&cx.heap, &signal);
+    unlist_idle(&cx.heap);
     outcome
 }
 
 impl AbortSignal {
-    /// Unlike `ref_from_js`, for a caller that uses `js_reason_if_aborted` or `original`.
+    /// Unlike `ref_from_js`, for a caller that uses `js_reason_if_aborted` or `for_request`.
     #[inline]
     pub fn of_this_thread(global: &JSGlobalObject, value: JSValue) -> Option<AbortSignalRef> {
         let heap = JsHeap::from_global(global);
@@ -563,10 +682,33 @@ impl AbortSignal {
         Some(AbortSignalRef::clone(&signal.payload_guard()))
     }
 
-    /// What it stands in for.
-    pub fn original(&self, global: &JSGlobalObject) -> Option<JSValue> {
+    /// `request.signal`. That of a stand-in is a dependent of its original, so that it reads late.
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn for_request(&self, global: &JSGlobalObject) -> JSValue {
         let heap = JsHeap::from_global(global);
-        EventTarget::original_of(self.object(heap)?.base(), heap).map(JsLocal::to_js)
+        let original = original_or_self(heap, self.object_in(heap));
+        let is_aborted = original.payload_guard().across_threads.is_aborted();
+        let Some(follower) = self.follower().filter(|_| !is_aborted) else {
+            return original.to_js();
+        };
+        let last = follower.of_requests.borrow().upgrade();
+        if let Some(last) = last
+            && let Some(object) = last.this_value.try_get()
+            && last.across_threads.reads_late(object)
+        {
+            return object;
+        }
+        MarkedList::scope(|sources| {
+            sources.push(original);
+            let signal = AbortSignal::new(global);
+            let object = signal.object_in(heap);
+            signal.links().is_of_request.set(true);
+            follower.of_requests.replace(Weak::clone(&signal.this));
+            link_dependent(heap, object, sources)
+                .map_or(original, |()| object)
+                .to_js()
+        })
     }
 
     fn follower(&self) -> Option<&Follower> {
@@ -584,38 +726,55 @@ impl AbortSignal {
         self.lagging().is_some()
     }
 
-    /// This signal, or one whose listener is to abort it.
+    /// This signal, or one whose listener is to abort it or a source.
+    #[inline(never)]
     fn lagging(&self) -> Option<AbortSignalRef> {
         let has_stamp = |it: &Follower| it.roots.iter().any(|it| it.stamp() != 0);
-        if self.aborted()
-            || self
-                .links
-                .get()
-                .is_some_and(|it| it.was_created_aborted.get())
-        {
-            return None;
+        let lags = |it: &Self| {
+            !it.aborted()
+                && (it.across_threads.is_aborted() || it.follower().is_some_and(has_stamp))
+        };
+        let mut found = lags(self).then(|| self.ref_());
+        if found.is_none() && !self.aborted() {
+            self.for_each_outermost(&mut |it| {
+                if let Some(it) = it.upgrade().filter(|it| lags(it)) {
+                    found = Some(AbortSignalRef(it));
+                }
+            });
         }
-        if self.across_threads.is_aborted() || self.follower().is_some_and(has_stamp) {
-            return Some(self.ref_());
-        }
-        let links = self.links.get()?;
-        let sources = links.sources.borrow();
-        (links.outer.get().into_iter())
-            .chain(sources.iter().map(|it| &it.0))
-            .find_map(|it| it.upgrade()?.lagging())
+        found
     }
 
-    /// Only those that call no script, such as a child process. True if it is behind.
-    #[inline(never)]
-    pub fn abort_silent_followers_if_behind(&self, global: &JSGlobalObject) -> bool {
-        let heap = JsHeap::from_global(global);
-        if let Some(own) = self.lagging().and_then(|it| it.object_of_any_thread(heap))
-            && let Some(reason) = published_reason(heap, original_or_self(heap, own))
-        {
-            self.followers.abort(reason.to_js(), || true);
-            return true;
+    /// Those that abort it in the end. One can come several times.
+    #[optimize(size)]
+    fn for_each_outermost(&self, visit: &mut dyn FnMut(&Weak<Self>)) {
+        match self.links.get() {
+            Some(links) if links.is_dependent.get() => (links.sources.borrow().iter())
+                .filter_map(|it| it.0.upgrade())
+                .for_each(|it| it.for_each_outermost(visit)),
+            Some(links) if let Some(all) = links.outermost.get() => all.iter().for_each(visit),
+            _ => visit(&self.this),
         }
-        false
+    }
+
+    /// For what can't wait for the task.
+    #[inline(never)]
+    pub fn reason_if_behind(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        let heap = JsHeap::from_global(global);
+        let own = self.lagging()?.object_of_any_thread(heap)?;
+        published_reason(heap, original_or_self(heap, own)).map(JsLocal::to_js)
+    }
+
+    /// At once, unless this thread is behind.
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn close_after_abort(&self, file: bun_sys::File) {
+        if let Some(own) = self.lagging().and_then(|it| it.this_value.try_get()) {
+            // The other thread may not have got to that yet.
+            tell(&[own], &News::Aborted);
+            let mut file = Some(file);
+            with_backlog(&Owner::of(own), &mut |it| it.to_close.extend(file.take()));
+        }
     }
 
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.
@@ -633,16 +792,21 @@ impl AbortSignal {
 
 impl AbortSignalRef {
     /// `signal.aborted`, on any thread.
+    #[inline(never)]
     pub(super) fn aborted_for_this_thread(&self) -> bool {
         let state = &self.across_threads;
         let aborted = state.is_aborted();
         if let Some(object) = self.this_value.try_get() {
+            if aborted && !self.aborted() && state.reads_late(object) {
+                return false;
+            }
             state.did_answer(object, aborted);
         }
         aborted
     }
 
     /// That of this thread. `cached` is what it has had before, or `undefined`.
+    #[optimize(size)]
     pub(crate) fn stand_in<'a>(
         &self,
         original: Object<'a>,
@@ -660,15 +824,24 @@ impl AbortSignalRef {
             });
         }
         let stand_in = found.unwrap_or_else(|| {
+            /// With its entries in the lists, which keep it past a collection, so that only a full one frees it.
+            const NATIVE_BYTES: usize = 1024;
+            VirtualMachine::get()
+                .global()
+                .vm()
+                .report_extra_memory(NATIVE_BYTES);
             let signal = AbortSignal::in_context(WeakDomContext::current(heap));
             let object = signal.object_in(heap);
             EventTarget::stand_in_for(object.base(), heap, original.base());
-            let (roots, is_listed, is_counted) =
-                (roots_of(original), Cell::new(false), Cell::new(false));
+            let maybe_idle = &VirtualMachine::get().followed_signals.maybe_idle;
             let _ = (signal.links().follower).set(Box::new(Follower {
-                roots,
-                is_listed,
-                is_counted,
+                roots: roots_of(original),
+                is_listed: Cell::new(false),
+                is_counted: Cell::new(false),
+                maybe_idle: Rc::clone(maybe_idle.get_or_init(Rc::default)),
+                is_in_maybe_idle: Cell::new(false),
+                is_of_dependent: self.across_threads.is_dependent(),
+                of_requests: RefCell::default(),
             }));
             object
         });
@@ -693,33 +866,31 @@ impl AbortSignalRef {
         heap: &JsHeap<'a>,
         on_another_thread: bool,
     ) -> bool {
-        let is_aborted = self.across_threads.is_aborted();
-        if on_another_thread || (!is_aborted && this.to_js().belongs_to_another_thread()) {
+        let (value, is_aborted) = (this.to_js(), self.across_threads.is_aborted());
+        if on_another_thread {
             return is_aborted;
         }
-        of_this_thread(heap, this).payload_guard().is_behind()
+        if !value.belongs_to_another_thread() {
+            return self.is_behind();
+        }
+        // Not `of_this_thread`: an heir whose event loop has ended may still be using an inherited stand-in.
+        is_aborted
+            && (JsLocal::new(heap, value.or_stand_in()).as_signal_of_any_thread())
+                .is_some_and(|it| it.payload_guard().is_behind())
     }
 
     /// A listener of `outer`, which is of this thread, is to abort it.
+    #[optimize(size)]
     pub(crate) fn set_outer<'a>(&self, _: &JsHeap<'a>, outer: JsLocal<'a>) {
         if let Some(outer) = outer.as_signal_of_any_thread() {
-            let _ = (self.links().outer).set(Weak::clone(&outer.payload_guard().this));
+            let mut all = Vec::<Weak<AbortSignal>>::new();
+            outer.payload_guard().for_each_outermost(&mut |signal| {
+                if !all.iter().any(|it| it.ptr_eq(signal)) {
+                    all.push(Weak::clone(signal));
+                }
+            });
+            let _ = self.links().outermost.set(all);
         }
-    }
-
-    /// The microtask of `did_refuse`.
-    pub(crate) fn catch_up_if_spinning(cx: &mut JsScope<'_>) -> core::result::Result<(), Stopped> {
-        let mut all = VirtualMachine::get().abort_backlogs.0.lock();
-        let is_spinning = all.get_mut(&seats::owner()).is_some_and(|it| {
-            it.has_microtask = false;
-            it.rounds += 1;
-            it.rounds >= Backlog::MAX_ROUNDS
-        });
-        drop(all);
-        if is_spinning {
-            run_backlog(cx, seats::owner())?;
-        }
-        Ok(())
     }
 }
 
@@ -734,16 +905,11 @@ enum News {
 #[derive(Default)]
 struct Backlog {
     task: std::sync::Weak<()>,
-    has_microtask: bool,
-    /// How often script has awaited something after a call was refused, without letting the task run.
-    rounds: u8,
     unread: Vec<(Strong, News)>,
     /// Only for the thread itself. One that is followed keeps itself alive.
     to_abort: Vec<Weak<AbortSignal>>,
-}
-
-impl Backlog {
-    const MAX_ROUNDS: u8 = 64;
+    /// After that.
+    to_close: Vec<bun_sys::File>,
 }
 
 /// Those of one VM, by owner. No cell is allocated under the lock.
@@ -751,6 +917,7 @@ impl Backlog {
 pub(crate) struct AbortBacklogs(Guarded<HashMap<u64, Backlog>>);
 
 #[inline(never)]
+#[optimize(size)]
 fn with_backlog(thread: &Owner, change: &mut dyn FnMut(&mut Backlog)) {
     thread.with_abort_backlogs(|all| {
         let mut all = all.0.lock();
@@ -758,15 +925,16 @@ fn with_backlog(thread: &Owner, change: &mut dyn FnMut(&mut Backlog)) {
         change(backlog);
         // Under the lock, so that it is ahead of what any thread posts after an abort.
         if backlog.task.strong_count() == 0 {
-            let (owner, token) = (thread.id, Arc::new(()));
-            backlog.task = Arc::downgrade(&token);
-            thread.post::<AbortCatchUpTask>(Box::new(AbortCatchUpTask::Backlog { owner, token }));
+            let (owner, _token) = (thread.id, Arc::new(()));
+            backlog.task = Arc::downgrade(&_token);
+            thread.post::<AbortCatchUpTask>(Box::new(AbortCatchUpTask::Backlog { owner, _token }));
         }
     });
 }
 
 /// They all have one owner.
 #[inline(never)]
+#[optimize(size)]
 fn tell(signals: &[JSValue], news: &News) {
     let global = VirtualMachine::get().global();
     let mut entries: Vec<_> = (signals
@@ -778,20 +946,9 @@ fn tell(signals: &[JSValue], news: &News) {
     });
 }
 
-/// A call fails because of an abort. Script that retries it until a listener has run would never let the task run.
-#[inline(never)]
-pub(super) fn did_refuse(heap: &JsHeap<'_>) {
-    let mut all = VirtualMachine::get().abort_backlogs.0.lock();
-    let backlog = all.get_mut(&seats::owner());
-    let is_first = backlog.is_some_and(|it| !core::mem::replace(&mut it.has_microtask, true));
-    drop(all);
-    if is_first {
-        heap.queue_abort_catch_up();
-    }
-}
-
 /// Calls no script. Gives what is to be aborted.
 #[inline(never)]
+#[optimize(size)]
 fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
     let value = signal.get();
     let own = value.payload_in_this_vm(js::from_js_of_any_thread)?;
@@ -805,7 +962,10 @@ fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
         }
         News::Followed(root) => {
             own.across_threads.is_followed_elsewhere.set(true);
-            let mut followed = VirtualMachine::get().followed_signals.0.borrow_mut();
+            let mut followed = VirtualMachine::get()
+                .followed_signals
+                .elsewhere
+                .borrow_mut();
             prune(&mut followed, |(signal, root)| {
                 let Some(signal) = signal.upgrade() else {
                     return false;
@@ -824,6 +984,7 @@ fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
 }
 
 /// Before a push, so that the length stays in proportion to what is needed.
+#[optimize(size)]
 fn prune<T>(list: &mut Vec<T>, is_needed: impl FnMut(&T) -> bool) {
     if list.len() == list.capacity() {
         list.retain(is_needed);
@@ -833,6 +994,7 @@ fn prune<T>(list: &mut Vec<T>, is_needed: impl FnMut(&T) -> bool) {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn abort_later(id: u64, own: &Weak<AbortSignal>) {
     let vm = VirtualMachine::get().handle_ref().clone();
     with_backlog(&Owner { vm, id }, &mut |backlog| {
@@ -843,6 +1005,7 @@ fn abort_later(id: u64, own: &Weak<AbortSignal>) {
 
 /// `signal` has a new JS object. The backlog of a thread only grows by such signals, so this keeps it short.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, object: Object<'a>) {
     // Those of an earlier object went with it.
     if let Some(shared) = signal.across_threads.shared.get() {
@@ -852,6 +1015,7 @@ pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, obj
     if signal.aborted() {
         publish(heap, object, signal.reason(heap));
     }
+    unlist_idle(heap);
     let (vm, id) = (VirtualMachine::get(), seats::owner());
     let mut all = vm.abort_backlogs.0.lock();
     let unread = all.get_mut(&id).map(|it| core::mem::take(&mut it.unread));
@@ -864,7 +1028,7 @@ pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, obj
 }
 
 pub enum AbortCatchUpTask {
-    Backlog { owner: u64, token: Arc<()> },
+    Backlog { owner: u64, _token: Arc<()> },
     Timeout(alarms::WeakTimeout),
 }
 
@@ -880,28 +1044,23 @@ impl BoxedTask for AbortCatchUpTask {
 }
 
 impl AbortCatchUpTask {
+    #[optimize(size)]
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         let outcome = match self {
             Self::Timeout(timeout) => {
                 return crate::AbortSignalTimeout::run_on_heir(&timeout, global);
             }
-            Self::Backlog { owner, token } => {
-                // What comes from now on needs a new task.
-                drop(token);
-                JsScope::of(global, |cx| run_backlog(cx, owner))
-            }
+            Self::Backlog { owner, .. } => JsScope::of(global, |cx| run_backlog(cx, owner)),
         };
         outcome.map_err(|_| Stopped.throw(global))
     }
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn run_backlog(cx: &mut JsScope<'_>, owner: u64) -> Outcome {
     let mut all = VirtualMachine::get().abort_backlogs.0.lock();
     let mut backlog = all.remove(&owner).unwrap_or_default();
-    if backlog.task.strong_count() > 0 {
-        all.entry(owner).or_default().task = backlog.task;
-    }
     drop(all);
     for (signal, news) in backlog.unread {
         backlog.to_abort.extend(read_news(&signal, news));

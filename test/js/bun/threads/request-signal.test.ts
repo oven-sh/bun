@@ -22,7 +22,7 @@ describe.each(["request.clone()", "new Request(request)"])(
           ${inCallback}
         };
       });
-      if (!(await on(() => new Request(href, { signal }).signal === state.first))) throw new Error("not shared");
+      await on(() => void new Request(href, { signal }));
       later.abort();
       ${afterwards}`;
       await using proc = Bun.spawn({

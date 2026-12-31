@@ -147,7 +147,7 @@ class Wait {
     if (isOver) remove();
   }
 
-  /** Then the abort ends it, and not the event, whose source may have stopped early because of that. */
+  /** Then the abort is to end it, since the source may have stopped early because of that. */
   isAbortDue(signal: unknown): boolean {
     const remove = this.#removeFromSignal;
     return remove !== undefined && isAbortDue(signal, isOfAnotherThread(remove));

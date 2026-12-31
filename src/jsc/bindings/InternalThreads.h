@@ -17,9 +17,6 @@ enum class IsInStaticTable : bool { No,
     Yes };
 JSC::JSValue defineIfStillLazy(JSC::JSObject* holder, JSC::PropertyName, JSC::JSValue, unsigned attributes, IsInStaticTable = IsInStaticTable::No);
 
-// With threads, before it closes: a task is about to error it, for a signal of addAbortSignal() that another thread has aborted.
-bool isAbortDueForWebStream(JSC::JSGlobalObject*, JSC::JSObject*);
-
 void throwIfRestrictedToAnotherThread(JSC::JSGlobalObject*, JSC::JSObject*);
 
 // For a setter that calls putDirect(), which does not ask whether another thread has restricted the object.

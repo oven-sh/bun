@@ -755,9 +755,6 @@ function finalFast(this: FSStream, cb: (err?: any) => void) {
 const writablePrototypeWrite = Writable.prototype.write;
 const kWriteMonkeyPatchDefense = Symbol("!");
 function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
-  // Writable holds it back, and no later chunk may overtake it.
-  if (USES_THREADS && (this as any)?.$abortSignals && require("internal/threads").findDueAbort(this))
-    this[kWriteMonkeyPatchDefense] = true;
   if (this[kWriteMonkeyPatchDefense]) return writablePrototypeWrite.$call(this, data, encoding, cb);
 
   // After end()/destroy() the Writable contract requires write() to fail with

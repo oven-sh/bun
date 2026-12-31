@@ -15,7 +15,6 @@ unsafe extern "C" {
         count: usize,
         replaces: bool,
     );
-    safe fn Bun__Bindgen__queueAbortCatchUp(global: &JSGlobalObject);
     safe fn Bun__Bindgen__belongsToAnotherThread(value: JSValue) -> bool;
     fn Bun__Bindgen__takeOwnership(global: &JSGlobalObject, cell: JSValue);
     fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
@@ -41,12 +40,6 @@ impl JsWrapper<'_, webcore::AbortSignalRef> {
         unsafe {
             Bun__Bindgen__keepStandIns(self.to_js(), stand_ins.as_ptr(), stand_ins.len(), replaces)
         }
-    }
-}
-
-impl JsHeap<'_> {
-    pub(crate) fn queue_abort_catch_up(&self) {
-        Bun__Bindgen__queueAbortCatchUp(self.global_object());
     }
 }
 

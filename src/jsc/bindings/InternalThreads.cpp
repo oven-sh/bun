@@ -269,36 +269,16 @@ JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject * globalObject, CallFra
     auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
     if (!threadsEnabled() || !signal || !Bindgen::useOnThisThread(signal))
         return encodedJSUndefined();
-    // If it is aborted, the caller is about to fail, which this counts.
-    signal->isAborted(globalObject);
     auto* inner = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(1));
     if (inner && !Bindgen::belongsToAnotherThread(inner))
         inner->setOuter(globalObject, signal);
     return encodedJSUndefined();
 }
 
-static bool isAbortDue(JSGlobalObject* globalObject, JSValue value, bool onAnotherThread)
-{
-    auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(value);
-    return signal && signal->isAbortDue(globalObject, onAnotherThread);
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsIsAbortDue, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    return JSValue::encode(jsBoolean(threadsEnabled() && isAbortDue(globalObject, callFrame->argument(0), callFrame->argument(1).isTrue())));
-}
-
-NEVER_INLINE bool isAbortDueForWebStream(JSGlobalObject* globalObject, JSObject* stream)
-{
-    VM& vm = globalObject->vm();
-    JSValue value = stream->getDirect(vm, WebCore::builtinNames(vm).signalPrivateName());
-    auto* signals = value ? dynamicDowncast<JSArray>(value) : nullptr;
-    for (unsigned i = 0; signals && i < signals->length(); i++) {
-        JSValue signal = signals->tryGetIndexQuickly(i);
-        if (signal && isAbortDue(globalObject, signal, false))
-            return true;
-    }
-    return false;
+    auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
+    return JSValue::encode(jsBoolean(threadsEnabled() && signal && signal->isAbortDue(globalObject, callFrame->argument(1).isTrue())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))

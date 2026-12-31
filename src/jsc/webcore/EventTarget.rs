@@ -76,8 +76,6 @@ bitflags::bitflags! {
         const ONCE = 1 << 2;
         const PASSIVE = 1 << 3;
         const RESISTS_STOP_PROPAGATION = 1 << 4;
-        /// With threads, if it has a `removal`. Not a listener of a signal, whose own abort may be the earlier one.
-        const ASKS_SIGNAL = 1 << 5;
     }
 }
 
@@ -86,7 +84,7 @@ struct Listener {
     callback: NonZeroUsize,
     slot: Slot,
     flags: Flags,
-    removal: Option<ListenerRemoval>,
+    _removal: Option<ListenerRemoval>,
 }
 
 struct Group {
@@ -171,27 +169,6 @@ impl Listeners {
         }
         let (id, listener) = groups[*group].listeners.next(cursor)?;
         Some((id, listener.slot, listener.flags))
-    }
-
-    /// Another thread has aborted the signal that removes it.
-    #[cold]
-    #[inline(never)]
-    fn is_as_good_as_removed(&self, group: usize, id: u64) -> bool {
-        (self.groups.borrow_mut()[group].listeners.get_mut(id)).is_some_and(|it| {
-            it.flags.contains(Flags::ASKS_SIGNAL)
-                && it.removal.as_ref().is_some_and(ListenerRemoval::is_due)
-        })
-    }
-
-    /// If it is as good as removed, `Group::find` no longer finds it.
-    #[cold]
-    #[inline(never)]
-    fn lets_add_again(&self, group: usize, id: u64) -> bool {
-        let is_removed = self.is_as_good_as_removed(group, id);
-        if is_removed && let Some(it) = self.groups.borrow_mut()[group].listeners.get_mut(id) {
-            it.callback = NonZeroUsize::MAX;
-        }
-        is_removed
     }
 
     /// It is in none of the groups before `first`. With its group, if that is empty now.
@@ -364,34 +341,18 @@ impl EventTarget {
         heap: &JsHeap<'a>,
         kind: EventType<'a>,
         callback: Callback<'a>,
-        mut flags: Flags,
+        flags: Flags,
         signal: Option<JsWrapper<'a, AbortSignalRef>>,
     ) -> Result<'a, ()> {
-        if let Some(signal) = signal {
-            if signal.payload_guard().is_aborted_for_consumer(signal, heap) {
-                return Ok(());
-            }
-            if crate::js_threads::enabled()
-                && this
-                    .as_value()
-                    .as_value()
-                    .as_signal_of_any_thread()
-                    .is_none()
-            {
-                flags |= Flags::ASKS_SIGNAL;
-            }
+        if signal.is_some_and(|it| it.payload_guard().is_aborted_for_consumer(it, heap)) {
+            return Ok(());
         }
         let signal = signal.map(JsWrapper::payload_guard);
         let listeners = self.listeners();
         let identity = flags & (Flags::CAPTURE | Flags::ATTRIBUTE);
         let group = listeners.position(kind.atom());
         let same = group.and_then(|it| listeners.groups.borrow()[it].find(callback, identity));
-        if let (Some(group), Some(id)) = (group, same)
-            && !(crate::js_threads::enabled() && listeners.lets_add_again(group, id))
-        {
-            return Ok(());
-        }
-        let Some(address) = NonZeroUsize::new(callback.address()) else {
+        let (None, Some(address)) = (same, NonZeroUsize::new(callback.address())) else {
             return Ok(());
         };
         let slot = Self::keep(this, heap, callback)?;
@@ -400,7 +361,7 @@ impl EventTarget {
             callback: address,
             slot,
             flags,
-            removal: signal.map(|it| it.remove_listener_when_aborted(heap, this, id)),
+            _removal: signal.map(|it| it.remove_listener_when_aborted(heap, this, id)),
         };
         if flags.contains(Flags::CAPTURE) {
             listeners.has_had_capture.set(true);
@@ -549,8 +510,7 @@ impl EventTarget {
         let cursor = cursor.get_or_insert_with(|| Cursor::up_to(listeners.next_id.get()));
         let mut group = 0;
         while let Some((id, slot, flags)) = listeners.next(kind.atom(), &mut group, cursor) {
-            if (flags & (Flags::CAPTURE | Flags::ASKS_SIGNAL) != phase
-                && (flags & Flags::CAPTURE != phase || listeners.is_as_good_as_removed(group, id)))
+            if flags & Flags::CAPTURE != phase
                 || (state.is_immediate_propagation_stopped()
                     && !flags.contains(Flags::RESISTS_STOP_PROPAGATION))
             {

@@ -4,7 +4,6 @@
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
 #include "GeneratedEventTarget.h"
-#include "InternalThreads.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
@@ -413,8 +412,6 @@ void writableStreamDefaultControllerAdvanceQueueIfNeeded(JSGlobalObject* globalO
     if (state == WritableStreamState::Erroring)
         RELEASE_AND_RETURN(scope, writableStreamFinishErroring(globalObject, stream));
     if (controller->m_queue.isEmpty())
-        return;
-    if (threadsEnabled() && Bun::isAbortDueForWebStream(globalObject, stream)) [[unlikely]]
         return;
     // An EMPTY value barrier is the close sentinel (StreamQueue.h).
     JSValue value = controller->m_queue.peekQueueValue();

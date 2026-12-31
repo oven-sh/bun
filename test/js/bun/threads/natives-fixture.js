@@ -793,8 +793,7 @@ const cases = {
     const dependents = controllers.slice(0, 10).map(({ signal }) => AbortSignal.any([signal]));
     const responses = await Promise.all(controllers.slice(10).map(({ signal }) => fetch(server.url, { signal })));
     const last = new AbortController();
-    let hasCaughtUp = false;
-    last.signal.onabort = () => (hasCaughtUp = true);
+    const caughtUp = AbortSignal.any([last.signal]);
     await new Promise(setImmediate);
     new Thread(() => {
       while (controllers.length) controllers.pop().abort();
@@ -803,8 +802,8 @@ const cases = {
     // A new signal makes this thread read of the aborts, and until then that news keeps the signals.
     AbortSignal.abort().onabort = null;
     countSignals();
-    for (const end = Date.now() + 20_000; !hasCaughtUp && Date.now() < end;) await sleep(1);
-    same([last.signal.aborted, hasCaughtUp], [true, true]);
+    for (const end = Date.now() + 20_000; !caughtUp.aborted && Date.now() < end;) await sleep(1);
+    same([last.signal.aborted, caughtUp.aborted], [true, true]);
     same([...new Set(dependents.map(it => it.aborted && it.reason.name))], ["AbortError"]);
     same([...new Set(await Promise.all(responses.map(textOrError)))], ["AbortError"]);
   },
@@ -817,11 +816,10 @@ const cases = {
     const [fetched, last] = [latch(), new AbortController()];
     const results = onThread(async () => {
       const responses = await Promise.all(signals.splice(0).map(signal => fetch(url, { signal })));
-      let hasCaughtUp = false;
-      last.signal.onabort = () => (hasCaughtUp = true);
+      const caughtUp = AbortSignal.any([last.signal]);
       fetched.open();
-      for (const end = Date.now() + 20_000; !hasCaughtUp && Date.now() < end;) await sleep(1);
-      same([last.signal.aborted, hasCaughtUp], [true, true]);
+      for (const end = Date.now() + 20_000; !caughtUp.aborted && Date.now() < end;) await sleep(1);
+      same([last.signal.aborted, caughtUp.aborted], [true, true]);
       return Promise.all(responses.map(textOrError));
     });
     await Promise.race([fetched.opened(), results]);

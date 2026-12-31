@@ -15,7 +15,6 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
-#include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 
@@ -134,17 +133,6 @@ extern "C" void Bun__Bindgen__keepStandIns(JSC::JSObject* signal, const JSC::Enc
     for (JSC::EncodedJSValue standIn : std::span { standIns, count })
         list = JSC::InternalFieldTuple::create(vm, realm->internalFieldTupleStructure(), JSC::JSValue::decode(standIn), list);
     lists->set(vm, signal, list);
-}
-
-extern "C" void Bun__Bindgen__queueAbortCatchUp(JSC::JSGlobalObject* globalObject)
-{
-    JSC::VM& vm = globalObject->vm();
-    auto* function = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [](JSC::JSGlobalObject* globalObject, JSC::CallFrame*) {
-        Generated::JSAbortSignal::catchUpIfSpinning(globalObject);
-        return JSC::encodedJSUndefined();
-    });
-    // Without an async context, like the task that it goes ahead of.
-    vm.queueMicrotask(JSC::QueuedTask { nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, function, JSC::jsUndefined(), JSC::jsUndefined(), JSC::jsUndefined() });
 }
 
 static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* realm)

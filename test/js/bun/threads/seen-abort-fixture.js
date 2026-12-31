@@ -115,11 +115,7 @@ async function upload(peer, signal, options) {
 const sink = options => new Writable({ write: (_, __, done) => done(), ...options });
 const begun = { hasBegun: true };
 const errorOf = stream => new Promise(resolve => stream.on("error", resolve).on("close", resolve));
-const readsToEnd = [
-  process.env.BUN,
-  "-e",
-  `console.log(); for await (const it of Bun.stdin.stream()) if (Buffer.from(it) == "last") process.exit()`,
-];
+const readsToEnd = [process.env.BUN, "-e", "console.log(); await Bun.stdin.text()"];
 
 /** Each ends its work in the ordinary way after `stop()`, and gives what that has failed with. `commit` must not be called. */
 const consumers = {
@@ -152,6 +148,49 @@ const consumers = {
     socket._final = commit;
     return await errorOf(socket.end());
   },
+  async "Bun.spawn()"(signal, stop) {
+    const children = [0, 1].map(() => Bun.spawn(readsToEnd, { signal, stdin: "pipe" }));
+    await Promise.all(children.map(it => it.stdout.getReader().read()));
+    stop();
+    for (const { stdin } of children) {
+      stdin.write("last");
+      same(typeof (await stdin.end()), "number");
+      await holdUpEventLoop();
+    }
+    return (await children[0].exited) && (await children[1].exited) && "reason";
+  },
+  async "http.request() whose end() has a chunk"(signal, stop) {
+    using peer = serve();
+    const request = http.request(peer.url, { method: "POST", signal, headers: { "Content-Length": 8 } });
+    return await send(request, peer, stop, () => {
+      assert.throws(() => request.end({}), { code: "ERR_INVALID_ARG_TYPE" });
+      request.end("rest");
+      same([request.writableEnded, request.writableFinished], [true, false]);
+    });
+  },
+  async "a request of node:http2 whose end() has a chunk"(signal, stop) {
+    using peer = await serveHTTP2();
+    const session = http2.connect(peer.url, { rejectUnauthorized: false }).on("error", ignore);
+    const request = session.request({ ":method": "POST" }, { signal });
+    return await send(request, peer, stop, () => request.end("rest"));
+  },
+  "finished() after end()"(signal, stop, final) {
+    const stream = sink({ signal, final, autoDestroy: false });
+    stop();
+    return finished(stream.end());
+  },
+  "toArray() after the end"(signal, stop) {
+    const stream = new Duplex({ signal, read: ignore });
+    stop();
+    stream.push(null);
+    return stream.toArray();
+  },
+  "on() of what another thread closes"(signal, stop) {
+    const emitter = new EventEmitter();
+    const result = Array.fromAsync(on(emitter, "data", { signal, close: ["end"] }));
+    new Thread(() => (stop(), emitter.emit("end"))).join();
+    return result;
+  },
   async "Bun.spawn() with a stream"(signal, stop) {
     const peer = {};
     const child = Bun.spawn(readsToEnd, { signal, stdin: ReadableStream.from(rows(peer, stop)) });
@@ -176,10 +215,11 @@ const consumers = {
       fetch(`http://127.0.0.1:${server.address().port}`),
     ]);
     stop();
-    response.end();
-    return await received.text().catch(() => "reason");
+    assert(response.end("last").writableEnded);
+    response.on("error", ignore).end(new SharedArrayBuffer(1));
+    return await received.text().catch(it => it.code === "ECONNRESET" && "reason");
   },
-  async "a response of node:http2"(signal, stop, commit) {
+  async "a response of node:http2"(signal, stop) {
     const server = http2.createServer((_, it) => addAbortSignal(signal, it.on("error", ignore)).write("half"));
     await once(server.listen(0, "127.0.0.1"), "listening");
     const session = http2.connect(`http://127.0.0.1:${server.address().port}`).on("error", ignore);
@@ -187,42 +227,13 @@ const consumers = {
     const [[, response]] = await Promise.all([once(server, "request"), once(request, "data")]);
     stop();
     response.end("last");
-    await errorOf(request.on("data", () => commit()));
+    await errorOf(request.resume());
     session.destroy();
     server.close();
     return request.rstCode && "reason";
   },
-  "pipeline() with a last row": (signal, stop, commit) =>
-    pipeline(
-      async function* () {
-        yield* rows(begun, stop);
-        yield "last";
-      },
-      sink({ write: (row, _, done) => (row == "last" ? commit(done) : done()) }),
-      { signal },
-    ),
-  "pipeTo() with a last row"(signal, stop, commit) {
-    async function* all() {
-      yield* rows(begun, stop);
-      yield "last";
-    }
-    return ReadableStream.from(all()).pipeTo(new WritableStream({ write: row => row === "last" && commit() }), {
-      signal,
-    });
-  },
   "a Writable whose last write stops early": (signal, stop, final) =>
     errorOf(sink({ signal, final, write: (_, __, done) => setImmediate(() => (stop(), done())) }).end("rows")),
-  async "a Writable with an endless source"(signal, stop) {
-    const stream = sink({ signal, highWaterMark: 16 });
-    stop();
-    for (let i = 0; !stream.writableNeedDrain; i++) assert(i < 100, String(stream.write("row")));
-    return await errorOf(stream);
-  },
-  async "a byte stream that answers a read with its end"(signal, stop) {
-    const pull = source => (stop(), source.close(), source.byobRequest.respond(0));
-    const stream = addAbortSignal(signal, new ReadableStream({ type: "bytes", pull }));
-    await stream.getReader({ mode: "byob" }).read(new Uint8Array(1));
-  },
   "a pipeline() in a pipeline()": (signal, stop, final) =>
     pipeline(rows(begun, stop), (source, options) => pipeline(source, sink({ final }), options), { signal }).catch(
       error => error.name === "AbortError" && "reason",
@@ -231,6 +242,12 @@ const consumers = {
     uploadRows(stop, (url, source) =>
       pipeline(source, (body, inner) => fetch(url, { method: "POST", body, signal: ofAny(inner.signal) }), { signal }),
     ).then(error => error.name === "AbortError" && "reason"),
+  "a pipeline() in two others"(signal, stop, final) {
+    const nest = last => (source, inner) => pipeline(source, last, { signal: ofAny(inner.signal) });
+    return pipeline(rows(begun, stop), nest(nest(sink({ final }))), { signal }).catch(
+      it => it.name === "AbortError" && "reason",
+    );
+  },
   "node-fetch": (signal, stop) =>
     uploadRows(stop, (url, source) => nodeFetch(url, { method: "POST", body: Readable.from(source), signal })),
   "undici.fetch()": (signal, stop) =>
@@ -242,39 +259,13 @@ const consumers = {
     });
     return await undici.request(server.url.href, { method: "POST", body: Readable.from(rows(begun, stop)), signal });
   },
-  "a WritableStream": (signal, stop, close) =>
-    ReadableStream.from(rows(begun, stop)).pipeTo(addAbortSignal(signal, new WritableStream({ close }))),
-  async "the writer of a WritableStream"(signal, stop, close) {
-    const writer = addAbortSignal(signal, new WritableStream({ close })).getWriter();
-    await writer.write("half");
-    stop();
-    await writer.close();
-  },
   "finished()": (signal, stop) => finished(Readable.from(rows(begun, stop)).resume(), { signal }),
   "finished() of a web stream"(signal, stop) {
     const stream = ReadableStream.from(rows(begun, stop));
     stream.pipeTo(new WritableStream());
     return finished(stream, { signal });
   },
-  "once()": (signal, stop) => once(Readable.from(rows(begun, stop)).resume(), "end", { signal }),
-  "once() of what another thread emits"(signal, stop) {
-    const emitter = new EventEmitter();
-    const result = once(emitter, "done", { signal });
-    new Thread(() => (stop(), emitter.emit("done"))).join();
-    return result;
-  },
   "on()": (signal, stop) => Array.fromAsync(on(Readable.from(rows(begun, stop)), "data", { signal, close: ["end"] })),
-  async "the last write() to a socket"(signal, stop) {
-    using peer = serve();
-    const socket = net.connect({ port: new URL(peer.url).port, signal, noDelay: true });
-    socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 8\r\n\r\n");
-    return await send(socket, peer, stop, () => socket.write("rest"));
-  },
-  async "the last write() to http.request()"(signal, stop) {
-    using peer = serve();
-    const request = http.request(peer.url, { method: "POST", signal, headers: { "Content-Length": 8 } });
-    return await send(request, peer, stop, () => request.write("rest"));
-  },
   async "a download of fetch()"(signal, stop) {
     using peer = serveRest(stop);
     const text = (await fetch(peer.url, { signal })).text();
@@ -294,24 +285,12 @@ const consumers = {
   async "Bun.spawn() with a stream that ends at once"(signal, stop) {
     const pull = sink => (stop(), sink.close(), Bun.sleepSync(200));
     const child = Bun.spawn(readsToEnd, { signal, stdin: new ReadableStream({ type: "direct", pull }) });
+    await holdUpEventLoop();
     return (await child.exited) && "reason";
   },
 };
 
-for (const type of [undefined, "bytes", "direct"]) {
-  const streamOf = stop => {
-    async function pull(source) {
-      for await (const row of rows(begun, stop))
-        source[type === "direct" ? "write" : "enqueue"](new TextEncoder().encode(row));
-      source.close();
-    }
-    return new ReadableStream({ type, pull });
-  };
-  consumers[`a ${type ?? "default"} ReadableStream`] = (signal, stop, close) =>
-    addAbortSignal(signal, streamOf(stop)).pipeTo(new WritableStream({ close }));
-}
-
-for (const method of ["end", "write", "destroy"]) {
+for (const method of ["end", "destroy"]) {
   const args = method === "destroy" ? [] : ["last"];
   consumers[`stdin.${method}() of child_process.spawn()`] = async (signal, stop) => {
     const child = spawn(readsToEnd[0], readsToEnd.slice(1), { signal });
@@ -324,45 +303,6 @@ for (const method of ["end", "write", "destroy"]) {
     return error;
   };
 }
-
-for (const method of ["end", "write"]) {
-  consumers[`stdin.${method}() of Bun.spawn()`] = async (signal, stop) => {
-    const child = Bun.spawn(readsToEnd, { signal, stdin: "pipe" });
-    await child.stdout.getReader().read();
-    stop();
-    for (let i = 0; method === "write" && i < 5; i++) {
-      await child.stdin.write("last");
-      await child.stdin.flush();
-      Bun.sleepSync(5);
-    }
-    await child.stdin.end();
-    await holdUpEventLoop();
-    return (await child.exited) && "reason";
-  };
-}
-
-const channels = {
-  push: (iter, signal) => iter.push({ signal }),
-  duplex: (iter, signal, [a, b] = iter.duplex({ signal })) => ({ writer: a.writer, readable: b.readable }),
-  broadcast: (iter, signal, it = iter.broadcast({ signal })) => ({ writer: it.writer, readable: it.broadcast.push() }),
-};
-
-for (const [name, create] of Object.entries(channels)) {
-  consumers[`${name}() of stream/iter`] = async (signal, stop) => {
-    const iter = require("node:stream/iter");
-    const { writer, readable } = create(iter, signal);
-    const text = iter.text(readable);
-    await writer.write("half");
-    stop();
-    if (writer.endSync() < 0) writer.end().catch(ignore);
-    return await text.catch(() => "reason");
-  };
-}
-
-consumers["share() of stream/iter"] = (signal, stop) => {
-  const iter = require("node:stream/iter");
-  return iter.text(iter.share(rows(begun, stop), { signal }).pull()).catch(() => "reason");
-};
 
 async function uploadRows(stop, start) {
   using peer = serve();
@@ -396,17 +336,6 @@ async function send(request, peer, stop, end = () => request.end()) {
 }
 
 const cases = {
-  async "a loop that retries a fetch() hears of the first abort"() {
-    using peer = serve();
-    const [second, first] = [new AbortController(), new AbortController()];
-    const [signal, errors] = [AbortSignal.any([second.signal, first.signal]), []];
-    let isStopped = false;
-    signal.onabort = () => (isStopped = true);
-    new Thread(() => (first.abort("first"), second.abort("second"))).join();
-    while (!isStopped && errors.length < 100) errors.push(await upload(peer, signal));
-    same([isStopped, [...new Set(errors)], signal.reason], [true, ["first"], "first"]);
-  },
-
   async "what an abort calls does not run under the Lock of the code that ends the work"() {
     const [controller, lock, calls] = [new AbortController(), new Lock(), []];
     const { signal } = controller;
@@ -422,7 +351,7 @@ const cases = {
       child.stdin.end();
       stream.end(note("callback"));
       source.close();
-      for (let i = 0; i < 10; i++) await Promise.try(() => signal.throwIfAborted()).catch(ignore);
+      for (let i = 0; i < 200; i++) await Promise.try(() => signal.throwIfAborted()).catch(ignore);
       await holdUpEventLoop();
     });
     await until(() => calls.length === 4);
@@ -435,22 +364,6 @@ const cases = {
       const result = pipeline(["a"], it => Array.fromAsync(it), { signal: ofAny(controller.signal) });
       await assert.rejects(result, { cause: "reason" });
     }, new AbortController());
-  },
-
-  async "a listener's end() does not overtake a write() to a request"() {
-    using peer = serve();
-    const controller = new AbortController();
-    controller.signal.onabort = () => request.end("]");
-    const request = http.request(peer.url, { method: "POST", signal: controller.signal });
-    await send(
-      request,
-      peer,
-      () => abortElsewhere(controller),
-      () => {
-        assert.throws(() => request.end({}), { code: "ERR_INVALID_ARG_TYPE" });
-        assert(!request.write("more") && request.writableNeedDrain);
-      },
-    );
   },
 
   async "a Readable that ends and is destroyed after an abort emits an error"() {
@@ -466,6 +379,86 @@ const cases = {
     closeSync(0);
     const { signal } = new AbortController();
     same(await Bun.spawn(readsToEnd, { signal, stdin: ReadableStream.from(["a"]) }).exited, 0);
+  },
+
+  async "a Writable that ends and is destroyed after an abort emits an error"() {
+    const controller = new AbortController();
+    const stream = sink({ signal: controller.signal, final: ignore });
+    abortElsewhere(controller);
+    same((await errorOf(stream.end().destroy()))?.cause, "reason");
+  },
+
+  async "writes and events go through until the abort has reached their thread"() {
+    const [controller, target, seen] = [new AbortController(), new EventTarget(), []];
+    const { signal } = controller;
+    const stream = sink({ signal, write: (it, _, done) => (seen.push(String(it)), done()) }).on("error", ignore);
+    target.addEventListener("event", it => seen.push(it.type), { signal });
+    let source;
+    const piped = new ReadableStream({ start: it => void (source = it) }).pipeTo(
+      new WritableStream({ write: it => void seen.push(it) }),
+      { signal },
+    );
+    abortElsewhere(controller);
+    stream.write("write");
+    target.dispatchEvent(new Event("event"));
+    source.enqueue("chunk");
+    await piped.catch(ignore);
+    same(seen, ["write", "event", "chunk"]);
+  },
+
+  async "pipelines can be nested deeply, each with any() of the signals so far"() {
+    const page = (depth, signal) =>
+      pipeline(
+        ["row"],
+        async (source, inner) => {
+          await Array.fromAsync(source);
+          if (depth) await page(depth - 1, AbortSignal.any([signal, inner.signal]));
+        },
+        { signal },
+      );
+    await page(50, new AbortController().signal);
+  },
+
+  async "a loop that retries a fetch() hears of the first abort"() {
+    using peer = serve();
+    const [second, first] = [new AbortController(), new AbortController()];
+    const [signal, errors] = [AbortSignal.any([second.signal, first.signal]), []];
+    let isStopped = false;
+    signal.onabort = () => (isStopped = true);
+    new Thread(() => (first.abort("first"), second.abort("second"))).join();
+    while (!isStopped && errors.length < 100) errors.push(await upload(peer, signal));
+    same([isStopped, errors, signal.reason], [true, ["first"], "first"]);
+  },
+
+  async "a response whose end is withheld counts as ended, and fails"() {
+    for (const [status, body] of [[200, new ArrayBuffer(4)], [200, "half"], [204]]) {
+      const controller = new AbortController();
+      await using server = http.createServer();
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const received = fetch(`http://127.0.0.1:${server.address().port}`)
+        .then(it => it.text())
+        .catch(it => it.code);
+      const [, response] = await once(server, "request");
+      const outcome = finished(addAbortSignal(controller.signal, response)).catch(it => it.code);
+      abortElsewhere(controller);
+      response.statusCode = status;
+      if (body) response.setHeader("Content-Length", 4);
+      const ended = new Promise(resolve => response.end(body, resolve));
+      assert(response.headersSent && response.writableEnded);
+      same(
+        [(await ended).cause, await outcome, response.writableFinished, await received],
+        ["reason", "ERR_STREAM_PREMATURE_CLOSE", false, "ECONNRESET"],
+      );
+    }
+  },
+
+  async "a socket that ends and is destroyed after an abort needs no error listener"() {
+    using peer = serve();
+    const controller = new AbortController();
+    const socket = net.connect({ port: new URL(peer.url).port, signal: controller.signal });
+    await once(socket, "connect");
+    abortElsewhere(controller);
+    same(await new Promise(resolve => socket.end().destroy().on("close", resolve)), true);
   },
 
   async "a sealed stream can be given a signal"() {
@@ -488,12 +481,12 @@ const cases = {
 
   async "a stream is not held up by the signal of a pipeline() that is over"() {
     const controller = new AbortController();
-    let isWritten = false;
-    const stream = new Duplex({ read: () => stream.push(null), write: () => (isWritten = true) });
+    let isEnded = false;
+    const stream = new Duplex({ read: () => stream.push(null), final: () => (isEnded = true) });
     await pipeline(stream, sink(), { signal: controller.signal });
     abortElsewhere(controller);
-    stream.write("more");
-    assert(isWritten);
+    stream.end();
+    assert(isEnded);
   },
 
   async "a Thread that never returns to its event loop does not keep the reasons of aborts"() {

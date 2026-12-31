@@ -64,10 +64,7 @@ pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
     headers: OnceCell<HeadersRef>,
-    // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
-    // `Arc` of an opaque ZST is meaningless (its payload address is not the
-    // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
-    // Clone/Drop to the C++ ref/unref.
+    /// With threads it only counts until there is a wrapper: `prepare_for_threads` can clear it.
     signal: JsCell<Option<AbortSignalRef>>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
@@ -395,9 +392,9 @@ impl Request {
         if js_threads::enabled()
             && let Some(signal) = self.signal.get()
         {
-            let object = (signal.original(global)).unwrap_or_else(|| signal.to_js(global));
+            let object = signal.for_request(global);
             js::signal_set_cached(wrapper, global, object);
-            if object.belongs_to_another_thread() {
+            if object != signal.to_js(global) {
                 // The reference would keep its stand-in listed.
                 self.signal.set(None);
             }

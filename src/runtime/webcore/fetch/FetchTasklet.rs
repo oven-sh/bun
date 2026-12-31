@@ -825,9 +825,13 @@ impl FetchTasklet {
         let this = this;
         let is_buffering = jsc::js_threads::enabled().then(|| this.is_buffering());
         let mut progress = this.progress.lock();
-        if is_buffering.is_some() && this.is_abort_due() && vm.script_allowed() {
+        if is_buffering.is_some()
+            && !progress.result.has_more
+            && this.is_abort_due()
+            && vm.script_allowed()
+        {
             drop(progress);
-            // Behind the abort's task.
+            // The end of the response goes behind the abort's task.
             (vm.event_loop()).enqueue_task_after_yield(Task::new::<Self>(JsThreadRef(this)));
             return Ok(());
         }
@@ -2355,6 +2359,7 @@ impl FetchTasklet {
                 ));
             }
             self.request_body_len_written.set(written);
+            // This chunk is the end.
             if written == declared && self.is_abort_due() {
                 return Writable::Done;
             }

@@ -196,7 +196,6 @@ function spawn(file, args, options) {
 
   const signal: AbortSignal | undefined = options.signal;
   if (signal) {
-    let ofStdin: { hasHeldWrites: boolean } | undefined;
     if (signal.aborted) {
       process.nextTick(onAbortListener);
     } else {
@@ -204,12 +203,10 @@ function spawn(file, args, options) {
       const remove = () => signal.removeEventListener("abort", onAbortListener);
       child.once("exit", remove);
       child.once("close", remove);
-      if (USES_THREADS && child.stdin) ofStdin = require("internal/threads").stopsWithSignal(child.stdin, signal);
+      if (USES_THREADS && child.stdin) require("internal/threads").stopsWithSignal(child.stdin, signal, false);
     }
 
     function onAbortListener() {
-      // That was written while the child was alive, so the program does not expect EPIPE.
-      if (USES_THREADS && ofStdin?.hasHeldWrites) child.stdin!.on("error", () => {});
       abortChildProcess(child, killSignal, signal!.reason);
     }
   }

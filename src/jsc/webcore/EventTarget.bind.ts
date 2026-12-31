@@ -128,7 +128,6 @@ export const AbortSignal = b.class({
       threads: "any",
     },
     setOuter: { args: { outer: b.any }, capability: "heap" },
-    catchUpIfSpinning: { static: true, capability: "js", throws: true },
     isAborted: { returns: b.bool, capability: "heap", passThis: true, rustName: "is_aborted_for_consumer" },
     abortReason: { returns: b.any, capability: "heap", passThis: true, rustName: "reason_for_consumer" },
     /** It returns the `id`, which is not 0. */

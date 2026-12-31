@@ -450,6 +450,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "closed", {
 ObjectDefineProperty(OutgoingMessage.prototype, "writableFinished", {
   __proto__: null,
   get(this: $Node.OutgoingMessage) {
+    if (USES_THREADS && (this as any).$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     // The socket stand-ins of serverless adapters have no writableLength.
     return this.finished && this.outputSize === 0 && (!this[kSocket] || !this[kSocket].writableLength);
   },
@@ -2125,14 +2126,6 @@ OutgoingMessage.prototype.write = function write(
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
-  if (
-    USES_THREADS &&
-    (this as any)?.$abortSignals &&
-    require("internal/threads").putsOffOutput(this, write, chunk, encoding, callback)
-  ) {
-    this[kNeedDrain] = true;
-    return false;
-  }
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
@@ -2369,7 +2362,7 @@ OutgoingMessage.prototype.end = function end(
   if (
     USES_THREADS &&
     (this as any)?.$abortSignals &&
-    require("internal/threads").putsOffOutput(this, end, chunk, encoding, callback)
+    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
   )
     return this;
   if (typeof chunk === "function") {

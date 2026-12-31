@@ -642,10 +642,6 @@ class PushWriter {
   }
 
   end(_options) {
-    if (USES_THREADS) {
-      const abort = require("internal/threads").dueAbortOf(this);
-      if (abort) return abort.$then(() => this.end(_options));
-    }
     const result = this.#queue.end();
     if (result === -2) {
       // Errored: reject with stored error
@@ -667,7 +663,6 @@ class PushWriter {
   }
 
   endSync() {
-    if (USES_THREADS && require("internal/threads").findDueAbort(this)) return -1;
     const result = this.#queue.end();
     if (result === -2) return -1; // Errored
     if (result === -3) return -1; // Buffer not empty, can't wait
@@ -744,7 +739,6 @@ function push(...args) {
 
   const queue = new PushQueue(options);
   const writer = new PushWriter(queue);
-  if (USES_THREADS && options.signal) require("internal/threads").stopsWithSignal(writer, options.signal);
   const rawReadable = createReadable(queue);
 
   // Apply transforms lazily if provided

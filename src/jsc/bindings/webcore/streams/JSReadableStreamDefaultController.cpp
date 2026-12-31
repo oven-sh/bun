@@ -3,7 +3,6 @@
 
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
-#include "InternalThreads.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
@@ -486,11 +485,6 @@ void readableStreamDefaultControllerClose(JSGlobalObject* globalObject, JSReadab
     if (!readableStreamDefaultControllerCanCloseOrEnqueue(controller))
         return;
     JSReadableStream* stream = controller->m_stream.get();
-    if (threadsEnabled() && Bun::isAbortDueForWebStream(globalObject, stream)) [[unlikely]] {
-        // It stays readable, but pulls no more.
-        controller->m_started = false;
-        return;
-    }
     controller->m_closeRequested = true;
     if (controller->m_queue.isEmpty()) {
         readableStreamDefaultControllerClearAlgorithms(controller);

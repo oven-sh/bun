@@ -5861,7 +5861,7 @@ ServerResponse.prototype.end = function (
   if (
     USES_THREADS &&
     (this as any)?.$abortSignals &&
-    require("internal/threads").putsOffOutput(this, ServerResponse.prototype.end, chunk, encoding, callback)
+    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
   )
     return this;
   const exchange = this.$exchange;
@@ -6103,14 +6103,6 @@ ServerResponse.prototype.write = function (
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
-  if (
-    USES_THREADS &&
-    (this as any)?.$abortSignals &&
-    require("internal/threads").putsOffOutput(this, ServerResponse.prototype.write, chunk, encoding, callback)
-  ) {
-    this[kNeedDrain] = true;
-    return false;
-  }
   const exchange = this.$exchange;
   if (
     exchange === undefined ||
@@ -6358,6 +6350,7 @@ Object.defineProperty(ServerResponse.prototype, "writableNeedDrain", {
 
 Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get(this: $Node.ServerResponse) {
+    if (USES_THREADS && (this as any).$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
     // Like Node, nothing is left to write once the socket is gone.

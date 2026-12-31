@@ -171,6 +171,14 @@ function eos(stream, options, callback?) {
   // null means "finished without error": invoke with no error argument at all,
   // not an explicit null/undefined.
   const invokeImmediate = () => {
+    // An end that is withheld looks like one that is over.
+    if (USES_THREADS && immediateResult === null && stream.$abortSignals) {
+      const lookAgain = () => {
+        immediateResult = getEosErrored(stream);
+        invokeImmediate();
+      };
+      if (require("internal/threads").putsOff(stream, lookAgain)) return;
+    }
     if (immediateResult === null) {
       callback.$call(stream);
     } else {

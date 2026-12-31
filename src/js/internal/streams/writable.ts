@@ -505,10 +505,7 @@ function writeOrBuffer(stream, state, chunk, encoding, callback) {
 
   state.length += len;
 
-  if (
-    (state[kState] & (kWriting | kErrored | kCorked | kConstructed)) !== kConstructed ||
-    (USES_THREADS && stream.$abortSignals && require("internal/threads").holdsWrites(stream, goOnAfterAbort))
-  ) {
+  if ((state[kState] & (kWriting | kErrored | kCorked | kConstructed)) !== kConstructed) {
     if ((state[kState] & kBuffered) === 0) {
       state[kState] |= kBuffered;
       state[kBufferedValue] = [];
@@ -703,7 +700,6 @@ function clearBuffer(stream, state) {
   ) {
     return;
   }
-  if (USES_THREADS && stream.$abortSignals && require("internal/threads").holdsWrites(stream, goOnAfterAbort)) return;
 
   const objectMode = (state[kState] & kObjectMode) !== 0;
   const { [kBufferedValue]: buffered, bufferedIndex } = state;
@@ -888,15 +884,10 @@ function prefinish(stream, state) {
   }
 }
 
-function goOnAfterAbort(stream) {
-  const state = stream._writableState;
-  if ((state[kState] & kWriting) === 0) clearBuffer(stream, state);
-  finishMaybe(stream, state, true);
-}
-
 function finishMaybe(stream, state, sync?) {
   if (needFinish(state)) {
-    if (USES_THREADS && stream.$abortSignals && require("internal/threads").holdsWrites(stream, goOnAfterAbort)) return;
+    if (USES_THREADS && stream.$abortSignals && require("internal/threads").withholdsFinal(stream, state, finishMaybe))
+      return;
     prefinish(stream, state);
     if (state.pendingcb === 0) {
       if (sync) {

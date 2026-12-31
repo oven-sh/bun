@@ -4,3 +4,4 @@
 
 pub(crate) mod expression;
 pub(crate) mod ts_type;
+pub(crate) mod type_arguments;

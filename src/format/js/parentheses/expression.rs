@@ -1,5 +1,6 @@
 //! Decides which expressions need parentheses in their position. Prettier's `needsParentheses`.
 
+use super::type_arguments::Follows;
 use crate::js::ast_nodes::ExpressionStatement;
 use crate::js::print::binary_like_expression::{is_angular_pipe, should_flatten};
 use crate::js::print::return_or_throw_statement::has_argument_leading_comments;
@@ -454,6 +455,7 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             matches!(parent, N::UpdateExpression(_))
                 || (op == BinOp::In && is_in_for_statement_initializer(e, f))
                 || binary_or_cast_needs_parentheses(e, Some(op), parent, f)
+                || Follows::after(e, f) == Follows::OnTheSameLine
         }
         ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. } => {
             binary_or_cast_needs_parentheses(e, None, parent, f)

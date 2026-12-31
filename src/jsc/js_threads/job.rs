@@ -78,7 +78,8 @@ impl Thread {
 }
 
 /// A Thread that ends with its function ends no job here. So an entry can be that of one that is gone.
-type Shard = Guarded<Option<Latest<Thread, Arc<Guarded<Ids>>, 32>>>;
+/// Boxed, so that an unused shard is all zeros and takes no room in the executable.
+type Shard = Guarded<Option<Box<Latest<Thread, Arc<Guarded<Ids>>, 32>>>>;
 
 /// Relaxed: only a Thread that has called `remember` has to see it set.
 static IS_USED: AtomicBool = AtomicBool::new(false);
@@ -95,7 +96,7 @@ fn with_ids_of_this_thread<R>(creates: bool, f: impl FnOnce(&mut Ids) -> R) -> O
         return Some(f(&mut ids.lock()));
     }
     let mut shard = this.shard().lock();
-    let threads = shard.get_or_insert_with(Latest::new);
+    let threads = shard.get_or_insert_with(|| Box::new(Latest::new()));
     let ids = match threads.get(this) {
         Some(ids) => ids,
         None if !creates => return None,

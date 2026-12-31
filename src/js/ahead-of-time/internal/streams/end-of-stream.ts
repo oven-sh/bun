@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 12952eddd32b2029fc8492e6c4ea3e353840b3712d29c0717c1b9006cba8e1fd.
+// Written against that file with the SHA-256 199d888853a49498cd49f7a8ea7ede88dc6099e3b74a52097f8011efedbd8bc7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -317,6 +317,14 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
   // null means "finished without error": invoke with no error argument at all,
   // not an explicit null/undefined.
   const invokeImmediate = () => {
+    // An end that is withheld looks like one that is over.
+    if (USES_THREADS && immediateResult === null && (stream as any).$abortSignals) {
+      const lookAgain = () => {
+        immediateResult = getEosErrored(stream);
+        invokeImmediate();
+      };
+      if (require("internal/threads").putsOff(stream, lookAgain)) return;
+    }
     if (immediateResult === null) {
       callback!.$call(stream);
     } else {
@@ -462,6 +470,7 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
       disposable[SymbolDispose]();
       originalCallback.$apply(stream, args);
     });
+    if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
   }
 
   return cleanup;
@@ -492,6 +501,7 @@ function eosWeb(stream: ReadableStream | WritableStream, options: EosOptions, ca
         disposable[SymbolDispose]();
         originalCallback.$apply(stream, args);
       });
+      if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
     }
   }
   const resolverFn = (...args: [error?: Error | null]) => {

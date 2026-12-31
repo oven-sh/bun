@@ -1716,6 +1716,12 @@ function endReadable(stream) {
 
 function endReadableNT(state, stream) {
   $debug("endReadableNT");
+  if (
+    USES_THREADS &&
+    stream?.$abortSignals &&
+    require("internal/threads").putsOff(stream, endReadableNT, state, stream)
+  )
+    return;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (kErrored | kCloseEmitted | kEndEmitted)) === 0 && state.length === 0) {

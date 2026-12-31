@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5a8c25ac291b87d8bc842493da18d6c00bdeb665e9b8ee315c753bcc442588ba.
+// Written against that file with the SHA-256 cc6451c969e69a0236a36373a9276da791f9cb66dc1267d3e8f24dcd20c74a79.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1166,7 +1166,11 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   const closeEvents = options?.close;
   if (closeEvents?.length) {
     for (let i = 0; i < closeEvents.length; i++) {
-      addEventListener(emitter, closeEvents[i], closeHandler);
+      addEventListener(
+        emitter,
+        closeEvents[i],
+        USES_THREADS && signal ? () => (sharedQueue.isAbortDue(signal) ? removeAll() : closeHandler()) : closeHandler,
+      );
     }
   }
 

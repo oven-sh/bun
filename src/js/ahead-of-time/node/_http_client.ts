@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 26f77a5845da4d537151bd9bd4c458ef13be70a448a1cb5d2e65a2d523d9dc12.
+// Written against that file with the SHA-256 b9e6ca5905f8199f524c1aa58bdf33ba7ac4f95fd889d98e4d095789162bebab.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -797,6 +797,12 @@ function socketErrorListenerInner(this: $Node.HttpClientSocket, err: Error) {
 }
 
 function socketOnEnd(this: $Node.HttpClientSocket) {
+  if (
+    USES_THREADS &&
+    (this._httpMessage as any)?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnEnd, this)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnEndInner, this);
 }
 
@@ -819,6 +825,12 @@ function socketOnEndInner(this: $Node.HttpClientSocket) {
 }
 
 function socketOnData(this: $Node.HttpClientSocket, d: Buffer) {
+  if (
+    USES_THREADS &&
+    (this._httpMessage as any)?.$abortSignals &&
+    require("internal/threads").putsOffInput(this._httpMessage, socketOnData, this, d)
+  )
+    return;
   return runInFrame(this._httpMessage?.[kClientAsyncContext], socketOnDataInner, this, d);
 }
 

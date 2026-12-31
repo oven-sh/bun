@@ -820,7 +820,11 @@ function on(emitter, event, options = kEmptyObject) {
   const closeEvents = options?.close;
   if (closeEvents?.length) {
     for (let i = 0; i < closeEvents.length; i++) {
-      addEventListener(emitter, closeEvents[i], closeHandler);
+      addEventListener(
+        emitter,
+        closeEvents[i],
+        USES_THREADS && signal ? () => (sharedQueue.isAbortDue(signal) ? removeAll() : closeHandler()) : closeHandler,
+      );
     }
   }
 

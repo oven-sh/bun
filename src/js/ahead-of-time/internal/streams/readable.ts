@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b25185d070f376366b1381cf87934df9a459c0571dcd074fcf5a23912d9d91c1.
+// Written against that file with the SHA-256 52f1541b370777eda1f7a9a79dfb453e21af41983d1e35870affca625953ab1d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -2205,6 +2205,12 @@ function endReadable(stream: $Node.Readable) {
 
 function endReadableNT(state: ReadableState, stream: $Node.Readable): void {
   $debug("endReadableNT");
+  if (
+    USES_THREADS &&
+    (stream as any)?.$abortSignals &&
+    require("internal/threads").putsOff(stream, endReadableNT, state, stream)
+  )
+    return;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (Flag.Errored | Flag.CloseEmitted | Flag.EndEmitted)) === 0 && state.length === 0) {

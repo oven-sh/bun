@@ -9,6 +9,8 @@ const {
   refuseOtherThreads,
   isSharedOutput,
   ofThread,
+  isOfAnotherThread,
+  isAbortDue,
 } = require("internal/threads");
 const { FixedQueue } = require("internal/fixed_queue");
 
@@ -147,6 +149,12 @@ class Wait {
       return this.isOver;
     });
     if (isOver) remove();
+  }
+
+  /** Then the abort is to end it, since the source may have stopped early because of that. */
+  isAbortDue(signal: unknown): boolean {
+    const remove = this.#removeFromSignal;
+    return remove !== undefined && isAbortDue(signal, isOfAnotherThread(remove));
   }
 
   hasEnded(): boolean {

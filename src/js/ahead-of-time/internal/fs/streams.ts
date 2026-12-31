@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e0b4e08794647bfb899278d1067d857b507aa1dbf67557d659bf0c4ded035f9a.
+// Written against that file with the SHA-256 e0fad2531e7ea07172b4e2bb796c001867a08c922e9b40de1ed17282d74a77ac.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -1026,6 +1026,12 @@ writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.Ch
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {
   const sink = this[kWriteStreamFastPath];
   if (sink && sink !== true) {
+    if (
+      USES_THREADS &&
+      (this as any)?.$abortSignals &&
+      require("internal/threads").putsOff(this, writeStreamPrototype._destroy, err, cb)
+    )
+      return;
     try {
       const end = sink.end(err!);
       if ($isPromise(end)) {

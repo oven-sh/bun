@@ -1767,6 +1767,8 @@ function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
 }
 
 function emitBodyEnd(req: $Node.IncomingMessage, state: $Node.ReadableState) {
+  if (USES_THREADS && (req as any).$abortSignals && require("internal/threads").putsOff(req, endOnNextTick, state, req))
+    return;
   state[kState] |= kEndEmitted;
   if (!emitsToListeners(req, "end")) req.emit("end");
   return finishEnd(state, req);

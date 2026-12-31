@@ -14,6 +14,7 @@ use crate::virtual_machine::VirtualMachine;
 struct Latest<K, V, const LIMIT: usize> {
     newer: HashMap<K, V>,
     older: HashMap<K, V>,
+    has_dropped_some: bool,
 }
 
 impl<K: Eq + core::hash::Hash + Copy, V: Clone, const LIMIT: usize> Latest<K, V, LIMIT> {
@@ -21,6 +22,7 @@ impl<K: Eq + core::hash::Hash + Copy, V: Clone, const LIMIT: usize> Latest<K, V,
         Self {
             newer: HashMap::default(),
             older: HashMap::default(),
+            has_dropped_some: false,
         }
     }
 
@@ -34,12 +36,16 @@ impl<K: Eq + core::hash::Hash + Copy, V: Clone, const LIMIT: usize> Latest<K, V,
     }
 
     /// It does not count as another use, which could push out others.
-    fn has(&self, key: K) -> bool {
-        self.newer.contains_key(&key) || self.older.contains_key(&key)
+    fn peek(&self, key: K) -> Option<V> {
+        self.newer
+            .get(&key)
+            .or_else(|| self.older.get(&key))
+            .cloned()
     }
 
     fn add(&mut self, key: K, value: V) {
         if self.newer.len() == LIMIT {
+            self.has_dropped_some |= !self.older.is_empty();
             self.older = core::mem::take(&mut self.newer);
         }
         self.newer.insert(key, value);
@@ -51,7 +57,8 @@ impl<K: Eq + core::hash::Hash + Copy, V: Clone, const LIMIT: usize> Latest<K, V,
     }
 }
 
-type Ids = Latest<u64, (), 256>;
+/// False for one that was forgotten after some were dropped.
+type Ids = Latest<u64, bool, 256>;
 
 /// Its ID, which is that of no other Thread of the same root, and the address of what it shares with those.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,18 +122,25 @@ pub(crate) fn remember(id: u64) {
         IS_USED.store(true, Ordering::Relaxed);
     }
     with_ids_of_this_thread(true, |ids| {
-        if !ids.has(id) {
-            ids.add(id, ());
+        if ids.peek(id).is_none() {
+            ids.add(id, true);
         }
     });
 }
 
 pub(crate) fn forget(id: u64) {
-    with_ids_of_this_thread(false, |ids| ids.remove(id));
+    with_ids_of_this_thread(false, |ids| {
+        ids.remove(id);
+        if ids.has_dropped_some {
+            ids.add(id, false);
+        }
+    });
 }
 
+/// Or may have had to drop it.
 pub(crate) fn remembers(id: u64) -> bool {
-    with_ids_of_this_thread(false, |ids| ids.has(id)).unwrap_or(false)
+    with_ids_of_this_thread(false, |ids| ids.peek(id).unwrap_or(ids.has_dropped_some))
+        .unwrap_or(false)
 }
 
 /// The job and its microtasks have run.

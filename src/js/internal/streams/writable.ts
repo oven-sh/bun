@@ -888,6 +888,8 @@ function prefinish(stream, state) {
 
 function finishMaybe(stream, state, sync?) {
   if (needFinish(state)) {
+    if (USES_THREADS && stream.$abortSignals && require("internal/threads").withholdsFinal(stream, state, finishMaybe))
+      return;
     prefinish(stream, state);
     if (state.pendingcb === 0) {
       if (sync) {

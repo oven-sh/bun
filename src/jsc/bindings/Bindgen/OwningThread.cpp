@@ -119,24 +119,20 @@ bool isInHeapOfAnotherVMSlow(const JSC::JSCell* cell)
     return &cell->owningVM() != &cell->vm();
 }
 
-// What listens to a signal is told even after its Thread has ended. So the signal keeps a list of the stand-ins of this VM alive,
-// and one that nothing follows any more goes to the next Thread.
-static JSC::JSValue standInForSignal(JSC::VM& vm, JSC::JSGlobalObject* realm, Generated::JSAbortSignal* signal)
+// What listens to a signal is told even after its Thread has ended. So the signal keeps a list of the stand-ins of this VM alive.
+extern "C" void Bun__Bindgen__keepStandIns(JSC::JSObject* signal, const JSC::EncodedJSValue* standIns, size_t count, bool replaces)
 {
-    uint64_t owner = becomeOwnerThatTakesTasks(vm);
+    JSC::VM& vm = signal->vm();
+    JSC::DeferGCForAWhile deferGC(vm);
+    JSC::JSGlobalObject* realm = signal->realm();
     auto& all = BindingsOfThread::of(vm).standInsOfSignals;
     if (!all)
         all.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
     auto* lists = uncheckedDowncast<JSC::JSWeakMap>(all.get());
-    JSC::JSValue standIn = signal->findStandIn(realm);
-    if (standIn.isCell()) {
-        if (auto* stamp = JSC::IsoSubspace::stampOf(standIn.asCell()))
-            stamp->store(owner, std::memory_order_relaxed);
-        return standIn;
-    }
-    standIn = signal->createStandIn(realm);
-    lists->set(vm, signal, JSC::InternalFieldTuple::create(vm, realm->internalFieldTupleStructure(), standIn, lists->get(signal)));
-    return standIn;
+    JSC::JSValue list = replaces ? JSC::jsUndefined() : lists->get(signal);
+    for (JSC::EncodedJSValue standIn : std::span { standIns, count })
+        list = JSC::InternalFieldTuple::create(vm, realm->internalFieldTupleStructure(), JSC::JSValue::decode(standIn), list);
+    lists->set(vm, signal, list);
 }
 
 static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* realm)
@@ -213,14 +209,15 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     JSC::DeferGCForAWhile deferGC(vm);
     JSC::JSGlobalObject* realm = JSC::asObject(cell)->realm();
     JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm);
-    JSC::JSValue standIn = standIns->get(cell);
-    if (standIn.isUndefined()) {
+    JSC::JSValue cached = standIns->get(cell);
+    JSC::JSValue standIn = signal ? signal->standIn(realm, cached) : cached;
+    if (standIn.isUndefined() || standIn != cached) {
         // Performance has ownerMayMove for the sake of the realm's instance.
         becomeOwner(vm);
         if (isRedisClient)
             standIn = createDefaultRedisClient.load()(realm);
-        else
-            standIn = signal ? standInForSignal(vm, realm, signal) : Generated::JSPerformance::createForRealm(realm);
+        else if (isPerformance)
+            standIn = Generated::JSPerformance::createForRealm(realm);
         if (!standIn)
             return nullptr;
         standIns->set(vm, cell, standIn);

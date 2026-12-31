@@ -82,6 +82,8 @@ pub(crate) struct FileSink {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
+    /// With threads, for the stdin of a child.
+    pub(crate) signal_of_child: Cell<Option<bun_jsc::AbortSignalRef>>,
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
@@ -252,6 +254,18 @@ impl FileSink {
     }
 }
 
+/// The child at the other end of `stdin` does not see its end until the result is closed too.
+#[inline(never)]
+pub(crate) fn keep_open(stdin: Fd) -> Option<sys::File> {
+    // A `File` does not close 0, 1 or 2.
+    #[cfg(unix)]
+    let dup = |fd| sys::dup_at_least(fd, 3);
+    #[cfg(windows)]
+    let dup = sys::dup;
+    let stdin = Some(stdin).filter(|it| it.is_valid())?;
+    dup(stdin).ok().map(sys::File::from_fd)
+}
+
 impl WriteHandler for FileSink {
     fn on_write(&self, amount: usize, status: WriteStatus) {
         bun_core::scoped_log!(FileSink, "onWrite({}, {})", amount, status as u8);
@@ -340,6 +354,9 @@ impl WriteHandler for FileSink {
         let _entered = self.completion_scope();
 
         self.abort_handle.leave();
+        if bun_core::js_threads::enabled() {
+            self.signal_of_child.take();
+        }
         if self.js_global().is_some() {
             if let Some(stream) = self.pipe.stream() {
                 stream.done();
@@ -449,6 +466,23 @@ impl FileSink {
             self.release_pipe();
         }
         self.writer.end(self);
+    }
+
+    /// Another thread's abort may have cut a child's input short. The task that kills the child comes first.
+    #[inline]
+    fn withhold_end_if_aborted(&self) {
+        if bun_core::js_threads::enabled() {
+            self.withhold_end_if_behind();
+        }
+    }
+
+    #[inline(never)]
+    fn withhold_end_if_behind(&self) {
+        if let Some(signal) = self.signal_of_child.take().filter(|it| it.is_behind())
+            && let Some(stdin) = keep_open(self.fd.get())
+        {
+            signal.close_after_abort(stdin);
+        }
     }
 
     fn settle_stream_done(&self) {
@@ -1042,6 +1076,7 @@ impl FileSink {
 
     /// The source is done; `err` settles a piped stream. A failed ByteStream closes without a flush.
     pub(crate) fn end_from_stream(&self, err: Option<streams::StreamError>) {
+        self.withhold_end_if_aborted();
         let is_byte_stream = matches!(self.source.get(), streams::SourceHandle::ByteStream(_));
         if is_byte_stream {
             // Source drove this call and already cleared its own `sink` field;
@@ -1078,6 +1113,7 @@ impl FileSink {
     }
 
     pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
+        self.withhold_end_if_aborted();
         if self.done.get() {
             return self.take_auto_flush_error();
         }
@@ -1134,6 +1170,7 @@ impl FileSink {
     }
 
     pub(crate) fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
+        self.withhold_end_if_aborted();
         if self.done.get() {
             if self.pending.is_pending() {
                 return sys::Result::Ok(self.pending.promise(cx));
@@ -1406,6 +1443,7 @@ impl FileSink {
             js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),
             closes_with_test_file: Cell::new(false),
+            signal_of_child: Cell::new(None),
         }
     }
 }
@@ -1458,6 +1496,7 @@ impl FileSink {
 impl FileSink {
     /// The JS pump finished: flush what it wrote and end. Does not ref or unref.
     fn handle_resolve_stream(&self, global_this: &JSGlobalObject) {
+        self.withhold_end_if_aborted();
         if let Some(stream) = self.pipe.stream() {
             stream.done();
         }

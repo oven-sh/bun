@@ -1174,6 +1174,13 @@ class Http2ServerResponse extends Stream {
 
     if (chunk !== null && chunk !== undefined) this.write(chunk, encoding);
 
+    if (USES_THREADS && (this as any).$abortSignals) {
+      const abort = require("internal/threads").findDueAbort(this);
+      // The stream withholds the end, which therefore can't go with the headers.
+      if (abort) require("internal/threads").stopsWithSignal(stream, abort.signal);
+      if (abort && !stream.headersSent) this.writeHead(state.statusCode);
+    }
+
     state.headRequest = stream.headRequest;
     state.ending = true;
 
@@ -2147,6 +2154,7 @@ function deferWriteCallbackForSocket(nativeSocket) {
 // includes the in-flight chunk, string chunks in code units), no trailers pending (END_STREAM
 // rides trailer HEADERS). Node packs END_STREAM onto the final DATA frame, not a trailing empty one.
 function isFinalWrite(stream: Http2Stream, pendingLength: number) {
+  if (USES_THREADS && (stream as any).$abortSignals && require("internal/threads").findDueAbort(stream)) return false;
   // `ending` is set only after end()'s own synchronous write has already dispatched, so
   // end(chunk) — the common case — needs kEndingWithChunk to see the last chunk as final.
   return (
@@ -2397,6 +2405,7 @@ function setupRequestEndAndSignal(req: Http2Stream, options: any, signal: AbortS
   } else if (signal) {
     addAbortListener ??= require("internal/abort_listener").addAbortListener;
     const disposable = addAbortListener(signal, abortRequestStream.bind(req, signal));
+    if (USES_THREADS) require("internal/threads").stopsWithSignal(req, signal);
     req.once("close", disposable[Symbol.dispose]);
     req[bunHTTP2StreamStatus] |= StreamState.HasSignal;
   }

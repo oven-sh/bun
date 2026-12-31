@@ -861,6 +861,12 @@ writeStreamPrototype._writev = function (data, cb) {
 writeStreamPrototype._destroy = function (err, cb) {
   const sink = this[kWriteStreamFastPath];
   if (sink && sink !== true) {
+    if (
+      USES_THREADS &&
+      this?.$abortSignals &&
+      require("internal/threads").putsOff(this, writeStreamPrototype._destroy, err, cb)
+    )
+      return;
     try {
       const end = sink.end(err);
       if ($isPromise(end)) {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 286a4e8eb3d91cfb8c7d00c04e201b30b79dc68564384b85dc5b89ff99141862.
+// Written against that file with the SHA-256 0cc83e64aa773eb78567dde4ebbc47b3ac88769a6e1a45b2c05bb44a010da6c3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2394,6 +2394,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
       // goes away first (mirrors node's addAbortSignal + eos cleanup).
       addAbortListener ??= require("internal/abort_listener").addAbortListener;
       const disposable = addAbortListener(signal, destroyWhenAborted.bind(this));
+      if (USES_THREADS) require("internal/threads").stopsWithSignal(this, signal);
       this.once("close", disposable[Symbol.dispose]);
     }
   }

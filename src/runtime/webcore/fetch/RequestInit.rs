@@ -91,7 +91,7 @@ pub(crate) fn signal_member(
     if value.is_null() {
         return Ok(Some(None));
     }
-    match AbortSignal::ref_from_js(value) {
+    match AbortSignal::of_this_thread(global, value) {
         Some(signal) => Ok(Some(Some(signal))),
         None => Err(not_a_signal()),
     }

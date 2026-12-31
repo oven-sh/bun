@@ -287,12 +287,21 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfEndedThread, (JSGlobalObject*, CallFrame* callFra
     return JSValue::encode(jsBoolean(owner.id && (!thread || thread->id() != owner.id)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject*, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
-    if (threadsEnabled() && signal)
-        Bindgen::forThisThreadSlow(signal);
+    if (!threadsEnabled() || !signal || !Bindgen::useOnThisThread(signal))
+        return encodedJSUndefined();
+    auto* inner = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(1));
+    if (inner && !Bindgen::belongsToAnotherThread(inner))
+        inner->setOuter(globalObject, signal);
     return encodedJSUndefined();
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsIsAbortDue, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
+    return JSValue::encode(jsBoolean(threadsEnabled() && signal && signal->isAbortDue(globalObject, callFrame->argument(1).isTrue())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))

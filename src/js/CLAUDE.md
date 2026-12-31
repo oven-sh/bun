@@ -87,6 +87,7 @@ With `--useJSThreads`, and in a compiled program that uses `Thread`, every threa
 - Fill a lazily made table in a local variable, then store it.
 - Scratch state, a pool, a native handle or a `/g` RegExp used with `exec()` at module scope: one for each thread (`ofThread`, `perThread`). Those look in a WeakMap, so what each tick or request needs is a field of `currentThread()`.
 - Never change a global for the duration of a call (`Error.stackTraceLimit`), and never keep `$asyncContext` in a constant.
+- Work that an "abort" listener stops must not end well while another thread's abort is on its way. Call `stopsWithSignal` after adding the listener, and `putsOff` where the work ends. It must count as ended meanwhile. Never hold back a write or an event.
 - An object that works from an event loop calls `takeOwnership` in its constructor, and `checkOwner` before it changes any state. One that is checked often, such as a stream, sets `this.$owningThread = becomeOwner()` instead.
 - A public method that changes such an object in JavaScript begins with `checkOwner`, or with `refuseOtherThreads`, whose error names an alternative. Do not leave the refusal to a native call further down: by then the state has changed. A generator that it hands out goes through `keepGenerator` or `keepGeneratorsOf`.
 - Write those checks out. Wrapping the methods of a prototype by key keeps them all in every compiled program with threads.

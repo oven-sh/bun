@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 32a2b392add8c690fef5bb3ae2c50729bd41a462e6505428ccfdba9bebd567d6.
+// Written against that file with the SHA-256 f3a86a4d5aaf445a7c45e7cd88aff8faa9f9037de5e4d757804e6d098419ae95.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -451,6 +451,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "closed", {
 ObjectDefineProperty(OutgoingMessage.prototype, "writableFinished", {
   __proto__: null,
   get(this: $Node.OutgoingMessage) {
+    if (USES_THREADS && (this as any).$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     // The socket stand-ins of serverless adapters have no writableLength.
     return this.finished && this.outputSize === 0 && (!this[kSocket] || !this[kSocket].writableLength);
   },
@@ -2367,6 +2368,12 @@ OutgoingMessage.prototype.end = function end(
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    (this as any)?.$abortSignals &&
+    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
+  )
+    return this;
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;

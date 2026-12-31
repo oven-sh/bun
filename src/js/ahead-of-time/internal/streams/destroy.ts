@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c22d206177e5fe264aac000dfeb69128f9395ec30cb3a6eec0fe7ae45f2674cf.
+// Written against that file with the SHA-256 6639487af1638621b72692e3aa639fab6a4042593d7464d063e6230b139a4658.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -96,6 +96,8 @@ const destroy = function destroy(this: $Node.StreamWithState, err?: Error | null
     if (typeof cb === "function") cb();
     return this;
   }
+  if (USES_THREADS && !err && (this as any)?.$abortSignals)
+    err = require("internal/threads").errorForWithheldEnd(this) ?? err;
   const r: ReadableState | undefined = this._readableState;
   const w: WritableState | undefined = this._writableState;
   // With duplex streams we use the writable side for state.

@@ -64,11 +64,8 @@ pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
     headers: OnceCell<HeadersRef>,
-    // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
-    // `Arc` of an opaque ZST is meaningless (its payload address is not the
-    // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
-    // Clone/Drop to the C++ ref/unref.
-    signal: OnceCell<AbortSignalRef>,
+    /// With threads it only counts until there is a wrapper: `prepare_for_threads` can clear it.
+    signal: JsCell<Option<AbortSignalRef>>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
     /// hold their own `+1` on the same slot.
@@ -468,7 +465,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: headers.map_or_default(OnceCell::from),
-            signal: OnceCell::new(),
+            signal: JsCell::new(None),
             body,
             js_ref: JsRef::empty(),
             method,
@@ -517,13 +514,18 @@ impl Request {
         this
     }
 
-    /// Only this thread may use `signal`. The others go through its JS object.
+    /// From now on each thread goes through the JS object of the signal.
     #[inline]
     pub(crate) fn prepare_for_threads(&self, wrapper: JSValue, global: &JSGlobalObject) {
         if js_threads::enabled()
             && let Some(signal) = self.signal.get()
         {
-            js::signal_set_cached(wrapper, global, signal.to_js(global));
+            let object = signal.for_request(global);
+            js::signal_set_cached(wrapper, global, object);
+            if object != signal.to_js(global) {
+                // The reference would keep its stand-in listed.
+                self.signal.set(None);
+            }
         }
     }
 
@@ -535,15 +537,8 @@ impl Request {
         (self.js_ref.try_get()).filter(|it| it.belongs_to_another_thread())
     }
 
-    fn signal_for_this_thread(&self) -> Option<AbortSignalRef> {
-        match self.wrapper_of_another_thread() {
-            Some(wrapper) => AbortSignal::ref_from_js(js::signal_get_cached(wrapper)?),
-            None => self.signal.get().cloned(),
-        }
-    }
-
     fn with_parts(&self, headers: Option<HeadersRef>, body: BodyValue) -> Self {
-        let (url, signal) = (self.url.get().clone(), self.signal_for_this_thread());
+        let (url, signal) = (self.url.get().clone(), self.abort_signal());
         Self::from_members(url, self.method.clone(), headers, signal, body, self.flags)
     }
 
@@ -746,8 +741,21 @@ impl Request {
 
     /// The `AbortSignal` this request was constructed with or lazily created
     /// for its `signal` getter, if any.
-    pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
-        self.signal.get()
+    #[inline]
+    pub(crate) fn abort_signal(&self) -> Option<AbortSignalRef> {
+        if js_threads::enabled() {
+            return self.abort_signal_with_threads();
+        }
+        self.signal.get().clone()
+    }
+
+    #[inline(never)]
+    fn abort_signal_with_threads(&self) -> Option<AbortSignalRef> {
+        let Some(wrapper) = self.js_ref.try_get() else {
+            return self.signal.get().clone();
+        };
+        let global = bun_jsc::virtual_machine::VirtualMachine::get().global();
+        AbortSignal::of_this_thread(global, js::signal_get_cached(wrapper)?)
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -765,8 +773,7 @@ impl Request {
         js_signal.ensure_still_alive();
         if let Some(signal) = AbortSignal::ref_from_js(js_signal) {
             // `ref_from_js` already bumped the C++ refcount.
-            let set = self.signal.set(signal);
-            debug_assert!(set.is_ok());
+            self.signal.set(Some(signal));
         }
         js_signal
     }
@@ -1170,7 +1177,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: headers.map_or_default(OnceCell::from),
-            signal: signal.map_or_default(OnceCell::from),
+            signal: JsCell::new(signal),
             body: body::hive_alloc(body),
             js_ref: JsRef::empty(),
             method,
@@ -1419,7 +1426,7 @@ impl Request {
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
-            self.signal.get().cloned(),
+            self.abort_signal(),
             body,
             self.flags,
         ))
@@ -1441,7 +1448,7 @@ impl Request {
         Request {
             url: JsCell::new(BunString::EMPTY),
             headers: OnceCell::new(),
-            signal: signal.map_or_default(OnceCell::from),
+            signal: JsCell::new(signal),
             body,
             js_ref: JsRef::empty(),
             method: method.into(),

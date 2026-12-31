@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1fb312d45afed23edb175b9377f89a4cdcf3318bd799cd579d742d1726bf9bb6.
+// Written against that file with the SHA-256 beec5405217098d48a2660eaf61dfa95d1ff65db4d23c2259fefcc53b3b82ba7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -5868,6 +5868,12 @@ ServerResponse.prototype.end = function (
   callback?: $Node.HttpWriteCallback | null,
 ) {
   if (USES_THREADS) checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    (this as any)?.$abortSignals &&
+    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
+  )
+    return this;
   const exchange = this.$exchange;
   // The short road is for a response as its class made it: no field of it has become an accessor, so what is read off it below runs no code of the program.
   if (
@@ -6355,6 +6361,7 @@ Object.defineProperty(ServerResponse.prototype, "writableNeedDrain", {
 
 Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get(this: $Node.ServerResponse) {
+    if (USES_THREADS && (this as any).$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
     // Like Node, nothing is left to write once the socket is gone.

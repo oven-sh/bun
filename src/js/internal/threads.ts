@@ -19,8 +19,21 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   1,
 );
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
-/** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
-const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
+/**
+ * Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event.
+ * `inner` is a signal that a listener of this one is to abort, so that an abort is due for both.
+ */
+const followSignal: (signal: unknown, inner?: unknown) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsFollowSignal",
+  2,
+);
+/** Another thread has aborted it, and a task is about to call the listener that the caller has, on this thread or on another. */
+const isAbortDue: (signal: unknown, onAnotherThread?: boolean) => boolean = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsIsAbortDue",
+  2,
+);
 /** In a task of its event loop. An `owningThread` is that of the Thread that has allocated the object. If it is a `resolve` function, what is awaiting that goes on there. */
 const callOnThreadOf: (object: object, callback: () => void, owningThread?: number) => void = $newCppFunction(
   "InternalThreads.cpp",
@@ -720,6 +733,136 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
+type Signals = {
+  signal: AbortSignal;
+  next: Signals | undefined;
+  /** The thread that has the listener. */
+  owner: number;
+  /** What waits for the abort to reach this thread. */
+  calls: (() => void)[] | undefined;
+  /** Not the stdin of a child, which gets no error from the abort. */
+  isFailedByAbort: boolean;
+  /** Of the writable side. */
+  isEndWithheld: boolean;
+};
+
+/** For `putsOff`, once a listener of the signal is there to stop `work`. */
+function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true): void {
+  const entry = {
+    signal,
+    next: work.$abortSignals,
+    owner: becomeOwner(),
+    calls: undefined,
+    isFailedByAbort,
+    isEndWithheld: false,
+  };
+  const isShared = work._isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
+  if (!isShared && Object.isExtensible(work)) work.$abortSignals = entry;
+}
+
+/** Also while the listeners run, if calls are waiting, which later ones must not overtake. */
+function findDueAbort(work: any): Signals | undefined {
+  for (let entry: Signals | undefined = work.$abortSignals; entry !== undefined; entry = entry.next) {
+    if (!isOfAnotherThread(entry, entry.owner) && (entry.calls !== undefined || isAbortDue(entry.signal))) return entry;
+  }
+}
+
+function callAfterAbort(entry: Signals, call: () => void): void {
+  if (entry.calls !== undefined) return void $arrayPush(entry.calls, call);
+  const calls = (entry.calls = [call]);
+  const callAll = () => {
+    entry.calls = undefined;
+    for (let i = 0; i < calls.length; i++) {
+      try {
+        calls[i]();
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  };
+  const options = require("internal/shared").resistStopPropagation({ __proto__: null, once: true });
+  entry.signal.addEventListener("abort", callAll, options);
+}
+
+/**
+ * Before `work` ends well. Its input may have been cut short because of an abort that has not reached this thread yet.
+ * Then `method` is called after that listener, which can't run here: the caller may be in the middle of something, or hold a Lock.
+ */
+function putsOff(work: object, method: Function, a?: unknown, b?: unknown): boolean {
+  const entry = findDueAbort(work);
+  if (entry === undefined) return false;
+  callAfterAbort(entry, () => void method.$call(work, a, b));
+  return true;
+}
+
+/** The same for `_final()` and "finish" of a Writable. */
+function withholdsFinal(stream: object, state: any, finishMaybe: Function): boolean {
+  const entry = findDueAbort(stream);
+  if (entry === undefined || state.finalCalled) return false;
+  if (!entry.isEndWithheld) {
+    callAfterAbort(entry, () => {
+      entry.isEndWithheld = false;
+      finishMaybe(stream, state, true);
+    });
+  }
+  return (entry.isEndWithheld = true);
+}
+
+/** The same for `end()` of an HTTP message, which counts as ended from now on, and never as finished. */
+function withholdsEndOfMessage(message: any, chunk: unknown, encoding: unknown, callback: unknown): boolean {
+  const entry = findDueAbort(message);
+  if (entry === undefined || message.finished || message.destroyed) return false;
+  const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
+  if (typeof chunk === "function") callback = chunk;
+  else if (chunk && typeof chunk !== "string" && !isArrayBufferView(chunk) && !isAnyArrayBuffer(chunk)) return false;
+  else if (typeof encoding === "function") callback = encoding;
+  if (!message.headersSent) message._implicitHeader();
+  callAfterAbort(entry, () => {
+    const error = $makeAbortError(undefined, { cause: entry.signal.reason });
+    // An "error" meanwhile, such as that of a write after the end, has removed the listener that would do this.
+    if (!message.destroyed) message.destroy(error);
+    if (typeof callback === "function") process.nextTick(callback, error);
+  });
+  return (entry.isEndWithheld = message.finished = true);
+}
+
+function isEndWithheld(work: any): boolean {
+  let entry: Signals | undefined = work.$abortSignals;
+  while (entry !== undefined && !entry.isEndWithheld) entry = entry.next;
+  return entry !== undefined;
+}
+
+/** For `destroy()` without an error, after which a stream whose end is put off would neither end nor fail. */
+function errorForWithheldEnd(stream: any): Error | undefined {
+  const state = stream._readableState;
+  if (!isEndWithheld(stream) && !(state?.ended && !state.endEmitted && state.length === 0)) return;
+  const entry = findDueAbort(stream);
+  if (!entry?.isFailedByAbort) return;
+  // The error of an abort is never uncaught.
+  stream.once("error", () => {});
+  return $makeAbortError(undefined, { cause: entry.signal.reason });
+}
+
+/** `putsOff` for a listener of the socket of `request`, whose peer may be a thread that has seen the abort. */
+function putsOffInput(request: any, listener: Function, socket: object, data?: unknown): boolean {
+  return putsOff(request, () => request.destroyed || listener.$call(socket, data));
+}
+
+/** `putsOff` for an async function, which awaits the result if there is one. */
+function dueAbortOf(work: object): Promise<void> | undefined {
+  const entry = findDueAbort(work);
+  return entry && new Promise(resolve => callAfterAbort(entry, resolve));
+}
+
+/** For a callback that a listener of the signal, which this thread has added, calls with an error. It ignores a success until then. */
+function unlessAbortIsDue(signal: AbortSignal, callback: Function): (...args: any[]) => void {
+  function wrapper(this: unknown, ...args: unknown[]) {
+    if (args[0] || !isAbortDue(signal, isOfAnotherThread(wrapper))) callback.$apply(this, args);
+  }
+  markAsOfThisThread(wrapper);
+  return wrapper;
+}
+
 /** By their state, which a Proxy or an heir of one has too. */
 const standardOutputs = new SafeWeakMap<object, true>();
 
@@ -770,6 +913,17 @@ export default {
   markAsOfThisThread,
   isOfAnotherThread,
   followSignal,
+  isAbortDue,
+  stopsWithSignal,
+  putsOff,
+  putsOffInput,
+  findDueAbort,
+  withholdsFinal,
+  withholdsEndOfMessage,
+  isEndWithheld,
+  errorForWithheldEnd,
+  dueAbortOf,
+  unlessAbortIsDue,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,

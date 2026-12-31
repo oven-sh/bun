@@ -43,6 +43,7 @@ function destroy(err, cb) {
     if (typeof cb === "function") cb();
     return this;
   }
+  if (USES_THREADS && !err && this?.$abortSignals) err = require("internal/threads").errorForWithheldEnd(this) ?? err;
   const r = this._readableState;
   const w = this._writableState;
   // With duplex streams we use the writable side for state.

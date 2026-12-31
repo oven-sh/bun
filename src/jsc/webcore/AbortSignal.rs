@@ -61,7 +61,13 @@ struct Links {
     is_dependent: Cell<bool>,
     /// Another thread has aborted it, and a task is to do so here.
     is_in_backlog: Cell<bool>,
+    /// A `Request` has it in place of another thread's signal.
+    is_of_request: Cell<bool>,
+    /// Then its listeners live as long as that signal does, through an [`Algorithm`] that does nothing. 0 for none.
+    algorithm_for_listeners: Cell<u64>,
     follower: OnceCell<Box<across_threads::Follower>>,
+    /// With threads, the signals that built-in modules pass on as this one, through listeners.
+    outermost: OnceCell<Vec<Weak<AbortSignal>>>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
@@ -178,7 +184,8 @@ static OVERRIDES: Overrides = Overrides {
 };
 
 fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, change: Change<'a>) {
-    let Some(object) = target.downcast::<AbortSignalRef>() else {
+    // An heir can use an inherited stand-in after its event loop has ended.
+    let Some(object) = target.as_value().as_value().as_signal_of_any_thread() else {
         return;
     };
     let signal = object.payload_guard();
@@ -187,6 +194,9 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, change: Chang
     match change {
         Change::Added(_) => signal.did_gain_observer(),
         Change::Removed => signal.did_lose_observer(),
+    }
+    if js_threads::enabled() {
+        across_threads::did_change_listeners(heap, object);
     }
 }
 
@@ -273,7 +283,7 @@ impl AbortSignal {
 
     /// It is created in the realm of `heap` if there is none.
     pub(super) fn object_in<'a>(&self, heap: &JsHeap<'a>) -> Object<'a> {
-        if let Some(object) = self.object(heap) {
+        if let Some(object) = self.object_of_any_thread(heap) {
             return object;
         }
         // These went with the one before.
@@ -317,7 +327,9 @@ impl AbortSignal {
         let has_dependent = !links.dependents.borrow().is_empty();
         let has_observer = has_listener || has_algorithm || has_dependent;
         if (is_pending && has_observer)
-            || (has_listener && links.live_sources.get() > 0)
+            || (has_listener
+                && links.live_sources.get() > 0
+                && (links.algorithm_for_listeners.get() == 0 || !self.followers.is_empty()))
             || (has_algorithm && links.has_armed_source())
         {
             return true;
@@ -410,14 +422,13 @@ impl AbortSignal {
 
     /// `signal.reason` if it is aborted, also by another thread just now.
     pub fn js_reason_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        if self.aborted() {
-            return Some(self.js_reason(global));
-        }
-        if !js_threads::enabled() {
-            return None;
-        }
         let heap = JsHeap::from_global(global);
-        across_threads::reason_for_consumer(heap, self.object(heap)?).map(JsLocal::to_js)
+        if js_threads::enabled()
+            && let Some(object) = self.object(heap)
+        {
+            return across_threads::reason_for_consumer(heap, object).map(JsLocal::to_js);
+        }
+        self.reason_if_aborted(global)
     }
 
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
@@ -489,10 +500,13 @@ impl AbortSignal {
     }
 
     /// Not with a root: the stores of a timeout can lead back to `this`.
+    /// With threads it keeps each timeout, since other threads follow that through its JS object.
+    #[inline]
     fn keep_stores_of_sources<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, ()> {
         let sources = &self.links().timed_sources;
         let with_stores = |source: &AbortSignalRef| {
-            (source.object(heap)).filter(|&it| js::async_context(it, heap).is_some())
+            (source.object(heap))
+                .filter(|&it| js::async_context(it, heap).is_some() || js_threads::enabled())
         };
         let count = sources.borrow().iter().filter_map(with_stores).count();
         if count == 0 {
@@ -596,7 +610,8 @@ impl AbortSignal {
     fn publish<'a>(&self, heap: &JsHeap<'a>, reason: JsLocal<'a>) -> JsLocal<'a> {
         if js_threads::enabled()
             && let Some(object) = self.object(heap)
-            && let Some(earlier) = across_threads::publish(heap, object, reason)
+            && let earlier = across_threads::publish(heap, object, reason)
+            && earlier.to_js() != reason.to_js()
         {
             self.common_reason.set(None);
             return earlier;
@@ -617,17 +632,24 @@ impl AbortSignal {
         let reason = self.publish(&cx.heap, reason);
         MarkedList::scope(|objects| {
             let this = Aborting::start(self.ref_(), &cx.heap, reason, objects);
+            if js_threads::enabled() {
+                across_threads::keep_dependents(&cx.heap, &this, objects);
+            }
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
                 .map(|it| {
                     it.common_reason.set(this.common_reason.get());
-                    it.publish(&cx.heap, reason);
-                    Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
+                    // Its JS object keeps a reason that is not this one.
+                    let reason = it.publish(&cx.heap, reason);
+                    (
+                        Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects),
+                        reason,
+                    )
                 })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
-            for dependent in dependents {
+            for (dependent, reason) in dependents {
                 result = dependent.run_steps(cx, reason, result);
             }
             result
@@ -844,8 +866,8 @@ impl AbortSignalRef {
 
     /// Before something is attached that the signal is to end.
     pub(crate) fn is_aborted_for_consumer<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> bool {
-        self.aborted()
-            || (js_threads::enabled() && across_threads::reason_for_consumer(heap, this).is_some())
+        (js_threads::enabled() && across_threads::reason_for_consumer(heap, this).is_some())
+            || self.aborted()
     }
 
     pub(crate) fn reason_for_consumer<'a>(
@@ -863,7 +885,7 @@ impl AbortSignalRef {
 
     pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {
         if js_threads::enabled() {
-            let reason = across_threads::published_reason(heap, this);
+            let reason = across_threads::visible_reason(heap, this);
             (self.across_threads).did_answer(this.to_js(), reason.is_some());
             return reason.unwrap_or(JsLocal::UNDEFINED);
         }
@@ -932,15 +954,17 @@ impl AbortSignalRef {
         }
         MarkedList::<Object<'a>>::scope(|sources| {
             signals.try_for_each(cx, |cx, item| {
-                let source =
-                    JsLocal::new(&cx.heap, across_threads::to_follow(item.to_js())).as_wrapper();
+                let source = item.as_signal_of_any_thread();
                 sources.push(source.ok_or_else(|| not_a_signal(cx, sources.len(), item))?);
                 JsResult::Ok(())
             })?;
-            let sources =
-                || (0..sources.len()).filter_map(|it| Some(sources.get(it)?.payload_guard()));
             let signal = AbortSignal::in_context(context);
             let object = signal.object_in(&cx.heap);
+            if js_threads::enabled() {
+                return across_threads::link_dependent(&cx.heap, object, sources).map(|()| object);
+            }
+            let sources =
+                || (0..sources.len()).filter_map(|it| Some(sources.get(it)?.payload_guard()));
             if let Some(aborted) = sources().find(|it| it.aborted()) {
                 let reason = aborted.reason(&cx.heap);
                 signal.common_reason.set(aborted.common_reason.get());

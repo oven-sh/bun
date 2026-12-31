@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 8c2a32c8dd9b4adb5802c0bb1af2ea3fdac7bbf01a11a6e2c381a7c45ba68a41.
+// Written against that file with the SHA-256 d4da44fd415662c8000ce9772ae6f1eec6159c7043dc0d59fd730be6a8a05e12.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -772,6 +772,12 @@ function prefinish(stream: $Node.Writable, state: WritableState): void {
 
 function finishMaybe(stream: $Node.Writable, state: WritableState, sync: boolean): void {
   if (needFinish(state)) {
+    if (
+      USES_THREADS &&
+      (stream as any).$abortSignals &&
+      require("internal/threads").withholdsFinal(stream, state, finishMaybe)
+    )
+      return;
     prefinish(stream, state);
     if (state.pendingcb === 0) {
       if (sync) {

@@ -56,6 +56,7 @@ function addAbortSignalNoValidate(signal: AbortSignal, stream) {
     addAbortListener ??= require("internal/abort_listener").addAbortListener;
     const disposable = addAbortListener(signal, onAbort);
     eos(stream, disposable[SymbolDispose]);
+    if (USES_THREADS && isNodeStream(stream)) require("internal/threads").stopsWithSignal(stream, signal);
   }
   return stream;
 }

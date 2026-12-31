@@ -251,6 +251,9 @@ void JSStreamPipeToOperation::checkClosingMustBePropagatedForward(JSGlobalObject
 {
     if (source()->m_state != ReadableStreamState::Closed)
         return;
+    // The source may have stopped early because of another thread's abort, whose task ends the pipe.
+    if (threadsEnabled() && signal() && downcast<Bun::Bindgen::Generated::JSAbortSignal>(signal())->isAbortDue(globalObject, false)) [[unlikely]]
+        return;
     if (!m_preventClose)
         shutdownWithAction(globalObject, ShutdownAction::CloseDestinationWithErrorPropagation, jsUndefined(), false);
     else
@@ -564,6 +567,11 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
 
     if (JSObject* signalObject = op->signal()) {
         auto* signal = downcast<Bindgen::Generated::JSAbortSignal>(signalObject);
+        // An heir whose event loop has ended can get an inherited stand-in, which another heir would abort.
+        if (auto* own = signal; threadsEnabled() && Bindgen::useOnThisThread(own) && Bindgen::belongsToAnotherThread(own)) [[unlikely]] {
+            signal = downcast<Bindgen::Generated::JSAbortSignal>(signal->standIn(globalObject, jsUndefined()).asCell());
+            op->setSignal(vm, signal);
+        }
         if (signal->isAborted(globalObject)) {
             JSValue reason = signal->abortReason(globalObject);
             RETURN_IF_EXCEPTION(scope, );
@@ -578,6 +586,8 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
         JSValue algorithmId = signal->addAbortAlgorithm(globalObject, boundAlgorithm);
         RETURN_IF_EXCEPTION(scope, );
         op->m_abortAlgorithmId = algorithmId.asNumber();
+        if (threadsEnabled() && signal->isAbortDue(globalObject, false)) [[unlikely]]
+            return;
     }
 
     const auto* reader = op->reader();

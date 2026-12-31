@@ -3926,6 +3926,12 @@ function toOutgoingChunk(res, chunk) {
 
 ServerResponse.prototype.end = function (chunk, encoding, callback) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (
+    USES_THREADS &&
+    this?.$abortSignals &&
+    require("internal/threads").withholdsEndOfMessage(this, chunk, encoding, callback)
+  )
+    return this;
   const handle = this[kHandle];
   // A late end() gets the same answer whatever carries the response.
   if (!handle || this.finished) {
@@ -4260,6 +4266,7 @@ Object.defineProperty(ServerResponse.prototype, "writableNeedDrain", {
 
 Object.defineProperty(ServerResponse.prototype, "writableFinished", {
   get() {
+    if (USES_THREADS && this.$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     const handle = this[kHandle];
     if (!handle) return outgoingWritableFinished!.$call(this);
     // Like Node, nothing is left to write once the socket is gone.

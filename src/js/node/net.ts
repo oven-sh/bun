@@ -1994,6 +1994,7 @@ function Socket(options?): void {
       // goes away first (mirrors node's addAbortSignal + eos cleanup).
       addAbortListener ??= require("internal/abort_listener").addAbortListener;
       const disposable = addAbortListener(signal, destroyWhenAborted.bind(this));
+      if (USES_THREADS) require("internal/threads").stopsWithSignal(this, signal);
       this.once("close", disposable[Symbol.dispose]);
     }
   }

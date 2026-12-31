@@ -480,6 +480,12 @@ impl FetchTasklet {
         self.abort_signal().is_some_and(|s| s.aborted())
     }
 
+    /// Another thread's abort is about to end it. Either body may have been cut short because of that.
+    #[inline]
+    fn is_abort_due(&self) -> bool {
+        jsc::js_threads::enabled() && self.abort_signal().is_some_and(AbortSignal::is_behind)
+    }
+
     fn take_request_stream_ref(&self) -> Option<RefPtr<Self>> {
         self.sink.get()?.task.take()
     }
@@ -819,6 +825,16 @@ impl FetchTasklet {
         let this = this;
         let is_buffering = jsc::js_threads::enabled().then(|| this.is_buffering());
         let mut progress = this.progress.lock();
+        if is_buffering.is_some()
+            && !progress.result.has_more
+            && this.is_abort_due()
+            && vm.script_allowed()
+        {
+            drop(progress);
+            // The end of the response goes behind the abort's task.
+            (vm.event_loop()).enqueue_task_after_yield(Task::new::<Self>(JsThreadRef(this)));
+            return Ok(());
+        }
         let deferred_failure = if let Some(fail) = this.deferred_failure.take() {
             // Not deferred again: a buffered body keeps its bytes until the last update.
             progress.result.fail = Some(fail);
@@ -2251,6 +2267,9 @@ impl FetchTasklet {
         if let Some(signal) = fetch_options.signal {
             // SAFETY: the tasklet is heap-allocated and drops its handle with itself.
             unsafe { jsc::AbortHandle::follow_owner(fetch_tasklet.as_ptr(), signal) };
+            if fetch_tasklet.is_abort_due() {
+                fetch_tasklet.abort_task();
+            }
         }
         (fetch_tasklet, http)
     }
@@ -2340,6 +2359,10 @@ impl FetchTasklet {
                 ));
             }
             self.request_body_len_written.set(written);
+            // This chunk is the end.
+            if written == declared && self.is_abort_due() {
+                return Writable::Done;
+            }
         }
         if self.trace.get().is_some() {
             self.trace_sent_chunk(&data);
@@ -2428,6 +2451,9 @@ impl FetchTasklet {
             self.abort_task();
         } else {
             if self.signal_store.aborted.load(Ordering::Relaxed) {
+                return;
+            }
+            if self.is_abort_due() {
                 return;
             }
             // Short of the announced length, the peer would wait for the rest forever.

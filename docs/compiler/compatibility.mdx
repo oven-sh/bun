@@ -18,6 +18,7 @@ The differences come from doing the work at build time. The executable only cont
 | [Needs `.env` or `bunfig.toml`](#config-files) at runtime         | Turn them on when you build                |
 | [Patches built-ins](#built-in-objects-are-read-only) like `Array` | Add methods instead of replacing them      |
 | [Uses `eval` or `new Function`](#code-from-strings)               | Keep that code out of hot paths            |
+| [Reads `fn.toString()`](#function-source)                         | Keep function source in the executable     |
 | [Hooks `require()`](#loader-hooks-and-the-module-cache)           | Use `paths` in `tsconfig.json`             |
 | [Imports a package for its side effects](#sideeffects-false)      | Build with `--ignore-dce-annotations`      |
 | [Matches on `error.message`](#error-messages)                     | Check `error.name` or use `instanceof`     |
@@ -385,6 +386,17 @@ The build keeps imports in an entry point, `require()` calls and `import()` call
 
 Some packages set the field even though they do work when they load. If a polyfill or plugin stops working, build with `--ignore-dce-annotations`. For example, `zod/v4` in `zod@3.25.76` needs the flag, or every error message is `Invalid input`.
 
+## Function source
+
+By default, `fn.toString()` returns the function as you wrote it, without types. With `--minify`, it also has no comments or extra whitespace. `bun run` returns the transpiled code.
+
+`--no-compile-function-source`, `--sourcemap=external` and `--obfuscate` each remove the source text. With any of these flags, `fn.toString()` can return `() => { [native code] }` for `(n) => n * 2`.
+
+- If your server embeds that string in a `<script>` tag, the build succeeds. The browser throws a `SyntaxError` when it parses the script.
+- Some frameworks inspect a handler's source. For example, Elysia 1.4.34 can miss `set.status = 409` and return HTTP `200` with the same error body.
+
+If your program or a dependency needs function source, leave out all three flags. You can still use `--trim`. Test the executable even if `--explain` reports `Nothing to fix`.
+
 ## Error messages
 
 Errors nearly always have the same class and line numbers as under `bun run`. What differs:
@@ -394,7 +406,6 @@ Errors nearly always have the same class and line numbers as under `bun run`. Wh
 - Uncaught errors print without the source excerpt.
 - Loading a file with a syntax error throws a `SyntaxError` instead of a `BuildMessage`.
 - Messages that quote your code can be worded differently, so check `error.name` or use `instanceof` instead of matching `error.message`.
-- `fn.toString()` returns the function as you wrote it, without types. With `--minify`, it also has no comments or extra whitespace. `bun run` returns the transpiled code.
 
 With [`--no-compile-function-source`](/compiler/size#make-it-smaller), the executable has no source text to quote, so messages say less:
 

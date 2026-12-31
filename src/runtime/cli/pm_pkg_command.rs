@@ -10,6 +10,7 @@ use bun_core::fmt::quote;
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_install::PackageManager;
+use bun_install::package_manager_real::package_json_write_back;
 use bun_js_printer as js_printer;
 use bun_parsers::json;
 use bun_paths::Path;
@@ -711,6 +712,7 @@ impl PmPkgCommand {
             js_printer::PrintJsonOptions {
                 indent: pkg.indentation,
                 mangled_props: None,
+                trailing_text: json::text_after_package_json(&pkg.source()),
                 ..Default::default()
             },
         ) {
@@ -719,6 +721,8 @@ impl PmPkgCommand {
         }
 
         let content = writer.ctx.written_without_trailing_zero();
+        let on_disk = if dry_run { &pkg.contents[..] } else { content };
+        package_json_write_back::warn_about_text_after_root(&pkg.path, on_disk);
         if dry_run {
             Output::writer().write_all(content);
             if !preserve_newline {

@@ -260,6 +260,10 @@ pub(crate) fn store_entry(
 pub(crate) fn write_target(manager: &mut PackageManager, target: &WorkspaceTarget) -> bool {
     let entry = fetch_entry(manager, target);
     let path = Path::from(&target.package_json_path);
+    super::package_json_write_back::warn_about_text_after_root(
+        path.as_bytes(),
+        &entry.source.contents,
+    );
     match File::write_file(Fd::cwd(), &path, &entry.source.contents) {
         Ok(()) => true,
         Err(err) => {

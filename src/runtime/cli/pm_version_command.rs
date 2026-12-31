@@ -12,6 +12,7 @@ use bun_core::strings;
 use bun_core::{Global, Output, env_var};
 use bun_install::LogLevel;
 use bun_install::PackageManager;
+use bun_install::package_manager_real::package_json_write_back;
 use bun_js_printer as JSPrinter;
 use bun_parsers::json as JSON;
 use bun_paths::Path;
@@ -327,6 +328,7 @@ impl PmVersionCommand {
             JSPrinter::PrintJsonOptions {
                 indent: json_result.indentation,
                 mangled_props: None,
+                trailing_text: JSON::text_after_package_json(&package_json_source),
                 ..Default::default()
             },
         ) {
@@ -334,11 +336,9 @@ impl PmVersionCommand {
             Global::exit(1);
         }
 
-        if let Err(err) = bun_sys::File::write_file(
-            Fd::cwd(),
-            package_json_path,
-            package_json_writer.ctx.written_without_trailing_zero(),
-        ) {
+        let contents = package_json_writer.ctx.written_without_trailing_zero();
+        package_json_write_back::warn_about_text_after_root(package_json_path.as_bytes(), contents);
+        if let Err(err) = bun_sys::File::write_file(Fd::cwd(), package_json_path, contents) {
             Output::err_generic("Failed to write package.json: {}", (BStr::new(err.name()),));
             Global::exit(1);
         }

@@ -1610,6 +1610,8 @@ pub struct PrintJsonOptions<'a> {
     pub indent: Indentation,
     pub mangled_props: Option<&'a MangledProps>,
     pub minify_whitespace: bool,
+    /// Written as it is, right after the value.
+    pub trailing_text: &'a [u8],
 }
 
 // `print_json` lives below the `Printer` impl (after `__gated_printer`) so it
@@ -8459,6 +8461,7 @@ pub fn print_json<W: WriterTrait>(
 
     printer.print_expr(expr, js_ast::op::Level::Lowest, ExprFlagSet::empty());
     printer.check_stack_overflow()?;
+    printer.print(opts.trailing_text);
     printer.writer.done();
 
     Ok(printer.writer.slice().len())

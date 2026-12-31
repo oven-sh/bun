@@ -1,2 +1,2 @@
 [bun_install]
-"error_taken_as_absent:src/install/prune.rs" = 15
+"error_taken_as_absent:src/install/prune.rs" = 11

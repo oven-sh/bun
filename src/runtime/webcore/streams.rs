@@ -656,15 +656,27 @@ pub enum SourceHandle {
 impl SourceHandle {
     /// Of the file that is still read for this source, if there is one.
     pub(crate) fn stat_file(self) -> Option<sys::Stat> {
+        match self.origin() {
+            SourceHandle::FileReader(reader) => reader.stat_file(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_fed_by_another_thread(self) -> bool {
+        bun_core::js_threads::enabled()
+            && matches!(self.origin(), SourceHandle::JSController(it) if it.belongs_to_another_thread())
+    }
+
+    /// Past those that only pass bytes on.
+    fn origin(self) -> Self {
         let mut source = self;
         loop {
             source = match source {
-                SourceHandle::FileReader(reader) => return reader.stat_file(),
                 SourceHandle::ByteStream(bytes) => bytes.producer.get(),
                 SourceHandle::HTMLRewriter(pipe) => {
                     removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
                 }
-                _ => return None,
+                _ => return source,
             };
         }
     }

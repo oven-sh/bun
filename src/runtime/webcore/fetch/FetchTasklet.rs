@@ -2264,8 +2264,12 @@ impl FetchTasklet {
             // The body is rejected before the last update.
             crate::dispatch::fold(trace.publisher().abort(&self.global_this, reason));
         }
-        if self.sink.get().is_some() {
-            self.cancel_request_body_sink(reason);
+        if let Some(sink) = self.sink.get() {
+            if sink.source.get().is_fed_by_another_thread() {
+                sink.is_aborted_elsewhere.set(true);
+            } else {
+                self.cancel_request_body_sink(reason);
+            }
             return;
         }
         // Abort fired before the HTTP thread asked for the body, so the
@@ -2477,7 +2481,14 @@ impl FetchTasklet {
     /// Cancel an in-flight request-body sink: stores the abort reason, aborts
     /// the HTTP task, and closes the sink.
     pub(crate) fn cancel_request_body_sink(&self, reason: JSValue) {
-        if self.sink.get().is_none_or(|sink| sink.ended.get()) {
+        let Some(sink) = self.sink.get() else {
+            return;
+        };
+        if sink.ended.get() {
+            // No drain follows a write that came after such an abort.
+            if sink.is_aborted_elsewhere.take() {
+                sink.pending.end();
+            }
             return;
         }
         if !reason.is_empty_or_undefined_or_null() && !self.abort_reason.has() {

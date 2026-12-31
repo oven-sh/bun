@@ -311,6 +311,12 @@ extern "C" JSC::JSCell* Bun__Bindgen__forThisThread(JSC::JSCell* cell)
     return forThisThreadSlow(cell);
 }
 
+extern "C" JSC::JSCell* Bun__Bindgen__replaceStandIn(JSC::JSCell* cell)
+{
+    standInsOfThisThread(cell->vm(), JSC::asObject(cell)->realm())->remove(cell);
+    return forThisThreadSlow(cell);
+}
+
 extern "C" NEVER_INLINE bool Bun__Bindgen__belongsToAnotherThread(JSC::EncodedJSValue encodedValue)
 {
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);

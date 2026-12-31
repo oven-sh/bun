@@ -9,6 +9,7 @@ use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, js_threads, webcore
 
 unsafe extern "C" {
     fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
+    fn Bun__Bindgen__replaceStandIn(object: JSValue) -> JSValue;
     safe fn Bun__Bindgen__belongsToAnotherThread(value: JSValue) -> bool;
     fn Bun__Bindgen__takeOwnership(global: &JSGlobalObject, cell: JSValue);
     fn Bun__Bindgen__throwBelongsToAnotherThread(global: &JSGlobalObject, cell: JSValue);
@@ -64,6 +65,11 @@ impl JSValue {
         }
         // SAFETY: only a cell belongs to a thread.
         let stand_in = unsafe { Bun__Bindgen__forThisThread(self) };
+        // A Thread can lose that of a signal when its event loop ends, and tasks of the engine still run then.
+        if stand_in.belongs_to_another_thread() {
+            // SAFETY: only an object has a stand-in.
+            return unsafe { Bun__Bindgen__replaceStandIn(self) };
+        }
         if stand_in.is_empty() { self } else { stand_in }
     }
 

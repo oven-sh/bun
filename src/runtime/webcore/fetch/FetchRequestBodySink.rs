@@ -26,6 +26,8 @@ pub(crate) struct FetchRequestBodySink {
     /// Bytes written since last on_drain; >0 guarantees a drain ack is owed.
     pending_bytes: Cell<BlobSizeType>,
     pub ended: Cell<bool>,
+    /// By a Thread that has taken over the signal's stand-in, and can't close `source`. The last progress update does that.
+    pub is_aborted_elsewhere: Cell<bool>,
 }
 
 impl FetchRequestBodySink {
@@ -39,6 +41,7 @@ impl FetchRequestBodySink {
             pending: WritablePending::default(),
             pending_bytes: Cell::new(0),
             ended: Cell::new(false),
+            is_aborted_elsewhere: Cell::new(false),
         }
     }
 
@@ -67,6 +70,8 @@ impl FetchRequestBodySink {
         let (len, backed_up) = match result {
             Writable::Owned(len) if len > 0 => (len, false),
             Writable::Backpressure(len) => (len, true),
+            // A JS pump goes on after `Done`, and would keep the last progress update from running.
+            Writable::Done if self.is_aborted_elsewhere.get() => (0, true),
             other => return other,
         };
         self.pending_bytes

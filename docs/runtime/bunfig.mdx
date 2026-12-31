@@ -1324,7 +1324,7 @@ When `true`, Bun prepends `$PATH` with a `node` symlink that points to the `bun`
 
 A script that runs `node` runs `bun` instead, with no changes to the script. This works recursively, so a script that runs another script that runs `node` also runs `bun`. The alias also applies to shebangs that point to `node`.
 
-By default, this is enabled if `node` is not already in your `$PATH`.
+By default, `bun run` enables this for a `package.json` script or an executable if `node` is not already in your `$PATH`. A file that Bun runs directly, as in `bun ./index.ts`, `bun -e` or `bun repl`, gets the alias only with `--bun` or `run.bun = true`. A standalone executable from `bun build --compile` does not set up the alias.
 
 ```toml title="bunfig.toml" icon="settings"
 [run]

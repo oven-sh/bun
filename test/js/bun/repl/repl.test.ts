@@ -18,6 +18,8 @@ const stripAnsi = Bun.stripANSI;
 async function runRepl(
   input: string | string[],
   options: {
+    /** Flags of `bun repl`. */
+    args?: string[];
     env?: Record<string, string>;
     cwd?: string;
     /** Where the REPL keeps .bun_repl_history. Defaults to an empty directory. */
@@ -25,13 +27,13 @@ async function runRepl(
   } = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number; outputs: string[] }> {
   const inputStr = Array.isArray(input) ? input.join("\n") + "\n" : input;
-  const { env = {}, cwd } = options;
+  const { args = [], env = {}, cwd } = options;
 
   // The REPL loads and saves $HOME/.bun_repl_history (USERPROFILE on Windows).
   using tempHome = tempDir("repl-home", {});
   const home = options.home ?? String(tempHome);
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "repl"],
+    cmd: [bunExe(), "repl", ...args],
     stdin: Buffer.from(inputStr),
     stdout: "pipe",
     stderr: "pipe",
@@ -1967,6 +1969,28 @@ test("skips the history file when $HOME is longer than PATH_MAX", async () => {
   expect(exitCode).toBe(0);
 });
 
+// https://github.com/oven-sh/bun/issues/51535
+// A directory with a `node` that is not bun, and the PATH that has only that directory.
+const nodeVersionOfChild = `Bun.spawnSync({ cmd: ["node", "-p", "process.versions.bun"] }).stdout.toString().trim()`;
+function installedNode() {
+  const dir = tempDir(
+    "repl-installed-node",
+    isWindows ? { "node.cmd": "@echo installed node\r\n" } : { "node": "#!/bin/sh\necho installed node\n" },
+  );
+  if (!isWindows) chmodSync(path.join(String(dir), "node"), 0o755);
+  // Windows env keys are case-insensitive.
+  const pathKey = Object.keys(bunEnv).find(key => key.toUpperCase() === "PATH") ?? "PATH";
+  return { dir, env: { [pathKey]: String(dir) } };
+}
+
+test("bun repl --bun gives child processes bun as node", async () => {
+  const { dir, env } = installedNode();
+  using _ = dir;
+  const { outputs, exitCode } = await runRepl([nodeVersionOfChild, ".exit"], { args: ["--bun"], env });
+  expect(outputs).toEqual([JSON.stringify(process.versions.bun)]);
+  expect(exitCode).toBe(0);
+});
+
 // `bun --interactive` boots the full node:repl + readline + acorn stack; on a
 // debug+asan build that is ~4–5s per spawn, so the 5s default is too tight.
 const interactiveTimeout = 20_000;
@@ -1998,6 +2022,20 @@ describe.concurrent("--interactive", () => {
       });
       expect(stdout).not.toContain("Welcome to Node.js");
       expect(stdout).toContain("> EVAL=undefined\n");
+      expect(exitCode).toBe(0);
+    },
+    interactiveTimeout,
+  );
+
+  test(
+    "--bun gives child processes bun as node",
+    async () => {
+      const { dir, env } = installedNode();
+      using _ = dir;
+      const { stdout, exitCode } = await runInteractive(["--bun"], `console.log("NODE=" + ${nodeVersionOfChild})\n`, {
+        env,
+      });
+      expect(stdout).toContain("NODE=" + process.versions.bun + "\n");
       expect(exitCode).toBe(0);
     },
     interactiveTimeout,

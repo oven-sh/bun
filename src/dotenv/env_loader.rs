@@ -192,6 +192,15 @@ static DID_LOAD_CCACHE_PATH: AtomicBool = AtomicBool::new(false);
 // name, so RwLock<Option> (not OnceLock) — a 2nd call with an override must update the cache.
 static NODE_PATH_TO_USE_SET_ONCE: bun_core::RwLock<Option<Box<[u8]>>> = bun_core::RwLock::new(None);
 
+/// What the name of each directory starts with in which `bun run` links `node` to bun.
+pub const NODE_ALIAS_DIR_PREFIX: &str = "bun-node";
+
+fn is_node_alias_of_bun(node: &[u8]) -> bool {
+    let is_node = matches!(bun_paths::basename(node), b"node" | b"node.exe");
+    let dir = bun_paths::dirname(node).map(bun_paths::basename);
+    is_node && dir.is_some_and(|dir| dir.starts_with(NODE_ALIAS_DIR_PREFIX.as_bytes()))
+}
+
 // PORTING.md §Concurrency: OnceLock — set once from CLI flag, read many.
 pub static HAS_NO_CLEAR_SCREEN_CLI_FLAG: OnceLock<bool> = OnceLock::new();
 
@@ -261,10 +270,12 @@ impl Loader {
 
     pub fn get_node_path(&mut self, fs: &bun_paths::fs::FileSystem) -> Option<Path> {
         // Check NODE or npm_node_execpath env var, but only use it if the file actually exists.
+        // The alias of a bun that started this process says nothing about an installed node: `PATH` decides,
+        // which has the directory of the alias unless it was replaced.
         if let Some(node) = self
             .get(b"NODE")
             .or_else(|| self.get(b"npm_node_execpath"))
-            .filter(|n| !n.is_empty())
+            .filter(|n| !n.is_empty() && !is_node_alias_of_bun(n))
         {
             let node = Path::from(node);
             if bun_sys::is_executable_file_path(&node) {

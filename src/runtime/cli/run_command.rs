@@ -902,6 +902,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             )?;
         }
 
+        if ctx.debug.run_in_bun {
+            Self::node_shim_before_boot(ctx);
+        }
+
         // The shell does not need to initialize JSC (saves 1-3ms).
         if let BootMain::File {
             path: entry_path, ..
@@ -1293,6 +1297,9 @@ enum Unchecked {
 // `on_unhandled_rejection_before_close` is a plain fn pointer stored on the
 // VM, so it has no way to reach the stack-local `Run`; the flag lives here.
 static ANY_UNHANDLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `PATH` in the env loader of this process has what [`RunCommand::path_for_run`] adds.
+static PATH_IS_CONFIGURED_FOR_RUN: AtomicBool = AtomicBool::new(false);
 
 impl Run<'_> {
     /// `onUnhandledRejectionBeforeClose` — record that *something* rejected so
@@ -1857,9 +1864,8 @@ impl RunCommand {
     pub(crate) fn create_fake_temporary_node_executable(
         path: &mut Vec<u8>,
         optional_bun_path: &mut &[u8],
-    ) -> crate::Result<()> {
+    ) -> bun_install::NodeAlias {
         bun_install::RunCommand::create_fake_temporary_node_executable(path, optional_bun_path)
-            .map_err(Into::into)
     }
 
     /// Prepends workspace
@@ -1892,7 +1898,58 @@ impl RunCommand {
             force_using_bun,
         )?;
         this_transpiler.env_mut().map.put(b"PATH", &new_path);
+        PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// `--bun` / `[run] bun = true` for the boots that do not pass through
+    /// [`Self::configure_path_for_run`]: a file that the fast path of `bun run` opens, `-e`, `-p`,
+    /// `--interactive`, a `.sh` file and `bun repl`. Only the `node` shim: no `node_modules/.bin`.
+    ///
+    /// Runs before the VM or the shell exists, so it makes the env loader that they adopt, and
+    /// loads what `bun run <script>` has loaded when it reads `PATH`: the process environment and
+    /// the `--env-file` files.
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "android"),
+        unsafe(link_section = ".text.unlikely.node_shim_before_boot")
+    )]
+    pub(crate) fn node_shim_before_boot(ctx: &mut ContextData) {
+        // Run as `node`, the shim that ran this process is on `PATH` already.
+        if PATH_IS_CONFIGURED_FOR_RUN.load(Ordering::SeqCst)
+            || cli::PRETEND_TO_BE_NODE.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        // A second process must not read a pipe that the first one has read.
+        cli::run_compiled::read_no_environment_file_again(ctx);
+        let Ok(env) = Transpiler::prepare(ctx.log, ctx.args.absolute_working_dir.as_deref(), None)
+        else {
+            return;
+        };
+        // SAFETY: `prepare` returns the loader of the process. This is the main thread before it
+        // boots, and it holds no other reference to the loader here.
+        let env = unsafe { &mut *env };
+        env.load_process();
+        let _ = env.load_from_cwd(&ctx.args.env_files, true);
+        let mut original_path: Vec<u8> = Vec::new();
+        let Ok(mut new_path) = Self::path_for_run(env, b"", Some(&mut original_path), b"", true)
+        else {
+            return;
+        };
+        // Without an alias `PATH` stays as it is, unset if it is unset. So does the `PATH` of a bun
+        // that a bun with the same alias started: it has the directory in front.
+        let added = &new_path[..new_path.len() - original_path.len()];
+        if !original_path.starts_with(added) {
+            // `Bun.spawn` and the shell search a default `PATH` only while there is none.
+            if cfg!(unix) && original_path.is_empty() {
+                let default_path = bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr();
+                new_path.extend_from_slice(default_path.to_bytes());
+            }
+            env.map.put(b"PATH", &new_path);
+        }
+        PATH_IS_CONFIGURED_FOR_RUN.store(true, Ordering::SeqCst);
     }
 
     /// Builds a new PATH with `node_modules/.bin` for each ancestor of `cwd`
@@ -1943,24 +2000,28 @@ impl RunCommand {
         let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
 
         if let Some(bun_node_exe) = bun_node_exe {
-            match Self::create_fake_temporary_node_executable(
+            let alias = Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
-            ) {
-                Ok(()) => {}
-                Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),
-                Err(other) => panic!(
-                    "unexpected error from createFakeTemporaryNodeExecutable: {}",
-                    other.name()
-                ),
-            }
+            );
 
             if force_using_bun {
-                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
-            } else {
+                // Without an alias on `PATH`, `NODE` would name a file that is not this bun's.
+                if alias == bun_install::NodeAlias::Appended {
+                    // `NODE` names the executable. On POSIX `bun_node_exe` is the directory it is in.
+                    #[cfg(not(windows))]
+                    let node = Path::from_parts(&[bun_node_exe, b"node"]);
+                    #[cfg(not(windows))]
+                    let bun_node_exe = node.as_bytes();
+                    let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+                }
+            } else if alias != bun_install::NodeAlias::Unavailable {
                 env_loader.map.put(b"NODE", bun_node_exe);
                 env_loader.map.put(b"npm_node_execpath", bun_node_exe);
-                env_loader.map.put(b"npm_execpath", optional_bun_self_path);
+                // Windows and a process that runs as the alias leave it empty. `seed_script_env` has set one.
+                if !optional_bun_self_path.is_empty() {
+                    env_loader.map.put(b"npm_execpath", optional_bun_self_path);
+                }
             }
         }
 
@@ -1984,10 +2045,11 @@ impl RunCommand {
     fn basename_or_bun(str: &[u8]) -> &[u8] {
         // The full path is not used here, because on windows it is dependant on the
         // username. Before windows we checked bun_node_dir, but this is not allowed on Windows.
+        use DotEnv::env_loader::NODE_ALIAS_DIR_PREFIX as DIR;
         let suffix_posix =
-            const_format::concatcp!("/bun-node/node", std::env::consts::EXE_SUFFIX).as_bytes();
+            const_format::concatcp!("/", DIR, "/node", std::env::consts::EXE_SUFFIX).as_bytes();
         let suffix_win =
-            const_format::concatcp!("\\bun-node\\node", std::env::consts::EXE_SUFFIX).as_bytes();
+            const_format::concatcp!("\\", DIR, "\\node", std::env::consts::EXE_SUFFIX).as_bytes();
         if str.ends_with(suffix_posix) || (cfg!(windows) && str.ends_with(suffix_win)) {
             return b"bun";
         }

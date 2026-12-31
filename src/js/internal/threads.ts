@@ -338,6 +338,25 @@ function checkOwner(object: any, what: string): void {
   }
 }
 
+/** Its thread emits lines from the start, so a listener or an iterator of another would miss some. */
+function checkReaderOfLines(lines: object): void {
+  if (isOfAnotherThread(lines))
+    throwConcurrentAccessError(
+      "This readline interface belongs to another thread. Create it on the thread that reads its lines",
+    );
+}
+
+function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): void {
+  const guarded = (method: Function) =>
+    function (this: unknown, argument?: unknown) {
+      checkReaderOfLines(lines);
+      return method.$call(this, argument);
+    };
+  iterator.next = guarded(iterator.next);
+  iterator.return = guarded(iterator.return!);
+  iterator.throw = guarded(iterator.throw!);
+}
+
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
   if (isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
@@ -518,6 +537,8 @@ export default {
   cannotIterate,
   isEventOfOwnStream,
   synchronize,
+  checkReaderOfLines,
+  guardIteratorOfLines,
   mainThread,
   asyncContextOfMainThread,
   currentThread,

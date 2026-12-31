@@ -216,6 +216,7 @@ function InterfaceConstructor(
   completer?: Completer,
   terminal?: boolean,
 ) {
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this[kSawReturnAt] = 0;
   // upstream-todo(BridgeAR): Document this property. The name is not ideal, so we
   // might want to expose an alias and document that instead.
@@ -405,6 +406,27 @@ function InterfaceConstructor(
 }
 
 $toClass(InterfaceConstructor, "InterfaceConstructor", EventEmitter);
+
+if (USES_THREADS) {
+  const checkEvent = (lines: Interface, type: string | symbol) => {
+    if (type === "line") require("internal/threads").checkReaderOfLines(lines);
+  };
+  const method = (value: (this: Interface, type: string | symbol, listener: (...args: any[]) => void) => unknown) =>
+    ({ __proto__: null, value, writable: true, enumerable: true, configurable: true }) as PropertyDescriptor;
+  const { prototype } = InterfaceConstructor;
+  ObjectDefineProperty(prototype, "on", method(function on(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.on.$call(this, type, listener);
+  }));
+  ObjectDefineProperty(prototype, "addListener", method(function addListener(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.addListener.$call(this, type, listener);
+  }));
+  ObjectDefineProperty(prototype, "prependListener", method(function prependListener(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.prependListener.$call(this, type, listener);
+  }));
+}
 
 class Interface extends (InterfaceConstructor as unknown as new (
   input: InputStream | InterfaceOptions,
@@ -1610,6 +1632,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {AsyncIterableIterator<string>}
    */
   [SymbolAsyncIterator]() {
+    if (USES_THREADS) require("internal/threads").checkReaderOfLines(this);
     if (this[kLineObjectStream] === undefined) {
       kFirstEventParam ??= Symbol.for("nodejs.kFirstEventParam");
       this[kLineObjectStream] = EventEmitter.on(this, "line", {
@@ -1617,6 +1640,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
         highWaterMark: 1024,
         [kFirstEventParam]: true,
       });
+      if (USES_THREADS) require("internal/threads").guardIteratorOfLines(this[kLineObjectStream]!, this);
     }
     return this[kLineObjectStream];
   }

@@ -138,6 +138,11 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
             }
             let event: Event;
             while ((event = (USES_THREADS ? shiftEvent() : queue.shift())!)) {
+              // It can be the event of an abort on another thread.
+              if (USES_THREADS && signal?.aborted) {
+                closed = true;
+                throw makeAbortError();
+              }
               if (event.eventType === "close") {
                 closed = true;
                 removeAbortListener();

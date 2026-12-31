@@ -2468,7 +2468,7 @@ const cases = {
     const ofMain = Bun.$`exit 0`;
     await assert.rejects(new Thread(async () => ofMain).join(), {
       name: "ConcurrentAccessError",
-      message: "A shell command that has not started can only be used by the thread that created it",
+      message: "This shell command belongs to another thread. Start it there, as with text(), and share that promise",
     });
     // A query is not sent to its thread, which has closed its connections.
     assert.deepStrictEqual([...(await new Thread(async () => Bun.sql`SELECT 1 AS one`).asyncJoin())], [{ one: 1 }]);
@@ -2503,12 +2503,18 @@ const cases = {
       refusesOtherThreads(
         () => Writable.toWeb(res),
         () => Duplex.from(res),
+        () => Duplex.from({ writable: res }),
         () => Duplex.toWeb(duplex),
         () => Duplex.toWeb(destroyed),
         () => Readable.toWeb(destroyed),
         () => require("node:readline").createInterface({ input: new PassThrough(), output: res, terminal: true }),
       );
       assert.deepStrictEqual([req, res, duplex].map(listenerCounts), before);
+      for (const wrap of [() => Readable.toWeb(req), () => Writable.toWeb(res)]) {
+        assert.throws(() => new Thread(wrap).join(), {
+          message: "This stream belongs to another thread. Wrap it there, and pass the data between the threads",
+        });
+      }
     } finally {
       client.destroy();
     }
@@ -2518,9 +2524,23 @@ const cases = {
   async "an adapter that is refused leaves no listener on the stdin that another thread reads"() {
     const read = text(process.stdin);
     const before = listenerCounts(process.stdin);
+    process.stdin.size = 1;
     refusesOtherThreads(...adaptersThatRead(process.stdin));
+    assert.strictEqual(process.stdin.size, 1);
     assert.deepStrictEqual(listenerCounts(process.stdin), before);
     assert.strictEqual(await read, "input");
+  },
+
+  async "an adapter that throws for its other arguments does not take stdin"() {
+    const { PassThrough, Readable } = require("node:stream");
+    const { createInterface } = require("node:readline");
+    const [input, output] = [process.stdin, new PassThrough()];
+    new Thread(() => {
+      assert.throws(() => createInterface({ input, completer: 1 }), { code: "ERR_INVALID_ARG_VALUE" });
+      assert.throws(() => createInterface({ input, output, terminal: true }), ConcurrentAccessError);
+      assert.throws(() => Readable.toWeb(input, { strategy: { highWaterMark: -1 } }), RangeError);
+    }).join();
+    assert.strictEqual(await text(input), "input");
   },
 
   async "an adapter gets the error of a destination that any thread can write to"() {
@@ -2555,25 +2575,64 @@ const cases = {
     }
   },
 
-  async "a thread gets the ticks of another thread's interval"() {
-    const intervals = Array.from({ length: 60 }, () => require("node:timers/promises").setInterval(1));
-    const counts = intervals.map(() => 0);
-    async function count(interval, i) {
-      for await (const _ of interval) if (++counts[i] === 200) break;
+  async "Duplex.from() destroys another thread's destination that does not close by itself"() {
+    const { Duplex, PassThrough, Writable } = require("node:stream");
+    for (const [stream, method] of [
+      [new PassThrough(), "end"],
+      [new PassThrough().end(), "destroy"],
+      [new Writable({ final() {} }).end(), "destroy"],
+    ]) {
+      const ended = Promise.withResolvers();
+      let wasDestroyed = false;
+      Object.assign(stream, { write: () => true, end: ended.resolve, destroy: () => (wasDestroyed = true) });
+      ended.promise.then(() => Writable.prototype.end.call(stream));
+      await new Thread(() => {
+        Duplex.from({ writable: stream })[method]();
+        return pollUntil(() => wasDestroyed);
+      }).asyncJoin();
     }
-    // A thread that does not sleep asks for the next tick while the timer is still running.
-    await new Thread(async () => {
-      let isDone = false;
-      Promise.all(intervals.map(count)).then(() => (isDone = true));
-      for (const deadline = Date.now() + 20_000; !isDone && Date.now() < deadline; ) await new Promise(setImmediate);
-      for (const interval of intervals) interval.return();
-    }).asyncJoin();
-    assert.deepStrictEqual(new Set(counts), new Set([200]));
+  },
+
+  async "an adapter that is refused leaves no listener on the main thread's hash"() {
+    const hash = require("node:crypto").createHash("md5");
+    refusesOtherThreads(...adaptersThatRead(hash));
+    assert.deepStrictEqual([hash.listenerCount("error"), hash.listenerCount("end")], [0, 0]);
+    assert.strictEqual(await text(hash.setEncoding("hex").end()), "d41d8cd98f00b204e9800998ecf8427e");
+  },
+
+  async "readline reads an ended Thread's hash that is not a stream yet"() {
+    function read(hash) {
+      const lines = Array.fromAsync(require("node:readline").createInterface({ input: hash }));
+      hash.setEncoding("hex").end();
+      return lines;
+    }
+    await race(async () => {
+      for (let i = 0; i < 10; i++) {
+        const hash = await new Thread(() => require("node:crypto").createHash("md5")).asyncJoin();
+        assert.deepStrictEqual(await new Thread(read, hash).asyncJoin(), ["d41d8cd98f00b204e9800998ecf8427e"]);
+      }
+    });
+  },
+
+  async "a thread gets the ticks of another thread's interval"() {
+    const counts = Array(8).fill(0);
+    async function count(ticks, i) {
+      for await (const _ of ticks) if (++counts[i] === 500) break;
+    }
+    // Waking a thread that sleeps takes long enough for it to ask for the next tick while the timer is still running.
+    const { setInterval } = require("node:timers/promises");
+    await Promise.all(counts.map((_, i) => new Thread(count, setInterval(1), i).asyncJoin()));
+    assert.deepStrictEqual(counts, Array(8).fill(500));
   },
 
   async "a thread that is about to wait for another thread's interval gets its abort"() {
     const ticks = require("node:timers/promises").setInterval(1e9, null, { signal: signalThatAbortsBehindCheck() });
     await assert.rejects(new Thread(() => ticks.next()).asyncJoin(), { name: "AbortError" });
+  },
+
+  async "a thread that is about to take the event of another thread's watcher gets an AbortError"() {
+    const changes = require("node:fs").promises.watch(".", { signal: signalThatAbortsBehindCheck() });
+    await assert.rejects(new Thread(() => changes[Symbol.asyncIterator]().next()).asyncJoin(), { code: "ABORT_ERR" });
   },
 
   async "a thread that leaves the loop over another thread's interval removes its abort listener"() {

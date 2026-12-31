@@ -85,7 +85,7 @@ class ThreadState {
 }
 
 const mainThread = new ThreadState(undefined);
-const objectsOfEveryThread = new SafeWeakMap<object, true | (() => void)>();
+const objectsOfEveryThread = new SafeWeakMap<object, true | ((takes: boolean) => void)>();
 
 function currentThread(): ThreadState {
   const context: any = $asyncContext;
@@ -207,9 +207,9 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
   return true;
 }
 
-/** Whether the Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
+/** Whether the other Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
 function leavesCallToHeir(marked: object, method: () => void, receiver: object): boolean {
-  if (!isOfAnotherThread(marked) || !isOfEndedThread(marked)) return false;
+  if (!isOfEndedThread(marked)) return false;
   // Once the caller has added its handlers, or a failure could be reported as unhandled.
   Promise.$resolve().$then(() => callOnThreadOf(marked, () => method.$call(receiver)));
   return true;
@@ -238,7 +238,7 @@ function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void
   return kept;
 }
 
-/** Like `eos`, but the callback runs on this thread. `checkDestination` lets some streams of other threads pass. */
+/** Like `eos`, but the callback runs on this thread. `checkWriter` lets some streams of other threads pass. */
 function eosHere<S>(eos: (stream: S, callback: $Node.ErrorCallback) => () => void): typeof eos {
   return (stream, callback) => eos(stream, onThisThread(callback));
 }
@@ -392,23 +392,42 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
   contexts?.$forEach(({ context }) => checkSecureContext(context));
 }
 
-/** Its reader is whoever comes first. A refusal must not depend on that, so there it is the main thread's. */
-function shareStandardInput(stream: any, checkIsReader: () => void): void {
+/** Its reader is whoever comes first. For finished() and Bun.spawn(), whose refusals must not depend on that, it is the main thread's. */
+function shareStandardInput(stream: any, checkIsReader: (takes: boolean) => void): void {
   exemptFromOwnerCheck(stream, checkIsReader);
   stream.$owningThread = 0;
 }
 
-function exemptFromOwnerCheck(object: object, checkIsReader?: () => void): void {
+function exemptFromOwnerCheck(object: object, checkIsReader?: (takes: boolean) => void): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, checkIsReader ?? true);
 }
 
-/** Throws what a 'data' listener would. Call it before adding any other, which would stay and run on the stream's thread. */
-function checkReader(stream: any): void {
+/** Before an adapter adds a listener, which would stay after a later refusal and run on the stream's thread. */
+function checkWrapped(stream: any, takesStdin = false): void {
   if (!stream) return;
-  // A Proxy has no `$owningThread`.
-  if (refusesThisThread(stream) || checksOwner(stream.pipe)) checkOwner(stream, "A stream");
+  if (refusesThisThread(stream) || isHashOfAnotherThread(stream))
+    throwConcurrentAccessError(
+      "This stream belongs to another thread. Wrap it there, and pass the data between the threads",
+    );
   const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
-  if (typeof checkIsReader === "function") checkIsReader();
+  if (typeof checkIsReader === "function") checkIsReader(takesStdin);
+}
+
+/** Or a cipher. It has no `$owningThread`, and its first use as a stream can take it. */
+function isHashOfAnotherThread(stream: any): boolean {
+  if (stream.$owningThread !== undefined || !(stream instanceof require("internal/streams/lazy_transform")))
+    return false;
+  takeOwnership(stream);
+  return isOfAnotherThread(stream);
+}
+
+function checkWriter(stream: any): void {
+  if (refusesWrites(stream)) checkWrapped(stream);
+}
+
+/** This takes a process.stdin that nobody reads yet, so validate the arguments first. */
+function checkReader(stream: any): void {
+  checkWrapped(stream, true);
 }
 
 const methodsThatCheckOwner = new SafeWeakMap<object, true>();
@@ -424,9 +443,13 @@ function checksOwner(method: object): boolean {
 
 /** Throws if the first chunk would be refused, which happens in an event, where nothing can catch it. */
 function checkDestination(stream: any): void {
-  if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
+  if (refusesWrites(stream)) checkOwner(stream, "A stream");
+}
+
+function refusesWrites(stream: any): boolean {
+  if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return false;
   // The sink of a tty.WriteStream for one of these is shared.
-  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+  return stream.fd !== 1 && stream.fd !== 2;
 }
 
 /** Like `failsForSecureContext`. */
@@ -617,6 +640,8 @@ export default {
   exemptFromOwnerCheck,
   shareStandardInput,
   markAsCheckingOwner,
+  checkWrapped,
+  checkWriter,
   checkReader,
   checkDestination,
   checkPipeline,

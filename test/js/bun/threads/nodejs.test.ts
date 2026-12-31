@@ -200,6 +200,17 @@ describe("bun --useJSThreads", () => {
     });
   });
 
+  test.concurrent("a thread's Writable.toWeb() writes to the stdout that its Worker has filled", async () => {
+    const files = {
+      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
+      "worker.js": `
+        process.stdout.write(Buffer.alloc(process.stdout.writableHighWaterMark, " "));
+        new Thread(() => void require("node:stream").Writable.toWeb(process.stdout).getWriter().write("a")).join();`,
+    };
+    const result = await run([bunExe(), "--useJSThreads", "main.js"], files);
+    expect({ ...result, stdout: result.stdout.trim() }).toEqual({ ...silent, stdout: "a" });
+  });
+
   test.concurrent("a thread can pipe to the stdout of its Worker", async () => {
     const files = {
       "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,

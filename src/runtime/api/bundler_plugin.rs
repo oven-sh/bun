@@ -165,6 +165,13 @@ pub(crate) fn is_redundant_type(plugin: JsLocal<'_>, id: u64, value: &[u8]) -> b
     .unwrap_or_default()
 }
 
+pub(crate) fn has_framework_code(plugin: JsLocal<'_>, id: u64, path: &[u8]) -> bool {
+    with_request(plugin, id, |request| {
+        request.bundle().has_framework_code(path)
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn note_attributes_are_read(plugin: JsLocal<'_>, id: u64) {
     with_request(plugin, id, |request| {
         if let Request::Load(load) = request {

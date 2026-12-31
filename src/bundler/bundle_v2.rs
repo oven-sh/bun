@@ -798,6 +798,7 @@ pub mod bv2_impl {
                     this: &Plugin,
                     namespace_string: &mut BunString,
                     path: &mut BunString,
+                    absolute_path: &mut BunString,
                     request: Box<Load<'_>>,
                     default_loader: u8,
                     graph: u8,
@@ -922,12 +923,20 @@ pub mod bv2_impl {
                         namespace => BunString::clone_utf8(namespace),
                     };
                     let mut path_string = BunString::clone_utf8(path.text);
+                    let mut absolute_path_string = match &load.owner {
+                        LoadOwner::Waiter {
+                            source: WaiterSource::InMemoryFile { absolute_path },
+                            ..
+                        } if **absolute_path != *path.text => BunString::clone_utf8(absolute_path),
+                        _ => BunString::EMPTY,
+                    };
                     let default_loader = load.path_loader.unwrap_or(Loader::Js);
                     let graph = load.owner.target().bake_graph();
                     JSBundlerPlugin__matchOnLoad(
                         self,
                         &mut namespace_string,
                         &mut path_string,
+                        &mut absolute_path_string,
                         load,
                         default_loader as u8,
                         graph as u8,
@@ -1262,10 +1271,30 @@ pub mod bv2_impl {
                 Waiter {
                     waiter: core::ptr::NonNull<crate::aot::plugins::PluginWaiter>,
                     path: Box<[u8]>,
-                    namespace: Box<[u8]>,
-                    with: With,
+                    source: WaiterSource,
+                    with: Box<[(Vec<u8>, Vec<u8>)]>,
                 },
             }
+
+            /// Where the `path` of a [`LoadOwner::Waiter`] comes from.
+            pub enum WaiterSource {
+                Namespace(Box<[u8]>),
+                /// "/app/src/a.ts" when `path` is the key "src/a.ts" of `files`.
+                InMemoryFile {
+                    absolute_path: Box<[u8]>,
+                },
+            }
+            impl WaiterSource {
+                pub(crate) fn namespace(&self) -> &[u8] {
+                    match self {
+                        WaiterSource::Namespace(namespace) => namespace,
+                        WaiterSource::InMemoryFile { .. } => {
+                            bun_aot::load::source_provider::FILE_NAMESPACE
+                        }
+                    }
+                }
+            }
+
             impl LoadOwner<'_> {
                 pub fn target(&self) -> Target {
                     match self {
@@ -1278,16 +1307,16 @@ pub mod bv2_impl {
                 pub fn with(&self) -> Option<With> {
                     match self {
                         LoadOwner::Bundle(task) => task.import_attributes.map(with_of),
-                        LoadOwner::Waiter { with, .. } => Some(with.clone()),
+                        LoadOwner::Waiter { with, .. } => Some(with.to_vec()),
                     }
                 }
 
                 pub fn path(&self) -> crate::bun_fs::Path<'_> {
                     match self {
                         LoadOwner::Bundle(task) => task.path,
-                        LoadOwner::Waiter {
-                            path, namespace, ..
-                        } => crate::bun_fs::Path::init_with_namespace(path, namespace),
+                        LoadOwner::Waiter { path, source, .. } => {
+                            crate::bun_fs::Path::init_with_namespace(path, source.namespace())
+                        }
                     }
                 }
             }

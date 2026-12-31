@@ -344,6 +344,34 @@ devTest("resolve() finds a package in a node_modules folder that is new", {
     await dev.fetch("/").equals("dep");
   },
 });
+devTest("what resolve() gives for the built-in react-refresh can be passed on", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["./app.jsx"] }),
+    "app.jsx": `
+      export function App() {}
+      console.log("loaded");
+    `,
+    "node_modules/react/index.js": ``,
+    "plugin.ts": `
+      export default {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /react-refresh/ }, ({ path, kind, resolveDir, pluginData }) =>
+            pluginData ? undefined : build.resolve(path, { kind, resolveDir, pluginData: true }),
+          );
+        },
+      };
+    `,
+  },
+  async test(dev) {
+    await using client = await dev.client("/");
+    await client.expectMessage("loaded");
+  },
+});
 devTest("resolve() finds the files that the plugin has just written", {
   framework: minimalFramework,
   pluginFile: `

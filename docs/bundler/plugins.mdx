@@ -450,6 +450,8 @@ build.onResolve({ filter: /^~/ }, ({ path, kind, importer, resolveDir }) =>
 );
 ```
 
+A worker or child process that a callback starts has the same problem. Its events run in that callback's async context, so `resolve()` answers for that callback's target while it runs. To get the right target, wrap the handler of each reply in `AsyncResource.bind()` inside the callback that waits for it. You can also start the worker or process in `setup()` and pass `importer`. A file that both the server and the browser use can then get an error instead of the wrong target.
+
 ## Native plugins
 
 Bun's bundler is written in native code and uses multiple threads to load and parse modules in parallel. JavaScript plugins run on a single thread, because JavaScript itself is single-threaded.

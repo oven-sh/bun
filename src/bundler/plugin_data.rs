@@ -57,14 +57,10 @@ impl PluginDataSlots {
     }
 
     pub(crate) fn add_load(&self, load: &Load) {
-        if let (
-            Some(data),
-            LoadOwner::Waiter {
-                namespace, path, ..
-            },
-        ) = (load.returned_data, &load.owner)
+        if let (Some(data), LoadOwner::Waiter { source, path, .. }) =
+            (load.returned_data, &load.owner)
         {
-            self.loaded.lock().put(&key(namespace, path), data);
+            self.loaded.lock().put(&key(source.namespace(), path), data);
         }
     }
 }

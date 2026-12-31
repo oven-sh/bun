@@ -398,7 +398,7 @@ fn if_undelivered<'a>(heap: &JsHeap<'a>, value: JSValue) -> Option<Object<'a>> {
 pub(crate) struct AbortDeliveries(RefCell<Vec<(u64, Vec<Weak<AbortSignal>>)>>);
 
 /// Of a signal that [`deliver`] has aborted. A caller of the reader may have been told `false`, and be about to listen.
-/// So the task still has the event for listeners that are new.
+/// So listeners that are new get the event too, until a microtask that runs before those that the delivery has queued.
 #[derive(Default)]
 pub(super) struct LaterListeners {
     /// By address, the callbacks from before and right after each dispatch.
@@ -471,30 +471,56 @@ fn delivery_of_this_thread() -> Option<usize> {
 #[cold]
 fn deliver<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
     let (vm, thread) = (VirtualMachine::get(), Owner::of(own.to_js()));
+    let mut is_first = false;
     with_backlog(&thread, &mut |backlog| {
         /// Relaxed: it only has to differ from the last few of this thread.
         static LAST: AtomicU16 = AtomicU16::new(0);
         while backlog.window == 0 {
             backlog.window = LAST.fetch_add(1, Ordering::Relaxed);
         }
+        is_first = !core::mem::replace(&mut backlog.has_microtask, true);
     });
+    if is_first {
+        cx.heap.queue_delivery_of_seen_aborts();
+    }
     (vm.abort_deliveries.0.borrow_mut()).push((current_id(vm), Vec::new()));
-    let outcome = cx.with_async_context(Some(JsLocal::UNDEFINED), |cx| catch_up(cx, own));
+    let outcome = cx.with_async_context(Some(JsLocal::UNDEFINED), |cx| {
+        let signal = own.payload_guard();
+        if signal.aborted() {
+            tell_later_listeners(cx, &signal)
+        } else {
+            catch_up(cx, own)
+        }
+    });
     let index = delivery_of_this_thread().expect("native frames keep a Thread on its VM");
     let (_, aborted) = vm.abort_deliveries.0.borrow_mut().remove(index);
     for signal in aborted.iter().filter_map(Weak::upgrade) {
         if let Some(it) = signal.object(&cx.heap) {
             note_listeners(&cx.heap, it, true);
         }
-        abort_later(thread.id, &signal.this);
     }
+    with_backlog(&thread, &mut |backlog| {
+        for signal in &aborted {
+            prune(&mut backlog.delivered, |it| it.strong_count() > 0);
+            backlog.delivered.push(Weak::clone(signal));
+        }
+    });
     outcome
 }
 
-/// For a signal that is aborted again: by the task, by another read or by `abort()`.
+/// By the task or by `abort()`, after which no listener expects the event.
 #[cold]
 #[inline(never)]
-pub(super) fn tell_later_listeners(cx: &mut JsScope<'_>, signal: &AbortSignal) -> Outcome {
+pub(super) fn abort_again(cx: &mut JsScope<'_>, signal: &AbortSignal) -> Outcome {
+    if signal.with_later_listeners(|it| it.is_open) != Some(true) {
+        return Ok(());
+    }
+    let outcome = tell_later_listeners(cx, signal);
+    signal.expect_no_later_listener();
+    outcome
+}
+
+fn tell_later_listeners(cx: &mut JsScope<'_>, signal: &AbortSignal) -> Outcome {
     let derived = signal.with_later_listeners(|it| core::mem::take(&mut it.derived_with_new));
     dispatch_to_later_listeners(cx, signal)?;
     (derived.iter().flatten().filter_map(Weak::upgrade))
@@ -534,7 +560,7 @@ fn dispatch_to_later_listeners(cx: &mut JsScope<'_>, signal: &AbortSignal) -> Ou
 fn deliver_soon<'a>(heap: &JsHeap<'a>, own: Object<'a>) {
     let mut is_first = false;
     with_backlog(&Owner::of(own.to_js()), &mut |backlog| {
-        is_first = backlog.seen.is_empty();
+        is_first = !core::mem::replace(&mut backlog.has_microtask, true);
         prune(&mut backlog.seen, |it| it.strong_count() > 0);
         backlog.seen.push(Weak::clone(&own.payload_guard().this));
     });
@@ -566,8 +592,12 @@ impl AbortSignal {
             let is_first = it.is_open && !core::mem::replace(&mut it.has_new, true);
             it.derived_from.as_ref().filter(|_| is_first)?.upgrade()
         });
-        if let Some(source) = source.flatten() {
-            source.with_later_listeners(|it| it.derived_with_new.push(Weak::clone(&self.this)));
+        let note = |it: &mut LaterListeners| it.derived_with_new.push(Weak::clone(&self.this));
+        if source
+            .flatten()
+            .is_some_and(|it| it.with_later_listeners(note).is_none())
+        {
+            self.expect_no_later_listener();
         }
     }
 
@@ -601,6 +631,7 @@ impl AbortSignal {
 
     /// The reason of an abort that script can know of, even if it has other event loops to pass before it gets here.
     #[cold]
+    #[inline(never)]
     pub fn reason_on_its_way(&self, global: &JSGlobalObject) -> Option<JSValue> {
         let heap = JsHeap::from_global(global);
         let of_signal = |signal: &AbortSignal| {
@@ -651,13 +682,27 @@ impl AbortSignalRef {
 
     /// The microtask. The end of an `asyncHold()` queues another.
     pub(crate) fn deliver_seen_aborts(cx: &mut JsScope<'_>) -> JsResult<()> {
-        if !cx.heap.may_deliver_abort() {
+        let may_deliver = cx.heap.may_deliver_abort();
+        let mut all = VirtualMachine::get().abort_backlogs.0.lock();
+        let Some(backlog) = all.get_mut(&seats::owner()) else {
+            return Ok(());
+        };
+        backlog.has_microtask = false;
+        if !may_deliver {
             return Ok(());
         }
-        let mut all = VirtualMachine::get().abort_backlogs.0.lock();
-        let seen = (all.get_mut(&seats::owner())).map(|it| core::mem::take(&mut it.seen));
+        let (seen, delivered) = (
+            core::mem::take(&mut backlog.seen),
+            core::mem::take(&mut backlog.delivered),
+        );
         drop(all);
-        for signal in seen.iter().flatten().filter_map(Weak::upgrade) {
+        let mut outcome = Ok(());
+        for signal in delivered.iter().filter_map(Weak::upgrade) {
+            outcome = outcome.and_then(|()| dispatch_to_later_listeners(cx, &signal));
+            signal.expect_no_later_listener();
+        }
+        outcome.map_err(|_| Stopped.throw(cx.global()))?;
+        for signal in seen.iter().filter_map(Weak::upgrade) {
             if let Some(value) = signal.this_value.try_get()
                 && let Some(own) = if_undelivered(&cx.heap, value)
             {
@@ -738,6 +783,10 @@ struct Backlog {
     to_abort: Vec<Weak<AbortSignal>>,
     /// Likewise. Script has read these where no listener could be called, as under a `Lock`.
     seen: Vec<Weak<AbortSignal>>,
+    /// Likewise. These have [`LaterListeners`].
+    delivered: Vec<Weak<AbortSignal>>,
+    /// For `seen` and `delivered`.
+    has_microtask: bool,
     /// Names the time from the first [`deliver`] to the task. 0 before that.
     window: u16,
 }
@@ -878,6 +927,7 @@ fn run_backlog(global: &JSGlobalObject, owner: u64) -> JsResult<()> {
         backlog.to_abort.extend(read_news(&signal, news));
     }
     backlog.to_abort.append(&mut backlog.seen);
+    backlog.to_abort.append(&mut backlog.delivered);
     let mut left = backlog.to_abort.iter();
     let outcome = JsScope::of(global, |cx| {
         for signal in left.by_ref().filter_map(Weak::upgrade) {

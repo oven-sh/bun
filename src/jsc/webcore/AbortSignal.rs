@@ -582,7 +582,7 @@ impl AbortSignal {
     pub(super) fn abort_for(&self, cx: &mut JsScope<'_>, reason: CommonAbortReason) -> Outcome {
         if self.aborted() {
             if js_threads::enabled() {
-                return across_threads::tell_later_listeners(cx, self);
+                return across_threads::abort_again(cx, self);
             }
             return Ok(());
         }
@@ -622,7 +622,7 @@ impl AbortSignal {
     ) -> Outcome {
         if self.aborted() {
             if js_threads::enabled() && so_far.is_ok() {
-                return across_threads::tell_later_listeners(cx, self);
+                return across_threads::abort_again(cx, self);
             }
             return so_far;
         }

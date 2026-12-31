@@ -311,7 +311,7 @@ const cases = {
       for (const awaits of [false, true]) {
         await each(steps, async (step, signal, fire, isOwn) => {
           // The first listener of another thread's signal gets no event once this thread has been told `true`.
-          if (!isOwn && !earlier && ![ignore, steps["another signal"], steps.close].includes(step)) return;
+          if (!isOwn && !earlier && [...Object.values(reads), steps.inspect].includes(step)) return;
           const calls = [];
           const dependent = earlier ? AbortSignal.any([signal]) : undefined;
           if (earlier) signal.addEventListener("abort", () => calls.push("earlier"));
@@ -322,7 +322,8 @@ const cases = {
           signal.addEventListener("abort", () => calls.push("later"));
           dependent?.addEventListener("abort", () => calls.push("dependent"));
           await turn();
-          same(calls, earlier ? ["earlier", "later", "dependent"] : ["later"]);
+          const isTooLate = earlier && awaits && Object.values(reads).includes(step);
+          same(calls, isTooLate ? ["earlier"] : earlier ? ["earlier", "later", "dependent"] : ["later"]);
         });
       }
     }
@@ -408,6 +409,35 @@ const cases = {
         await turn();
       });
     }
+  },
+
+  async "a listener that is added after the thread's own abort() gets no event"() {
+    for (const run of [(fn, it) => fn(it), onThread]) {
+      await run(controller => {
+        const dependent = AbortSignal.any([controller.signal]);
+        new Thread(() => controller.abort()).join();
+        assert(controller.signal.aborted);
+        controller.abort();
+        controller.signal.onabort = dependent.onabort = assert.fail;
+        return turn();
+      }, new AbortController());
+    }
+  },
+
+  async "work that the abort starts is not aborted"() {
+    await everywhere(async (signal, fire) => {
+      let attempts = 0;
+      const attempt = () =>
+        new Promise((resolve, reject) => {
+          if (++attempts < 100) signal.addEventListener("abort", reject, { once: true });
+          setTimeout(resolve, 1, signal.aborted);
+        });
+      const run = () => attempt().catch(run);
+      const result = run();
+      fire();
+      assert(signal.aborted);
+      same([await result, attempts], [true, 2]);
+    });
   },
 
   async "the task repeats no call of the read"() {

@@ -146,12 +146,16 @@ pub(crate) fn find_imported_parts_in_js_order(
             end: u32::MAX,
         });
     }
-    for source_index in this.css_stubs_copied_into(chunk) {
-        layout.place(PartRun {
+    let copies = this.css_stubs_copied_into(chunk);
+    let mut copies: Vec<_> = copies.keys().iter().copied().zip(copies.values()).collect();
+    copies.sort_by_number(|&(stub, _)| this.graph.stable_source_indices[stub as usize]);
+    for (source_index, parts) in copies {
+        let run = PartRun {
             source_index,
             begin: 0,
             end: u32::MAX,
-        });
+        };
+        layout.place_parts(run, parts);
     }
     for &run in runs {
         if run.source_index != runtime {
@@ -1426,6 +1430,10 @@ impl ChunkLayout<'_, '_> {
     }
 
     fn place(&mut self, run: PartRun) {
+        self.place_parts(run, &self.c.graph.parts_live[run.source_index as usize]);
+    }
+
+    fn place_parts(&mut self, run: PartRun, parts_live: &AutoBitSet) {
         let source_index = run.source_index;
         let parts = self.c.graph.ast.items_parts()[source_index as usize].as_slice();
         let leaves = run.end == u32::MAX;
@@ -1433,7 +1441,6 @@ impl ChunkLayout<'_, '_> {
         let can_be_split =
             self.c.graph.meta.items_flags()[source_index as usize].wrap == Wrap::None;
         if can_be_split {
-            let parts_live = &self.c.graph.parts_live[source_index as usize];
             let end = if leaves { parts.len() as u32 } else { run.end };
             for part_index in run.begin..end {
                 let is_namespace_export = part_index == bun_ast::NAMESPACE_EXPORT_PART_INDEX;

@@ -259,23 +259,10 @@ function closeSharedHandle(handle: any): Promise<void> | undefined {
     unlock(handle);
   }
   fileHandleRegistry!.unregister(handle);
-  // The close waits for a writer, which nobody else may end when its Thread has ended.
-  const abandonWriter = handle[kLocked];
-  if (typeof abandonWriter === "function")
-    require("internal/threads").leavesCallToHeir(abandonWriter, abandonWriter, handle);
   handle[kUnref]();
   handle.emit("close");
   return promise;
 }
-
-const checkWriter = USES_THREADS
-  ? (it: object) =>
-      require("internal/threads").refuseOtherThreads(
-        it,
-        "The writer of a FileHandle",
-        "Share the FileHandle, and call its write()",
-      )
-  : (undefined as never);
 
 function newCloser() {
   return {};
@@ -624,8 +611,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     [kFlag]: string | number | undefined;
     [kClosePromise]: Promise<void> | null | undefined;
     [kRefs]: number;
-    /** With threads, a writer stores what makes it let go. */
-    declare [kLocked]: boolean | (() => void) | undefined;
+    declare [kLocked]: boolean | undefined;
     // needs to exist for https://github.com/nodejs/node/blob/8641d941893/test/parallel/test-worker-message-port-transfer-fake-js-transferable.js to pass
     [Symbol("messaging_transfer_symbol")]() {}
 
@@ -1475,10 +1461,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         }
       }
 
-      const writer = {
+      return {
         __proto__: null,
         write(chunk, options = kEmptyObject) {
-          if (USES_THREADS) checkWriter(writer);
           if (error) {
             return Promise.$reject(error);
           }
@@ -1510,7 +1495,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         writev(chunks, options = kEmptyObject) {
-          if (USES_THREADS) checkWriter(writer);
           if (error) {
             return Promise.$reject(error);
           }
@@ -1543,7 +1527,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         writeSync(chunk) {
-          if (USES_THREADS) checkWriter(writer);
           if (error || closed || asyncPending) return false;
           if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
           chunk = toUint8Array(chunk);
@@ -1581,7 +1564,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         writevSync(chunks) {
-          if (USES_THREADS) checkWriter(writer);
           if (error || closed || asyncPending) return false;
           if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
           chunks = convertChunks(chunks);
@@ -1626,7 +1608,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         end(options = kEmptyObject) {
-          if (USES_THREADS) checkWriter(writer);
           if (error) {
             return Promise.$reject(error);
           }
@@ -1650,7 +1631,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         endSync() {
-          if (USES_THREADS) checkWriter(writer);
           if (error) return -1;
           if (closed) return totalBytesWritten;
           if (asyncPending) return -1;
@@ -1664,7 +1644,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         fail(reason?: unknown) {
-          if (USES_THREADS) checkWriter(writer);
           if (closed || error) return;
           error = reason ?? $ERR_INVALID_STATE("Failed");
           closed = true;
@@ -1684,7 +1663,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         [SymbolAsyncDispose](this: { fail(reason?: unknown): void }) {
-          if (USES_THREADS) checkWriter(writer);
           if (closing) {
             return pendingEndPromise ?? Promise.$resolve();
           }
@@ -1698,20 +1676,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           this.fail();
         },
       };
-      if (USES_THREADS) {
-        (writer as any).$owningThread = require("internal/threads").becomeOwner();
-        require("internal/threads").markAsCheckingOwner(writer.write);
-        const abandon = () => {
-          if (closed) return;
-          closed = true;
-          error ??= $ERR_INVALID_STATE("The FileHandle is closed");
-          if (asyncPending) deferredTeardown = releaseRef;
-          else releaseRef();
-        };
-        require("internal/threads").markAsOfThisThread(abandon);
-        this[kLocked] = abandon;
-      }
-      return writer;
     }
 
     // Synchronously close the FileHandle (used by pullSync/writer autoClose).

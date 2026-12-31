@@ -247,13 +247,10 @@ JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
     return standInIfAny(cell);
 }
 
-ASCIILiteral adviceAboutOwner(uint64_t id, bool isKnownToHaveEnded)
+ASCIILiteral adviceAboutOwner(uint64_t id)
 {
     if (!id)
         return ""_s;
-    if (isKnownToHaveEnded)
-        return ". That thread has ended. To keep it alive, return or await the promise of its work in the Thread's function"_s;
-    // Also while it is ending, when its callbacks already run on other threads.
     return ". If that thread has ended, return or await the promise of its work in the Thread's function"_s;
 }
 

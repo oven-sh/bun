@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 176be64f67a9528f8743ab943853dfbd4e91a1c394e087911cda1ba487f924bb.
+// Written against that file with the SHA-256 5a8c25ac291b87d8bc842493da18d6c00bdeb665e9b8ee315c753bcc442588ba.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1076,9 +1076,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   let error: unknown = null;
   let finished = false;
   let size = 0;
-  const sharedQueue = USES_THREADS
-    ? new (require("internal/shared_events").EventQueue)(emitter, require("node:util/types").isEventTarget(emitter))
-    : undefined!;
+  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)(emitter) : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
@@ -1152,6 +1150,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
 
   // Adding event handlers
   const { addEventListener, removeAll } = listenersController();
+  if (USES_THREADS && require("node:util/types").isEventTarget(emitter)) sharedQueue.didListenToEventTarget(removeAll);
   addEventListener(
     emitter,
     event,
@@ -1211,7 +1210,7 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
     if (USES_THREADS) {
       const doneResult = createIterResult(undefined, true);
       sharedQueue.end();
-      removeAll();
+      sharedQueue.removeListeners(removeAll);
       sharedQueue.close(doneResult);
       return Promise.$resolve(doneResult);
     }

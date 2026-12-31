@@ -431,7 +431,7 @@ function send(worker: ClusterWorker, message: object, handle?: object | null, cb
 
 // Extend generic Worker with methods specific to the primary process.
 Worker.prototype.disconnect = function (this: ClusterWorker) {
-  if (USES_THREADS) require("internal/threads").checkNotSpawned("A cluster worker");
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A cluster worker", "Make the call there");
   this.exitedAfterDisconnect = true;
   send(this, { act: "disconnect" });
   removeHandlesForWorker(this, false);

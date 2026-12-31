@@ -55,8 +55,8 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
   if (handle instanceof require("node:dgram").Socket) {
     const { kStateSymbol } = require("internal/dgram");
     const native = handle[kStateSymbol]?.handle?.socket;
+    if (USES_THREADS) require("internal/threads").checkHandleToSend(native || handle);
     if (!native) return null;
-    if (USES_THREADS) require("internal/threads").checkHandleToSend(native);
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "dgram.Socket", dgramType: (handle as UDPSocket).type }];
   }
   throw $ERR_INVALID_HANDLE_TYPE();

@@ -111,7 +111,7 @@ private:
 };
 
 // For the end of the message of a refusal.
-ASCIILiteral adviceAboutOwner(uint64_t id, bool isKnownToHaveEnded = false);
+ASCIILiteral adviceAboutOwner(uint64_t id);
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject*, const JSC::JSCell*);
 
 // The thread of the cell calls the method on it. This thread stays alive for the promise, and settles it.

@@ -883,7 +883,7 @@ writeStreamPrototype._destroy = function (err, cb) {
 };
 
 writeStreamPrototype.close = function (this: FSStream, cb) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A stream", "Call close() there");
   if (cb) {
     if (this.closed) {
       process.nextTick(cb);

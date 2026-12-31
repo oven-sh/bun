@@ -14,6 +14,7 @@ import net from "node:net";
 import { PassThrough, Readable, Transform, Writable, pipeline as pipelineWithCallback } from "node:stream";
 import { text } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
+import { isGeneratorObject } from "node:util/types";
 import vm from "node:vm";
 import { MessageChannel, Worker, isMainThread, moveMessagePortToContext, parentPort } from "node:worker_threads";
 import { ZipBuffer, ZipEntry, ZipFile, createZipArchive, createZipArchiveSync } from "node:zlib";
@@ -24,9 +25,7 @@ const onThread = run => new Thread(async () => run()).asyncJoin();
 const bytes = Buffer.from("bytes");
 const key = Buffer.alloc(16);
 const emptyZip = Buffer.concat([Buffer.from("PK\x05\x06"), Buffer.alloc(18)]);
-const remedy = "return or await the promise of its work in the Thread's function";
-const hasEnded = ". That thread has ended. To keep it alive, " + remedy;
-const mayHaveEnded = ". If that thread has ended, " + remedy;
+const mayHaveEnded = ". If that thread has ended, return or await the promise of its work in the Thread's function";
 const command = JSON.parse(process.env.COMMAND ?? "[]");
 process.removeAllListeners("warning");
 
@@ -131,17 +130,10 @@ const casesOfAnyOwner = {
           (Thread.current.id === 0 ? "" : mayHaveEnded),
       },
     );
-    await checkIterator(dir[Symbol.asyncIterator](), 3);
+    const entries = dir[Symbol.asyncIterator]();
+    same([isGeneratorObject(entries), Object.keys(entries)], [true, []]);
+    await checkIterator(entries, 3);
     await checkMethods(dir);
-  },
-
-  async "every method of a FileHandle's writer"() {
-    await using handle = await fs.promises.open("file", "w");
-    const writer = handle.writer();
-    await checkMethods(writer, "", { write: ["x"], writeSync: ["x"], writev: [["x"]], writevSync: [["x"]] });
-    await writer.write("own");
-    same([await writer.end(), fs.readFileSync("file", "utf8")], [3, "own"]);
-    await checkMethods(writer);
   },
 
   async "every method of a file stream"() {
@@ -191,7 +183,8 @@ const casesOfAnyOwner = {
 
   async "every method of a ZipBuffer"() {
     const zip = makeZipBuffer();
-    await checkMethods(zip, "has keys", { others: ["a", bytes], forEach: [ignore] });
+    await refused(() => zip.size);
+    await checkMethods(zip, "", { others: ["a", bytes], forEach: [ignore] });
     zip.addSync("b", bytes);
     for (const key of ["values", "entries", Symbol.iterator]) await checkIterator(zip[key](), 2);
     await checkIterator(ZipEntry.read(zip.toBufferSync()), 2);
@@ -204,6 +197,7 @@ const casesOfAnyOwner = {
     for (const it of [entry, streamed]) {
       await checkMethods(it);
       await refused(
+        () => it.rawContent,
         () => makeZipBuffer().addEntry(it),
         () => [...createZipArchiveSync([it])],
         () => text(createZipArchive([it])),
@@ -217,22 +211,6 @@ const casesOfAnyOwner = {
     for (const key of [Symbol.iterator, Symbol.asyncIterator]) await checkIterator(entry[key](), 2);
     using zip = openZip();
     same((await zip.addEntry(streamed)).contentSync(), bytes);
-  },
-
-  async "every method of a statement's iterator"() {
-    using db = new Database();
-    db.run("pragma busy_timeout = 1");
-    const [plain, bound] = [db.query("values (1), (2), (3)"), db.query("values (?), (2), (3)")];
-    for (const rows of [plain.iterate(), plain[Symbol.iterator](), bound.iterate(1)]) await checkIterator(rows, 3);
-    same(
-      bound
-        .iterate(7)
-        .map(row => row.column1)
-        .take(2)
-        .toArray(),
-      [7, 2],
-    );
-    assert.throws(() => plain.iterate().throw(new Error("thrown")), /thrown/);
   },
 
   async "every method of a query"() {
@@ -272,6 +250,7 @@ const casesOfAnyOwner = {
 
   async "every method of a Worker"() {
     const worker = startWorker();
+    same(Object.keys(Worker.prototype), []);
     worker.unref();
     worker.on("message", ignore);
     const messages = on(worker, "message");
@@ -326,8 +305,9 @@ const casesOfAnyOwner = {
     const target = new EventTarget();
     const events = on(target, "a", { close: ["end"] });
     target.dispatchEvent(new Event("a"));
-    await checkMethods(events, "Symbol.asyncIterator");
-    await events.return();
+    const [first] = new Thread(() => [events.next(), events.return()]).join();
+    same([(await first).value[0].type, (await events.next()).done], ["a", true]);
+    while (getEventListeners(target, "a").length > 0) await new Promise(setImmediate);
     same([getEventListeners(target, "a"), getEventListeners(target, "end")], [[], []]);
 
     const emitter = new EventEmitter();
@@ -361,9 +341,10 @@ const casesOfAnyOwner = {
     const client = net.connect(server.address().port, "127.0.0.1");
     const [socket] = await once(server, "connection");
     socket.setTimeout(600_000);
+    const unbound = dgram.createSocket("udp4");
     await onThread(async () => {
       using child = startChild();
-      for (const args of [[server], [udp], [socket, { keepOpen: true }], [socket]])
+      for (const args of [[server], [udp], [socket, { keepOpen: true }], [socket], [unbound]])
         assert.throws(() => child.send("refused", ...args), ConcurrentAccessError);
       child.send("first");
       same((await once(child, "message"))[0], "first");
@@ -426,7 +407,6 @@ const cases = {
   },
 
   async "code that outlives its Thread is told so, by an unhandled rejection"() {
-    using db = new Database();
     const iterate = make => async pause => {
       for await (const _ of make()) await pause();
     };
@@ -435,91 +415,69 @@ const cases = {
       await pause();
       await call(object);
     };
-    await using handles = new AsyncDisposableStack();
     const programs = [
-      [
-        hasEnded,
-        use(
-          () => new PassThrough(),
-          stream => stream.write("x"),
-        ),
-      ],
-      [
-        hasEnded,
-        use(
-          () => crypto.createHash("md5"),
-          hash => pipeline(Readable.from(["x"]), hash),
-        ),
-      ],
-      [hasEnded, use(openZip, zip => zip.add("b", bytes))],
-      [
-        hasEnded,
-        use(
-          () => on(new EventTarget(), "a"),
-          events => events.return(),
-        ),
-      ],
-      [
-        hasEnded,
-        use(
-          async () => handles.use(await fs.promises.open("file", "w")).writer(),
-          writer => writer.write("x"),
-        ),
-      ],
-      [hasEnded, iterate(openDir)],
-      [hasEnded, iterate(() => db.query("values (1), (2)").iterate())],
-      [
-        mayHaveEnded,
-        use(
-          () => new SQL(":memory:"),
-          sql => sql`select 1`,
-        ),
-      ],
-      [
-        mayHaveEnded,
-        use(
-          () => new Database(),
-          own => own.run("select 1"),
-        ),
-      ],
-      [
-        mayHaveEnded,
-        use(
-          () => new ReadableStream(),
-          stream => stream.getReader(),
-        ),
-      ],
+      use(
+        () => new PassThrough(),
+        stream => stream.write("x"),
+      ),
+      use(
+        () => crypto.createHash("md5"),
+        hash => pipeline(Readable.from(["x"]), hash),
+      ),
+      use(openZip, zip => zip.add("b", bytes)),
+      use(
+        () => on(new PassThrough(), "a"),
+        events => events.return(),
+      ),
+      iterate(openDir),
+      use(
+        () => new SQL(":memory:"),
+        sql => sql`select 1`,
+      ),
+      use(
+        () => new Database(),
+        own => own.run("select 1"),
+      ),
+      use(
+        () => new ReadableStream(),
+        stream => stream.getReader(),
+      ),
     ];
-    for (const [advice, main] of programs) {
+    for (const main of programs) {
       for (const settle of [resolve => resolve(), resolve => (Bun.gc(true), onThread(resolve))]) {
         const { promise, resolve } = Promise.withResolvers();
         await onThread(() => void main(() => promise));
         const [[{ name, message }]] = await Promise.all([once(process, "unhandledRejection"), settle(resolve)]);
-        same([name, message.slice(-advice.length)], ["ConcurrentAccessError", advice]);
+        same([name, message.slice(-mayHaveEnded.length)], ["ConcurrentAccessError", mayHaveEnded]);
       }
     }
   },
 
-  async "close() of a FileHandle waits for a writer only while its thread is alive"() {
-    for (const autoClose of [false, true]) {
-      const handle = await fs.promises.open("file", "w");
-      const response = await onThread(async () => {
-        const writer = handle.writer({ autoClose });
-        await writer.write("left");
-        return new Response(new ReadableStream({ pull: () => writer.end() }, { highWaterMark: 0 }));
-      });
-      await handle.close();
-      same([handle.fd, fs.readFileSync("file", "utf8")], [-1, "left"]);
-      await assert.rejects(response.text(), { code: "ERR_INVALID_STATE" });
-    }
-    await onThread(async () => {
-      const handle = await fs.promises.open("file", "w");
+  async "close() of a FileHandle waits for the writer of a Thread that has ended"() {
+    const handle = await fs.promises.open("file", "w");
+    const writer = await onThread(async () => {
       const writer = handle.writer();
       await writer.write("a");
-      const [closed] = await onThread(() => [handle.close()]);
-      await writer.write("b");
-      same([await writer.end(), await closed, fs.readFileSync("file", "utf8")], [2, undefined, "ab"]);
+      return writer;
     });
+    const closed = handle.close();
+    await writer.write("b");
+    same([await writer.end(), await closed, fs.readFileSync("file", "utf8")], [2, undefined, "ab"]);
+  },
+
+  async "a wrapped iterator that another thread has ended holds back no later write"() {
+    using db = new Database("rows.db");
+    db.run("pragma busy_timeout = 1; create table t (n)");
+    const rows = db
+      .query("insert into t values (1), (2) returning n")
+      .iterate()
+      .map(row => row.n);
+    rows.next();
+    await refused(() => rows.next());
+    rows.return();
+    db.run("insert into t values (3)");
+    using other = new Database("rows.db");
+    same(other.query("select n from t").values(), [[1], [2], [3]]);
   },
 
   async "every method of the iterator of console"() {
@@ -540,6 +498,10 @@ const cases = {
     }).join();
     same([process.stdin._readableState.pipes.length, process.stdin.listenerCount("close")], [1, listeners]);
     same(await text(own), "a\nb\nc");
+  },
+
+  async "a stage of a pipeline can leave stdin to another thread"() {
+    same(await pipeline(process.stdin, source => onThread(() => text(source))), "a\nb\nc");
   },
 
   async "every method of a cluster worker"() {
@@ -570,13 +532,14 @@ const cases = {
   async "a Console ignores the error of stdout while another thread logs"() {
     const logger = new Console(process.stdout);
     const { write } = process.stdout;
-    for (const schedule of [emit => emit(), process.nextTick]) {
+    for (const schedule of [emit => emit(), process.nextTick, setImmediate]) {
       let fail;
       process.stdout.write = (_, callback) => (fail = callback);
       logger.log("fails");
       process.stdout.once(errorMonitor, () => new Thread(() => logger.log("meanwhile")).join());
       const error = new Error("EPIPE");
       fail(error);
+      same(new Thread(() => (fail(error), process.stdout.listenerCount("error"))).join(), 1);
       schedule(() => process.stdout.emit("error", error));
       await new Promise(setImmediate);
       same(process.stdout.listenerCount("error"), 0);
@@ -591,6 +554,8 @@ const cases = {
 
 const name = process.argv[2];
 if (!isMainThread) {
+  const { stdout } = process;
+  new Thread(() => void on(stdout, "drain").return()).join();
   parentPort.on("message", message => parentPort.postMessage(message));
 } else if (name === "list") {
   console.log(Object.keys({ ...casesOfAnyOwner, ...cases }).join("\n"));

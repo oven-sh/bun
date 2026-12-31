@@ -815,15 +815,41 @@ function moveMessagePortToContext(port, _context) {
 const workerThreadsChannel = builtinChannel("worker_threads");
 
 const checkWorker = USES_THREADS
-  ? (it: object) =>
-      require("internal/threads").refuseOtherThreads(
-        it,
-        "A Worker",
-        "To reach it from other threads, use a BroadcastChannel",
-      )
+  ? (it: object, instead = "Make the call there") =>
+      require("internal/threads").refuseOtherThreads(it, "A Worker", instead)
   : (undefined as never);
 
-class Worker extends EventEmitter {
+// The first listener for "message" refs the port, and the last one unrefs it when it has been removed already.
+const WorkerEmitter: typeof EventEmitter = USES_THREADS
+  ? (class WorkerEmitter extends EventEmitter {
+      on(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.on(name, listener);
+      }
+      addListener(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.addListener(name, listener);
+      }
+      prependListener(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.prependListener(name, listener);
+      }
+      off(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.off(name, listener);
+      }
+      removeListener(name: any, listener: any) {
+        if (name === "message") checkWorker(this);
+        return super.removeListener(name, listener);
+      }
+      removeAllListeners(name?: any) {
+        if (name === "message" || arguments.length === 0) checkWorker(this);
+        return arguments.length === 0 ? super.removeAllListeners() : super.removeAllListeners(name);
+      }
+    } as typeof EventEmitter)
+  : (undefined as never);
+
+class Worker extends (USES_THREADS ? WorkerEmitter : EventEmitter) {
   #worker: WebWorker;
   #performance;
   #name: string;
@@ -1128,7 +1154,7 @@ class Worker extends EventEmitter {
   }
 
   postMessage(...args: [any, any]) {
-    if (USES_THREADS) checkWorker(this);
+    if (USES_THREADS) checkWorker(this, "To reach it from other threads, use a BroadcastChannel");
     if (this.#exited) return;
     return this.#publicPort.postMessage.$apply(this.#publicPort, args);
   }
@@ -1301,26 +1327,6 @@ class Worker extends EventEmitter {
   async [Symbol.asyncDispose]() {
     await this.terminate();
   }
-}
-
-// The first listener for "message" refs the port, and the last one unrefs it when it has been removed already.
-if (USES_THREADS) {
-  Worker.prototype.on = Worker.prototype.addListener = function addListener(this: Worker, name, listener) {
-    if (name === "message") checkWorker(this);
-    return EventEmitter.prototype.on.$call(this, name, listener) as Worker;
-  };
-  Worker.prototype.prependListener = function prependListener(this: Worker, name, listener) {
-    if (name === "message") checkWorker(this);
-    return EventEmitter.prototype.prependListener.$call(this, name, listener) as Worker;
-  };
-  Worker.prototype.off = Worker.prototype.removeListener = function removeListener(this: Worker, name, listener) {
-    if (name === "message") checkWorker(this);
-    return EventEmitter.prototype.removeListener.$call(this, name, listener) as Worker;
-  };
-  Worker.prototype.removeAllListeners = function removeAllListeners(this: Worker, name) {
-    if (name === "message" || arguments.length === 0) checkWorker(this);
-    return EventEmitter.prototype.removeAllListeners.$apply(this, arguments) as Worker;
-  };
 }
 
 let _HeapSnapshotStream;

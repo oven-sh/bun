@@ -369,6 +369,7 @@ class ZipEntry {
     return this.#member.method !== kStore;
   }
   get rawContent() {
+    if (USES_THREADS) checkThread(this);
     return this.#rawContent();
   }
   get method() {
@@ -1137,6 +1138,7 @@ class ZipBuffer {
     return this.#index.comment();
   }
   has(name: string) {
+    if (USES_THREADS) checkThread(this);
     validateString(name, "name");
     return this.#entries.$has(name);
   }
@@ -1179,6 +1181,7 @@ class ZipBuffer {
     this.#archive = kEmpty;
   }
   keys() {
+    if (USES_THREADS) checkThread(this);
     return this.#entries.$keys();
   }
   *values() {
@@ -1188,6 +1191,7 @@ class ZipBuffer {
     for (const name of this.#entries.$keys()) yield [name, this.#get(name)];
   }
   get size() {
+    if (USES_THREADS) checkThread(this);
     return this.#entries.$size;
   }
   [SymbolIterator]() {

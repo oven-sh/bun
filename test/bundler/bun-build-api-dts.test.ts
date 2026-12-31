@@ -173,6 +173,31 @@ export { join };
     expect(readFileSync(join(root, "out/index.d.ts"), "utf8")).toBe(`export { a } from "./legacy.js";\n`);
   });
 
+  test("the name of the package leads to the source of an entry point that a plugin resolves", async () => {
+    using dir = tempDir("build-api-dts-own-name", {
+      "tsconfig.json": project["tsconfig.json"],
+      "package.json": JSON.stringify({ name: "shapes", exports: "./out/main.js" }),
+      "src/real.ts": `export interface A { b: string }\n`,
+      "src/other.ts": `import type { A } from "shapes";\nexport const b = (it: A) => it.b;\n`,
+    });
+    const root = String(dir);
+    await Bun.build({
+      entrypoints: [join(root, "src/main.ts"), join(root, "src/other.ts")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+      plugins: [
+        {
+          name: "main",
+          setup: build => void build.onResolve({ filter: /main\.ts$/ }, () => ({ path: join(root, "src/real.ts") })),
+        },
+      ],
+    });
+    expect(readFileSync(join(root, "out/other.d.ts"), "utf8")).toBe(
+      `import type { A } from "./main.js";\nexport declare const b: (it: A) => string;\n`,
+    );
+  });
+
   test("minify.syntax and minify.whitespace: every file", async () => {
     using dir = tempDir("build-api-dts-minify-syntax", project);
     const root = String(dir);

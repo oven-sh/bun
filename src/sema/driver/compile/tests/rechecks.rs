@@ -1,4 +1,4 @@
-use super::support::rechecks_of_bun_check;
+use super::support::{from_check_of_build, rechecks_of_bun_check};
 
 // For `Request::order`.
 const LARGEST_FILE_FIRST: u32 = 1;
@@ -53,4 +53,89 @@ export const inferred: typeof ofString = nested();
 ",
     );
     assert_eq!(reported, [""; 0]);
+}
+
+// A file that isn't closed can have to wait for all files before it.
+#[test]
+fn only_a_file_that_takes_part_in_a_build_opens_the_package_by_its_name() {
+    let is_closed_beside = |file: (&str, &str)| {
+        let files = [
+            (
+                "package.json",
+                r#"{ "name": "shapes", "exports": "./dist/index.js" }"#,
+            ),
+            ("src/index.ts", "export * from './shape';"),
+            (
+                "src/shape.ts",
+                "export interface Shape {} export const shape = 1;",
+            ),
+            ("examples/b.ts", "export {};"),
+            file,
+        ];
+        from_check_of_build(&files, |files| {
+            let shape = files.by_path.get(b"/project/src/shape.ts");
+            files.is_closed(shape.expect("it is included"))
+        })
+    };
+    let left_out = [
+        ("examples/a.ts", "import 'shapes';"),
+        (
+            "examples/a.ts",
+            "import 'shapes'; import './b'; import './b.js';",
+        ),
+        (
+            "examples/a.ts",
+            "import './b'; import 'shapes'; import './b.js';",
+        ),
+        (
+            "examples/a.ts",
+            "import './b'; import './b.js'; import 'shapes';",
+        ),
+        ("examples/a.ts", "export * from 'shapes';"),
+        (
+            "test/a.ts",
+            "import * as all from 'shapes'; export default all.shape;",
+        ),
+        (
+            "test/a.ts",
+            "export {}; declare module 'shapes' { interface Shape { a: 1 } }",
+        ),
+    ];
+    assert_eq!(left_out.map(is_closed_beside), [true; 7]);
+    let with_a_global_or_a_path = [
+        ("test/a.ts", "declare var all: typeof import('shapes');"),
+        (
+            "test/a.ts",
+            "import { shape } from '../src'; import 'shapes'; const all = { shape }; export default all.shape;",
+        ),
+    ];
+    assert_eq!(with_a_global_or_a_path.map(is_closed_beside), [false; 2]);
+}
+
+// Whoever has them can ask for the types of both symbols.
+#[test]
+fn a_file_outside_of_a_build_has_no_export_collisions_of_the_package() {
+    let files = [
+        (
+            "package.json",
+            r#"{ "name": "shapes", "exports": "./dist/index.js" }"#,
+        ),
+        ("src/index.ts", "export * from './a'; export * from './b';"),
+        ("src/a.ts", "export const twice = 1;"),
+        ("src/b.ts", "export const twice = 2;"),
+        ("examples/a.ts", "export * from 'shapes';"),
+        ("examples/b.ts", "export * from './a';"),
+        (
+            "examples/c.ts",
+            "export * from '../src/a'; export * from '../src/b'; export * from 'shapes';",
+        ),
+    ];
+    let collisions = from_check_of_build(&files, |files| {
+        ["src/index", "examples/a", "examples/b", "examples/c"].map(|path| {
+            let file = files.by_path.get(format!("/project/{path}.ts").as_bytes());
+            let module = files.file_symbol(file.expect("it is included"));
+            files.module_links(module).export_collisions.len()
+        })
+    });
+    assert_eq!(collisions, [1, 0, 0, 1]);
 }

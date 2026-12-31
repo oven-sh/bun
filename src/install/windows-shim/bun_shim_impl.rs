@@ -12,7 +12,7 @@
 //! and then we call NtCreateProcess to spawn the correct child process.
 //!
 //! Every attempt possible to make this file as minimal as possible has been made.
-//! Which has unfortunatly made is difficult to read. To make up for this, every
+//! Which has unfortunately made is difficult to read. To make up for this, every
 //! part of this program is documented as much as possible, including links to
 //! APIs and related resources.
 //!

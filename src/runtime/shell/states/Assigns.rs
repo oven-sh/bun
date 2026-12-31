@@ -2,7 +2,7 @@
 //! no effect on the environment of the shell, so we can skip them.
 
 use crate::shell::ast;
-use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId};
+use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId, StateKind};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
 use crate::shell::yield_::Yield;
@@ -19,6 +19,8 @@ pub(crate) struct Assigns<'a> {
     pub node: &'a [ast::Assign<'a>],
     pub(crate) state: AssignsState,
     pub ctx: AssignCtx,
+    /// Exit code of the last `$(...)` in the values, else 0.
+    pub(crate) cmd_subst_exit: ExitCode,
 }
 
 #[derive(Default)]
@@ -44,6 +46,7 @@ impl<'a> Assigns<'a> {
             node,
             state: AssignsState::Idle,
             ctx,
+            cmd_subst_exit: 0,
         }))
     }
 
@@ -72,8 +75,15 @@ impl<'a> Assigns<'a> {
                     return Expansion::start(interp, child);
                 }
                 AssignsState::Done => {
-                    let parent = interp.as_assigns(this).base.parent;
-                    return interp.child_done(parent, this, 0);
+                    let me = interp.as_assigns(this);
+                    let parent = me.base.parent;
+                    let exit = if matches!(interp.node(parent).kind(), StateKind::Cmd) {
+                        // The command goes on, and has a status of its own.
+                        0
+                    } else {
+                        me.cmd_subst_exit
+                    };
+                    return interp.child_done(parent, this, exit);
                 }
             }
         }
@@ -97,7 +107,10 @@ impl<'a> Assigns<'a> {
         interp.deinit_node(child);
 
         let (node, ctx, shell) = {
-            let me = interp.as_assigns(this);
+            let me = interp.as_assigns_mut(this);
+            if let Some(exit) = out.cmd_subst_exit {
+                me.cmd_subst_exit = exit;
+            }
             (me.node, me.ctx, me.base.shell)
         };
         let AssignsState::Expanding { idx } = &mut interp.as_assigns_mut(this).state else {

@@ -676,6 +676,44 @@ describe("lex shell", () => {
     expect(JSON.parse(result)).toEqual(expected);
   });
 
+  describe("text in front of a backtick stays in its word", () => {
+    for (const [script, stdout] of [
+      ["echo dist/`echo v1`/lib", "dist/v1/lib\n"],
+      ["V=`echo 1`; echo $V", "1\n"],
+      ['echo "version `echo 2` ok"', "version 2 ok\n"],
+      ["echo `echo a`-`echo b`", "a-b\n"],
+      ["echo $(echo a`echo b`)", "ab\n"],
+      ["echo é`echo a`", "éa\n"],
+    ]) {
+      TestBuilder.command`${{ raw: script }}`.quiet().stdout(stdout).runAsTest(script);
+    }
+    TestBuilder.command`echo ${"a b"}${{ raw: "`echo c`" }}`.quiet().stdout("a bc\n").runAsTest("interpolated");
+
+    test.each([
+      ["echo a`echo b`c", "echo a$(echo b)c"],
+      ['echo "a`echo b`c"', 'echo "a$(echo b)c"'],
+      ["V=`echo b`", "V=$(echo b)"],
+      ["V=`echo b;`", "V=$(echo b;)"],
+      ["V=``", "V=$()"],
+    ])("%s has the tokens of %s", (backtick, dollar) => {
+      const tokens = JSON.parse(lex({ raw: [backtick] }));
+      expect(tokens).toEqual(JSON.parse(lex({ raw: [dollar] })));
+      expect(tokens.findIndex(token => "CmdSubstBegin" in token)).toBeGreaterThan(0);
+    });
+  });
+
+  describe("an empty command substitution is an empty string", () => {
+    for (const [script, stdout] of [
+      ["V=``; echo [$V]", "[]\n"],
+      ["echo a``b a$()b", "ab ab\n"],
+      ['echo "a``b" "a$()b"', "ab ab\n"],
+      ["echo a`\n`b a$( )b", "ab ab\n"],
+      ["``; $(); echo ok", "ok\n"],
+    ]) {
+      TestBuilder.command`${{ raw: script }}`.quiet().stdout(stdout).runAsTest(JSON.stringify(script));
+    }
+  });
+
   test("cmd_sub_backtick", () => {
     const expected = [
       {

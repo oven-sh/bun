@@ -75,6 +75,7 @@ describe("bun exec", () => {
       ["ls",     1, "ls: illegal option -- -\n", ""],
       ["exit",   1, "exit: numeric argument required\n", ""],
       ["true",   0, "", ""],
+      [":",      0, "", ""],
       ["false",  1, "", ""],
       // ["yes",    1, "", ""],
       ["seq",    1, "seq: invalid argument\n", ""],

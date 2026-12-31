@@ -179,7 +179,13 @@ impl<'a> Cmd<'a> {
                     interp.envs[shell].cmd_local_env.clear();
                     if !n.assigns.is_empty() {
                         interp.as_cmd_mut(this).state = CmdState::ExpandingAssigns;
-                        let child = Assigns::init(interp, shell, n.assigns, this, AssignCtx::Cmd);
+                        // With no command to run, the variables are the shell's.
+                        let ctx = if n.name_and_args.is_empty() {
+                            AssignCtx::Shell
+                        } else {
+                            AssignCtx::Cmd
+                        };
+                        let child = Assigns::init(interp, shell, n.assigns, this, ctx);
                         return Assigns::start(interp, child);
                     }
                     interp.as_cmd_mut(this).state = CmdState::ExpandingRedirect { idx: 0 };
@@ -205,7 +211,13 @@ impl<'a> Cmd<'a> {
                 CmdState::ExpandingArgs { idx } => {
                     let args = n.name_and_args;
                     if (idx as usize) >= args.len() {
-                        interp.as_cmd_mut(this).state = CmdState::Exec;
+                        let me = interp.as_cmd_mut(this);
+                        if args.is_empty() {
+                            // Only the redirect is left to do.
+                            let exit = me.exit_code.take().unwrap_or(0);
+                            me.args = vec![b"exit".to_vec(), exit.to_string().into_bytes()];
+                        }
+                        me.state = CmdState::Exec;
                         continue;
                     }
                     let assign_ctx = idx > 0
@@ -279,17 +291,26 @@ impl<'a> Cmd<'a> {
             me.state = CmdState::Done;
             return Yield::Next(this);
         }
+        // With no command name, the status is that of the last `$(...)`.
+        let is_nameless = interp.as_cmd(this).node.name_and_args.is_empty();
+        if is_nameless && matches!(child_kind, StateKind::Assign) {
+            let exit = interp.as_assigns(child).cmd_subst_exit;
+            interp.as_cmd_mut(this).exit_code = Some(exit);
+        }
         // Collect output from Expansion children before freeing them; then
         // advance the state machine.
         if matches!(child_kind, StateKind::Expansion) {
             let out = Expansion::take_out(interp, child);
+            if is_nameless && out.cmd_subst_exit.is_some() {
+                interp.as_cmd_mut(this).exit_code = out.cmd_subst_exit;
+            }
             match interp.as_cmd_mut(this).state {
                 CmdState::ExpandingArgs { ref mut idx } => {
                     *idx += 1;
                     let new_idx = *idx;
                     // When the sole
                     // `name_and_args` atom is a `.simple == .cmd_subst`, stash
-                    // `e.out_exit_code` so an empty-argv command consisting
+                    // `out.cmd_subst_exit` so an empty-argv command consisting
                     // only of `$(cmd)` propagates `cmd`'s exit code via the
                     // empty-argv0 branch in `transition_to_exec` (POSIX: "if
                     // there is no command name, but the command contained a
@@ -302,7 +323,7 @@ impl<'a> Cmd<'a> {
                             && let [ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))] =
                                 n.name_and_args
                         {
-                            interp.as_cmd_mut(this).exit_code = Some(out.out_exit_code);
+                            interp.as_cmd_mut(this).exit_code = out.cmd_subst_exit;
                         }
                     }
                     // `out.bounds` splits the expansion into multiple argv
@@ -352,7 +373,7 @@ impl<'a> Cmd<'a> {
     fn transition_to_exec(interp: &mut Interpreter, this: NodeId) -> Yield {
         // Empty/null argv[0] → exit
         // with the exit code from a sole command-substitution (stashed by
-        // `child_done` from `Expansion::out_exit_code`), else 0.
+        // `child_done` from `ExpansionOut::cmd_subst_exit`), else 0.
         let me = interp.as_cmd(this);
         let first_arg = me.args.first().map_or(&b""[..], |a| trim_suffix(a, b"\0"));
         if first_arg.is_empty() {

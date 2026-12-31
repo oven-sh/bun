@@ -1234,12 +1234,24 @@ fn close_what_is_left(vm: &VirtualMachine) {
     ];
     // Limited, because a listener can open and unref another one each time.
     let mut rounds_for_unrefd = 0..16;
+    let mut takes_round_for_unrefd = || {
+        let has_round = rounds_for_unrefd.next().is_some();
+        // A socket can be left to the next Thread, but a server cannot.
+        if !has_round && vm.root_context.has_handles_of_thread() {
+            let scope = vm.event_loop().enter_scope();
+            vm.root_context.stop_handles_of_thread();
+            drop(scope);
+            // A stopped server is released by a task.
+            vm.tick();
+        }
+        has_round
+    };
     for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
             || !(vm.is_event_loop_alive_despite_errors()
                 || Bun__JSThreads__hasRejectedPromises()
-                || (vm.has_js_thread_left_anything_open() && rounds_for_unrefd.next().is_some()))
+                || (vm.has_js_thread_left_anything_open() && takes_round_for_unrefd()))
             || vm.event_loop().has_concurrent_tasks()
             || seats::has_news()
         {

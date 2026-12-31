@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isGlibc } from "harness";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
 test("the table of flags for shell completions lists every --aot flag of bun build", async () => {
   await using build = Bun.spawn({ cmd: [bunExe(), "build", "--help"], env: bunEnv, stdout: "pipe", stderr: "pipe" });
@@ -67,4 +67,93 @@ test.concurrent.skipIf(!isGlibc).each(["build", "compile"])("bun.bash completes 
   const [stdout, exitCode] = await Promise.all([bash.stdout.text(), bash.exited]);
   expect(stdout.trim().split(" ")).toContain(word);
   expect(exitCode).toBe(0);
+});
+
+// https://github.com/oven-sh/bun/issues/2503
+describe.concurrent.each([
+  ["bun.bash", [], /GLOBAL_OPTIONS\[LONG_OPTIONS\]="(.*?)"/g, ["--watch"]],
+  ["bun.bash", ["run"], /^ +run\)\r?\n.*\r?\n.* -W "(.*?)"/gm, ["--watch"]],
+  ["bun.bash", ["test"], /^ +test\)\r?\n.* -W "(.*?)"/gm, ["--watch", "--update-snapshots", "-u"]],
+  ["bun.fish", [], /-n \$flag_applies .*-l '([\w-]+)'/g, ["--watch"]],
+  ["bun.fish", ["run"], /-n \$flag_applies .*-l '([\w-]+)'/g, ["--watch"]],
+  [
+    "bun.fish",
+    ["test"],
+    /-n "__fish_seen_subcommand_from test" (?:-s "(\w)" )?-l "([\w-]+)"/g,
+    ["--watch", "--update-snapshots", "-u"],
+  ],
+  // -A '-*' keeps the flags of bun from being offered after a subcommand.
+  ["bun.zsh", [], /_arguments -s -A '-\*' \\\r?\n +'(--[\w-]+)\[.*\r?\n +'1: :->cmd'/g, ["--watch"]],
+  [
+    "bun.zsh",
+    ["test"],
+    /'(--?[\w-]+)\[(?:Update snapshot files|Automatically restart bun'"'"'s JavaScript runtime on file change)\]'/g,
+    ["--watch", "--update-snapshots", "-u"],
+  ],
+] as const)("%s after bun %j", (file, command, offeredFlags, flags) => {
+  test(`offers ${flags.join(", ")}`, async () => {
+    // bun test takes the runtime's flags, like --watch, and its help lists only its own.
+    const helps = await Promise.all(
+      [command, []].map(async words => {
+        await using help = Bun.spawn({
+          cmd: [bunExe(), ...words, "--help"],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        return await Promise.all([help.stdout.text(), help.stderr.text(), help.exited]);
+      }),
+    );
+    const inHelp = new Set(helps.join("\n").match(/(?<=^\s+(?:-\w, )?)--?[\w-]+|(?<=^\s+)-\w(?=, --)/gm));
+    expect(flags.filter(flag => !inHelp.has(flag))).toEqual([]);
+    const completions = await Bun.file(join(import.meta.dir, "..", "..", "completions", file)).text();
+    const offered = new Set(
+      [...completions.matchAll(offeredFlags)].flatMap(([, ...groups]) =>
+        groups.flatMap(group =>
+          !group
+            ? []
+            : /\s/.test(group) || group[0] === "-"
+              ? group.split(" ")
+              : `${group.length === 1 ? "-" : "--"}${group}`,
+        ),
+      ),
+    );
+    expect(flags.filter(flag => !offered.has(flag))).toEqual([]);
+    expect(helps.map(([, , exitCode]) => exitCode)).toEqual([0, 0]);
+  });
+
+  // The bash of macOS has no associative arrays, and Alpine comes without bash.
+  test.skipIf(file !== "bun.bash" || !isGlibc)("bash completes them from their first letters", async () => {
+    const words = ["bun", ...command];
+    const script = `source "$0"; for flag in ${flags.join(" ")}; do COMP_WORDS=(${words.join(" ")} "\${flag:0:3}"); COMP_CWORD=${words.length}; COMPREPLY=(); _bun_completions; echo "\${COMPREPLY[*]}"; done`;
+    await using bash = Bun.spawn({
+      cmd: ["bash", "-c", script, join(import.meta.dir, "..", "..", "completions", "bun.bash")],
+      env: bunEnv,
+      stdout: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([bash.stdout.text(), bash.exited]);
+    const replies = stdout.trimEnd().split("\n");
+    expect(flags.filter((flag, index) => !replies[index]?.split(" ").includes(flag))).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(file !== "bun.fish" || !Bun.which("fish"))("fish completes them from their first letters", async () => {
+    const script = `source $argv[1]; for start in $argv[2..]; complete -C "bun ${command.join(" ")} $start"; echo; end`;
+    await using fish = Bun.spawn({
+      cmd: [
+        "fish",
+        "--no-config",
+        "-c",
+        script,
+        join(import.meta.dir, "..", "..", "completions", "bun.fish"),
+        ...flags.map(flag => flag.slice(0, flag.length > 2 ? 3 : 1)),
+      ],
+      env: { ...bunEnv, PATH: `${dirname(bunExe())}${delimiter}${bunEnv.PATH}` },
+      stdout: "pipe",
+    });
+    const [stdout, exitCode] = await Promise.all([fish.stdout.text(), fish.exited]);
+    const replies = stdout.split("\n\n").map(reply => reply.split("\n").map(line => line.split("\t")[0]));
+    expect(flags.filter((flag, index) => !replies[index]?.includes(flag))).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
 });

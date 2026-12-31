@@ -91,7 +91,7 @@ _bun_completions() {
 
     local SUBCOMMANDS="dev bun create run install add remove upgrade completions discord help init pm x test repl update audit dedupe prune outdated publish link unlink build compile check lint fmt";
 
-    GLOBAL_OPTIONS[LONG_OPTIONS]="--use --cwd --bunfile --server-bunfile --config --disable-react-fast-refresh --disable-hmr --env-file --extension-order --jsx-factory --jsx-fragment --extension-order --jsx-factory --jsx-fragment --jsx-import-source --jsx-production --jsx-runtime --main-fields --no-summary --version --aot-program-file --platform --public-dir --tsconfig-override --define --external --help --inject --loader --origin --port --check --runExternalCode";
+    GLOBAL_OPTIONS[LONG_OPTIONS]="--use --cwd --bunfile --server-bunfile --config --disable-react-fast-refresh --disable-hmr --env-file --extension-order --jsx-factory --jsx-fragment --extension-order --jsx-factory --jsx-fragment --jsx-import-source --jsx-production --jsx-runtime --main-fields --no-summary --version --aot-program-file --platform --public-dir --tsconfig-override --define --external --help --inject --loader --origin --port --check --runExternalCode --watch";
     GLOBAL_OPTIONS[SHORT_OPTIONS]="-c -v -d -e -h -i -l -u -p";
 
     PACKAGE_OPTIONS[ADD_OPTIONS_LONG]="--development --optional --peer --save-prod --catalog --filter";
@@ -231,8 +231,11 @@ _bun_completions() {
             return;;
         run)
             _file_arguments "!(*.@(js|ts|jsx|tsx|mjs|cjs)?($|))";
-            COMPREPLY+=( $(compgen -W "--version --cwd --help --silent -v -h" -- "${cur_word}" ) );
+            COMPREPLY+=( $(compgen -W "--watch --version --cwd --help --silent -v -h" -- "${cur_word}" ) );
             _read_scripts_in_package_json;
+            return;;
+        test)
+            COMPREPLY=( $(compgen -f -W "--watch --update-snapshots ${GLOBAL_OPTIONS[LONG_OPTIONS]} -u ${GLOBAL_OPTIONS[SHORT_OPTIONS]}" -- "${cur_word}") );
             return;;
         pm)
             _long_short_completion \

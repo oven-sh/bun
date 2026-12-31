@@ -1110,7 +1110,7 @@ _bun_test_completion() {
         '--loader[Parse files with .ext:loader, e.g. --loader .js:jsx. Valid loaders: js, jsx, ts, tsx, json, toml, text, file, wasm, napi]:loader' \
         '-l[Parse files with .ext:loader, e.g. --loader .js:jsx. Valid loaders: js, jsx, ts, tsx, json, toml, text, file, wasm, napi]:loader' \
         '--origin[Rewrite import URLs to start with --origin. Default: ""]:origin' \
-        '-u[Rewrite import URLs to start with --origin. Default: ""]:origin' \
+        '-u[Update snapshot files]' \
         '--port[Port to serve bun'"'"'s dev server on. Default: '"'"'3000'"'"']:port' \
         '-p[Port to serve bun'"'"'s dev server on. Default: '"'"'3000'"'"']:port' \
         '--smol[Use less memory, but run garbage collection more often]' \
@@ -1164,7 +1164,8 @@ _bun() {
     local curcontext="$curcontext" state line context
 
     # ---- Command:
-    _arguments -s \
+    _arguments -s -A '-*' \
+        '--watch[Automatically restart bun'"'"'s JavaScript runtime on file change]' \
         '1: :->cmd' \
         '*: :->args' &&
         ret=0

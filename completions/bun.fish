@@ -94,6 +94,8 @@ complete -c bun \
 complete -c bun \
 	-n $flag_applies --no-files -l 'hot' -r -d 'Enable hot reloading in Bun\'s JavaScript runtime'
 complete -c bun \
+	-n $flag_applies --no-files -l 'watch' -d 'Automatically restart the process on file change'
+complete -c bun \
 	-n $flag_applies --no-files -l 'check' -d 'Type check before running. Nothing runs if there are type errors'
 complete -c bun \
 	-n $flag_applies --no-files -l 'runExternalCode' -d 'With --check: run the programs from node_modules that contentMappers in tsconfig.json lists'
@@ -112,6 +114,12 @@ complete -c bun \
 
 complete -c bun \
 	-n "__fish_seen_subcommand_from create" -a 'react' -d 'new React project'
+
+# Complete "test" as first subcommand, then its flags.
+complete -c bun \
+	-n "__fish_use_subcommand" -a 'test' -d 'Run unit tests with Bun'
+complete -c bun -n "__fish_seen_subcommand_from test" -l "watch" -d "Run the tests again on file change"
+complete -c bun -n "__fish_seen_subcommand_from test" -s "u" -l "update-snapshots" -d "Update snapshot files"
 
 # Complete "upgrade" as first subcommand.
 complete -c bun \

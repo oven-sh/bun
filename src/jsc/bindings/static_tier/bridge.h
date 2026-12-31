@@ -183,6 +183,7 @@ struct Bridge {
     B has_returned { false };
     // See "shared_string". The first counts from the last use as a key.
     u32 crossings { 0 }, uses_as_key { 0 };
+    // If the text is a copy, this is its cell from "copy_by_content", if any.
     JSC::Weak<JSC::JSString> latest {};
     inline B is_used_by_engine(void) const;
   } long_strings[4];
@@ -231,7 +232,7 @@ struct Bridge {
     B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
   };
   HashMap<JSC::JSString*, CrossedText> crossed_texts;
-  u32 text_crossings { 0 };
+  u32 text_crossings { 0 }, most_crossed_texts { 256 };
   // No more of them stay through a collection than there are keys.
   B is_recent(const CrossedText& text) const { return text_crossings - text.crossing < std::size(long_keys); }
   // The second is about what the latest literal takes.
@@ -335,6 +336,21 @@ struct Bridge {
   struct Storage { RefPtr<JSC::ArrayBuffer> buffer; JSC::Strong<JSObject> view; };
   HashMap<void*, Storage> recent_bytes, earlier_bytes;
   u64 recent_size { 0 };
+  // See "copy_by_content".
+  struct SentCopies {
+    // By a hash of all of their characters.
+    HashMap<u64, JSC::Weak<JSC::JSString>> cells;
+    // By one of their samples.
+    std::bitset<4096> are_kept;
+    // One that has been sent again before any collection.
+    JSC::Weak<JSC::JSString> on_trial;
+    u64 most_cells { 0 }, misses_left { 0 };
+    // Anyone may have chosen the texts. Which of them have the same hash tells much about the seed, but nothing about the salt.
+    static u64 secret(void) { return STRESSING ? 0 : WTF::cryptographicallyRandomNumber<u64>(); }
+    u64 seed { secret() }, salt { secret() };
+  }* sent_copies { nullptr };
+  i32 until_pick { 1 << 16 };
+  B has_kept_copies { false };
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -779,6 +795,53 @@ static String earlier_text(P s, B is_shared, JSC::Weak<JSC::JSString>*& place) {
   }
   return place = &entry.text, String();
 }
+// Takes a flat string.
+static B has_same_characters(JSC::JSString* cell, P s) {
+  StringView text(*cell->getValueImpl());
+  return text.length() == LEN(s) && IS_WIDE(s) != text.is8Bit() && !memcmp(text.rawCharacters(), DATA(s), text.sizeInBytes());
+}
+// On average, one in 64 copies of this size or more is picked. The chance of a smaller one goes by its size.
+constexpr i32 PICKED_BYTES = 8 << 10;
+OUTLINE JSC::JSString* find_or_copy(P s) {
+  constexpr u64 MISSES = 256;
+  auto& vm = BRIDGE.realm->vm();
+  auto& all = *(BRIDGE.sent_copies = BRIDGE.sent_copies ?: new Bridge::SentCopies);
+  u64 bytes = (u64)LEN(s) << IS_WIDE(s);
+  auto is_kept = all.are_kept[hash_of_samples(DATA(s), bytes) % all.are_kept.size()];
+  // Some order of texts would defeat any count. With little memory, there is no time to wait for chance.
+  if (BRIDGE.until_pick < 0) BRIDGE.until_pick = STRESSING || program.inspects || is_known_not_to_fit(2 * engine_size()) ? 0 : vm.random().getUint32() % (128 * PICKED_BYTES);
+  else if (!is_kept && !all.misses_left) return nullptr;
+  // Under stress, different texts often have the same.
+  u64 hash = highway_xxhash3_64((u8*)DATA(s), bytes, all.seed) ^ all.salt, key = 1 + (STRESSING ? hash % 64 : hash / 2 + IS_WIDE(s));
+  if (all.on_trial && vm.heap.isMarked(all.on_trial.get())) all.on_trial.clear(), all.misses_left = MISSES, BRIDGE.has_kept_copies = true;
+  if (auto* cell = all.cells.get(key); cell && has_same_characters(cell, s)) {
+    if (is_kept) return cell;
+    if (vm.heap.isMarked(cell)) is_kept = BRIDGE.has_kept_copies = true;
+    else if (!all.on_trial) all.on_trial = JSC::Weak(cell);
+    // Others may take turns with it or follow it, and would each have to wait for their chance.
+    return all.misses_left = MISSES * BRIDGE.has_kept_copies, cell;
+  }
+  all.misses_left -= !!all.misses_left;
+  if (all.cells.size() >= all.most_cells) {
+    // An entry adds up to a quarter to a short copy, which may never be sent again. So only some thousands of those have one.
+    u32 most = STRESSING ? 32 : 8192;
+    auto is_old = [&](auto& cell) { return cell && vm.heap.isMarked(cell.get()); };
+    // Most of the young ones are garbage already, and must not push out those that the engine keeps.
+    B is_full = all.cells.size() > most, spares_old = is_full && 2 * std::count_if(all.cells.begin(), all.cells.end(), [&](auto& entry) { return is_old(entry.value); }) <= most;
+    all.cells.removeIf([&](auto& entry) {
+      return !entry.value || (is_full && entry.value->length() < PICKED_BYTES && !(spares_old && is_old(entry.value)) && vm.random().getUint32() % 4);
+    });
+    all.most_cells = 2 * all.cells.size() + 64;
+  }
+  auto* cell = JSC::jsString(vm, text_of(s).releaseImpl());
+  return all.cells.set(key, JSC::Weak(cell)), cell;
+}
+// The engine may keep a copy each time that a text crosses, and enough other texts push it out of any table of the recent ones.
+// So a few copies, picked by chance, can be found for as long as the engine has them. If one outlasts a collection and is sent again,
+// so can the next few, and all later ones with the same samples. This takes a flat string, and returns a cell with its characters, or null if it is left out.
+INLINE JSC::JSString* copy_by_content(P s) {
+  return UNLIKELY((BRIDGE.until_pick -= i64_min((u64)LEN(s) << IS_WIDE(s), PICKED_BYTES)) < 0 || BRIDGE.has_kept_copies) ? find_or_copy(s) : nullptr;
+}
 // The cell may be null.
 static Bridge::LongKey& remember_key(P s, const String& atom, JSC::JSString* cell) {
   auto& all = BRIDGE.long_keys;
@@ -1163,7 +1226,7 @@ struct Message {
   INLINE JSC::JSString* string(P s) { return (u64)s < HEAP ? constant(s).string.get() : string_of_heap(s); }
   OUTLINE JSC::JSString* string_of_heap(P s) {
     if (auto* sum = UNLIKELY(is_rope(s)) && may_be_common(LEN(s), IS_WIDE(s)) ? sum_for_engine(s) : nullptr) return sum;
-    if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
+    if (CHARS(s); LEN(s) < 1024) return (LEN(s) > MAX_COPIED ? copy_by_content(s) : nullptr) ?: JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
     // The engine has the last few lengths only as ropes.
     if (std::span units((const char16_t*)DATA(s), LEN(s)); IS_WIDE(s) && !StringImpl::isValidLength<char16_t>(units.size()))
       return JSC::jsString(BRIDGE.realm, String(units.first(1024)).impl(), String(units.subspan(1024)).impl());
@@ -1179,17 +1242,22 @@ struct Message {
       SetForScope borrows(BRIDGE.may_borrow_room, true);
       B is_in_common = may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared);
       String text;
+      JSC::JSString* copy = nullptr;
       if (!is_in_common && !is_shared)
-        for (auto& entry : all) if (text.isNull() && has_equal_copy(entry, s)) text = WTF::move(entry.text), *(found = &entry) = {};
+        for (auto& entry : all) if (text.isNull() && has_equal_copy(entry, s)) text = WTF::move(entry.text), copy = entry.latest.get(), *(found = &entry) = {};
       if (text.isNull()) forget_long(*found), text = earlier_text(s, is_in_common || is_shared, place);
+      if (text.isNull() && !is_in_common && !is_shared && (copy = copy_by_content(s))) text = copy->getValueImpl();
       if (text.isNull()) text = is_in_common ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s);
       // The crossing counts all the same.
       else if (is_in_common) count_common_text(s, LEN(s));
       else if (is_shared) BRIDGE.shared_text_bytes += text.sizeInBytes();
       *found = { s, WTF::move(text) };
+      if (UNLIKELY(copy)) found->latest = JSC::Weak(copy);
     }
     std::rotate(all, found, found + 1);
-    auto* cell = all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    // A copy is only found by its cell, so that has to be the one that the engine keeps.
+    auto* cell = all->text.impl()->isExternal() ? shared_string(*all) : all->latest.get() ?: JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    if (STRESSING && all->latest && !all->text.impl()->isExternal() && !WTF::equal(cell->getValueImpl(), all->text.impl())) die("the engine's copy of a string has other characters");
     if (place) *place = JSC::Weak(cell);
     return cell;
   }
@@ -1548,10 +1616,18 @@ static P shared_copy(P s) {
   if (LEN(s) <= MAX_COPIED || !shares_long_texts(0)) return s;
   return shared_long_text(IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)), nullptr, s);
 }
+// The other tables do not see the crossings that this one answers. So a copy that the program keeps must not be forgotten while it can cross again.
+RARE void forget_dead_texts(void) {
+  auto& all = BRIDGE.crossed_texts;
+  all.removeIf([](auto& entry) { return !entry.value.cell || !entry.value.string; });
+  // Each collection reads all entries. A copy has pages of its own, but any number of equal cells may share it.
+  if (all.size() > 256 + i64_min(state.used_pages, 4096)) all.clear();
+  BRIDGE.most_crossed_texts = 2 * all.size() + 256;
+}
 // To compare or copy the characters again would make each crossing take as long as the first.
 static P text_of_cell(const String& text, JSC::JSString* cell, auto find_equal) {
   auto& all = BRIDGE.crossed_texts;
-  if (all.size() >= 256 && !all.contains(cell)) all.clear();
+  if (all.size() >= BRIDGE.most_crossed_texts) forget_dead_texts();
   auto& known = all.add(cell, Bridge::CrossedText {}).iterator->value;
   // A dead one may have had the same address.
   B is_new = !known.cell;

@@ -459,6 +459,7 @@ INLINE B is_feigned(u32 times, B needs_credit = false) {
 }
 RARE void check_memory(i64 coming), expect_memory(i64 coming), provoke_pressure(void), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(B takes_much = false), park_hosts(void);
 RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
+static B is_known_not_to_fit(i64 bytes);
 RARE u64 lasting_room(u64 length, u64 wide, u64 room);
 // Whether it is worth some time not to have so many bytes twice.
 INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= (STRESSING ? 40 : 256) << 10) && is_much_memory(bytes); }

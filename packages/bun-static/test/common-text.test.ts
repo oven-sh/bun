@@ -51,12 +51,45 @@ describe.concurrent.skipIf(!hasTier)("a string of the engine that crosses again"
   describe.skipIf(isASAN).each(["--without=inference", "--without=parts"])("%s", flags => {
     const variables = { MOST_MEGABYTES: "600" };
     test("is kept only a few times, although many others cross", () => compare("kept-often.cjs", flags, [], variables));
+    test("also if many of them are long", () => compare("kept-often.cjs", flags, ["16e6", "24"], variables));
+    test("or hundreds", () => compare("kept-often.cjs", flags, ["2e6", "300"], variables));
     test("as is a slice of it", () => compare("kept-slice.cjs", flags, [], variables));
+    test("leaves nothing behind for each of its cells, however large the heap was", () =>
+      compare("left-over.cjs", flags, ["equal"], { MOST_MEGABYTES: "2" }));
     test("takes no more memory each time that it goes back", () =>
       compare("sent-back.cjs", flags, ["5", "20000", "0"], variables));
     test.each(["30000", "50000"])("nor a few alike of %s characters", length =>
       compare("alike.cjs", flags, [length, "40000"], variables),
     );
+  });
+});
+
+describe.concurrent.skipIf(!hasTier)("a string that the engine keeps each time, among many alike", () => {
+  test.each(MODES)("keeps its characters, %s", flags =>
+    compare("kept-by-engine.cjs", `${flags} --check`, ["2000", "20", "600", "200", "97"], { BUN_STATIC_STRESS: "5" }),
+  );
+  test("also if it is short and wide", () =>
+    compare("kept-by-engine.cjs", "--without=inference --check", ["300", "20", "600", "200", "0x3042"], {
+      BUN_STATIC_STRESS: "5",
+    }));
+  describe.skipIf(isASAN).each(["--without=inference", "--without=parts"])("%s", flags => {
+    test.each([
+      ["a few take turns", "20000 3 50000 Infinity 97"],
+      ["many take turns", "10000 300 50000 Infinity 0x3042"],
+      ["thousands take turns", "1000 2000 400000 Infinity 0x3042"],
+      ["they are short", "1000 3 300000 Infinity 0x3042"],
+      ["each only comes for a while", "10000 4 100000 400 97"],
+    ])("takes no more memory each time if %s", (_, args) =>
+      compare("kept-by-engine.cjs", flags, args.split(" "), { MOST_MEGABYTES: "700" }),
+    );
+    test("or if they were made to have the same hash", () =>
+      compare("same-hash.cjs", flags, [], { MOST_MEGABYTES: "700" }));
+    test("or, near a limit, if each only comes for a moment", () =>
+      compare("kept-in-bursts.cjs", flags, [], { BUN_STATIC_MEMORY_MB: "250", MOST_MEGABYTES: "350" }));
+    test("does not make anything stay for each of the others", () =>
+      compare("left-over.cjs", flags, ["repeated"], { MOST_MEGABYTES: "2.5" }));
+    test("nor does a near limit", () =>
+      compare("left-over.cjs", flags, ["once"], { BUN_STATIC_MEMORY_MB: "250", MOST_MEGABYTES: "2.5" }));
   });
 });
 

@@ -36,6 +36,8 @@ NO_ROOT i64 least_own;
 NO_ROOT B is_image_search_due;
 constexpr i64 PLENTY = 8l << 30;
 static B is_near_limit(void) { return STRESSING && stress.seed ? stress.seed & 1 : Natives::Memory::isNearLimit(known_level); }
+// A limit that the process is well beyond has turned out to be none.
+static B is_known_not_to_fit(i64 bytes) { return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < bytes; }
 // About the bytes that collecting both heaps has to read.
 static int64_t work_of_both(void) { return marking_work() + (is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0); }
 // The most that this process has had left since both heaps were last collected together.

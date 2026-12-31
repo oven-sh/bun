@@ -185,6 +185,7 @@ extern "C" char __data_start[], _end[];
 extern "C" size_t highway_memrmem(const uint8_t*, size_t, const uint8_t*, size_t);
 extern "C" size_t highway_memmem16(const uint16_t*, size_t, const uint16_t*, size_t);
 extern "C" size_t highway_memrmem16(const uint16_t*, size_t, const uint16_t*, size_t);
+extern "C" uint64_t highway_xxhash3_64(const uint8_t*, size_t, uint64_t seed);
 extern "C" void Bun__ensureICUDefaultLocale();
 extern "C" const char* Bun__errnoName(int);
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();

@@ -1422,7 +1422,7 @@ Code that's safe for threads is slower, even if you never start one. Prettier on
 
 To run all JavaScript in the interpreter, set `BUN_JSC_useJSThreadsJIT=0`. That uses less memory, by 10 MB in a small program and by up to half in a busy one, but Prettier then takes about 5 times as long.
 
-Optimized code can keep an object that it has used alive until it returns, even if you've cleared the variable. If its thread calls `join()` meanwhile, on a thread that waits for a `FinalizationRegistry` to report that object, the program can fail with a `Deadlock` error. Wait with `asyncJoin()` instead.
+Optimized code can keep an object that it has used alive until it returns, even if you've cleared the variable. So don't block a thread to wait for a `FinalizationRegistry` to report an object that the thread has used. `Atomics.wait()`, `Condition`'s `wait()` and `join()` can then hang without an error, or the program can fail with a `Deadlock` error. Instead, `await` a promise that the registry's callback resolves, or `await` the result of `asyncJoin()`.
 
 ### Slow cases
 

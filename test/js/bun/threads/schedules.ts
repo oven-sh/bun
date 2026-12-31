@@ -1,6 +1,6 @@
 // Schedules that an idle machine with several cores almost never picks.
 import { afterAll, beforeAll, expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { constants, setPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { allowCores, allowedCores, hasAffinity } from "./affinity";
@@ -51,8 +51,18 @@ const cores = allowedCores();
 const freeCores = [...cores];
 const waitingForCore: ((core: number) => void)[] = [];
 
-// Races are short, so the FTL has to start early. With assertions, validateDoesGC would keep it from moving loads.
-const jitOn = ["BUN_JSC_useJSThreadsJIT=1", "BUN_JSC_validateDoesGC=0", "BUN_JSC_jitPolicyScale=0.1"];
+// With assertions, validateDoesGC would keep the FTL from moving loads.
+const jitOn = ["BUN_JSC_useJSThreadsJIT=1", "BUN_JSC_validateDoesGC=0"];
+// A tenth of the usual ones, because races are short.
+const lowThresholds = [
+  "BUN_JSC_thresholdForJITAfterWarmUp=50",
+  "BUN_JSC_thresholdForJITSoon=10",
+  "BUN_JSC_thresholdForOptimizeAfterWarmUp=100",
+  "BUN_JSC_thresholdForOptimizeAfterLongWarmUp=100",
+  "BUN_JSC_thresholdForOptimizeSoon=100",
+  "BUN_JSC_thresholdForFTLOptimizeAfterWarmUp=6400",
+  "BUN_JSC_thresholdForFTLOptimizeSoon=100",
+];
 const jitOff = "BUN_JSC_useJSThreadsJIT=0";
 
 /** Runs no more children at a time than there are cores. As in a shell, `cmd` can begin with `BUN_JSC_name=value`. */
@@ -115,9 +125,12 @@ export function interpreted(fixture: string) {
 }
 
 /** On every lane. Only `run()` understands the command. */
-export function withJIT(fixture: string) {
-  return () => [...jitOn, ...fromSource(fixture)()];
+export function withJIT(fixture: string, thresholds = lowThresholds) {
+  return () => [...jitOn, ...thresholds, ...fromSource(fixture)()];
 }
+
+/** The lanes that turn the JIT off have no assertions, so a build that has them runs the interpreter too. */
+export const waysFromSource = isASAN || isDebug ? [fromSource, interpreted] : [fromSource];
 
 export function compiled(fixture: string | { source: string }, ...flags: string[]) {
   let dir: ReturnType<typeof tempDir>;

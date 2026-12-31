@@ -1,3 +1,7 @@
+import { spinFactor } from "./spins.cjs";
+
+const maxSpins = 200 * spinFactor;
+
 // Each step gets a thread, and the threads begin each round together.
 // The wait is bounded, so that a busy machine only makes the test less sharp.
 export function inLockstep(rounds, ...steps) {
@@ -5,7 +9,7 @@ export function inLockstep(rounds, ...steps) {
   const run = step => {
     for (let round = 1; round <= rounds; round++) {
       Atomics.add(arrivals, 32, 1);
-      for (let spins = 0; Atomics.load(arrivals, 32) < 2 * round && (spins < 200 || round === 1);) spins++;
+      for (let spins = 0; Atomics.load(arrivals, 32) < 2 * round && (spins < maxSpins || round === 1);) spins++;
       step(round);
     }
   };

@@ -65,7 +65,7 @@ describe.skipIf(availableParallelism() < 2)("a join of two tables loses no match
 
   describe.each([
     ["interpreted", interpreted(fixture)],
-    ["with the JIT", withJIT(fixture)],
+    ["with the JIT", withJIT(fixture, /* the usual thresholds */ [])],
     ["compiled", executable],
   ])("%s", (_, command) => {
     test.each(changes)("%s", async change => {

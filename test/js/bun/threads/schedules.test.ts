@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { generateRaces, kindNames } from "./race-generator.mjs";
-import { badSchedules, compiled, fromSource, hasLongTimeSlices, run } from "./schedules";
+import { badSchedules, compiled, fromSource, hasLongTimeSlices, run, waysFromSource } from "./schedules";
 
 type Fixture = {
   ways?: (typeof fromSource)[];
@@ -23,7 +23,7 @@ type Fixture = {
 const compiledWithEverythingShared = (file: string) => compiled(file, "--aot-testing=ShareEverything");
 
 const fixtures: Record<string, Fixture> = {
-  "interrupted-reads-fixture.js": { ways: [fromSource, compiled] },
+  "interrupted-reads-fixture.js": { ways: [...waysFromSource, compiled] },
   "compiled-arrays-fixture.js": { env: { SCALE: "0.2" } },
   "compiled-ordering-fixture.js": {
     ways: [compiledWithEverythingShared],
@@ -62,10 +62,10 @@ const fixtures: Record<string, Fixture> = {
     prints: "done",
     tooSlow: { "on one core": hasLongTimeSlices ? ["for-in", "a store through a proxy races a deletion"] : [] },
   },
-  "natives-fixture.js": { ways: [fromSource], env: { STEPS: "20" }, prints: "done" },
-  "web-classes-fixture.js": { ways: [fromSource], env: { STEPS: "200" }, prints: "done" },
-  "strings-fixture.ts": { ways: [fromSource], env: { STEPS: "200" }, prints: "done" },
-  "functions-fixture.ts": { ways: [fromSource], prints: "done" },
+  "natives-fixture.js": { ways: waysFromSource, env: { STEPS: "20" }, prints: "done" },
+  "web-classes-fixture.js": { ways: waysFromSource, env: { STEPS: "200" }, prints: "done" },
+  "strings-fixture.ts": { ways: waysFromSource, env: { STEPS: "200" }, prints: "done" },
+  "functions-fixture.ts": { ways: waysFromSource, prints: "done" },
 };
 
 // Most fixtures run a case when they are imported.

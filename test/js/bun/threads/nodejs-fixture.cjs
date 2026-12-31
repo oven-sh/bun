@@ -1,5 +1,6 @@
 // `nodejs-fixture.cjs <name>` runs one case of nodejs.test.ts. Each requires its own modules, so that threads race to load them.
 const assert = require("node:assert");
+const { spinFactor } = require("./spins.cjs");
 
 // Runs `fn(id)` on three threads and the main one, which start together, and resolves to what each returned.
 function race(fn) {
@@ -606,7 +607,7 @@ const cases = {
         // Lines the threads up before each listener.
         process.stdout.on("error", () => {
           Atomics.add(arrived, 0, 1);
-          for (let spins = 0; spins < 500 && Atomics.load(arrived, 0) < i * 4; spins++);
+          for (let spins = 0; spins < 500 * spinFactor && Atomics.load(arrived, 0) < i * 4; spins++);
         });
         const options = i % 2 ? {} : { signal: new AbortController().signal };
         cleanups.push(finished(process.stdout, options, () => Atomics.add(counts, "calls", 1)));

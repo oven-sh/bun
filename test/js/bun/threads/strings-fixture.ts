@@ -4,6 +4,7 @@ import http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 import { posix } from "node:path";
 import { Worker } from "node:worker_threads";
+import { spinFactor } from "./spins.cjs";
 
 const steps = Number(process.env.STEPS);
 
@@ -13,7 +14,7 @@ function race<T>(items: T[], ...functions: ((item: T, index: number) => unknown)
   const run = (use: (typeof functions)[0]) =>
     items.forEach((item, i) => {
       Atomics.add(arrivals, i, 1);
-      for (let spins = 0; spins < 2000 && arrivals[i] < functions.length; spins++);
+      for (let spins = 0; spins < 2000 * spinFactor && Atomics.load(arrivals, i) < functions.length; spins++);
       use(item, i);
     });
   const threads = functions.slice(1).map(use => new Thread(run, use));

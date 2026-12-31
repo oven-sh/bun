@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { badSchedules, fromSource, hasLongTimeSlices, interpreted, run, withJIT, type Schedule } from "./schedules";
+import { badSchedules, hasLongTimeSlices, interpreted, run, waysFromSource, withJIT, type Schedule } from "./schedules";
 
 const folder = join(import.meta.dir, "jstests");
 const files = readdirSync(folder).filter(file => file.endsWith(".js"));
@@ -25,5 +25,7 @@ const takesTurnsBySpinning =
 
 describe.concurrent.each(Object.entries(badSchedules))("%s", (_, schedule) => {
   const isTooSlow = (file: string) => schedule.isOnOneCore && hasLongTimeSlices && takesTurnsBySpinning.test(file);
-  test.each(files.filter(file => !isTooSlow(file)))("%s", passesUnder(schedule, fromSource), 120_000);
+  for (const way of waysFromSource) {
+    test.each(files.filter(file => !isTooSlow(file)))(`%s, ${way.name}`, passesUnder(schedule, way), 120_000);
+  }
 });

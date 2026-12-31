@@ -31,15 +31,17 @@ describe("bun --useJSThreads", () => {
     expect(await run([bunExe(), "--useJSThreads", fixture, name])).toEqual(passed);
   });
 
-  test.concurrent.each([
+  describe.each([
     ["a record is read under its lock", `new Headers({ a: "b" }), new URLSearchParams({ a: "b" })`],
     [
       "an invalid expires is printed without the lock of the cookie",
       `assert.throws(() => (new Bun.Cookie("a", "b").expires = new Blob()), { code: "ERR_INVALID_ARG_VALUE" })`,
     ],
-  ])("%s", async (_, code) => {
+  ])("%s", (_, code) => {
     const cmd = [bunExe(), "--useJSThreads", "-e", `${code}; console.log("done")`];
-    expect(await run(cmd, { BUN_JSC_validateCellLocks: "1" })).toEqual(passed);
+    test.concurrent.each(["0", "1"])("JIT=%s", async jit => {
+      expect(await run(cmd, { BUN_JSC_validateCellLocks: "1", BUN_JSC_useJSThreadsJIT: jit })).toEqual(passed);
+    });
   });
 
   // An outdated stat is too rare to wait for, so the Threads find another file at the same path.

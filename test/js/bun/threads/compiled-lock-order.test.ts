@@ -82,7 +82,11 @@ test.concurrent.each([
     expect({
       compiled: await run([executable], String(dir), env),
       fromSource: await run([bunExe(), "--useJSThreads", "main.mjs"], String(dir), env),
-    }).toEqual({ compiled: expected, fromSource: expected });
+      interpreted: await run([bunExe(), "--useJSThreads", "main.mjs"], String(dir), {
+        ...env,
+        BUN_JSC_useJSThreadsJIT: "0",
+      }),
+    }).toEqual({ compiled: expected, fromSource: expected, interpreted: expected });
   },
   120_000,
 );

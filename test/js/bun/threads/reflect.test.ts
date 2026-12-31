@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { compiled, fromSource, run as runWithSchedule } from "./schedules";
+import { compiled, run as runWithSchedule, waysFromSource } from "./schedules";
 
 const fixture = join(import.meta.dir, "reflect-fixture.js");
 
@@ -89,36 +89,39 @@ test.concurrent.each([
 });
 
 // In a program of their own: eval and node:vm change how the rest of a program is compiled.
-describe.each(Object.entries({ fromSource, compiled }))("global objects, %s", (_, prepare) => {
-  const command = prepare("reflect-globals-fixture.cjs");
-  const env = { STEPS: isDebug ? "100" : "1000", BUN_JSC_sleepAroundThreadLocks: "16" };
+describe.each([...waysFromSource, compiled].map(way => [way.name, way] as const))(
+  "global objects, %s",
+  (_, prepare) => {
+    const command = prepare("reflect-globals-fixture.cjs");
+    const env = { STEPS: isDebug ? "100" : "1000", BUN_JSC_sleepAroundThreadLocks: "16" };
 
-  test.concurrent.each([
-    "eval declares a function while a script declares a let",
-    "eval declares a function while it is deleted",
-    "threads of a context count with Atomics on its globalThis",
-    "Atomics on a globalThis and on its contextified object lose no update",
-    "Atomics change a var of a context in one step",
-    "Atomics ask the handler of a contextified proxy once",
-    "the first Atomics write to a var does not undo the next",
-    "a globalThis and its contextified object have the same waiters",
-    "Atomics on a globalThis get past no trap, accessor or restriction",
-    "Atomics call no trap or setter that a contextified object inherits",
-    "Atomics look for traps before they read",
-    "Atomics convert no object in the middle of an exchange",
-    "one compareExchange() of process.env.TZ wins",
-    "Atomics leave a context as an assignment does",
-    "no prototype cycle goes through a globalThis",
-    "a context and its object agree after a deletion",
-    "a context and its object agree on its first read-only var",
-    "a context does not delete from an object of another thread",
-    "dates are in the zone that process.env.TZ ends up with",
-    "a definition without a value keeps a variable of a shared environment",
-  ])(
-    "%s",
-    async name => {
-      expect(await runWithSchedule([...command(), name], { env })).toEqual(done);
-    },
-    120_000,
-  );
-});
+    test.concurrent.each([
+      "eval declares a function while a script declares a let",
+      "eval declares a function while it is deleted",
+      "threads of a context count with Atomics on its globalThis",
+      "Atomics on a globalThis and on its contextified object lose no update",
+      "Atomics change a var of a context in one step",
+      "Atomics ask the handler of a contextified proxy once",
+      "the first Atomics write to a var does not undo the next",
+      "a globalThis and its contextified object have the same waiters",
+      "Atomics on a globalThis get past no trap, accessor or restriction",
+      "Atomics call no trap or setter that a contextified object inherits",
+      "Atomics look for traps before they read",
+      "Atomics convert no object in the middle of an exchange",
+      "one compareExchange() of process.env.TZ wins",
+      "Atomics leave a context as an assignment does",
+      "no prototype cycle goes through a globalThis",
+      "a context and its object agree after a deletion",
+      "a context and its object agree on its first read-only var",
+      "a context does not delete from an object of another thread",
+      "dates are in the zone that process.env.TZ ends up with",
+      "a definition without a value keeps a variable of a shared environment",
+    ])(
+      "%s",
+      async name => {
+        expect(await runWithSchedule([...command(), name], { env })).toEqual(done);
+      },
+      120_000,
+    );
+  },
+);

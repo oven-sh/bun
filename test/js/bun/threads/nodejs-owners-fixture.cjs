@@ -558,11 +558,12 @@ const scenes = {
     await close(server);
   },
 
-  async warningOfRequestLetsTheProcessExit() {
+  async warningOfRequestIsPostedOnce() {
     const options = { host: "a.test", agent: new http.Agent({ maxSockets: 1, lookup: noop }) };
     const queue = () => void (http.get(options), http.get(options));
     await expectCutOff("A request", queue);
-    process.on("beforeExit", () => new Thread(queue).join());
+    process.on("warning", warning => same(warning.message, undefined));
+    for (let i = 0; i < 3; i++) await new Thread(queue).asyncJoin();
   },
 
   async closingSessionOfAnotherThread() {

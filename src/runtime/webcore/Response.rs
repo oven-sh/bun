@@ -720,6 +720,7 @@ impl Response {
         Ok(js_wrapper)
     }
 
+    #[inline(always)]
     pub(crate) fn clone_value(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Response> {
         let body = Body::new(self.clone_body_value_via_cached_stream(cx)?);
         let init = self.init.get().clone();
@@ -732,6 +733,7 @@ impl Response {
         })
     }
 
+    #[inline(always)]
     pub(crate) fn clone(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<RefPtr<Response>> {
         Ok(RefPtr::new(self.clone_value(cx)?))
     }

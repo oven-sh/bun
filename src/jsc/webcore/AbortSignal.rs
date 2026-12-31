@@ -684,6 +684,7 @@ impl Drop for Aborting {
 }
 
 impl Aborting {
+    #[inline(always)]
     fn start<'a>(
         signal: AbortSignalRef,
         heap: &JsHeap<'a>,
@@ -835,6 +836,7 @@ impl AbortSignalRef {
 
     pub(crate) fn get_aborted(&self) -> bool {
         if js_threads::enabled() {
+            core::hint::cold_path();
             return self.aborted_for_this_thread();
         }
         self.aborted()

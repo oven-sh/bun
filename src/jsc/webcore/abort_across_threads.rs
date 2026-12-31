@@ -248,6 +248,7 @@ pub(super) fn publish<'a>(
 }
 
 /// `controller.abort()` on a thread other than the owner.
+#[inline(never)]
 pub(in crate::webcore) fn abort<'a>(
     cx: &mut JsScope<'a>,
     signal: Object<'a>,
@@ -315,6 +316,7 @@ impl AbortSignal {
 
 impl AbortSignalRef {
     /// `signal.aborted`, on any thread.
+    #[inline(never)]
     pub(super) fn aborted_for_this_thread(&self) -> bool {
         let state = &self.across_threads;
         let aborted = state.is_published();

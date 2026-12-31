@@ -3634,7 +3634,7 @@ extern "C" uint32_t JSC__JSString__addressVersion(const JSC::JSString* string)
     return string->vm().heap.objectSpace().newlyAllocatedVersion();
 }
 
-extern "C" JSC::EncodedJSValue JSC__JSString__singleLatin1Character(JSC::JSGlobalObject* globalObject, uint8_t character)
+extern "C" __attribute__((__always_inline__)) JSC::EncodedJSValue JSC__JSString__singleLatin1Character(JSC::JSGlobalObject* globalObject, uint8_t character)
 {
     return JSC::JSValue::encode(JSC::jsSingleCharacterString(JSC::getVM(globalObject), Latin1Character { character }));
 }

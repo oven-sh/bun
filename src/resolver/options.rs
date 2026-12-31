@@ -17,6 +17,8 @@ pub enum Packages {
     #[default]
     Bundle,
     External,
+    /// `External`, except for a package whose real path is outside `node_modules`: a workspace package.
+    ExternalUnlessLinked,
 }
 
 #[derive(Default)]

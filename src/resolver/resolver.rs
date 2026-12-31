@@ -799,7 +799,7 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn is_external_pattern(&self, import_path: &[u8]) -> bool {
-        if self.opts.packages == options::Packages::External && is_package_path(import_path) {
+        if self.opts.packages != options::Packages::Bundle && is_package_path(import_path) {
             return true;
         }
         self.opts.external.matches_pattern(import_path)
@@ -1380,6 +1380,27 @@ impl<'a> Resolver<'a> {
                 result.primary_side_effects_data = SideEffects::HasSideEffects;
                 return ResultUnion::Success(result);
             }
+        }
+
+        // #44162: resolves the import as the test run does, tsconfig `paths` included.
+        if !kind.is_entry_point()
+            && this.opts.packages == options::Packages::ExternalUnlessLinked
+            && is_package_path(import_path)
+            && !this.opts.external.matches_pattern(import_path)
+            && bun_paths::is_absolute(source_dir)
+            && let ResultUnion::Success(mut result) =
+                this.resolve_without_symlinks(source_dir, import_path, kind, GlobalCache::disable)
+            && this.finalize_result(&mut result, kind).is_ok()
+            && !result.flags.is_external()
+            && result.path().is_some_and(|path| {
+                path.is_file() && !strings::path_contains_node_modules_folder(path.text())
+            })
+        {
+            this.flush_debug_logs(FlushMode::Success);
+            result.import_kind = kind;
+            // As above: "sideEffects" must not drop the import from the graph.
+            result.primary_side_effects_data = SideEffects::HasSideEffects;
+            return ResultUnion::Success(result);
         }
 
         // Certain types of URLs default to being external for convenience,

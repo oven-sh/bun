@@ -1107,6 +1107,8 @@ impl CompileMode {
 pub enum PackagesOption {
     Bundle,
     External,
+    /// For `bun test --changed`. No flag selects it.
+    ExternalUnlessLinked,
 }
 
 impl PackagesOption {
@@ -1119,7 +1121,9 @@ impl PackagesOption {
 
     pub fn to_api(packages: Option<PackagesOption>) -> api::PackagesMode {
         match packages.unwrap_or(PackagesOption::Bundle) {
-            PackagesOption::External => api::PackagesMode::External,
+            PackagesOption::External | PackagesOption::ExternalUnlessLinked => {
+                api::PackagesMode::External
+            }
             PackagesOption::Bundle => api::PackagesMode::Bundle,
         }
     }

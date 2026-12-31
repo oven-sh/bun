@@ -241,7 +241,11 @@ function openSoon(handle) {
   // A tick would then come in the middle of that other handshake.
   require("./tls").SecureHandle.answers ? $prelude.soon(open) : process.nextTick(open);
 }
+let socketsOverStreams;
+/** Whether a socket has TLS over a stream, or had it. Its writes wait for the stream, as in Node, so they can fail where those of Bun cannot. */
+const isOverStream = socket => !!socketsOverStreams?.has(socket);
 $provide("socket_body.bind.ts:upgradeDuplexToTLS", (stream, options, staysHalfOpen) => {
+  (socketsOverStreams ??= new WeakSet()).add(options.data);
   const handle = secure(new StreamChannel(stream), options);
   const { channel } = handle;
   channel.staysHalfOpen = staysHalfOpen;
@@ -391,4 +395,14 @@ function acceptInEngine(server, socket) {
   Reflect.apply(initInEngine, server, [socket]);
 }
 
-module.exports = { Handle, acceptInEngine, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };
+module.exports = {
+  Handle,
+  acceptInEngine,
+  bytesOf,
+  endPlainText,
+  isBusy,
+  isOverStream,
+  listen,
+  sendServer,
+  sendSocket,
+};

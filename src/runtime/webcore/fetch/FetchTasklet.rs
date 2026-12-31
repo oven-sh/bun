@@ -2292,6 +2292,21 @@ impl FetchTasklet {
         }
     }
 
+    /// Before the body is completed. Its source may have stopped early because it has seen another thread's abort.
+    #[inline]
+    fn fail_if_aborted_elsewhere(&self) -> bool {
+        if jsc::js_threads::enabled()
+            && let Some(reason) = self
+                .abort_signal()
+                .and_then(|it| it.reason_on_its_way(&self.global_this))
+        {
+            self.set_abort_reason(reason);
+            self.abort_task();
+            return true;
+        }
+        false
+    }
+
     /// The HTTP thread decides: only it knows whether a followed redirect already dropped the body.
     fn report_content_length_mismatch(&self, written: u64) {
         self.request_body_len_written.set(written);
@@ -2340,6 +2355,9 @@ impl FetchTasklet {
                 ));
             }
             self.request_body_len_written.set(written);
+            if written == declared && self.fail_if_aborted_elsewhere() {
+                return Writable::Done;
+            }
         }
         if self.trace.get().is_some() {
             self.trace_sent_chunk(&data);
@@ -2427,7 +2445,8 @@ impl FetchTasklet {
             }
             self.abort_task();
         } else {
-            if self.signal_store.aborted.load(Ordering::Relaxed) {
+            if self.signal_store.aborted.load(Ordering::Relaxed) || self.fail_if_aborted_elsewhere()
+            {
                 return;
             }
             // Short of the announced length, the peer would wait for the rest forever.

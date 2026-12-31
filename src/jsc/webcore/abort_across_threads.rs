@@ -15,6 +15,7 @@ use bun_threading::Guarded;
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope};
+use crate::generated_bindgen::event_target::js_EventTarget;
 use crate::js_threads::{Locker, Owner, alarms, job, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
@@ -29,6 +30,8 @@ pub(super) struct State {
     is_published: AtomicBool,
     /// Only for the owner: as far as it knows, another thread follows it.
     is_followed_elsewhere: Cell<bool>,
+    /// Of the JS object. Released without the lock, before another thread can reach that.
+    is_stand_in: AtomicBool,
     /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
     /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
     /// lock: only a thread that has seen it relies on it.
@@ -300,6 +303,28 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
 }
 
 impl AbortSignal {
+    /// The reason of an abort that script can know of, even if it has other event loops to pass before it gets here.
+    #[cold]
+    pub fn reason_on_its_way(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        let heap = JsHeap::from_global(global);
+        let of_signal = |signal: &AbortSignal| {
+            // A stand-in can have been taken over, and its original can be a stand-in too.
+            let mut next = signal.this_value.try_get()?;
+            loop {
+                let object = JsLocal::new(heap, next).as_signal_of_any_thread()?;
+                if let Some(reason) = published_reason(heap, object) {
+                    return Some(reason.to_js());
+                }
+                let is_stand_in =
+                    (object.payload_guard().across_threads.is_stand_in).load(Ordering::Acquire);
+                next = is_stand_in.then(|| js_EventTarget::first_kept_get_cached(next))??;
+            }
+        };
+        of_signal(self).or_else(|| {
+            (self.links.get()?.sources.borrow().iter()).find_map(|it| of_signal(&*it.0.upgrade()?))
+        })
+    }
+
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.
     pub(super) fn is_followed(&self) -> bool {
         self.has_listener()
@@ -351,6 +376,7 @@ impl AbortSignalRef {
     ) -> Object<'a> {
         let stand_in = AbortSignal::in_context(WeakDomContext::current(heap)).object_in(heap);
         EventTarget::stand_in_for(stand_in.base(), heap, original.base());
+        (stand_in.payload_guard().across_threads.is_stand_in).store(true, Ordering::Release);
         let state = &self.across_threads;
         let locker = Locker::cell(original.to_js());
         let reason = published_reason(heap, original);
@@ -475,7 +501,8 @@ fn abort_later(id: u64, own: &Weak<AbortSignal>) {
 /// `signal` has a new JS object. The backlog of a thread only grows by such signals, so this keeps it short.
 #[inline(never)]
 pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, object: Object<'a>) {
-    // Those of an earlier object went with it.
+    // The original and the stand-ins of an earlier object went with it.
+    (signal.across_threads.is_stand_in).store(false, Ordering::Release);
     if let Some(mut stand_ins) = signal.across_threads.stand_ins.take() {
         stand_ins.0.clear();
         signal.across_threads.stand_ins.set(Some(stand_ins));

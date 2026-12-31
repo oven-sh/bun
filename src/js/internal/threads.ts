@@ -470,7 +470,7 @@ function checkReaderOfLines(lines: object): void {
 }
 
 function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): void {
-  const guarded = (method: Function) =>
+  const guarded = (method: (...args: any[]) => any) =>
     function (this: unknown, argument?: unknown) {
       // A loop that its Thread doesn't wait for goes on elsewhere once that has ended.
       if (isOfAnotherThread(lines) && !isOfEndedThread(lines)) checkReaderOfLines(lines);
@@ -504,7 +504,7 @@ function keepGenerator<T extends Generator | AsyncGenerator>(
   instead: string,
   owned: object = { $owningThread: becomeOwner() },
 ): T {
-  const checked = (method: Function) =>
+  const checked = (method: (...args: any[]) => any) =>
     ({
       __proto__: null,
       writable: true,
@@ -747,7 +747,7 @@ function onceOnThread(owner: number | undefined): Function {
 }
 
 /** A getter, because `for await` is only fast with the original `next`. */
-function methodOfIterator(name: string, original: () => Function) {
+function methodOfIterator(name: string, original: () => (...args: any[]) => any) {
   function checked(this: any, value: unknown) {
     const { stream } = this;
     // Only a clean end leaves nothing for its owner to miss.
@@ -959,7 +959,7 @@ function callAfterAbort(entry: Signals, call: () => void): void {
  * Before `work` ends well. Its input may have been cut short because of an abort that has not reached this thread yet.
  * Then `method` is called after that listener, which can't run here: the caller may be in the middle of something, or hold a Lock.
  */
-function putsOff(work: object, method: Function, a?: unknown, b?: unknown): boolean {
+function putsOff(work: object, method: (...args: any[]) => any, a?: unknown, b?: unknown): boolean {
   const entry = findDueAbort(work);
   if (entry === undefined) return false;
   callAfterAbort(entry, () => void method.$call(work, a, b));
@@ -967,7 +967,7 @@ function putsOff(work: object, method: Function, a?: unknown, b?: unknown): bool
 }
 
 /** The same for `_final()` and "finish" of a Writable, or for an end that would go with its last write. */
-function withholdsFinal(stream: any, state: any, finishMaybe?: Function): boolean {
+function withholdsFinal(stream: any, state: any, finishMaybe?: (...args: any[]) => any): boolean {
   const entry = findDueAbort(stream);
   if (entry === undefined || state.finalCalled) return false;
   callAfterAbort(entry, () => {
@@ -1020,7 +1020,7 @@ function errorForWithheldEnd(stream: any): Error | undefined {
 }
 
 /** `putsOff` for a listener of the socket of `request`, whose peer may be a thread that has seen the abort. */
-function putsOffInput(request: any, listener: Function, socket: object, data?: unknown): boolean {
+function putsOffInput(request: any, listener: (...args: any[]) => any, socket: object, data?: unknown): boolean {
   return putsOff(request, () => request.destroyed || listener.$call(socket, data));
 }
 
@@ -1042,7 +1042,7 @@ function waitForDueAbort(signal: AbortSignal): Promise<unknown> {
 }
 
 /** For a callback that a listener of the signal, which this thread has added, calls with an error. It ignores a success until then. */
-function unlessAbortIsDue(signal: AbortSignal, callback: Function): (...args: any[]) => void {
+function unlessAbortIsDue(signal: AbortSignal, callback: (...args: any[]) => any): (...args: any[]) => void {
   function wrapper(this: unknown, ...args: unknown[]) {
     if (args[0] || !isAbortDue(signal, isOfAnotherThread(wrapper))) callback.$apply(this, args);
   }

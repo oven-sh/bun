@@ -24,6 +24,10 @@ pub enum SettingId {
 
 impl SettingId {
     /// `None` for an id outside the registry, which §6.5.2 says to ignore.
+    #[mordant::ensures(match result {
+        Some(id) => id as u16 == value,
+        None => value == 0 || value == 7 || value > 9,
+    })]
     pub fn from_u16(value: u16) -> Option<SettingId> {
         Some(match value {
             0x1 => SettingId::HeaderTableSize,
@@ -66,6 +70,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    #[mordant::ensures(self.same(&match id as u16 {
+        1 => Self { header_table_size: value, ..old(*self) },
+        2 => Self { enable_push: value != 0, ..old(*self) },
+        3 => Self { max_concurrent_streams: value, ..old(*self) },
+        4 => Self { initial_window_size: value, ..old(*self) },
+        5 => Self { max_frame_size: value, ..old(*self) },
+        6 => Self { max_header_list_size: value, ..old(*self) },
+        8 => Self { enable_connect_protocol: value != 0, ..old(*self) },
+        _ => old(*self),
+    }))]
     pub fn apply(&mut self, id: SettingId, value: u32) {
         match id {
             SettingId::HeaderTableSize => self.header_table_size = value,
@@ -81,6 +95,15 @@ impl Settings {
 }
 
 /// The connection error for a value outside its range (§6.5.2).
+#[mordant::ensures(result.is_none() == match id {
+    2 | 8 | 9 => value <= 1,
+    4 => value <= 0x7fff_ffff,
+    5 => 0x4000 <= value && value <= 0xff_ffff,
+    _ => true,
+})]
+#[mordant::ensures(result.is_none_or(|code| {
+    code == if id == 4 { ErrorCode::FLOW_CONTROL_ERROR } else { ErrorCode::PROTOCOL_ERROR }
+}))]
 fn range_error(id: u16, value: u32) -> Option<ErrorCode> {
     use SettingId as Id;
     match SettingId::from_u16(id)? {

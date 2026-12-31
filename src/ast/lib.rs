@@ -4,6 +4,8 @@
 // macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
 #![feature(hint_prefetch)]
+#![feature(register_tool)]
+#![register_tool(mordant)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
 use core::cell::Cell;

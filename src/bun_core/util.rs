@@ -2323,6 +2323,8 @@ pub fn self_exe_path() -> crate::CrateResult<&'static ZStr> {
 // ── get_thread_count ──────────────────────────────────────────────────────
 // Clamped to [2, 1024]; honours
 // UV_THREADPOOL_SIZE / GOMAXPROCS overrides.
+#[mordant::trusted("reads the environment once")]
+#[mordant::ensures(2 <= result && result <= 1024)]
 pub fn get_thread_count() -> u16 {
     static CELL: Once<u16> = Once::new();
     *CELL.get_or_init(|| {

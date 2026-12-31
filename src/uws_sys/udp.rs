@@ -19,6 +19,14 @@ bun_opaque::opaque_handle! {
     pub struct Socket;
 }
 
+#[cfg(proof)]
+pub mod proof {
+    #[mordant::trusted("the state is in `us_udp_socket_t`")]
+    pub fn is_open(_socket: &super::Socket) -> bool {
+        true
+    }
+}
+
 bun_opaque::owned_handle! {
     /// Closed on drop, which runs its close callback.
     pub OwnedSocket(Socket) => us_udp_socket_close;
@@ -171,6 +179,8 @@ impl Socket {
         us_udp_socket_connect(self, hostname.into(), port)
     }
 
+    #[mordant::trusted("calls uSockets")]
+    #[mordant::requires(proof::is_open(self))]
     pub fn disconnect(&self) -> c_int {
         us_udp_socket_disconnect(self)
     }
@@ -213,10 +223,14 @@ impl Socket {
         us_udp_socket_set_multicast_loopback(self, enabled as c_int)
     }
 
+    #[mordant::trusted("calls uSockets")]
+    #[mordant::requires(proof::is_open(self))]
     pub fn set_multicast_interface(&self, iface: &sockaddr_storage) -> c_int {
         us_udp_socket_set_multicast_interface(self, iface)
     }
 
+    #[mordant::trusted("calls uSockets")]
+    #[mordant::requires(proof::is_open(self))]
     pub fn set_membership(
         &self,
         address: &sockaddr_storage,
@@ -226,6 +240,8 @@ impl Socket {
         us_udp_socket_set_membership(self, address, iface, (change == Membership::Drop) as c_int)
     }
 
+    #[mordant::trusted("calls uSockets")]
+    #[mordant::requires(proof::is_open(self))]
     pub fn set_source_specific_membership(
         &self,
         source: &sockaddr_storage,

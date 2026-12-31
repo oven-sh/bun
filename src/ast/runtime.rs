@@ -406,6 +406,9 @@ impl ImportsIterator<'_> {
     }
 }
 
+#[cfg(proof)]
+mod proof;
+
 #[cfg(test)]
 mod tests {
     use super::Imports;

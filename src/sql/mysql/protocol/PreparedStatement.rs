@@ -59,6 +59,11 @@ impl<P: ExecuteParam> Execute<'_, P> {
 }
 
 /// For what `Execute::write` made before the server named the statement. `None`: it is too short.
+#[mordant::ensures(result.is_some() == (execute.len() >= 9))]
+#[mordant::ensures(execute.view().same(&match result {
+    Some(()) => old(execute.view().take(5)).concat(statement_id.to_le_bytes().view()).concat(old(execute.view().skip(9))),
+    None => old(execute.view()),
+}))]
 pub fn set_statement_id(execute: &mut [u8], statement_id: u32) -> Option<()> {
     *execute
         .get_mut(PacketHeader::SIZE + 1..)?

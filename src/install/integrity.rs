@@ -166,6 +166,7 @@ impl Integrity {
     }
 
     /// Compute a sha512 integrity hash from raw bytes (e.g. a downloaded tarball).
+    #[mordant::ensures(result.tag.0 == Tag::SHA512.0)]
     pub(crate) fn for_bytes(bytes: &[u8]) -> Integrity {
         let mut value: [u8; DIGEST_BUF_LEN] = EMPTY_DIGEST_BUF;
         Crypto::SHA512::hash(bytes, &mut value);

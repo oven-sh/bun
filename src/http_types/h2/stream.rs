@@ -1,5 +1,8 @@
 //! The HTTP/2 stream state machine (RFC 9113 §5.1).
 
+#[cfg(proof)]
+mod proof;
+
 /// The values are nghttp2's `nghttp2_stream_proto_state`, which node:http2 reports as `stream.state.state`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -16,12 +19,14 @@ pub enum State {
 impl State {
     /// Returns true while the peer's half is open.
     #[inline]
+    #[mordant::ensures(result == (proof::theirs(self) == proof::Half::Open))]
     pub fn can_receive(self) -> bool {
         matches!(self, State::Open | State::HalfClosedLocal)
     }
 
     /// Returns true while our half is open.
     #[inline]
+    #[mordant::ensures(result == (proof::ours(self) == proof::Half::Open))]
     pub fn can_send(self) -> bool {
         matches!(self, State::Open | State::HalfClosedRemote)
     }
@@ -47,6 +52,12 @@ pub enum TransitionError {
     StreamClosed,
 }
 
+#[mordant::ensures(match result {
+    Ok(next) => proof::halves_after(state, event)
+        .same(&Some((proof::ours(next), proof::theirs(next)))),
+    Err(error) => proof::halves_after(state, event).is_none()
+        && (error == TransitionError::StreamClosed) == proof::is_on_closed_half(state, event),
+})]
 pub fn transition(state: State, event: Event) -> Result<State, TransitionError> {
     use Event::*;
     use State::*;

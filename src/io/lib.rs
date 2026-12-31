@@ -4,6 +4,8 @@
 // Windows*Reader/Writer impls are `#[cfg(windows)]`-gated.
 // ════════════════════════════════════════════════════════════════════════════
 
+#![feature(register_tool)]
+#![register_tool(mordant)]
 #![allow(unsafe_op_in_unsafe_fn)]
 #![feature(core_io_borrowed_buf)]
 // ── submodules ──────────────────────────────────────────────────────────────

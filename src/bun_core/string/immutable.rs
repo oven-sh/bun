@@ -373,6 +373,7 @@ const ANY_CHAR_SET_MAX: usize = 16;
 /// highway). Returns `usize` (unlike the `u32`-returning single-char
 /// scanners above) so callers can index with the result directly.
 #[inline]
+#[mordant::trusted("`chunks` keeps each set within the limit")]
 pub fn index_of_any(slice: &[u8], chars: &[u8]) -> Option<usize> {
     match chars.len() {
         0 => None,

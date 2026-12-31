@@ -463,7 +463,7 @@ describe.concurrent("defaults that differ from ESLint's", () => {
     const on = JSON.stringify(Object.fromEntries(rules.map(rule => [rule, "error"])));
     const config = `const plugin = name => ({ meta: { name: "eslint-plugin-" + name }, rules: {} });
 export default [
-  { plugins: { "react-hooks": plugin("react-hooks"), react: plugin("react") } },
+  { plugins: { "react-hooks": plugin("react-hooks"), react: plugin("react"), import: plugin("import") } },
   { files: ["**/*.{js,jsx}"], languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } },
   {
     files: ["**/*.{ts,tsx}"],
@@ -972,6 +972,239 @@ export const HALF = 9007199254740993.5;
     expect((await inBothModes({ ...files, ...strict }, ["no-undef"])).native).toEqual(
       ["2:14", "2:39", "2:51", "3:17", "3:44", "3:57"].map(position => `a.js:${position} error no-undef`),
     );
+  });
+
+  /** A bunfig.toml that turns `rules` on. */
+  const turnedOn = (rules: string[]) => ({
+    "bunfig.toml": `[lint.rules]\n${rules.map(rule => `"${rule}" = "error"\n`).join("")}`,
+  });
+
+  test("in a React rule, `this` belongs to the function that binds it", async () => {
+    const rules = ["react/no-this-in-sfc", "react/no-set-state", "react/no-direct-mutation-state"];
+    const files = {
+      ...turnedOn(rules),
+      // Every `this` here is the one of a function, a method, a field or a static block inside the component.
+      "own.jsx": `import { forwardRef, memo, useImperativeHandle } from "react";
+import { createPortal } from "react-dom";
+export const Chart = props => {
+  const options = { callback: function (value) { return this.getLabelForValue(value); } };
+  const methods = { focus() { this.input.focus(); }, get size() { return this.width; } };
+  function onClick() { this.setState({ on: true }); this.state.on = true; }
+  class Store { value = this.load(); static { this.count = 0; } load() { return this.value; } }
+  return <div onClick={onClick}>{String([props, options, methods, Store])}</div>;
+};
+export const Input = forwardRef((props, ref) => {
+  useImperativeHandle(ref, () => ({ focus() { this.blur(); } }));
+  return <input {...props} />;
+});
+export const Bound = props => {
+  const unbound = function () { return this.label; }.bind(props);
+  return <ul>{props.items.map(function (item) { return this.prefix + item; }, props)}{unbound()}</ul>;
+};
+export const Portal = memo(() => createPortal({ open() { this.setState({}); } }, document.body));
+export const Sheet = memo(forwardRef((props, ref) => createPortal({ open() { this.setState({}); } }, ref)));
+`,
+      // An arrow function has the `this` around it, here the one of a method, of a constructor or of a callback.
+      "around.jsx": `import { Component } from "react";
+export class Table extends Component {
+  render() { const Row = () => <tr>{this.props.row}</tr>; return <table><Row /></table>; }
+}
+export class Store {
+  cell() { const Cell = () => { this.setState({}); return <td />; }; return Cell; }
+}
+export const cells = { cell() { const Cell = () => <td>{this.width}</td>; return Cell; } };
+export function Grid() { this.Cell = () => <td>{this.width}</td>; }
+it("renders", function () { const Wrapper = () => <Provider store={this.store} />; mount(<Wrapper />); });
+export const rows = [1, 2].map(function (item) { const Row = () => <tr>{this.label}{item}</tr>; return Row; }, labels);
+`,
+      // Every `this` here is the one of the component.
+      "component.jsx": `import { Component, memo } from "react";
+export const Direct = () => <div>{this.props.a}</div>;
+export const Captured = () => { const read = () => this.props.b; return <div>{read()}</div>; };
+export function Declared(c = this.props.c) { return <div>{c}{this.props.c}</div>; }
+export const Keyed = () => { class Keys { [this.props.d]() {} } return <div>{String(Keys)}</div>; };
+export const Memo = memo(function () { this.setState({}); this.state.e = 1; return <div />; });
+export class Counter extends Component {
+  increment() { this.setState({}); this.state.f = 1; }
+  render() { return null; }
+}
+`,
+      // A function that is given the component's `this`, a component that returns no JSX, a createReactClass mixin, a
+      // component from a function that is only called.
+      "given.jsx": `import React, { Children, forwardRef, memo } from "react";
+import { createPortal } from "react-dom";
+import createReactClass from "create-react-class";
+export function List(props) {
+  const label = function () { return this.props.label; }.bind(this);
+  const count = function () { return this.props.count; }.call(this);
+  return <ul>{props.items.map(function (item) { return this.props.prefix + item; }, this)}{label()}{count}</ul>;
+}
+export const Portal = memo(function (props) { this.setState({}); return createPortal(props.children, document.body); });
+export const Legacy = createReactClass({
+  mixins: [{ reset() { this.setState({}); } }],
+  render() { return null; },
+});
+export function Items(props) {
+  return <ul>{React.Children.map(props.children, function (child) { return <li className={this.props.item}>{child}</li>; }, this)}</ul>;
+}
+export function withLabel(Wrapped) { return props => <Wrapped {...props} label={this.props.label} />; }
+export function Forms(props) {
+  const a = function () { return this.props.a; }.apply(this);
+  const b = Reflect.apply(function () { return this.props.b; }, this, []);
+  const c = Array.from(props.items, function (item) { return this.props.c + item; }, this);
+  const d = Array.fromAsync(props.items, function (item) { return this.props.d + item; }, this);
+  Children.forEach(props.children, function (child) { this.props.e(child); }, this);
+  return <ul>{Children.map(props.children, function (child) { return this.props.f(child); }, this)}{[a, b, c, d]}</ul>;
+}
+export const Both = memo(forwardRef(function (props, ref) { this.setState({}); return createPortal(props.children, ref); }));
+export function Rows(props) {
+  return <ul>{props.items.map(function (item) { const Row = () => <li>{this.props.label}</li>; return <Row key={item} />; })}</ul>;
+}
+`,
+    };
+    const { native, eslint } = await inBothModes(files, rules);
+    const ofComponent = [
+      "component.jsx:2:35 error react/no-this-in-sfc",
+      "component.jsx:3:52 error react/no-this-in-sfc",
+      "component.jsx:4:30 error react/no-this-in-sfc",
+      "component.jsx:4:62 error react/no-this-in-sfc",
+      "component.jsx:5:44 error react/no-this-in-sfc",
+      "component.jsx:6:40 error react/no-this-in-sfc",
+      "component.jsx:6:40 error react/no-set-state",
+      "component.jsx:6:59 error react/no-this-in-sfc",
+      "component.jsx:6:59 error react/no-direct-mutation-state",
+      "component.jsx:8:17 error react/no-set-state",
+      "component.jsx:8:36 error react/no-direct-mutation-state",
+      "given.jsx:5:38 error react/no-this-in-sfc",
+      "given.jsx:6:38 error react/no-this-in-sfc",
+      "given.jsx:7:56 error react/no-this-in-sfc",
+      "given.jsx:9:47 error react/no-set-state",
+      "given.jsx:11:24 error react/no-set-state",
+      "given.jsx:15:91 error react/no-this-in-sfc",
+      "given.jsx:17:81 error react/no-this-in-sfc",
+      "given.jsx:19:34 error react/no-this-in-sfc",
+      "given.jsx:20:48 error react/no-this-in-sfc",
+      "given.jsx:21:62 error react/no-this-in-sfc",
+      "given.jsx:22:67 error react/no-this-in-sfc",
+      "given.jsx:23:55 error react/no-this-in-sfc",
+      "given.jsx:24:70 error react/no-this-in-sfc",
+      "given.jsx:26:61 error react/no-set-state",
+      "given.jsx:28:72 error react/no-this-in-sfc",
+    ];
+    expect(native).toEqual(ofComponent);
+    expect(eslint).toEqual([
+      "around.jsx:3:37 error react/no-this-in-sfc",
+      "around.jsx:6:33 error react/no-this-in-sfc",
+      "around.jsx:6:33 error react/no-set-state",
+      "around.jsx:8:57 error react/no-this-in-sfc",
+      "around.jsx:9:49 error react/no-this-in-sfc",
+      "around.jsx:10:68 error react/no-this-in-sfc",
+      "around.jsx:11:73 error react/no-this-in-sfc",
+      ...ofComponent,
+      "own.jsx:4:57 error react/no-this-in-sfc",
+      "own.jsx:5:31 error react/no-this-in-sfc",
+      "own.jsx:5:74 error react/no-this-in-sfc",
+      "own.jsx:6:24 error react/no-this-in-sfc",
+      "own.jsx:6:24 error react/no-set-state",
+      "own.jsx:6:53 error react/no-this-in-sfc",
+      "own.jsx:6:53 error react/no-direct-mutation-state",
+      "own.jsx:7:25 error react/no-this-in-sfc",
+      "own.jsx:7:47 error react/no-this-in-sfc",
+      "own.jsx:7:81 error react/no-this-in-sfc",
+      "own.jsx:11:47 error react/no-this-in-sfc",
+      "own.jsx:15:40 error react/no-this-in-sfc",
+      "own.jsx:16:56 error react/no-this-in-sfc",
+      "own.jsx:18:58 error react/no-set-state",
+      "own.jsx:19:78 error react/no-set-state",
+    ]);
+  });
+
+  test("import/no-commonjs knows an `exports` or a `require` that the file declares", async () => {
+    const rule = "import/no-commonjs";
+    const files = {
+      ...turnedOn([rule]),
+      "local.ts": `import { createRequire } from "node:module";
+const cache = new Map<string, { origins: Map<string, string> }>();
+export const names = (file: string) => {
+  const exports = cache.get(file);
+  if (!exports) return [];
+  for (const [name] of exports.origins) console.log(name);
+  return () => exports.origins;
+};
+export function unwrap(exports: { a: number }) {
+  {
+    return exports.a;
+  }
+}
+const require = createRequire(import.meta.url);
+export const version: string = require("./package.json").version;
+`,
+      "types.ts": `import type * as exports from "./local";
+export interface Named<T> extends exports.Named<T> {}
+`,
+      // An interface is no variable, and nothing here declares `module` or `require`.
+      "commonjs.ts": `interface exports {}
+export function assign() { exports.a = 1; }
+module.exports = { b: 2 };
+export const fs = require("node:fs");
+export type { exports };
+`,
+      // `declare` gives the ones of CommonJS a type.
+      "declared.ts": `declare const require: (id: string) => unknown;
+declare var exports: Record<string, unknown>;
+export const os = require("node:os");
+export function assign() { exports.a = 1; }
+`,
+      "merged.ts": `declare function require(id: string): unknown;
+declare namespace require { const main: unknown }
+interface exports { a: number }
+declare var exports: exports;
+export const os = require("node:os");
+export function assign() { exports.a = 1; }
+`,
+      // Another name for the `exports` of CommonJS.
+      "alias.js": `var exports = module.exports = {};
+function assign() { exports.a = 1; }
+assign();
+`,
+    };
+    const { native, eslint } = await inBothModes(files, [rule]);
+    const of = (file: string, positions: string[]) => positions.map(position => `${file}:${position} error ${rule}`);
+    const commonjs = [
+      ...of("alias.js", ["1:15", "2:21"]),
+      ...of("commonjs.ts", ["2:28", "3:1", "4:19"]),
+      ...of("declared.ts", ["3:19", "4:28"]),
+    ];
+    const merged = of("merged.ts", ["5:19", "6:28"]);
+    expect(native).toEqual([...commonjs, ...merged]);
+    expect(eslint).toEqual([
+      ...commonjs,
+      ...of("local.ts", ["6:24", "7:16", "11:12", "15:32"]),
+      ...merged,
+      ...of("types.ts", ["2:35"]),
+    ]);
+  });
+
+  test("no-unmodified-loop-condition ignores the name of a type", async () => {
+    const rule = "no-unmodified-loop-condition";
+    const files = {
+      ...turnedOn([rule]),
+      "a.ts": `interface Item { next: unknown }
+declare function next(item: Item): unknown;
+export function walk(walker: TreeWalker, first: Item, stuck: boolean) {
+  let node: Text | null;
+  while ((node = walker.nextNode() as Text | null)) console.log(node);
+  let item = first;
+  while ((item = next(item) as Item)) console.log(item);
+  while ((item = <Item>next(item))) console.log(item);
+  while (stuck) console.log(stuck);
+}
+`,
+    };
+    const { native, eslint } = await inBothModes(files, [rule]);
+    expect(native).toEqual([`a.ts:9:10 error ${rule}`]);
+    // `Text` is no global in this ESLint config, so only the interface is reported.
+    expect(eslint).toEqual(["7:32", "8:19", "9:10"].map(position => `a.ts:${position} error ${rule}`));
   });
 
   describe("an option you don't set keeps its default", () => {

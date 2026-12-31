@@ -55,6 +55,22 @@ class Counter extends React.Component {
 }
 ```
 
+A `function` or a method inside a function component has a `this` of its own, so the rule doesn't take a `this.setState` there for the component's:
+
+{/* good */}
+```jsx
+function Form(props) {
+  const handlers = {
+    reset() {
+      this.setState({ value: "" });
+    },
+  };
+  return <Field {...props} handlers={handlers} />;
+}
+```
+
+With an ESLint config file it's reported, as in `eslint-plugin-react`.
+
 ## When not to use it
 
 Local state is a normal part of React. Only turn this rule on if your project has decided to keep all state outside its components. It doesn't look at the `useState` hook.

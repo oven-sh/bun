@@ -79,3 +79,19 @@ class Counter extends React.Component {
   }
 }
 ```
+
+A `function` or a method inside a function component has a `this` of its own, so the rule doesn't take a `this.state` there for the component's:
+
+{/* good */}
+```jsx
+function Form(props) {
+  const store = {
+    reset() {
+      this.state.value = "";
+    },
+  };
+  return <Field {...props} store={store} />;
+}
+```
+
+With an ESLint config file it's reported, as in `eslint-plugin-react`.

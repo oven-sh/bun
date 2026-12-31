@@ -165,7 +165,7 @@ fn walk<'a>(mutations: &[Expr<'a>], with_calls: bool, cx: &Cx<'a, NoDirectMutati
                 continue;
             }
         };
-        let parent = components.get_parent_component(event.node).and_then(|it| components.get(it));
+        let parent = components.get_parent_component_of_this(event.node).and_then(|it| components.get(it));
         let Some(component) = parent.map(|id| known.get(&id).copied().unwrap_or_default()) else {
             continue;
         };

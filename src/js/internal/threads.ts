@@ -292,7 +292,7 @@ function returnToThreadOf(marked: object) {
 function refusesThisThread(stream: any): boolean {
   const owner = stream.$owningThread;
   if (owner === undefined || owner === currentThread().owner) return false;
-  return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+  return isKeptToAnotherThread(stream, owner);
 }
 
 /** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
@@ -339,8 +339,52 @@ function checkOwner(object: any, what: string): void {
 }
 
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
-  if (isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
+  if (isKeptToAnotherThread(object, owner))
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
+}
+
+function isKeptToAnotherThread(object: unknown, owner: number | undefined): boolean {
+  return isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object);
+}
+
+/** `checkOwner`, with a sentence that tells the program what to do instead. */
+function refuseOtherThreads(object: any, what: string, instead: string): void {
+  const owner = object?.$owningThread;
+  if (owner !== currentThread().owner && isKeptToAnotherThread(object, owner))
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it. ${instead}`);
+}
+
+/** Keeps a generator to this thread, or to that of `owned`. A refusal from inside would finish it, and its owner would see a clean end. */
+function keepGenerator<T extends Generator | AsyncGenerator>(
+  generator: T,
+  what: string,
+  instead: string,
+  owned: object = { $owningThread: becomeOwner() },
+): T {
+  return {
+    __proto__: Object.$getPrototypeOf(generator),
+    next(value: unknown) {
+      refuseOtherThreads(owned, what, instead);
+      return generator.next(value);
+    },
+    return(value: unknown) {
+      refuseOtherThreads(owned, what, instead);
+      return generator.return(value);
+    },
+    throw(error: unknown) {
+      refuseOtherThreads(owned, what, instead);
+      return generator.throw(error);
+    },
+  } as unknown as T;
+}
+
+/** To put in place of a generator method without parameters, whose body cannot refuse the call. */
+function keepGeneratorsOf<T extends Generator | AsyncGenerator>(method: () => T, what: string, instead: string) {
+  function kept(this: object): T {
+    refuseOtherThreads(this, what, instead);
+    return keepGenerator(method.$call(this), what, instead, this);
+  }
+  return Object.$defineProperty(kept, "name", { __proto__: null, value: method.name } as PropertyDescriptor);
 }
 
 /** Throws what native code would throw for this native SecureContext when it is too late. */
@@ -534,6 +578,9 @@ export default {
   claimNumber,
   hasWarned,
   checkOwner,
+  refuseOtherThreads,
+  keepGenerator,
+  keepGeneratorsOf,
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,

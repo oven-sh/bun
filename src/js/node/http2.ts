@@ -28,6 +28,7 @@
  */
 const { isTypedArray } = require("node:util/types");
 const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const storeUnderLock = USES_THREADS ? require("internal/threads").storeUnderLock : (undefined as never);
 const {
   hideFromStack,
@@ -793,7 +794,7 @@ class Http2ServerRequest extends Readable {
   }
 
   setTimeout(msecs, callback) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     if (!this[kState].closed) this[kStream].setTimeout(msecs, callback);
     return this;
   }
@@ -913,7 +914,7 @@ class Http2ServerResponse extends Stream {
   }
 
   setTrailer(name, value) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     validateString(name, "name");
     name = StringPrototypeToLowerCase.$call(StringPrototypeTrim.$call(name));
     assertValidHeader(name, value);
@@ -922,7 +923,7 @@ class Http2ServerResponse extends Stream {
   }
 
   addTrailers(headers) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     const keys = ObjectKeys(headers);
     let key = "";
     for (let i = 0; i < keys.length; i++) {
@@ -953,7 +954,7 @@ class Http2ServerResponse extends Stream {
   }
 
   removeHeader(name) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     validateString(name, "name");
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
 
@@ -969,7 +970,7 @@ class Http2ServerResponse extends Stream {
   }
 
   setHeader(name, value) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     validateString(name, "name");
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
 
@@ -992,7 +993,7 @@ class Http2ServerResponse extends Stream {
   }
 
   appendHeader(name, value) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     validateString(name, "name");
     if (this[kStream].headersSent) throw $ERR_HTTP2_HEADERS_SENT();
 
@@ -1042,13 +1043,13 @@ class Http2ServerResponse extends Stream {
   }
 
   flushHeaders() {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     const state = this[kState];
     if (!state.closed && !this[kStream].headersSent) this.writeHead(state.statusCode);
   }
 
   writeHead(statusCode, statusMessage?, headers?) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     const state = this[kState];
 
     // Node also bails on stream.closed: writeHead() after stream.close() must not send the
@@ -1124,7 +1125,7 @@ class Http2ServerResponse extends Stream {
   }
 
   write(chunk, encoding, cb?) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     const state = this[kState];
 
     if (typeof encoding === "function") {
@@ -1153,7 +1154,7 @@ class Http2ServerResponse extends Stream {
   }
 
   end(chunk, encoding, cb) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     const stream = this[kStream];
     const state = this[kState];
 
@@ -1207,7 +1208,7 @@ class Http2ServerResponse extends Stream {
   }
 
   destroy(err) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     if (this[kState].destroyed) return;
 
     this[kState].destroyed = true;
@@ -1215,13 +1216,13 @@ class Http2ServerResponse extends Stream {
   }
 
   setTimeout(msecs, callback) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     if (this[kState].closed) return;
     this[kStream].setTimeout(msecs, callback);
   }
 
   createPushResponse(headers, callback) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     validateFunction(callback, "callback");
     if (this[kState].closed) {
       const error = $ERR_HTTP2_INVALID_STREAM();
@@ -1251,7 +1252,7 @@ class Http2ServerResponse extends Stream {
 
   // TODO doesn't support callbacks
   writeContinue() {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     const stream = this[kStream];
     if (stream.headersSent || this[kState].closed) return false;
     stream.additionalHeaders({
@@ -1261,7 +1262,7 @@ class Http2ServerResponse extends Stream {
   }
 
   writeInformation(statusCode, headers) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     if (
       typeof statusCode !== "number" ||
       (statusCode | 0) !== statusCode ||
@@ -1286,7 +1287,7 @@ class Http2ServerResponse extends Stream {
   }
 
   writeEarlyHints(hints) {
-    if (USES_THREADS) checkCaller(this, "An HTTP message");
+    if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
     validateObject(hints, "hints");
     const headers = Object.create(null);
     const linkHeaderValue = validateLinkHeaderValue(hints.link);
@@ -6716,6 +6717,8 @@ function closeAllSessions(server: Http2Server | Http2SecureServer) {
   const sessions = server[kSessions];
   if (sessions.size > 0) {
     for (const session of sessions) {
+      // One of another thread would refuse the call, which has nothing left to do.
+      if (USES_THREADS && (session.closed || session.destroyed)) continue;
       session.close();
     }
   }

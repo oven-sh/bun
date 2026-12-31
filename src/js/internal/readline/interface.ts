@@ -217,7 +217,7 @@ function InterfaceConstructor(
   completer?: Completer,
   terminal?: boolean,
 ) {
-  if (USES_THREADS) require("internal/threads").markAsOfThisThread(this);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this[kSawReturnAt] = 0;
   // upstream-todo(BridgeAR): Document this property. The name is not ideal, so we
   // might want to expose an alias and document that instead.
@@ -292,6 +292,8 @@ function InterfaceConstructor(
   this[kSubstringSearch] = null;
   this.output = output;
   this.input = input;
+  // A stream of a package has no thread, and its events call these methods on any.
+  if (USES_THREADS && (input as any)?.$owningThread === undefined) require("internal/threads").exemptFromOwnerCheck(this);
   this[kUndoStack] = [];
   this[kRedoStack] = [];
   this[kPreviousCursorCols] = -1;
@@ -692,10 +694,9 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void}
    */
   close() {
-    // "exit" listeners run on whichever thread exits.
-    if (USES_THREADS && !process._exiting)
-      require("internal/threads").checkCallerOrRelease(this, "A readline interface", lines => lines.close());
     if (this.closed) return;
+    // "exit" listeners run on whichever thread exits.
+    if (USES_THREADS && !process._exiting) checkCaller(this, "A readline interface");
     this.pause();
     if (this.terminal) {
       this[kSetRawMode](false);
@@ -709,11 +710,11 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void | Interface}
    */
   pause() {
-    if (USES_THREADS && !process._exiting) checkCaller(this, "A readline interface");
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
     if (this.paused) return;
+    if (USES_THREADS && !process._exiting) checkCaller(this, "A readline interface");
     this.input.pause();
     this.paused = true;
     this.emit("pause");
@@ -725,11 +726,11 @@ class Interface extends (InterfaceConstructor as unknown as new (
    * @returns {void | Interface}
    */
   resume() {
-    if (USES_THREADS) checkCaller(this, "A readline interface");
     if (this.closed) {
       throw new ERR_USE_AFTER_CLOSE("readline");
     }
     if (!this.paused) return;
+    if (USES_THREADS) checkCaller(this, "A readline interface");
     this.input.resume();
     this.paused = false;
     this.emit("resume");

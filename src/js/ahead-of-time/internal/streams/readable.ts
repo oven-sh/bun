@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7b134e423182916e21463ab9620d81ae05c313d7af8819fbbff1c61b6f49f337.
+// Written against that file with the SHA-256 30de5babe09cdacb0426b7d0656154f363a1787cebfc6c4186de6c2ab0eec1df.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -1828,9 +1828,14 @@ async function* createAsyncIterator(stream: $Node.Readable, options?: $Node.Read
   function next(this: unknown, resolve: (value?: unknown) => void) {
     if (this === stream) {
       callback();
-      callback = nop;
+      if (!USES_THREADS) callback = nop;
     } else {
       callback = resolve;
+      // Any thread can wait for the end of a destroyed stream, so it looks again. A stale `callback` does nothing.
+      if (USES_THREADS) {
+        require("internal/threads").synchronize(stream);
+        if (error !== undefined) resolve();
+      }
     }
   }
 
@@ -1842,6 +1847,7 @@ async function* createAsyncIterator(stream: $Node.Readable, options?: $Node.Read
     IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS ? optionsForReadableSide(stream) : { writable: false },
     err => {
       error = err ? aggregateTwoErrors(error, err) : null;
+      if (USES_THREADS) require("internal/threads").synchronize(stream);
       callback();
       callback = nop;
     },

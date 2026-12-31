@@ -2525,8 +2525,7 @@ class QuicStream {
       return (inner.writer = writer);
     }
 
-    if (USES_THREADS) require("internal/threads").keepWriter(writer);
-    else handle!.initStreamingSource();
+    if (!USES_THREADS) handle!.initStreamingSource();
     initStreamingBackpressure(this);
 
     return (inner.writer = writer);

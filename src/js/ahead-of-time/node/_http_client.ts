@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b9e6ca5905f8199f524c1aa58bdf33ba7ac4f95fd889d98e4d095789162bebab.
+// Written against that file with the SHA-256 b4ee84d1bc74ae1a0f5474c70ef3c319448e9a3fee877825888cec6797f433b8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -26,7 +26,7 @@ const {
   prepareError,
 } = require("node:_http_common");
 const { parseUniqueHeadersOption, OutgoingMessage } = require("node:_http_outgoing");
-const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const http = require("internal/http");
 const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
@@ -573,7 +573,9 @@ function ClientRequest(
       }
     }
     if (typeof opts.createConnection === "function") {
-      const oncreate = once(onCreateConnection.bind(this));
+      const oncreate = (
+        USES_THREADS ? (require("internal/threads").onceOnThread((this as any).$owningThread) as typeof once) : once
+      )(onCreateConnection.bind(this));
 
       try {
         const newSocket = opts.createConnection(opts, oncreate);
@@ -650,6 +652,7 @@ function requestLine(req: $Node.ClientRequest): string {
 }
 
 ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.ClientRequest) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("render");
   }
@@ -657,7 +660,7 @@ ClientRequest.prototype._implicitHeader = function _implicitHeader(this: $Node.C
 };
 
 ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
-  if (USES_THREADS) checkCaller(this, "An HTTP message");
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this.aborted) {
     return;
   }
@@ -1231,7 +1234,7 @@ ClientRequest.prototype.onSocket = function onSocket(
   socket: $Node.HttpClientSocket | null | undefined,
   err?: Error | null,
 ) {
-  if (USES_THREADS) checkCaller(this, "An HTTP message");
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   // Attach the error listener synchronously so that any errors emitted on
   // the socket before onSocketNT runs (e.g. from a blocklist check or other
   // next-tick error) are forwarded to the request and can be caught by the
@@ -1336,7 +1339,7 @@ ClientRequest.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
-  if (USES_THREADS) checkCaller(this, "An HTTP message");
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._ended) {
     return this;
   }
@@ -1370,7 +1373,7 @@ function setSocketTimeout(sock: $Node.HttpClientSocket, msecs: number) {
 }
 
 ClientRequest.prototype.setNoDelay = function setNoDelay(this: $Node.ClientRequest, noDelay?: boolean) {
-  if (USES_THREADS) checkCaller(this, "An HTTP message");
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this._deferToConnect("setNoDelay", [noDelay]);
 };
 
@@ -1379,7 +1382,7 @@ ClientRequest.prototype.setSocketKeepAlive = function setSocketKeepAlive(
   enable?: boolean,
   initialDelay?: number,
 ) {
-  if (USES_THREADS) checkCaller(this, "An HTTP message");
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this._deferToConnect("setKeepAlive", [enable, initialDelay]);
 };
 

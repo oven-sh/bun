@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c625978eb2ce10a80a746181d295ed9a18e93b7af7f0d7ab90527bcb5041f54b.
+// Written against that file with the SHA-256 035f5ea34cdd95ed3d0fcff56b9be3c346143bf71ac374b441723401f35f43a3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -480,7 +480,9 @@ Agent.prototype.createSocket = function createSocket(
   // what follows runs in the requester's frame; otherwise wherever the answer came in, as in node.
   const requesterFrame = AsyncContextFrame.current();
   const requesterGraph = AsyncContextFrame.currentGraph();
-  const oncreate = once((err: Error | null, s?: $Node.HttpClientSocket | null) =>
+  const oncreate = (
+    USES_THREADS ? (require("internal/threads").onceOnThread((req as any)?.$owningThread) as typeof once) : once
+  )((err: Error | null, s?: $Node.HttpClientSocket | null) =>
     requesterGraph === AsyncContextFrame.currentGraph()
       ? onSocketReady.$call(this, err, s)
       : AsyncContextFrame.run(requesterFrame, onSocketReady, this, err, s),

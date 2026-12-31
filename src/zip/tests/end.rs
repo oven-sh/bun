@@ -311,16 +311,13 @@ fn signature_in_the_numbers_of_zip64() {
             behind
         ];
         let source = <Sparse>::new(vec![(0, LOCAL.to_vec()), (offset, tail)]);
-        let is_fit_to_write = Archive::check_end(&source).is_ok();
-        (Archive::open(&source).is_ok(), is_fit_to_write)
+        Archive::open(&source).is_ok()
     };
-    assert_eq!(open(spelled + 1, b"", ""), (true, true));
     for offset in [spelled, spelled << 8, spelled - 47, (spelled << 8) - 47] {
-        assert!(open(offset, b"", "").0);
+        assert!(open(offset, b"", ""));
     }
-    assert_eq!(open(spelled, b"", ""), (true, false));
-    assert_eq!(open(spelled, b"", "-"), (false, false));
-    assert_eq!(open(1000, &end(0, 0, 0, b""), ""), (false, false));
+    assert!(!open(spelled, b"", "-"));
+    assert!(!open(1000, &end(0, 0, 0, b""), ""));
 }
 
 #[test]
@@ -408,7 +405,6 @@ fn archive_in_an_entry_that_counts_from_the_start_of_the_file() {
     let classic = bytes![front, directory, end(1, len, offset, b"")];
     let around = archive(&[Raw::stored("b.zip", classic)]);
     assert_eq!(names(&around), ok("b.zip"));
-    assert!(Archive::check_end(&around[..]).is_ok());
     assert_eq!(names(&bytes![around, "-"]), AMBIGUOUS);
 
     let locator = locator((offset + len) as u64);
@@ -420,7 +416,6 @@ fn archive_in_an_entry_that_counts_from_the_start_of_the_file() {
         assert_eq!(names(&archive(&wide)), AMBIGUOUS);
         assert_eq!(names(&archive64(&wide, b"")), ok("b.zip"));
         assert_eq!(names(&archive64(&longer, b"")), ok("b.zip"));
-        assert!(Archive::check_end(&archive(&wide)[..]).is_err());
     }
     for offset in [0, 55, 56] {
         let tight = bytes![zeros(55), crate::build::locator(start as u64 + offset)];

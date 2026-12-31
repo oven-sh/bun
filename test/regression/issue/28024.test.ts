@@ -1,5 +1,5 @@
 // https://github.com/oven-sh/bun/issues/28024
-// Segfault in jsHashProtoFuncUpdate: missing null checks for invalid `this` and detached buffers
+// Segfault in Hash#update(): missing null checks for invalid `this` and detached buffers
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 

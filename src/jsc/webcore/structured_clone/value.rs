@@ -1,5 +1,4 @@
 use crate::bindgen::{DirectValue, JsHidden, JsLocal, JsWrapper, RegExpObject};
-use crate::crypto_key::{JSKeyObject, JSX509Certificate};
 use crate::webcore::{CryptoKey, DOMException, MessagePortRef};
 use crate::{
     ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSBigInt,
@@ -85,8 +84,6 @@ pub(super) enum Class<'a> {
     WasmModule(JsLocal<'a, JSWebAssemblyModule>),
     WasmMemory(JsLocal<'a, JSWebAssemblyMemory>),
     DomException(JsWrapper<'a, DOMException>),
-    Certificate(JsLocal<'a, JSX509Certificate>),
-    KeyObject(JsLocal<'a, JSKeyObject>),
 }
 
 impl<'a> Class<'a> {
@@ -106,8 +103,6 @@ impl<'a> Class<'a> {
             .or_else(|| object.as_wrapper().map(Self::Port))
             .or_else(|| object.as_wrapper().map(Self::DomException))
             .or_else(|| object.as_wrapper().map(Self::CryptoKey))
-            .or_else(|| object.downcast().map(Self::KeyObject))
-            .or_else(|| object.downcast().map(Self::Certificate))
             .or_else(|| object.downcast().map(Self::WasmModule))
             .or_else(|| object.downcast().map(Self::WasmMemory))
             .unwrap_or(Self::Other)

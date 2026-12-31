@@ -36,9 +36,7 @@ describe("crypto.Hmac", () => {
       .on("data", c => {
         expect(c).toBe("f2a1c2327e7bf3297b3f494716666a30cf1ddf3f");
 
-        // _flush should not set finalized, but
-        // buffer shoule be empty because m_ctx.reset()
-        // was called
+        // _flush took the digest, so this one is empty, but it does not throw.
         expect(h.digest("hex")).toBe("");
         resolve();
       })
@@ -441,6 +439,13 @@ describe("crypto.Hmac", () => {
       }
     }
   });
+
+  test('a second digest() returns "" without validating the encoding', () => {
+    const hmac: any = createHmac("sha256", "key");
+    hmac.digest();
+    expect([hmac.digest("bad"), hmac.digest({ toString: () => "hex" })]).toEqual(["", ""]);
+  });
+
   test("Invalid digest", async () => {
     expect(() => createHmac("sha7", "key")).toThrow("Invalid digest: sha7");
   });

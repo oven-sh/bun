@@ -180,9 +180,6 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
     case ExceptionCode::OutOfMemoryError:
         return createOutOfMemoryError(lexicalGlobalObject);
 
-    case ExceptionCode::CryptoOperationFailedError:
-        return Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_CRYPTO_OPERATION_FAILED, message.isEmpty() ? "Crypto operation failed"_s : message);
-
     default:
         return createDOMExceptionObject(lexicalGlobalObject, ec, message);
     }

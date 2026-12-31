@@ -63,7 +63,7 @@ In the bun repo:
 ```sh
 rm -rf vendor/boringssl
 bun bd -p 'require("crypto").createHash("sha3-256").update("hi").digest("hex")'
-bun bd test test/js/node/crypto/ test/js/bun/crypto/
+bun bd test test/js/node/crypto/ test/js/bun/crypto/ test/js/web/crypto/
 bun bd test test/js/node/tls/ test/js/web/fetch/fetch.tls.test.ts
 ```
 
@@ -102,8 +102,8 @@ If upstream upstreams any of these (check `git grep` on `upstream/main` before r
 
 ## Things that have broken before
 
-- **`SSL_CTX` / `SSL_ECH_KEYS` / `SSL_CREDENTIAL` made opaque** — Bun's Rust FFI (`src/boringssl_sys/boringssl.rs`) treats them as opaque already, so this is fine, but check `packages/bun-usockets/src/crypto/openssl.cpp` for any direct field access.
+- **`SSL_CTX` / `SSL_ECH_KEYS` / `SSL_CREDENTIAL` made opaque** — Bun's Rust FFI (`src/boringssl_sys/`) treats them as opaque already, so this is fine, but check `packages/bun-usockets/src/crypto/openssl.cpp` for any direct field access.
 - **`BIO_read`/`BIO_write` error-value narrowing** — can change `SSL_read` error paths over memory BIOs (`SSLWrapper` for TLS-over-duplex). If `node-tls-connect.test.ts` crashes in `flush_pending_events`, see `src/runtime/socket/UpgradedDuplex.rs::teardown` and `WindowsNamedPipe.rs`'s `WRAPPER_BUSY` for the re-entrant-drop guard.
 - **Per-handshake allocation churn (PQ key shares)** grows under ASAN quarantine; RSS-delta tests like `tls-connect-socket-churn.test.ts` may need their `isASAN` bound raised. The `sslCtxLiveCount` check is the real regression guard there — if that passes and LSAN is clean, raise the RSS bound.
-- **`asn1_string_st` / `GENERAL_NAME_st` layout** — Bun mirrors these in `src/boringssl_sys/boringssl.rs`; diff `include/openssl/{asn1,x509v3}.h` for field changes.
+- **`asn1_string_st` / `GENERAL_NAME_st` layout** — Bun mirrors these in `src/boringssl_sys/boringssl.rs`; diff `include/openssl/{asn1,x509v3}.h` for field changes. `src/boringssl_sys/boringssl_assertions.cpp` asserts the layouts and values that `asn1.rs`, `bn.rs`, `cipher.rs`, `dh.rs`, `digest.rs`, `ec.rs`, `err.rs`, `pkey.rs`, `rsa.rs` and `x509.rs` mirror.
 - **Values Rust hardcodes** — upstream has renumbered an enum (`ssl_compliance_policy_t`) and taken a flag bit the fork used (`X509_V_FLAG_*`). Neither fails to link. Diff macro values (`clang -dM -E`) and enums between the old and new `include/openssl`.

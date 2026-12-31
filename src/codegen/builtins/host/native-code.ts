@@ -18,15 +18,13 @@ export const answering = (returns: b.TableType, implementation: typeof b.generic
     uses: { this: [b.everything], operands: [b.everything] },
   }) satisfies b.FunctionField;
 export const promiseOf = (value: b.TableType) => b.instance("Promise").holding({ value, reason: b.any });
-const protocolsOfDeepComparison = ["OwnKeys", "OwnValues", "PrototypeChain", "ToPrimitive", b.named()] as const;
 // A key of one operand is read from the other under that name, through its prototypes, so any member may be read.
-export const comparedDeeply = [b.readsContents(), b.runsTransitively(...protocolsOfDeepComparison)];
+export const comparedDeeply = [
+  b.readsContents(),
+  b.runsTransitively("OwnKeys", "OwnValues", "PrototypeChain", "ToPrimitive", b.named()),
+];
 // Bun__deepMatch() in bindings.cpp lists private names too, at every object that it comes to.
 export const matchedDeeply = [...comparedDeeply, b.privateFieldsCompared];
-export const comparedDeeplyCalling = (...members: readonly string[]) => [
-  b.readsContents(),
-  b.runsTransitively(...protocolsOfDeepComparison, b.calls(...members)),
-];
 export const deepComparison = (
   args: Readonly<Record<string, b.TableType>>,
   uses: Readonly<Record<string, readonly b.UseSpec[]>>,

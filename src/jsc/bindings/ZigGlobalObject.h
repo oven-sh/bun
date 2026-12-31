@@ -185,9 +185,6 @@ public:
     JSC::Structure* FFIFunctionStructure() const { return m_JSFFIFunctionStructure.getInitializedOnMainThread(this); }
     JSC::Structure* NapiClassStructure() const { return m_NapiClassStructure.getInitializedOnMainThread(this); }
 
-    JSC::JSObject* KeyObject() const { return m_JSKeyObjectClassStructure.constructorInitializedOnMainThread(this); }
-    JSC::JSValue KeyObjectPrototype() const { return m_JSKeyObjectClassStructure.prototypeInitializedOnMainThread(this); }
-
     JSC::JSObject* JSBufferConstructor() const { return m_JSBufferClassStructure.constructorInitializedOnMainThread(this); }
     JSC::JSValue JSBufferPrototype() const { return m_JSBufferClassStructure.prototypeInitializedOnMainThread(this); }
     JSC::Structure* JSBufferSubclassStructure() const { return m_JSBufferSubclassStructure.getInitializedOnMainThread(this); }
@@ -443,21 +440,7 @@ public:
     V(public, LazyClassStructure, m_NodeVMScriptClassStructure)                                              \
     V(public, LazyClassStructure, m_NodeVMSourceTextModuleClassStructure)                                    \
     V(public, LazyClassStructure, m_NodeVMSyntheticModuleClassStructure)                                     \
-    V(public, LazyClassStructure, m_JSX509CertificateClassStructure)                                         \
     V(public, LazyClassStructure, m_JSWebViewClassStructure)                                                 \
-    V(public, LazyClassStructure, m_JSSignClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSVerifyClassStructure)                                                  \
-    V(public, LazyClassStructure, m_JSDiffieHellmanClassStructure)                                           \
-    V(public, LazyClassStructure, m_JSDiffieHellmanGroupClassStructure)                                      \
-    V(public, LazyClassStructure, m_JSHmacClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSHashClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSECDHClassStructure)                                                    \
-    V(public, LazyClassStructure, m_JSCipherClassStructure)                                                  \
-    V(public, LazyClassStructure, m_JSKeyObjectClassStructure)                                               \
-    V(public, LazyClassStructure, m_JSSecretKeyObjectClassStructure)                                         \
-    V(public, LazyPropertyOfGlobalObject<JSObject>, m_JSAsymmetricKeyObjectPrototype)                        \
-    V(public, LazyClassStructure, m_JSPublicKeyObjectClassStructure)                                         \
-    V(public, LazyClassStructure, m_JSPrivateKeyObjectClassStructure)                                        \
                                                                                                              \
     V(public, LazyClassStructure, m_JSConnectionsListClassStructure)                                         \
                                                                                                              \
@@ -600,12 +583,6 @@ public:
     bool hasOverriddenModuleResolveFilenameFunction = false;
     // De-optimization once `require("module").wrapper` or `require("module").wrap` is written to
     bool hasOverriddenModuleWrapper = false;
-
-    // node:crypto deprecation warnings are emitted at most once per realm, like Node, whose
-    // flags live in per-realm module state (lib/internal/crypto/keys.js). They must not be
-    // process-wide statics: each worker thread has its own realm and warns independently.
-    bool hasWarnedCryptoKeyDeprecation = false;
-    bool hasWarnedNonExtractableCryptoKeyDeprecation = false;
 
     // WeakGCMap<uint64_t, JSObject> — JS-level dedup of SecureContext by
     // config digest. WeakGCMap self-registers with the heap, so no

@@ -243,6 +243,10 @@ describe("crypto.getCipherInfo", () => {
     expect(Object.entries(info)).toEqual(Object.entries(expected));
     expect(Object.getPrototypeOf(info)).toBeNull();
   });
+
+  it.each([1.5, NaN, Infinity, 2 ** 31, -(2 ** 31) - 1])("of %p is undefined", nid => {
+    expect(crypto.getCipherInfo(nid)).toBeUndefined();
+  });
 });
 
 it("crypto.getRandomValues has its name", () => {

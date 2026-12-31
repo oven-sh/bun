@@ -2,10 +2,7 @@ import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { scrypt, scryptSync } from "node:crypto";
 
-// When `crypto.scrypt` fails to allocate the output buffer (OOM for a huge
-// `keylen`), `CryptoJob.init` takes the error path. Previously the `errdefer`
-// only freed the job allocation and leaked the callback `Strong` plus the
-// protected password/salt buffers.
+// When `crypto.scrypt` cannot allocate its output, it throws and must not keep the callback, the password or the salt.
 //
 // `heapStats().protectedObjectTypeCounts` counts both `protect()`ed values and
 // `HandleSet` strong handles, so it catches both the protected input buffers

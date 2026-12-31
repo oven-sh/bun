@@ -509,8 +509,6 @@ export const tablesReadByNobody: readonly string[] = [
   "JSConnectionsListPrototypeTableValues", // node/http/JSConnectionsListPrototype.cpp
   "JSDatabaseSyncPrototypeTableValues", // sqlite/NodeSqlite.cpp
   "JSDirentPrototypeTableValues", // NodeDirent.cpp
-  "JSHashPrototypeTableValues", // node/crypto/JSHash.cpp
-  "JSHmacPrototypeTableValues", // node/crypto/JSHmac.cpp
   "JSMockFunctionPrototypeTableValues", // JSMockFunction.cpp
   "JSModuleGraphPrototypeTableValues", // ModuleGraph.cpp
   "JSNodeSqliteSessionPrototypeTableValues", // sqlite/NodeSqlite.cpp
@@ -522,7 +520,6 @@ export const tablesReadByNobody: readonly string[] = [
   "JSStatementSyncPrototypeTableValues", // sqlite/NodeSqlite.cpp
   "JSStatsPrototypeTableValues", // NodeFSStatBinding.cpp
   "JSWasmStreamingCompilerPrototypeTableValues", // webcore/JSWasmStreamingCompiler.cpp
-  "JSX509CertificatePrototypeTableValues", // JSX509CertificatePrototype.cpp
   "NodeVMModulePrototypeTableValues", // NodeVMModule.cpp
   "RequireFunctionPrototypeValues", // JSCommonJSModule.cpp
   "RequireResolveFunctionPrototypeValues", // JSCommonJSModule.cpp

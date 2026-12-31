@@ -101,8 +101,8 @@ test.concurrent("server-side getPeerCertificate() returns the client certificate
 
 // Guards the server getPeerCertificate() paths against a native leak on every
 // call. #29881 fixed two: the +1 X509 reference from SSL_get_peer_certificate,
-// and the BIO behind every `raw` Buffer (JSX509Certificate::computeRaw), about
-// 900 bytes for each certificate converted.
+// and the BIO behind every `raw` Buffer, about 900 bytes for each certificate
+// converted.
 //
 // The loop runs in node-tls-getpeercert-leak-fixture.ts so that the memory it
 // samples tracks live memory. In this process it does not:
@@ -119,7 +119,7 @@ test.skipIf(isDebug && !isLinux).concurrent(
   "server-side getPeerCertificate() does not leak",
   async () => {
     // One iteration calls getPeerCertificate(), (false) and (true). That converts
-    // five certificates: 1 + 1 + 3 for the chain. With the computeRaw leak put
+    // five certificates: 1 + 1 + 3 for the chain. With the `raw` leak put
     // back, one iteration leaks 4.5 KB (6 KB on an ASAN build).
     const maxBytesPerIteration = 1500;
     // The loop has to be long enough that the bound, summed over the run, is

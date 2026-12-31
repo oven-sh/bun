@@ -77,7 +77,7 @@ named! {
 }
 
 named! {
-    /// `WebCore::CryptoKeyType`.
+    /// A structured clone stores the number.
     #[repr(u8)]
     KeyType {
         Public = "public",

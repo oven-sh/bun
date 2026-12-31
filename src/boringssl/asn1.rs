@@ -19,7 +19,7 @@ bun_opaque::owned_handle! {
     pub Sequence(Elements) => free_sequence;
 }
 
-/// `ASN1_TYPE`. CryptoKeyBinding.cpp asserts the layout.
+/// `ASN1_TYPE`. boringssl_assertions.cpp asserts the layout.
 #[repr(C)]
 struct Any {
     tag: c_int,

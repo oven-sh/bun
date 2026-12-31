@@ -69,9 +69,6 @@ enum ExceptionCode : uint8_t {
     // Non-standard error.
     StackOverflowError,
     OutOfMemoryError,
-
-    // Node errors
-    CryptoOperationFailedError,
 };
 
 } // namespace WebCore
@@ -116,8 +113,7 @@ template<> struct EnumTraits<WebCore::ExceptionCode> {
         WebCore::ExceptionCode::RangeError,
         WebCore::ExceptionCode::TypeError,
         WebCore::ExceptionCode::JSSyntaxError,
-        WebCore::ExceptionCode::StackOverflowError,
-        WebCore::ExceptionCode::CryptoOperationFailedError>;
+        WebCore::ExceptionCode::StackOverflowError>;
 };
 
 } // namespace WTF

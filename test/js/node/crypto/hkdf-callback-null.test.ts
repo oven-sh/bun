@@ -69,3 +69,14 @@ test("crypto.hkdf only accepts a secret KeyObject as ikm", () => {
 
   expect(callback).toHaveBeenCalledTimes(0);
 });
+
+test("crypto.hkdf checks the callback before it looks the digest up", () => {
+  // @ts-expect-error
+  expect(() => crypto.hkdf("nope", "a", "", "", 10)).toThrow(
+    expect.objectContaining({
+      name: "TypeError",
+      code: "ERR_INVALID_ARG_TYPE",
+      message: 'The "callback" argument must be of type function. Received undefined',
+    }),
+  );
+});

@@ -1,0 +1,363 @@
+//! Certificates and SPKAC.
+
+use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use core::ptr::{NonNull, null, null_mut};
+
+use bun_core::RacyBytes;
+
+use crate::bio::write_to_new_bio;
+use crate::boringssl::{
+    ASN1_INTEGER, ASN1_STRING, X509_ALGOR_get0, X509_digest, X509_get0_signature, i2d_X509,
+    ossl_ssize_t, sk_iter,
+};
+use crate::pem::{read_with_passphrase, with_passphrase};
+use crate::{
+    ASN1_OBJECT, ASN1_TIME, BIGNUM, BIO, BioBytes, DigestBytes, EVP_MD, EVP_PKEY, GENERAL_NAME,
+    MemBio, OpensslBytes, OwnedBignum, OwnedEvpPkey, OwnedX509, X509, X509_NAME, X509_NAME_ENTRY,
+    X509_NAME_ENTRY_get_data, X509_NAME_get_entry, X509_get_ext, X509_get_ext_by_NID,
+    X509_get_subject_name, X509V3_EXT_d2i, pem_password_cb,
+};
+
+pub const EXFLAG_BCONS: u32 = 0x1;
+pub const XN_FLAG_SEP_MULTILINE: c_ulong = 4 << 16;
+pub const XN_FLAG_FN_SN: c_ulong = 0;
+pub const XN_FLAG_RFC2253: c_ulong = 0x0111_0317;
+const X509_V_OK: c_int = 0;
+const NID_ext_key_usage: c_int = 126;
+const NID_info_access: c_int = 177;
+const GEN_OTHERNAME: c_int = 0;
+const GEN_EMAIL: c_int = 1;
+const GEN_DNS: c_int = 2;
+const GEN_X400: c_int = 3;
+const GEN_DIRNAME: c_int = 4;
+const GEN_URI: c_int = 6;
+const GEN_IPADD: c_int = 7;
+const GEN_RID: c_int = 8;
+
+bun_opaque::opaque_handle! {
+    /// `STACK_OF(ACCESS_DESCRIPTION)`
+    pub struct AUTHORITY_INFO_ACCESS;
+    /// `STACK_OF(ASN1_OBJECT)`
+    pub struct EXTENDED_KEY_USAGE;
+}
+
+bun_opaque::owned_handle! {
+    pub OwnedAuthorityInfoAccess(AUTHORITY_INFO_ACCESS) => AUTHORITY_INFO_ACCESS_free;
+    pub OwnedExtendedKeyUsage(EXTENDED_KEY_USAGE) => EXTENDED_KEY_USAGE_free;
+    pub OwnedNetscapeSpki(NETSCAPE_SPKI) => NETSCAPE_SPKI_free;
+}
+
+#[repr(C)]
+struct ACCESS_DESCRIPTION<'a> {
+    method: &'a ASN1_OBJECT,
+    location: &'a GENERAL_NAME,
+}
+
+/// `struct Netscape_spki_st`
+#[repr(C)]
+pub struct NETSCAPE_SPKI {
+    spkac: *const NETSCAPE_SPKAC,
+    sig_algor: *const c_void,
+    signature: *const ASN1_STRING,
+}
+
+#[repr(C)]
+struct NETSCAPE_SPKAC {
+    pubkey: *mut c_void,
+    challenge: *mut ASN1_STRING,
+}
+
+bun_opaque::assert_ffi_layout!(ACCESS_DESCRIPTION<'_>, 16, 8; method @ 0, location @ 8);
+bun_opaque::assert_ffi_layout!(ASN1_STRING, 24, 8; length @ 0, r#type @ 4, data @ 8);
+bun_opaque::assert_ffi_layout!(GENERAL_NAME, 16, 8; name_type @ 0, d @ 8);
+bun_opaque::assert_ffi_layout!(NETSCAPE_SPKI, 24, 8; spkac @ 0);
+bun_opaque::assert_ffi_layout!(NETSCAPE_SPKAC, 16, 8; challenge @ 8);
+
+unsafe extern "C" {
+    fn PEM_read_bio_X509(
+        bio: *mut BIO,
+        out: *mut *mut X509,
+        cb: pem_password_cb,
+        userdata: *mut c_void,
+    ) -> Option<OwnedX509>;
+    fn PEM_read_bio_X509_AUX(
+        bio: *mut BIO,
+        out: *mut *mut X509,
+        cb: pem_password_cb,
+        userdata: *mut c_void,
+    ) -> Option<OwnedX509>;
+    safe fn PEM_write_bio_X509(bio: &BIO, x509: &X509) -> c_int;
+    safe fn X509_get_issuer_name(x509: &X509) -> &X509_NAME;
+    safe fn X509_get0_notBefore(x509: &X509) -> &ASN1_TIME;
+    safe fn X509_get0_notAfter(x509: &X509) -> &ASN1_TIME;
+    safe fn X509_get0_serialNumber(x509: &X509) -> *const ASN1_INTEGER;
+    safe fn X509_get0_pubkey(x509: &X509) -> Option<&EVP_PKEY>;
+    fn X509_get_ext_d2i(
+        x509: &X509,
+        nid: c_int,
+        out_critical: *mut c_int,
+        out_idx: *mut c_int,
+    ) -> *mut c_void;
+    safe fn X509_check_ca(x509: &X509) -> c_int;
+    safe fn X509_get_extension_flags(x509: &X509) -> u32;
+    safe fn X509_check_issued(issuer: &X509, subject: &X509) -> c_int;
+    safe fn X509_check_private_key(x509: &X509, pkey: &EVP_PKEY) -> c_int;
+    safe fn X509_verify(x509: &X509, pkey: &EVP_PKEY) -> c_int;
+    fn X509_check_email(x509: &X509, chk: *const c_char, chklen: usize, flags: c_uint) -> c_int;
+    fn X509_check_ip(x509: &X509, chk: *const u8, chklen: usize, flags: c_uint) -> c_int;
+    safe fn X509_NAME_print_ex(bio: &BIO, name: &X509_NAME, indent: c_int, flags: c_ulong)
+    -> c_int;
+    safe fn X509_NAME_entry_count(name: &X509_NAME) -> c_int;
+    safe fn X509_NAME_ENTRY_get_object(entry: &X509_NAME_ENTRY) -> &ASN1_OBJECT;
+    fn ASN1_INTEGER_to_BN(integer: *const ASN1_INTEGER, bn: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn AUTHORITY_INFO_ACCESS_free(aia: *mut AUTHORITY_INFO_ACCESS);
+    fn EXTENDED_KEY_USAGE_free(eku: *mut EXTENDED_KEY_USAGE);
+    fn NETSCAPE_SPKI_b64_decode(str: *const c_char, len: ossl_ssize_t)
+    -> Option<OwnedNetscapeSpki>;
+    fn NETSCAPE_SPKI_free(spki: *mut NETSCAPE_SPKI);
+    safe fn NETSCAPE_SPKI_get_pubkey(spki: &NETSCAPE_SPKI) -> Option<OwnedEvpPkey>;
+    safe fn NETSCAPE_SPKI_verify(spki: &NETSCAPE_SPKI, pkey: &EVP_PKEY) -> c_int;
+}
+
+impl X509_NAME {
+    pub fn entries(&self) -> impl Iterator<Item = &X509_NAME_ENTRY> {
+        // SAFETY: the name owns its entries.
+        (0..X509_NAME_entry_count(self))
+            .filter_map(|index| unsafe { X509_NAME_get_entry(self, index).as_ref() })
+    }
+
+    pub fn print(&self, flags: c_ulong) -> Option<BioBytes> {
+        BioBytes::try_new_with(|bio| X509_NAME_print_ex(bio, self, 0, flags) >= 0)
+    }
+}
+
+impl X509_NAME_ENTRY {
+    pub fn object(&self) -> &ASN1_OBJECT {
+        X509_NAME_ENTRY_get_object(self)
+    }
+
+    pub fn value_to_utf8(&self) -> Option<OpensslBytes> {
+        // SAFETY: the entry owns the string.
+        unsafe { &*X509_NAME_ENTRY_get_data(self) }.to_utf8()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum GeneralName<'a> {
+    OtherName,
+    Email(&'a [u8]),
+    Dns(&'a [u8]),
+    X400,
+    Directory(&'a X509_NAME),
+    EdiParty,
+    Uri(&'a [u8]),
+    Ip(&'a [u8]),
+    RegisteredId(&'a ASN1_OBJECT),
+}
+
+impl GENERAL_NAME {
+    pub(crate) fn value(&self) -> GeneralName<'_> {
+        // SAFETY: only BoringSSL makes one, by parsing it. The type tells the member, which is not null and which the name owns.
+        unsafe {
+            match self.name_type {
+                GEN_OTHERNAME => GeneralName::OtherName,
+                GEN_EMAIL => GeneralName::Email((*self.d.rfc822Name).as_bytes()),
+                GEN_DNS => GeneralName::Dns((*self.d.dNSName).as_bytes()),
+                GEN_X400 => GeneralName::X400,
+                GEN_DIRNAME => GeneralName::Directory(&*self.d.directoryName),
+                GEN_URI => GeneralName::Uri((*self.d.uniformResourceIdentifier).as_bytes()),
+                GEN_IPADD => GeneralName::Ip((*self.d.iPAddress).as_bytes()),
+                GEN_RID => GeneralName::RegisteredId(&*self.d.registeredID),
+                // `GEN_EDIPARTY`
+                _ => GeneralName::EdiParty,
+            }
+        }
+    }
+}
+
+impl AUTHORITY_INFO_ACCESS {
+    /// Methods and locations.
+    pub fn iter(&self) -> impl Iterator<Item = (&ASN1_OBJECT, GeneralName<'_>)> {
+        // SAFETY: it is a stack that owns such elements.
+        unsafe { sk_iter::<ACCESS_DESCRIPTION<'_>>(self.as_mut_ptr().cast()) }
+            .map(|description| (description.method, description.location.value()))
+    }
+}
+
+impl EXTENDED_KEY_USAGE {
+    pub fn iter(&self) -> impl Iterator<Item = &ASN1_OBJECT> {
+        // SAFETY: it is a stack that owns such elements.
+        unsafe { sk_iter(self.as_mut_ptr().cast()) }
+    }
+}
+
+/// Node's `NoPasswordCallback`.
+const EMPTY_PASSPHRASE: Option<&[u8]> = Some(b"");
+
+impl OwnedX509 {
+    /// Takes `TRUSTED CERTIFICATE` too, as Node's `X509Certificate` does.
+    pub fn from_pem(pem: RacyBytes<'_>) -> Option<Self> {
+        // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
+        unsafe { read_with_passphrase(pem, EMPTY_PASSPHRASE, PEM_read_bio_X509_AUX) }
+    }
+
+    /// Ends at the first failure, which is left in the error queue.
+    pub fn iter_from_pem(pems: RacyBytes<'_>) -> Option<impl Iterator<Item = Self>> {
+        let bio = MemBio::new(pems)?;
+        Some(core::iter::from_fn(move || {
+            // SAFETY: it reads from `bio`, and keeps nothing.
+            with_passphrase(EMPTY_PASSPHRASE, |cb, userdata| unsafe {
+                PEM_read_bio_X509(bio.as_ptr(), null_mut(), cb, userdata)
+            })
+        }))
+    }
+}
+
+/// The result of `X509_check_{host,email,ip}`.
+pub enum CheckMatch<T = ()> {
+    Match(T),
+    NoMatch,
+    InvalidName,
+    OperationFailed,
+}
+
+impl CheckMatch {
+    fn from_return_value(result: c_int) -> Self {
+        match result {
+            1 => Self::Match(()),
+            0 => Self::NoMatch,
+            -2 => Self::InvalidName,
+            _ => Self::OperationFailed,
+        }
+    }
+}
+
+impl X509 {
+    pub fn to_pem(&self) -> Option<BioBytes> {
+        write_to_new_bio(self, PEM_write_bio_X509)
+    }
+
+    pub fn subject_name(&self) -> &X509_NAME {
+        // SAFETY: it is a member of the certificate.
+        unsafe { &*X509_get_subject_name(self) }
+    }
+
+    pub fn issuer_name(&self) -> &X509_NAME {
+        X509_get_issuer_name(self)
+    }
+
+    pub fn not_before(&self) -> &ASN1_TIME {
+        X509_get0_notBefore(self)
+    }
+
+    pub fn not_after(&self) -> &ASN1_TIME {
+        X509_get0_notAfter(self)
+    }
+
+    pub fn serial_number(&self) -> Option<OwnedBignum> {
+        // SAFETY: the number is a member of the certificate.
+        unsafe { ASN1_INTEGER_to_BN(X509_get0_serialNumber(self), null_mut()) }
+    }
+
+    pub fn public_key(&self) -> Option<&EVP_PKEY> {
+        X509_get0_pubkey(self)
+    }
+
+    pub fn signature_algorithm(&self) -> &ASN1_OBJECT {
+        let (mut algorithm, mut object) = (null(), null());
+        // SAFETY: both are members of the certificate.
+        unsafe {
+            X509_get0_signature(null_mut(), &raw mut algorithm, self);
+            X509_ALGOR_get0(&raw mut object, null_mut(), null_mut(), algorithm);
+            &*object
+        }
+    }
+
+    pub fn digest(&self, md: &EVP_MD) -> Option<DigestBytes> {
+        // SAFETY: it writes a digest and its length, or neither.
+        unsafe { DigestBytes::try_new_with(|out, len| X509_digest(self, md, out, len) == 1) }
+    }
+
+    /// The first, if there are several.
+    pub fn info_access(&self) -> Option<OwnedAuthorityInfoAccess> {
+        // SAFETY: the certificate owns its extensions. There is none at a negative index.
+        let access = unsafe {
+            let extension = X509_get_ext(self, X509_get_ext_by_NID(self, NID_info_access, -1));
+            X509V3_EXT_d2i(NonNull::new(extension)?.as_ptr())
+        };
+        NonNull::new(access.cast()).map(OwnedAuthorityInfoAccess)
+    }
+
+    /// `None` if there are several.
+    pub fn extended_key_usage(&self) -> Option<OwnedExtendedKeyUsage> {
+        // SAFETY: neither output is asked for.
+        let usage = unsafe { X509_get_ext_d2i(self, NID_ext_key_usage, null_mut(), null_mut()) };
+        NonNull::new(usage.cast()).map(OwnedExtendedKeyUsage)
+    }
+
+    pub fn extension_flags(&self) -> u32 {
+        X509_get_extension_flags(self)
+    }
+
+    pub fn check_ca(&self) -> bool {
+        X509_check_ca(self) == 1
+    }
+
+    /// `X509_check_issued`, which does not check the signature.
+    pub fn is_issued_by(&self, issuer: &Self) -> bool {
+        X509_check_issued(issuer, self) == X509_V_OK
+    }
+
+    pub fn check_private_key(&self, key: &EVP_PKEY) -> bool {
+        X509_check_private_key(self, key) == 1
+    }
+
+    pub fn verify(&self, key: &EVP_PKEY) -> bool {
+        X509_verify(self, key) == 1
+    }
+
+    pub fn check_email(&self, email: &[u8], flags: c_uint) -> CheckMatch {
+        // SAFETY: BoringSSL reads `email.len()` bytes at most.
+        let result = unsafe { X509_check_email(self, email.as_ptr().cast(), email.len(), flags) };
+        CheckMatch::from_return_value(result)
+    }
+
+    pub fn check_ip(&self, octets: &[u8]) -> CheckMatch {
+        // SAFETY: BoringSSL reads `octets.len()` bytes at most.
+        CheckMatch::from_return_value(unsafe {
+            X509_check_ip(self, octets.as_ptr(), octets.len(), 0)
+        })
+    }
+
+    /// The length of [`to_der`](Self::to_der).
+    pub fn der_len(&self) -> usize {
+        // SAFETY: given null, it only measures.
+        usize::try_from(unsafe { i2d_X509(self, null_mut()) }).unwrap_or(0)
+    }
+}
+
+impl OwnedNetscapeSpki {
+    pub fn from_base64(base64: RacyBytes<'_>) -> Option<Self> {
+        // A length of 0 stands for `strlen`.
+        if base64.is_empty() {
+            return None;
+        }
+        // SAFETY: BoringSSL reads `base64.len()` bytes at most, whatever they are, and parses what it has decoded.
+        unsafe { NETSCAPE_SPKI_b64_decode(base64.as_ptr().cast(), base64.len() as ossl_ssize_t) }
+    }
+}
+
+impl NETSCAPE_SPKI {
+    pub fn public_key(&self) -> Option<OwnedEvpPkey> {
+        NETSCAPE_SPKI_get_pubkey(self)
+    }
+
+    pub fn verify(&self, key: &EVP_PKEY) -> bool {
+        NETSCAPE_SPKI_verify(self, key) == 1
+    }
+
+    pub fn challenge_to_utf8(&self) -> Option<OpensslBytes> {
+        // SAFETY: it owns what `spkac` points to.
+        unsafe { &*(*self.spkac).challenge }.to_utf8()
+    }
+}

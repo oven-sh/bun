@@ -23,7 +23,7 @@ bun_opaque::owned_handle! {
     AeadContext(EvpAeadCtx) => EVP_AEAD_CTX_free;
 }
 
-/// `AES_KEY`. CryptoKeyBinding.cpp asserts the layout.
+/// `AES_KEY`. boringssl_assertions.cpp asserts the layout.
 #[repr(C, align(4))]
 struct AesKey([u8; 244]);
 

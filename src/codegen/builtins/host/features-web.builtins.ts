@@ -115,6 +115,7 @@ export default b.declarations(
     "SubtleCrypto",
     ...methodsOfSubtleCrypto.map(name => `SubtleCrypto.prototype.${name}`),
   ),
+  extendAll(["WebCrypto", "X509"], "%KeyObject%.prototype.toCryptoKey"),
   extendAll(["CryptoObject", "CryptoGlobal"], "Crypto"),
   extendAll(["CryptoGlobal", "CryptoObject"], "crypto"),
 
@@ -206,7 +207,6 @@ export default b.declarations(
   extendAll(["Bodies", "Headers", "WebStreams"], "WebAssembly.compileStreaming", "WebAssembly.instantiateStreaming"),
 
   extendAll(["NodeBufferModule", "Bodies"], "node:buffer.resolveObjectURL"),
-  extendAll(["WebCrypto"], ...nativeBindings("Cpp", "node_crypto_binding.cpp", "createNodeCryptoBinding")),
   extendAll(
     ["Bodies", "Headers", "FormData", "WebStreams"],
     ...nativeBindings("Cpp", "NodeFetch.cpp", "createNodeFetchInternalBinding"),

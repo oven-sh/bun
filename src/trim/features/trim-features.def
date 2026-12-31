@@ -212,7 +212,7 @@ trim-feature node-vm : NodeVm
 
 trim-feature node-crypto : NodeCrypto
   about "`node:crypto`."
-  saves 0.4 0.0
+  saves 0.3 0.0
 
 trim-feature web-crypto : WebCrypto
   about "`crypto.subtle`, `SubtleCrypto` and `CryptoKey`. `crypto.getRandomValues()` and `crypto.randomUUID()` don't need it."

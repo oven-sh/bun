@@ -1,7 +1,6 @@
 //! https://html.spec.whatwg.org/multipage/workers.html#dedicated-workers-and-the-worker-interface
 
 use core::cell::{Cell, RefCell};
-use core::ffi::CStr;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -99,8 +98,8 @@ fn read_filename<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Bun
         Some(href) => href,
         None if value.as_string().is_some() => value.to_js().to_bun_string(cx.global())?,
         None => {
-            let expected = c"string or an instance of URL";
-            return Err((cx.throw_invalid_arg_type(c"filename", expected, value)).into());
+            let expected = "of type string or an instance of URL";
+            return Err(cx.invalid_arg_type(&"filename", expected, value));
         }
     };
     // `eval: true` of node:worker_threads arrives as a blob: URL.
@@ -349,18 +348,13 @@ impl Worker {
         cx: &mut JsScope<'a>,
         options: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        const FLAGS: [(&str, &CStr); 2] = [
-            ("exposeInternals", c"options.exposeInternals"),
-            ("exposeNumericValues", c"options.exposeNumericValues"),
-        ];
         let cx = cx.default_realm();
         if !options.is_undefined() {
-            cx.validate_object(options, c"options")?;
-            let options = options.downcast::<JSObject>().expect("it is valid");
-            for (key, name) in FLAGS {
+            let options = cx.validate_object(options, &"options")?;
+            for key in ["exposeInternals", "exposeNumericValues"] {
                 let value = options.get_named(cx, key)?;
-                if !value.is_undefined() && !value.to_js().is_boolean() {
-                    return Err(cx.throw_invalid_arg_type(name, c"boolean", value).into());
+                if !value.is_undefined() {
+                    cx.validate_boolean(value, &format_args!("options.{key}"))?;
                 }
             }
         }

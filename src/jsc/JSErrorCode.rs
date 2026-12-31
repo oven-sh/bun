@@ -61,6 +61,4 @@ pub enum DOMExceptionCode {
     // Non-standard error.
     StackOverflowError,
     OutOfMemoryError,
-
-    CryptoOperationFailedError,
 }

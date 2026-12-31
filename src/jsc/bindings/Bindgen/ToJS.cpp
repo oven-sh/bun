@@ -76,7 +76,7 @@ EncodedJSValue createBoundFunctionReplacement(JSGlobalObject* globalObject, unsi
     return JSValue::encode(BoundFunctionReplacement::create(vm, globalObject, cached.get(), executable));
 }
 
-static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::GlobalObject* globalObject, WriteBarrier<Structure>& cached, unsigned firstMemberNameIndex, unsigned count)
+static NEVER_INLINE Structure* createReturnedDictionaryStructure(VM& vm, Zig::GlobalObject* globalObject, WriteBarrierStructureID& cached, unsigned firstMemberNameIndex, unsigned count)
 {
     const Identifier* memberNames = schemaStrings(vm).memberNames(firstMemberNameIndex, count);
     Structure* structure = globalObject->structureCache().emptyObjectStructureForPrototype(globalObject, globalObject->objectPrototype(), count);

@@ -75,7 +75,7 @@ pub(super) enum Attachment {
     Module(WasmModule),
     Memory(Option<SharedWasmMemory>),
     Native(Box<dyn serializable::Shared>),
-    /// A `CRYPTO_KEY` or a `KEY_OBJECT`, with its tag.
+    /// A `CRYPTO_KEY`, with its tag.
     Key(Box<Secret>),
     Nothing,
 }
@@ -94,8 +94,9 @@ impl Attachment {
             Self::Buffer(contents) => contents.byte_length(),
             Self::String(string) => string.byte_length(),
             Self::Memory(memory) => memory.as_ref().map_or(0, SharedWasmMemory::byte_length),
+            Self::Native(shared) => shared.memory_cost(),
             Self::Key(record) => record.len(),
-            Self::Module(_) | Self::Native(_) | Self::Nothing => 0,
+            Self::Module(_) | Self::Nothing => 0,
         }
     }
 }

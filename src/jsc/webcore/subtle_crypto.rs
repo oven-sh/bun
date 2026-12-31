@@ -399,10 +399,8 @@ fn digest<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let [algorithm, data] = call.required(cx)?;
     let algorithm = Identifier::convert(cx, algorithm.value)?;
     let Ok(data) = Buffer::classify(data.value) else {
-        let expected = c"ArrayBuffer, Buffer, TypedArray, or DataView";
-        return Err(cx
-            .throw_invalid_arg_type(c"data", expected, data.value)
-            .into());
+        let expected = "of type ArrayBuffer, Buffer, TypedArray, or DataView";
+        return Err(cx.invalid_arg_type(&"data", expected, data.value).into());
     };
 
     let hash = algorithm.for_digest(cx)?;

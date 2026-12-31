@@ -142,8 +142,7 @@ impl StringDecoder {
             return this.decode_view(&cx.heap, view, 0, Incomplete::Hold);
         }
         buf.as_string().ok_or_else(|| {
-            cx.throw_invalid_arg_type(c"buf", c"Buffer, TypedArray, or DataView", buf)
-                .into()
+            cx.invalid_arg_type(&"buf", "of type Buffer, TypedArray, or DataView", buf)
         })
     }
 

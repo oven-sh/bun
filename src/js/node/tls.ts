@@ -49,7 +49,7 @@ const maybeWarnAboutExtraCACerts = $newCppFunction("NodeTLS.cpp", "loadExtraCACe
 const getSystemCACertificates = $newCppFunction("NodeTLS.cpp", "getSystemCACertificates", 1);
 const getOpenSSLDefaultCertificates = $newCppFunction("NodeTLS.cpp", "getOpenSSLDefaultCertificates", 0);
 const canonicalizeIP = $bindgen("answer_jsc.bind.ts", "canonicalizeIP");
-const parseCACertificates = $newCppFunction("NodeTLS.cpp", "parseCACertificates", 1);
+const parseCACertificates = $bindgen("node_tls_binding.bind.ts", "parseCACertificates");
 
 const getTLSDefaultCiphers = $bindgen("rare_data.bind.ts", "getTLSDefaultCiphers");
 const setTLSDefaultCiphers = $bindgen("rare_data.bind.ts", "setTLSDefaultCiphers");

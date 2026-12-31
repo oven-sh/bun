@@ -149,8 +149,8 @@
 #include "JavaScriptCore/AOTMembersLeftOut.h"
 #include "GeneratedDOMURL.h"
 #include "GeneratedFetchHeaders.h"
+#include "GeneratedKeyObject.h"
 #include "GeneratedSubtleCrypto.h"
-#include "JSKeyObject.h"
 
 #include <string_view>
 #include <bun-usockets/src/internal/internal.h>
@@ -1696,17 +1696,12 @@ static std::optional<bool> temporalObjectsDequal(JSC::JSObject* o1, JSC::JSObjec
 // either. Own properties are still compared afterwards, like node does.
 static bool keyObjectsDequal(JSC::JSObject* o1, JSC::JSObject* o2)
 {
-    auto* key1 = dynamicDowncast<Bun::JSKeyObject>(o1);
-    auto* key2 = dynamicDowncast<Bun::JSKeyObject>(o2);
-    if (key1 || key2)
-        return key1 && key2 && key1->handle().equals(key2->handle()).value_or(false);
-
-    auto* cryptoKey1 = dynamicDowncast<Bun::JSCryptoKey>(o1);
-    auto* cryptoKey2 = dynamicDowncast<Bun::JSCryptoKey>(o2);
-    if (cryptoKey1 || cryptoKey2)
-        return cryptoKey1 && cryptoKey2 && Bun::KeyObject::cryptoKeysEqual(*cryptoKey1, *cryptoKey2);
-
-    return true;
+    using namespace Bun::Bindgen::Generated;
+    if (auto* key = dynamicDowncast<JSKeyObject>(o1))
+        return key->equals(o2);
+    if (auto* key = dynamicDowncast<JSCryptoKey>(o1))
+        return key->equals(o2);
+    return !o2->inherits<JSKeyObject>() && !o2->inherits<JSCryptoKey>();
 }
 
 // The per-type comparisons (Map, Set, Date, typed arrays, ...) are compiled once

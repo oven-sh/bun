@@ -1310,10 +1310,12 @@ const cppThrowThisTypeError = (type: ClassType, member: string) =>
     : `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(type.className)}, ${asciiLiteral(member)}))`;
 
 /** The same, in an accessor. */
-const cppThrowThisTypeErrorOfAccessor = (type: ClassType, member: string) =>
-  type.webIDL
-    ? cppThrowThisTypeError(type, member)
-    : `(scope.release(), Bun::throwInvalidThisError(globalObject, thisValue, ${asciiLiteral(type.className)}))`;
+const cppThrowAccessorThisTypeError = (type: ClassType, getter: Getter) =>
+  getter.invalidThis === "throwAsNode"
+    ? `Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.className)})`
+    : type.webIDL
+      ? cppThrowThisTypeError(type, getter.name)
+      : `(scope.release(), Bun::throwInvalidThisError(globalObject, thisValue, ${asciiLiteral(type.className)}))`;
 
 /** Code compiled ahead of time enters the method of an instance by its address. */
 const cppMethodLinkage = (type: ClassType, fn: FunctionDefinition) =>
@@ -1515,7 +1517,7 @@ const cppGetterLinkage = (type: ClassType) => (type.forBind ? "static " : "");
 const cppSetterPrologue = (type: ClassType, getter?: Getter) => `${cppPrologue}
     auto* thisObject = dynamicDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
-        ${getter?.invalidThis ? cppThrowThisTypeErrorOfAccessor(type, getter.name) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
+        ${getter?.invalidThis ? cppThrowAccessorThisTypeError(type, getter) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
         return false;
     }`;
 
@@ -1574,7 +1576,7 @@ function cppGetter(type: ClassType, getter: Getter): string {
   const get = getterHostFunctionName(type, getter);
   const getSymbol = getterSymbolName(type, getter);
   return `
-extern "C" SYSV_ABI JSC::EncodedJSValue ${getSymbol}(JSC::JSGlobalObject*, JSC::JSCell*);
+extern "C" SYSV_ABI JSC::EncodedJSValue ${getSymbol}(JSC::JSGlobalObject*, ${getter.receiver === "value" ? "JSC::EncodedJSValue" : "JSC::JSCell*"});
 ${cppGetterLinkage(type)}JSC_DECLARE_CUSTOM_GETTER(${get});
 JSC_DEFINE_CUSTOM_GETTER(${get}, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName${type.forBind ? " attributeName" : ""}))
 {
@@ -1584,12 +1586,14 @@ ${
     ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
     if (!thisObject) [[unlikely]]
         return JSC::throwVMDOMAttributeGetterTypeError(globalObject, scope, ${type.cpp}::info(), attributeName);`
-    : getter.invalidThis
-      ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
+    : getter.receiver === "value"
+      ? `    auto thisObject = JSC::JSValue::encode(JSC::JSValue::decode(thisValue).toThis(globalObject, JSC::ECMAMode::strict()));`
+      : getter.invalidThis
+        ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
     if (!thisObject) [[unlikely]] {
-        ${getter.invalidThis === "undefined" ? "return JSC::JSValue::encode(JSC::jsUndefined());" : `${cppThrowThisTypeErrorOfAccessor(type, getter.name)};\n        return {};`}
+        ${getter.invalidThis === "undefined" ? "return JSC::JSValue::encode(JSC::jsUndefined());" : `${cppThrowAccessorThisTypeError(type, getter)};\n        return {};`}
     }`
-      : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
+        : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
 }
 ${
@@ -1764,7 +1768,7 @@ ${privateFunctions
     type.prototypeBase === "Error" && !type.webIDL
       ? `    prototype->putDirectWithoutTransition(vm, JSC::Identifiers::nameAtom(), JSC::jsString(vm, WTF::String(${asciiLiteral(name)}).releaseImpl()), static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly));\n`
       : ""
-  }    Bun::putToStringTagWithoutTransition(vm, prototype, ${type.cpp}::info());`;
+  }${type.inheritsToStringTag ? "" : `    Bun::putToStringTagWithoutTransition(vm, prototype, ${type.cpp}::info());`}`;
   return `${cppSourceForCell(type, guards)}
 ${type.nativeFunctions.map(fn => cppMethod(type, fn)).join("")}${
     type.originalIterator
@@ -2621,7 +2625,9 @@ ${rustReturnKeepingStringsAlive(
     ? "bindgen::host_fn_construct_return(cx, result)"
     : type.passStructure
       ? "bindgen::host_fn_return(cx, result, bindgen::to_js::any)"
-      : "bindgen::host_fn_return(cx, result, |heap, value| bindgen::to_js::any(heap, bindgen::JsWrapper::create_with_structure(heap, structure, value)))",
+      : type.hasOwnStruct
+        ? "bindgen::host_fn_return(cx, result, |heap, value| bindgen::to_js::any(heap, bindgen::JsWrapper::create_with_structure(heap, structure, value)))"
+        : `bindgen::host_fn_return(cx, result, |heap, value: ${rustPath}| bindgen::to_js::any(heap, bindgen::JsWrapper::create_with(heap, |global| ${symbolName(type, "create")}(global, structure), value)))`,
 )}`,
     );
   }
@@ -2677,14 +2683,19 @@ ${rustHoldResult(method.answersThis ? unit : method.returns, { member: `${type.n
 
   for (const getter of [...type.getters, ...type.staticGetters]) {
     // JSC passes the receiver of an accessor in a register.
-    const holdReceiver = getter.isStatic ? "" : "let receiver = bun_jsc::EnsureStillAlive(JSValue::from_cell(this));\n";
+    const receiverIsValue = getter.receiver === "value";
+    const holdReceiver = getter.isStatic
+      ? ""
+      : `let receiver = bun_jsc::EnsureStillAlive(${receiverIsValue ? "this" : "JSValue::from_cell(this)"});\n`;
     const releaseReceiver = (returned: string) =>
       getter.isStatic ? returned : `{\n    let returned = ${returned};\n    drop(receiver);\n    returned\n}`;
     const get = `<${rustTarget}>::${getter.rustName}(${leading(getter.receiver, getter.passThis, getter.capability).join(", ")})`;
     thunks += rustThunk(
       getterSymbolName(type, getter),
       // The table of a constructor points at the thunk itself: a custom getter's receiver and property name follow.
-      getter.isStatic ? ["_: JSValue", "_: *const core::ffi::c_void"] : ["this: *mut core::ffi::c_void"],
+      getter.isStatic
+        ? ["_: JSValue", "_: *const core::ffi::c_void"]
+        : [receiverIsValue ? "this: JSValue" : "this: *mut core::ffi::c_void"],
       "JSValue",
       `${holdReceiver}${takeThis(getter.receiver, getter.passThis)}let result = ${infallible(get, getter.throws)};
 ${rustHoldResult(getter.type, { member: `${type.name}.${getter.name}` }, releaseReceiver(`bindgen::host_fn_return(cx, result, |heap, value| ${inRealmOfReceiver(getter.type)})`))}`,
@@ -2763,12 +2774,15 @@ unsafe extern "C" {
 }
 `;
 
+const definesOwnAccessorsAtCreation = (type: ClassType): boolean =>
+  type.base ? definesOwnAccessorsAtCreation(type.base) : type.ownGetters.length > 0 && !type.webIDL;
+
 function rustForPayload(type: ClassType, scope: RustScope): string {
   const { rustPath } = type;
   return `${rustDeclareCreateCell(type)}// SAFETY: the offset is \`static_assert\`ed against the C++ cell.
 unsafe impl bindgen::JsPayload for ${rustPath} {
     const PAYLOAD_OFFSET: usize = ${offsetOfPayload(type)};
-    const SHARED_THIS: bool = ${type.sharedThis};${type.base ? "\n    const FOLLOWS_PAYLOAD_OF_BASE: bool = true;" : ""}
+    const SHARED_THIS: bool = ${type.sharedThis};${type.base ? "\n    const FOLLOWS_PAYLOAD_OF_BASE: bool = true;" : ""}${definesOwnAccessorsAtCreation(type) ? "\n    const DEFINES_OWN_ACCESSORS_AT_CREATION: bool = true;" : ""}
     #[inline(always)]
     unsafe fn create_cell(global: *mut JSGlobalObject, structure: *mut core::ffi::c_void) -> core::ptr::NonNull<core::ffi::c_void> {
         // SAFETY: forwarded.
@@ -3410,6 +3424,12 @@ const rustTraitImports = (file: SchemaFile) =>
     .map(path => `\n    use ${path} as _;`)
     .join("");
 
+/** Such a file never names `JSGlobalObject`, and an unused import is an error. */
+const hasOnlyReturnedDictionaries = (file: SchemaFile) =>
+  file.types.length > 0 &&
+  file.functions.length === 0 &&
+  file.types.every(type => type instanceof DictionaryType && !type.accepted);
+
 /** Not a file whose functions all have their bodies in C++. */
 const hasRust = (file: SchemaFile) =>
   file.types.length > 0 ||
@@ -3438,7 +3458,7 @@ export function rustForCrate(files: readonly SchemaFile[]): string {
     clippy::redundant_closure
 )]
 pub mod ${file.origin.rustModule} {
-    use bun_jsc::${convertsValues(file) ? "{JSGlobalObject, JSValue, bindgen}" : "bindgen"};${rustTraitImports(file)}
+    use bun_jsc::${hasOnlyReturnedDictionaries(file) ? "{JSValue, bindgen}" : convertsValues(file) ? "{JSGlobalObject, JSValue, bindgen}" : "bindgen"};${rustTraitImports(file)}
 ${indent(
   file.types
     .map(type =>

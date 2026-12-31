@@ -441,6 +441,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "jest.bind.ts": null,
   "js_bun_spawn_bindings.bind.ts": "typeof Bun",
   "jsc_hooks.bind.ts": null,
+  "key_object.bind.ts": null,
   "linear_fifo_testing.bind.ts": null,
   "macros.bind.ts": null,
   "memory_pressure.bind.ts": null,
@@ -493,6 +494,8 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "vi_utils.bind.ts": null,
   "vi_wait.bind.ts": null,
   "virtual_machine_exports.bind.ts": null,
+  "x509_certificate.bind.ts": null,
+  "x509_jsc.bind.ts": null,
 };
 
 /** `jest` and `vi` each have their own function for these: `jestUseFakeTimers` and `viUseFakeTimers`. */

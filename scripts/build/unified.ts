@@ -73,6 +73,9 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunSignalActions.cpp",
   "src/jsc/bindings/RemovedFeature.cpp",
 
+  // Only assertions: standalone, so that it moves no other file into another bundle.
+  "src/boringssl_sys/boringssl_assertions.cpp",
+
   // These instantiate JSDOMConvert templates with JSC::* types whose toJS()
   // overloads live in namespace WebCore — ADL can't find them, so they rely
   // on ordinary lookup at template definition time. That fails if an earlier

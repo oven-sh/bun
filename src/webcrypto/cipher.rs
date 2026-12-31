@@ -123,7 +123,7 @@ impl Cipher {
                 (self.input_len + 1).next_multiple_of(AES_BLOCK_SIZE)
             }
             (Mode::Aead { tag_len, .. }, _) => self.input_len + tag_len,
-            (_, Material::Rsa(_, key)) => self.input_len.max(key.max_output_len()),
+            (_, Material::Rsa(_, key)) => self.input_len.max(key.size()),
             _ => self.input_len,
         };
         (len <= max_output_len()).then_some(len)

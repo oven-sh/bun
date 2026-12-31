@@ -1,5 +1,6 @@
 use core::cell::Cell;
 
+use bun_boringssl_sys::{ClearErrorOnReturn, OwnedX509};
 use bun_core::{RacyBytes, WTFStringImplStruct};
 
 use super::format::{
@@ -9,9 +10,10 @@ use super::format::{
 use super::message::{Attached, Attachment, Ports};
 use super::table::Hash;
 use super::value::Kind;
-use super::{Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, crypto_key, poll};
+use super::{
+    Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, crypto_key, key_object, poll,
+};
 use crate::bindgen::{Fillable, Fresh, FreshIfFillable, JsHeap, JsLocal};
-use crate::crypto_key::KeyType;
 use crate::error_instance::ErrorParts;
 use crate::js_array::ArrayStorage;
 use crate::js_array_buffer::ArrayBufferContents;
@@ -30,14 +32,8 @@ fn read_key<'a>(heap: &JsHeap<'a>, tag: u8, input: &mut Reader<'_>) -> Result<Js
     if tag == tag::CRYPTO_KEY {
         return crypto_key::read(heap, input.counted()?);
     }
-    let (kind, length) = match input.u8()? {
-        0 => (KeyType::Public, input.u64()?),
-        1 => (KeyType::Private, input.u64()?),
-        2 => (KeyType::Secret, input.u32()?.into()),
-        _ => return Err(Failure::Invalid),
-    };
-    let key = heap.try_import_key_object(kind, input.take(length)?)?;
-    key.map(JsLocal::as_value).ok_or(Failure::Invalid)
+    let key = key_object::read(input)?;
+    Ok(serializable::create_key_object(heap, key))
 }
 
 /// What comes with the bytes of a `Message`.
@@ -1733,8 +1729,9 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 self.pooled_since_14(blob)
             }
             tag::CERTIFICATE => {
-                let certificate = heap.try_import_certificate(self.input.counted()?)?;
-                self.pooled_since_14(certificate.ok_or(Failure::Invalid)?)
+                let _clear = ClearErrorOnReturn::new();
+                let cert = OwnedX509::from_der(self.input.counted()?).ok_or(Failure::Invalid)?;
+                self.pooled_since_14(serializable::create_x509_certificate(heap, cert))
             }
             _ => return Err(Failure::Invalid),
         })

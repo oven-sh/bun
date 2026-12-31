@@ -1,6 +1,7 @@
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
+import { createSecretKey } from "node:crypto";
 
 test("memory usage of Performance", () => {
   const initial = estimateShallowMemoryUsageOf(performance);
@@ -15,6 +16,18 @@ test("memory usage of Performance", () => {
   const final2 = estimateShallowMemoryUsageOf(performance);
   expect(final2).toBeGreaterThan(final);
   expect(final).toBeGreaterThan(initial);
+});
+
+test("a mark reports the KeyObject in its detail to the GC", () => {
+  const bytes = new Uint8Array(1 << 16).fill(1);
+  const detail = createSecretKey(bytes);
+  const before = estimateShallowMemoryUsageOf(performance);
+  try {
+    performance.mark("keys", { detail });
+    expect(estimateShallowMemoryUsageOf(performance) - before).toBeGreaterThanOrEqual(bytes.length);
+  } finally {
+    performance.clearMarks("keys");
+  }
 });
 
 test("getEntries() omits entries removed by clearMarks(name) and clearMeasures(name)", () => {

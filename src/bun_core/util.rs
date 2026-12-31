@@ -3213,7 +3213,7 @@ impl Drop for SensitiveCString {
 }
 
 /// Optimization-resistant memory zeroing — re-exported from `bun_alloc`.
-pub use bun_alloc::secure_zero;
+pub use bun_alloc::{secure_zero, secure_zero_uninit};
 
 // ── argv ──────────────────────────────────────────────────────────────────
 // `bun.argv` — process argv as a slice of NUL-terminated byte strings.

@@ -5,7 +5,9 @@ use bun_boringssl::pkey::{Der, Raw};
 use crate::error::with_own_error_queue;
 use crate::key::Material;
 use crate::symmetric::{CHACHA_KEY_LEN, is_aes_length};
-use crate::{Attributes, Curve, Family, Hash, Key, KeyType, PKey, RsaPrivate, Secret, ec, okp};
+use crate::{
+    Attributes, Curve, Family, Hash, Key, KeyType, PKey, RsaPrivate, Secret, ec, okp, rsa,
+};
 
 pub enum Stored {
     Aes(Secret),
@@ -81,7 +83,7 @@ impl Key {
                         private,
                     },
                 ) => {
-                    let key = PKey::from_rsa_numbers(&n, &e, private.as_deref())?;
+                    let key = rsa::from_numbers(&n, &e, private.as_deref())?;
                     (
                         private.map_or(Public, |_| Private),
                         Material::Rsa(hash, key),

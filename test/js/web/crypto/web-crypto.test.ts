@@ -2464,6 +2464,7 @@ describe.concurrent.skipIf(isDebug && !isASAN)("Buffer.allocUnsafeSlow()", () =>
     ["structuredClone that throws", "pkcs8"],
     ["serialize that grows and throws", "pkcs8"],
     ["structuredClone of a KeyObject", "pkcs8"],
+    ["serialize of a KeyObject that throws", "pkcs8"],
     ["MessageChannel", "pkcs8"],
     ["BroadcastChannel", "pkcs8"],
     ["wrapKey", "raw"],

@@ -118,6 +118,8 @@ const operations = {
       fails(DOMException.DATA_CLONE_ERR, () => serialize([filler(3000), key, filler(4000), fails])),
     ),
   "structuredClone of a KeyObject": async () => keep(structuredClone(await keyObject())),
+  "serialize of a KeyObject that throws": () =>
+    keyObject().then(key => fails(DOMException.DATA_CLONE_ERR, () => serialize([filler(5000), key, fails]))),
   async "MessageChannel"() {
     const { port1, port2 } = new MessageChannel();
     await post(port1, port2, await load());

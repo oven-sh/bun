@@ -2,6 +2,7 @@ use core::ops::Range;
 
 use bun_core::fmt::ItoaBuf;
 use bun_core::{EncodedSlice, SharedString, WTFString, WTFStringImplStruct};
+use bun_webcrypto::KeyType;
 
 use super::format::{
     self, Allocation, MAX_DEPTH, NON_INDEX_PROPERTIES, TERMINATOR, Tagged, Text, Writer, tag,
@@ -12,12 +13,11 @@ use super::table::{Addresses, Hash, Identities, IndexTable, RecentAddresses};
 use super::value::{Class, Kind};
 use super::{
     Context, Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, STEPS_PER_POLL, crypto_key,
-    poll,
+    key_object, poll,
 };
 use crate::bindgen::{
     BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, OrdinaryElements,
 };
-use crate::crypto_key::KeyType;
 use crate::js_array::Elements;
 use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
@@ -2110,28 +2110,6 @@ impl<'a> Serializer<'_, 'a> {
                     }
                 }
             }
-            Class::Certificate(certificate) => {
-                if self.record(object) {
-                    let der = certificate.export().ok_or(Failure::DataClone)?;
-                    self.out.writer.u8(tag::CERTIFICATE);
-                    self.out.writer.counted(der.bytes());
-                }
-            }
-            Class::KeyObject(key) => {
-                if self.record(object) {
-                    let (kind, exported) =
-                        (key.key_type(), key.export().ok_or(Failure::DataClone)?);
-                    self.out.key(kind, |writer| {
-                        writer.tagged_u8(tag::KEY_OBJECT, kind as u8);
-                        if kind == KeyType::Secret {
-                            writer.counted(exported.bytes());
-                        } else {
-                            writer.u64(exported.bytes().len() as u64);
-                            writer.slice(exported.bytes());
-                        }
-                    });
-                }
-            }
             Class::Other => return self.native_or_plain_object(object),
         }
         Ok(())
@@ -2156,6 +2134,15 @@ impl<'a> Serializer<'_, 'a> {
                 if !serializable::write_blob(value, &mut self.out.writer) {
                     return Err(Failure::DataClone);
                 }
+            }
+            serializable::Class::KeyObject if leaves_memory => {
+                let key = serializable::key_object_data_from_js(value).ok_or(Failure::DataClone)?;
+                key_object::write(&mut self.out.writer, &key)?;
+            }
+            serializable::Class::X509Certificate => {
+                let der = serializable::x509_from_js(value).and_then(|it| it.to_der());
+                self.out.writer.u8(tag::CERTIFICATE);
+                self.out.writer.counted(&der.ok_or(Failure::DataClone)?);
             }
             _ if leaves_memory => self.out.empty_object(),
             _ => {

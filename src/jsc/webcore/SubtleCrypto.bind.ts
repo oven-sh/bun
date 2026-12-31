@@ -58,18 +58,7 @@ export const CryptoKey = b.class({
       ...js,
     },
   },
-  calledFromCpp: {
-    /** A `WebCore::CryptoKeyType`. */
-    keyType: { returns: b.u8 },
-    isExtractable: { returns: b.bool, rustName: "get_extractable" },
-    hasSameAttributesAs: { args: { other: b.any }, returns: b.bool },
-    fromKeyObject: {
-      static: true,
-      args: { keyObject: b.any, algorithm: b.any, extractable: b.any, usages: b.any },
-      returns: b.any,
-      ...js,
-    },
-  },
+  calledFromCpp: { equals: { args: { other: b.any }, returns: b.bool } },
 });
 
 /**

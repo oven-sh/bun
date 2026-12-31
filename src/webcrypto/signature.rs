@@ -134,8 +134,8 @@ impl Verification {
             }
             (Scheme::Ed25519, Material::Okp(_, key)) => Some(
                 curve25519::ed25519_verify(key, signature, data)
-                    && !starts_with_point_of_small_order(key)
-                    && !starts_with_point_of_small_order(signature),
+                    && !curve25519::starts_with_point_of_small_order(key)
+                    && !curve25519::starts_with_point_of_small_order(signature),
             ),
             (Scheme::MlDsa { context }, Material::Akp(key)) => {
                 key.verify_message(context, signature, data)
@@ -147,9 +147,4 @@ impl Verification {
         }
         is_valid.or_fail()
     }
-}
-
-/// <https://w3c.github.io/webcrypto/#ed25519-operations-verify>, steps 2 and 3.
-fn starts_with_point_of_small_order(bytes: &[u8]) -> bool {
-    (bytes.first_chunk()).is_some_and(curve25519::ed25519_has_small_order)
 }

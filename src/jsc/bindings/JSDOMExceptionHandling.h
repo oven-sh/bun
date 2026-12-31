@@ -79,9 +79,4 @@ inline void propagateException(JSC::JSGlobalObject& lexicalGlobalObject, JSC::Th
         propagateException(lexicalGlobalObject, throwScope, value.releaseException());
 }
 
-ALWAYS_INLINE void propagateException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& throwScope, Exception&& exception)
-{
-    return propagateException(*lexicalGlobalObject, throwScope, WTF::move(exception));
-}
-
 } // namespace WebCore

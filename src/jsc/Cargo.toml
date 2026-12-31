@@ -23,12 +23,14 @@ bun_analytics.workspace = true
 bun_aot = { package = "bun_aot_interface", path = "../aot/interface" }
 bun_base64.workspace = true
 bun_boringssl.workspace = true
+bun_boringssl_sys.workspace = true
 bun_alloc.workspace = true
 bun_errno.workspace = true
 bun_core.workspace = true
 bun_bundler.workspace = true
 bun_collections.workspace = true
 bun_crash_handler.workspace = true
+bun_crypto.workspace = true
 bun_dotenv.workspace = true
 bun_event_loop.workspace = true
 bun_exe_format.workspace = true

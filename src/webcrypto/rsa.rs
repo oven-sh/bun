@@ -8,7 +8,7 @@ use crate::jwk::{Member as _, alg_with_hash};
 use crate::key::Material;
 use crate::{
     Attributes, Exported, ExportedJwk, Format, Hash, ImportedJwk, Key, KeyData, KeyType, PKey,
-    Result, RsaPrivate,
+    Result, RsaPrivate, Secret,
 };
 
 pub(crate) fn generate(bits: u32, exponent: &[u8]) -> Option<PKey> {
@@ -72,7 +72,22 @@ fn from_jwk(attributes: Attributes, jwk: &ImportedJwk) -> Option<PKey> {
         None => None,
     };
     // RFC 7518, 6.3.1.1.
-    PKey::from_rsa_numbers(n.strip_prefix(&[0]).unwrap_or(&n), &e, private.as_ref())
+    from_numbers(n.strip_prefix(&[0]).unwrap_or(&n), &e, private.as_ref())
+}
+
+/// No number may be without bytes.
+pub(crate) fn from_numbers(
+    n: &[u8],
+    e: &[u8],
+    private: Option<&RsaPrivate<Secret>>,
+) -> Option<PKey> {
+    let has_bytes = |number: &[u8]| (!number.is_empty()).then_some(());
+    has_bytes(n)?;
+    has_bytes(e)?;
+    if let Some(private) = private {
+        private.try_map(|it| has_bytes(it))?;
+    }
+    PKey::from_rsa_numbers(n, e, private)
 }
 
 pub(crate) fn export(key: &Key, hash: Hash, rsa: &PKey, format: Format) -> Result<Exported> {

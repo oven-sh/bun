@@ -1,15 +1,16 @@
 use core::fmt;
 use core::fmt::Write as _;
+use core::ops::Deref;
 
 use bun_boringssl::Secret;
-use bun_core::EncodedSlice;
+use bun_core::{EncodedSlice, String as BunString};
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, StringOrJsBytes};
-use bun_jsc::{JSGlobalObject, JSValue, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult};
 use bun_jsc::{JSPromise, JSPromiseStrong};
 
 use crate::generated_bindgen::password_object::{PasswordHashAlgorithm, PasswordHashOptions};
-use crate::node::crypto::{Password, copy_for_job};
+use crate::node::crypto::string_bytes::string_to_utf8;
 
 // The argon2/bcrypt API-surface shim lives at `crypto::pwhash` (this dir);
 // the implementation is wired there, not here.
@@ -494,6 +495,47 @@ fn schedule<Op: PasswordOp>(cx: &bun_jsc::JsThread<'_>, password: Secret, op: Op
         promise,
     );
     promise_value
+}
+
+/// The bytes of a buffer as they are now, or a string in UTF-8.
+enum Password<'b> {
+    Borrowed(&'b [u8]),
+    Ascii(BunString),
+    Encoded(Secret),
+}
+
+impl<'b> Password<'b> {
+    fn new<'a>(heap: &'b JsHeap<'a>, input: StringOrJsBytes<'a>) -> JsResult<Self> {
+        let string = match input {
+            StringOrJsBytes::Bytes(bytes) => return Ok(Self::Borrowed(bytes.get(heap))),
+            StringOrJsBytes::String(string) => string,
+        };
+        let text = string.to_encoded_slice();
+        if !text.is_16bit() && text.is_ascii() {
+            return Ok(Self::Ascii(string));
+        }
+        Ok(Self::Encoded(string_to_utf8(text)?))
+    }
+}
+
+impl Deref for Password<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Ascii(string) => string.to_encoded_slice().slice(),
+            Self::Encoded(bytes) => bytes,
+        }
+    }
+}
+
+fn copy_for_job<'a>(cx: &mut JsScope<'a>, input: StringOrJsBytes<'a>) -> JsResult<Secret> {
+    let copy = match Password::new(&cx.heap, input)? {
+        Password::Encoded(bytes) => bytes,
+        other => Secret::try_copy(&other).ok_or(JsError::OutOfMemory)?,
+    };
+    cx.global().vm().report_extra_memory(copy.len());
+    Ok(copy)
 }
 
 const EMPTY_PASSWORD: &str = "password must not be empty";

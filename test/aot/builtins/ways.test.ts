@@ -44,6 +44,8 @@ const held = [
   "self: is an accessor, and the table says Namespace",
 ];
 const engine = [
+  // node:crypto wraps it in deprecate(). The statement is the library's, so the compiler sees it.
+  "%ECDH%.prototype.setPublicKey: has another kind of callee than the table says",
   // What the library adds when node:zlib, node:perf_hooks and node:worker_threads are loaded.
   "%NativeZlib%.prototype.jsref: is not in the table",
   // injectFakeEmitter() in src/js/node/worker_threads.ts lays an object with `on`, `emit` and their kin between the prototype object and EventTarget.prototype. Two paths lead to the class.

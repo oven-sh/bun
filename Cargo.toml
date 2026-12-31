@@ -59,6 +59,7 @@ members = [
   "src/clap_macros",
   "src/crash_handler",
   "src/cron",
+  "src/crypto",
   "src/csrf",
   "src/webcrypto",
   "src/css_jsc",
@@ -450,6 +451,7 @@ bun_clap = { path = "src/clap" }
 bun_clap_macros = { path = "src/clap_macros" }
 bun_crash_handler = { path = "src/crash_handler" }
 bun_cron = { path = "src/cron" }
+bun_crypto = { path = "src/crypto" }
 bun_csrf = { path = "src/csrf" }
 bun_webcrypto = { path = "src/webcrypto" }
 bun_css_jsc = { path = "src/css_jsc" }

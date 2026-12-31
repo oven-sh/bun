@@ -6,19 +6,20 @@ use core::ffi::{c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
 
-use bun_boringssl_sys::{EVP_MD, EVP_PKEY_CTX, RSA, RSA_PKCS1_OAEP_PADDING, RSA_free};
+use bun_boringssl_sys::{
+    EVP_MD, EVP_PKEY, EVP_PKEY_CTX, OwnedEvpPkey, RSA, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PADDING,
+    RSA_PKCS1_PSS_PADDING, RSA_free,
+};
+use bun_core::strings::trim_leading_char;
 
 use crate::cipher::Direction;
 use crate::{Secret, succeeded};
 
-const RSA_PKCS1_PADDING: c_int = 1;
-const RSA_PKCS1_PSS_PADDING: c_int = 6;
 const OPENSSL_RSA_MAX_MODULUS_BITS: c_uint = 16384;
 const POINT_CONVERSION_UNCOMPRESSED: c_int = 4;
 const EC_PKEY_NO_PUBKEY: c_uint = 2;
 
 bun_opaque::opaque_handle! {
-    pub struct EvpPkey;
     struct EvpPkeyAlg;
     struct EvpMdCtx;
     struct RawPkcs8;
@@ -32,7 +33,6 @@ bun_opaque::opaque_handle! {
 }
 
 bun_opaque::owned_handle! {
-    pub PKey(EvpPkey) => EVP_PKEY_free;
     Context(EVP_PKEY_CTX) => EVP_PKEY_CTX_free;
     MessageContext(EvpMdCtx) => EVP_MD_CTX_free;
     Pkcs8(RawPkcs8) => PKCS8_PRIV_KEY_INFO_free;
@@ -43,12 +43,24 @@ bun_opaque::owned_handle! {
     EcPoint(RawEcPoint) => EC_POINT_free;
 }
 
-// SAFETY: its count of references is atomic.
-unsafe impl Send for PKey {}
-// SAFETY: once it is made, only what evp.h calls non-mutating is called on it.
-unsafe impl Sync for PKey {}
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct PKey(OwnedEvpPkey);
 
-/// `CBS`. CryptoKeyBinding.cpp asserts the layout of it and of `CBB`.
+impl From<OwnedEvpPkey> for PKey {
+    fn from(key: OwnedEvpPkey) -> Self {
+        Self(key)
+    }
+}
+
+impl core::ops::Deref for PKey {
+    type Target = EVP_PKEY;
+    fn deref(&self) -> &EVP_PKEY {
+        &self.0
+    }
+}
+
+/// `CBS`. boringssl_assertions.cpp asserts the layout of it and of `CBB`.
 #[repr(C)]
 struct Cbs {
     data: *const u8,
@@ -75,11 +87,7 @@ unsafe extern "C" {
     fn BN_CTX_free(ctx: *mut BnCtx);
 
     safe fn EVP_PKEY_new() -> Option<PKey>;
-    fn EVP_PKEY_free(key: *mut EvpPkey);
-    safe fn EVP_PKEY_dup_ref(key: &EvpPkey) -> PKey;
-    safe fn EVP_PKEY_copy_public(key: &EvpPkey) -> Option<PKey>;
-    safe fn EVP_PKEY_id(key: &EvpPkey) -> c_int;
-    safe fn EVP_PKEY_size(key: &EvpPkey) -> c_int;
+    safe fn EVP_PKEY_copy_public(key: &EVP_PKEY) -> Option<PKey>;
     safe fn EVP_pkey_ed25519() -> &'static EvpPkeyAlg;
     safe fn EVP_pkey_x25519() -> &'static EvpPkeyAlg;
     safe fn EVP_pkey_ml_dsa_44() -> &'static EvpPkeyAlg;
@@ -96,13 +104,13 @@ unsafe extern "C" {
         len: usize,
     ) -> Option<PKey>;
     fn EVP_PKEY_from_private_seed(alg: &EvpPkeyAlg, bytes: *const u8, len: usize) -> Option<PKey>;
-    fn EVP_PKEY_get_raw_public_key(key: &EvpPkey, out: *mut u8, len: &mut usize) -> c_int;
-    fn EVP_PKEY_get_raw_private_key(key: &EvpPkey, out: *mut u8, len: &mut usize) -> c_int;
-    fn EVP_PKEY_get_private_seed(key: &EvpPkey, out: *mut u8, len: &mut usize) -> c_int;
+    fn EVP_PKEY_get_raw_public_key(key: &EVP_PKEY, out: *mut u8, len: &mut usize) -> c_int;
+    fn EVP_PKEY_get_raw_private_key(key: &EVP_PKEY, out: *mut u8, len: &mut usize) -> c_int;
+    fn EVP_PKEY_get_private_seed(key: &EVP_PKEY, out: *mut u8, len: &mut usize) -> c_int;
     fn EVP_parse_public_key(input: &mut Cbs) -> Option<PKey>;
     fn EVP_parse_private_key(input: &mut Cbs) -> Option<PKey>;
-    fn EVP_marshal_public_key(out: *mut Cbb, key: &EvpPkey) -> c_int;
-    fn EVP_marshal_private_key(out: *mut Cbb, key: &EvpPkey) -> c_int;
+    fn EVP_marshal_public_key(out: *mut Cbb, key: &EVP_PKEY) -> c_int;
+    fn EVP_marshal_private_key(out: *mut Cbb, key: &EVP_PKEY) -> c_int;
     fn d2i_PKCS8_PRIV_KEY_INFO(
         out: *mut c_void,
         input: &mut *const u8,
@@ -111,7 +119,7 @@ unsafe extern "C" {
     fn PKCS8_PRIV_KEY_INFO_free(info: *mut RawPkcs8);
     safe fn EVP_PKCS82PKEY(info: &RawPkcs8) -> Option<PKey>;
 
-    safe fn EVP_PKEY_CTX_new(key: &EvpPkey, engine: Option<&Unused>) -> Option<Context>;
+    safe fn EVP_PKEY_CTX_new(key: &EVP_PKEY, engine: Option<&Unused>) -> Option<Context>;
     fn EVP_PKEY_CTX_free(ctx: *mut EVP_PKEY_CTX);
     safe fn EVP_PKEY_sign_init(ctx: &EVP_PKEY_CTX) -> c_int;
     safe fn EVP_PKEY_verify_init(ctx: &EVP_PKEY_CTX) -> c_int;
@@ -120,7 +128,8 @@ unsafe extern "C" {
     safe fn EVP_PKEY_derive_init(ctx: &EVP_PKEY_CTX) -> c_int;
     safe fn EVP_PKEY_encapsulate_init(ctx: &EVP_PKEY_CTX, params: Option<&Unused>) -> c_int;
     safe fn EVP_PKEY_decapsulate_init(ctx: &EVP_PKEY_CTX, params: Option<&Unused>) -> c_int;
-    safe fn EVP_PKEY_derive_set_peer(ctx: &EVP_PKEY_CTX, peer: &EvpPkey) -> c_int;
+    safe fn EVP_PKEY_derive_set_peer(ctx: &EVP_PKEY_CTX, peer: &EVP_PKEY) -> c_int;
+    safe fn EVP_PKEY_CTX_set_dh_pad(ctx: &EVP_PKEY_CTX, pad: c_int) -> c_int;
     safe fn EVP_PKEY_CTX_set_rsa_padding(ctx: &EVP_PKEY_CTX, padding: c_int) -> c_int;
     safe fn EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: &EVP_PKEY_CTX, len: c_int) -> c_int;
     safe fn EVP_PKEY_CTX_set_signature_md(ctx: &EVP_PKEY_CTX, md: &'static EVP_MD) -> c_int;
@@ -183,14 +192,14 @@ unsafe extern "C" {
         inner: &mut *mut EVP_PKEY_CTX,
         md: *const EVP_MD,
         engine: *mut c_void,
-        key: &EvpPkey,
+        key: &EVP_PKEY,
     ) -> c_int;
     fn EVP_DigestVerifyInit(
         ctx: &EvpMdCtx,
         inner: &mut *mut EVP_PKEY_CTX,
         md: *const EVP_MD,
         engine: *mut c_void,
-        key: &EvpPkey,
+        key: &EVP_PKEY,
     ) -> c_int;
     fn EVP_DigestSign(
         ctx: &EvpMdCtx,
@@ -221,8 +230,8 @@ unsafe extern "C" {
     safe fn RSA_get0_dmp1(rsa: &RSA) -> Option<&Bignum>;
     safe fn RSA_get0_dmq1(rsa: &RSA) -> Option<&Bignum>;
     safe fn RSA_get0_iqmp(rsa: &RSA) -> Option<&Bignum>;
-    fn EVP_PKEY_set1_RSA(key: &EvpPkey, rsa: &RSA) -> c_int;
-    safe fn EVP_PKEY_get0_RSA(key: &EvpPkey) -> Option<&RSA>;
+    fn EVP_PKEY_set1_RSA(key: &EVP_PKEY, rsa: &RSA) -> c_int;
+    safe fn EVP_PKEY_get0_RSA(key: &EVP_PKEY) -> Option<&RSA>;
 
     safe fn EC_KEY_new_by_curve_name(curve: Curve) -> Option<EcKey>;
     safe fn EC_KEY_dup(key: &RawEcKey) -> Option<EcKey>;
@@ -272,8 +281,8 @@ unsafe extern "C" {
         signature_len: usize,
         key: &RawEcKey,
     ) -> c_int;
-    fn EVP_PKEY_set1_EC_KEY(key: &EvpPkey, ec: &RawEcKey) -> c_int;
-    safe fn EVP_PKEY_get0_EC_KEY(key: &EvpPkey) -> Option<&RawEcKey>;
+    fn EVP_PKEY_set1_EC_KEY(key: &EVP_PKEY, ec: &RawEcKey) -> c_int;
+    safe fn EVP_PKEY_get0_EC_KEY(key: &EVP_PKEY) -> Option<&RawEcKey>;
 }
 
 /// By NID.
@@ -281,6 +290,8 @@ unsafe extern "C" {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Rsa = 6,
+    Dh = 28,
+    Dsa = 116,
     Ec = 408,
     X25519 = 948,
     Ed25519 = 949,
@@ -295,7 +306,7 @@ impl Kind {
     /// `None` for those that have parameters.
     fn alg(self) -> Option<&'static EvpPkeyAlg> {
         Some(match self {
-            Self::Rsa | Self::Ec => return None,
+            Self::Rsa | Self::Dh | Self::Dsa | Self::Ec => return None,
             Self::X25519 => EVP_pkey_x25519(),
             Self::Ed25519 => EVP_pkey_ed25519(),
             Self::MlDsa44 => EVP_pkey_ml_dsa_44(),
@@ -444,11 +455,6 @@ impl Bignum {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn Bun__RSA__isModulusOf(n: &Bignum, p: &Bignum, q: &Bignum) -> bool {
-    n.is_modulus_of(p, q) == Some(true)
-}
-
 /// `write` gets null, for which it stores how much room it needs, and then that much room and its length.
 fn measure_then_write(write: impl Fn(*mut u8, &mut usize) -> c_int) -> Option<Secret> {
     let mut len = 0;
@@ -461,20 +467,9 @@ fn measure_then_write(write: impl Fn(*mut u8, &mut usize) -> c_int) -> Option<Se
     Some(out.truncated(len))
 }
 
-impl Clone for PKey {
-    fn clone(&self) -> Self {
-        EVP_PKEY_dup_ref(self)
-    }
-}
-
 impl PKey {
     pub fn is(&self, kind: Kind) -> bool {
-        EVP_PKEY_id(self) == kind as c_int
-    }
-
-    /// Of a signature or a ciphertext.
-    pub fn max_output_len(&self) -> usize {
-        EVP_PKEY_size(self).try_into().unwrap_or(0)
+        self.id() == kind as c_int
     }
 
     pub fn generate(kind: Kind) -> Option<Self> {
@@ -565,13 +560,14 @@ impl PKey {
         Self::of_rsa(&rsa)
     }
 
-    /// No number may be without bytes, and `n` has to be `p * q`. The rest is checked when the key is used.
+    /// `n` has to be `p * q`. The rest is checked when the key is used.
     pub fn from_rsa_numbers(
         n: &[u8],
         e: &[u8],
         private: Option<&RsaPrivate<Secret>>,
     ) -> Option<Self> {
-        let number = |bytes: &[u8]| Number::new(bytes).filter(|_| !bytes.is_empty());
+        // BoringSSL computes on leading zeros, which the checks of the sizes do not count.
+        let number = |bytes: &[u8]| Number::new(trim_leading_char(bytes, 0));
         let (rsa, n, e) = (RSA_new()?, number(n)?, number(e)?);
         let Some(private) = private else {
             // SAFETY: nothing else refers to the new key.
@@ -836,10 +832,14 @@ impl PKey {
         })
     }
 
+    /// Keeps the leading zeros.
     pub fn derive(&self, peer: &Self) -> Option<Secret> {
         #[expect(clippy::redundant_closure, reason = "a C function is no `FnOnce`")]
         let ctx = self.context(|it| EVP_PKEY_derive_init(it))?;
         succeeded(EVP_PKEY_derive_set_peer(&ctx, peer))?;
+        if self.is(Kind::Dh) {
+            succeeded(EVP_PKEY_CTX_set_dh_pad(&ctx, 1))?;
+        }
         // SAFETY: see `measure_then_write`.
         measure_then_write(|out, len| unsafe { EVP_PKEY_derive(&ctx, out, len) })
     }

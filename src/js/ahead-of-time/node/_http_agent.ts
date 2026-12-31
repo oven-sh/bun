@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 818e5b5608510097e1b4475ceb6b456317f68e127941d6c6edc76ee9707c7281.
+// Written against that file with the SHA-256 afcf83c8a9e3f09ec06482ab363b966f3dd913c233dfdaf99b23577a7037a63a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -153,6 +153,7 @@ function failAbandonedRequest(req: any, isUnrefed: boolean) {
   // The main thread would have exited in this one's place.
   if (isUnrefed || req.destroyed) req.once("error", () => {});
   if (req.destroyed) return void req.onSocket(null);
+  if (!isUnrefed) require("internal/threads").warnOnceOfCutOff("A request that was waiting for a socket");
   try {
     throwConcurrentAccessError(
       "The thread of this request ended while it was waiting for a socket. Await the response there",

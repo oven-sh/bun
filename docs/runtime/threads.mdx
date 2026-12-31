@@ -989,6 +989,8 @@ A request that waits for a socket of an `http.Agent`, because of `maxSockets` or
 
 A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive between queries either. If `fn` doesn't await it and it waits for only such a promise, the thread ends, the server rolls it back, and `begin()` rejects with `Connection closed because its thread has ended`.
 
+A package can drop these errors, so Bun also prints a warning, once for each kind of work that the end of a thread cuts off: a paused `node:net` connection that has a reader, a half-open one that a `Readable` is piped into, one that was waiting for its `lookup`, a queued request and a `Bun.SQL` transaction. The main thread prints it from its event loop. For a lookup that waits for the answer, and for SQLite until the transaction's callback has settled. The warning doesn't cover a socket that you have unref'd, or the body of a `fetch()` or `node:http` response.
+
 When a thread ends, an idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. On any other thread it's an ordinary error. While `fn` itself awaits such a socket, the thread and the socket stay, and `join()` and `asyncJoin()` wait for as long as the peer is silent.
 
 An unref'd `node:net` socket is closed when its thread ends. If its peer has sent something that wasn't read, or sends more, the connection is reset. The peer can then lose what it hasn't read yet, even after the callback of `write()` or `end()` has run. If the data must arrive, don't unref the socket.

@@ -79,6 +79,7 @@ function failAbandonedRequest(req: any, isUnrefed: boolean) {
   // The main thread would have exited in this one's place.
   if (isUnrefed || req.destroyed) req.once("error", () => {});
   if (req.destroyed) return void req.onSocket(null);
+  if (!isUnrefed) require("internal/threads").warnOnceOfCutOff("A request that was waiting for a socket");
   try {
     throwConcurrentAccessError(
       "The thread of this request ended while it was waiting for a socket. Await the response there",

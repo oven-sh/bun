@@ -28,6 +28,16 @@ function collectWarnings() {
   return codes;
 }
 
+/** The result checks that there has been exactly that warning. */
+function expectCutOff(what) {
+  const messages = [];
+  process.removeAllListeners("warning").on("warning", ({ message }) => messages.push(message.split(" because")[0]));
+  return async () => {
+    await pollUntil(() => messages.length > 0);
+    assert.deepStrictEqual(messages, [`${what} was cut off`]);
+  };
+}
+
 /** The thread ends without waiting for the promise of `fn`. */
 const leftByThread = async fn => (await new Thread(() => [fn()]).asyncJoin())[0];
 
@@ -1018,6 +1028,7 @@ const cases = {
   },
 
   async "what a thread has left of a connection does not end as if it were whole"() {
+    const checkWarning = expectCutOff("A paused connection");
     const net = require("node:net");
     const tls = require("node:tls");
     const http2 = require("node:http2");
@@ -1057,6 +1068,7 @@ const cases = {
       // Nobody reads this one, or listens to its errors.
       await new Thread(async () => void (await open()).on("end", assert.fail)).asyncJoin();
     }
+    await checkWarning();
   },
 
   async "a socket whose thread has ended hands out what has arrived, and then fails"() {
@@ -1155,6 +1167,7 @@ const cases = {
   },
 
   async "a pipe into a socket is cut short with its thread, unless that is kept alive"() {
+    const checkWarning = expectCutOff("A half-open connection");
     const net = require("node:net");
     const { once } = require("node:events");
     const { Readable } = require("node:stream");
@@ -1191,6 +1204,7 @@ const cases = {
       server.close();
     }
     assert.deepStrictEqual(received, { nothing: "a", timer: "ab", waitAsync: "ab" });
+    await checkWarning();
   },
 
   async "a socket whose handle is unref'd closes quietly with its thread"() {
@@ -1259,6 +1273,7 @@ const cases = {
   },
 
   async "a pipe that its thread cuts off is an uncaught error"() {
+    const checkWarning = expectCutOff("A paused connection");
     const net = require("node:net");
     const tls = require("node:tls");
     const send = socket => socket.on("error", () => {}).write(Buffer.alloc(4e6, "HTTP/1.1 200 OK\r\n\r\n"));
@@ -1281,6 +1296,7 @@ const cases = {
       const { code } = await uncaughtErrorOf(drain);
       assert.deepStrictEqual([code, sink.writableEnded, !!source.complete], ["ECONNRESET", false, false], String(open));
     }
+    await checkWarning();
 
     const warnings = collectWarnings();
     async function accept({ createServer, connect }, event) {

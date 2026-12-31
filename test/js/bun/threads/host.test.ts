@@ -219,6 +219,9 @@ describe("the event loop of a thread", () => {
      } } });
      const url = "postgres://user@127.0.0.1:" + server.port + "/db?sslmode=disable";
      const joined = Promise.withResolvers();
+     const warnings = [];
+     process.removeAllListeners("warning").on("warning", ({ message }) => warnings.push(message));
+     process.on("exit", () => console.log(warnings.join("\\n")));
      for (const callback of [() => joined.promise, transaction => transaction.unsafe("hang up")]) {
        const [failure] = await new Thread(() => [new Bun.SQL(url, { max: 1 }).begin(callback).catch(error => error)]).asyncJoin();
        const error = await failure;
@@ -228,6 +231,7 @@ describe("the event loop of a thread", () => {
     [
       "ERR_POSTGRES_CONNECTION_CLOSED Connection closed because its thread has ended. Await the transaction in the thread's function",
       "ERR_POSTGRES_CONNECTION_CLOSED Connection closed",
+      "An SQL transaction was cut off because its thread has ended. Return or await the promise of that work in the thread's function",
     ],
   );
 

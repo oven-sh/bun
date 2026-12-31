@@ -504,6 +504,66 @@ const scenes = {
     await close(server);
   },
 
+  async warningsOfWorkThatIsCutOff() {
+    const warnings = [];
+    process.on("warning", ({ code, message }) => warnings.push(`${Thread.current.id} ${code} ${message}`));
+    const peers = [];
+    const serve = use => net.createServer(peer => (peers.push(peer), use(peer.on("error", noop))));
+    const servers = [
+      serve(peer => peer.write("HTTP/1.1 200 OK\r\n\r\n" + Buffer.alloc(1e6, "a"))),
+      serve(peer => peer.end()),
+    ];
+    const [sends, ends] = await Promise.all(servers.map(listen));
+    const connect = (port, options) => net.connect({ host, port, ...options }).on("error", noop);
+    const halfOpen = () => connect(ends, { allowHalfOpen: true }).resume();
+    const closeOf = socket => new Promise(resolve => socket.on("close", resolve));
+    const lookUp = later => connect(ends, { host: "a.test", lookup: (_, it, answer) => later.then(() => answer(...found(it))) });
+    const agent = new http.Agent({ maxSockets: 1, lookup: noop });
+    const get = () => http.get({ host: "a.test", agent }).on("error", noop);
+    const begin = use => new Bun.SQL(":memory:").begin(use).catch(noop);
+
+    // `later` resolves once the Thread has ended.
+    async function warningsOf(work) {
+      const { promise, resolve } = Promise.withResolvers();
+      const [done] = await new Thread(() => [work(promise)]).asyncJoin();
+      resolve();
+      await done;
+      await new Promise(setImmediate);
+      return warnings.splice(0);
+    }
+    for (const work of [
+      () => connect(sends),
+      () => connect(sends).on("data", noop).pause().unref(),
+      () => http.get({ host, port: sends }, noop),
+      halfOpen,
+      () => pipeline(halfOpen(), new PassThrough().resume()),
+      () => new PassThrough().pipe(halfOpen().on("end", net.Socket.prototype.unref)),
+      later => closeOf(lookUp(later).unref()),
+      later => lookUp(later).destroy(),
+      () => (get(), get().destroy()),
+      () => (get().on("socket", socket => socket.unref()), get()),
+      () => begin(noop),
+    ])
+      same(await warningsOf(work), [], String(work));
+
+    for (const [what, work] of [
+      ["A paused connection", () => connect(sends).on("data", noop).pause()],
+      ["A half-open connection", () => new PassThrough().pipe(halfOpen())],
+      ["A connection that was waiting for its lookup", later => closeOf(lookUp(later))],
+      ["A request that was waiting for a socket", () => (get(), get(), get())],
+      ["An SQL transaction", later => begin(() => later)],
+    ]) {
+      const seen = once(process, "warning");
+      same(await warningsOf(async later => (await work(later), seen)), [
+        `0 ECONNRESET ${what} was cut off because its thread has ended. Return or await the promise of that work in the thread's function`,
+      ]);
+      same(await warningsOf(work), [], what);
+    }
+    agent.destroy();
+    for (const peer of peers) peer.destroy();
+    await Promise.all(servers.map(close));
+  },
+
   async closingSessionOfAnotherThread() {
     const server = http2.createServer();
     await listen(server);

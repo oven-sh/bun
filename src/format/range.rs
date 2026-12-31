@@ -264,15 +264,8 @@ type Path<'a> = SmallVec<[AstNodes<'a>; 16]>;
 /// Prettier's `locStart`, which includes leading decorators.
 fn loc_start(node: AstNodes<'_>) -> u32 {
     let class = match node {
-        // Babel's `Program` starts at the start of the text, typescript-estree's at the first
-        // token.
         AstNodes::Program(Program(file)) => {
-            let first = if file.has_bom() { BOM.len() as u32 } else { 0 };
-            return match (file.is_javascript(), file.body().first()) {
-                (true, _) => first,
-                (false, Some(statement)) => loc_start(node_as_ast_nodes(Node::Stmt(statement))),
-                (false, None) => node.span().end,
-            };
+            return if file.has_bom() { BOM.len() as u32 } else { 0 };
         }
         AstNodes::Class(class) => Some(class),
         AstNodes::ExportNamedDeclaration(statement)

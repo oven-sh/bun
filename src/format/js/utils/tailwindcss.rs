@@ -11,6 +11,7 @@ use super::string::{FormatLiteralStringToken, StringLiteralParentKind};
 use crate::options::HtmlRoot;
 use crate::prelude::*;
 use crate::tailwind::{Ends, Names, Oxc, Tailwind};
+use bun_lint::language::PrettierParser;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -315,9 +316,11 @@ fn collapse_by_plugin<'a>(leaf: Span, parent: AstNodes<'a>, f: &Formatter<'a>) -
     if !is_sorted {
         return None;
     }
-    let texts = match f.context().has_babel_tree() || is_parsed_by_oxc(tailwind, f) {
-        true => Texts::Sorted,
-        false => Texts::Unseen,
+    let texts = match f.file().prettier_parser() {
+        PrettierParser::TypeScript | PrettierParser::Flow if !is_parsed_by_oxc(tailwind, f) => {
+            Texts::Unseen
+        }
+        _ => Texts::Sorted,
     };
     enclosing.reverse();
     Some(collapse_among(&enclosing, leaf, tailwind, (true, texts)))
@@ -326,7 +329,7 @@ fn collapse_by_plugin<'a>(leaf: Span, parent: AstNodes<'a>, f: &Formatter<'a>) -
 /// How much of a template's texts the plugin sees when it decides about the expressions between them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texts {
-    /// Nothing: TypeScript's tree doesn't have the positions it looks up, and in Vue it doesn't look.
+    /// Nothing: the trees of `typescript` and `flow` don't have the positions it looks up, and in Vue it doesn't look.
     Unseen,
     Unsorted,
     /// It has already sorted them.

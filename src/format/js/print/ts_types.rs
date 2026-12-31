@@ -35,10 +35,7 @@ pub(crate) fn write_ts_type_reference<'a>(
     f: &mut Formatter<'a>,
 ) {
     // Fast path: which node this is only matters for a long name and for comments.
-    if f.is_quiet()
-        && name.len() <= 2
-        && !f.file().is_javascript()
-        && !keeps_parentheses_of_intrinsic(f)
+    if f.is_quiet() && name.len() <= 2 && !f.file().is_flow() && !keeps_parentheses_of_intrinsic(f)
     {
         f.join_with(".")
             .entries(name.parts().map(|part| source_text(part.span())));
@@ -57,7 +54,7 @@ pub(crate) fn write_ts_type_reference<'a>(
             [heritage_name(name), type_arguments(args, Node::Type(ty))]
         );
     }
-    if args.is_empty() && f.file().is_javascript() {
+    if args.is_empty() && f.file().is_flow() {
         // Flow's other name for `boolean`.
         if name.len() == 1 && ty.text() == b"bool" {
             return write!(f, "boolean");
@@ -327,8 +324,7 @@ impl<'a> Format<'a> for FormatTSSignature<'a> {
 
 impl<'a> FormatTSSignature<'a> {
     fn write_separator(&self, f: &mut Formatter<'a>) {
-        // Types in a JavaScript file are Flow's. A module's attributes have commas too.
-        if f.file().is_javascript() || self.owner == SignaturesOf::ModuleAttributes {
+        if f.file().is_flow() || self.owner == SignaturesOf::ModuleAttributes {
             return match (self.owner, self.next_signature) {
                 (SignaturesOf::Interface, _) => write!(f, ";"),
                 (_, None) if super::flow::is_inexact_mark(self.signature) => {}

@@ -266,7 +266,7 @@ impl<'e> ForRules<'e> {
             return Err(Reason::Option);
         }
         if Kind::with_options(path, &resolved.options).is_none() {
-            let _ = resolved.options.set(b"parser", b"babel");
+            resolved.infer_parser(b"babel");
         }
         let kind = Kind::with_options(path, &resolved.options);
         tailwind::only_where_sorted(&mut resolved.options, kind);

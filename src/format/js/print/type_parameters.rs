@@ -67,7 +67,7 @@ fn should_force_trailing_comma_for_arrow_function<'a>(
         && !params
             .first()
             .is_some_and(|param| param.constraint().is_some())
-        && !f.filepath().ends_with(b".ts")
+        && (!f.filepath().ends_with(b".ts") || f.file().is_tsx())
         && !f.file().is_flow()
 }
 
@@ -230,9 +230,8 @@ impl<'a> FormatTypeArguments<'a> {
             })
             && !is_arrow_function_variable_type_argument(self);
 
-        // TypeScript doesn't allow a `,` after the last type argument. Flow does, and types in a JavaScript file are
-        // Flow's.
-        let trailing_separator = match f.file().is_javascript() && !should_inline {
+        // TypeScript doesn't allow a `,` after the last type argument. Flow does.
+        let trailing_separator = match f.file().is_flow() && !should_inline {
             true => FormatTrailingCommas::ES5.trailing_separator(f.options()),
             false => TrailingSeparator::Disallowed,
         };

@@ -1734,6 +1734,7 @@ exports.format = async text => "<!-- by Prettier -->\\n" + text;
       // An unescaped name, reordered modifiers, and an expanded shorthand.
       [`${typescript}{b\\u{63}}\n`, `${typescript}{bc}\n`],
       [`${typescript}{class{static private b}}\n`, `${typescript}{class {\n  private static b;\n}}\n`],
+      [`${typescript}{class{private declare b}}\n`, `${typescript}{class {\n  declare private b;\n}}\n`],
       ["{#each b as { c = {d,e} }}y{/each}\n", "{#each b as { c = { d: d, e: e } }}y{/each}\n"],
       // The value of a `style:` directive is wrapped like text.
       [

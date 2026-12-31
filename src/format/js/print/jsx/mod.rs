@@ -39,21 +39,16 @@ impl<'a> Format<'a> for FormatJsxName<'a> {
 
 /// `a`, `a-b`, `a:b`, with the names' comments.
 fn write_jsx_identifier<'a>(span: Span, f: &mut Formatter<'a>) {
-    let text = f.source_text().text_for(&span);
-    let is_part =
-        |b: &&u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-') || **b >= 0x80;
-    let namespace_len = text.iter().take_while(is_part).count() as u32;
-    if namespace_len == span.len() {
-        return format_name(span, f, |f| write!(f, text_without_whitespace(text)));
-    }
-    let namespace = Span::new(span.start, span.start + namespace_len);
-    let name = Span::new(
-        span.end - text.iter().rev().take_while(is_part).count() as u32,
-        span.end,
-    );
-    format_name(namespace, f, |f| write!(f, source_text(namespace)));
+    let write_name = |span: Span, f: &mut Formatter<'a>| {
+        let text = f.source_text().text_for(&span);
+        format_name(span, f, |f| write!(f, text_without_whitespace(text)));
+    };
+    let Some((namespace, name)) = f.file().jsx_namespace_and_name(span.start) else {
+        return write_name(span, f);
+    };
+    write_name(namespace, f);
     write!(f, ":");
-    format_name(name, f, |f| write!(f, source_text(name)));
+    write_name(name, f);
 }
 
 /// `</a>`. Prettier's `printJsxClosingElement`.

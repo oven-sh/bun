@@ -77,10 +77,10 @@ pub(super) enum ImportOrExport {
 
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if the file is parsed the way acorn or Babel parse it. They report as syntax errors
-    /// what TypeScript's parser leaves to the checker.
+    /// what TypeScript's parser leaves to the checker. So does a formatter, because the tree lacks those tokens.
     #[inline]
     fn parses_like_acorn_or_babel(&self) -> bool {
-        self.is_ecmascript || self.options.dialect.is_babel()
+        self.is_ecmascript || self.options.dialect.is_babel() || self.options.attach_comments
     }
 
     /// `parseModuleSpecifier` plus the import attributes after it. Returns the specifier's text and
@@ -727,9 +727,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// True if `import source x from "m"` and `import.source("m")` are syntax in the file's dialect. In a TypeScript
-    /// file they are in every dialect, as in TypeScript 7.1.
+    /// file they are in every dialect, as in TypeScript 7.1, except for Prettier's `typescript`.
     pub(super) fn has_source_phase(&self) -> bool {
-        if !self.options.language.is_javascript() {
+        if !self.options.language.is_javascript() && !self.options.attach_comments {
             return true;
         }
         self.options.dialect.family != ParserFamily::Estree
@@ -886,10 +886,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             if self.eat(T::As) {
                 let name = self.module_export_name();
                 (alias, alias_pos) = (name.text, name.pos);
-                // Babel's `ExportNamespaceSpecifier`. typescript-estree has no such node.
-                if self.options.language.is_javascript() {
-                    self.finish_name(star_pos, self.prev_end());
-                }
+                // Babel's `ExportNamespaceSpecifier`.
+                self.finish_name(star_pos, self.prev_end());
             }
             self.expect(T::From);
             let attributes_base = self.f.import_attributes.len();

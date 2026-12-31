@@ -12,7 +12,7 @@ use crate::ir::width::string_width;
 use crate::js::format::format_name;
 use crate::prelude::*;
 use crate::write;
-use bun_lint::linter::is_flow_file;
+use bun_lint::language::PrettierParser;
 use bun_lint::utils::LINEAR_SEARCH_MAX;
 use std::borrow::Cow;
 
@@ -186,9 +186,8 @@ fn printed_key<'a>(
             let printed = format_trimmed_number(source);
             // Prettier's `isKeySafeToQuote`: not in TypeScript, where it changes the type, and only if the number is
             // written the same way it converts to a string.
-            let is_safe_to_quote = (f.context().has_babel_tree() || f.file().is_flow())
-                && is_simple_number(&printed)
-                && name.bytes() == &*printed;
+            let is_safe_to_quote =
+                !is_typescript(f) && is_simple_number(&printed) && name.bytes() == &*printed;
             match is_safe_to_quote && should_quote_keys(parent, f) {
                 true => quoted(&printed, f),
                 false => printed,
@@ -204,6 +203,11 @@ fn is_parser_for_programs(f: &Formatter<'_>) -> bool {
         && f.options().mdx != Some(MdxBlock::Jsx)
 }
 
+/// Prettier's `isTypeScript`.
+fn is_typescript(f: &Formatter<'_>) -> bool {
+    f.file().prettier_parser().is_typescript() && is_parser_for_programs(f)
+}
+
 /// Prettier's `isKeySafeToUnquote`. `string` is a string literal that names `parent`. Returns it without its quotes.
 fn unquoted<'a>(
     string: &'a [u8],
@@ -214,7 +218,7 @@ fn unquoted<'a>(
     if has_substitution_of_html_template(content, f.options()) {
         return None;
     }
-    let is_javascript = f.file().is_javascript();
+    let parser = f.file().prettier_parser();
     let is_safe = match parent {
         // Angular's lexer only has ASCII names. Prettier prints `{ größe: a }`, which Angular rejects.
         _ if f.options().in_html.root.is_angular() && !content.is_ascii() => false,
@@ -222,27 +226,20 @@ fn unquoted<'a>(
         // With `strictPropertyInitialization`, TypeScript treats a property with a quoted name
         // differently.
         Some(AstNodes::PropertyDefinition(member))
-            if !is_javascript
-                && !member
-                    .modifiers()
-                    .iter()
-                    .any(|it| it.flag() == Flags::ABSTRACT) =>
+            if is_typescript(f)
+                && (parser == PrettierParser::BabelTs
+                    || !(member.modifiers().iter()).any(|it| it.flag() == Flags::ABSTRACT)) =>
         {
             false
         }
         // In TypeScript, `1` and `"1"` are different types.
         _ => {
             is_name_without_quotes(content, f.options().flavor)
-                || (is_javascript
+                || (!parser.is_typescript()
+                    && !parser.is_flow()
                     && is_parser_for_programs(f)
                     && is_simple_number(content)
-                    && is_canonical_simple_number(content)
-                    && !f.file().is_flow()
-                    && (f.options().flavor.is_oxfmt()
-                        || !is_flow_file(
-                            bun_core::strings::without_utf8_bom(f.file().text()),
-                            f.filepath(),
-                        )))
+                    && is_canonical_simple_number(content))
         }
     };
     is_safe.then_some(content)

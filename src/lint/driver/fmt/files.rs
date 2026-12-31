@@ -11,6 +11,7 @@ use crate::{fs, paths};
 use bun_collections::index_sort;
 use bun_core::strings;
 use bun_lint::glob::Picomatch;
+use bun_lint::language::PrettierParser;
 use bun_lint::linter::config::glob_error;
 use bun_lint::paths::PathKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
@@ -152,9 +153,7 @@ impl Kind {
             b"glimmer" => Some(Kind::Handlebars),
             // From `prettier-plugin-svelte`. `Configs::formats_svelte` decides whether this formatter handles the file.
             b"svelte" => Some(Kind::Svelte),
-            b"babel" | b"babel-flow" | b"babel-ts" | b"flow" | b"typescript" | b"acorn"
-            | b"espree" | b"meriyah" | b"oxc" | b"oxc-ts" => Some(Kind::Script),
-            _ => None,
+            _ => PrettierParser::from_name(parser).map(|_| Kind::Script),
         };
         json().or_else(css).or_else(html).or_else(other)
     }

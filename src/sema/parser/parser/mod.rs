@@ -558,6 +558,7 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
 fn set_language(lx: &mut Lexer<'_>, options: &Options) {
     lx.is_jsx = options.language.has_jsx();
     lx.is_ecmascript = options.dialect.ecmascript && options.language.is_javascript_code();
+    lx.has_ecmascript_dialect = options.dialect.ecmascript;
     lx.is_script = (lx.is_ecmascript || options.dialect.is_oxc()) && options.dialect.script;
     lx.decodes_ill_formed_text = options.compiles || options.reads_as_bun_run;
 }
@@ -1177,7 +1178,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// TypeScript's parser doesn't clear it there.
     #[inline(always)]
     pub(crate) fn disallow_in_if_cleared_by_brackets(&self) -> u32 {
-        match self.is_ecmascript {
+        match self.is_ecmascript || GENERAL && self.lx.takes_all_of_ecmascript() {
             true => ctx::DISALLOW_IN,
             false => 0,
         }

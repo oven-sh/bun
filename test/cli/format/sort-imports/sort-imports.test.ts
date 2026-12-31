@@ -2,6 +2,7 @@
 // Apache-2.0) and oxc's formatter (MIT), plus generated ones with comments and empty lines in odd places. The expected
 // output comes from Prettier 3.9.9 with the plugin (for prettier-plugin-organize-imports, with TypeScript 5.9) and from
 // oxfmt 0.72. test/cli/format/oracle/sort-imports/make-fixtures.mjs generates them.
+// The three cases in tests/Angular with `f<T>(a)` in a .js file have our output: Prettier prints comparisons.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { readFileSync } from "node:fs";

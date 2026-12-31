@@ -1781,15 +1781,6 @@ impl<'a> Format<'a> for FormatRecordProperty<'a> {
 
 // ───────────────────────────── comment types ─────────────────────────────
 
-/// True if Prettier parses the Flow file at `path` with `babel-flow` instead of `flow`. `flow` has to be requested
-/// explicitly, with the `parser` option or a `.js.flow` extension.
-pub fn is_parsed_by_babel_flow(options: &FormatOptions, path: &[u8]) -> bool {
-    let name = options.filepath.as_deref().filter(|it| !it.is_empty());
-    let is_flow_by_name =
-        crate::text::ends_with_ignore_ascii_case(name.unwrap_or(path), b".js.flow");
-    options.parser.as_deref() != Some(b"flow") && !is_flow_by_name
-}
-
 /// True if `text` contains something that looks like a comment that [`uncommented`] handles.
 pub fn may_have_comment_types(text: &[u8]) -> bool {
     let mut rest = text;

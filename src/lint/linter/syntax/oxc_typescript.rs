@@ -12,7 +12,7 @@
 //! Every condition, message and label was verified against oxlint 1.87.
 
 use super::oxc::name_of_token;
-use super::{Stage, SyntaxError};
+use super::{Reporters, Stage, SyntaxError};
 use crate::ast::{Expr, File, Handle, Node, Stmt, TypeNode, TypeParam};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
@@ -54,7 +54,8 @@ pub(super) fn decode_recorded_error<'a>(
         .code(it.code as u16)
         .help(text_of(it, 1))
         .label_text(text_of(it, 2))
-        .stage(stage);
+        .stage(stage)
+        .reported_by(it.reporters);
     for other in &it.related {
         error = match other.args.is_empty() {
             true => error.noticed_at(other.start),
@@ -108,7 +109,7 @@ fn translate_grammar_error<'a>(file: &'a File<'a>, it: &Diagnostic) -> Option<Sy
     Some(match it.code {
         1013 => {
             let message = "A rest parameter or binding pattern may not have a trailing comma.";
-            error(0, span, message, Stage::Parser).help(comma)
+            (error(0, span, message, Stage::Parser).help(comma)).reported_by(Reporters::OxcYuku)
         }
         1025 if is_typescript => {
             let message = "Index signature declarations may not have a trailing comma.";
@@ -463,12 +464,8 @@ fn loop_heads<'a>(file: &'a File<'a>, has_scopes: bool, all: &mut Vec<SyntaxErro
                     true => Stage::Parser,
                     false => Stage::Semantic,
                 };
-                all.push(error(
-                    0,
-                    Span::new(head.start, head.loc.end),
-                    message,
-                    stage,
-                ));
+                let found = error(0, Span::new(head.start, head.loc.end), message, stage);
+                all.push(found.reported_by(Reporters::OxcYuku));
             }
         }
         if only.ty.is_some() {
@@ -1253,7 +1250,10 @@ pub(super) fn errors<'a>(file: &'a File<'a>, has_scopes: bool) -> Vec<SyntaxErro
         return all;
     }
     modules(file, &mut all);
-    if matches!(file.path(), [.., b'.', b'm' | b'c', b't', b's']) {
+    // Prettier passes `lang`, so oxc ignores the extension.
+    if matches!(file.path(), [.., b'.', b'm' | b'c', b't', b's'])
+        && file.language().prettier_parser.is_none()
+    {
         reserved_in_mts_and_cts(file, &mut all);
     }
     if file.has_rare_syntax(rare::TYPE_PARAMETER_MODIFIER) {

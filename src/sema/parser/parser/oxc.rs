@@ -246,6 +246,10 @@ pub(super) fn modifier_after(errors: &mut Errors, seen: Flags, modifier: Flags, 
     errors.push(if let Some(first) = with_abstract {
         let rest = "cannot be used with 'abstract' modifier.";
         Diagnostic {
+            reporters: match first == Flags::STATIC {
+                true => Reporters::OxcBabel,
+                false => Reporters::Oxc,
+            },
             start: pos,
             end: pos + modifier_text(modifier).len() as u32,
             ..about_modifier(1243, (first, pos), rest, Help::None)
@@ -427,7 +431,8 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
             if src.get(comma) == Some(&b',') && !is_ambient {
                 let message = "A rest parameter or binding pattern may not have a trailing comma.";
                 let at = (comma as u32, comma as u32 + 1);
-                errors.push(error(0, at, message, "Remove the trailing comma here"));
+                let found = error(0, at, message, "Remove the trailing comma here");
+                errors.push(found.reported_by(Reporters::OxcYuku));
             }
             continue;
         }
@@ -468,7 +473,7 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
 #[inline(never)]
 pub(super) fn this_after_parameter(errors: &mut Errors, at: u32) {
     let message = "Identifier expected. 'this' is a reserved word that cannot be used here.";
-    errors.push(fatal((at, at + 4), message));
+    errors.push(fatal((at, at + 4), message).reported_by(Reporters::Oxc));
 }
 
 /// oxc's `check_getter` and `check_setter`, minus what all JavaScript parsers report: parameter count, rest parameter.
@@ -497,7 +502,7 @@ fn accessor(f: &FileBuilder, func: &Func) -> Option<Diagnostic> {
     }
     only.default.is_some().then(|| {
         let message = "A 'set' accessor cannot have an initializer.";
-        error(0, (func.anchor, func.anchor), message, "")
+        error(0, (func.anchor, func.anchor), message, "").reported_by(Reporters::Oxc)
     })
 }
 
@@ -916,7 +921,8 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
                         format!("'accessor' modifier cannot be used with '{name}' modifier.");
                     let at = (pos, pos + name.len() as u32);
                     let help = Help::Allowed(others).text();
-                    errors.push(noticed_at(error(1243, at, &message, &help), now));
+                    let found = error(1243, at, &message, &help).reported_by(Reporters::Oxc);
+                    errors.push(noticed_at(found, now));
                 },
             );
             let is_disallowed = is_ambient && !seen.contains(Flags::AMBIENT)
@@ -945,10 +951,11 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
                 }
                 let is_constant = seen.contains(Flags::READONLY) && member.ty.is_none();
                 if is_ambient && !is_constant {
-                    errors.push(noticed_at(
-                        error(1039, initializer, AMBIENT_INITIALIZER, ""),
-                        now,
-                    ));
+                    let mut found = error(1039, initializer, AMBIENT_INITIALIZER, "");
+                    if is_private {
+                        found.reporters = Reporters::Oxc;
+                    }
+                    errors.push(noticed_at(found, now));
                 }
             }
             if member.flags.contains(Flags::DEFINITE) {
@@ -1453,7 +1460,7 @@ pub(super) fn declaration_as_body(f: &mut FileBuilder, statement: StmtId) {
     if is_reported_here {
         let message = "Declaration cannot appear in a single-statement context";
         let help = "Wrap this declaration in a block statement";
-        let found = error(0, (it.start, it.loc.end), message, help);
+        let found = error(0, (it.start, it.loc.end), message, help).reported_by(Reporters::Oxc);
         f.diagnostics.push(noticed_at(found, it.loc.end));
     }
 }
@@ -1918,7 +1925,7 @@ pub(super) fn pattern_without_initializer(f: &mut FileBuilder, pattern: PatId, n
     };
     let message = "Missing initializer in destructuring declaration";
     let help = "Add an initializer (e.g. ` = undefined`) here";
-    let found = error(0, (it.pos, it.end), message, help);
+    let found = error(0, (it.pos, it.end), message, help).reported_by(Reporters::OxcYuku);
     f.diagnostics.push(noticed_at(found, next));
 }
 
@@ -1935,7 +1942,7 @@ pub(super) fn let_before_of(errors: &mut Errors, at: (u32, u32)) {
 #[inline(never)]
 pub(super) fn bad_escape_in_template(errors: &mut Errors, at: (u32, u32)) {
     let message = "Bad escape sequence in untagged template literal";
-    errors.push(error(0, at, message, ""));
+    errors.push(error(0, at, message, "").reported_by(Reporters::OxcYuku));
 }
 
 /// `for (async of a)`: the `async` is at `at`.

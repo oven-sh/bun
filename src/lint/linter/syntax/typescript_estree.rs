@@ -14,6 +14,7 @@ use super::order::{self, Candidate, When};
 use crate::ast::{
     Expr, ExprKind, ExprTag, File, Handle, Member, Node, Param, Prop, Stmt, TypeParam,
 };
+use crate::language::{ParserChoice, PrettierParser};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner, Parent};
@@ -98,7 +99,7 @@ struct Checks<'a> {
     errors: Vec<SyntaxError>,
 }
 
-/// `for_prettier` selects the version bundled with Prettier 3.9, which doesn't check the values of import attributes.
+/// `for_prettier` selects the version bundled with Prettier 3.10, which also checks the order of `export` and `abstract`.
 pub(super) fn first_error<'a>(file: &'a File<'a>, for_prettier: bool) -> Option<SyntaxError> {
     let mut checks = Checks {
         file,
@@ -299,6 +300,13 @@ impl<'a> Checks<'a> {
                     "can only appear on a class, method, or property declaration.",
                     modifier,
                 )
+            } else if modifier == Flags::EXPORT
+                && self.for_prettier
+                && (modifiers.iter()).any(|other| {
+                    other.pos < it.pos && other.kind == ModifierKind::Keyword(Flags::ABSTRACT)
+                })
+            {
+                on("must precede 'abstract' modifier.", modifier)
             } else if is(Flags::STATIC | ACCESSIBILITY) && parent_kind == ParentKind::ModuleOrFile {
                 on("cannot appear on a module or namespace element.", modifier)
             } else if modifier == Flags::ACCESSOR && kind != Kind::PropertyDeclaration {
@@ -503,7 +511,14 @@ impl<'a> Checks<'a> {
                     .pats
                     .get(declaration.pat.idx())
                     .map_or(left.start, |it| it.pos);
-                if declaration.init.is_some() {
+                // Their own checks have decided that.
+                let language = self.file.language();
+                let is_lenient = language.parser_choice == ParserChoice::Named
+                    && matches!(
+                        language.prettier_parser,
+                        Some(PrettierParser::BabelTs | PrettierParser::OxcTs)
+                    );
+                if declaration.init.is_some() && !is_lenient {
                     let message = of(
                         "The variable declaration of a '",
                         "' statement cannot have an initializer.",
@@ -1279,7 +1294,7 @@ impl<'a> Checks<'a> {
                 self.fail(Span::new(raw.start, raw.end), raw.local_pos, message);
             }
         }
-        if !hir.import_attributes.is_empty() && !self.for_prettier {
+        if !hir.import_attributes.is_empty() {
             self.import_attributes();
         }
     }

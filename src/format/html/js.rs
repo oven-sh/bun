@@ -17,13 +17,15 @@ use crate::tailwind::{Tailwind, Tidies};
 use crate::{format_args, write};
 use bun_core::strings;
 use bun_lint::ast::walk::{Visitor, walk};
-use bun_lint::linter::{TypesInJavaScript, rejected_by_prettier_with};
+use bun_lint::language::PrettierParser;
+use bun_lint::linter::{is_flow_file, prettier_rejection};
 
 /// Prettier's parsers for programs.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Syntax {
     /// `babel`: JavaScript with JSX.
     Babel,
+    Flow,
     /// `babel-ts`: TypeScript, with JSX if it parses that way.
     BabelTs,
     /// `typescript`, for a file whose name doesn't tell whether it has JSX.
@@ -137,11 +139,28 @@ impl<'p> Parse<'p> {
     }
 
     pub(crate) fn module(self, path: &[u8], text: &[u8], then: Then<'_>) {
-        self.call(path, text, ProgramKind::Module, then);
+        let parsers = [PrettierParser::Babel, PrettierParser::BabelTs];
+        self.call(path, text, (ProgramKind::Module, parsers), then);
     }
 
-    fn call(self, path: &[u8], text: &[u8], kind: ProgramKind, then: Then<'_>) {
-        let code = Code { path, text, kind };
+    /// `path` chooses between the parsers.
+    fn call(
+        self,
+        path: &[u8],
+        text: &[u8],
+        (kind, [javascript, typescript]): (ProgramKind, [PrettierParser; 2]),
+        then: Then<'_>,
+    ) {
+        let parser = match path.ends_with(b".ts") || path.ends_with(b".tsx") {
+            true => typescript,
+            false => javascript,
+        };
+        let code = Code {
+            path,
+            text,
+            kind,
+            parser,
+        };
         match self {
             Parse::Function(parse) => parse(code, then),
             Parse::Closure(parse) => parse(code, then),
@@ -156,7 +175,7 @@ pub(crate) type Write<'w> = &'w mut dyn for<'b> FnMut(&'b File<'b>, &mut Formatt
 pub(crate) enum Piece {
     /// The whole contents of a `<script>`, and the flavor to format it in. Import sorting and JSDoc rewriting treat it
     /// as a file.
-    Script(Flavor),
+    Script(Flavor, Syntax),
     /// The parameters of a function or a type, and the flavor to format them in.
     Binding(Flavor),
     Other,
@@ -190,7 +209,7 @@ pub(crate) fn with_file(
     let mut options = options_in_html(f.options(), in_html);
     // In Prettier the file name is still the HTML file's, so `<T,>() => {}` keeps its comma because the name isn't
     // `.ts`. oxfmt prints a script like a separate file.
-    if !matches!(piece, Piece::Script(flavor) | Piece::Binding(flavor) if flavor.is_oxfmt()) {
+    if !matches!(piece, Piece::Script(flavor, _) | Piece::Binding(flavor) if flavor.is_oxfmt()) {
         options.filepath.clone_from(&f.options().filepath);
     }
     // The class-sorting plugin only replaces the parsers for programs and `__js_expression`. oxfmt formats bindings
@@ -209,7 +228,7 @@ pub(crate) fn with_file(
     }
     // Prettier's plugins sort the imports in the text before it's parsed.
     let mut sorts_text = None;
-    if let Piece::Script(flavor) = piece {
+    if let Piece::Script(flavor, _) = piece {
         options.flavor = flavor;
         options.jsdoc = f.options().jsdoc;
         match f.options().sort_imports.clone() {
@@ -222,16 +241,28 @@ pub(crate) fn with_file(
     let kinds: &[ProgramKind] = match source_type {
         SourceType::Script => &[ProgramKind::Script],
         SourceType::Module => &[ProgramKind::Module],
-        SourceType::Unknown => &[ProgramKind::Module, ProgramKind::Script],
+        SourceType::Unknown => &[ProgramKind::Module, ProgramKind::CommonJs],
+    };
+    let is_flow =
+        in_html.root == HtmlRoot::Program && !options.flavor.is_oxfmt() && is_flow_file(code, b"");
+    let javascript = match piece {
+        Piece::Script(_, Syntax::Flow) => PrettierParser::Flow,
+        _ if is_flow => PrettierParser::BabelFlow,
+        _ => PrettierParser::Babel,
+    };
+    let typescript = match piece {
+        Piece::Script(_, Syntax::BabelTs) | Piece::Binding(Flavor::Prettier) | Piece::Other => {
+            PrettierParser::BabelTs
+        }
+        Piece::Script(..) | Piece::Binding(Flavor::Oxfmt) => PrettierParser::TypeScript,
     };
     for path in paths {
         for &kind in kinds {
             let mut attempt = |code: &[u8], sorts_text: Option<&SortImports>| {
                 let mut result = Attempt::ParseFailed;
-                parse.call(path, code, kind, &mut |file| {
-                    if file.has_parse_errors()
-                        || rejected_by_prettier_with(file, TypesInJavaScript::Rejected)
-                    {
+                let how = (kind, [javascript, typescript]);
+                parse.call(path, code, how, &mut |file| {
+                    if file.has_parse_errors() || prettier_rejection(file).is_some() {
                         return;
                     }
                     let comments = comments::for_file(file, &options);
@@ -462,7 +493,7 @@ pub(crate) fn sorted_in_svelte<'a>(
 
 pub(crate) fn paths_of(syntax: Syntax, code: &[u8]) -> &'static [&'static [u8]] {
     match syntax {
-        Syntax::Babel => &[b"dummy.jsx"],
+        Syntax::Babel | Syntax::Flow => &[b"dummy.jsx"],
         Syntax::BabelTs => &[b"dummy.tsx", b"dummy.ts"],
         Syntax::TypeScript => match is_probably_jsx(code) {
             true => &[b"dummy.tsx", b"dummy.ts"],
@@ -506,7 +537,7 @@ pub(crate) fn write_program(
         paths_of(syntax, code),
         source_type,
         in_html,
-        Piece::Script(flavor),
+        Piece::Script(flavor, syntax),
         &mut |file, f| {
             write_statements(file, f);
             true

@@ -36,7 +36,12 @@ pub(super) fn pragma_error_kind(
     options: &Options,
     is_compiled_javascript: bool,
 ) -> Option<DiagnosticKind> {
-    match (is_compiled_javascript, options.recovers) {
+    // Of a formatter's parsers only TypeScript's reads them.
+    let is_only_a_comment = is_compiled_javascript
+        || options.attach_comments
+            && (options.dialect.is_oxc()
+                || options.dialect.ecmascript && options.language.is_javascript_code());
+    match (is_only_a_comment, options.recovers) {
         (true, _) => Some(DiagnosticKind::JsDoc),
         (false, true) => Some(DiagnosticKind::Parse),
         (false, false) => None,

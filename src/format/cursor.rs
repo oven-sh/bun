@@ -13,8 +13,10 @@
 
 use crate::ir::element::{CursorMark, FormatElement};
 use crate::ir::formatter::Formatter;
+use crate::js::comments::keeps_type_casts;
 use crate::js::print::binary_like_expression::should_flatten;
 use crate::js::utils::typescript::without_lone_operator;
+use crate::options::Flavor;
 use crate::prelude::{Format, if_group_breaks};
 use crate::{FormatError, FormatOptions, Scratch};
 use bun_core::strings;
@@ -141,7 +143,7 @@ const fn unmarked_leaf<'a>(span: Span) -> Item<'a> {
 /// Whose tree Prettier would walk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ast {
-    TypeScriptEstree,
+    Estree,
     Babel,
 }
 
@@ -233,10 +235,10 @@ impl<'a> Walk<'a> {
     }
 
     /// Returns the parentheses around `e` that Prettier keeps as a `ParenthesizedExpression`, outermost first. Those
-    /// are the ones in Babel's tree that follow a type cast comment.
+    /// are the ones that follow a type cast comment.
     fn kept_parentheses(&self, e: Expr<'a>) -> SmallVec<[Span; 2]> {
         let mut kept = SmallVec::new();
-        if self.ast == Ast::TypeScriptEstree || !e.is_parenthesized() {
+        if !e.is_parenthesized() || !keeps_type_casts(self.file, Flavor::Prettier) {
             return kept;
         }
         let (text, outer, mut inner) = (self.text(), e.outer_span(), e.span());
@@ -430,7 +432,7 @@ impl<'a> Walk<'a> {
                 span,
                 kind: Kind::LeafIn(Span::new(span.start + 1, span.end)),
             },
-            Ast::TypeScriptEstree => leaf(span),
+            Ast::Estree => leaf(span),
         }
     }
 
@@ -527,7 +529,7 @@ impl<'a> Walk<'a> {
     fn method_value(&self, func: Func<'a>, out: &mut Vec<Item<'a>>) {
         match self.ast {
             Ast::Babel => self.function_parts(func, false, out),
-            Ast::TypeScriptEstree => out.push(Item {
+            Ast::Estree => out.push(Item {
                 span: func.span_from_params(),
                 kind: Kind::Func(func, false),
             }),
@@ -1111,12 +1113,10 @@ impl<'a> Walk<'a> {
             }
             Kind::Leaves(first, second) => out.extend([leaf(first), leaf(second)]),
             Kind::Program => out.extend(self.file.body().iter().map(|it| self.statement(it))),
-            Kind::Expr(e) if self.ast == Ast::TypeScriptEstree && e.is_chain_root() => {
-                out.push(Item {
-                    span: item.span,
-                    kind: Kind::ChainElement(e),
-                })
-            }
+            Kind::Expr(e) if self.ast == Ast::Estree && e.is_chain_root() => out.push(Item {
+                span: item.span,
+                kind: Kind::ChainElement(e),
+            }),
             Kind::Expr(e) | Kind::ChainElement(e) | Kind::FlattenedOperand(e) => {
                 self.expression_parts(e, out)
             }
@@ -1346,10 +1346,10 @@ enum Location<'a> {
 fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> Location<'a> {
     let walk = Walk {
         file,
-        ast: if file.is_javascript() {
+        ast: if file.prettier_parser().is_babel() {
             Ast::Babel
         } else {
-            Ast::TypeScriptEstree
+            Ast::Estree
         },
     };
     let contains = |item: &Item<'a>| item.span.start <= offset && offset <= item.span.end;

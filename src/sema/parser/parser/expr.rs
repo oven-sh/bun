@@ -1227,7 +1227,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::TypeOf => UnOp::Typeof,
             T::Void => UnOp::Void,
             T::LessThan if !self.options.language.has_jsx() => return self.type_assertion(),
-            T::LessThan if !self.is_ecmascript => return self.jsx_elements(true),
+            T::LessThan if !self.lx.is_in_ecmascript_file() => return self.jsx_elements(true),
             T::Await if self.is_await_expression() => {
                 if self.has_context(ctx::TOP_LEVEL)
                     && self.options.is_module_or_script
@@ -1306,7 +1306,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         match self.token() {
             T::PlusPlus | T::MinusMinus => return self.prefix_update(),
             // For acorn a JSX element is a primary expression.
-            T::LessThan if self.options.language.has_jsx() && !self.is_ecmascript => {
+            T::LessThan if self.options.language.has_jsx() && !self.lx.is_in_ecmascript_file() => {
                 return self.jsx_element_or_fragment();
             }
             _ => {}
@@ -1634,10 +1634,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => self.try_type_arguments_in_expression(true),
             false => None,
         };
+        // Prettier only formats a call, with `typescript`.
+        let is_call = type_args.is_some() && self.token() == T::OpenParen;
+        if self.options.attach_comments && (!is_call || self.is_for_oxc()) {
+            self.error(1005, (less_than, less_than + 1), &[b"("]);
+        }
         let Some(type_args) = type_args else {
             return self.add_expr(ExprKind::Missing, start, start);
         };
-        if self.token() == T::OpenParen {
+        if is_call {
             // `checkImportCallExpression` doesn't look at the type arguments.
             let mut index = 0;
             self.f.diagnostics.retain(|it| {
@@ -1762,7 +1767,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             // "a name on the next line that is followed by a word on its line belongs to the next
             // statement"
             if self.newline_before()
-                && !self.is_ecmascript
+                && !self.lx.takes_all_of_ecmascript()
                 && self.is_followed_by_word_on_same_line()
             {
                 if self.recovers() {
@@ -2033,7 +2038,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// At the `#b` of `a?.#b` or `a?.b.#c`, which TypeScript's parser reports as an error.
     #[cold]
     fn private_name_in_optional_chain(&mut self) {
-        match self.is_ecmascript {
+        match self.lx.takes_all_of_ecmascript() {
             true => self.flag(
                 DiagnosticKind::Grammar,
                 18030,
@@ -2296,7 +2301,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.token_expr(ExprKind::PrivateIdentifier(self.lx.atom))
             }
             T::Super => self.token_expr(ExprKind::Super),
-            T::LessThan if self.is_ecmascript => self.jsx_element_or_fragment(),
+            T::LessThan if self.lx.is_in_ecmascript_file() => self.jsx_element_or_fragment(),
             // Only reached after `new`.
             T::Import if self.is_ecmascript || self.options.dialect.is_oxc() => {
                 self.import_expression()

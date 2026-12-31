@@ -1826,6 +1826,17 @@ pub enum DiagnosticKind {
     OxcSecondReading,
 }
 
+/// The parsers that Prettier rejects a file with for an error of oxc's parser. `bun fmt` follows all of them with
+/// `ParserFamily::Oxc`.
+#[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
+pub enum Reporters {
+    #[default]
+    OxcYukuBabel,
+    OxcYuku,
+    OxcBabel,
+    Oxc,
+}
+
 /// `ast.Diagnostic`
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Diagnostic {
@@ -1839,6 +1850,7 @@ pub struct Diagnostic {
     /// `AddRelatedInfo`
     pub related: Vec<Diagnostic>,
     pub class: DiagnosticClass,
+    pub reporters: Reporters,
 }
 
 /// The class of a diagnostic whose creator names none.
@@ -1868,7 +1880,13 @@ impl Diagnostic {
             args: args.iter().map(|&arg| arg.into()).collect(),
             related: Vec::new(),
             class: default_class(kind),
+            reporters: Reporters::default(),
         }
+    }
+
+    pub fn reported_by(mut self, reporters: Reporters) -> Diagnostic {
+        self.reporters = reporters;
+        self
     }
 
     pub fn with_class(mut self, class: DiagnosticClass) -> Diagnostic {

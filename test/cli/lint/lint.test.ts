@@ -1291,6 +1291,7 @@ describe.concurrent("bun lint", () => {
       "a7.js": ["a = => 1;", "1:5: Parsing error: Unexpected token =>"],
       // A parenthesized `||` or `&&` isn't mixed with `??`, no matter how many parentheses follow it.
       "a8.js": ["(a || b) ?? ((c)); (a && b) ?? [((c))]; f((a || b) ?? !((c)));"],
+      "a9.js": ['new import("a")`b`;'],
     };
     const files = Object.fromEntries(Object.entries(cases).map(([name, [code]]) => [name, code + "\n"]));
     const settings = `export default [
@@ -1309,6 +1310,17 @@ describe.concurrent("bun lint", () => {
         .map(line => line.replace(/^.*\/(a\d\.\w+):/, "$1:").replace(" [Error]", "")),
     ).toEqual(Object.entries(cases).flatMap(([name, [, error]]) => (error ? [`${name}:${error}`] : [])));
     expect(exitCode).toBe(1);
+  });
+
+  test("what `bun fmt` accepts with babel-ts is still a parsing error with espree", async () => {
+    const files = { "a.ts": "(a as any) = 1;\n", "b.ts": "a! = 1;\n", "c.ts": "declare function f(a = await b);\n" };
+    const settings = `export default [{ files: ["**/*.ts"], rules: {} }];`;
+    const { stdout } = await lint({ "eslint.config.js": settings, ...files }, ["-f", "unix", ...Object.keys(files)]);
+    expect([...stdout.matchAll(/\b[abc]\.ts:.+ \[Error\]/g)].map(it => it[0])).toEqual([
+      "a.ts:1:2: Parsing error: Assigning to rvalue [Error]",
+      "b.ts:1:1: Parsing error: Assigning to rvalue [Error]",
+      "c.ts:1:24: Parsing error: Await expression cannot be a default value [Error]",
+    ]);
   });
 
   // Each position is what ESLint 10.12.0 reports.

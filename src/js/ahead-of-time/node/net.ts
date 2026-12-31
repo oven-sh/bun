@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0cc83e64aa773eb78567dde4ebbc47b3ac88769a6e1a45b2c05bb44a010da6c3.
+// Written against that file with the SHA-256 07b14d10071ffaabc8d26d212456f75e1f644a6f797cc930e415ca790a0dca85.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -327,6 +327,7 @@ declare global {
       [ksocket]: Socket | undefined;
       [kUserUnrefed]?: boolean;
       [kAdoptedFd]?: boolean;
+      [kReconnects]?: number;
       [kPausedUnref]?: boolean;
       [kOnreadTail]?: Uint8Array;
       [kOnreadDraining]?: boolean;
@@ -735,6 +736,7 @@ const kUserUnrefed = Symbol("kUserUnrefed");
 const kPausedUnref = Symbol("kPausedUnref");
 // Only with threads.
 const kAdoptedFd = Symbol("kAdoptedFd");
+const kReconnects: unique symbol = (USES_THREADS ? Symbol("kReconnects") : undefined) as never;
 const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
 function onUpgradeAttachedWrite(
@@ -1429,13 +1431,16 @@ function stashSNIError(state: SNIState) {
 // state). Synchronous resolutions are carried by serverName's return value;
 // asynchronous ones complete the parked handshake via resumeSNI.
 function onSNIResolution(state: SNIState, err: unknown, context?: unknown) {
-  if (USES_THREADS && require("internal/threads").isOfAnotherThread(state.socketHandle))
-    return require("internal/threads").callOnThreadOf(state.socketHandle!, () =>
-      process.nextTick(onSNIResolution, state, err, context),
-    );
   if (state.settled) return; // an SNICallback must resolve exactly once
   state.settled = true;
-  consumeSNIResult(state, err, context);
+  if (USES_THREADS) {
+    // The answer can be restricted to another thread.
+    try {
+      consumeSNIResult(state, err, context);
+    } catch (refusal) {
+      state.failed = toSNIError(refusal);
+    }
+  } else consumeSNIResult(state, err, context);
   if (!state.suspended) return; // synchronous resolution - serverName's return carries it
   if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
   if (state.failed !== undefined) {
@@ -1578,12 +1583,21 @@ const SocketHandlers = {
     const queued = socket?.writableLength ?? 0;
     try {
       // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/tls/wrap.js#L298
-      cb.$call(socket, servername, onSNIResolution.bind(null, state));
+      cb.$call(
+        socket,
+        servername,
+        USES_THREADS
+          ? require("internal/threads").firstAnswerHere(onSNIResolution.bind(null, state))
+          : onSNIResolution.bind(null, state),
+      );
       if (socket) socket[kQueuedByCallbacks] = (socket[kQueuedByCallbacks] ?? 0) + socket.writableLength - queued;
     } catch (err) {
       state.settled = true;
       state.failed = toSNIError(err);
     }
+    // A denial of another thread can be on its way, and without a handle the handshake cannot wait for it.
+    if (USES_THREADS && !socketHandle && !state.settled)
+      onSNIResolution(state, new Error("SNICallback did not answer in time"), undefined);
     if (!state.settled) {
       // The SNICallback did not resolve synchronously. Without a connection
       // handle the suspension could never be resumed - keep the legacy
@@ -2524,6 +2538,7 @@ function startReadingNT(self) {
 
 Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && this.destroyed) this[kReconnects] = (this[kReconnects] ?? 0) + 1;
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -3397,7 +3412,10 @@ function lookupAndConnect(self: $Node.Socket, options: ConnectOptions) {
   $debug("connect: find host", host, addressType);
   $debug("connect: dns options", dnsopts);
   const lookup = USES_THREADS
-    ? require("internal/threads").answeringHere(optionsLookup || (require("node:dns").lookup as LookupFunction))
+    ? require("internal/threads").answeringHere(
+        optionsLookup || (require("node:dns").lookup as LookupFunction),
+        () => self[kReconnects],
+      )
     : optionsLookup || (require("node:dns").lookup as LookupFunction);
 
   if (dnsopts.family !== 4 && dnsopts.family !== 6 && !localAddress && autoSelectFamily) {

@@ -248,15 +248,69 @@ function hearsErrorOnAnyThread(listener: any): boolean {
   return owner === undefined ? !onSpawnedThread() : owner === kOwnsNothing;
 }
 
-/** A cache that threads share can answer on any of them. */
-function answeringHere<Lookup extends Function>(lookup: Lookup): Lookup {
-  return function (host: string, options: unknown, callback: Function) {
-    function answer(...args: unknown[]) {
-      if (isOfAnotherThread(answer)) callOnThreadOf(answer, () => process.nextTick(callback, ...args));
-      else callback(...args);
+type Answer = (error: unknown, result?: any, family?: unknown) => void;
+
+/**
+ * Calls `deliver` on this thread. The caller claims the answer, or a later call here would overtake its task.
+ * Only an error can follow it, and cancels a result that has not arrived.
+ */
+function answerHere(deliver: Answer): Answer {
+  const asker = currentThread();
+  let isClaimed = false;
+  let isDenied = false;
+  let hasDeliveredError = false;
+  const arrive: Answer = (error, result, family) => {
+    synchronize(answer);
+    if (error ? hasDeliveredError : isDenied) return;
+    try {
+      if (!error && currentThread() !== asker)
+        throwConcurrentAccessError(
+          "The thread of this socket ended before the callback was called. Await the socket there",
+        );
+    } catch (refusal) {
+      return arrive(refusal);
     }
-    markAsOfThisThread(answer);
-    return lookup(host, options, answer);
+    if (error) hasDeliveredError = true;
+    deliver(error, result, family);
+  };
+  const answer: Answer = (error, result, family) => {
+    lock(answer);
+    const isLate = isClaimed;
+    isClaimed = true;
+    if (error) isDenied = true;
+    unlock(answer);
+    if (isLate && !error) return;
+    if (isOfAnotherThread(answer)) callOnThreadOf(answer, () => process.nextTick(arrive, error, result, family));
+    else arrive(error, result, family);
+  };
+  markAsOfThisThread(answer);
+  return answer;
+}
+
+function firstAnswerHere(deliver: Answer): Answer {
+  return require("internal/shared").once(answerHere(deliver));
+}
+
+function copyAddresses(addresses: ArrayLike<{ address: unknown; family: unknown }>) {
+  const copy: object[] = [];
+  for (let i = 0, { length } = addresses; i < length; i++) {
+    const entry = addresses[i];
+    $arrayPush(copy, { address: entry?.address, family: entry?.family });
+  }
+  return copy;
+}
+
+/** A cache that threads share can answer on any of them. An answer is dropped if `connection()` has changed since the question. */
+function answeringHere<Lookup extends Function>(lookup: Lookup, connection?: () => unknown): Lookup {
+  return function (host: string, options: any, callback: Answer) {
+    const { all } = options;
+    const askedFor = connection?.();
+    const answer = answerHere((error, result, family) => {
+      if (connection?.() === askedFor) callback(error, result, family);
+    });
+    return lookup(host, options, (error: unknown, result: any, family: unknown) =>
+      answer(error, all && !error && $isObject(result) ? copyAddresses(result as any) : result, family),
+    );
   } as Function as Lookup;
 }
 
@@ -985,6 +1039,7 @@ export default {
   keepToThisThread,
   allowOnAnyThread,
   hearsErrorOnAnyThread,
+  firstAnswerHere,
   answeringHere,
   checkOwnerOrCancel,
   onThisThread,

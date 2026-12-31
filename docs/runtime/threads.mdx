@@ -1304,7 +1304,9 @@ createServer(async (req, res) => {
 });
 ```
 
-That includes methods that send nothing, such as `setHeader()`, `writeHead()` and `setTimeout()`. It also includes the iterator of a stream, a `readline` interface, the objects of `node:quic`, and a TLS server, which can only listen and get its certificates on the thread that created it. A refused method of a stream, a socket or an HTTP message changes nothing, so the owner can make the call instead. Any thread can call the callback that `lookup` or `SNICallback` receives.
+That includes methods that send nothing, such as `setHeader()`, `writeHead()` and `setTimeout()`. It also includes the iterator of a stream, a `readline` interface, the objects of `node:quic`, and a TLS server, which can only listen and get its certificates on the thread that created it. A refused method of a stream, a socket or an HTTP message changes nothing, so the owner can make the call instead.
+
+Any thread can call the callback that `lookup` or `SNICallback` receives. The first call decides, with one exception: an error of `lookup` cancels an address that hasn't reached the socket's thread, and stops a `node:net` socket that is still connecting. Don't rely on that from another thread. If the socket's thread gives an address and another thread then gives an error, the socket can connect and send, and the error is ignored. Answers from other threads can also reorder the sends of a `node:dgram` socket. A pending callback of `lookup` doesn't keep the socket's thread alive, so `await` the socket there. If that thread has ended, the socket fails with a `ConcurrentAccessError`.
 
 `Readable.toWeb()`, `Writable.toWeb()`, `Duplex.toWeb()`, `Duplex.from()` and `readline.createInterface()` throw that error instead of wrapping another thread's `Readable` or `Writable`. They don't refuse these:
 

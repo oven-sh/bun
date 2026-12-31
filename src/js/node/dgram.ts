@@ -1246,6 +1246,8 @@ function doSend(
       return;
     }
 
+    // The lookup was answered after the thread had closed this socket and ended.
+    if (USES_THREADS && !state.handle && ex.name === "ConcurrentAccessError") return;
     process.nextTick(() => self.emit("error", ex));
     return;
   }

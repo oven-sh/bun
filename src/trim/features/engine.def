@@ -254,8 +254,9 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function resolveToBufferImpl (^|\s)JSC::JSRopeString::resolveToBufferImpl<[^>]*,\strue>\(
   cxx-function ForThreads (^|\s)JSC::(arrayProtoFunc(Concat|Fill|Flat|Includes|IndexOf|Join|Push|Shift|Slice|Sort|Splice|UnShift)|globalFuncCloneObject|jsonProtoFuncParse|protoFuncWeakRefDeref)ForThreads\(
   cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getPropertySlot|getNonIndexPropertySlot|getOwnNonIndexPropertySlot|willPutToPrototype)WithThreads[<(]
-  cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|clear|find|findOrAdd|remove)WithThreads[<(]
-  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|hasBuiltinArrayIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype|AOT::tryCopyVectorAgain|AOT::findEnumeratedKey)|Bun::(requireCommonJS|claimPath|valueInCompiledSandbox))WithThreads\(
+  cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|clear|copy|find|findOrAdd|remove)WithThreads[<(]
+  cxx-function WithThreads (^|\s)JSC::WeakMapImpl<[^(]*>::(add|find|rehash|remove)WithThreads\(
+  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|execForIterator|getOrInsertInWeakMap|hasBuiltinArrayIterator|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype|AOT::tryCopyVectorAgain|AOT::findEnumeratedKey)|Bun::(requireCommonJS|claimPath|valueInCompiledSandbox))WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function WithThreads (^|\s)JSC::(tryConstruct|fill)GenericTypedArrayViewFromArrayWithThreads<
   cxx-function WithThreads ^([^<]*\s)?JSC::(recountElements|tryCollectElements|listAgain)WithThreads[<(]

@@ -317,17 +317,33 @@ describe.concurrent("bun info", () => {
       });
     });
 
-    it("should handle non-existent package", async () => {
+    // A registry also answers 404 for a package that the request may not read, so the message does not say that
+    // the package is absent. The version is left out: the 404 is for the package, whatever version was asked for.
+    it.each(["", "@latest", "@1.2.3"])("should handle non-existent package (%j)", async version => {
       const testDir = await setupTest();
       const { output, error, code } = await runCommand(
-        [bunExe(), "pm", "view", "nonexistent-package-12345"],
+        [bunExe(), "pm", "view", "nonexistent-package-12345" + version],
         testDir,
         false,
       );
 
-      expect(code).toBe(1);
-      expect(error).toContain("Not Found");
+      expect(error).toBe(
+        `\n404 Not Found: ${server.url.href}nonexistent-package-12345\n\n - Not found\n` +
+          `\n - 'nonexistent-package-12345' could not be found or you do not have permission to access it\n`,
+      );
       expect(output).toBe("");
+      expect(code).toBe(1);
+    });
+
+    it("prints a control character in the name of a package that is not found escaped", async () => {
+      const { output, error, code } = await runCommand([bunExe(), "info", "a\u009b2Kb"], await setupTest(), false);
+
+      expect(error).toBe(
+        `\n404 Not Found: ${server.url.href}a\\u009b2Kb\n\n - Not found\n` +
+          `\n - 'a\\u009b2Kb' could not be found or you do not have permission to access it\n`,
+      );
+      expect(output).toBe("");
+      expect(code).toBe(1);
     });
 
     it.each([[["info"]], [["pm", "view"]]])("%j asks the registry for a name longer than a path", async command => {
@@ -381,9 +397,9 @@ describe.concurrent("bun info", () => {
       const testDir = await setupTest();
       const { output, error, code } = await runCommand([bunExe(), "pm", "view", "@"], testDir, false);
 
-      expect(code).toBe(1);
-      expect(error).toContain("Method Not Allowed");
+      expect(error).toBe(`\n405 Method Not Allowed: ${server.url.href}@\n\n - GET is not allowed\n`);
       expect(output).toBe("");
+      expect(code).toBe(1);
     });
 
     it("should handle scoped packages", async () => {

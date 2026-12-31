@@ -140,7 +140,12 @@ pub(crate) fn view(
     };
 
     if res.status_code() >= 400 {
-        npm::response_error::<false>(href, &res, Some((name, version)), &mut response_buf)?;
+        npm::response_error(
+            href,
+            &res,
+            npm::RegistryRequest::Manifest { name },
+            &mut response_buf,
+        )?;
     }
 
     let log = bun_ast::Log::init();

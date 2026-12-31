@@ -967,8 +967,11 @@ diffme@1.0.0 → diffme@2.0.0
 
   test("errors: unknown package, no matching version; a third argument is a file filter", async () => {
     const unknown = await diff(["nope-nope@1.0.0", "2.0.0"]);
+    expect(unknown.stderr).toBe(
+      `\n404 Not Found: ${registry}/nope-nope\n` +
+        `\n - 'nope-nope' could not be found or you do not have permission to access it\n`,
+    );
     expect(unknown.exitCode).toBe(1);
-    expect(unknown.stderr).toContain("404");
     const nover = await diff(["diffme@9.9.9", "2.0.0"]);
     expect(nover.exitCode).toBe(1);
     expect(nover.stderr).toContain("no version of diffme matches 9.9.9");

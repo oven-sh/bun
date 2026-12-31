@@ -801,11 +801,13 @@ impl PublishCommand {
         let publish_req_body: &'static [u8] =
             crate::cli::cli_adopt(Self::construct_publish_request_body(manager, ctx));
 
+        // `--otp`
+        let configured_otp = Some(manager.options.publish_config.otp).filter(|otp| !otp.is_empty());
         let publish_headers = Self::construct_publish_headers(
             manager,
             registry,
             Some(publish_req_body.len()),
-            Some(manager.options.publish_config.otp).filter(|otp| !otp.is_empty()),
+            configured_otp,
         )?;
 
         let mut response_buf = MutableString::init(1024);
@@ -850,16 +852,23 @@ impl PublishCommand {
             Global::crash();
         };
 
+        let publish_request = |otp_sent: bool| Npm::RegistryRequest::Publish {
+            name: &ctx.package_name,
+            version: &ctx.package_version,
+            registry: &registry_href,
+            otp_sent,
+        };
+
         if !prompt_for_otp {
-            Npm::response_error::<false>(
+            Npm::response_error(
                 publish_url.href,
                 &res,
-                Some((&ctx.package_name, &ctx.package_version)),
+                publish_request(configured_otp.is_some()),
                 &mut response_buf,
             )?;
         }
 
-        let otp = Self::get_otp(manager, ctx, registry, &mut response_buf)?;
+        let otp = Self::get_otp(manager, registry, &mut response_buf)?;
 
         let otp_headers = Self::construct_publish_headers(
             manager,
@@ -880,10 +889,10 @@ impl PublishCommand {
         let otp_res = Self::send_or_crash(otp_req, &mut response_buf, "failed to publish package")?;
 
         if otp_res.status_code() >= 400 {
-            Npm::response_error::<true>(
+            Npm::response_error(
                 publish_url.href,
                 &otp_res,
-                Some((&ctx.package_name, &ctx.package_version)),
+                publish_request(true),
                 &mut response_buf,
             )?;
         }
@@ -921,7 +930,6 @@ impl PublishCommand {
 
     fn get_otp(
         manager: &PackageManager,
-        ctx: &Context,
         registry: &Npm::Registry::Scope,
         response_buf: &mut MutableString,
     ) -> Result<Box<[u8]>, AllocError> {
@@ -1066,10 +1074,10 @@ impl PublishCommand {
                         return Ok(token.into());
                     }
                     _ => {
-                        Npm::response_error::<false>(
+                        Npm::response_error(
                             done_url.href,
                             &res,
-                            Some((&ctx.package_name, &ctx.package_version)),
+                            Npm::RegistryRequest::Other,
                             response_buf,
                         )?;
                     }

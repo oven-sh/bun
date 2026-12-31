@@ -605,6 +605,7 @@ fn run_files(
                 .reset_preload_for_test_isolation();
             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
             crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+            test_command::Bun__zeroStackForTestCommand();
         } else {
             Global::mimalloc_cleanup(false);
         }

@@ -62,7 +62,7 @@ struct Links {
     /// Another thread has aborted it, and a task is to do so here.
     is_in_backlog: Cell<bool>,
     /// A `Request` has it in place of another thread's signal.
-    is_of_request: Cell<bool>,
+    is_substitute: Cell<bool>,
     /// Then its listeners live as long as that signal does, through an [`Algorithm`] that does nothing. 0 for none.
     algorithm_for_listeners: Cell<u64>,
     /// Then it is still behind while that signal's listeners run. On one thread, the two are one signal.
@@ -333,7 +333,7 @@ impl AbortSignal {
         if (is_pending && has_observer)
             || (has_listener
                 && links.live_sources.get() > 0
-                && !(links.is_of_request.get() && has_algorithm))
+                && !(links.is_substitute.get() && has_algorithm))
             || (has_algorithm && links.has_armed_source())
         {
             return true;
@@ -1025,7 +1025,7 @@ impl AbortSignalRef {
         self.links().algorithms.borrow_mut().push(id, algorithm);
         self.did_gain_observer();
         // Its sources keep it now.
-        if self.links().is_of_request.get() {
+        if self.links().is_substitute.get() {
             self.did_lose_observer();
         }
         Ok(JsLocal::number(id as f64))
@@ -1035,7 +1035,7 @@ impl AbortSignalRef {
         let removed = self.links().algorithms.borrow_mut().remove(id as u64);
         if let Some(removed) = removed {
             // Its sources are about to let go of it.
-            if self.links().is_of_request.get() {
+            if self.links().is_substitute.get() {
                 self.did_gain_observer();
             }
             removed.release(this.base(), heap);

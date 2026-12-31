@@ -470,7 +470,7 @@ function checkReaderOfLines(lines: object): void {
 }
 
 function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): void {
-  const guarded = (method: Function) =>
+  const guarded = (method: (...args: any[]) => any) =>
     function (this: unknown, argument?: unknown) {
       // A loop that its Thread doesn't wait for goes on elsewhere once that has ended.
       if (isOfAnotherThread(lines) && !isOfEndedThread(lines)) checkReaderOfLines(lines);
@@ -504,7 +504,7 @@ function keepGenerator<T extends Generator | AsyncGenerator>(
   instead: string,
   owned: object = { $owningThread: becomeOwner() },
 ): T {
-  const checked = (method: Function) =>
+  const checked = (method: (...args: any[]) => any) =>
     ({
       __proto__: null,
       writable: true,
@@ -747,7 +747,7 @@ function onceOnThread(owner: number | undefined): Function {
 }
 
 /** A getter, because `for await` is only fast with the original `next`. */
-function methodOfIterator(name: string, original: () => Function) {
+function methodOfIterator(name: string, original: () => (...args: any[]) => any) {
   function checked(this: any, value: unknown) {
     const { stream } = this;
     // Only a clean end leaves nothing for its owner to miss.
@@ -768,6 +768,7 @@ function methodOfIterator(name: string, original: () => Function) {
   };
 }
 
+const ObjectIsExtensible = Object.isExtensible;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
 let prototypeOfIterators: object | undefined;
 
@@ -916,8 +917,26 @@ type Signals = {
   isEndWithheld: boolean;
 };
 
-/** For `putsOff`, once a listener of the signal is there to stop `work`. */
-function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true): void {
+/** Reads what `isNodeStream` reads, whose compiled text gives only a boolean. True for a stream that has no state. */
+function stateOfNodeStream(stream: any): unknown {
+  return (
+    stream._readableState ||
+    stream._writableState ||
+    (typeof stream.write === "function" && typeof stream.on === "function") ||
+    (typeof stream.pipe === "function" && typeof stream.on === "function")
+  );
+}
+
+function behindProxies(value: any): any {
+  while ($isProxyObject(value)) value = $getProxyInternalField(value, $proxyFieldTarget);
+  return value;
+}
+
+/**
+ * For `putsOff`, once a listener of the signal is there to stop `work`.
+ * Given the `state` of a stream, it calls no trap of a Proxy.
+ */
+function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true, state?: any): void {
   const entry = {
     signal,
     next: work.$abortSignals,
@@ -926,8 +945,9 @@ function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true)
     isFailedByAbort,
     isEndWithheld: false,
   };
-  const isShared = work._isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
-  if (!isShared && Object.isExtensible(work)) work.$abortSignals = entry;
+  const isStdio = state ? WeakMapPrototypeGet.$call(objectsOfEveryThread, behindProxies(state)) : work._isStdio;
+  const isShared = isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
+  if (!isShared && ObjectIsExtensible(behindProxies(work))) work.$abortSignals = entry;
 }
 
 /** Also while the listeners run, if calls are waiting, which later ones must not overtake. */
@@ -959,7 +979,7 @@ function callAfterAbort(entry: Signals, call: () => void): void {
  * Before `work` ends well. Its input may have been cut short because of an abort that has not reached this thread yet.
  * Then `method` is called after that listener, which can't run here: the caller may be in the middle of something, or hold a Lock.
  */
-function putsOff(work: object, method: Function, a?: unknown, b?: unknown): boolean {
+function putsOff(work: object, method: (...args: any[]) => any, a?: unknown, b?: unknown): boolean {
   const entry = findDueAbort(work);
   if (entry === undefined) return false;
   callAfterAbort(entry, () => void method.$call(work, a, b));
@@ -967,7 +987,7 @@ function putsOff(work: object, method: Function, a?: unknown, b?: unknown): bool
 }
 
 /** The same for `_final()` and "finish" of a Writable, or for an end that would go with its last write. */
-function withholdsFinal(stream: any, state: any, finishMaybe?: Function): boolean {
+function withholdsFinal(stream: any, state: any, finishMaybe?: (...args: any[]) => any): boolean {
   const entry = findDueAbort(stream);
   if (entry === undefined || state.finalCalled) return false;
   callAfterAbort(entry, () => {
@@ -1020,7 +1040,7 @@ function errorForWithheldEnd(stream: any): Error | undefined {
 }
 
 /** `putsOff` for a listener of the socket of `request`, whose peer may be a thread that has seen the abort. */
-function putsOffInput(request: any, listener: Function, socket: object, data?: unknown): boolean {
+function putsOffInput(request: any, listener: (...args: any[]) => any, socket: object, data?: unknown): boolean {
   return putsOff(request, () => request.destroyed || listener.$call(socket, data));
 }
 
@@ -1042,7 +1062,7 @@ function waitForDueAbort(signal: AbortSignal): Promise<unknown> {
 }
 
 /** For a callback that a listener of the signal, which this thread has added, calls with an error. It ignores a success until then. */
-function unlessAbortIsDue(signal: AbortSignal, callback: Function): (...args: any[]) => void {
+function unlessAbortIsDue(signal: AbortSignal, callback: (...args: any[]) => any): (...args: any[]) => void {
   function wrapper(this: unknown, ...args: unknown[]) {
     if (args[0] || !isAbortDue(signal, isOfAnotherThread(wrapper))) callback.$apply(this, args);
   }
@@ -1055,6 +1075,8 @@ const standardOutputs = new SafeWeakMap<object, true>();
 
 function markAsStandardOutput(stream: any): void {
   WeakMapPrototypeSet.$call(standardOutputs, stream._writableState, true);
+  // Not those of a Worker, which can end.
+  if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) exemptFromOwnerCheck(stream._writableState);
 }
 
 /** finished() tests a stream's state and then listens, so it would miss what the stream's thread does in between. */
@@ -1097,6 +1119,7 @@ export default {
   isOfAnotherThread,
   followSignal,
   isAbortDue,
+  stateOfNodeStream,
   stopsWithSignal,
   putsOff,
   putsOffInput,

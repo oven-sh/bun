@@ -512,7 +512,7 @@ pub(super) fn reason_for_consumer<'a>(heap: &JsHeap<'a>, own: Object<'a>) -> Opt
         .payload_guard()
         .links
         .get()
-        .is_some_and(|it| it.is_of_request.get())
+        .is_some_and(|it| it.is_substitute.get())
     {
         return published_reason(heap, own);
     }
@@ -682,7 +682,7 @@ pub(super) fn will_abort_dependents<'a>(
     if let Some(links) = signal.links.get() {
         for dependent in (links.dependents.borrow().iter()).filter_map(|(_, it)| it.upgrade()) {
             let links = dependent.links();
-            links.awaits_its_steps.set(links.is_of_request.get());
+            links.awaits_its_steps.set(links.is_substitute.get());
             // `publish` can collect, and the timeout that has kept it is gone.
             dependent
                 .object(heap)
@@ -699,7 +699,7 @@ pub(super) fn did_change_listeners<'a>(heap: &JsHeap<'a>, object: Object<'a>) {
     if let Some(links) = signal
         .links
         .get()
-        .filter(|it| it.is_of_request.get() && !signal.aborted())
+        .filter(|it| it.is_substitute.get() && !signal.aborted())
     {
         let id = &links.algorithm_for_listeners;
         if !signal.has_js_listener.get() {
@@ -749,7 +749,7 @@ impl AbortSignal {
             sources.push(original);
             let signal = AbortSignal::new(global);
             let object = signal.object_in(heap);
-            signal.links().is_of_request.set(true);
+            signal.links().is_substitute.set(true);
             let is_root = !original.payload_guard().across_threads.is_dependent();
             signal.links().is_in_place_of_source.set(is_root);
             link_dependent(heap, object, sources)
@@ -799,7 +799,7 @@ impl AbortSignal {
     fn for_each_outermost(&self, visit: &mut dyn FnMut(&Weak<Self>)) {
         match self.links.get() {
             Some(links) if links.is_dependent.get() => {
-                if links.is_of_request.get() {
+                if links.is_substitute.get() {
                     visit(&self.this);
                 }
                 (links.sources.borrow().iter())

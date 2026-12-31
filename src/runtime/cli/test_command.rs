@@ -2625,9 +2625,9 @@ fn is_covered(test_name_str: &bun_core::String) -> bool {
 pub(crate) struct TestCommand;
 
 unsafe extern "C" {
-    /// To call before entering a frame that is live while every test file runs: what startup left in slots that the frame never
-    /// writes would keep the first file's global object alive.
-    safe fn Bun__zeroStackForTestCommand();
+    /// To call before entering a frame that is live while test files run: what startup, or the swap of the global object, left in
+    /// slots that the frame never writes would keep the first file's, or the finished file's, global object alive.
+    pub(crate) safe fn Bun__zeroStackForTestCommand();
 }
 
 impl TestCommand {
@@ -3740,6 +3740,7 @@ impl TestCommand {
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
                             crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+                            Bun__zeroStackForTestCommand();
                         }
                     }
                 }

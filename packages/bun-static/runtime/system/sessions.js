@@ -510,15 +510,16 @@ class H2FrameParser {
     (this.#wrote(), this.#confirmQueued(frame.callback, frame.asyncContext, frame.ends && stream));
     return true;
   }
-  /** A stream of the program may drain in any context, so a frame brings that of its own write. */
+  /** A queue may be sent in any context, so a frame brings that of its own write. */
   #confirmQueued(callback, context, streamToEnd) {
-    const [outer, enters] = [$sys.context(), !this.#isDirect];
-    if (enters) $sys.setContext(context);
+    const outer = $sys.context();
+    // The jobs behind an outermost call must not get that context.
+    if (!this.#isOutermost) $sys.setContext(context);
     try {
-      this.#confirm(callback);
+      if (typeof callback === "function") this.#call(callback, context);
       if (streamToEnd && !streamToEnd.queue) this.#afterLastData(streamToEnd, false);
     } finally {
-      if (enters) $sys.setContext(outer);
+      $sys.setContext(outer);
     }
   }
   #enqueue(stream, bytes, from, callback, ends) {

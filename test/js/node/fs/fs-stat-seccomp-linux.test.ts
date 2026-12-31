@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles, tls } from "harness";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 // Seccomp helper: installs a filter that makes one syscall (`BLOCK_SYSCALL`,
 // a `-D` define) fail with the errno given in argv[1], then execs argv[2..].
 // An errno of 0 makes the syscall raise SIGSYS (SECCOMP_RET_TRAP) instead.
-// With `-DBLOCK_ARG1=value` only calls whose second argument is `value` fail.
+// With `-DBLOCK_ARG=value` only calls whose argument `BLOCK_ARG_INDEX` is `value` fail.
 // Shared by the describe blocks below.
 const helperSrc = `
 #define _GNU_SOURCE
@@ -43,10 +44,10 @@ const helperSrc = `
 #endif
 
 /* instructions between the syscall-nr test and the errno return */
-#ifdef BLOCK_ARG1
-  #define ARG1_TEST_LEN 2
+#ifdef BLOCK_ARG
+  #define ARG_TEST_LEN 2
 #else
-  #define ARG1_TEST_LEN 0
+  #define ARG_TEST_LEN 0
 #endif
 
 /* usage: block <errno> <cmd> [args...] */
@@ -64,11 +65,11 @@ int main(int argc, char **argv) {
     /* load syscall nr */
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
     /* if nr == BLOCK_SYSCALL → return the requested errno */
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, BLOCK_SYSCALL, 0, 1 + ARG1_TEST_LEN),
-#ifdef BLOCK_ARG1
-    /* ... but only if the low word of args[1] == BLOCK_ARG1 (little-endian) */
-    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, BLOCK_ARG1, 0, 1),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, BLOCK_SYSCALL, 0, 1 + ARG_TEST_LEN),
+#ifdef BLOCK_ARG
+    /* ... but only if the low word of args[BLOCK_ARG_INDEX] == BLOCK_ARG (little-endian) */
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[BLOCK_ARG_INDEX])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, BLOCK_ARG, 0, 1),
 #endif
     BPF_STMT(BPF_RET | BPF_K, action),
     /* else → allow */
@@ -105,14 +106,14 @@ const ENOSYS = 38;
 // last errno bun's SystemErrno table declares.
 const ENOTSUPP = 524;
 
-// Compile the seccomp helper for one syscall (and, with `arg1`, one value of
-// its second argument).
-function tryBuildHelper(syscall: string, arg1?: string): string | null {
+// Compile the seccomp helper for one syscall (and, with `arg`, one value of
+// its argument `argIndex`).
+function tryBuildHelper(syscall: string, arg?: string, argIndex = 1): string | null {
   const dir = tempDirWithFiles("seccomp-helper", {
     "block.c": helperSrc,
   });
   const defines = [`-DBLOCK_SYSCALL=${syscall}`];
-  if (arg1 !== undefined) defines.push(`-DBLOCK_ARG1=${arg1}`);
+  if (arg !== undefined) defines.push(`-DBLOCK_ARG=${arg}`, `-DBLOCK_ARG_INDEX=${argIndex}`);
   return tryCompile(join(dir, "block.c"), join(dir, "block"), defines);
 }
 
@@ -405,6 +406,68 @@ describe.skipIf(!isLinux)("bun create when a link of the template cannot be made
     }
     expect(readFileSync(join(cwd, "dest", "a.txt"), "utf8")).toBe("template");
     expect(out).toMatchObject({ stderr: expect.stringMatching(stderr), exitCode });
+  });
+});
+
+describe.skipIf(!isLinux)("a folder of a tarball cannot be made", () => {
+  const mkdirFails = tryBuildHelper("__NR_mkdirat");
+  // By its mode, so that the cache and node_modules are still made.
+  const mkdirOfEntryFails = tryBuildHelper("__NR_mkdirat", "0750", 2);
+
+  test.concurrent.skipIf(!mkdirOfEntryFails).each([
+    ["fails on a full disk", ENOSPC, /ENOSPC extracting tarball for "pkg": empty\//, 1],
+    ["goes on if only the entry is refused", EPERM, /Streamed /, 0],
+  ])("a streamed install %s", async (_, errno, stderr, exitCode) => {
+    using dir = tempDir("install-mkdirat-fails", {
+      "repo/package.json": JSON.stringify({ name: "pkg", version: "1.0.0" }),
+      // Large enough to be streamed.
+      "repo/bulk.bin": randomBytes(3 * 1024 * 1024),
+      "repo/empty": {},
+      "app/package.json": JSON.stringify({ dependencies: { pkg: "github:owner/repo#abc1234" } }),
+    });
+    chmodSync(join(String(dir), "repo", "empty"), 0o750);
+    const tgz = join(String(dir), "repo.tgz");
+    const entries = ["repo/package.json", "repo/bulk.bin", "repo/empty"];
+    expect(spawnSync("tar", ["-czf", tgz, ...entries], { cwd: String(dir) }).status).toBe(0);
+    using github = Bun.serve({ port: 0, fetch: () => new Response(Bun.file(tgz)) });
+
+    const cwd = join(String(dir), "app");
+    const out = await runBunUnderSeccomp(mkdirOfEntryFails!, errno, ["install", "--verbose"], {
+      cwd,
+      env: { ...bunEnv, GITHUB_API_URL: github.url.origin, BUN_INSTALL_CACHE_DIR: join(cwd, ".cache") },
+    });
+    if (out == null) {
+      console.warn("SKIP mkdirat seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    const installed = ["bulk.bin", "empty"].filter(name => existsSync(join(cwd, "node_modules", "pkg", name)));
+    expect({ ...out, installed }).toMatchObject({
+      stderr: expect.stringMatching(stderr),
+      installed: exitCode === 0 ? ["bulk.bin"] : [],
+      exitCode,
+    });
+  });
+
+  test.concurrent.skipIf(!mkdirFails)("a file in it fails with the folder's error", async () => {
+    using dir = tempDir("create-mkdirat-fails", { "template/lib/a.txt": "template", "dest": {} });
+    const cwd = String(dir);
+    const tar = spawnSync("tar", ["-cz", "template/lib/a.txt"], { cwd });
+    expect(tar.status).toBe(0);
+    using github = Bun.serve({
+      tls,
+      port: 0,
+      fetch: () => new Response(tar.stdout, { headers: { "content-type": "application/x-gzip" } }),
+    });
+
+    const out = await runBunUnderSeccomp(mkdirFails!, ENOSPC, ["create", "a/b", "dest", "--no-git", "--no-install"], {
+      cwd,
+      env: { ...bunEnv, NODE_TLS_REJECT_UNAUTHORIZED: "0", GITHUB_API_DOMAIN: github.url.host },
+    });
+    if (out == null) {
+      console.warn("SKIP mkdirat seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    expect(out).toMatchObject({ stderr: expect.stringMatching(/\/dest: ENOSPC$/m), exitCode: 1 });
   });
 });
 

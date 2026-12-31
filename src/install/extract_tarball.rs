@@ -10,12 +10,12 @@ use bun_paths::{Path, PathBuffer};
 use bun_semver::Version;
 use bun_sys as sys;
 
-use bun_archive::{ArchiveAppender, ExtractOptions};
+use bun_archive::{ArchiveAppender, ExtractOptions, SymlinkPolicy};
 use bun_install::install::{self as Install, ExtractData};
 use bun_install::integrity::Integrity;
 use bun_install::npm::registry::FolderCacheKey;
-use bun_install::package_manager_real::PackageManager;
 use bun_install::package_manager_real::directories::{self, TemporaryDirectory};
+use bun_install::package_manager_real::{PackageManager, THREAD_POOL};
 use bun_install::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag};
 use bun_resolver::fs::FileSystem;
 
@@ -339,9 +339,7 @@ impl ExtractTarball {
                             // for GitHub tarballs, the root dir is always <user>-<repo>-<commit_id>
                             depth_to_skip: 1,
                             log: PackageManager::verbose_install(),
-                            skip_symlinks: true,
-                            new_destination: true,
-                            ..Default::default()
+                            symlinks: SymlinkPolicy::SkipInNewDestination,
                         },
                     )?;
 
@@ -374,31 +372,14 @@ impl ExtractTarball {
                     }
                 }
                 _ => {
-                    struct SkippedHeader(bool);
-                    impl ArchiveAppender for SkippedHeader {
-                        fn on_skipped_header(&mut self) {
-                            self.0 = true;
-                        }
-                    }
-                    let mut skipped_header = SkippedHeader(false);
-
-                    let _ = Archiver::extract_to_dir(
+                    let extracted = bun_archive::extract_npm_package(
                         tgz_bytes,
                         extract_destination.fd(),
-                        None,
-                        &mut skipped_header,
-                        ExtractOptions {
-                            // packages usually have root directory `package/`, and scoped packages usually have root `<scopename>/`
-                            // https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L442
-                            depth_to_skip: 1,
-                            npm: true,
-                            log: PackageManager::verbose_install(),
-                            new_destination: true,
-                            ..Default::default()
-                        },
+                        &THREAD_POOL,
+                        PackageManager::verbose_install(),
                     )?;
 
-                    if skipped_header.0 {
+                    if extracted.skipped_header {
                         self.warn_about_skipped_header(log);
                     }
                 }

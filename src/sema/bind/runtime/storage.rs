@@ -11,12 +11,12 @@ use crate::session::{Arena, ArenaBox};
 use crate::util::SharedSort;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum ImplicitReferenceOrder {
+pub(super) enum ImplicitReferenceOrder {
     Jsx { element: ExprId, is_fragment: bool },
     DecoratorMetadata(MetadataReference),
 }
 
-fn implicit_reference_order(reference: &ImplicitReference) -> ImplicitReferenceOrder {
+pub(super) fn implicit_reference_order(reference: &ImplicitReference) -> ImplicitReferenceOrder {
     let is_fragment = match reference.kind {
         ImplicitReferenceKind::JsxFactory | ImplicitReferenceKind::DefinedPath => false,
         ImplicitReferenceKind::JsxFragment => true,

@@ -145,7 +145,9 @@ impl<'f> Printer<'f, '_, '_, '_, '_> {
         let end = hir[branch].loc.end - 1;
         let start = match hir[branch].kind {
             StmtKind::Block(_) => hir[branch].start + 1,
-            _ => hir[branch].start,
+            _ if hir.text.get(end as usize) == Some(&b';') => hir[branch].start,
+            // In `else true && g`, all but the last byte is left out too, and the branch is live.
+            _ => return None,
         };
         if !self.is_left_out(start, end) {
             return None;

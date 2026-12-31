@@ -597,10 +597,16 @@ export function runSetupFunction(
       resolved = result.resolved;
     }
 
+    // The `message` of `new Error("a")` is not enumerable, so the spread below misses it.
+    // This read skips a getter or a proxy, which could throw.
+    const ownMessageOf = (it: unknown) => {
+      const value = $isObject(it) && !$isProxyObject(it) && $Object.$getOwnPropertyDescriptor(it, "message")?.value;
+      return typeof value === "string" ? value : "";
+    };
     const complete = (message: string | object) => ({
       id: "",
       pluginName: "",
-      text: "",
+      text: ownMessageOf(message),
       location: null,
       notes: [],
       detail: undefined,

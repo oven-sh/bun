@@ -1,6 +1,8 @@
 use super::bits::has_bit;
 use super::declaration_kinds::declaration_symbol;
-use super::storage::{ModuleGoal, RuntimeDeclarationsIn};
+use super::storage::{
+    ImplicitReferenceOrder, ModuleGoal, RuntimeDeclarationsIn, implicit_reference_order,
+};
 use super::{
     AnnexBFunction, Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit,
     CommonJsVariable, EarlyRedeclaration, EvalScope, FunctionFlags, ImplicitReference,
@@ -403,8 +405,15 @@ impl RuntimeBindings<'_> {
     }
 
     pub fn binding_of_defined_path(&self, path: ExprId) -> Binding {
-        let mut references = self.implicit_references().iter();
-        let found = references.find(|it| {
+        let references = self.implicit_references();
+        // The list is sorted by `implicit_reference_order`, which gives a defined path (`LEVEL` with
+        // `--define LEVEL=config.level`) the same kind of key as a JSX element: its expression.
+        let order = ImplicitReferenceOrder::Jsx {
+            element: path,
+            is_fragment: false,
+        };
+        let at = references.partition_point(|it| implicit_reference_order(it) < order);
+        let found = references.get(at).filter(|it| {
             it.kind == ImplicitReferenceKind::DefinedPath
                 && matches!(it.node, NodeData::Expr(at) if at == path)
         });

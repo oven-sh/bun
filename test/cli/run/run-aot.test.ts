@@ -260,7 +260,7 @@ describe.skipIf(!supported)("bun run --aot", () => {
       },
       "entry.ts",
     );
-    expect(stdout).toStartWith(",true,,true,,true, true a\ntrue true\nTypeError: ");
+    expect(stdout).toStartWith(",true,,true,,true, false a\ntrue true\nTypeError: ");
   });
 
   test.concurrent(

@@ -62,6 +62,7 @@
 #include "JavaScriptCore/LazyClassStructure.h"
 #include "JavaScriptCore/LazyClassStructureInlines.h"
 #include "JavaScriptCore/ObjectConstructor.h"
+#include "JavaScriptCore/ProxyObject.h"
 #include "JavaScriptCore/JSBasePrivate.h"
 #include "JavaScriptCore/ScriptExecutable.h"
 #include "JavaScriptCore/ScriptFetchParameters.h"
@@ -2554,17 +2555,20 @@ extern "C" napi_env ZigGlobalObject__makeNapiEnvForFFI(Zig::GlobalObject* global
 }
 
 extern "C" JSC::EncodedJSValue CryptoObject__create(JSGlobalObject*);
+// Nothing if the value is no module namespace.
+static std::optional<bool> readESModuleMarker(JSC::VM& vm, JSValue value)
+{
+    if (value.isCell() && vm.hasCompiledCode() && JSC::AOT::isModuleNamespace(value.asCell()))
+        return JSC::AOT::hasESModuleMarker(value.asCell());
+    if (auto* moduleNamespaceObject = dynamicDowncast<JSModuleNamespaceObject>(value))
+        return moduleNamespaceObject->m_hasESModuleMarker == WTF::TriState::True;
+    return std::nullopt;
+}
+
 JSC_DEFINE_CUSTOM_GETTER(moduleNamespacePrototypeGetESModuleMarker, (JSGlobalObject * globalObject, JSC::EncodedJSValue encodedThisValue, PropertyName))
 {
-    JSValue thisValue = JSValue::decode(encodedThisValue);
-    if (thisValue.isCell() && globalObject->vm().hasCompiledCode() && JSC::AOT::isModuleNamespace(thisValue.asCell()))
-        return JSC::JSValue::encode(JSC::AOT::hasESModuleMarker(thisValue.asCell()) ? jsBoolean(true) : jsUndefined());
-    JSModuleNamespaceObject* moduleNamespaceObject = dynamicDowncast<JSModuleNamespaceObject>(thisValue);
-    if (!moduleNamespaceObject || moduleNamespaceObject->m_hasESModuleMarker != WTF::TriState::True) {
-        return JSC::JSValue::encode(jsUndefined());
-    }
-
-    return JSC::JSValue::encode(jsBoolean(true));
+    bool hasMarker = readESModuleMarker(globalObject->vm(), JSValue::decode(encodedThisValue)).value_or(false);
+    return JSValue::encode(hasMarker ? jsBoolean(true) : jsUndefined());
 }
 
 JSC_DEFINE_CUSTOM_SETTER(moduleNamespacePrototypeSetESModuleMarker, (JSGlobalObject * globalObject, JSC::EncodedJSValue encodedThisValue, JSC::EncodedJSValue encodedValue, PropertyName))
@@ -2585,6 +2589,68 @@ JSC_DEFINE_CUSTOM_SETTER(moduleNamespacePrototypeSetESModuleMarker, (JSGlobalObj
     moduleNamespaceObject->m_hasESModuleMarker = triState;
     return true;
 }
+
+// The prototype of module namespace objects, which the standard gives none. It only has the accessor `__esModule`.
+class JSModuleNamespacePrototype final : public JSC::JSNonFinalObject {
+public:
+    using Base = JSC::JSNonFinalObject;
+    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetOwnPropertySlot;
+
+    template<typename CellType, JSC::SubspaceAccess>
+    static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm)
+    {
+        STATIC_ASSERT_ISO_SUBSPACE_SHARABLE(JSModuleNamespacePrototype, Base);
+        return &vm.plainObjectSpace();
+    }
+
+    DECLARE_INFO;
+
+    static JSModuleNamespacePrototype* create(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
+    {
+        auto* structure = JSC::Structure::create(vm, globalObject, JSC::jsNull(), JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
+        auto* prototype = new (NotNull, JSC::allocateCell<JSModuleNamespacePrototype>(vm)) JSModuleNamespacePrototype(vm, structure);
+        prototype->finishCreation(vm);
+        prototype->putDirectCustomAccessor(vm, JSC::Identifiers::__esModuleAtom(), JSC::CustomGetterSetter::create(vm, moduleNamespacePrototypeGetESModuleMarker, moduleNamespacePrototypeSetESModuleMarker), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::CustomAccessor);
+        return prototype;
+    }
+
+    // `in` is only true if the namespace has the marker: https://github.com/oven-sh/bun/issues/49751
+    static bool getOwnPropertySlot(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::PropertySlot& slot)
+    {
+        auto& vm = JSC::getVM(globalObject);
+        bool isAskedForMarker = slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::HasProperty && propertyName == JSC::Identifiers::__esModuleAtom();
+        if (isAskedForMarker && isAskedOfUnmarkedNamespace(vm, object, slot.thisValue()))
+            return false;
+        bool isFound = Base::getOwnPropertySlot(object, globalObject, propertyName, slot);
+        // All namespaces have the same structure, so a cache would take the answer for one of them as the answer for the others.
+        if (isAskedForMarker)
+            slot.disableCaching();
+        return isFound;
+    }
+
+private:
+    using Base::Base;
+
+    // The receiver is the namespace, or inherits from it, or is a proxy of it without a `has` trap.
+    static bool isAskedOfUnmarkedNamespace(JSC::VM& vm, JSC::JSObject* prototype, JSC::JSValue receiver)
+    {
+        auto* asked = receiver.getObject();
+        // The limit is for a cycle that a proxy has closed since the lookup began.
+        for (unsigned depth = 0; asked && depth < JSC::JSObject::maximumPrototypeChainDepth; ++depth) {
+            if (auto* proxy = dynamicDowncast<JSC::ProxyObject>(asked)) {
+                asked = proxy->target();
+                continue;
+            }
+            auto* next = asked->getPrototypeDirect().getObject();
+            if (next == prototype)
+                return !readESModuleMarker(vm, asked).value_or(true);
+            asked = next;
+        }
+        return false;
+    }
+};
+
+const JSC::ClassInfo JSModuleNamespacePrototype::s_info = { "Object"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSModuleNamespacePrototype) };
 
 namespace {
 
@@ -2963,9 +3029,7 @@ void GlobalObject::finishCreation(VM& vm)
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_moduleNamespaceObjectStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
-             JSObject* moduleNamespacePrototype = JSC::constructEmptyObject(init.vm, init.owner->nullPrototypeObjectStructure());
-             moduleNamespacePrototype->putDirectCustomAccessor(init.vm, JSC::Identifiers::__esModuleAtom(), CustomGetterSetter::create(init.vm, moduleNamespacePrototypeGetESModuleMarker, moduleNamespacePrototypeSetESModuleMarker), PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::CustomAccessor | 0);
-             init.set(JSModuleNamespaceObject::createStructure(init.vm, init.owner, moduleNamespacePrototype));
+             init.set(JSModuleNamespaceObject::createStructure(init.vm, init.owner, JSModuleNamespacePrototype::create(init.vm, init.owner)));
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSBufferSubclassStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              auto scope = DECLARE_TOP_EXCEPTION_SCOPE(init.vm);

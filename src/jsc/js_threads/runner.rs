@@ -514,6 +514,11 @@ impl VirtualMachine {
         })
     }
 
+    /// From now on a Thread's exit does not end with 0. One that a test has left running can exit at any time.
+    pub fn did_fail_test_run() {
+        HAS_TEST_RUN_FAILED.store(true, Ordering::SeqCst);
+    }
+
     /// While this is set, an exit does not end with 0.
     pub fn set_failure_of_test_run(&self, has_failed: bool) {
         if let Some(group) = self.js_thread_group() {
@@ -642,6 +647,10 @@ impl VirtualMachine {
         if let Some(worker) = self.worker_ref() {
             return exit_worker(self, worker);
         }
+        if HAS_TEST_RUN_FAILED.load(Ordering::SeqCst) {
+            group.failure_of_thread.fetch_max(1, Ordering::SeqCst);
+            self.keep_failure();
+        }
         group.is_exit_requested.store(true, Ordering::Release);
         group.root_handle.request_termination();
         Bun__JSThreads__terminate(self.jsc_vm());
@@ -664,6 +673,9 @@ const NO_THREAD: u64 = u64::MAX;
 
 /// Keeps a program without threads out of `JSC::DeferredErrors`, whose locks order the errors themselves.
 static HAS_ANY_ERROR_BEEN_PUT_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Not in the `Group`, since a test can fail before the first Thread starts.
+static HAS_TEST_RUN_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// For `bun test`. It has ended after the warning of an error.
 /// It publishes nothing else, and is set before the Worker's parent hears of its exit.

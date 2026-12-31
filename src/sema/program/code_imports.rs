@@ -768,7 +768,7 @@ fn resolve_at_run_time<'r>(
     let kind = context.host.kind_of_file_missing_at_build()?;
     let is_absent = match resolution {
         CodeResolution::NotFound(CodeFailure::ModuleNotFound) => {
-            form == SiteForm::Call && bun_paths::is_absolute(specifier)
+            form == SiteForm::Call && context.host.is_absolute_at_run_time(specifier)
         }
         CodeResolution::NotFound(CodeFailure::QueryString) => kind == ExternalKind::UncompiledCode,
         _ => false,

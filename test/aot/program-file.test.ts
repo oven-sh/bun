@@ -341,13 +341,13 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     const result = await bun(["--aot-program-file", path]);
     expect({ ...result, stderr: result.stderr.replace(/started by .*/, "started by this one") }).toEqual(
       refused(
-        `error: "${path}" was compiled by another build of Bun\n` +
-          "  compiled by  Bun v9.9.9+0123456789 (Linux x64) [abababab]\n" +
+        `error: "${path}" was compiled for another build of Bun\n` +
+          "  compiled for  Bun v9.9.9+0123456789 (Linux x64) [abababab]\n" +
           "  started by this one\n" +
-          "note: run it with the bun that compiled it, or compile it again\n",
+          "note: run it with the bun that it was compiled for, or compile it again\n",
       ),
     );
-    expect(result.stderr).toContain(`started by   Bun v${Bun.version}`);
+    expect(result.stderr).toContain(`started by    Bun v${Bun.version}`);
   });
 
   test.each([

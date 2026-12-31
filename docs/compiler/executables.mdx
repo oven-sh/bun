@@ -197,6 +197,8 @@ The segments of the `--target` value can appear in any order, as long as they're
 | bun-linux-x64-musl   | Linux            | x64          | musl  |
 | bun-linux-arm64-musl | Linux            | arm64        | musl  |
 
+If the Bun that builds uses musl, as on Alpine, `bun-linux-x64` and `bun-linux-arm64` mean musl. Add `-glibc` to build for glibc there.
+
 <Note>
   On x64, Bun ships a single binary that targets Nehalem (SSE4.2) and selects AVX2/AVX-512 code paths at runtime. The
   `-baseline` and `-modern` target suffixes are still accepted for backward compatibility and resolve to the same

@@ -6,13 +6,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-862c6c58de1b43ebc778193f712bb3ca22456f46";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1130-f9570ea9";
 
 /**
  * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
  * first 8 characters. Undefined for every other version.
  */
-export const WEBKIT_PREVIEW_COMMIT: string | undefined = undefined;
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = "f9570ea9e1feaf1b7c01b718a77a766e20b43bd7";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -676,7 +676,9 @@ const perl = "perl";
 
 /** One generator step; cwd defaults to DerivedSources (several generators write there implicitly). */
 function gen(wk: WebKitBuild, opts: Omit<GenStep, "cwd"> & { cwd?: string }): void {
-  wk.steps.push({ cwd: wk.DS, ...opts });
+  // Another generator would count a new __pycache__ as a change to a folder that it reads.
+  const env = opts.cmd[0] === wk.python ? { PYTHONDONTWRITEBYTECODE: "1", ...opts.env } : opts.env;
+  wk.steps.push({ cwd: wk.DS, ...opts, ...(env !== undefined && { env }) });
 }
 /** A generator that prints its output. */
 const genStdout = (wk: WebKitBuild, out: string, cmd: string[], inputs: string[], desc: string): void =>
@@ -1541,10 +1543,17 @@ function aotGeneratedFiles(lists: LibraryLists, generator: "SCHEMA" | "BUILTIN_T
 function aotRuntimeFactsStep(wk: WebKitBuild, lists: LibraryLists): string[] {
   const script = join(wk.JSC, "aot", "image", "generator", "runtime-facts.ts");
   const outputs = lists.paths("JavaScriptCore_AOT_RUNTIME_FACTS_GENERATED_HEADERS");
+  const shared = lists.paths("JavaScriptCore_AOT_RUNTIME_FACTS_SHARED_SOURCES");
   gen(wk, {
     outputs,
-    cmd: [wk.cfg.bun, script, "--javascriptcore", wk.JSC, "--out", aotGeneratedDirectory(wk)],
-    inputs: [script, join(wk.JSC, "aot", "image", "AOTRuntimeFactsLeftOut.txt"), ...handwrittenAotFiles(wk.JSC)],
+    cmd: [wk.cfg.bun, script, "--javascriptcore", wk.JSC, "--out", aotGeneratedDirectory(wk), ...shared],
+    inputs: [
+      script,
+      join(wk.JSC, "aot", "image", "AOTRuntimeFactsLeftOut.txt"),
+      join(wk.JSC, "jit", "RuntimeLayout.h"),
+      ...handwrittenAotFiles(wk.JSC),
+      ...shared,
+    ],
     desc: "AOTRuntimeFactsOfLayouts.def",
   });
   return outputs;
@@ -1877,6 +1886,10 @@ interface JSCSources {
   compiledForSize: Map<string, string>;
   /** A bundle of aot/ and the sources that it includes. */
   bundledAotSources: Map<string, string[]>;
+  /** othercpu/: the generators of machine code once more, for the CPU that the compiler does not run on. */
+  otherCpu: string[];
+  /** The same for sources of aot/. */
+  otherCpuAot: string[];
   /** The bundles, and the record of the runs that made them, as `DirectBuild.headers`. */
   files: Record<string, string>;
 }
@@ -1924,6 +1937,8 @@ function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
     files: { ...bundles, [bundlerRunsFile]: JSON.stringify(runs) + "\n" },
     sources: [...jsc, ...aot, ...aotCompiledForSize, ...lists.paths("JavaScriptCore_SOURCES")],
     compiledForSize,
+    otherCpu: lists.paths("JavaScriptCore_OTHER_CPU_SOURCES"),
+    otherCpuAot: lists.paths("JavaScriptCore_OTHER_CPU_AOT_SOURCES"),
     bundledAotSources: new Map(
       [...aot, ...aotCompiledForSize].flatMap(path => {
         const text = bundles[relative(wk.B, path)];
@@ -1964,7 +1979,7 @@ const aotPrefixes: AotPrefix[] = [
 function jscGroup(
   wk: WebKitBuild,
   jsc: JSCCompileFlags,
-  { sources, compiledForSize, bundledAotSources }: JSCSources,
+  { sources, compiledForSize, bundledAotSources, otherCpu, otherCpuAot }: JSCSources,
   codegenReady: string[],
   llintAssembly: string,
 ): SourceGroup {
@@ -1994,42 +2009,53 @@ function jscGroup(
     cfg.windows && cfg.arm64 && ["MacroAssemblerARM64.cpp", "LowLevelInterpreter.cpp"].includes(basename(src))
       ? ["/clang:-fno-unwind-tables"]
       : [];
+  // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement.
+  // The tables that are computed at compile time need more steps than clang allows by default where the standard library
+  // checks each subscript (aot/AOT.cmake has the same flags).
+  const aotFlags = [
+    "-Werror=switch",
+    "-Werror=dangling",
+    cfg.windows ? "/clang:-fconstexpr-steps=4000000" : "-fconstexpr-steps=4000000",
+  ];
+  const withFlags = (path: string) => {
+    const attribute = forSize.get(path);
+    const extra = [
+      ...noUnwindTables(path),
+      ...(attribute !== undefined ? [`-mllvm=-force-attribute=${attribute}`] : []),
+    ];
+    const prefix = aotPrefixOf(path);
+    const bundled = bundledAotSources.get(path);
+    if (prefix !== undefined) {
+      // Unrolling loops whose trip count is not known adds 2% to this code and no speed. Under ThinLTO loops are
+      // unrolled in the link, so this counts where the objects are machine code.
+      if (cfg.release && attribute === undefined) extra.push("-mllvm=-unroll-runtime=false");
+      // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
+      if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
+        extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
+      return {
+        path,
+        cflags: [...extra, ...aotFlags],
+        pch: join(JSC, prefix.header),
+        ...(bundled !== undefined && { bundled }),
+      };
+    }
+    return extra.length > 0 ? { path, cflags: extra } : path;
+  };
+  // Keeps the order file of an ELF or COFF link from naming the other CPU's copy of a local function (aot/AOT.cmake).
+  const uniqueLocalNames = "-Xclang=-funique-internal-linkage-names";
   return {
     name: "JavaScriptCore",
     sources: [
+      ...sources.filter(path => !forSize.has(path)).map(withFlags),
+      // Each defines what it is compiled for in front of its first header.
+      ...otherCpu.map(path => ({ path, cflags: [uniqueLocalNames], noPch: true })),
+      ...otherCpuAot.map(path => ({
+        path,
+        cflags: [...(cfg.release ? ["-mllvm=-unroll-runtime=false"] : []), ...aotFlags, uniqueLocalNames],
+        noPch: true,
+      })),
       // Last, so that a function several sources instantiate is linked from one that is compiled for speed.
-      ...[...sources.filter(path => !forSize.has(path)), ...sources.filter(path => forSize.has(path))].map(path => {
-        const attribute = forSize.get(path);
-        const extra = [
-          ...noUnwindTables(path),
-          ...(attribute !== undefined ? [`-mllvm=-force-attribute=${attribute}`] : []),
-        ];
-        const prefix = aotPrefixOf(path);
-        const bundled = bundledAotSources.get(path);
-        if (prefix !== undefined) {
-          // Unrolling loops whose trip count is not known adds 2% to this code and no speed. Under ThinLTO loops are
-          // unrolled in the link, so this counts where the objects are machine code.
-          if (cfg.release && attribute === undefined) extra.push("-mllvm=-unroll-runtime=false");
-          // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
-          if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
-            extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
-          // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement.
-          // The tables that are computed at compile time need more steps than clang allows by default where the standard library
-          // checks each subscript (aot/AOT.cmake has the same flags).
-          return {
-            path,
-            cflags: [
-              ...extra,
-              "-Werror=switch",
-              "-Werror=dangling",
-              cfg.windows ? "/clang:-fconstexpr-steps=4000000" : "-fconstexpr-steps=4000000",
-            ],
-            pch: join(JSC, prefix.header),
-            ...(bundled !== undefined && { bundled }),
-          };
-        }
-        return extra.length > 0 ? { path, cflags: extra } : path;
-      }),
+      ...sources.filter(path => forSize.has(path)).map(withFlags),
       // LowLevelInterpreter.cpp: the inline-asm interpreter (includes
       // LLIntAssembly.h). Its own settings, like cmake's LowLevelInterpreterLib:
       // no PCH, and an implicit dep on the generated assembly. Debug: -O1

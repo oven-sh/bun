@@ -30,9 +30,12 @@ use crate::modules::{
     self, BindInput, BoundModules, DeferredExports, ImportBinding, LinkedProject, ModuleGraph,
     ModuleKind, ModuleRef, ModuleRequest, Shape, SiteAnswer,
 };
+use crate::options::Options;
 use crate::statistics::{Stage, StepClock};
 use bun_ast::{Loader, Log};
-use bun_options_types::aot_options::{AotOptions, CompiledOutput, ExplainSet};
+use bun_options_types::aot_options::{
+    AotOptions, CompiledOutput, ExplainSet, spell_for_build_machine,
+};
 use bun_paths::is_absolute;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
@@ -98,7 +101,12 @@ fn finish_modules(graph: &mut ModuleGraph, reached: &ReachedModules, left_out_fi
     graph.add_imports(&unreachable_builtins);
 }
 
-fn key_names_no_file_of_program(files: &Files<'_>, file: FileId, entry: ExprId) -> bool {
+fn key_names_no_file_of_program(
+    options: &Options<'_>,
+    files: &Files<'_>,
+    file: FileId,
+    entry: ExprId,
+) -> bool {
     let (hir, analysis) = (files.hir(file), files.analysis(file));
     let key_of_deletion = match hir[entry].kind {
         ExprKind::Call(call) => hir.ids(hir[call].args).nth(1),
@@ -132,6 +140,8 @@ fn key_names_no_file_of_program(files: &Files<'_>, file: FileId, entry: ExprId) 
         None => return false,
     };
     let path = files.atoms.bytes(path);
+    let here = spell_for_build_machine(options.aot.platform, &options.paths.root_directory, path);
+    let path = here.as_deref().unwrap_or(path);
     !is_absolute(path) || !files.by_path.contains(&from_native(path))
 }
 
@@ -2024,7 +2034,7 @@ impl Build<'_> {
                 }
                 if !self.options.load.runs_tests() && !self.options.aot.runs_in_place {
                     for &(file, entry) in &reached.deletions_from_module_cache {
-                        if key_names_no_file_of_program(view.files(), file, entry) {
+                        if key_names_no_file_of_program(self.options, view.files(), file, entry) {
                             continue;
                         }
                         let hir = view.files().hir(file);
@@ -2034,7 +2044,7 @@ impl Build<'_> {
                         self.diagnostics.add(Some(view), warning);
                     }
                     for &(file, entry) in &reached.stores_into_module_cache {
-                        if key_names_no_file_of_program(view.files(), file, entry) {
+                        if key_names_no_file_of_program(self.options, view.files(), file, entry) {
                             continue;
                         }
                         let hir = view.files().hir(file);

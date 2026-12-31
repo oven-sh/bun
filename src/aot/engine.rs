@@ -18,15 +18,15 @@ use core::num::NonZeroUsize;
 use bun_aot_interface::engine::shared;
 use bun_core::CodeGenerationFromStrings;
 use bun_core::ffi::{FfiSlice, zeroed};
-use bun_options_types::aot_options::{AotOptions, HeapSize};
+use bun_options_types::aot_options::{AotOptions, HeapSize, TargetArchitecture};
 use bun_removable_features::{Feature, FeatureSet};
 
 pub use self::records::{Position, builtin_of, feature_of, position_of};
 pub use self::shared::{
     EngineModuleId, ExecutableIdentity, RegExpLiteralCreation, RejectedOptionWord, StoredStrings,
-    StoredStringsForm, classify_regexp_literal, describe_difference_of_runtime,
+    StoredStringsForm, TargetRuntime, classify_regexp_literal, describe_difference_of_runtime,
     describe_regexp_construction_error, describe_regexp_syntax_error, has_compiler,
-    image_alignment, read_stored_strings,
+    read_stored_strings,
 };
 #[cfg(test)]
 use self::tests::{
@@ -44,8 +44,8 @@ pub use crate::ir::generated::{
     WorkerStartRecord, WorkerURLStartRecord,
 };
 use crate::ir::generated::{
-    AdmittedCode, CompileAction, CompileOptions, ExcludedCode, OutputOptions, ReferenceWidth,
-    ReportSet, ResultSection,
+    AdmittedCode, Architecture, CompileAction, CompileOptions, ExcludedCode, OutputOptions,
+    ReferenceWidth, ReportSet, ResultSection,
 };
 use crate::ir::ids::{Id, ModuleId};
 use crate::report::{ModuleSource, SourceTexts, engine_reports_for};
@@ -55,6 +55,7 @@ use crate::statistics::LimitValues;
 pub struct EngineRequest<'a> {
     pub options: &'a AotOptions,
     pub identity: ExecutableIdentity,
+    pub target_runtime: TargetRuntime<'a>,
     pub thread_count: NonZeroUsize,
     pub lists_inlined_strings: bool,
 }
@@ -68,9 +69,9 @@ pub struct EngineOptions {
 bun_core::impl_no_uninit!(EngineOptions);
 bun_core::impl_zeroable!(CompileOptions);
 
-fn default_record() -> CompileOptions {
+fn default_record(target_runtime: TargetRuntime<'_>) -> CompileOptions {
     let mut record: CompileOptions = zeroed();
-    Bun__AOT__initializeOptions(&mut record);
+    Bun__AOT__initializeOptions(&mut record, target_runtime.0.into());
     record
 }
 
@@ -190,7 +191,7 @@ fn fill_feature_bits(bits: &mut [u64; 8], features: &FeatureSet) {
 
 impl EngineOptions {
     pub fn new(request: &EngineRequest<'_>) -> Result<EngineOptions, RejectedOptionWord> {
-        let mut record = default_record();
+        let mut record = default_record(request.target_runtime);
         fill_record(&mut record, request);
         for word in &request.options.option_words {
             apply_option_word(&mut record, word)?;
@@ -232,8 +233,14 @@ impl EngineOptions {
 pub fn check_option_word(
     earlier_words: &[Box<[u8]>],
     word: &[u8],
+    architecture: Option<TargetArchitecture>,
 ) -> Result<(), RejectedOptionWord> {
-    let mut record = default_record();
+    let mut record = default_record(TargetRuntime::default());
+    match architecture {
+        Some(TargetArchitecture::X64) => record.target.architecture = Architecture::X86_64,
+        Some(TargetArchitecture::Arm64) => record.target.architecture = Architecture::ARM64,
+        None => {}
+    }
     for earlier in earlier_words {
         apply_option_word(&mut record, earlier)?;
     }
@@ -245,6 +252,7 @@ pub fn compile(
     options: &EngineOptions,
     texts: &mut SourceTexts,
     order_file: &[u8],
+    target_runtime: TargetRuntime<'_>,
 ) -> EngineResult {
     let bytes = BunAOTBytes::from_slice(program.as_slice());
     let external_bodies = program
@@ -259,8 +267,8 @@ pub fn compile(
     // four with `texts`. It calls `release_function_sources` after the other three function source callbacks have
     // returned and after its last read through a pointer from `view_function_source`. It passes `copy_function_source`
     // a buffer of the size that `function_source_size` returned. It keeps none of `external_bodies`, `owner`,
-    // `options`, `texts` and `order_file` after it returns, and its result has no other owner. The callbacks can run
-    // on other threads: `assert_send` checks the references they take.
+    // `options`, `texts`, `order_file` and `target_runtime` after it returns, and its result has no other owner. The
+    // callbacks can run on other threads: `assert_send` checks the references they take.
     let result = unsafe {
         Bun__AOT__compile(
             bytes,
@@ -276,6 +284,7 @@ pub fn compile(
             release_function_sources,
             texts,
             order_file.into(),
+            target_runtime.0.into(),
         )
     };
     EngineResult::new(result.expect("Bun__AOT__compile returned null"))
@@ -430,7 +439,7 @@ static REGION_THREADS: HostThreadPool = HostThreadPool {
 
 unsafe extern "C" {
     #[cfg(not(test))]
-    safe fn Bun__AOT__initializeOptions(options: &mut CompileOptions);
+    safe fn Bun__AOT__initializeOptions(options: &mut CompileOptions, target_runtime: FfiSlice<'_>);
     #[cfg(not(test))]
     fn Bun__AOT__applyOptionWord(
         options: *mut CompileOptions,
@@ -453,6 +462,7 @@ unsafe extern "C" {
         release_function_sources: extern "C" fn(&mut SourceTexts),
         function_source_owner: &mut SourceTexts,
         order_file: FfiSlice<'_>,
+        target_runtime: FfiSlice<'_>,
     ) -> Option<OwnedBunAOTResult>;
     safe fn Bun__AOT__resultSection(result: &BunAOTResult, section: u32) -> BunAOTBytes;
     fn Bun__AOT__freeResult(result: *mut BunAOTResult);

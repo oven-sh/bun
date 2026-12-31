@@ -112,7 +112,8 @@ const mostMappedBytes: Record<string, number> = { "": 71_800_000, "--trim": 27_3
 // And with oven-sh/WebKit#1189, from 31,820,947 in a local link, rounded up to the next 10,000.
 // And with the engine of WebKit 21abe0163801 (oven-sh/WebKit#1234), from 32,506,438 that CI measured at its commit 0dc4110ba2 and 1%, against 31,763,242 with the engine
 // before it. The commits behind 0dc4110ba2 are not in that number.
-const mostBytesOfCompiler = 32_840_000;
+// And with the code generators of the other processor (oven-sh/WebKit#1130), from 35,654,833 against 32,402,605 for main, both in local links, with the room it had.
+const mostBytesOfCompiler = 36_100_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

@@ -34,7 +34,7 @@ use super::{NodeWorkerOutOfSight, WorkerConstructorUse};
 use crate::builtins::table::{self, BuiltinFlags, Origin};
 use crate::builtins::{BuiltinId, BuiltinName, Intrinsic, Resolved, RuntimeModule};
 use crate::load::is_in_node_modules;
-use crate::load::module_paths::read_path_above_root;
+use crate::load::module_paths::{PathStyle, read_path_above_root};
 use crate::load::plugin_modules::is_module_of_plugin;
 use crate::module_keys::is_name_of_text;
 use crate::options::PathOptions;
@@ -1643,6 +1643,13 @@ fn is_absolute(path: &[u8]) -> bool {
 pub(crate) fn with_forward_slashes(mut path: Vec<u8>) -> Vec<u8> {
     strings::replace_char_in_place(&mut path, b'\\', b'/');
     path
+}
+
+pub(crate) fn without_separators_of_run(path: Vec<u8>, style: PathStyle) -> Vec<u8> {
+    match style {
+        PathStyle::Windows => with_forward_slashes(path),
+        PathStyle::Posix => path,
+    }
 }
 
 pub(crate) fn write_file_url(path: &[u8]) -> Option<Vec<u8>> {

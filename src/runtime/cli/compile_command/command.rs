@@ -55,7 +55,9 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     compile_options::check_build_conflicts(&ctx, origin);
     compile_options::note_options_without_effect(&ctx);
     ctx.bundler_options.output_format = Format::Esm;
-    ctx.bundler_options.compile_target = CompileTarget::default();
+    if ctx.bundler_options.compile_target.is_this_bun() {
+        ctx.bundler_options.compile_target = CompileTarget::default();
+    }
 
     if !has_compiler() {
         exit_with_failure(
@@ -97,9 +99,10 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     });
     let finished = bun_core::time::nano_timestamp();
     let log = request.log;
+    let target = request.executable.target;
     match result {
-        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, finished),
-        Err(failure) => exit_with_failure(log, request.origin, request.executable.target, &failure),
+        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, target, finished),
+        Err(failure) => exit_with_failure(log, request.origin, target, &failure),
     }
 }
 

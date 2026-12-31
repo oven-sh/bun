@@ -766,6 +766,7 @@ impl TestProject {
         Options {
             aot: &self.aot,
             executable_identity: ExecutableIdentity([0; 16]),
+            target_runtime: Default::default(),
             entry_points: self.entry_points.clone(),
             code: CodeOptions {
                 builds_executable: self.builds_executable,

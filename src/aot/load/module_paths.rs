@@ -338,7 +338,11 @@ impl PathStyle {
     }
 
     pub(crate) fn of_module_prefix(paths: &PathOptions) -> PathStyle {
-        match paths.module_prefix.starts_with(b"B:/") {
+        PathStyle::of_root_of_executable(&paths.module_prefix)
+    }
+
+    pub(crate) fn of_root_of_executable(root: &[u8]) -> PathStyle {
+        match root.starts_with(b"B:/") {
             true => PathStyle::Windows,
             false => PathStyle::Posix,
         }

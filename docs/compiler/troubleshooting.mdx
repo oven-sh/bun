@@ -25,7 +25,7 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 `bun run` never checks your types, so a project can carry type errors for years. [`bun compile` relies on them](/compiler/aot#type-errors-stop-the-build).
 
-`bun check --aot ./port.ts` lists every error the build would report, and builds nothing. Fix them, or put `// @ts-expect-error` above a line that you can't fix yet. `"noCheck": true` in `tsconfig.json` turns all of them off, as it does for `tsc`.
+`bun check --aot ./port.ts` lists every error the build for [this platform](/compiler/aot#cross-compile) would report, and builds nothing. Fix them, or put `// @ts-expect-error` above a line that you can't fix yet. `"noCheck": true` in `tsconfig.json` turns all of them off, as it does for `tsc`.
 
 The errors are TypeScript 7's, whichever version of `typescript` you have installed. [Coming from TypeScript 5](/runtime/check#coming-from-typescript-5) lists what changed.
 
@@ -44,7 +44,8 @@ An `error` stops the build. After a `warn`, you still get an executable, but the
 | `TS100064: this import path isn't a constant`   | The build may not find the file. [Pass it as another entry point](/compiler/compatibility#a-file-that-isnt-in-the-executable), then [silence the warning](#silence-a-warning) |
 | `TS100064: this call loads a module`            | Import the `node:` or `bun:` module by name somewhere in your program                                                                                                         |
 | `TS100080`, `TS100091`, `TS100092`, `TS100093`  | [Loader hooks and `require.cache`](/compiler/compatibility#loader-hooks-and-the-module-cache) don't reach compiled modules                                                    |
-| `bun compile can't cross-compile`               | Build on that platform, or pass `--no-aot`                                                                                                                                    |
+| `can't build for another version of Bun`        | Remove the version from `--target`, build with that version, or pass `--no-aot`                                                                                               |
+| `can't run code compiled by this Bun`           | The executable of the target has to be the [same build of Bun](/compiler/aot#cross-compile) as the one that compiles                                                          |
 | `--aot does not apply to a package.json script` | Put `--aot` on the `bun` command inside the script                                                                                                                            |
 | `this build of Bun doesn't support --trim`      | Use a release of Bun, not one you built                                                                                                                                       |
 

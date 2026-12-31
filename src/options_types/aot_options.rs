@@ -1,6 +1,7 @@
 use core::fmt;
 use core::num::NonZeroU32;
 use core::sync::atomic::AtomicBool;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bun_core::CodeGenerationFromStrings;
@@ -144,8 +145,10 @@ pub struct AotOptions {
     /// Only a build of Bun with Fuzzilli looks at it.
     pub preload: Option<Preload>,
     pub thread_count: Option<NonZeroU32>,
-    /// Whose built-ins and code of the run time the program gets. `None`: those of the platform that the compiler runs on. No flag sets it.
+    /// Whose built-ins and code of the run time the program gets. `None`: those of the platform that the compiler runs on.
     pub platform: Option<TargetPlatform>,
+    /// `None`: that of the compiler.
+    pub architecture: Option<TargetArchitecture>,
     /// What `--define` or bunfig.toml names, without what the build defines by itself. `bun run` replaces these too.
     pub user_defined_names: Vec<Box<[u8]>>,
     /// The bunfig.toml file that names them.
@@ -183,6 +186,130 @@ pub enum TargetPlatform {
     Darwin,
     Linux,
     Windows,
+    FreeBsd,
+    Android,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TargetArchitecture {
+    X64,
+    Arm64,
+}
+
+impl TargetPlatform {
+    /// `process.platform`
+    pub fn name(self) -> &'static str {
+        match self {
+            TargetPlatform::Darwin => "darwin",
+            TargetPlatform::Linux => "linux",
+            TargetPlatform::Windows => "win32",
+            TargetPlatform::FreeBsd => "freebsd",
+            TargetPlatform::Android => "android",
+        }
+    }
+
+    pub fn spells_paths_like_build_machine(self) -> bool {
+        (self == TargetPlatform::Windows) == cfg!(windows)
+    }
+}
+
+impl TargetArchitecture {
+    /// `process.arch`
+    pub fn name(self) -> &'static str {
+        match self {
+            TargetArchitecture::X64 => "x64",
+            TargetArchitecture::Arm64 => "arm64",
+        }
+    }
+}
+
+/// `None`: on the platform that the build runs on.
+pub fn is_absolute_on(platform: Option<TargetPlatform>, path: &[u8]) -> bool {
+    match (platform, path) {
+        (None, _) => bun_paths::is_absolute(path),
+        (Some(TargetPlatform::Windows), [b'/' | b'\\', ..]) => true,
+        (Some(TargetPlatform::Windows), [drive, b':', b'/' | b'\\', ..]) => {
+            drive.is_ascii_alphabetic()
+        }
+        (Some(_), _) => path.starts_with(b"/"),
+    }
+}
+
+/// `path`, which is a path of the machine that builds, as the program holds it: `node:path` of the target has to take it for the same kind of path.
+pub fn spell_for_target(platform: Option<TargetPlatform>, path: &[u8]) -> Cow<'_, [u8]> {
+    match platform {
+        Some(platform) if !platform.spells_paths_like_build_machine() => {
+            Cow::Owned(match platform {
+                TargetPlatform::Windows => spell_posix_path_for_windows(path),
+                _ => spell_windows_path_for_posix(path),
+            })
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
+fn spell_posix_path_for_windows(path: &[u8]) -> Vec<u8> {
+    let drive: &[u8] = if path.starts_with(b"/") { b"C:" } else { b"" };
+    let mut spelled = [drive, path].concat();
+    bun_core::strings::replace_char_in_place(&mut spelled, b'/', b'\\');
+    spelled
+}
+
+fn spell_windows_path_for_posix(path: &[u8]) -> Vec<u8> {
+    let mut spelled = match path {
+        // `file:///C:/a` reads as a path of Windows, so the colon does not stay.
+        [drive, b':', rest @ ..] if drive.is_ascii_alphabetic() => {
+            [&[b'/', drive.to_ascii_uppercase()][..], rest].concat()
+        }
+        [b'\\' | b'/', b'\\' | b'/', rest @ ..] => [b"/", rest].concat(),
+        _ => path.to_vec(),
+    };
+    bun_core::strings::replace_char_in_place(&mut spelled, b'\\', b'/');
+    // The root of a drive or a share is a folder like any other there.
+    if let [_, .., b'/'] = spelled[..] {
+        spelled.pop();
+    }
+    spelled
+}
+
+/// The path of the machine that builds for which `spell_for_target` answers `spelled`, or its URL. It lies on the drive or the share of `root`.
+pub fn spell_for_build_machine(
+    platform: Option<TargetPlatform>,
+    root: &[u8],
+    spelled: &[u8],
+) -> Option<Vec<u8>> {
+    match platform.filter(|it| !it.spells_paths_like_build_machine())? {
+        TargetPlatform::Windows => read_posix_path_spelled_for_windows(spelled),
+        _ => read_windows_path_spelled_for_posix(bun_paths::volume(root), spelled),
+    }
+}
+
+fn read_posix_path_spelled_for_windows(spelled: &[u8]) -> Option<Vec<u8>> {
+    if let Some(below) = spelled.strip_prefix(b"file:///C:/") {
+        return Some([b"file:///", below].concat());
+    }
+    let mut path = spelled.strip_prefix(b"C:")?.to_vec();
+    bun_core::strings::replace_char_in_place(&mut path, b'\\', b'/');
+    path.starts_with(b"/").then_some(path)
+}
+
+fn read_windows_path_spelled_for_posix(volume: &[u8], spelled: &[u8]) -> Option<Vec<u8>> {
+    if let Some(spelled) = spelled.strip_prefix(b"file://") {
+        let mut path = read_windows_path_spelled_for_posix(volume, spelled)?;
+        bun_core::strings::replace_char_in_place(&mut path, b'\\', b'/');
+        let scheme: &[u8] = if path.starts_with(b"//") {
+            b"file:"
+        } else {
+            b"file:///"
+        };
+        return Some([scheme, &path].concat());
+    }
+    let below = spelled.strip_prefix(&spell_windows_path_for_posix(volume)[..])?;
+    match below {
+        [] => Some([volume, b"/"].concat()),
+        [b'/', ..] => Some([volume, below].concat()),
+        _ => None,
+    }
 }
 
 impl AotOptions {
@@ -238,6 +365,7 @@ impl Default for AotOptions {
             preload: None,
             thread_count: None,
             platform: None,
+            architecture: None,
             user_defined_names: Vec::new(),
             file_with_defines: None,
             option_words: Vec::new(),
@@ -250,6 +378,109 @@ impl Default for AotOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_of_build_machine_keeps_its_kind_on_a_target_with_other_paths() {
+        for (posix, windows) in [
+            (&b"/home/a/b.js"[..], &br"C:\home\a\b.js"[..]),
+            (b"/", br"C:\"),
+            (b"../a/b", br"..\a\b"),
+            (b"", b""),
+        ] {
+            assert_eq!(spell_posix_path_for_windows(posix), windows);
+        }
+        for (windows, posix) in [
+            (&br"D:\a\b.js"[..], &b"/D/a/b.js"[..]),
+            (br"d:/a/b.js", b"/D/a/b.js"),
+            (br"C:\", b"/C"),
+            (br"\\server\share\", b"/server/share"),
+            (br"\", b"/"),
+            (br"\\server\share\a", b"/server/share/a"),
+            (br"//server/share/a", b"/server/share/a"),
+            (br"\/server\share\a", b"/server/share/a"),
+            (br"/\server\share\a", b"/server/share/a"),
+            (br"\a\b", b"/a/b"),
+            (br"..\a\b", b"../a/b"),
+            (b"", b""),
+        ] {
+            assert_eq!(spell_windows_path_for_posix(windows), posix);
+        }
+    }
+
+    #[test]
+    fn path_spelled_for_the_target_is_read_back() {
+        for (spelled, posix) in [
+            (&br"C:\home\a\b.js"[..], Some(&b"/home/a/b.js"[..])),
+            (br"C:\home\a/b.js", Some(b"/home/a/b.js")),
+            (b"C:/home/a/", Some(b"/home/a/")),
+            (b"file:///C:/home/a%20b?c", Some(b"file:///home/a%20b?c")),
+            (b"file:///B:/%7EBUN/root/a.js", None),
+            (b"B:/~BUN/root/a.js", None),
+            (b"C:a", None),
+            (b"/home/a", None),
+            (b"./a", None),
+        ] {
+            let read = read_posix_path_spelled_for_windows(spelled);
+            assert_eq!(read.as_deref(), posix);
+        }
+        for (volume, spelled, windows) in [
+            (&b"D:"[..], &b"/D/a/b.js"[..], Some(&b"D:/a/b.js"[..])),
+            (b"d:", b"/D/a/", Some(b"d:/a/")),
+            (b"D:", b"/D", Some(b"D:/")),
+            (b"D:", b"file:///D/a%20b?c", Some(b"file:///D:/a%20b?c")),
+            (b"D:", b"file:///$bunfs/root/a.js", None),
+            (b"D:", b"/C/a/b.js", None),
+            (b"D:", b"/Data/b.js", None),
+            (b"D:", b"/$bunfs/root/a.js", None),
+            (b"D:", b"./a", None),
+            (
+                br"\\server\share",
+                b"/server/share/a",
+                Some(br"\\server\share/a"),
+            ),
+            (
+                br"\\server\share",
+                b"file:///server/share/a",
+                Some(b"file://server/share/a"),
+            ),
+            (br"\\server\share", b"/server/other/a", None),
+        ] {
+            let read = read_windows_path_spelled_for_posix(volume, spelled);
+            assert_eq!(read.as_deref(), windows);
+        }
+    }
+
+    #[test]
+    fn path_is_absolute_by_the_rule_of_the_target() {
+        for (path, on_windows, elsewhere) in [
+            (&b"/a"[..], true, true),
+            (b"/:/a", true, true),
+            (b"C:/a", true, false),
+            (b"c:\\a", true, false),
+            (b"\\\\server\\share", true, false),
+            (b"C:a", false, false),
+            (b"$:/a", false, false),
+            (b"./a", false, false),
+            (b"a", false, false),
+            (b"", false, false),
+        ] {
+            let on = |platform| is_absolute_on(Some(platform), path);
+            assert_eq!(on(TargetPlatform::Windows), on_windows, "{path:?}");
+            assert_eq!(on(TargetPlatform::Linux), elsewhere, "{path:?}");
+            assert_eq!(on(TargetPlatform::Darwin), elsewhere, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn path_of_build_machine_stays_on_a_target_with_the_same_paths() {
+        let like_this_machine = match cfg!(windows) {
+            true => TargetPlatform::Windows,
+            false => TargetPlatform::Darwin,
+        };
+        for platform in [None, Some(like_this_machine)] {
+            assert_eq!(*spell_for_target(platform, br"/a\b/c"), *br"/a\b/c");
+        }
+    }
 
     const MEMBERS: [ExplainSet; 8] = [
         ExplainSet::TEXT,
@@ -309,6 +540,7 @@ mod tests {
             preload,
             thread_count,
             platform,
+            architecture,
             user_defined_names,
             file_with_defines,
             option_words,
@@ -321,6 +553,7 @@ mod tests {
             preloads,
         } = replaced_by_tests;
         assert_eq!(platform, None);
+        assert_eq!(architecture, None);
         assert_eq!(output, CompiledOutput::WithRuntime);
         assert_eq!(heap, HeapSize::Standard);
         assert_eq!(heap, HeapSize::default());

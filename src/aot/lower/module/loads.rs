@@ -36,7 +36,7 @@ use crate::load::contents::load_names::{
     PathAlone, modules_named_in, resolve_loads_through_imported_loaders,
 };
 use crate::load::loader_aliases::{LoaderAlias, resolve_loader_alias};
-use crate::load::module_paths::PathStyle;
+use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::load::sources::parsed_source;
 use crate::lower::call::{self, Arguments, Callee};
 use crate::lower::context::CreatedRequire;
@@ -3043,6 +3043,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         if form == ResolvedForm::Path && self.file.is_path_of_file_left_on_disk(name, module) {
             let path = bun_paths::Path::resolve(&[self.file.queries.atom_bytes(name)]);
+            let style = PathStyle::of(self.file.inputs.options.platform);
+            let path = with_separators_of_host(&bun_paths::to_portable(&path), style);
             return self.emit_text(&path);
         }
         self.emit_path_in_program(name, given, module, form)

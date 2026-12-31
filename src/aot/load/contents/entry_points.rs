@@ -898,6 +898,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let held = code_of_workers.entry(levels).or_default();
                 held.urls.extend_from_slice(&contents.urls_with_code);
                 (held.texts).extend_from_slice(&contents.texts_behind_object_urls);
+                (self.input.host).note_source_paths_in_texts(&contents.source_paths_in_code);
                 sought.extend(contents.names.sought_from_unknown_folders.iter().copied());
                 let arms = contents.names.written_arms_of_unknown_names.iter();
                 let arms = arms.map(|&it| (it, NameSource::Written, Naming::Sure));
@@ -1239,6 +1240,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         }
     }
 
+    fn is_bare_name(&self, name: &[u8]) -> bool {
+        let here = self.input.host.read_path_spelled_for_target(name);
+        is_bare_name(here.as_deref().unwrap_or(name))
+    }
+
     fn find_file_written_as_entry_point(
         &self,
         finders: &FileFinders<'_>,
@@ -1248,7 +1254,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let Options { aot, paths, .. } = self.input.options;
         let from_here = |written: &[u8]| finders.from_working_directory().find_entry_point(written);
         let from_root = |written: &[u8]| finders.from_root_directory().find_entry_point(written);
-        let is_bare = is_bare_name(text);
+        let is_bare = self.is_bare_name(text);
         if aot.runs_in_place {
             return match is_bare {
                 true => from_root(text).map(NamedFile::at),
@@ -1401,7 +1407,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let here = &self.input.code.working_directory;
         let root_directory = &self.code_from_root.working_directory;
         let names = names.iter().copied();
-        let (bare, paths): (Vec<_>, Vec<_>) = names.partition(|name| is_bare_name(name.0));
+        let (bare, paths): (Vec<_>, Vec<_>) = names.partition(|name| self.is_bare_name(name.0));
         let mut found = self.look_from(root_directory, &bare);
         found.append(&mut match self.input.options.aot.runs_in_place {
             true => self.look_from(here, &paths),

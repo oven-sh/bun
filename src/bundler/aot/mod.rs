@@ -20,14 +20,15 @@ pub mod testing;
 use crate::bundle_v2::{BundleV2, FileMap, JSBundlerPlugin, dispatch};
 use crate::{OutputFile, Transpiler};
 use bun_aot::BuildFailed;
-use bun_aot::engine::{EngineResult, ExecutableIdentity};
+use bun_aot::engine::{EngineResult, ExecutableIdentity, TargetRuntime};
 use bun_aot::module_list::ModuleList;
 use bun_aot::report::SourceTexts;
 use bun_aot::statistics::{Stage, Statistics};
 use bun_ast::Log;
 use bun_options_types::aot_options::AotOptions;
 use bun_resolver::package_names::{
-    BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
+    BuildPaths, BuildPathsWithSlashes, FurtherPackageName, PackageName, PathAlias,
+    add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
@@ -40,7 +41,7 @@ use options::{OptionsInput, options_from_bundler, real_file_path};
 pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;
-use services::{BundlerServices, NamesWanted, is_at_or_below};
+use services::{BundlerServices, NamesWanted, TargetMachine, is_at_or_below};
 
 pub struct PluginSetup<'a> {
     pub plugins: NonNull<JSBundlerPlugin>,
@@ -62,6 +63,7 @@ pub struct AotBuildRequest<'r, 'a> {
     pub assets: &'r [Box<[u8]>],
     pub options: &'r AotOptions,
     pub executable_identity: ExecutableIdentity,
+    pub target_runtime: TargetRuntime<'r>,
     pub module_prefix: &'r [u8],
     pub replaced_file: Option<&'r ReplacedFile>,
     pub arena: &'a bun_alloc::Arena,
@@ -157,6 +159,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         options: aot,
         executable_identity,
+        target_runtime,
         module_prefix,
         replaced_file,
         arena,
@@ -182,6 +185,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         assets,
         aot,
         executable_identity,
+        target_runtime,
         module_prefix,
         typescript_libs,
         file_map,
@@ -242,6 +246,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             loads_code_from_disk: aot.loads_code_from_disk,
             root_directory: Box::from(&options.paths.root_directory[..]),
         },
+        TargetMachine::of(aot),
     )
     .with_assets(assets_by_absolute_paths, assets_root);
     let mut said_by_compiler = Log::init();
@@ -271,11 +276,10 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
             let written = compilation.names_of_worker_files.iter();
-            let written: Vec<BuildPaths<'_>> = written
-                .map(|it| paths(&it.source_path, &it.public_path))
-                .collect();
+            let written = written.map(|it| paths(&it.source_path, &it.public_path));
+            let written = BuildPathsWithSlashes::new(module_prefix, written);
             let names = found_beside_engine.of_entry_points_and_folders;
-            let names = add_written_names(names, &written, &entry_points);
+            let names = add_written_names(names, &written.to_vec(), &entry_points);
             (names, found_beside_engine.path_aliases)
         }
         Ok(_) | Err(_) => (Vec::new(), Vec::new()),

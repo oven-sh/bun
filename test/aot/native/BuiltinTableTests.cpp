@@ -120,7 +120,7 @@ static void testMemberMissingOnTargetIsNotFound()
     rows[member.index()].platforms.remove(targetOfThisBuild().platform);
     BuiltinTableData data = builtinTableData;
     data.builtins = rows.span();
-    BuiltinTable tableWithoutMember(data);
+    BuiltinTable tableWithoutMember(data, targetOfThisBuild());
     AOT_TEST_CHECK(!tableWithoutMember.existsOn(member, targetOfThisBuild().platform));
     AOT_TEST_CHECK(!tableWithoutMember.findOwnMember(holder, name));
     AOT_TEST_CHECK(tableWithoutMember.findMember(holder, name).outcome != Outcome::Found);

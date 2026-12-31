@@ -1,6 +1,7 @@
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::ops::Range;
 
+use bun_options_types::aot_options::TargetPlatform;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::SymbolId;
 use bun_sema::fold::{Constant, Decision, FoldedValue};
@@ -26,6 +27,7 @@ pub(crate) struct ScanInput<'a> {
     pub is_data: &'a dyn Fn(&[u8]) -> bool,
     pub find_path_at_run_time: &'a dyn Fn(Option<usize>) -> Result<Vec<u8>, Range<usize>>,
     pub path_style: Option<PathStyle>,
+    pub platform: Option<TargetPlatform>,
     pub write_url: &'a dyn Fn(&[u8], Option<&[u8]>) -> Option<Vec<u8>>,
 }
 
@@ -36,6 +38,7 @@ pub(super) struct ContentsScan<'a, 's> {
     pub(super) found: FileContents,
     pub(super) holders_of_own_file: Vec<SymbolId>,
     pub(super) levels_above_root: Option<usize>,
+    pub(super) made_of_source_paths: RefCell<Vec<Vec<u8>>>,
     pub(super) exported_names: OnceCell<ExportedNames>,
     pub(super) written_names: OnceCell<FxHashMap<Atom, Vec<ExprId>>>,
     /// Whether the file has `node:child_process` or `node:cluster`.
@@ -240,6 +243,7 @@ pub(crate) fn scan_file(
         found: FileContents::default(),
         holders_of_own_file: Vec::new(),
         levels_above_root: None,
+        made_of_source_paths: RefCell::default(),
         exported_names: OnceCell::new(),
         written_names: OnceCell::new(),
         has_module_that_forks: false,

@@ -553,6 +553,8 @@ pub struct RuntimeOptions {
     pub smol: bool,
     /// `--check`: type check what is about to be run, and do not run it if there are errors.
     pub check: bool,
+    /// `--check` of `node`: parse the main module, and do not run it.
+    pub node_syntax_check: bool,
     pub debugger: Debugger,
     pub if_present: bool,
     pub redis_preconnect: bool,
@@ -626,6 +628,7 @@ impl Default for RuntimeOptions {
         Self {
             smol: false,
             check: false,
+            node_syntax_check: false,
             debugger: Debugger::Unspecified,
             if_present: false,
             redis_preconnect: false,

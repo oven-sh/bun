@@ -129,8 +129,10 @@ const githubFiles = {
   "package.json": JSON.stringify({ name: "n", version: "1.0.0", dependencies: { b: "^2.0.0" } }),
   "index.js": `module.exports = require("b/package.json").version;`,
 };
-beforeAll(() => {
-  github = Bun.serve({ port: 0, fetch: async () => new Response(await githubTarball("me-n-abcdef1", githubFiles)) });
+beforeAll(async () => {
+  // Made once: an archive has the time in it, and the projects of a test share its integrity.
+  const archive = await githubTarball("me-n-abcdef1", githubFiles);
+  github = Bun.serve({ port: 0, fetch: () => new Response(archive) });
 });
 afterAll(() => github?.stop(true));
 

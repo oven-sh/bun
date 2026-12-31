@@ -85,6 +85,15 @@ impl Id {
         Id(hasher.final_())
     }
 
+    /// Covers everything that the cache entry is named after.
+    pub(crate) fn for_locked_github(
+        url: &[u8],
+        resolved: &[u8],
+        integrity: &crate::Integrity,
+    ) -> Id {
+        Self::for_tarball(&[url, resolved, integrity.slice()].join(&0))
+    }
+
     // These cannot change:
     // We persist them to the filesystem.
     pub(crate) fn for_git_clone(url: &[u8]) -> Id {

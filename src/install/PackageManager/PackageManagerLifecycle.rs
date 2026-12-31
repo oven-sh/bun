@@ -125,15 +125,17 @@ impl PackageManager {
 
                 let mut buf = bun_paths::path_buffer_pool::get();
                 let folder_path: &ZStr = match pkg.resolution.kind() {
-                    ResolutionKind::Git(git) => directories::cached_git_folder_name_print_auto(
-                        self, &mut buf, git, patch_hash,
-                    ),
-                    ResolutionKind::Github(github) => {
-                        directories::cached_github_folder_name_print_auto(
-                            self, &mut buf, github, patch_hash,
-                        )
+                    ResolutionKind::Git(git) => {
+                        directories::cached_git_folder_name(self, &mut buf, git, patch_hash)
                     }
-                    ResolutionKind::Npm(npm) => {
+                    ResolutionKind::Github(github) => directories::cached_github_folder_name(
+                        self,
+                        &mut buf,
+                        github,
+                        &pkg.meta.integrity,
+                        patch_hash,
+                    ),
+                    ResolutionKind::Npm(_) => {
                         let name = pkg
                             .name
                             .slice(self.lockfile.buffers.string_bytes.as_slice());
@@ -141,7 +143,8 @@ impl PackageManager {
                             self,
                             &mut buf,
                             name,
-                            npm.version,
+                            &pkg.resolution,
+                            &pkg.meta.integrity,
                             patch_hash,
                         )
                     }
@@ -181,15 +184,7 @@ impl PackageManager {
                 // 3. apply patch to temp dir
                 // 4. rename temp dir to `folder_path`
                 if patch_hash.is_some() {
-                    let idx = strings::index_of(folder_path.as_bytes(), b"_patch_hash=")
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "Expected folder path to contain `patch_hash=`, this is a bug in \
-                                 Bun. Please file a GitHub issue."
-                            )
-                        });
-                    // Owned NUL-terminated copy.
-                    let non_patched_path = ZBox::from_bytes(&folder_path.as_bytes()[..idx]);
+                    let non_patched_path = directories::unpatched_folder_name(self, pkg.meta.id);
                     if directories::is_package_in_cache(self, &non_patched_path, pkg.resolution.tag)
                     {
                         self.set_preinstall_state(pkg.meta.id, PreinstallState::ApplyPatch);
@@ -346,7 +341,27 @@ impl PackageManager {
         let mut inherited_path = list.is_dependency.then_some(env_path.slice());
         let store_entry = bun_paths::path_literal!("/node_modules/.bun/").as_bytes();
 
-        for (depth, dir) in bun_paths::ancestors(cwd).enumerate() {
+        // A workspace runs in its own folder, but its dependencies are hoisted from where it is linked.
+        let linked_in = match &install_ctx {
+            Some(InstallCtx::Hoisted { tree_id, .. }) if !list.is_dependency && !cfg!(windows) => {
+                let string_buf = &self.lockfile.buffers.string_bytes;
+                crate::package_installer::abs_node_modules_path(
+                    &self.lockfile,
+                    string_buf,
+                    *tree_id,
+                )
+            }
+            _ => None,
+        };
+        let innermost = match &linked_in {
+            Some(node_modules) => {
+                path.append(&Path::from_parts(&[cwd, b"node_modules/.bin"]));
+                bun_paths::dirname_or_root(node_modules)
+            }
+            None => cwd,
+        };
+
+        for (depth, dir) in bun_paths::ancestors(innermost).enumerate() {
             if depth > 0 && !strings::contains(dir, store_entry) {
                 if let Some(inherited) = inherited_path.take() {
                     path.append(inherited);

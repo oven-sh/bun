@@ -593,9 +593,21 @@ impl PackageManager {
         }
         // A git checkout is not a tarball that the linker would otherwise extract again.
         if arrived.resolution.tag != ResolutionTag::Git {
-            self.set_preinstall_state(package.meta.id, crate::PreinstallState::Done);
+            self.mark_extracted(package.meta.id, &arrived.data);
         }
         true
+    }
+
+    pub(crate) fn mark_extracted(&mut self, package_id: PackageID, data: &ExtractData) {
+        let pkgs = &self.lockfile.packages;
+        if pkgs.items_resolution()[package_id].tag == ResolutionTag::Github
+            && pkgs.items_meta()[package_id].integrity != data.integrity
+        {
+            // A ref led to a commit that the lockfile has with another integrity, or with none. That
+            // is another cache entry, which the linker may have to download.
+            return;
+        }
+        self.set_preinstall_state(package_id, crate::PreinstallState::Done);
     }
 
     pub(crate) fn process_dependency_list_item(

@@ -21,6 +21,7 @@ use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess, Unfi
 // struct `PackageManager.lockfile` actually carries). `lockfile_real` is still
 // imported for `tree::Id` / `Tree` / `package::*`, all of
 // which are the same types re-exported through `crate::lockfile`.
+use crate::linked_trees::escaping_link;
 use crate::lockfile::Lockfile;
 use crate::lockfile_real::package::{PackageColumns, scripts::Scripts as PackageScripts};
 use crate::lockfile_real::{self as lockfile, Tree, tree};
@@ -49,7 +50,7 @@ pub struct PendingLifecycleScript {
 /// What can be in the project's `node_modules`.
 pub(crate) enum RootContents {
     /// Packages that are replaced unless they have the right version.
-    Verify,
+    Verify { has_checked_older_copies: bool },
     /// Packages that are all replaced.
     Replace,
     /// Nothing, as this install created it.
@@ -322,9 +323,15 @@ impl NodeModulesFolder {
     }
 
     fn make_and_open_dir(&self, root: &Dir, lockfile: &Lockfile) -> crate::Result<Dir> {
+        if escaping_link(lockfile, self.tree_id, &self.path).is_some() {
+            return Err(crate::Error::SymLinkLoop);
+        }
+
         #[cfg(unix)]
         {
-            if lockfile.is_importer_tree_id(self.tree_id) {
+            if lockfile.is_importer_tree_id(self.tree_id)
+                || lockfile.tree_owner_tag(self.tree_id) == Some(resolution::Tag::Root)
+            {
                 return Ok(root.make_open_path(self.path.as_slice(), Default::default())?);
             }
             let path = Path::from(&self.path);
@@ -333,7 +340,6 @@ impl NodeModulesFolder {
 
         #[cfg(not(unix))]
         {
-            let _ = lockfile;
             Ok(Dir::from_fd(
                 bun_sys::open_dir_at_windows_a(
                     root.fd(),
@@ -461,8 +467,9 @@ pub(crate) fn remove_placed_package(
     alias: &[u8],
 ) {
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let Some(Ok(node_modules)) =
-        abs_node_modules_path(lockfile, string_buf, tree_id).map(|path| Dir::open(&path))
+    let Some(Ok(node_modules)) = abs_node_modules_path(lockfile, string_buf, tree_id)
+        .filter(|path| escaping_link(lockfile, tree_id, path).is_none())
+        .map(|path| Dir::open(&path))
     else {
         return;
     };
@@ -611,6 +618,18 @@ impl PackageInstaller<'_> {
         let tree = &mut self.trees[tree_id];
         let mut deferred: Vec<bin::QueuedBin> = Vec::new();
 
+        if let Some(link) = escaping_link(lockfile, tree_id, &node_modules_path) {
+            bun_ast::add_error_pretty!(
+                manager.log,
+                None,
+                bun_ast::Loc::EMPTY,
+                "cannot link bins: {} is a link that leads out of node_modules",
+                bun_core::fmt::quote(link),
+            );
+            while tree.binaries.remove_or_null(&ctx).is_some() {}
+            return;
+        }
+
         // If the `.bin` path is too long, the linker reports an error for each bin.
         if let Ok(bin_dir) = Path::from_parts(&[&node_modules_path, b".bin"]).check_len()
             && let Err(err) =
@@ -644,6 +663,7 @@ impl PackageInstaller<'_> {
             let mut target_node_modules_path_opt: Option<Path> = None;
             let mut defer_this_bin = false;
 
+            let mut target_package_id = package_id;
             'native_binlink_optimization: {
                 if !manager.postinstall_optimizer.is_native_binlink_enabled() {
                     break 'native_binlink_optimization;
@@ -704,6 +724,7 @@ impl PackageInstaller<'_> {
 
                                 target_package_name =
                                     pkg_names[replacement_pkg_id].slice(string_buf);
+                                target_package_id = replacement_pkg_id;
                                 can_retry_without_native_binlink_optimization = true;
                             }
                         }
@@ -738,6 +759,7 @@ impl PackageInstaller<'_> {
                     global_bin_path: manager.options.bin_path,
                     package_name: alias,
                     target_package_name,
+                    target_is_local: lockfile.is_local_folder(target_package_id),
                     string_buf,
                     extern_string_buf: lockfile.buffers.extern_strings.as_slice(),
                     seen: Some(&mut self.seen_bin_links),
@@ -765,6 +787,7 @@ impl PackageInstaller<'_> {
                         );
                     }
                     target_package_name = alias;
+                    target_package_id = package_id;
                     target_node_modules_path_opt = None;
                     continue;
                 }
@@ -1083,7 +1106,7 @@ impl PackageInstaller<'_> {
     /// Opens the tree's `node_modules`, creating it if needed, and keeps it open for the next
     /// package. `alias` is about to be replaced in it.
     fn open_tree_dir(
-        lockfile: &Lockfile,
+        manager: &PackageManager,
         deferred: &mut Option<DeferredLinks>,
         tree_dir: &mut Option<TreeDir>,
         node_modules: &NodeModulesFolder,
@@ -1103,7 +1126,8 @@ impl PackageInstaller<'_> {
                     *tree_dir = None;
                     tree_dir.insert(TreeDir {
                         tree_id,
-                        dir: node_modules.make_and_open_dir(root_node_modules_folder, lockfile)?,
+                        dir: node_modules
+                            .make_and_open_dir(root_node_modules_folder, &manager.lockfile)?,
                         scope: Vec::new(),
                     })
                 }
@@ -1119,7 +1143,12 @@ impl PackageInstaller<'_> {
             let scope_path = Path::from(scope);
             #[cfg(windows)]
             let scope_path = Path::join(&[&node_modules.path, scope]);
+            let full_path = Path::join(&[&node_modules.path, scope]);
+            let was_link = package_install::is_link(&full_path);
             crate::prune::remove_planted_link(&open.dir, &scope_path)?;
+            if was_link {
+                crate::linked_trees::warn_scope_replaced(manager, &full_path);
+            }
             open.scope.clear();
             open.scope.extend_from_slice(scope);
         }
@@ -1411,7 +1440,7 @@ impl PackageInstaller<'_> {
         // If a newly computed integrity hash is available (e.g. for a GitHub
         // tarball) and the lockfile doesn't already have one, persist it so
         // the lockfile gets re-saved with the hash.
-        // Before the callbacks below: a `file:` / URL tarball's cache entry is named after it.
+        // Before the callbacks below: the cache entry is named after it.
         if data.integrity.tag.is_supported() {
             let pkg_metas = manager.lockfile.packages.items_meta_mut();
             if !pkg_metas[package_id].integrity.tag.is_supported() {
@@ -1446,6 +1475,19 @@ impl PackageInstaller<'_> {
                 else {
                     continue;
                 };
+                // A migrated lockfile can list one tarball under several names.
+                let pkgs = &mut manager.lockfile.packages;
+                let buf = manager.lockfile.buffers.string_bytes.as_slice();
+                let resolutions = pkgs.items_resolution();
+                if data.integrity.tag.is_supported()
+                    && !pkgs.items_meta()[callback_package_id]
+                        .integrity
+                        .tag
+                        .is_supported()
+                    && resolutions[callback_package_id].eql(&resolutions[package_id], buf, buf)
+                {
+                    pkgs.items_meta_mut()[callback_package_id].integrity = data.integrity;
+                }
                 this.node_modules.tree_id = context.tree_id;
                 // `DependencyInstallContext.path: Vec<u8>` — clone since `cb` is `&`.
                 this.node_modules.path.clone_from(&context.path);
@@ -1588,6 +1630,19 @@ impl PackageInstaller<'_> {
             return self.fail(manager, is_pending_package_install, log_level);
         }
 
+        if resolution.tag == resolution::Tag::Npm
+            && !pkg_name.is_empty()
+            && !crate::dependency::is_safe_npm_cache_name(pkg_name.slice(string_buf!()))
+        {
+            if log_level != Options::LogLevel::Silent {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Refusing to install package with invalid name \"{}\"",
+                    bun_core::fmt::for_terminal(bstr::BStr::new(pkg_name.slice(string_buf!()))),
+                );
+            }
+            return self.fail(manager, is_pending_package_install, log_level);
+        }
+
         // Nothing is installed ahead of the packages that are waiting for their files.
         let can_defer_link = self.has_deferred_links().then(|| {
             self.can_defer_link(
@@ -1632,6 +1687,10 @@ impl PackageInstaller<'_> {
         };
 
         let (patch_hashes, remove_patch) = 'brk: {
+            // A patch is applied to a copy of the cache entry. Folders and links have none.
+            if !resolution.tag.can_enqueue_install_task() {
+                break 'brk (None, false);
+            }
             if manager.lockfile.patched_dependencies.count() == 0
                 && manager.patched_dependencies_to_remove.count() == 0
             {
@@ -1686,11 +1745,12 @@ impl PackageInstaller<'_> {
             | resolution::Kind::RemoteTarball(_) => {
                 let buf = self.folder_path_buf.as_mut_slice();
                 let len = match resolution.kind() {
-                    resolution::Kind::Npm(npm) => package_manager::cached_npm_package_folder_name(
+                    resolution::Kind::Npm(_) => package_manager::cached_npm_package_folder_name(
                         manager,
                         buf,
                         pkg_name.slice(string_buf!()),
-                        npm.version,
+                        resolution,
+                        &manager.lockfile.packages.items_meta()[package_id].integrity,
                         patch_contents_hash,
                     ),
                     resolution::Kind::Git(git) => package_manager::cached_git_folder_name(
@@ -1703,6 +1763,7 @@ impl PackageInstaller<'_> {
                         manager,
                         buf,
                         github,
+                        &manager.lockfile.packages.items_meta()[package_id].integrity,
                         patch_contents_hash,
                     ),
                     _ => package_manager::cached_tarball_folder_name(
@@ -1854,17 +1915,32 @@ impl PackageInstaller<'_> {
         let tree = &self.trees[self.node_modules.tree_id];
         let (inside_replaced_folder, outlived_root) =
             (tree.inside_replaced_folder, tree.outlived_root);
-        let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify);
+        let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify { .. });
         let needs_install = !verifying
             || remove_patch
             || inside_replaced_folder
             || !installer.verify(
+                manager,
                 resolution,
                 &manager.lockfile.packages.items_meta()[package_id].integrity,
-                manager.skips_verify(resolution.tag),
                 &self.root_node_modules_folder,
             );
         self.summary.skipped += (!needs_install) as u32;
+        if verifying
+            && needs_install
+            && let RootContents::Verify {
+                has_checked_older_copies,
+            } = &mut self.root_contents
+            && !*has_checked_older_copies
+            && crate::older_installs::is_older_copy(
+                manager,
+                package_id,
+                &installer.destination_path(),
+            )
+        {
+            *has_checked_older_copies = true;
+            crate::older_installs::before_replacing_hoisted(manager);
+        }
         if !needs_install && log_level.show_progress() {
             manager.progress.complete_one(NodeId::Install);
         }
@@ -1884,11 +1960,14 @@ impl PackageInstaller<'_> {
         }
 
         if needs_install {
+            let unpatched = patch_hashes
+                .map(|_| package_manager::directories::unpatched_folder_name(manager, package_id));
             if resolution.tag.can_enqueue_install_task()
                 && installer.package_missing_from_cache(
                     &mut manager.preinstall_state,
                     package_id,
                     resolution.tag,
+                    unpatched.as_deref(),
                 )
             {
                 // Re-enqueueing would dedupe against the finished download and never call back.
@@ -1988,7 +2067,7 @@ impl PackageInstaller<'_> {
 
             // creating this directory now, right before installing package
             let destination_fd = match Self::open_tree_dir(
-                &manager.lockfile,
+                manager,
                 &mut self.deferred,
                 &mut self.tree_dir,
                 &self.node_modules,
@@ -1996,8 +2075,18 @@ impl PackageInstaller<'_> {
                 alias.slice(string_buf!()),
             ) {
                 Ok(fd) => fd,
+                Err(_) if log_level == Options::LogLevel::Silent => {
+                    return self.fail(manager, is_pending_package_install, log_level);
+                }
                 Err(err) => {
-                    if log_level != Options::LogLevel::Silent {
+                    let NodeModulesFolder { tree_id, path } = &self.node_modules;
+                    if let Some(link) = escaping_link(&manager.lockfile, *tree_id, path) {
+                        bun_core::pretty_errorln!(
+                            "<r><red>error<r>: cannot install {}: {} is a link that leads out of node_modules",
+                            bun_core::fmt::quote(alias.slice(string_buf!())),
+                            bun_core::fmt::quote(link),
+                        );
+                    } else {
                         Output::err(
                             err,
                             bun_core::pretty_str!(
@@ -2019,6 +2108,10 @@ impl PackageInstaller<'_> {
             let destination_dir = Dir::borrow(&destination_fd);
             let skip_delete =
                 matches!(self.root_contents, RootContents::Empty { .. }) && !outlived_root;
+            if !skip_delete && resolution.tag.can_enqueue_install_task() {
+                let (link, alias) = (installer.destination_path(), alias.slice(string_buf!()));
+                crate::linked_trees::warn_link_replaced(manager, &link, alias);
+            }
 
             let install_result: package_install::InstallResult = match resolution.tag {
                 resolution::Tag::Symlink | resolution::Tag::Workspace => {
@@ -2471,7 +2564,13 @@ impl PackageInstaller<'_> {
         let (alias, alias_hash) = (dep.name, dep.name_hash);
         let pkg_name_hash = manager.lockfile.packages.items_name_hash()[package_id];
 
-        let folder_path = match self.package_path(alias.slice(string_buf)) {
+        let folder_path = match resolution.kind() {
+            resolution::Kind::Workspace(folder) => {
+                Path::resolve(&[bun_core::top_level_dir(), folder.slice(string_buf)]).check_len()
+            }
+            _ => self.package_path(alias.slice(string_buf)),
+        };
+        let folder_path = match folder_path {
             Ok(folder_path) => folder_path,
             Err(err) => {
                 let name = alias.slice(string_buf);

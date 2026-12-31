@@ -69,10 +69,10 @@ The on-disk layout adds one level of indirection compared to [isolated installs]
 
 ```bash tree layout icon="list-tree"
 ~/.bun/install/cache/
-├── react@18.3.1@@@1/                     # Package cache (unchanged)
+├── react@18.3.1@@@1_c12f…/               # Package cache (unchanged)
 │   └── ...package files...
 └── links/                                # Global virtual store
-    └── react@18.3.1-5664d3cd670b3205/    # <storepath>-<entry hash>
+    └── react@18.3.1-5664d3cd670b320…/    # <storepath>-<entry hash>
         └── node_modules/
             ├── react/                    # Package files (created once)
             ├── loose-envify -> ../../loose-envify@1.4.0-ea24…/node_modules/loose-envify
@@ -83,11 +83,11 @@ project/node_modules/
 ├── .bun/
 │   ├── node_modules/                     # Hidden hoisted layer (per project)
 │   │   └── react -> ../react@18.3.1/node_modules/react
-│   └── react@18.3.1 -> ~/.bun/install/cache/links/react@18.3.1-5664d3cd670b3205
+│   └── react@18.3.1 -> ~/.bun/install/cache/links/react@18.3.1-5664d3cd670b320…
 └── react -> .bun/react@18.3.1/node_modules/react
 ```
 
-An entry's folder name ends in a hash of the package and the versions of everything it links to. Two projects that resolve a package and all of its dependencies to the same versions share one entry. A project that resolves one of them to another version gets an entry of its own. A Bun release that changes what an entry holds makes new entries and leaves the old ones unused.
+An entry's folder name ends in a hash of the version and integrity of the package and of everything it links to. Two projects that resolve a package and all of its dependencies to the same versions share one entry. A project that resolves one of them to another version gets an entry of its own. A Bun release that changes what an entry holds makes new entries and leaves the old ones unused.
 
 ## What stays project-local
 
@@ -97,6 +97,7 @@ Bun only shares an entry when no project can change it. These packages get a fol
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | Patched with `bun patch`                                                                            | The patched files belong to one project                                   |
 | In `trustedDependencies`, or a dependency of a trusted package                                      | A lifecycle script could change the shared copy                           |
+| With no integrity hash in the lockfile, like a git checkout, or installed with `--no-verify`        | An entry is named after the integrity hash                                |
 | A `workspace:`, `file:` or `link:` dependency, or a package that links to one                       | Those are paths in one project                                            |
 | A library with a peer dependency that the project has `@types` for, like `react` and `@types/react` | TypeScript looks for the types next to the shared copy, where they aren't |
 | Any package, when the path of the cache contains a backslash (macOS and Linux)                      | Node.js can't `import` from such a path                                   |

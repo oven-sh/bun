@@ -1711,6 +1711,7 @@ describe("hoisted", () => {
     "a workspace at an absolute path in bun.lock that is missing from disk is treated as pruned",
     async () => {
       const { packageDir, lock } = await relocatedOtherTree(absoluteOtherPath, survivors);
+      await write(join(packageDir, "package.json"), JSON.stringify(rootPackageJson));
 
       await frozen(packageDir, linker, [prunedNote]);
 

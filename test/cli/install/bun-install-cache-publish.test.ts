@@ -189,8 +189,8 @@ test.concurrent("an incomplete cache entry is replaced, not kept", async () => {
   ]);
 
   expect(await install(project, s)).toEqual(ok);
-  expect(await readdirSorted(join(s.cache, entry))).toEqual(["files", "package.json"]);
-  expect(await readdirSorted(join(project, "node_modules", "healed"))).toEqual(["files", "package.json"]);
+  expect(await readdirSorted(join(s.cache, entry))).toEqual([".bun-tag", "files", "package.json"]);
+  expect(await readdirSorted(join(project, "node_modules", "healed"))).toEqual([".bun-tag", "files", "package.json"]);
   expect(await readdirSorted(s.tmp)).toEqual([".keep"]);
 });
 

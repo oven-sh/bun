@@ -356,8 +356,6 @@ export function createTestBuilder(path: string) {
         buf.push(Bun.$.escape(expr));
       } else if (typeof expr === "number") {
         buf.push(expr.toString());
-      } else if (typeof (expr as { raw: string })?.raw === "string") {
-        buf.push(Bun.$.escape((expr as { raw: string }).raw));
       } else if (Array.isArray(expr)) {
         expr.forEach(e => this.processShellExpr(buf, e));
       } else {

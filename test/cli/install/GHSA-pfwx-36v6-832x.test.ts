@@ -182,7 +182,7 @@ describe.each(variants)("GitHub tarball integrity ($variant extraction)", ({ var
     expect(existsSync(join(String(dir), "node_modules", name, "index.js"))).toBeTrue();
   });
 
-  test.concurrent("installs from the cache without downloading when the lockfile has no integrity", async () => {
+  test.concurrent("downloads and pins a cached tarball again when the lockfile has no integrity", async () => {
     using dir = project();
     await using github = serveTarball(String(dir));
 
@@ -197,11 +197,12 @@ describe.each(variants)("GitHub tarball integrity ($variant extraction)", ({ var
     expect(await lockedEntry(String(dir))).toEqual([lockedPackage, {}, resolved]);
 
     const second = await github.install();
-    expect(second.stderr).not.toContain(extracted);
+    expect(second.stderr).toContain(extracted);
     expect(second.stderr).not.toContain("error:");
     expect(second.exitCode).toBe(0);
 
-    expect(github.requests).toEqual([tarballPath]);
+    expect(github.requests).toEqual([tarballPath, tarballPath]);
+    expect(await lockedEntry(String(dir))).toEqual([lockedPackage, {}, resolved, integrity]);
     expect(existsSync(join(String(dir), "node_modules", name, "index.js"))).toBeTrue();
   });
 });

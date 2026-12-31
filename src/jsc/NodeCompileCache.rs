@@ -232,13 +232,10 @@ fn version_tag() -> String {
     let arch = std::env::consts::ARCH;
     let version = bun_core::Global::package_json_version;
     #[cfg(not(windows))]
-    {
-        format!("v{}-{}-{}-{}", version, arch, sha, sys::c::getuid())
-    }
+    let user = sys::c::getuid();
     #[cfg(windows)]
-    {
-        format!("v{}-{}-{}", version, arch, sha)
-    }
+    let user = sys::windows::user_unique_id();
+    format!("v{version}-{arch}-{sha}-{user}")
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -355,6 +352,39 @@ fn platform_tmp_dir() -> &'static [u8] {
     bun_sys::windows::private_folder::TemporaryFolder::of(preferred).path()
 }
 
+fn only_current_user_can_write(fd: Fd) -> bool {
+    #[cfg(unix)]
+    {
+        sys::fstat(fd).is_ok_and(|st| {
+            st.st_uid == sys::c::getuid() && (st.st_mode & (libc::S_IWGRP | libc::S_IWOTH)) == 0
+        })
+    }
+    #[cfg(windows)]
+    {
+        sys::windows::private_folder::is_private(fd)
+    }
+}
+
+#[cfg(unix)]
+fn make_cache_dir(_base: &[u8], tagged: &[u8]) -> sys::Maybe<()> {
+    sys::Dir::cwd().make_path(tagged)
+}
+
+#[cfg(windows)]
+fn make_cache_dir(base: &[u8], tagged: &[u8]) -> sys::Maybe<()> {
+    let make = || sys::windows::private_folder::make(tagged);
+    let made = match make() {
+        Err(e) if e.get_errno() == sys::E::ENOENT => {
+            sys::Dir::cwd().make_path(base).and_then(|()| make())
+        }
+        result => result,
+    };
+    match made {
+        Err(e) if e.get_errno() == sys::E::EEXIST => Ok(()),
+        result => result,
+    }
+}
+
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let tag = version_tag();
     let path_too_long = || EnableResult::Failed {
@@ -395,9 +425,9 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let cwd = sys::Dir::cwd();
     let dir_flags = O::RDONLY | O::CLOEXEC | O::NOFOLLOW;
     let opened = match cwd.open_at_with(&tagged, dir_flags) {
-        Err(e) if e.get_errno() == sys::E::ENOENT => cwd
-            .make_path(&tagged)
-            .and_then(|()| cwd.open_at_with(&tagged, dir_flags)),
+        Err(e) if e.get_errno() == sys::E::ENOENT => {
+            make_cache_dir(abs, &tagged).and_then(|()| cwd.open_at_with(&tagged, dir_flags))
+        }
         result => result,
     };
     let dir_handle = match opened {
@@ -414,22 +444,21 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
             };
         }
     };
-    #[cfg(unix)]
-    {
-        let owned_private = sys::fstat(dir_handle.fd()).is_ok_and(|st| {
-            st.st_uid == sys::c::getuid() && (st.st_mode & (libc::S_IWGRP | libc::S_IWOTH)) == 0
-        });
-        if !owned_private {
-            cclog!(
-                "[compile cache] creating cache directory {}...not owned by the current user or writable by others\n",
-                tagged.as_bstr()
-            );
-            return EnableResult::Failed {
-                message:
-                    "Cannot use cache directory: it must be owned by the current user and not be group- or world-writable"
-                        .to_string(),
-            };
-        }
+    if !only_current_user_can_write(dir_handle.fd()) {
+        cclog!(
+            "[compile cache] creating cache directory {}...not owned by the current user or writable by others\n",
+            tagged.as_bstr()
+        );
+        let refused = if cfg!(windows) {
+            "a link or accessible to other users"
+        } else {
+            "group- or world-writable"
+        };
+        return EnableResult::Failed {
+            message: format!(
+                "Cannot use cache directory: it must be owned by the current user and not be {refused}"
+            ),
+        };
     }
     cclog!(
         "[compile cache] creating cache directory {}...success\n",
@@ -624,6 +653,13 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
         }
     };
     // `sys::File` closes its fd on drop.
+
+    if !only_current_user_can_write(file.fd()) {
+        finish(line, &|| {
+            " not owned by the current user or writable by others\n".into()
+        });
+        return;
+    }
 
     let total = match file.get_end_pos() {
         Ok(n) => n as usize,

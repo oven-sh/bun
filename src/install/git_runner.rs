@@ -24,7 +24,7 @@ use crate::install::{ExtractData, ExtractDataJson};
 use crate::package_manager::directories::{CacheDirectory, cache_directory_if_open};
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::package_manager_task::{self as Task, Job};
-use crate::repository::{GitEnv, Repository, RepositoryExt as _, is_safe_resolved_tag};
+use crate::repository::{GitEnv, Repository, RepositoryExt as _, is_object_id};
 use crate::{Error, PackageManager};
 
 impl PackageManager {
@@ -70,8 +70,10 @@ enum Step {
     Clone { url: Vec<u8>, replaces: bool },
     /// `git log -1 <committish>` (commit task).
     Log,
-    /// `git ls-tree -r -z <resolved>` in the bare repository (checkout task). Holds the
-    /// `--git-dir=<path>` argument that names that repository.
+    /// `git rev-parse <resolved> <resolved>^{commit}` in the bare repository (checkout task). Holds
+    /// the `--git-dir=<path>` argument that names that repository.
+    VerifyId(Vec<u8>),
+    /// `git ls-tree -r -z <resolved>` (checkout task). Holds the same argument.
     ListTree(Vec<u8>),
     /// `git restore --source=<resolved>~0` from the bare repository into `<tmp>` (checkout task).
     /// Holds the output of the `ListTree` step.
@@ -463,7 +465,7 @@ fn read_package_json(
     })
 }
 
-/// `@G@<resolved>`: the cache folder of a checkout.
+/// `@G@<resolved>@@@<cache version>`: the cache folder of a checkout.
 fn checkout_folder_name(resolved: &[u8]) -> Vec<u8> {
     let mut buf = [0u8; 512];
     crate::package_manager_real::cached_git_folder_name_print(&mut buf, resolved, None)
@@ -552,11 +554,6 @@ fn clone_urls(url: &[u8]) -> Vec<Vec<u8>> {
 
 /// The line of a clone's `config` that selects SHA-256 hashes. Without it they are SHA-1.
 const SHA256_FORMAT: &[u8] = b"\tobjectformat = sha256\n";
-
-/// Returns true for text that looks like a full SHA-1 or SHA-256 hash.
-fn is_full_hash(text: &[u8]) -> bool {
-    matches!(text.len(), 40 | 64) && text.iter().all(u8::is_ascii_hexdigit)
-}
 
 /// Builds the whole `config` file of a cached clone. From `old`, the previous `config`, it keeps
 /// only the object and ref storage formats, which git needs to read the repository.
@@ -724,9 +721,13 @@ fn finish_clone(
     Ok(())
 }
 
-/// `<hex(clone task id)>.git`: the cache folder of a bare clone.
+/// `<hex(clone task id)>.v1.git`: the cache folder of a bare clone.
 pub(crate) fn bare_repo_folder_name(clone_id: Task::Id) -> Vec<u8> {
-    format!("{}.git", bun_core::fmt::hex_int_lower::<16>(clone_id.get())).into_bytes()
+    format!(
+        "{}.v1.git",
+        bun_core::fmt::hex_int_lower::<16>(clone_id.get())
+    )
+    .into_bytes()
 }
 
 #[derive(bun_ptr::CellRefCounted)]
@@ -987,6 +988,7 @@ impl GitSubprocess {
             b"core.longpaths=true",
             b"--quiet",
             b"--bare",
+            b"--no-local",
             b"--template=",
             b"--",
             &url,
@@ -1042,16 +1044,8 @@ impl GitSubprocess {
         bun_analytics::features::git_dependencies.fetch_add(1, Ordering::Relaxed);
         let clone_id = Task::Id::for_git_clone(req.url.slice());
         let resolved = req.resolved.slice();
-        if !is_safe_resolved_tag(resolved) {
-            self.log_failure(
-                task,
-                format_args!(
-                    "invalid git commit \"{}\" for \"{}\"",
-                    bun_core::fmt::escape_control_chars(resolved),
-                    for_terminal(BStr::new(Self::name(task)))
-                ),
-            );
-            return Err(Error::InstallFailed);
+        if !is_object_id(resolved) {
+            return Err(self.invalid_commit(task));
         }
 
         match (self.cache_dir.handle).open_at(&checkout_folder_name(resolved)) {
@@ -1068,27 +1062,44 @@ impl GitSubprocess {
         }
 
         // git looks a hash of the other format up among the branches and tags.
-        if is_full_hash(resolved) {
-            let repo = (self.cache_dir.handle).open_at(&bare_repo_folder_name(clone_id))?;
-            let is_sha256 = strings::contains(&read_clone_config(&repo)?, SHA256_FORMAT);
-            if is_sha256 != (resolved.len() == 64) {
-                let format = if is_sha256 { "SHA-256" } else { "SHA-1" };
-                self.log_failure(
-                    task,
-                    format_args!(
-                        "git commit \"{}\" for \"{}\" is not a {format} hash, but its repository uses {format}",
-                        BStr::new(resolved),
-                        for_terminal(BStr::new(Self::name(task))),
-                    ),
-                );
-                return Err(Error::InstallFailed);
-            }
+        let repo = (self.cache_dir.handle).open_at(&bare_repo_folder_name(clone_id))?;
+        let is_sha256 = strings::contains(&read_clone_config(&repo)?, SHA256_FORMAT);
+        if is_sha256 != (resolved.len() == 64) {
+            let format = if is_sha256 { "SHA-256" } else { "SHA-1" };
+            self.log_failure(
+                task,
+                format_args!(
+                    "git commit \"{}\" for \"{}\" is not a {format} hash, but its repository uses {format}",
+                    BStr::new(resolved),
+                    for_terminal(BStr::new(Self::name(task))),
+                ),
+            );
+            return Err(Error::InstallFailed);
         }
 
         let git_dir = self.git_dir_arg(clone_id);
-        // `is_safe_resolved_tag` rejects a leading `-`, so git cannot read `resolved` as an option.
-        let process = self.spawn(task, &[&git_dir, b"ls-tree", b"-r", b"-z", resolved])?;
-        Ok(Next::Watch(process, Step::ListTree(git_dir)))
+        let commit = [resolved, b"^{commit}"].concat();
+        let process = self.spawn(task, &[&git_dir, b"rev-parse", resolved, &commit, b"--"])?;
+        Ok(Next::Watch(process, Step::VerifyId(git_dir)))
+    }
+
+    fn invalid_commit(&self, task: &Task::Task) -> Error {
+        let name = Self::name(task);
+        let argument: &[u8] = if strings::is_npm_package_name(name) {
+            name
+        } else {
+            b"<name>"
+        };
+        self.log_failure(
+            task,
+            format_args!(
+                "invalid git commit \"{0}\" for \"{1}\": expected the full hash of a commit in the repository. Run \"bun update {2}\" to pin it again",
+                bun_core::fmt::escape_control_chars(task.request_git_checkout().resolved.slice()),
+                for_terminal(BStr::new(name)),
+                BStr::new(argument)
+            ),
+        );
+        Error::InstallFailed
     }
 
     /// `tree` is the output of `git ls-tree -r -z`.
@@ -1313,7 +1324,12 @@ impl GitSubprocess {
         ) && matches!(status, Status::Exited(exit) if exit.code == 1);
         // `Fetch` and `Clone` report later, because they hold on to git's output until the last URL
         // has failed.
-        if !ok && matches!(step, Step::Log | Step::ListTree(_) | Step::Checkout(_)) {
+        if !ok
+            && matches!(
+                step,
+                Step::Log | Step::VerifyId(_) | Step::ListTree(_) | Step::Checkout(_)
+            )
+        {
             self.report_failure(task, status, stderr);
         }
         let name = for_terminal(BStr::new(Self::name(task)));
@@ -1382,12 +1398,34 @@ impl GitSubprocess {
                 };
                 let committish = request.committish.slice();
                 // git found a hash of the other format among the branches and tags.
-                let is_a_name = is_full_hash(committish)
+                let is_a_name = is_object_id(committish)
                     && committish.len() != commit.len()
                     && !strings::starts_with_case_insensitive_ascii(commit, committish);
                 // With `--ignore-missing`, git prints nothing and exits with 0 if no HEAD resolves.
                 let found = ok && !commit.is_empty() && !is_a_name;
                 Ok(Next::FinishCommit(found.then(|| commit.to_vec())))
+            }
+            Step::VerifyId(git_dir) => {
+                let resolved = task.request_git_checkout().resolved.slice();
+                let offline = self.manager().options.offline
+                    == crate::package_manager_real::options::OfflineMode::Offline;
+                if !ok && offline {
+                    self.log_failure(
+                        task,
+                        format_args!(
+                            "--offline: git commit \"{}\" for \"{name}\" is not in the cache",
+                            BStr::new(resolved)
+                        ),
+                    );
+                    return Err(Error::InstallFailed);
+                }
+                let (id, _) = strings::split_once_char(stdout, b'\n').unwrap_or_default();
+                if !ok || !id.trim_ascii().eq_ignore_ascii_case(resolved) {
+                    return Err(self.invalid_commit(task));
+                }
+                self.reset_polls();
+                let process = self.spawn(task, &[&git_dir, b"ls-tree", b"-r", b"-z", resolved])?;
+                Ok(Next::Watch(process, Step::ListTree(git_dir)))
             }
             Step::ListTree(git_dir) => {
                 if ok {

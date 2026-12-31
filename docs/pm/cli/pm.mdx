@@ -420,7 +420,7 @@ bun install --frozen-lockfile
 ```
 
 - `pack` writes every package of `bun.lock` that is in the local cache. It warns about packages it had to leave out, except optional packages for another platform.
-- `unpack` adds the entries the cache does not have and never changes an entry that exists. A damaged or incomplete pack is refused as a whole.
+- `unpack` adds the entries the cache does not have and never changes an entry that exists. A damaged or incomplete pack is refused as a whole. So is a pack from a version of Bun with another cache format.
 - With `--dry-run`, `pack` reads the cache and writes no file, and `unpack` checks the whole pack and leaves the cache as it is. Both print what they would have done.
 - The file is not compressed; CI caches compress on their own.
 - Make one pack per operating system, and a new one after upgrading Bun.

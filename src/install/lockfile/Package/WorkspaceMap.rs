@@ -283,9 +283,30 @@ fn add_glob_error(
     crate::Error::InstallFailed
 }
 
+/// `"workspaces"` is an array, or an object with a `"packages"` array. Any other value means no
+/// workspaces.
+fn workspaces_property(manifest: &js_ast::Expr) -> Option<js_ast::expr::Query> {
+    let q = manifest.as_property(b"workspaces")?;
+    if q.expr.is_array() {
+        Some(q)
+    } else {
+        q.expr.as_property(b"packages")
+    }
+}
+
 impl WorkspaceMap {
-    /// `"workspaces"` is an array, or an object with a `"packages"` array. Any other value means no
-    /// workspaces.
+    /// [`Self::lists`] for the `"workspaces"` of `manifest`.
+    pub(crate) fn manifest_lists(
+        manifest: &js_ast::Expr,
+        source: &bun_ast::Source,
+        abs_dir: &[u8],
+    ) -> bool {
+        workspaces_property(manifest).is_some_and(|q| {
+            NamesArray::from_expr(&q.expr, q.loc)
+                .is_some_and(|arr| Self::lists(arr, source, abs_dir))
+        })
+    }
+
     pub(crate) fn process_manifest(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
@@ -294,14 +315,9 @@ impl WorkspaceMap {
         source: &bun_ast::Source,
         missing_workspace: MissingWorkspace<'_>,
     ) -> crate::Result<u32> {
-        let names = manifest.as_property(b"workspaces").and_then(|q| {
-            if q.expr.is_array() {
-                Some(q)
-            } else {
-                q.expr.as_property(b"packages")
-            }
-        });
-        let Some(q) = names else { return Ok(0) };
+        let Some(q) = workspaces_property(manifest) else {
+            return Ok(0);
+        };
         let Some(arr) = NamesArray::from_expr(&q.expr, super::value_loc_of(source, q.loc)) else {
             return Ok(0);
         };

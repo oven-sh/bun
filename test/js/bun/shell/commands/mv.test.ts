@@ -71,7 +71,7 @@ describe("mv", async () => {
     using dir = tempDir("mv-n", { a: "new a", b: "new b", c: "new c", dst: "old", d: { a: "old a" } });
     const read = (name: string) => readFileSync(join(String(dir), name), "utf8");
     const mv = async (args: string) => {
-      const { exitCode, stdout, stderr } = await $`mv ${{ raw: args }}`.cwd(String(dir)).quiet();
+      const { exitCode, stdout, stderr } = await $`mv ${$.raw(args)}`.cwd(String(dir)).quiet();
       return { exitCode, output: stdout.toString() + stderr.toString() };
     };
     const silent = { exitCode: 0, output: "" };

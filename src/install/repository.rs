@@ -118,6 +118,11 @@ pub(crate) fn is_safe_resolved_tag(resolved: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// A whole SHA-1 or SHA-256 object id.
+pub(crate) fn is_object_id(id: &[u8]) -> bool {
+    matches!(id.len(), 40 | 64) && id.iter().all(u8::is_ascii_hexdigit)
+}
+
 /// The name of the root folder in GitHub's tarball of `commit`. A fresh install records that name
 /// as `resolved`.
 pub(crate) fn github_tarball_tag(owner: &[u8], repo: &[u8], commit: &[u8]) -> Option<Vec<u8>> {

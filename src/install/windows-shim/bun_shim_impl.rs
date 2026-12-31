@@ -221,7 +221,7 @@ impl core::fmt::Display for FailReason<'_> {
             FailReason::InterpreterNotFoundBun => concat!(
                 "Please run the following command, or double check %PATH% is right.\n",
                 "\n",
-                "    powershell -c \"irm bun.sh/install.ps1|iex\"\n",
+                "    powershell -c \"irm https://bun.sh/install.ps1|iex\"\n",
                 "\n",
             ),
             FailReason::BatchFileArgument => {

@@ -3036,6 +3036,7 @@ pub(crate) fn download_to_path(
         };
         let url_str_copy: Box<[u8]> = Box::from(url_str);
         let url = bun_url::URL::parse(&url_str_copy);
+        let env = &env.registry_transport();
         {
             // The unconditional
             // `refresher.end()` below is sufficient: no fallible call sits between

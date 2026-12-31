@@ -53,7 +53,7 @@ const registry = new TestRegistry();
 // for a given dependency closure but would make these layout assertions
 // brittle, so strip it before comparing.
 function withoutEntryHash(link: string): string {
-  return link.replace(/(-[0-9a-f]{16})(?=[\\/])/, "");
+  return link.replace(/(-[0-9a-f]{32})(?=[\\/])/, "");
 }
 
 // Extract just the `<storepath>-<hash>` segment from a global-store link
@@ -7241,7 +7241,7 @@ describe.concurrent("long store entry names", () => {
     const localEntry = join(packageDir, "node_modules", ".bun", entry);
     expect(lstatSync(localEntry).isSymbolicLink()).toBe(true);
     expect(entryStoreName(readlinkSync(localEntry))).toMatch(
-      new RegExp(`^${entry.replaceAll("+", "\\+")}-[0-9a-f]{16}$`),
+      new RegExp(`^${entry.replaceAll("+", "\\+")}-[0-9a-f]{32}$`),
     );
 
     await using proc = spawn({
@@ -7650,7 +7650,7 @@ describe.concurrent("store entry names of URL dependencies", () => {
     const target = readlinkSync(join(String(dir), "node_modules", ".bun", entry));
     expect(basename(dirname(target))).toBe("links");
     expect(basename(target).slice(0, entry.length)).toBe(entry);
-    expect(basename(target).slice(entry.length)).toMatch(/^-[0-9a-f]{16}$/);
+    expect(basename(target).slice(entry.length)).toMatch(/^-[0-9a-f]{32}$/);
     expect(await file(join(target, "node_modules", "no-deps", "package.json")).json()).toEqual({
       name: "no-deps",
       version: "1.0.0",
@@ -7788,7 +7788,7 @@ describe.concurrent("global virtual store", () => {
 
     const entry = join(packageDir, "node_modules", ".bun", "no-deps@1.0.0");
     expect(lstatSync(entry).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(entry)).toMatch(/links[\/\\]no-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(readlinkSync(entry)).toMatch(/links[\/\\]no-deps@1\.0\.0-[0-9a-f]{32}$/);
   });
 
   test("can be enabled via bunfig install.globalStore", async () => {
@@ -7806,7 +7806,7 @@ describe.concurrent("global virtual store", () => {
 
     const entry = join(packageDir, "node_modules", ".bun", "no-deps@1.0.0");
     expect(lstatSync(entry).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(entry)).toMatch(/links[\/\\]no-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(readlinkSync(entry)).toMatch(/links[\/\\]no-deps@1\.0\.0-[0-9a-f]{32}$/);
   });
 
   test("survives node_modules wipe", async () => {
@@ -7828,11 +7828,11 @@ describe.concurrent("global virtual store", () => {
     const entry = join(packageDir, "node_modules", ".bun", "two-range-deps@1.0.0");
     expect(lstatSync(entry).isSymbolicLink()).toBe(true);
     const target = readlinkSync(entry);
-    expect(target).toMatch(/links[\/\\]two-range-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(target).toMatch(/links[\/\\]two-range-deps@1\.0\.0-[0-9a-f]{32}$/);
     expect(existsSync(join(target, "node_modules", "two-range-deps", "package.json"))).toBe(true);
     // dep symlink inside the global entry points at a sibling global entry
     expect(readlinkSync(join(target, "node_modules", "no-deps"))).toMatch(
-      /^\.\.[\/\\]\.\.[\/\\]no-deps@1\.1\.0-[0-9a-f]{16}[\/\\]node_modules[\/\\]no-deps$/,
+      /^\.\.[\/\\]\.\.[\/\\]no-deps@1\.1\.0-[0-9a-f]{32}[\/\\]node_modules[\/\\]no-deps$/,
     );
 
     // Second install after wiping node_modules: the global entry persists, so
@@ -8083,7 +8083,7 @@ describe.concurrent("global virtual store", () => {
     const entry = join(packageDir, "node_modules", ".bun", "two-range-deps@1.0.0");
     const nestedNoDeps = join(entry, "node_modules", "no-deps", "package.json");
     const before = readlinkSync(entry);
-    expect(entryStoreName(before)).toMatch(/^two-range-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(entryStoreName(before)).toMatch(/^two-range-deps@1\.0\.0-[0-9a-f]{32}$/);
     expect(await file(nestedNoDeps).json()).toStrictEqual({ name: "no-deps", version: "1.1.0" });
 
     // Same node_modules; the override changes two-range-deps' closure so its existing link must move.
@@ -8100,11 +8100,11 @@ describe.concurrent("global virtual store", () => {
 
     expect(lstatSync(entry).isSymbolicLink()).toBe(true);
     const after = readlinkSync(entry);
-    expect(entryStoreName(after)).toMatch(/^two-range-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(entryStoreName(after)).toMatch(/^two-range-deps@1\.0\.0-[0-9a-f]{32}$/);
     expect(after).not.toBe(before);
     expect(await file(nestedNoDeps).json()).toStrictEqual({ name: "no-deps", version: "1.0.0" });
     expect(readlinkSync(join(after, "node_modules", "no-deps"))).toMatch(
-      /^\.\.[\/\\]\.\.[\/\\]no-deps@1\.0\.0-[0-9a-f]{16}[\/\\]node_modules[\/\\]no-deps$/,
+      /^\.\.[\/\\]\.\.[\/\\]no-deps@1\.0\.0-[0-9a-f]{32}[\/\\]node_modules[\/\\]no-deps$/,
     );
 
     // The old-closure entry is untouched in the shared store.
@@ -8135,7 +8135,7 @@ describe.concurrent("global virtual store", () => {
 
     const targetA = readlinkSync(join(a.packageDir, "node_modules", ".bun", "two-range-deps@1.0.0"));
     const targetB = readlinkSync(join(b.packageDir, "node_modules", ".bun", "two-range-deps@1.0.0"));
-    expect(entryStoreName(targetA)).toMatch(/^two-range-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(entryStoreName(targetA)).toMatch(/^two-range-deps@1\.0\.0-[0-9a-f]{32}$/);
     expect(targetB).toBe(targetA);
   });
 
@@ -8169,13 +8169,15 @@ describe.concurrent("global virtual store", () => {
     await runBunInstall(installEnv(packageDir), packageDir);
 
     const [, sha512] = (await file(join(packageDir, "bun.lock")).text()).match(/"no-deps@1\.0\.0",.*"sha512-(.+)"/)!;
-    // `GLOBAL_STORE_LAYOUT`, verified, the store path, the integrity.
-    const hashed = Buffer.concat([
-      Buffer.from([1, 0]),
-      Buffer.from("no-deps@1.0.0\0\x04"),
-      Buffer.from(sha512, "base64"),
-    ]);
-    const hash = Bun.hash.wyhash(hashed, 0x9e3779b97f4a7c15n).toString(16).padStart(16, "0");
+    function key(...fields: (string | Buffer)[]) {
+      const hasher = new Bun.CryptoHasher("sha256");
+      for (const field of fields) hasher.update(BigUint64Array.of(BigInt(field.length))).update(field);
+      return hasher.digest().subarray(0, 16);
+    }
+    // `GLOBAL_STORE_LAYOUT`, from npm, no bins.
+    const kind = Buffer.from([1, 2, 0]);
+    const own = key("store package", kind, "no-deps@1.0.0", "no-deps", "", Buffer.from(sha512, "base64"));
+    const hash = key("store cycle", key("store entry", own)).toString("hex");
     expect(entryStoreName(readlinkSync(join(packageDir, "node_modules", ".bun", "no-deps@1.0.0")))).toBe(
       `no-deps@1.0.0-${hash}`,
     );
@@ -8272,7 +8274,7 @@ describe.concurrent("global virtual store", () => {
     // `no-deps` has no project-local deps so it stays global.
     const noDepsEntry = join(packageDir, "node_modules", ".bun", "no-deps@1.0.0");
     expect(lstatSync(noDepsEntry).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(noDepsEntry)).toMatch(/links[\/\\]no-deps@1\.0\.0-[0-9a-f]{16}$/);
+    expect(readlinkSync(noDepsEntry)).toMatch(/links[\/\\]no-deps@1\.0\.0-[0-9a-f]{32}$/);
 
     // The workspace itself is always project-local (its source lives in the
     // project tree).
@@ -8391,7 +8393,7 @@ describe.concurrent("global virtual store", () => {
     await runBunInstall(installEnv(packageDir), packageDir);
     expect(layout()).toEqual(expected);
     expect(await readdirSorted(join(packageDir, ".bun-cache", "links"))).toEqual([
-      expect.stringMatching(/^a-dep@1\.0\.1-[0-9a-f]{16}$/),
+      expect.stringMatching(/^a-dep@1\.0\.1-[0-9a-f]{32}$/),
     ]);
     expect(
       await file(

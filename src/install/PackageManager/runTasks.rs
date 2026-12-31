@@ -923,7 +923,7 @@ pub(crate) fn run_tasks(
                 }
 
                 if let Some(package_id) = package_id {
-                    manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                    manager.mark_extracted(package_id, data);
                 }
 
                 name_progress(manager, alias, EXTRACT);

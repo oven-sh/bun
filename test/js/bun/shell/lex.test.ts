@@ -850,8 +850,8 @@ describe("lex shell", () => {
         .exitCode(1)
         .run();
 
-      await TestBuilder.command`echo hi && ${{ raw: "`echo uh oh" }}`.error("Unclosed command substitution").run();
-      await TestBuilder.command`echo hi && ${{ raw: "`echo uh oh`" }}`
+      await TestBuilder.command`echo hi && ${$.raw("`echo uh oh")}`.error("Unclosed command substitution").run();
+      await TestBuilder.command`echo hi && ${$.raw("`echo uh oh`")}`
         .stdout("hi\n")
         .stderr("bun: command not found: uh\n")
         .exitCode(1)
@@ -869,7 +869,7 @@ describe("lex shell", () => {
           return (e as Error).message;
         }
       };
-      const lexError = (script: string) => thrown(() => $`${{ raw: script }}`);
+      const lexError = (script: string) => thrown(() => $`${$.raw(script)}`);
 
       test.each([
         ["at the end of the script", `echo "abc`],
@@ -945,7 +945,7 @@ describe("lex shell", () => {
         ["an escaped apostrophe", `echo it\\'s`, "it's\n"],
         ["an apostrophe in a comment", `echo hi # it's a comment`, "hi\n"],
       ]) {
-        TestBuilder.command`${{ raw: script }}`.quiet().stdout(stdout).runAsTest(`accepted: ${name}`);
+        TestBuilder.command`${$.raw(script)}`.quiet().stdout(stdout).runAsTest(`accepted: ${name}`);
       }
       TestBuilder.command`echo ${'"'} ${"it's"}`
         .quiet()

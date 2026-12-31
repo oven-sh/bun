@@ -12,7 +12,7 @@
 
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
-import { isIPv6, tls as localhostTls } from "harness";
+import { isIPv6, tls as localhostTls, tempDir } from "harness";
 import type net from "node:net";
 import tls from "node:tls";
 import {
@@ -170,6 +170,32 @@ describe.concurrent.each([
     });
   });
 
+  test("the error for an unknown CA names the options that connect", async () => {
+    await withServer("127.0.0.1", async server => {
+      const url = `${scheme}://u@127.0.0.1:${server.port}/db`;
+      expect(await connect(url, {})).toMatchObject({
+        code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+        message:
+          "self signed certificate. To trust this server, pass its CA certificate as tls.ca. To connect without verifying it, set tls.rejectUnauthorized to false",
+      });
+      expect(await connect(url, { ca: localhostTls.cert })).toBe("CONNECTED");
+      expect(await connect(url, { rejectUnauthorized: false })).toBe("CONNECTED");
+      expect(await connect(url, { ca: localhostTls.cert, serverName: "other.test" })).toMatchObject({
+        code: "ERR_TLS_CERT_ALTNAME_INVALID",
+        message: expect.not.stringContaining("tls.ca"),
+      });
+
+      const [ca] = tls.rootCertificates;
+      using dir = tempDir("sql-other-ca", { "ca.pem": ca });
+      for (const options of [{ ca }, { caFile: `${dir}/ca.pem` }]) {
+        expect(await connect(url, options)).toMatchObject({
+          code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+          message: "self signed certificate",
+        });
+      }
+    });
+  });
+
   test("a DNS name in tls.serverName is still sent as SNI", async () => {
     await withServer("127.0.0.1", async server => {
       const url = `${scheme}://u@127.0.0.1:${server.port}/db`;
@@ -215,7 +241,14 @@ describe.each([
   const expectAll = (rows: Row[], outcome: object) =>
     Object.fromEntries(rows.map(row => [JSON.stringify(row), outcome]));
 
+  function trustLocalhost() {
+    const previous = tls.getCACertificates("default");
+    tls.setDefaultCACertificates([localhostTls.cert]);
+    return { [Symbol.dispose]: () => tls.setDefaultCACertificates(previous) };
+  }
+
   test("the host name is sent as SNI", async () => {
+    using _ = trustLocalhost();
     const rows: Row[] = [
       ["", { tls: true }],
       ["", { tls: {} }],

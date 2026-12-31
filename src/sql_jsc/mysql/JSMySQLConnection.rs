@@ -13,7 +13,9 @@ use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{ConnectionTimers, Phase, TimedConnection};
 use crate::shared::server_identity;
 use crate::shared::sql_data_cell::{RowShape, SQLDataCell};
-use crate::shared::start_tls::{StartTlsError, start_tls, verifies_certificate};
+use crate::shared::start_tls::{
+    StartTlsError, handshake_error_to_js, start_tls, verifies_certificate, verifies_hostname,
+};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::OffsetByteList;
 use bun_core::fmt::ConnTimeoutKind;
@@ -28,7 +30,6 @@ use bun_sql::mysql::protocol::error_packet::ErrorPacket;
 use bun_sql::mysql::protocol::packet_reader::PacketReader;
 use bun_sql::mysql::session::{Command, Event, Failure, Login, Packet, ReplyEvent, Session, State};
 use bun_sql::postgres::socket_monitor as SocketMonitor;
-use bun_sql::shared::SSLMode;
 use bun_uws::{self as uws, AnySocket, AnySocketCell, NewSocketHandler};
 
 use super::js_my_sql_query::JSMySQLQuery;
@@ -94,14 +95,13 @@ impl JSMySQLConnection {
 
     /// The name verify-full matches, unless `tls.checkServerIdentity` does. Empty matches no certificate.
     fn native_identity_hostname(&self) -> Option<&[u8]> {
-        (self.tls_config.reject_unauthorized() != 0
-            && self.session.get().ssl_mode() == SSLMode::VerifyFull
+        (verifies_hostname(&self.tls_config, self.session.get().ssl_mode())
             && self.check_server_identity_callback().is_none())
         .then(|| self.tls_config.server_name_bytes())
     }
 
     fn verifies_certificate(&self) -> bool {
-        verifies_certificate(&self.tls_config, self.session.get().ssl_mode())
+        verifies_certificate(&self.tls_config)
     }
 
     #[inline]
@@ -253,7 +253,6 @@ impl JSMySQLConnection {
             SocketGroups::mysql_group::<true>,
             self.secure.as_ref(),
             &self.tls_config,
-            self.session.get().ssl_mode(),
         );
         // `NotPlain`: the handshake is under way.
         if let Err(StartTlsError::Failed) = started {
@@ -869,7 +868,7 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
             || (ssl_error.error_no != 0 && self.verifies_certificate())
             || !self.native_identity_hostname().is_none_or(name_matches)
         {
-            let v = crate::jsc::verify_error_to_js(&ssl_error, &self.global_object);
+            let v = handshake_error_to_js(&ssl_error, &self.tls_config, &self.global_object);
             return self.fail_with_js_value(v);
         }
         if let Some(callback) = self.check_server_identity_callback() {

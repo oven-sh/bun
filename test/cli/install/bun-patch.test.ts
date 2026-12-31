@@ -1768,7 +1768,11 @@ describe.concurrent("committing a package with every edit undone removes its pat
     await using project = await installedProject({ dependencies: { "no-deps": "1.0.0" } }, { linker, globalStore });
     const { dir, env } = project;
     const link = kind(dir, "node_modules", "no-deps");
-    const unpatched = { inLockfile: false, files: ["index.js", "package.json"], index: await undo(dir, env) };
+    const unpatched = {
+      inLockfile: false,
+      files: [".bun-tag", "index.js", "package.json"],
+      index: await undo(dir, env),
+    };
 
     expect(await bunOk(dir, env, "patch", "--commit", "no-deps")).toContain(
       `Removed the patch for no-deps@1.0.0 (deleted ${patchPath})\n`,
@@ -1797,7 +1801,11 @@ describe.concurrent("committing a package with every edit undone removes its pat
         "a path through a link": "linked/outside.patch",
       }[row]!.replaceAll("\\", "/");
 
-      const unpatched = { inLockfile: false, files: ["index.js", "package.json"], index: await undo(dir, env) };
+      const unpatched = {
+        inLockfile: false,
+        files: [".bun-tag", "index.js", "package.json"],
+        index: await undo(dir, env),
+      };
       for (const name of ["package.json", "bun.lock"]) {
         const text = await Bun.file(join(dir, name)).text();
         expect(text).toContain(`"${patchPath}"`);
@@ -3028,7 +3036,11 @@ describe.concurrent("the links on the way to the package folder", () => {
     await expectPrepared(dir, env, "no-deps", "no-deps", "node_modules/no-deps");
     expect(kind(dir, "node_modules")).toBe("link");
     expect(await readdirSorted(join(dir, "real-node-modules"))).toEqual(["no-deps"]);
-    expect(await readdirSorted(join(dir, "real-node-modules", "no-deps"))).toEqual(["index.js", "package.json"]);
+    expect(await readdirSorted(join(dir, "real-node-modules", "no-deps"))).toEqual([
+      ".bun-tag",
+      "index.js",
+      "package.json",
+    ]);
   });
 
   // `bun link <name>` puts a link to a checkout at node_modules/<name>. package.json and the lockfile keep the version
@@ -3099,7 +3111,7 @@ describe.concurrent("the links on the way to the package folder", () => {
       await expectPrepared(dir, env, arg, pkg.name, `node_modules/${pkg.name}`);
       expect({ copy: kind(link), files: tree(link), outside: outside() }).toEqual({
         copy: "directory",
-        files: ["index.js", "package.json"],
+        files: [".bun-tag", "index.js", "package.json"],
         outside: before,
       });
 
@@ -3513,6 +3525,7 @@ describe.concurrent("the patch that bun patch --commit writes", () => {
       // The commit reinstalls the package with the patch applied, marker included.
       const installed = await readdirSorted(join(dir, "node_modules", "basic-1"));
       expect(installed.map(name => name.replace(/^(\.bun-tag-).*/, "$1"))).toEqual([
+        ".bun-tag",
         ".bun-tag-",
         "index.js",
         "package.json",
@@ -3553,6 +3566,7 @@ describe.concurrent("the patch that bun patch --commit writes", () => {
       "+++ b/lib/node_modules/basic-1/deep.js",
     ]);
     expect((await readdirSorted(pkgDir)).filter(name => !name.startsWith(".bun-tag-"))).toEqual([
+      ".bun-tag",
       "added.js",
       "empty.js",
       "lib",

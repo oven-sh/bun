@@ -9,13 +9,18 @@ interface CreateShellInterpreter {
 interface CreateParsedShellScript {
   (raw: readonly string[], args: unknown[]): $Bindgen.ParsedShellScript;
 }
+interface CreateShellRaw {
+  (source: string): object;
+}
 
 export function createBunShellTemplateFunction(
   createShellInterpreter_: CreateShellInterpreter,
   createParsedShellScript_: CreateParsedShellScript,
+  createShellRaw_: CreateShellRaw,
 ) {
   const createShellInterpreter = createShellInterpreter_;
   const createParsedShellScript = createParsedShellScript_;
+  const createShellRaw = createShellRaw_;
 
   function lazyBufferToHumanReadableString(this: Buffer) {
     return this.toString();
@@ -314,6 +319,10 @@ export function createBunShellTemplateFunction(
     throws(doThrow: boolean | undefined) {
       this[throwsSymbol] = !!doThrow;
       return this;
+    }
+
+    raw(source: string) {
+      return createShellRaw(source);
     }
   }
 

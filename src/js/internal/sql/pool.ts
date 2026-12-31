@@ -13,7 +13,7 @@ const {
 // The cast: the checker reports a class that extends a member of the generic `require` as its own base (TS2506).
 const { SQLDialect, SQLResultArray, isUnsafeTransactionStart } =
   require("internal/sql/shared") as typeof import("./shared").default;
-const { describeAddress } = require("internal/sql/options");
+const { describeAddress, handshakeOptions } = require("internal/sql/options");
 const AsyncContextFrame = require("internal/async_context_frame");
 const { isStoppedModuleGraphRunning, reportUncaughtException } = require("internal/shared");
 const monotonicNowMs: () => number = $bindgen("Timer.bind.ts", "monotonicNowMs");
@@ -445,7 +445,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
       password,
       database || "",
       sslMode,
-      (tls || null) as Bun.TLSOptions | null,
+      handshakeOptions(tls, sslMode) as Bun.TLSOptions | null,
       query || "",
       path || "",
       onConnected,

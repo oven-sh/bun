@@ -582,15 +582,17 @@ declare module "bun" {
        * A `BunFile` is the CA certificate to verify the server against, the
        * same as `{ ca: Bun.file(path) }`, and selects `"verify-full"`.
        *
-       * `true` and an options object ask for at least `"require"`. An object
+       * `true` and an options object verify the server's certificate and host
+       * name (`"verify-full"`), unless the URL, `PGSSLMODE` or `ssl` names
+       * `"require"` or `"verify-ca"`, or `rejectUnauthorized` is `false`. An object
        * with `ca`, `caFile`, `checkServerIdentity` or
        * `rejectUnauthorized: true` raises a mode below `"verify-ca"` to
        * `"verify-full"`. Without `rejectUnauthorized`,
        * `NODE_TLS_REJECT_UNAUTHORIZED=0` turns certificate verification off in
        * every mode. PostgreSQL ignores this option on a unix socket.
        *
-       * A URL that Bun reads from a `TLS_*` environment variable uses
-       * `"require"` unless the URL or this option names a mode.
+       * A URL that Bun reads from a `TLS_*` environment variable connects
+       * as with `true` unless the URL or this option names a mode.
        * @default false
        * @example
        * ```ts

@@ -165,6 +165,14 @@ impl Integrity {
         &self.value[0..self.tag.digest_len()]
     }
 
+    /// Clears an unknown tag and the bytes after the digest.
+    pub(crate) fn canonicalize(&mut self) {
+        if !self.tag.is_supported() {
+            self.tag = Tag::UNKNOWN;
+        }
+        self.value[self.tag.digest_len()..].fill(0);
+    }
+
     /// Compute a sha512 integrity hash from raw bytes (e.g. a downloaded tarball).
     pub(crate) fn for_bytes(bytes: &[u8]) -> Integrity {
         let mut value: [u8; DIGEST_BUF_LEN] = EMPTY_DIGEST_BUF;
@@ -175,7 +183,7 @@ impl Integrity {
         }
     }
 
-    /// Formats it the way bun.lock does. An extracted `file:` or URL tarball has it in `.bun-tag`.
+    /// Formats it the way bun.lock does. An extracted tarball has it in `.bun-tag`.
     pub(crate) fn sri<'a>(&self, buf: &'a mut [u8; Self::MAX_SRI_LEN]) -> &'a [u8] {
         bun_core::fmt::buf_print_infallible(buf, format_args!("{self}"))
     }

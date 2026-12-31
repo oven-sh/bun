@@ -1908,7 +1908,7 @@ describe.concurrent("a piece of the download may end anywhere", () => {
         cached: 1,
         tmp: [".keep"],
         exitCode: 0,
-        files: { "package.json": json, "index.js": index },
+        files: { ".bun-tag": expect.any(String), "package.json": json, "index.js": index },
       },
     ]);
   });
@@ -2064,7 +2064,7 @@ describe.concurrent("entries that npm skips or names differently", () => {
           cached: 1,
           tmp: [".keep"],
           exitCode: 0,
-          files: { "package.json": packageJson, "lib/index.js": "first", ...more },
+          files: { ".bun-tag": expect.any(String), "package.json": packageJson, "lib/index.js": "first", ...more },
         },
       ]);
     },

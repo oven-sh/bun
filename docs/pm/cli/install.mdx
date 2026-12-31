@@ -183,6 +183,7 @@ Bun doesn't turn on `--frozen-lockfile` in CI by itself. Pass the flag or use `b
 | No lockfile                                                                     | Installs from `package.json` and writes no lockfile                                                                                                    |
 | A `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, but no `bun.lock`       | Migrates it in memory, and fails if it doesn't match `package.json`. It writes nothing, so run `bun install` once without the flag to write `bun.lock` |
 | A workspace in `bun.lock` has no `package.json` on disk, as after `turbo prune` | Skips that workspace with a `note:`, and fails if another workspace depends on it                                                                      |
+| `package.json` doesn't declare a workspace in `bun.lock`, on disk or not        | Fails                                                                                                                                                  |
 | A `file:` folder's dependencies changed                                         | Prints a warning and installs what's locked                                                                                                            |
 
 ### Offline installs
@@ -406,13 +407,15 @@ Environment variables take priority over `bunfig.toml`.
 | `BUN_CONFIG_HTTP_RETRY_COUNT`      | How often a failed request is retried (default: 5)        |
 | `BUN_CONFIG_HTTP_RETRY_BACKOFF`    | Wait before the first retry, in ms (default: 50)          |
 
+Package manager commands read `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` (or their lowercase names) and `NODE_TLS_REJECT_UNAUTHORIZED` from the environment they were started in, or from a file you pass with `--env-file`. The project's `.env` files do not set them for these commands, their lifecycle scripts, or [auto-install](/runtime/auto-install).
+
 Bun retries a request after a connection failure or a 408, 429 or 5xx response. The wait doubles each time, up to 40 times the first wait, and a longer `Retry-After` is honored up to 60 seconds. `bun info`, `bun pm whoami`, `bun pm diff`, `bun audit` and [auto-install](/runtime/auto-install) don't retry a timeout or a 501. `bun publish` never retries an upload.
 
 Bun uses the fastest installation method available on the target platform: `clonefile` on macOS and `hardlink` on Linux and Windows. You can change the installation method with the `--backend` flag. When unavailable or on error, `clonefile` and `hardlink` fall back to a platform-specific implementation of copying files.
 
 Bun stores installed packages from npm in `~/.bun/install/cache/${name}@${version}`. If the semver version has a `build` or a `pre` tag, Bun replaces it with a hash of that value. This reduces the chances of errors from long file paths, but complicates figuring out where a package was installed on disk.
 
-When the `node_modules` folder exists, Bun decides whether to install a package from what is already there. The hoisted linker checks that the `"name"` and `"version"` in the `package.json` at the expected `node_modules` location match the expected name and version. The isolated linker checks only that the package's [store entry](/pm/isolated-installs#resolution-algorithm) exists.
+When the `node_modules` folder exists, Bun decides whether to install a package from what is already there. The hoisted linker checks that the `"name"` and `"version"` in the `package.json` at the expected `node_modules` location match the expected name and version. The isolated linker checks that the package's [store entry](/pm/isolated-installs#resolution-algorithm) exists. Both replace a copy whose `.bun-tag` file doesn't have the integrity hash that the lockfile pins.
 
 When a `bun.lock` doesn’t exist or `package.json` has changed dependencies, Bun downloads and extracts tarballs eagerly while resolving.
 

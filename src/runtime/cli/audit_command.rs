@@ -318,7 +318,6 @@ fn build_dependency_tree(pm: &mut PackageManager) -> StringHashMap<Vec<Box<[u8]>
 
 struct AuditRegistry {
     href: Box<[u8]>,
-    url_hash: u64,
     authorization: Option<Vec<u8>>,
     is_default: bool,
 }
@@ -326,8 +325,7 @@ struct AuditRegistry {
 impl AuditRegistry {
     fn from_scope(scope: &bun_install::npm::registry::Scope, is_default: bool) -> AuditRegistry {
         AuditRegistry {
-            href: Box::<[u8]>::from(strings::without_trailing_slash(scope.url.href())),
-            url_hash: scope.url_hash,
+            href: Box::<[u8]>::from(scope.base_url()),
             authorization: scope.authorization(&scope.url.url()),
             is_default,
         }
@@ -466,7 +464,7 @@ fn collect_packages_for_audit(pm: &mut PackageManager, apply_omit: bool) -> Coll
                 let package_scope = options.scope_for_package_name(name_slice);
                 let group_idx = match groups
                     .iter()
-                    .position(|(registry, _)| registry.url_hash == package_scope.url_hash)
+                    .position(|(registry, _)| *registry.href == *package_scope.base_url())
                 {
                     Some(i) => i,
                     None => {

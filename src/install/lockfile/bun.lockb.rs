@@ -586,6 +586,21 @@ pub(crate) fn load(
         let resolution = lockfile.packages.items_resolution()[id];
         lockfile.get_or_put_id(id, name_hash);
 
+        let string_bytes = lockfile.buffers.string_bytes.as_slice();
+        if let ResolutionKind::Npm(npm) = resolution.kind()
+            && !npm.version.tag.is_well_formed(string_bytes)
+        {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Invalid package version \"{}\" in bun.lockb",
+                    bun_core::fmt::EscapeControlChars(npm.version.fmt(string_bytes))
+                ),
+            );
+            return Err(crate::Error::InvalidLockfile);
+        }
+
         if let ResolutionKind::Git(repo) | ResolutionKind::Github(repo) = resolution.kind() {
             let resolved = lockfile.str(&repo.resolved);
             if !resolved.is_empty() && !crate::repository::is_safe_resolved_tag(resolved) {
@@ -599,6 +614,24 @@ pub(crate) fn load(
                 );
                 return Err(crate::Error::InvalidLockfile);
             }
+        }
+
+        let name = lockfile.packages.items_name()[id].slice(string_bytes);
+        let name_is_safe = match resolution.tag {
+            _ if id == PackageID::ROOT || name.is_empty() => true,
+            ResolutionTag::Npm => dependency::is_safe_npm_cache_name(name),
+            _ => dependency::is_safe_install_folder_name(name),
+        };
+        if !name_is_safe {
+            log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Invalid package name \"{}\" in bun.lockb",
+                    bun_core::fmt::escape_control_chars(name)
+                ),
+            );
+            return Err(crate::Error::InvalidLockfile);
         }
 
         // compatibility with < Bun v1.0.4

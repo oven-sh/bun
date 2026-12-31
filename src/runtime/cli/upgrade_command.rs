@@ -452,7 +452,7 @@ impl UpgradeCommand {
         }
         #[cfg(target_os = "windows")]
         {
-            "powershell -c 'irm bun.sh/install.ps1|iex'"
+            "powershell -c 'irm https://bun.sh/install.ps1|iex'"
         }
         #[cfg(not(any(
             target_os = "linux",

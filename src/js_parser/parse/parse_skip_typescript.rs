@@ -1228,7 +1228,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 T::TOpenBrace => {
                     // "export type {foo}"
                     // "export type {foo} from 'bar'"
-                    let _ = self.parse_export_clause()?;
+                    let clause = self.parse_export_clause()?;
+                    if let Some(erased) = &mut self.erased_names {
+                        erased.insert_clause(clause.clauses, true);
+                    }
                     if self.lexer.is_contextual_keyword(b"from") {
                         self.lexer.next()?;
                         let _ = self.parse_path()?;
@@ -1244,8 +1247,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if self.lexer.is_contextual_keyword(b"as") {
                         // "export type * as ns from 'path'"
                         self.lexer.next()?;
-                        let _ = self.parse_clause_alias(b"export")?;
+                        let alias = self.parse_clause_alias(b"export")?;
+                        self.note_erased_name(alias);
                         self.lexer.next()?;
+                    } else if let Some(erased) = &mut self.erased_names {
+                        erased.open();
+                        erased.stmt_is_known();
                     }
                     self.lexer.expect_contextual_keyword(b"from")?;
                     let _ = self.parse_path()?;
@@ -1262,6 +1269,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
         }
+        self.note_erased_name_in(opts.scope, name);
 
         let _ = self.skip_type_script_type_parameters(
             TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
@@ -1284,6 +1292,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
         }
+        self.note_erased_name_in(opts.scope, name);
 
         let _ = self.skip_type_script_type_parameters(
             TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS

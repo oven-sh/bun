@@ -381,12 +381,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // expressions. If this is the case, the TypeScript compiler removes
         // them entirely from the output. That can cause the namespace itself
         // to be considered empty and thus be removed.
+        // Whether a legal comment is a statement depends on `--legal-comments`, which
+        // `Parser::erased_names` does not know. For it, a namespace that the build may erase is erased.
+        let takes_comments_for_values = p.erased_names.is_none();
         let has_no_values = stmts.iter().all(|stmt| match &stmt.data {
             StmtData::SLocal(local) => local.origin.is_ts_import_equals() && !local.is_export,
-            // Whether this is a statement depends on `--legal-comments`.
-            StmtData::SComment(it) => !bun_ast::trivia::is_marked_comment(it.text.slice()),
+            StmtData::SComment(it) => {
+                !(takes_comments_for_values && bun_ast::trivia::is_marked_comment(it.text.slice()))
+            }
             _ => false,
         });
+        if let Some(erased) = &mut p.erased_names {
+            erased.insert_exports_of_block(&stmts);
+        }
 
         // TypeScript omits namespaces without values. These namespaces
         // are only allowed to be used in type expressions. They are
@@ -405,6 +412,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true);
             }
+            p.note_erased_name_in(opts.scope, name_text);
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
@@ -553,6 +561,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.is_typescript_declare {
             // "import type foo = require('bar');"
             // "import type foo = bar.baz;"
+            p.note_erased_name_in(opts.scope, default_name);
             return Ok(p.s(S::TypeScript {}, loc));
         }
 
@@ -729,6 +738,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if opts.scope.is_namespace() && opts.is_export() {
                 p.has_non_local_export_declare_inside_namespace = true;
             }
+            p.note_erased_name_in(opts.scope, name_text);
 
             return Ok(p.s(S::TypeScript {}, loc));
         }

@@ -115,6 +115,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if opts.is_typescript_declare && opts.scope.is_namespace() && opts.is_export() {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
+                p.note_erased_name_in(opts.scope, name_text);
 
                 return Ok(p.s(S::TypeScript {}, loc));
             }

@@ -404,6 +404,19 @@ describe("bundler", () => {
       bundleWarnings: {},
       run: { stdout: "1 undefined undefined undefined 1," },
     });
+    itBundled(`packagejson/BrowserDisabledBehindExportStarOfTypeScript${name}`, {
+      files: {
+        "/entry.ts": `import { own, renamed } from "./index"; console.log(own, renamed)`,
+        "/index.ts": `export { own, read as renamed } from "./star"`,
+        "/star.ts": `export * from "./node.js"; export const own = 1`,
+        "/node.js": `export let read`,
+        "/package.json": `{ "browser": { "./node.js": false } }`,
+      },
+      ...options,
+      outdir: "/out",
+      bundleWarnings: {},
+      run: { stdout: "1 undefined" },
+    });
   }
   itBundled("packagejson/BrowserDisabledReExportedFromSharedChunk", {
     files: {

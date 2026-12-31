@@ -245,6 +245,7 @@ const sql = new SQL({
   // SQLite-specific options
   readonly: false, // Open in read-only mode
   create: true, // Create database if it doesn't exist
+  createPath: false, // Set to true to create missing parent directories
   readwrite: true, // Open for reading and writing
 
   // Additional Bun:sqlite options
@@ -254,6 +255,8 @@ const sql = new SQL({
 ```
 
 `readwrite: false` means the same as `readonly: true`. A read-only database ignores `create` and `readwrite`. Otherwise Bun creates a missing file unless `create` is `false`.
+
+Set `createPath: true` to create missing parent directories. Bun throws a `TypeError` if the open mode prevents database creation.
 
 Bun reads `mode` from the URL to set these options. An option you pass takes priority over `mode`.
 
@@ -1048,6 +1051,7 @@ const sql = new SQL({
   // SQLite-specific access modes
   readonly: false, // Open in read-only mode
   create: true, // Create database if it doesn't exist
+  createPath: true, // Create missing parent directories
   readwrite: true, // Allow read and write operations
 
   // SQLite data handling

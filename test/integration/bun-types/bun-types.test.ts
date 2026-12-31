@@ -1395,6 +1395,7 @@ describe("@types/bun integration test", () => {
           declare const settings: {
             readonly?: boolean;
             create?: boolean;
+            createPath?: boolean;
             readwrite?: boolean;
             safeIntegers?: boolean;
             strict?: boolean;
@@ -1404,6 +1405,7 @@ describe("@types/bun integration test", () => {
           const db = new Database(":memory:", {
             readonly: settings.readonly,
             create: settings.create,
+            createPath: settings.createPath,
             readwrite: settings.readwrite,
             safeIntegers: settings.safeIntegers,
             strict: settings.strict,

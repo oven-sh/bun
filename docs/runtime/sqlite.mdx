@@ -76,7 +76,14 @@ import { Database } from "bun:sqlite";
 const db = new Database("mydb.sqlite", { create: false });
 ```
 
-Options that contradict each other, such as `{ readonly: true, create: true }`, throw a `TypeError`.
+By default, the parent directory must already exist. Set `createPath: true` to create missing directories for a filesystem path.
+
+```ts db.ts icon="/icons/typescript.svg" highlight={2}
+import { Database } from "bun:sqlite";
+const db = new Database("data/cache/mydb.sqlite", { createPath: true });
+```
+
+Options that contradict each other, such as `{ readonly: true, create: true }`, throw a `TypeError`. The same applies if you set `createPath: true` in a mode that prevents database creation.
 
 ### Strict mode
 
@@ -854,6 +861,7 @@ class Database {
       | {
           readonly?: boolean;
           create?: boolean;
+          createPath?: boolean;
           readwrite?: boolean;
           safeIntegers?: boolean;
           strict?: boolean;

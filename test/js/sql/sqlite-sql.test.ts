@@ -183,6 +183,19 @@ describe("Connection & Initialization", () => {
     await rm(dir, { recursive: true });
   });
 
+  test("createPath reaches the SQLite database and respects the open mode", async () => {
+    using dir = tempDir("sql-create-path", {});
+    const filename = join(String(dir), "nested", "test.db");
+    const options = { adapter: "sqlite", filename, createPath: true } as const;
+    expect(() => new SQL({ ...options, readonly: true })).toThrow(TypeError);
+    expect(() => new SQL({ ...options, create: false })).toThrow(TypeError);
+    expect(existsSync(join(String(dir), "nested"))).toBe(false);
+
+    await using sql = new SQL(options);
+    await sql`CREATE TABLE t (value TEXT)`;
+    expect((await stat(filename)).isFile()).toBe(true);
+  });
+
   test("should work with relative paths", async () => {
     await using dir = tempDir("sqlite-test", {});
     const sql = new SQL({

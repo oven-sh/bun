@@ -1606,10 +1606,12 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
         }
+        const exitCode = (ex as SystemError).errno ?? -1;
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
+          this.exitCode = exitCode;
           this.emit("error", ex);
-          this.emit("close", (ex as SystemError).errno ?? -1);
+          this.#maybeClose();
         });
       } else {
         if (exCode !== undefined) {

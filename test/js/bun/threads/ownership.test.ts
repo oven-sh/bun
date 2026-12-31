@@ -106,6 +106,93 @@ test.concurrent("fetch() sees another thread's abort no earlier and no later tha
   expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });
 
+const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+
+test.concurrent.each([
+  "fetch(request).catch(hear)",
+  "fetch(upload).catch(hear)",
+  "fetch(request.clone()).catch(hear)",
+  "fetch(new Request(request)).catch(hear)",
+  "request.signal.onabort = () => hear(request.signal.reason)",
+])("an abort reaches %s of an ended Thread, and a later Thread that follows the signal", async use => {
+  const code = `
+    using server = Bun.serve({ port: 0, fetch: () => new Promise(() => (state.isReceived = true)) });
+    const [{ href }, controller, later, state] = [server.url, new AbortController(), new AbortController(), { go: 0 }];
+    const { signal } = controller;
+    async function until(key) {
+      for (; !state[key]; await Bun.sleep(1)) if (performance.now() > 60_000) throw new Error(key + " was not set");
+      return state[key];
+    }
+    await new Thread(() => {
+      const [request, hear] = [new Request(href, { signal }), reason => (state.first = reason)];
+      const body = new ReadableStream({ start: it => it.enqueue("a") });
+      const upload = new Request(href, { signal, method: "POST", body });
+      later.signal.onabort = () => { ${use}; state.isUsed = true; };
+    }).asyncJoin();
+    Bun.gc(true);
+    new Thread(() => {
+      signal.addEventListener("abort", () => (state.second = signal.reason));
+      state.follows = true;
+      // The abort must not wait for this Thread. Nor run on it, which only the upload would notice.
+      if (${!use.includes("upload")}) Atomics.wait(state, "go", 0);
+    });
+    await until("follows");
+    later.abort();
+    await until("isUsed");
+    if (${use.startsWith("fetch")}) await until("isReceived");
+    Bun.gc(true);
+    controller.abort("reason");
+    const first = await until("first");
+    Atomics.store(state, "go", 1);
+    Atomics.notify(state, "go");
+    console.log(first, await until("second"));`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "reason reason\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a FinalizationRegistry callback follows a signal that a later Thread has used", async () => {
+  const code = `
+    const controller = new AbortController(), { signal } = controller;
+    const followBriefly = () => void ((signal.onabort = () => {}), (signal.onabort = null));
+    await new Thread(() => {
+      followBriefly();
+      globalThis.registry = new FinalizationRegistry(() => {
+        if (signal.aborted) return;
+        new Thread(followBriefly).join();
+        AbortSignal.any([signal]).onabort = () => console.log("heard");
+        controller.abort();
+      });
+      for (let i = 0; i < 100; i++) registry.register({}, i);
+      Bun.gc(true);
+    }).asyncJoin();`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "heard\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  "request.clone().signal",
+  "new Request(request).signal",
+  "new Request(request, { method: 'PUT' }).signal",
+  "new Request(request.url, { signal: request.signal }).signal",
+  "AbortSignal.any([request.signal])",
+])("%s hears of an abort that comes just after request.signal was checked", async derive => {
+  const code = `
+    const [controller, state] = [new AbortController(), { hasChecked: 0, isAborted: 0, heard: false }];
+    const thread = new Thread(signal => {
+      const request = new Request("http://localhost/", { signal });
+      request.signal.throwIfAborted();
+      Atomics.store(state, "hasChecked", 1);
+      while (!Atomics.load(state, "isAborted"));
+      ${derive}.addEventListener("abort", () => (state.heard = true));
+    }, controller.signal);
+    while (!Atomics.load(state, "hasChecked")) await Bun.sleep(1);
+    controller.abort();
+    Atomics.store(state, "isAborted", 1);
+    await thread.asyncJoin();
+    console.log(state.heard);`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent("a Thread ends though the ShadowRealm of its download is collected", async () => {
   const code = `
     const start = controller => controller.enqueue("a");

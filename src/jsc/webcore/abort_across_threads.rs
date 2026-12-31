@@ -6,7 +6,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use bun_collections::{ArrayHashMap, HashMap};
@@ -166,10 +166,10 @@ impl StandInsOfVm {
             self.looks_left -= 1;
             let index = self.next_to_reuse % self.by_owner.len();
             let stand_in = self.by_owner.values()[index];
-            let is_followed = stand_in
-                .payload_in_this_vm(js::from_js_of_any_thread)?
-                .is_followed();
-            if !vm.owners.has_event_loop(self.by_owner.keys()[index]) && !is_followed {
+            let signal = stand_in.payload_in_this_vm(js::from_js_of_any_thread)?;
+            // One reference is its JS object's. Any other, such as a `Request`'s, can still be followed by an heir.
+            let is_needed = signal.is_followed() || Rc::strong_count(&signal.0) > 1;
+            if !vm.owners.has_event_loop(self.by_owner.keys()[index]) && !is_needed {
                 self.by_owner.swap_remove_at(index);
                 return Some(stand_in);
             }

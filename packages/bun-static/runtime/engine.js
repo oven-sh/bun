@@ -2805,6 +2805,7 @@ function bridge(roots, units, open) {
         fail("replacing a method of a request that the build took for a server's");
       if (binding.hasPlainBody(o)) return Reflect.apply(Request.prototype.bytes, o, []);
     },
+    freeBody: bytes => void transfer.call(bytes.buffer, 0),
     readRequest: (o, reader) => Reflect.apply(Request.prototype[BODY_READERS[reader]], o, []),
     /** A text or new bytes that give the same result. */
     sourceOfResult(promise, reader) {

@@ -46,6 +46,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   num_exponential: native("di", STRING),
   bytes_adopt: native("tti", VOID),
   bytes_hand_over: native("tt", VOID),
+  bytes_give_way: native("ts", VOID),
   bytes_view: native("ttiii", T.make(T.BOOL)),
   bytes_offset: native("tt", T.int(0, T.MAX_BUFFER)),
   bytes_detach: native("ti", VOID),

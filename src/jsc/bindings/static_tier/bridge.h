@@ -315,7 +315,7 @@ struct Bridge {
   // See `guarded_reaction`.
   JSC::NativeExecutable* reactor { nullptr };
   // See stepping.h.
-  JSObject *watchers[3] {}, *step_in_form { nullptr };
+  JSObject *watchers[4] {}, *step_in_form { nullptr };
   u64 form_entries { 0 }, most_form_entries { 0 }, crumbs { 0 }, chunks_to_share { 0 };
   // A chunk that has crossed as a copy and has had no handle since, and what it was given to. The engine's next collection ends it.
   struct Copy { JSObject *view, *entrance; u32 version; B goes_back; } *copies { nullptr }, latest_copy {};
@@ -1918,7 +1918,7 @@ OUTLINE JSValue guarded_reaction(JSValue receiver, JSValue on_value, JSValue on_
   auto* guard = JSC::JSFunctionWithFields::create(vm, BRIDGE.realm, BRIDGE.reactor);
   return guard->setField(vm, REACTION, on_value), guard->setField(vm, FALLBACK, on_error), guard;
 }
-static JSValue watch_promise(JSValue promise, JSValue follower, B is_gift), advance_stream(JSValue follower, JSValue next, JSValue source);
+static JSValue watch_promise(JSValue promise, JSValue follower, JSValue is_gift), advance_stream(JSValue follower, JSValue next, JSValue source);
 // As "serve" of engine.js. No operation is replaced once the program runs.
 static JSValue call_operation(Bridge::Constant& name, const JSC::ArgList& values) {
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
@@ -1966,7 +1966,7 @@ static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedAr
     return JSValue(o).putInline(realm, key, values.at(3), slot), JSC::jsUndefined();
   }
   scope.release();
-  if (o && word == Word::Watch) return watch_promise(o, values.at(2), values.at(3).isTrue());
+  if (o && word == Word::Watch) return watch_promise(o, values.at(2), values.at(3));
   if (o && word == Word::Advance) return advance_stream(o, values.at(2), values.at(3));
   // It may be too long for the arguments of a call.
   if (JSC::ArgList items; word == Word::List) return JSC::ArgList(values).getSlice(1, items), JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, items);
@@ -2343,7 +2343,7 @@ BINDING(give) {
   return ARGUMENT(0);
 }
 BINDING(isTree) { return JSC::jsBoolean(is_tree(ARGUMENT(0))); }
-BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()); }
+BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
 BINDING(advance) { return advance_stream(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
 // Takes the "next" of a form's iterators, and how many entries may cross as copies if the heap cannot grow by much.
 BINDING(expectForms) { return JSC::gcProtect(BRIDGE.step_in_form = JSC::asObject(ARGUMENT(0))), BRIDGE.most_form_entries = ARGUMENT(1).asNumber(), JSC::jsUndefined(); }

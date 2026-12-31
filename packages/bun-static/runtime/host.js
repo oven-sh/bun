@@ -397,6 +397,8 @@ function followInEngine(promise, handle, narrow, isGift) {
   return promise;
 }
 const Reader = { JSON: 0, BYTES: 1, BUFFER: 2 };
+/** See "watch_promise" in static_tier/stepping.h. */
+const IF_SHORT = 1;
 /**
  * For a request that src/bodies.ts expects to be as a server has made it. The result has only the type of `convert`.
  * The engine checks that. It gives any other body to the real reader, and turns the result back into text or bytes.
@@ -405,8 +407,9 @@ function readBody(request, reader, convert) {
   const [promise, plain] = [newPromise(), hostOnly(engine("bytesOfRequest", request, reader))];
   const other = plain ? undefined : hostOnly(engine("readRequest", request, reader));
   const [reading, narrow] = [plain ?? other, x => convert(other ? engine("sourceOfResult", other, reader) : x)];
-  if (!$c_host_read_result(idOf(reading) | 0))
-    return followInEngine(promise, reading, narrow, !other && !!__mentions.gifts);
+  // Long JSON is decoded where it is.
+  const isGift = !other && !!__mentions.gifts && (reader !== Reader.JSON || IF_SHORT);
+  if (!$c_host_read_result(idOf(reading) | 0)) return followInEngine(promise, reading, narrow, isGift);
   try {
     fulfill(promise, narrow(takeRead()));
   } catch (error) {
@@ -434,7 +437,11 @@ function textOfBody(request, x) {
   if (!bytes.length && request.bodyUsed) return "null";
   if (!bytes.length) throw new SyntaxError("Unexpected end of JSON input");
   const hasMark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
-  return textOfBytes(bytes, hasMark ? 3 : 0, bytes.length, "utf8");
+  const text = textOfBytes(bytes, hasMark ? 3 : 0, bytes.length, "utf8");
+  $c_bytes_give_way(bytes, text);
+  // Otherwise it would take a collection of each heap before the next body could have their memory.
+  if (isWorthLending(x)) engine("freeBody", hostOnly(x));
+  return text;
 }
 const originalParse = JSON.parse;
 const { toString: textOfArray, join: joinOfArray } = Array.prototype;

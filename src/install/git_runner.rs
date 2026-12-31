@@ -1002,7 +1002,8 @@ impl GitSubprocess {
     fn begin_commit(&self, task: &Task::Task, req: &Task::GitCommitRequest) -> Result<Next, Error> {
         let committish = req.committish.slice();
         let git_dir = self.git_dir_arg(req.clone_id);
-        let args: &[&[u8]] = if committish.is_empty() || committish == b"HEAD" {
+        // `#*` is from Yarn 1, which tries version tags first. Here it is always the default branch.
+        let args: &[&[u8]] = if matches!(committish, b"" | b"HEAD" | b"*") {
             // Prints the first of the two refs that resolves. The fetched `origin/HEAD` comes first
             // because a fetch never updates the clone's own `HEAD`.
             &[

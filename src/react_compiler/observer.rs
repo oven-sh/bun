@@ -251,9 +251,6 @@ impl Host for RecordingHost<'_> {
     fn uses_own_name(&self) -> bool {
         self.host.uses_own_name()
     }
-    fn cannot_be_props(&self, parameter: Loc) -> bool {
-        self.host.cannot_be_props(parameter)
-    }
     fn is_module_level(&self, ref_: Ref) -> bool {
         self.host.is_module_level(ref_)
     }

@@ -74,11 +74,6 @@ pub trait Host {
         false
     }
 
-    /// Whether the parameter at this location has a type that props can't have. The parser drops types.
-    fn cannot_be_props(&self, _parameter: Loc) -> bool {
-        false
-    }
-
     /// The `x` of each `x = d` in a pattern with the whole, in the order of the `x`. The parser has no node for it.
     fn targets_with_defaults(&self) -> &[(Loc, Loc)] {
         &[]
@@ -1056,8 +1051,6 @@ fn get_component_or_hook_like(
         if is_component_name(fn_name) {
             let is_component = calls_hooks_or_creates_jsx_in_stmts(host, body)
                 && is_valid_component_params(host, args, has_rest_arg)
-                && (in_react_hoc
-                    || (args.first()).is_none_or(|it| !host.cannot_be_props(it.binding.loc)))
                 && !returns_non_node_in_stmts(body);
             return if is_component {
                 Some(ReactFunctionType::Component)

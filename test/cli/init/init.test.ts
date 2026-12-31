@@ -540,7 +540,7 @@ afterAll(() => {
   );
 
   test.each(["--react=tailwind", "--react=shadcn"])(
-    "bun init %s writes a build script that builds for production and inlines BUN_PUBLIC_ variables",
+    "bun init %s writes a build script that builds for production without values of .env.development",
     async flag => {
       await using temp = tempDir("bun-init-build-script", {});
       const run = async (env: Record<string, string>, ...args: string[]) => {
@@ -560,13 +560,18 @@ afterAll(() => {
         "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "jsxDEV";`,
         "src/index.html": `<script type="module" src="./frontend.tsx"></script>`,
         "src/frontend.tsx": `console.log(process.env.NODE_ENV, <p />, process.env.BUN_PUBLIC_A, process.env.PRIVATE_A);`,
+        ".env.development": "BUN_PUBLIC_A=dev",
       })) {
         await Bun.write(path.join(temp, file), text);
       }
 
-      expect(await run({ BUN_PUBLIC_A: "a", PRIVATE_A: "a" }, "--bun", "run", "build")).toMatchObject({ exitCode: 0 });
+      expect(await run({ PRIVATE_A: "a" }, "--bun", "run", "build")).toMatchObject({ exitCode: 0 });
       const [bundle] = new Bun.Glob("dist/*.js").scanSync({ cwd: String(temp), absolute: true });
-      expect(await run({}, bundle)).toEqual({ stdout: "production jsx a undefined\n", stderr: "", exitCode: 0 });
+      expect(await run({}, "--no-env-file", bundle)).toEqual({
+        stdout: "production jsx undefined undefined\n",
+        stderr: "",
+        exitCode: 0,
+      });
     },
     30_000,
   );

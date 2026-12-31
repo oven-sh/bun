@@ -1485,34 +1485,62 @@ describe("a stream piped into a FileSink on a pipe is pumped to its end", () => 
 });
 
 // Linux only: the first chunk is more than the 64 KiB the pipe holds, and one read makes room for the rest.
-it.skipIf(!isLinux)("the flush at the end of a tick covers what a resumed pull() writes to another file", async () => {
-  using dir = tempDir("filesink-write-in-pull", {});
-  const fifo = join(String(dir), "fifo");
-  mkfifo(fifo, 0o666);
-  const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-  const log = Bun.file(join(String(dir), "log")).writer();
-  let pulls = 0;
-  const stream = new ReadableStream(
-    {
-      pull(controller) {
-        if (pulls++ === 0) return controller.enqueue(new Uint8Array(70000));
-        log.write("done");
-        controller.close();
+it.skipIf(!isLinux)(
+  "a write from a resumed pull() does not take another writer's flush at the end of a tick",
+  async () => {
+    using dir = tempDir("filesink-write-in-pull", {});
+    const fifo = join(String(dir), "fifo");
+    mkfifo(fifo, 0o666);
+    let events!: ReadableStreamDirectController;
+    const finished = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            type: "direct",
+            pull(controller) {
+              events = controller;
+              events.write("a");
+              events.flush();
+              return finished.promise;
+            },
+          }),
+        ),
+    });
+    const body = (await fetch(server.url)).text();
+    const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const log = Bun.file(join(String(dir), "log")).writer();
+    const other = Bun.file(join(String(dir), "other")).writer();
+    let pulls = 0;
+    const stream = new ReadableStream(
+      {
+        pull(controller) {
+          if (pulls++ === 0) return controller.enqueue(new Uint8Array(70000));
+          log.write("done");
+          return finished.promise.then(() => controller.close());
+        },
       },
-    },
-    { highWaterMark: 0 },
-  );
-  try {
+      { highWaterMark: 0 },
+    );
     const written = Bun.write(Bun.file(fifo), stream);
-    setImmediate(() => fs.readSync(readFd, Buffer.alloc(65536)));
-    await written;
-    await new Promise(setImmediate);
-    expect(fs.readFileSync(join(String(dir), "log"), "utf8")).toBe("done");
-  } finally {
-    fs.closeSync(readFd);
-    await log.end();
-  }
-});
+    try {
+      setImmediate(() => {
+        fs.readSync(readFd, Buffer.alloc(65536));
+        // The response leaves the queue when it has flushed, which moves the newest entry ahead of `other`.
+        events.write("b");
+        other.write("other");
+      });
+      await new Promise(setImmediate);
+      expect([pulls, fs.readFileSync(join(String(dir), "other"), "utf8")]).toEqual([2, "other"]);
+    } finally {
+      events.end();
+      finished.resolve();
+      fs.closeSync(readFd);
+      await Promise.allSettled([written, body, log.end(), other.end()]);
+    }
+  },
+);
 
 // FileSink::on_close tells the owner of the sink that it closed, and a Subprocess then drops its ref
 // on its stdin sink. That is the only ref when script never read `proc.stdin`, and on_close used the

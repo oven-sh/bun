@@ -564,6 +564,14 @@ impl Process {
         }
     }
 
+    /// [`Self::kill`] for a child that has just been spawned, which nothing can have reaped.
+    pub fn kill_before_watching(&self, signal: u8) -> Maybe<()> {
+        #[cfg(unix)]
+        return self.send_signal(signal);
+        #[cfg(windows)]
+        return self.kill(signal);
+    }
+
     pub fn kill(&self, signal: u8) -> Maybe<()> {
         // It takes no signal anymore, and something else may have reaped it.
         #[cfg(target_os = "macos")]

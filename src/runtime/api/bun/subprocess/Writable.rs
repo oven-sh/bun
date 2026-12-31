@@ -107,7 +107,11 @@ impl Writable {
                 subprocess.update_flags(|f| f.remove(Flags::HAS_STDIN_DESTRUCTOR_CALLED));
 
                 if let Stdio::ReadableStream(rs) | Stdio::FileSlice(rs) = &mut stdio {
-                    *promise_for_stream = pipe_ref.assign_to_stream(rs, global)?;
+                    *promise_for_stream = if bun_jsc::js_threads::enabled() {
+                        pipe_ref.assign_to_stream_with_threads(&subprocess.process, rs, global)?
+                    } else {
+                        pipe_ref.assign_to_stream(rs, global)?
+                    };
                 }
 
                 Ok(Writable::Pipe(pipe_ref))

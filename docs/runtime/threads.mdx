@@ -33,6 +33,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **mysql2** shares its row parsers between connections, so a query can return the values of another thread's query with no error, even with a pool each. Its first connections can also fail in iconv-lite, with `Encoding not recognized: 'cesu8'`. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **postgres** (Postgres.js) writes all messages through one module-level buffer, so threads corrupt each other's queries, even with a client each. Use `Bun.SQL`, or [give each thread a copy](#give-each-thread-a-copy-of-a-package).
 - **msgpackr** decodes strings with a native addon if it can load one, so once the main thread has loaded it, unpacking can throw on other threads, even with a lock. Set `MSGPACKR_NATIVE_ACCELERATION_DISABLED=true` before you import it.
+- **pino** throws a `TypeError`, drops or repeats lines with no error, or hangs, when threads share a logger that writes to a file. Create it with `pino(pino.destination({ dest, sync: true }))`, and hold one `Lock` around each call. With `sync: false` or a transport it writes from its own callbacks, so it loses lines even with a lock.
 - **winston** drops lines with no error when threads share a logger, so hold one `Lock` around each call. Its `File` and `Stream` transports only work on the thread that created their stream, even with a lock.
 - **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
@@ -956,6 +957,8 @@ An open TLS connection is reset when its thread ends, so the peer can lose the l
 
 If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out. An unref'd socket doesn't keep it alive, so its peer can lose that output.
 
+An unref'd `Worker` is terminated when the thread that created it ends, even if the process goes on. The messages that it hasn't handled are lost, with no `"error"` or `"exit"` event. Create it on the main thread, or don't unref it: the thread, and its `asyncJoin()`, then wait until the `Worker` exits or is terminated.
+
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it before the thread ends. Using or closing it later, such as in a stream's callback, can hang or throw an uncaught `ConcurrentAccessError`.
 
 A timer that a `"close"` or `"error"` listener starts while its thread is ending usually doesn't fire. Nor does one in code that such a listener resumes, so if `fn` awaits the event and then a timer, `asyncJoin()` can hang. It can also hang if the listener starts an upload whose body waits for a timer. A connection that the listener opens can fail before it sends anything, even if the peer would have answered. The error is `ECANCELED`, or an `AbortError` from `fetch()`, and it's uncaught unless you handle it. A listener that connects again at once, without a timer, can keep the thread from ever ending, so remove it when the thread is done. The `connect()` of a `RedisClient` rejects while its thread is ending, and doesn't call `onclose`. Retrying at once when it rejects still keeps the thread from ending.
@@ -1025,6 +1028,8 @@ Bun.serve({
     }).asyncJoin(),
 });
 ```
+
+The thread can read `url`, `headers` and `cookies` at any time. Wait for it to read the body before you respond.
 
 A body that comes from the network or from a stream is read by the event loop of the thread that has it. The read waits while that thread is blocked, so it must wait with `asyncJoin()`. If it calls `join()` on the reader, or on a thread that waits for the reader in `join()`, the read rejects with an error that starts with `Deadlock`, and the body may have been used up. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. A download that nothing is reading is aborted when its thread ends. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
 
@@ -1217,8 +1222,13 @@ Don't count on the `ConcurrentAccessError` to protect such an object from anothe
 
 - A refused call can leave the object unusable by its owner. Examples are `close()` of an HTTP/2 session, a `WebSocketServer` or a QUIC endpoint, `abort()` of a request, and `end()` of an HTTP/2 response, whose client then never gets it.
 - `pipe()` and `pipeline()` accept a destination whose `write()` has been replaced, and the `process.stdout` and `process.stderr` of a `Worker`. If that `write()` calls the original, or the pipe ends the stream, the error comes later as an uncaught exception.
+- `Bun.spawn()` throws if `stdin` is such a stream, and on a `Thread` if it's `process.stdin`: use `"inherit"`. But it starts the child if `stdin` is an iterator or a stream that reads from one. When the read is refused, Bun kills the child, and the error is an unhandled rejection. The child's own children aren't killed, and see a normal end of input.
 - A `new Console(stream)` drops the messages that its stream refuses, and Bun prints one warning. With `ignoreErrors: false` it throws instead.
 - Some calls aren't refused, and change the object under its owner. They include `setTimeout()` of a socket or an HTTP message, `writeHead()` and `cork()` of an HTTP/1 message, `removeAllListeners()` of a stream, and `respondWithFile()`. After `setTimeout()` or `respondWithFile()`, the error can come later as an uncaught exception.
+
+Create a `readline` interface on the thread that reads its lines. On another thread, iterating over it or adding a `"line"` listener throws a `ConcurrentAccessError`. So does an iterator that you pass there. Don't share a generator that reads the lines either: once it throws on one thread, it has ended for the others. `question()` isn't refused, and misses a line that comes before it.
+
+Call `finished()` on the stream's thread, and share the promise: `const done = finished(stream); done.catch(() => {})`. The `catch()` keeps an early failure from being an unhandled rejection. Wait for the thread that awaits it with `asyncJoin()`, not `join()`. On another thread, `finished()` throws or rejects with a `ConcurrentAccessError`, even if the stream has ended. A hash or cipher that a `Thread` made can belong to the first thread that uses it as a stream. Any thread can call it for `process.stdout` and `process.stderr`, and only the main thread for `process.stdin`. It can miss the end of `process.stdin` if a `Thread` reads it, and of another thread's stream from a package that doesn't extend `Readable`, `Writable` or `Duplex`. `events.once()` and `events.on()` miss an event that came before the call, so call them before you start the thread.
 
 Make a new server object for each thread that listens, also if the one before it has closed its own.
 

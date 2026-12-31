@@ -366,6 +366,7 @@ function finished(stream, opts?) {
     autoCleanup = opts.cleanup;
   }
   return new Promise<void>((resolve, reject) => {
+    if (USES_THREADS) require("internal/threads").checkForFinished(stream);
     const cleanup = eos(stream, opts, err => {
       if (autoCleanup) {
         cleanup();

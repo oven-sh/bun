@@ -66,6 +66,11 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         message: &bun_core::String,
     ) -> JSValue;
+    safe fn Bun__JSThreads__isNodeStreamOfAnotherThread(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> bool;
+    safe fn Bun__JSThreads__isConcurrentAccessError(value: JSValue) -> bool;
 }
 
 pub(crate) fn did_initialize_engine() {
@@ -311,6 +316,22 @@ pub fn keep_to_this_thread(global: &JSGlobalObject, function: JSValue) -> JsResu
 #[cold]
 pub fn throw_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JsError {
     global.throw_value(create_concurrent_access_error(global, message))
+}
+
+/// Only if threads are [`enabled`].
+pub fn is_concurrent_access_error(value: JSValue) -> bool {
+    Bun__JSThreads__isConcurrentAccessError(value)
+}
+
+/// `process.stdin` counts as the main thread's.
+#[inline]
+pub fn is_node_stream_of_another_thread(global: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
+    if !enabled() {
+        return Ok(false);
+    }
+    crate::call_check_slow(global, || {
+        Bun__JSThreads__isNodeStreamOfAnotherThread(global, value)
+    })
 }
 
 /// What the methods of `value` act on when this thread calls them.

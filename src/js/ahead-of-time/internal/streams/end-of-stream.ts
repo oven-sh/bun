@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 4606b887c89a24bb6aab292ab16de3b0f80163f395056828ad0836e4dbfafbe1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -514,6 +514,7 @@ function finished(stream: $Node.AnyStream | ReadableStream | WritableStream, opt
     autoCleanup = opts.cleanup;
   }
   return new Promise<void>((resolve, reject) => {
+    if (USES_THREADS) require("internal/threads").checkForFinished(stream);
     const cleanup = eos(stream, opts, err => {
       if (autoCleanup) {
         cleanup();

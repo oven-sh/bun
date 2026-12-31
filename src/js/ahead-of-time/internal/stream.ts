@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5b3c7ace5d3d9cbb6f1fa8287ed9fd58b271b7bf73166f5d8bbc8c1ef5779b01.
+// Written against that file with the SHA-256 b0b64cffe04f29f85180796e547652ddd660b1c853273843228cfd119b63a933.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -13,7 +13,9 @@ const compose = require("internal/streams/compose");
 const { setDefaultHighWaterMark, getDefaultHighWaterMark } = require("internal/streams/state");
 const { pipeline } = require("internal/streams/pipeline");
 const { destroyer } = require("internal/streams/destroy");
-const eos = require("internal/streams/end-of-stream");
+const eos = USES_THREADS
+  ? require("internal/threads").withCheckForFinished(require("internal/streams/end-of-stream"))
+  : require("internal/streams/end-of-stream");
 const utils = require("internal/streams/utils");
 const { isArrayBufferView, isUint8Array } = require("node:util/types");
 const Stream = require("internal/streams/legacy").Stream;

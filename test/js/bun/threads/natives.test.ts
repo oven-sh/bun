@@ -37,26 +37,6 @@ describe("bun --useJSThreads", () => {
     },
   );
 
-  test.concurrent("Threads that follow a signal briefly do not pile up beside those that still follow it", async () => {
-    const script = `
-      import { heapStats } from "bun:jsc";
-      const { signal } = new AbortController();
-      const follow = () => void (signal.onabort = () => {});
-      function followBriefly(others) {
-        follow();
-        if (others) new Thread(followBriefly, others - 1).join();
-        signal.onabort = null;
-      }
-      for (let i = 0; i < 100; i++) await new Thread(follow).asyncJoin();
-      for (let i = 0; i < 250; i++) await new Thread(followBriefly, 7).asyncJoin();
-      Bun.gc(true);
-      console.log(heapStats().objectTypeCounts.AbortSignal);`;
-    const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
-    const result = await run([bunExe(), "--useJSThreads", "-e", script], {}, env);
-    expect(result).toEqual({ ...passed, stdout: expect.stringMatching(/^\d+\n$/) });
-    expect(Number(result.stdout)).toBeLessThan(260);
-  });
-
   // Only LeakSanitizer can tell.
   test.concurrent.skipIf(!isASAN || !isLinux).each([
     ["computes", "for (;;);"],

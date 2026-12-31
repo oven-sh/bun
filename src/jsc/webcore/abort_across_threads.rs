@@ -154,16 +154,12 @@ struct StandInsOfVm {
     /// `standInForSignal()` keeps them alive for as long as the signal.
     by_owner: ArrayHashMap<u64, JSValue>,
     next_to_reuse: usize,
-    looks_left: usize,
 }
 
 impl StandInsOfVm {
-    /// It looks at a few on average, so that their number stays in proportion to those that are needed.
-    /// Looks are saved up, or each pass over a run of needed ones would add more.
+    /// It only looks at a few, so their number can grow slowly. A longer search takes more that a `Request` still holds.
     fn take_unneeded(&mut self, vm: &VirtualMachine) -> Option<JSValue> {
-        self.looks_left = (self.looks_left + 4).min(self.by_owner.len());
-        while self.looks_left > 0 {
-            self.looks_left -= 1;
+        for _ in 0..self.by_owner.len().min(4) {
             let index = self.next_to_reuse % self.by_owner.len();
             let stand_in = self.by_owner.values()[index];
             let is_followed = stand_in
@@ -191,7 +187,6 @@ impl State {
                 vm: vm.handle_ref().clone(),
                 by_owner: ArrayHashMap::default(),
                 next_to_reuse: 0,
-                looks_left: 0,
             });
             all.0.len() - 1
         });

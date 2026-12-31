@@ -75,3 +75,21 @@ describe.each([
     });
   });
 });
+
+// dyld would write every use of an operator new or delete that the executable exports, each time a process starts. The
+// library of ASAN has some.
+test.skipIf(!isMacOS || isASAN)("dyld points no use of an operator in the shared cache at the executable", async () => {
+  await using child = Bun.spawn({
+    cmd: [bunExe(), "-e", "0"],
+    env: { ...bunEnv, DYLD_PRINT_BINDINGS: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([child.stderr.text(), child.exited]);
+  const lines = stderr.split("\n");
+  expect({
+    dyldPrintedItsBindings: lines.some(line => line.startsWith("dyld[")),
+    patchesOfTheSharedCache: lines.filter(line => line.includes("cache patch")),
+    exitCode,
+  }).toEqual({ dyldPrintedItsBindings: true, patchesOfTheSharedCache: [], exitCode: 0 });
+});

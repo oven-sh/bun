@@ -34,9 +34,7 @@ char* mi_strndup(const char* string, size_t limit) BUN_MALLOC_NOEXCEPT __attribu
 bool mi_is_in_heap_region(const void* address) BUN_MALLOC_NOEXCEPT;
 
 void* mi_new(size_t size) BUN_MALLOC_RETURNS_NEW(1);
-void* mi_new_aligned(size_t size, size_t alignment) BUN_MALLOC_RETURNS_NEW(1);
 void* mi_new_nothrow(size_t size) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(1);
-void* mi_new_aligned_nothrow(size_t size, size_t alignment) BUN_MALLOC_NOEXCEPT BUN_MALLOC_RETURNS_NEW(1);
 
 // What bmalloc/MimallocDomains.h calls.
 typedef struct mi_heap_s mi_heap_t;

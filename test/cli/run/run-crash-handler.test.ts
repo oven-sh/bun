@@ -8,6 +8,7 @@ import {
   isDebug,
   isGlibc,
   isLinux,
+  isMacOS,
   isPosix,
   isWindows,
   mergeWindowEnvs,
@@ -31,6 +32,8 @@ const noReportEnv = { ...bunEnv, BUN_CRASH_REPORT_URL: "", BUN_ENABLE_CRASH_REPO
 // On Linux, debug builds symbolize crash traces by spawning llvm-symbolizer;
 // without it the fallback printer has no Rust symbol names to assert on.
 const hasSymbolizer = !!(Bun.which("llvm-symbolizer") || Bun.which("llvm-symbolizer-23"));
+
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 test.if(isDebug && isLinux && hasSymbolizer)(
   "crash trace starts at the crash site, not inside the crash handler",
@@ -300,8 +303,8 @@ test.if(isWindows)("process.abort() ends the process with exit code 134", async 
   expect(exitCode).toBe(134);
 });
 
-// mimalloc provides `operator new` only on Linux without ASAN.
-describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
+// The executable has an `operator new` of its own on Linux and Windows, without ASAN.
+describe.if((isLinux || isWindows) && !isASAN)("operator new that fails to allocate", () => {
   test.concurrent("reports out of memory", async () => {
     await using proc = Bun.spawn({
       cmd: [
@@ -316,7 +319,7 @@ describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
     expect(stderr).toContain("Bun has run out of memory");
-    expect(proc.signalCode).toBe("SIGABRT");
+    if (!isWindows) expect(proc.signalCode).toBe("SIGABRT");
     expect(exitCode).not.toBe(0);
   });
 
@@ -333,6 +336,85 @@ describe.if(isLinux && !isASAN)("operator new that fails to allocate", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+// On macOS `operator new` is the C++ library's. It throws, and no code of the executable catches.
+test.if(isMacOS && !isASAN)(
+  "operator new of the C++ library that fails to allocate reports out of memory",
+  async () => {
+    const script = `
+    const { dlopen } = require("bun:ffi");
+    const { symbols } = dlopen("/usr/lib/libc++abi.dylib", { _Znwm: { args: ["u64"], returns: "ptr" } });
+    symbols._Znwm(2n ** 62n);`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: noReportEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toContain("Bun has run out of memory");
+    expect(proc.signalCode).toBe("SIGABRT");
+    expect(exitCode).not.toBe(0);
+  },
+);
+
+// The inserted library makes it fail in the executable's first call of `isatty`, which every command makes when it starts.
+// The system's libraries get the library's `isatty` as well, and may call it before `main`.
+test.if(isMacOS && !isASAN && !!cc)(
+  "operator new of the C++ library that fails in a command without JavaScript reports out of memory",
+  async () => {
+    using dir = tempDir("failed-operator-new", {
+      "fail.cpp": `
+        #include <dlfcn.h>
+        #include <mach-o/loader.h>
+        #include <new>
+        #include <unistd.h>
+        static bool isInExecutable(const void *address) {
+          Dl_info image;
+          return dladdr(address, &image) && ((const mach_header *)image.dli_fbase)->filetype == MH_EXECUTE;
+        }
+        static int isattyWithoutMemory(int fd) {
+          static volatile bool hasFailed;
+          if (!hasFailed && isInExecutable(__builtin_return_address(0))) {
+            hasFailed = true;
+            write(STDERR_FILENO, "calling new\\n", 12);
+            volatile size_t size = size_t(1) << 62;
+            void *block = ::operator new(size);
+            write(STDERR_FILENO, "new returned\\n", 13);
+            ::operator delete(block);
+          }
+          return isatty(fd);
+        }
+        __attribute__((used, section("__DATA,__interpose"))) static const struct {
+          int (*replacement)(int);
+          int (*original)(int);
+        } interpose[] = {{isattyWithoutMemory, isatty}};
+      `,
+    });
+    await using compiler = Bun.spawn({
+      cmd: [cc!, "-dynamiclib", "-o", "fail.dylib", "fail.cpp", "-lc++"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const [errors, compilerExitCode] = await Promise.all([compiler.stderr.text(), compiler.exited]);
+    expect({ errors, compilerExitCode }).toEqual({ errors: "", compilerExitCode: 0 });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--version"],
+      env: { ...noReportEnv, DYLD_INSERT_LIBRARIES: path.join(String(dir), "fail.dylib") },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout, stderr, signalCode: proc.signalCode, exitCode: proc.exitCode }).toEqual({
+      stdout: "",
+      stderr: expect.stringMatching(/^calling new\n[^]*Bun has run out of memory/),
+      signalCode: "SIGABRT",
+      exitCode: null,
+    });
+  },
+);
 
 // The report header names the CPU features the crash handler detected. On
 // x86_64 that detection uses cpuid directly (CPUFeatures.cpp). Every supported
@@ -800,7 +882,6 @@ describe.if(isPosix)("process.kill() aimed at the process itself is not reported
 });
 
 // A preloaded shim fails the syscall. The `ulimit -n` value that makes the loop fail first differs between builds.
-const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 describe.skipIf(!isGlibc || !cc)("at a system limit while creating the event loop", () => {
   const shim = /* c */ `
 #define _GNU_SOURCE

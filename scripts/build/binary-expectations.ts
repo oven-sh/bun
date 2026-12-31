@@ -18,11 +18,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { linksWithLld, type Config } from "./config.ts";
-import {
-  overridesDarwinAllocator,
-  replacedLibcAllocationSymbols,
-  replacedOperatorNewSymbols,
-} from "./darwin-allocator.ts";
+import { overridesDarwinAllocator, replacedLibcAllocationSymbols } from "./darwin-allocator.ts";
 import { definesLibcFunctions, libcFunctionsScriptPath, rustLtoInLink, versionScriptPath } from "./flags.ts";
 
 export type BinaryFormat = "elf" | "macho" | "pe";
@@ -342,7 +338,7 @@ function forbiddenImports(cfg: Config): string[] {
     // Everything linked into the executable allocates from mimalloc
     // (MimallocOverrideDarwin.cpp). An import of one of these is code that
     // reached the system allocator around it.
-    forbidden.push(...replacedLibcAllocationSymbols, ...replacedOperatorNewSymbols);
+    forbidden.push(...replacedLibcAllocationSymbols);
   }
   if (cfg.linux && cfg.abi !== "musl") {
     // …nor the function-local-static guards (musl/FreeBSD/macOS take them
@@ -592,7 +588,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         format,
         exports: {
           symbolList: src("symbols.txt"),
-          exact: overridesDarwinAllocator(cfg) ? replacedOperatorNewSymbols.map(name => `_${name}`) : [],
+          exact: [],
           patterns: [],
         },
         neededLibs: {
@@ -610,7 +606,10 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         ...(staticInitializers && { staticInitializers }),
         ...(forbiddenSymbols && { forbiddenSymbols }),
         macho: {
-          flags: ["PIE", "TWOLEVEL", "DYLDLINK"],
+          // dyld puts a Node-API function of the executable in the place of an addon's weak stub of it only where the
+          // executable's header has MH_WEAK_DEFINES (oven-sh/bun#19336). The linker sets it because
+          // node_module_register is exported as a weak definition.
+          flags: ["PIE", "TWOLEVEL", "DYLDLINK", "WEAK_DEFINES"],
           segmentMaxProt: { __TEXT: "r-x", __DATA_CONST: "rw-", __DATA: "rw-", __LINKEDIT: "r--" },
         },
       };

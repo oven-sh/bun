@@ -58,7 +58,7 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/napi.cpp",
   "packages/bun-usockets/src/crypto/openssl.cpp",
 
-  // Defines malloc and operator new; nothing else belongs in that translation unit.
+  // Defines malloc; nothing else belongs in that translation unit.
   "src/jsc/bindings/MimallocOverrideDarwin.cpp",
 
   // No longer heavy; kept standalone so webcore bundle composition stays put.

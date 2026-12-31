@@ -180,16 +180,30 @@ pub(crate) fn out_of_memory() {
     bun_core::out_of_memory();
 }
 
-/// Calls `mi_new` or `mi_new_nothrow`, which back C++ `operator new` where mimalloc overrides it.
-/// Only `mi_new_nothrow` may return null.
+/// Calls the executable's C++ `operator new`: on Windows itself, elsewhere `mi_new` or `mi_new_nothrow`, which back it
+/// where mimalloc overrides it. Only the form with `std::nothrow` may return null.
 pub(crate) fn operator_new(nothrow: bool) -> Option<bool> {
-    use bun_global_allocator::{mi_new, mi_new_nothrow};
+    use core::hint::black_box;
+    #[cfg(windows)]
+    unsafe extern "C" {
+        #[link_name = "??2@YAPEAX_K@Z"]
+        safe fn new(size: usize) -> *mut core::ffi::c_void;
+        #[link_name = "??2@YAPEAX_KAEBUnothrow_t@std@@@Z"]
+        safe fn new_nothrow(size: usize, _: &u8) -> *mut core::ffi::c_void;
+    }
+    #[cfg(not(windows))]
+    use bun_global_allocator::mi_new as new;
+    #[cfg(not(windows))]
+    let new_nothrow = |size: usize, _: &u8| bun_global_allocator::mi_new_nothrow(size);
+
+    // The optimizer knows `operator new` by its name and drops a call whose block nobody uses.
+    let size = black_box(usize::MAX / 2);
     if nothrow {
-        let refused = mi_new_nothrow(usize::MAX / 2).is_null();
+        let refused = black_box(new_nothrow(size, &0)).is_null();
         return Some(refused);
     }
     crash_handler::suppress_core_dumps_if_necessary();
-    let _ = mi_new(usize::MAX / 2);
+    black_box(new(size));
     None
 }
 

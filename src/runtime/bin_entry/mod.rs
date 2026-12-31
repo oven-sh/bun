@@ -172,6 +172,12 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
 
     // 1. Crash handler first so anything below gets a usable trace.
     bun_crash_handler::init();
+    {
+        unsafe extern "C" {
+            safe fn Bun__setTerminateHandler();
+        }
+        Bun__setTerminateHandler();
+    }
 
     // SIGPIPE/SIGXFSZ → SIG_IGN.
     // SAFETY: `SIGPIPE`/`SIGXFSZ` are valid signal numbers and `SIG_IGN` is a

@@ -1370,7 +1370,7 @@ function applyCallbacks(session, cbs) {
     };
   }
   if (streamIdleTimeout) {
-    session[kStreamIdleTimeout] = streamIdleTimeout;
+    session[kStreamIdleTimeout] = Number(streamIdleTimeout);
   }
 }
 
@@ -1555,6 +1555,34 @@ function isSyncIterable(obj) {
   return obj != null && typeof obj[SymbolIterator] === "function";
 }
 
+/** Destroys `stream` once its peer has sent nothing for `timeout` ms. */
+function destroyWhenIdle(stream: QuicStream, timeout: number) {
+  const { stats } = stream;
+  // The stats have another clock than performance.now().
+  const clockOffset = performance.now() - Number(stats.createdAt) / 1e6;
+  const check = () => {
+    if (stream.destroyed) return;
+    const lastReceived = Number(stats.receivedAt || stats.createdAt) / 1e6 + clockOffset;
+    const left = lastReceived + timeout - performance.now();
+    // A timer can fire up to 1 ms early.
+    if (left > 1) {
+      arm(left);
+    } else {
+      stream.destroy(
+        makeQuicError("ERR_QUIC_TRANSPORT_ERROR", "QUIC transport error", "transport", 0n, "stream idle timeout"),
+      );
+    }
+  };
+  let timer;
+  const arm = (ms: number) => {
+    timer = setTimeout(check, Math.min(ms, 2 ** 31 - 1));
+    timer?.unref?.();
+  };
+  arm(timeout);
+  const clear = () => clearTimeout(timer);
+  PromisePrototypeThen(stream.closed, clear, clear);
+}
+
 let getQuicStreamState: (stream: QuicStream) => QuicStreamInner["state"];
 let getQuicSessionState: (session: QuicSession | undefined) => QuicSessionInner["state"];
 let isQuicSessionDestroying: (session: QuicSession | undefined) => QuicSessionInner["destroying"];
@@ -1568,6 +1596,7 @@ let assertEndpointNotClosedOrClosing: (endpoint: QuicEndpoint) => void;
 let assertEndpointIsNotBusy: (endpoint: QuicEndpoint) => void;
 let isQuicStream: (val: unknown) => val is QuicStream;
 let isReceiveOnlyQuicStream;
+let markQuicStreamOutboundSet: (stream: QuicStream) => void;
 let isQuicSession: (val: unknown) => val is QuicSession;
 let isQuicEndpoint: (val: unknown) => val is QuicEndpoint;
 
@@ -1735,6 +1764,10 @@ class QuicStream {
     isReceiveOnlyQuicStream = function (stream) {
       const inner = stream.#inner;
       return inner.direction === kStreamDirectionUnidirectional && !inner.isLocal;
+    };
+
+    markQuicStreamOutboundSet = function (stream) {
+      stream.#inner.outboundSet = true;
     };
 
     assertIsQuicStream = function (val): asserts val is QuicStream {
@@ -2499,10 +2532,10 @@ class QuicStream {
       throw $ERR_INVALID_STATE("Stream writer already accessed");
     }
     inner.outboundSet = true;
+    configureOutbound(this.#handle!, this, body);
     if (FileHandle.isFileHandle(body)) {
       inner.fileHandle = body;
     }
-    configureOutbound(this.#handle!, this, body);
   }
 
   /**
@@ -3449,30 +3482,36 @@ class QuicSession {
       markPromiseAsHandled(stream.closed);
     }
 
-    if (FileHandle.isFileHandle(body)) {
-      stream[kAttachFileHandle](body);
-    }
+    try {
+      // A destroyed stream closes its FileHandle, and one in use elsewhere isn't this stream's.
+      if (FileHandle.isFileHandle(body) && !body[kFileLocked]) {
+        stream[kAttachFileHandle](body);
+      }
 
-    stream.highWaterMark = highWaterMark;
+      stream.highWaterMark = highWaterMark;
 
-    if (onheaders) stream.onheaders = onheaders;
-    if (ontrailers) stream.ontrailers = ontrailers;
-    if (oninfo) stream.oninfo = oninfo;
-    if (onwanttrailers) stream.onwanttrailers = onwanttrailers;
+      if (onheaders) stream.onheaders = onheaders;
+      if (ontrailers) stream.ontrailers = ontrailers;
+      if (oninfo) stream.oninfo = oninfo;
+      if (onwanttrailers) stream.onwanttrailers = onwanttrailers;
 
-    if (
-      headers !== undefined &&
-      !stream.sendHeaders(headers, { terminal: validatedBody === undefined && !deferredBody })
-    ) {
-      const error = ERR_QUIC_OPEN_STREAM_FAILED();
+      if (
+        headers !== undefined &&
+        !stream.sendHeaders(headers, { terminal: validatedBody === undefined && !deferredBody })
+      ) {
+        throw ERR_QUIC_OPEN_STREAM_FAILED();
+      }
+
+      if (deferredBody) {
+        stream.setBody(body);
+      } else if (validatedBody !== undefined) {
+        markQuicStreamOutboundSet(stream);
+      }
+    } catch (error) {
       // The caller never gets the stream.
       markPromiseAsHandled(stream.closed);
       stream.destroy(error);
       throw error;
-    }
-
-    if (deferredBody) {
-      stream.setBody(body);
     }
 
     if (onSessionOpenStreamChannel.hasSubscribers) {
@@ -4138,18 +4177,7 @@ class QuicSession {
     }
 
     const idleTimeout = this[kStreamIdleTimeout];
-    if (idleTimeout > 0) {
-      const timer = setTimeout(() => {
-        if (!stream.destroyed) {
-          stream.destroy(
-            makeQuicError("ERR_QUIC_TRANSPORT_ERROR", "QUIC transport error", "transport", 0n, "stream idle timeout"),
-          );
-        }
-      }, idleTimeout);
-      if (typeof timer?.unref === "function") timer.unref();
-      const clear = () => clearTimeout(timer);
-      PromisePrototypeThen(stream.closed, clear, clear);
-    }
+    if (idleTimeout > 0) destroyWhenIdle(stream, idleTimeout);
 
     const scbs = this[kStreamCallbacks];
     if (scbs) {
@@ -4365,7 +4393,7 @@ interface SessionCallbacks {
   ontrailers: Callback | undefined;
   oninfo: Callback | undefined;
   onwanttrailers: Callback | undefined;
-  streamIdleTimeout: number;
+  streamIdleTimeout: bigint | number | undefined;
 }
 
 interface SNIContextOptions {
@@ -4767,8 +4795,7 @@ class QuicEndpoint {
       ontrailers,
       oninfo,
       onwanttrailers,
-      streamIdleTimeout:
-        typeof rest.streamIdleTimeout === "bigint" ? Number(rest.streamIdleTimeout) : rest.streamIdleTimeout || 0,
+      streamIdleTimeout: rest.streamIdleTimeout,
     };
 
     this.#handle!.listen(rest);

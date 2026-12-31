@@ -15,6 +15,7 @@ use bun_bundler::options_impl::TargetExt as _;
 use bun_collections::{ArrayHashMap, DynamicBitSet, MapEntry, StringArrayHashMap};
 use bun_core::strings;
 
+use super::bundle::entry_point_list::Flags as EntryPointFlags;
 use super::{
     Assets, CLIENT_PREFIX, ChunkKind, DevServer, EntryPointList, FileKind, GraphTraceState,
     IncrementalResult, RouteIndexAndRecurseFlag, SerializedFailure, TraceImportGoal, packed_map,
@@ -1802,18 +1803,17 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         }
     }
 
-    /// See `EntryPointList::append_html`.
     fn append_client_entry_point(&self, entry_points: &mut EntryPointList, index: usize) {
         debug_assert!(matches!(SIDE, Side::Client));
         let abs_path = &self.bundled_files.keys()[index];
+        let mut flags = EntryPointFlags::CLIENT | EntryPointFlags::REBUILD;
         if self.bundled_files.values()[index]
             .html_route_bundle_index
             .is_some()
         {
-            entry_points.append_html(abs_path)
-        } else {
-            entry_points.append_js(abs_path, bake::Graph::Client)
+            flags |= EntryPointFlags::HTML;
         }
+        entry_points.append(abs_path, flags);
     }
 
     /// `IncrementalGraph(side).invalidate` (spec :1589). Given a set of paths,
@@ -1884,10 +1884,14 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                 Side::Server => {
                     let f = &self.bundled_files.values()[index];
                     if f.is_rsc {
-                        entry_points.append_js(owned_path, bake::Graph::Server);
+                        entry_points.append(
+                            owned_path,
+                            EntryPointFlags::SERVER | EntryPointFlags::REBUILD,
+                        );
                     }
                     if f.rebundles_for_ssr_graph() {
-                        entry_points.append_js(owned_path, bake::Graph::Ssr);
+                        entry_points
+                            .append(owned_path, EntryPointFlags::SSR | EntryPointFlags::REBUILD);
                     }
                 }
             }

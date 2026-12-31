@@ -1,5 +1,10 @@
 // Plugin tests concern plugins in development mode.
-import { expect } from "bun:test";
+import { expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -34,6 +39,124 @@ devTest("onResolve", {
     await dev.fetch("/").equals("value: 1");
   },
 });
+async function withPluginResolvedFile(
+  path: string,
+  rebuildHook: string,
+  files: Record<string, string>,
+  run: (fixture: {
+    root: string;
+    fetchMarker: () => Promise<string | undefined>;
+    waitForOutput: (pattern: RegExp) => Promise<void>;
+  }) => Promise<void>,
+) {
+  using dir = tempDir("bake-plugin-symlink", {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.js"]
+    `,
+    "plugin.js": `
+      export default {
+        name: "alias",
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, () => ({
+            path: import.meta.dirname + ${JSON.stringify("/" + path)},
+          }));
+          ${rebuildHook}
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["./entry.js"] }),
+    "entry.js": `import "alias";`,
+    ...files,
+    "serve.js": `
+      import html from "./index.html";
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        development: { hmr: true },
+        routes: { "/": html },
+      });
+      process.send(server.url.href);
+    `,
+  });
+  const root = String(dir);
+  symlinkSync(join(root, "real"), join(root, "link"), "junction");
+
+  const ready = Promise.withResolvers<string>();
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "serve.js"],
+    cwd: root,
+    env: bunEnv,
+    stderr: "pipe",
+    ipc(url) {
+      ready.resolve(url);
+    },
+    onExit(_, code, signal) {
+      ready.reject(new Error(`Dev server exited before sending its URL: ${signal ?? code}`));
+    },
+  });
+
+  using lines = createInterface({ input: Readable.fromWeb(proc.stderr) });
+  const output = lines[Symbol.asyncIterator]();
+  const url = await ready.promise;
+
+  async function waitForOutput(pattern: RegExp) {
+    let line = await output.next();
+    while (!line.done) {
+      if (pattern.test(line.value)) return;
+      line = await output.next();
+    }
+    throw new Error(`Dev server output ended while waiting for ${pattern}`);
+  }
+
+  async function fetchMarker() {
+    const page = await fetch(url);
+    if (!page.ok) {
+      await page.body?.cancel();
+      return;
+    }
+    const script = (await page.text()).match(/src="([^"]+\.js)"/)![1];
+    const response = await fetch(new URL(script, url));
+    expect(response.status).toBe(200);
+    return (await response.text()).match(/(?:OLD|NEW)_VALUE/)?.[0];
+  }
+
+  await run({ root, fetchMarker, waitForOutput });
+}
+
+test.concurrent.each([
+  ["no matching hook", "link/value.js", ""],
+  ["declining hook", "link/value.js", `build.onResolve({ filter: /value[.]js$/ }, () => undefined);`],
+  ["dot segment", "link/./value.js", ""],
+  ["repeated separator", "link//value.js", ""],
+])("rebuilds a plugin-resolved file through a directory symlink (%s)", async (_, path, rebuildHook) => {
+  await withPluginResolvedFile(path, rebuildHook, { "real/value.js": `console.log("OLD_VALUE");` }, async fixture => {
+    expect(await fixture.fetchMarker()).toBe("OLD_VALUE");
+    writeFileSync(join(fixture.root, "real/value.js"), `console.log("NEW_VALUE");`);
+    await fixture.waitForOutput(/^Reloaded in /);
+    expect(await fixture.fetchMarker()).toBe("NEW_VALUE");
+  });
+});
+
+test.concurrent.each(["link", "real"])("recovers a recreated dependency of a plugin-resolved file (%s)", async path => {
+  await withPluginResolvedFile(
+    path + "/value.js",
+    "",
+    {
+      "real/value.js": `import "./dep.js"; console.log("importer");`,
+      "real/dep.js": `console.log("OLD_VALUE");`,
+    },
+    async fixture => {
+      expect(await fixture.fetchMarker()).toBe("OLD_VALUE");
+      const dependency = join(fixture.root, "real/dep.js");
+      unlinkSync(dependency);
+      await fixture.waitForOutput(/Could not resolve: "\.\/dep\.js"|^Reloaded in /);
+      writeFileSync(dependency, `console.log("NEW_VALUE");`);
+      await expect.poll(fixture.fetchMarker, { timeout: 2500 }).toBe("NEW_VALUE");
+    },
+  );
+});
+
 devTest("resolve() finds a new file", {
   framework: minimalFramework,
   pluginFile: `

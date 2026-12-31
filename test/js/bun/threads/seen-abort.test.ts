@@ -44,3 +44,17 @@ describe("bun compile", () => {
 
   testCases(() => [executable]);
 });
+
+test.concurrent("the stdout of a Worker doesn't finish after another thread's abort", async () => {
+  const source = `
+    const controller = new AbortController();
+    require("node:stream").addAbortSignal(controller.signal, process.stdout).on("error", () => {});
+    new Thread(() => controller.abort()).join();
+    process.stdout.end(error => require("node:worker_threads").parentPort.postMessage(error?.code));`;
+  const main = `new (require("node:worker_threads").Worker)(${JSON.stringify(source)}, { eval: true }).on("message", console.log)`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", main])).toEqual({
+    stdout: "ABORT_ERR\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

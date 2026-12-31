@@ -637,6 +637,25 @@ const cases = {
     }
   },
 
+  async "a stream that is given a signal through a Proxy doesn't finish"() {
+    const controller = new AbortController();
+    let isFinal = false;
+    const stream = new Writable({ final: done => ((isFinal = true), done()) });
+    addAbortSignal(controller.signal, new Proxy(new Proxy(stream, { isExtensible: assert.fail }), {}));
+    abortElsewhere(controller);
+    same([await finished(stream.end()).catch(it => it.code), isFinal], ["ABORT_ERR", false]);
+  },
+
+  async "the end of a Proxy that forwards to stderr isn't withheld"() {
+    const controller = new AbortController();
+    const stream = process.stderr.on("error", ignore);
+    const get = (_, key) => (key === "_writableState" ? new Proxy(stream[key], {}) : stream[key]);
+    const proxy = new Proxy({}, { get, set: (_, key, it) => Reflect.set(stream, key, it) });
+    addAbortSignal(controller.signal, proxy);
+    abortElsewhere(controller);
+    assert.ifError(await new Promise(resolve => proxy.end(resolve)));
+  },
+
   async "a sealed stream can be given a signal"() {
     for (const stream of [sink().on("error", ignore), new ReadableStream()])
       addAbortSignal(new AbortController().signal, Object.seal(stream));

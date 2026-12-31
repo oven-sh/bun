@@ -768,6 +768,7 @@ function methodOfIterator(name: string, original: () => (...args: any[]) => any)
   };
 }
 
+const ObjectIsExtensible = Object.isExtensible;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
 let prototypeOfIterators: object | undefined;
 
@@ -916,8 +917,26 @@ type Signals = {
   isEndWithheld: boolean;
 };
 
-/** For `putsOff`, once a listener of the signal is there to stop `work`. */
-function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true): void {
+/** Reads what `isNodeStream` reads, whose compiled text gives only a boolean. True for a stream that has no state. */
+function stateOfNodeStream(stream: any): unknown {
+  return (
+    stream._readableState ||
+    stream._writableState ||
+    (typeof stream.write === "function" && typeof stream.on === "function") ||
+    (typeof stream.pipe === "function" && typeof stream.on === "function")
+  );
+}
+
+function behindProxies(value: any): any {
+  while ($isProxyObject(value)) value = $getProxyInternalField(value, $proxyFieldTarget);
+  return value;
+}
+
+/**
+ * For `putsOff`, once a listener of the signal is there to stop `work`.
+ * Given the `state` of a stream, it calls no trap of a Proxy.
+ */
+function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true, state?: any): void {
   const entry = {
     signal,
     next: work.$abortSignals,
@@ -926,8 +945,9 @@ function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true)
     isFailedByAbort,
     isEndWithheld: false,
   };
-  const isShared = work._isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
-  if (!isShared && Object.isExtensible(work)) work.$abortSignals = entry;
+  const isStdio = state ? WeakMapPrototypeGet.$call(objectsOfEveryThread, behindProxies(state)) : work._isStdio;
+  const isShared = isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
+  if (!isShared && ObjectIsExtensible(behindProxies(work))) work.$abortSignals = entry;
 }
 
 /** Also while the listeners run, if calls are waiting, which later ones must not overtake. */
@@ -1055,6 +1075,8 @@ const standardOutputs = new SafeWeakMap<object, true>();
 
 function markAsStandardOutput(stream: any): void {
   WeakMapPrototypeSet.$call(standardOutputs, stream._writableState, true);
+  // Not those of a Worker, which can end.
+  if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) exemptFromOwnerCheck(stream._writableState);
 }
 
 /** finished() tests a stream's state and then listens, so it would miss what the stream's thread does in between. */
@@ -1097,6 +1119,7 @@ export default {
   isOfAnotherThread,
   followSignal,
   isAbortDue,
+  stateOfNodeStream,
   stopsWithSignal,
   putsOff,
   putsOffInput,

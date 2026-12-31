@@ -333,7 +333,7 @@ Readable.prototype[SymbolAsyncDispose] = function () {
 // similar to how Writable.write() returns true if you should
 // write() some more.
 Readable.prototype.push = function (chunk, encoding) {
-  if (USES_THREADS) {
+  if (USES_THREADS && require("internal/threads").checkOwnerUnlessDestroyed(this)) {
     const method = chunk === null && !this._readableState?.ended ? endDestroyed : undefined;
     if (require("internal/threads").checkOwnerOrLeaveCallToIt(this, method)) return false;
   }

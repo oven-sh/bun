@@ -373,13 +373,29 @@ impl<'a> ParameterList<'a> {
     }
 }
 
+/// Whether `func` is a setter (`set x(v) {}` in a class, object literal, interface, or type literal).
+fn is_setter(func: Func<'_>) -> bool {
+    match func.owner() {
+        Node::Member(member) => member.kind() == MemberKind::Setter,
+        Node::Expr(function) => matches!(
+            function.parent(),
+            Node::Prop(property)
+                if property.kind() == PropKind::Setter && property.func() == Some(func)
+        ),
+        _ => false,
+    }
+}
+
 impl<'a> Format<'a> for ParameterList<'a> {
     fn fmt(&self, f: &mut Formatter<'a>) {
         let params = self.func.params_with_this();
         match self.layout {
             ParameterLayout::Default => {
-                // Nothing can follow a rest parameter, not even a comma.
+                // Nothing can follow a rest parameter, not even a comma. A setter takes a single
+                // `PropertySetParameterList` with no trailing comma in ECMA-262; Prettier prints a
+                // trailing comma under `trailingComma: "all"`.
                 let trailing_separator = match self.func.params().last().is_some_and(Param::is_rest)
+                    || is_setter(self.func)
                 {
                     true => TrailingSeparator::Disallowed,
                     false => FormatTrailingCommas::Arguments.trailing_separator(f.options()),

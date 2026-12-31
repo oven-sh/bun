@@ -67,7 +67,6 @@
 #include "ModuleLoader.h"
 #include <JavaScriptCore/JSMap.h>
 
-#include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/GetterSetter.h>
 #include "ZigSourceProvider.h"
 #include <JavaScriptCore/FunctionPrototype.h>
@@ -80,7 +79,6 @@
 #include <JavaScriptCore/FunctionCodeBlock.h>
 #include <JavaScriptCore/WeakGCMapInlines.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
-#include <JavaScriptCore/JSSourceCode.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
 #include <JavaScriptCore/HeapAnalyzer.h>
 #include "PathInlines.h"

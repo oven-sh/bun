@@ -402,6 +402,16 @@ pub(crate) fn uloc_get_country(locale_id: &[u8]) -> Result<Region, UErrorCode> {
     Ok(Subtags::parse(locale_id)?.region())
 }
 
+/// Appends the variant in upper case. A language tag is not converted to a locale ID first.
+pub(crate) fn ulocimp_get_variant_to(
+    locale_id: &[u8],
+    sink: &mut ByteSink,
+) -> Result<(), UErrorCode> {
+    let (variant, _) = Subtags::parse(locale_id)?.variant()?;
+    variant.append_to(sink);
+    Ok(())
+}
+
 /// Returns whether `id` has no '@' and a one-byte subtag other than the last.
 fn has_bcp47_extension(id: &[u8]) -> bool {
     if find_byte(id, b'@').is_some() {

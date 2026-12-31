@@ -800,7 +800,7 @@ pub struct PlaceContent {
 impl PlaceContent {
     pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         let align = AlignContent::parse(input)?;
-        let justify = match JustifyContent::parse(input) {
+        let justify = match input.try_parse(JustifyContent::parse) {
             Ok(v) => v,
             Err(_) => match &align {
                 AlignContent::BaselinePosition(_) => {

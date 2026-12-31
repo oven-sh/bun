@@ -199,6 +199,19 @@ console.log(x);`,
     expect(styleCloseCount).toBe(1);
   });
 
+  test("leaves @charset out of inlined CSS", async () => {
+    using dir = tempDir("compile-browser-charset", {
+      "index.html": `<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./b.css">`,
+      "a.css": `@charset "UTF-8"; a { top: 0 }`,
+      "b.css": Buffer.from(`b { content: "\xe9" }`, "latin1"),
+    });
+    const build = (page: string) =>
+      Bun.build({ entrypoints: [`${dir}/${page}`], compile: true, target: "browser", minify: true });
+    expect((await build("index.html")).logs).toEqual([]);
+    await Bun.write(`${dir}/a.html`, `<link rel="stylesheet" href="./a.css">`);
+    expect(await (await build("a.html")).outputs[0].text()).toContain("<style>a{top:0}");
+  });
+
   test("deep import chain with re-exports and multiple files", async () => {
     using dir = tempDir("compile-browser-deep-chain", {
       "index.html": `<!DOCTYPE html><html><body><script src="./app.js"></script></body></html>`,

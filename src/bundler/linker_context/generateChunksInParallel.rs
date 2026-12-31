@@ -31,7 +31,7 @@ use crate::linker_context::generate_compile_result_for_html_chunk::generate_comp
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
 use crate::linker_context::metafile_builder::asset_of;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
-use crate::linker_context::post_process_css_chunk::post_process_css_chunk;
+use crate::linker_context::post_process_css_chunk::{declares_utf8, post_process_css_chunk};
 use crate::linker_context::post_process_html_chunk::post_process_html_chunk;
 use crate::linker_context::post_process_js_chunk::{exports_of_bundle, post_process_js_chunk};
 use crate::linker_context::static_route_visitor::StaticRouteVisitor;
@@ -123,6 +123,7 @@ pub(crate) fn generate_compile_results<'a>(
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
             let targets = c.css_targets(chunk.entry_point.source_index());
             nest_external_imports(c, &targets, log, &mut css.imports_in_chunk_in_order);
+            css.declares_utf8 = declares_utf8(c, log, &css.imports_in_chunk_in_order);
         }
         total_count += chunk.content.compile_result_count();
     }

@@ -1958,6 +1958,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
     fn parse_value(&mut self, token: ValueToken<'a>) -> PResult<Expr> {
         if !self.stack_check.is_safe_to_recurse() {
+            let _ = self.scanner.err(token.pos, b"Nesting is too deep");
             return Err(PErr::StackOverflow);
         }
         let loc = loc_of(token.pos);

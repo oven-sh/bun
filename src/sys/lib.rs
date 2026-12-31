@@ -189,6 +189,15 @@ pub mod dir_iterator {
             }
         }
 
+        /// Asks for the kind where the file system leaves it out of the listing of `directory`.
+        pub fn kind_in(&self, directory: Fd) -> Result<EntryKind> {
+            match self.kind() {
+                EntryKind::Unknown => super::lstatat(directory, self.name.as_zstr())
+                    .map(|it| super::kind_from_mode(it.st_mode as super::Mode)),
+                kind => Ok(kind),
+            }
+        }
+
         /// For an entry that is listed as `Unknown`.
         #[cfg(not(windows))]
         #[inline]

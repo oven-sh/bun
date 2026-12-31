@@ -391,7 +391,10 @@ impl<'a> JSON5Parser<'a> {
                 let e = Self::to_error(err, &parser);
                 e.add_to_log(source, log).map_err(|e| match e {
                     AddToLogError::OutOfMemory => ExternalError::OutOfMemory,
-                    AddToLogError::StackOverflow => ExternalError::StackOverflow,
+                    AddToLogError::StackOverflow => {
+                        log.add_error(Some(source), parser.token.loc, b"Nesting is too deep");
+                        ExternalError::StackOverflow
+                    }
                 })?;
                 Err(ExternalError::SyntaxError)
             }

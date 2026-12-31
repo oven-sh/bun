@@ -827,6 +827,9 @@ describe("css parser", () => {
     ["@position-try --a { place-self: start auto }", "@position-try --a{place-self:start auto}"],
     ["@view-transition { navigation: auto; types: a b; }", "@view-transition{navigation:auto;types:a b}"],
     ["@view-transition{a{b:c}}", "@view-transition{a{b:c}}"],
+    ["@layer /**/ { a { top: 0 } }", "@layer{a{top:0}}"],
+    ["@layer a, { b { top: 0 } }", "@layer{b{top:0}}", "Expected a layer name after the comma"],
+    ["a { @layer b, { top: 0 } }", "@layer{a{top:0}}", "Expected a layer name after the comma"],
   ]);
 
   const typeAfterNesting = 'A type selector cannot follow "&": CSS nesting does not join names like Sass does';
@@ -1042,7 +1045,8 @@ describe("esbuild-bundler", () => {
     },
     outfile: "/out/out.css",
     onAfterBundle(api) {
-      api.expectFile("/out/out.css").toEqualIgnoringWhitespace(/* css */ `@import "./external1.css";
+      api.expectFile("/out/out.css").toEqualIgnoringWhitespace(/* css */ `@charset "UTF-8";
+@import "./external1.css";
 @import "./external2.css";
 @import "./external4.css";
 @import "./external5.css";

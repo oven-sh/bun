@@ -5516,6 +5516,7 @@ pub mod bv2_impl {
                         ),
                         content: chunk::Content::Css(chunk::CssChunk {
                             imports_in_chunk_in_order: order,
+                            declares_utf8: false,
                         }),
                         ..Chunk::default()
                     }),

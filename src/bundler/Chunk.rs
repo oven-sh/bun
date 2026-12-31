@@ -1003,6 +1003,7 @@ pub struct JavaScriptChunk {
 
 pub struct CssChunk<'a> {
     pub(crate) imports_in_chunk_in_order: Vec<CssImportOrder<'a>>,
+    pub(crate) declares_utf8: bool,
 }
 
 /// Borrows from `Graph::css_asts`.

@@ -541,7 +541,9 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
 
     WebCore::ScriptExecutionContext* scriptExecutionContext = globalObject->scriptExecutionContext();
 
-    if (!scriptExecutionContext || globalObject->isShuttingDown()) {
+    // A terminated Thread closes its sockets before its VM shuts down, and runs no more tasks.
+    bool isTerminatedThread = JSC::threadsEnabled() && globalObject->vm().isThreadVM() && WebCore::clientData(globalObject->vm())->isStoppingOrStopped(globalObject->vm());
+    if (!scriptExecutionContext || globalObject->isShuttingDown() || isTerminatedThread) {
         notifyResponsesOnClose(this);
         this->detach();
         return;

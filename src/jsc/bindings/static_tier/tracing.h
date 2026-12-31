@@ -270,12 +270,13 @@ static P first_frame;
 static u32* mark_stack;
 // See addresses.h and joint.h.
 RARE B gives_spare_piece(void), makes_room_for_mark_stack(void);
-static P map_room(u64 size) {
+static P try_map_room(u64 size) {
   if (UNLIKELY(lean.is_on) && live_bits) makes_room_beside_heap(size);
   P room;
-  while ((room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) == MAP_FAILED) if (!gives_spare_piece()) die("out of memory");
+  while ((room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) == MAP_FAILED) if (!gives_spare_piece()) return nullptr;
   return madvise(room, size, MADV_NOHUGEPAGE), room;
 }
+static P map_room(u64 size) { return try_map_room(size) ?: (die("out of memory"), nullptr); }
 // Any object may be on it twice. The marker's buffers are in front.
 static u64 mark_stack_size;
 INLINE u64 mark_stack_for(u64 end) { return (end - pages_in_gap * PAGE - HEAP + program.data_size) / GRANULE * 2 * sizeof(R) + (1 << 20); }
@@ -1820,13 +1821,21 @@ RARE void stay_below_ceiling(i64 before) {
   if (was_full) ceiling_bytes = marked_bytes < live * 3 / 4 ? 0 : i64_max(live + room, marked_bytes + least);
   if (i64 excess = until_collection - i64_max(ceiling_bytes - marked_bytes, least); ceiling_bytes && excess > 0) allowance -= excess, until_collection -= excess;
 }
+// The room is only an estimate, which may be megabytes too low.
+RARE B gets_first_mark_stack(void) {
+  makes_room_for_mark_stack();
+  u64 size = grown_mark_stack(needed_mark_stack()), count = spare_count();
+  P room = try_map_room(SEGMENT + size);
+  if (!room) return map_spare_pieces(count), false;
+  return mark_stack = (u32*)(room + SEGMENT), mark_stack_size = size, true;
+}
 // Where the limit leaves no room for the mark stack. A heap that is smaller than that, and is merely due for its first collection, gets a larger allowance instead.
 RARE B puts_off_first_collection(u32 reason) {
   if (mark_stack || reason & ~(AMID_OBJECT | BETWEEN_TURNS) || is_pressed || awaits_marks() || (the_bridge && BRIDGE.joint)) return false;
   InHeap in_heap;
   SetForScope keeps(errno, +errno);
   i64 bytes = i64_max(allowance - until_collection, pages_in_use() * PAGE);
-  if (bytes >= (i64)needed_mark_stack() || !lacks_room_for_mark_stack(spare_room()) || makes_room_for_mark_stack()) return false;
+  if (bytes >= (i64)needed_mark_stack() || !lacks_room_for_mark_stack(spare_room()) || gets_first_mark_stack()) return false;
   return allowance += bytes, until_collection += bytes, true;
 }
 // One only ends once its remains are left. After that, "collect_from" may start others. See pending.h.

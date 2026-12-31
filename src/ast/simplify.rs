@@ -231,6 +231,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
         | ExprData::EBigInt(_)
         | ExprData::EString(_)
         | ExprData::ERegExp(_)
+        | ExprData::EDecimal(_)
         | ExprData::EFunction(_)
         | ExprData::EArrow(_)
         | ExprData::EImportMeta(_)
@@ -303,6 +304,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
                 None
             }
             (OpCode::UnNeg, ExprData::EBigInt(_)) if ctx.should_mangle() => None,
+            (OpCode::UnNeg, _) if expr.data.is_decimal_literal() => None,
             // These operators must not have any type conversions that can execute code
             // such as "toString" or "valueOf". They must also never throw any exceptions.
             (OpCode::UnVoid | OpCode::UnNot | OpCode::UnTypeof, _) => {

@@ -13106,7 +13106,8 @@ fn is_made_of_variables(hir: &File, value: ExprId, array: Atom) -> bool {
         | ExprKind::False
         | ExprKind::Number(_)
         | ExprKind::String(_)
-        | ExprKind::BigInt(_) => true,
+        | ExprKind::BigInt(_)
+        | ExprKind::Decimal(_) => true,
         ExprKind::Spread(it) | ExprKind::NonNull(it) | ExprKind::AsConst(it) => is_part(it),
         ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => is_part(expr),
         ExprKind::Unary { operand, .. } => is_part(operand),

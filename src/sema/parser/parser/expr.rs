@@ -630,7 +630,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             p.next();
             !p.newline_before()
                 && (p.token().is_identifier_or_keyword()
-                    || matches!(p.token(), T::Number | T::BigInt | T::String))
+                    || matches!(p.token(), T::Number | T::BigInt | T::Decimal | T::String))
         })
     }
 
@@ -714,6 +714,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             | T::False
             | T::Number
             | T::BigInt
+            | T::Decimal
             | T::String
             | T::NoSubstitutionTemplate
             | T::TemplateHead
@@ -1276,7 +1277,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 _ => {}
             }
         }
-        self.finish_expr(ExprKind::Unary { op, operand }, start)
+        let unary = self.finish_expr(ExprKind::Unary { op, operand }, start);
+        if op == UnOp::Minus && self.f.is_decimal_literal(operand) {
+            self.f.add_flags(unary, ExprFlags::SIGN_OF_DECIMAL_LITERAL);
+        }
+        unary
     }
 
     /// `parseTypeAssertion`
@@ -2288,6 +2293,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.token_expr(kind)
             }
             T::BigInt => self.token_expr(ExprKind::BigInt(self.lx.atom)),
+            T::Decimal => self.token_expr(ExprKind::Decimal(self.lx.atom)),
             T::PrivateIdentifier => {
                 self.f.rare_syntax |= rare::ODD_PRIVATE_NAME;
                 if self.is_ecmascript && self.private_name_before_in != self.pos() {

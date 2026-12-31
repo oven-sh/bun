@@ -25,6 +25,7 @@ use crate::gitignore::{self, Files, GitIgnores, IgnoreSyntax, Like};
 use crate::run::{Environment, Fatal};
 use crate::walk::AwaitTurn;
 use crate::{Linter, eslintrc, evaluate, fs, native, paths, rulesdir};
+use bun_core::decimal_options::DecimalOptions;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{Configuration, Host, Route};
@@ -249,7 +250,10 @@ fn built_in_json(with_types: bool, project: &[u8]) -> Json {
     };
     let text = strings::replace_owned(BUILT_IN, b"TYPESCRIPT", preset);
     let text = strings::replace_owned(&text, b"UNUSED_ON_PURPOSE", UNUSED_ON_PURPOSE);
-    let text = strings::replace_owned(&text, b"TEST_GLOBALS", TEST_GLOBALS);
+    let mut text = strings::replace_owned(&text, b"TEST_GLOBALS", TEST_GLOBALS);
+    if DecimalOptions::of_process().has_decimal() {
+        text = strings::replace_owned(&text, br#""Bun":"#, br#""Bun": "readonly", "Decimal":"#);
+    }
     let mut json = bun_lint::json::parse(&text).unwrap_or(Json::Null);
     // Set here and not in the text, because a path can contain any character.
     if let Json::Array(objects) = &mut json {

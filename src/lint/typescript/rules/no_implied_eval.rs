@@ -73,6 +73,7 @@ fn is_function(node: Expr, tool: Tool) -> bool {
         | ExprKind::True
         | ExprKind::False
         | ExprKind::Null
+        | ExprKind::Decimal(_)
         | ExprKind::Regex(_)
         | ExprKind::Template(_) => false,
         ExprKind::Call(call) if tool == Tool::Oxlint || !node.is_chain_root() => {

@@ -673,9 +673,13 @@ fn every_export_of_a_native_module_that_mirrors_an_object_may_be_deferred() {
     let specifiers: Vec<&str> = entries
         .filter_map(|entry| Some(entry.split_once('"')?.0))
         .collect();
-    assert_eq!(specifiers, ["node:module", "node:process", "bun"]);
+    let (mirrors, others) = specifiers.split_at(3);
+    assert_eq!(mirrors, ["node:module", "node:process", "bun"]);
+    assert_eq!(others, ["bun:test/vitest"]);
     let deferred_exports = DeferredExports::default();
-    for specifier in specifiers {
+    assert!(deferred_exports.contains(RuntimeModule::BunTestVitest, b"assert"));
+    assert!(!deferred_exports.contains(RuntimeModule::BunTestVitest, b"test"));
+    for specifier in mirrors {
         let module = crate::builtins::table::module_by_specifier(specifier.as_bytes());
         let module = module.expect("the table has every native module");
         assert!(deferred_exports.contains(module, b"stdout"), "{specifier}");

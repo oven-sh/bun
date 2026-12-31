@@ -1845,6 +1845,7 @@ impl Resolver<'_, '_> {
             }
             let namespace = table::canonical_id(table::namespace_of(module));
             match site {
+                _ if self.may_load_chai(site, module) => found.note_object_out_of_sight(namespace),
                 ImportSiteKind::MockModule(call) => {
                     if is_evaluated(call)
                         && table::object_replacing_namespace(module).is_none()

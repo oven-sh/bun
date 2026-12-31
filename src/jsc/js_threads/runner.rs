@@ -1309,6 +1309,37 @@ pub fn is_ending(vm: &VirtualMachine) -> bool {
     vm.is_ending_js_thread.get()
 }
 
+struct EndListener {
+    callback: crate::Strong,
+    abort_handle: crate::AbortHandleOf<Self>,
+}
+
+crate::impl_abort_handle_owner!(EndListener, abort_handle, |this, _cause| {
+    // SAFETY: the box of `call_when_ending`. Its handle has been unlinked, so this is the only call.
+    let listener = unsafe { bun_core::heap::take(this) };
+    let vm = VirtualMachine::get();
+    if is_ending(vm) {
+        vm.event_loop().run_callback(
+            vm.root_context.id(),
+            listener.callback.get(),
+            vm.global(),
+            JSValue::UNDEFINED,
+            &[],
+        );
+    }
+});
+
+// HOST_EXPORT(Bun__JSThreads__callWhenEnding, c)
+pub fn call_when_ending(vm: &VirtualMachine, callback: JSValue) {
+    let listener = Box::new(EndListener {
+        callback: crate::Strong::create(callback, vm.global()),
+        abort_handle: crate::AbortHandle::for_owner::<EndListener>(),
+    });
+    listener.abort_handle.set_only_waits_to_be_closed();
+    // SAFETY: only `on_abort` frees it.
+    unsafe { crate::AbortHandle::arm_owner(bun_core::heap::into_raw(listener), &vm.root_context) };
+}
+
 pub(crate) fn excuse_error_if_ending(error: JSValue) {
     let vm = VirtualMachine::get();
     if is_ending(vm) {

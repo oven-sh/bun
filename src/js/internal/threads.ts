@@ -4,6 +4,12 @@
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
 /** While it closes what did not keep it alive. */
 const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
+/** Once, before this Thread closes its sockets. It keeps nothing alive, and is not called if the process or the Worker ends first. */
+const callWhenThreadIsEnding: (callback: () => void) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsCallWhenThreadIsEnding",
+  1,
+);
 /** This Thread does not report it as uncaught or unhandled. It must be new. */
 const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
@@ -235,6 +241,45 @@ function leavesCallToHeir(marked: object, method: () => void, receiver: object):
 function keepToThisThread(object: any): void {
   markAsOfThisThread(object);
   object.$owningThread = becomeOwner();
+}
+
+const SafeWeakRef = WeakRef;
+const WeakRefPrototypeDeref = WeakRef.prototype.deref;
+type Visits = { visitors: WeakMap<object, (object: any) => void>; refs: WeakRef<object>[]; limit: number };
+const newSlotOfVisits = (): { visits?: Visits; rounds: number } => ({ visits: undefined, rounds: 0 });
+
+/** Calls `visit(object)` once when this Thread ends, unless the object has been collected. */
+function visitWhenThreadIsEnding<T extends object>(object: T, visit: (object: T) => void): void {
+  if (!onSpawnedThread()) return;
+  const slot = ofThread(newSlotOfVisits);
+  if (slot.visits === undefined) {
+    // Limited, because a listener can start the work again each time that a visit fails it.
+    if (isThreadEnding() && ++slot.rounds > 8) return;
+    slot.visits = { visitors: new SafeWeakMap(), refs: [], limit: 16 };
+    callWhenThreadIsEnding(makeVisits);
+  }
+  const { visits } = slot;
+  const { visitors, refs } = visits;
+  if (WeakMapPrototypeHas.$call(visitors, object)) return;
+  WeakMapPrototypeSet.$call(visitors, object, visit);
+  $arrayPush(refs, new SafeWeakRef(object));
+  if (refs.length < visits.limit) return;
+  let alive = 0;
+  for (let i = 0; i < refs.length; i++) if (WeakRefPrototypeDeref.$call(refs[i])) refs[alive++] = refs[i];
+  refs.length = alive;
+  visits.limit = 16 + 2 * alive;
+}
+
+function makeVisits(): void {
+  const slot = ofThread(newSlotOfVisits);
+  const { visits } = slot;
+  // What an earlier Thread asked for after its last round of closing.
+  if (visits === undefined) return;
+  slot.visits = undefined;
+  for (let i = 0; i < visits.refs.length; i++) {
+    const object = WeakRefPrototypeDeref.$call(visits.refs[i]);
+    if (object !== undefined) WeakMapPrototypeGet.$call(visits.visitors, object)(object);
+  }
 }
 
 type WatchForEnd = { timer: any; users: number };
@@ -1201,6 +1246,7 @@ export default {
   checkPipeline,
   guardListen,
   isThreadEnding,
+  visitWhenThreadIsEnding,
   cutOff,
   reportCutOffResponse,
   failCutOff,

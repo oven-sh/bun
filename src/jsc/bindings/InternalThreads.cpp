@@ -173,6 +173,15 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOnSpawnedThread, (JSGlobalObject * globalObject, Ca
     return JSValue::encode(jsBoolean(globalObject->vm().isThreadVM()));
 }
 
+extern "C" void Bun__JSThreads__callWhenEnding(void* bunVM, EncodedJSValue callback);
+
+JSC_DEFINE_HOST_FUNCTION(jsCallWhenThreadIsEnding, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    if (threadsEnabled())
+        Bun__JSThreads__callWhenEnding(WebCore::clientData(globalObject->vm())->bunVM, JSValue::encode(callFrame->argument(0)));
+    return encodedJSUndefined();
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsIsThreadEnding, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(Bun__JSThreads__isEnding(WebCore::clientData(globalObject->vm())->bunVM)));

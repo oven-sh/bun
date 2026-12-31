@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fb92693b8d5f922770609169d3209462952aea64392d7ada9f126d9892668c76.
+// Written against that file with the SHA-256 7264ed36fa1f6d632f684becd697da11105423d66f43350a176a7743a7bdbb78.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -55,6 +55,7 @@ const netSymbols = require("internal/net/symbols");
 const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
 const kDestroyOnRead: typeof netSymbols.kDestroyOnRead = netSymbols.kDestroyOnRead;
+const kUserUnrefed: typeof netSymbols.kUserUnrefed = netSymbols.kUserUnrefed;
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
@@ -730,7 +731,6 @@ const khandshakeTimer = Symbol("khandshakeTimer");
 const kerrorEmitted = Symbol("kerrorEmitted");
 // Node's _tlsOptions.server. `server` doesn't tell: node:http sets it on every socket it's given.
 const kTLSServer = Symbol("kTLSServer");
-const kUserUnrefed = Symbol("kUserUnrefed");
 // Set when readStop() dropped the handle's hold on the loop, so the read paths
 // only restore a hold they actually removed - re-refing a handle that never
 // held the loop (a wrapped duplex with no fd) would pin the process.

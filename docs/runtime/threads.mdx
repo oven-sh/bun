@@ -985,6 +985,8 @@ await new Thread(async () => {
 
 The thread that settles the promise must then wait with `asyncJoin()`. If it calls `join()`, neither can continue.
 
+A request that waits for a socket of an `http.Agent`, because of `maxSockets` or `maxTotalSockets`, doesn't keep its thread alive. The requests ahead of it usually do. If the thread ends first, the request isn't sent, and emits a `ConcurrentAccessError`. If nothing listens for that, it's uncaught, unless all of the agent's busy sockets are unref'd.
+
 A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive between queries either. If `fn` doesn't await it and it waits for only such a promise, the thread ends, the server rolls it back, and `begin()` rejects with `Connection closed because its thread has ended`.
 
 When a thread ends, an idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. On any other thread it's an ordinary error. While `fn` itself awaits such a socket, the thread and the socket stay, and `join()` and `asyncJoin()` wait for as long as the peer is silent.

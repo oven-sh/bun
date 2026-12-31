@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_agent.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 035f5ea34cdd95ed3d0fcff56b9be3c346143bf71ac374b441723401f35f43a3.
+// Written against that file with the SHA-256 818e5b5608510097e1b4475ceb6b456317f68e127941d6c6edc76ee9707c7281.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_agent.js
@@ -114,6 +114,52 @@ declare global {
       _handle?: unknown;
       [kDestroyOnRead]?: boolean;
     }
+  }
+}
+
+function hasOnlyUnrefedSockets({ sockets }: any): boolean {
+  const { kUserUnrefed } = require("internal/net/symbols");
+  let hasSocket = false;
+  for (const name in sockets) {
+    for (let i = 0; i < sockets[name].length; i++) {
+      if (!sockets[name][i][kUserUnrefed]) return false;
+      hasSocket = true;
+    }
+  }
+  return hasSocket;
+}
+
+// The queues of a Thread are dropped when it ends, and the sockets that they wait for may never close.
+function abandonQueues(agent: any) {
+  const { requests } = agent;
+  const isUnrefed = hasOnlyUnrefedSockets(agent);
+  for (const name in requests) {
+    const queue = requests[name];
+    // A subclass can have replaced the table with one that all threads share.
+    if (queue.some(require("internal/threads").refusesThisThread)) continue;
+    delete requests[name];
+    dropEmptySocketsEntry(agent, name);
+    for (let i = 0; i < queue.length; i++) {
+      const resource = queue[i][kRequestAsyncResource];
+      if (resource) resource.runInAsyncScope(failAbandonedRequest, undefined, queue[i], isUnrefed);
+      else failAbandonedRequest(queue[i], isUnrefed);
+    }
+  }
+}
+
+function failAbandonedRequest(req: any, isUnrefed: boolean) {
+  const { throwConcurrentAccessError, excuseIfThreadIsEnding } = require("internal/threads");
+  req[kRequestOptions] = null;
+  // The main thread would have exited in this one's place.
+  if (isUnrefed || req.destroyed) req.once("error", () => {});
+  if (req.destroyed) return void req.onSocket(null);
+  try {
+    throwConcurrentAccessError(
+      "The thread of this request ended while it was waiting for a socket. Await the response there",
+    );
+  } catch (error) {
+    if (isUnrefed) excuseIfThreadIsEnding(error as Error);
+    req.onSocket(null, error);
   }
 }
 
@@ -430,6 +476,7 @@ Agent.prototype.addRequest = function addRequest(
     req[kRequestAsyncResource] = new (require("node:async_hooks").AsyncResource)("QueuedRequest");
 
     this.requests[name].push(req);
+    if (USES_THREADS) require("internal/threads").visitWhenThreadIsEnding(this, abandonQueues);
 
     // It can take no pooled socket, and only maxTotalSockets blocks it: an idle socket gives up its slot.
     if (options[kPerRequestCheckServerIdentity]) destroyOneFreeSocket(this);
@@ -673,6 +720,8 @@ function onSocketCreatedForPending(
   socket?: $Node.HttpClientSocket | null,
 ) {
   if (err) {
+    // failAbandonedRequest() has failed it.
+    if (USES_THREADS && req[kRequestOptions] === null) return;
     // No socket of this name may ever free and take the failed request out: left at the head it blocks removeSocket().
     const queue = this.requests[queueName];
     const index = queue ? queue.indexOf(req) : -1;

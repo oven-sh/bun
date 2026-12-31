@@ -1,3 +1,4 @@
+use core::cell::LazyCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 
@@ -617,6 +618,9 @@ impl<'a> Installer<'a> {
         entry_id: StoreEntryId,
         parent_dedupe: &mut ArrayHashMap<StoreEntryId, ()>,
     ) -> Option<StoreEntryId> {
+        if self.runs_scripts(entry_id) {
+            return self.unfinished_entry_below(entry_id);
+        }
         let entries = &self.store.entries;
         let entry_deps = entries.items_dependencies();
         let entry_steps = entries.items_step();
@@ -633,6 +637,46 @@ impl<'a> Installer<'a> {
                     continue;
                 }
                 return Some(dep.entry_id);
+            }
+        }
+        None
+    }
+
+    /// An entry that was installed before, or is part of a cycle, is done without waiting for its
+    /// own dependencies. A script can load those through it.
+    fn unfinished_entry_below(&self, entry_id: StoreEntryId) -> Option<StoreEntryId> {
+        let entries = &self.store.entries;
+        // One walk, where `is_cycle` takes one for each entry.
+        let is_above = LazyCell::new(|| {
+            let mut is_above = IdVec::from_elem(false, entries.len());
+            let mut stack = vec![entry_id];
+            while let Some(id) = stack.pop() {
+                for &parent in &entries.items_parents()[id] {
+                    if !core::mem::replace(&mut is_above[parent], true) {
+                        stack.push(parent);
+                    }
+                }
+            }
+            is_above
+        });
+
+        let mut seen = IdVec::from_elem(false, entries.len());
+        let mut stack = vec![entry_id];
+        while let Some(id) = stack.pop() {
+            for dep in entries.items_dependencies()[id].slice() {
+                let dep = dep.entry_id;
+                if core::mem::replace(&mut seen[dep], true)
+                    // See `release_members`.
+                    || (self.is_member(dep) && !self.is_member(entry_id))
+                {
+                    continue;
+                }
+                if entries.items_step()[dep].load(Ordering::Acquire) != Step::Done as u32
+                    && !is_above[dep]
+                {
+                    return Some(dep);
+                }
+                stack.push(dep);
             }
         }
         None
@@ -1842,7 +1886,6 @@ impl<'a> Installer<'a> {
                         bun_core::fmt::escape_control_chars(name),
                         bstr::BStr::new(err.name()),
                     );
-                    Output::flush();
                 }}
             }
         }

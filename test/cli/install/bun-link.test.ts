@@ -1165,9 +1165,12 @@ describe("global bin dir", () => {
     });
     await chmod(join(String(pkg), "tools"), 0o000);
     const results = [];
-    for (const command of ["link", "unlink"] as const)
-      results.push(await run(command, String(pkg), String(bunInstall)));
-    await chmod(join(String(pkg), "tools"), 0o755);
+    try {
+      for (const command of ["link", "unlink"] as const)
+        results.push(await run(command, String(pkg), String(bunInstall)));
+    } finally {
+      await chmod(join(String(pkg), "tools"), 0o755);
+    }
 
     expect(results).toMatchObject([
       { err: "error: failed to link the package's bin: EACCES\n", exitCode: 1 },
@@ -1181,8 +1184,7 @@ describe("global bin dir", () => {
     const lib = join(String(bunInstall), "install", "global", "node_modules", "taken", "lib");
 
     await chmod(lib, 0o555);
-    const result = await run("link", String(pkg), String(bunInstall));
-    await chmod(lib, 0o755);
+    const result = await run("link", String(pkg), String(bunInstall)).finally(() => chmod(lib, 0o755));
     expect(result).toMatchObject({
       err: `error: failed to remove "${join(lib, "..")}": EACCES\n`,
       exitCode: 1,

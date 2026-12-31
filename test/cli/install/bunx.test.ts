@@ -3835,8 +3835,9 @@ describe("paths that do not fit in the path buffer", () => {
   });
 });
 
-// The kernel caps one string at 128 KB (MAX_ARG_STRLEN), and bunx adds to $PATH.
-it.skipIf(!isLinux)("reports an install that cannot be started", async () => {
+// With 4 KB pages the kernel caps one string at 128 KB (MAX_ARG_STRLEN), and bunx adds to $PATH.
+const pageSize = isLinux ? Number(await Bun.$`getconf PAGESIZE`.nothrow().text()) : 0;
+it.skipIf(pageSize !== 4096)("reports an install that cannot be started", async () => {
   const { x_dir, env } = setup();
   await using proc = spawn({
     cmd: [bunExe(), "x", "not-installed"],

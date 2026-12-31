@@ -436,8 +436,9 @@ describe.concurrent("bun pm ls lists what's on disk", () => {
 
     await mkdir(join(packageDir, "node_modules", folder), { recursive: true });
     await chmod(join(packageDir, "node_modules", folder), mode);
-    const results = [await bun("pm", "ls"), await bun("pm", "ls", "--all")];
-    await chmod(join(packageDir, "node_modules", folder), 0o755);
+    const results = await Promise.all([bun("pm", "ls"), bun("pm", "ls", "--all")]).finally(() =>
+      chmod(join(packageDir, "node_modules", folder), 0o755),
+    );
 
     expect(results).toMatchObject(
       failed.map(path =>

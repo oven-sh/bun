@@ -13,7 +13,7 @@ import Remove from "/snippets/cli/remove.mdx";
 bun remove ts-node
 ```
 
-Bun removes the package from every dependency group in `package.json` that lists it and updates `bun.lock`. Once nothing else depends on the package, Bun deletes it from `node_modules`. If Bun can't delete the package or one of its bins, it prints the path and exits `1`.
+Bun removes the package from every dependency group in `package.json` that lists it and updates `bun.lock`. Once nothing else depends on the package, Bun deletes it from `node_modules`. If Bun can neither delete the package nor move it aside, it prints the path and exits `1`. The same goes for a link to the package in `node_modules/.bin`.
 
 ## `--filter`
 

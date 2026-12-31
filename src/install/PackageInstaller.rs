@@ -467,7 +467,7 @@ pub(crate) fn remove_placed_package(
     let Some(path) = abs_node_modules_path(lockfile, string_buf, tree_id) else {
         return;
     };
-    let Ok(node_modules) = Dir::open(&path) else {
+    let Some(node_modules) = crate::prune::open_or_warn(manager, &path) else {
         return;
     };
     // Rename first: a delete can stop midway, and a half-deleted package must not pass `verify`.

@@ -902,7 +902,6 @@ impl<'a> Linker<'a> {
                     bun_core::fmt::escape_control_chars(abs_target),
                     bstr::BStr::new(err.name()),
                 );
-                bun_core::Output::flush();
             }}
         }
         Self::try_normalize_shebang(abs_target, target_stat.st_size as u64);

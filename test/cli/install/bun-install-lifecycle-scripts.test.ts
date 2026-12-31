@@ -3558,6 +3558,46 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the install after on
   });
 });
 
+// Five scripts run one after the other before `dep` has its file.
+test.concurrent.each([
+  ["an installed dependency", { middle: { dependencies: { dep: "1.0.0" } } }],
+  [
+    "a cycle below it",
+    { middle: { dependencies: { other: "1.0.0" } }, other: { dependencies: { middle: "1.0.0", dep: "1.0.0" } } },
+  ],
+  ["a cycle with it", { middle: { dependencies: { scripted: "1.0.0", dep: "1.0.0" } } }],
+  // The script of `lib` waits for all others.
+  ["a dependent of a workspace", { middle: { dependencies: { dep: "1.0.0" }, peerDependencies: { lib: "*" } } }],
+])("a script waits for what %s depends on (isolated)", async (_, between) => {
+  using ctx = await setupScriptPackages("isolated", {
+    scripted: {
+      scripts: { postinstall: "cp ../../../dep@1.0.0/node_modules/dep/ran.txt ran.txt" },
+      dependencies: { middle: "1.0.0" },
+    },
+    ...between,
+    dep: { scripts: { install: "exit 0", postinstall: "echo ran > ran.txt" }, dependencies: { first: "1.0.0" } },
+    first: { scripts: { preinstall: "exit 0", install: "exit 0", postinstall: "exit 0" } },
+  });
+  const trustedDependencies = ["scripted", "dep", "first"];
+  for (const [folder, manifest] of Object.entries({
+    ".": { name: "foo", workspaces: ["app", "lib"], trustedDependencies },
+    app: { name: "app", dependencies: { scripted: "1.0.0" } },
+    lib: { name: "lib", version: "1.0.0", scripts: { postinstall: "exit 0" } },
+  })) {
+    await write(join(ctx.packageDir, folder, "package.json"), JSON.stringify(manifest));
+  }
+  expect(await ctx.bun("install", "--filter", "app")).toMatchObject({ exitCode: 0 });
+
+  // A failed install removes these and keeps `middle`.
+  for (const entry of await readdirSorted(ctx.installed(".bun"))) {
+    if (trustedDependencies.includes(entry.split("@")[0])) await rm(ctx.installed(".bun", entry), { recursive: true });
+  }
+  const { err, exitCode } = await ctx.bun("install", "--filter", "app");
+  expect(err).not.toContain("error:");
+  expect(existsSync(join(ctx.packageDir, "app", "node_modules", "scripted", "ran.txt"))).toBeTrue();
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent("an install that ends early keeps a package whose scripts ran before (isolated)", async () => {
   let tarball: Promise<Response | undefined> = Promise.resolve(undefined);
   using ctx = await setupScriptPackages("isolated", {
@@ -3617,6 +3657,23 @@ test.concurrent.skipIf(isWindows || isRoot).each(["hoisted", "isolated"] as cons
     expect(existsSync(ctx.installed("scripted", "ran.txt"))).toBeTrue();
   },
 );
+
+test.concurrent.skipIf(isWindows || isRoot).each([
+  ["dependencies", 1],
+  ["optionalDependencies", 0],
+])("warns if a failed package of %s stays because node_modules is unreadable (hoisted)", async (group, expected) => {
+  using ctx = await setupScriptPackages("hoisted", { fails: { scripts: { postinstall: "chmod 000 .. && exit 1" } } });
+  await writeFile(
+    ctx.packageJson,
+    JSON.stringify({ name: "foo", [group]: { fails: "1.0.0" }, trustedDependencies: ["fails"] }),
+  );
+
+  const { err, exitCode } = await ctx.bun("install").finally(() => chmod(ctx.installed(), 0o755));
+  expect(splitErrLines(err).filter(line => line.startsWith("warn:"))).toEqual([
+    `warn: failed to open ${ctx.installed()}: EACCES`,
+  ]);
+  expect(exitCode).toBe(expected);
+});
 
 test.concurrent(
   "the install after a bin could not be linked with --production runs the scripts (hoisted)",

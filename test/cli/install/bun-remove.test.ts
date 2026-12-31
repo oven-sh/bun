@@ -923,8 +923,9 @@ describe.concurrent.skipIf(isWindows || isRoot)("what cannot be deleted", () => 
 
       await writeFile(join(String(dir), "a", "package.json"), JSON.stringify({ name: "a" }));
       chmodSync(join(String(dir), "a", "node_modules"), 0o555);
-      const { stderr, exitCode } = await run(String(dir), "install", "--linker", linker);
-      chmodSync(join(String(dir), "a", "node_modules"), 0o755);
+      const { stderr, exitCode } = await run(String(dir), "install", "--linker", linker).finally(() =>
+        chmodSync(join(String(dir), "a", "node_modules"), 0o755),
+      );
       expect(problems(stderr)).toEqual(["error: failed to remove a/node_modules/x: EACCES (Permission denied)"]);
       expect(exitCode).toBe(1);
     });
@@ -954,7 +955,8 @@ describe.concurrent.skipIf(isWindows || isRoot)("what cannot be deleted", () => 
     const [moved, ...rest] = readdirSync(join(String(dir), "node_modules"))
       .sort()
       .slice(1);
-    chmodSync(join(String(dir), "node_modules", moved, "lib"), 0o755);
+    const lib = join(String(dir), "node_modules", moved, "lib");
+    if (existsSync(lib)) chmodSync(lib, 0o755);
 
     expect({ ...result, rest, bins: binEntries(String(dir)) }).toEqual({
       problems: [`warn: failed to remove node_modules/foo: EACCES, moved it to node_modules/${moved}`],
@@ -977,8 +979,9 @@ describe.concurrent.skipIf(isWindows || isRoot)("what cannot be deleted", () => 
     });
 
     chmodSync(globalBin, 0o555);
-    const { stderr, exitCode } = await runWithEnv(globalEnv, String(dir), "remove", "-g", "foo");
-    chmodSync(globalBin, 0o755);
+    const { stderr, exitCode } = await runWithEnv(globalEnv, String(dir), "remove", "-g", "foo").finally(() =>
+      chmodSync(globalBin, 0o755),
+    );
     expect(problems(stderr)).toEqual([`error: failed to remove ${join(globalBin, "foo")}: EACCES (Permission denied)`]);
     expect(exitCode).toBe(1);
   });

@@ -198,6 +198,10 @@ impl<'a> Report<'a> {
     }
 }
 
+pub(crate) fn open_or_warn(manager: &PackageManager, path: &[u8]) -> Option<Dir> {
+    Report::Warning(&manager.removals).opened(path, Dir::open(path))
+}
+
 impl Plan {
     /// The path of an error is relative to `folder`.
     fn opened(&mut self, folder: &[u8], result: sys::Maybe<Dir>) -> Option<Dir> {

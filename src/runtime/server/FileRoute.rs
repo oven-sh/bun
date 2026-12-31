@@ -57,31 +57,48 @@ fn headers_from(
     bun_http_jsc::headers_jsc::from_fetch_headers(global, fetch_headers, blob_content_type(blob))
 }
 
-/// The headers of a route's `Response`, and the server's Alt-Svc.
+/// The headers of a route's `Response`, and the server's Alt-Svc unless those headers have one.
 pub(crate) fn write_route_headers(headers: &Headers, server: Option<AnyServer>, resp: AnyResponse) {
-    use bun_http_types::ETag::HeaderEntryColumns;
-    let entries = &headers.entries;
-    let names: &[StringPointer] = entries.items_name();
-    let values: &[StringPointer] = entries.items_value();
-    let buf = headers.buf.as_slice();
+    #[inline]
+    fn write_each(headers: &Headers, resp: AnyResponse, mut note: impl FnMut(&[u8])) {
+        use bun_http_types::ETag::HeaderEntryColumns;
+        let entries = &headers.entries;
+        let names: &[StringPointer] = entries.items_name();
+        let values: &[StringPointer] = entries.items_value();
+        let buf = headers.buf.as_slice();
 
-    debug_assert_eq!(names.len(), values.len());
-    for (name, value) in names.iter().zip(values) {
-        resp.write_header(
-            &buf[name.offset as usize..][..name.length as usize],
-            &buf[value.offset as usize..][..value.length as usize],
-        );
+        debug_assert_eq!(names.len(), values.len());
+        for (name, value) in names.iter().zip(values) {
+            let name = &buf[name.offset as usize..][..name.length as usize];
+            note(name);
+            resp.write_header(name, &buf[value.offset as usize..][..value.length as usize]);
+        }
     }
-    write_alt_svc(server, resp);
+
+    let Some(alt_svc) = h3_alt_svc(server.as_ref(), resp) else {
+        return write_each(headers, resp, |_| {});
+    };
+    let mut has_alt_svc = false;
+    write_each(headers, resp, |name| {
+        has_alt_svc |= name.eq_ignore_ascii_case(b"alt-svc")
+    });
+    if !has_alt_svc {
+        resp.write_header(b"alt-svc", alt_svc);
+    }
 }
 
-/// Advertises the server's HTTP/3 endpoint on its HTTP/1 and HTTP/2 responses (RFC 7838).
+/// Advertises the server's HTTP/3 endpoint on an HTTP/1 or HTTP/2 response that has no headers
+/// of the application (RFC 7838).
 pub(crate) fn write_alt_svc(server: Option<AnyServer>, resp: AnyResponse) {
-    if !matches!(resp, AnyResponse::H3(_))
-        && let Some(server) = server
-        && let Some(alt_svc) = server.h3_alt_svc()
-    {
+    if let Some(alt_svc) = h3_alt_svc(server.as_ref(), resp) {
         resp.write_header(b"alt-svc", alt_svc);
+    }
+}
+
+fn h3_alt_svc<'a>(server: Option<&'a AnyServer>, resp: AnyResponse<'_>) -> Option<&'a [u8]> {
+    match resp {
+        AnyResponse::H3(_) => None,
+        _ => server?.h3_alt_svc(),
     }
 }
 

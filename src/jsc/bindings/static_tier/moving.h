@@ -334,6 +334,8 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
       return at % 8 || (UNTYPED(u32, block + at + 4) && !JSC::JSValue::decode(UNTYPED(u64, block + at)).isInt32());
     if (the_bridge && BRIDGE.realm)
       for (auto* random : { &BRIDGE.realm->vm().random(), &BRIDGE.realm->vm().heapRandom() }) if ((u64)(block + at - (P)random) < sizeof *random) return true;
+    // A bucket of WTF's ParkingLot has random numbers for fairness. They follow their seed, which is its own address.
+    if (size >= 120 && size <= 128 && at - 40 < 16 && UNTYPED(u32, block + 32) == (u32)(u64)block) return true;
     // Nothing writes or reads the end of a block of weak handles, which has what was there before.
     if (the_bridge && BRIDGE.realm && size == JSC::WeakBlock::blockSize && at >= size - size % sizeof(JSC::WeakImpl) && &((JSC::WeakBlock*)block)->heap() == &BRIDGE.realm->vm().heap) return true;
     if (is_hash_or_text(block, at, size)) return true;

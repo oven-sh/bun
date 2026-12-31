@@ -50,8 +50,8 @@ impl Files<'_> {
         };
         // `referenceFileLocation.text`, for a file whose text wasn't retained.
         let text_read = |it: &Reference| {
-            let from: &Module = &self.modules[it.from.idx()];
-            if it.is_synthetic() || !from.hir.text.is_empty() {
+            let from = &self.modules[it.from.idx()];
+            if it.is_synthetic() || !from.trees().hir.text.is_empty() {
                 return None;
             }
             let text = host.read(from.file_name())?;
@@ -82,7 +82,7 @@ impl Files<'_> {
             .map(|visits| visits.first().copied())
             .collect();
         let libs = (self.order.iter())
-            .filter(|file| self.modules[file.idx()].is_lib)
+            .filter(|file| self.modules[file.idx()].is_lib())
             .count();
         let mut source_files = self.order.iter();
         let mut files_explained = 0;

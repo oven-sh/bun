@@ -2,11 +2,9 @@
 
 use super::{json_v8, levn};
 use crate::options::Json;
+use crate::utils::LINEAR_SEARCH_MAX;
 use bun_core::strings;
 use rustc_hash::{FxHashMap, FxHashSet};
-
-/// A list with fewer names than this gets a linear search.
-const LINEAR_SEARCH_MAX: usize = 16;
 
 /// `/* label value -- justification */`. All are slices of the text that was parsed.
 #[derive(Copy, Clone, Debug)]

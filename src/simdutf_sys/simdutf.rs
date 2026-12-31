@@ -1,3 +1,5 @@
+use core::io::BorrowedCursor;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct SIMDUTFResult {
@@ -11,6 +13,12 @@ impl SIMDUTFResult {
     }
 }
 
+#[repr(C)]
+pub struct SIMDUTFProgress {
+    pub read: usize,
+    pub written: usize,
+}
+
 // Any i32 is a valid bit
 // pattern (C++ may return values outside the named set). A `#[repr(i32)] enum`
 // in Rust would be UB on unknown discriminants, so we use a transparent newtype
@@ -21,44 +29,43 @@ pub struct Status(pub i32);
 
 impl Status {
     pub const SUCCESS: Status = Status(0);
-    /// The leading byte must be followed by N-1 continuation bytes, where N is the UTF-8 character length.
-    /// This is also the error when the input is truncated.
-    pub const TOO_SHORT: Status = Status(2);
-    pub const SURROGATE: Status = Status(6);
     /// Found a character that cannot be part of a valid base64 string.
     pub const INVALID_BASE64_CHARACTER: Status = Status(7);
+    const OUTPUT_BUFFER_TOO_SMALL: Status = Status(10);
     // `_` => any other i32: not related to validation/transcoding.
 }
 
 unsafe extern "C" {
     pub(crate) fn simdutf__validate_utf8(buf: *const u8, len: usize) -> bool;
     pub(crate) fn simdutf__validate_utf8_with_errors(buf: *const u8, len: usize) -> SIMDUTFResult;
-    pub fn simdutf__validate_ascii(buf: *const u8, len: usize) -> bool;
+    fn simdutf__validate_ascii(buf: *const u8, len: usize) -> bool;
     pub fn simdutf__validate_ascii_with_errors(buf: *const u8, len: usize) -> SIMDUTFResult;
     pub fn simdutf__validate_utf16le(buf: *const u16, len: usize) -> bool;
-    pub fn simdutf__convert_utf8_to_utf16le_with_errors(
-        buf: *const u8,
-        len: usize,
-        utf16_output: *mut u16,
-    ) -> SIMDUTFResult;
-    pub fn simdutf__convert_utf16le_to_utf8_with_errors(
+    fn simdutf__convert_utf8_prefix_to_utf16le(
+        input: *const u8,
+        length: usize,
+        output: *mut u16,
+        capacity: usize,
+    ) -> SIMDUTFProgress;
+    fn simdutf__convert_utf8_prefix_to_latin1(
+        input: *const u8,
+        length: usize,
+        output: *mut u8,
+        capacity: usize,
+    ) -> SIMDUTFProgress;
+    fn simdutf__convert_utf16le_to_utf8_with_errors(
         buf: *const u16,
         len: usize,
         utf8_buffer: *mut u8,
     ) -> SIMDUTFResult;
-    pub(crate) fn simdutf__convert_valid_utf16le_to_utf8(
-        buf: *const u16,
-        len: usize,
-        utf8_buffer: *mut u8,
-    ) -> usize;
     pub(crate) fn simdutf__utf8_length_from_utf16le(input: *const u16, length: usize) -> usize;
     pub(crate) fn simdutf__utf8_length_from_utf16le_with_replacement(
         input: *const u16,
         length: usize,
     ) -> usize;
-    pub fn simdutf__utf16_length_from_utf8(input: *const u8, length: usize) -> usize;
-    pub fn simdutf__utf8_length_from_latin1(input: *const u8, length: usize) -> usize;
-    pub fn simdutf__convert_latin1_to_utf8(
+    fn simdutf__utf16_length_from_utf8(input: *const u8, length: usize) -> usize;
+    fn simdutf__utf8_length_from_latin1(input: *const u8, length: usize) -> usize;
+    fn simdutf__convert_latin1_to_utf8(
         input: *const u8,
         length: usize,
         utf8_buffer: *mut u8,
@@ -91,6 +98,54 @@ pub mod validate {
     }
 }
 
+/// UTF-16 or Latin-1 text with an upper bound of the UTF-8 bytes that simdutf writes for it.
+#[derive(Copy, Clone)]
+pub struct WithUtf8Len<'a, T> {
+    slice: &'a [T],
+    utf8_len: usize,
+}
+
+impl<'a, T> WithUtf8Len<'a, T> {
+    pub fn slice(self) -> &'a [T] {
+        self.slice
+    }
+
+    pub fn utf8_len(self) -> usize {
+        self.utf8_len
+    }
+}
+
+impl<'a> WithUtf8Len<'a, u16> {
+    pub fn utf16(slice: &'a [u16]) -> Self {
+        let utf8_len = length::utf8::from::utf16::le(slice);
+        Self { slice, utf8_len }
+    }
+
+    pub fn utf16_with_replacement(slice: &'a [u16]) -> Self {
+        let utf8_len = length::utf8::from::utf16::le_with_replacement(slice);
+        Self { slice, utf8_len }
+    }
+
+    /// `None` if the worst case does not fit in `capacity` bytes.
+    pub fn utf16_worst_case(slice: &'a [u16], capacity: usize) -> Option<Self> {
+        let utf8_len = slice.len() * 3;
+        (utf8_len <= capacity).then_some(Self { slice, utf8_len })
+    }
+}
+
+impl<'a> WithUtf8Len<'a, u8> {
+    pub fn latin1(slice: &'a [u8]) -> Self {
+        let utf8_len = length::utf8::from::latin1(slice);
+        Self { slice, utf8_len }
+    }
+
+    /// `None` if the worst case does not fit in `capacity` bytes.
+    pub fn latin1_worst_case(slice: &'a [u8], capacity: usize) -> Option<Self> {
+        let utf8_len = slice.len() * 2;
+        (utf8_len <= capacity).then_some(Self { slice, utf8_len })
+    }
+}
+
 pub mod convert {
     use super::*;
 
@@ -98,20 +153,38 @@ pub mod convert {
         use super::*;
         pub mod to {
             use super::*;
-            pub mod utf16 {
-                use super::*;
-                pub mod with_errors {
-                    use super::*;
-                    pub fn le(input: &[u8], output: &mut [u16]) -> SIMDUTFResult {
-                        // SAFETY: caller guarantees output capacity is sufficient.
-                        unsafe {
-                            simdutf__convert_utf8_to_utf16le_with_errors(
-                                input.as_ptr(),
-                                input.len(),
-                                output.as_mut_ptr(),
-                            )
-                        }
-                    }
+
+            /// Appends whole characters and returns the rest of `input`, which is empty if it is all valid and fits.
+            #[must_use]
+            pub fn utf16le<'a>(input: &'a [u8], mut output: BorrowedCursor<'_, u16>) -> &'a [u8] {
+                let capacity = output.capacity();
+                // SAFETY: C++ writes at most `capacity` units, and initializes the first `written`.
+                unsafe {
+                    let progress = simdutf__convert_utf8_prefix_to_utf16le(
+                        input.as_ptr(),
+                        input.len(),
+                        output.as_mut().as_mut_ptr().cast(),
+                        capacity,
+                    );
+                    output.advance(progress.written);
+                    &input[progress.read..]
+                }
+            }
+
+            /// Like [`utf16le`]. A code point above U+00FF is not valid.
+            #[must_use]
+            pub fn latin1<'a>(input: &'a [u8], mut output: BorrowedCursor<'_, u8>) -> &'a [u8] {
+                let capacity = output.capacity();
+                // SAFETY: C++ writes at most `capacity` bytes, and initializes the first `written`.
+                unsafe {
+                    let progress = simdutf__convert_utf8_prefix_to_latin1(
+                        input.as_ptr(),
+                        input.len(),
+                        output.as_mut().as_mut_ptr().cast(),
+                        capacity,
+                    );
+                    output.advance(progress.written);
+                    &input[progress.read..]
                 }
             }
         }
@@ -125,27 +198,47 @@ pub mod convert {
                 use super::*;
                 pub mod with_errors {
                     use super::*;
-                    pub fn le(input: &[u16], output: &mut [u8]) -> SIMDUTFResult {
-                        // SAFETY: caller guarantees output capacity is sufficient.
+
+                    /// Appends nothing to `output` if the result is an error.
+                    pub fn le(
+                        input: WithUtf8Len<'_, u16>,
+                        mut output: BorrowedCursor<'_, u8>,
+                    ) -> SIMDUTFResult {
+                        assert!(input.utf8_len <= output.capacity());
+                        // SAFETY: simdutf writes at most `utf8_len` bytes, valid or not, and on
+                        // success `count` is the number of bytes it wrote.
                         unsafe {
-                            simdutf__convert_utf16le_to_utf8_with_errors(
-                                input.as_ptr(),
-                                input.len(),
-                                output.as_mut_ptr(),
-                            )
+                            let result = simdutf__convert_utf16le_to_utf8_with_errors(
+                                input.slice.as_ptr(),
+                                input.slice.len(),
+                                output.as_mut().as_mut_ptr().cast(),
+                            );
+                            if result.is_successful() {
+                                output.advance(result.count);
+                            }
+                            result
                         }
                     }
                 }
+            }
+        }
+    }
 
-                pub fn le(input: &[u16], output: &mut [u8]) -> usize {
-                    // SAFETY: caller guarantees output capacity is sufficient.
-                    unsafe {
-                        simdutf__convert_valid_utf16le_to_utf8(
-                            input.as_ptr(),
-                            input.len(),
-                            output.as_mut_ptr(),
-                        )
-                    }
+    pub mod latin1 {
+        use super::*;
+        pub mod to {
+            use super::*;
+
+            pub fn utf8(input: WithUtf8Len<'_, u8>, mut output: BorrowedCursor<'_, u8>) {
+                assert!(input.utf8_len <= output.capacity());
+                // SAFETY: simdutf writes `utf8_len` bytes and returns that count.
+                unsafe {
+                    let written = simdutf__convert_latin1_to_utf8(
+                        input.slice.as_ptr(),
+                        input.slice.len(),
+                        output.as_mut().as_mut_ptr().cast(),
+                    );
+                    output.advance(written);
                 }
             }
         }
@@ -161,7 +254,7 @@ pub mod length {
             use super::*;
             pub mod utf16 {
                 use super::*;
-                pub fn le(input: &[u16]) -> usize {
+                pub(crate) fn le(input: &[u16]) -> usize {
                     // SAFETY: input is a valid slice; FFI reads exactly len u16s.
                     unsafe { simdutf__utf8_length_from_utf16le(input.as_ptr(), input.len()) }
                 }
@@ -199,7 +292,7 @@ pub mod length {
 }
 
 pub mod base64 {
-    use super::SIMDUTFResult;
+    use super::{BorrowedCursor, SIMDUTFResult, Status};
     use core::ffi::c_int;
 
     unsafe extern "C" {
@@ -213,60 +306,87 @@ pub mod base64 {
             input: *const u8,
             length: usize,
             output: *mut u8,
-            outlen: usize,
+            outlen: &mut usize,
             is_urlsafe: c_int,
         ) -> SIMDUTFResult;
         fn simdutf__base64_decode_from_binary_lenient(
             input: *const u8,
             length: usize,
             output: *mut u8,
-            outlen: usize,
+            outlen: &mut usize,
         ) -> SIMDUTFResult;
-        fn simdutf__base64_length_from_binary(length: usize, options: c_int) -> usize;
+        safe fn simdutf__base64_length_from_binary(length: usize, options: c_int) -> usize;
     }
 
-    pub fn encode(input: &[u8], output: &mut [u8], is_urlsafe: bool) -> usize {
-        // SAFETY: caller guarantees output.len() >= encode_len(input.len(), is_urlsafe).
+    /// RFC 4648, sections 4 and 5.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Alphabet {
+        /// `+` and `/`, padded.
+        Standard,
+        /// `-` and `_`.
+        UrlSafe,
+    }
+
+    /// Panics if `output` is shorter than [`encode_len`].
+    pub fn encode(input: &[u8], mut output: BorrowedCursor<'_, u8>, alphabet: Alphabet) {
+        assert!(encode_len(input.len(), alphabet) <= output.capacity());
+        // SAFETY: simdutf writes exactly `encode_len` bytes and returns that count.
         unsafe {
-            simdutf__base64_encode(
+            let written = simdutf__base64_encode(
                 input.as_ptr(),
                 input.len(),
-                output.as_mut_ptr(),
-                is_urlsafe as c_int,
-            )
+                output.as_mut().as_mut_ptr().cast(),
+                (alphabet == Alphabet::UrlSafe) as c_int,
+            );
+            output.advance(written);
         }
     }
 
-    /// Raw-pointer variant of [`encode`] for writing into uninitialised
-    /// storage (e.g. `Vec::spare_capacity_mut`). Writes exactly
-    /// [`encode_len(input.len(), is_urlsafe)`] bytes to `output` and returns
-    /// that count.
-    ///
-    /// # Safety
-    /// `output` must be valid for writes of at least
-    /// `encode_len(input.len(), is_urlsafe)` bytes and must not overlap
-    /// `input`.
-    pub unsafe fn encode_raw(input: &[u8], output: *mut u8, is_urlsafe: bool) -> usize {
-        // SAFETY: caller contract guarantees `output` is valid for
-        // `encode_len(input.len(), is_urlsafe)` bytes and disjoint from `input`.
-        unsafe { simdutf__base64_encode(input.as_ptr(), input.len(), output, is_urlsafe as c_int) }
+    pub fn encode_len(input: usize, alphabet: Alphabet) -> usize {
+        simdutf__base64_length_from_binary(input, (alphabet == Alphabet::UrlSafe) as c_int)
     }
 
-    pub fn encode_len(input: usize, is_urlsafe: bool) -> usize {
-        // SAFETY: pure length computation; no pointers dereferenced.
-        unsafe { simdutf__base64_length_from_binary(input, is_urlsafe as c_int) }
+    #[derive(Clone, Copy)]
+    pub enum DecodeError<'a> {
+        /// Nothing has been appended to the output.
+        Invalid,
+        /// The groups of four characters in front of this part of the input have been appended.
+        NoRoomFor(&'a [u8]),
     }
 
-    pub fn decode(input: &[u8], output: &mut [u8], is_urlsafe: bool) -> SIMDUTFResult {
-        // SAFETY: input/output are valid slices; FFI honors outlen bound.
+    /// SAFETY: simdutf has written `length` bytes to `output`, or `result` calls the input invalid.
+    unsafe fn finish_decode<'a>(
+        result: SIMDUTFResult,
+        input: &'a [u8],
+        mut output: BorrowedCursor<'_, u8>,
+        length: usize,
+    ) -> Result<(), DecodeError<'a>> {
+        let result = match result.status {
+            Status::SUCCESS => Ok(()),
+            Status::OUTPUT_BUFFER_TOO_SMALL => Err(DecodeError::NoRoomFor(&input[result.count..])),
+            _ => return Err(DecodeError::Invalid),
+        };
+        // SAFETY: caller contract.
+        unsafe { output.advance(length) };
+        result
+    }
+
+    pub fn decode<'a>(
+        input: &'a [u8],
+        mut output: BorrowedCursor<'_, u8>,
+        alphabet: Alphabet,
+    ) -> Result<(), DecodeError<'a>> {
+        let mut length = output.capacity();
+        // SAFETY: simdutf writes at most `length` bytes, and replaces it by the number it wrote.
         unsafe {
-            simdutf__base64_decode_from_binary(
+            let result = simdutf__base64_decode_from_binary(
                 input.as_ptr(),
                 input.len(),
-                output.as_mut_ptr(),
-                output.len(),
-                is_urlsafe as c_int,
-            )
+                output.as_mut().as_mut_ptr().cast(),
+                &mut length,
+                (alphabet == Alphabet::UrlSafe) as c_int,
+            );
+            finish_decode(result, input, output, length)
         }
     }
 
@@ -274,16 +394,20 @@ pub mod base64 {
     /// (`simdutf::base64_default_or_url_accept_garbage` + loose last chunk):
     /// accepts both the standard and URL-safe alphabets, skips whitespace and
     /// any other non-alphabet characters, and stops at the first `'='`.
-    /// On success, `count` is the number of bytes written to `output`.
-    pub fn decode_lenient(input: &[u8], output: &mut [u8]) -> SIMDUTFResult {
-        // SAFETY: input/output are valid slices; FFI honors outlen bound.
+    pub fn decode_lenient<'a>(
+        input: &'a [u8],
+        mut output: BorrowedCursor<'_, u8>,
+    ) -> Result<(), DecodeError<'a>> {
+        let mut length = output.capacity();
+        // SAFETY: as in `decode`.
         unsafe {
-            simdutf__base64_decode_from_binary_lenient(
+            let result = simdutf__base64_decode_from_binary_lenient(
                 input.as_ptr(),
                 input.len(),
-                output.as_mut_ptr(),
-                output.len(),
-            )
+                output.as_mut().as_mut_ptr().cast(),
+                &mut length,
+            );
+            finish_decode(result, input, output, length)
         }
     }
 }

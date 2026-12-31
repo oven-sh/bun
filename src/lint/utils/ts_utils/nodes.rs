@@ -165,6 +165,49 @@ pub fn is_assignee(e: Expr<'_>) -> bool {
     }
 }
 
+/// True if nothing sees the value of `e` when it's falsy, so it makes no difference whether that is `false` or `undefined`.
+pub fn is_only_tested(e: Expr<'_>) -> bool {
+    let mut node = e;
+    loop {
+        node = match node.parent() {
+            Node::Expr(parent) => match parent.kind() {
+                ExprKind::Unary {
+                    op: UnOp::Not | UnOp::Void,
+                    ..
+                } => return true,
+                ExprKind::Cond { test, .. } if test == node => return true,
+                ExprKind::Cond { .. } => parent,
+                ExprKind::Binary {
+                    op: BinOp::Or | BinOp::Comma,
+                    left,
+                    ..
+                } if left == node => return true,
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or | BinOp::Comma,
+                    ..
+                } => parent,
+                ExprKind::Binary {
+                    op: BinOp::Nullish,
+                    right,
+                    ..
+                } if right == node => parent,
+                _ => return false,
+            },
+            Node::Stmt(parent) => {
+                return matches!(
+                    parent.kind(),
+                    StmtKind::Expr(_)
+                        | StmtKind::If { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::DoWhile { .. }
+                        | StmtKind::For { .. }
+                );
+            }
+            _ => return false,
+        };
+    }
+}
+
 /// typescript-eslint's `isConditionalTest`: true if only `e`'s truthiness matters. It's the test of an `if`, a loop or
 /// a conditional expression, possibly through `&&`, `||`, `??`, `!`, a branch of a conditional expression or the last
 /// operand of a comma.
@@ -242,7 +285,7 @@ pub enum FixOrSuggest {
 pub fn get_fix_or_suggest<'a, F: IntoFix>(
     report: Report<'a>,
     fix_or_suggest: FixOrSuggest,
-    message: Message,
+    message: &'static Message,
     fix: impl FnOnce(Fixer<'a>) -> F,
 ) -> Report<'a> {
     get_fix_or_suggest_with(report, fix_or_suggest, message, &[], fix)
@@ -252,7 +295,7 @@ pub fn get_fix_or_suggest<'a, F: IntoFix>(
 pub fn get_fix_or_suggest_with<'a, F: IntoFix>(
     report: Report<'a>,
     fix_or_suggest: FixOrSuggest,
-    message: Message,
+    message: &'static Message,
     data: &[(&'static str, &[u8])],
     fix: impl FnOnce(Fixer<'a>) -> F,
 ) -> Report<'a> {
@@ -265,9 +308,9 @@ pub fn get_fix_or_suggest_with<'a, F: IntoFix>(
 
 /// `context.report({ loc: { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } }, messageId })`. tsgolint
 /// reports the start of the file.
-pub fn report_at_line_zero<R: Rule>(cx: &Cx<'_, R>, message: Message) {
+pub fn report_at_line_zero<R: Rule>(cx: &Cx<'_, R>, message: &'static Message) {
     let report = cx.report(Span::empty(0), message);
-    if !cx.language().is_oxlint {
+    if !cx.language().is_oxlint() {
         let line_zero = Position { line: 0, column: 0 };
         report.start_at(line_zero).end_at(line_zero);
     }

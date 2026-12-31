@@ -1,0 +1,63 @@
+# Where a compiled test run differs from `bun test` in the identity of mocked modules. See harness/module-identity.ts.
+# What resetModules() makes load again runs from source in the interpreter, and the run says so. In a `reset` case with a `needless notice` the answer is right, and that is what was said.
+# `other:kept.again` below: a file that a preload has loaded is mocked, and a module above it, loaded again after resetModules(), is kept on globalThis. Once the test file with the mock has ended, the module reads the real file. Under `bun test` it goes on reading the mock.
+held | rerun-each-without-mock barrel-without-body collected cold | silent | late.run2:first | 14
+held | rerun-each-without-mock barrel-without-body collected warm | silent | late.run2:first | 14
+held | rerun-each-without-mock barrel-without-body kept cold | silent | late.run2:first | 14
+held | rerun-each-without-mock barrel-without-body kept warm | silent | late.run2:first | 14
+held | rerun-each-without-mock module collected cold | silent | late.run2:first | 9
+held | rerun-each-without-mock module collected warm | silent | late.run2:first | 9
+held | rerun-each-without-mock module kept cold | silent | late.run2:first | 10
+held | rerun-each-without-mock module kept warm | silent | late.run2:first | 10
+held | rerun-each-without-mock namespace-barrel collected cold | silent | late.run2:first | 14
+held | rerun-each-without-mock namespace-barrel collected warm | silent | late.run2:first | 14
+held | rerun-each-without-mock namespace-barrel kept cold | silent | late.run2:first | 14
+held | rerun-each-without-mock namespace-barrel kept warm | silent | late.run2:first | 14
+straight | default dependency mock.module reset | needless notice
+straight | default dependency vi.doMock reset named-file-before | needless notice
+straight | default dependency vi.doMock reset | needless notice
+straight | default itself mock.module reset partial-factory namespace-file-after named-preload spy-on-oldest | needless notice
+straight | default itself mock.module reset | needless notice
+straight | default itself vi.doMock reset named-file-before | needless notice
+straight | default itself vi.doMock reset | needless notice
+straight | default star-barrel vi.doMock reset required-again named-file-mocks-after spy-on-oldest | reported | other:@4 | 11
+straight | dynamic dependency jest.doMock reset namespace-file-mocks-before named-preload | needless notice
+straight | dynamic dependency mock.module reset | needless notice
+straight | dynamic dependency vi.doMock reset named-file-before | needless notice
+straight | dynamic dependency vi.doMock reset | needless notice
+straight | dynamic itself mock.module reset | needless notice
+straight | dynamic itself vi.doMock reset named-file-before | needless notice
+straight | dynamic itself vi.doMock reset | needless notice
+straight | named dependency mock.module reset named-file-mocks-after named-preload helper | needless notice
+straight | named dependency mock.module reset | needless notice
+straight | named dependency vi.doMock reset async-factory namespace-file-mocks-after named-preload helper typescript | needless notice
+straight | named dependency vi.doMock reset named-file-before | needless notice
+straight | named dependency vi.doMock reset | needless notice
+straight | named itself mock.module reset | needless notice
+straight | named itself vi.doMock reset named-file-before | needless notice
+straight | named itself vi.doMock reset | needless notice
+straight | named namespace-barrel mock.module reset async-factory namespace-file-after spy-on-oldest | needless notice
+straight | named namespace-barrel mock.module reset partial-factory required-again named-file-mocks-before named-preload arrows | needless notice
+straight | named namespace-barrel vi.mock reset async-factory named-file-before arrows | needless notice
+straight | namespace dependency mock.module reset | needless notice
+straight | namespace dependency vi.doMock reset named-file-before | needless notice
+straight | namespace dependency vi.doMock reset | needless notice
+straight | namespace itself mock.module reset | needless notice
+straight | namespace itself vi.doMock reset named-file-before | needless notice
+straight | namespace itself vi.doMock reset | needless notice
+straight | namespace named-barrel vi.mock reset async-factory required-again named-file-after namespace-preload arrows typescript | needless notice
+straight | namespace namespace-barrel vi.doMock reset required-again namespace-file-after named-preload spy-on-newest typescript | reported | other:kept.again | 1
+straight | require dependency jest.doMock reset async-factory named-file-after spy-on-newest arrows typescript | needless notice
+straight | require dependency mock.module reset | needless notice
+straight | require dependency vi.doMock reset named-file-before | needless notice
+straight | require dependency vi.doMock reset | needless notice
+straight | require itself mock.module reset | needless notice
+straight | require itself vi.doMock reset named-file-before | needless notice
+straight | require itself vi.doMock reset | needless notice
+straight | unloaded dependency mock.module reset | needless notice
+straight | unloaded dependency vi.doMock reset named-file-before | needless notice
+straight | unloaded dependency vi.doMock reset | needless notice
+straight | unloaded itself mock.module reset async-factory namespace-file-mocks-before spy-on-oldest typescript | needless notice
+straight | unloaded itself mock.module reset | needless notice
+straight | unloaded itself vi.doMock reset named-file-before | needless notice
+straight | unloaded itself vi.doMock reset | needless notice

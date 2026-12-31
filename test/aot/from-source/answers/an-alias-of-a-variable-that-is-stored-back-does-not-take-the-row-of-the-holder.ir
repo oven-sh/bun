@@ -1,0 +1,13 @@
+# -- source: main.cjs
+# const box = JSON.parse('{"name":"rows","second":"other","holder":{"rows":[1,2,3,4,5,6,7,8,9,10,11,12],"other":[100,200,300]},"spare":{"rows":[50,60,70,80,90,100],"other":[7,7]}}');
+# const data = box.holder, w = box.name, spare = box.spare, otherKey = box.second;
+# let cursor = data;
+# function f() { let s = 0, n = 0; for (let i = 0; i < data[w].length; i++) { s = s + data[w][i]; cursor = spare; const second = cursor; cursor = data; n = n + second[w].length; } return s * 1000 + n; }
+# print(f(), f());
+# -- end of source
+# RUN(RIGHT): run-in-shell mechanisms=all
+# RIGHT: 78072 78072
+# RIGHT-NEXT: exited with 0
+# RUN(HELD): run-in-shell mechanisms=all testing=CheckProofsAtRunTime
+# HELD: 78072 78072
+# HELD-NEXT: exited with 0

@@ -1,0 +1,2 @@
+[bun_runtime]
+"tested_then_asserted:src/runtime/node/node_process.rs" = 4

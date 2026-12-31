@@ -45,12 +45,14 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     filename: string | Buffer | Error | undefined;
   };
 
-  if (filename instanceof URL) {
-    throw new TypeError("Watch URLs are not supported yet");
-  } else if (Buffer.isBuffer(filename)) {
-    filename = filename.toString();
-  } else if (typeof filename !== "string") {
-    throw $ERR_INVALID_ARG_TYPE("filename", ["string", "Buffer", "URL"], filename);
+  if (typeof filename !== "string") {
+    if (Buffer.isBuffer(filename)) {
+      filename = filename.toString();
+    } else {
+      const path = require("internal/url").toPathIfFileURL(filename);
+      if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("filename", ["string", "Buffer", "URL"], filename);
+      filename = path;
+    }
   }
   let nextEventResolve: (() => void) | null = null;
   if (typeof options === "string") {
@@ -301,6 +303,30 @@ const _appendFile = fs.appendFile.bind(fs);
 
 type TailParameters<F> = F extends (first: any, ...rest: infer Rest) => any ? Rest : never;
 
+// The native call takes the number alone. A collected handle closes it.
+async function withHandle(fn, handle, args) {
+  try {
+    return await fn(handle[kFd], ...args);
+  } finally {
+    // Reading it here keeps the handle in this function's frame across the await.
+    void handle[kFd];
+  }
+}
+
+function writeFileTo(fdOrPath, ...args: TailParameters<typeof _writeFile>) {
+  if (
+    !$isTypedArrayView(args[0]) &&
+    typeof args[0] !== "string" &&
+    ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
+  ) {
+    $debug("fs.promises.writeFile async iterator slow path!");
+    // Node accepts an arbitrary async iterator here
+    // @ts-expect-error
+    return writeFileAsyncIterator(fdOrPath, ...args);
+  }
+  return _writeFile(fdOrPath, ...args);
+}
+
 // Argument validation must run at the first .next(), not at call time: Node's
 // fs/promises glob is an async generator whose body constructs Glob lazily.
 async function* glob(pattern, options) {
@@ -310,7 +336,7 @@ async function* glob(pattern, options) {
 const exports = {
   access: asyncWrap(fs.access, "access"),
   appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(_appendFile, fileHandleOrFdOrPath, args);
     return _appendFile(fileHandleOrFdOrPath, ...args);
   },
   close: asyncWrap(fs.close, "close"),
@@ -366,22 +392,12 @@ const exports = {
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
   readFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _readFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(_readFile, fileHandleOrFdOrPath, args);
     return _readFile(fileHandleOrFdOrPath, ...args);
   },
   writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
-    fileHandleOrFdOrPath = fileHandleOrFdOrPath?.[kFd] ?? fileHandleOrFdOrPath;
-    if (
-      !$isTypedArrayView(args[0]) &&
-      typeof args[0] !== "string" &&
-      ($isCallable(args[0]?.[Symbol.iterator]) || $isCallable(args[0]?.[Symbol.asyncIterator]))
-    ) {
-      $debug("fs.promises.writeFile async iterator slow path!");
-      // Node accepts an arbitrary async iterator here
-      // @ts-expect-error
-      return writeFileAsyncIterator(fileHandleOrFdOrPath, ...args);
-    }
-    return _writeFile(fileHandleOrFdOrPath, ...args);
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(writeFileTo, fileHandleOrFdOrPath, args);
+    return writeFileTo(fileHandleOrFdOrPath, ...args);
   },
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),
@@ -1624,6 +1640,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
     }
   }
   private_symbols.FileHandle = FileHandle;
+  const fileHandles = require("internal/fs/file_handles");
+  fileHandles.internals = private_symbols;
+  fileHandles.whenLoaded?.(private_symbols);
 }
 
 function throwEBADFIfNecessary(fn: string, fd) {
@@ -1647,7 +1666,6 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
   const writer = Bun.file(fd).writer() as $Node.FileSink;
 
   const mustRencode = !(encoding === "utf8" || encoding === "utf-8" || encoding === "binary" || encoding === "buffer");
-  let totalBytesWritten = 0;
 
   try {
     for await (let chunk of iterable) {
@@ -1663,23 +1681,11 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
       }
 
       const prom = writer.write(chunk);
-      if (prom && $isPromise(prom)) {
-        totalBytesWritten += await prom;
-      } else {
-        totalBytesWritten += prom;
-      }
+      if ($isPromise(prom)) await prom;
     }
   } finally {
     await writer.end();
   }
-
-  return totalBytesWritten;
-}
-
-// The only flag spellings whose `open` truncates. `r+` & co. overwrite in place,
-// so resizing the file down to the bytes we wrote would destroy the rest of it.
-function flagTruncates(flag): boolean {
-  return flag === "w" || flag === "w+" || flag === "wx" || flag === "wx+" || flag === "xw" || flag === "xw+";
 }
 
 async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, flag, mode) {
@@ -1687,7 +1693,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   let signal: AbortSignal | null = null;
   if (typeof optionsOrEncoding === "object") {
     encoding = optionsOrEncoding?.encoding ?? (encoding || "utf8");
-    flag = optionsOrEncoding?.flag ?? (flag || "w");
+    flag = optionsOrEncoding?.flag || flag || "w";
     mode = optionsOrEncoding?.mode ?? (mode || 0o666);
     signal = optionsOrEncoding?.signal ?? null;
     if (signal?.aborted) {
@@ -1704,7 +1710,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw new TypeError(`Unknown encoding: ${encoding}`);
   }
 
-  let mustClose = typeof fdOrPath === "string";
+  const mustClose = typeof fdOrPath !== "number";
   if (mustClose) {
     // Rely on fs.open for further argument validaiton.
     fdOrPath = await fs.open(fdOrPath, flag, mode);
@@ -1715,33 +1721,14 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     throw $makeAbortError(undefined, { cause: signal.reason });
   }
 
-  let totalBytesWritten = 0;
-
-  let error: Error | undefined;
-
   try {
-    totalBytesWritten = await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
-  } catch (err) {
-    error = err as Error;
-  }
+    await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
+  } finally {
+    if (mustClose) await fs.close(fdOrPath);
 
-  // Handle cleanup outside of try-catch
-  if (mustClose) {
-    if (flagTruncates(flag)) {
-      try {
-        await fs.ftruncate(fdOrPath, totalBytesWritten);
-      } catch {}
+    // Abort signal shadows other errors
+    if (signal?.aborted) {
+      throw $makeAbortError(undefined, { cause: signal.reason });
     }
-
-    await fs.close(fdOrPath);
-  }
-
-  // Abort signal shadows other errors
-  if (signal?.aborted) {
-    error = $makeAbortError(undefined, { cause: signal.reason });
-  }
-
-  if (error) {
-    throw error;
   }
 }

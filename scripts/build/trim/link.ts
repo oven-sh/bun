@@ -12,9 +12,11 @@ import {
   type DeclaredUseInput,
 } from "./declared-uses.ts";
 import {
+  findBuiltinFunctions,
   findCFunctionEntryPoints,
   findCxxFunctionEntryPoints,
   findStaticTableEntryPoints,
+  indexOfBuiltinFunctions,
   mergeEntryPoints,
   readEntryPoints,
   type EntryPointReading,
@@ -27,7 +29,7 @@ import { groupOfNode } from "./linker-common.ts";
 import { elf } from "./linker-elf.ts";
 import { machO } from "./linker-macho.ts";
 import type { Link, Linker, LinkerFormat, LinkName, LinkRequest, SectionOrder } from "./linker.ts";
-import { partition } from "./partition.ts";
+import { cutFunctions, partition, type PartitionInput } from "./partition.ts";
 import {
   checkRanges,
   entryPointNeedsOf,
@@ -41,6 +43,9 @@ import {
 import {
   Demangler,
   describeFailures,
+  describeFiller,
+  describeSections,
+  holeSizesWithoutFeatures,
   megabytes,
   writeRetainedFile,
   writeReviewFiles,
@@ -52,6 +57,7 @@ import { assembleTable, encodeTable, recordBytes, removedRangeListBytes, roomFor
 import type {
   BuiltinUses,
   EdgeStrength,
+  EntryPoint,
   FeatureEdge,
   FeatureModel,
   IcuLanguage,
@@ -82,6 +88,7 @@ const responseFileArgument = /^((?:\/clang:)?-Wl,)?@(.*)$/;
 const rangeCountMargin = 1.25;
 const maxListedOutputs = 8;
 const maxListedRemarks = 20;
+const smallestListedBytes = 64 * 1024;
 const linkerFormats = { elf, macho: machO, coff } satisfies Record<ObjectFormat, (linker: Linker) => LinkerFormat>;
 
 export class Stopwatch {
@@ -274,13 +281,16 @@ function analyze(link: Link, session: LinkSession): Analysis {
   const recorded = readEntryPoints(reading, model, uses.namedByEngine);
   ensureNoFailures(recorded.failures, unpartitioned);
   const symbolNames = new Demangler(demangler);
-  const listedInTables = findStaticTableEntryPoints({
+  const tables = {
     reading,
     model,
     uses,
-    isCode: output => format.isCode(output),
-    demangle: names => symbolNames.demangle(names),
-  });
+    isCode: (output: string) => format.isCode(output),
+    demangle: (names: string[]) => symbolNames.demangle(names),
+  };
+  const listedInTables = findStaticTableEntryPoints(tables);
+  const featureOfFunctions = indexOfBuiltinFunctions(model);
+  const isOfFunction = ({ feature }: EntryPoint) => feature === featureOfFunctions;
   const cFunctions = findCFunctionEntryPoints(reading, model);
   if (cFunctions.missing.length > 0)
     console.log(`trim: these c-function names are not in the ${link.name} link: ${cFunctions.missing.join(" ")}`);
@@ -297,31 +307,39 @@ function analyze(link: Link, session: LinkSession): Analysis {
   const entries = {
     ...recorded,
     entryPoints: mergeEntryPoints(
-      recorded.entryPoints,
+      recorded.entryPoints.filter(record => !isOfFunction(record)),
       listedInTables,
       cFunctions.entryPoints,
       cxxFunctions.entryPoints,
     ),
   };
   stopwatch.lap("entry points");
-  const result = partition({
+  const input: PartitionInput = {
     graph: reading.graph,
     entryPoints: entries.entryPoints,
     model,
     isMovable: output => format.isMovable(output),
     isCode: output => format.isCode(output),
-  });
-  stopwatch.lap("partition");
-  const partitioned: ReportContext = { ...unpartitioned, partition: result, entryPoints: entries.entryPoints };
-  ensureNoFailures(result.failures, partitioned);
+  };
+  const byFeatures = partition(input);
+  const partitionedByFeatures: ReportContext = {
+    ...unpartitioned,
+    partition: byFeatures,
+    entryPoints: entries.entryPoints,
+  };
+  ensureNoFailures(byFeatures.failures, partitionedByFeatures);
   const declared: DeclaredUseInput = {
     graph: reading.graph,
     model,
     uses,
     entryPoints: entries.entryPoints,
-    partition: result,
+    partition: byFeatures,
   };
-  ensureNoFailures(checkDeclaredUses(declared), partitioned);
+  ensureNoFailures(checkDeclaredUses(declared), partitionedByFeatures);
+  const functions = findBuiltinFunctions(tables, recorded.entryPoints.filter(isOfFunction), entries.entryPoints);
+  const result = cutFunctions(byFeatures, input, functions);
+  stopwatch.lap("partition");
+  const partitioned = { ...partitionedByFeatures, partition: result };
   const context: ReportContext = { ...partitioned, neededFeatures: findFeaturesThatEntryPointsNeed(declared) };
   stopwatch.lap("declared uses");
   return { reading, entries, partition: result, context };
@@ -407,7 +425,10 @@ function planSecondLink(session: LinkSession): SecondLinkPlan {
   const { linker, format, stopwatch } = session;
   const bitcodeInputs = new Set(linker.inputs.filter(isBitcode));
   const preparedInput = (path: string) => (format.firstInputs.includes(path) ? undefined : format.prepareInput(path));
-  const preparedNativeInput = (path: string) => (bitcodeInputs.has(path) ? undefined : preparedInput(path));
+  const preparedNativeInput = (path: string) => {
+    const prepared = bitcodeInputs.has(path) ? undefined : preparedInput(path);
+    return prepared === undefined ? undefined : format.withoutBitcode(prepared);
+  };
   const firstRequest: LinkRequest = {
     name: "first",
     rewrite: preparedInput,
@@ -417,8 +438,9 @@ function planSecondLink(session: LinkSession): SecondLinkPlan {
   let first = linker.link(firstRequest);
   stopwatch.lap("first link");
   const native = format.compiledObjects("first");
-  if (format.prepareCompiledObjects(native)) {
-    first = linker.link({ ...firstRequest, rewrite: preparedNativeInput, first: [...firstRequest.first, ...native] });
+  const prepared = format.prepareCompiledObjects(native, first);
+  if (prepared !== undefined) {
+    first = linker.link({ ...firstRequest, rewrite: preparedNativeInput, first: [...firstRequest.first, ...prepared] });
     stopwatch.lap("first link of the compiled objects");
   }
   const analysis = analyze(first, session);
@@ -427,7 +449,7 @@ function planSecondLink(session: LinkSession): SecondLinkPlan {
   const room = estimateRoom(first, analysis, order, session);
   stopwatch.lap("section order and table room");
 
-  const reused = format.relinksSameInputs ? undefined : native;
+  const reused = format.relinksSameInputs() ? undefined : (prepared ?? native);
   const namedNativeInput = (path: string) => {
     const prepared = preparedNativeInput(path);
     return prepared === undefined ? undefined : (copies.get(prepared) ?? prepared);
@@ -541,6 +563,18 @@ function uncuttableGroupBytes({ analysis, ranges }: Layout, policy: OutputPolicy
   return bytes;
 }
 
+/** They stay where the linker puts them, among code that is kept. */
+function findUnplacedSections({ analysis }: Layout, format: LinkerFormat): number[] {
+  const { graph } = analysis.reading;
+  const placed = new Set(format.orderOf(graph, analysis.partition).nodes);
+  const isMovable = (output: string) => format.isMovable(output);
+  const unplaced: number[] = [];
+  for (let node = 0; node < graph.placedCount; node++) {
+    if (groupOfNode(graph, analysis.partition, isMovable, node) >= 0 && !placed.has(node)) unplaced.push(node);
+  }
+  return unplaced;
+}
+
 function unmovableOutputBytes({ analysis }: Layout, policy: OutputPolicy): [output: string, bytes: number][] {
   const { graph } = analysis.reading;
   const bytesOf = new Map<string, number>();
@@ -632,6 +666,11 @@ export function printSummary(layout: Layout, { model, uses, format, stopwatch }:
     console.log(describeIcuPackage(icuPackage, layout.icuLanguages, featureName));
   }
   if (layout.moduleTexts.length > 0) console.log(describeModuleTexts(layout.moduleTexts, featureName));
+  const withMinimum = model.features.filter(feature => Object.keys(feature.minimumBytes).length > 0);
+  if (withMinimum.length > 0) {
+    const sizes = withMinimum.map(({ index, name }) => `${name} ${partition.removableBytes.get(index) ?? 0}`);
+    console.log(`bytes that can be removed with each feature that has a minimum: ${sizes.join(", ")}`);
+  }
   for (const index of partition.featuresNearMinimum) {
     const minimum = featureByIndex.get(index)?.minimumBytes[reading.graph.format] ?? 0;
     console.log(
@@ -640,6 +679,16 @@ export function printSummary(layout: Layout, { model, uses, format, stopwatch }:
     );
   }
   console.log(`${megabytes(partition.unexplainedBytes)} are in the image without a known reference and are retained`);
+  if (partition.unexplainedBytes >= smallestListedBytes) {
+    for (const line of describeSections(reading.graph, partition.unexplained)) console.log(`  ${line}`);
+  }
+  const unplaced = findUnplacedSections(layout, format);
+  const unplacedBytes = unplaced.reduce((sum, node) => sum + reading.graph.size[node]!, 0);
+  console.log(`${megabytes(unplacedBytes)} of the groups have no name that the order of sections can list`);
+  if (unplacedBytes >= smallestListedBytes) {
+    for (const line of describeSections(reading.graph, unplaced)) console.log(`  ${line}`);
+  }
+  console.log(`without any feature: ${describeFiller(holeSizesWithoutFeatures(layout.ranges))}`);
   const statistics = Object.entries(reading.statistics).map(([name, count]) => `${name} ${count}`);
   if (statistics.length > 0) console.log(`graph: ${statistics.join(", ")}`);
   for (const remark of (reading.remarks ?? []).slice(0, maxListedRemarks)) console.log(`graph: ${remark}`);

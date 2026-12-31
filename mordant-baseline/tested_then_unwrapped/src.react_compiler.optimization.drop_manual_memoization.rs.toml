@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_unwrapped:src/react_compiler/optimization/drop_manual_memoization.rs" = 2

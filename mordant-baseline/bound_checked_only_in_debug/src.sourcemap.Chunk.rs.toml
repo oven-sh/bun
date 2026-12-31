@@ -1,0 +1,2 @@
+[bun_sourcemap]
+"bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3

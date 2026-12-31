@@ -32,6 +32,23 @@ impl NestingLimit {
     }
 }
 
+// Not inlined, because the code that builds JSON calls these two over a hundred times.
+
+#[inline(never)]
+pub fn text(text: &[u8]) -> Json {
+    Json::String(text.to_vec())
+}
+
+#[inline(never)]
+pub fn object(entries: Vec<(&[u8], Json)>) -> Json {
+    Json::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_vec(), value))
+            .collect(),
+    )
+}
+
 /// Returns `None` if `text` isn't JSON.
 pub fn parse(text: &[u8]) -> Option<Json> {
     // The parser treats empty input as `{}`.
@@ -41,8 +58,8 @@ pub fn parse(text: &[u8]) -> Option<Json> {
     let mut allocator = ASTMemoryAllocator::default();
     let _scope = allocator.enter();
     let source = Source::init_path_string(b"".as_slice(), text);
-    let mut log = Log::init();
-    let parsed = ParsedJson::parse_jsonc_document(&source, &mut log).ok()?;
+    let log = Log::init();
+    let parsed = ParsedJson::parse_jsonc_document(&source, &log).ok()?;
     let root = match parsed.root.data {
         Data::ENull(_) => JsonValue::Null,
         Data::EBoolean(it) => JsonValue::Boolean(it.value),
@@ -53,7 +70,7 @@ pub fn parse(text: &[u8]) -> Option<Json> {
         _ => return None,
     };
     // The parser warns about a duplicate key.
-    convert(&root, NestingLimit::new(), log.warnings > 0)
+    convert(&root, NestingLimit::new(), log.warnings.get() > 0)
 }
 
 /// Returns `None` if the value is nested too deeply.
@@ -204,12 +221,12 @@ pub fn with_parsed<T>(
     let source = Source::init_path_string(b"".as_slice(), text);
     let mut log = Log::init();
     let root = match notation {
-        Notation::Json5 => JSON5Parser::parse(&source, &mut log, &arena).ok(),
-        Notation::Toml => TOML::parse(&source, &mut log, &arena, false).ok(),
-        Notation::Yaml => YAML::parse(&source, &mut log, &arena, CyclicAliases::Reject).ok(),
+        Notation::Json5 => JSON5Parser::parse(&source, &log, &arena).ok(),
+        Notation::Toml => TOML::parse(&source, &log, &arena, false).ok(),
+        Notation::Yaml => YAML::parse(&source, &log, &arena, CyclicAliases::Reject).ok(),
     };
     let Some(root) = root else {
-        let first = log.msgs.first().map(|it| &it.data);
+        let first = log.msgs.get_mut().first().map(|it| &it.data);
         let error_location = first.and_then(|it| it.location.as_ref());
         return Err(SyntaxError {
             message: first.map_or_else(|| b"Syntax error".to_vec(), |it| it.text.to_vec()),
@@ -235,7 +252,7 @@ fn from_expr(expr: &Expr, room: NestingLimit) -> Option<Json> {
         // Infinity stays a number: YAML's `.inf`, TOML's `inf`, JSON5's `Infinity`. NaN becomes `null`, as in
         // `JSON.stringify`.
         Data::ENumber(it) if !it.value().is_nan() => Json::Number(it.value()),
-        Data::EString(it) if it.is_utf16 => Json::String(string_from_code_points(
+        Data::EString(it) if it.is_utf16() => Json::String(string_from_code_points(
             it.slice16().iter().map(|unit| u32::from(*unit)),
         )),
         Data::EString(it) => Json::String(it.slice8().to_vec()),

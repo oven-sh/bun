@@ -125,7 +125,7 @@ where
     T: FromAny + Copy,
 {
     JSValue::create_array_from_iter(global, diff_list.iter(), |line| {
-        Ok(JSObject::create_null_proto(line, global)?.to_js())
+        JSObject::create_null_proto(line, global)
     })
 }
 
@@ -319,7 +319,9 @@ fn render_lines<C: CodeUnit, T: DiffText<C>>(
     }
 
     // `message.trimEnd()` (the leading "\n" is prepended after trimming in JS, so keep it).
-    while out.len() > 1 && bun_core::strings::is_js_whitespace(out[out.len() - 1].as_u32()) {
+    while let [_, .., last] = out[..]
+        && bun_core::strings::is_js_whitespace(last.as_u32())
+    {
         out.pop();
     }
     (out, skipped)

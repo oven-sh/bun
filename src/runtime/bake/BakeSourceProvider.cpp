@@ -34,12 +34,12 @@ extern "C" BunString BakeSourceProvider__getSourceSlice(SourceProvider* provider
 // Rust calls the EncodedJSValue functions below through `from_js_host_call`,
 // so they must only return empty when an exception is pending.
 
-extern "C" JSC::EncodedJSValue BakeLoadInitialServerCode(JSC::JSGlobalObject* global, BunString source, bool separateSSRGraph) {
+extern "C" JSC::EncodedJSValue BakeLoadInitialServerCode(JSC::JSGlobalObject* global, Bun::OwnedString source, bool separateSSRGraph) {
   auto& vm = JSC::getVM(global);
   auto scope = DECLARE_THROW_SCOPE(vm);
 
   String string = "bake://server-runtime.js"_s;
-  JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(string));
+  JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(string.impl()));
   JSC::SourceCode sourceCode = JSC::SourceCode(SourceProvider::create(
     global,
     source.transferToWTFString(),
@@ -81,12 +81,12 @@ extern "C" JSC::EncodedJSValue BakeLoadModuleByKey(JSC::JSGlobalObject* global, 
   return JSC::JSValue::encode(promise);
 }
 
-extern "C" JSC::EncodedJSValue BakeLoadServerHmrPatch(GlobalObject* global, BunString source) {
+extern "C" JSC::EncodedJSValue BakeLoadServerHmrPatch(GlobalObject* global, Bun::OwnedString source) {
   JSC::VM&vm = global->vm();
   auto scope = DECLARE_THROW_SCOPE(vm);
 
   String string = "bake://server.patch.js"_s;
-  JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(string));
+  JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(string.impl()));
   JSC::SourceCode sourceCode = JSC::SourceCode(SourceProvider::create(
     global,
     source.transferToWTFString(),
@@ -103,12 +103,12 @@ extern "C" JSC::EncodedJSValue BakeLoadServerHmrPatch(GlobalObject* global, BunS
   return JSC::JSValue::encode(result);
 }
 
-extern "C" JSC::EncodedJSValue BakeLoadServerHmrPatchWithSourceMap(GlobalObject* global, BunString source, const char* sourceMapJSONPtr, size_t sourceMapJSONLength) {
+extern "C" JSC::EncodedJSValue BakeLoadServerHmrPatchWithSourceMap(GlobalObject* global, Bun::OwnedString source, const char* sourceMapJSONPtr, size_t sourceMapJSONLength) {
   JSC::VM&vm = global->vm();
   auto scope = DECLARE_THROW_SCOPE(vm);
 
   String string = "bake://server.patch.js"_s;
-  JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(string));
+  JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(string.impl()));
   
   // Use DevServerSourceProvider with the source map JSON
   auto provider = DevServerSourceProvider::create(
@@ -144,7 +144,7 @@ static JSC::JSModuleNamespaceObject* getModuleNamespace(JSC::JSGlobalObject* glo
   auto* entry = global->moduleLoader()->registryEntry(keyIdent);
   auto* module = entry ? entry->record() : nullptr;
   if (!module) [[unlikely]] {
-    throwTypeError(global, scope, makeString("Module \""_s, keyString, "\" is not in the module registry"_s));
+    throwTypeError(global, scope, makeString("Module \""_s, keyString, "\" is not in the module registry"_s).impl());
     return nullptr;
   }
   JSC::JSModuleNamespaceObject* namespaceObject = global->moduleLoader()->getModuleNamespaceObject(global, module);
@@ -170,7 +170,7 @@ extern "C" JSC::EncodedJSValue BakeGetDefaultExportFromModule(
   JSC::JSModuleNamespaceObject* namespaceObject = getModuleNamespace(global, JSC::JSValue::decode(keyValue));
   RETURN_IF_EXCEPTION(scope, {});
 
-  JSC::JSValue defaultExport = namespaceObject->get(global, vm.propertyNames->defaultKeyword);
+  JSC::JSValue defaultExport = namespaceObject->get(global, JSC::Identifiers::defaultAtom());
   RETURN_IF_EXCEPTION(scope, {});
   return JSC::JSValue::encode(defaultExport);
 }
@@ -184,8 +184,7 @@ extern "C" JSC::EncodedJSValue BakeGetOnModuleNamespace(
 ) {
   auto& vm = JSC::getVM(global);
   auto scope = DECLARE_THROW_SCOPE(vm);
-  const auto propertyString = String(StringImpl::createWithoutCopying({ byteCast<Latin1Character>(key), keyLength }));
-  const auto identifier = JSC::Identifier::fromString(vm, propertyString);
+  const auto identifier = JSC::Identifier::fromString(vm, std::span { byteCast<Latin1Character>(key), keyLength });
   const auto property = JSC::PropertyName(identifier);
   JSC::JSValue value = moduleNamespace->get(global, property);
   RETURN_IF_EXCEPTION(scope, {});

@@ -2,20 +2,26 @@ use bun_lint::prelude::*;
 use bun_lint::utils::ts_utils::for_each_child_estree;
 use bun_lint::utils::visible::is_only_declaration;
 
-/// Enforce using a particular method signature syntax.
-pub struct MethodSignatureStyle {
-    is_method: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Property,
+    Method,
 }
 
-const CONVERT_TO_METHOD_SIGNATURE: Message = Message::new(
+/// Enforce using a particular method signature syntax.
+pub struct MethodSignatureStyle {
+    style: Style,
+}
+
+const CONVERT_TO_METHOD_SIGNATURE: &Message = &Message::new(
     "convertToMethodSignature",
     "Convert to a method signature. This removes the `readonly` modifier, allowing the member to be reassigned.",
 );
-const ERROR_METHOD: Message = Message::new(
+const ERROR_METHOD: &Message = &Message::new(
     "errorMethod",
     "Shorthand method signature is forbidden. Use a function property instead.",
 );
-const ERROR_PROPERTY: Message = Message::new(
+const ERROR_PROPERTY: &Message = &Message::new(
     "errorProperty",
     "Function property signature is forbidden. Use a method shorthand instead.",
 );
@@ -208,12 +214,12 @@ impl Rule for MethodSignatureStyle {
 
     fn new(options: &Options) -> Self {
         MethodSignatureStyle {
-            is_method: options.str(0) == Some("method"),
+            style: if options.str(0) == Some("method") { Style::Method } else { Style::Property },
         }
     }
 
     fn member<'a>(&self, member: Member<'a>, cx: &mut Cx<'a, Self>) {
-        if self.is_method {
+        if self.style == Style::Method {
             self.check_property(member, cx);
         } else {
             self.check_method(member, cx);

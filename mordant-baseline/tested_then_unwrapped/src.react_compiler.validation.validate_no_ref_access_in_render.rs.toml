@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_unwrapped:src/react_compiler/validation/validate_no_ref_access_in_render.rs" = 2

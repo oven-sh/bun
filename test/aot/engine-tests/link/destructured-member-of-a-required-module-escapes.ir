@@ -1,0 +1,29 @@
+# const { createRequire } = require("node:module"); ((make) => make())(createRequire);
+# The pattern tests the module for undefined and null, so the member is read off the value that the test has narrowed. The link does not hold what require() returned.
+# OPTIONS: exclude=CodeOutsideImage
+# RUN: causes
+# CHECK: cause RunsUnseenCode NodeModuleCreateRequire at f0
+# CHECK: unseen-code can-run
+
+module m0 path="main.cjs" displayPath="main.cjs" body=f0
+module m1 path="node:module" displayPath="node:module" kind=Runtime flags=[RejectsRequireCacheOverride] exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=NodeModule
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = RequireModule module=m1 referrer=m0 specifier="node:module"
+    v1 = TypeTest v0 testedType=undefined|null
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    v3 = NewRuntimeError runtimeError=NotDestructurable name="createRequire"
+    Throw v3
+  b2(v4):
+    v5 = PropGet v4 key="createRequire"
+    v6 = NewClosure function=f1
+    v7 = Call v6, -, v5
+    Return v7
+}
+function f1 module=m0 kind=Arrow length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Call v0 calleeName="make"
+    Return v1
+}

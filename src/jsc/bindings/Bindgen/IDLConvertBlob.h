@@ -1,5 +1,5 @@
 #pragma once
-#include "Bindgen/IDLTypes.h"
+#include "Bindgen/BindgenIDLTypes.h"
 #include "BunIDLConvertBase.h"
 #include "blob.h"
 #include "GeneratedBlob.h"

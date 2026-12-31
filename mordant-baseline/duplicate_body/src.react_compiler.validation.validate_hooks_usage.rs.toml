@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"duplicate_body:src/react_compiler/validation/validate_hooks_usage.rs" = 1

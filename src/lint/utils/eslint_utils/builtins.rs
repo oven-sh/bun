@@ -2,7 +2,10 @@
 //! may call.
 
 use super::static_value::{Eval, PropertyKey, StaticSymbol, StaticValue, Stop};
+use crate::utils::{LINEAR_SEARCH_MAX, sort};
 use bun_core::strings;
+use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::f64::consts;
 
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -456,31 +459,58 @@ fn own_property<'a>(
         .map(|property| property.1.clone())
 }
 
-/// `object[key] = value` on a plain object.
-pub(super) fn set_property<'a>(
-    properties: &mut Vec<(PropertyKey<'a>, StaticValue<'a>)>,
-    key: PropertyKey<'a>,
-    value: StaticValue<'a>,
-) -> Eval<()> {
-    // This sets the prototype, to an object or to `null`.
-    if key.as_str() == Some(b"__proto__") {
-        return if value.is_object() || value == StaticValue::Null {
-            Err(Stop::Abort)
-        } else {
-            Ok(())
+/// A plain object whose properties are being set.
+#[derive(Default)]
+pub(super) struct ObjectBuilder<'a> {
+    /// In insertion order.
+    properties: Vec<(PropertyKey<'a>, StaticValue<'a>)>,
+    /// The index of each string key after the first [`LINEAR_SEARCH_MAX`] properties.
+    indices: FxHashMap<Cow<'a, [u8]>, usize>,
+    symbols: Vec<usize>,
+}
+
+impl<'a> ObjectBuilder<'a> {
+    /// `object[key] = value`
+    pub(super) fn set(&mut self, key: PropertyKey<'a>, value: StaticValue<'a>) -> Eval<()> {
+        // This sets the prototype, to an object or to `null`.
+        if key.as_str() == Some(b"__proto__") {
+            return if value.is_object() || value == StaticValue::Null {
+                Err(Stop::Abort)
+            } else {
+                Ok(())
+            };
+        }
+        let len = self.properties.len();
+        let is_key = |&at: &usize| self.properties[at].0 == key;
+        let found = (0..len.min(LINEAR_SEARCH_MAX))
+            .find(is_key)
+            .or_else(|| match &key {
+                PropertyKey::String(key) => self.indices.get(key).copied(),
+                PropertyKey::Symbol(_) => self.symbols.iter().copied().find(is_key),
+            });
+        if let Some(at) = found {
+            self.properties[at].1 = value;
+            return Ok(());
+        }
+        match &key {
+            _ if len < LINEAR_SEARCH_MAX => {}
+            PropertyKey::String(key) => _ = self.indices.insert(key.clone(), len),
+            PropertyKey::Symbol(_) => self.symbols.push(len),
+        }
+        self.properties.push((key, value));
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> StaticValue<'a> {
+        // Indices come first in ascending order, then strings, then symbols, each in insertion order.
+        let rank = |(key, _): &(PropertyKey, StaticValue)| match (key.as_index(), key) {
+            (Some(index), _) => (0, index),
+            (None, PropertyKey::String(_)) => (1, 0),
+            (None, PropertyKey::Symbol(_)) => (2, 0),
         };
+        if !self.properties.is_sorted_by_key(rank) {
+            sort::sort_by_key(&mut self.properties, rank);
+        }
+        StaticValue::Object(self.properties)
     }
-    if let Some(property) = properties.iter_mut().find(|property| property.0 == key) {
-        property.1 = value;
-        return Ok(());
-    }
-    // Indices come first in ascending order, then strings, then symbols, each in insertion order.
-    let rank = |key: &PropertyKey| match (key.as_index(), key) {
-        (Some(index), _) => (0, index),
-        (None, PropertyKey::String(_)) => (1, 0),
-        (None, PropertyKey::Symbol(_)) => (2, 0),
-    };
-    let at = properties.partition_point(|property| rank(&property.0) <= rank(&key));
-    properties.insert(at, (key, value));
-    Ok(())
 }

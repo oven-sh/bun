@@ -32,24 +32,27 @@ describe("a file that its project has both among its own files and among those o
     "export function f(x: string | null) {\n  if (x == null) return 0;\n  return x.length;\n}\n" +
     "export const shown = (value: { a: string | null }) => `${value}`;\n";
   const names = ["no-unnecessary-condition", "restrict-template-expressions"];
-  const projects = (strict: boolean) => ({
+  const projects = (strict: { referencing: boolean; referenced: boolean }) => ({
     "tsconfig.json": JSON.stringify({
-      compilerOptions: { ...options, strict, noEmit: true },
+      compilerOptions: { ...options, strict: strict.referencing, noEmit: true },
       references: [{ path: "./tsconfig.lib.json" }],
     }),
     "tsconfig.lib.json": JSON.stringify({
-      compilerOptions: { ...options, strict: !strict, composite: true, outDir: "out" },
+      compilerOptions: { ...options, strict: strict.referenced, composite: true, outDir: "out" },
       include: ["lib"],
     }),
     "lib/a.ts": text,
   });
+  // The file gets its types from the referenced project, unless the config lists the project to take.
+  const inReferenced = (strict: boolean) => projects({ referencing: !strict, referenced: strict });
+  const inReferencing = (strict: boolean) => projects({ referencing: strict, referenced: !strict });
 
   test.concurrent.each([
     [false, [needsTheFlag, '5:58 Invalid type "{ a: string; }" of template literal expression.']],
     [true, ['5:58 Invalid type "{ a: string | null; }" of template literal expression.']],
   ])("--tsconfig: a rule is told strict: %p, with which the types were computed", async (strict, expected) => {
     const flags = [...rule(...names), "--tsconfig", "tsconfig.json", "lib/a.ts"];
-    const { errors, exitCode } = await lint(projects(strict), flags);
+    const { errors, exitCode } = await lint(inReferenced(strict), flags);
     expect(errors).toEqual(expected);
     expect(exitCode).toBe(1);
   });
@@ -58,11 +61,32 @@ describe("a file that its project has both among its own files and among those o
     [false, [needsTheFlag, "5:58 Invalid type used in template literal expression."]],
     [true, ["5:58 Invalid type used in template literal expression."]],
   ])("an oxlint config: a rule is told strict: %p, with which the types were computed", async (strict, expected) => {
-    const files = { ...projects(strict), ".oxlintrc.json": oxlintrc(...names) };
+    const files = { ...inReferenced(strict), ".oxlintrc.json": oxlintrc(...names) };
     const { errors, exitCode } = await lint(files, ["--type-aware", "lib/a.ts"]);
     expect(errors).toEqual(expected);
     expect(exitCode).toBe(1);
   });
+
+  test.concurrent.each([
+    [false, [needsTheFlag.replace("1:1", "0:1"), '5:58 Invalid type "{ a: string; }" of template literal expression.']],
+    [true, ['5:58 Invalid type "{ a: string | null; }" of template literal expression.']],
+  ])(
+    "parserOptions.project: a rule is told strict: %p, with which the types were computed",
+    async (strict, expected) => {
+      const files = {
+        ...inReferencing(strict),
+        "eslint.config.js": `export default [{
+        files: ["**/*.ts"],
+        plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+        languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { project: ["tsconfig.json"] } },
+        rules: { ${names.map(name => `"@typescript-eslint/${name}": "error"`).join(", ")} },
+      }];`,
+      };
+      const { errors, exitCode } = await lint(files, ["lib/a.ts"]);
+      expect(errors).toEqual(expected);
+      expect(exitCode).toBe(1);
+    },
+  );
 });
 
 test.concurrent("the inner part of a dotted namespace is a namespace whatever its name begins with", async () => {
@@ -133,3 +157,58 @@ describe("`export *` from a package that the file also requires, and that has ot
     expect([0, names.length]).toContain(errors.length);
   });
 });
+
+describe.each([
+  ["a property that does not exist", "declare const o: {};\nexport const root = o.dir;\n", "any"],
+  ["a spread of what is not iterable", "declare const o: {};\nexport const root = [...o][0];\n", "any"],
+  [
+    "a missing name in the type arguments of an import type",
+    'export interface Box<T> { v: T }\ndeclare const box: import("./b").Box<{ a: Missing }>;\nexport const root = box.v.a;\n',
+    "Missing",
+  ],
+])("a callback that reads an import whose initializer has %s", (_, imported, type) => {
+  const files = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { ...options, strict: true, module: "preserve", noEmit: true },
+    }),
+    "b.ts": imported,
+    "a.ts":
+      'import { root } from "./b";\ndeclare const names: string[];\ndeclare function use(texts: Map<string, string>): void;\n' +
+      "use(new Map(names.map(it => [it, root])));\n",
+  };
+
+  test.concurrent.each([[["a.ts"]], [["b.ts", "a.ts"]], [["--type-check", "a.ts"]]])(
+    "returns a tuple: %j",
+    async names => {
+      const flags = [...rule("no-unsafe-argument", "no-unsafe-return"), "--threads=1", "--tsconfig", "tsconfig.json"];
+      const { errors, exitCode } = await lint(files, [...flags, ...names]);
+      expect(errors).toEqual([
+        `4:5 Unsafe argument of type \`Map<string, ${type}>\` assigned to a parameter of type \`Map<string, string>\`.`,
+      ]);
+      expect(exitCode).toBe(1);
+    },
+  );
+});
+
+test.concurrent(
+  "a type that is inferred from a file with an error later in an import cycle is printed in full",
+  async () => {
+    const files = {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...options, strict: true, module: "preserve", noEmit: true },
+      }),
+      "a.ts":
+        'import { root } from "./b";\ndeclare const names: string[];\n' +
+        "export const f = { m() { return new Map(names.map(it => [it, root])); } };\n",
+      "b.ts": 'import "./c";\ndeclare const o: {};\nexport const root = o.dir;\n',
+      "c.ts": 'import { f } from "./a";\nexport const shown = `${f}`;\n',
+    };
+    const args = [...rule("restrict-template-expressions"), "--threads=1", "--tsconfig", "tsconfig.json"];
+    const { errors, exitCode } = await lint(files, [...args, "a.ts", "b.ts", "c.ts"]);
+    expect(errors).toEqual(['2:25 Invalid type "{ m(): Map<string, any>; }" of template literal expression.']);
+    expect(exitCode).toBe(1);
+  },
+);
+
+// It prints `Map<unknown, unknown>`.
+test.todo("a type that is inferred from a file with an error later in an import cycle, with --type-check");

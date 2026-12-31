@@ -620,8 +620,9 @@ declare module "bun:bake/client" {
     cb: (update: {
       /**
        * Whether the update also changed code that runs in the browser, which is already applied.
-       * For a router with `clientPages`, an update to a page has both; an update to a module that
-       * only the server imports has none.
+       * For a router with `clientPages`, an update to a page has both, unless it changed only what runs
+       * on the server, such as a server export. An update to a module that only the server imports
+       * has none.
        */
       clientCodeChanged: boolean;
     }) => void | Promise<void>,

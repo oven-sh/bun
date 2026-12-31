@@ -1,6 +1,6 @@
 use bun_install::integrity::Integrity;
 use bun_install::npm::{Architecture, Libc, OperatingSystem};
-use bun_install::{INVALID_PACKAGE_ID, Origin, PackageID};
+use bun_install::{Origin, PackageID};
 use bun_semver::String;
 
 use crate::lockfile_real::StringBuilder as LockfileStringBuilder;
@@ -57,7 +57,7 @@ impl Default for Meta {
             os: OperatingSystem::ALL,
             libc: Libc::NONE,
             _padding_libc: 0,
-            id: INVALID_PACKAGE_ID,
+            id: Meta::NOT_APPENDED,
             man_dir: String::default(),
             integrity: Integrity::default(),
             has_install_script: HasInstallScript::False,
@@ -67,6 +67,9 @@ impl Default for Meta {
 }
 
 impl Meta {
+    /// `id` until the package is a row of `Lockfile::packages`.
+    pub(crate) const NOT_APPENDED: PackageID = PackageID::new(u32::MAX);
+
     /// Does the `cpu` arch, `os` and `libc` match the requirements listed in the package?
     /// This is completely unrelated to "devDependencies", "peerDependencies", "optionalDependencies" etc
     pub fn is_disabled(&self, cpu: Architecture, os: OperatingSystem, libc: Libc) -> bool {
@@ -87,13 +90,6 @@ impl Meta {
 
     pub(crate) fn needs_update(&self) -> bool {
         self.has_install_script == HasInstallScript::Old
-    }
-
-    // The only concrete builder type used in install is the lockfile
-    // `StringBuilder`, so take it directly instead of a placeholder trait that
-    // nothing implements.
-    pub(crate) fn count(&self, buf: &[u8], builder: &mut LockfileStringBuilder<'_>) {
-        builder.count(self.man_dir.slice(buf));
     }
 
     pub(crate) fn init() -> Meta {

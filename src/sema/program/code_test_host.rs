@@ -2,11 +2,13 @@
 
 use super::*;
 use crate::fold::{FoldInputs, FoldOptions};
+use crate::hir::ImportPhase;
 use crate::hir_from_data::{DataModule, DataModuleTree, DataValue, HostValue, module_from_data};
 use crate::resolve::{
-    CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead, CodeRequest, FinishedFile,
-    HostPayload, HostResolution, LoaderRequest, MacroRequest, ParsedCode, TransformRequest,
-    TreeChange, is_declaration_file_name,
+    CaseSensitivity, CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead,
+    CodeRequest, FinishedFile, HostPayload, HostResolution, JsDocComments, LoaderRequest,
+    MacroRequest, ParsedCode, ParsedFile, TransformRequest, TreeChange, is_declaration_file_name,
+    parent_directory,
 };
 use bun_threading::io_thread_pool;
 use std::sync::Once;
@@ -47,6 +49,7 @@ pub(super) struct ParsePayload {
 
 pub(super) struct StatementsHost {
     pub(super) files: &'static [(&'static str, &'static str)],
+    pub(super) resolve_dir: Option<&'static str>,
     pub(super) claims: Vec<(&'static str, HostResolution)>,
     pub(super) runtime_modules: Vec<(&'static str, HostResolution)>,
     pub(super) code_request_count: AtomicUsize,
@@ -61,19 +64,22 @@ pub(super) struct StatementsHost {
     pub(super) loader_requests: Guarded<Vec<RecordedLoaderRequest>>,
     pub(super) plugin_sources: &'static [&'static str],
     pub(super) implied: Vec<(&'static str, Vec<HostResolution>)>,
+    pub(super) followed_on_request: Option<&'static [(&'static str, &'static str, &'static str)]>,
     pub(super) max_macro_values: usize,
     pub(super) macro_round_count: AtomicUsize,
     pub(super) transformed: &'static [&'static str],
+    pub(super) evaluated_texts: &'static [&'static str],
     pub(super) events: Guarded<Vec<HostEvent>>,
-    pub(super) is_case_sensitive: bool,
+    pub(super) case_sensitivity: CaseSensitivity,
     pub(super) threads: usize,
-    pub(super) io_pool: Option<io_thread_pool::Ref>,
+    pub(super) io_pool: Option<&'static bun_threading::ThreadPool>,
 }
 
 impl Default for StatementsHost {
     fn default() -> StatementsHost {
         StatementsHost {
             files: &[],
+            resolve_dir: None,
             claims: Vec::new(),
             runtime_modules: Vec::new(),
             code_request_count: AtomicUsize::new(0),
@@ -88,11 +94,13 @@ impl Default for StatementsHost {
             loader_requests: Guarded::new(Vec::new()),
             plugin_sources: &[],
             implied: Vec::new(),
+            followed_on_request: None,
             max_macro_values: 0,
             macro_round_count: AtomicUsize::new(0),
             transformed: &[],
+            evaluated_texts: &[],
             events: Guarded::new(Vec::new()),
-            is_case_sensitive: true,
+            case_sensitivity: CaseSensitivity::Sensitive,
             threads: 1,
             io_pool: None,
         }
@@ -105,7 +113,7 @@ impl StatementsHost {
         OUTPUT.call_once(bun_core::output::stdio::init);
         StatementsHost {
             threads,
-            io_pool: Some(io_thread_pool::acquire().into()),
+            io_pool: Some(io_thread_pool::get()),
             ..self
         }
     }
@@ -139,7 +147,7 @@ impl StatementsHost {
     }
 
     fn is_at_path(&self, file: &str, path: &[u8]) -> bool {
-        is_same_path(file.as_bytes(), path, self.is_case_sensitive)
+        is_same_path(file.as_bytes(), path, self.case_sensitivity)
     }
 
     fn find_by_path<'t, T>(&self, table: &'t [(&'static str, T)], path: &[u8]) -> Option<&'t T> {
@@ -157,7 +165,7 @@ impl StatementsHost {
 
     fn child_name<'p>(&self, directory: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
         let (start, rest) = path.split_at_checked(directory.len())?;
-        if !is_same_path(start, directory, self.is_case_sensitive) {
+        if !is_same_path(start, directory, self.case_sensitivity) {
             return None;
         }
         let rest = match directory.ends_with(b"/") {
@@ -174,8 +182,9 @@ impl StatementsHost {
             return FileKind::Declaration;
         }
         match plugin_language.or_else(|| ScriptKind::from_file_name(path)) {
-            Some(ScriptKind::Ts) | None => FileKind::Ts,
-            Some(ScriptKind::Tsx | ScriptKind::Js | ScriptKind::Jsx) => FileKind::Tsx,
+            Some(ScriptKind::Ts) | None => FileKind::Code(ScriptKind::Ts),
+            Some(ScriptKind::Tsx) => FileKind::Code(ScriptKind::Tsx),
+            Some(ScriptKind::Js | ScriptKind::Jsx) => FileKind::Code(ScriptKind::Jsx),
         }
     }
 }
@@ -196,9 +205,9 @@ impl Host for StatementsHost {
     }
 
     fn is_dir(&self, path: &[u8]) -> bool {
-        let is_same = |directory: &[u8]| is_same_path(directory, path, self.is_case_sensitive);
+        let is_same = |directory: &[u8]| is_same_path(directory, path, self.case_sensitivity);
         let mut directories =
-            (self.files.iter()).flat_map(|file| ancestors(dirname::<Posix>(file.0.as_bytes())));
+            (self.files.iter()).flat_map(|file| ancestors(parent_directory(file.0.as_bytes())));
         directories.any(is_same)
     }
 
@@ -214,8 +223,8 @@ impl Host for StatementsHost {
         names
     }
 
-    fn is_case_sensitive(&self) -> bool {
-        self.is_case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
 
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
@@ -241,7 +250,6 @@ impl Host for StatementsHost {
     ) -> hir::File<'s> {
         let file = FileBuilder {
             kind: self.file_kind(path),
-            is_js: is_javascript_file(self, path),
             legacy_decorators: options.experimental_decorators,
             source_len: text.len() as u32,
             ..FileBuilder::default()
@@ -283,11 +291,15 @@ impl Host for StatementsHost {
     }
 
     fn io_pool(&self) -> Option<&bun_threading::ThreadPool> {
-        self.io_pool.as_deref()
+        self.io_pool
     }
 }
 
 impl CodeHost for StatementsHost {
+    fn resolve_dir_of(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        self.resolve_dir.map(Vec::from)
+    }
+
     fn parse_runtime_tsconfig(&self, _arena: &Arena, text: &[u8]) -> Option<Json> {
         let names = strings::split(text, b"\n").filter(|name| !name.is_empty());
         let flags = names
@@ -303,6 +315,10 @@ impl CodeHost for StatementsHost {
             HostResolution::Unclaimed => self.resolve_runtime_module(request.specifier),
             claim => claim,
         }
+    }
+
+    fn leaves_packages_outside(&self) -> bool {
+        !self.claims.is_empty()
     }
 
     fn resolve_runtime_module(&self, specifier: &[u8]) -> HostResolution {
@@ -419,7 +435,7 @@ impl CodeHost for StatementsHost {
             host_values,
             payload: Some(Box::new(ParsePayload {
                 path: request.path.to_vec(),
-                reads_jsdoc: request.reads_jsdoc,
+                reads_jsdoc: request.jsdoc == JsDocComments::Read,
             })),
         }
     }
@@ -469,6 +485,25 @@ impl CodeHost for StatementsHost {
         self.record(HostEvent::FinishedFile(request.path.to_vec()));
         let implied = self.find_by_path(&self.implied, request.path);
         implied.cloned().unwrap_or_default()
+    }
+
+    fn is_evaluated_text(&self, path: &[u8]) -> bool {
+        self.evaluated_texts.iter().any(|it| it.as_bytes() == path)
+    }
+
+    fn follows_imports_on_request(&self) -> bool {
+        self.followed_on_request.is_some()
+    }
+
+    fn choose_imports_to_follow(&self, files: &[ParsedFile<'_, '_>]) -> Vec<(u32, Vec<u8>)> {
+        let position_of = |path: &str| files.iter().position(|it| it.file.path == path.as_bytes());
+        let followed = self.followed_on_request.unwrap_or_default().iter();
+        followed
+            .filter(|(needed, ..)| position_of(needed).is_some())
+            .filter_map(|(_, importer, imported)| {
+                Some((position_of(importer)? as u32, imported.as_bytes().to_vec()))
+            })
+            .collect()
     }
 }
 
@@ -521,7 +556,7 @@ impl<'s> StatementParser<'_, '_, 's> {
 
     fn finish(mut self, statements: &[StmtId], arena: &'s Arena) -> hir::File<'s> {
         self.file.body = self.file.list(statements);
-        if self.file.is_js && self.file.has_module_syntax {
+        if self.file.is_js() && self.file.has_module_syntax {
             self.file.set_strict_by_syntax();
         }
         let (mut file, _) = self.file.into_arena(arena, self.atoms.session());
@@ -636,6 +671,9 @@ impl<'s> StatementParser<'_, '_, 's> {
         if self.eat(b"import ") {
             return self.import_statement(start);
         }
+        if self.is_at(b"export * from ") {
+            return self.export_star_statement(start);
+        }
         if self.is_at(b"{ ") {
             let object = self.object()?;
             return Some(self.add_statement(StmtKind::ExportAssign(object), start));
@@ -685,10 +723,11 @@ impl<'s> StatementParser<'_, '_, 's> {
             named: Span::EMPTY,
             has_named_imports: false,
             type_only,
-            is_deferred: false,
+            phase: ImportPhase::Evaluation,
             mode: ResolutionMode::None,
             stmt: StmtId::NONE,
             attributes,
+            loaded_as: Atom::NONE,
         });
         Some(self.add_statement(StmtKind::Import(import), start))
     }
@@ -702,6 +741,26 @@ impl<'s> StatementParser<'_, '_, 's> {
         let attributes = self.object()?;
         self.file.import_attributes.push((start, attributes));
         Some(attributes)
+    }
+
+    fn export_star_statement(&mut self, start: u32) -> Option<StmtId> {
+        self.expect(b"export ")?;
+        let star_pos = self.offset();
+        self.expect(b"* ")?;
+        let alias_pos = self.offset();
+        self.expect(b"from ")?;
+        let specifier = self.string()?;
+        self.add_specifier_use(specifier, SpecifierKind::Import);
+        self.file.has_module_syntax = true;
+        let kind = StmtKind::ExportStar {
+            spec: specifier.text,
+            alias: Atom::NONE,
+            type_only: false,
+            mode: ResolutionMode::None,
+            star_pos,
+            alias_pos,
+        };
+        Some(self.add_statement(kind, start))
     }
 
     fn expression_statement(&mut self) -> Option<StmtId> {
@@ -763,15 +822,19 @@ impl<'s> StatementParser<'_, '_, 's> {
         let arguments = self.arguments()?;
         self.add_call_specifier_use(arguments[0], SpecifierKind::ImportCall);
         let args = self.file.list(&arguments);
-        Some(
-            self.file
-                .expr(ExprKind::ImportCall { args }, start, self.offset()),
-        )
+        Some(self.file.expr(
+            ExprKind::ImportCall {
+                args,
+                phase: ImportPhase::Evaluation,
+            },
+            start,
+            self.offset(),
+        ))
     }
 
     fn call(&mut self, callee: ExprId, start: u32) -> Option<ExprId> {
         let arguments = self.arguments()?;
-        let is_require_call = self.file.is_js
+        let is_require_call = self.file.is_js()
             && arguments.len() == 1
             && matches!(self.file[callee].kind, ExprKind::Ident(known::require));
         if is_require_call {
@@ -911,10 +974,11 @@ fn with_compile_inputs<'s, R>(
     let entry_points = to_paths(build.entry_points);
     then(&CompileInputs {
         entry_points: &entry_points,
-        main_module: MainModule::EntryPoint,
+        finds_entry_points: None,
         code: &build.code,
         fold: &fold,
         atoms: Interner::new_in(session),
+        run: None,
     })
 }
 
@@ -930,7 +994,6 @@ pub(super) fn with_compile_context<R>(
         let compile = CompileLoad {
             host: build.host,
             inputs,
-            shares_parsed_files: false,
         };
         let context = CodeLoadContext::new(session, &resolver, options, compile);
         test(&context)
@@ -940,9 +1003,8 @@ pub(super) fn with_compile_context<R>(
 pub(super) fn load_files<'s>(session: &'s Session, build: &TestBuild<'_>) -> Files<'s> {
     with_compile_inputs(session, build, |inputs| {
         let (options, roots) = (build.options.clone(), to_paths(build.roots));
-        Files::load_for_compile_with_parsed_files(
+        Files::load_for_compile(
             session,
-            None,
             build.host,
             options,
             RootFileNames::Listed(&roots),

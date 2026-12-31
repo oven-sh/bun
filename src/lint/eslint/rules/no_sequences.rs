@@ -5,8 +5,8 @@ pub struct NoSequences {
     allow_in_parentheses: bool,
 }
 
-const UNEXPECTED_COMMA_EXPRESSION: Message =
-    Message::new("unexpectedCommaExpression", "Unexpected use of comma operator.");
+const UNEXPECTED_COMMA_EXPRESSION: &Message =
+    &Message::new("unexpectedCommaExpression", "Unexpected use of comma operator.");
 
 /// Returns how many pairs of parentheses around `e` show that the comma operator is intentional. The parentheses a
 /// statement's syntax requires don't count as `e`'s. An arrow function body's do, and the syntax requires one pair.
@@ -52,7 +52,7 @@ impl Rule for NoSequences {
         };
         let after_first = first.outer_span().end;
         // oxlint points at everything between the first two expressions.
-        let location = match sequence.get(1).filter(|_| cx.language().is_oxlint) {
+        let location = match sequence.get(1).filter(|_| cx.language().is_oxlint()) {
             Some(second) => first.outer_span().between(second.outer_span()),
             None => {
                 let comma = skip_trivia(cx.text(), after_first);

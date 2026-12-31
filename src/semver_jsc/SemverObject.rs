@@ -19,7 +19,7 @@ pub(crate) fn order<'a>(
     let right_result = Version::parse(SlicedString::init(right, right));
 
     for (result, input) in [(&left_result, left), (&right_result, right)] {
-        if !result.valid {
+        if !result.is_valid() {
             return Err(heap.error(format_args!("Invalid SemVer: {}\n", bstr::BStr::new(input))));
         }
     }
@@ -45,7 +45,7 @@ pub(crate) fn satisfies<'a>(version: &'a [u8], range: &'a [u8]) -> bindgen::Resu
         return Ok(false);
     };
 
-    let group = query::parse(range, SlicedString::init(range, range))?;
+    let group = query::parse(range, SlicedString::init(range, range));
 
     if let Some(exact_version) = group.get_exact_version() {
         return Ok(parsed_version.eql(exact_version));
@@ -56,7 +56,7 @@ pub(crate) fn satisfies<'a>(version: &'a [u8], range: &'a [u8]) -> bindgen::Resu
 
 /// `bun:internal-for-testing`: `Group::intersects` on two range strings.
 pub(crate) fn intersects<'a>(left: &'a [u8], right: &'a [u8]) -> bindgen::Result<'a, bool> {
-    let left_group = query::parse(left, SlicedString::init(left, left))?;
-    let right_group = query::parse(right, SlicedString::init(right, right))?;
+    let left_group = query::parse(left, SlicedString::init(left, left));
+    let right_group = query::parse(right, SlicedString::init(right, right));
     Ok(left_group.intersects(left, &right_group, right))
 }

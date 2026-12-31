@@ -1,0 +1,2 @@
+[bun_bundler]
+"null_means_absent:src/bundler/ParseTask.rs" = 1

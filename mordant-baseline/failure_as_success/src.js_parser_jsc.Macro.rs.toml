@@ -1,0 +1,2 @@
+[bun_js_parser_jsc]
+"failure_as_success:src/js_parser_jsc/Macro.rs" = 1

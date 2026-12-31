@@ -3,7 +3,9 @@
 // It calls SQLite, so include it after the SQLite header of the module (lazy_sqlite3.h on macOS).
 
 #include "root.h"
+#include "OutPtr.h"
 #include "SqliteColumnNames.h"
+#include "SqlitePtr.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/Error.h>
@@ -25,7 +27,7 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 #if LAZY_LOAD_SQLITE
     WTF::String message;
     if (lazyLoadSQLite(&message) < 0) [[unlikely]] {
-        scope.throwException(globalObject, JSC::createError(globalObject, message));
+        scope.throwException(globalObject, JSC::createError(globalObject, message.impl()));
         return false;
     }
 #endif
@@ -61,7 +63,7 @@ inline JSC::JSUint8Array* sqliteBytes(JSC::JSGlobalObject* globalObject, const v
 // Throws `RangeError: Out of memory` for a string too long to convert, where utf8() aborts.
 inline WTF::UTF8CString tryUTF8(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, const WTF::String& string)
 {
-    auto utf8 = string.tryGetUTF8();
+    auto utf8 = tryMakeUTF8CString(string);
     if (!utf8) [[unlikely]] {
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
@@ -97,10 +99,28 @@ inline bool sqliteCommitsWhenFinalized(sqlite3_stmt* stmt)
 // function fails, the authorizer denies and the update hook isn't called. They check it before anything else.
 inline thread_local bool sqliteScriptIsForbidden = false;
 
-inline void sqliteFinalize(sqlite3_stmt* stmt, bool mayCallScript)
+template<typename T>
+void SqliteDeleter<T>::operator()(T* handle) const
+{
+    if constexpr (std::is_same_v<T, sqlite3>) {
+        sqlite3_close_v2(handle);
+    } else if constexpr (std::is_same_v<T, sqlite3_stmt>) {
+        WTF::SetForScope forbidScript { sqliteScriptIsForbidden, true };
+        sqlite3_finalize(handle);
+    } else if constexpr (std::is_same_v<T, sqlite3_session>) {
+        sqlite3session_delete(handle);
+    } else if constexpr (std::is_same_v<T, sqlite3_backup>) {
+        sqlite3_backup_finish(handle);
+    } else {
+        static_assert(std::is_fundamental_v<T>);
+        sqlite3_free(handle);
+    }
+}
+
+inline void sqliteFinalize(SqlitePtr<sqlite3_stmt>&& stmt, bool mayCallScript)
 {
     WTF::SetForScope forbidScript { sqliteScriptIsForbidden, !mayCallScript };
-    sqlite3_finalize(stmt);
+    sqlite3_finalize(stmt.release());
 }
 
 // The statement that called the function fails, so a commit that needs it is rolled back.
@@ -176,11 +196,19 @@ JSC::JSValue callSqliteCallback(const Module& module, JSC::JSObject* callback, J
 template<typename Module>
 bool appendSqliteArguments(const Module& module, JSC::TopExceptionScope& scope, JSC::MarkedArgumentBuffer& arguments, int argc, sqlite3_value** argv)
 {
+    arguments.ensureCapacity(arguments.size() + argc);
     for (int i = 0; i < argc; i++) {
         JSC::JSValue value = module.toJS(argv[i]);
-        if (scope.exception()) [[unlikely]]
+        if (scope.exception()) [[unlikely]] {
+            arguments.overflowCheckNotNeeded();
             return false;
+        }
         arguments.append(value);
+    }
+    if (arguments.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(module.globalObject));
+        JSC::throwOutOfMemoryError(module.globalObject, throwScope);
+        return false;
     }
     return true;
 }
@@ -206,7 +234,6 @@ private:
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(self->module.globalObject));
 
         JSC::MarkedArgumentBuffer arguments;
-        arguments.ensureCapacity(argc);
         if (!scope.exception() && appendSqliteArguments(self->module, scope, arguments, argc, argv)) [[likely]] {
             JSC::JSValue result = callSqliteCallback(self->module, self->callback, JSC::jsUndefined(), arguments);
             if (!scope.exception()) [[likely]]
@@ -294,7 +321,6 @@ private:
             return;
 
         JSC::MarkedArgumentBuffer arguments;
-        arguments.ensureCapacity(argc + 1);
         arguments.append(accumulator->value.get());
         if (appendSqliteArguments(module, scope, arguments, argc, argv)) [[likely]] {
             JSC::JSValue next = callSqliteCallback(module, callback, JSC::jsUndefined(), arguments);

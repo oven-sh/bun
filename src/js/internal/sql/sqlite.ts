@@ -1,3 +1,4 @@
+import type { DefinedSQLiteOptions } from "./options";
 import type { BaseQueryHandle, Query } from "./query";
 import type { DatabaseAdapter, OnConnected } from "./shared";
 
@@ -12,6 +13,7 @@ const { SQLDialect, SQLResultArray, firstKeyword } =
 const { SQLQueryResultMode } = require("internal/sql/query");
 const { closeTimeoutMs } = require("internal/sql/pool");
 const { SQLiteError } = require("internal/sql/errors");
+const { reportUncaughtException } = require("internal/shared");
 
 function toSQLiteError(err: unknown) {
   if (err && typeof err === "object" && "name" in err && err.name === "SQLiteError") {
@@ -125,7 +127,7 @@ interface SQLiteConnectionInfo {
 }
 
 class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Database, SQLiteQueryHandle> {
-  public readonly connectionInfo: Bun.SQL.__internal.DefinedSQLiteOptions;
+  public readonly connectionInfo: DefinedSQLiteOptions;
   public db: Database | null = null;
   public storedError: Error | null = null;
   public closed: boolean = false;
@@ -138,7 +140,7 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
   private waitingBegins: OnConnected<Database>[] = [];
   private closeHandlers: Set<(err: Error) => void> = new Set();
 
-  constructor(connectionInfo: Bun.SQL.__internal.DefinedSQLiteOptions) {
+  constructor(connectionInfo: DefinedSQLiteOptions) {
     super();
     this.connectionInfo = connectionInfo;
 
@@ -170,7 +172,7 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
     try {
       if (onconnect) onconnect(this.storedError);
     } catch (thrown) {
-      reportError(thrown);
+      reportUncaughtException(thrown);
     }
   }
 
@@ -252,7 +254,7 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
       const onclose: SQLiteConnectionInfo["onclose"] = $getByIdDirect(this.connectionInfo, "onclose");
       if (onclose) onclose(this.storedError);
     } catch (thrown) {
-      reportError(thrown);
+      reportUncaughtException(thrown);
     }
   }
 

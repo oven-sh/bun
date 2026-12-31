@@ -6,8 +6,8 @@ pub struct NoVarRequires {
     allow: Vec<Regex>,
 }
 
-const NO_VAR_REQS: Message =
-    Message::new("noVarReqs", "Require statement not part of import statement.");
+const NO_VAR_REQS: &Message =
+    &Message::new("noVarReqs", "Require statement not part of import statement.");
 
 impl NoVarRequires {
     fn check<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -19,12 +19,12 @@ impl NoVarRequires {
             return;
         }
         // For oxc `(require)` isn't an identifier.
-        if cx.language().is_oxlint && callee.is_parenthesized() {
+        if cx.language().is_oxlint() && callee.is_parenthesized() {
             return;
         }
         let is_used = match e.parent() {
             // For oxlint it's used wherever it isn't a statement, as long as it has one argument.
-            parent if cx.language().is_oxlint => {
+            parent if cx.language().is_oxlint() => {
                 let is_statement = matches!(parent, Node::Stmt(it) if it.tag() == StmtTag::Expr);
                 call.args().len() == 1 && (!is_statement || e.is_parenthesized())
             }

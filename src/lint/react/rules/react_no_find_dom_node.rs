@@ -6,11 +6,11 @@ use bun_lint::rule::Plugin;
 /// Disallow usage of findDOMNode
 pub struct NoFindDomNode;
 
-const NO_FIND_DOM_NODE: Message = Message::new(
+const NO_FIND_DOM_NODE: &Message = &Message::new(
     "noFindDOMNode",
     "Do not use findDOMNode. It doesn’t work with function components and is deprecated in StrictMode. See https://reactjs.org/docs/react-dom.html#finddomnode",
 );
-const OXLINT: Message = Message::new("", "Unexpected call to `findDOMNode`.");
+const OXLINT: &Message = &Message::new("", "Unexpected call to `findDOMNode`.");
 
 impl Rule for NoFindDomNode {
     const META: Meta = Meta::plugin(Plugin::React, "no-find-dom-node", Kind::None).recommended();
@@ -24,7 +24,7 @@ impl Rule for NoFindDomNode {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint skips `a.#findDOMNode()`.
         let is_mentioned =
-            file.find_name("findDOMNode").is_some() || (!file.language().is_oxlint && file.mentions("#findDOMNode"));
+            file.find_name("findDOMNode").is_some() || (!file.language().is_oxlint() && file.mentions("#findDOMNode"));
         if is_mentioned { Self::ON } else { On::new() }
     }
 
@@ -36,7 +36,7 @@ impl Rule for NoFindDomNode {
         let Some(callee) = e.callee() else {
             return;
         };
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             if callee.is_ident("findDOMNode") || is_member_called(callee, "findDOMNode") {
                 cx.report(callee, NO_FIND_DOM_NODE).listened_on(e);
             }

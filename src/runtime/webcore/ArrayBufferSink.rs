@@ -1,21 +1,23 @@
-use crate::webcore::streams;
-use bun_collections::{ByteVecExt, VecExt};
+use core::cell::Cell;
+
+use crate::webcore::streams::{self, Writable};
+use bun_collections::ByteVecExt;
 use bun_jsc::HostReturn as _;
 use bun_jsc::{ArrayBuffer, JSType, JSValue};
+use bun_ptr::{CellExt as _, VecCellExt as _};
 use bun_sys as syscall;
 
 #[derive(Default)]
 pub(crate) struct ArrayBufferSink {
-    pub(crate) bytes: Vec<u8>,
-    // allocator field dropped — global mimalloc (non-AST crate, see PORTING.md §Allocators)
-    pub(crate) done: bool,
-    pub(crate) streaming: bool,
-    pub(crate) as_uint8array: bool,
+    bytes: Cell<Vec<u8>>,
+    done: Cell<bool>,
+    streaming: Cell<bool>,
+    as_uint8array: Cell<bool>,
 }
 
 impl ArrayBufferSink {
-    pub(crate) fn start(&mut self, stream_start: &streams::Start) -> bun_sys::Result<()> {
-        self.bytes.clear_retaining_capacity();
+    pub(crate) fn start(&self, stream_start: &streams::Start) -> bun_sys::Result<()> {
+        self.bytes.clear();
 
         if let streams::Start::ArrayBufferSink {
             chunk_size,
@@ -24,30 +26,32 @@ impl ArrayBufferSink {
         } = *stream_start
         {
             if chunk_size > 0 {
-                if self.bytes.try_reserve_exact(chunk_size as usize).is_err() {
-                    return Err(syscall::Error::oom());
-                }
+                self.bytes
+                    .with_taken(|bytes| bytes.try_reserve_exact(chunk_size as usize))
+                    .map_err(|_| syscall::Error::oom())?;
             }
 
-            self.as_uint8array = as_uint8array;
-            self.streaming = stream;
+            self.as_uint8array.set(as_uint8array);
+            self.streaming.set(stream);
         }
 
-        self.done = false;
+        self.done.set(false);
         Ok(())
     }
 
     pub(crate) fn flush_from_js(
-        &mut self,
+        &self,
         cx: &bun_jsc::JsThread<'_>,
         _wait: bool,
     ) -> bun_sys::Result<JSValue> {
-        if self.streaming {
-            let value = if self.as_uint8array {
-                ArrayBuffer::create::<{ JSType::Uint8Array }>(cx.global(), self.bytes.slice())
-            } else {
-                ArrayBuffer::create::<{ JSType::ArrayBuffer }>(cx.global(), self.bytes.slice())
-            };
+        if self.streaming.get() {
+            let value = self.bytes.read(|bytes| {
+                if self.as_uint8array.get() {
+                    ArrayBuffer::create::<{ JSType::Uint8Array }>(cx.global(), bytes)
+                } else {
+                    ArrayBuffer::create::<{ JSType::ArrayBuffer }>(cx.global(), bytes)
+                }
+            });
             self.bytes.clear();
             // Host return: empty ⇒ the exception `create` left pending.
             return Ok(value.or_pending_exception());
@@ -56,73 +60,36 @@ impl ArrayBufferSink {
         Ok(JSValue::js_number(0.0))
     }
 
-    pub(crate) fn write(&mut self, data: &streams::Result) -> streams::result::Writable {
-        let len = match self.bytes.write(data.slice()) {
-            Ok(len) => len,
-            Err(_) => return streams::result::Writable::Err(syscall::Error::oom()),
-        };
-        streams::result::Writable::Owned(len as u64)
+    pub(crate) fn write(&self, data: &streams::Result<'_>) -> Writable<'static> {
+        let len = self.bytes.with_taken(|bytes| bytes.write(data.slice()));
+        Writable::Owned(u64::from(bun_core::handle_oom(len)))
     }
 
-    pub(crate) fn write_latin1(&mut self, data: &streams::Result) -> streams::result::Writable {
-        let len = match self.bytes.write_latin1(data.slice()) {
-            Ok(len) => len,
-            Err(_) => return streams::result::Writable::Err(syscall::Error::oom()),
-        };
-        streams::result::Writable::Owned(len as u64)
+    pub(crate) fn write_latin1(&self, data: &streams::Result<'_>) -> Writable<'static> {
+        let len = self
+            .bytes
+            .with_taken(|bytes| bytes.write_latin1(data.slice()));
+        Writable::Owned(u64::from(bun_core::handle_oom(len)))
     }
 
-    pub(crate) fn write_utf16(&mut self, text: &[u16]) -> streams::result::Writable {
-        let len = match self.bytes.write_utf16(text) {
-            Ok(len) => len,
-            Err(_) => return streams::result::Writable::Err(syscall::Error::oom()),
-        };
-        streams::result::Writable::Owned(len as u64)
+    pub(crate) fn write_utf16(&self, text: &[u16]) -> Writable<'static> {
+        let len = self.bytes.with_taken(|bytes| bytes.write_utf16(text));
+        Writable::Owned(u64::from(bun_core::handle_oom(len)))
     }
 
-    pub(crate) fn end(&mut self, _: Option<syscall::Error>) -> bun_sys::Result<()> {
+    pub(crate) fn end(&self, _: Option<syscall::Error>) -> bun_sys::Result<()> {
         Ok(())
-    }
-
-    /// # Safety
-    /// `this` is the allocation `JSSink::constructor` made for the JS wrapper, whose
-    /// `finalize` (the sole caller) frees it exactly once, here.
-    pub(crate) unsafe fn destroy(this: *mut Self) {
-        // SAFETY: reclaiming ownership drops `bytes` (Vec<u8> impls Drop) and
-        // frees the box.
-        drop(unsafe { bun_core::heap::take(this) });
-    }
-
-    pub(crate) fn end_from_js(
-        &mut self,
-        _cx: &bun_jsc::JsThread<'_>,
-    ) -> bun_sys::Result<ArrayBuffer> {
-        if self.done {
-            return Ok(ArrayBuffer::from_bytes(&mut [], JSType::ArrayBuffer));
-        }
-
-        self.done = true;
-        // `defer this.bytes = bun.Vec<u8>.empty` → take ownership, leave empty.
-        let mut bytes = core::mem::take(&mut self.bytes);
-        // Ownership transfers to JSC: the trait impl below converts the returned
-        // `ArrayBuffer` with `to_js_unchecked`, which installs
-        // `MarkedArrayBuffer_deallocator` (frees via `mi_free` on GC).
-        let owned = bytes.to_owned_slice();
-        Ok(ArrayBuffer::from_owned_bytes(
-            owned,
-            if self.as_uint8array {
-                JSType::Uint8Array
-            } else {
-                JSType::ArrayBuffer
-            },
-        ))
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
         // Since this is a JSSink, the NewJSSink function does @sizeOf(JSSink)
         // which includes @sizeOf(ArrayBufferSink).
-        self.bytes.capacity() as usize
+        self.bytes.capacity()
     }
+}
+
+impl crate::webcore::sink::WrappedSink for ArrayBufferSink {
+    type Wrapped = Box<Self>;
 }
 
 impl crate::webcore::sink::JsSinkType for ArrayBufferSink {
@@ -130,20 +97,19 @@ impl crate::webcore::sink::JsSinkType for ArrayBufferSink {
 
     crate::impl_js_sink_forwarders!();
 
-    unsafe fn finalize(this: *mut Self) {
-        // SAFETY: trait contract — `this` is the wrapper's live sink, which
-        // `JSSink::constructor` allocated for it alone; nothing uses it afterwards.
-        unsafe { Self::destroy(this) };
-    }
-    fn end_from_js(&mut self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
-        match Self::end_from_js(self, cx) {
-            // Not `to_js`: its `mi_is_in_heap_region` probe would skip the
-            // deallocator when the global allocator isn't mimalloc.
-            bun_sys::Result::Ok(ab) => bun_sys::Result::Ok(match ab.to_js_unchecked(cx.global()) {
-                Ok(v) => v,
-                Err(_) => JSValue::ZERO,
-            }),
-            bun_sys::Result::Err(e) => bun_sys::Result::Err(e),
-        }
+    fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+        let value = if self.done.replace(true) {
+            ArrayBuffer::create::<{ JSType::ArrayBuffer }>(cx.global(), b"")
+        } else {
+            let mut bytes = self.bytes.take();
+            bytes.shrink_to_fit();
+            let kind = if self.as_uint8array.get() {
+                JSType::Uint8Array
+            } else {
+                JSType::ArrayBuffer
+            };
+            ArrayBuffer::from_default_allocator(cx.global(), kind, bytes)
+        };
+        Ok(value.or_pending_exception())
     }
 }

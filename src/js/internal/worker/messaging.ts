@@ -252,7 +252,7 @@ function setupMainThreadPort(port: MessagePort, setEntryEvaluatedHook: (hook: ()
   mainThreadPort.on("message", handleMessageFromMainThreadGated);
 
   // Stored on ZigGlobalObject (WriteBarrier), not on globalThis, so user code
-  // can't observe or clobber it. WebWorker__entrySettled calls it once.
+  // can't observe or clobber it. GlobalScope::entry_settled calls it once.
   setEntryEvaluatedHook(() => {
     entryEvaluated = true;
     const pending = pendingMainPortMessages;

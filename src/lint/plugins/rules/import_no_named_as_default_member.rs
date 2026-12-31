@@ -11,11 +11,11 @@ use std::cell::OnceCell;
 /// Forbid use of exported name as property of default export.
 pub struct NoNamedAsDefaultMember;
 
-const CAUTION: Message = Message::new(
+const CAUTION: &Message = &Message::new(
     "",
     "Caution: `{{objectName}}` also has a named export `{{propName}}`. Check if you meant to write `import {{{propName}}} from '{{sourcePath}}'` instead.",
 );
-const OXLINT: Message = Message::new("", "{{module_name}} also has a named export {{export_name}}");
+const OXLINT: &Message = &Message::new("", "{{module_name}} also has a named export {{export_name}}");
 
 pub struct State<'a> {
     /// `None` for oxlint, which uses its module records.
@@ -49,7 +49,7 @@ impl Rule for NoNamedAsDefaultMember {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return (!is_waiting_for_modules(file) && file.modules().is_some()).then_some(State { maps: None });
         }
         if !file.has_stmts([StmtTag::Import]) {
@@ -131,7 +131,7 @@ fn file_imports<'a>(maps: &ExportMaps<'a>, cx: &Cx<'a, NoNamedAsDefaultMember>) 
             cx.report(at, PARSE_ERRORS)
                 .data("source", source_path)
                 .data("errors", export_map.errors_text())
-                .on_exit(false);
+                .when(When::Entering);
         }
     }
     file_imports
@@ -211,7 +211,7 @@ impl<'a> FileImport<'a> {
                         .data("export_name", debug(prop_name))
                         .data("export", prop_name)
                         .data("suggested_module_name", debug(self.source_path.bytes()))
-                        .on_exit(false);
+                        .when(When::Entering);
                 }
             }
             (Remote::ExportMap(export_map), Some(maps)) => {

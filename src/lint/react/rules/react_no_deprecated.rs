@@ -1,7 +1,7 @@
 use crate::util_ast::{get_component_properties, get_property_name_node, name_of_key};
 use crate::util_component_util::{Pragmas, is_es5_component, is_es6_component};
-use crate::util_prop_types::is_in_object_prototype;
 use crate::util_version::{Version, get_react_version_from_context};
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -10,8 +10,8 @@ use bun_lint::source::mention_bit;
 /// Disallow usage of deprecated methods.
 pub struct NoDeprecated;
 
-const DEPRECATED: Message =
-    Message::new("deprecated", "{{oldMethod}} is deprecated since React {{version}}{{newMethod}}{{refs}}");
+const DEPRECATED: &Message =
+    &Message::new("deprecated", "{{oldMethod}} is deprecated since React {{version}}{{newMethod}}{{refs}}");
 
 /// One entry of the object that `getDeprecated(pragma)` returns.
 struct Deprecated {

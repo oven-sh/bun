@@ -1,12 +1,18 @@
 use crate::prelude::*;
 
-/// Require or disallow metadata for fenced code blocks
-pub struct FencedCodeMeta {
-    is_never: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Always,
+    Never,
 }
 
-const MISSING_METADATA: Message = Message::new("missingMetadata", "Missing code block metadata.");
-const DISALLOWED_METADATA: Message = Message::new(
+/// Require or disallow metadata for fenced code blocks
+pub struct FencedCodeMeta {
+    mode: Mode,
+}
+
+const MISSING_METADATA: &Message = &Message::new("missingMetadata", "Missing code block metadata.");
+const DISALLOWED_METADATA: &Message = &Message::new(
     "disallowedMetadata",
     "Code block metadata is not allowed.",
 );
@@ -17,7 +23,7 @@ impl Rule for FencedCodeMeta {
 
     fn new(options: &Options) -> Self {
         FencedCodeMeta {
-            is_never: options.str(0) == Some("never"),
+            mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always },
         }
     }
 }
@@ -43,7 +49,7 @@ impl Listens for FencedCodeMeta {
             .unwrap_or_default();
         let fence_line = || util::lines(from_fence).next().unwrap_or_default();
         let meta = node.meta().filter(|it| !it.is_empty());
-        if !self.is_never {
+        if self.mode == Mode::Always {
             if let Some(lang) = node.lang().filter(|it| !it.is_empty())
                 && meta.is_none()
             {

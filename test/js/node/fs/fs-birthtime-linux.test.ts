@@ -85,12 +85,10 @@ describe.skipIf(!isLinux)("birthtime", () => {
     expect(bigintStats.birthtimeMs).toBeGreaterThan(0n);
     expect(bigintStats.birthtimeNs).toBeGreaterThan(0n);
 
-    // birthtimeMs should be close (within rounding)
-    const regularMs = BigInt(Math.floor(regularStats.birthtimeMs));
-    expect(bigintStats.birthtimeMs).toBe(regularMs);
-
-    // birthtimeNs should have nanosecond precision
-    expect(bigintStats.birthtimeNs).toBeGreaterThanOrEqual(bigintStats.birthtimeMs * 1000000n);
+    // The number can be the next millisecond: it has no digits left for the last 122 ns of one.
+    const [seconds, nanoseconds] = [bigintStats.birthtimeNs / 1000000000n, bigintStats.birthtimeNs % 1000000000n];
+    expect(regularStats.birthtimeMs).toBe(Number(seconds) * 1000 + Number(nanoseconds) / 1e6);
+    expect(bigintStats.birthtimeMs).toBe(bigintStats.birthtimeNs / 1000000n);
   });
 
   it("birthtime should be less than or equal to all other timestamps on creation", () => {

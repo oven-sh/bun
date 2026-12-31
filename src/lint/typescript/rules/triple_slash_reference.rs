@@ -26,7 +26,7 @@ pub struct TripleSlashReference {
     types: Policy,
 }
 
-const TRIPLE_SLASH_REFERENCE: Message = Message::new(
+const TRIPLE_SLASH_REFERENCE: &Message = &Message::new(
     "tripleSlashReference",
     "Do not use a triple slash reference for {{module}}, use `import` style instead.",
 );
@@ -68,7 +68,7 @@ impl TripleSlashReference {
             _ => return,
         };
         // oxlint ignores an import in a `declare module`.
-        let is_ignored = cx.language().is_oxlint && !matches!(stmt.parent(), Node::File(_));
+        let is_ignored = cx.language().is_oxlint() && !matches!(stmt.parent(), Node::File(_));
         if is_ignored {
             return;
         }

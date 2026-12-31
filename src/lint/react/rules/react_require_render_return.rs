@@ -17,8 +17,8 @@ use smallvec::SmallVec;
 /// Enforce ES5 or ES6 class for returning value in render function
 pub struct RequireRenderReturn;
 
-const NO_RENDER_RETURN: Message = Message::new("noRenderReturn", "Your render method should have a return statement");
-const REQUIRE_RENDER_RETURN: Message = Message::new("", "Your `render` method should have a `return` statement.");
+const NO_RENDER_RETURN: &Message = &Message::new("noRenderReturn", "Your render method should have a return statement");
+const REQUIRE_RENDER_RETURN: &Message = &Message::new("", "Your `render` method should have a `return` statement.");
 
 impl Rule for RequireRenderReturn {
     const META: Meta = Meta::plugin(Plugin::React, "require-render-return", Kind::None).recommended();
@@ -31,11 +31,11 @@ impl Rule for RequireRenderReturn {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // For upstream, what counts as a component depends on the code before it, so the work happens in `finish`.
-        if file.language().is_oxlint { On::new().funcs() } else { On::new().finish() }
+        if file.language().is_oxlint() { On::new().funcs() } else { On::new().finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        let is_candidate = if file.language().is_oxlint {
+        let is_candidate = if file.language().is_oxlint() {
             is_jsx(file) && file.mentions("render")
         } else {
             // Upstream treats `#render` like `render`.

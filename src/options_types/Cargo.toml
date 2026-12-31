@@ -26,5 +26,6 @@ bun_paths.workspace = true
 bun_removable_features.workspace = true
 bun_semver.workspace = true
 bun_wyhash.workspace = true
+bun_yarr.workspace = true
 bun_sys.workspace = true
 bun_url.workspace = true

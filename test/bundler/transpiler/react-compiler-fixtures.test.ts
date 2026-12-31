@@ -242,6 +242,12 @@ const MINIFY_SYNTAX_DIVERGENCE: Record<string, { compiledFunctions: number; buil
       compiledFunctions: 0,
       reason: "anonymized function expression becomes outlineable; 0 slots needed",
     },
+    // The fixture is `if (function useFoo() { "use memo"; ... }) {}`. The statement does nothing, so minify.syntax
+    // removes it, and the compiled function with it.
+    "nested-function-discovery-if-test-expr": {
+      compiledFunctions: 0,
+      reason: "the statement that holds the function is dead code",
+    },
     // minify.syntax constant-folds `const x = 0` into the `useMemo` dependency
     // array, turning `[x]` into `[0]`; the manual-memoization parser only accepts
     // identifier / member expressions as dependencies, so it errors. This is a
@@ -406,6 +412,16 @@ describe("react-compiler upstream fixtures", () => {
   test("fixture corpus is present", () => {
     // Guards against an accidentally-empty sync.
     expect(fixtures.length).toBeGreaterThan(1000);
+  });
+
+  // `compile` accepts a fixture with fewer memoized functions than upstream, or none, so only this total shows a lost
+  // one. It leaves out the fixtures that release builds skip. Update it when the fixtures are synced.
+  test.skipIf(!!FILTER)("no function stops being memoized", () => {
+    const memoized = compilable
+      .filter(f => !f.pragmas.keys().some(key => HANDLED_PRAGMAS.has(key)))
+      .map(f => compiled.get(f.name)!)
+      .flatMap(result => ("output" in result ? slotCounts(result.output) : []));
+    expect(memoized.length).toBeGreaterThanOrEqual(324);
   });
 
   describe.each(filtered.map(f => [f.name, f] as const))("%s", (name, f) => {

@@ -11,11 +11,13 @@ const ICU_RUNS: usize = 5;
 const ICU_LANGUAGES: usize = 6;
 const MODULE_TEXTS: usize = 7;
 const ENTRY_POINT_NEEDS: usize = 8;
-const RECORD_BYTES: [usize; 9] = [6, 8, 2, 12, 16, 12, 8, 16, 16];
+const FUNCTION_GROUPS: usize = 9;
+const GROUP_FUNCTIONS: usize = 10;
+const RECORD_BYTES: [usize; 11] = [6, 8, 2, 12, 16, 12, 8, 16, 16, 8, 4];
 const BASE_ADDRESS: u64 = 0x1_0000;
 
 #[derive(Default)]
-struct SectionBytes([Vec<u8>; 9]);
+struct SectionBytes([Vec<u8>; 11]);
 
 impl SectionBytes {
     fn push_u16s(&mut self, section: usize, values: &[u16]) {
@@ -51,12 +53,23 @@ pub(crate) fn encode_table(table: &TrimTable) -> Vec<u8> {
         sections.push_u16s(EDGES, &[edge.from.index(), edge.to.index()]);
         sections.0[EDGES].extend([edge.strength as u8, u8::from(edge.is_followed)]);
     }
-    for set in &table.sets {
+    for (index, set) in table.sets.iter().enumerate() {
+        let groups = table.functions.in_sets.get(index);
+        let groups = groups.map_or(&[][..], Vec::as_slice);
         let first_member = sections.record_count(SET_MEMBERS);
-        sections.push_u32s(FEATURE_SETS, &[first_member, set.len() as u32]);
+        let count = set.len() + groups.len();
+        sections.push_u32s(FEATURE_SETS, &[first_member, count as u32]);
         for feature in set.iter() {
             sections.push_u16s(SET_MEMBERS, &[feature.index()]);
         }
+        for group in groups {
+            sections.push_u16s(SET_MEMBERS, &[Feature::INDEX_LIMIT as u16 + group]);
+        }
+    }
+    for builtins in &table.functions.builtins {
+        let first_function = sections.record_count(GROUP_FUNCTIONS);
+        sections.push_u32s(FUNCTION_GROUPS, &[first_function, builtins.len() as u32]);
+        sections.push_u32s(GROUP_FUNCTIONS, builtins);
     }
     for range in &table.ranges {
         let AddressRange { start, end } = range.range;
@@ -134,6 +147,7 @@ fn empty_table() -> TrimTable {
         icu_languages: Vec::new(),
         module_texts: Vec::new(),
         entry_point_needs: Vec::new(),
+        functions: FunctionGroups::default(),
     }
 }
 
@@ -223,6 +237,10 @@ fn sample_table() -> TrimTable {
                 sometimes: Some(SetIndex(1)),
             },
         ],
+        functions: FunctionGroups {
+            builtins: vec![vec![3, 5], vec![4]],
+            in_sets: vec![vec![], vec![0], vec![0, 1]],
+        },
     }
 }
 
@@ -335,7 +353,7 @@ fn four_letter_language() {
 
 #[test]
 fn tables_round_trip() {
-    assert_eq!(encode_table(&empty_table()).len(), 104);
+    assert_eq!(encode_table(&empty_table()).len(), 120);
     for table in [empty_table(), sample_table()] {
         assert_eq!(parse_trim_table(&encode_table(&table)), Ok(table));
     }

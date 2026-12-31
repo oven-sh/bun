@@ -7,7 +7,7 @@ use std::borrow::Cow;
 /// Enforce that `get()` types should be assignable to their equivalent `set()` type.
 pub struct RelatedGetterSetterPairs;
 
-const MISMATCH: Message = Message::new(
+const MISMATCH: &Message = &Message::new(
     "mismatch",
     "`get()` type should be assignable to its equivalent `set()` type.",
 );
@@ -16,7 +16,7 @@ const MISMATCH: Message = Message::new(
 /// accessor is a `TSAbstractMethodDefinition`, which upstream skips and tsgolint checks.
 fn accessor(member: Member<'_>, kind: MemberKind) -> Option<Func<'_>> {
     let is_abstract = || member.flags().contains(Flags::ABSTRACT);
-    (member.kind() == kind && (!is_abstract() || member.file().language().is_oxlint))
+    (member.kind() == kind && (!is_abstract() || member.file().language().is_oxlint()))
         .then(|| member.func())?
 }
 
@@ -118,7 +118,7 @@ impl RelatedGetterSetterPairs {
         {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return Self::check_members(members, cx);
         }
         // The last getter and the last setter with a name form the pair.

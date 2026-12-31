@@ -1,7 +1,7 @@
 // JSON read from UTF-8 bytes must give what JSON.parse gives for the text TextDecoder makes of the same bytes: the same value
 // or the same error. Every case is drawn from a seed. JSON_FROM_BYTES_SEED and JSON_FROM_BYTES_CASES choose other cases.
 import { describe, expect, test } from "bun:test";
-import { isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const firstSeed = Number(process.env.JSON_FROM_BYTES_SEED ?? 1);
@@ -348,6 +348,9 @@ describe("JSON from UTF-8 bytes against JSON.parse of the decoded text", () => {
       [0xff, 0xbf, 0xbf],
     ];
     const plain = [0xe4, 0xb8, 0xad];
+    // The runner of CI has a collection follow every expect(), and this test compares 1,449 times.
+    const fromBytes: unknown[] = [];
+    const fromText: unknown[] = [];
     for (const tail of ['"\n', '",1]          \n', '"                 \n']) {
       for (let count = 1; count <= 6; count++) {
         for (let place = 0; place < count; place++) {
@@ -356,11 +359,13 @@ describe("JSON from UTF-8 bytes against JSON.parse of the decoded text", () => {
             for (let i = 0; i < count; i++) inner.push(...(i === place ? sequence : plain));
             const open = tail.startsWith('",') ? [0x5b, 0x22] : [0x22];
             const bytes = new Uint8Array([...open, ...inner, ...encoder.encode(tail)]);
-            expect(Bun.JSONL.parse(bytes)).toEqual(Bun.JSONL.parse(decode(bytes)));
+            fromBytes.push([hex(bytes), Bun.JSONL.parse(bytes)]);
+            fromText.push([hex(bytes), Bun.JSONL.parse(decode(bytes))]);
           }
         }
       }
     }
+    expect(fromBytes).toEqual(fromText);
   });
 
   test("`read` counts three bytes for each U+FFFD that stands for an invalid sequence", () => {
@@ -518,5 +523,59 @@ describe("JSON from UTF-8 bytes against JSON.parse of the decoded text", () => {
     shared.set(encoder.encode(text + "\n"));
     expect(Bun.JSONL.parseChunk(shared, 0, written).values).toEqual([JSON.parse(text)]);
     expect(Bun.JSONL.parse(shared.subarray(0, written))).toEqual([JSON.parse(text)]);
+  });
+
+  // Bytes are decoded in batches that end at the first newline after 16 KB.
+  test.each([
+    ["whole lines", '1\n"\u6f22" \r\n\n[2]\n3'],
+    ["a value of several lines", '1\n{\n"a"\n:\n[\n2\n,\n3\n]\n}\n4\n'],
+    ["a Latin-1 value of two lines", '["\xe9"\n]\n2\n'],
+    ["blank lines", "1\n\n \n\n"],
+    ["an invalid line", "1\n{]\n2\n"],
+    ["two values on a line", "1\n2 3\n4\n"],
+    ["an unfinished value", '1\n[\n2,\n"a'],
+  ])("%s at the end of a batch", (_, lines) => {
+    for (const first of ["abc", "\u6f22"]) {
+      for (let shift = 0; shift <= lines.length + 2; shift++) {
+        const text = `"${first}${Buffer.alloc(16 * 1024 - 5 - shift, "a")}"\n${lines}`;
+        const fromText = Bun.JSONL.parseChunk(text);
+        expect(Bun.JSONL.parseChunk(encoder.encode(text))).toEqual({
+          ...fromText,
+          read: Buffer.byteLength(text.slice(0, fromText.read)),
+        });
+      }
+    }
+  });
+
+  test.each(["a", "\xe9", "\u6f22"])("values of several lines of %s that span batches", character => {
+    const line = Buffer.alloc(600, character).toString();
+    const values = [3, 40, 1, 400, 20, 20, 20, 2].map(length => Array(length).fill(line));
+    const bytes = encoder.encode(values.map(value => JSON.stringify(value, null, 1)).join("\n"));
+    expect(Bun.JSONL.parseChunk(bytes)).toEqual({ values, read: bytes.length, done: true, error: null });
+  });
+
+  // Windows has no Bun.mmap.
+  test.skipIf(isWindows)("names read from a mapped file that changes are the names of the properties", async () => {
+    using dir = tempDir("jsonl-changing", {
+      "bytes": `{"${Buffer.alloc(256, "a")}":1}`,
+      "fixture.mjs": `
+        const bytes = Bun.mmap("bytes");
+        if (!Bun.isMainThread) {
+          postMessage("ready");
+          for (let i = 0; ; i++) Atomics.store(bytes, 2 + (i & 255), 97 + (i % 23));
+        }
+        await new Promise((onmessage, onerror) => Object.assign(new Worker(import.meta.url), { onmessage, onerror }));
+        let missing = 0;
+        for (let i = 0; i < ${isDebug ? 500 : 50_000}; i++) {
+          const [value] = i & 1 ? Bun.JSONL.parse(bytes) : Bun.JSONL.parseChunk(bytes).values;
+          if (value[Buffer.from(Object.keys(value)[0]).toString()] !== 1) missing++;
+        }
+        console.log(missing);
+        process.exit(0);
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "fixture.mjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   });
 });

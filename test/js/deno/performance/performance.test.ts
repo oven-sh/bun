@@ -73,14 +73,14 @@ test(function performanceMeasure() {
   const markName1 = "mark1";
   const measureName1 = "measure1";
   const measureName2 = "measure2";
-  const mark1 = performance.mark(markName1);
   // Measure against the inaccurate-but-known-good wall clock
   const now = new Date().valueOf();
+  const mark1 = performance.mark(markName1);
   return new Promise((resolve, reject) => {
     setTimeout(() => {
       try {
-        const later = new Date().valueOf();
         const measure1 = performance.measure(measureName1, markName1);
+        const later = new Date().valueOf();
         const measure2 = performance.measure(measureName2, undefined, markName1);
         assert(measure1 instanceof PerformanceMeasure);
         assertEquals(measure1.detail, null);

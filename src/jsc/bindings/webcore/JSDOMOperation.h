@@ -33,7 +33,6 @@ class IDLOperation {
 public:
     using ClassParameter = JSClass*;
     using Operation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*, ClassParameter);
-    using StaticOperation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*);
 
     // FIXME: Remove this after FunctionCallResolveNode is fixed not to pass resolved scope as |this| value.
     // https://bugs.webkit.org/show_bug.cgi?id=225397
@@ -45,29 +44,19 @@ public:
             return castThisValue<JSClass>(lexicalGlobalObject, callFrame.thisValue());
     }
 
-    template<Operation operation, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
+    template<Operation operation>
     static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral operationName)
     {
         auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
 
         auto* thisObject = cast(lexicalGlobalObject, callFrame);
-        if constexpr (shouldThrow != CastedThisErrorBehavior::Assert) {
-            if (!thisObject) [[unlikely]]
-                return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, operationName);
-        } else
-            ASSERT(thisObject);
+        if (!thisObject) [[unlikely]]
+            return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, operationName);
 
         ASSERT_GC_OBJECT_INHERITS(thisObject, JSClass::info());
 
         // FIXME: We should refactor the binding generated code to use references for lexicalGlobalObject and thisObject.
         RELEASE_AND_RETURN(throwScope, (operation(&lexicalGlobalObject, &callFrame, thisObject)));
-    }
-
-    template<StaticOperation operation, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
-    static JSC::EncodedJSValue callStatic(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, const char*)
-    {
-        // FIXME: We should refactor the binding generated code to use references for lexicalGlobalObject.
-        return operation(&lexicalGlobalObject, &callFrame);
     }
 };
 

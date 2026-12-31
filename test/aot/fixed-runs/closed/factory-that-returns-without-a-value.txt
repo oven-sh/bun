@@ -1,0 +1,18 @@
+A mock's factory ends in a return without a value: the build panicked with an index out of bounds. The tests that do not load the module run as ever.
+#### a.test.mjs
+import { mock, test } from "bun:test";
+mock.module("./lib.mjs", () => {
+  console.log("| CASE factory runs");
+  return;
+});
+test("a", async () => {
+  try {
+    console.log("| CASE loaded", Object.keys(await import("./lib.mjs")).join());
+  } catch (error) {
+    console.log("| CASE caught", error.name, error.message);
+  }
+});
+#### lib.mjs
+export const v = "real v";
+#### package.json
+{}

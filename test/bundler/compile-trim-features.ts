@@ -1,5 +1,6 @@
 import { builtinFeatureUses, readTrimTable } from "bun:internal-for-testing";
-import { bunEnv, bunExe, tempDir, tempDirWithBunTypes } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir, tempDirWithBunTypes } from "harness";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import { guardFeatureOf } from "../../scripts/build/trim/builtin-uses";
 import {
@@ -9,8 +10,11 @@ import {
   type FeatureName,
   type TrimFeature,
 } from "../../scripts/build/trim/features";
+import { describeFiller } from "../../scripts/build/trim/report";
 import type { TrimTable } from "../../scripts/build/trim/table";
 import type { BuiltinEntry } from "../../scripts/build/trim/types";
+import { declare } from "../aot/harness/capabilities";
+import { readPe, sizeOfCopiedTable } from "../internal/trim/pe-file";
 
 export const repositoryRoot: string = join(import.meta.dir, "..", "..");
 
@@ -40,25 +44,39 @@ export function getMappedSegments(file: Buffer): Buffer[] {
     );
 }
 
+/** A floor under the number of features that an executable lacks. What Bun's own modules use hangs on the platform in places, and the counts are those of Linux. */
+export const atLeastOnLinux = (count: number): number => (isLinux ? count : 0);
+
 export const model: FeatureModel = loadFeatures(repositoryRoot);
 export const builtinEntries: BuiltinEntry[] = builtinFeatureUses();
 export const isModule = ({ kind }: BuiltinEntry): boolean => kind === "Module";
 export const isNamedFromGlobalObject = ({ kind, hasHiddenRoot }: BuiltinEntry): boolean =>
   !hasHiddenRoot && kind !== "Module" && kind !== "InternalModule" && kind !== "NativeBinding";
 
-using probe = tempDir("compile-trim-probe", { "hello.ts": 'console.log("hello world");' });
-const probed = Bun.spawnSync({
-  cmd: [bunExe(), "build", "--compile", "--trim", "hello.ts", "--outfile", "hello"],
-  cwd: String(probe),
-  env: bunEnv,
-  stdout: "pipe",
-  stderr: "pipe",
-});
-export const trimProbe: { stderr: string; exitCode: number } = {
-  stderr: probed.stderr.toString(),
-  exitCode: probed.exitCode,
-};
-export const canTrim: boolean = !trimProbe.stderr.includes("this build of Bun doesn't support --trim");
+function readTableOfThisBun(): TrimTable | undefined {
+  try {
+    return readTrimTable(bunExe());
+  } catch (error) {
+    if (String((error as Error).message).includes("this build of Bun doesn't support --trim")) return undefined;
+    throw error;
+  }
+}
+
+const table: TrimTable | undefined = readTableOfThisBun();
+export const canTrim: boolean = table !== undefined;
+
+/** What a build with --trim says. */
+export function probeTrim(): { stderr: string; exitCode: number | null } {
+  using probe = tempDir("compile-trim-probe", { "hello.ts": 'console.log("hello world");' });
+  const probed = Bun.spawnSync({
+    cmd: [bunExe(), "build", "--compile", "--trim", "hello.ts", "--outfile", "hello"],
+    cwd: String(probe),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { stderr: probed.stderr.toString(), exitCode: probed.exitCode };
+}
 
 const featuresByKey = new Map<string, FeatureName>();
 for (const { name } of model.features) {
@@ -96,6 +114,7 @@ export function textOf(feature: FeatureName): string {
 
 export function saysFeatureWasRemoved(stderr: string, feature: FeatureName): boolean {
   if (stderr.includes(`--trim removed ${textOf(feature)} from this executable`)) return true;
+  if (stderr.includes(`This executable doesn't include ${textOf(feature)}, but the program needs it`)) return true;
   // One of Bun's own modules may catch the error and put its message into one of its own: util.inspect into an AssertionError, inspector.open() into the line that Node prints.
   if (stderr.includes(`rror: ${textOf(feature)} was removed by --trim because your code never uses it by name.`))
     return true;
@@ -158,7 +177,6 @@ export function narrowestNameOf(feature: FeatureName): string | undefined {
   return narrowestTrimFeature(model, feature)?.name;
 }
 
-const table: TrimTable | undefined = canTrim ? readTrimTable(bunExe()) : undefined;
 if (table !== undefined && table.featuresHash !== model.hash)
   throw new Error("this Bun was linked with another list of features than src/trim/features");
 
@@ -174,6 +192,34 @@ function nameOf(index: number): FeatureName {
 export function featuresThatKeep(address: number, removed: readonly FeatureName[]): FeatureName[] | undefined {
   const range = table?.ranges.find(({ start, end }) => start <= address && address < end);
   return range && table!.sets[range.set]!.map(nameOf).filter(name => !removed.includes(name));
+}
+
+const wordsOfBlock = 128;
+// What --trim writes over data and over code: src/trim/removable_features/trap.rs.
+const fillers = [0, 0xf4f4f4f4];
+
+/**
+ * The size of an executable without what --trim has removed, to be compared with that of another build. A Windows executable has at most 32
+ * sections, so only the largest holes leave its file. The others are filled, and blocks that hold only filler do not count.
+ */
+export function sizeLeftIn(path: string): number {
+  if (!isWindows) return statSync(path).size;
+  const executable = readPe(path);
+  const { file } = executable;
+  const words = new Uint32Array(file.buffer, file.byteOffset, file.length >> 2);
+  let blocks = 0;
+  for (let start = 0; start < words.length; start += wordsOfBlock) {
+    const first = words[start]!;
+    if (!fillers.includes(first) || words.subarray(start, start + wordsOfBlock).some(word => word !== first)) blocks++;
+  }
+  return blocks * wordsOfBlock * 4 - sizeOfCopiedTable(executable);
+}
+
+// How many bytes of this Bun leave with `removed` while every other feature stays.
+export function bytesThatLeaveWith(removed: readonly FeatureName[]): number {
+  return (table?.ranges ?? [])
+    .filter(({ set }) => table!.sets[set]!.every(index => removed.includes(nameOf(index))))
+    .reduce((sum, { start, end }) => sum + end - start, 0);
 }
 
 // Where the bytes that go with `feature` are in this Bun, given the features that were removed from an executable.
@@ -209,7 +255,7 @@ export function describeBytesRemovedWith(feature: FeatureName, removedIndexes: r
         const kept = sets[set]!.filter(index => !removed.has(index)).map(nameOf);
         return `${cuttable} bytes that can be cut and ${fillOnly} that can only be filled go with ${sets[set]!.map(nameOf).join(", ")}; kept: ${kept.join(", ") || "none"}`;
       }),
-    `${holes.length} holes`,
+    describeFiller(holes.map(hole => hole.bytes)),
     ...holes.flatMap(({ bytes, bytesOfFeature }, index) =>
       bytesOfFeature > 0
         ? [`hole ${index + 1} by size: ${bytes} bytes, ${bytesOfFeature} of them go with ${feature}`]
@@ -253,3 +299,5 @@ export function removedOnlyWith(name: string): string[] {
   }
   return chosen.slice(1).map(each => each.name);
 }
+
+declare("--trim support", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));

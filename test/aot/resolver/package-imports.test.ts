@@ -1,4 +1,4 @@
-import { describe } from "../supported";
+import { describe } from "../with-compiler";
 import { packageFiles, testResolution, type Pin, type ResolutionCase } from "./resolution-cases";
 
 type Answer = string | null | [onImport: string | null, onRequire: string | null];
@@ -38,7 +38,7 @@ const fixtures: ImportsFixture[] = [
     { "#up": null, "#abs": null, "#nm": null, "#dots": null },
   ],
   ["null-target", { "#n": null, "#m": { bun: null, default: "./d.js" } }, ["d.js"], { "#n": null, "#m": null }],
-  ["hash", { "#": "./hash.js", "#/x": "./x.js" }, ["hash.js", "x.js"], { "#": null, "#/x": null }],
+  ["hash", { "#": "./hash.js", "#/x": "./x.js" }, ["hash.js", "x.js"], { "#": null, "#/x": "x.js" }],
   ["not-a-map", "./x.js", ["x.js"], { "#a": null }],
   [
     "extensions",

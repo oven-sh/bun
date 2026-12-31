@@ -1125,6 +1125,87 @@ export {};
     reports: {},
     exitCode: 0,
   },
+  // ── long lists of siblings ──
+  ...(
+    [
+      [
+        "a chain of 12,000 `else if`",
+        "a.js",
+        () => fn(seq(12_000, i => `if (a === ${i} || b === ${i}) {}`, " else ") + " else if (b === 7) {}"),
+        { "no-dupe-else-if": "error" },
+        { "no-dupe-else-if": 1 },
+      ],
+      [
+        "60,000 parameters before the last one that is used",
+        "a.js",
+        () => `export function f(${seq(60_000, i => `a${i}, `)}used, unused) { return used; }\n`,
+        { "no-unused-vars": "error" },
+        { "no-unused-vars": 1 },
+      ],
+      [
+        "30,000 pairs of accessors in an object and in a class",
+        "a.js",
+        () => {
+          const pairs = (separator: string) =>
+            seq(30_000, i => `get a${i}() {}${separator} set a${i}(v) {}${separator}\n`);
+          return `x = {\n${pairs(",")}set b(v) {}, get c() {}, d: 1, set c(v) {} };\nclass A {\n${pairs("")}static set a0(v) {} }\n`;
+        },
+        { "accessor-pairs": "error", "grouped-accessor-pairs": "error" },
+        { "accessor-pairs": 2, "grouped-accessor-pairs": 1 },
+      ],
+      [
+        "an object pattern with 50,000 properties that is assigned an object literal",
+        "a.js",
+        () => `({ ${seq(50_000, i => `a${i}, `)}b } = { ${seq(50_000, i => `a${i}: 1, `)}b });\n`,
+        { "no-self-assign": "error" },
+        { "no-self-assign": 1 },
+      ],
+      [
+        "the static value of an object with 150,000 properties",
+        "a.js",
+        () => `const o = { ${seq(150_000, i => `a${i}: "", `)}a7: "u" };\nRegExp("", o.a7);\nRegExp("", o.a8);\n`,
+        { "require-unicode-regexp": "error" },
+        { "require-unicode-regexp": 1 },
+      ],
+      [
+        "an enum with 400,000 values",
+        "a.ts",
+        () => `enum E {\n${seq(400_000, i => `a${i} = ${i},\n`)}b = 7 }\n`,
+        { "@typescript-eslint/no-duplicate-enum-values": "error" },
+        { "@typescript-eslint/no-duplicate-enum-values": 1 },
+      ],
+      [
+        "an enum with 120,000 bitwise expressions",
+        "a.ts",
+        () => `enum E {\n${seq(120_000, i => `a${i} = z | 1,\n`)}b = other | 1, z = 1 }\n`,
+        { "@typescript-eslint/prefer-literal-enum-member": ["error", { allowBitwiseExpressions: true }] },
+        { "@typescript-eslint/prefer-literal-enum-member": 1 },
+      ],
+      [
+        "an interface with 200,000 methods",
+        "a.ts",
+        () => `interface I {\n${seq(200_000, i => `m${i}(): void;\n`)}m199999(a: 1): void; m7(a: 1): void }\n`,
+        { "@typescript-eslint/adjacent-overload-signatures": "error" },
+        { "@typescript-eslint/adjacent-overload-signatures": 1 },
+      ],
+      [
+        "a class with 50,000 getters that return a literal",
+        "a.ts",
+        () => `class A {\n${seq(50_000, i => `get a${i}() { return 1; }\n`)}set a7(v) {} }\n`,
+        { "@typescript-eslint/class-literal-property-style": "error" },
+        { "@typescript-eslint/class-literal-property-style": 49_999 },
+      ],
+    ] as const
+  ).map(([name, file, text, rules, reports]): Case => ({
+    name,
+    isHeavy: true,
+    file,
+    text,
+    rules,
+    eslint: true,
+    reports,
+    exitCode: 1,
+  })),
   // ── only the type checker: the rule never queries a type ──
   ...(
     [
@@ -1154,5 +1235,26 @@ export {};
     reports: {},
     exitCode: 0,
   })),
+  {
+    name: "an async function with 8,000 variables and 8,000 branches",
+    file: "a.js",
+    text: () =>
+      `let shared = 0;\nexport async function f(a) {\n${seq(8_000, i => `  let v${i} = a;\n  if (v${i}) a();\n`)}` +
+      `  shared = shared + (await a());\n}\n`,
+    rules: { "require-atomic-updates": "error" },
+    eslint: true,
+    reports: { "require-atomic-updates": 1 },
+    exitCode: 1,
+  },
+  {
+    name: "a method with 64 calls of a function that has its name",
+    file: "a.js",
+    text: () =>
+      `class A extends React.Component {\n  a() {\n    b(this.state.c);\n${rep("    a();\n", 64)}  }\n` +
+      `  d() {\n    this.setState({ c: a() });\n  }\n}\n`,
+    rules: { "react/no-access-state-in-setstate": "error" },
+    reports: { "react/no-access-state-in-setstate": 255 },
+    exitCode: 1,
+  },
   ...reactCompiler,
 ];

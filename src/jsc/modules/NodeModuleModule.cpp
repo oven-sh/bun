@@ -15,9 +15,16 @@
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/CallData.h>
 #include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSModuleEnvironment.h>
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSModuleNamespaceObject.h>
+#include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/SyntheticModuleRecord.h>
 #include <JavaScriptCore/IteratorOperations.h>
 #include "JavaScriptCore/Completion.h"
 #include "JavaScriptCore/JSNativeStdFunction.h"
+#include <wtf/ScopedLambda.h>
 #include "JSCommonJSExtensions.h"
 
 #include "PathInlines.h"
@@ -151,7 +158,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleModuleConstructor,
     // We are cutting a huge corner by not doing all that work.
     // This code is only to support babel.
     auto& vm = JSC::getVM(globalObject);
-    JSString* idString = JSC::jsString(vm, WTF::String("."_s));
+    JSString* idString = JSC::jsString(vm, WTF::String("."_s).releaseImpl());
 
     JSString* dirname = jsEmptyString(vm);
 
@@ -168,7 +175,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleModuleConstructor,
         idString = idValue.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
-        auto index = idString->tryGetValue()->reverseFind('/', idString->length());
+        auto index = reverseFind(idString->tryGetValue(), '/', idString->length());
 
         if (index != WTF::notFound) {
             dirname = JSC::jsSubstring(globalObject, idString, 0, index);
@@ -204,7 +211,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsBuiltinModule,
         return JSValue::encode(jsBoolean(false));
     }
 
-    auto moduleStr = moduleName.toWTFString(globalObject);
+    String moduleStr = moduleName.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, JSValue::encode(jsBoolean(false)));
 
     return JSValue::encode(jsBoolean(Bun::isBuiltinModule(moduleStr)));
@@ -223,8 +230,9 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWrap, (JSC::JSGlobalObject * globalObject, JS
     JSString* prefix = jsString(
         vm,
         String(
-            "(function (exports, require, module, __filename, __dirname) { "_s));
-    JSString* suffix = jsString(vm, String("\n});"_s));
+            "(function (exports, require, module, __filename, __dirname) { "_s)
+            .releaseImpl());
+    JSString* suffix = jsString(vm, String("\n});"_s).releaseImpl());
 
     RELEASE_AND_RETURN(scope, JSValue::encode(jsString(globalObject, prefix, code, suffix)));
 }
@@ -242,11 +250,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleCreateRequire,
     }
 
     auto argument = callFrame->uncheckedArgument(0);
-    auto val = argument.toWTFString(globalObject);
+    String val = argument.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!isAbsolutePath(val)) {
-        WTF::URL url(val);
+        WTF::URL url(val.impl());
         if (!url.isValid()) {
             ERR::INVALID_ARG_VALUE(scope, globalObject,
                 "filename"_s, argument,
@@ -276,8 +284,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeModuleCreateRequire,
     }
 
     // Called in a Bun.ModuleGraph's context: that graph's require().
-    RELEASE_AND_RETURN(
-        scope, JSValue::encode(Bun::JSCommonJSModule::createBoundRequireFunction(vm, globalObject, val, Bun::currentModuleGraph(defaultGlobalObject(globalObject)))));
+    JSObject* require = Bun::JSCommonJSModule::createBoundRequireFunction(vm, globalObject, val, Bun::currentModuleGraph(defaultGlobalObject(globalObject)));
+    if (Bun::hasCompiledModules()) [[unlikely]] {
+        RETURN_IF_EXCEPTION(scope, {});
+        Bun::didCreateRequire(vm, callFrame, require);
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(require));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveFileName,
@@ -320,7 +332,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveFileName,
                 if (filenameValue && filenameValue.isString()) {
                     fromValue = filenameValue;
                 } else {
-                    auto idValue = obj->getIfPropertyExists(globalObject, vm.propertyNames->id);
+                    auto idValue = obj->getIfPropertyExists(globalObject, JSC::Identifiers::idAtom());
                     RETURN_IF_EXCEPTION(scope, {});
 
                     if (idValue && idValue.isString()) {
@@ -357,7 +369,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveFileName,
                 return {};
             }
 
-            WTF::Vector<BunString> paths;
+            WTF::Vector<Bun::OwnedString> paths;
 
             // Iterate through the array using forEachInIterable
             forEachInIterable(globalObject, pathsValue, [&](JSC::VM&, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue item) {
@@ -368,28 +380,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveFileName,
                 if (scope.exception())
                     return;
 
-                BunString pathRef = Bun::toStringRef(pathStr);
-                if (!Bun::tryAppendWithinLimit(paths, pathRef)) [[unlikely]] {
-                    pathRef.deref();
+                if (!Bun::tryAppendWithinLimit(paths, Bun::toStringRef(WTF::move(pathStr)))) [[unlikely]]
                     throwOutOfMemoryError(lexicalGlobalObject, scope);
-                }
             });
-
-            if (scope.exception()) {
-                // Clean up on exception
-                for (auto& path : paths) {
-                    path.deref();
-                }
-                return {};
-            }
+            RETURN_IF_EXCEPTION(scope, {});
 
             result = Bun__resolveSyncWithPaths(globalObject, JSC::JSValue::encode(moduleName), JSValue::encode(fromValue), false, true, paths.begin(), paths.size());
-
-            // Clean up BunStrings to avoid leaking
-            for (auto& path : paths) {
-                path.deref();
-            }
-
             RETURN_IF_EXCEPTION(scope, {});
 
             if (!JSC::JSValue::decode(result).isString()) {
@@ -542,7 +538,7 @@ JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String reques
         } else if (parent.pathsArrayLazy && parent.filename) {
             auto filenameValue = parent.filename->value(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            auto filename = Bun::toString(filenameValue);
+            auto filename = Bun::toString(filenameValue->get());
             auto paths = JSValue::decode(Resolver__nodeModulePathsJSValue(&filename, globalObject, true));
             RELEASE_AND_RETURN(scope, paths);
         } else {
@@ -557,7 +553,7 @@ JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String reques
         dirname = Bun::pathDirname(globalObject, parent.filename);
         RETURN_IF_EXCEPTION(scope, {});
     } else {
-        dirname = jsString(vm, String("."_s));
+        dirname = jsString(vm, String("."_s).releaseImpl());
     }
 
     JSValue values[] = { dirname };
@@ -626,11 +622,11 @@ static JSValue getModuleCacheObject(VM& vm, JSObject* moduleObject)
 {
     // See getBuiltinModulesObject for why this needs a top exception scope.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    JSObject* cache = uncheckedDowncast<Zig::GlobalObject>(moduleObject->globalObject())
-                          ->lazyRequireCacheObject();
+    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(moduleObject->globalObject());
+    JSValue cache = Bun::requireCacheOf(globalObject, Bun::testFileModuleGraph(globalObject), nullptr);
     // An executable compiled ahead of time whose code never names the cache lacks the function that makes it. Its own files are never listed, so the cache is empty.
     if (!cache && vm.hasCompiledCode() && scope.tryClearException())
-        return JSC::constructEmptyObject(moduleObject->globalObject());
+        return JSC::constructEmptyObject(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     return cache;
 }
@@ -661,7 +657,7 @@ static JSValue getBuiltinModulesObject(VM& vm, JSObject* moduleObject)
     args.ensureCapacity(countof(builtinModuleNames));
 
     for (unsigned i = 0; i < countof(builtinModuleNames); ++i) {
-        args.append(JSC::jsOwnedString(vm, String(builtinModuleNames[i])));
+        args.appendWithCrashOnOverflow(JSC::jsOwnedString(vm, String(builtinModuleNames[i]).impl()));
     }
 
     auto* globalObject = defaultGlobalObject(moduleObject->globalObject());
@@ -749,8 +745,8 @@ JSC_DEFINE_CUSTOM_GETTER(nodeModuleWrapper,
         vm, global, 1, "onMutate"_s,
         jsFunctionSetCJSWrapperItem, JSC::ImplementationVisibility::Public,
         JSC::NoIntrinsic));
-    args.append(jsString(vm, String(commonJSDefaultWrapperStart)));
-    args.append(jsString(vm, String(commonJSDefaultWrapperEnd)));
+    args.append(jsString(vm, String(commonJSDefaultWrapperStart).releaseImpl()));
+    args.append(jsString(vm, String(commonJSDefaultWrapperEnd).releaseImpl()));
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     NakedPtr<JSC::Exception> returnedException = nullptr;
@@ -818,7 +814,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRunMain, (JSGlobalObject * globalObject, JSC:
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto name = callFrame->argument(0).toWTFString(globalObject);
+    String name = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     // JSC::loadAndEvaluateModule() takes a key.
@@ -892,10 +888,111 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPreloadModules,
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
+// Empty if the export stays as it is.
+static JSValue changedBuiltinExport(JSGlobalObject* globalObject, JSObject* exports, const Identifier& name, JSValue current)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+
+    PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
+    bool isOwn = exports->methodTable()->getOwnPropertySlot(exports, globalObject, name, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isOwn) {
+        JSValue value = slot.getValue(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (value == current)
+            return {};
+        if (!value.isObject()) {
+            // process.title is another string each time it is read.
+            bool isSameValue = sameValue(globalObject, value, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            return isSameValue ? JSValue() : value;
+        }
+        // Module.wrapper is another object each time it is read.
+        if (slot.isCustom()) {
+            JSValue again = slot.getValue(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (again != value)
+                return {};
+        }
+        return value;
+    }
+
+    JSValue inherited = exports->get(globalObject, name);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (inherited == current)
+        return {};
+    // exportObjectProperties() binds the methods that an object inherits. Other exports were the object's own.
+    auto* bound = dynamicDowncast<JSBoundFunction>(current);
+    if (!bound || bound->boundThis() != exports)
+        return jsUndefined();
+    if (inherited == bound->targetFunction())
+        return {};
+    if (!inherited.isCallable())
+        return inherited;
+    RELEASE_AND_RETURN(scope, bindInheritedMethod(globalObject, exports, name, asObject(inherited)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // The getters of a module can load other modules.
+    MarkedArgumentBuffer records;
+    auto* mocks = defaultGlobalObject(globalObject)->onLoadPlugins.virtualModules.get();
+    for (auto& entry : testFileModuleLoader(defaultGlobalObject(globalObject))->moduleMap().values()) {
+        auto* record = entry->record() ? dynamicDowncast<SyntheticModuleRecord>(entry->record()) : nullptr;
+        if (!record || !record->moduleEnvironmentMayBeNull())
+            continue;
+        String key = record->moduleKey().string();
+        if (!key.startsWith("node:"_s) || (mocks && (mocks->contains(key) || mocks->contains(key.substring("node:"_s.length())))))
+            continue;
+        records.append(record);
+    }
+    if (records.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+
+    for (size_t i = 0; i < records.size(); i++) {
+        auto* record = uncheckedDowncast<SyntheticModuleRecord>(records.at(i).asCell());
+        auto* moduleNamespace = record->getModuleNamespace(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue defaultExport = moduleNamespace->get(globalObject, JSC::Identifiers::defaultAtom());
+        RETURN_IF_EXCEPTION(scope, {});
+        auto* exports = defaultExport.getObject();
+        if (!exports)
+            continue;
+
+        auto* environment = record->moduleEnvironment();
+        for (auto& exportEntry : record->exportEntries().values()) {
+            const auto& name = exportEntry.exportName;
+            if (name == JSC::Identifiers::defaultAtom())
+                continue;
+            SymbolTableEntry::Fast variable = environment->symbolTable()->get(name.impl());
+            // An export that nothing has read yet is read off the object later.
+            JSValue current = variable.isNull() ? JSValue() : environment->variableAt(variable.scopeOffset()).get();
+            if (!current)
+                continue;
+
+            JSValue value = changedBuiltinExport(globalObject, exports, name, current);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!value)
+                continue;
+            moduleNamespace->overrideExportValue(globalObject, name, value);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        JSC::AOT::syncBuiltinExports(globalObject, [&](JSObject* exports, const Identifier& name, JSValue current) {
+            return changedBuiltinExport(globalObject, exports, name, current);
+        });
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+#endif
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
@@ -904,7 +1001,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRegister, (JSGlobalObject * globalObject, JSC
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
-extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t portable, BunString* outDirectory, BunString* outMessage);
+extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t portable, Bun::OwnedString* outDirectory, Bun::OwnedString* outMessage);
 extern "C" BunString Bun__NodeCompileCache__getDir();
 extern "C" void Bun__NodeCompileCache__flush();
 
@@ -941,8 +1038,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEnableCompileCache,
     }
 
     BunString directoryStr = Bun::toString(directory);
-    BunString outDirectory = { BunStringTag::Empty, {} };
-    BunString outMessage = { BunStringTag::Empty, {} };
+    Bun::OwnedString outDirectory;
+    Bun::OwnedString outMessage;
     int32_t status = Bun__NodeCompileCache__enable(
         directory.isNull() ? nullptr : &directoryStr, portable, &outDirectory, &outMessage);
 
@@ -950,10 +1047,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEnableCompileCache,
     Bun::putDirectNamed(vm, result, "status"_s, JSC::jsNumber(status));
     if (!outMessage.isEmpty()) {
         JSValue message = outMessage.transferToJS(globalObject);
-        if (scope.exception()) [[unlikely]] {
-            outDirectory.deref();
-            return {};
-        }
+        RETURN_IF_EXCEPTION(scope, {});
         Bun::putDirectNamed(vm, result, "message"_s, message);
     }
     if (!outDirectory.isEmpty()) {
@@ -968,7 +1062,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetCompileCacheDir,
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {
-    BunString dir = Bun__NodeCompileCache__getDir();
+    auto dir = Bun::OwnedString::adopt(Bun__NodeCompileCache__getDir());
     if (dir.isEmpty()) {
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
@@ -1091,7 +1185,7 @@ static JSC::Structure* createNodeModuleSourceMapEntryStructure(JSC::VM& vm, JSC:
     RELEASE_ASSERT(offset == 3);
     structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "originalSource"), 0, offset);
     RELEASE_ASSERT(offset == 4);
-    structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->name, 0, offset);
+    structure = Structure::addPropertyTransition(vm, structure, JSC::Identifiers::nameAtom(), 0, offset);
     RELEASE_ASSERT(offset == 5);
 
     return structure;
@@ -1123,7 +1217,7 @@ static JSC::Structure* createNodeModuleSourceMapOriginStructure(JSC::VM& vm, JSC
     Structure* structure = globalObject->structureCache().emptyObjectStructureForPrototype(globalObject, globalObject->objectPrototype(), 4);
     PropertyOffset offset;
 
-    structure = Structure::addPropertyTransition(vm, structure, vm.propertyNames->name, 0, offset);
+    structure = Structure::addPropertyTransition(vm, structure, JSC::Identifiers::nameAtom(), 0, offset);
     RELEASE_ASSERT(offset == 0);
     structure = Structure::addPropertyTransition(vm, structure, Identifier::fromString(vm, "line"), 0, offset);
     RELEASE_ASSERT(offset == 1);
@@ -1160,7 +1254,8 @@ void addNodeModuleConstructorProperties(JSC::VM& vm,
             JSObject* moduleConstructor = JSModuleConstructor::create(
                 init.vm, static_cast<Zig::GlobalObject*>(init.owner));
             init.set(moduleConstructor);
-            JSC::AOT::hostDidCreateNodeModule(init.owner, moduleConstructor);
+            if (init.vm.hasCompiledCode()) [[unlikely]]
+                JSC::AOT::hostDidCreateNodeModule(init.owner, moduleConstructor);
         });
 
     globalObject->m_nodeModuleSourceMapEntryStructure.initLater(

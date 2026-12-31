@@ -141,6 +141,22 @@ private:
     const WTF::ASCIILiteral m_message;
 };
 
+// A value of the wrong type throws `TypeError: Type error`.
+struct WebIDLMemberContext : Detail::ContextBase<WebIDLMemberContext> {
+    using ElementContext = Detail::ElementOf<WebIDLMemberContext>;
+
+    auto source() const
+    {
+        return "member"_s;
+    }
+
+    template<typename String>
+    void throwGenericTypeError(JSC::JSGlobalObject& global, JSC::ThrowScope& scope, String&&) const
+    {
+        JSC::throwTypeError(&global, scope);
+    }
+};
+
 // A value of the wrong type throws what src/runtime/node/util/validators.rs does: `The "name" property must be of type string, got number`.
 struct ValidatorArgumentContext : Detail::ContextBase<ValidatorArgumentContext> {
     using ElementContext = Detail::ElementOf<ValidatorArgumentContext>;
@@ -163,7 +179,7 @@ struct ValidatorArgumentContext : Detail::ContextBase<ValidatorArgumentContext> 
     {
         // `JSValue::type_name` in src/jsc/JSValue.rs.
         bool isArray = m_actual.isCell() && (m_actual.asCell()->type() == JSC::ArrayType || m_actual.asCell()->type() == JSC::DerivedArrayType);
-        WTF::String actual = isArray ? WTF::String("array"_s) : JSC::jsTypeStringForValue(&global, m_actual)->value(&global).data;
+        WTF::String actual = isArray ? WTF::String("array"_s) : JSC::jsTypeStringForValue(&global, m_actual)->value(&global)->get();
         WTF::String index = m_index ? WTF::makeString('[', *m_index, ']') : WTF::emptyString();
         Bun::throwError(&global, scope, ErrorCode::ERR_INVALID_ARG_TYPE,
             WTF::makeString("The \""_s, m_name, index, "\" property must be of type "_s, m_expected, ", got "_s, actual));

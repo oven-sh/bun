@@ -1,11 +1,12 @@
 use bun_removable_features::Feature;
+use bun_sort::SharedSort;
 
 use crate::model::{EdgeStrength, FeatureEdge, FeatureEdges};
 
 impl FeatureEdges {
     pub fn new(mut edges: Vec<FeatureEdge>) -> FeatureEdges {
         edges.retain(|edge| edge.from != edge.to);
-        edges.sort_unstable_by_key(|edge| (edge.from, edge.to));
+        edges.shared_sort_by_key(|edge| (edge.from, edge.to));
         edges.dedup_by(|duplicate, merged| {
             let is_same_pair = (duplicate.from, duplicate.to) == (merged.from, merged.to);
             if is_same_pair {

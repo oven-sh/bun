@@ -10,13 +10,14 @@
 #[path = "oxlint_categories.rs"]
 mod categories;
 
-use super::flat::{ConfigError, Reader, Semantics};
+use super::flat::{ConfigError, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
-use super::{Config, ConfigObject, Pattern, oxlint_options, presets, shape};
+use super::{Config, ConfigObject, GlobalIgnores, Pattern, oxlint_options, presets, shape};
 use crate::context::Severity;
 use crate::fix::SuggestionKind;
 use crate::js_plugin;
+use crate::language::ConfigFlavor;
 use crate::linter::registry::{
     Registry, canonical_oxlint_plugin, is_oxlint_rule_key, oxlint_rule_key, oxlint_written_name,
     parse_rule_id,
@@ -26,6 +27,7 @@ use crate::options::Json;
 use crate::paths;
 use crate::rule::{Meta, Plugin};
 use bun_core::strings;
+use bun_sema::resolve::ScriptKind;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::borrow::Cow;
 use std::hash::BuildHasher;
@@ -88,12 +90,11 @@ pub fn is_missing_in_oxlint(meta: &Meta) -> bool {
     oxlint_category(meta.plugin, meta.name).is_none()
 }
 
-/// True if oxlint runs the rule on TypeScript code (`is_typescript`) or on other code. This is the part of its
-/// `should_run` that depends on the language.
-pub fn oxlint_runs_on(meta: &Meta, is_typescript: bool) -> bool {
-    let lists = match is_typescript {
-        true => categories::NOT_TYPESCRIPT,
-        false => categories::TYPESCRIPT_ONLY,
+/// True if oxlint runs the rule on code of this kind. This is the part of its `should_run` that depends on the language.
+pub fn oxlint_runs_on(meta: &Meta, kind: ScriptKind) -> bool {
+    let lists = match kind {
+        ScriptKind::Ts | ScriptKind::Tsx => categories::NOT_TYPESCRIPT,
+        ScriptKind::Js | ScriptKind::Jsx => categories::TYPESCRIPT_ONLY,
     };
     // oxlint lists most of the rules that typescript-eslint extends under their ESLint names.
     let is_of = |plugin: Plugin| {
@@ -491,6 +492,14 @@ fn printed_patterns(json: &Json, key: &[u8]) -> Option<Json> {
     Some(Json::Array(printed.map(Json::String).collect()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileRole {
+    /// The file that the config is built from.
+    Root,
+    /// A file that another one extends.
+    Extended,
+}
+
 impl Rc<'_, '_> {
     /// Builds `languageOptions` from `env`, `globals`, `parser` and `parserOptions`.
     fn language_options(&self, json: &Json) -> Json {
@@ -660,13 +669,13 @@ impl Rc<'_, '_> {
         Ok(())
     }
 
-    /// Adds the objects for the file `json`, which is in `directory`. `is_extended` means another file extends it.
+    /// Adds the objects for the file `json`, which is in `directory`.
     /// Returns its rules merged with those of the files it extends, as oxlint stores them.
     fn file(
         &mut self,
         json: &Json,
         directory: &[u8],
-        is_extended: bool,
+        role: FileRole,
     ) -> Result<Vec<WrittenRule>, ConfigError> {
         if json.as_object().is_none() {
             return Err(ConfigError::new(&[b"Unexpected non-object config."]));
@@ -674,7 +683,7 @@ impl Rc<'_, '_> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
             return Err(ConfigError::new(&[b"Too many levels of \"extends\"."]));
         }
-        if is_extended {
+        if role == FileRole::Extended {
             shape::check(json)?;
         }
         // A plugin that an override lists is available everywhere.
@@ -695,7 +704,7 @@ impl Rc<'_, '_> {
         for extended in extends {
             // An object that an `oxlint.config.ts` imported.
             if extended.as_object().is_some() {
-                extended_rules.push(self.file(extended, directory, true)?);
+                extended_rules.push(self.file(extended, directory, FileRole::Extended)?);
                 continue;
             }
             let Some(name) = extended.as_str() else {
@@ -724,7 +733,7 @@ impl Rc<'_, '_> {
                 ]));
             };
             let file = paths::resolve(directory, &portable);
-            let read = self.file(&extended, paths::dirname(&file), true);
+            let read = self.file(&extended, paths::dirname(&file), FileRole::Extended);
             extended_rules.push(read.map_err(|error| {
                 ConfigError::new(&[
                     b"invalid config file ",
@@ -772,14 +781,12 @@ impl Rc<'_, '_> {
         self.file_plugins.extend_from_slice(&plugins);
         self.plugins.extend_from_slice(&plugins);
         // All patterns are relative to the extending file.
-        let is_root_file = !is_extended;
-
         let ignore_patterns = strings_of(json.get(b"ignorePatterns"));
-        if !ignore_patterns.is_empty() && is_root_file {
+        if !ignore_patterns.is_empty() && role == FileRole::Root {
             self.reader.objects.push(ConfigObject {
-                ignore_lines: Some(IgnoreLines::of_oxlint(&ignore_patterns)),
-                is_global_ignores: true,
-                ignores_inside_only: true,
+                global_ignores: Some(GlobalIgnores {
+                    lines: Some(IgnoreLines::of_oxlint(&ignore_patterns)),
+                }),
                 ..ConfigObject::default()
             });
         }
@@ -805,7 +812,7 @@ impl Rc<'_, '_> {
             rules: self.rules(json)?,
             ..ConfigObject::default()
         };
-        if is_root_file {
+        if role == FileRole::Root {
             base.language_options = self.language_options(json);
             // oxlint's default, which an `env` replaces and an override adds to. An extended file's `env` doesn't
             // count.
@@ -831,11 +838,11 @@ impl Rc<'_, '_> {
         let rules = extended.fold(written_rules(json), merged);
         // All files' plugins are on, or oxlint's defaults if no file lists any.
         let on = self.named_plugins.clone().unwrap_or(plugins);
-        if !is_extended {
+        if role == FileRole::Root {
             let rule_entries: Vec<_> = (rules.iter().map(|it| (&it.id[..], &it.setting))).collect();
             self.reject_invalid_options(&rule_entries, &on)?;
         }
-        if is_merged && !is_extended {
+        if is_merged && role == FileRole::Root {
             self.apply_later_aliases(&rules)?;
         }
 
@@ -875,7 +882,7 @@ impl Rc<'_, '_> {
             self.overrides.push((object, plugins));
         }
         // One override at a time, starting with those of the extended files.
-        if !is_extended {
+        if role == FileRole::Root {
             for (override_entries, plugins) in &self.override_rules {
                 let rule_entries: Vec<_> = override_entries
                     .iter()
@@ -941,6 +948,7 @@ impl Rc<'_, '_> {
                     has_only_severity: true,
                     yields: false,
                     defaults: Vec::new(),
+                    written: None,
                 });
             }
         }
@@ -1224,8 +1232,7 @@ impl Config {
             reader: Reader {
                 registry,
                 base_path: base_path.clone(),
-                prefers_typescript_rules: true,
-                has_every_rule: false,
+                flavor: ConfigFlavor::Oxlint,
                 objects: Vec::new(),
                 notes: Vec::new(),
                 advice: Vec::new(),
@@ -1264,13 +1271,13 @@ impl Config {
         ];
         rc.reader.objects.push(ConfigObject {
             ignores: Some(ignored.iter().map(|it| Pattern::new(it)).collect()),
-            is_global_ignores: true,
+            global_ignores: Some(GlobalIgnores { lines: None }),
             ..ConfigObject::default()
         });
         // A placeholder for the categories' rules, which are only known once all files are read.
         let categories_at = rc.reader.objects.len();
         rc.reader.objects.push(ConfigObject::default());
-        rc.file(json, &base_path, false)?;
+        rc.file(json, &base_path, FileRole::Root)?;
         rc.reader.objects[categories_at].rules =
             rc.category_rules(&rc.categories, &|it| rc.has_plugin(it));
         rc.reader.objects[categories_at].without_rules =
@@ -1322,11 +1329,7 @@ impl Config {
             without_modules: !rc.has_plugin(Plugin::Import),
             oxlintrc_options,
             oxlint_print_config,
-            ..rc.reader.finish(Semantics {
-                keeps_options: false,
-                accepts_all_plugins: true,
-                is_legacy: false,
-            })
+            ..rc.reader.finish()
         })
     }
 

@@ -1,0 +1,2 @@
+[bun_runtime]
+"repeated_condition:src/runtime/ffi/FFIObject.rs" = 2

@@ -1,5 +1,4 @@
 use bun_collections::StringHashMap;
-use bun_core::UnwrapOrOom as _;
 use bun_ptr::{AnyRefCounted, CellRefCounted, RefPtr};
 
 /// By query text. A text has one statement for each set of parameter types it ran with.
@@ -36,9 +35,8 @@ impl<S: AnyRefCounted + CellRefCounted> StatementCache<S> {
         self.len += 1;
         self.clock += 1;
         self.statements
-            .get_or_put(query)
-            .unwrap_or_oom()
-            .value_ptr
+            .entry_ref(query)
+            .or_default()
             .push((statement, self.clock));
     }
 

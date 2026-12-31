@@ -10,6 +10,7 @@ path = "lib.rs"
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 thiserror.workspace = true
 bun_opaque.workspace = true
 bstr.workspace = true
@@ -18,6 +19,7 @@ bun_alloc.workspace = true
 bun_base64.workspace = true
 bun_core.workspace = true
 bun_collections.workspace = true
+bun_hash.workspace = true
 bun_highway.workspace = true
 bun_parsers.workspace = true
 bun_io.workspace = true
@@ -28,7 +30,6 @@ bun_io.workspace = true
 # is now un-gated without the cycle.
 bun_ast.workspace = true
 bun_paths.workspace = true
-bun_ptr.workspace = true
 bun_semver.workspace = true
 bun_sys.workspace = true
 bun_zstd.workspace = true

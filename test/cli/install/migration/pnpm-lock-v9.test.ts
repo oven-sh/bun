@@ -1597,6 +1597,18 @@ snapshots:
     expect(await bunLockOf(String(dir))).toBe(bunLock);
   });
 
+  test.concurrent("a nested file: dependency whose directory is written with a backslash", async () => {
+    using dir = fixture("v9-file-directory");
+    const lockfile = join(String(dir), "pnpm-lock.yaml");
+    writeFileSync(lockfile, (await Bun.file(lockfile).text()).replaceAll("sub-dep/child", "sub-dep\\child"));
+
+    const { stderr, exitCode } = await migrate(String(dir));
+
+    expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+    expect(await bunLockOf(String(dir))).toContain(`{ "dependencies": { "nested-child": "file:child" } }`);
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("codeload tarballs with and without gitHosted: true", async () => {
     // ported from pnpm11/__fixtures__/with-git-protocol-dep and with-non-package-dep
     using dir = fixture("v9-codeload-tarballs");
@@ -3571,6 +3583,35 @@ snapshots:
     expect(existsSync(join(String(dir), "node_modules", "c", "package.json"))).toBe(true);
     expect(await bunLockOf(String(dir))).toContain(`"c": ["c@github:me/c#${commit}", {}, "${commit}"`);
     expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a workspace depends on the root with workspace:*", async () => {
+    using dir = tempDir("pnpm-v9-workspace-on-root", {
+      "package.json": JSON.stringify({ name: "lib", version: "1.0.0", bin: "cli.js" }),
+      "cli.js": "",
+      "pnpm-workspace.yaml": "packages:\n  - playground\n",
+      "playground/package.json": JSON.stringify({ name: "playground", dependencies: { lib: "workspace:*" } }),
+      "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  playground:
+    dependencies:
+      lib:
+        specifier: workspace:*
+        version: link:..
+`,
+    });
+
+    const { stderr, exitCode } = await migrate(String(dir));
+
+    expect(stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+    expect(exitCode).toBe(0);
+    const bunLock = await bunLockOf(String(dir));
+    expect(bunLock).toContain(`"lib": ["lib@root:", { "bin": "cli.js" }]`);
+    await expectInstallToLeaveUnchanged(String(dir), bunLock);
   });
 
   describe("registry tarball: urls", () => {

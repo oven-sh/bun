@@ -85,7 +85,7 @@ Structure* LintHost::createShape(VM& vm, JSGlobalObject* globalObject, JSObject*
 void LintHost::beginFile(VM& vm, JSString* text, uint32_t flags)
 {
     m_text.set(vm, this, text);
-    m_textString = text->tryGetValue();
+    m_textString = text->tryGetValue()->get();
     m_flags = flags;
     m_isLinting = true;
     m_lineStarts.clear();
@@ -175,6 +175,32 @@ JSC_DEFINE_HOST_FUNCTION(jsLintEndFile, (JSGlobalObject * globalObject, CallFram
 extern "C" void Bun__Lint__endFile(JSGlobalObject* globalObject)
 {
     LintHost::from(globalObject)->endFile(globalObject->vm());
+}
+
+// In the middle of a file its tree is alive, so a collection has to mark it, and then keeps it until the next full one. `allocatedBefore`:
+// what this returned the last time.
+extern "C" uint64_t Bun__Lint__collectBetweenFiles(JSGlobalObject* globalObject, uint64_t allocatedBefore)
+{
+    auto& heap = globalObject->vm().heap;
+    uint64_t allocated = heap.totalBytesAllocated() - allocatedBefore;
+    size_t alive = heap.sizeAfterLastCollection();
+    if (allocated < std::max<uint64_t>(3 * MB, alive < 128 * MB ? alive / 2 : alive))
+        return allocatedBefore;
+    heap.collectSync();
+    // What a larger file has left
+    if (heap.blockBytesAllocated() > heap.sizeAfterLastCollection() + allocated * 3 / 2)
+        heap.sweepSynchronously();
+    return heap.totalBytesAllocated();
+}
+
+extern "C" void Bun__Lint__releaseHeapAccess(JSGlobalObject* globalObject)
+{
+    globalObject->vm().heap.releaseAccess();
+}
+
+extern "C" void Bun__Lint__acquireHeapAccess(JSGlobalObject* globalObject)
+{
+    globalObject->vm().heap.acquireAccess();
 }
 
 NEVER_INLINE void addLintFunction(JSGlobalObject* globalObject, JSObject* object, ASCIILiteral name, unsigned length, NativeFunction function)

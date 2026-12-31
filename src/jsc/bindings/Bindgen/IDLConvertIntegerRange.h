@@ -1,6 +1,6 @@
 #pragma once
 #include "root.h"
-#include "Bindgen/IDLTypes.h"
+#include "Bindgen/BindgenIDLTypes.h"
 #include "JSDOMConvertNumbers.h"
 #include "NodeValidator.h"
 

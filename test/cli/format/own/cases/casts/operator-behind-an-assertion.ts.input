@@ -1,0 +1,6 @@
+x = a + b as number * c;
+x = a || b + c as number * d;
+x = a == b - c satisfies number / d;
+x = a && b + c as any as number * d;
+x = a < b as any + c;
+f(a ^ b + c as number % d, a + (b as number) * c);

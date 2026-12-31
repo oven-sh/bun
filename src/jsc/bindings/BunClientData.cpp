@@ -1,14 +1,13 @@
 #include "root.h"
 
 #include "BunClientData.h"
-#include "WorkerMessagingProxy.h"
+#include "FFIPointerRoots.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
 #include <JavaScriptCore/FastMallocAlignedMemoryAllocator.h>
 #include <JavaScriptCore/HeapInlines.h>
-#include <JavaScriptCore/IsoHeapCellType.h>
 #include <JavaScriptCore/JSDestructibleObjectHeapCellType.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <JavaScriptCore/SubspaceInlines.h>
@@ -25,12 +24,9 @@
 
 #include "JSDOMWrapper.h"
 #include <JavaScriptCore/DeferredWorkTimer.h>
-#include "NodeVM.h"
-#include "../../runtime/bake/BakeGlobalObject.h"
-#include "napi_handle_scope.h"
-#include "NativePromiseContext.h"
-#include "ModuleGraph.h"
+#include "ConsoleObject.h"
 #include "StrongRootBlock.h"
+#include "IsolatedModuleCache.h"
 
 namespace WebCore {
 using namespace JSC;
@@ -38,13 +34,7 @@ using namespace JSC;
 RefPtr<JSC::SourceProvider> createBuiltinsSourceProvider();
 
 JSHeapData::JSHeapData(Heap& heap)
-    : m_heapCellTypeForJSWorkerGlobalScope(JSC::IsoHeapCellType::Args<Zig::GlobalObject>())
-    , m_heapCellTypeForNodeVMGlobalObject(JSC::IsoHeapCellType::Args<Bun::NodeVMGlobalObject>())
-    , m_heapCellTypeForBakeGlobalObject(JSC::IsoHeapCellType::Args<Bake::GlobalObject>())
-    , m_heapCellTypeForHandleScopeImpl(JSC::IsoHeapCellType::Args<Bun::HandleScopeImpl>())
-    , m_heapCellTypeForNativePromiseContext(JSC::IsoHeapCellType::Args<Bun::NativePromiseContext>())
-    , m_heapCellTypeForJSModuleGraph(JSC::IsoHeapCellType::Args<Bun::JSModuleGraph>())
-    , m_domConstructorSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMConstructorBase)
+    : m_domConstructorSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMConstructorBase)
     , m_domNamespaceObjectSpace ISO_SUBSPACE_INIT(heap, heap.cellHeapCellType, JSDOMObject)
     , m_subspaces(makeUnique<ExtendedDOMIsoSubspaces>())
 
@@ -61,6 +51,7 @@ JSVMClientData::JSVMClientData(VM& vm, RefPtr<JSC::SourceProvider> sourceProvide
     , m_builtinNames(vm)
     , m_builtinFunctions(makeUnique<JSBuiltinFunctions>(vm, sourceProvider, m_builtinNames))
     , m_heapData(JSHeapData::ensureHeapData(vm.heap))
+    , m_consoleClient(makeUniqueRef<Bun::ConsoleObject>())
     , CLIENT_ISO_SUBSPACE_INIT(m_domConstructorSpace)
     , CLIENT_ISO_SUBSPACE_INIT(m_domNamespaceObjectSpace)
     , m_clientSubspaces(makeUnique<ExtendedDOMClientIsoSubspaces>())
@@ -84,6 +75,13 @@ JSHeapData* JSHeapData::ensureHeapData(Heap& heap)
 }
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(JSVMClientData);
+
+Bun::FFIPointerRoots& JSVMClientData::ffiPointerRoots(VM& vm)
+{
+    if (!m_ffiPointerRoots)
+        m_ffiPointerRoots = makeUnique<Bun::FFIPointerRoots>(vm);
+    return *m_ffiPointerRoots;
+}
 
 // Frees a per-VM `JSHeapData`; leaves the `useGlobalGC` singleton alone (it is
 // shared by every VM and lives for the process lifetime). This runs as part of
@@ -109,18 +107,15 @@ JSVMClientData::~JSVMClientData()
     ASSERT(m_sqliteDatabases.isEmpty());
 
     m_normalWorld = nullptr;
-    if (vmHandle)
-        Bun__VmHandle__release(std::exchange(vmHandle, nullptr));
 }
-void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
+void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 {
     auto provider = WebCore::createBuiltinsSourceProvider();
     JSVMClientData* clientData = new JSVMClientData(*vm, provider);
     clientData->bunVM = bunVM;
-    clientData->m_isWorkerVM = !!worker;
-    clientData->m_isNodeWorkerVM = worker && worker->options().kind == WorkerOptions::Kind::Node;
-    clientData->vmHandle = Bun__VmHandle__retain(bunVM);
-    clientData->vmHandleState = Bun__VmHandle__stateAddress(clientData->vmHandle);
+    clientData->m_workerKind = workerKind;
+    clientData->vmHandle = adoptRef(Bun__VmHandle__retain(bunVM));
+    clientData->vmHandleState = Bun__VmHandle__stateAddress(clientData->vmHandle.get());
     vm->deferredWorkTimer->onAddPendingWork = [clientData](Ref<JSC::DeferredWorkTimer::Ticket>&& ticket, JSC::DeferredWorkTimer::WorkType kind) -> void {
         Bun::JSCTaskScheduler::onAddPendingWork(clientData, WTF::move(ticket), kind);
     };
@@ -132,7 +127,7 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
     };
 
     vm->clientData = clientData; // ~VM deletes this pointer.
-    clientData->m_normalWorld = DOMWrapperWorld::create(*vm, DOMWrapperWorld::Type::Normal);
+    clientData->m_normalWorld = DOMWrapperWorld::create(*vm);
 
     vm->heap.addMarkingConstraint(makeUnique<WebCore::DOMGCOutputConstraint>(*vm, clientData->heapData()));
 
@@ -190,10 +185,9 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
         JSC::ConstraintVolatility::GreyedByExecution));
 
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
-    clientData->builtinFunctions().exportNames();
 }
 
-JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForInit& init, SubspaceSlots slots, JSC::HeapCellType& (*getCustomHeapCellType)(JSHeapData&))
+JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForInit& init, SubspaceSlots slots, const JSC::HeapCellType& (*getCustomHeapCellType)())
 {
     auto& clientData = *downcast<JSVMClientData>(vm.clientData);
     auto& clientSlot = *reinterpret_cast<JSC::GCClient::IsoSubspace**>(reinterpret_cast<uint8_t*>(&clientData.clientSubspaces()) + slots.clientOffset);
@@ -208,7 +202,7 @@ JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForIn
         const JSC::HeapCellType* cellType;
         switch (init.cellType) {
         case SubspaceForInit::CellType::Custom:
-            cellType = &getCustomHeapCellType(heapData);
+            cellType = &getCustomHeapCellType();
             break;
         case SubspaceForInit::CellType::Destructible:
             cellType = &heap.destructibleObjectHeapCellType;
@@ -249,7 +243,7 @@ public:
 
 void putToStringTagWithoutTransition(JSC::VM& vm, JSC::JSObject* object, const JSC::ClassInfo* classInfo)
 {
-    object->putDirectWithoutTransition(vm, vm.propertyNames->toStringTagSymbol, JSC::jsNontrivialString(vm, classInfo->className), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly);
+    object->putDirectWithoutTransition(vm, JSC::Identifiers::toStringTagSymbol(), JSC::jsNontrivialString(vm, classInfo->className), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly);
 }
 
 void* allocatePlainObjectCell(JSC::VM& vm, size_t size)
@@ -284,6 +278,15 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
 void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+    m_cloneStructures.fill({});
+
+    auto clearIfDead = [&](JSC::Structure*& structure) {
+        if (structure && !vm.heap.isMarked(structure))
+            structure = nullptr;
+    };
+    clearIfDead(m_requestHeadersStructures.ofObjectPrototype);
+    for (auto& entry : m_requestHeadersStructures.entries)
+        clearIfDead(entry.structure);
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

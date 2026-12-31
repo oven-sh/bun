@@ -3,7 +3,7 @@ use bun_lint::prelude::*;
 /// Disallow reassigning `function` declarations.
 pub struct NoFuncAssign;
 
-const IS_A_FUNCTION: Message = Message::new("isAFunction", "'{{name}}' is a function.");
+const IS_A_FUNCTION: &Message = &Message::new("isAFunction", "'{{name}}' is a function.");
 
 impl Rule for NoFuncAssign {
     const META: Meta = Meta::eslint("no-func-assign", Kind::Problem).recommended().hints();
@@ -16,7 +16,7 @@ impl Rule for NoFuncAssign {
 
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint reports it for every function with that name, even one without a body, whatever else shares the name.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !matches!(func.kind(), FnKind::Decl | FnKind::Expr) || !func.has_body() && !is_oxlint {
             return;
         }

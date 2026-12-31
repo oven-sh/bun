@@ -1,6 +1,6 @@
 import { describe, expect, jest, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, type DirectoryTree, isLinux, isPosix, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, type DirectoryTree, isLinux, isPosix, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import { isAbsolute, join } from "path";
 
@@ -654,6 +654,104 @@ test.skipIf(!isPosix)(
     expect(exitCode).toBe(0);
   },
 );
+
+describe.concurrent("fs.promises.cp recursive rejects an empty destination with ENOENT", () => {
+  test.each([
+    ["src is a directory", `fs.mkdirSync("src");`],
+    // Outside macOS, JavaScript copies directories itself, so `src` becomes one after its last check.
+    [
+      "src becomes a directory",
+      `fs.writeFileSync("src", "x");
+      proto.isFile = () => {
+        proto.isFile = isFile;
+        fs.rmSync("src");
+        fs.mkdirSync("src");
+        return true;
+      };`,
+    ],
+  ])("%s", async (_, createSrc) => {
+    using dir = tempDir("cp-empty-dest", { file: "x" });
+    const script = `
+      import fs from "node:fs";
+      let proto = fs.lstatSync("file", { bigint: true });
+      while (!Object.hasOwn(proto, "isFile")) proto = Object.getPrototypeOf(proto);
+      const { isFile } = proto;
+      const results = new Set();
+      for (let i = 0; i < 20; i++) {
+        await fs.promises.cp("file", "earlier");
+        fs.rmSync("earlier");
+        ${createSrc}
+        results.add(await fs.promises.cp("src", "", { recursive: true }).then(() => "copied", err => err.code));
+        fs.rmdirSync("src");
+        results.add(fs.readdirSync(".").join());
+        fs.rmSync("earlier", { recursive: true, force: true });
+      }
+      console.log(JSON.stringify([...results]));
+    `;
+    // The earlier path is in a buffer of the thread that copied to it.
+    expect(await bunRun(["--cwd", String(dir), "-e", script], { UV_THREADPOOL_SIZE: "2" })).toSpawn(
+      '["ENOENT","file"]',
+    );
+  });
+});
+
+// Windows has no device files.
+describe.skipIf(isWindows)("a device is copied as an empty file", () => {
+  const copies = {
+    "fs.copyFileSync": fs.copyFileSync,
+    "fs.promises.copyFile": fs.promises.copyFile,
+    "fs.cpSync": fs.cpSync,
+    "fs.promises.cp": fs.promises.cp,
+  };
+
+  // /dev/zero never ends.
+  test.each(Object.keys(copies).flatMap(name => ["/dev/null", "/dev/zero"].map(device => [name, device])))(
+    "%s from %s",
+    async (name, device) => {
+      using dir = tempDir("cp-device", { "existing.txt": "keep" });
+      for (const dest of [join(String(dir), "existing.txt"), join(String(dir), "new.txt")]) {
+        await copies[name](device, dest);
+        const stat = fs.statSync(dest);
+        expect({ isFile: stat.isFile(), size: stat.size }).toEqual({ isFile: true, size: 0 });
+      }
+    },
+  );
+
+  test("COPYFILE_EXCL keeps an existing file", () => {
+    using dir = tempDir("cp-device-excl", { "existing.txt": "keep" });
+    const dest = join(String(dir), "existing.txt");
+    expect(() => fs.copyFileSync("/dev/null", dest, fs.constants.COPYFILE_EXCL)).toThrow(
+      expect.objectContaining({ code: "EEXIST" }),
+    );
+    expect(fs.readFileSync(dest, "utf8")).toBe("keep");
+  });
+
+  // Only Linux is known to refuse to truncate a device.
+  test.skipIf(!isLinux)("a device is not copied onto a device", () => {
+    expect(() => fs.copyFileSync("/dev/zero", "/dev/null")).toThrow(expect.objectContaining({ code: "EINVAL" }));
+  });
+
+  // A block device is readable by root and a group only.
+  const unreadable = (isWindows ? [] : fs.readdirSync("/dev")).find(name => {
+    try {
+      const stat = fs.statSync("/dev/" + name);
+      return stat.isBlockDevice() && (fs.accessSync("/dev/" + name, fs.constants.R_OK), false);
+    } catch (err: any) {
+      return err.code === "EACCES" && err.syscall === "access";
+    }
+  });
+  test.skipIf(!unreadable)("a device that can't be read is not copied", () => {
+    using dir = tempDir("cp-device-unreadable", { "existing.txt": "keep" });
+    const dest = join(String(dir), "existing.txt");
+    expect(() => fs.copyFileSync("/dev/" + unreadable, dest)).toThrow(expect.objectContaining({ code: "EACCES" }));
+    expect(fs.readFileSync(dest, "utf8")).toBe("keep");
+  });
+
+  test("a device is not copied onto a directory", () => {
+    using dir = tempDir("cp-device-directory", {});
+    expect(() => fs.copyFileSync("/dev/null", String(dir))).toThrow(expect.objectContaining({ code: "EISDIR" }));
+  });
+});
 
 test.skipIf(!isLinux)("fs.cp and fs.copyFile create the destination with the source file's mode", async () => {
   using dir = tempDir("cp-dest-mode", {});

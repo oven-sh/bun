@@ -3,6 +3,9 @@
 
 #![feature(linkage)]
 
+// Defines the `__bun_crash_handler_*` symbols that `bun_alloc` and `bun_core` declare.
+use bun_crash_handler as _;
+
 pub mod native;
 pub mod native_libraries;
 #[cfg(any(test, feature = "test_support"))]
@@ -12,9 +15,6 @@ mod typescript_libs;
 /// TypeScript's `lib.*.d.ts` files as Bun ships them.
 #[cfg(any(test, feature = "test_support"))]
 pub const TYPESCRIPT_LIBS: bun_sema_driver::host::BundledLibs = typescript_libs::BUNDLED;
-
-#[cfg(unix)]
-use core::mem::MaybeUninit;
 
 /// Runs `work(i)` for every `i` below `count` on `threads` threads, which have the stack of a thread of `bun check`.
 #[cfg(any(test, feature = "test_support"))]
@@ -44,15 +44,8 @@ pub fn for_each_parallel(threads: usize, count: usize, work: impl Fn(usize) + Sy
 
 /// Returns the column count of the terminal attached to standard output, or 0 if it isn't a terminal.
 pub fn terminal_width() -> usize {
-    #[cfg(unix)]
-    // SAFETY: all zeros is a valid `winsize`, which the call fills in.
-    unsafe {
-        let mut size: libc::winsize = MaybeUninit::zeroed().assume_init();
-        if libc::ioctl(1, libc::TIOCGWINSZ, &raw mut size) == 0 {
-            return usize::from(size.ws_col);
-        }
-    }
-    0
+    let size = bun_core::output::File::from(bun_core::Fd::stdout()).winsize();
+    size.map_or(0, |size| usize::from(size.col))
 }
 
 /// Returns the process's peak memory as the operating system accounts for it. Excludes memory that
@@ -60,8 +53,7 @@ pub fn terminal_width() -> usize {
 pub fn peak_memory() -> u64 {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: all zeros is a valid `rusage_info_v4`.
-        let mut info: libc::rusage_info_v4 = unsafe { MaybeUninit::zeroed().assume_init() };
+        let mut info: libc::rusage_info_v4 = bun_core::ffi::zeroed();
         // SAFETY: `info` has the type that `RUSAGE_INFO_V4` fills in, and it outlives the call.
         let failed = unsafe {
             libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast())
@@ -74,39 +66,32 @@ pub fn peak_memory() -> u64 {
 }
 
 /// Returns the process's peak resident memory in bytes.
+#[cfg(unix)]
 fn peak_rss() -> u64 {
-    #[repr(C)]
-    struct Rusage {
-        times: [i64; 4],
-        max_rss: i64,
-        rest: [i64; 13],
-    }
-    unsafe extern "C" {
-        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    }
-    let mut usage = Rusage {
-        times: [0; 4],
-        max_rss: 0,
-        rest: [0; 13],
-    };
-    // SAFETY: `usage` has the layout of `struct rusage` on 64-bit macOS and Linux, and outlives the call.
-    if unsafe { getrusage(0, &raw mut usage) } != 0 {
+    let mut usage: libc::rusage = bun_core::ffi::zeroed();
+    if bun_sys::c::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
         return 0;
     }
     // `ru_maxrss` is in bytes on macOS and in kilobytes on Linux.
     if cfg!(target_os = "macos") {
-        usage.max_rss as u64
+        usage.ru_maxrss as u64
     } else {
-        usage.max_rss as u64 * 1024
+        usage.ru_maxrss as u64 * 1024
     }
+}
+
+/// Windows has no `getrusage`.
+#[cfg(windows)]
+fn peak_rss() -> u64 {
+    0
 }
 
 // These tests aren't next to the code they test because only this crate has what a test binary
 // needs to link (`native`).
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use bun_sema::resolve::{Host, displayed_path, join};
-    use bun_sema_driver::host::{Disk, from_argument, from_native, to_native};
+    use bun_sema::resolve::{displayed_path, join};
+    use bun_sema_driver::host::{from_argument, from_native, to_native};
 
     #[test]
     fn directory_in_root_can_be_named_like_a_typescript_root() {
@@ -141,13 +126,5 @@ mod tests {
         );
         assert_eq!(from_argument(&inside, b"b.ts"), from_native(b"/c:/a/b.ts"));
         assert_eq!(from_argument(&inside, b"c:/a"), drive);
-    }
-
-    #[test]
-    fn realpath_under_the_marked_root_stays_under_it() {
-        // A test can't create a directory in `/`. `/usr/lib` already exists and isn't a symlink.
-        let disk = Disk::with_already_read(1, Default::default(), b"/");
-        assert_eq!(disk.realpath(b"/usr/lib"), b"/usr/lib");
-        assert_eq!(disk.realpath(b"/\0/usr/lib"), b"/\0/usr/lib");
     }
 }

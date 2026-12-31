@@ -113,7 +113,7 @@ afterAll(() => new Promise<void>(r => simple.server.close(() => r())));
 
 test.each(simpleCases)("postgres: $name fails the query", async ({ reply, code }) => {
   simpleReply = reply;
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${simple.port}/db`, max: 1, connectionTimeout: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${simple.port}/db`, max: 1 });
   let err: any;
   try {
     await db`select n`.simple();
@@ -134,7 +134,7 @@ test("postgres: DataRow whose cell exactly fills the message still decodes", asy
     pgCommandComplete("SELECT 1"),
     pgReadyForQuery(),
   ];
-  const db = new SQL({ url: `postgres://u@127.0.0.1:${simple.port}/db`, max: 1, connectionTimeout: 1 });
+  const db = new SQL({ url: `postgres://u@127.0.0.1:${simple.port}/db`, max: 1 });
   try {
     const rows: any = await db`select n`.simple();
     expect(rows[0]).toEqual({ n: "ab" });
@@ -230,7 +230,6 @@ describe("postgres: ParameterDescription body overrun", () => {
       tls: false,
       max: 1,
       prepare: true,
-      connectionTimeout: 1,
     });
     try {
       return await db`select ${"x"} as v`;

@@ -1704,6 +1704,21 @@ folded: >
       describe("tab in s-indent position", () => {
         const TAB_ERR = "Tab characters cannot be used as indentation";
 
+        test.each(['"x"', "'x'", "[x]", "{x: 1}", "x # note", "", "&a", "!!str"])(
+          "a line of tabs, or of tabs and a comment, is a comment line after the value %p ([78])",
+          value => {
+            const doc = (line: string) => `a: 1\nb: ${value}\n${line}\nc: 2\n`;
+            const expected = YAML.parse(doc(""));
+            for (const line of ["\t", "\t\t", "\t ", "\t# note", "\t \t#", "\t\n\t"]) {
+              expect(YAML.parse(doc(line))).toEqual(expected);
+              expect(YAML.parse(doc(line).replaceAll("\n", "\r\n"))).toEqual(expected);
+            }
+            expect(YAML.parse(`a: 1\nb: ${value}\n\t`)).toEqual(YAML.parse(`a: 1\nb: ${value}\n`));
+            expect(() => YAML.parse(doc("\td: 3"))).toThrow(TAB_ERR);
+            expect(() => YAML.parse(doc("\t\n\td: 3"))).toThrow(TAB_ERR);
+          },
+        );
+
         test("rejects tab before sibling block-seq `-` ([184])", () => {
           expect(() => YAML.parse("- a\n\t- b\n")).toThrow(TAB_ERR);
           expect(() => YAML.parse("k:\n  - a\n  \t- b\n")).toThrow(TAB_ERR);
@@ -2746,36 +2761,36 @@ my_config:
       expect(YAML.parse(input2)).toMatchSnapshot();
     });
 
-    test(
-      "handles YAML bombs",
-      () => {
-        function buildTest(depth) {
-          const lines: string[] = [];
-          lines.push(`a0: &a0\n  k0: 0`);
-          for (let i = 1; i <= depth; i++) {
-            const refs = Array.from({ length: i }, (_, j) => `*a${j}`).join(", ");
-            lines.push(`a${i}: &a${i}\n  <<: [${refs}]\n  k${i}: ${i}`);
-          }
-          lines.push(`root:\n  <<: *a${depth}`);
-          const input = lines.join("\n");
-
-          const expected: any = {};
-          for (let i = 0; i <= depth; i++) {
-            const record = {};
-            for (let j = 0; j <= i; j++) record[`k${j}`] = j;
-            expected[`a${i}`] = record;
-          }
-          expected.root = { ...expected[`a${depth}`] };
-
-          return { input, expected };
+    test("handles YAML bombs", () => {
+      function buildTest(depth) {
+        const lines: string[] = [];
+        lines.push(`a0: &a0\n  k0: 0`);
+        for (let i = 1; i <= depth; i++) {
+          const refs = Array.from({ length: i }, (_, j) => `*a${j}`).join(", ");
+          lines.push(`a${i}: &a${i}\n  <<: [${refs}]\n  k${i}: ${i}`);
         }
+        lines.push(`root:\n  <<: *a${depth}`);
+        const input = lines.join("\n");
 
-        const { input, expected } = buildTest(24);
+        const expected: any = {};
+        for (let i = 0; i <= depth; i++) {
+          const record = {};
+          for (let j = 0; j <= i; j++) record[`k${j}`] = j;
+          expected[`a${i}`] = record;
+        }
+        expected.root = { ...expected[`a${depth}`] };
 
-        expect(YAML.parse(input)).toEqual(expected);
-      },
-      isDebug || isASAN ? 2000 : 100,
-    );
+        return { input, expected };
+      }
+
+      const { input, expected } = buildTest(24);
+
+      const before = process.threadCpuUsage();
+      const parsed = YAML.parse(input);
+      const { user, system } = process.threadCpuUsage(before);
+      expect(parsed).toEqual(expected);
+      expect((user + system) / 1000).toBeLessThan(isDebug || isASAN ? 2000 : 100);
+    });
 
     describe("merge keys", () => {
       test("merge overrides", () => {
@@ -2894,6 +2909,8 @@ config:
       expect(YAML.stringify(-17)).toBe("-17");
       expect(YAML.stringify(0)).toBe("0");
       expect(YAML.stringify(-0)).toBe("-0");
+      // A zero that is held as a double
+      expect(YAML.stringify([new Float64Array(1)[0], 0.5 - 0.5])).toBe("[0,0]");
       expect(YAML.stringify(Infinity)).toBe(".inf");
       expect(YAML.stringify(-Infinity)).toBe("-.inf");
       expect(YAML.stringify(NaN)).toBe(".nan");
@@ -5569,6 +5586,49 @@ test("bounds alias expansion for parsed and imported YAML documents", async () =
   expect(stdout).not.toContain("payload:");
   expect(exitCode).toBe(0);
 }, 60_000);
+
+describe.each(["word", "wörd", "w語d", Buffer.alloc(70, "w").toString()])("where the text of a scalar ends (%s)", w => {
+  test.each([
+    [`k: ${w} ${w}  - ${w}. --- ... ${w}`, { k: `${w} ${w}  - ${w}. --- ... ${w}` }],
+    [`k: ${w} ${w} # ${w}`, { k: `${w} ${w}` }],
+    [`k: ${w}\t# ${w}`, { k: w }],
+    [`k: ${w}#${w} ${w}#`, { k: `${w}#${w} ${w}#` }],
+    [`k: ${w}:${w} :${w}`, { k: `${w}:${w} :${w}` }],
+    [`${w} ${w} : ${w}`, { [`${w} ${w}`]: w }],
+    [`k: ${w}, [${w}] {${w}}`, { k: `${w}, [${w}] {${w}}` }],
+    [`[${w} ${w} , ${w} ${w}\t]`, [`${w} ${w}`, `${w} ${w}`]],
+    [`{${w} ${w}: ${w} ${w} }`, { [`${w} ${w}`]: `${w} ${w}` }],
+    [`k: ${w} ${w} \r\n  ${w} ${w} \t\n\n  ${w} ${w} `, { k: `${w} ${w} ${w} ${w}\n${w} ${w}` }],
+    [`k: true ${w}\nj: 12 ${w}\ni: null${w}`, { k: `true ${w}`, j: `12 ${w}`, i: `null${w}` }],
+    [`${w} ${w}\n--- ${w}`, [`${w} ${w}`, w]],
+    [`k: '${w} ''${w}'' "${w}" \\n '`, { k: `${w} '${w}' "${w}" \\n ` }],
+    [`k: '${w} ${w} \t\n  ${w} # : ${w}'`, { k: `${w} ${w} ${w} # : ${w}` }],
+    [`k: "${w} '${w}' \\"${w} \\n${w} "`, { k: `${w} '${w}' "${w} \n${w} ` }],
+    [`k: "${w} ${w} \t\n  ${w} \\\n  ${w}"`, { k: `${w} ${w} ${w} ${w}` }],
+    [
+      `k: |\n  ${w} # ${w}: \t\r\n   ${w} --- \n\n  - ${w}\nj: 1`,
+      { k: `${w} # ${w}: \t\n ${w} --- \n\n- ${w}\n`, j: 1 },
+    ],
+    [`k: >-\n  ${w} ${w} \n  ${w}\n   ${w}\n  ${w}`, { k: `${w} ${w}  ${w}\n ${w}\n${w}` }],
+    [`|\n${w} ...\n...\n`, `${w} ...\n`],
+  ])("%j", (input, expected) => {
+    expect(YAML.parse(input)).toEqual(expected);
+  });
+
+  test.each([
+    `k: ${w} ${w}\0${w}`,
+    `k: ${w} \0`,
+    `k: '${w} ${w}\0'`,
+    `k: '${w} ${w}`,
+    `k: "${w} ${w}\0"`,
+    `k: "${w} ${w} `,
+    `k: |\n  ${w} ${w}\0${w}`,
+    `'${w} ${w}\n--- ${w}'`,
+    `"${w} ${w}\n... ${w}"`,
+  ])("%j is an error", input => {
+    expect(() => YAML.parse(input)).toThrow(SyntaxError);
+  });
+});
 
 describe("plain scalar whitespace handling", () => {
   test("internal whitespace runs are preserved exactly", () => {

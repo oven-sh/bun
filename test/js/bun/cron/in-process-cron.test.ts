@@ -1,5 +1,6 @@
+import { timerInternals } from "bun:internal-for-testing";
 import { describe, expect, jest, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "node:path";
 
 describe("Bun.cron (in-process)", () => {
@@ -185,13 +186,31 @@ describe("Bun.cron (in-process)", () => {
   });
 });
 
+// A job fires as soon after it is made as the clock that it reads stands before the end of a minute.
+const endOfMinute = Math.ceil(Date.now() / 60_000) * 60_000;
+const setClock = `require("bun:internal-for-testing").timerInternals.setCronClock`;
+const minuteEndsSoon = `${setClock}(${endOfMinute - 50});`;
+function everyMinuteFromSoon(callback: (this: Bun.CronJob) => unknown) {
+  timerInternals.setCronClock(endOfMinute - 50);
+  try {
+    return Bun.cron("* * * * *", callback);
+  } finally {
+    timerInternals.setCronClock();
+  }
+}
+
 describe.concurrent("Bun.cron (in-process) — firing", () => {
+  test("the clock that jobs read is the wall clock", () => {
+    const [before, read, after] = [Date.now(), timerInternals.setCronClock(), Date.now()];
+    expect(read).toBeWithin(before - 1000, after + 1000);
+  });
+
   test("callback fires at minute boundary, this === job", async () => {
     let fired = 0;
     let thisInCallback: unknown;
     const { promise, resolve } = Promise.withResolvers<void>();
 
-    using job = Bun.cron("* * * * *", function () {
+    using job = everyMinuteFromSoon(function () {
       fired++;
       thisInCallback = this;
       resolve();
@@ -207,7 +226,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     const handler = Promise.withResolvers<void>();
     const fire = Promise.withResolvers<void>();
 
-    using job = Bun.cron("* * * * *", async () => {
+    using job = everyMinuteFromSoon(async () => {
       fires++;
       fire.resolve();
       await handler.promise;
@@ -227,6 +246,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         bunExe(),
         "-e",
         `
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", () => { console.log("fired"); process.exit(0); });
         Bun.gc(true);
         Bun.gc(true);
@@ -264,6 +284,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     using dir = tempDir("cron-worker", {
       "worker.ts": `
         let fired = false;
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", async () => {
           fired = true;
           self.postMessage("fired");
@@ -280,7 +301,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         "-e",
         `
         const w = new Worker("./worker.ts");
-        w.onmessage = () => w.terminate();
+        w.onmessage = ({ data }) => (console.log(data), w.terminate());
         w.addEventListener("close", () => {
           Bun.gc(true);
           console.log("ok");
@@ -293,7 +314,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     if (exitCode !== 0) console.error(stderr);
-    expect(stdout.trim()).toBe("ok");
+    expect(stdout).toBe("fired\nok\n");
     expect(exitCode).toBe(0);
   }, 130_000);
 
@@ -304,9 +325,10 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     // leaves the exception pending; cron's catch block must not hand that to
     // uncaughtException(), or the lazy process-object init asserts in
     // VMTraps::deferTerminationSlow. Use several workers so the timing lines
-    // up at least once per minute-boundary.
+    // up at least once.
     using dir = tempDir("cron-worker-term", {
       "worker.ts": `
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", () => {
           self.postMessage("fired");
           while (true) { for (let i = 0; i < 1e6; i++); }
@@ -350,6 +372,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         `
         let caught;
         process.on("uncaughtException", e => { caught = e.message; });
+        ${minuteEndsSoon}
         const job = Bun.cron("* * * * *", () => {
           setTimeout(() => { job.stop(); console.log("caught=" + caught); process.exit(0); }, 100);
           throw new Error("sync-boom");
@@ -373,6 +396,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         `
         let caught;
         process.on("unhandledRejection", (e, p) => { caught = e.message + ":" + (p instanceof Promise); });
+        ${minuteEndsSoon}
         const job = Bun.cron("* * * * *", async () => {
           setTimeout(() => { job.stop(); console.log("caught=" + caught); process.exit(0); }, 100);
           await Bun.sleep(1);
@@ -398,6 +422,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
           console.log("caught=" + e.message + ":" + (p instanceof Promise));
           process.exit(0);
         });
+        ${minuteEndsSoon}
         let job = Bun.cron("* * * * *", async () => {
           job.stop();
           job = null;
@@ -422,6 +447,7 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         bunExe(),
         "-e",
         `
+        ${minuteEndsSoon}
         Bun.cron("* * * * *", () => { throw new Error("boom"); });
         setTimeout(() => console.log("still alive"), 61000);
       `,
@@ -446,9 +472,12 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
         const m = process.env.MARKERS;
         writeFileSync(m + "/v1.evaluated", "");
         // A fire before the v2 reload is legitimate (not a ghost) — only
-        // write the marker if v2 has already evaluated.
+        // write the marker if v2 has already evaluated. Each minute takes 50 ms.
+        let clock = ${endOfMinute - 50};
+        ${setClock}(clock);
         Bun.cron("* * * * *", () => {
           if (existsSync(m + "/v2.evaluated")) writeFileSync(m + "/ghost.fired", "");
+          ${setClock}((clock += 60_000));
         });
       `,
     });
@@ -471,14 +500,15 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
 
     await waitFor("v1.evaluated");
 
-    // Delete the ghost cron; replace with a sentinel that fires on the same
-    // boundary. When the sentinel fires, ghost.fired must NOT exist.
+    // Delete the ghost cron; replace with a sentinel that is due after the
+    // ghost. When the sentinel fires, ghost.fired must NOT exist.
     await Bun.write(
       join(String(dir), "app.ts"),
       `
         import { writeFileSync, existsSync } from "node:fs";
         const m = process.env.MARKERS;
         writeFileSync(m + "/v2.evaluated", "");
+        ${setClock}(${endOfMinute - 100});
         Bun.cron("* * * * *", () => {
           writeFileSync(m + "/result", existsSync(m + "/ghost.fired") ? "GHOST_FIRED" : "ok");
           process.exit(0);
@@ -494,4 +524,223 @@ describe.concurrent("Bun.cron (in-process) — firing", () => {
     expect(await Bun.file(m("result")).text()).toBe("ok");
     expect(await Bun.file(m("ghost.fired")).exists()).toBe(false);
   }, 130_000);
+});
+
+describe.concurrent("Bun.cron (in-process): what a stopped job lets go of", () => {
+  async function run(cmd: string[], files: Record<string, string>, env: Record<string, string> = {}) {
+    using dir = tempDir("cron-pending-tick", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...cmd],
+      env: { ...bunEnv, ...env },
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const rooted = `require("bun:jsc").heapStats().protectedObjectTypeCounts.CronJob ? "rooted" : "released"`;
+
+  test.each([
+    { inTick: "", afterTick: "job.stop();", when: "after the tick" },
+    { inTick: "this.stop();", afterTick: "", when: "in the tick" },
+  ])("stop() $when unroots a job whose tick is pending", async ({ inTick, afterTick }) => {
+    const { stdout, exitCode } = await run(["main.js"], {
+      "main.js": `
+        const { jest } = Bun.jest();
+        jest.useFakeTimers();
+        const job = Bun.cron("* * * * *", function () {
+          ${inTick}
+          return new Promise(() => {});
+        });
+        console.log(${rooted});
+        jest.advanceTimersByTime(60_000);
+        ${afterTick}
+        console.log(${rooted});
+      `,
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "rooted\nreleased\n", exitCode: 0 });
+  });
+
+  test("a --hot reload unroots a job whose tick is pending", async () => {
+    using dir = tempDir("cron-pending-tick-hot", {
+      "main.js": `
+        const { jest } = Bun.jest();
+        jest.useFakeTimers();
+        Bun.cron("* * * * *", () => new Promise(() => {}));
+        jest.advanceTimersByTime(60_000);
+        jest.useRealTimers();
+        console.log(${rooted});
+        const next = ${JSON.stringify(`clearInterval(globalThis.timer); console.log(${rooted});`)};
+        // Until the watcher, which may not have the file yet, sees a write.
+        globalThis.timer = setInterval(() => require("node:fs").writeFileSync("main.js", next), 20);
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const stderr = proc.stderr.text();
+    let stdout = "";
+    for await (const chunk of proc.stdout) {
+      stdout += Buffer.from(chunk).toString();
+      if (stdout.split("\n").length > 2) break;
+    }
+    proc.kill();
+    const errors = (await stderr).split("\n").filter(line => line && !line.startsWith("DEBUG: "));
+    expect({ lines: stdout.split("\n").slice(0, 2), errors }).toEqual({ lines: ["rooted", "released"], errors: [] });
+  });
+
+  test.each([
+    { ms: 0, when: "before its first tick" },
+    { ms: 60_000, when: "after the tick" },
+  ])("a job that is still held lets go of its handler when stopped $when", async ({ ms }) => {
+    const { stdout, exitCode } = await run(["main.js"], {
+      "main.js": `
+        const { jest } = Bun.jest();
+        jest.useFakeTimers();
+        const handlers = [];
+        globalThis.jobs = Array.from({ length: 100 }, () => {
+          const handler = () => new Promise(() => {});
+          handlers.push(new WeakRef(handler));
+          return Bun.cron("* * * * *", handler);
+        });
+        jest.advanceTimersByTime(${ms});
+        for (const job of jobs) job.stop();
+        jest.useRealTimers();
+        setImmediate(() => {
+          Bun.gc(true);
+          console.log(handlers.filter(handler => handler.deref()).length < 10);
+        });
+      `,
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "true\n", exitCode: 0 });
+  });
+
+  test("bun test does not wait for the pending tick of a stopped job", async () => {
+    const { stderr, exitCode } = await run(["test", "./never.test.js"], {
+      "never.test.js": `
+        import { jest, test } from "bun:test";
+        test("never settles", async () => {
+          jest.useFakeTimers();
+          const job = Bun.cron("* * * * *", () => new Promise(() => {}));
+          jest.advanceTimersByTime(60_000);
+          job.stop();
+          jest.useRealTimers();
+          await new Promise(() => {});
+        }, 0);
+      `,
+    });
+    expect(stderr).toContain("A test or hook with no timeout never settled");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    { inTick: "", afterTick: "graph.dispose();", when: "graph.dispose() after the tick" },
+    { inTick: "graph.dispose();", afterTick: "", when: "graph.dispose() in the tick" },
+    { inTick: "", afterTick: "job.stop();", when: "stop() after the tick" },
+    { inTick: "this.stop();", afterTick: "", when: "stop() in the tick" },
+  ])("a promise that the host holds does not keep the job after $when", async ({ inTick, afterTick }) => {
+    const { stdout, exitCode } = await run(["main.js"], {
+      "main.js": `
+        const { jest } = Bun.jest();
+        jest.useFakeTimers();
+        globalThis.held = new Promise(() => {});
+        let ticks = 0;
+        const jobs = Array.from({ length: 50 }, () => {
+          const graph = new Bun.ModuleGraph();
+          const job = graph.run(() =>
+            Bun.cron("* * * * *", function () {
+              ticks++;
+              ${inTick}
+              return held;
+            }),
+          );
+          jest.advanceTimersByTime(60_000);
+          ${afterTick}
+          return new WeakRef(job);
+        });
+        jest.useRealTimers();
+        setImmediate(() => {
+          Bun.gc(true);
+          console.log(ticks, jobs.filter(job => job.deref()).length < 10);
+        });
+      `,
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "50 true\n", exitCode: 0 });
+  });
+
+  test("a tick that stops its job is rooted until it returns", async () => {
+    const { stdout, exitCode } = await run(["main.js"], {
+      "main.js": `
+        const { jest } = Bun.jest();
+        jest.useFakeTimers();
+        Bun.cron("* * * * *", function () {
+          this.stop();
+          console.log(${rooted});
+        });
+        jest.advanceTimersByTime(60_000);
+        console.log(${rooted});
+      `,
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "rooted\nreleased\n", exitCode: 0 });
+  });
+
+  test("unhandledRejection gets the promise after its graph was disposed and the heap collected", async () => {
+    const { stdout, exitCode } = await run(["main.js"], {
+      "main.js": `
+        const { jest } = Bun.jest();
+        jest.useFakeTimers();
+        const held = Promise.withResolvers();
+        process.on("unhandledRejection", (error, promise) => console.log(error.message, promise === held.promise));
+        const graph = new Bun.ModuleGraph();
+        graph.run(() => void Bun.cron("* * * * *", () => held.promise));
+        jest.advanceTimersByTime(60_000);
+        graph.dispose();
+        jest.useRealTimers();
+        setImmediate(() => {
+          Bun.gc(true);
+          held.reject(new Error("late"));
+        });
+      `,
+    });
+    expect({ stdout, exitCode }).toEqual({ stdout: "late true\n", exitCode: 0 });
+  });
+
+  test.skipIf(!isASAN).each([
+    { inTick: "", afterTick: "graph.dispose();", when: "after the tick" },
+    { inTick: "graph.dispose();", afterTick: "", when: "in the tick" },
+  ])("a pending tick leaks nothing at VM end when its graph was disposed $when", async ({ inTick, afterTick }) => {
+    const result = await run(
+      ["main.js"],
+      {
+        // In a callback: test/leaksan.supp hides what a module body allocates.
+        "main.js": `
+          setImmediate(() => {
+            const { jest } = Bun.jest();
+            jest.useFakeTimers();
+            globalThis.held = new Promise(() => {});
+            const graph = new Bun.ModuleGraph();
+            graph.run(() =>
+              Bun.cron("* * * * *", () => {
+                ${inTick}
+                return held;
+              }),
+            );
+            jest.advanceTimersByTime(60_000);
+            ${afterTick}
+            jest.useRealTimers();
+            console.log("done");
+          });
+        `,
+      },
+      {
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
+      },
+    );
+    expect(result).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  });
 });

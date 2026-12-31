@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { test } from "../supported";
+import { test } from "../with-compiler";
 import { describeTree } from "./describe";
 
 function installed(name: string, exports: object, files: string[] = ["index.js"]) {
@@ -14,7 +14,8 @@ const failures: [specifier: string, answer: string][] = [
   ["closed/disabled", "not found (PackagePathNotExported)"],
   ["other-conditions", "not found (PackagePathNotExported)"],
   ["#unknown", "not found (PackageImportNotDefined)"],
-  ["#/known", "not found (InvalidModuleSpecifier)"],
+  ["#/known", "not found (PackageImportNotDefined)"],
+  ["#", "not found (InvalidModuleSpecifier)"],
   ["leaves-its-folder", "not found (InvalidPackageTarget)"],
   ["mixed-keys", "not found (InvalidPackageConfiguration)"],
   ["names-a-folder/folder", "not found (UnsupportedDirectoryImport)"],

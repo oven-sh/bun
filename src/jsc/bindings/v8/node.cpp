@@ -21,9 +21,7 @@ using v8::Value;
 using JSC::JSObject;
 using JSC::JSValue;
 
-#if !OS(WINDOWS)
 extern "C" struct uv_loop_s* Bun__VirtualMachine__uvLoop(void* bunVM);
-#endif
 
 namespace node {
 
@@ -43,11 +41,7 @@ void RemoveEnvironmentCleanupHook(v8::Isolate* isolate,
 
 struct uv_loop_s* GetCurrentEventLoop(v8::Isolate* isolate)
 {
-#if OS(WINDOWS)
-    return reinterpret_cast<struct uv_loop_s*>(isolate->globalObject()->uvLoop());
-#else
     return Bun__VirtualMachine__uvLoop(isolate->globalObject()->bunVM());
-#endif
 }
 
 async_id AsyncHooksGetExecutionAsyncId(v8::Local<v8::Context> context)
@@ -98,6 +92,11 @@ v8::MaybeLocal<v8::Value> MakeCallback(v8::Isolate* isolate,
     for (int i = 0; i < argc; i++) {
         args.append(argv[i]->localToJSValue());
     }
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        return MaybeLocal<Value>();
+    }
 
     JSC::JSValue result = JSC::call(globalObject, callee, thisValue, args, "node::MakeCallback"_s);
     RETURN_IF_EXCEPTION(scope, MaybeLocal<Value>());
@@ -128,7 +127,8 @@ void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, J
                 mod->nm_version,
                 ". This version of Bun requires NODE_MODULE_VERSION "_s,
                 REPORTED_NODEJS_ABI_VERSION,
-                ". Please try re-compiling or re-installing the module."_s));
+                ". Please try re-compiling or re-installing the module."_s)
+                .impl());
         JSC::throwException(globalObject, scope, error);
         return;
     }
@@ -155,7 +155,7 @@ void executePendingV8Module(Zig::GlobalObject* globalObject, node_module* mod, J
     } else if (mod->nm_register_func) {
         mod->nm_register_func(exports, module, mod->nm_priv);
     } else {
-        auto* error = JSC::createError(globalObject, WTF::makeString("The module '"_s, keyStr, "' has no declared entry point."_s));
+        auto* error = JSC::createError(globalObject, WTF::makeString("The module '"_s, keyStr, "' has no declared entry point."_s).impl());
         JSC::throwException(globalObject, scope, error);
         return;
     }

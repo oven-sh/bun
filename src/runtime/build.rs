@@ -31,9 +31,8 @@ fn main() {
     let gen_host_exports_rs = codegen_dir.join("generated_host_exports.rs");
     if !gen_host_exports_rs.exists() {
         panic!(
-            "generated_host_exports.rs not found at {} — run `bun src/codegen/generate-host-exports.ts {}` (or `bun bd`) first",
+            "generated_host_exports.rs not found at {} — run `bun bd` (generate-host-exports codegen) first",
             gen_host_exports_rs.display(),
-            codegen_dir.display(),
         );
     }
 

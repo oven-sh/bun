@@ -14,10 +14,7 @@ pub(crate) struct ExportRecord {
     pub(crate) path: Box<[u8]>,
     /// If there's an error, all the fields below are empty.
     pub(crate) errors: Vec<ParseError>,
-    /// True if `parse` returns `null` because the file is neither unambiguously a module nor has an `import()`.
-    pub(crate) is_null: bool,
-    /// `parseGoal === 'Module'`
-    pub(crate) is_module: bool,
+    pub(crate) parse_goal: ParseGoal,
     /// From the first block comment with `@module`.
     pub(crate) doc: Option<Doc>,
     /// Every `namespace.set`, in order. A later one with the same name replaces the value but keeps the position.
@@ -28,6 +25,16 @@ pub(crate) struct ExportRecord {
     pub(crate) star_exports: Vec<Box<[u8]>>,
     /// Every `captureDependency`, after every `processDynamicImport`.
     pub(crate) imports: Vec<Dependency>,
+}
+
+/// `parseGoal`
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) enum ParseGoal {
+    #[default]
+    Ambiguous,
+    Module,
+    /// `parse` returns `null` because the file is neither unambiguously a module nor has an `import()`.
+    Null,
 }
 
 /// The error the parser throws: `message`, `lineNumber`, `column`.
@@ -570,9 +577,12 @@ pub(crate) fn read<'a>(file: &'a File<'a>) -> ExportRecord {
         return export_map;
     }
     let has_dynamic_imports = process_dynamic_imports(file, &mut export_map.imports);
-    export_map.is_module = is_module(file);
-    if !export_map.is_module && !has_dynamic_imports {
-        export_map.is_null = true;
+    export_map.parse_goal = match (is_module(file), has_dynamic_imports) {
+        (true, _) => ParseGoal::Module,
+        (false, true) => ParseGoal::Ambiguous,
+        (false, false) => ParseGoal::Null,
+    };
+    if export_map.parse_goal == ParseGoal::Null {
         return export_map;
     }
     // "attempt to collect module doc"

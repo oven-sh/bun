@@ -1,0 +1,17 @@
+# -- source: main.js
+# const bytes = new Uint8Array([1, 2, 3, 255]), shorts = new Int16Array([-1, -2, 7]), doubles = new Float64Array([1, 2.5, 3]);
+# function ofBytes() { var p = bytes.filter(function (x) { return x & 1; }); var s = 0; for (var r = 0; r < 2; r++) for (var i = 0; i < p.length; i++) s = (s + p[i]) | 0; return s + ":" + p.constructor.name; }
+# function ofShorts() { var p = shorts.filter(function (x) { return x & 1; }); var s = 0; for (var r = 0; r < 2; r++) for (var i = 0; i < p.length; i++) s = (s + p[i]) | 0; return s + ":" + p.constructor.name; }
+# function ofDoubles() { var p = doubles.filter(function (x) { return x > 1; }); var s = 0; for (var r = 0; r < 2; r++) for (var i = 0; i < p.length; i++) s = s + p[i]; return s + ":" + p.constructor.name; }
+# print(ofBytes(), ofShorts(), ofDoubles());
+# -- end of source
+# `filter` of a view is copied with its callback, so the loops over the result read the elements of a view whose class is known.
+# f1 = ofBytes
+# RUN: walk f1:Body mechanisms=all
+# CHECK: = GetTypedArrayElement {{*}} typedArrayType=2 level=Proven [keyIsIntegral, isInsideView]
+# RUN(ANSWERS): run-in-shell mechanisms=all
+# ANSWERS: 518:Uint8Array 12:Int16Array 11:Float64Array
+# ANSWERS-NEXT: exited with 0
+# RUN(NONE): run-in-shell mechanisms=none
+# NONE: 518:Uint8Array 12:Int16Array 11:Float64Array
+# NONE-NEXT: exited with 0

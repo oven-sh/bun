@@ -26,9 +26,9 @@ process.on("message", async message => {
       hmr: false,
     },
   });
-});
 
-process.send({
-  port: server.port,
-  hostname: server.hostname,
+  process.send({
+    port: server.port,
+    hostname: server.hostname,
+  });
 });

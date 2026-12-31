@@ -56,7 +56,6 @@ describe("bundler", () => {
     },
   });
   itBundled("splitting/DynamicES6IntoES6", {
-    todo: true,
     files: {
       "/entry.js": `import("./foo.js").then(({bar}) => console.log(bar))`,
       "/foo.js": `export let bar = 123`,
@@ -217,7 +216,6 @@ describe("bundler", () => {
     ],
   });
   itBundled("splitting/CircularReferenceESBuildIssue251", {
-    todo: true,
     files: {
       "/a.js": /* js */ `
         export * from './b.js';
@@ -632,6 +630,24 @@ describe("bundler", () => {
       file: "/out/main.js",
       stdout: "success",
     },
+  });
+  itBundled("splitting/CJSDynamicImportWhenToESMIsNamedM", {
+    files: {
+      // The symbol with the most uses is named after the most frequent letter.
+      "/main.js": /* js */ `
+        globalThis.text = "${Buffer.alloc(20_000, "m")}";
+        console.log(${Array(20).fill(`(await import("./impl.js")).foo`).join(" + ")});
+      `,
+      "/impl.js": `module.exports = { foo: 1 };`,
+    },
+    splitting: true,
+    minifyIdentifiers: true,
+    target: "node",
+    outdir: "/out",
+    onAfterBundle(api) {
+      api.expectFile("/out/main.js").toContain("=>m(");
+    },
+    run: { file: "/out/main.js", stdout: "20" },
   });
   // https://github.com/oven-sh/bun/issues/32395
   for (const format of ["cjs", "iife"] as const) {

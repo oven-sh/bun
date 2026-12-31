@@ -1,0 +1,2 @@
+[bun_aot]
+"stringly_state:src/aot/lower/quoted_source.rs" = 1

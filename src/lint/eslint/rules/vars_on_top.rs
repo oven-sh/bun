@@ -4,7 +4,7 @@ use bun_lint::utils::oxlint::AmbientAncestors;
 /// Require `var` declarations be placed at the top of their containing scope.
 pub struct VarsOnTop;
 
-const TOP: Message = Message::new(
+const TOP: &Message = &Message::new(
     "top",
     "All 'var' declarations must be at the top of the function scope.",
 );
@@ -55,7 +55,7 @@ impl Rule for VarsOnTop {
         if declarations.first().is_none_or(|it| it.var_kind() != VarKind::Var) {
             return;
         }
-        let (parent, is_oxlint) = (statement.parent(), cx.language().is_oxlint);
+        let (parent, is_oxlint) = (statement.parent(), cx.language().is_oxlint());
         let is_on_top = match parent {
             Node::File(file) => is_var_on_top(statement, file.body(), true),
             Node::Func(func) => func.body_statements().is_some_and(|body| {

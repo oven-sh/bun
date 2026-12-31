@@ -5,39 +5,44 @@ use bun_lint_oxlint::same_expression::is_same_member_expression;
 
 /// Require or disallow logical assignment operator shorthand.
 pub struct LogicalAssignmentOperators {
-    is_never: bool,
-    check_if: bool,
+    mode: Mode,
 }
 
-const ASSIGNMENT: Message = Message::new(
+#[derive(Copy, Clone)]
+enum Mode {
+    Always { check_if: bool },
+    Never,
+}
+
+const ASSIGNMENT: &Message = &Message::new(
     "assignment",
     "Assignment (=) can be replaced with operator assignment ({{operator}}).",
 );
-const USE_LOGICAL_OPERATOR: Message = Message::new(
+const USE_LOGICAL_OPERATOR: &Message = &Message::new(
     "useLogicalOperator",
     "Convert this assignment to use the operator {{ operator }}.",
 );
-const LOGICAL: Message = Message::new(
+const LOGICAL: &Message = &Message::new(
     "logical",
     "Logical expression can be replaced with an assignment ({{ operator }}).",
 );
-const CONVERT_LOGICAL: Message = Message::new(
+const CONVERT_LOGICAL: &Message = &Message::new(
     "convertLogical",
     "Replace this logical expression with an assignment with the operator {{ operator }}.",
 );
-const IF: Message = Message::new(
+const IF: &Message = &Message::new(
     "if",
     "'if' statement can be replaced with a logical operator assignment with operator {{ operator }}.",
 );
-const CONVERT_IF: Message = Message::new(
+const CONVERT_IF: &Message = &Message::new(
     "convertIf",
     "Replace this 'if' statement with a logical assignment with operator {{ operator }}.",
 );
-const UNEXPECTED: Message = Message::new(
+const UNEXPECTED: &Message = &Message::new(
     "unexpected",
     "Unexpected logical operator assignment ({{operator}}) shorthand.",
 );
-const SEPARATE: Message = Message::new(
+const SEPARATE: &Message = &Message::new(
     "separate",
     "Separate the logical assignment into an assignment with a logical operator.",
 );
@@ -61,12 +66,12 @@ fn is_undefined(e: Expr<'_>) -> bool {
 /// Returns `e`. For oxlint, type-only wrappers are stripped: `a as T`, `a!`.
 #[inline]
 fn strip_type_wrappers_for_oxlint(e: Expr<'_>) -> Expr<'_> {
-    if e.file().language().is_oxlint { get_inner_expression(e) } else { e }
+    if e.file().language().is_oxlint() { get_inner_expression(e) } else { e }
 }
 
 /// ESLint's `isSameReference`, oxlint's `is_same_expression_reference`.
 fn is_same_reference<'a>(a: Expr<'a>, b: Expr<'a>) -> bool {
-    if !a.file().language().is_oxlint {
+    if !a.file().language().is_oxlint() {
         return ast_utils::is_same_reference(a, b, false);
     }
     let is_member = |it: Expr<'a>| matches!(it.tag(), ExprTag::Dot | ExprTag::Index) && !it.is_chain_root();
@@ -196,8 +201,8 @@ fn requires_outer_parenthesis(logical: Expr<'_>) -> bool {
 #[derive(Copy, Clone)]
 struct Descriptor {
     node: Span,
-    message: Message,
-    suggestion: Message,
+    message: &'static Message,
+    suggestion: &'static Message,
     operator: BinOp,
     should_be_fixed: bool,
 }
@@ -413,19 +418,20 @@ impl Rule for LogicalAssignmentOperators {
     type State<'a> = WithBlocks<'a>;
 
     fn new(options: &Options) -> Self {
-        let is_never = options.str(0) == Some("never");
         LogicalAssignmentOperators {
-            is_never,
-            check_if: !is_never && options.object(1).bool_or("enforceForIfStatements", false),
+            mode: match options.str(0) {
+                Some("never") => Mode::Never,
+                _ => Mode::Always { check_if: options.object(1).bool_or("enforceForIfStatements", false) },
+            },
         }
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
-        if self.is_never {
+        let Mode::Always { check_if } = self.mode else {
             return On::new().exprs(&[ExprTag::Assign]);
-        }
+        };
         let mut on = On::new().exprs(&[ExprTag::Assign]).binaries(&[BinOp::And, BinOp::Or, BinOp::Nullish]);
-        if self.check_if {
+        if check_if {
             on = on.stmts(&[StmtTag::If]);
         }
         on
@@ -437,9 +443,9 @@ impl Rule for LogicalAssignmentOperators {
 
     #[inline]
     fn expr<'a>(&self, expr: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        match (self.is_never, expr.assign_op()) {
-            (true, Some(Some(op))) if is_logical(op) => self.check_logical_assignment(expr, cx),
-            (false, Some(None)) if expr.right().and_then(Expr::binary_op).is_some_and(is_logical) => {
+        match (self.mode, expr.assign_op()) {
+            (Mode::Never, Some(Some(op))) if is_logical(op) => self.check_logical_assignment(expr, cx),
+            (Mode::Always { .. }, Some(None)) if expr.right().and_then(Expr::binary_op).is_some_and(is_logical) => {
                 self.check_assignment(expr, cx);
             }
             _ => {}

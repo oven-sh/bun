@@ -16,25 +16,25 @@ enum Generics {
     Only(Vec<Box<[u8]>>),
 }
 
-const INVALID_VOID_FOR_GENERIC: Message = Message::new(
+const INVALID_VOID_FOR_GENERIC: &Message = &Message::new(
     "invalidVoidForGeneric",
     "{{ generic }} may not have void as a type argument.",
 );
-const INVALID_VOID_NOT_RETURN: Message =
-    Message::new("invalidVoidNotReturn", "void is only valid as a return type.");
-const INVALID_VOID_NOT_RETURN_OR_GENERIC: Message = Message::new(
+const INVALID_VOID_NOT_RETURN: &Message =
+    &Message::new("invalidVoidNotReturn", "void is only valid as a return type.");
+const INVALID_VOID_NOT_RETURN_OR_GENERIC: &Message = &Message::new(
     "invalidVoidNotReturnOrGeneric",
     "void is only valid as a return type or generic type argument.",
 );
-const INVALID_VOID_NOT_RETURN_OR_THIS_PARAM: Message = Message::new(
+const INVALID_VOID_NOT_RETURN_OR_THIS_PARAM: &Message = &Message::new(
     "invalidVoidNotReturnOrThisParam",
     "void is only valid as return type or type of `this` parameter.",
 );
-const INVALID_VOID_NOT_RETURN_OR_THIS_PARAM_OR_GENERIC: Message = Message::new(
+const INVALID_VOID_NOT_RETURN_OR_THIS_PARAM_OR_GENERIC: &Message = &Message::new(
     "invalidVoidNotReturnOrThisParamOrGeneric",
     "void is only valid as a return type or generic type argument or the type of a `this` parameter.",
 );
-const INVALID_VOID_UNION_CONSTITUENT: Message = Message::new(
+const INVALID_VOID_UNION_CONSTITUENT: &Message = &Message::new(
     "invalidVoidUnionConstituent",
     "void is not valid as a constituent in a union type",
 );
@@ -54,7 +54,7 @@ fn without_spaces(text: &[u8]) -> impl Iterator<Item = u8> + '_ {
 /// `void`, `never`, or any `T<.., void, ..>`, which is checked when its `void` is visited. For oxlint, only if
 /// unparenthesized.
 fn is_valid_union_member(member: TypeNode) -> bool {
-    let is_oxlint = member.file().language().is_oxlint;
+    let is_oxlint = member.file().language().is_oxlint();
     let is_bare = |ty: TypeNode| !(is_oxlint && ty.is_parenthesized());
     is_bare(member)
         && match member.kind() {
@@ -67,7 +67,7 @@ fn is_valid_union_member(member: TypeNode) -> bool {
 /// typescript-eslint's `getParentFunctionDeclarationNode`: the innermost function declaration or class method around
 /// `node` that has a body. For oxlint, the innermost non-arrow function with a body.
 fn parent_function_declaration<'a>(node: Node<'a>, known: &mut AncestorMemo<'a, Node<'a>>) -> Option<Node<'a>> {
-    let is_oxlint = node.file().language().is_oxlint;
+    let is_oxlint = node.file().language().is_oxlint();
     let is_function_declaration = |ancestor: Node<'a>| match ancestor {
         Node::Func(func) if is_oxlint => {
             func.has_body() && !matches!(func.kind(), FnKind::Arrow | FnKind::StaticBlock)
@@ -281,7 +281,7 @@ impl Rule for NoInvalidVoidType {
         if !is_void(ty) {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_as_oxlint(ty, cx);
         }
         let parent = ty.parent();

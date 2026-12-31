@@ -6,7 +6,17 @@ pub struct NoTypeofUndefined {
     check_global_variables: bool,
 }
 
-const NO_TYPEOF_UNDEFINED: Message = Message::new("", "Compare with `undefined` directly instead of using `typeof`.");
+const NO_TYPEOF_UNDEFINED: &Message = &Message::new("", "Compare with `undefined` directly instead of using `typeof`.");
+
+/// True if `e` is a name that nothing in the file declares, or only with `declare`. It might not exist at run time, where
+/// `typeof` is the only way to ask.
+fn may_be_undeclared(e: Expr<'_>) -> bool {
+    let is_ambient = |declaration: Declaration<'_>| {
+        let holder = declaration.parent().or_else(|| declaration.node());
+        holder.and_then(Node::as_stmt).is_some_and(|it| it.flags().contains(Flags::AMBIENT))
+    };
+    e.tag() == ExprTag::Ident && e.symbol().is_none_or(|it| it.declarations().all(is_ambient))
+}
 
 impl Rule for NoTypeofUndefined {
     const META: Meta =
@@ -47,8 +57,8 @@ impl Rule for NoTypeofUndefined {
             fixer.replace(e, [fixer.file().slice(argument.outer_span()), op].concat())
         };
         match is_global_variable {
-            true => cx.report(e, NO_TYPEOF_UNDEFINED).suggest(NO_TYPEOF_UNDEFINED, generate_fix),
-            false => cx.report(e, NO_TYPEOF_UNDEFINED).fix(generate_fix),
+            true => cx.report(e, NO_TYPEOF_UNDEFINED).suggest_behavior_change(NO_TYPEOF_UNDEFINED, &[], generate_fix),
+            false => cx.report(e, NO_TYPEOF_UNDEFINED).fix_where_safe(|| !may_be_undeclared(argument), generate_fix),
         };
     }
 }

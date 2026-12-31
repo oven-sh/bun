@@ -2,7 +2,7 @@
 // global, sharing every ES module's executable/CodeBlock (and so JIT code) with the first
 // load while giving each graph its own module environments and its own values
 // for the names the host passes as `globals`.
-import { heapStats } from "bun:jsc";
+import { heapStats, numberOfDFGCompiles } from "bun:jsc";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
@@ -380,35 +380,61 @@ describe("Bun.ModuleGraph", () => {
 
   test("async evaluation: TLA siblings run in parallel in spec order; concurrent imports of an in-flight module wait; namespaces are unique per (graph, module); GC while an unreferenced graph is mid-TLA", async () => {
     const dir = fixture({
-      "slow-a.mjs": `__order.push('a:start'); await new Promise(r => setTimeout(r, 40)); __order.push('a:end'); export const a = 'A'`,
-      "slow-b.mjs": `__order.push('b:start'); await new Promise(r => setTimeout(r, 10)); __order.push('b:end'); export const b = 'B'`,
+      "slow-a.mjs": `__order.push('a:start'); await __held.a; __order.push('a:end'); export const a = 'A'`,
+      "slow-b.mjs": `__order.push('b:start'); await __held.b; __order.push('b:end'); export const b = 'B'`,
       "sync-c.mjs": `__order.push('c'); export const c = 'C'`,
       "root.mjs": `import { a } from './slow-a.mjs'; import { b } from './slow-b.mjs'; import { c } from './sync-c.mjs'; __order.push('root'); export const all = a + b + c`,
       "uses-a.mjs": `import { a } from './slow-a.mjs'; export const got = a`,
     });
+    // Imports root.mjs; slow-b.mjs goes on once everything has started, and slow-a.mjs once slow-b.mjs has ended.
+    const importRoot = async (order: string[], load: (held: object) => Promise<any>) => {
+      const a = Promise.withResolvers<void>(),
+        b = Promise.withResolvers<void>();
+      const loading = load({ a: a.promise, b: b.promise });
+      await until(() => order.includes("c"));
+      b.resolve();
+      await until(() => order.includes("b:end"));
+      a.resolve();
+      return await loading;
+    };
     const order: string[] = [];
-    const root = await ModuleGraph({ globals: { __order: order } }).import(join(dir, "root.mjs"));
+    const root = await importRoot(order, __held =>
+      ModuleGraph({ globals: { __order: order, __held } }).import(join(dir, "root.mjs")),
+    );
     const hostOrder: string[] = ((globalThis as any).__order = []);
-    await import(join(dir, "root.mjs"));
+    await importRoot(hostOrder, __held => {
+      (globalThis as any).__held = __held;
+      return import(join(dir, "root.mjs"));
+    });
     expect(root.all).toBe("ABC");
     expect(order).toEqual(hostOrder); // same interleaving as the spec algorithm gives the host
 
-    const g2 = ModuleGraph({ globals: { __order: [] } });
-    const [m1, m2, m3] = await Promise.all([
+    const order2: string[] = [];
+    const held2 = Promise.withResolvers<void>();
+    const g2 = ModuleGraph({ globals: { __order: order2, __held: { a: held2.promise } } });
+    const importing = Promise.all([
       g2.import(join(dir, "slow-a.mjs")),
       g2.import(join(dir, "uses-a.mjs")),
       g2.import(join(dir, "slow-a.mjs")),
     ]);
+    await until(() => order2.includes("a:start"));
+    held2.resolve();
+    const [m1, m2, m3] = await importing;
     expect([m1.a, m2.got, m1 === m3]).toEqual(["A", "A", true]);
 
     let ok = false;
-    const pending = ModuleGraph({ globals: { __order: [] } })
+    const order3: string[] = [];
+    const held3 = Promise.withResolvers<void>();
+    const pending = ModuleGraph({ globals: { __order: order3, __held: { a: held3.promise } } })
       .import(join(dir, "slow-a.mjs"))
       .then(m => (ok = m.a === "A"));
+    await until(() => order3.includes("a:start"));
     for (let i = 0; i < 5; i++) {
       Bun.gc(true);
       await new Promise<void>(r => setImmediate(r));
     }
+    expect(ok).toBe(false);
+    held3.resolve();
     await pending;
     expect(ok).toBe(true);
     rmSync(dir, { recursive: true, force: true });
@@ -420,7 +446,7 @@ describe("Bun.ModuleGraph", () => {
       "cfg.toml": `n = 1\n[deep]\nlist = [1, 2]\n`,
       "attr.mjs": `export async function load() { const j = await import('./data.json', { with: { type: 'json' } }); j.default.n++; return j.default.n }`,
       "toml-user.mjs": `import cfg from './cfg.toml'; import * as os from 'node:os'; import fs from 'node:fs'; export function bump() { cfg.deep.list.push(0); return cfg.deep.list.length } export { os, fs }`,
-      "slow.mjs": `await new Promise(r => setTimeout(r, 30)); export const v = 1`,
+      "slow.mjs": `__started(); await __held; export const v = 1`,
       "req.cjs": `module.exports = () => require('./slow.mjs')`,
     });
     const a = await ModuleGraph().import(join(dir, "attr.mjs"));
@@ -434,10 +460,15 @@ describe("Bun.ModuleGraph", () => {
     expect(ta.fs).toBe(host.fs);
     expect(ta.fs).toBe(tb.fs);
     expect(ta.os.homedir).toBe(host.os.homedir);
-    const g = ModuleGraph();
+    // slow.mjs is held at its top-level await until the require() has thrown.
+    const started = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const g = ModuleGraph({ globals: { __started: started.resolve, __held: held.promise } });
     const inflight = g.import(join(dir, "slow.mjs"));
+    await started.promise;
     const req = (await g.import(join(dir, "req.cjs"))).default;
     expect(() => req()).toThrow(/Unable to synchronously evaluate|async module|cannot be evaluated synchronously/);
+    held.resolve();
     expect((await inflight).v).toBe(1);
     rmSync(dir, { recursive: true, force: true });
   });
@@ -2031,6 +2062,127 @@ describe("Bun.ModuleGraph — shared code under tier-up, one access path per tes
   });
 });
 
+describe("Bun.ModuleGraph — graphs share the compiled code of a CommonJS module", () => {
+  test("the DFG compiles a function of the module once, not once for each graph", async () => {
+    const dir = fixture({
+      "hot.cjs": `
+        let calls = 0;
+        function hot(n) { calls++; let sum = 0; for (let i = 0; i < 50; i++) sum += (n ^ i) & 7; return sum; }
+        module.exports = { hot, calls: () => calls };
+      `,
+      "main.mjs": `
+        const graphs = [], calls = [];
+        for (let i = 0; i < 8; i++) {
+          const graph = new Bun.ModuleGraph();
+          graphs.push(graph);
+          const { hot, calls: count } = (await graph.import(import.meta.dir + "/hot.cjs")).default;
+          for (let n = 0; n < 20000; n++) hot(n);
+          calls.push(count());
+        }
+        console.log(JSON.stringify(calls));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await runBun([join(dir, "main.mjs")], {
+      env: { BUN_JSC_reportDFGCompileTimes: "1", BUN_JSC_useConcurrentJIT: "0" },
+    });
+    expect(stdout).toBe(JSON.stringify(Array(8).fill(20000)));
+    // Once more when the second graph makes the function's closure variables no longer constants.
+    expect(stderr.match(/^Optimized hot#/gm)?.length).toBeWithin(1, 3);
+    expect(exitCode).toBe(0);
+  });
+
+  test("hot code reads the globals, the variables and the modules of the graph it runs in", async () => {
+    const dir = fixture({
+      "dep.cjs": `exports.tag = "dep of " + TAG;`,
+      "reads.cjs": `
+        const dep = require("./dep.cjs");
+        const top = "top of " + TAG;
+        let count = 0;
+        class Thing { tag() { return "thing of " + TAG; } }
+        function read(n) { let last; for (let i = 0; i < n; i++) { count++; last = [TAG, top, dep.tag, new Thing().tag()].join(); } return last + "," + count; }
+        module.exports = { read };
+      `,
+    });
+    const reads: ((n: number) => string)[] = [];
+    const counts: number[] = [];
+    const graphs: ModuleGraphInstance[] = [];
+    for (let i = 0; i < 4; i++) {
+      graphs.push(new ModuleGraphClass({ globals: { TAG: "g" + i } }));
+      reads.push((await graphs[i].import(join(dir, "reads.cjs"))).default.read);
+      counts.push(0);
+      // In the DFG before the next graph exists. Another thread compiles.
+      for (const deadline = performance.now() + 4000; ; await Bun.sleep(1)) {
+        reads[i](500);
+        counts[i] += 500;
+        if (numberOfDFGCompiles(reads[i]) || performance.now() > deadline) break;
+      }
+    }
+    expect(numberOfDFGCompiles(reads[0])).toBeGreaterThan(0);
+    // The others run what was compiled for the first.
+    expect(counts.slice(1)).toEqual([500, 500, 500]);
+    const expected = (more: number) =>
+      reads.map((_, i) => `g${i},top of g${i},dep of g${i},thing of g${i},${(counts[i] += more)}`);
+    expect(reads.map(read => read(500))).toEqual(expected(500));
+    expect(reads.toReversed().map(read => read(1))).toEqual(expected(1).toReversed());
+  });
+
+  test("each graph gets a module, exports, require and classes of its own", async () => {
+    const dir = fixture({
+      "state.cjs": `
+        let n = 0;
+        class Thing {}
+        module.exports = { inc: () => ++n, Thing, module, require, self: this, exportsAtLoad: exports, filename: __filename, dirname: __dirname };
+      `,
+    });
+    const path = join(dir, "state.cjs");
+    const graphs = [new ModuleGraphClass(), new ModuleGraphClass(), new ModuleGraphClass()];
+    const [a, b, c] = await Promise.all(graphs.map(async graph => (await graph.import(path)).default));
+    a.inc();
+    a.inc();
+    b.inc();
+    expect([a.inc(), b.inc(), c.inc()]).toEqual([3, 2, 1]);
+    for (const key of ["Thing", "module", "require", "self", "inc"]) {
+      expect(new Set([a[key], b[key], c[key]]).size).toBe(3);
+    }
+    for (const instance of [a, b, c]) {
+      expect(instance.self).toBe(instance.exportsAtLoad);
+      expect(instance.module.exports).toBe(instance);
+      expect(instance.require(path)).toBe(instance);
+      expect([instance.filename, instance.dirname]).toEqual([path, dir]);
+    }
+  });
+
+  test("a graph made after the file changed runs the new text", async () => {
+    const dir = fixture({ "text.cjs": `module.exports = () => "one";` });
+    const path = join(dir, "text.cjs");
+    const load = async (graph: ModuleGraphInstance) => (await graph.import(path)).default;
+    const graphs = [new ModuleGraphClass(), new ModuleGraphClass(), new ModuleGraphClass(), new ModuleGraphClass()];
+    const first = await load(graphs[0]);
+    writeFileSync(path, `module.exports = () => "two";`);
+    const second = await load(graphs[1]);
+    const third = await load(graphs[2]);
+    writeFileSync(path, `module.exports = () => "one";`);
+    const fourth = await load(graphs[3]);
+    expect([first(), second(), third(), fourth()]).toEqual(["one", "two", "two", "one"]);
+  });
+
+  test("a module that threw while it loaded loads in the next graph", async () => {
+    const dir = fixture({
+      "throws.cjs": `exports.before = TAG; if (FAIL.now) throw new Error("from " + TAG); exports.after = TAG;`,
+    });
+    const path = join(dir, "throws.cjs");
+    const FAIL = { now: true };
+    const graphs = ["a", "b", "c"].map(TAG => new ModuleGraphClass({ globals: { TAG, FAIL } }));
+    expect(graphs[0].import(path)).rejects.toThrow("from a");
+    await Promise.allSettled([graphs[0].import(path)]);
+    FAIL.now = false;
+    expect((await graphs[1].import(path)).default).toEqual({ before: "b", after: "b" });
+    FAIL.now = true;
+    expect(graphs[2].import(path)).rejects.toThrow("from c");
+    await Promise.allSettled([graphs[2].import(path)]);
+  });
+});
+
 describe("Bun.ModuleGraph — a CommonJS file compiled for a graph and for the host", () => {
   // A name of `globals` is a closure variable in the graph's instance of a CommonJS file and a
   // global (or nothing) in the host's and in a graph without it. Once hot() is JIT-compiled for
@@ -2654,11 +2806,34 @@ describe("Bun.ModuleGraph — shared code and file changes", () => {
     const later = await ModuleGraph({ env: { T: "2" } })
       .import(join(dir, "gone.mjs"))
       .then(m => "v=" + m.v, described);
-    expect([first.v, later]).toEqual(["1", `BuildMessage [undefined]: ENOENT reading "${join(dir, "gone.mjs")}"`]);
+    expect([first.v, later]).toEqual([
+      "1",
+      `BuildMessage [undefined]: Could not read "${join(dir, "gone.mjs")}": No such file or directory (ENOENT)`,
+    ]);
   });
 });
 
 describe("Bun.ModuleGraph — scale", () => {
+  test("a long chain of graphs, each made by the one before, is disposed with the first", async () => {
+    const chain = `
+      const graphs = [new Bun.ModuleGraph()];
+      while (graphs.length < ${isDebug ? 12_000 : 30_000}) graphs.push(graphs.at(-1).run(() => new Bun.ModuleGraph()));
+      graphs[0].dispose();
+      try {
+        graphs.at(-1).run(() => {});
+      } catch (error) {
+        console.log(error.code);
+      }`;
+    // A worker has the smaller stack.
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `new (require("worker_threads").Worker)(${JSON.stringify(chain)}, { eval: true });`],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ERR_INVALID_STATE\n", stderr: "", exitCode: 0 });
+  }, 30_000);
+
   test("a graph of hundreds of modules instantiates into 5 graphs; each graph's cost is a small fraction of the first load's", async () => {
     const files: Record<string, string> = {};
     // Every load is tens of times slower on a debug or ASAN build.
@@ -3850,6 +4025,117 @@ describe("Bun.ModuleGraph — imports racing edits, workers, deep re-export chai
     );
     const outcome = (p: Promise<any>) => p.then(m => "ok:" + m.three, described);
     expect(await outcome(ModuleGraph().import(join(dir, "w.mjs")))).toBe(await outcome(import(join(dir, "w.mjs"))));
+  });
+  // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+  const addWasm = Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64");
+  const add = (mod: WebAssembly.Module) => (new WebAssembly.Instance(mod).exports.add as Function)(2, 3);
+  test("a source import in a graph binds a WebAssembly.Module of that graph, and an evaluation import is still the path", async () => {
+    const dir = fixture({
+      "m.mjs": `
+        import source mod from "./add.wasm";
+        import file from "./add.wasm";
+        export { mod, file };
+        export const own = await import.source("./add.wasm");
+        export const load = () => import.source("./add.wasm");
+      `,
+    });
+    writeFileSync(join(dir, "add.wasm"), addWasm);
+    const a = ModuleGraph();
+    const b = ModuleGraph();
+    const inA = await a.import(join(dir, "m.mjs"));
+    const inB = await b.import(join(dir, "m.mjs"));
+    const inHost = await import(join(dir, "m.mjs"));
+    for (const m of [inA, inB, inHost]) {
+      expect(m.mod).toBeInstanceOf(WebAssembly.Module);
+      expect(add(m.mod)).toBe(5);
+      expect(m.file).toBe(join(dir, "add.wasm"));
+    }
+    // import.source() in the graph's code: as the module runs, called by the host, and called through run().
+    expect([inA.own === inA.mod, (await inA.load()) === inA.mod, (await a.run(() => inA.load())) === inA.mod]).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    // The host and each graph have a module of their own.
+    expect([inA.mod === inB.mod, inA.mod === inHost.mod, inB.mod === inHost.mod]).toEqual([false, false, false]);
+  });
+  test("import.source() of a JavaScript module in a graph rejects and does not evaluate it; a later import() evaluates it once, in the graph", async () => {
+    const dir = fixture({
+      "m.mjs": `
+        export const source = () => import.source("./dep.mjs");
+        export const evaluate = () => import("./dep.mjs");
+      `,
+      "dep.mjs": `globalThis.__sourceDepRuns = (globalThis.__sourceDepRuns ?? 0) + 1; export const where = marker`,
+    });
+    (globalThis as any).__sourceDepRuns = 0;
+    const g = ModuleGraph({ globals: { marker: "graph" } });
+    const m = await g.import(join(dir, "m.mjs"));
+    const error = await m.source().then(
+      () => undefined,
+      (e: any) => e,
+    );
+    expect({ name: error?.name, code: error?.code }).toEqual({
+      name: "SyntaxError",
+      code: "ERR_SOURCE_PHASE_NOT_DEFINED",
+    });
+    expect((globalThis as any).__sourceDepRuns).toBe(0);
+    const first = await m.evaluate();
+    const second = await m.evaluate();
+    expect([first.where, second === first, (globalThis as any).__sourceDepRuns]).toEqual(["graph", true, 1]);
+  });
+  test("after dispose(), import.source() and import.defer() in a function the host holds reject, and a source binding still works", async () => {
+    const dir = fixture({
+      "side.mjs": `globalThis.__sourceSide = (globalThis.__sourceSide ?? 0) + 1; export const x = 1`,
+      "m.mjs": `
+        import source mod from "./add.wasm";
+        export const bound = () => mod;
+        export const source = () => import.source("./add.wasm");
+        export const defer = () => import.defer("./side.mjs");
+      `,
+    });
+    writeFileSync(join(dir, "add.wasm"), addWasm);
+    (globalThis as any).__sourceSide = 0;
+    const g = ModuleGraph();
+    const m = await g.import(join(dir, "m.mjs"));
+    const deferred = await m.defer();
+    g.dispose();
+    expect([await rejection(m.source()), await rejection(m.defer())]).toEqual([
+      "Error [ERR_INVALID_STATE]: ModuleGraph has been disposed",
+      "Error [ERR_INVALID_STATE]: ModuleGraph has been disposed",
+    ]);
+    expect(add(m.bound())).toBe(5);
+    // The namespace that import.defer() gave before throws and evaluates nothing.
+    expect(thrown(() => deferred.x)).toBe("Error [ERR_INVALID_STATE]: ModuleGraph has been disposed");
+    expect((globalThis as any).__sourceSide).toBe(0);
+  });
+  test("a .wasm file edited between two graphs: the first graph keeps its module source, the later one compiles the file as it is now", async () => {
+    const dir = fixture({
+      "m.mjs": `
+        import source mod from "./m.wasm";
+        import source query from "./m.wasm?x";
+        export { mod, query };
+      `,
+    });
+    writeFileSync(join(dir, "m.wasm"), addWasm);
+    const first = await ModuleGraph().import(join(dir, "m.mjs"));
+    // A query string makes another module of the same file.
+    expect([add(first.mod), add(first.query), first.query === first.mod]).toEqual([5, 5, false]);
+    // i32.sub for i32.add.
+    writeFileSync(join(dir, "m.wasm"), Buffer.from(addWasm.map(byte => (byte === 0x6a ? 0x6b : byte))));
+    const later = await ModuleGraph().import(join(dir, "m.mjs"));
+    expect([add(first.mod), add(later.mod), add(later.query)]).toEqual([5, -1, -1]);
+  });
+  test("a source binding read by hot code: hot in A, then B reads B", async () => {
+    const dir = fixture({
+      "m.mjs": `import source mod from "./add.wasm"; export { mod }; export function read() { return mod }`,
+    });
+    writeFileSync(join(dir, "add.wasm"), addWasm);
+    const a = await ModuleGraph().import(join(dir, "m.mjs"));
+    const b = await ModuleGraph().import(join(dir, "m.mjs"));
+    for (let i = 0; i < 30_000; i++) a.read();
+    expect([a.read() === a.mod, b.read() === b.mod, a.mod === b.mod]).toEqual([true, true, false]);
+    for (let i = 0; i < 30_000; i++) b.read();
+    expect([a.read() === a.mod, b.read() === b.mod]).toEqual([true, true]);
   });
 });
 

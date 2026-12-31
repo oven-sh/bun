@@ -19,11 +19,12 @@ fn write_position(out: &mut Vec<u8>, line: i64, column: i64) {
     out.extend_from_slice(b": ");
 }
 
-pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult]) {
+pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let mut total = 0;
     for result in results {
         total += result.messages.len();
         for message in &result.messages {
+            meta.make_room(out);
             out.extend_from_slice(&result.path);
             let (line, column) = (message.line as i32, message.column as i32);
             write_position(out, line.into(), column.into());
@@ -103,6 +104,7 @@ pub(super) fn write_as_oxlint(out: &mut Vec<u8>, results: &[FileResult], meta: &
         let source = Source::new(result, meta);
         total += result.messages.len();
         for message in &result.messages {
+            meta.make_room(out);
             let start = source.start(message);
             out.extend_from_slice(&source.name);
             write_position(out, start.line as i64, start.column as i64);

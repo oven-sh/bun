@@ -21,12 +21,31 @@ import {
   writeFileSync,
 } from "fs";
 import { lstat, readdir, readlink } from "fs/promises";
-import { bunEnv, bunExe, hostedGitRepository, isLinux, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  hostedGitRepository,
+  isCI,
+  isLinux,
+  isWindows,
+  normalizeBunSnapshot,
+  pathWithGit,
+  tempDir,
+  testsAtOnce,
+} from "harness";
+import { availableParallelism } from "os";
 import { dirname, join, resolve } from "path";
 import { pathToFileURL } from "url";
 
+// CI has a limit of its own.
+const timeout = isCI ? undefined : 30_000;
+
+// On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+if (isWindows) testsAtOnce(2 * availableParallelism());
+
 const gitEnv: NodeJS.Dict<string> = {
   ...bunEnv,
+  PATH: pathWithGit(),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_AUTHOR_NAME: "Test",
   GIT_AUTHOR_EMAIL: "test@example.com",
@@ -371,7 +390,7 @@ test.concurrent(
       expect(exitCode).toBe(0);
     }
   },
-  30_000,
+  timeout,
 );
 
 // same mechanism as above but for tarball-URL dependencies (issues #10915,
@@ -433,7 +452,7 @@ test.concurrent(
       expect(exitCode).toBe(0);
     }
   },
-  30_000,
+  timeout,
 );
 
 // issue #11348: same mechanism for `github:` dependencies. The root and a
@@ -502,7 +521,7 @@ test.concurrent(
       expect(exitCode).toBe(0);
     }
   },
-  30_000,
+  timeout,
 );
 
 // The URL parser returns the committish of a GitHub dependency percent-decoded. A committish that was written with an
@@ -733,7 +752,7 @@ for (const linker of ["isolated", "hoisted"] as const) {
         expect(exitCode).toBe(0);
       }
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -823,7 +842,7 @@ test.concurrent(
     expect(await lockedPackages(project)).toEqual({ a: github.ghDep, b: github.ghDep, "gh-leaf": github.ghLeaf });
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // `bun update` fetches the git and `github:` dependencies of the project again.
@@ -863,7 +882,7 @@ for (const parent of ["github:", "git+"] as const) {
       expect(await lockedPackages(project)).toEqual({ a: parentRow, "gh-leaf": github.ghLeafMoved });
       expect(exitCode).toBe(0);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -908,7 +927,7 @@ test.concurrent(
     expect(await lockedPackages(project)).toEqual({ a: gitDep, b: gitDep });
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // The tarball-URL twin. A dependency has no package name before its first
@@ -981,7 +1000,7 @@ test.concurrent(
     });
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // issue #35420 bug 2: installing from a complete lockfile with a cold cache
@@ -1021,7 +1040,7 @@ test.concurrent(
     expect(await lockedPackages(project)).toEqual(locked);
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // With the isolated linker, a cold-cache frozen install re-enqueued each
@@ -1092,7 +1111,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       expect(await lockedPackages(project)).toEqual(locked);
       expect(exitCode).toBe(0);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -1711,7 +1730,7 @@ exec ${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@"
         .sort(),
     ).toEqual(["<clone id>.git", `@G@${sharedCommits["pkg-c"]}`]);
   },
-  30_000,
+  timeout,
 );
 
 // The same race on Windows, where a script can't replace git, so nothing orders the installs. There, the install that
@@ -1731,11 +1750,16 @@ test.concurrent.skipIf(!isWindows)(
 
     for (let round = 0; round < 2; round++) {
       const cache = join(root, `cache-${round}`);
+      // Nothing can be renamed into a folder while another process creates it.
+      mkdirSync(cache);
       const installs = [0, 1, 2, 3].map(async i => {
         const project = writeProject(join(root, `round-${round}`, `${i}`), { [nameOf("e")]: `${repoUrl}#pkg-e` });
         return { project, ...(await runInstall(project, cache, {})) };
       });
-      for (const { project, stdout, stderr, exitCode } of await Promise.all(installs)) {
+      for (let { project, stdout, stderr, exitCode } of await Promise.all(installs)) {
+        // The `config` of the clone can't be replaced while the git of another install reads it.
+        if (stderr.includes(`writing "config" for "${nameOf("e")}" failed: EBUSY`))
+          ({ stdout, stderr, exitCode } = await runInstall(project, cache, {}));
         expect(stderr.split(/\r?\n/).filter(line => /error|fatal/.test(line))).toEqual([]);
         expectInstalled(stdout, resolutions);
         expect(await installedVersions(project, [nameOf("e")])).toEqual(markers(["e"]));
@@ -1744,7 +1768,7 @@ test.concurrent.skipIf(!isWindows)(
       expect(readdirSync(cache).filter(name => name.endsWith(".tmp"))).toEqual([]);
     }
   },
-  30_000,
+  timeout,
 );
 
 // Only a folder with `.bun-tag` is a complete checkout. A folder without it (left by a killed install of an older
@@ -1947,7 +1971,7 @@ for (const { name, commit, linker } of committedNodeModules) {
       });
       expect({ install: install.exitCode, reinstall: reinstall.exitCode }).toEqual({ install: 0, reinstall: 0 });
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -2053,7 +2077,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       expect(await state()).toEqual({ ...bundled, cached: [...kept, "added-later"].sort() });
       expect({ install: install.exitCode, reinstall: reinstall.exitCode }).toEqual({ install: 0, reinstall: 0 });
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -2228,7 +2252,7 @@ test.concurrent.each([
     expect(saved()).toEqual(before);
     expect(exitCode).toBe(1);
   },
-  30_000,
+  timeout,
 );
 
 test.concurrent(
@@ -2293,7 +2317,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
         ]);
         expect(exitCode).toBe(1);
       },
-      30_000,
+      timeout,
     );
   }
 
@@ -2348,7 +2372,7 @@ exec '${Bun.which("git")}' "$@"
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -2825,6 +2849,30 @@ test.concurrent.each([
   expect(second.exitCode).toBe(0);
 });
 
+test.concurrent.skipIf(isWindows).each(["", "#pkg-a"])(
+  "resolves a signed commit when log.showSignature is set (%p)",
+  async committish => {
+    using dir = tempDir("git-dep-show-signature", { "gpg": "#!/bin/sh\necho 'gpg: Signature made' >&2\n" });
+    const root = String(dir);
+    chmodSync(join(root, "gpg"), 0o755);
+    writeFileSync(join(root, "config"), `[log]\nshowSignature = true\n[gpg]\nprogram = ${join(root, "gpg")}\n`);
+    const bare = await makeSharedRepo(root, [{ name: "pkg", branch: "pkg-a" }]);
+    const sh = new Bun.$.Shell().cwd(bare).env(gitEnv);
+    const signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----";
+    const commit = (await sh`git cat-file commit pkg-a`.text()).replace("\n\n", `\n${signature}\n\n`);
+    const signed = (await sh`git hash-object -t commit -w --stdin < ${Buffer.from(commit)}`.text()).trim();
+    await git(bare, "update-ref", "refs/heads/pkg-a", signed);
+    await git(bare, "symbolic-ref", "HEAD", "refs/heads/pkg-a");
+    const project = writeProject(root, { pkg: `git+${pathToFileURL(bare)}${committish}` });
+
+    const env = { GIT_CONFIG_GLOBAL: join(root, "config") };
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([]);
+    expect((await lockedPackages(project)).pkg[2]).toBe(signed);
+    expect(exitCode).toBe(0);
+  },
+);
+
 // It's neither a URL nor an scp-style path, so git would read it as a directory in the project and clone that.
 test.concurrent.skipIf(isWindows)("does not hand a bare word to git clone", async () => {
   const { calls, stderr, exitCode } = await failingGitCalls("git+:latest");
@@ -2850,7 +2898,20 @@ test.concurrent("does not read a committish as an option of git", async () => {
   expect(exitCode).toBe(1);
 });
 
-// So does a bun.lock. Neither the URL nor the commit of a row is an option of git.
+test.concurrent("does not read a committish as a path in the project", async () => {
+  using dir = tempDir("git-dep-path-committish", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "pkg", branch: "pkg-a" }]);
+  await git(bare, "symbolic-ref", "HEAD", "refs/heads/pkg-a");
+  const project = writeProject(root, { pkg: `git+${pathToFileURL(bare)}#index.js` });
+  writeFileSync(join(project, "index.js"), "");
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(diagnostics(stderr)).toContain(`error: no commit matching "index.js" found for "pkg" (but repository exists)`);
+  expect(exitCode).toBe(1);
+});
+
+// A bun.lock can come from anyone too. Neither the URL nor the commit of a row is an option of git.
 test.concurrent.each([
   ["URL", (url: string, sha: string) => [`pkg@git+--upload-pack=touch written-by-git#${sha}`, {}, sha]],
   ["commit", (url: string) => [`pkg@${url}#--output=written-by-git`, {}, "--output=written-by-git"]],
@@ -3054,7 +3115,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       const silent = await runInstall(project, join(root, "cache-silent"), {}, `--linker=${linker}`, "--silent");
       expect(silent).toEqual({ stdout: "", stderr: "", exitCode: 0 });
     },
-    30_000,
+    timeout,
   );
 
   // The commit in bun.lock is gone from the repository, so the clone works and `git checkout` fails. That's still an
@@ -3086,7 +3147,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 
   // The package that depends on it is optional, the dependency itself is not.
@@ -3124,7 +3185,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 
   // The root's optional dependency comes first and requests the package. `req` also depends on the package, which still
@@ -3162,7 +3223,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 
   // One clone serves both packages. The optional one does not make its failure a warning.
@@ -3203,7 +3264,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       ]);
       expect(exitCode).toBe(1);
     },
-    30_000,
+    timeout,
   );
 }
 
@@ -3252,7 +3313,7 @@ test.concurrent(
     );
     expect(exitCode).toBe(1);
   },
-  30_000,
+  timeout,
 );
 
 // `file:` folder dependencies declared by a git or tarball package are relative
@@ -3358,7 +3419,7 @@ test.concurrent(
     expect(exitCode).toBe(0);
     await expectFileDepsInstalled(project);
   },
-  30_000,
+  timeout,
 );
 
 test.concurrent("a file: folder that's missing from a tarball package is an error", async () => {
@@ -3394,6 +3455,31 @@ test.concurrent("rejects a file: folder dependency of a tarball package that poi
   ).toBe(false);
   expect(exitCode).toBe(1);
 });
+
+for (const linker of ["hoisted", "isolated"]) {
+  test.concurrent.skipIf(isWindows)(
+    `a file: folder dependency of a tarball package that starts with \\ stays in the package (${linker})`,
+    async () => {
+      using dir = tempDir("tarball-backslash-file-dep", {
+        "outside/package.json": JSON.stringify({ name: "outside", version: "1.0.0" }),
+      });
+      const root = String(dir);
+      const written = join(root, "outside").replaceAll("/", "\\");
+      await packTarball(
+        join(root, "tarballs", "escaping.tgz"),
+        { name: "escaping", version: "1.0.0", dependencies: { outside: `file:${written}` } },
+        {},
+      );
+      const project = writeProject(root, { escaping: `file:../tarballs/escaping.tgz` });
+
+      const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {}, `--linker=${linker}`);
+      expect(stderr).toContain(`error: failed to read package.json of "outside@file:${written}"`);
+      const installed = new Bun.Glob("**/outside/package.json").scan({ cwd: project, dot: true, followSymlinks: true });
+      expect(await Array.fromAsync(installed)).toEqual([]);
+      expect(exitCode).toBe(1);
+    },
+  );
+}
 
 // A git package whose package.json has no name is named after its repository. bun.lock stores a
 // package as "<name>@<resolution>", so when that repository name itself contains an "@" (or is
@@ -3904,6 +3990,56 @@ test.concurrent("a commit is installed under the hash that identifies it", async
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each(["heads", "tags"])("a locked commit is installed beside refs/%s/<its hash>", async kind => {
+  using dir = tempDir("git-dep-ref-named-by-hash", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "dep", branch: "main" }]);
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#main` });
+  expect((await runInstall(project, join(root, "first"), {})).exitCode).toBe(0);
+
+  const ref = `refs/${kind}/${branchCommits(bare).main}`;
+  await commitTo(bare, [{ ref, message: "other", files: packageFiles("dep", "other") }]);
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "second"), {}, "--frozen-lockfile");
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+  expect(exitCode).toBe(0);
+});
+
+const gitKnowsSha256 = Bun.spawnSync(["git", "init", "-h"], { env: gitEnv, stderr: "pipe" });
+test.concurrent.skipIf(!`${gitKnowsSha256.stdout}${gitKnowsSha256.stderr}`.includes("--object-format")).each([
+  ["sha1", "sha256"],
+  ["sha256", "sha1"],
+])("a %s hash is not a name in a %s repository", async (before, after) => {
+  using dir = tempDir("git-dep-other-format", {});
+  const root = String(dir);
+  const bare = join(root, "repo.git");
+  async function create(format: string, marker: string) {
+    rmSync(bare, { recursive: true, force: true });
+    await git(root, "init", "-q", "--bare", `--object-format=${format}`, bare);
+    await commitTo(bare, [{ ref: "refs/heads/main", message: marker, files: packageFiles("dep", marker) }]);
+  }
+  await create(before, "main");
+  const commit = branchCommits(bare).main;
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#${commit}` });
+  expect((await runInstall(project, join(root, "first"), {})).exitCode).toBe(0);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+
+  await create(after, "other");
+  await git(bare, "update-ref", `refs/tags/${commit}`, "refs/heads/main");
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const locked = await runInstall(project, join(root, "second"), {}, "--frozen-lockfile");
+  expect(locked.stderr).toContain(`git commit "${commit}" for "dep" is not a SHA-`);
+  expect(locked.exitCode).toBe(1);
+
+  rmSync(join(project, "bun.lock"));
+  const unlocked = await runInstall(project, join(root, "third"), {});
+  expect(unlocked.stderr).toContain(`no commit matching "${commit}" found for "dep"`);
+  expect(unlocked.exitCode).toBe(1);
+});
+
 test.concurrent("a git dependency with a submodule, under the user's own settings for submodules", async () => {
   using dir = tempDir("git-dep-submodule-settings", { gitconfig: "[submodule]\n\trecurse = true\n\tactive = .\n" });
   const root = String(dir);
@@ -4097,7 +4233,7 @@ test.concurrent.skipIf(isWindows).each<{ what: string; change(at: Places): void 
     expect(await installedVersionOf(project, "dep")).toBe("main-v2");
     expect(exitCode).toBe(0);
   },
-  30_000,
+  timeout,
 );
 
 // Only a file of the repository itself is read as its package.json.
@@ -4240,7 +4376,9 @@ for (const linker of ["hoisted", "isolated"] as const) {
       );
     }
     // It's a separate file, so editing one doesn't edit the other.
-    expect(lstatSync(join(checkout, "to-a-file.js")).ino).not.toBe(lstatSync(join(checkout, "index.js")).ino);
+    // A number rounds the ids of NTFS from 2 ** 53 on.
+    const inode = (name: string) => lstatSync(join(checkout, name), { bigint: true }).ino;
+    expect(inode("to-a-file.js")).not.toBe(inode("index.js"));
     // nothing that git or the install needed on the way is left beside the bare clone and the checkout
     expect(readdirSync(cache).filter(entry => !entry.endsWith(".git") && !entry.startsWith("@G@"))).toEqual([]);
     expect(exitCode).toBe(0);
@@ -4276,9 +4414,11 @@ test.concurrent(
   async () => {
     using dir = tempDir("git-dep-link-chain", {});
     const root = String(dir);
-    const count = 4000;
+    const count = 1000;
+    // Parts that lead nowhere make a link dear to follow, so following one again shows in the CPU time.
+    const detour = Buffer.alloc(100, "./").toString();
     const linksTo = (target: (link: number) => string) =>
-      Object.fromEntries(Array.from({ length: count }, (_, link) => [`link-${link + 1}`, target(link)]));
+      Object.fromEntries(Array.from({ length: count }, (_, link) => [`link-${link + 1}`, detour + target(link)]));
     const bare = await makeSharedRepo(root, [
       { name: "dep", branch: "star", files: { "link-0": "end" }, links: linksTo(() => "link-0") },
       { name: "dep", branch: "chain", files: { "link-0": "end" }, links: linksTo(link => `link-${link}`) },
@@ -4301,7 +4441,7 @@ test.concurrent(
     }
     expect(cpuTime.chain).toBeLessThan(3 * cpuTime.star);
   },
-  30_000,
+  timeout,
 );
 
 // For the other kinds of entry, Bun installs whatever git itself writes.

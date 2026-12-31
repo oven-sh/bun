@@ -15,7 +15,7 @@ use crate::html::js::Parse;
 use crate::html::writer::Writer;
 use crate::js::context::JsFormatContext;
 use crate::options::{
-    EmbeddedLanguageFormatting, Flavor, FormatOptions, JavaScriptParser, ParseParts,
+    EmbeddedLanguageFormatting, Flavor, FormatOptions, JavaScriptParser, ParseParts, ScriptLanguage,
 };
 use crate::range::{Offsets, write_with_line_ending};
 use crate::stack::Stack;
@@ -71,7 +71,7 @@ impl<'p> Parsers<'p> {
             let mut js = js::FromParser {
                 parse: self.program,
                 parse_part,
-                is_typescript: false,
+                language: ScriptLanguage::JavaScript,
                 is_nested_too_deeply: false,
                 typescript_at: None,
                 stopped_at: None,
@@ -139,8 +139,7 @@ pub fn format(
     // replaces each script.
     if range.start > first || range.end < original.len() {
         out.extend_from_slice(&original[..first]);
-        let line_ending = options.line_ending.resolve(original);
-        write_with_line_ending(&normalized, line_ending.as_bytes(), out);
+        write_with_line_ending(&normalized, options.line_ending.resolve(original), out);
         return Ok(());
     }
     let host = FormatOptions {
@@ -150,14 +149,13 @@ pub fn format(
         ..options.clone()
     };
     let svelte = options.svelte;
-    let is_typescript = tree.uses_typescript;
-    let program_parser = (parsers.program, is_typescript);
+    let language = tree.language;
+    let program_parser = (parsers.program, language);
     let sorted = (options.tailwind.as_deref())
         .and_then(|it| tailwind::sort(&mut tree, text, it, program_parser));
     let text = sorted.as_deref().unwrap_or(text);
     let stack = Stack::for_tree();
-    let mut expand =
-        |pattern: &[u8]| pattern::expand(parsers.program, pattern, is_typescript, &stack);
+    let mut expand = |pattern: &[u8]| pattern::expand(parsers.program, pattern, language, &stack);
     let printer = print::Printer::new(tree, text, (&host, svelte), &mut expand, &stack);
     let mut document = printer.print_root();
     if stack.ran_out() {
@@ -174,7 +172,7 @@ pub fn format(
     let (stack, unformatted) = (Stack::new(), Default::default());
     let settings = code::CodeSettings {
         options: &host,
-        is_typescript,
+        language,
         indents_script_and_style: svelte.indents_script_and_style,
         script_flavor: options.flavor,
         stack: &stack,

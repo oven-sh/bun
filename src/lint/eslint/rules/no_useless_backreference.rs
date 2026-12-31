@@ -1,6 +1,6 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
-use bun_lint::regex::ast::{Assertion, Kind as RegexKind, NodeType};
+use bun_lint::regex::ast::{Assertion, Kind as RegexKind, LookaroundKind, NodeType};
 use bun_lint::regex::{self, Mode, parse_pattern};
 use bun_lint::utils::eslint_utils::{ReferenceTracker, TraceMap, get_string_if_constant};
 use bun_lint_oxlint::regex_pattern::run_on_regex_node;
@@ -9,23 +9,23 @@ use smallvec::SmallVec;
 /// Disallow useless backreferences in regular expressions.
 pub struct NoUselessBackreference;
 
-const NESTED: Message = Message::new(
+const NESTED: &Message = &Message::new(
     "nested",
     "Backreference '{{ bref }}' will be ignored. It references group '{{ group }}'{{ otherGroups }} from within that group.",
 );
-const FORWARD: Message = Message::new(
+const FORWARD: &Message = &Message::new(
     "forward",
     "Backreference '{{ bref }}' will be ignored. It references group '{{ group }}'{{ otherGroups }} which appears later in the pattern.",
 );
-const BACKWARD: Message = Message::new(
+const BACKWARD: &Message = &Message::new(
     "backward",
     "Backreference '{{ bref }}' will be ignored. It references group '{{ group }}'{{ otherGroups }} which appears before in the same lookbehind.",
 );
-const DISJUNCTIVE: Message = Message::new(
+const DISJUNCTIVE: &Message = &Message::new(
     "disjunctive",
     "Backreference '{{ bref }}' will be ignored. It references group '{{ group }}'{{ otherGroups }} which is in another alternative.",
 );
-const INTO_NEGATIVE_LOOKAROUND: Message = Message::new(
+const INTO_NEGATIVE_LOOKAROUND: &Message = &Message::new(
     "intoNegativeLookaround",
     "Backreference '{{ bref }}' will be ignored. It references group '{{ group }}'{{ otherGroups }} which is in a negative lookaround.",
 );
@@ -34,18 +34,18 @@ const TRACE_MAP: TraceMap<'static, ()> =
     TraceMap::new(&[("RegExp", TraceMap::EMPTY.call(()).construct(()))]);
 
 struct Lookaround {
-    is_lookbehind: bool,
+    kind: LookaroundKind,
     is_negative: bool,
 }
 
 fn as_lookaround(node: regex::Node<'_>) -> Option<Lookaround> {
     match node.kind() {
         RegexKind::Assertion(Assertion::Lookahead { negate, .. }) => Some(Lookaround {
-            is_lookbehind: false,
+            kind: LookaroundKind::Lookahead,
             is_negative: negate,
         }),
         RegexKind::Assertion(Assertion::Lookbehind { negate, .. }) => Some(Lookaround {
-            is_lookbehind: true,
+            kind: LookaroundKind::Lookbehind,
             is_negative: negate,
         }),
         _ => None,
@@ -53,7 +53,7 @@ fn as_lookaround(node: regex::Node<'_>) -> Option<Lookaround> {
 }
 
 /// Returns the reason why `group` can't have captured anything when `bref`, which refers to it, is matched.
-fn problem_of<'r>(bref: regex::Node<'r>, group: regex::Node<'r>) -> Option<Message> {
+fn problem_of<'r>(bref: regex::Node<'r>, group: regex::Node<'r>) -> Option<&'static Message> {
     // Only `bref`'s ancestors span its whole range.
     let contains_bref =
         |node: regex::Node<'r>| node.start() <= bref.start() && bref.end() <= node.end() && node != bref;
@@ -75,7 +75,7 @@ fn problem_of<'r>(bref: regex::Node<'r>, group: regex::Node<'r>) -> Option<Messa
         return Some(DISJUNCTIVE);
     }
     let lowest_common_lookaround = std::iter::once(common).chain(common.ancestors()).find_map(as_lookaround);
-    let is_matching_backward = lowest_common_lookaround.is_some_and(|it| it.is_lookbehind);
+    let is_matching_backward = lowest_common_lookaround.is_some_and(|it| it.kind == LookaroundKind::Lookbehind);
     if !is_matching_backward && bref.end() <= group.start() {
         return Some(FORWARD);
     }
@@ -121,7 +121,7 @@ fn check_pattern<'a>(
         let RegexKind::Backreference { resolved, .. } = bref.kind() else {
             continue;
         };
-        let mut problems: SmallVec<[(Message, regex::Node<'_>); 2]> = SmallVec::new();
+        let mut problems: SmallVec<[(&'static Message, regex::Node<'_>); 2]> = SmallVec::new();
         problems.extend(resolved.iter().map_while(|group| Some((problem_of(bref, group)?, group))));
         if problems.len() != resolved.len() {
             continue;
@@ -156,17 +156,17 @@ impl Rule for NoUselessBackreference {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Regex]);
-        match (file.mentions("RegExp"), file.language().is_oxlint) {
+        match (file.mentions("RegExp"), file.language().tool()) {
             (false, _) => on,
-            (true, true) => on.exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
+            (true, Tool::Oxlint) => on.exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
             // Finding the calls requires resolving every name in the file.
-            (true, false) => on.finish(),
+            (true, Tool::Eslint) => on.finish(),
         }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint only reads a pattern written directly in the `RegExp` call, and points at the backreference.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if let Some(pattern) = run_on_regex_node(e) {
                 let report_span = |it: regex::Node<'_>| pattern.span(it.start(), it.end());
                 check_pattern(pattern.text(), pattern.mode, &report_span, &|it| cx.slice(report_span(it)).to_vec(), cx);

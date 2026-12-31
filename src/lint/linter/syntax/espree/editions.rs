@@ -102,7 +102,7 @@ impl<'a> Checks<'a, '_> {
         let edition = match language.eslint_8.as_deref() {
             Some(eslint_8) => eslint_8.edition(&environments_in_comments(file)),
             // oxlint has no editions.
-            None if language.is_oxlint => return,
+            None if language.is_oxlint() => return,
             None => Ok(match language.ecma_version {
                 edition @ (3 | 5) => edition,
                 year => year.saturating_sub(2009),

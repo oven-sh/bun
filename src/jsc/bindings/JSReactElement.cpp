@@ -73,8 +73,8 @@ Structure* createStructure(VM& vm, JSGlobalObject* globalObject)
 static JSC::Symbol* createTypeofSymbol(VM& vm, uint8_t reactVersion)
 {
     if (reactVersion == 0)
-        return JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey("react.element"_s));
-    return JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey("react.transitional.element"_s));
+        return JSC::Symbol::create(vm, WTF::SymbolRegistry::symbolForKey(*"react.element"_si));
+    return JSC::Symbol::create(vm, WTF::SymbolRegistry::symbolForKey(*"react.transitional.element"_si));
 }
 
 extern "C" JSC::EncodedJSValue JSReactElement__create(
@@ -105,10 +105,10 @@ extern "C" JSC::EncodedJSValue JSReactElement__createFragment(
     VM& vm = global->vm();
 
     JSC::Symbol* fragmentSymbol = JSC::Symbol::create(vm,
-        vm.symbolRegistry().symbolForKey("react.fragment"_s));
+        WTF::SymbolRegistry::symbolForKey(*"react.fragment"_si));
 
     JSObject* props = constructEmptyObject(globalObject, globalObject->objectPrototype(), 1);
-    props->putDirect(vm, JSC::Identifier::fromString(vm, "children"_s), JSValue::decode(children));
+    Bun::putDirectNamed(vm, props, "children"_s, JSValue::decode(children));
 
     JSObject* element = constructEmptyObject(vm, global->JSReactElementStructure());
     element->putDirectOffset(vm, Bun::JSReactElement::typeofOffset, createTypeofSymbol(vm, reactVersion));

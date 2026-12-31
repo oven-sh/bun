@@ -2,6 +2,7 @@
 
 use crate::ast::{File, Ident, Name, Node, Packed};
 use crate::fix::{Fix, Fixer, IntoFix, SuggestionKind};
+use crate::language::Tool;
 use crate::oxlint_help::{self, Edits, Found, Help, Part};
 use crate::oxlint_messages;
 use crate::rule::{Message, Meta, Plugin, Rule, When};
@@ -24,7 +25,7 @@ pub struct Diagnostic {
     pub rule: u16,
     pub severity: Severity,
     pub message_id: &'static str,
-    pub message: Vec<u8>,
+    pub message: Cow<'static, [u8]>,
     pub span: Span,
     /// The reported node, or the one passed to [`Report::called_with`] or [`Report::listened_on`]. `None` if a token, a
     /// name or a span was reported.
@@ -216,7 +217,7 @@ impl<'a, R: Rule> Cx<'a, R> {
     ///     .fix(|fixer| fixer.remove(declaration));
     /// ```
     #[inline]
-    pub fn report(&self, at: impl Spanned, message: Message) -> Report<'a> {
+    pub fn report(&self, at: impl Spanned, message: &'static Message) -> Report<'a> {
         self.base.report(at.span(), at.packed_node(), message)
     }
 
@@ -271,7 +272,7 @@ impl<'a, R: Rule> Cx<'a, R> {
 
     /// Reports `message` at a position, for when ESLint's `loc` is a `{ line, column }` instead of a range.
     #[inline]
-    pub fn report_at(&self, offset: u32, message: Message) -> Report<'a> {
+    pub fn report_at(&self, offset: u32, message: &'static Message) -> Report<'a> {
         self.base.report_at(offset, message)
     }
 
@@ -279,7 +280,7 @@ impl<'a, R: Rule> Cx<'a, R> {
     /// Formats that need numbers print line 0 and column 0, and there's no code excerpt. With no config it's reported
     /// at the start of the file.
     #[inline]
-    pub fn report_file(&self, message: Message) -> Report<'a> {
+    pub fn report_file(&self, message: &'static Message) -> Report<'a> {
         let nowhere = Position {
             line: 0,
             column: u32::MAX,
@@ -291,25 +292,26 @@ impl<'a, R: Rule> Cx<'a, R> {
 impl<'a> CxBase<'a> {
     #[cold]
     #[inline(never)]
-    fn report(&self, span: Span, node: Option<Packed>, message: Message) -> Report<'a> {
+    fn report(&self, span: Span, node: Option<Packed>, message: &'static Message) -> Report<'a> {
         let (language, sink) = (self.file.language(), &self.file.sink);
         // The `bun:test` rules use oxlint's texts whatever the configuration.
         let has_help =
-            language.is_oxlint || self.meta.follows_oxlint || self.meta.plugin == Plugin::BunTest;
+            language.is_oxlint() || self.meta.follows_oxlint || self.meta.plugin == Plugin::BunTest;
         let wants_help = has_help && sink.wants_help.get();
         let wants_text = !sink.drops_messages.get();
-        let message = match language.is_oxlint {
+        let message = match language.tool() {
             // oxlint's message has the same id.
-            true if !wants_text && !wants_help => message,
-            true => {
+            Tool::Oxlint if !wants_text && !wants_help => message,
+            Tool::Oxlint => {
                 let oxlint_texts =
                     (self.oxlint_rule_messages).get_or_init(|| oxlint_messages::of_rule(self.meta));
                 oxlint_messages::of(oxlint_texts, message)
             }
-            false if language.eslint_8.is_some() => {
-                crate::linter::config::eslint8::message_of(self.meta, message)
+            Tool::Eslint if language.eslint_major < 10 => {
+                let major = language.eslint_major;
+                crate::linter::config::eslint8::message_of(self.meta, message, major)
             }
-            false => message,
+            Tool::Eslint => message,
         };
         let help = match wants_help {
             true => oxlint_help::of(self.meta, message),
@@ -319,7 +321,7 @@ impl<'a> CxBase<'a> {
             rule: self.rule,
             severity: self.severity,
             message_id: message.id,
-            message: Vec::new(),
+            message: Cow::Borrowed(b""),
             span,
             node,
             has_explicit_node: false,
@@ -330,14 +332,14 @@ impl<'a> CxBase<'a> {
             fix: None,
             suggestions: Vec::new(),
         };
-        Report {
+        Report(Box::new(Building {
             file: self.file,
             message,
             data: SmallVec::new(),
             reads_data: wants_text && message.may_have_placeholders || help.is_some(),
-            reads_hints: self.meta.has_hints && !language.is_oxlint && sink.wants_help.get(),
+            reads_hints: self.meta.has_hints && !language.is_oxlint() && sink.wants_help.get(),
             diagnostic: Some(diagnostic),
-        }
+        }))
     }
 
     /// `Err` has the `RangeError`'s message.
@@ -353,7 +355,7 @@ impl<'a> CxBase<'a> {
             _ => return Ok(whole as u64),
         };
         let name = self.meta.name.as_bytes();
-        match self.file.language().is_oxlint && crate::linter::config::is_oxlint_rule(name) {
+        match self.file.language().is_oxlint() && crate::linter::config::is_oxlint_rule(name) {
             true => Ok(whole.max(0.0) as u64),
             false => Err(message),
         }
@@ -377,7 +379,7 @@ impl<'a> CxBase<'a> {
 
     #[cold]
     #[inline(never)]
-    fn report_at(&self, offset: u32, message: Message) -> Report<'a> {
+    fn report_at(&self, offset: u32, message: &'static Message) -> Report<'a> {
         let mut report = self.report(Span::empty(offset), None, message);
         if let Some(diagnostic) = &mut report.diagnostic {
             diagnostic.has_no_end = true;
@@ -389,15 +391,32 @@ impl<'a> CxBase<'a> {
 type Data<'a> = SmallVec<[(&'static str, Cow<'a, [u8]>); 2]>;
 
 /// A report being built. See [`Cx::report`].
-pub struct Report<'a> {
+pub struct Report<'a>(Box<Building<'a>>);
+
+#[doc(hidden)]
+pub struct Building<'a> {
     file: &'a File<'a>,
-    message: Message,
+    message: &'static Message,
     data: Data<'a>,
     /// True if some text is built from `data`.
     reads_data: bool,
     /// True if hints are shown. See [`Report::hint`].
     reads_hints: bool,
     diagnostic: Option<Diagnostic>,
+}
+
+impl<'a> std::ops::Deref for Report<'a> {
+    type Target = Building<'a>;
+    #[inline(always)]
+    fn deref(&self) -> &Building<'a> {
+        &self.0
+    }
+}
+impl<'a> std::ops::DerefMut for Report<'a> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Building<'a> {
+        &mut self.0
+    }
 }
 
 impl<'a> Report<'a> {
@@ -413,6 +432,13 @@ impl<'a> Report<'a> {
     fn push_data(&mut self, name: &'static str, value: Cow<'a, [u8]>) {
         if self.reads_data {
             self.data.push((name, value));
+        }
+    }
+
+    #[inline(never)]
+    fn push_borrowed(&mut self, name: &'static str, value: &'a [u8]) {
+        if self.reads_data {
+            self.data.push((name, Cow::Borrowed(value)));
         }
     }
 
@@ -505,14 +531,10 @@ impl<'a> Report<'a> {
         self
     }
 
-    /// Like [`Meta::reports_on_exit`](crate::rule::Meta::reports_on_exit), for a rule where only some listeners run on
-    /// leaving a node.
-    pub fn on_exit(mut self, is_on_exit: bool) -> Self {
+    /// For a rule whose listeners don't all run at the same time, so that its [`Meta`] can't say when it reports.
+    pub fn when(mut self, when: When) -> Self {
         if let Some(diagnostic) = &mut self.diagnostic {
-            diagnostic.when = match is_on_exit {
-                true => When::Leaving,
-                false => When::Entering,
-            };
+            diagnostic.when = when;
         }
         self
     }
@@ -587,7 +609,7 @@ impl<'a> Report<'a> {
     /// whatever doesn't depend on the closure is kept out of line.
     #[inline(never)]
     fn details_for_labels(&mut self) -> Option<&mut Details> {
-        match self.file.language().is_oxlint && self.file.sink.wants_help.get() {
+        match self.file.language().is_oxlint() && self.file.sink.wants_help.get() {
             true => self.details(),
             false => None,
         }
@@ -737,14 +759,18 @@ impl<'a> Report<'a> {
     }
 
     /// A change an editor can offer, like an element of ESLint's `suggest`.
-    pub fn suggest<F: IntoFix>(self, message: Message, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
+    pub fn suggest<F: IntoFix>(
+        self,
+        message: &'static Message,
+        fix: impl FnOnce(Fixer<'a>) -> F,
+    ) -> Self {
         self.suggest_with(message, &[], fix)
     }
 
     /// Like [`Report::suggest`], for a message with `{{placeholders}}`.
     pub fn suggest_with<F: IntoFix>(
         self,
-        message: Message,
+        message: &'static Message,
         data: &[(&'static str, &[u8])],
         fix: impl FnOnce(Fixer<'a>) -> F,
     ) -> Self {
@@ -756,11 +782,11 @@ impl<'a> Report<'a> {
     /// one go without review, and only `--fix-dangerously` applies it.
     pub fn suggest_behavior_change<F: IntoFix>(
         self,
-        message: Message,
+        message: &'static Message,
         data: &[(&'static str, &[u8])],
         fix: impl FnOnce(Fixer<'a>) -> F,
     ) -> Self {
-        let kind = match self.file.language().has_no_foreign_config {
+        let kind = match self.file.language().has_no_foreign_config() {
             true => SuggestionKind::DangerousSuggestion,
             false => SuggestionKind::Suggestion,
         };
@@ -770,7 +796,12 @@ impl<'a> Report<'a> {
     /// oxlint's `diagnostic_with_dangerous_fix`. It's a suggestion with the same message as the report.
     pub fn fix_dangerously<F: IntoFix>(self, fix: impl FnOnce(Fixer<'a>) -> F) -> Self {
         // The message is copied in when the report is submitted.
-        self.suggest_as(SuggestionKind::DangerousFix, Message::new("", ""), &[], fix)
+        self.suggest_as(
+            SuggestionKind::DangerousFix,
+            const { &Message::new("", "") },
+            &[],
+            fix,
+        )
     }
 
     /// Attaches a fix that's only correct for some code: [`Report::fix`] if `is_safe` returns true, otherwise
@@ -793,7 +824,7 @@ impl<'a> Report<'a> {
     /// oxlint's `diagnostic_with_dangerous_suggestion`.
     pub fn suggest_dangerously<F: IntoFix>(
         self,
-        message: Message,
+        message: &'static Message,
         fix: impl FnOnce(Fixer<'a>) -> F,
     ) -> Self {
         self.suggest_as(SuggestionKind::DangerousSuggestion, message, &[], fix)
@@ -802,7 +833,7 @@ impl<'a> Report<'a> {
     fn suggest_as<F: IntoFix>(
         mut self,
         kind: SuggestionKind,
-        message: Message,
+        message: &'static Message,
         data: &[(&'static str, &[u8])],
         fix: impl FnOnce(Fixer<'a>) -> F,
     ) -> Self {
@@ -819,7 +850,7 @@ impl<'a> Report<'a> {
     fn push_suggestion(
         &mut self,
         kind: SuggestionKind,
-        message: Message,
+        message: &'static Message,
         data: &[(&'static str, &[u8])],
         fix: Option<Fix>,
     ) {
@@ -834,7 +865,8 @@ impl<'a> Report<'a> {
                 message: match wants_text {
                     true => interpolate(message, |name| {
                         data.iter().find(|it| it.0 == name).map(|it| it.1)
-                    }),
+                    })
+                    .into_owned(),
                     false => Vec::new(),
                 },
                 data: data.iter().map(|it| (it.0, it.1.to_vec())).collect(),
@@ -846,13 +878,15 @@ impl<'a> Report<'a> {
 }
 
 impl Drop for Report<'_> {
+    #[inline(never)]
     fn drop(&mut self) {
-        let Some(diagnostic) = &mut self.diagnostic else {
+        let this = &mut *self.0;
+        let Some(diagnostic) = &mut this.diagnostic else {
             return;
         };
-        let data = |name: &str| self.data.iter().find(|it| it.0 == name).map(|it| &*it.1);
-        if !self.file.sink.drops_messages.get() {
-            diagnostic.message = interpolate(self.message, data);
+        let data = |name: &str| this.data.iter().find(|it| it.0 == name).map(|it| &*it.1);
+        if !this.file.sink.drops_messages.get() {
+            diagnostic.message = interpolate(this.message, data);
         }
         if let Some(texts) = diagnostic.constant_help.filter(|it| it.has_values()) {
             let details = &mut **diagnostic.details.get_or_insert_default();
@@ -871,20 +905,23 @@ impl Drop for Report<'_> {
         }
         for suggestion in &mut diagnostic.suggestions {
             if suggestion.kind == SuggestionKind::DangerousFix {
-                suggestion.message.clone_from(&diagnostic.message);
+                suggestion.message = diagnostic.message.to_vec();
             }
         }
-        let mut diagnostics = self.file.sink.diagnostics.borrow_mut();
-        diagnostics.extend(self.diagnostic.take());
+        let mut diagnostics = this.file.sink.diagnostics.borrow_mut();
+        diagnostics.extend(this.diagnostic.take());
     }
 }
 
 /// ESLint's `interpolate`: replaces each `{{ name }}` with `data(name)`, or leaves it alone if that's `None`. A name
 /// can't contain braces, so `{{{name}}}` becomes `{`, the value, `}`.
-fn interpolate<'d>(message: Message, data: impl Fn(&str) -> Option<&'d [u8]>) -> Vec<u8> {
+fn interpolate<'d>(
+    message: &'static Message,
+    data: impl Fn(&str) -> Option<&'d [u8]>,
+) -> Cow<'static, [u8]> {
     match message.may_have_placeholders {
-        true => interpolate_text(message.text, data),
-        false => message.text.as_bytes().to_vec(),
+        true => Cow::Owned(interpolate_text(message.text, data)),
+        false => Cow::Borrowed(message.text.as_bytes()),
     }
 }
 
@@ -947,17 +984,29 @@ pub trait IntoText<'a>: Sized {
 
 impl<'a> IntoText<'a> for &'a [u8] {
     #[inline]
+    fn put_into(self, report: &mut Report<'a>, name: &'static str) {
+        report.push_borrowed(name, self);
+    }
+    #[inline]
     fn into_text(self) -> Cow<'a, [u8]> {
         Cow::Borrowed(self)
     }
 }
 impl<'a, const N: usize> IntoText<'a> for &'a [u8; N] {
     #[inline]
+    fn put_into(self, report: &mut Report<'a>, name: &'static str) {
+        report.push_borrowed(name, self);
+    }
+    #[inline]
     fn into_text(self) -> Cow<'a, [u8]> {
         Cow::Borrowed(self)
     }
 }
 impl<'a> IntoText<'a> for &'a str {
+    #[inline]
+    fn put_into(self, report: &mut Report<'a>, name: &'static str) {
+        report.push_borrowed(name, self.as_bytes());
+    }
     #[inline]
     fn into_text(self) -> Cow<'a, [u8]> {
         Cow::Borrowed(self.as_bytes())
@@ -983,11 +1032,19 @@ impl<'a> IntoText<'a> for Cow<'a, [u8]> {
 }
 impl<'a> IntoText<'a> for Name<'a> {
     #[inline]
+    fn put_into(self, report: &mut Report<'a>, name: &'static str) {
+        report.push_borrowed(name, self.bytes());
+    }
+    #[inline]
     fn into_text(self) -> Cow<'a, [u8]> {
         Cow::Borrowed(self.bytes())
     }
 }
 impl<'a> IntoText<'a> for Ident<'a> {
+    #[inline]
+    fn put_into(self, report: &mut Report<'a>, name: &'static str) {
+        report.push_borrowed(name, self.bytes());
+    }
     #[inline]
     fn into_text(self) -> Cow<'a, [u8]> {
         Cow::Borrowed(self.bytes())

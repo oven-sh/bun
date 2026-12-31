@@ -158,7 +158,8 @@ pub enum SystemErrno {
 }
 
 impl SystemErrno {
-    pub const MAX: u16 = 135;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 135;
 
     /// On Linux `EOPNOTSUPP` and `ENOTSUP` share value 95; the enum defines
     /// only `ENOTSUP`. Provide this alias so cross-platform call sites
@@ -171,10 +172,10 @@ pub mod uv_e {
     // Linux lacks (no kernel ECHARSET / EFTYPE).
     macro_rules! __v {
         (CHARSET, $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (FTYPE,   $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         ($i:tt,   $e:tt, $uv:tt) => {
             super::SystemErrno::$e as i32

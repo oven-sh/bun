@@ -37,17 +37,13 @@ impl Default for Case<'_> {
     }
 }
 
-fn default_options<'a>(log: &mut Log) -> BundleOptions<'a> {
-    let file_system = Fs::FileSystem::init(None).ok().expect("file system");
+fn default_options<'a>(log: &Log) -> BundleOptions<'a> {
+    Fs::FileSystem::init(None).ok().expect("file system");
     let transform = api::TransformOptions {
         target: Some(api::Target::bun),
         ..Default::default()
     };
-    // SAFETY: `FileSystem::init` returns the process-lifetime instance, and tests do not keep this borrow.
-    let file_system = unsafe { &mut *file_system };
-    BundleOptions::from_api(file_system, log, transform)
-        .ok()
-        .expect("default options")
+    BundleOptions::from_api(log, transform)
 }
 
 fn convert<R>(
@@ -69,7 +65,6 @@ fn convert<R>(
         assets: &[],
         aot: &aot,
         executable_identity: ExecutableIdentity([0; 16]),
-        image_form: None,
         module_prefix: b"/$bunfs/root/",
         typescript_libs: Libs::Directory(b"/project"),
         file_map: case.file_map,
@@ -81,10 +76,9 @@ fn convert<R>(
 }
 
 fn errors(log: &Log) -> Vec<String> {
-    let messages = log.msgs.iter();
-    messages
-        .map(|message| bstr::BStr::new(&message.data.text).to_string())
-        .collect()
+    let text = |message: &bun_ast::Msg| bstr::BStr::new(&message.data.text).to_string();
+    log.msgs
+        .with_taken(|messages| messages.iter().map(text).collect())
 }
 
 fn convert_code(configure: impl FnOnce(&mut BundleOptions<'_>)) -> CodeOptions {
@@ -101,14 +95,15 @@ fn options_about_what_can_be_removed_are_passed_on() {
             result.expect("options").removable
         })
     };
-    let plain = convert_removable(|_| {});
+    // The options of the harness are those of `bun run`, which minifies syntax.
+    let plain = convert_removable(|options| options.minify_syntax = false);
     assert_eq!(plain, RemovableOptions::default());
     let ignoring = convert_removable(|options| options.ignore_dce_annotations = true);
     assert!(ignoring.ignores_pure_annotations && !ignoring.jsx_has_side_effects);
     let with_side_effects = convert_removable(|options| options.jsx.side_effects = true);
     assert!(with_side_effects.jsx_has_side_effects && !with_side_effects.ignores_pure_annotations);
     let minifying = convert_removable(|options| options.minify_syntax = true);
-    assert_eq!(minifying, plain);
+    assert!(minifying.is_told_to_minify_syntax && !minifying.has_no_bundle);
 }
 
 #[test]
@@ -154,7 +149,7 @@ fn byte_lists(texts: &[&str]) -> Vec<Vec<u8>> {
 fn set_framework(options: &mut BundleOptions<'_>) {
     let built_in_modules = bun_collections::StringArrayHashMap::new();
     let framework = Framework::new(built_in_modules, None, None, Vec::new());
-    options.framework = Some(Box::leak(Box::new(framework)));
+    options.framework = Some(Arc::new(framework));
 }
 
 fn set_root_and_compile_name(options: &mut BundleOptions<'_>) {
@@ -173,13 +168,12 @@ fn default_options_convert() {
             assert!(log.msgs.is_empty());
             assert_eq!(
                 options.code.conditions,
-                byte_lists(&["bun", "node", "node-addons", "aot"])
+                byte_lists(&["bun", "node", "module-sync", "node-addons", "aot"])
             );
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
-            assert!(options.load.runs_macros);
             assert!(!options.load.omits_builtin_modules);
-            assert!(!options.load.runs_tests);
+            assert!(!options.load.runs_tests());
             assert_eq!(options.paths.module_prefix, b"/$bunfs/root/");
             assert_eq!(options.paths.root_directory, b"/project");
             options.debug_assert_valid();
@@ -190,7 +184,7 @@ fn default_options_convert() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn unsupported_values_report_argument() {
-    let cases: [(Configure, &str); 22] = [
+    let cases: [(Configure, &str); 24] = [
         (
             |o| o.banner = Cow::Borrowed(b"let a;"),
             "--banner with code",
@@ -211,13 +205,21 @@ fn unsupported_values_report_argument() {
         (|o| o.target = Target::ServerComponentsSsr, "this target"),
         (|o| o.bytecode = true, "--bytecode"),
         (|o| o.transform_only = true, "--no-bundle"),
+        (
+            |o| (o.metafile, o.output.abs_paths.metafile) = (true, true),
+            "--abs-paths=metafile",
+        ),
+        (
+            |o| o.output.legal_comments = Some(bun_ast::trivia::LegalComments::LinkedWithComment),
+            "--legal-comments in a separate file",
+        ),
         (|o| o.server_components = true, "--server-components"),
         (
             |o| o.allow_unresolved = AllowUnresolved::None,
-            "--allow-unresolved",
+            "--reject-unresolved",
         ),
         (
-            |o| o.macro_remap.put(b"a", Default::default()).expect("oom"),
+            |o| o.macro_remap.put(b"a", Default::default()),
             "the \"macros\" map of bunfig.toml",
         ),
         (
@@ -230,10 +232,7 @@ fn unsupported_values_report_argument() {
         ),
         (set_framework, "a development server"),
         (|o| o.hot_module_reloading = true, "a development server"),
-        (
-            |o| o.dev_server = core::ptr::NonNull::<()>::dangling().as_ptr(),
-            "a development server",
-        ),
+        (|o| o.has_dev_server = true, "a development server"),
         (|o| o.ignore_module_resolution_errors = true, "this command"),
         (|o| o.disable_transpilation = true, "this command"),
         (|o| o.repl_mode = true, "this command"),
@@ -346,14 +345,11 @@ fn server_code_flags_change_nothing() {
 fn custom_conditions_append_once() {
     let code = convert_code(|options| {
         options.custom_conditions = vec![Box::from(&b"custom"[..]), Box::from(&b"bun"[..])];
-        options
-            .conditions
-            .append_slice(&[b"development" as &[u8]])
-            .expect("oom");
+        options.conditions.append_slice(&[b"development" as &[u8]]);
     });
     assert_eq!(
         code.conditions,
-        byte_lists(&["bun", "node", "node-addons", "aot", "custom"])
+        byte_lists(&["bun", "node", "module-sync", "node-addons", "aot", "custom"])
     );
     assert_eq!(
         code.custom_conditions,
@@ -370,7 +366,10 @@ fn disabled_addons_remove_condition() {
             ..Default::default()
         });
     });
-    assert_eq!(code.conditions, byte_lists(&["bun", "node", "aot"]));
+    assert_eq!(
+        code.conditions,
+        byte_lists(&["bun", "node", "module-sync", "aot"])
+    );
 }
 
 #[test]
@@ -382,6 +381,14 @@ fn symbolic_link_option_is_copied() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn ignoring_annotations_ignores_declared_side_effects() {
+    assert!(!convert_code(|_| {}).ignores_declared_side_effects);
+    let ignoring = convert_code(|options| options.ignore_dce_annotations = true);
+    assert!(ignoring.ignores_declared_side_effects);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn written_configuration_path_is_absolute() {
     assert_eq!(convert_code(|_| {}).tsconfig_override, None);
     let code = convert_code(|options| {
@@ -389,13 +396,6 @@ fn written_configuration_path_is_absolute() {
     });
     let expected = b"/project/config/tsconfig.build.json".to_vec();
     assert_eq!(code.tsconfig_override, Some(expected));
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn computed_candidate_limit_stays_default() {
-    let default_limit = CodeOptions::bun_run(b"/project").max_computed_candidates;
-    assert_eq!(convert_code(|_| {}).max_computed_candidates, default_limit);
 }
 
 #[test]
@@ -445,12 +445,8 @@ fn node_env_decides_jsx_development() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn macros_and_react_compiler_follow_options() {
-    let load = convert_load(|options| {
-        options.no_macros = true;
-        options.react_compiler = ReactCompilerMode::Ssr;
-    });
-    assert!(!load.runs_macros);
+fn react_compiler_follows_option() {
+    let load = convert_load(|options| options.react_compiler = ReactCompilerMode::Ssr);
     assert_eq!(load.react_compiler, ReactCompilerMode::Ssr);
     assert_eq!(
         convert_load(|_| {}).react_compiler,
@@ -484,8 +480,8 @@ fn build_without_external_option_has_no_externals() {
 fn externals_ignore_insertion_order() {
     fn insert(options: &mut BundleOptions<'_>, names: [&[u8]; 2]) {
         for name in names {
-            options.external.node_modules.insert(name).expect("oom");
-            options.external.abs_paths.insert(name).expect("oom");
+            options.external.node_modules.insert(name);
+            options.external.abs_paths.insert(name);
             options.external.patterns.push(WildcardPattern {
                 prefix: Box::from(name),
                 suffix: Box::default(),
@@ -503,7 +499,7 @@ fn externals_ignore_insertion_order() {
 fn convert_in_memory_files(files: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut file_map = FileMap::default();
     for &(key, contents) in files {
-        file_map.map.put(key, Box::from(contents)).expect("oom");
+        file_map.map.put(key, Box::from(contents));
     }
     let case = Case {
         file_map: Some(&file_map),
@@ -613,8 +609,82 @@ fn single_entry_point_directory_is_root() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn root_does_not_lie_inside_node_modules() {
+    let cases: [(&[u8], &[u8], &[u8]); 5] = [
+        (
+            b"node_modules/kit/dist/main.mjs",
+            b"/project",
+            b"node_modules/kit/dist/main.mjs",
+        ),
+        (
+            b"node_modules/main.mjs",
+            b"/project",
+            b"node_modules/main.mjs",
+        ),
+        (
+            b"apps/x/node_modules/a/node_modules/kit/main.mjs",
+            b"/project/apps/x",
+            b"node_modules/a/node_modules/kit/main.mjs",
+        ),
+        (
+            b"not_node_modules/kit/main.mjs",
+            b"/project/not_node_modules/kit",
+            b"main.mjs",
+        ),
+        (
+            b"/node_modules/kit/main.mjs",
+            b"/node_modules/kit",
+            b"main.mjs",
+        ),
+    ];
+    for (entry_point, root_directory, name) in cases {
+        let paths = convert_paths(&[entry_point], |_| {});
+        assert_eq!(paths.root_directory, root_directory);
+        assert_eq!(paths.entry_point_names[0], name);
+    }
+}
+
+#[test]
+fn root_right_under_a_root_of_the_file_system_stays_an_absolute_path() {
+    let cases: [(&str, &str); 2] = [
+        ("/node_modules/kit", "/node_modules/kit"),
+        ("/project/node_modules/kit", "/project"),
+    ];
+    for (directory, root_directory) in cases {
+        let widened = widen_out_of_packages(directory.as_bytes());
+        assert_eq!(widened, root_directory.as_bytes(), "{directory}");
+    }
+}
+
+#[test]
+fn root_is_widened_to_assets_below_the_working_directory() {
+    let cases: [(&str, &str, &str, &str); 8] = [
+        ("/project", "/project/src", "data", "/project"),
+        ("/project", "/project/src", "data/", "/project"),
+        ("/project", "/project/src/a", "src/data", "/project/src"),
+        ("/project", "/project/src", "/other/data", "/project/src"),
+        ("/project", "/other", "data", "/other"),
+        ("/a/project", "/a/project", "/a/project/", "/a"),
+        ("/a/project/", "/a/project", "/a/project/", "/a/project"),
+        ("/", "/project/src", "data", "/project/src"),
+    ];
+    for (working_directory, entry_directory, asset, root_directory) in cases {
+        let widened = widen_to_assets(
+            working_directory.as_bytes(),
+            entry_directory.into(),
+            &[asset.as_bytes().into()],
+        );
+        assert_eq!(widened, root_directory.as_bytes(), "{asset}");
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn common_entry_point_directory_is_root() {
-    let cases: [(&[&[u8]], &[u8]); 6] = [
+    let cases: [(&[&[u8]], &[u8]); 9] = [
+        (&[b"a.ts", b"."], b"/project"),
+        (&[b"src/a.ts", b"./src"], b"/project/src"),
+        (&[b"src/lib/b.ts", b"./src/"], b"/project/src"),
         (&[b"src/a.ts", b"lib/b.ts"], b"/project"),
         (&[b"src/a.ts", b"src/lib/b.ts"], b"/project/src"),
         (&[b"src/lib/b.ts", b"src/a.ts"], b"/project/src"),
@@ -671,7 +741,7 @@ fn builtin_modules_follow_option() {
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
     assert!(load.omits_builtin_modules);
-    assert!(!load.runs_tests);
+    assert!(!load.runs_tests());
 }
 
 #[test]
@@ -682,7 +752,7 @@ fn test_runner_follows_option() {
         ..Case::default()
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
-    assert!(load.runs_tests);
+    assert!(load.runs_tests());
     assert!(!load.omits_builtin_modules);
 }
 
@@ -725,16 +795,43 @@ fn embedded_names_are_those_of_bundle() {
         "/project/src/workers/w.ts",
         "/project/src/data.mjs",
         "/project/src/c.cjs",
+        "/project/src/page.html",
+        "/project/src/page.css",
     ];
+    let others = ["workers/w.js", "data.js", "c.js", "page.html", "page.css"];
     let (names, _) = embedded_names(&entry_points, |_| {});
     assert_eq!(
         names,
-        Some(byte_lists(&["main.js", "workers/w.js", "data.js", "c.js"]))
+        Some(byte_lists(&[&["main.js"], &others[..]].concat()))
     );
     let (names, _) = embedded_names(&entry_points, set_root_and_compile_name);
+    assert_eq!(names, Some(byte_lists(&[&["app"], &others[..]].concat())));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn first_script_starts_the_program() {
+    let order = |entry_points: &[&[u8]]| {
+        let case = Case {
+            entry_points,
+            ..Case::default()
+        };
+        convert(
+            case,
+            |_| {},
+            |result, log| (result.map(|it| it.entry_points), errors(log)),
+        )
+    };
     assert_eq!(
-        names,
-        Some(byte_lists(&["app", "workers/w.js", "data.js", "c.js"]))
+        order(&[b"a.css", b"b.html", b"x.js", b"y.ts"]),
+        (
+            Some(byte_lists(&["x.js", "a.css", "b.html", "y.ts"])),
+            Vec::new()
+        )
+    );
+    assert_eq!(
+        order(&[b"a.css", b"b.html"]),
+        (None, vec![NO_SCRIPT_TO_START.to_string()])
     );
 }
 
@@ -926,7 +1023,7 @@ fn existing_file_with_pattern_syntax_is_taken_as_written() {
 #[cfg_attr(miri, ignore)]
 fn in_memory_file_with_pattern_syntax_is_taken_as_written() {
     let mut file_map = FileMap::default();
-    file_map.map.put(b"[id].ts", Box::default()).expect("oom");
+    file_map.map.put(b"[id].ts", Box::default());
     let case = Case {
         entry_points: &[b"[id].ts"],
         file_map: Some(&file_map),

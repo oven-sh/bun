@@ -1,0 +1,2 @@
+[bun_runtime]
+"tested_then_indexed:src/runtime/bake/dev_server/hmr_socket.rs" = 3

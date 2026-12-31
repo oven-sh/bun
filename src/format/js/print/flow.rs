@@ -111,20 +111,33 @@ pub(crate) fn is_interface_type(ty: TypeNode<'_>) -> bool {
     ty.tag() == TypeTag::Intersection && ty.first_token() == b"interface"
 }
 
-/// Returns `hook` or `component` if the function type `ty` starts with that keyword.
+/// What a function or a function type can start with in Flow only.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FunctionKeyword {
+    Hook,
+    Component,
+}
+
+impl FunctionKeyword {
+    pub(crate) fn of(word: &[u8]) -> Option<FunctionKeyword> {
+        match word {
+            b"hook" => Some(FunctionKeyword::Hook),
+            b"component" => Some(FunctionKeyword::Component),
+            _ => None,
+        }
+    }
+}
+
+/// The keyword that the function type `ty` starts with.
 pub(crate) fn keyword_of_function_type<'a>(
     ty: TypeNode<'a>,
     func: Func<'a>,
-) -> Option<&'static str> {
+) -> Option<FunctionKeyword> {
     // In `hook => void` it's the type of the parameter.
     if func.open_paren() == Some(ty.span().start) {
         return None;
     }
-    match ty.first_token() {
-        b"hook" => Some("hook"),
-        b"component" => Some("component"),
-        _ => None,
-    }
+    FunctionKeyword::of(ty.first_token())
 }
 
 /// True if `ty` is an `OptionalIndexedAccessType`: `A?.[B]`, or the `A?.[B][C]` around it.
@@ -278,9 +291,9 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
 
 fn function_type_needs_parentheses<'a>(ty: TypeNode<'a>, func: Func<'a>) -> bool {
     match keyword_of_function_type(ty, func) {
-        Some("hook") => return false,
-        Some(_) if func.return_type().is_none() => return false,
-        _ => {}
+        Some(FunctionKeyword::Hook) => return false,
+        Some(FunctionKeyword::Component) if func.return_type().is_none() => return false,
+        Some(FunctionKeyword::Component) | None => {}
     }
     if is_return_type_of_arrow(ty) {
         return true;
@@ -469,11 +482,11 @@ pub(crate) fn write_function_type_keyword<'a>(
     f: &mut Formatter<'a>,
 ) -> bool {
     match keyword_of_function_type(ty, func) {
-        Some("hook") => {
+        Some(FunctionKeyword::Hook) => {
             write!(f, "hook ");
             false
         }
-        Some(_) => {
+        Some(FunctionKeyword::Component) => {
             write!(
                 f,
                 [
@@ -505,7 +518,7 @@ fn write_component_parameters_and_renders<'a>(func: Func<'a>, f: &mut Formatter<
 pub(crate) fn is_component<'a>(func: Func<'a>, f: &Formatter<'a>) -> bool {
     match func.owner() {
         Node::Stmt(statement) => has_word(statement.modifiers(), b"component", f),
-        Node::Type(ty) => keyword_of_function_type(ty, func) == Some("component"),
+        Node::Type(ty) => keyword_of_function_type(ty, func) == Some(FunctionKeyword::Component),
         _ => false,
     }
 }
@@ -549,7 +562,8 @@ pub(crate) fn arrow_after_parameters(func: Func<'_>) -> Option<u32> {
     let is_function_type = func.file().is_flow()
         && func.kind() == FnKind::FunctionType
         && !func.params().is_empty()
-        && matches!(func.owner(), Node::Type(ty) if keyword_of_function_type(ty, func) != Some("component"));
+        && matches!(func.owner(), Node::Type(ty)
+            if keyword_of_function_type(ty, func) != Some(FunctionKeyword::Component));
     match is_function_type {
         true => Some(func.return_type()?.annotation_span().start),
         false => None,
@@ -577,6 +591,8 @@ pub(crate) fn is_shorthand_function_type(func: Func<'_>) -> bool {
         Node::Member(member) => is_function_type && !member.is_static(),
         Node::Param(param) => is_function_type && !is_function_type_param(param),
         Node::VarDecl(_) => is_function_type,
+        // The value of an indexer, `[k: K]: (A) => B`, keeps its parentheses.
+        Node::Func(owner) if owner.kind() == FnKind::IndexSignature => false,
         Node::Func(owner) => is_function_type || matches!(owner.owner(), Node::Type(_)),
         Node::Stmt(statement) => {
             statement.tag() == StmtTag::TypeAlias && !is_declared(statement.modifiers())
@@ -740,10 +756,6 @@ pub(crate) fn write_object_type<'a>(
             write!(f, group(&inner).should_expand(has_line_comment));
         }
         Some(first) => {
-            let should_expand = f.options().expand == Expand::Auto
-                && !is_inexact_mark(first)
-                && f.source_text()
-                    .contains_newline(Span::new(ty.span().start, first.span().start));
             let content = format_with(|f| write_ts_signatures(members, f));
             let inner =
                 soft_block_indent_with_maybe_space(&content, f.options().bracket_spacing.value());
@@ -751,9 +763,11 @@ pub(crate) fn write_object_type<'a>(
                 true => write!(f, inner),
                 false => write!(
                     f,
-                    group(&inner)
-                        .should_expand(should_expand)
-                        .stays_expanded(f.options().expand == Expand::Auto)
+                    group(&inner).expand_like_source(f.options().expand, || {
+                        !is_inexact_mark(first)
+                            && f.source_text()
+                                .contains_newline(Span::new(ty.span().start, first.span().start))
+                    })
                 ),
             }
         }
@@ -937,15 +951,24 @@ pub(crate) fn is_declared_class(class: Class<'_>) -> bool {
     class.flags().contains(Flags::AMBIENT) && class.file().is_flow()
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ClassKeyword {
+    Class,
+    Record,
+}
+
 /// Writes `declare class` and `record`. Returns true if `class` is one of them.
 #[inline(never)]
 pub(crate) fn write_class<'a>(class: Class<'a>, f: &mut Formatter<'a>) -> bool {
-    let is_record = is_record(class, f);
-    if is_record || is_declared_class(class) {
-        write_declared_class_or_record(class, is_record, f);
-        return true;
-    }
-    false
+    let keyword = if is_record(class, f) {
+        ClassKeyword::Record
+    } else if is_declared_class(class) {
+        ClassKeyword::Class
+    } else {
+        return false;
+    };
+    write_declared_class_or_record(class, keyword, f);
+    true
 }
 
 /// `A, B`: the types after `mixins` or `implements`.
@@ -960,7 +983,11 @@ impl<'a> Format<'a> for FormatHeritageClauses<'a> {
 
 /// `declare class A<T> extends B<T> mixins C implements D { }`, `record A<T> implements B { }`.
 /// Prettier's `printClass`.
-fn write_declared_class_or_record<'a>(class: Class<'a>, is_record: bool, f: &mut Formatter<'a>) {
+fn write_declared_class_or_record<'a>(
+    class: Class<'a>,
+    keyword: ClassKeyword,
+    f: &mut Formatter<'a>,
+) {
     let node = AstNodes::Class(class);
     let (mixins, implements) = (class.flow_mixins(), class.implements());
     let count = usize::from(class.extends().is_some()) + mixins.len() + implements.len();
@@ -1071,13 +1098,13 @@ fn write_declared_class_or_record<'a>(class: Class<'a>, is_record: bool, f: &mut
         );
     });
 
-    let keyword = if is_record { "record" } else { "class" };
+    let word = match keyword {
+        ClassKeyword::Class => "class",
+        ClassKeyword::Record => "record",
+    };
     write!(
         f,
-        [
-            is_declared(class.modifiers()).then_some("declare "),
-            keyword
-        ]
+        [is_declared(class.modifiers()).then_some("declare "), word]
     );
     if group_mode {
         let heritage_id = f.group_id("heritageGroup");
@@ -1101,7 +1128,7 @@ fn write_declared_class_or_record<'a>(class: Class<'a>, is_record: bool, f: &mut
     let body = AstNodes::ClassBody(class);
     format_node(body, f, |f| match class.members().is_empty() {
         true => write!(f, ["{", dangling_comments(body).with_block_indent(), "}"]),
-        false if is_record => write_record_body(class, f),
+        false if keyword == ClassKeyword::Record => write_record_body(class, f),
         false => {
             write!(
                 f,
@@ -1117,7 +1144,8 @@ fn write_declared_class_or_record<'a>(class: Class<'a>, is_record: bool, f: &mut
         }
     });
     // Prettier's `shouldOmitSemicolon` doesn't know about records.
-    if is_record && matches!(class.owner(), Node::Stmt(statement) if statement.is_default_export())
+    if keyword == ClassKeyword::Record
+        && matches!(class.owner(), Node::Stmt(statement) if statement.is_default_export())
     {
         write!(f, OptionalSemicolon);
     }

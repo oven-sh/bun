@@ -1,10 +1,13 @@
-import { afterAll, expect, setDefaultTimeout } from "bun:test";
+import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { withoutCoreDump } from "./run-programs";
+import { isHardened, locksEnvironment } from "./hardened";
+import { withoutCoreDump } from "./harness/commands";
+import { raiseDefaultTimeout } from "./harness/default-timeout";
+import "./harness/real-executables";
 import { beforeAll, describe, test } from "./supported";
 
-setDefaultTimeout(120_000);
+raiseDefaultTimeout(120_000);
 
 const canLimitAddressSpace = isLinux && !isASAN && !isDebug;
 const cageSize = (size: string | undefined) => ({ ...bunEnv, BUN_JSC_markedBlockCageSizeInMB: size });
@@ -71,14 +74,9 @@ describe("cell cage messages", () => {
     folder = tempDir("aot-cell-cage-messages", {
       "main.ts": `console.log("ran");\n`,
       "server.ts": `
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
-const server = createServer((request, response) => response.end("ran"));
-server.listen(0, async () => {
-  const response = await fetch("http://127.0.0.1:" + (server.address() as AddressInfo).port);
-  console.log(await response.text());
-  server.close();
-});
+const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ran") });
+console.log(await (await fetch(server.url)).text());
+await server.stop(true);
 `,
     });
     cwd = String(folder);
@@ -88,6 +86,11 @@ server.listen(0, async () => {
       build([], narrow),
       build(["--aot-huge-heap"], wide),
       canLimitAddressSpace && build([], join(cwd, "server"), "server.ts"),
+      canLimitAddressSpace &&
+        !isHardened &&
+        Bun.write(join(cwd, "large.bin"), new Uint8Array(64 * 2 ** 20)).then(() =>
+          build(["--no-compile-runtime", "--asset", "large.bin"], join(cwd, "server.aot"), "server.ts"),
+        ),
     ]);
   });
   afterAll(() => folder?.[Symbol.dispose]());
@@ -108,46 +111,46 @@ server.listen(0, async () => {
     expect(result.stderr).not.toContain("cannot be used");
   });
 
-  test("blocks outside cage", async () => {
-    expect(await run([narrow], cwd, cageSize("1"))).toEqual(
+  // The first 16 MB of the cage are left unused: one that is no larger has room for no object.
+  test.each(["1", "16"])("blocks outside a cage of %s MB", async size => {
+    expect(await run([narrow], cwd, cageSize(size))).toEqual(
       exitsWith(
-        "error: the objects created before this executable's code was loaded don't fit in BUN_JSC_markedBlockCageSizeInMB=1. Raise it, or build with --aot-huge-heap.\n",
+        `error: the objects created before this executable's code was loaded don't fit in BUN_JSC_markedBlockCageSizeInMB=${size}. Raise it, or build with --aot-huge-heap.\n`,
       ),
     );
   });
 
-  const runWithin = (limitInKB: number, executable: string) =>
-    run(["sh", "-c", `ulimit -v ${limitInKB} && exec "$0"`, executable], cwd, cageSize(undefined));
+  const runWithin = (limitInKB: number, command: string[]) =>
+    run(["sh", "-c", `ulimit -v ${limitInKB} && exec "$0" "$@"`, ...command], cwd, cageSize(undefined));
 
-  describe.skipIf(!canLimitAddressSpace).each(["narrow", "wide", "server"])(
+  describe.skipIf(!canLimitAddressSpace).each(["narrow", "wide", "server", ...(isHardened ? [] : ["server.aot"])])(
     "%s within a limit on address space",
     name => {
+      const command = () => (name.endsWith(".aot") ? [bunExe(), "--aot-program-file", name] : [join(cwd, name)]);
       const MB = 1024;
       const whatItNeeds =
         /^error: this executable needs (\d+) MB of address space to start, and the limit on address space \(ulimit -v\) leaves (\d+) MB\. Raise the limit\.\n$/;
       const saysWhatItNeeds = { stdout: "", stderr: expect.stringMatching(whatItNeeds), exitCode: 1, signalCode: null };
 
       test("says what it needs where less is left than the heap takes", async () => {
-        const executable = join(cwd, name);
-        expect(await runWithin((await kilobytesMappedFromFile(executable)) + 48 * MB, executable)).toEqual(
+        expect(await runWithin((await kilobytesMappedFromFile(command()[0])) + 48 * MB, command())).toEqual(
           saysWhatItNeeds,
         );
       });
 
       test("runs from the limit that leaves what it needs", async () => {
-        const executable = join(cwd, name);
-        const tooLittle = (await kilobytesMappedFromFile(executable)) + 48 * MB;
-        const [, needed, left] = (await runWithin(tooLittle, executable)).stderr.match(whatItNeeds)!;
+        const tooLittle = (await kilobytesMappedFromFile(command()[0])) + 48 * MB;
+        const [, needed, left] = (await runWithin(tooLittle, command())).stderr.match(whatItNeeds)!;
         const enough = tooLittle + (Number(needed) - Number(left)) * MB;
         const below = [32, 24, 16, 8, 4, 2].map(less => enough - less * MB);
         // The allocator reserves 128 MB or 1 GB at once where that leaves enough.
         const above = [1, 2, 4, 8, 16, 32, 64, 96, 120, 128, 136, 160, 256, 512, 1000, 1024, 1032, 1100].map(
           more => enough + more * MB,
         );
-        expect(await Promise.all(below.map(limit => runWithin(limit, executable)))).toEqual(
+        expect(await Promise.all(below.map(limit => runWithin(limit, command())))).toEqual(
           below.map(() => saysWhatItNeeds),
         );
-        expect(await Promise.all(above.map(limit => runWithin(limit, executable)))).toEqual(
+        expect(await Promise.all(above.map(limit => runWithin(limit, command())))).toEqual(
           above.map(() => printsProgramOutput),
         );
       });
@@ -211,7 +214,7 @@ test.skipIf(isASAN)("crash report of compiled frames ends with a complete line w
 
   const { stderr } = await run([join(cwd, "app")], cwd, {
     ...bunEnv,
-    BUN_CRASH_REPORT_URL: "",
+    ...(!locksEnvironment && { BUN_CRASH_REPORT_URL: "" }),
     BUN_ENABLE_CRASH_REPORTING: "0",
   });
   const header = "Compiled JavaScript on the stack:\n";
@@ -224,10 +227,5 @@ test.skipIf(isASAN)("crash report of compiled frames ends with a complete line w
   const frameBytes = frames.reduce((total, frame) => total + Buffer.byteLength(frame) + 1, 0);
   expect(frameBytes).toBeLessThanOrEqual(4096);
   expect(frameBytes + Buffer.byteLength(frames[0]) + 1).toBeGreaterThan(4096);
-  for (const frame of frames)
-    expect(frame).toMatch(
-      new RegExp(
-        `^    at ${deepName} \\(${isWindows ? "B:\\\\~BUN\\\\root\\\\" : "/\\$bunfs/root/"}app\\.ts:\\d+:\\d+\\)$`,
-      ),
-    );
+  for (const frame of frames) expect(frame).toMatch(new RegExp(`^    at ${deepName} \\(\\./app\\.ts:\\d+:\\d+\\)$`));
 });

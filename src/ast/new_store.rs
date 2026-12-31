@@ -36,6 +36,8 @@ macro_rules! new_store {
         pub mod $mod_name {
             #[allow(unused_imports)]
             use super::*;
+            use ::bun_ptr::{AliasableBox, CellExt as _, OptionCellExt as _};
+            use ::core::cell::Cell;
             use ::core::mem::{align_of, size_of, MaybeUninit};
             use ::core::ptr::{addr_of_mut, NonNull};
 
@@ -69,21 +71,10 @@ macro_rules! new_store {
             pub struct Store {
                 /// Lazily-allocated head of the block chain — `None` until the
                 /// first [`Store::allocate`]. Owns the entire `Box<Block>`
-                /// `next`-linked list; `Store`'s `Drop` walks it iteratively.
-                ///
-                /// An earlier design co-allocated `Store` + the first
-                /// `Block` so `create()` always paid one `~BLOCK_SIZE`
-                /// malloc. Splitting them lets a store that is `create()`d but
-                /// never written to (e.g. the `Stmt` store during
-                /// `Transpiler::configure_defines`, which only emits `E::String`
-                /// expression nodes for `--define` / `NODE_ENV`) cost nothing
-                /// beyond this small header.
-                head: Option<Box<Block>>,
-                /// Bump-pointer target for the active block. Null iff `head` is
-                /// `None` (no allocation has happened on this thread yet);
-                /// otherwise points into the `head` chain and stays valid until
-                /// `destroy()`.
-                current: *mut Block,
+                /// `next`-linked list; [`Store::destroy`] walks it iteratively.
+                head: Cell<Option<AliasableBox<Block>>>,
+                /// Null unless created, dangling while `head` is `None`, else the block being filled.
+                current: Cell<*mut Block>,
             }
 
             // `buffer` needs `align(LARGEST_ALIGN)` but `#[repr(align(N))]`
@@ -137,25 +128,11 @@ macro_rules! new_store {
                         return None;
                     }
 
-                    // it's simpler to use a pointer cast, but as a sanity check, we also
-                    // try to compute the slice. Rust will report an out of bounds
-                    // panic if the null detection logic above is wrong
-                    if cfg!(debug_assertions) {
-                        let _ = &block.buffer[block.bytes_used as usize..][..size_of::<T>()];
-                    }
-
                     block.bytes_used =
                         BlockSize::try_from(start + size_of::<T>()).unwrap();
 
-                    // SAFETY: `start` is in-bounds (checked above) and aligned for T
-                    // (align_forward above). Buffer base alignment must be >= align_of::<T>()
-                    // — guaranteed by `repr(align(16))` on Block plus the
-                    // `LARGEST_ALIGN <= 16` const assert above.
-                    Some(unsafe {
-                        NonNull::new_unchecked(
-                            block.buffer.as_mut_ptr().add(start).cast::<T>(),
-                        )
-                    })
+                    let slot = &mut block.buffer[start..start + size_of::<T>()];
+                    Some(NonNull::from(slot).cast::<T>())
                 }
 
                 /// Heap-allocate a Block without placing the (large) buffer on the stack.
@@ -170,79 +147,55 @@ macro_rules! new_store {
 
             type BlockSize = u32;
 
-            /// `Store` owns its `Box<Block>` chain (`head` → `next` → …). The
-            /// derived drop glue for `Box<Block>` is recursive (`Block.next:
-            /// Option<Box<Block>>`); a long parse can build a deep chain, so
-            /// dismantle it iteratively here to keep `Drop` O(1)-stack.
-            impl Drop for Store {
-                fn drop(&mut self) {
-                    let mut it = self.head.take();
+            impl Store {
+                pub(crate) const fn new() -> Store {
+                    Store {
+                        head: Cell::new(None),
+                        current: Cell::new(::core::ptr::null_mut()),
+                    }
+                }
+
+                pub(crate) fn create(&self) {
+                    if !self.is_created() {
+                        self.current.set(::core::ptr::dangling_mut());
+                    }
+                }
+
+                pub(crate) fn is_created(&self) -> bool {
+                    !self.current.get().is_null()
+                }
+
+                /// Frees the blocks in a loop, because the drop glue of `Box<Block>` recurses along `next`.
+                pub(crate) fn destroy(&self) {
+                    self.current.set(::core::ptr::null_mut());
+                    let mut it = self.head.take().map(AliasableBox::into_box);
                     while let Some(mut block) = it {
                         #[cfg(debug_assertions)]
                         {
-                            // SAFETY: poisoning a buffer that is being freed.
-                            unsafe {
-                                ::core::ptr::write_bytes(
-                                    block.buffer.as_mut_ptr(),
-                                    0xAA,
-                                    Block::SIZE,
-                                );
-                            }
+                            block.buffer = [MaybeUninit::new(0xAA); Block::SIZE];
                         }
                         it = block.next.take();
                         drop(block);
                     }
                 }
-            }
 
-            impl Store {
-                pub fn init() -> *mut Store {
-                    /* scoped_log elided — debug_logs feature only */
-                    // The first `Block`'s ~`BLOCK_SIZE` heap buffer
-                    // is *not* allocated here — only the small `Store` header.
-                    // `allocate()` lazily mallocs the first `Block` on the first
-                    // `append()` (see the `head` field doc). Box aborts on OOM.
-                    bun_core::heap::into_raw(Box::new(Store {
-                        head: None,
-                        current: ::core::ptr::null_mut(),
-                    }))
-                }
-
-                /// SAFETY: `store` must have been returned by `Store::init()` and not
-                /// yet destroyed.
-                pub unsafe fn destroy(store: *mut Store) {
-                    /* scoped_log elided — debug_logs feature only */
-                    // SAFETY: caller contract — reconstitute the `Box<Store>`
-                    // leaked in `init()`. Its `Drop` (above) walks the block
-                    // chain iteratively, so no deep `Box<Block>` drop recursion.
-                    drop(unsafe { bun_core::heap::take(store) });
-                }
-
-                pub fn reset(store: &mut Store) {
+                pub(crate) fn reset(&self) {
                     /* scoped_log elided — debug_logs feature only */
 
                     // Nothing was ever allocated on this thread — the first
-                    // `Block` is still un-materialised (`current` is null; the
+                    // `Block` is still un-materialised (`head` is `None`; the
                     // next `allocate()` mallocs it). Equivalent to a fresh store.
-                    if store.head.is_none() {
-                        debug_assert!(store.current.is_null());
+                    let Some(mut head) = self.head.take() else {
                         return;
-                    }
+                    };
 
                     #[cfg(debug_assertions)]
                     {
                         // `next: Option<Box<Block>>` makes the chain a safe
                         // singly-linked list; walk it via `&mut` reborrows.
-                        let mut it: Option<&mut Block> = store.head.as_deref_mut();
+                        let mut it: Option<&mut Block> = Some(&mut *head);
                         while let Some(block) = it {
-                            // SAFETY: poisoning; buffer is MaybeUninit<u8>.
-                            unsafe {
-                                ::core::ptr::write_bytes(
-                                    block.buffer.as_mut_ptr(),
-                                    0xAA,
-                                    Block::SIZE,
-                                );
-                            }
+                            block.buffer = [MaybeUninit::new(0xAA); Block::SIZE];
                             it = block.next.as_deref_mut();
                         }
                     }
@@ -250,67 +203,52 @@ macro_rules! new_store {
                     // Rewind to the head block; overflow blocks keep their stale
                     // `bytes_used` until `allocate()` advances onto them and
                     // zeroes them then (matches the pre-split behaviour).
-                    let head_ptr: *mut Block = {
-                        let head = store
-                            .head
-                            .as_deref_mut()
-                            .expect("head is Some — checked above");
-                        head.bytes_used = 0;
-                        ::core::ptr::from_mut(head)
-                    };
-                    store.current = head_ptr;
+                    head.bytes_used = 0;
+                    self.current.set(head.as_ptr());
+                    self.head.put_back(Some(head));
                 }
 
-                fn allocate<T: $crate::new_store::StoredIn<Store>>(store: &mut Store) -> NonNull<T> {
+                fn allocate<T: $crate::new_store::StoredIn<Store>>(&self) -> NonNull<T> {
                     debug_assert!(size_of::<T>() > 0); // don't allocate!
 
                     // Lazily materialise the first `Block` on first use — this is
                     // the only `~BLOCK_SIZE` allocation a never-written store
-                    // would otherwise pay up front (see `init()` / the `head` doc).
-                    if store.current.is_null() {
-                        debug_assert!(store.head.is_none());
-                        let mut first = Block::new_boxed();
-                        store.current = &raw mut *first;
-                        store.head = Some(first);
+                    // would otherwise pay up front (see the `head` doc).
+                    if self.head.is_none() {
+                        assert!(self.is_created(), concat!(stringify!($mod_name), " must be init'd"));
+                        let block = AliasableBox::from(Block::new_boxed());
+                        self.current.set(block.as_ptr());
+                        self.head.set(Some(block));
                     }
 
-                    // SAFETY: `current` is non-null (ensured just above, or by a
-                    // prior `allocate()`/`reset()`) and points into the owned
-                    // `head`/`next` chain; the pointee outlives `store`.
-                    let current: &mut Block = unsafe { &mut *store.current };
+                    // SAFETY: `head` is `Some`, so `current` points into its chain. `Store` is `!Sync`,
+                    // and nothing below calls `allocate`, `reset` or `destroy`.
+                    let current: &mut Block = unsafe { &mut *self.current.get() };
                     if let Some(ptr) = Block::try_alloc::<T>(current) {
                         return ptr;
                     }
 
                     // The active block is full — advance to the next one,
                     // allocating it if the chain ends here.
-                    let next_block: *mut Block = match &mut current.next {
+                    let next_block: &mut Block = match &mut current.next {
                         Some(next) => {
                             next.bytes_used = 0;
-                            &raw mut **next
+                            next
                         }
-                        slot @ None => {
-                            let mut new_block = Block::new_boxed();
-                            let ptr = &raw mut *new_block;
-                            *slot = Some(new_block);
-                            ptr
-                        }
+                        slot @ None => slot.insert(Block::new_boxed()),
                     };
-                    store.current = next_block;
+                    self.current.set(&raw mut *next_block);
 
-                    // SAFETY: a freshly created/reset block always has room for
-                    // at least one `T` (`assert!(LARGEST_ALIGN <= 16)` plus
-                    // `BLOCK_SIZE = LARGEST_SIZE * count * 2`).
-                    Block::try_alloc::<T>(unsafe { &mut *store.current })
-                        .unwrap_or_else(|| unreachable!())
+                    // An empty block has room: `BLOCK_SIZE = LARGEST_SIZE * count * 2`.
+                    Block::try_alloc::<T>(next_block).unwrap_or_else(|| unreachable!())
                 }
 
                 #[inline]
-                pub fn append<T: $crate::new_store::StoredIn<Store>>(
-                    store: &mut Store,
+                pub(crate) fn append<T: $crate::new_store::StoredIn<Store>>(
+                    &self,
                     data: T,
                 ) -> NonNull<T> {
-                    let ptr = Store::allocate::<T>(store);
+                    let ptr = self.allocate::<T>();
                     /* scoped_log elided — debug_logs feature only */
                     // SAFETY: `allocate` returned aligned, in-bounds, exclusive storage for T.
                     unsafe { ptr.as_ptr().write(data) };
@@ -328,15 +266,13 @@ macro_rules! new_store {
 // thread_local_ast_store! — the per-thread *front-end* wrapper around a
 // `new_store!`-generated slab.
 //
-// `Expr` and `Stmt` each need three `#[thread_local]` slots (instance ptr,
-// optional `ASTMemoryAllocator` override, `disable_reset` flag) plus the
-// twelve identical accessor/lifecycle fns. The two hand-written copies in
+// `Expr` and `Stmt` each need the same `#[thread_local]` slot and fns. The two hand-written copies in
 // expr.rs / stmt.rs were byte-for-byte twins modulo the backing type and the
 // "Expr"/"Stmt" panic-string label. This macro stamps out one
 // `pub mod Store { … }` per call site so the duplication lives here once.
 //
 // Why a macro and not a generic struct: `#[thread_local] static` cannot be
-// generic over `T`, so a `struct Front<B>` with `static INSTANCE: Cell<*mut B>`
+// generic over `T`, so a `struct Front<B>` with `static INSTANCE: B`
 // is rejected; the storage must be monomorphised at the item level.
 //
 // Usage (inside `pub mod data { use super::*; … }`):
@@ -351,116 +287,51 @@ macro_rules! thread_local_ast_store {
         #[allow(non_snake_case)]
         pub mod Store {
             use super::*;
-            use ::core::cell::Cell;
+            use $crate::ast_memory_allocator::{NODE_ARENA, has_node_arena};
             type Backing = $Backing;
 
-            // `#[thread_local]` (bare `__thread` slot) — `memory_allocator()` is
-            // read on every node `alloc` (the hottest TLS in the parser), and
-            // the `thread_local!` macro's `LocalKey` wrapper showed up in
-            // next-lint profiles. All three are `Cell<ptr|bool>` (no destructor,
-            // const init).
+            // A bare `__thread` slot: the `LocalKey` wrapper of `thread_local!` shows up in parser profiles.
             #[thread_local]
-            pub(crate) static INSTANCE: Cell<*mut Backing> = Cell::new(::core::ptr::null_mut());
-            /// Back-reference to the `ASTMemoryAllocator` installed by the
-            /// enclosing `ASTMemoryAllocatorScope` stack frame. Stored as
-            /// `Option<BackRef>` (vs. raw `*mut`) so `append()` can read it via
-            /// safe `Deref`; the back-reference invariant (pointee outlives every
-            /// copy) is upheld by `ASTMemoryAllocatorScope::{enter,exit}`, which
-            /// always restores the previous value before its frame returns.
-            #[thread_local]
-            pub(crate) static MEMORY_ALLOCATOR: Cell<
-                Option<::bun_ptr::BackRef<$crate::ASTMemoryAllocator, ::bun_ptr::Mut>>,
-            > = Cell::new(None);
-            #[thread_local]
-            pub(crate) static DISABLE_RESET: Cell<bool> = Cell::new(false);
-
-            #[inline]
-            fn instance() -> *mut Backing {
-                INSTANCE.get()
-            }
-            /// Reborrow the thread-local backing store. Centralises the raw
-            /// deref so `begin`/`reset`/`append` stay safe; `None` iff
-            /// `create()` has not run (or `deinit()` cleared it).
-            #[inline]
-            fn instance_mut<'a>() -> Option<&'a mut Backing> {
-                // SAFETY: `INSTANCE` is thread-local; the `*mut Backing` it holds
-                // is either null or was returned by `Backing::init()` (a `Box`
-                // leaked via `bun_core::heap::into_raw`) and remains valid
-                // until `deinit()` clears it.
-                // Single-threaded access — no other `&mut` to the slab is live.
-                unsafe { INSTANCE.get().as_mut() }
-            }
-            #[inline]
-            pub fn memory_allocator() -> *mut $crate::ASTMemoryAllocator {
-                MEMORY_ALLOCATOR
-                    .get()
-                    .map_or(::core::ptr::null_mut(), ::bun_ptr::BackRef::as_ptr)
-            }
-            #[inline]
-            pub(crate) fn set_memory_allocator(p: *mut $crate::ASTMemoryAllocator) {
-                MEMORY_ALLOCATOR.set(::core::ptr::NonNull::new(p).map(|nn|
-                    // SAFETY: `p` is the caller's live allocator with write provenance.
-                    unsafe { ::bun_ptr::BackRef::from_raw_mut(nn.as_ptr()) }));
-            }
+            static INSTANCE: Backing = Backing::new();
 
             pub fn create() {
-                if !instance().is_null() || !memory_allocator().is_null() {
+                if has_node_arena() {
                     return;
                 }
-                INSTANCE.set(Backing::init());
+                INSTANCE.create();
             }
 
             /// create || reset
             pub(crate) fn begin() {
-                if !memory_allocator().is_null() {
+                if has_node_arena() {
                     return;
                 }
-                match instance_mut() {
-                    None => create(),
-                    Some(store) => {
-                        if !DISABLE_RESET.get() {
-                            Backing::reset(store);
-                        }
-                    }
-                }
+                INSTANCE.create();
+                INSTANCE.reset();
             }
 
             pub fn reset() {
-                if DISABLE_RESET.get() || !memory_allocator().is_null() {
+                if has_node_arena() {
                     return;
                 }
-                // Caller contract — instance is set when reset() is called.
-                Backing::reset(
-                    instance_mut().expect(concat!($label, " Store::reset: instance not set")),
+                assert!(
+                    INSTANCE.is_created(),
+                    concat!($label, " Store::reset: not created")
                 );
-            }
-
-            /// Toggled by long-lived
-            /// callers (transpiler, bundler) that want the Store to persist
-            /// across multiple parse calls.
-            #[inline]
-            pub(crate) fn set_disable_reset(b: bool) {
-                DISABLE_RESET.set(b);
-            }
-            #[inline]
-            pub fn disable_reset() -> bool {
-                DISABLE_RESET.get()
+                INSTANCE.reset();
             }
 
             pub fn deinit() {
-                if instance().is_null() || !memory_allocator().is_null() {
+                if has_node_arena() {
                     return;
                 }
-                // SAFETY: checked non-null above; `destroy` frees the `Store`
-                // box and its lazily-allocated block chain.
-                unsafe { Backing::destroy(instance()) };
-                INSTANCE.set(::core::ptr::null_mut());
+                INSTANCE.destroy();
             }
 
             #[inline]
             pub(crate) fn assert() {
                 if cfg!(debug_assertions) {
-                    if instance().is_null() && memory_allocator().is_null() {
+                    if !INSTANCE.is_created() && !has_node_arena() {
                         unreachable!("Store must be init'd");
                     }
                 }
@@ -470,18 +341,36 @@ macro_rules! thread_local_ast_store {
             pub fn append<T: $crate::new_store::StoredIn<Backing>>(
                 value: T,
             ) -> $crate::StoreRef<T> {
-                if let Some(ma) = MEMORY_ALLOCATOR.get() {
-                    // `BackRef<ASTMemoryAllocator>: Deref` — owning scope outlives this call.
-                    return ma.append(value);
+                // SAFETY: an arena stays in place from `push`/`enter` until `pop`/`Scope::exit` overwrites
+                // `NODE_ARENA`, and scopes exit in reverse order.
+                if let Some(arena) = unsafe { NODE_ARENA.get().as_ref() } {
+                    return $crate::StoreRef::from_bump(arena.alloc(value));
                 }
                 Disabler::assert();
-                // assert() guarantees instance is non-null on this thread; slab
-                // returns stable addresses until reset().
-                $crate::StoreRef::from_non_null(Backing::append(
-                    instance_mut().expect(concat!($label, " Store must be init'd")),
-                    value,
-                ))
+                // The slab returns stable addresses until reset().
+                $crate::StoreRef::from_non_null(INSTANCE.append(value))
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::S;
+    use crate::stmt::stmt_store::{BLOCK_SIZE, Store};
+
+    #[test]
+    fn appends_fill_new_blocks_and_reuse_them_after_reset() {
+        let store = Store::new();
+        store.create();
+        let [first, second] = [(); 2].map(|()| {
+            let slots: Vec<_> = (0..=2 * BLOCK_SIZE / size_of::<S::Import>())
+                .map(|_| store.append(S::Import::default()))
+                .collect();
+            store.reset();
+            slots
+        });
+        assert_eq!(first, second);
+        store.destroy();
+    }
 }

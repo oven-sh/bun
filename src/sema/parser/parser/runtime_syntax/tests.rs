@@ -1,4 +1,4 @@
-use crate::{FileAtoms, Options, Scratch};
+use crate::{FileAtoms, Language, Options, Scratch};
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::*;
 use bun_sema::resolve::Dialect;
@@ -8,6 +8,7 @@ mod expressions;
 mod functions;
 mod names;
 mod statements;
+mod types;
 
 fn parsed(text: &str, options: Options) -> (Box<FileBuilder>, Scratch) {
     let mut scratch = Scratch::default();
@@ -23,8 +24,7 @@ fn typescript() -> Options {
 
 fn compiled_javascript() -> Options {
     Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         compiles: true,
         dialect: Dialect {
             ecmascript: true,
@@ -52,15 +52,14 @@ fn expect_compiled(code: u32, expected: &[DiagnosticClass], texts: &[&str]) {
     }
 }
 
-fn function_strictness(text: &str, keeps_function_directives: bool) -> Vec<bool> {
+fn function_strictness(text: &str) -> Vec<bool> {
     let options = Options {
         compiles: true,
-        keeps_function_directives,
         ..typescript()
     };
     let (file, _) = parsed(text, options);
     for function in &file.fns {
-        assert_eq!(function.is_strict, function.is_strict_by_syntax, "{text}");
+        assert_ne!(function.strictness, Strictness::ByModuleFormat, "{text}");
     }
-    file.fns.iter().map(|it| it.is_strict).collect()
+    file.fns.iter().map(|it| it.is_strict()).collect()
 }

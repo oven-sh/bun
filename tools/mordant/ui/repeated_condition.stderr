@@ -1,0 +1,29 @@
+warning: this condition has just been decided, so the code for its other answer never runs
+  --> $DIR/repeated_condition.rs:32:38
+   |
+LL |     } else if new.clips_at(edge) && !old.clips_at(edge) {
+   |                                      ^^^^^^^^^^^^^^^^^^
+   |
+note: the same condition
+  --> $DIR/repeated_condition.rs:30:31
+   |
+LL |     if new.clips_at(edge) && !old.clips_at(edge) {
+   |                               ^^^^^^^^^^^^^^^^^^
+   = help: test what was meant here, or delete the test
+   = note: `#[warn(repeated_condition)]` on by default
+
+warning: this operand decides nothing, because the same test follows it
+  --> $DIR/repeated_condition.rs:38:20
+   |
+LL |     if (padded && !frame.clips_at(Edge::Outer)) || !frame.clips_at(Edge::Outer) {
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the same condition
+  --> $DIR/repeated_condition.rs:38:53
+   |
+LL |     if (padded && !frame.clips_at(Edge::Outer)) || !frame.clips_at(Edge::Outer) {
+   |                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: test what was meant here, or delete the test
+
+warning: 2 warnings emitted
+

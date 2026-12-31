@@ -51,6 +51,13 @@ pub enum Loader {
     Json5 = 19,
     Md = 20,
     Xml = 21,
+    Binary = 22,
+    Empty = 23,
+    Copy = 24,
+    #[strum(serialize = "local-css")]
+    LocalCss = 25,
+    #[strum(serialize = "global-css")]
+    GlobalCss = 26,
 }
 
 // Crosses FFI as `uint8_t default_loader` / `uint8_t loader` in
@@ -63,7 +70,8 @@ bun_core::assert_ffi_discr!(
     Jsx = 0, Js = 1, Ts = 2, Tsx = 3, Css = 4, File = 5, Json = 6,
     Jsonc = 7, Toml = 8, Wasm = 9, Napi = 10, Base64 = 11, Dataurl = 12,
     Text = 13, Bunsh = 14, Sqlite = 15, SqliteEmbedded = 16, Html = 17,
-    Yaml = 18, Json5 = 19, Md = 20, Xml = 21,
+    Yaml = 18, Json5 = 19, Md = 20, Xml = 21, Binary = 22, Empty = 23, Copy = 24,
+    LocalCss = 25, GlobalCss = 26,
 );
 
 // E0658: inherent assoc types are nightly-only; lifted to module scope.
@@ -80,6 +88,8 @@ bun_core::comptime_string_map! {
         b"ts" => Loader::Ts,
         b"tsx" => Loader::Tsx,
         b"css" => Loader::Css,
+        b"local-css" => Loader::LocalCss,
+        b"global-css" => Loader::GlobalCss,
         b"file" => Loader::File,
         b"json" => Loader::Json,
         b"jsonc" => Loader::Jsonc,
@@ -106,7 +116,7 @@ bun_core::comptime_string_map! {
 impl Loader {
     #[inline]
     pub fn is_css(self) -> bool {
-        self == Loader::Css
+        matches!(self, Loader::Css | Loader::LocalCss | Loader::GlobalCss)
     }
 
     #[inline]
@@ -118,6 +128,7 @@ impl Loader {
         matches!(
             self,
             Loader::File
+                | Loader::Copy
                 | Loader::Napi
                 | Loader::Sqlite
                 | Loader::SqliteEmbedded
@@ -127,7 +138,23 @@ impl Loader {
     }
 
     pub fn handles_empty_file(self) -> bool {
-        matches!(self, Loader::Wasm | Loader::File | Loader::Text)
+        matches!(
+            self,
+            Loader::Wasm
+                | Loader::File
+                | Loader::Text
+                | Loader::Base64
+                | Loader::Dataurl
+                | Loader::Binary
+                | Loader::Empty
+                | Loader::Copy
+        )
+    }
+
+    /// A byte order mark is part of the contents.
+    pub fn reads_raw_bytes(self) -> bool {
+        self.should_copy_for_bundling()
+            || matches!(self, Loader::Base64 | Loader::Dataurl | Loader::Binary)
     }
 
     // `to_mime_type` / `from_mime_type` stay in bun_http_types as extension
@@ -151,7 +178,7 @@ impl Loader {
             Loader::Js => "input.js",
             Loader::Ts => "input.ts",
             Loader::Tsx => "input.tsx",
-            Loader::Css => "input.css",
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => "input.css",
             Loader::File => "input",
             Loader::Json => "input.json",
             Loader::Toml => "input.toml",
@@ -172,16 +199,117 @@ impl Loader {
 
     pub(crate) const NAMES: &'static __ComptimeStringMap_LOADER_NAMES = &LOADER_NAMES;
 
+    /// Also gives a file whose extension is the name of a loader that loader.
     pub fn from_string(slice_: &[u8]) -> Option<Loader> {
-        let slice = if !slice_.is_empty() && slice_[0] == b'.' {
-            &slice_[1..]
-        } else {
-            slice_
+        let slice = match slice_ {
+            [b'.', rest @ ..] => rest,
+            _ => slice_,
         };
         Self::NAMES.get(slice).copied().or_else(|| {
             // Exact match missed; retry case-insensitively (keys are lowercase).
             Self::NAMES.get_ascii_case_insensitive(slice).copied()
         })
+    }
+
+    /// The loader of the longest extension that has one: for "a.module.css", ".module.css" and then ".css".
+    pub fn from_file_extension(
+        mut file_name: &[u8],
+        extension_to_loader: impl Fn(&[u8]) -> Option<Loader>,
+    ) -> Option<Loader> {
+        if !bun_core::strings::contains_char(file_name, b'.') {
+            return extension_to_loader(b"");
+        }
+        loop {
+            let dot = bun_core::strings::index_of_char_usize(file_name, b'.')?;
+            if let Some(loader) = extension_to_loader(&file_name[dot..]) {
+                return Some(loader);
+            }
+            file_name = &file_name[dot + 1..];
+        }
+    }
+
+    /// The value of `--loader`, or of `[loader]` in bunfig.toml.
+    pub fn from_option(name: &[u8]) -> Option<Loader> {
+        match name {
+            b"binary" => Some(Loader::Binary),
+            b"empty" => Some(Loader::Empty),
+            b"copy" => Some(Loader::Copy),
+            _ => Self::from_string(name),
+        }
+    }
+
+    pub fn from_type_attribute(value: &[u8]) -> Option<Loader> {
+        match value {
+            b"bytes" => Some(Loader::Binary),
+            _ => Self::from_string(value),
+        }
+    }
+
+    pub fn is_implied_by_extension(self, extension: &[u8]) -> bool {
+        let default = match extension {
+            b".yml" => Loader::Yaml,
+            [b'.', name @ ..] if name.iter().all(u8::is_ascii_alphanumeric) => {
+                Self::from_string(name).unwrap_or(Loader::File)
+            }
+            _ => return false,
+        };
+        self.is_implied_by(default)
+    }
+
+    /// Whether `bun run` reads a file whose loader is `own` this way anyway. All kinds of code count as one.
+    pub fn is_implied_by(self, own: Loader) -> bool {
+        use Loader::{Bunsh, File, Wasm};
+        match (self, own) {
+            (File, Bunsh | Wasm) => true,
+            _ => self == own || (self.is_javascript_like() && own.is_javascript_like()),
+        }
+    }
+
+    pub fn is_data(self) -> bool {
+        use Loader::{Json, Json5, Jsonc, Toml, Xml, Yaml};
+        matches!(self, Json | Json5 | Jsonc | Toml | Xml | Yaml)
+    }
+
+    /// The default loader of what `specifier` names. `None`: only the resolver can tell.
+    #[optimize(size)]
+    pub fn of_specifier(specifier: &[u8]) -> Option<Loader> {
+        let name = bun_paths::basename(specifier);
+        if name == b"bun.lock" || name.starts_with(b"tsconfig.") || name.starts_with(b"jsconfig.") {
+            return Some(Loader::Jsonc);
+        }
+        match &name[bun_core::strings::last_index_of_char(name, b'.')? + 1..] {
+            b"yml" => Some(Loader::Yaml),
+            ext if !ext.iter().all(u8::is_ascii_alphanumeric) => None,
+            ext => Some(Self::from_string(ext).unwrap_or(Loader::File)),
+        }
+    }
+
+    /// `export ... from` leaves a file that is parsed anyway to its own loader, which may allow comments.
+    pub fn is_ignored_by_re_export_of(self, specifier: &[u8]) -> bool {
+        self == Loader::Json
+            && Self::of_specifier(specifier).is_none_or(|it| match it {
+                // The end of "pkg/conf.base" or "./a.jsonc?v=1.2" may be no extension.
+                Loader::File => {
+                    bun_paths::is_package_path(specifier)
+                        || bun_core::strings::contains_char(specifier, b'?')
+                }
+                _ => it.is_data() || it.is_javascript_like(),
+            })
+    }
+
+    /// The import of a copied file keeps its attributes, like an external one.
+    pub fn overridden_by(self, attribute: Option<Loader>) -> Loader {
+        attribute.filter(|_| self != Loader::Copy).unwrap_or(self)
+    }
+
+    /// The `type` import attribute that makes Bun's module loader use this loader.
+    pub fn type_attribute(self) -> &'static str {
+        match self {
+            Loader::Binary => "bytes",
+            Loader::Bunsh => "sh",
+            Loader::SqliteEmbedded => "sqlite",
+            _ => self.into(),
+        }
     }
 
     #[inline]
@@ -242,6 +370,9 @@ impl Loader {
             | Loader::Json5
             | Loader::Xml
             | Loader::File
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Binary
             | Loader::Md => SideEffects::NoSideEffectsPureData,
             _ => SideEffects::HasSideEffects,
         }
@@ -265,6 +396,9 @@ pub enum SideEffects {
     /// same package can be side-effectful, so the barrel optimization must
     /// not defer this file's re-exports without resolving them.
     NoSideEffectsPackageJsonArray,
+
+    /// An `onResolve` plugin returned `sideEffects: false` for this one file.
+    NoSideEffectsPlugin,
 
     /// This file is considered to have no side effects because the AST was empty
     /// after parsing finished. This should be the case for ".d.ts" files.

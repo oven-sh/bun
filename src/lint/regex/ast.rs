@@ -95,6 +95,20 @@ pub struct ModifierFlags {
     pub dot_all: bool,
 }
 
+/// regexpp's `kind` of a lookaround assertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookaroundKind {
+    Lookahead,
+    Lookbehind,
+}
+
+/// regexpp's `kind` of an edge assertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeKind {
+    Start,
+    End,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(super) enum Data {
     RegExpLiteral {
@@ -117,13 +131,11 @@ pub(super) enum Data {
         references: Run,
     },
     Lookaround {
-        behind: bool,
+        kind: LookaroundKind,
         negate: bool,
         alternatives: Run,
     },
-    Edge {
-        end: bool,
-    },
+    Edge(EdgeKind),
     WordBoundary {
         negate: bool,
     },
@@ -152,7 +164,9 @@ pub(super) enum Data {
         key: Run,
         value: Run,
         negate: bool,
-        strings: bool,
+    },
+    PropertyOfStrings {
+        key: Run,
     },
     ExpressionCharacterClass {
         negate: bool,
@@ -452,13 +466,21 @@ pub enum CharacterSet<'a> {
     Space { negate: bool },
     /// `\w`, `\W`
     Word { negate: bool },
+    /// `\p{..}`, `\P{..}`
+    Property(UnicodeProperty<'a>),
+}
+
+/// regexpp's `UnicodePropertyCharacterSet`.
+#[derive(Copy, Clone, Debug)]
+pub enum UnicodeProperty<'a> {
     /// `\p{key=value}`, `\p{key}`, `\P{..}`. `\p{Lu}` has the key `General_Category`.
-    Property {
+    OfCharacters {
         key: &'a [u8],
         value: Option<&'a [u8]>,
         negate: bool,
-        strings: bool,
     },
+    /// `\p{RGI_Emoji}`
+    OfStrings { key: &'a [u8] },
 }
 
 /// regexpp's `ref` of a `Backreference`.
@@ -559,13 +581,16 @@ impl<'a> Node<'a> {
             Data::Alternative { .. } => NodeType::Alternative,
             Data::Group { .. } => NodeType::Group,
             Data::CapturingGroup { .. } => NodeType::CapturingGroup,
-            Data::Lookaround { .. } | Data::Edge { .. } | Data::WordBoundary { .. } => {
+            Data::Lookaround { .. } | Data::Edge(_) | Data::WordBoundary { .. } => {
                 NodeType::Assertion
             }
             Data::Quantifier { .. } => NodeType::Quantifier,
             Data::CharacterClass { .. } => NodeType::CharacterClass,
             Data::CharacterClassRange { .. } => NodeType::CharacterClassRange,
-            Data::Any | Data::Escape { .. } | Data::Property { .. } => NodeType::CharacterSet,
+            Data::Any
+            | Data::Escape { .. }
+            | Data::Property { .. }
+            | Data::PropertyOfStrings { .. } => NodeType::CharacterSet,
             Data::ExpressionCharacterClass { .. } => NodeType::ExpressionCharacterClass,
             Data::ClassIntersection { .. } => NodeType::ClassIntersection,
             Data::ClassSubtraction { .. } => NodeType::ClassSubtraction,
@@ -608,7 +633,7 @@ impl<'a> Node<'a> {
                 references: self.list(references),
             },
             Data::Lookaround {
-                behind: false,
+                kind: LookaroundKind::Lookahead,
                 negate,
                 alternatives,
             } => Kind::Assertion(Assertion::Lookahead {
@@ -616,15 +641,15 @@ impl<'a> Node<'a> {
                 alternatives: self.list(alternatives),
             }),
             Data::Lookaround {
-                behind: true,
+                kind: LookaroundKind::Lookbehind,
                 negate,
                 alternatives,
             } => Kind::Assertion(Assertion::Lookbehind {
                 negate,
                 alternatives: self.list(alternatives),
             }),
-            Data::Edge { end: false } => Kind::Assertion(Assertion::Start),
-            Data::Edge { end: true } => Kind::Assertion(Assertion::End),
+            Data::Edge(EdgeKind::Start) => Kind::Assertion(Assertion::Start),
+            Data::Edge(EdgeKind::End) => Kind::Assertion(Assertion::End),
             Data::WordBoundary { negate } => Kind::Assertion(Assertion::Word { negate }),
             Data::Quantifier {
                 min,
@@ -664,17 +689,18 @@ impl<'a> Node<'a> {
                 set: EscapeSet::Word,
                 negate,
             } => Kind::CharacterSet(CharacterSet::Word { negate }),
-            Data::Property {
-                key,
-                value,
-                negate,
-                strings,
-            } => Kind::CharacterSet(CharacterSet::Property {
-                key: self.text(key),
-                value: (value.start != Run::NONE.start).then(|| self.text(value)),
-                negate,
-                strings,
-            }),
+            Data::Property { key, value, negate } => {
+                Kind::CharacterSet(CharacterSet::Property(UnicodeProperty::OfCharacters {
+                    key: self.text(key),
+                    value: (value.start != Run::NONE.start).then(|| self.text(value)),
+                    negate,
+                }))
+            }
+            Data::PropertyOfStrings { key } => {
+                Kind::CharacterSet(CharacterSet::Property(UnicodeProperty::OfStrings {
+                    key: self.text(key),
+                }))
+            }
             Data::ExpressionCharacterClass { negate, expression } => {
                 Kind::ExpressionCharacterClass {
                     negate,
@@ -780,11 +806,12 @@ impl<'a> Node<'a> {
                     f(remove);
                 }
             }
-            Data::Edge { .. }
+            Data::Edge(_)
             | Data::WordBoundary { .. }
             | Data::Any
             | Data::Escape { .. }
             | Data::Property { .. }
+            | Data::PropertyOfStrings { .. }
             | Data::Character { .. }
             | Data::Backreference { .. }
             | Data::ModifierFlags(_)

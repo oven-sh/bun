@@ -6,7 +6,7 @@
 #include "RemovableFeatures.h"
 #include "JSWebView.h"
 #include "ZigGlobalObject.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ErrorCode.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/InternalFunction.h>
@@ -55,7 +55,7 @@ private:
     void finishCreation(VM& vm, JSObject* prototype)
     {
         Base::finishCreation(vm, 1, "WebView"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype,
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype,
             PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         putDirectNativeFunction(vm, globalObject(), Identifier::fromString(vm, "closeAll"_s),
             0, jsWebViewConstructorCloseAll, ImplementationVisibility::Public, NoIntrinsic,
@@ -72,7 +72,7 @@ InternalFunction* createJSWebViewConstructor(VM& vm, JSGlobalObject* globalObjec
     // EventTarget. Lets static-method lookup fall through, and `extends
     // Bun.WebView` in user code transitively picks up EventTarget's own
     // static Symbol.hasInstance-less instanceof behavior.
-    auto* etCtor = WebCore::JSEventTarget::getConstructor(vm, globalObject).getObject();
+    auto* etCtor = JSWebView::Base::getConstructor(vm, globalObject).getObject();
     auto* structure = JSWebViewConstructor::createStructure(vm, globalObject, etCtor);
     return JSWebViewConstructor::create(vm, structure, prototype);
 }

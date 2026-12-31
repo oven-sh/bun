@@ -4,7 +4,7 @@ use bun_lint::prelude::*;
 /// inline type qualifiers.
 pub struct NoImportTypeSideEffects;
 
-const USE_TOP_LEVEL_QUALIFIER: Message = Message::new(
+const USE_TOP_LEVEL_QUALIFIER: &Message = &Message::new(
     "useTopLevelQualifier",
     "TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime. Convert this to a top-level type qualifier to properly remove the entire import.",
 );
@@ -33,7 +33,7 @@ impl Rule for NoImportTypeSideEffects {
         if import.is_type_only()
             || import.default().is_some()
             || import.namespace().is_some()
-            || named.is_empty() && !(cx.language().is_oxlint && has_braces(statement))
+            || named.is_empty() && !(cx.language().is_oxlint() && has_braces(statement))
             || !named.iter().all(ImportSpec::is_type_only)
         {
             return;
@@ -43,9 +43,9 @@ impl Rule for NoImportTypeSideEffects {
             let keyword = Span::new(start, start + "import".len() as u32);
             // Both produce the same text. oxlint's fix starts at the keyword, which matters when it conflicts with
             // another rule's fix.
-            let mut fixes = vec![match fixer.file().language().is_oxlint {
-                true => fixer.replace(keyword, "import type"),
-                false => fixer.insert_after(keyword, " type"),
+            let mut fixes = vec![match fixer.file().language().tool() {
+                Tool::Oxlint => fixer.replace(keyword, "import type"),
+                Tool::Eslint => fixer.insert_after(keyword, " type"),
             }];
             fixes.extend(named.iter().map(|specifier| {
                 fixer.remove(Span::new(specifier.span().start, specifier.imported().start()))

@@ -1,12 +1,9 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, autoInstallTempDir as tempDir } from "harness";
 import { join } from "node:path";
 
 // When auto-install is enabled, the resolver must not attempt to install a
-// package whose name is not a valid npm package name. Attempting to do so
-// reentrantly ticks the JS event loop from inside the resolver, which has led
-// to crashes when reached via mock.module() / vi.mock() / Bun.resolveSync()
-// with arbitrary user-provided strings.
+// package whose name is not a valid npm package name.
 test("resolver does not attempt auto-install for invalid npm package names", async () => {
   let requests = 0;
   await using server = Bun.serve({

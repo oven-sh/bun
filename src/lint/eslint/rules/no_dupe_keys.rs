@@ -8,7 +8,7 @@ use std::borrow::Cow;
 /// Disallow duplicate keys in object literals.
 pub struct NoDupeKeys;
 
-const UNEXPECTED: Message = Message::new("unexpected", "Duplicate key '{{name}}'.");
+const UNEXPECTED: &Message = &Message::new("unexpected", "Duplicate key '{{name}}'.");
 
 const GET: u8 = 1 << 0;
 const SET: u8 = 1 << 1;
@@ -91,7 +91,7 @@ impl NoDupeKeys {
             if prop.kind() == PropKind::Init && !key.is_computed() && &*name == b"__proto__" {
                 continue;
             }
-            let (here, is_oxlint) = (key.inner_span(cx.file()), cx.language().is_oxlint);
+            let (here, is_oxlint) = (key.inner_span(cx.file()), cx.language().is_oxlint());
             let (defined, previous) = cx.state.entry(name).or_insert((0, here));
             let is_duplicate = *defined & defines != 0;
             *defined |= defines;

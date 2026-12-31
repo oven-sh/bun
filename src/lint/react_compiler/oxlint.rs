@@ -12,7 +12,7 @@
 //! derived from the syntax and the scopes here. [`render_all`] drops the repeats of diagnostics that oxc reports only
 //! once.
 
-use crate::finding::{Detail, Finding};
+use crate::finding::{Detail, Finding, FindingKind};
 use bun_core::strings;
 use bun_lint::ast::{
     BinOp, Call, Expr, ExprKind, ExprTag, File, Func, Name, Node, Param, StmtKind,
@@ -301,7 +301,9 @@ fn labels_of(finding: &Finding) -> Vec<Label> {
     let text_of = |message: Option<&str>| match message {
         Some(message) => Cow::Owned(message.to_owned()),
         // The compiler's `invariant()` repeats the reason if it has no other message.
-        None if finding.category == ErrorCategory::Invariant && !finding.is_error_detail => {
+        None if finding.category == ErrorCategory::Invariant
+            && finding.kind == FindingKind::Diagnostic =>
+        {
             Cow::Owned(finding.reason.clone())
         }
         None => Cow::Borrowed(""),

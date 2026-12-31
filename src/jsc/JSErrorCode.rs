@@ -19,7 +19,7 @@ impl JSErrorCode {
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub enum DOMExceptionCode {
     // DOMException error names (https://webidl.spec.whatwg.org/#idl-DOMException-error-names).
-    // Those need to be kept in sync with the array in DOMException.cpp.
+    // Those need to be kept in sync with the array in webcore/DOMException.rs.
     IndexSizeError, // Deprecated. Use RangeError instead.
     HierarchyRequestError,
     WrongDocumentError,
@@ -62,10 +62,5 @@ pub enum DOMExceptionCode {
     StackOverflowError,
     OutOfMemoryError,
 
-    // Used to indicate to the bindings that a JS exception was thrown below and it should be propagated.
-    ExistingExceptionError,
-
-    InvalidThisError,
-    InvalidURLError,
     CryptoOperationFailedError,
 }

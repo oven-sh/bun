@@ -1,6 +1,7 @@
 use std::io::Write as _;
 
 use bun_core::Output;
+use bun_core::fmt::push_json_string;
 
 use super::{EditSite, FixOutcome, FixPlan, PackageJsonEdit};
 
@@ -21,11 +22,11 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     for (i, fix) in plan.fixes.iter().enumerate() {
         comma(&mut out, i);
         out.extend_from_slice(b"{\"name\":");
-        s(&mut out, &fix.name);
+        push_json_string(&mut out, &fix.name);
         out.extend_from_slice(b",\"from\":");
-        s(&mut out, &fix.from);
+        push_json_string(&mut out, &fix.from);
         out.extend_from_slice(b",\"to\":");
-        s(&mut out, &fix.to);
+        push_json_string(&mut out, &fix.to);
         let _ = write!(
             out,
             ",\"downgrade\":{},\"newerThanMinimumReleaseAge\":{},\"packageJson\":[",
@@ -42,27 +43,27 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     for (i, blocked) in plan.blocked.iter().enumerate() {
         comma(&mut out, i);
         out.extend_from_slice(b"{\"name\":");
-        s(&mut out, &blocked.name);
+        push_json_string(&mut out, &blocked.name);
         out.extend_from_slice(b",\"from\":");
-        s(&mut out, &blocked.from);
+        push_json_string(&mut out, &blocked.from);
         out.extend_from_slice(b",\"to\":");
-        s(&mut out, &blocked.needs);
+        push_json_string(&mut out, &blocked.needs);
         let _ = write!(
             out,
             ",\"downgrade\":{},\"latestFixes\":{},\"blockers\":[",
             blocked.needs_is_downgrade,
-            blocked.blockers.iter().any(|blocker| blocker.latest_fixes)
+            blocked.latest_fixes()
         );
         for (j, blocker) in blocked.blockers.iter().enumerate() {
             comma(&mut out, j);
             out.extend_from_slice(b"{\"dependent\":");
-            s(&mut out, &blocker.dependent);
+            push_json_string(&mut out, &blocker.dependent);
             out.extend_from_slice(b",\"range\":");
-            s(&mut out, &blocker.range);
+            push_json_string(&mut out, &blocker.range);
             let _ = write!(out, ",\"bundled\":{},\"override\":", blocker.bundled);
             match &blocker.override_rule {
                 None => out.extend_from_slice(b"null"),
-                Some(rule) => s(&mut out, rule),
+                Some(rule) => push_json_string(&mut out, rule),
             }
             out.push(b'}');
         }
@@ -85,11 +86,11 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     for (i, unavailable) in plan.manifest_unavailable.iter().enumerate() {
         comma(&mut out, i);
         out.extend_from_slice(b"{\"name\":");
-        s(&mut out, &unavailable.name);
+        push_json_string(&mut out, &unavailable.name);
         out.extend_from_slice(b",\"from\":");
-        s(&mut out, &unavailable.from);
+        push_json_string(&mut out, &unavailable.from);
         out.extend_from_slice(b",\"error\":");
-        s(&mut out, &unavailable.error);
+        push_json_string(&mut out, &unavailable.error);
         out.push(b'}');
     }
 
@@ -97,9 +98,9 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     for (i, unmatched) in plan.unmatched.iter().enumerate() {
         comma(&mut out, i);
         out.extend_from_slice(b"{\"name\":");
-        s(&mut out, &unmatched.name);
+        push_json_string(&mut out, &unmatched.name);
         out.extend_from_slice(b",\"range\":");
-        s(&mut out, &unmatched.range);
+        push_json_string(&mut out, &unmatched.range);
         out.push(b'}');
     }
 
@@ -113,17 +114,17 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
             bun_core::fmt::redacted_npm_url(&group.registry)
         );
         out.extend_from_slice(b"{\"registry\":");
-        s(&mut out, &registry);
+        push_json_string(&mut out, &registry);
         out.extend_from_slice(b",\"packages\":[");
         for (j, package) in group.packages.iter().enumerate() {
             comma(&mut out, j);
-            s(&mut out, package);
+            push_json_string(&mut out, package);
         }
         out.extend_from_slice(b"],\"reason\":");
         if group.reason.is_empty() {
             out.extend_from_slice(b"null");
         } else {
-            s(&mut out, &group.reason);
+            push_json_string(&mut out, &group.reason);
         }
         out.push(b'}');
     }
@@ -143,30 +144,30 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     }
     out.extend_from_slice(b"]}\n");
 
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
     Output::flush();
 }
 
 fn write_edit(out: &mut Vec<u8>, edit: &PackageJsonEdit) {
     out.extend_from_slice(b"{\"file\":");
-    s(out, &edit.file);
+    push_json_string(out, &edit.file);
     out.extend_from_slice(b",\"catalog\":");
     match &edit.site {
         EditSite::Catalog(catalog) if catalog.is_empty() => out.extend_from_slice(b"\"default\""),
-        EditSite::Catalog(catalog) => s(out, catalog),
+        EditSite::Catalog(catalog) => push_json_string(out, catalog),
         EditSite::Dependencies | EditSite::Override(_) => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b",\"override\":");
     match &edit.site {
-        EditSite::Override(selector) => s(out, &selector.key(&edit.key)),
+        EditSite::Override(selector) => push_json_string(out, &selector.key(&edit.key)),
         EditSite::Dependencies | EditSite::Catalog(_) => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b",\"key\":");
-    s(out, &edit.key);
+    push_json_string(out, &edit.key);
     out.extend_from_slice(b",\"from\":");
-    s(out, &edit.old_literal);
+    push_json_string(out, &edit.old_literal);
     out.extend_from_slice(b",\"to\":");
-    s(out, &edit.new_literal);
+    push_json_string(out, &edit.new_literal);
     out.push(b'}');
 }
 
@@ -178,15 +179,15 @@ fn name_advisories(
     advisories: &[Box<[u8]>],
 ) {
     out.extend_from_slice(b"{\"name\":");
-    s(out, name);
+    push_json_string(out, name);
     out.extend_from_slice(b",\"");
     out.extend_from_slice(second_key);
     out.extend_from_slice(b"\":");
-    s(out, second);
+    push_json_string(out, second);
     out.extend_from_slice(b",\"advisories\":[");
     for (j, token) in advisories.iter().enumerate() {
         comma(out, j);
-        s(out, token);
+        push_json_string(out, token);
     }
     out.extend_from_slice(b"]}");
 }
@@ -196,12 +197,4 @@ fn comma(out: &mut Vec<u8>, index: usize) {
     if index > 0 {
         out.push(b',');
     }
-}
-
-fn s(out: &mut Vec<u8>, bytes: &[u8]) {
-    let _ = write!(
-        out,
-        "{}",
-        bun_core::fmt::format_json_string_utf8(bytes, Default::default())
-    );
 }

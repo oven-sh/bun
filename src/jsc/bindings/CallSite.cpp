@@ -6,7 +6,9 @@
 #include "config.h"
 #include "CallSite.h"
 
+#include "CallSitePrototype.h"
 #include "JavaScriptCore/CallData.h"
+#include "NodeVM.h"
 #include "helpers.h"
 #include "wtf/text/OrdinalNumber.h"
 
@@ -19,6 +21,24 @@ using namespace WebCore;
 namespace Zig {
 
 const JSC::ClassInfo CallSite::s_info = { "CallSite"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(CallSite) };
+
+static JSC_DECLARE_HOST_FUNCTION(callSiteConstructor);
+JSC_DEFINE_HOST_FUNCTION(callSiteConstructor, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    return JSC::throwVMError(globalObject, scope, "Not supported"_s);
+}
+
+void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer& init)
+{
+    auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
+    auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
+    auto* constructor = JSC::JSFunction::create(init.vm, init.global, 0, "CallSite"_s, callSiteConstructor, JSC::ImplementationVisibility::Public, JSC::NoIntrinsic, callSiteConstructor);
+    constructor->putDirect(init.vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    init.setPrototype(prototype);
+    init.setStructure(structure);
+    init.setConstructor(constructor);
+}
 
 static JSC::JSFunction* calleeFunction(JSC::JSCell* callee)
 {
@@ -49,10 +69,10 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
 
     bool isStrictFrame = encounteredStrictFrame;
     JSC::JSCell* callee = stackFrame.callee();
-    JSC::CodeBlock* codeBlock = stackFrame.codeBlock();
+    JSC::ScriptExecutable* executable = stackFrame.executable();
     if (!isStrictFrame) {
-        if (codeBlock) {
-            isStrictFrame = codeBlock->ownerExecutable()->isInStrictContext();
+        if (executable) {
+            isStrictFrame = executable->isInStrictContext();
         }
     }
 
@@ -61,8 +81,9 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     bool isCompiledHostFunction = isCompiled && frame.representsHostFunction();
     bool isCompiledHiddenBuiltin = isCompiled && !isCompiledHostFunction && frame.isBuiltinFunction();
 #if ENABLE(AOT)
-    if (isCompiled && !isStrictFrame && !isCompiledHiddenBuiltin && !isCompiledHostFunction)
+    if (isCompiled && !isStrictFrame && !isCompiledHiddenBuiltin && !isCompiledHostFunction) {
         isStrictFrame = JSC::AOT::FunctionDescription(frame.compiledFrame().function).isStrict();
+    }
 #endif
 
     // JSC::StackFrame has no receiver, so getThis() is always undefined.
@@ -71,7 +92,8 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
         m_flags |= static_cast<unsigned int>(Flags::IsStrict);
     }
     // Hiding a callee must not set IsStrict: that cascades to the callers, and JSC shows host frames that V8 omits.
-    if (isStrictFrame || !isUserFunction(callee)) {
+    // A context's call sites give only its own functions. Node hides fewer: those below the strict frames of lib/vm.js.
+    if (isStrictFrame || !isUserFunction(callee) || Bun::NodeVM::isOutsideOfContext(realm(), asObject(callee))) {
         m_function.set(vm, this, JSC::jsUndefined());
     } else {
         m_function.set(vm, this, callee);
@@ -87,6 +109,9 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     m_functionName.set(vm, this, stackFrame.functionName());
     m_sourceURL.set(vm, this, stackFrame.sourceURL());
     m_sourceID = stackFrame.sourceID();
+#if ENABLE(AOT)
+    m_compiledModule = stackFrame.compiledModule();
+#endif
 
     const auto* sourcePositions = stackFrame.getSourcePositions();
     if (sourcePositions) {
@@ -102,7 +127,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
     if (stackFrame.isConstructor()) {
         m_flags |= static_cast<unsigned int>(Flags::IsConstructor);
     }
-    if (isCompiled ? isCompiledHiddenBuiltin || !frame.hasLineAndColumnInfo() : !stackFrame.codeBlock()) {
+    if (isCompiled ? isCompiledHiddenBuiltin || !frame.hasLineAndColumnInfo() : !executable) {
         m_flags |= static_cast<unsigned int>(Flags::IsNative);
     }
     if (stackFrame.isAsync()) {
@@ -122,8 +147,7 @@ void CallSite::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 }
 JSC_DEFINE_HOST_FUNCTION(nativeFrameForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    JSC::JSFunction* function = uncheckedDowncast<JSC::JSFunction>(callFrame->argument(0));
-    return JSValue::encode(JSC::call(globalObject, function, JSC::ArgList(), "nativeFrameForTesting"_s));
+    return JSValue::encode(JSC::call(globalObject, callFrame->argument(0), JSC::ArgList(), "nativeFrameForTesting needs a function to call"_s));
 }
 
 JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)
@@ -165,7 +189,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
 
         if (auto* object = thisValue.getObject()) {
             auto topExceptionScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-            auto className = object->calculatedClassName(object);
+            String className = object->calculatedClassName(object);
             if (topExceptionScope.exception()) {
                 (void)topExceptionScope.tryClearException();
             }
@@ -194,8 +218,15 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         if (!mySourceURL || mySourceURL->length() == 0) {
             sb.append("unknown"_s);
         } else {
-            sb.append(mySourceURL->getString(globalObject));
+            String url = mySourceURL->getString(globalObject);
             RETURN_IF_EXCEPTION(scope, );
+#if ENABLE(AOT)
+            if (m_compiledModule)
+                url = JSC::AOT::displayPathOf(m_compiledModule);
+            else if (Zig::hasExternalSourceMap() && url == Zig::externalSourceMapFileURL())
+                url = Zig::externalSourceMapDisplayPath();
+#endif
+            sb.append(url);
         }
 
         if (line && column) {

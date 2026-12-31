@@ -44,9 +44,9 @@ public:
     template<typename OtherType> ExceptionOr(const OtherType&, typename std::enable_if<std::is_scalar<OtherType>::value && std::is_convertible<OtherType, ReturnType>::value>::type* = nullptr);
 
     bool hasException() const;
-    const Exception& exception() const;
+    const Exception& exception() const LIFETIME_BOUND;
     Exception releaseException();
-    const ReturnType& returnValue() const;
+    const ReturnType& returnValue() const LIFETIME_BOUND;
     ReturnType releaseReturnValue();
 
 private:
@@ -65,7 +65,7 @@ public:
     ExceptionOr(ReturnReferenceType&);
 
     bool hasException() const;
-    const Exception& exception() const;
+    const Exception& exception() const LIFETIME_BOUND;
     Exception releaseException();
     const ReturnReferenceType& returnValue() const;
     ReturnReferenceType& releaseReturnValue();
@@ -82,14 +82,12 @@ public:
     ExceptionOr() = default;
 
     bool hasException() const;
-    const Exception& exception() const;
+    const Exception& exception() const LIFETIME_BOUND;
     Exception releaseException();
 
 private:
     std::expected<void, Exception> m_value;
 };
-
-ExceptionOr<void> isolatedCopy(ExceptionOr<void>&&);
 
 template<typename ReturnType> inline ExceptionOr<ReturnType>::ExceptionOr(Exception&& exception)
     : m_value(makeUnexpected(WTF::move(exception)))
@@ -184,13 +182,6 @@ inline const Exception& ExceptionOr<void>::exception() const
 inline Exception ExceptionOr<void>::releaseException()
 {
     return WTF::move(m_value.error());
-}
-
-inline ExceptionOr<void> isolatedCopy(ExceptionOr<void>&& value)
-{
-    if (value.hasException())
-        return isolatedCopy(value.releaseException());
-    return {};
 }
 
 template<typename T> inline constexpr bool IsExceptionOr = WTF::IsTemplate<std::decay_t<T>, ExceptionOr>::value;

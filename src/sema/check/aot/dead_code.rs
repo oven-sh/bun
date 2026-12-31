@@ -1,8 +1,12 @@
-use crate::bind::Decl;
+use crate::bind::{Bound, Decl, Parent, PatParent};
 use crate::check::Checker;
 use crate::check::errors_aliases::Directives;
 use crate::check::sink::Reported;
-use crate::hir::{ExprId, Flags, FnId, StmtId, StmtKind};
+use crate::fold::Decisions;
+use crate::hir::{
+    ExprId, ExprKind, File, Flags, FnId, PatId, StmtKind, TypeNodeId, TypeNodeKind,
+    is_parenthesized,
+};
 use crate::node::{Node, NodeData};
 use crate::program::FileId;
 use crate::util::SharedSort;
@@ -17,25 +21,56 @@ fn is_in_ranges(ranges: &[(u32, u32)], position: u32) -> bool {
     (ranges.iter()).any(|&(start, end)| (start..end).contains(&position))
 }
 
+fn keep_outermost(ranges: &mut Vec<(u32, u32)>) {
+    ranges.shared_sort_unstable();
+    let mut max_end = 0;
+    ranges.retain(|&(_, end)| {
+        let is_nested = end <= max_end;
+        max_end = max_end.max(end);
+        !is_nested
+    });
+}
+
+fn is_in_outermost(ranges: &[(u32, u32)], position: u32) -> bool {
+    let after = ranges.partition_point(|&(start, _)| start <= position);
+    after != 0 && position < ranges[after - 1].1
+}
+
+/// Whether the statement or expression right above `node` is dead.
+fn is_in_dead_node(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    decisions: &Decisions<'_>,
+    node: Node,
+) -> bool {
+    let known = match hir.data(node) {
+        NodeData::Expr(e) => bound.parent_of_expr(e),
+        NodeData::Stmt(s) if !bound.is_head_of_for(hir, s) => bound.parent_of_stmt(s),
+        _ => Parent::None,
+    };
+    // The binder knows most of them, and the parents of the whole file aren't asked for.
+    match known {
+        Parent::File => return false,
+        Parent::Expr(e) if !matches!(hir[e].kind, ExprKind::Assign { .. }) => {
+            return decisions.is_dead_expr(e);
+        }
+        Parent::Stmt(s) if s.is_some() && !bound.is_head_of_for(hir, s) => {
+            return decisions.is_dead_stmt(s);
+        }
+        _ => {}
+    }
+    let mut above = hir.parent(node);
+    while above.is_some() {
+        match hir.data(above) {
+            NodeData::Stmt(statement) => return decisions.is_dead_stmt(statement),
+            NodeData::Expr(expression) => return decisions.is_dead_expr(expression),
+            _ => above = hir.parent(above),
+        }
+    }
+    false
+}
+
 impl Checker<'_, '_> {
-    fn is_dead_node(&self, file: FileId, node: Node) -> bool {
-        let data = self.hir(file).data(node);
-        if let NodeData::Stmt(statement) = data {
-            return self.is_dead_statement(file, statement);
-        }
-        if let NodeData::Expr(expression) = data {
-            return self.is_dead_expression(file, expression);
-        }
-        false
-    }
-
-    fn is_outermost_dead_node(&self, file: FileId, node: Node) -> bool {
-        let hir = self.hir(file);
-        let can_be_dead =
-            |ancestor: Node| matches!(hir.data(ancestor), NodeData::Stmt(_) | NodeData::Expr(_));
-        !self.is_dead_node(file, hir.find_ancestor(hir.parent(node), can_be_dead))
-    }
-
     pub(in crate::check) fn compute_dead_code_ranges(&mut self, file: FileId) {
         let mut ranges = std::mem::take(&mut self.dead_code.ranges);
         let mut sorted_ranges = std::mem::take(&mut self.dead_code.sorted_ranges);
@@ -43,13 +78,7 @@ impl Checker<'_, '_> {
             self.collect_dead_code_ranges(file, &mut ranges);
         }
         sorted_ranges.extend_from_slice(&ranges);
-        sorted_ranges.shared_sort_unstable();
-        let mut max_end = 0;
-        sorted_ranges.retain(|&(_, end)| {
-            let is_nested = end <= max_end;
-            max_end = max_end.max(end);
-            !is_nested
-        });
+        keep_outermost(&mut sorted_ranges);
         self.dead_code = DeadCodeRanges {
             ranges,
             sorted_ranges,
@@ -62,27 +91,80 @@ impl Checker<'_, '_> {
     }
 
     pub(in crate::check) fn is_in_dead_code(&self, position: u32) -> bool {
-        let ranges = &self.dead_code.sorted_ranges;
-        let after = ranges.partition_point(|&(start, _)| start <= position);
-        after != 0 && position < ranges[after - 1].1
+        is_in_outermost(&self.dead_code.sorted_ranges, position)
+    }
+
+    /// `check_source_element` skips dead code, so nothing has resolved the types and the private members named there.
+    /// tsc checks that code, which marks them as used.
+    pub(in crate::check) fn resolve_names_in_dead_code(&mut self, file: FileId) {
+        let options = self.module_options(file);
+        if self.dead_code.sorted_ranges.is_empty()
+            || !(options.no_unused_locals || options.no_unused_parameters)
+        {
+            return;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        for id in (0..hir.types.len() as u32).map(TypeNodeId) {
+            if matches!(
+                hir[id].kind,
+                TypeNodeKind::Ref { .. } | TypeNodeKind::Typeof { .. }
+            ) && !bound.is_unchecked_type(id.idx())
+                && self.is_in_dead_code(hir[id].pos)
+            {
+                self.type_from_node(file, id);
+            }
+        }
+        for id in (0..hir.exprs.len() as u32).map(ExprId) {
+            if bound.is_unchecked(id.idx()) || !self.is_in_dead_code(hir[id].pos) {
+                continue;
+            }
+            match hir[id].kind {
+                ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::PrivateIdentifier(_) => {
+                    self.type_of_expr(file, id);
+                }
+                // `({ a } = this)`. A build only checks a pattern in the walk of the file.
+                ExprKind::Assign {
+                    op: None,
+                    target,
+                    value,
+                } if target.is_some()
+                    && matches!(hir[target].kind, ExprKind::Object(_) | ExprKind::Array(_))
+                    && !is_parenthesized(hir, target)
+                    && !self.is_assignment_element_with_initializer(file, id) =>
+                {
+                    let source = self.type_of_expr(file, value);
+                    self.check_destructuring_assignment(file, target, source);
+                }
+                _ => {}
+            }
+        }
+        for id in (0..hir.pats.len() as u32).map(PatId) {
+            if let PatParent::Prop(pattern, _) = bound.pat_parent[id.idx()]
+                && self.is_in_dead_code(hir[id].pos)
+            {
+                self.check_binding_element_accessibility(file, pattern, id);
+            }
+        }
     }
 
     fn collect_dead_code_ranges(&self, file: FileId, dead_code: &mut Vec<(u32, u32)>) {
-        let hir = self.hir(file);
-        for (index, statement) in hir.stmts.iter().enumerate() {
-            let id = StmtId(index as u32);
-            if self.is_dead_statement(file, id)
-                && !matches!(statement.kind, StmtKind::Empty)
-                && self.is_outermost_dead_node(file, hir.node(id))
+        let Some(compiled) = self.files.compiled(file) else {
+            return;
+        };
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let decisions = &compiled.analysis.decisions;
+        for id in decisions.dead_stmts() {
+            let statement = &hir[id];
+            if !matches!(statement.kind, StmtKind::Empty)
+                && !is_in_dead_node(hir, bound, decisions, hir.node(id))
             {
                 dead_code.push((statement.start, statement.loc.end));
             }
         }
-        for id in (0..hir.exprs.len() as u32).map(ExprId) {
-            let is_never_evaluated = self.is_short_circuited_link(file, id)
-                || self.is_dead_expression(file, id)
-                    && self.is_outermost_dead_node(file, hir.node(id));
-            if is_never_evaluated {
+        for id in decisions.dead_exprs_and_short_circuited_links() {
+            if decisions.is_short_circuited_link(id)
+                || !is_in_dead_node(hir, bound, decisions, hir.node(id))
+            {
                 dead_code.push((self.start_of(file, id), self.end_of_expr(file, id)));
             }
         }
@@ -97,7 +179,7 @@ impl Checker<'_, '_> {
         self.push_replaced_functions(file, &mut dead_code);
         self.push_left_out_functions(&mut dead_code);
         for &(start, end) in &dead_code {
-            self.never_check(start, end);
+            self.never_check(file, start, end);
         }
         dead_code
     }

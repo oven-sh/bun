@@ -10,10 +10,10 @@ pub struct First<const OLD_NAME: bool = false> {
     absolute_first: bool,
 }
 
-const IN_BODY: Message = Message::new("", "Import in body of module; reorder to top.");
-const ABSOLUTE_AFTER_RELATIVE: Message = Message::new("", "Absolute imports should come before relative imports.");
-const FIRST: Message = Message::new("", "Import statements must come first");
-const ABSOLUTE_FIRST: Message = Message::new("", "Relative imports before absolute imports are prohibited");
+const IN_BODY: &Message = &Message::new("", "Import in body of module; reorder to top.");
+const ABSOLUTE_AFTER_RELATIVE: &Message = &Message::new("", "Absolute imports should come before relative imports.");
+const FIRST: &Message = &Message::new("", "Import statements must come first");
+const ABSOLUTE_FIRST: &Message = &Message::new("", "Relative imports before absolute imports are prohibited");
 
 fn is_relative_path(path: &[u8]) -> bool {
     path.starts_with(b"./") || path.starts_with(b"../") || path.starts_with(b"/")
@@ -44,7 +44,7 @@ impl<const OLD_NAME: bool> Rule for First<OLD_NAME> {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let file = cx.file();
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         let (mut any_expressions, mut has_non_import, mut any_relative) = (false, false, false);
         let (mut last_legal_imp, mut previous) = (None, Span::default());
         let mut error_infos: SmallVec<[ErrorInfo; 4]> = SmallVec::new();

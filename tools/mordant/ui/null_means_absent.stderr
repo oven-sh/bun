@@ -1,0 +1,273 @@
+warning: `next` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:13:5
+   |
+LL |     next: *mut Link,
+   |     ^^^^
+   |
+note: a copy of a pointer that can be null here
+  --> $DIR/null_means_absent.rs:36:9
+   |
+LL |         link.next = self.head;
+   |         ^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:42:41
+   |
+LL |         while let Some(link) = unsafe { at.as_ref() } {
+   |                                         ^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+   = note: `#[warn(null_means_absent)]` on by default
+
+warning: `prev` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:14:5
+   |
+LL |     prev: Cell<*mut Link>,
+   |     ^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:37:9
+   |
+LL |         link.prev.set(ptr::null_mut());
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:48:9
+   |
+LL |         NonNull::new(link.prev.get()).is_none()
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `head` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:18:5
+   |
+LL |     head: *mut Link,
+   |     ^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:16:10
+   |
+LL | #[derive(Default)]
+   |          ^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:42:41
+   |
+LL |         while let Some(link) = unsafe { at.as_ref() } {
+   |                                         ^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `next` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:21:12
+   |
+LL |     Free { next: *const Seat },
+   |            ^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:53:6
+   |
+LL |     (Seat::Free { next: 0 as *const Seat }, is_last)
+   |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:52:57
+   |
+LL |     let is_last = matches!(seat, Seat::Free { next } if *next == ptr::null());
+   |                                                         ^^^^^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `at` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:25:5
+   |
+LL |     at: *const u8,
+   |     ^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:58:16
+   |
+LL |         return Cursor { at: text.map_or(ptr::null(), ptr::from_ref), mark: &0 };
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:57:28
+   |
+LL |     if mark.addr() == 0 || old.at.is_null() {
+   |                            ^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `mark` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:26:5
+   |
+LL |     mark: *const u8,
+   |     ^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:56:16
+   |
+LL |     let mark = std::mem::take(&mut old.mark);
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:57:8
+   |
+LL |     if mark.addr() == 0 || old.at.is_null() {
+   |        ^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `parent` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:30:5
+   |
+LL |     parent: *mut Header,
+   |     ^^^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:63:39
+   |
+LL |     header.parent.is_null().then_some(Header { parent: ptr::null_mut() })
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:63:5
+   |
+LL |     header.parent.is_null().then_some(Header { parent: ptr::null_mut() })
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `LAST` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:32:12
+   |
+LL | static mut LAST: *mut Link = ptr::null_mut();
+   |            ^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:32:30
+   |
+LL | static mut LAST: *mut Link = ptr::null_mut();
+   |                              ^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:66:15
+   |
+LL |     unsafe { !LAST.is_null() }
+   |               ^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `parent` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:71:8
+   |
+LL |     fn visit(&self, parent: *const u8) -> bool;
+   |        ^^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:95:44
+   |
+LL |     read_or_zero(find_zero(items)) == 0 && 1.visit(ptr::null())
+   |                                            ^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:75:9
+   |
+LL |         parent.is_null()
+   |         ^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: the result of `find` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:78:4
+   |
+LL | fn find(items: &[u8], wanted: u8) -> *const u8 {
+   |    ^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:81:17
+   |
+LL |         None => ptr::null(),
+   |                 ^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:86:9
+   |
+LL |     if !found.is_null() {
+   |         ^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: the result of `find_zero` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:84:4
+   |
+LL | fn find_zero(items: &[u8]) -> *const u8 {
+   |    ^^^^^^^^^
+   |
+note: a copy of a pointer that can be null here
+  --> $DIR/null_means_absent.rs:89:5
+   |
+LL |     found
+   |     ^^^^^
+note: handed to code that tests it here
+  --> $DIR/null_means_absent.rs:95:5
+   |
+LL |     read_or_zero(find_zero(items)) == 0 && 1.visit(ptr::null())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `from` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:91:17
+   |
+LL | fn read_or_zero(from: *const u8) -> u8 {
+   |                 ^^^^
+   |
+note: a copy of a pointer that can be null here
+  --> $DIR/null_means_absent.rs:95:5
+   |
+LL |     read_or_zero(find_zero(items)) == 0 && 1.visit(ptr::null())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:92:14
+   |
+LL |     unsafe { from.as_ref() }.copied().unwrap_or(0)
+   |              ^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `owner` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:209:5
+   |
+LL |     owner: *const u8,
+   |     ^^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:213:11
+   |
+LL |     *it = Session { table: ptr::null(), chain: Chain::default(), owner: ptr::null() };
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:212:42
+   |
+LL |     let was_open = it.table.is_null() || it.owner.is_null();
+   |                                          ^^^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `always` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:295:5
+   |
+LL |     always: *const u8,
+   |     ^^^^^^
+   |
+note: null here
+  --> $DIR/null_means_absent.rs:302:34
+   |
+LL |     is_live(it.always).then_some(Handed { in_debug: ptr::null(), always: ptr::null() })
+   |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: handed to code that tests it here
+  --> $DIR/null_means_absent.rs:302:5
+   |
+LL |     is_live(it.always).then_some(Handed { in_debug: ptr::null(), always: ptr::null() })
+   |     ^^^^^^^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: `it` is null when there is none, and its type does not say so
+  --> $DIR/null_means_absent.rs:297:12
+   |
+LL | fn is_live(it: *const u8) -> bool {
+   |            ^^
+   |
+note: a copy of a pointer that can be null here
+  --> $DIR/null_means_absent.rs:301:19
+   |
+LL |     debug_assert!(is_live(it.in_debug));
+   |                   ^^^^^^^^^^^^^^^^^^^^
+note: tested here
+  --> $DIR/null_means_absent.rs:298:6
+   |
+LL |     !it.is_null()
+   |      ^^^^^^^^^^^^
+   = help: make it an `Option<NonNull<_>>`, which has the same size
+
+warning: 15 warnings emitted
+

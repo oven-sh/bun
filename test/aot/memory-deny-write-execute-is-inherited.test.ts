@@ -3,7 +3,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { built, spawned } from "./run-programs";
+import { built, spawned } from "./harness/commands";
 import { describe, test } from "./supported";
 
 const libc = JSON.stringify(isLinux ? libcPathForDlopen() : "");
@@ -163,4 +163,39 @@ describe.skipIf(!!obstacle)("an executable that is started with memory-deny-writ
     },
     120_000,
   );
+});
+
+// A file of this test stands in for /proc/sys/kernel/arch, which names the kernel's architecture.
+const withKernelArchitecture = ["unshare", "-Urm", "sh", "-c", 'mount --bind "$0" /proc/sys/kernel/arch && exec "$@"'];
+const canReplaceKernelArchitecture =
+  isLinux &&
+  !obstacle &&
+  !!Bun.which("unshare") &&
+  Bun.spawnSync({
+    cmd: [...withKernelArchitecture, "/proc/sys/kernel/arch", "true"],
+    stdout: "ignore",
+    stderr: "ignore",
+  }).success;
+
+describe.skipIf(!canReplaceKernelArchitecture || process.arch !== "x64")("an x64 executable", () => {
+  test("may make memory executable where the kernel is of another architecture", async () => {
+    using dir = tempDir("aot-mdwe-emulated", {
+      "state.ts": state,
+      "twice.c": "int twice(int x) { return 2 * x; }\n",
+      "aarch64": "aarch64\n",
+      "x86_64": "x86_64\n",
+    });
+    const directory = String(dir);
+    const executable = await build(directory, "state");
+    const on = async (architecture: string) => {
+      const cmd = [...withKernelArchitecture, join(directory, architecture), executable, join(directory, "twice.c")];
+      const { stdout, exitCode } = await free(cmd, directory);
+      expect({ stdout, exitCode }).toEqual({ stdout: expect.stringMatching(/^\{/), exitCode: 0 });
+      const { bits, isGranted } = JSON.parse(stdout);
+      return { bits, isGranted };
+    };
+    expect(await on("aarch64")).toEqual({ bits: 0, isGranted: true });
+    const { bits, isGranted } = await on("x86_64");
+    expect(isGranted).toBe(bits === 0);
+  }, 120_000);
 });

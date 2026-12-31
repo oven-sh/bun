@@ -1,14 +1,20 @@
 #include "root.h"
 
+#if ENABLE(AOT)
+#include <JavaScriptCore/AOTPropertyWalk.h>
+#endif
 #include "JavaScriptCore/PropertySlot.h"
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include <JavaScriptCore/SourceOrigin.h>
 #include <JavaScriptCore/SourceProvider.h>
 
 #include "BunClientData.h"
+#include "CallSite.h"
 #include "NodeVM.h"
+#include "RemovableFeatures.h"
 #include "CodeGenerationFromStrings.h"
 #include "NodeVMScript.h"
 #include "NodeVMModule.h"
@@ -21,6 +27,9 @@
 #include "wtf/text/ExternalStringImpl.h"
 
 #include "JavaScriptCore/FunctionPrototype.h"
+#include "JavaScriptCore/JSModuleLoader.h"
+#include "JavaScriptCore/JSPromisePrototype.h"
+#include "JavaScriptCore/LinkTimeConstant.h"
 #include "JavaScriptCore/FunctionConstructor.h"
 #include "JavaScriptCore/HeapAnalyzer.h"
 
@@ -29,6 +38,7 @@
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/SubspaceInlines.h"
 #include "wtf/GetPtr.h"
+#include "wtf/NoTailCalls.h"
 #include "wtf/PointerPreparations.h"
 #include "wtf/URL.h"
 #include "JavaScriptCore/TypedArrayInlines.h"
@@ -56,11 +66,14 @@
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/BytecodeCacheError.h"
 #include "JavaScriptCore/CodeCache.h"
+#include "JavaScriptCore/DeferTermination.h"
 #include "JavaScriptCore/FunctionCodeBlock.h"
 #include "JavaScriptCore/JIT.h"
 #include "JavaScriptCore/ProgramCodeBlock.h"
+#include "JavaScriptCore/SourceCharacters.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "NodeVMScriptFetcher.h"
+#include "BunModuleSource.h"
 #include "ZigSourceProvider.h"
 #include "wtf/FileHandle.h"
 
@@ -73,11 +86,11 @@
 namespace Bun {
 using namespace WebCore;
 
-static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin);
+static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase);
 
 namespace NodeVM {
 
-static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner);
+static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner, JSC::ModulePhase);
 
 static JSValue scriptFetchParametersToImportAttributes(JSGlobalObject* globalObject, JSC::ScriptFetchParameters* params)
 {
@@ -89,31 +102,31 @@ static JSValue scriptFetchParametersToImportAttributes(JSGlobalObject* globalObj
     if (!params->attributes().isEmpty()) {
         // An attribute key can be an array index, e.g. `import(x, { with: { "0": "a" } })`.
         for (auto& [key, value] : params->attributes()) {
-            obj->putDirectMayBeIndex(globalObject, JSC::Identifier::fromUid(vm, key.get()), jsString(vm, value));
+            obj->putDirectMayBeIndex(globalObject, JSC::Identifier::fromUid(vm, key.get()), jsString(vm, value.impl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
         return obj;
     }
     switch (params->type()) {
     case JSC::ScriptFetchParameters::Type::JSON:
-        obj->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "json"_s));
+        obj->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "json"_s));
         break;
     case JSC::ScriptFetchParameters::Type::WebAssembly:
-        obj->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "webassembly"_s));
+        obj->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "webassembly"_s));
         break;
     case JSC::ScriptFetchParameters::Type::JavaScript:
-        obj->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "javascript"_s));
+        obj->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "javascript"_s));
         break;
     case JSC::ScriptFetchParameters::Type::Text:
         // Unreachable with BUN_JSC_ADDITIONS (`type: "text"` parses as HostDefined); kept so the switch stays exhaustive.
-        obj->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "text"_s));
+        obj->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "text"_s));
         break;
     case JSC::ScriptFetchParameters::Type::CSS:
         // Unreachable for the same reason.
-        obj->putDirect(vm, vm.propertyNames->type, jsNontrivialString(vm, "css"_s));
+        obj->putDirect(vm, JSC::Identifiers::typeAtom(), jsNontrivialString(vm, "css"_s));
         break;
     case JSC::ScriptFetchParameters::Type::HostDefined:
-        obj->putDirect(vm, vm.propertyNames->type, jsString(vm, params->hostDefinedImportType()));
+        obj->putDirect(vm, JSC::Identifiers::typeAtom(), jsString(vm, params->hostDefinedImportType().impl()));
         break;
     case JSC::ScriptFetchParameters::Type::None:
         break;
@@ -186,6 +199,25 @@ RefPtr<JSC::CachedBytecode> unwrapCachedData(std::span<const uint8_t> cachedData
     return createOwnedCachedBytecode(bytecode);
 }
 
+static void throwParseError(JSGlobalObject* parsingContext, ParserError& error, const SourceCode& sourceCode, OrdinalNumber lineOffset)
+{
+    VM& vm = parsingContext->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto exception = error.toErrorObject(parsingContext, sourceCode, -1);
+    // Building the error materializes its stack, running a user
+    // Error.prepareStackTrace that may throw; Node throws the
+    // SyntaxError anyway. Terminations survive tryClearException.
+    if (exception)
+        (void)scope.tryClearException();
+    RETURN_IF_EXCEPTION(scope, );
+    // Node always attaches the arrow header to compile-time SyntaxErrors
+    // (node_contextify.cc DecorateErrorStack), independent of displayErrors.
+    decorateParseErrorStack(parsingContext, vm, exception, sourceCode.view(), sourceCode.provider()->sourceURL(), error, lineOffset);
+    RETURN_IF_EXCEPTION(scope, );
+    throwException(parsingContext, scope, exception);
+}
+
 JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, const ArgList& args, const SourceOrigin& sourceOrigin, CompileFunctionOptions&& options, JSC::SourceTaintedOrigin sourceTaintOrigin, JSC::JSScope* scope)
 {
     ASSERT(scope);
@@ -236,18 +268,8 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
             }
 
             if (actuallyValid) {
-                auto exception = error.toErrorObject(globalObject, sourceCode, -1);
-                // Building the error materializes its stack, running a user
-                // Error.prepareStackTrace that may throw; Node throws the
-                // SyntaxError anyway. Terminations survive tryClearException.
-                if (exception)
-                    (void)throwScope.tryClearException();
-                RETURN_IF_EXCEPTION(throwScope, nullptr);
-                // Node always attaches the arrow header to compile-time SyntaxErrors
-                // (node_contextify.cc DecorateErrorStack), independent of displayErrors.
-                decorateParseErrorStack(globalObject, vm, exception, code, options.filename, error, options.lineOffset);
-                RETURN_IF_EXCEPTION(throwScope, nullptr);
-                throwException(globalObject, throwScope, exception);
+                throwScope.release();
+                throwParseError(options.parsingContext, error, sourceCode, options.lineOffset);
                 return nullptr;
             }
         }
@@ -260,6 +282,10 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
 
     CodeCache* cache = vm.codeCache();
     ProgramExecutable* programExecutable = ProgramExecutable::create(globalObject, sourceCode);
+    // As in a `with` statement, a bare call of a function found on a context extension has that object as `this`.
+    bool hasContextExtensions = scope->isWithScope();
+    if (hasContextExtensions)
+        programExecutable->setTaintedByWithScope();
 
     UnlinkedProgramCodeBlock* unlinkedProgramCodeBlock = nullptr;
     RefPtr<CachedBytecode> cachedBytecode;
@@ -286,7 +312,50 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         unlinkedProgramCodeBlock = cache->getUnlinkedProgramCodeBlock(vm, programExecutable, sourceCode, {}, error);
     }
 
-    if (!unlinkedProgramCodeBlock || error.isValid()) {
+    // The code cache gives an executable that has the with-scope taint code for a `with` scope. cachedData is accepted
+    // whether or not it is such code, so its block can lack the taint: then the source is compiled for the extensions.
+    if (hasContextExtensions && unlinkedProgramCodeBlock && unlinkedProgramCodeBlock->numberOfFunctionExprs() && !(unlinkedProgramCodeBlock->functionExpr(0)->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature)) {
+        // A parse sets the provider's `//# sourceURL` directives. They stay as the replaced block left them: unset, if it was cachedData.
+        String sourceURLDirective = sourceCode.provider()->sourceURLDirective();
+        String sourceMappingURLDirective = sourceCode.provider()->sourceMappingURLDirective();
+        unlinkedProgramCodeBlock = JSC::recursivelyGenerateUnlinkedCodeBlockForProgram(vm, sourceCode, TaintedByWithScopeLexicallyScopedFeature, JSParserScriptMode::Classic, {}, error, EvalContextType::None, 0);
+        sourceCode.provider()->setSourceURLDirective(sourceURLDirective);
+        sourceCode.provider()->setSourceMappingURLDirective(sourceMappingURLDirective);
+    }
+
+    // Reports an error at an offset of `program` as one of the body alone.
+    auto throwSyntaxErrorInBody = [&](int programOffset, String message) {
+        String body = program.substring(startOffset, program.length() - startOffset - "\n})"_s.length());
+        unsigned offset = std::max(programOffset - startOffset, 0);
+        SourceCode bodySource = makeSource(body, sourceOrigin, sourceTaintOrigin, sourceCode.provider()->sourceURL(), position);
+        if (offset > body.length() && message.startsWith("Unexpected token"_s)) {
+            message = "Unexpected end of script"_s;
+            // An extra "}" takes the place of the wrapper's.
+            if (ParserError alone; !checkSyntax(vm, bodySource, alone) && alone.token().m_type == CLOSEBRACE) {
+                offset = alone.token().m_startPosition.offset;
+                message = "Unexpected token '}'"_s;
+            }
+        }
+        offset = std::min(offset, body.length());
+
+        int line = static_cast<int>(bodySource.provider()->documentLineColumnForOffset(offset).line);
+
+        JSToken token;
+        token.m_startPosition.offset = offset;
+        ParserError bodyError(ParserError::SyntaxError, ParserError::SyntaxErrorIrrecoverable, token, message, line);
+        throwParseError(options.parsingContext, bodyError, bodySource, options.lineOffset);
+    };
+
+    if (error.isValid()) {
+        throwScope.release();
+        if (error.type() == ParserError::SyntaxError && error.token().m_startPosition.offset >= startOffset)
+            throwSyntaxErrorInBody(error.token().m_startPosition.offset, error.message());
+        else
+            throwParseError(options.parsingContext, error, sourceCode, wrappedPosition.m_line);
+        return nullptr;
+    }
+
+    if (!unlinkedProgramCodeBlock) {
         return nullptr;
     }
 
@@ -306,12 +375,21 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         return nullptr;
     }
 
-    Structure* structure = JSFunction::selectStructureForNewFuncExp(globalObject, functionExecutable);
-    JSFunction* function = JSFunction::create(vm, globalObject, functionExecutable, scope, structure);
+    // A body like "});(function() {" closes the wrapper early.
+    if (int end = functionExecutable->source().endOffset(); end != static_cast<int>(program.length() - ")"_s.length())) {
+        throwScope.release();
+        throwSyntaxErrorInBody(end - 1, "Unexpected token '}'"_s);
+        return nullptr;
+    }
+
+    Structure* structure = JSFunction::selectStructureForNewFuncExp(options.parsingContext, functionExecutable);
+    JSFunction* function = JSFunction::create(vm, options.parsingContext, functionExecutable, scope, structure);
 
     if (bytecodeAccepted == TriState::Indeterminate) {
         if (options.produceCachedData) {
-            RefPtr<JSC::CachedBytecode> producedBytecode = getBytecode(globalObject, JSC::SourceCodeType::ProgramType, sourceCode);
+            // With context extensions the data is code for a `with` scope: getBytecode() looks for a scope extension,
+            // and the parsing context has it.
+            RefPtr<JSC::CachedBytecode> producedBytecode = getBytecode(hasContextExtensions ? options.parsingContext : globalObject, JSC::SourceCodeType::ProgramType, sourceCode);
             if (producedBytecode) {
                 JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, producedBytecode->span());
                 RETURN_IF_EXCEPTION(throwScope, nullptr);
@@ -329,7 +407,7 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
     return function;
 }
 
-JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin)
+JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -338,7 +416,7 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
         if (!sourceOrigin.url().isEmpty()) {
             if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(globalObject)) {
                 if (nodeVmGlobalObject->dynamicImportCallback()) {
-                    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, globalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin));
+                    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, globalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, phase));
                 }
             }
         }
@@ -353,19 +431,177 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
 
     JSValue dynamicImportCallback = fetcher->dynamicImportCallback();
 
-    if (isUseMainContextDefaultLoaderConstant(globalObject, dynamicImportCallback)) {
+    // The default loader evaluates in the main realm, and a ShadowRealm does not share its modules.
+    auto* context = dynamicDowncast<NodeVMGlobalObject>(globalObject);
+    bool canUseDefaultLoader = !context || !context->isShadowRealm();
+
+    if (canUseDefaultLoader && isUseMainContextDefaultLoaderConstant(globalObject, dynamicImportCallback)) {
         auto defer = fetcher->temporarilyUseDefaultLoader();
         Zig::GlobalObject* zigGlobalObject = defaultGlobalObject(globalObject);
-        RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, false));
+        RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, phase));
     } else if (!dynamicImportCallback || !dynamicImportCallback.isCallable()) {
-        throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
+        throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
         return nullptr;
     }
 
-    RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner()));
+    RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner(), phase));
 }
 
-static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner)
+// Whether `object` is a vm.Module, as isModule() of node:vm tells: its constructor gives it its native module as an own property.
+static bool isVMModule(JSGlobalObject* globalObject, JSObject* object)
+{
+    VM& vm = globalObject->vm();
+    while (auto* proxy = dynamicDowncast<ProxyObject>(object))
+        object = proxy->target();
+#if ENABLE(AOT)
+    if (AOT::PropertyWalk::isCompiledObject(object)) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        PropertyNameArrayBuilder keys(vm, PropertyNameMode::Symbols, PrivateSymbolMode::Exclude);
+        object->methodTable()->getOwnPropertyNames(object, globalObject, keys, DontEnumPropertiesMode::Include);
+        RETURN_IF_EXCEPTION(scope, false);
+        for (auto& key : keys) {
+            PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
+            bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, key, slot);
+            RETURN_IF_EXCEPTION(scope, false);
+            auto* native = hasProperty && slot.isValue() ? dynamicDowncast<NodeVMModule>(slot.getValue(globalObject, key)) : nullptr;
+            if (native && native->moduleWrapper() == object)
+                return true;
+        }
+        return false;
+    }
+#endif
+    bool found = false;
+    object->structure()->forEachProperty(vm, [&](const auto& entry) {
+        auto* native = entry.key()->isSymbol() ? dynamicDowncast<NodeVMModule>(object->getDirect(entry.offset())) : nullptr;
+        found = native && native->moduleWrapper() == object;
+        return !found;
+    });
+    return found;
+}
+
+// True also if that `then` was replaced. Node's `await` skips it too, except for a subclass.
+static bool inheritsThenOfMainRealm(JSGlobalObject* globalObject, JSPromise* promise)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    PropertySlot slot(promise, PropertySlot::InternalMethodType::VMInquiry, &vm);
+    bool found = promise->getPropertySlot(globalObject, JSC::Identifiers::thenAtom(), slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    return found && !slot.isTaintedByOpaqueObject() && slot.slotBase() == defaultGlobalObject(globalObject)->promisePrototype();
+}
+
+// What to do with a result that is neither a vm.Module nor a namespace. Node always rejects.
+enum class NonModuleResult : uint8_t {
+    Reject,
+    Use,
+    PreferNamespaceProperty,
+};
+
+// What importModuleDynamicallyWrap() does with the awaited result of importModuleDynamically():
+// https://github.com/nodejs/node/blob/v24.21.0/lib/internal/vm/module.js
+static JSC::EncodedJSValue finishImport(JSGlobalObject* globalObject, JSValue result, bool isSourcePhase, NonModuleResult nonModuleResult)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSObject* object = result.getObject();
+    if (object && !isSourcePhase && (object->inherits<JSModuleNamespaceObject>() || JSC::AOT::isModuleNamespace(object)))
+        return JSValue::encode(object);
+
+    bool isModule = object && isVMModule(globalObject, object);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!isModule) {
+        if (object && nonModuleResult == NonModuleResult::PreferNamespaceProperty) {
+            JSValue property = object->get(globalObject, JSC::Identifier::fromString(vm, "namespace"_s));
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!property.isUndefinedOrNull())
+                return JSValue::encode(property);
+        }
+        if (nonModuleResult != NonModuleResult::Reject && !result.isUndefinedOrNull())
+            return JSValue::encode(result);
+        throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
+        return {};
+    }
+
+    JSValue status = object->get(globalObject, JSC::Identifier::fromString(vm, "status"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (status.isString()) {
+        String statusString = status.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (statusString == "errored"_s) {
+            JSValue error = object->get(globalObject, JSC::Identifier::fromString(vm, "error"_s));
+            RETURN_IF_EXCEPTION(scope, {});
+            throwException(globalObject, scope, error);
+            return {};
+        }
+        // The `namespace` getter throws the same, but in its own realm.
+        if (!isSourcePhase && (statusString == "unlinked"_s || statusString == "linking"_s)) {
+            throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_MODULE_STATUS, "Module status must not be unlinked or linking"_s));
+            return {};
+        }
+    }
+
+    if (!isSourcePhase)
+        RELEASE_AND_RETURN(scope, JSValue::encode(object->get(globalObject, JSC::Identifier::fromString(vm, "namespace"_s))));
+
+    // No vm.Module has a module source object.
+    JSValue identifier = object->get(globalObject, JSC::Identifier::fromString(vm, "identifier"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    String identifierString = identifier.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    // The identifier comes from JS.
+    MessageBuilder message;
+    message.append("Source phase import object is not defined for module '"_s, identifierString, "'"_s);
+    throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_SOURCE_PHASE_NOT_DEFINED, message.tryToString()));
+    return {};
+}
+
+static JSPromise* finishImportInAfterEvaluateContext(NodeVMGlobalObject* context, JSPromise* promise, bool referrerIsModule, bool isSourcePhase, NonModuleResult nonModuleResult)
+{
+    VM& vm = context->vm();
+    auto* mainRealm = defaultGlobalObject(context);
+    auto* importPromise = JSPromise::create(vm, context->promiseStructure());
+
+    auto finishOnce = [promise, importPromise, isSourcePhase, nonModuleResult, didRun = false](JSGlobalObject* context, CallFrame*) mutable -> JSC::EncodedJSValue {
+        VM& vm = context->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        if (std::exchange(didRun, true))
+            return JSValue::encode(jsUndefined());
+        if (promise->status() == JSPromise::Status::Rejected) {
+            scope.release();
+            importPromise->reject(vm, promise->result());
+            return JSValue::encode(jsUndefined());
+        }
+        JSValue result = JSValue::decode(finishImport(context, promise->result(), isSourcePhase, nonModuleResult));
+        if (scope.exception()) [[unlikely]] {
+            importPromise->rejectWithCaughtException(vm, scope);
+            return JSValue::encode(jsUndefined());
+        }
+        scope.release();
+        importPromise->resolve(context, vm, result);
+        return JSValue::encode(jsUndefined());
+    };
+    auto* finish = JSNativeStdFunction::create(vm, context, 0, {}, WTF::move(finishOnce), promise, importPromise);
+
+    if (!referrerIsModule) {
+        // The context's queue comes first during an evaluation, and the main queue outside one.
+        promise->performPromiseThenExported(vm, context, finish, finish, jsUndefined());
+        promise->performPromiseThenExported(vm, mainRealm, finish, finish, jsUndefined());
+        return importPromise;
+    }
+
+    // The context's queue runs between the modules of a graph, before an importer has run. The main queue runs after them.
+    auto subscribe = [promise, finish](JSGlobalObject* context, CallFrame*) -> JSC::EncodedJSValue {
+        promise->performPromiseThenExported(context->vm(), defaultGlobalObject(context), finish, finish, jsUndefined());
+        return JSValue::encode(jsUndefined());
+    };
+    auto* ready = JSPromise::create(vm, mainRealm->promiseStructure());
+    ready->fulfill(vm, jsUndefined());
+    ready->performPromiseThenExported(vm, mainRealm, JSNativeStdFunction::create(vm, context, 0, {}, WTF::move(subscribe), promise, finish), jsUndefined(), jsUndefined());
+    return importPromise;
+}
+
+static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -378,67 +614,46 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
     if (owner) {
         args.append(owner);
     } else if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(globalObject)) {
-        if (nodeVmGlobalObject->isNotContextified()) {
-            args.append(nodeVmGlobalObject->globalThis());
-        } else {
-            args.append(nodeVmGlobalObject->contextifiedObject());
-        }
+        args.append(nodeVmGlobalObject->contextObject());
     } else {
         args.append(jsUndefined());
     }
     args.append(importAttributes);
-    // Node passes the import phase name as the 4th argument; JSC has no
-    // source-phase imports, so it is always the evaluation phase.
-    args.append(jsString(vm, String("evaluation"_s)));
+    // Node passes the name of the import phase as the 4th argument.
+    args.append(jsString(vm, String(importPhaseName(phase)).releaseImpl()));
 
     JSValue result = AsyncContextFrame::call(globalObject, dynamicImportCallback, jsUndefined(), args);
 
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    if (result.isUndefinedOrNull()) {
-        throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
-        return nullptr;
-    }
-
-    if (auto* promise = dynamicDowncast<JSPromise>(result)) {
-        return promise;
-    }
-
-    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
-
+    bool isSourcePhase = phase == JSC::ModulePhase::Source;
+    bool referrerIsModule = owner && owner.isObject() && isVMModule(globalObject, asObject(owner));
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    auto* transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
-        VM& vm = globalObject->vm();
-        auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* promise = dynamicDowncast<JSPromise>(result);
+    auto nonModuleResult = NonModuleResult::Reject;
+    if (!isSourcePhase && !referrerIsModule)
+        nonModuleResult = promise ? NonModuleResult::Use : NonModuleResult::PreferNamespaceProperty;
 
-        JSValue argument = callFrame->argument(0);
+    bool isOrdinaryPromise = promise && (promise->isThenFastAndNonObservable() || inheritsThenOfMainRealm(globalObject, promise));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!isOrdinaryPromise) {
+        promise = JSPromise::create(vm, globalObject->promiseStructure());
+        promise->resolve(globalObject, vm, result);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
 
-        if (JSObject* object = argument.getObject()) {
-            JSValue result = object->get(globalObject, JSC::Identifier::fromString(vm, "namespace"_s));
-            RETURN_IF_EXCEPTION(scope, {});
-            if (!result.isUndefinedOrNull()) {
-                return JSValue::encode(result);
-            }
-        }
+    if (auto* context = dynamicDowncast<NodeVMGlobalObject>(globalObject); context && context->hasOwnMicrotaskQueue())
+        RELEASE_AND_RETURN(scope, finishImportInAfterEvaluateContext(context, promise, referrerIsModule, isSourcePhase, nonModuleResult));
 
-        return JSValue::encode(argument);
+    auto* transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [isSourcePhase, nonModuleResult](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+        return finishImport(globalObject, callFrame->argument(0), isSourcePhase, nonModuleResult);
     });
 
-    RETURN_IF_EXCEPTION(scope, nullptr);
-
-    promise->fulfill(vm, result);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-
-    JSObject* thenResult = promise->then(globalObject, transformer, jsUndefined());
-    RETURN_IF_EXCEPTION(scope, nullptr);
-
-    // JSPromise::then() may return a non-JSPromise when Promise[Symbol.species]
-    // is overridden in the vm context — don't uncheckedDowncast (release-mode
-    // static_cast) on a user-influenced shape.
-    if (auto* thenPromise = dynamicDowncast<JSPromise>(thenResult))
-        RELEASE_AND_RETURN(scope, thenPromise);
-    RELEASE_AND_RETURN(scope, JSPromise::resolvedPromise(globalObject, thenResult));
+    // Not then(), which looks up the promise's `constructor`: `promise` is internal to this import.
+    auto* importPromise = JSPromise::create(vm, globalObject->promiseStructure());
+    promise->performPromiseThenExported(vm, globalObject, transformer, jsUndefined(), importPromise);
+    RELEASE_AND_RETURN(scope, importPromise);
 }
 
 // Helper function to create an anonymous function expression with parameters
@@ -551,19 +766,20 @@ static String nthSourceLineForArrowHeader(StringView source, int64_t physicalLin
 {
     if (physicalLine1Based < 1 || physicalLine1Based > static_cast<int64_t>(source.length()) + 1)
         return {};
+    auto endOfLine = [&](size_t start) -> size_t {
+        auto find = [&](auto characters) { return JSC::findLineTerminator(characters.subspan(start)) - characters.data(); };
+        return source.is8Bit() ? find(source.span8()) : find(source.span16());
+    };
     size_t lineStart = 0;
-    for (int64_t currentLine = 1; currentLine < physicalLine1Based && lineStart != WTF::notFound; currentLine++) {
-        size_t newline = source.find('\n', lineStart);
-        lineStart = newline == WTF::notFound ? WTF::notFound : newline + 1;
+    for (int64_t currentLine = 1; currentLine < physicalLine1Based; currentLine++) {
+        size_t lineEnd = endOfLine(lineStart);
+        if (lineEnd == source.length())
+            return {};
+        lineStart = lineEnd + 1;
+        if (lineStart < source.length() && JSC::isCRLFPair(source[lineEnd], source[lineStart]))
+            lineStart++;
     }
-    if (lineStart == WTF::notFound)
-        return {};
-    size_t lineEnd = source.find('\n', lineStart);
-    if (lineEnd == WTF::notFound)
-        lineEnd = source.length();
-    StringView lineView = source.substring(lineStart, lineEnd - lineStart);
-    if (lineView.endsWith('\r'))
-        lineView = lineView.left(lineView.length() - 1);
+    StringView lineView = source.substring(lineStart, endOfLine(lineStart) - lineStart);
     // Like Node, skip the decoration for excessively long lines.
     if (lineView.length() > 1024)
         return {};
@@ -586,7 +802,7 @@ static void writeArrowHeaderStack(VM& vm, ErrorInstance* errorInstance, const St
     if (prepend.isNull()) [[unlikely]]
         return;
     const auto& decoratedName = WebCore::builtinNames(vm).vmErrorDecoratedPrivateName();
-    errorInstance->putDirect(vm, vm.propertyNames->stack, jsString(vm, prepend), JSC::PropertyAttribute::DontEnum | 0);
+    errorInstance->putDirect(vm, JSC::Identifiers::stackAtom(), jsString(vm, prepend.impl()), JSC::PropertyAttribute::DontEnum | 0);
     errorInstance->putDirect(vm, decoratedName, jsBoolean(true), JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly);
 }
 
@@ -596,9 +812,9 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
         // No stack is captured for a throw that a `catch` clause further up is certain to handle. The error's own is
         // taken then, and that one is gone once the `stack` property is materialized.
         auto& e_stack = exception->stackForReporting(vm);
-        errorInstance->materializeErrorInfoIfNeeded(vm, vm.propertyNames->stack);
+        errorInstance->materializeErrorInfoIfNeeded(vm, JSC::Identifiers::stackAtom());
         RETURN_IF_EXCEPTION(throwScope, {});
-        JSValue stack_jsval = errorInstance->get(globalObject, vm.propertyNames->stack);
+        JSValue stack_jsval = errorInstance->get(globalObject, JSC::Identifiers::stackAtom());
         RETURN_IF_EXCEPTION(throwScope, {});
         if (!stack_jsval.isString()) {
             return false;
@@ -662,6 +878,7 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
 void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* error, StringView sourceString, const String& url, const JSC::ParserError& parseError, OrdinalNumber lineOffset)
 {
     UNUSED_PARAM(globalObject);
+    ensureErrorHasStack(vm, error);
     auto* errorInstance = dynamicDowncast<ErrorInstance>(error);
     // Stack overflow and out-of-memory ParserErrors have no position to point at.
     if (!errorInstance || parseError.line() < 0)
@@ -669,12 +886,12 @@ void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* err
 
     // The caller's toErrorObject() already materialized the stack (running any
     // user Error.prepareStackTrace), so this cannot re-enter JS or throw.
-    errorInstance->materializeErrorInfoIfNeeded(vm, vm.propertyNames->stack);
-    JSValue stackValue = errorInstance->getDirect(vm, vm.propertyNames->stack);
+    errorInstance->materializeErrorInfoIfNeeded(vm, JSC::Identifiers::stackAtom());
+    JSValue stackValue = errorInstance->getDirect(vm, JSC::Identifiers::stackAtom());
     if (!stackValue || !stackValue.isString())
         return;
     auto stackHolder = asString(stackValue)->tryGetValue();
-    const String& stack = stackHolder.data;
+    String stack { stackHolder->get() };
     if (stack.isNull())
         return;
 
@@ -694,8 +911,8 @@ void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* err
         // The token offset is physical, so columnOffset needs no adjustment.
         int offset = parseError.token().m_startPosition.offset;
         if (offset >= 0 && static_cast<unsigned>(offset) <= sourceString.length()) {
-            size_t newline = offset ? sourceString.reverseFind('\n', offset - 1) : WTF::notFound;
-            caretColumn = offset - (newline == WTF::notFound ? 0 : newline + 1) + 1;
+            for (; offset && !JSC::isLineTerminator(sourceString[offset - 1]); offset--)
+                caretColumn++;
         }
     }
 
@@ -708,7 +925,7 @@ const WTF::URL& sourceOriginURL(JSC::VM& vm, const String& filename)
     if (cache.url.isNull() || cache.filename != filename) {
         cache.url = WTF::URL::fileURLWithFileSystemPath(filename);
         // A copy: `filename` can be a slice of a large string, and that StringImpl keeps the whole string alive.
-        cache.filename = filename.isolatedCopy();
+        cache.filename = StringView(filename).toString();
     }
     return cache.url;
 }
@@ -744,7 +961,7 @@ void getNodeVMContextOptions(JSGlobalObject* globalObject, JSC::VM& vm, JSC::Thr
     JSObject* options = asObject(optionsArg);
 
     // Check name property
-    auto nameValue = options->getIfPropertyExists(globalObject, vm.propertyNames->name);
+    auto nameValue = options->getIfPropertyExists(globalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, );
     if (nameValue) {
         if (!nameValue.isUndefined() && !nameValue.isString()) {
@@ -754,7 +971,7 @@ void getNodeVMContextOptions(JSGlobalObject* globalObject, JSC::VM& vm, JSC::Thr
     }
 
     // Check origin property
-    auto originValue = options->getIfPropertyExists(globalObject, vm.propertyNames->origin);
+    auto originValue = options->getIfPropertyExists(globalObject, JSC::Identifiers::originAtom());
     RETURN_IF_EXCEPTION(scope, );
     if (originValue) {
         if (!originValue.isUndefined() && !originValue.isString()) {
@@ -831,16 +1048,22 @@ void getNodeVMContextOptions(JSGlobalObject* globalObject, JSC::VM& vm, JSC::Thr
     }
 }
 
+static NodeVMGlobalObject* globalObjectOfContextObject(JSGlobalObject* globalObject, JSObject* context)
+{
+    if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(defaultGlobalObject(globalObject)->vmModuleContextMap()->get(context)))
+        return nodeVmGlobalObject;
+
+    if (auto* proxy = dynamicDowncast<JSGlobalProxy>(context)) {
+        if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(proxy->target()); nodeVmGlobalObject && nodeVmGlobalObject->contextObject() == proxy)
+            return nodeVmGlobalObject;
+    }
+
+    return nullptr;
+}
+
 NodeVMGlobalObject* getGlobalObjectFromContext(JSGlobalObject* globalObject, JSValue contextValue, bool canThrow)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-
-    if (contextValue.isUndefinedOrNull()) {
-        if (canThrow) {
-            ERR::INVALID_ARG_TYPE(scope, globalObject, "context"_s, "object"_s, contextValue);
-        }
-        return nullptr;
-    }
 
     if (!contextValue.isObject()) {
         if (canThrow) {
@@ -850,34 +1073,10 @@ NodeVMGlobalObject* getGlobalObjectFromContext(JSGlobalObject* globalObject, JSV
     }
 
     JSObject* context = asObject(contextValue);
-    auto* zigGlobalObject = defaultGlobalObject(globalObject);
-    JSValue scopeValue = zigGlobalObject->vmModuleContextMap()->get(context);
-    if (scopeValue.isUndefined()) {
-        if (auto* proxy = dynamicDowncast<JSGlobalProxy>(context)) {
-            if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(proxy->target())) {
-                return nodeVmGlobalObject;
-            }
-        }
-
-        if (canThrow) {
-            INVALID_ARG_VALUE_VM_VARIATION(scope, globalObject, "contextifiedObject"_s, context);
-        }
-        return nullptr;
+    auto* nodeVmGlobalObject = globalObjectOfContextObject(globalObject, context);
+    if (!nodeVmGlobalObject && canThrow) {
+        INVALID_ARG_VALUE_VM_VARIATION(scope, globalObject, "contextifiedObject"_s, context);
     }
-
-    auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(scopeValue);
-
-    if (!nodeVmGlobalObject) {
-        nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(context);
-    }
-
-    if (!nodeVmGlobalObject) {
-        if (canThrow) {
-            INVALID_ARG_VALUE_VM_VARIATION(scope, globalObject, "contextifiedObject"_s, context);
-        }
-        return nullptr;
-    }
-
     return nodeVmGlobalObject;
 }
 
@@ -892,32 +1091,32 @@ JSC::EncodedJSValue INVALID_ARG_VALUE_VM_VARIATION(JSC::ThrowScope& throwScope, 
 
 bool isContext(JSGlobalObject* globalObject, JSValue value)
 {
-    auto* zigGlobalObject = defaultGlobalObject(globalObject);
-
-    if (zigGlobalObject->vmModuleContextMap()->has(asObject(value))) {
-        return true;
-    }
-
-    if (auto* proxy = dynamicDowncast<JSGlobalProxy>(value); proxy && proxy->target()) {
-        return proxy->target()->inherits(NodeVMGlobalObject::info());
-    }
-
-    return false;
+    return globalObjectOfContextObject(globalObject, asObject(value));
 }
 
-bool getContextArg(JSGlobalObject* globalObject, JSValue& contextArg)
+bool isOutsideOfContext(JSGlobalObject* realm, JSObject* function)
 {
+    auto* context = dynamicDowncast<NodeVMGlobalObject>(realm);
+    if (!context)
+        return false;
+    // Each runInNewContext() call makes another realm for the same contextified object.
+    auto* other = dynamicDowncast<NodeVMGlobalObject>(function->realm());
+    return !other || other->contextObject() != context->contextObject();
+}
+
+bool getContextArg(JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject)
+{
+    contextifiedObject = nullptr;
     if (contextArg.isUndefined()) {
-        contextArg = JSC::constructEmptyObject(globalObject);
-    } else if (contextArg.isSymbol()) {
+        contextifiedObject = JSC::constructEmptyObject(globalObject);
+    } else if (contextArg.isObject()) {
+        contextifiedObject = asObject(contextArg);
+    } else {
         Zig::GlobalObject* zigGlobalObject = defaultGlobalObject(globalObject);
-        if (contextArg == zigGlobalObject->m_nodeVMDontContextify.get(zigGlobalObject)) {
-            contextArg = JSC::constructEmptyObject(globalObject);
-            return true;
-        }
+        return contextArg == zigGlobalObject->m_nodeVMDontContextify.get(zigGlobalObject);
     }
 
-    return false;
+    return true;
 }
 
 bool isUseMainContextDefaultLoaderConstant(JSGlobalObject* globalObject, JSValue value)
@@ -936,6 +1135,21 @@ bool isUseMainContextDefaultLoaderConstant(JSGlobalObject* globalObject, JSValue
 
 using namespace NodeVM;
 
+// V8's --expose-gc. As there, it is for the whole process and for the contexts made after it is set.
+static std::atomic<bool> newContextsHaveGC { false };
+extern "C" void JSC__JSGlobalObject__addGc(JSC::JSGlobalObject*);
+
+extern "C" void Bun__NodeVM__setNewContextsHaveGC(bool value)
+{
+    newContextsHaveGC.store(value, std::memory_order_relaxed);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSetNewContextsHaveGC, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    Bun__NodeVM__setNewContextsHaveGC(callFrame->argument(0).toBoolean(globalObject));
+    return JSValue::encode(jsUndefined());
+}
+
 NodeVMGlobalObject::NodeVMGlobalObject(JSC::VM& vm, JSC::Structure* structure, NodeVMContextOptions contextOptions, JSValue importer)
     : Base(vm, structure, &globalObjectMethodTable())
     , m_dynamicImportCallback(vm, this, importer)
@@ -947,31 +1161,25 @@ template<typename, JSC::SubspaceAccess mode> JSC::GCClient::IsoSubspace* NodeVMG
 {
     if constexpr (mode == JSC::SubspaceAccess::Concurrently)
         return nullptr;
-    return WebCore::subspaceForImpl<NodeVMGlobalObject, WebCore::UseCustomHeapCellType::Yes>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForNodeVMGlobalObject, m_subspaceForNodeVMGlobalObject),
-        [](auto& server) -> JSC::HeapCellType& { return server.m_heapCellTypeForNodeVMGlobalObject; });
+    return WebCore::subspaceForImpl<NodeVMGlobalObject, WebCore::UseCustomHeapCellType::Yes>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForNodeVMGlobalObject, m_subspaceForNodeVMGlobalObject));
 }
 
-NodeVMGlobalObject* NodeVMGlobalObject::create(JSC::VM& vm, JSC::Structure* structure, NodeVMContextOptions options, JSValue importer)
+NodeVMGlobalObject* NodeVMGlobalObject::create(JSC::VM& vm, NodeVMContextOptions options, JSValue importer, JSObject* contextifiedObject)
 {
+    // A Structure points at its realm, so sharing one across contexts would keep the last context alive.
+    auto* structure = createStructure(vm);
     auto* cell = new (NotNull, JSC::allocateCell<NodeVMGlobalObject>(vm)) NodeVMGlobalObject(vm, structure, options, importer);
     cell->finishCreation(vm);
+    // Must be set after finishCreation(), which reads and deletes the bare global's properties.
+    cell->m_sandbox.setMayBeNull(vm, cell, contextifiedObject);
+    defaultGlobalObject(vm)->addDerivedRealm(cell);
     return cell;
 }
 
-Structure* NodeVMGlobalObject::createStructure(JSC::VM& vm, JSC::JSValue prototype)
+Structure* NodeVMGlobalObject::createStructure(JSC::VM& vm)
 {
     // ~IsImmutablePrototypeExoticObject is necessary for JSDOM to work (it relies on __proto__ = on the GlobalObject).
-    return JSC::Structure::create(vm, nullptr, prototype, JSC::TypeInfo(JSC::GlobalObjectType, StructureFlags & ~IsImmutablePrototypeExoticObject), info());
-}
-
-const ClassInfo NodeVMGlobalProxy::s_info = { "NodeVMGlobalProxy"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(NodeVMGlobalProxy) };
-
-NodeVMGlobalProxy* NodeVMGlobalProxy::create(VM& vm, NodeVMGlobalObject* target)
-{
-    Structure* structure = Structure::create(vm, target, target->getPrototypeDirect(), TypeInfo(GlobalProxyType, StructureFlags), info());
-    auto* proxy = new (NotNull, allocateCell<NodeVMGlobalProxy>(vm)) NodeVMGlobalProxy(vm, structure, target);
-    proxy->finishCreation(vm);
-    return proxy;
+    return JSC::Structure::create(vm, nullptr, jsNull(), JSC::TypeInfo(JSC::GlobalObjectType, StructureFlags & ~IsImmutablePrototypeExoticObject), info());
 }
 
 void unsafeEvalNoop(JSGlobalObject*, const WTF::String&) {}
@@ -980,9 +1188,31 @@ static void promiseRejectionTrackerForNodeVM(JSGlobalObject* globalObject, JSC::
 {
     // Delegate to the parent global object so that unhandled rejections
     // in VM contexts are reported to the main process (matching Node.js behavior)
+    if (Bun::isRetiredTestIsolationRealm(globalObject)) [[unlikely]]
+        return;
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
     Zig::GlobalObject::promiseRejectionTracker(zigGlobalObject, promise, operation);
 }
+
+#if !defined(BUN_DISABLE_SHADOW_REALM)
+JSGlobalObject* NodeVMGlobalObject::deriveShadowRealmGlobalObject(JSGlobalObject* globalObject)
+{
+    VM& vm = globalObject->vm();
+    // This hook cannot throw, and a termination is all that create() can.
+    DeferTerminationForAWhile deferTermination(vm);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+
+    NodeVMContextOptions options = uncheckedDowncast<NodeVMGlobalObject>(globalObject)->m_contextOptions;
+    options.allowStrings &= codeGenerationFromStrings() == CodeGenerationFromStrings::Allowed;
+    // Nothing would drain it.
+    options.ownMicrotaskQueue = false;
+    options.isShadowRealm = true;
+
+    auto* realm = create(vm, options, jsUndefined(), nullptr);
+    scope.assertNoException();
+    return realm;
+}
+#endif
 
 const JSC::GlobalObjectMethodTable& NodeVMGlobalObject::globalObjectMethodTable()
 {
@@ -1008,13 +1238,15 @@ const JSC::GlobalObjectMethodTable& NodeVMGlobalObject::globalObjectMethodTable(
 #if defined(BUN_DISABLE_SHADOW_REALM)
         nullptr, // deriveShadowRealmGlobalObject
 #else
-        &Zig::GlobalObject::deriveShadowRealmGlobalObject,
+        &deriveShadowRealmGlobalObject,
 #endif
         &codeForEval,
         &canCompileStrings,
         &trustedScriptStructure,
         nullptr, // requireBuiltinModule
         nullptr, // nativeBinding
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1042,14 +1274,70 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmWasmCompileDisallowed, (JSC::JSGlobalObject * g
 }
 #endif // ENABLE(WEBASSEMBLY)
 
+// JSC does not export it. It is the same function in every realm.
+static GetValueFunc defaultCallerGetter;
+
+// Node calls into a context from strict functions, which leave no `caller`. Here those calls are native and have no frame.
+JSC_DEFINE_CUSTOM_GETTER(jsNodeVmFunctionCaller, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName name))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue caller = JSValue::decode(defaultCallerGetter(globalObject, thisValue, name));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (caller.isObject() && isOutsideOfContext(asObject(JSValue::decode(thisValue))->realm(), asObject(caller)))
+        return JSValue::encode(jsNull());
+    return JSValue::encode(caller);
+}
+
+static void replaceCallerGetter(VM& vm, JSObject* functionPrototype)
+{
+    PropertyOffset offset = functionPrototype->getDirectOffset(vm, JSC::Identifiers::callerAtom());
+    auto* accessor = uncheckedDowncast<CustomGetterSetter>(functionPrototype->getDirect(offset));
+    static std::once_flag once;
+    std::call_once(once, [&] { defaultCallerGetter = accessor->getter(); });
+    functionPrototype->putDirectOffset(vm, offset, CustomGetterSetter::create(vm, jsNodeVmFunctionCaller, accessor->setter()));
+}
+
+// JSC's globalFuncImportModule without its second promise, which would adopt the loader's only at the next evaluation.
+static JSC_DECLARE_HOST_FUNCTION(importModuleInAfterEvaluateContext);
+JSC_DEFINE_HOST_FUNCTION(importModuleInAfterEvaluateContext, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // The arguments are those of ImportNode::emitBytecode().
+    auto* loader = dynamicDowncast<JSModuleLoader>(callFrame->argument(3));
+    RELEASE_ASSERT(loader && callFrame->argument(2).isInt32());
+    auto phase = static_cast<JSC::ModulePhase>(callFrame->argument(2).asInt32());
+    auto sourceOrigin = callFrame->callerSourceOrigin(vm);
+
+    auto* specifier = callFrame->argument(0).toString(globalObject);
+    RETURN_IF_EXCEPTION(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
+    auto* loaded = loader->importModule(globalObject, specifier, callFrame->argument(1), sourceOrigin, phase);
+    RETURN_IF_EXCEPTION(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
+    if (loaded->realm() == globalObject)
+        return JSValue::encode(loaded);
+
+    // USE_MAIN_CONTEXT_DEFAULT_LOADER.
+    scope.release();
+    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
+    if (loaded->status() == JSPromise::Status::Fulfilled)
+        promise->fulfill(vm, loaded->result());
+    else
+        promise->resolve(globalObject, vm, loaded);
+    return JSValue::encode(promise);
+}
+
 void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
 
-    addressOfGlobalThis()->set(vm, this, NodeVMGlobalProxy::create(vm, this));
-    setPrototypeDirect(vm, jsNull());
+    replaceCallerGetter(vm, functionPrototype());
+
+    m_callSiteStructure.initLater([](LazyClassStructure::Initializer& init) {
+        Zig::initCallSiteClassStructure(init);
+    });
 
     // microtaskMode: "afterEvaluate" — give this context its own microtask
     // queue, like Node's contextify own_microtask_queue. Microtasks enqueued
@@ -1058,6 +1346,7 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     // after a script/module evaluation in this context.
     if (m_contextOptions.ownMicrotaskQueue) {
         setMicrotaskQueue(JSC::MicrotaskQueue::create(vm));
+        m_linkTimeConstants[static_cast<unsigned>(LinkTimeConstant::importModule)].set(vm, this, JSFunction::create(vm, this, 0, "importModule"_s, importModuleInAfterEvaluateContext, ImplementationVisibility::Private));
         // Defeat JSC's cross-realm promise fast paths for promises created in
         // this context. With the fast paths active, awaiting/resolving one of
         // this context's (settled) promises from another realm enqueues the
@@ -1102,13 +1391,13 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
                     RETURN_IF_EXCEPTION(scope, );
                     moduleDisallowed->putDirect(vm, identifier, staticValue, static_cast<unsigned>(PropertyAttribute::DontEnum));
                 }
-                JSValue prototypeValue = originalModuleObject->get(this, vm.propertyNames->prototype);
+                JSValue prototypeValue = originalModuleObject->get(this, JSC::Identifiers::prototypeAtom());
                 RETURN_IF_EXCEPTION(scope, );
-                moduleDisallowed->putDirect(vm, vm.propertyNames->prototype, prototypeValue, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+                moduleDisallowed->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototypeValue, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
                 // Without this, prototype.constructor would hand back the
                 // original compiling constructor.
                 if (prototypeValue.isObject()) {
-                    asObject(prototypeValue)->putDirect(vm, vm.propertyNames->constructor, moduleDisallowed, static_cast<unsigned>(PropertyAttribute::DontEnum));
+                    asObject(prototypeValue)->putDirect(vm, JSC::Identifiers::constructorAtom(), moduleDisallowed, static_cast<unsigned>(PropertyAttribute::DontEnum));
                 }
             }
             webAssemblyObject->putDirect(vm, Identifier::fromString(vm, "Module"_s), moduleDisallowed, static_cast<unsigned>(PropertyAttribute::DontEnum));
@@ -1127,7 +1416,7 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     // This is exposed by JSC when exposeInternalModuleLoader() is true,
     // but it should not be visible in node:vm contexts.
     JSC::DeletePropertySlot slot;
-    JSC::JSObject::deleteProperty(this, this, vm.propertyNames->Loader, slot);
+    JSC::JSObject::deleteProperty(this, this, JSC::Identifiers::LoaderAtom(), slot);
     RETURN_IF_EXCEPTION(scope, );
 
     vm.ensureTerminationException();
@@ -1145,6 +1434,9 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
         if (parentGlobalObject->isAsyncContextTrackingEnabled())
             setAsyncContextTrackingEnabled(true);
     }
+
+    if (newContextsHaveGC.load(std::memory_order_relaxed))
+        JSC__JSGlobalObject__addGc(this);
 }
 
 void NodeVMGlobalObject::destroy(JSCell* cell)
@@ -1154,11 +1446,6 @@ void NodeVMGlobalObject::destroy(JSCell* cell)
 
 NodeVMGlobalObject::~NodeVMGlobalObject() = default;
 
-void NodeVMGlobalObject::setContextifiedObject(JSC::JSObject* contextifiedObject)
-{
-    m_sandbox.set(vm(), this, contextifiedObject);
-}
-
 void NodeVMGlobalObject::drainOwnMicrotasks()
 {
     if (!m_contextOptions.ownMicrotaskQueue)
@@ -1166,65 +1453,44 @@ void NodeVMGlobalObject::drainOwnMicrotasks()
 
     VM& vm = this->vm();
     // Same drain mode as VM::drainMicrotasks so process.nextTick interop
-    // (onEachMicrotaskTick) keeps working inside the checkpoint.
+    // (the microtask tick callback) keeps working inside the checkpoint.
     microtaskQueue().performMicrotaskCheckpoint</* useCallOnEachMicrotask */ true>(vm, [](JSGlobalObject*, JSGlobalObject*) {});
 }
 
-// JSObject::put() can't see the prototype chain, which is on the proxy.
-bool NodeVMGlobalObject::putOwnOrInherited(JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
+// The contextified object can itself be another context's global, so forwarding can recurse arbitrarily deep.
+static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, ThrowScope& scope)
 {
-    VM& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-
-    // As in JSObject::put(), the value leaves the global object for an object with its own put(), a setter or a read-only property.
-    JSValue prototype = globalThis()->getPrototypeDirect();
-    bool isIntercepted = false;
-    for (JSValue next = prototype; next.isObject(); next = asObject(next)->getPrototypeDirect()) {
-        JSObject* object = asObject(next);
-        if (object->structure()->typeInfo().overridesPut()) {
-            isIntercepted = true;
-            break;
-        }
-        PropertySlot inheritedSlot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool isInherited = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, inheritedSlot);
-        RETURN_IF_EXCEPTION(scope, false);
-        if (isInherited) {
-            isIntercepted = inheritedSlot.attributes() & PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessor;
-            break;
-        }
-    }
-    if (isIntercepted) {
-        PropertySlot ownSlot(this, PropertySlot::InternalMethodType::GetOwnProperty);
-        bool isOwn = Base::getOwnPropertySlot(this, globalObject, propertyName, ownSlot);
-        RETURN_IF_EXCEPTION(scope, false);
-        if (!isOwn)
-            RELEASE_AND_RETURN(scope, asObject(prototype)->methodTable()->put(asObject(prototype), globalObject, propertyName, value, slot));
-    }
-
-    RELEASE_AND_RETURN(scope, Base::put(this, globalObject, propertyName, value, slot));
+    if (scope.vm().isSafeToRecurseSoft()) [[likely]]
+        return true;
+    throwStackOverflowError(globalObject, scope);
+    return false;
 }
 
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
 
+    // JSC passes the scope as the receiver when storing to a bare identifier. Setters and Proxy traps must see globalThis.
+    if (slot.thisValue() == thisObject)
+        slot.setThisValue(thisObject->globalThis());
+
     if (!thisObject->m_sandbox) {
-        // An assignment to a bare name has the global object as its receiver. A setter's `this` is the proxy.
-        if (slot.thisValue() == thisObject)
-            slot.setThisValue(thisObject->globalThis());
-        return thisObject->putOwnOrInherited(globalObject, propertyName, value, slot);
+        return Base::put(cell, globalObject, propertyName, value, slot);
     }
 
     auto* sandbox = thisObject->m_sandbox.get();
 
     VM& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
+        return false;
+
     JSValue thisValue = slot.thisValue();
     bool isContextualStore = thisValue != JSValue(globalObject);
     if (auto* proxy = dynamicDowncast<JSGlobalProxy>(thisValue); proxy && proxy->target() == globalObject) {
         isContextualStore = false;
     }
     bool isDeclaredOnGlobalObject = slot.type() == JSC::PutPropertySlot::NewProperty;
-    auto scope = DECLARE_THROW_SCOPE(vm);
     PropertySlot getter(sandbox, PropertySlot::InternalMethodType::Get, nullptr);
     bool isDeclaredOnSandbox = sandbox->getPropertySlot(globalObject, propertyName, getter);
     RETURN_IF_EXCEPTION(scope, false);
@@ -1233,11 +1499,11 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     bool isFunction = value.isCallable();
 
     if (slot.isStrictMode() && !isDeclared && isContextualStore && !isFunction) {
-        RELEASE_AND_RETURN(scope, thisObject->putOwnOrInherited(globalObject, propertyName, value, slot));
+        RELEASE_AND_RETURN(scope, Base::put(cell, globalObject, propertyName, value, slot));
     }
 
     if (!isDeclared && value.isSymbol()) {
-        RELEASE_AND_RETURN(scope, thisObject->putOwnOrInherited(globalObject, propertyName, value, slot));
+        RELEASE_AND_RETURN(scope, Base::put(cell, globalObject, propertyName, value, slot));
     }
 
     slot.setThisValue(sandbox);
@@ -1251,11 +1517,64 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     }
 
     slot.setThisValue(thisValue);
-    RELEASE_AND_RETURN(scope, thisObject->putOwnOrInherited(globalObject, propertyName, value, slot));
+    RELEASE_AND_RETURN(scope, Base::put(cell, globalObject, propertyName, value, slot));
 }
 
-// This is copy-pasted from JSC's ProxyObject.cpp
-static const ASCIILiteral s_proxyAlreadyRevokedErrorMessage { "Proxy has already been revoked. No more operations are allowed to be performed on it"_s };
+// [[Get]] that reports whether the property exists. A JSC Proxy always says yes, so without a `get` trap ask its target, like V8.
+static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName, PropertySlot& slot)
+{
+    NO_TAIL_CALLS();
+
+    VM& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // A Proxy can be on its own target's prototype chain.
+    if (!vm.isSafeToRecurseSoft()) [[unlikely]] {
+        throwStackOverflowError(globalObject, scope);
+        return false;
+    }
+
+    while (true) {
+        if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
+            JSObject* target = proxy->target();
+            JSObject* handler = asObject(proxy->handler());
+            CallData callData;
+            JSObject* getTrap = proxy->getHandlerTrap(globalObject, handler, callData, JSC::Identifiers::getAtom(), ProxyObject::HandlerTrap::Get);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!getTrap)
+                RELEASE_AND_RETURN(scope, getPropertySlotOfContextifiedObject(globalObject, target, propertyName, slot));
+
+            // Copied from performProxyGet() in JSC's ProxyObject.cpp. Calling it would read the trap from the handler twice.
+            MarkedArgumentBuffer arguments;
+            arguments.append(target);
+            arguments.append(identifierToSafePublicJSValue(vm, Identifier::fromUid(vm, propertyName.uid())));
+            arguments.append(slot.thisValue());
+            ASSERT(!arguments.hasOverflowed());
+            JSValue trapResult = call(globalObject, getTrap, callData, handler, arguments);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (target->structure()->hasNonConfigurableReadOnlyOrGetterSetterProperties()) {
+                ProxyObject::validateGetTrapResult(globalObject, trapResult, target, propertyName);
+                RETURN_IF_EXCEPTION(scope, false);
+            }
+            unsigned ignoredAttributes = 0;
+            slot.setValue(proxy, ignoredAttributes, trapResult);
+            return true;
+        }
+
+        bool found = object->getOwnPropertySlotInline(globalObject, propertyName, slot);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (found)
+            return true;
+        if (isTypedArrayType(object->type()) && isCanonicalNumericIndexString(propertyName.uid()))
+            return false;
+
+        JSValue prototype = object->getPrototype(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!prototype.isObject())
+            return false;
+        object = asObject(prototype);
+    }
+}
 
 bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* globalObject, PropertyName propertyName, PropertySlot& slot)
 {
@@ -1264,98 +1583,19 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
 
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
 
-    // The sandbox's prototype chain can lead back here.
-    if (!vm.isSafeToRecurseSoft()) [[unlikely]] {
-        throwStackOverflowError(globalObject, scope);
-        return false;
-    }
-
-    // True for a bare name, false for a property of `globalThis`.
-    bool startedOnGlobalObject = slot.thisValue() == thisObject;
+    // As in put(), getters and Proxy traps must see globalThis as the receiver, not the scope.
+    JSValue thisValue = slot.thisValue() == thisObject ? thisObject->globalThis() : slot.thisValue();
 
     if (JSObject* contextifiedObject = thisObject->contextifiedObject()) {
-        slot.setThisValue(contextifiedObject);
-        // Unfortunately we must special case ProxyObjects. Why?
-        //
-        // When we run this:
-        //
-        // ```js
-        // vm.runInNewContext("String", new Proxy({}, {}))
-        // ```
-        //
-        // It always returns undefined (it should return the String constructor function).
-        //
-        // This is because JSC seems to always return true when calling
-        // `contextifiedObject->methodTable()->getOwnPropertySlot` for ProxyObjects, so
-        // we never fall through to call `Base::getOwnPropertySlot` to fetch it from the globalObject.
-        //
-        // This only happens when `slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::Get`
-        // and there is no `get` trap set on the proxy object.
-        if (slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::Get && contextifiedObject->type() == JSC::ProxyObjectType) {
-            JSC::ProxyObject* proxyObject = uncheckedDowncast<JSC::ProxyObject>(contextifiedObject);
-
-            if (proxyObject->isRevoked())
-                return throwTypeError(globalObject, scope, s_proxyAlreadyRevokedErrorMessage);
-
-            JSValue handlerValue = proxyObject->handler();
-            if (!handlerValue.isObject())
-                return throwTypeError(globalObject, scope, s_proxyAlreadyRevokedErrorMessage);
-            JSObject* handler = uncheckedDowncast<JSObject>(handlerValue);
-            CallData callData;
-            JSObject* getHandler = proxyObject->getHandlerTrap(globalObject, handler, callData, vm.propertyNames->get, ProxyObject::HandlerTrap::Get);
-            RETURN_IF_EXCEPTION(scope, {});
-
-            // If there is a `get` trap, we don't need to our special handling
-            if (getHandler) {
-                bool result = contextifiedObject->methodTable()->getOwnPropertySlot(contextifiedObject, globalObject, propertyName, slot);
-                RETURN_IF_EXCEPTION(scope, false);
-                if (result) {
-                    return true;
-                }
-                goto try_from_global;
-            }
-
-            // A lot of this is copy-pasted from JSC's `ProxyObject::getOwnPropertySlotCommon` function in
-            // ProxyObject.cpp, need to make sure we keep this in sync when we update JSC...
-
-            slot.disableCaching();
-            slot.setIsTaintedByOpaqueObject();
-
-            if (slot.isVMInquiry()) {
-                goto try_from_global;
-            }
-
-            JSValue receiver = slot.thisValue();
-
-            // We're going to have to look this up ourselves
-            PropertySlot target_slot(receiver, PropertySlot::InternalMethodType::Get);
-            JSObject* target = proxyObject->target();
-            bool hasProperty = target->getPropertySlot(globalObject, propertyName, target_slot);
-            EXCEPTION_ASSERT(!scope.exception() || !hasProperty);
-            if (hasProperty) {
-                unsigned ignoredAttributes = 0;
-                JSValue result = target_slot.getValue(globalObject, propertyName);
-                RETURN_IF_EXCEPTION(scope, {});
-                // If the lookup yields the sandbox itself, substitute the context's
-                // global proxy to keep identities consistent, like V8's contextify does.
-                if (result == contextifiedObject)
-                    result = thisObject->globalThis();
-                slot.setValue(proxyObject, ignoredAttributes, result);
-                RETURN_IF_EXCEPTION(scope, {});
-                return true;
-            }
-
-            goto try_from_global;
-        }
-
         if (slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::Get) {
-            bool result = contextifiedObject->getPropertySlot(globalObject, propertyName, slot);
+            PropertySlot contextifiedSlot(contextifiedObject, PropertySlot::InternalMethodType::Get);
+            bool result = getPropertySlotOfContextifiedObject(globalObject, contextifiedObject, propertyName, contextifiedSlot);
             RETURN_IF_EXCEPTION(scope, false);
             if (result) {
                 // Materialize the value (like V8's contextify GetterCallback) so that,
                 // when a lookup on the sandbox yields the sandbox object itself, we can
                 // substitute the context's global proxy to keep identities consistent.
-                JSValue value = slot.getValue(globalObject, propertyName);
+                JSValue value = contextifiedSlot.getValue(globalObject, propertyName);
                 RETURN_IF_EXCEPTION(scope, false);
                 if (value == contextifiedObject)
                     value = thisObject->globalThis();
@@ -1370,38 +1610,17 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
             // the sandbox's prototype chain remain readable through normal lookup
             // (InternalMethodType::Get above) but must not appear as own properties,
             // matching Node's contextify Query/Descriptor callbacks.
+            if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
+                return false;
+            slot.setThisValue(contextifiedObject);
             bool result = contextifiedObject->methodTable()->getOwnPropertySlot(contextifiedObject, globalObject, propertyName, slot);
             RETURN_IF_EXCEPTION(scope, false);
             if (result) return true;
         }
-
-    try_from_global:
-
-        slot.setThisValue(globalObject);
-        RETURN_IF_EXCEPTION(scope, false);
-    } else if (startedOnGlobalObject) {
-        // A getter's `this` is the proxy.
-        slot.setThisValue(thisObject->globalThis());
     }
 
-    bool found = Base::getOwnPropertySlot(cell, globalObject, propertyName, slot);
-    RETURN_IF_EXCEPTION(scope, false);
-    auto internalMethod = slot.internalMethodType();
-    if (found || !startedOnGlobalObject || (internalMethod != PropertySlot::InternalMethodType::Get && internalMethod != PropertySlot::InternalMethodType::HasProperty))
-        return found;
-
-    // The lookup goes on in the prototype, which is on the proxy.
-    JSValue prototype = thisObject->globalThis()->getPrototypeDirect();
-    if (!prototype.isObject())
-        return false;
-    // A Proxy answers every [[Get]], so only [[HasProperty]] tells a name that isn't defined. Node.js doesn't ask in a contextified context.
-    if (internalMethod == PropertySlot::InternalMethodType::Get && !thisObject->contextifiedObject()) {
-        bool isDefined = asObject(prototype)->hasProperty(globalObject, propertyName);
-        RETURN_IF_EXCEPTION(scope, false);
-        if (!isDefined)
-            return false;
-    }
-    RELEASE_AND_RETURN(scope, asObject(prototype)->getPropertySlot(globalObject, propertyName, slot));
+    slot.setThisValue(thisValue);
+    RELEASE_AND_RETURN(scope, Base::getOwnPropertySlot(cell, globalObject, propertyName, slot));
 }
 
 bool NodeVMGlobalObject::getOwnPropertySlotByIndex(JSObject* cell, JSGlobalObject* globalObject, unsigned index, PropertySlot& slot)
@@ -1421,6 +1640,8 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
     }
 
     auto* contextifiedObject = thisObject->m_sandbox.get();
+    if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
+        return false;
 
     PropertySlot slot(globalObject, PropertySlot::InternalMethodType::GetOwnProperty, nullptr);
     bool isDeclaredOnGlobalProxy = globalObject->JSC::JSGlobalObject::getOwnPropertySlot(globalObject, globalObject, propertyName, slot);
@@ -1468,6 +1689,7 @@ void NodeVMGlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
     visitor.append(thisObject->m_sandbox);
     visitor.append(thisObject->m_dynamicImportCallback);
+    thisObject->m_callSiteStructure.visit(visitor);
 }
 
 JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -1505,6 +1727,10 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
                 return ERR::INVALID_ARG_TYPE(scope, globalObject, "params"_s, "Array<string>"_s, paramsArg);
             }
             parameters.append(param);
+            if (parameters.hasOverflowed()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
+            }
         }
     }
 
@@ -1533,7 +1759,11 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
     }
 
     // Add the function body
-    constructFunctionArgs.append(jsString(vm, sourceString));
+    constructFunctionArgs.append(jsString(vm, sourceString.impl()));
+    if (constructFunctionArgs.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
 
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
@@ -1568,7 +1798,13 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
         }
     }
 
-    options.parsingContext->setGlobalScopeExtension(functionScope);
+    // Only a `with` scope adds names to the realm. A realm that has a scope extension of any kind compiles its programs,
+    // indirect evals and Functions for a `with` scope from then on, and such code does not take the bytecode of
+    // `bun build --bytecode`.
+    if (functionScope->isWithScope())
+        options.parsingContext->setGlobalScopeExtension(functionScope);
+    else
+        options.parsingContext->clearGlobalScopeExtension();
 
     // Create the function using constructAnonymousFunction with the appropriate scope chain
     JSFunction* function = constructAnonymousFunction(globalObject, ArgList(constructFunctionArgs), sourceOrigin, WTF::move(options), JSC::SourceTaintedOrigin::Untainted, functionScope);
@@ -1588,11 +1824,6 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
     return JSValue::encode(function);
 }
 
-Structure* createNodeVMGlobalObjectStructure(JSC::VM& vm)
-{
-    return NodeVMGlobalObject::createStructure(vm, jsNull());
-}
-
 JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
@@ -1601,10 +1832,8 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject,
     NodeVMContextOptions contextOptions {};
 
     JSValue contextArg = callFrame->argument(0);
-    bool notContextified = getContextArg(globalObject, contextArg);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    if (!contextArg.isObject()) {
+    JSObject* sandbox;
+    if (!getContextArg(globalObject, contextArg, sandbox)) {
         return ERR::INVALID_ARG_TYPE(scope, globalObject, "context"_s, "object"_s, contextArg);
     }
 
@@ -1620,34 +1849,22 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject,
     getNodeVMContextOptions(globalObject, vm, scope, optionsArg, contextOptions, optionNames(vm).codeGeneration(vm), &importer);
     RETURN_IF_EXCEPTION(scope, {});
 
-    contextOptions.notContextified = notContextified;
-
-    JSObject* sandbox = asObject(contextArg);
-
-    if (isContext(globalObject, sandbox)) {
+    if (sandbox && isContext(globalObject, sandbox)) {
         return JSValue::encode(sandbox);
     }
 
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
 
-    auto* targetContext = NodeVMGlobalObject::create(vm,
-        zigGlobalObject->NodeVMGlobalObjectStructure(),
-        contextOptions, importer);
+    auto* targetContext = NodeVMGlobalObject::create(vm, contextOptions, importer, sandbox);
 
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (notContextified) {
-        // A DONT_CONTEXTIFY context doesn't have a sandbox. Its global proxy is the context object.
-        return JSValue::encode(targetContext->globalThis());
+    if (sandbox) {
+        // Store context in WeakMap for isContext checks
+        zigGlobalObject->vmModuleContextMap()->set(vm, sandbox, targetContext);
     }
 
-    // Set sandbox as contextified object
-    targetContext->setContextifiedObject(sandbox);
-
-    // Store context in WeakMap for isContext checks
-    zigGlobalObject->vmModuleContextMap()->set(vm, sandbox, targetContext);
-
-    return JSValue::encode(sandbox);
+    return JSValue::encode(targetContext->contextObject());
 }
 
 JSC_DEFINE_HOST_FUNCTION(vmModule_isContext, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -1675,7 +1892,9 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     auto* sandbox = thisObject->m_sandbox.get();
-    bool deleted = Bun::hasCompiledModules() ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
+    // Objects and functions of compiled code have properties that only their own method table finds. All other objects, including Proxies, take the same path as in bun run.
+    bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType;
+    bool deleted = isCompiled ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!deleted) {
         return false;
@@ -1684,56 +1903,66 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
     RELEASE_AND_RETURN(scope, Base::deleteProperty(cell, globalObject, propertyName, slot));
 }
 
-static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin)
+bool NodeVMGlobalObject::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
+{
+    VM& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* globalThis = uncheckedDowncast<NodeVMGlobalObject>(object)->globalThis();
+
+    // JSC's cycle check looks for `object` in the chain, but user code can only put its JSGlobalProxy (globalThis) there.
+    for (JSValue next = prototype; next.isObject() && asObject(next)->type() != ProxyObjectType; next = asObject(next)->getPrototypeDirect()) {
+        if (next == globalThis)
+            return typeError(globalObject, scope, shouldThrowIfCantSet, "cyclic __proto__ value"_s);
+    }
+
+    bool didSet = Base::setPrototype(object, globalObject, prototype, shouldThrowIfCantSet);
+    RETURN_IF_EXCEPTION(scope, false);
+    // Keep the proxy's stored prototype in sync, since JSC's cycle check walks through it.
+    if (didSet && globalThis->getPrototypeDirect() != prototype)
+        globalThis->setPrototypeDirect(vm, prototype);
+    return didSet;
+}
+
+static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
-
     if (sourceOrigin.fetcher() == nullptr && sourceOrigin.url().isEmpty()) {
         if (globalObject->dynamicImportCallback().isCallable()) {
-            RELEASE_AND_RETURN(scope, NodeVM::importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, globalObject->dynamicImportCallback(), JSValue {}));
+            RELEASE_AND_RETURN(scope, NodeVM::importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, globalObject->dynamicImportCallback(), JSValue {}, phase));
         }
 
-        promise->reject(vm, createError(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
-        return promise;
+        throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
+        return nullptr;
     }
 
     // Default behavior copied from JSModuleLoader::importModule
     auto moduleNameString = moduleName->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
+    RETURN_IF_EXCEPTION(scope, nullptr);
 
-    scope.release();
     // The specifier comes from JS. Past `String::MaxLength`, `makeString` calls `CRASH()` and `tryMakeString` returns null.
     auto message = tryMakeString("Could not import the module '"_s, moduleNameString.data, "'."_s);
-    if (!message) [[unlikely]]
-        promise->reject(vm, createOutOfMemoryError(globalObject));
-    else
-        promise->reject(vm, createError(globalObject, message));
-    return promise;
+    JSObject* error = message.isNull() ? createOutOfMemoryError(globalObject) : createError(globalObject, message.impl());
+    ensureErrorHasStack(vm, error);
+    throwException(globalObject, scope, error);
+    return nullptr;
 }
 
-JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, bool deferred)
+JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
 {
-    UNUSED_PARAM(deferred);
     auto* nodeVmGlobalObject = static_cast<NodeVMGlobalObject*>(globalObject);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSPromise* result = NodeVM::importModule(nodeVmGlobalObject, moduleName, parameters, sourceOrigin);
-    // importModule runs the user's dynamic-import callback, which can throw
-    // and leave a null result; surface that as a rejected promise instead of
-    // falling through with the exception pending.
-    if (scope.exception()) [[unlikely]] {
-        auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
-        return promise->rejectWithCaughtException(vm, scope);
-    }
+    JSPromise* result = NodeVM::importModule(nodeVmGlobalObject, moduleName, parameters, sourceOrigin, phase);
+    // import() rejects its promise with the exception.
+    RETURN_IF_EXCEPTION(scope, nullptr);
     if (result) {
         return result;
     }
 
-    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, moduleLoader, moduleName, WTF::move(parameters), sourceOrigin));
+    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, moduleLoader, moduleName, WTF::move(parameters), sourceOrigin, phase));
 }
 
 void NodeVMGlobalObject::getOwnPropertyNames(JSObject* cell, JSGlobalObject* globalObject, JSC::PropertyNameArrayBuilder& propertyNames, JSC::DontEnumPropertiesMode mode)
@@ -1743,20 +1972,11 @@ void NodeVMGlobalObject::getOwnPropertyNames(JSObject* cell, JSGlobalObject* glo
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
 
     if (thisObject->m_sandbox) {
-        if (Bun::hasCompiledModules()) [[unlikely]]
-            thisObject->m_sandbox->methodTable()->getOwnPropertyNames(thisObject->m_sandbox.get(), globalObject, propertyNames, mode);
-        else
-            thisObject->m_sandbox->getOwnPropertyNames(thisObject->m_sandbox.get(), globalObject, propertyNames, mode);
+        thisObject->m_sandbox->methodTable()->getOwnPropertyNames(thisObject->m_sandbox.get(), globalObject, propertyNames, mode);
         RETURN_IF_EXCEPTION(scope, );
     }
 
     RELEASE_AND_RETURN(scope, Base::getOwnPropertyNames(cell, globalObject, propertyNames, mode));
-}
-
-JSC_DEFINE_HOST_FUNCTION(vmIsModuleNamespaceObject, (JSGlobalObject * globalObject, CallFrame* callFrame))
-{
-    JSValue argument = callFrame->argument(0);
-    return JSValue::encode(jsBoolean(argument.inherits(JSModuleNamespaceObject::info()) || (argument.isCell() && JSC::AOT::isModuleNamespace(argument.asCell()))));
 }
 
 JSC::JSValue createNodeVMBinding(Zig::GlobalObject* globalObject)
@@ -1779,9 +1999,6 @@ JSC::JSValue createNodeVMBinding(Zig::GlobalObject* globalObject)
         vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "compileFunction"_s)),
         JSC::JSFunction::create(vm, globalObject, 0, "compileFunction"_s, vmModuleCompileFunction, ImplementationVisibility::Public), 0);
     obj->putDirect(
-        vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "isModuleNamespaceObject"_s)),
-        JSC::JSFunction::create(vm, globalObject, 0, "isModuleNamespaceObject"_s, vmIsModuleNamespaceObject, ImplementationVisibility::Public), 1);
-    obj->putDirect(
         vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "kLinked"_s)),
         JSC::jsNumber(static_cast<unsigned>(NodeVMSourceTextModule::Status::Linked)), 0);
     obj->putDirect(
@@ -1801,6 +2018,7 @@ JSC::JSValue createNodeVMBinding(Zig::GlobalObject* globalObject)
 
 void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeVm, ReturnDefault, void)
     globalObject->m_nodeVMDontContextify.initLater([](const LazyProperty<JSC::JSGlobalObject, Symbol>::Initializer& init) {
         init.set(JSC::Symbol::createWithDescription(init.vm, "vm_dont_contextify"_s));
     });
@@ -1846,11 +2064,7 @@ void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
             init.setStructure(structure);
             init.setConstructor(constructor);
         });
-
-    globalObject->m_cachedNodeVMGlobalObjectStructure.initLater(
-        [](const JSC::LazyProperty<JSC::JSGlobalObject, Structure>::Initializer& init) {
-            init.set(createNodeVMGlobalObjectStructure(init.vm));
-        });
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 BaseVMOptions::BaseVMOptions(String filename)
@@ -2015,8 +2229,10 @@ bool CompileFunctionOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& 
         RETURN_IF_EXCEPTION(scope, {});
 
         if (!parsingContextValue.isEmpty() && !parsingContextValue.isUndefined()) {
-            parsingContext = getGlobalObjectFromContext(globalObject, parsingContextValue, false);
-            RETURN_IF_EXCEPTION(scope, false);
+            if (parsingContextValue.isNull() || !parsingContextValue.isObject())
+                return ERR::INVALID_ARG_INSTANCE(scope, globalObject, "options.parsingContext"_s, "Context"_s, parsingContextValue);
+
+            parsingContext = globalObjectOfContextObject(globalObject, asObject(parsingContextValue));
             if (!parsingContext)
                 return ERR::INVALID_ARG_INSTANCE(scope, globalObject, "options.parsingContext"_s, "Context"_s, parsingContextValue);
 

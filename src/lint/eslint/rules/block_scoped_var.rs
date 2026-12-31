@@ -5,7 +5,7 @@ use bun_lint::utils::ancestor_memo::AncestorMemo;
 /// Enforce the use of variables within the scope they are defined.
 pub struct BlockScopedVar;
 
-const OUT_OF_SCOPE: Message = Message::new(
+const OUT_OF_SCOPE: &Message = &Message::new(
     "outOfScope",
     "'{{name}}' declared on line {{definitionLine}} column {{definitionColumn}} is used outside of binding context.",
 );
@@ -81,7 +81,7 @@ impl Rule for BlockScopedVar {
             return;
         };
         // oxlint checks every one of them.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let has_one_name =
             is_oxlint || first.pat().tag() == PatTag::Ident && declarations.iter().nth(1).is_none();
         let mut check_binding = |pat: Pat<'a>| {

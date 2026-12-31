@@ -1,16 +1,17 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 
 /// Disallow `\8` and `\9` escape sequences in string literals.
 pub struct NoNonoctalDecimalEscape;
 
-const DECIMAL_ESCAPE: Message =
-    Message::new("decimalEscape", "Don't use '{{decimalEscape}}' escape sequence.");
-const REFACTOR: Message = Message::new(
+const DECIMAL_ESCAPE: &Message =
+    &Message::new("decimalEscape", "Don't use '{{decimalEscape}}' escape sequence.");
+const REFACTOR: &Message = &Message::new(
     "refactor",
     "Replace '{{original}}' with '{{replacement}}'. This maintains the current functionality.",
 );
-const ESCAPE_BACKSLASH: Message = Message::new(
+const ESCAPE_BACKSLASH: &Message = &Message::new(
     "escapeBackslash",
     "Replace '{{original}}' with '{{replacement}}' to include the actual backslash character.",
 );
@@ -78,7 +79,7 @@ fn check(literal: Span, cx: &Cx<'_, NoNonoctalDecimalEscape>) {
                 follows_null_escape = false;
             }
             // oxlint stops at a line continuation.
-            Some(b'\n') if cx.language().is_oxlint => return,
+            Some(b'\n') if cx.language().is_oxlint() => return,
             escaped => follows_null_escape = escaped == Some(&b'0'),
         }
         at += 2;
@@ -115,7 +116,7 @@ impl Rule for NoNonoctalDecimalEscape {
 
     // Checks the strings that aren't expressions: keys, module specifiers, literal types.
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        cx.state.sort_unstable();
+        cx.state.sort_numbers();
         for token in cx.file().tokens() {
             if token.kind() == TokenKind::String
                 && has_decimal_escape(token.text())

@@ -35,6 +35,24 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("metafile/InputsAreEntryPointsThenEvaluationOrder", {
+    entryPoints: ["/entry.js", "/other.js"],
+    files: {
+      "/other.js": `import "./a.js"; console.log("other");`,
+      "/entry.js": `import "./b.js"; import "./a.js";`,
+      "/a.js": `console.log("a");`,
+      "/b.js": `import "./c.js"; console.log("b");`,
+      "/c.js": `console.log("c");`,
+    },
+    outdir: "/out",
+    metafile: "/metafile.json",
+    onAfterBundle(api) {
+      const paths = Object.keys(JSON.parse(api.readFile("/metafile.json")).inputs);
+      expect(paths.map(path => path.split("/").at(-1))).toEqual(["entry.js", "other.js", "c.js", "b.js", "a.js"]);
+      expect(api.readFile("/metafile.json").match(/entry\.js": \{\s+"bytes": \d+,\s+"imports"/g)).toHaveLength(1);
+    },
+  });
+
   itBundled("metafile/BasicStructure", {
     files: {
       "/entry.js": /* js */ `

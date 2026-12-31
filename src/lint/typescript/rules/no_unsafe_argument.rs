@@ -8,21 +8,21 @@ use bun_lint::types::utils::{
 /// Disallow calling a function with a value with type `any`.
 pub struct NoUnsafeArgument;
 
-const UNSAFE_ARGUMENT: Message = Message::new(
+const UNSAFE_ARGUMENT: &Message = &Message::new(
     "unsafeArgument",
     "Unsafe argument of type {{sender}} assigned to a parameter of type {{receiver}}.",
 );
-const UNSAFE_ARRAY_SPREAD: Message =
-    Message::new("unsafeArraySpread", "Unsafe spread of an {{sender}} array type.");
-const UNSAFE_SPREAD: Message = Message::new("unsafeSpread", "Unsafe spread of an {{sender}} type.");
-const UNSAFE_TUPLE_SPREAD: Message = Message::new(
+const UNSAFE_ARRAY_SPREAD: &Message =
+    &Message::new("unsafeArraySpread", "Unsafe spread of an {{sender}} array type.");
+const UNSAFE_SPREAD: &Message = &Message::new("unsafeSpread", "Unsafe spread of an {{sender}} type.");
+const UNSAFE_TUPLE_SPREAD: &Message = &Message::new(
     "unsafeTupleSpread",
     "Unsafe spread of a tuple type. The argument is {{sender}} and is assigned to a parameter of type {{receiver}}.",
 );
 
 /// The quote around a type in a message. oxlint doesn't quote.
 fn quote(cx: &Cx<NoUnsafeArgument>) -> &'static [u8] {
-    if cx.language().is_oxlint { b"" } else { b"`" }
+    if cx.language().is_oxlint() { b"" } else { b"`" }
 }
 
 fn describe_type(ty: Type, cx: &Cx<NoUnsafeArgument>) -> Vec<u8> {
@@ -61,9 +61,9 @@ fn check_unsafe_arguments<'a>(node: Expr<'a>, cx: &Cx<'a, NoUnsafeArgument>) {
     }
 
     // tsgolint has its own `functionSignature`, with a different rest type.
-    let mut signature = match cx.language().is_oxlint {
-        true => FunctionSignature::new_function_signature(node),
-        false => FunctionSignature::create(node),
+    let mut signature = match cx.language().tool() {
+        Tool::Oxlint => FunctionSignature::new_function_signature(node),
+        Tool::Eslint => FunctionSignature::create(node),
     };
     if node.tag() == ExprTag::TaggedTemplate {
         // The first parameter is the `TemplateStringsArray`.
@@ -78,9 +78,9 @@ fn check_unsafe_arguments<'a>(node: Expr<'a>, cx: &Cx<'a, NoUnsafeArgument>) {
             let argument_type = argument.ty();
             if is_unsafe_assignment(argument_type, parameter_type, argument).is_some() {
                 // tsgolint has a node for the parentheses around an argument, and reports that node.
-                let report = match cx.language().is_oxlint {
-                    true => cx.report(argument.outer_span(), UNSAFE_ARGUMENT),
-                    false => cx.report(argument, UNSAFE_ARGUMENT),
+                let report = match cx.language().tool() {
+                    Tool::Oxlint => cx.report(argument.outer_span(), UNSAFE_ARGUMENT),
+                    Tool::Eslint => cx.report(argument, UNSAFE_ARGUMENT),
                 };
                 report
                     .data("receiver", describe_type(parameter_type, cx))

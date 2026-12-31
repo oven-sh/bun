@@ -1,3 +1,3 @@
 import { programsThatOnceDiffered } from "./differential";
 
-programsThatOnceDiffered(1, 4);
+programsThatOnceDiffered(1, 8);

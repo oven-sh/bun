@@ -11,7 +11,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod code_generation;
 mod compile;
 mod convert;
 mod eslint;
@@ -24,7 +23,7 @@ mod suppression;
 
 pub use bun_react_compiler::diagnostics::ErrorCategory;
 pub use compile::Flavor;
-pub use finding::{Detail, Finding, Suggestion};
+pub use finding::{Detail, Finding, FindingKind, Suggestion};
 pub use oxlint::{Label, Rendered, render_all};
 
 use bun_lint::ast::File;

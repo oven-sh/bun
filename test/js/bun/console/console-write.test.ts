@@ -126,7 +126,7 @@ console.error(JSON.stringify({ wrote }));
 
 // The Promise a backed-up console.write() returns is where its write error arrives: a script that
 // awaits it can handle a reader that hung up, instead of dying with an unhandled rejection.
-test.skipIf(isWindows)("an awaited console.write rejects with EPIPE when the reader has hung up", async () => {
+test("an awaited console.write rejects with EPIPE when the reader has hung up", async () => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -143,6 +143,8 @@ try {
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
+    // Otherwise spawn() itself reads up to 8 MB, if the child is writing by then.
+    lazy: true,
   });
 
   // Take one chunk, then close the read end while most of the write is still pending.
@@ -178,6 +180,7 @@ try {
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
+      lazy: true,
     });
 
     const reader = proc.stdout.getReader();
@@ -190,3 +193,16 @@ try {
     expect(exitCode).toBe(0);
   },
 );
+
+test("console.write returns the byte count of its arguments", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `console.error(console.write("buffered", Buffer.alloc(20000, "b")));`],
+    env: bunEnv,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect({ stderr, exitCode }).toEqual({ stderr: "20008\n", exitCode: 0 });
+});

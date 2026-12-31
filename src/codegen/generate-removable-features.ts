@@ -13,7 +13,7 @@ import {
   type TrimFeature,
 } from "../../scripts/build/trim/features.ts";
 import { rustTableFormat } from "../../scripts/build/trim/table-format.ts";
-import { writeIfNotChanged } from "./helpers.ts";
+import { fail, readOptions, writeOutputs, type Outputs } from "./generator.ts";
 
 const generatorPath = "src/codegen/generate-removable-features.ts";
 
@@ -21,6 +21,7 @@ const rustEnteredFrom: Record<Feature["enteredFrom"], string> = {
   program: "EnteredFrom::Program",
   startup: "EnteredFrom::Startup",
   "command-line": "EnteredFrom::CommandLine",
+  "compiled-code": "EnteredFrom::CompiledCode",
 };
 
 function checkNotEmpty(model: FeatureModel): void {
@@ -137,27 +138,21 @@ export function cppHeader(model: FeatureModel): string {
   ].join("\n");
 }
 
-function generate(repositoryRoot: string, codegenDir: string): void {
+function generate(repositoryRoot: string, codegenPath: string): Outputs {
   const model = loadFeatures(repositoryRoot);
-  const outputs = {
-    "removable_features.rs": rustSource(model) + rustTableFormat().join("\n") + "\n",
-    "BunRemovableFeatures.h": cppHeader(model),
-    "removable-features.json": serializeFeatureModel(model),
-  };
-  for (const [name, text] of Object.entries(outputs)) writeIfNotChanged(join(codegenDir, name), text);
+  return new Map([
+    [join(codegenPath, "removable_features.rs"), rustSource(model) + rustTableFormat().join("\n") + "\n"],
+    [join(codegenPath, "BunRemovableFeatures.h"), cppHeader(model)],
+    [join(codegenPath, "removable-features.json"), serializeFeatureModel(model)],
+  ]);
 }
 
 if (import.meta.main) {
-  const [repositoryRoot, codegenDir, ...rest] = process.argv.slice(2);
-  if (repositoryRoot === undefined || codegenDir === undefined || rest.length > 0) {
-    console.error(`usage: bun ${generatorPath} <repository root> <codegen dir>`);
-    process.exit(1);
-  }
+  const { root, codegenPath } = readOptions({ root: "path", codegenPath: "path" });
   try {
-    generate(repositoryRoot, codegenDir);
+    writeOutputs(generate(root, codegenPath));
   } catch (error) {
     if (!(error instanceof BuildError)) throw error;
-    process.stderr.write(error.format());
-    process.exit(1);
+    fail(error);
   }
 }

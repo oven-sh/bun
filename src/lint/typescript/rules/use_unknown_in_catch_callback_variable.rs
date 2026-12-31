@@ -10,30 +10,30 @@ use smallvec::SmallVec;
 /// Enforce typing arguments in Promise rejection callbacks as `unknown`.
 pub struct UseUnknownInCatchCallbackVariable;
 
-const ADD_UNKNOWN_REST_TYPE_ANNOTATION_SUGGESTION: Message = Message::new(
+const ADD_UNKNOWN_REST_TYPE_ANNOTATION_SUGGESTION: &Message = &Message::new(
     "addUnknownRestTypeAnnotationSuggestion",
     "Add an explicit `: [unknown]` type annotation to the rejection callback rest variable.",
 );
-const ADD_UNKNOWN_TYPE_ANNOTATION_SUGGESTION: Message = Message::new(
+const ADD_UNKNOWN_TYPE_ANNOTATION_SUGGESTION: &Message = &Message::new(
     "addUnknownTypeAnnotationSuggestion",
     "Add an explicit `: unknown` type annotation to the rejection callback variable.",
 );
-const USE_UNKNOWN: Message = Message::new(
+const USE_UNKNOWN: &Message = &Message::new(
     "useUnknown",
     "Prefer the safe `: unknown` for a `{{method}}`{{append}} callback variable.",
 );
-const USE_UNKNOWN_ARRAY_DESTRUCTURING_PATTERN: Message = Message::new(
+const USE_UNKNOWN_ARRAY_DESTRUCTURING_PATTERN: &Message = &Message::new(
     "useUnknownArrayDestructuringPattern",
     "Prefer the safe `: unknown` for a `{{method}}`{{append}} callback variable. The thrown error may not be iterable.",
 );
-const USE_UNKNOWN_OBJECT_DESTRUCTURING_PATTERN: Message = Message::new(
+const USE_UNKNOWN_OBJECT_DESTRUCTURING_PATTERN: &Message = &Message::new(
     "useUnknownObjectDestructuringPattern",
     "Prefer the safe `: unknown` for a `{{method}}`{{append}} callback variable. The thrown error may be nullable, or may not have the expected shape.",
 );
-const WRONG_REST_TYPE_ANNOTATION_SUGGESTION: Message =
-    Message::new("wrongRestTypeAnnotationSuggestion", "Change existing type annotation to `: [unknown]`.");
-const WRONG_TYPE_ANNOTATION_SUGGESTION: Message =
-    Message::new("wrongTypeAnnotationSuggestion", "Change existing type annotation to `: unknown`.");
+const WRONG_REST_TYPE_ANNOTATION_SUGGESTION: &Message =
+    &Message::new("wrongRestTypeAnnotationSuggestion", "Change existing type annotation to `: [unknown]`.");
+const WRONG_TYPE_ANNOTATION_SUGGESTION: &Message =
+    &Message::new("wrongTypeAnnotationSuggestion", "Change existing type annotation to `: unknown`.");
 
 #[derive(Copy, Clone)]
 struct PromiseMethod {
@@ -80,9 +80,9 @@ fn is_flaggable_handler_type(ty: Type) -> bool {
 
 /// tsgolint only replaces the type. typescript-eslint replaces the annotation, starting at its colon.
 fn replace_type_annotation<'a>(fixer: Fixer<'a>, ty: TypeNode<'a>, unknown: &str) -> Fix {
-    match fixer.file().language().is_oxlint {
-        true => fixer.replace(ty.outer_span(), unknown),
-        false => fixer.replace(ty.annotation_span(), [": ", unknown].concat()),
+    match fixer.file().language().tool() {
+        Tool::Oxlint => fixer.replace(ty.outer_span(), unknown),
+        Tool::Eslint => fixer.replace(ty.annotation_span(), [": ", unknown].concat()),
     }
 }
 
@@ -92,7 +92,7 @@ fn report<'a>(argument: Func<'a>, info: PromiseMethod, cx: &Cx<'a, UseUnknownInC
         return;
     };
     let outer = utils::estree_span(Node::Param(catch_variable));
-    let at_variable = |message: Message| cx.report(outer, message).data("method", info.method).data("append", info.append);
+    let at_variable = |message: &'static Message| cx.report(outer, message).data("method", info.method).data("append", info.append);
     let type_annotation = catch_variable.ty();
 
     if catch_variable.is_rest() {
@@ -111,9 +111,11 @@ fn report<'a>(argument: Func<'a>, info: PromiseMethod, cx: &Cx<'a, UseUnknownInC
             let file = fixer.file();
             // tsgolint only treats `a => b`, where the `=>` follows the parameter, as having no parentheses.
             // `(a,) => b` has them.
-            let is_parenless = match file.language().is_oxlint {
-                true => argument.arrow_span().is_some_and(|arrow| skip_trivia(file.text(), inner.end) == arrow.start),
-                false => argument.is_arrow() && is_parenless_arrow_function(argument),
+            let is_parenless = match file.language().tool() {
+                Tool::Oxlint => {
+                    argument.arrow_span().is_some_and(|arrow| skip_trivia(file.text(), inner.end) == arrow.start)
+                }
+                Tool::Eslint => argument.is_arrow() && is_parenless_arrow_function(argument),
             };
             if is_parenless {
                 return vec![fixer.insert_before(inner, "("), fixer.insert_after(inner, ": unknown)")];
@@ -137,7 +139,7 @@ fn check_call<'a>(node: Expr<'a>, cx: &Cx<'a, UseUnknownInCatchCallbackVariable>
     let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = callee.kind() else {
         return;
     };
-    let is_oxlint = callee.file().language().is_oxlint;
+    let is_oxlint = callee.file().language().is_oxlint();
     // `(a?.catch)(..)` calls a `ChainExpression`.
     if callee.is_chain_root() {
         return;

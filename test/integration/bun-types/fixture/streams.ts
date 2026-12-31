@@ -85,6 +85,9 @@ expectType(new Blob([]).bytes()).is<Promise<Uint8Array<ArrayBuffer>>>();
 expectType(new Blob([]).json()).is<Promise<any>>();
 expectType(new Blob([]).formData()).is<Promise<FormData>>();
 expectType(new Blob([]).stream()).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
+expectType(new Blob([]).stream(1024)).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
+expectType(Bun.file("./foo.csv").stream(1024)).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
+expectType(Bun.s3.file("foo.csv").stream(1024)).is<ReadableStream<Uint8Array<ArrayBuffer>>>();
 
 Bun.file("./foo.csv").stream().pipeThrough(new TextDecoderStream("utf-16le", { fatal: true, ignoreBOM: true }));
 

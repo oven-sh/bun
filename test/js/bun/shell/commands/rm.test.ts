@@ -7,8 +7,9 @@
 import { $ } from "bun";
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "path";
+import { TestRegistry } from "registry";
 import { createTestBuilder, sortedShellOutput } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -21,14 +22,39 @@ beforeAll(() => {
   setDefaultTimeout(1000 * 60 * 5);
 });
 
-const BUN = bunExe();
-const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
-
 describe.concurrent("bunshell rm", () => {
-  TestBuilder.command`echo ${packagejson()} > package.json; ${BUN} install --linker hoisted &> ${DEV_NULL}; rm -rf node_modules/`
-    .ensureTempDir()
-    .doesNotExist("node_modules")
-    .runAsTest("node_modules");
+  test("node_modules", async () => {
+    using registry = new TestRegistry().start();
+    using dir = tempDir("rm-node_modules", {
+      "package.json": JSON.stringify({
+        dependencies: {
+          "@scoped/has-bin-entry": "1.0.0",
+          "dep-with-directory-bins": "1.0.0",
+          "no-deps": "2.0.0",
+          "one-range-dep": "1.0.0",
+        },
+      }),
+    });
+    const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url, BUN_INSTALL_CACHE_DIR: path.join(dir, ".cache") };
+    await $`${bunExe()} install --linker hoisted`.cwd(dir).env(env).quiet().throws(true);
+    expect(existsSync(path.join(dir, "node_modules/one-range-dep/node_modules/no-deps/package.json"))).toBeTrue();
+    expect(readdirSync(path.join(dir, "node_modules/.bin"))).not.toBeEmpty();
+    for (let i = 0; i < 100; i++) {
+      let nested = path.join(dir, "node_modules");
+      for (const name of [`package-${i}`, "lib", ".hidden", "nested"]) {
+        mkdirSync((nested = path.join(nested, name)));
+        for (const file of ["index.js", ".npmignore"]) writeFileSync(path.join(nested, file), "");
+      }
+    }
+
+    const { stdout, stderr, exitCode } = await $`rm -rf node_modules/`.cwd(dir).quiet();
+    expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(readdirSync(dir).sort()).toEqual([".cache", "bun.lock", "package.json"]);
+  });
 
   test("force", async () => {
     const files = {
@@ -145,9 +171,23 @@ foo/
     }
   });
 
-  // The DirTask parent/child hand-off had a lost-wakeup window between
-  // `subtask_count.load() > 1` and `need_to_wait.store(true)`: the last
-  // child could decrement and read `need_to_wait == false` in between,
+  test("-dv prints the directory it removed", async () => {
+    using dir = tempDir("rm-dv", { captured: {}, redirected: {} });
+    const captured = await $`rm -dv captured`.cwd(String(dir)).quiet();
+    const redirected = await $`rm -dv redirected > out`.cwd(String(dir)).quiet();
+    expect({
+      captured: { output: captured.stdout.toString(), exitCode: captured.exitCode },
+      redirected: { output: await Bun.file(path.join(String(dir), "out")).text(), exitCode: redirected.exitCode },
+      left: readdirSync(String(dir)),
+    }).toEqual({
+      captured: { output: "captured\n", exitCode: 0 },
+      redirected: { output: "redirected\n", exitCode: 0 },
+      left: ["out"],
+    });
+  });
+
+  // The DirTask parent/child hand-off had a lost-wakeup window: the last
+  // child could finish before the parent had said that it was waiting,
   // stranding the parent DirTask forever. A directory with exactly one
   // subdirectory is the minimal trigger; the window is a few instructions
   // so this is a stress probe rather than a deterministic repro.
@@ -211,32 +251,6 @@ foo/
     expect(exitCode).toBe(0);
   }, 120_000);
 });
-
-function packagejson() {
-  return `{
-  "name": "dummy",
-  "dependencies": {
-    "@biomejs/biome": "^1.5.3",
-    "@vscode/debugadapter": "^1.61.0",
-    "esbuild": "^0.17.15",
-    "eslint": "^8.20.0",
-    "eslint-config-prettier": "^8.5.0",
-    "mitata": "^0.1.3",
-    "peechy": "0.4.34",
-    "prettier": "3.2.2",
-    "react": "next",
-    "react-dom": "next",
-    "source-map-js": "^1.0.2",
-    "typescript": "^5.0.2"
-  },
-  "devDependencies": {
-    "@types/react": "^18.0.25",
-    "@typescript-eslint/eslint-plugin": "^5.31.0",
-    "@typescript-eslint/parser": "^5.31.0"
-  },
-  "version": "0.0.0"
-}`;
-}
 
 // Recursive `rm -rf` classifies each entry as a directory from readdir, then
 // later re-opens it by path on a worker thread. If that path is replaced by a
@@ -483,4 +497,61 @@ test("operands longer than the path scratch buffers are reported, not a crash", 
     ...(isWindows ? {} : { upToRoot: { exitCode: 1, stderr: 'rm: "/" may not be removed\n' } }),
   });
   expect(exitCode).toBe(0);
+});
+
+test.skipIf(isWindows)("the root check reads a backslash as part of a name, as the removal does", async () => {
+  // Without -r no directory can be removed, whatever the check decides.
+  const { exitCode, stderr } = await $`rm ${"/no-such-dir\\x\\y/.."}`.quiet();
+  expect(stderr.toString()).toBe('rm: "/no-such-dir\\x\\y/.." may not be removed\n');
+  expect(exitCode).toBe(1);
+});
+
+test("an empty operand names nothing", async () => {
+  using dir = tempDir("rm-empty-operand", { "a.txt": "", "sub/b.txt": "" });
+  const { exitCode } = await $`rm -rf ${""}`.cwd(String(dir)).quiet();
+  expect(readdirSync(String(dir), { recursive: true }).sort()).toEqual(["a.txt", "sub", path.join("sub", "b.txt")]);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each(["-v", "-d", "-r"])("rm %s of an empty operand leaves an empty working directory", async flag => {
+  using dir = tempDir("rm-empty-operand", { empty: {} });
+  const { exitCode, stderr } = await $`rm ${flag} ${""}`.cwd(path.join(String(dir), "empty")).quiet();
+  expect(readdirSync(String(dir))).toEqual(["empty"]);
+  expect(stderr.toString()).toBe("rm: No such file or directory\n");
+  expect(exitCode).toBe(1);
+});
+
+test("removes a directory that is written with ./", async () => {
+  using dir = tempDir("rm-dot-slash", { "sub/b.txt": "" });
+  const { exitCode } = await $`rm -r ./sub`.cwd(String(dir)).quiet();
+  expect(readdirSync(String(dir))).toEqual([]);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(!isWindows)("-f forgives a name that ends in . or .. only if its parent is not there", async () => {
+  using dir = tempDir("rm-dot", { "sub/b.txt": "" });
+  const results: Record<string, [string, number]> = {};
+  for (const operand of [".", "sub/.", "sub/b.txt/.", "sub/b.txt/..", "missing/.", "missing/..", "sub/missing/."]) {
+    const { exitCode, stderr } = await $`rm -rf ${operand}`.cwd(String(dir)).quiet();
+    results[operand] = [stderr.toString(), exitCode];
+  }
+  expect(results).toEqual({
+    ".": ["rm: .: Invalid argument\n", 1],
+    "sub/.": ["rm: sub/.: Invalid argument\n", 1],
+    "sub/b.txt/.": ["rm: sub/b.txt/.: Invalid argument\n", 1],
+    "sub/b.txt/..": ["rm: sub/b.txt/..: Invalid argument\n", 1],
+    "missing/.": ["", 0],
+    "missing/..": ["", 0],
+    "sub/missing/.": ["", 0],
+  });
+  expect(existsSync(path.join(String(dir), "sub", "b.txt"))).toBe(true);
+});
+
+test.skipIf(!isWindows)("refuses an operand that starts with two slashes", async () => {
+  using dir = tempDir("rm-two-slashes", { "sub/deep/b.txt": "" });
+  const operand = "//./" + path.join(String(dir), "sub").replaceAll("\\", "/");
+  const { exitCode, stderr } = await $`rm -rf ${operand}`.quiet();
+  expect(stderr.toString()).toBe(`rm: ${operand}: Invalid argument\n`);
+  expect(existsSync(path.join(String(dir), "sub", "deep", "b.txt"))).toBe(true);
+  expect(exitCode).toBe(1);
 });

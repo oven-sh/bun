@@ -27,7 +27,12 @@ InspectorBunFrontendDevServerAgent::InspectorBunFrontendDevServerAgent(JSC::JSGl
 {
 }
 
-InspectorBunFrontendDevServerAgent::~InspectorBunFrontendDevServerAgent() = default;
+InspectorBunFrontendDevServerAgent::~InspectorBunFrontendDevServerAgent()
+{
+    if (m_enabled) {
+        Bun__InspectorBunFrontendDevServerAgent__setEnabled(nullptr);
+    }
+}
 
 void InspectorBunFrontendDevServerAgent::didCreateFrontendAndBackend()
 {
@@ -127,12 +132,12 @@ void InspectorBunFrontendDevServerAgent__notifyClientDisconnected(InspectorBunFr
     agent->clientDisconnected(devServerId, connectionId);
 }
 
-void InspectorBunFrontendDevServerAgent__notifyBundleStart(InspectorBunFrontendDevServerAgent* agent, int devServerId, BunString* triggerFiles, size_t triggerFilesLen)
+void InspectorBunFrontendDevServerAgent__notifyBundleStart(InspectorBunFrontendDevServerAgent* agent, int devServerId, Bun::OwnedString* triggerFiles, size_t triggerFilesLen)
 {
     // Create a JSON array for the triggerFiles
     Ref<JSON::ArrayOf<String>> files = JSON::ArrayOf<String>::create();
     for (size_t i = 0; i < triggerFilesLen; i++) {
-        files->addItem(triggerFiles[i].transferToWTFString());
+        files->addItem(triggerFiles[i].transferToWTFString().releaseImpl());
     }
 
     agent->bundleStart(devServerId, WTF::move(files));
@@ -143,7 +148,7 @@ void InspectorBunFrontendDevServerAgent__notifyBundleComplete(InspectorBunFronte
     agent->bundleComplete(devServerId, durationMs);
 }
 
-void InspectorBunFrontendDevServerAgent__notifyBundleFailed(InspectorBunFrontendDevServerAgent* agent, int devServerId, BunString buildErrorsPayloadBase64)
+void InspectorBunFrontendDevServerAgent__notifyBundleFailed(InspectorBunFrontendDevServerAgent* agent, int devServerId, Bun::OwnedString buildErrorsPayloadBase64)
 {
     agent->bundleFailed(devServerId, buildErrorsPayloadBase64.transferToWTFString());
 }

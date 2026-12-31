@@ -1,5 +1,5 @@
 use crate::jest::{self, Ctx, Runner};
-use crate::jest_tests::padding_around_blocks;
+use crate::jest_tests::padding_around_blocks::{self, PaddedBlock};
 use bun_lint::prelude::*;
 
 /// This rule enforces a line of padding before and after 1 or more `afterAll` statements.
@@ -21,6 +21,6 @@ impl<const RUNNER: u8> Rule for PaddingAroundAfterAllBlocks<RUNNER> {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let ctx = Ctx { file: cx.file(), runner: Runner::of(RUNNER), report: &|at, message| cx.report(at, message) };
-        padding_around_blocks::run(&ctx, false);
+        padding_around_blocks::run(&ctx, PaddedBlock::AfterAll);
     }
 }

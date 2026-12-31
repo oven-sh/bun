@@ -1,0 +1,225 @@
+warning: `severity` takes bools `major` and `minor`, and 1 of its 1 calls passes bare `true`/`false` for both. At `severity(true, false)` nothing says which is which
+  --> $DIR/stringly_state.rs:93:4
+   |
+LL | fn severity(major: bool, minor: bool) -> u8 {
+   |    ^^^^^^^^
+   |
+note: one of those calls
+  --> $DIR/stringly_state.rs:390:13
+   |
+LL |     let _ = severity(true, false) + tier(3) as u8;
+   |             ^^^^^^^^^^^^^^^^^^^^^
+   = help: give `major` and `minor` a two-variant enum each, or an options struct, so every call names what it sets
+   = note: `#[warn(bare_bool_args)]` on by default
+
+warning: `kind` is only ever one of "download", "extract"
+  --> $DIR/stringly_state.rs:6:5
+   |
+LL |     kind: &'static str,
+   |     ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:21:8
+   |
+LL |     if t.kind == "download" { t.id } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+   = note: `#[warn(stringly_state)]` on by default
+
+warning: `name` is only ever one of "link", "resolve"
+  --> $DIR/stringly_state.rs:26:5
+   |
+LL |     name: Vec<u8>,
+   |     ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:41:5
+   |
+LL |     match p.name.as_slice() {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `label` is only ever one of "fast", "slow"
+  --> $DIR/stringly_state.rs:49:5
+   |
+LL |     label: String,
+   |     ^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:65:5
+   |
+LL |     m.label.eq_ignore_ascii_case("FAST")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `scheme` is only ever one of "ws", "wss"
+  --> $DIR/stringly_state.rs:70:5
+   |
+LL |     scheme: &'static [u8],
+   |     ^^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:89:5
+   |
+LL |     matches!(c.scheme, b"wss") == (c.port == 443)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `color` is only ever one of "green", "red", "yellow"
+  --> $DIR/stringly_state.rs:94:9
+   |
+LL |     let mut color = "green";
+   |         ^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:102:15
+   |
+LL |     } else if color == "yellow" {
+   |               ^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `level` is only ever one of "hi", "lo"
+  --> $DIR/stringly_state.rs:111:9
+   |
+LL |     let level = if n > 9 { "hi" } else { "lo" };
+   |         ^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:112:21
+   |
+LL |     matches!(level, "hi")
+   |                     ^^^^
+   = help: make it an enum
+
+warning: `step` is only ever one of "emit", "parse"
+  --> $DIR/stringly_state.rs:118:5
+   |
+LL |     step: &'static str,
+   |     ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:127:5
+   |
+LL |     s.step == "parse"
+   |     ^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `name` is only ever one of "a", "b", "c"
+  --> $DIR/stringly_state.rs:168:5
+   |
+LL |     name: &'static str,
+   |     ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:176:5
+   |
+LL |     n.name == "a"
+   |     ^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `level` is only ever one of "hi", "lo", "mid"
+  --> $DIR/stringly_state.rs:298:5
+   |
+LL |     level: &'static str,
+   |     ^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:311:5
+   |
+LL |     o.level == "hi" && o.n < 5
+   |     ^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `state` is only ever one of "off", "on"
+  --> $DIR/stringly_state.rs:316:9
+   |
+LL |     pub state: &'static str,
+   |         ^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:324:5
+   |
+LL |     p.state == "on"
+   |     ^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `phase` is only ever one of "defer", "source"
+  --> $DIR/stringly_state.rs:342:4
+   |
+LL | fn phase(n: u8) -> Option<&'static str> {
+   |    ^^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:353:5
+   |
+LL |     name == Some("defer")
+   |     ^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `name` is only ever one of "check", "lint"
+  --> $DIR/stringly_state.rs:355:12
+   |
+LL | fn command(name: &[u8]) -> bool {
+   |            ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:356:5
+   |
+LL |     same(name, b"check")
+   |     ^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `tag` is only ever one of "a", "b", "c"
+  --> $DIR/stringly_state.rs:411:5
+   |
+LL |     tag: &'static str,
+   |     ^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:423:5
+   |
+LL |     inner(true).tag == "a" || tagged("c").0.tag == "a"
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `tag` is only ever one of "a", "b"
+  --> $DIR/stringly_state.rs:416:9
+   |
+LL |     let tag = if is_first { "a" } else { "b" };
+   |         ^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:423:5
+   |
+LL |     inner(true).tag == "a" || tagged("c").0.tag == "a"
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `OWN` is only ever one of "a", "b"
+  --> $DIR/stringly_state.rs:451:8
+   |
+LL | static OWN: Racy<&str> = Racy::new("a");
+   |        ^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:455:28
+   |
+LL |     SHARED.get() == "a" || OWN.get() == "a"
+   |                            ^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `mode` is only ever one of "a", "b"
+  --> $DIR/stringly_state.rs:462:9
+   |
+LL |     let mode = if is_fixed { FIXED } else { "b" };
+   |         ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:463:5
+   |
+LL |     mode == "a"
+   |     ^^^^^^^^^^^
+   = help: make it an enum
+
+warning: 17 warnings emitted
+

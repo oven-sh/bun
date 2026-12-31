@@ -14,24 +14,24 @@ enum AllowInterfaces {
     WithSingleExtends,
 }
 
-const NO_EMPTY_INTERFACE: Message = Message::new(
+const NO_EMPTY_INTERFACE: &Message = &Message::new(
     "noEmptyInterface",
     "An empty interface declaration allows any non-nullish value, including literals like `0` and `\"\"`.\n- If that's what you want, disable this lint rule with an inline comment or configure the '{{ option }}' rule option.\n- If you want a type meaning \"any object\", you probably want `object` instead.\n- If you want a type meaning \"any value\", you probably want `unknown` instead.",
 );
-const NO_EMPTY_INTERFACE_WITH_SUPER: Message = Message::new(
+const NO_EMPTY_INTERFACE_WITH_SUPER: &Message = &Message::new(
     "noEmptyInterfaceWithSuper",
     "An interface declaring no members is equivalent to its supertype.",
 );
-const NO_EMPTY_OBJECT: Message = Message::new(
+const NO_EMPTY_OBJECT: &Message = &Message::new(
     "noEmptyObject",
     "The `{}` (\"empty object\") type allows any non-nullish value, including literals like `0` and `\"\"`.\n- If that's what you want, disable this lint rule with an inline comment or configure the '{{ option }}' rule option.\n- If you want a type meaning \"any object\", you probably want `object` instead.\n- If you want a type meaning \"any value\", you probably want `unknown` instead.",
 );
-const REPLACE_EMPTY_INTERFACE: Message =
-    Message::new("replaceEmptyInterface", "Replace empty interface with `{{replacement}}`.");
-const REPLACE_EMPTY_INTERFACE_WITH_SUPER: Message =
-    Message::new("replaceEmptyInterfaceWithSuper", "Replace empty interface with a type alias.");
-const REPLACE_EMPTY_OBJECT_TYPE: Message =
-    Message::new("replaceEmptyObjectType", "Replace `{}` with `{{replacement}}`.");
+const REPLACE_EMPTY_INTERFACE: &Message =
+    &Message::new("replaceEmptyInterface", "Replace empty interface with `{{replacement}}`.");
+const REPLACE_EMPTY_INTERFACE_WITH_SUPER: &Message =
+    &Message::new("replaceEmptyInterfaceWithSuper", "Replace empty interface with a type alias.");
+const REPLACE_EMPTY_OBJECT_TYPE: &Message =
+    &Message::new("replaceEmptyObjectType", "Replace `{}` with `{{replacement}}`.");
 
 const REPLACEMENTS: [&str; 2] = ["object", "unknown"];
 
@@ -52,7 +52,7 @@ fn replace_interface<'a>(fixer: Fixer<'a>, interface: Interface<'a>, ty: &[u8]) 
 fn is_merged_with_other_declaration<'a>(statement: Stmt<'a>, interface: Interface<'a>) -> bool {
     // typescript-eslint looks in the type parameters' scope if there are any, oxlint in the scope that has the name.
     let (scope, name) = (Node::Stmt(statement).scope(), interface.name().name());
-    let symbol = if statement.file().language().is_oxlint { scope.resolve_name(name) } else { scope.get_name(name) };
+    let symbol = if statement.file().language().is_oxlint() { scope.resolve_name(name) } else { scope.get_name(name) };
     let Some(symbol) = symbol else {
         return false;
     };
@@ -83,7 +83,7 @@ impl NoEmptyObjectType {
         let should_suggest =
             !statement.is_default_export() && !is_merged_with_other_declaration(statement, interface);
         // oxlint points at the braces.
-        let report_span = if cx.language().is_oxlint { interface.body_span() } else { interface.name().span() };
+        let report_span = if cx.language().is_oxlint() { interface.body_span() } else { interface.name().span() };
         let Some(extended) = extends.first() else {
             let report = cx.report(report_span, NO_EMPTY_INTERFACE).data("option", "allowInterfaces");
             if should_suggest {
@@ -116,6 +116,8 @@ impl NoEmptyObjectType {
             Node::Type(parent) => parent.tag() == TypeTag::Intersection,
             Node::Stmt(parent) => match parent.kind() {
                 StmtKind::TypeAlias(alias) => self.allows_name(alias.name()),
+                // `declare module "a" with {}`
+                StmtKind::Module(_) => true,
                 _ => false,
             },
             _ => false,

@@ -9,7 +9,7 @@
 
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, describeWithContainer, tempDir } from "harness";
+import { bunEnv, bunExe, describeWithContainer, isASAN, isDebug, tempDir } from "harness";
 import net from "node:net";
 import path from "node:path";
 import {
@@ -141,8 +141,6 @@ function gate() {
   });
 }
 
-// `expect(promise).rejects` on a pending promise re-enters the event loop (#33261). A continuation after
-// `await sql.listen()` runs inside a socket callback, where that drops the outer dispatch's remaining events.
 async function rejection(promise: Promise<unknown>): Promise<unknown> {
   try {
     await promise;
@@ -375,6 +373,8 @@ describe.concurrent("in a subprocess", () => {
     // of payload strings as free memory), after which a correct
     // implementation shows roughly no growth and leaking one string per
     // notification shows the pass's full payload volume.
+    // Steady state moves by a few MiB between passes, and by up to 8 under ASAN.
+    const leak = isASAN || isDebug ? 48 : 24;
     const result = await run(
       `
       const channels = ["a", "b", "c", "d"];
@@ -394,9 +394,9 @@ describe.concurrent("in a subprocess", () => {
         await pass();
         return Math.round((rss() - base) / 1024 / 1024);
       };
-      // 256 KiB per segment, 96 segments = 24 MiB per pass.
-      const small = await measure(segment(256, Buffer.alloc(1024, 0x61).toString()), 96);
-      const large = await measure(segment(4, Buffer.alloc(64 * 1024, 0x62).toString()), 96);
+      // 256 KiB per segment.
+      const small = await measure(segment(256, Buffer.alloc(1024, 0x61).toString()), ${leak * 4});
+      const large = await measure(segment(4, Buffer.alloc(64 * 1024, 0x62).toString()), ${leak * 4});
       console.log(JSON.stringify({ small, large }));
       await sql.close();
     `,
@@ -405,10 +405,9 @@ describe.concurrent("in a subprocess", () => {
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
     const growth = JSON.parse(result.stdout);
-    // Steady state moves by a few MiB between passes; a leak adds ~24 MiB.
     expect(growth).toEqual({ small: expect.any(Number), large: expect.any(Number) });
-    expect(growth.small, JSON.stringify(growth)).toBeLessThan(6);
-    expect(growth.large, JSON.stringify(growth)).toBeLessThan(6);
+    expect(growth.small, JSON.stringify(growth)).toBeLessThan(leak / 4);
+    expect(growth.large, JSON.stringify(growth)).toBeLessThan(leak / 4);
   }, 30_000);
 });
 
@@ -735,7 +734,6 @@ describe.concurrent("unlisten", () => {
     const unlistening = subscription.unlisten();
     await server.untilQuery(queries => queries.includes('UNLISTEN "ch"'));
     server.dropConnections();
-    // Plain await: this continuation is inside the mock's data callback (see the reconnect suite).
     expect(await unlistening).toBeUndefined();
     expect(server.queries).toEqual(['LISTEN "keep"', 'LISTEN "ch"', 'UNLISTEN "ch"']);
   });
@@ -943,10 +941,6 @@ describe.concurrent("reconnect", () => {
     const got = Promise.withResolvers<string>();
     await sql.listen("ch", got.resolve, repaired.after(2));
 
-    // Plain awaits rather than expect().rejects: that one runs the event loop
-    // re-entrantly (#33261), and this code is still inside the dropped
-    // connection's data callback; on Windows the inner run frees the socket
-    // under it (#39643).
     const outcome = (promise: Promise<unknown>) =>
       promise.then(
         () => "resolved",
@@ -1019,7 +1013,6 @@ describe.concurrent("close()", () => {
     await using server = await mockServer();
     const sql = client(server.url);
     await sql.listen("keep", () => {});
-    // Plain awaits: this continuation is inside the live connection's data callback (see the reconnect suite).
     const outcome = sql
       .listen("ch", () => {})
       .then(

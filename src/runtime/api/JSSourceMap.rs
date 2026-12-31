@@ -74,9 +74,8 @@ pub(crate) fn find_source_map<'a>(
 
     let source_url = source_url_slice.slice();
 
-    // SAFETY: `bun_vm()` returns the live per-thread VM for a Bun-owned global.
-    let vm = global.bun_vm().as_mut();
-    let Some(source_map) = vm.source_mappings().get(source_url) else {
+    let vm = global.bun_vm();
+    let Some(source_map) = vm.source_mappings.get(source_url) else {
         return Ok(None);
     };
     drop(source_url_slice);
@@ -194,24 +193,21 @@ impl JSSourceMap {
 
     fn mapping_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
         let name_index = mapping.name_index;
-        if name_index >= 0 {
+        if let Ok(index) = usize::try_from(name_index) {
             if let Some(name) = self.sourcemap.mappings.get_name(name_index) {
                 return bun_string_jsc::create_utf8_for_js(global, name);
-            } else {
-                let index = usize::try_from(name_index).expect("int cast");
-                if index < self.names.len() {
-                    return self.names[index].to_js(global);
-                }
+            } else if let Some(name) = self.names.get(index) {
+                return name.to_js(global);
             }
         }
         Ok(JSValue::UNDEFINED)
     }
 
     fn source_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {
-        let source_index = mapping.source_index;
-        if source_index >= 0 && source_index < i32::try_from(self.sources.len()).expect("int cast")
+        if let Ok(index) = usize::try_from(mapping.source_index)
+            && let Some(source) = self.sources.get(index)
         {
-            return self.sources[usize::try_from(source_index).expect("int cast")].to_js(global);
+            return source.to_js(global);
         }
         Ok(JSValue::UNDEFINED)
     }
@@ -223,31 +219,24 @@ impl JSSourceMap {
         column_number: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let [line_number, column_number] = get_line_column(global, line_number, column_number)?;
-        if line_number < 0 || column_number < 0 {
+        let [Some(line), Some(column)] =
+            get_line_column(global, line_number, column_number)?.map(Ordinal::try_from_zero_based)
+        else {
             return Ok(JSValue::create_empty_object(global, 0));
-        }
+        };
 
-        let Some(mapping) = self.sourcemap.find_mapping(
-            Ordinal::from_zero_based(line_number),
-            Ordinal::from_zero_based(column_number),
-        ) else {
+        let Some(mapping) = self.sourcemap.find_mapping(line, column) else {
             return Ok(JSValue::create_empty_object(global, 0));
         };
         let name = self.mapping_name_to_js(global, &mapping)?;
         let source = self.source_name_to_js(global, &mapping)?;
-        // SAFETY: C++ FFI; arguments are valid JSValues and a live JSGlobalObject.
-        // `as_ptr()` derives `*mut` via the struct's `UnsafeCell` interior, so the
-        // C++ callee may mutate the global without laundering a read-only pointer.
-        Ok(unsafe {
-            Bun__createNodeModuleSourceMapOriginObject(
-                global.as_mut_ptr(),
-                name,
-                JSValue::js_number(mapping.original.lines.zero_based() as f64),
-                JSValue::js_number(mapping.original.columns.zero_based() as f64),
-                source,
-            )
-        })
+        Ok(Bun__createNodeModuleSourceMapOriginObject(
+            global,
+            name,
+            JSValue::js_number(mapping.original.lines.zero_based() as f64),
+            JSValue::js_number(mapping.original.columns.zero_based() as f64),
+            source,
+        ))
     }
 
     pub(crate) fn find_entry(
@@ -257,34 +246,27 @@ impl JSSourceMap {
         column_offset: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let [line_offset, column_offset] = get_line_column(global, line_offset, column_offset)?;
-        if line_offset < 0 || column_offset < 0 {
+        let [Some(line), Some(column)] =
+            get_line_column(global, line_offset, column_offset)?.map(Ordinal::try_from_zero_based)
+        else {
             return Ok(JSValue::create_empty_object(global, 0));
-        }
+        };
 
-        let Some(mapping) = self.sourcemap.find_mapping(
-            Ordinal::from_zero_based(line_offset),
-            Ordinal::from_zero_based(column_offset),
-        ) else {
+        let Some(mapping) = self.sourcemap.find_mapping(line, column) else {
             return Ok(JSValue::create_empty_object(global, 0));
         };
 
         let name = self.mapping_name_to_js(global, &mapping)?;
         let source = self.source_name_to_js(global, &mapping)?;
-        // SAFETY: C++ FFI; arguments are valid JSValues and a live JSGlobalObject.
-        // `as_ptr()` derives `*mut` via the struct's `UnsafeCell` interior, so the
-        // C++ callee may mutate the global without laundering a read-only pointer.
-        Ok(unsafe {
-            Bun__createNodeModuleSourceMapEntryObject(
-                global.as_mut_ptr(),
-                JSValue::js_number(mapping.generated.lines.zero_based() as f64),
-                JSValue::js_number(mapping.generated.columns.zero_based() as f64),
-                JSValue::js_number(mapping.original.lines.zero_based() as f64),
-                JSValue::js_number(mapping.original.columns.zero_based() as f64),
-                source,
-                name,
-            )
-        })
+        Ok(Bun__createNodeModuleSourceMapEntryObject(
+            global,
+            JSValue::js_number(mapping.generated.lines.zero_based() as f64),
+            JSValue::js_number(mapping.generated.columns.zero_based() as f64),
+            JSValue::js_number(mapping.original.lines.zero_based() as f64),
+            JSValue::js_number(mapping.original.columns.zero_based() as f64),
+            source,
+            name,
+        ))
     }
 }
 
@@ -302,16 +284,16 @@ fn get_line_column(
 
 // Hand-written in `src/jsc/modules/NodeModuleModule.cpp`.
 unsafe extern "C" {
-    fn Bun__createNodeModuleSourceMapOriginObject(
-        globalObject: *mut JSGlobalObject,
+    safe fn Bun__createNodeModuleSourceMapOriginObject(
+        globalObject: &JSGlobalObject,
         name: JSValue,
         line: JSValue,
         column: JSValue,
         source: JSValue,
     ) -> JSValue;
 
-    fn Bun__createNodeModuleSourceMapEntryObject(
-        globalObject: *mut JSGlobalObject,
+    safe fn Bun__createNodeModuleSourceMapEntryObject(
+        globalObject: &JSGlobalObject,
         generatedLine: JSValue,
         generatedColumn: JSValue,
         originalLine: JSValue,

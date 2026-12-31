@@ -12,11 +12,11 @@ pub struct JsxMaxDepth {
     max: u32,
 }
 
-const WRONG_DEPTH: Message = Message::new(
+const WRONG_DEPTH: &Message = &Message::new(
     "wrongDepth",
     "Expected the depth of nested jsx elements to be <= {{needed}}, but found {{found}}.",
 );
-const JSX_MAX_DEPTH: Message = Message::new(
+const JSX_MAX_DEPTH: &Message = &Message::new(
     "",
     "JSX nesting depth of {{depth}} exceeds the configured maximum of {{max}}",
 );
@@ -61,7 +61,7 @@ impl Rule for JsxMaxDepth {
     }
 
     fn enter<'a>(&self, node: Node<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let parent = node.parent();
         // `getDepth`. oxlint counts the enclosing elements, whatever is in between.
         let is_child = matches!(parent, Node::Expr(parent) if parent.tag() == ExprTag::Jsx);
@@ -150,9 +150,9 @@ impl Rule for JsxMaxDepth {
         // Several reports can be at the same node.
         utils::sort::sort_by_key(&mut found, |it| it.listener);
         // oxlint has its own message.
-        let (message, depth, max) = match cx.language().is_oxlint {
-            true => (JSX_MAX_DEPTH, "depth", "max"),
-            false => (WRONG_DEPTH, "found", "needed"),
+        let (message, depth, max) = match cx.language().tool() {
+            Tool::Oxlint => (JSX_MAX_DEPTH, "depth", "max"),
+            Tool::Eslint => (WRONG_DEPTH, "found", "needed"),
         };
         for it in found {
             cx.report(it.node, message)

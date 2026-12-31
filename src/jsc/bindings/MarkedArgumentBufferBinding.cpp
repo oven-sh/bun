@@ -14,6 +14,8 @@ extern "C" SUPPRESS_ASAN void MarkedArgumentBuffer__run(
 {
     JSC::MarkedArgumentBuffer args;
     callback(ctx, &args);
+    // Most callbacks only root values in the buffer and never ask whether it has overflowed, and ~MarkedVector() asserts that a grown buffer was asked.
+    args.overflowCheckNotNeeded();
 }
 
 extern "C" void MarkedArgumentBuffer__append(void* args, JSC::EncodedJSValue value)
@@ -35,4 +37,11 @@ extern "C" JSC::EncodedJSValue MarkedArgumentBuffer__constructArray(void* ptr, J
         return {};
     }
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), args)));
+}
+
+extern "C" JSC::EncodedJSValue MarkedArgumentBuffer__constructArrayOfRange(void* ptr, JSC::JSGlobalObject* globalObject, size_t start, size_t end)
+{
+    auto& args = *static_cast<JSC::MarkedArgumentBuffer*>(ptr);
+    RELEASE_ASSERT(start <= end && end <= args.size());
+    return JSC::JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), args.begin() + start, end - start));
 }

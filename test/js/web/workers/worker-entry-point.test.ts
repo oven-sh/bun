@@ -37,6 +37,7 @@ describe.concurrent("package.json imports alias as the entry point", () => {
       },
       {
         ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
         LSAN_OPTIONS:
           bunEnv.LSAN_OPTIONS ??
@@ -65,4 +66,25 @@ describe.concurrent("package.json imports alias as the entry point", () => {
     );
     expect(exitCode).toBe(0);
   });
+});
+
+test("a worker that runs fires no error event for a package.json that is not JSON", async () => {
+  // The parent starts outside the folder, so the worker is the first to read the file.
+  const { stdout, stderr, exitCode } = await runWorkerFixture({
+    "sub/package.json": "not json",
+    "main.js": `
+      const { Worker } = require("node:worker_threads");
+      process.chdir("sub");
+      const worker = new Worker(
+        'setTimeout(() => require("node:worker_threads").parentPort.postMessage("hi"), 1);',
+        { eval: true },
+      );
+      worker.on("error", error => console.log("error:", error.message));
+      worker.on("message", data => console.log("message:", data));
+      worker.on("exit", code => console.log("exit:", code));
+    `,
+  });
+  expect(stderr).toBe("");
+  expect(stdout).toBe("message: hi\nexit: 0\n");
+  expect(exitCode).toBe(0);
 });

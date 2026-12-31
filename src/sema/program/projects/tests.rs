@@ -2,14 +2,14 @@
 
 use super::*;
 use crate::program::code_test_host::{StatementsHost, TestBuild, load_files, with_compile_context};
-use crate::resolve::{CodeHost, CodeOptions};
+use crate::resolve::{CaseSensitivity, CodeHost, CodeOptions};
 
 const ES2015_CONFIG: &str = "{ compilerOptions: { target: \"es2015\" } }";
 const UNREADABLE_CONFIG: &str = "unreadable";
 
 struct UnreadableConfigs {
     config_paths: &'static [&'static str],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     lookups: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -24,7 +24,7 @@ impl UnreadableConfigs {
     fn new(config_paths: &'static [&'static str]) -> UnreadableConfigs {
         UnreadableConfigs {
             config_paths,
-            is_case_sensitive: true,
+            case_sensitivity: CaseSensitivity::Sensitive,
             lookups: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
         }
@@ -61,8 +61,8 @@ impl Host for UnreadableConfigs {
         Vec::new()
     }
 
-    fn is_case_sensitive(&self) -> bool {
-        self.is_case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
 
     fn script_kind(&self, _path: &[u8]) -> Option<ScriptKind> {
@@ -142,9 +142,12 @@ fn assert_program_governs(context: &CodeLoadContext<'_, '_, '_>, path: &[u8]) {
     assert!(context.projects.governing(context, path).is_none());
 }
 
-fn count_configuration_reads(config_path: &'static str, is_case_sensitive: bool) -> usize {
+fn count_configuration_reads(
+    config_path: &'static str,
+    case_sensitivity: CaseSensitivity,
+) -> usize {
     let host = UnreadableConfigs {
-        is_case_sensitive,
+        case_sensitivity,
         ..UnreadableConfigs::new(&["/p/tsconfig.json"])
     };
     let build = Build {
@@ -303,9 +306,18 @@ fn program_with_configuration_file() -> Options {
 
 #[test]
 fn program_configuration_is_not_read() {
-    assert_eq!(count_configuration_reads("/p/tsconfig.json", true), 0);
-    assert_ne!(count_configuration_reads("/P/tsconfig.json", true), 0);
-    assert_eq!(count_configuration_reads("/P/tsconfig.json", false), 0);
+    assert_eq!(
+        count_configuration_reads("/p/tsconfig.json", CaseSensitivity::Sensitive),
+        0
+    );
+    assert_ne!(
+        count_configuration_reads("/P/tsconfig.json", CaseSensitivity::Sensitive),
+        0
+    );
+    assert_eq!(
+        count_configuration_reads("/P/tsconfig.json", CaseSensitivity::Insensitive),
+        0
+    );
 }
 
 #[test]

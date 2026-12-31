@@ -8,16 +8,16 @@ use bun_lint::utils::eslint_utils::{StaticValue, get_static_value};
 /// Disallow comparing an enum value with a non-enum value.
 pub struct NoUnsafeEnumComparison;
 
-const MISMATCHED_CASE: Message = Message::new(
+const MISMATCHED_CASE: &Message = &Message::new(
     "mismatchedCase",
     "The case statement does not have a shared enum type with the switch predicate.",
 );
-const MISMATCHED_CONDITION: Message = Message::new(
+const MISMATCHED_CONDITION: &Message = &Message::new(
     "mismatchedCondition",
     "The two values in this comparison do not have a shared enum type.",
 );
-const REPLACE_VALUE_WITH_ENUM: Message =
-    Message::new("replaceValueWithEnum", "Replace with an enum value comparison.");
+const REPLACE_VALUE_WITH_ENUM: &Message =
+    &Message::new("replaceValueWithEnum", "Replace with an enum value comparison.");
 
 /// Returns how to write the member of the enum `enum_type` that has `value`'s static value.
 fn enum_key_of_value<'a>(enum_type: Type<'a>, value: Expr<'a>) -> Option<Vec<u8>> {
@@ -64,7 +64,7 @@ impl Rule for NoUnsafeEnumComparison {
             return;
         }
         // oxlint points at the left side.
-        let report_span = if cx.language().is_oxlint { left.outer_span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { left.outer_span() } else { node.span() };
         let report = cx.report(report_span, MISMATCHED_CONDITION).comments_apply_at(node.span()).labels_with(|labels| {
             labels.first(format!("Left operand: {}", bstr::BStr::new(&left_type.to_text())));
             labels.push(right.outer_span(), format!("Right operand: {}", bstr::BStr::new(&right_type.to_text())));
@@ -92,7 +92,7 @@ impl Rule for NoUnsafeEnumComparison {
         };
         if is_mismatched_enum_comparison_types(discriminant.ty(), test.ty()) {
             // oxlint points at the `switch`'s discriminant.
-            let report_span = if cx.language().is_oxlint { discriminant.outer_span() } else { node.span() };
+            let report_span = if cx.language().is_oxlint() { discriminant.outer_span() } else { node.span() };
             cx.report(report_span, MISMATCHED_CASE).comments_apply_at(node.span()).labels_with(|labels| {
                 labels.first(format!("Switch value: {}", bstr::BStr::new(&discriminant.ty().to_text())));
                 labels.push(test.outer_span(), format!("Case value: {}", bstr::BStr::new(&test.ty().to_text())));

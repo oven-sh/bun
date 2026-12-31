@@ -3,7 +3,7 @@ use bun_lint::prelude::*;
 /// Disallow the use of `arguments.caller` or `arguments.callee`.
 pub struct NoCaller;
 
-const UNEXPECTED: Message = Message::new("unexpected", "Avoid arguments.{{prop}}.");
+const UNEXPECTED: &Message = &Message::new("unexpected", "Avoid arguments.{{prop}}.");
 
 impl Rule for NoCaller {
     const META: Meta = Meta::eslint("no-caller", Kind::Suggestion);
@@ -33,7 +33,7 @@ impl Rule for NoCaller {
         let prop = prop.strip_prefix(b"#").unwrap_or(prop);
         if matches!(prop, b"callee" | b"caller") && obj.is_ident("arguments") && ast_utils::is_member_expression(e) {
             // oxlint reports at the property.
-            let report_span = if cx.language().is_oxlint { name.span() } else { e.span() };
+            let report_span = if cx.language().is_oxlint() { name.span() } else { e.span() };
             cx.report(report_span, UNEXPECTED).data("prop", prop);
         }
     }

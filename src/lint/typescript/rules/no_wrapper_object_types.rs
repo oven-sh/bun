@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 /// Disallow using confusing built-in primitive class wrappers.
 pub struct NoWrapperObjectTypes;
 
-const BANNED_CLASS_TYPE: Message = Message::new(
+const BANNED_CLASS_TYPE: &Message = &Message::new(
     "bannedClassType",
     "Prefer using the primitive `{{preferred}}` as a type name, rather than the upper-cased `{{typeName}}`.",
 );
@@ -54,24 +54,24 @@ impl Rule for NoWrapperObjectTypes {
             return;
         };
         let preferred = match name.bytes() {
-            b"BigInt" => "bigint",
-            b"Boolean" => "boolean",
-            b"Number" => "number",
-            b"Object" => "object",
-            b"String" => "string",
-            b"Symbol" => "symbol",
+            b"BigInt" => Keyword::BigInt,
+            b"Boolean" => Keyword::Boolean,
+            b"Number" => Keyword::Number,
+            b"Object" => Keyword::Object,
+            b"String" => Keyword::String,
+            b"Symbol" => Keyword::Symbol,
             _ => return,
         };
         if !is_reference_to_global(name.name(), ty, &mut cx.state) {
             return;
         }
         cx.report(name, BANNED_CLASS_TYPE)
-            .data("preferred", preferred)
+            .data("preferred", preferred.text())
             .data("typeName", name)
             // `Object` accepts a primitive and `object` doesn't, so `const a: object = 1` is an error.
             .fix_where_safe(
-                || preferred != "object",
-                |fixer| (!is_heritage(ty)).then(|| fixer.replace(name, preferred)),
+                || preferred != Keyword::Object,
+                |fixer| (!is_heritage(ty)).then(|| fixer.replace(name, preferred.text())),
             );
     }
 }

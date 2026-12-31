@@ -509,18 +509,23 @@ impl TypeKind {
     }
 }
 
+/// What `Env::data` holds that is reported. It never goes back.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reportable {
+    Nothing,
+    /// A ref, the value of one, a function that reads one.
+    Refs,
+    /// A guard, with or without refs.
+    Guards,
+}
+
 struct Env {
     joins: Joins,
-    /// `EnvironmentConfig::captured_refs_are_known_in_functions`
-    looks_into_functions: bool,
     /// Whether the type of any identifier is that of a ref or of the value of one.
     has_ref_types: bool,
     /// By identifier. Empty if none is a ref's or a ref value's.
     type_kinds: Vec<TypeKind>,
-    /// Whether `data` holds anything that is reported: a ref, the value of one, a guard, a function that reads one.
-    has_refs: bool,
-    /// Whether `data` holds a guard.
-    has_guards: bool,
+    reportable: Reportable,
     changed: bool,
     /// Counts the rounds of all functions.
     round: u32,
@@ -549,14 +554,12 @@ impl Env {
                 values: Joined::default(),
                 returned: Joined::default(),
             },
-            looks_into_functions: env.config.captured_refs_are_known_in_functions,
             has_ref_types,
             type_kinds: match has_ref_types {
                 true => env.identifiers.iter().map(type_kind_of).collect(),
                 false => Vec::new(),
             },
-            has_refs: false,
-            has_guards: false,
+            reportable: Reportable::Nothing,
             changed: false,
             round: 0,
             read_in: vec![Cell::new(0); env.identifiers.len()],
@@ -590,18 +593,18 @@ impl Env {
     /// Whether another round after the one that began as `round` would change nothing: nothing was changed after
     /// it was read, so it would read the same, and join it with what already has it. A join of refs makes a new id.
     fn is_settled_since(&self, round: u32) -> bool {
-        !self.has_refs && self.read_before_change_in < round
+        self.reportable == Reportable::Nothing && self.read_before_change_in < round
     }
 
     /// Whether to look for what is reported. A debug build always looks, and asserts what it finds.
     #[inline]
     fn may_report(&self) -> bool {
-        self.has_refs || cfg!(debug_assertions)
+        self.reportable != Reportable::Nothing || cfg!(debug_assertions)
     }
 
     #[inline]
     fn may_report_guards(&self) -> bool {
-        self.has_guards || cfg!(debug_assertions)
+        self.reportable == Reportable::Guards || cfg!(debug_assertions)
     }
 
     #[inline]
@@ -651,13 +654,14 @@ impl Env {
                 return;
             }
             RefAccessType::Nullable => {}
-            RefAccessType::Guard { .. } => {
-                self.has_refs = true;
-                self.has_guards = true;
+            RefAccessType::Guard { .. } => self.reportable = Reportable::Guards,
+            RefAccessType::Ref { .. } | RefAccessType::RefValue { .. } => {
+                self.reportable = self.reportable.max(Reportable::Refs);
             }
-            RefAccessType::Ref { .. } | RefAccessType::RefValue { .. } => self.has_refs = true,
             RefAccessType::Structure { fn_type, .. } => {
-                self.has_refs |= fn_type.as_ref().is_some_and(|it| it.read_ref_effect);
+                if fn_type.as_ref().is_some_and(|it| it.read_ref_effect) {
+                    self.reportable = self.reportable.max(Reportable::Refs);
+                }
             }
         }
         if current.is_some_and(|current| is_the_same(value.view(), current.view())) {
@@ -881,7 +885,7 @@ fn guard_check(errors: &mut Vec<CompilerDiagnostic>, operand: &Place, env: &Env)
         env.peek(operand.identifier),
         Some(RefAccessType::Guard { .. })
     ) {
-        debug_assert!(env.has_guards);
+        debug_assert!(env.reportable == Reportable::Guards);
         errors.push(ref_access_error(
             operand.loc,
             "Cannot access ref value during render",
@@ -893,7 +897,7 @@ fn guard_check(errors: &mut Vec<CompilerDiagnostic>, operand: &Place, env: &Env)
 
 pub(crate) fn validate_no_ref_access_in_render(func: &HirFunction, env: &mut Environment) {
     let mut ref_env = Env::new(env);
-    collect_temporaries_sidemap(func, &mut ref_env, &env.functions);
+    collect_temporaries_sidemap(func, &mut ref_env);
     let mut errors: Vec<CompilerDiagnostic> = Vec::new();
     validate_no_ref_access_in_render_impl(
         func,
@@ -912,21 +916,11 @@ pub(crate) fn validate_no_ref_access_in_render(func: &HirFunction, env: &mut Env
     }
 }
 
-fn collect_temporaries_sidemap(func: &HirFunction, env: &mut Env, functions: &[HirFunction]) {
-    if !env.joins.has_stack() {
-        return;
-    }
+fn collect_temporaries_sidemap(func: &HirFunction, env: &mut Env) {
     for (_, block) in &func.body.blocks {
         for &instr_id in &block.instructions {
             let instr = &func.instructions[instr_id.0 as usize];
             match &instr.value {
-                InstructionValue::ObjectMethod { lowered_func, .. }
-                | InstructionValue::FunctionExpression { lowered_func, .. }
-                    if env.looks_into_functions =>
-                {
-                    let inner = &functions[lowered_func.func.0 as usize];
-                    collect_temporaries_sidemap(inner, env, functions);
-                }
                 InstructionValue::LoadLocal { place, .. } => {
                     let temp = env.temporary(place.identifier);
                     env.define(instr.lvalue.identifier, temp);
@@ -972,15 +966,6 @@ fn validate_no_ref_access_in_render_impl(
     for param in &func.params {
         let place = param.place();
         ref_env.set(place.identifier, ref_env.ref_type_of_type(place.identifier));
-    }
-    // Seed captured context places so refs captured from an enclosing scope are
-    // recognized as Ref/RefValue inside the lambda body. Callbacks passed to
-    // useState/useReducer (and IIFEs) execute during render, so a captured ref
-    // read must be detected here for `read_ref_effect` to propagate.
-    if ref_env.looks_into_functions {
-        for place in &func.context {
-            ref_env.set(place.identifier, ref_env.ref_type_of_type(place.identifier));
-        }
     }
 
     let mut interpolated_as_jsx: Option<IdBitSet<IdentifierId>> = None;
@@ -1521,7 +1506,7 @@ fn validate_no_ref_access_in_render_impl(
         }
 
         if !errors.is_empty() {
-            debug_assert!(ref_env.has_refs);
+            debug_assert!(ref_env.reportable != Reportable::Nothing);
             return RefAccessType::None;
         }
 

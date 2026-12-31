@@ -12,7 +12,6 @@ struct Element {
     key: Option<PropId>,
 }
 
-// The attribute that the callee takes as an argument of its own, which is evaluated behind the other attributes and the children.
 pub(in crate::lower) fn find_key_argument(
     hir: &hir::File<'_>,
     callee: JsxCallee,
@@ -22,6 +21,6 @@ pub(in crate::lower) fn find_key_argument(
         JsxCallee::Factory | JsxCallee::Import(JsxImport::CreateElement) => None,
         JsxCallee::Import(
             JsxImport::Jsx | JsxImport::Jsxs | JsxImport::JsxDev | JsxImport::Fragment,
-        ) => find_key_attribute(hir, jsx).key,
+        ) => find_key_attribute(hir, jsx).key(),
     }
 }

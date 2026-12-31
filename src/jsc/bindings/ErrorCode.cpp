@@ -2,7 +2,6 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
-#include "DOMException.h"
 #include "JavaScriptCore/Error.h"
 #include "JavaScriptCore/ErrorType.h"
 #include "JavaScriptCore/ObjectConstructor.h"
@@ -22,18 +21,16 @@
 #include "wtf/text/ASCIILiteral.h"
 #include "wtf/text/MakeString.h"
 #include "wtf/text/WTFString.h"
-#include "AbortSignal.h"
 #include "JavaScriptCore/ErrorInstanceInlines.h"
 #if ENABLE(AOT)
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
 #include "JavaScriptCore/JSInternalFieldObjectImplInlines.h"
-#include "JSDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include <atomic>
-#include <openssl/err.h>
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
+#include "FormatStackTraceForJS.h"
 #include "KeyObject.h"
 
 namespace WTF {
@@ -59,11 +56,11 @@ JSC_DEFINE_HOST_FUNCTION(NodeError_proto_toString, (JSC::JSGlobalObject * global
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto thisVal = callFrame->thisValue().toThis(globalObject, JSC::ECMAMode::strict());
 
-    auto name = thisVal.get(globalObject, vm.propertyNames->name);
+    auto name = thisVal.get(globalObject, JSC::Identifiers::nameAtom());
     RETURN_IF_EXCEPTION(scope, {});
     auto code = thisVal.get(globalObject, WebCore::builtinNames(vm).codePublicName());
     RETURN_IF_EXCEPTION(scope, {});
-    auto message = thisVal.get(globalObject, vm.propertyNames->message);
+    auto message = thisVal.get(globalObject, JSC::Identifiers::messageAtom());
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* name_s = name.toString(globalObject);
@@ -89,7 +86,7 @@ JSC_DEFINE_HOST_FUNCTION(NodeError_proto_toString, (JSC::JSGlobalObject * global
     auto result = builder.finish(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, {});
 
-    return JSC::JSValue::encode(JSC::jsString(vm, result));
+    return JSC::JSValue::encode(JSC::jsString(vm, result.impl()));
 }
 
 // clang-format on
@@ -142,9 +139,9 @@ static JSC::JSObject* createErrorPrototype(JSC::VM& vm, JSC::JSGlobalObject* glo
         break;
     }
 
-    prototype->putDirect(vm, vm.propertyNames->name, jsString(vm, String(name)), 0);
-    prototype->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), jsString(vm, String(code)), 0);
-    prototype->putDirect(vm, vm.propertyNames->toString, JSC::JSFunction::create(vm, globalObject, 0, "toString"_s, NodeError_proto_toString, JSC::ImplementationVisibility::Private), 0);
+    prototype->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String(name).releaseImpl()), 0);
+    prototype->putDirect(vm, WebCore::builtinNames(vm).codePublicName(), jsString(vm, String(code).releaseImpl()), 0);
+    prototype->putDirect(vm, JSC::Identifiers::toStringAtom(), JSC::JSFunction::create(vm, globalObject, 0, "toString"_s, NodeError_proto_toString, JSC::ImplementationVisibility::Private), 0);
 
     return prototype;
 }
@@ -221,7 +218,7 @@ JSObject* ErrorCodeCache::createError(VM& vm, Zig::GlobalObject* globalObject, E
     String messageString = message.isUndefined() ? String() : message.toWTFString(globalObject);
     JSValue cause;
     if (options.isObject() && !scope.exception())
-        cause = asObject(options)->getIfPropertyExists(globalObject, vm.propertyNames->cause);
+        cause = asObject(options)->getIfPropertyExists(globalObject, JSC::Identifiers::causeAtom());
     if (auto* thrown_exception = scope.exception()) [[unlikely]] {
         // A stopped worker's TerminationException stays pending for the caller's frame to report; the
         // (message-less) error is still made. Anything else thrown while building the message (an
@@ -232,12 +229,12 @@ JSObject* ErrorCodeCache::createError(VM& vm, Zig::GlobalObject* globalObject, E
                 return object;
         }
     }
-    return JSC::ErrorInstance::create(vm, structure, messageString, cause, nullptr, JSC::RuntimeType::TypeNothing, data.type, true);
+    return JSC::ErrorInstance::create(vm, structure, messageString.impl(), cause, nullptr, JSC::RuntimeType::TypeNothing, data.type, true);
 }
 
-JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, const String& message)
+NEVER_INLINE JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, const String& message)
 {
-    return errorCache(globalObject)->createError(vm, globalObject, code, jsString(vm, message), jsUndefined());
+    return errorCache(globalObject)->createError(vm, globalObject, code, jsString(vm, message.impl()), jsUndefined());
 }
 
 JSObject* createError(Zig::GlobalObject* globalObject, ErrorCode code, const String& message)
@@ -245,7 +242,7 @@ JSObject* createError(Zig::GlobalObject* globalObject, ErrorCode code, const Str
     return createError(globalObject->vm(), globalObject, code, message);
 }
 
-JSObject* createError(VM& vm, JSC::JSGlobalObject* globalObject, ErrorCode code, const String& message)
+NEVER_INLINE JSObject* createError(VM& vm, JSC::JSGlobalObject* globalObject, ErrorCode code, const String& message)
 {
     return createError(vm, defaultGlobalObject(globalObject), code, message);
 }
@@ -260,7 +257,7 @@ JSObject* createError(VM& vm, JSC::JSGlobalObject* globalObject, ErrorCode code,
     String messageString = message.isUndefined() ? String() : message.toWTFString(globalObject);
     if (scope.exception() && !vm.hasPendingTerminationException())
         (void)scope.tryClearException();
-    return JSC::ErrorInstance::create(vm, structure, messageString, JSValue(), nullptr, JSC::RuntimeType::TypeNothing, errors[static_cast<size_t>(code)].type, true);
+    return JSC::ErrorInstance::create(vm, structure, messageString.impl(), JSValue(), nullptr, JSC::RuntimeType::TypeNothing, errors[static_cast<size_t>(code)].type, true);
 }
 
 JSC::JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode code, JSValue message, JSValue options)
@@ -268,7 +265,7 @@ JSC::JSObject* createError(VM& vm, Zig::GlobalObject* globalObject, ErrorCode co
     return errorCache(globalObject)->createError(vm, globalObject, code, message, options);
 }
 
-JSObject* createError(JSC::JSGlobalObject* globalObject, ErrorCode code, const String& message)
+NEVER_INLINE JSObject* createError(JSC::JSGlobalObject* globalObject, ErrorCode code, const String& message)
 {
     return createError(globalObject->vm(), globalObject, code, message);
 }
@@ -277,6 +274,15 @@ JSObject* createError(Zig::JSGlobalObject* globalObject, ErrorCode code, JSC::JS
 {
     auto& vm = JSC::getVM(globalObject);
     return createError(vm, globalObject, code, message);
+}
+
+JSObject* createErrorInRealm(JSC::JSGlobalObject* realm, ErrorCode code, const String& message)
+{
+    if (message.isNull()) [[unlikely]]
+        return JSC::createOutOfMemoryError(realm);
+    auto* error = createError(realm->vm(), realm, code, JSValue(jsString(realm->vm(), message.impl())));
+    ensureErrorHasStack(realm->vm(), error);
+    return error;
 }
 
 WTF::String MessageBuilder::finish(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope)
@@ -293,7 +299,7 @@ void throwTypeErrorOrOutOfMemory(JSC::JSGlobalObject* globalObject, JSC::ThrowSc
         JSC::throwOutOfMemoryError(globalObject, scope);
         return;
     }
-    JSC::throwTypeError(globalObject, scope, message);
+    JSC::throwTypeError(globalObject, scope, message.impl());
 }
 
 JSObject* createError(JSC::JSGlobalObject* globalObject, ErrorCode code, MessageBuilder& message)
@@ -398,7 +404,7 @@ static void appendInspectedProperty(JSC::JSGlobalObject* globalObject, MessageBu
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto string = asString(value)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, );
-    builder.appendQuotedJSONString(string);
+    builder.appendQuotedJSONString(string->get());
 }
 
 static void appendInspectedKey(MessageBuilder& builder, const Identifier& key)
@@ -568,11 +574,11 @@ static JSC::JSObject* objectThatAnswersReads(JSC::VM& vm, JSC::JSGlobalObject* g
         if (!handler || !proxy->target())
             return nullptr;
         PropertySlot trapSlot(handler, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool hasTrap = handler->getNonIndexPropertySlot(globalObject, vm.propertyNames->get, trapSlot);
+        bool hasTrap = handler->getNonIndexPropertySlot(globalObject, JSC::Identifiers::getAtom(), trapSlot);
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (trapSlot.isTaintedByOpaqueObject())
             return nullptr;
-        if (hasTrap && (!trapSlot.isValue() || !trapSlot.getValue(globalObject, vm.propertyNames->get).isUndefinedOrNull()))
+        if (hasTrap && (!trapSlot.isValue() || !trapSlot.getValue(globalObject, JSC::Identifiers::getAtom()).isUndefinedOrNull()))
             return nullptr;
         object = proxy->target();
     }
@@ -590,25 +596,25 @@ static WTF::String constructorNameOf(JSC::VM& vm, JSC::JSGlobalObject* globalObj
         return {};
 
     PropertySlot constructorSlot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-    bool hasConstructor = object->getNonIndexPropertySlot(globalObject, vm.propertyNames->constructor, constructorSlot);
+    bool hasConstructor = object->getNonIndexPropertySlot(globalObject, JSC::Identifiers::constructorAtom(), constructorSlot);
     RETURN_IF_EXCEPTION(scope, {});
     if (!hasConstructor)
         return {};
     if (constructorSlot.isCustom())
         return constructorSlot.slotBase()->classInfo()->className;
-    auto* constructor = constructorSlot.isValue() ? constructorSlot.getValue(globalObject, vm.propertyNames->constructor).getObject() : nullptr;
+    auto* constructor = constructorSlot.isValue() ? constructorSlot.getValue(globalObject, JSC::Identifiers::constructorAtom()).getObject() : nullptr;
     if (!constructor)
         return {};
 
     PropertySlot nameSlot(constructor, PropertySlot::InternalMethodType::VMInquiry, &vm);
-    bool hasName = constructor->getNonIndexPropertySlot(globalObject, vm.propertyNames->name, nameSlot);
+    bool hasName = constructor->getNonIndexPropertySlot(globalObject, JSC::Identifiers::nameAtom(), nameSlot);
     RETURN_IF_EXCEPTION(scope, {});
     if (!hasName || !nameSlot.isValue())
         return {};
-    JSValue name = nameSlot.getValue(globalObject, vm.propertyNames->name);
+    JSValue name = nameSlot.getValue(globalObject, JSC::Identifiers::nameAtom());
     if (!name.isString())
         return {};
-    RELEASE_AND_RETURN(scope, asString(name)->value(globalObject));
+    RELEASE_AND_RETURN(scope, String { asString(name)->value(globalObject)->get() });
 }
 
 static bool hasOwnEnumerableProperty(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* object)
@@ -771,10 +777,10 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
         return;
     }
     if (cell->isObject()) {
-        auto constructor = value.get(globalObject, vm.propertyNames->constructor);
+        auto constructor = value.get(globalObject, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, void());
         if (constructor.toBoolean(globalObject)) {
-            auto name = constructor.get(globalObject, vm.propertyNames->name);
+            auto name = constructor.get(globalObject, JSC::Identifiers::nameAtom());
             RETURN_IF_EXCEPTION(scope, void());
             auto str = name.toString(globalObject);
             RETURN_IF_EXCEPTION(scope, void());
@@ -783,6 +789,17 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
             RETURN_IF_EXCEPTION(scope, );
             builder.append(view);
             return;
+        }
+        // In an executable: util.inspect(value, { depth: -1 }) of a plain object, as in Node: its own custom inspect function runs, and nothing that it holds is printed.
+        if (vm.hasCompiledCode() && (cell->type() == JSC::FinalObjectType || cell->type() == JSC::CompiledObjectType)) {
+            auto customInspect = value.get(globalObject, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.util.inspect.custom"_si)));
+            RETURN_IF_EXCEPTION(scope, void());
+            if (!customInspect.isCallable()) {
+                auto description = describeObjectWithoutConstructorName(vm, globalObject, cell->getObject());
+                RETURN_IF_EXCEPTION(scope, void());
+                builder.append(description);
+                return;
+            }
         }
     }
 
@@ -799,7 +816,7 @@ extern "C" BunString Bun__ErrorCode__determineSpecificType(JSC::JSGlobalObject* 
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
     auto result = builder.finish(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
-    return Bun::toStringRef(result);
+    return Bun::toStringRef(result).leak();
 }
 
 // Node's ERR_INVALID_ARG_VALUE renders the value with `util.inspect` ('w'),
@@ -813,7 +830,7 @@ extern "C" BunString Bun__ErrorCode__inspectForErrorMessage(JSC::JSGlobalObject*
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
     auto result = builder.finish(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, Zig::BunStringEmpty);
-    return Bun::toStringRef(result);
+    return Bun::toStringRef(result).leak();
 }
 
 // Port of Node's addNumericalSeparator: groups digits in threes from the right
@@ -1123,7 +1140,12 @@ JSC::EncodedJSValue INVALID_ARG_TYPE(JSC::ThrowScope& throwScope, JSC::JSGlobalO
     auto& vm = JSC::getVM(globalObject);
     JSC::MarkedArgumentBuffer types;
     for (const auto& type : expected_types)
-        types.append(JSC::jsString(vm, WTF::String(type)));
+        types.append(JSC::jsString(vm, WTF::String(type).releaseImpl()));
+    if (types.hasOverflowed()) [[unlikely]] {
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        throwScope.release();
+        return {};
+    }
     auto message = Message::ERR_INVALID_ARG_TYPE(throwScope, globalObject, arg_name, JSC::ArgList(types), val_actual_value);
     RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
     throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_ARG_TYPE, message));
@@ -1334,7 +1356,7 @@ JSC::EncodedJSValue INVALID_ARG_VALUE_RangeError(JSC::ThrowScope& throwScope, JS
     RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
 
     auto* structure = createErrorStructure(vm, globalObject, ErrorType::RangeError, "RangeError"_s, "ERR_INVALID_ARG_VALUE"_s);
-    auto error = JSC::ErrorInstance::create(vm, structure, message, jsUndefined(), nullptr, JSC::RuntimeType::TypeNothing, ErrorType::RangeError, true);
+    auto error = JSC::ErrorInstance::create(vm, structure, message.impl(), jsUndefined(), nullptr, JSC::RuntimeType::TypeNothing, ErrorType::RangeError, true);
     throwScope.throwException(globalObject, error);
     throwScope.release();
     return {};
@@ -1482,29 +1504,6 @@ JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobal
     return {};
 }
 
-JSC::EncodedJSValue INVALID_URL_SCHEME(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& expectedScheme)
-{
-    auto message = makeString("The URL must be of scheme "_s, expectedScheme);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_URL_SCHEME, message));
-    throwScope.release();
-    return {};
-}
-JSC::EncodedJSValue INVALID_FILE_URL_HOST(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& platform)
-{
-    auto message = makeString("File URL host must be \"localhost\" or empty on "_s, platform);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_FILE_URL_HOST, message));
-    throwScope.release();
-    return {};
-}
-/// `File URL path {suffix}`
-JSC::EncodedJSValue INVALID_FILE_URL_PATH(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const ASCIILiteral suffix)
-{
-    auto message = makeString("File URL path "_s, suffix);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_FILE_URL_PATH, message));
-    throwScope.release();
-    return {};
-}
-
 JSC::EncodedJSValue UNKNOWN_ENCODING(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::StringView encoding)
 {
     MessageBuilder message;
@@ -1598,7 +1597,7 @@ JSC::EncodedJSValue UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET(JSC::ThrowScope& thro
 
 JSC::EncodedJSValue ASSERTION(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, JSC::JSValue msg)
 {
-    auto msg_string = msg.toWTFString(globalObject);
+    String msg_string = msg.toWTFString(globalObject);
     RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
     auto message = msg_string;
     throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_ASSERTION, message));
@@ -1938,7 +1937,11 @@ static JSC::JSValue ERR_INVALID_ARG_TYPE(JSC::ThrowScope& scope, JSC::JSGlobalOb
         MarkedArgumentBuffer expected_types;
         for (unsigned i = 0, length = array->length(); i < length; i++) {
             expected_types.append(array->getDirectIndex(globalObject, i));
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (expected_types.overflowCheckNotNeeded(), JSValue()));
+        }
+        if (expected_types.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return {};
         }
 
         const auto msg = Bun::Message::ERR_INVALID_ARG_TYPE(scope, globalObject, argName, expected_types, arg2);
@@ -1997,14 +2000,6 @@ extern "C" JSC::EncodedJSValue Bun__createErrorWithCode(JSC::JSGlobalObject* glo
     return JSValue::encode(createError(globalObject, code, message->toWTFString(BunString::ZeroCopy)));
 }
 
-void throwBoringSSLError(JSGlobalObject* globalObject, JSC::ThrowScope& scope, int errorCode)
-{
-    char buf[256] = { 0 };
-    ERR_error_string_n(static_cast<uint32_t>(errorCode), buf, sizeof(buf));
-    auto message = String::fromUTF8(buf);
-    scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_CRYPTO_INVALID_STATE, message));
-}
-
 void throwCryptoOperationFailed(JSGlobalObject* globalObject, JSC::ThrowScope& scope)
 {
     scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "Crypto operation failed"_s));
@@ -2048,42 +2043,23 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionMakeAbortError, (JSC::JSGlobalObject * lexica
     return JSC::JSValue::encode(error);
 }
 
-JSC::JSValue WebCore::toJS(JSC::JSGlobalObject* globalObject, CommonAbortReason abortReason)
-{
-    switch (abortReason) {
-    case CommonAbortReason::Timeout: {
-        return createDOMException(globalObject, ExceptionCode::TimeoutError, "The operation timed out."_s);
-    }
-    case CommonAbortReason::UserAbort: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The operation was aborted."_s);
-    }
-    case CommonAbortReason::ConnectionClosed: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The connection was closed."_s);
-    }
-    default: {
-        break;
-    }
-    }
-
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-extern "C" JSC::EncodedJSValue WebCore__CommonAbortReason__toJS(JSC::JSGlobalObject* globalObject, WebCore::CommonAbortReason abortReason)
-{
-    return JSC::JSValue::encode(WebCore::toJS(globalObject, abortReason));
-}
-
 JSC::JSObject* Bun::createInvalidThisError(JSC::JSGlobalObject* globalObject, const String& message)
 {
     return Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_THIS, message);
 }
 
-JSC::EncodedJSValue Bun::throwInvalidThisCallError(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, const ASCIILiteral typeName)
+NEVER_INLINE JSC::EncodedJSValue Bun::throwInvalidThisCallError(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, const ASCIILiteral typeName)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     throwInvalidThisError(globalObject, scope, callFrame->thisValue(), typeName);
     return {};
+}
+
+NEVER_INLINE void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, const ASCIILiteral typeName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    throwInvalidThisError(globalObject, scope, JSC::JSValue::decode(thisValue), typeName);
 }
 
 void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSValue thisValue, const ASCIILiteral typeName)
@@ -2153,8 +2129,10 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_HTTP2_INVALID_PSEUDOHEADER, 1, { "\""_s, "\" is an invalid pseudoheader or is used incorrectly"_s, ""_s } },
     { ErrorCode::ERR_HTTP2_STREAM_ERROR, 1, { "Stream closed with error code "_s, ""_s, ""_s } },
     { ErrorCode::ERR_HTTP2_SESSION_ERROR, 1, { "Session closed with error code "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_HTTP2_TOO_MANY_ORIGINS, 1, { "The server sent more ORIGIN frames than the allowed number of "_s, ""_s, ""_s } },
     { ErrorCode::ERR_HTTP2_PAYLOAD_FORBIDDEN, 1, { "Responses with "_s, " status must not have a payload"_s, ""_s } },
     { ErrorCode::ERR_HTTP2_INVALID_INFO_STATUS, 1, { "Invalid informational status code: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_HTTP2_UNSUPPORTED_PROTOCOL, 1, { "protocol \""_s, "\" is unsupported."_s, ""_s } },
     { ErrorCode::ERR_HTTP_INVALID_HEADER_VALUE, 2, { "Invalid value \""_s, "\" for header \""_s, "\""_s } },
     { ErrorCode::ERR_HTTP_HEADERS_SENT, 1, { "Cannot "_s, " headers after they are sent to the client"_s, ""_s } },
     { ErrorCode::ERR_UNESCAPED_CHARACTERS, 1, { ""_s, " contains unescaped characters"_s, ""_s } },
@@ -2173,6 +2151,12 @@ static constexpr SimpleErrorMessage simpleErrorMessages[] = {
     { ErrorCode::ERR_VM_MODULE_STATUS, 1, { "Module status "_s, ""_s, ""_s } },
     { ErrorCode::ERR_ZSTD_INVALID_PARAM, 1, { ""_s, " is not a valid zstd parameter"_s, ""_s } },
     { ErrorCode::ERR_INSPECTOR_COMMAND, 1, { "Inspector error "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ARCHIVE_TOO_LARGE, 1, { "ZIP archive structure exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_NOT_FOUND, 1, { "no such entry "_s, " in the archive"_s, ""_s } },
+    { ErrorCode::ERR_ZIP_ENTRY_TOO_LARGE, 1, { "ZIP entry exceeds the allowed size: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_INVALID_ARCHIVE, 1, { "invalid ZIP archive: "_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_NOT_WRITABLE, 0, { "this archive was not opened for writing"_s, ""_s, ""_s } },
+    { ErrorCode::ERR_ZIP_UNSUPPORTED_FEATURE, 1, { "unsupported ZIP feature: "_s, ""_s, ""_s } },
 };
 
 static JSC::EncodedJSValue makeSimpleErrorMessage(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame, JSC::ThrowScope& scope, const SimpleErrorMessage& entry)
@@ -2242,10 +2226,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
 
     case Bun::ErrorCode::ERR_INVALID_MIME_SYNTAX: {
         auto arg0 = callFrame->argument(1);
-        auto str0 = arg0.toWTFString(globalObject);
+        String str0 = arg0.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         auto arg1 = callFrame->argument(2);
-        auto str1 = arg1.toWTFString(globalObject);
+        String str1 = arg1.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         auto arg2 = callFrame->argument(3);
         auto str2 = arg2.toInt32(globalObject);
@@ -2504,7 +2488,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         auto arg1 = callFrame->argument(2);
         // Don't include URL in message. (See https://github.com/nodejs/node/pull/38614)
         auto err = createError(globalObject, ErrorCode::ERR_INVALID_URL, "Invalid URL"_s);
-        err->putDirect(vm, vm.propertyNames->input, arg0);
+        err->putDirect(vm, JSC::Identifiers::inputAtom(), arg0);
         if (!arg1.isUndefinedOrNull()) err->putDirect(vm, Identifier::fromString(vm, "base"_s), arg1);
         return JSC::JSValue::encode(err);
     }
@@ -2529,7 +2513,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
 
     case Bun::ErrorCode::ERR_VM_MODULE_LINK_FAILURE: {
         auto arg0 = callFrame->argument(1);
-        auto message = arg0.toWTFString(globalObject);
+        String message = arg0.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         auto cause = callFrame->argument(2);
         JSObject* error = createError(globalObject, ErrorCode::ERR_VM_MODULE_LINK_FAILURE, message);
@@ -2539,8 +2523,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
 
     case ErrorCode::ERR_SSL_NO_CIPHER_MATCH: {
         auto err = createError(globalObject, ErrorCode::ERR_SSL_NO_CIPHER_MATCH, "No cipher match"_s);
-        Bun::putDirectNamed(vm, err, "reason"_s, jsString(vm, WTF::String("no cipher match"_s)));
-        Bun::putDirectNamed(vm, err, "library"_s, jsString(vm, WTF::String("SSL routines"_s)));
+        Bun::putDirectNamed(vm, err, "reason"_s, jsString(vm, WTF::String("no cipher match"_s).releaseImpl()));
+        Bun::putDirectNamed(vm, err, "library"_s, jsString(vm, WTF::String("SSL routines"_s).releaseImpl()));
         return JSC::JSValue::encode(err);
     }
 
@@ -2597,7 +2581,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
     case ErrorCode::ERR_INSPECTOR_ALREADY_ACTIVATED: {
         auto arg0 = callFrame->argument(1);
         if (arg0.isString()) {
-            auto message = arg0.toWTFString(globalObject);
+            String message = arg0.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
             return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_INSPECTOR_ALREADY_ACTIVATED, message));
         }
@@ -2619,6 +2603,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_SOCKET_CLOSED_BEFORE_CONNECTION, "Socket closed before the connection was established"_s));
     case ErrorCode::ERR_TLS_RENEGOTIATION_DISABLED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_TLS_RENEGOTIATION_DISABLED, "TLS session renegotiation disabled for this socket"_s));
+    case ErrorCode::ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED:
+        return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED, "Failed to set PSK identity hint"_s));
     case ErrorCode::ERR_TLS_RENEGOTIATION_UNSUPPORTED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_TLS_RENEGOTIATION_UNSUPPORTED, "TLS session renegotiation is unsupported by this TLS implementation"_s));
     case ErrorCode::ERR_UNAVAILABLE_DURING_EXIT:
@@ -2681,6 +2667,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_TRAILER_INVALID, "Trailers are invalid with this transfer encoding"_s));
     case ErrorCode::ERR_HTTP_SOCKET_ASSIGNED:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_SOCKET_ASSIGNED, "ServerResponse has an already assigned socket"_s));
+    case ErrorCode::ERR_HTTP_SOCKET_ENCODING:
+        return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_HTTP_SOCKET_ENCODING, "Changing the socket encoding is not allowed per RFC7230 Section 3."_s));
     case ErrorCode::ERR_STREAM_RELEASE_LOCK:
         return JSC::JSValue::encode(createError(globalObject, ErrorCode::ERR_STREAM_RELEASE_LOCK, "Stream reader cancelled via releaseLock()"_s));
     case ErrorCode::ERR_SOCKET_CONNECTION_TIMEOUT:
@@ -2722,7 +2710,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Bun::jsFunctionMakeErrorWithCode, __att
     }
     }
 
-    auto&& message = callFrame->argument(1).toWTFString(globalObject);
+    String message = callFrame->argument(1).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     return JSC::JSValue::encode(createError(globalObject, error, message));

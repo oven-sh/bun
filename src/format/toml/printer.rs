@@ -87,8 +87,9 @@ pub(super) fn print(
             true => b"\t".to_vec(),
             false => b" ".repeat(options.indent_width.value() as usize),
         },
-        newline: match options.line_ending {
+        newline: match options.line_ending.resolve(text) {
             LineEnding::Crlf => b"\r\n",
+            // A `\r` alone does not end a line in TOML.
             _ => b"\n",
         },
         array_trailing_comma: !options.trailing_commas.is_none(),

@@ -4,15 +4,17 @@ import { isWindows, tempDir } from "harness";
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { detectWindowsSysroot } from "../../../scripts/build/config.ts";
-import { coffRecordSectionName, namedBytesOfPe } from "../../../scripts/build/trim/coff-graph.ts";
+import { coffRecordSectionName, namedBytesOfPe, readUnwindRecords } from "../../../scripts/build/trim/coff-graph.ts";
 import { CoffObject } from "../../../scripts/build/trim/coff-objects.ts";
 import type { FeatureName } from "../../../scripts/build/trim/features.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import type { TrimTable } from "../../../scripts/build/trim/table.ts";
 import type { BuiltinEntry } from "../../../scripts/build/trim/types.ts";
+import { arm64Trap, expectFunctionTableWithout, readPe, x64Trap, type PeFile, type PeSection } from "./pe-file.ts";
 import {
   baseSources,
   cleanExit,
+  compileOnce,
   cxxFlags,
   embedderSource,
   Extra,
@@ -55,6 +57,8 @@ export interface LinkOptions {
   compileFlags?: Record<string, string[]>;
   linkFlags?: string[];
   archives?: Record<string, string[]>;
+  /** The objects that went into the archives stay where they were compiled to. */
+  keepsArchivedObjects?: boolean;
   inputs?: string[];
   minimums?: Record<FeatureName, number>;
   builtins?: BuiltinEntry[];
@@ -69,15 +73,15 @@ export const moreObjects = ["feature_code", "entry", "more", "embedder", "main"]
 export const thinLtoFlags = ["-flto=thin", "-O2"];
 const fixedLinkFlags = ["/subsystem:console", "/opt:ref", "/opt:icf", "/Brepro"];
 const runtimeLibraryFlags = ["/defaultlib:libcmt", "/defaultlib:oldnames"];
+export const printfLibrary = "/defaultlib:legacy_stdio_definitions";
 const freestandingLinkFlags = ["/nodefaultlib", "/entry:main"];
 const freestandingCompileFlags = ["-ffreestanding", ...featureFlags];
-export const printfLibrary = "/defaultlib:legacy_stdio_definitions";
 
 function compile(folder: string, name: string, { machine = "x64", compileFlags = {}, isFreestanding = false }: LinkOptions) {
   const isCxx = existsSync(join(folder, `${name}.cpp`));
   const languageFlags = [...(isCxx ? cxxFlags : []), ...(isFreestanding ? freestandingCompileFlags : [])];
   const flags = ["-O1", "-ffunction-sections", "-fdata-sections", ...languageFlags, ...(compileFlags[name] ?? [])];
-  return run([tools.clang!, ...targetFlags(machine), ...flags, "-c", `${name}.${isCxx ? "cpp" : "c"}`, "-o", `${name}.obj`], folder);
+  return compileOnce([tools.clang!, ...targetFlags(machine), ...flags], `${name}.${isCxx ? "cpp" : "c"}`, `${name}.obj`, folder);
 }
 
 function linkCommand({ machine = "x64", linkFlags = [], isFreestanding = false }: LinkOptions, pathOf: (name: string) => string) {
@@ -97,18 +101,11 @@ async function prepareInputs(folder: string, options: LinkOptions, pathOf: (name
     const memberNames = members.map(name => relative(archiveFolder, `${name}.obj`));
     const archiveResult = await run([tools["llvm-lib"]!, "/nologo", `/out:${basename(archive)}`, ...memberNames], join(folder, archiveFolder));
     expect(archiveResult.exitCode).toBe(0);
-    for (const name of members) rmSync(join(folder, `${name}.obj`));
+    if (!options.keepsArchivedObjects) for (const name of members) rmSync(join(folder, `${name}.obj`));
   }
   const archived = Object.values(archives).flat();
   const linkedObjects = objects.filter(name => !archived.includes(name)).map(name => pathOf(`${name}.obj`));
   writeFileSync(join(folder, "in.rsp"), [...linkedObjects, ...inputs, ...Object.keys(archives).map(pathOf)].join("\n") + "\n");
-}
-
-export async function wrapped(folder: string, options: LinkOptions = {}) {
-  await prepareInputs(folder, options, name => name);
-  const { minimums, builtins } = options;
-  const linkInputs = writeLinkInputs(folder, { minimums, builtins });
-  return await run(linkArguments(linkInputs, linkCommand(options, name => name), { demangler: tools["llvm-cxxfilt"]! }), folder);
 }
 
 export async function plainLink(folder: string, options: LinkOptions = {}) {
@@ -119,19 +116,15 @@ export async function plainLink(folder: string, options: LinkOptions = {}) {
   return command;
 }
 
+export async function wrapped(folder: string, options: LinkOptions = {}) {
+  await prepareInputs(folder, options, name => name);
+  const { minimums, builtins } = options;
+  const linkInputs = writeLinkInputs(folder, { minimums, builtins });
+  return await run(linkArguments(linkInputs, linkCommand(options, name => name), { demangler: tools["llvm-cxxfilt"]! }), folder);
+}
+
 const missingTools = Object.keys(tools).filter(name => tools[name] === null);
 const missingToolsReason = missingTools.length > 0 ? `${missingTools.join(", ")} not on PATH` : undefined;
-
-async function findFreestandingFailure(machine: Machine): Promise<string | undefined> {
-  if (missingToolsReason !== undefined) return missingToolsReason;
-  using dir = tempDir("trim-coff-probe", { "probe.c": "int main(void) { return 0; }\n", "in.rsp": "probe.obj\n" });
-  const folder = String(dir);
-  const options: LinkOptions = { machine, isFreestanding: true };
-  const compileResult = await compile(folder, "probe", options);
-  if (compileResult.exitCode !== 0) return `clang does not compile for ${triple(machine)}: ${compileResult.stderr.split("\n")[0]}`;
-  const linkResult = await run(linkCommand(options, name => name), folder);
-  return linkResult.exitCode === 0 ? undefined : `an empty program does not link for ${triple(machine)}: ${linkResult.stderr.split("\n")[0]}`;
-}
 
 async function findCompileFailure(machine: Machine): Promise<string | undefined> {
   if (missingToolsReason !== undefined) return missingToolsReason;
@@ -150,6 +143,17 @@ export const linkSkipReason = await findCompileFailure("x64");
 export const canLink = linkSkipReason === undefined;
 export const arm64SkipReason = canLink ? await findCompileFailure("arm64") : linkSkipReason;
 
+async function findFreestandingFailure(machine: Machine): Promise<string | undefined> {
+  if (missingToolsReason !== undefined) return missingToolsReason;
+  using dir = tempDir("trim-coff-probe", { "probe.c": "int main(void) { return 0; }\n", "in.rsp": "probe.obj\n" });
+  const folder = String(dir);
+  const options: LinkOptions = { machine, isFreestanding: true };
+  const compileResult = await compile(folder, "probe", options);
+  if (compileResult.exitCode !== 0) return `clang does not compile for ${triple(machine)}: ${compileResult.stderr.split("\n")[0]}`;
+  const linkResult = await run(linkCommand(options, name => name), folder);
+  return linkResult.exitCode === 0 ? undefined : `an empty program does not link for ${triple(machine)}: ${linkResult.stderr.split("\n")[0]}`;
+}
+
 export const freestandingSkipReasons: Record<Machine, string | undefined> = {
   x64: await findFreestandingFailure("x64"),
   arm64: await findFreestandingFailure("arm64"),
@@ -162,66 +166,26 @@ const debugDirectory = 6;
 const debugEntryBytes = 28;
 const codeViewDebugType = 2;
 const accessRightsMask = 0xe000_0000;
-const maxSectionCount = 96;
+const canBeRead = 0x4000_0000;
+// Tools that start a program through Detours handle no more.
+const maxSectionCount = 32;
 const cutSectionName = ".trimmed";
-const x64Trap = 0xcc;
-const arm64Trap = [0x00, 0x00, 0x20, 0xd4];
 export const stateBytes = 536;
+export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];
 const coffRelocationBytes = 10;
 export const pointerRelocationType = { x64: 1, arm64: 14 };
-export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];
-
-interface PeSection {
-  name: string;
-  virtualSize: number;
-  address: number;
-  rawSize: number;
-  rawPointer: number;
-  characteristics: number;
-}
-
-export function readPe(path: string) {
-  const file = readFileSync(path);
-  const peHeader = file.readUInt32LE(0x3c);
-  const optionalHeader = peHeader + 24;
-  const sectionTable = optionalHeader + file.readUInt16LE(peHeader + 20);
-  const sections: PeSection[] = Array.from({ length: file.readUInt16LE(peHeader + 6) }, (_, index) => {
-    const at = sectionTable + 40 * index;
-    return {
-      name: file.toString("latin1", at, at + 8).replace(/\0+$/, ""),
-      virtualSize: file.readUInt32LE(at + 8),
-      address: file.readUInt32LE(at + 12),
-      rawSize: file.readUInt32LE(at + 16),
-      rawPointer: file.readUInt32LE(at + 20),
-      characteristics: file.readUInt32LE(at + 36),
-    };
-  });
-  return {
-    file,
-    sections,
-    entryPoint: file.readUInt32LE(optionalHeader + 16),
-    sectionAlignment: file.readUInt32LE(optionalHeader + 32),
-    fileAlignment: file.readUInt32LE(optionalHeader + 36),
-    sizeOfImage: file.readUInt32LE(optionalHeader + 56),
-    sizeOfHeaders: file.readUInt32LE(optionalHeader + 60),
-    directoryBytes(index: number) {
-      const address = file.readUInt32LE(optionalHeader + 112 + 8 * index);
-      const size = file.readUInt32LE(optionalHeader + 116 + 8 * index);
-      if (size === 0) return Buffer.alloc(0);
-      const section = sections.find(({ address: start, rawSize }) => start <= address && address + size <= start + rawSize);
-      if (section === undefined) throw new Error(`data directory ${index} of ${path} has no bytes in the file`);
-      const offset = section.rawPointer + address - section.address;
-      return file.subarray(offset, offset + size);
-    },
-  };
-}
-
-type PeFile = ReturnType<typeof readPe>;
 
 const alignUp = (value: number, alignment: number) => Math.ceil(value / alignment) * alignment;
 const virtualExtentOf = (section: PeSection) => Math.max(section.virtualSize || section.rawSize, 1);
 const contains = (section: PeSection, address: number) => section.address <= address && address < section.address + virtualExtentOf(section);
 const isCut = (section: PeSection) => section.name === cutSectionName;
+const canBeWritten = 0x8000_0000;
+// Read-only data goes on in memory over what is cut behind it.
+const cutEndOf = (section: PeSection): PeSection[] => {
+  const size = virtualExtentOf(section) - section.rawSize;
+  if (isCut(section) || size <= 0 || section.characteristics & canBeWritten) return [];
+  return [{ ...section, address: section.address + section.rawSize, virtualSize: size, rawSize: 0 }];
+};
 
 function expectContiguousSections(pe: PeFile) {
   let nextAddress = pe.sections[0]!.address;
@@ -242,7 +206,7 @@ function expectSectionCharacteristics(trimmed: PeFile, original: PeFile) {
   for (const section of trimmed.sections) {
     if (isCut(section)) {
       const { rawSize, rawPointer, characteristics } = section;
-      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: 0 });
+      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: canBeRead });
       continue;
     }
     const source = original.sections.find(candidate => contains(candidate, section.address))!;
@@ -259,6 +223,19 @@ function expectNoRelocationIn(cutSections: PeSection[], pe: PeFile) {
     expect(cutSections.filter(section => contains(section, page))).toEqual([]);
     at += blockBytes;
   }
+}
+
+function relocatedAddressesOf(pe: PeFile) {
+  const blocks = pe.directoryBytes(baseRelocationDirectory);
+  const addresses: number[] = [];
+  for (let at = 0; at < blocks.length; at += blocks.readUInt32LE(at + 4)) {
+    expect(at % 4).toBe(0);
+    for (let entry = at + 8; entry < at + blocks.readUInt32LE(at + 4); entry += 2) {
+      const word = blocks.readUInt16LE(entry);
+      if (word >> 12) addresses.push(blocks.readUInt32LE(at) + (word & 0xfff));
+    }
+  }
+  return addresses;
 }
 
 function expectCodeViewEntries(pe: PeFile) {
@@ -303,7 +280,7 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   expect(trimmed.sections.length).toBeLessThanOrEqual(maxSectionCount);
   expectContiguousSections(trimmed);
   expectSectionCharacteristics(trimmed, original);
-  const cutSections = trimmed.sections.filter(isCut);
+  const cutSections = [...trimmed.sections.filter(isCut), ...trimmed.sections.flatMap(cutEndOf)];
   expectNoRelocationIn(cutSections, trimmed);
   const codeViewEntries = expectCodeViewEntries(trimmed);
 
@@ -311,13 +288,18 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   const trimmedImage = peImage(join(folder, trimmedName));
   const expectUnchanged = (start: number, length: number) => expect(trimmedImage.bytes(start, length)).toEqual(originalImage.bytes(start, length));
   const removedIndexes = new Set(removed.map(indexOf));
+  const isRemoved = (range: TrimTable["ranges"][number]) => table.sets[range.set]!.every(feature => removedIndexes.has(feature));
   let filledBytes = 0;
   for (const range of table.ranges) {
-    if (table.sets[range.set]!.every(feature => removedIndexes.has(feature))) filledBytes += expectFilledBytes(trimmed, range, originalImage.isArm64);
+    if (isRemoved(range)) filledBytes += expectFilledBytes(trimmed, range, originalImage.isArm64);
     else expectUnchanged(range.start, range.end - range.start);
   }
   for (const address of retainedAddresses) expectUnchanged(address, 16);
-  return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes };
+  const removedRanges = table.ranges.filter(isRemoved);
+  const isInRemovedRange = (address: number) => removedRanges.some(({ start, end }) => start <= address && address < end);
+  expect(relocatedAddressesOf(trimmed)).toEqual(relocatedAddressesOf(original).filter(address => !isInRemovedRange(address)));
+  const functionEntries = expectFunctionTableWithout(trimmed, original, isInRemovedRange);
+  return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes, functionEntries };
 }
 
 const featureNames = new Map(model.features.map(feature => [feature.index, feature.name]));
@@ -341,16 +323,33 @@ export async function linked(folder: string, options: LinkOptions & { removed?: 
     if (Number.isNaN(address)) throw new Error(`program.map lists no symbol ${name}`);
     return featuresAt(address);
   };
+  // A function that stays can be unwound: its record goes only when the function goes.
+  const unwindRecords = readUnwindRecords(executable);
+  for (const { function: start, record } of unwindRecords) {
+    const removedWith = featuresAt(record);
+    if (removedWith !== undefined) expect(removedWith).toEqual(expect.arrayContaining(featuresAt(start) ?? ["a function that is kept"]));
+  }
+  const unwindRecordOf = (name: string) => unwindRecords.find(({ function: start }) => start === addressOf(name))?.record ?? NaN;
   const summary = trimExecutable(executable, trimmedExecutable, removed);
   const retainedAddresses = ["retained", "main"].map(addressOf).filter(address => !Number.isNaN(address));
   const soundness = expectSoundPe({ folder, table, removed, retainedAddresses });
   const runs = canRun(machine) && !options.isFreestanding;
   const programResult = runs ? await run([executable], folder) : undefined;
   const trimmedResult = runs ? await run([trimmedExecutable], folder) : undefined;
-  return { executable, trimmedExecutable, table, symbols, addressOf, featuresAt, featuresOf, retainedAddresses, summary, soundness, programResult, trimmedResult };
+  return { executable, trimmedExecutable, table, symbols, addressOf, featuresAt, featuresOf, unwindRecordOf, retainedAddresses, summary, soundness, programResult, trimmedResult, stdout: linkResult.stdout };
 }
 
 export type LinkedProgram = Awaited<ReturnType<typeof linked>>;
+
+/** Where the linker put the sections named `section` of the objects whose name has `object` in it, in the order of their addresses. */
+export function chunkAddresses(folder: string, object: string, section: string) {
+  return readFileSync(join(folder, "program.lldmap"), "latin1")
+    .split("\n")
+    .flatMap(line => {
+      const chunk = /^([0-9a-f]{8}) ([0-9a-f]{8}) +\d+ +(.*):\((.*)\)\s*$/.exec(line);
+      return chunk !== null && chunk[2] !== "00000000" && basename(chunk[3]!).includes(object) && chunk[4] === section ? [parseInt(chunk[1]!, 16)] : [];
+    });
+}
 
 export const guardedPathArguments = ["a", "b", "c", "d", "e"];
 

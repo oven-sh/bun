@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { randomIntCallbackCell } from "../../codegen/builtins/host/native-cells.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 
 export default b.module({ rustPath: "crate::node::crypto" });
@@ -8,13 +9,30 @@ const UINT32_MAX = 2 ** 32 - 1;
 
 const js = { capability: "js", throws: true } as const;
 /** The bytes of the view are written once the operation has ended, and then the callback is called. */
-const fillsLater = { buf: [...table.handedOver, table.writesContents()], callback: table.handedOver };
+const fillsLater = {
+  buf: [...table.retainedByNativeCode, table.writesContents()],
+  callback: table.retainedByNativeCode,
+};
+/** The callback goes to `process.nextTick` with `undefined` and the number, and nowhere else. */
+const queuesCallback = {
+  callback: [
+    table.storedIn(table.nativeCell(randomIntCallbackCell)),
+    table.called({
+      afterwards: "TouchesOnlyWhatRowNames",
+      times: "Later",
+      this: table.undefined,
+      args: [table.undefined, table.f64],
+      result: "Ignored",
+    }),
+  ],
+};
 
 const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"];
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
 const stringOrBuffer = b.bytes({ from: ["string", "buffer"] });
-/** For a job: the body isolates a string, and copies a buffer once nothing more can run JavaScript. */
+/** The body encodes a string, and reads a buffer once nothing more can run JavaScript. */
 const stringOrBufferHandle = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
+const onlyRead = [table.readsContents()];
 const passwordAndSaltHandles = { password: stringOrBufferHandle, salt: stringOrBufferHandle };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
 const keylen = b.u32.validateInteger(0, INT32_MAX);
@@ -52,13 +70,13 @@ export const ScryptOptions = b.dictionary(
 
 const positiveUint32 = b.u32.validateInteger(1, UINT32_MAX);
 const argon2Parameters = (bytes: b.Type) => ({
-  message: bytes,
+  message: stringOrBufferHandle,
   nonce: bytes,
   parallelism: positiveUint32,
   tagLength: positiveUint32,
   memory: positiveUint32,
   passes: positiveUint32,
-  secret: bytes,
+  secret: stringOrBufferHandle,
   associatedData: bytes,
   /** `kArgon2Types` of `crypto.ts`. */
   variant: b.u8.validateInteger(0, 2),
@@ -82,7 +100,8 @@ export const crypto = b.namespace({
     },
   ],
   pbkdf2Sync: {
-    args: { password: stringOrBuffer, salt: stringOrBuffer, ...pbkdf2Parameters, digest: b.string.utf8 },
+    uses: { password: onlyRead },
+    args: { password: stringOrBufferHandle, salt: stringOrBuffer, ...pbkdf2Parameters, digest: b.string.utf8 },
     expected: { ...passwordAndSaltNames, digest: ["string"] },
     returns: b.bufferSource,
     capability: "heap",
@@ -94,6 +113,7 @@ export const crypto = b.namespace({
       expected: { min: ["a safe integer"], max: ["a safe integer"], callback: ["function"] },
       returns: b.f64.optional,
       rustPath: "crate::node::crypto::random_int_between",
+      uses: queuesCallback,
       length: 2,
       ...js,
     },
@@ -102,6 +122,7 @@ export const crypto = b.namespace({
       expected: { max: ["a safe integer"], callback: ["function"] },
       returns: b.f64.optional,
       rustPath: "crate::node::crypto::random_int_below",
+      uses: queuesCallback,
       ...js,
     },
   ],
@@ -151,7 +172,6 @@ export const crypto = b.namespace({
   getFips: { returns: b.i32 },
   setFips: { length: 1 },
   setEngine: { length: 2, capability: "heap", throws: true },
-  getHashes: { returns: b.array(b.string.utf8) },
   scrypt: [
     {
       args: { ...passwordAndSaltHandles, keylen, options: ScryptOptions, callback: b.callable },
@@ -168,17 +188,20 @@ export const crypto = b.namespace({
     },
   ],
   scryptSync: {
-    args: { password: stringOrBuffer, salt: stringOrBuffer, keylen, options: ScryptOptions },
+    uses: { password: onlyRead },
+    args: { password: stringOrBufferHandle, salt: stringOrBuffer, keylen, options: ScryptOptions },
     expected: passwordAndSaltNames,
     returns: b.bufferSource,
     capability: "heap",
     throws: true,
   },
   argon2: {
+    uses: { message: onlyRead, secret: onlyRead },
     args: { ...argon2Parameters(b.bytes({ from: ["buffer"], held: "copied" })), callback: b.callable },
-    capability: "js",
+    ...js,
   },
   argon2Sync: {
+    uses: { message: onlyRead, secret: onlyRead },
     args: argon2Parameters(b.bytes({ from: ["buffer"] })),
     returns: b.bufferSource,
     capability: "heap",

@@ -6,8 +6,8 @@ pub struct Timer;
 
 #[cfg(target_family = "wasm")]
 impl Timer {
-    pub fn start() -> Result<Self, bun_core::Error> {
-        Ok(Self)
+    pub fn start() -> Self {
+        Self
     }
 
     // Tracing is never enabled in WASM; keep the fn signatures and trap at
@@ -34,12 +34,10 @@ pub struct Timer {
 
 #[cfg(not(target_family = "wasm"))]
 impl Timer {
-    pub fn start() -> Result<Self, bun_core::Error> {
-        // Infallible here, but kept fallible to match the `Result` signature
-        // callers already handle.
-        Ok(Self {
+    pub fn start() -> Self {
+        Self {
             started: std::time::Instant::now(),
-        })
+        }
     }
 
     pub fn read(&self) -> u64 {

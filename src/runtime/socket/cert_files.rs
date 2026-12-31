@@ -1,17 +1,31 @@
 //! File reads for the native CA loaders in `packages/bun-usockets/src/crypto/root_certs*.cpp`, which keep to the
 //! BoringSSL side (PEM, X509) and take bytes from here rather than opening files themselves.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::c_int;
 
-use bun_core::{ZBox, ZStr, env_var};
+use bun_core::ffi::FfiSlice;
+use bun_core::{CStrRef, ZBox, ZStr, env_var, strings};
 use bun_sys::O;
 
+bun_opaque::opaque_handle! {
+    /// `us_cert_file_bio`.
+    struct CertFileBio;
+    /// `lookups_t`.
+    struct CertLookups;
+}
+
 /// Receives the whole contents of one file.
-pub(crate) type OnFile = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+type OnFile<Ctx> = extern "C" fn(ctx: &Ctx, bytes: FfiSlice<'_>);
 
 /// Reads all of `path` (which may be a pipe or device) and hands it to `on_file`. Returns 0, or the errno of the
 /// failed open/read without calling `on_file`.
-pub(crate) fn read_file_for(path: &ZStr, ctx: *mut c_void, on_file: OnFile) -> c_int {
+#[unsafe(no_mangle)]
+extern "C" fn Bun__readCertificateFile(
+    path: CStrRef<'_>,
+    ctx: &CertFileBio,
+    on_file: OnFile<CertFileBio>,
+) -> c_int {
+    let path = ZStr::from_cstr(path.to_cstr());
     let file = match bun_sys::File::open(path, O::RDONLY | O::CLOEXEC, 0) {
         Ok(file) => file,
         Err(err) => return err.get_errno() as c_int,
@@ -20,27 +34,8 @@ pub(crate) fn read_file_for(path: &ZStr, ctx: *mut c_void, on_file: OnFile) -> c
     if let Err(err) = file.read_to_end_into(&mut bytes) {
         return err.get_errno() as c_int;
     }
-    hand_over(&bytes, ctx, on_file);
+    on_file(ctx, bytes.as_slice().into());
     0
-}
-
-fn hand_over(bytes: &[u8], ctx: *mut c_void, on_file: OnFile) {
-    // SAFETY: the C++ caller keeps `ctx` valid for the duration of this call.
-    unsafe { on_file(ctx, bytes.as_ptr(), bytes.len()) };
-}
-
-/// `NODE_EXTRA_CA_CERTS` and friends: one named file.
-///
-/// # Safety
-/// `path` must be a valid NUL-terminated C string; `ctx` whatever `on_file` expects.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__readCertificateFile(
-    path: *const c_char,
-    ctx: *mut c_void,
-    on_file: OnFile,
-) -> c_int {
-    // SAFETY: caller contract.
-    read_file_for(unsafe { ZStr::from_c_ptr(path) }, ctx, on_file)
 }
 
 /// A pipe or FIFO reads only once, so the first loader keeps its bytes for the other. Locked across `open(2)`.
@@ -88,16 +83,46 @@ pub(crate) fn read_openssl_default_cert_file(
 }
 
 /// The file half of OpenSSL's `X509_STORE_set_default_paths`, for the default store.
-///
-/// # Safety
-/// `default_path` must be a valid NUL-terminated C string; `ctx` whatever `on_file` expects.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__readOpenSSLDefaultCertFile(
-    default_path: *const c_char,
-    ctx: *mut c_void,
-    on_file: OnFile,
+extern "C" fn Bun__readOpenSSLDefaultCertFile(
+    default_path: CStrRef<'_>,
+    ctx: &CertFileBio,
+    on_file: OnFile<CertFileBio>,
 ) {
-    // SAFETY: caller contract.
-    let default_path = unsafe { ZStr::from_c_ptr(default_path) };
-    read_openssl_default_cert_file(default_path, |bytes, _| hand_over(bytes, ctx, on_file));
+    let default_path = ZStr::from_cstr(default_path.to_cstr());
+    read_openssl_default_cert_file(default_path, |bytes, _| on_file(ctx, bytes.into()));
+}
+
+/// The files of the directory half of OpenSSL's `X509_STORE_set_default_paths` that are named `<subject hash>.<n>`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__readOpenSSLDefaultCertDir(
+    default_path: CStrRef<'_>,
+    ctx: &CertLookups,
+    on_file: OnFile<CertLookups>,
+) {
+    let dirs = env_var::SSL_CERT_DIR::get().unwrap_or_else(|| default_path.to_cstr().to_bytes());
+    let without_waiting = if cfg!(unix) { O::NONBLOCK } else { 0 };
+    let mut bytes = Vec::new();
+    for path in strings::tokenize(dirs, if cfg!(windows) { b";" } else { b":" }) {
+        let Ok(dir) = bun_sys::Dir::open(path) else {
+            continue;
+        };
+        let mut entries = bun_sys::dir_iterator::iterate(dir.fd());
+        while let Ok(Some(entry)) = entries.next() {
+            let name = entry.name.slice_u8();
+            let is_hashed = matches!(
+                name.split_at_checked(8),
+                Some((hash, [b'.', n @ ..]))
+                    if hash.iter().all(u8::is_ascii_hexdigit) && n.iter().all(u8::is_ascii_digit)
+            );
+            if is_hashed
+                && let Ok(file) = dir.open_file(name, O::RDONLY | O::CLOEXEC | without_waiting, 0)
+            {
+                bytes.clear();
+                if file.read_to_end_into(&mut bytes).is_ok() {
+                    on_file(ctx, bytes.as_slice().into());
+                }
+            }
+        }
+    }
 }

@@ -19,7 +19,7 @@ impl<'a> Format<'a> for FormatStringLiteral {
             let string = f.source_text().text_for(&self.span);
             write!(
                 f,
-                FormatLiteralStringToken::new(string, false, StringLiteralParentKind::Expression)
+                FormatLiteralStringToken::new(string, StringLiteralParentKind::Expression)
             );
         });
     }
@@ -55,7 +55,7 @@ pub(crate) fn write_import_declaration<'a>(
     f: &mut Formatter<'a>,
 ) {
     write!(f, "import ");
-    if let Some(phase) = import.phase() {
+    if let Some(phase) = import_phase_text(import.phase()) {
         write!(f, [phase, space()]);
     } else if import.is_type_only() {
         write!(f, super::flow::import_kind(import.clause_span().start, f));
@@ -326,12 +326,9 @@ fn write_import_attribute<'a>(attribute: Prop<'a>, f: &mut Formatter<'a>) {
         Some(key) if matches!(key.kind(), KeyKind::String(_)) => {
             let span = key.span(f.file());
             let string = f.source_text().text_for(&span);
-            let format = FormatLiteralStringToken::new(
-                string,
-                false,
-                StringLiteralParentKind::ImportAttribute,
-            )
-            .clean_text(f);
+            let format =
+                FormatLiteralStringToken::new(string, StringLiteralParentKind::ImportAttribute)
+                    .clean_text(f);
             format_name(span, f, |f| write!(f, format));
         }
         Some(key) => write!(f, FormatKey::new(key, AstNodes::ObjectProperty(attribute))),

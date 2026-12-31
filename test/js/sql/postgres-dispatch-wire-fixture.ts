@@ -92,12 +92,40 @@ async function run(options: { prepare?: boolean }, warmOuter: boolean, kind: Nes
   return { outer, nested: await settle(nested), frames };
 }
 
+const connect = () => new SQL({ url: `postgres://u@127.0.0.1:${mock.port}/db`, max: 1 });
+
+/** `act` runs at the third read of the hole: for the types, for the conversion, for the Bind. */
+async function withHole(act: (query: SQL.Query<any>) => void) {
+  await using sql = connect();
+  const statement = (values: unknown[]) => sql.unsafe("select $1 as v, $2, $3", values);
+  await statement(["warm", "y", "1"]);
+  frames = [];
+
+  const query = statement(["x", , "1"]);
+  let reads = 0;
+  Object.defineProperty(Array.prototype, "1", {
+    configurable: true,
+    get() {
+      if (this.length === 3 && this[0] === "x" && ++reads === 3) act(query);
+      return "y";
+    },
+    set(value) {
+      Object.defineProperty(this, "1", { value, writable: true, enumerable: true, configurable: true });
+    },
+  });
+  const result = await settle(query);
+  delete (Array.prototype as any)[1];
+  const next = await settle(statement(["next", "y", "1"]));
+  return { result, next, frames };
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
   "prepared statement": () => run({}, true),
   "prepared statement, nested query without parameters": () => run({}, true, "no parameter"),
   "prepared statement, nested simple query": () => run({}, true, "simple"),
   "first execution": () => run({}, false),
   "prepare: false": () => run({ prepare: false }, false),
+  "cancel() in the middle of a Bind": () => withHole(query => query.cancel()),
 };
 
 for (const name of JSON.parse(process.env.SCENARIOS!) as string[]) {

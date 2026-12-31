@@ -9,7 +9,7 @@ use super::{
     TypeNode, TypeParam,
 };
 use crate::span::Span;
-use crate::tokens::{next_token, token_len};
+use crate::tokens::next_token;
 use bun_sema::hir;
 
 impl File<'_> {
@@ -17,12 +17,6 @@ impl File<'_> {
     #[inline]
     pub fn is_flow(&self) -> bool {
         self.is_flow
-    }
-
-    /// The token that starts at `start`.
-    fn flow_token_span_at(&self, start: u32) -> Span {
-        let rest = self.text().get(start as usize..).unwrap_or_default();
-        Span::new(start, start + token_len(rest) as u32)
     }
 }
 
@@ -45,7 +39,7 @@ impl Modifier<'_> {
     /// The keyword or sign in the source: `static`, `proto`, `+`, `opaque`.
     pub fn token_span(self) -> Span {
         self.file
-            .flow_token_span_at(self.try_raw().map_or(0, |raw| raw.pos))
+            .token_span(self.try_raw().map_or(0, |raw| raw.pos))
     }
 }
 
@@ -56,7 +50,7 @@ impl<'a> TypeNode<'a> {
             hir::TypeNodeKind::JSDoc {
                 ty,
                 kind: hir::JSDocTypeKind::Nullable,
-                is_postfix: false,
+                fixity: hir::Fixity::Prefix,
             } => TypeNode::some(self.file, ty),
             _ => None,
         }
@@ -72,8 +66,7 @@ impl<'a> TypeNode<'a> {
 
     /// The first token of the type.
     pub fn first_token(self) -> &'a [u8] {
-        self.file
-            .slice(self.file.flow_token_span_at(self.span().start))
+        self.file.slice(self.file.token_span(self.span().start))
     }
 
     /// `{| |}`
@@ -115,11 +108,11 @@ impl<'a> TupleElem<'a> {
             return (None, None);
         }
         let text = self.file.text();
-        let first = self.file.flow_token_span_at(raw.start);
+        let first = self.file.token_span(raw.start);
         // A `?` or `:` follows the label.
         let after = self.file.slice(next_token(text, first.end));
-        if raw.has_dots || after == b":" || after == b"?" {
-            let start = if raw.has_dots {
+        if raw.has_dots() || after == b":" || after == b"?" {
+            let start = if raw.has_dots() {
                 next_token(text, first.end).start
             } else {
                 first.start
@@ -146,7 +139,7 @@ impl<'a> Param<'a> {
             Some(pat) => pat.pos,
             None => self.ty()?.outer_span().start,
         };
-        (!self.is_rest() && raw.pos < inner).then(|| self.file.flow_token_span_at(raw.pos))
+        (!self.is_rest() && raw.pos < inner).then(|| self.file.token_span(raw.pos))
     }
 }
 

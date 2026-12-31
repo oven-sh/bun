@@ -27,6 +27,7 @@
 // that shares its tail with every other capture.
 //
 const setAsyncHooksEnabled = $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1);
+const asyncContext = $asyncContext;
 const { validateFunction, validateString, validateObject } = require("internal/validators");
 // SameValue in pure operators. Node compares stores with the primordial
 // ObjectIs; capturing Object.is here would still inherit a patch applied
@@ -63,8 +64,9 @@ class Frame {
 // Only run during debug
 function assertValidFrame(frame: unknown): boolean {
   for (var f = frame, n = 0; f !== undefined; f = (f as Frame).prev, n++) {
-    // A Bun.ModuleGraph's context is a frame whose storage is the graph: made in
-    // ModuleGraph.cpp (null prototype), or a copy of one made here.
+    // A Bun.ModuleGraph's context is a frame whose storage is the graph, and a module mock's
+    // factory runs in one whose storage is the mock: made in ModuleGraph.cpp (null prototype),
+    // or a copy of one made here. BundlerPlugin.ts makes one like them for each request.
     $assert(
       f instanceof Frame || Object.getPrototypeOf(f) === null,
       "AsyncContextData must be a Frame chain or undefined, got",
@@ -72,7 +74,7 @@ function assertValidFrame(frame: unknown): boolean {
     );
     $assert(
       $isObject((f as Frame).storage),
-      "Frame.storage must be an AsyncLocalStorage, a ModuleGraph, or (leaving a graph's context) the global object",
+      "Frame.storage must be an AsyncLocalStorage, a ModuleGraph, a module mock, a bundler plugin's requests, or (leaving a graph's context) the global object",
     );
     $assert((f as Frame).masked === undefined || $isJSArray((f as Frame).masked), "Frame.masked must be an array");
     $assert(n < 10000, "AsyncContextData chain is unreasonably long (cycle?)");
@@ -95,8 +97,8 @@ function debugFormatContextValue(frame: Frame | undefined) {
 let frameMutations = 0;
 
 function get(): Frame | undefined {
-  $debug("get", debugFormatContextValue($getInternalField($asyncContext, 0)));
-  return $getInternalField($asyncContext, 0);
+  $debug("get", debugFormatContextValue($getInternalField(asyncContext, 0)));
+  return $getInternalField(asyncContext, 0);
 }
 
 // Until a frame is put in place for the first time, every context that a job could capture is undefined, and the engine captures and restores nothing.
@@ -121,7 +123,7 @@ function set(frame: Frame | undefined) {
     isTrackingEnabled = true;
     setAsyncHooksEnabled(true);
   }
-  return $putInternalField($asyncContext, 0, frame);
+  return $putInternalField(asyncContext, 0, frame);
 }
 
 function isMasked(frame: Frame | undefined, storage: AsyncLocalStorage): boolean {
@@ -304,7 +306,7 @@ class AsyncLocalStorage<T = any> {
     try {
       // $apply, not a spread: spreading goes through Array.prototype[Symbol.iterator],
       // which userland can delete (node uses ReflectApply here for the same reason).
-      return callback.$apply(undefined, args);
+      return args.length === 0 ? callback.$call(undefined) : callback.$apply(undefined, args);
     } finally {
       var head = get();
       if (
@@ -440,6 +442,8 @@ class AsyncResource {
 
   bind(fn, thisArg) {
     validateFunction(fn, "fn");
+    // Object lists a member from when it is first read, and a call of this method has always read this one.
+    const { defineProperties: _ObjectDefineProperties } = Object;
     if (thisArg !== undefined) {
       const bound = this.runInAsyncScope.bind(this, fn, thisArg);
       return Object.defineProperty(bound, "length", {
@@ -550,6 +554,10 @@ function createHook(hook: HookCallbacks) {
         enabledInit = (asyncId, type, triggerAsyncId, resource) => init(asyncId, type, triggerAsyncId, resource);
         require("internal/process/next_tick_queue").ring.pushWithInitHooks =
           require("internal/process/tick_ring").pushWithInitHooks;
+        if (IS_COMPILED_AHEAD_OF_TIME) {
+          require("internal/process/next_tick_queue").whileHooked.push =
+            require("internal/process/tick_ring").pushInsideNextTick;
+        }
         require("internal/async_hooks_tick").tickInitHooks.push(enabledInit);
       }
       if (before !== undefined || after !== undefined || destroy !== undefined || promiseResolve !== undefined) {

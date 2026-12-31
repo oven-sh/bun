@@ -1,7 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import { readFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
+import { TestRegistry } from "registry";
+
+const registry = new TestRegistry().start();
+afterAll(() => registry.stop());
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url };
 
 describe("issue #24131 - 'l' key should select package in interactive update", () => {
   it("should select package when pressing 'l' to toggle use_latest", async () => {
@@ -10,8 +15,8 @@ describe("issue #24131 - 'l' key should select package in interactive update", (
         name: "test-project",
         version: "1.0.0",
         dependencies: {
-          // Use a very old version that definitely has updates available
-          "is-even": "0.1.0",
+          // 2.0.0 is the latest
+          "no-deps": "1.0.0",
         },
       }),
     });
@@ -20,7 +25,7 @@ describe("issue #24131 - 'l' key should select package in interactive update", (
     await using installProc = Bun.spawn({
       cmd: [bunExe(), "install"],
       cwd: String(dir),
-      env: bunEnv,
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -30,7 +35,7 @@ describe("issue #24131 - 'l' key should select package in interactive update", (
 
     // Read the initial package.json to verify starting state
     const initialPackageJson = JSON.parse(readFileSync(join(String(dir), "package.json"), "utf8"));
-    expect(initialPackageJson.dependencies["is-even"]).toBe("0.1.0");
+    expect(initialPackageJson.dependencies["no-deps"]).toBe("1.0.0");
 
     // Now run update --interactive
     // Press 'l' to toggle use_latest (which should also select the package)
@@ -38,7 +43,7 @@ describe("issue #24131 - 'l' key should select package in interactive update", (
     await using updateProc = Bun.spawn({
       cmd: [bunExe(), "update", "--interactive"],
       cwd: String(dir),
-      env: bunEnv,
+      env,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -59,11 +64,11 @@ describe("issue #24131 - 'l' key should select package in interactive update", (
     // Before the fix, 'l' would toggle use_latest but not select the package,
     // so Enter would result in no packages being updated
     const updatedPackageJson = JSON.parse(readFileSync(join(String(dir), "package.json"), "utf8"));
-    const updatedVersion = updatedPackageJson.dependencies["is-even"];
+    const updatedVersion = updatedPackageJson.dependencies["no-deps"];
 
-    // The version should have changed from "0.1.0"
+    // The version should have changed from "1.0.0"
     // This assertion failing means 'l' did not select the package
-    expect(updatedVersion).not.toBe("0.1.0");
+    expect(updatedVersion).not.toBe("1.0.0");
 
     expect(exitCode).toBe(0);
   });

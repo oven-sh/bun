@@ -16,7 +16,7 @@ import {
   writeFile,
 } from "fs/promises";
 import { bunExe, bunEnv as env, tempDir } from "harness";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { tmpdir } from "os";
 import { basename, dirname, join, relative, resolve } from "path";
@@ -100,6 +100,10 @@ function createTarHeader(
   return header;
 }
 
+// More than one read of the client holds (LIBUS_RECV_BUFFER_LENGTH): a body that is all there at the first read is not
+// streamed.
+const moreThanOneRead = () => randomBytes(1024 * 1024).toString("base64");
+
 function padToBlock(data: Uint8Array): Uint8Array[] {
   const result = [data];
   const remainder = data.length % 512;
@@ -159,15 +163,7 @@ describe.concurrent.skipIf(isWindows)("symlink path traversal protection", () =>
     // lands outside the extraction directory. Such targets must be rejected.
     const escapeTarget = "../../../../packages/escape-target";
 
-    // Incompressible padding so the tarball body is delivered over many
-    // socket reads; the streaming extractor only takes over when the body
-    // arrives in multiple chunks.
-    let pad = "";
-    let seed = "streaming-symlink-pad";
-    while (pad.length < 256 * 1024) {
-      seed = createHash("sha256").update(seed).digest("hex");
-      pad += seed;
-    }
+    const pad = moreThanOneRead();
 
     const tarball = createTarball([
       { name: "test-package/", type: "dir" },
@@ -180,27 +176,12 @@ describe.concurrent.skipIf(isWindows)("symlink path traversal protection", () =>
       { name: "test-package/pad.bin", type: "file", content: pad },
     ]);
 
-    // node:http rather than Bun.serve so the response carries an explicit
-    // Content-Length *and* can be drip-fed; each write is its own packet so
-    // the install's HTTP client sees multiple progress callbacks and commits
-    // to the streaming extractor.
     const httpServer = createServer((req, res) => {
       const url = new URL(req.url!, "http://localhost");
       if (url.pathname.includes("/tarball/")) {
         res.setHeader("Content-Type", "application/gzip");
         res.setHeader("Content-Length", String(tarball.length));
-        req.socket.setNoDelay(true);
-        let offset = 0;
-        const step = () => {
-          if (offset >= tarball.length) {
-            res.end();
-            return;
-          }
-          res.write(Buffer.from(tarball.subarray(offset, Math.min(offset + 1024, tarball.length))));
-          offset += 1024;
-          setImmediate(step);
-        };
-        step();
+        res.end(tarball);
         return;
       }
       if (url.pathname.includes("/repos/")) {
@@ -534,12 +515,7 @@ describe.concurrent.skipIf(isWindows)("symlink path traversal protection", () =>
 
   for (const mode of ["streaming", "buffered"] as const) {
     it(`writes every directory and file entry at its literal path when symlink entries have names that differ only by Unicode normalization (${mode} extraction)`, async () => {
-      let pad = "";
-      let seed = `deferred-symlink-pad-${mode}`;
-      while (pad.length < 256 * 1024) {
-        seed = createHash("sha256").update(seed).digest("hex");
-        pad += seed;
-      }
+      const pad = moreThanOneRead();
 
       const composed = "d/" + String.fromCharCode(0xe9);
       const decomposed = "d/e" + String.fromCharCode(0x301);
@@ -565,18 +541,7 @@ describe.concurrent.skipIf(isWindows)("symlink path traversal protection", () =>
         if (url.pathname.includes("/tarball/")) {
           res.setHeader("Content-Type", "application/gzip");
           res.setHeader("Content-Length", String(tarball.length));
-          req.socket.setNoDelay(true);
-          let offset = 0;
-          const step = () => {
-            if (offset >= tarball.length) {
-              res.end();
-              return;
-            }
-            res.write(Buffer.from(tarball.subarray(offset, Math.min(offset + 1024, tarball.length))));
-            offset += 1024;
-            setImmediate(step);
-          };
-          step();
+          res.end(tarball);
           return;
         }
         if (url.pathname.includes("/repos/")) {

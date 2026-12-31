@@ -1,0 +1,2 @@
+[bun_brotli]
+"field_valid_only_when:src/brotli/decoder/context_map.rs" = 1

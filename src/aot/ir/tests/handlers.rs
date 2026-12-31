@@ -1,9 +1,7 @@
 use super::assert_graph;
 use super::graphs::{emit_read_marker, enter_loop, increment_variable, write_integer};
-use crate::ir::builder::{Edge, FunctionBuilder, Handler};
-use crate::ir::generated::{
-    BlockFrequency, BlockRole, IteratorCompletion, IteratorKind, Opcode, ResumeMode,
-};
+use crate::ir::builder::{Edge, FunctionBuilder, Handler, HandlerRole};
+use crate::ir::generated::{BlockRole, IteratorCompletion, IteratorKind, Opcode, ResumeMode};
 use crate::ir::ids::{TypeId, ValueId};
 use crate::ir::testing::{build_function, create_catch_handler, enter_block};
 use crate::ir::types::TypeTable;
@@ -18,7 +16,6 @@ pub(super) fn emit_call(builder: &mut FunctionBuilder, callee: ValueId) -> Value
         None,
         None,
         None,
-        false,
         false,
         false,
     )
@@ -185,14 +182,12 @@ function f0 module=m0 thisType={type=anything} parameters=[{type=anything}] resu
   b0(v0: anything):
     v1 = Integer integer=1
     Jump -> next b1()
-  b1() handler=b3():
+  b1() handler=b2():
     v2 = Call v0
     v3 = Integer integer=2
-    Jump -> next b2()
-  b2() handler=b3():
     v4 = Call v0
     Return
-  b3() role=CatchHandler:
+  b2() role=CatchHandler:
     v5 = CatchValue
     Return
 }
@@ -329,7 +324,7 @@ fn fill_nested_handlers(builder: &mut FunctionBuilder) {
     let outer = create_catch_handler(builder);
     enter_block(builder, Some(outer));
     emit_call(builder, callee);
-    let inner = builder.create_handler(BlockRole::CatchHandler, None, Some(outer));
+    let inner = builder.create_handler(HandlerRole::Catch, Some(outer));
     assert_eq!(builder.handler_of(inner.block()), Some(outer));
     enter_block(builder, Some(inner));
     emit_call(builder, callee);
@@ -523,7 +518,7 @@ fn roles_and_subject() {
         let iterable = builder.parameter(0);
         let iterator =
             builder.iterator_open(iterable, IteratorKind::Sync, None, false, false, false);
-        let cleanup = builder.create_handler(BlockRole::IterationCleanup, Some(iterator), None);
+        let cleanup = builder.create_handler(HandlerRole::IterationCleanup(iterator), None);
         enter_block(builder, Some(cleanup));
         let (kind, mode) = (IteratorKind::Sync, ResumeMode::Next);
         builder.iterator_resume(iterator, None, kind, mode, None, &[], false);
@@ -542,7 +537,13 @@ fn landing_block_has_handler_role() {
     for role in roles.filter(|&role| role != BlockRole::Ordinary) {
         let function = build_function(&[TypeTable::ANYTHING], |builder| {
             let callee = builder.parameter(0);
-            let handler = builder.create_handler(role, None, None);
+            let handler_role = match role {
+                BlockRole::Ordinary | BlockRole::CatchHandler => HandlerRole::Catch,
+                BlockRole::CleanupHandler => HandlerRole::Cleanup,
+                BlockRole::IterationCleanup => HandlerRole::IterationCleanup(callee),
+                BlockRole::DisposalCleanup => HandlerRole::DisposalCleanup(callee),
+            };
+            let handler = builder.create_handler(handler_role, None);
             enter_block(builder, Some(handler));
             emit_call(builder, callee);
             builder.return_value(None);
@@ -551,30 +552,11 @@ fn landing_block_has_handler_role() {
         });
         let roles: Vec<BlockRole> = function.body.blocks().map(|block| block.role).collect();
         assert_eq!(roles, [BlockRole::Ordinary, BlockRole::Ordinary, role]);
-        assert!(function.body.blocks().all(|block| block.subject.is_none()));
+        let blocks = function.body.blocks();
+        let subjects: Vec<bool> = blocks.map(|block| block.subject.is_some()).collect();
+        let takes_subject = !matches!(role, BlockRole::CatchHandler | BlockRole::CleanupHandler);
+        assert_eq!(subjects, [false, false, takes_subject]);
     }
-}
-
-#[test]
-fn split_keeps_frequency() {
-    let function = build_function(&[TypeTable::ANYTHING], |builder| {
-        let callee = builder.parameter(0);
-        let x = builder.create_variable(None);
-        write_integer(builder, x, 1);
-        let handler = create_catch_handler(builder);
-        let covered = enter_block(builder, Some(handler));
-        builder.set_frequency(covered, BlockFrequency::Unlikely);
-        emit_call(builder, callee);
-        write_integer(builder, x, 2);
-        emit_call(builder, callee);
-        builder.return_value(None);
-        enter_landing_block(builder, handler);
-        builder.return_value(None);
-    });
-    let blocks = function.body.blocks();
-    let frequencies: Vec<BlockFrequency> = blocks.map(|block| block.frequency).collect();
-    let (normal, unlikely) = (BlockFrequency::Normal, BlockFrequency::Unlikely);
-    assert_eq!(frequencies, [normal, unlikely, unlikely, normal]);
 }
 
 #[cfg(debug_assertions)]
@@ -599,14 +581,6 @@ mod debug_assertions {
             let handler = create_catch_handler(builder);
             builder.seal(handler.block());
             builder.create_block(Some(handler));
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "a handler block has a role")]
-    fn handler_with_ordinary_role_panics() {
-        build_function(&[], |builder| {
-            builder.create_handler(BlockRole::Ordinary, None, None);
         });
     }
 }

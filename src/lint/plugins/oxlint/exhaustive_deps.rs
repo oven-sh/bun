@@ -9,75 +9,76 @@ use bun_lint::types::IdMap;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint_oxlint::codegen::{Codegen, print_expression};
 use bun_lint_oxlint::hash_order::HashOrder;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{BuildHasher, Hash, Hasher};
 
-const MISSING_CALLBACK: Message =
-    Message::new("", "React hook {{hook}} requires an effect callback.");
-const DEPENDENCY_ARRAY_REQUIRED: Message = Message::new(
+const MISSING_CALLBACK: &Message =
+    &Message::new("", "React hook {{hook}} requires an effect callback.");
+const DEPENDENCY_ARRAY_REQUIRED: &Message = &Message::new(
     "",
     "React Hook {{hook}} does nothing when called with only one argument.",
 );
-const UNKNOWN_DEPENDENCIES: Message = Message::new(
+const UNKNOWN_DEPENDENCIES: &Message = &Message::new(
     "",
     "React Hook {{hook}} received a function whose dependencies are unknown.",
 );
-const ASYNC_EFFECT: Message = Message::new(
+const ASYNC_EFFECT: &Message = &Message::new(
     "",
     "Effect callbacks are synchronous to prevent race conditions.",
 );
-const MISSING_DEPENDENCY: Message = Message::new(
+const MISSING_DEPENDENCY: &Message = &Message::new(
     "",
     "React Hook {{hook}} has a missing dependency: {{dependencies}}{{mutable}}",
 );
-const MISSING_DEPENDENCIES: Message = Message::new(
+const MISSING_DEPENDENCIES: &Message = &Message::new(
     "",
     "React Hook {{hook}} has missing dependencies: {{dependencies}}{{mutable}}",
 );
-const INCLUDE_OR_REMOVE: Message =
-    Message::new("", "Either include it or remove the dependency array.");
-const UNNECESSARY_DEPENDENCY: Message = Message::new(
+const INCLUDE_OR_REMOVE: &Message =
+    &Message::new("", "Either include it or remove the dependency array.");
+const UNNECESSARY_DEPENDENCY: &Message = &Message::new(
     "",
     "React Hook {{hook}} has unnecessary dependency: {{dependency}}",
 );
-const NOT_ARRAY_LITERAL: Message = Message::new(
+const NOT_ARRAY_LITERAL: &Message = &Message::new(
     "",
     "React Hook {{hook}} was passed a dependency list that is not an array literal. This means we can't statically verify whether you've passed the correct dependencies.",
 );
-const LITERAL: Message = Message::new(
+const LITERAL: &Message = &Message::new(
     "",
     "The literal is not a valid dependency because it never changes.",
 );
-const DUPLICATE: Message = Message::new(
+const DUPLICATE: &Message = &Message::new(
     "",
     "This dependency is specified more than once in the dependency array.",
 );
-const COMPLEX_EXPRESSION: Message = Message::new(
+const COMPLEX_EXPRESSION: &Message = &Message::new(
     "",
     "React Hook {{hook}} has a complex expression in the dependency array.",
 );
-const CHANGES_EVERY_RENDER: Message = Message::new(
+const CHANGES_EVERY_RENDER: &Message = &Message::new(
     "",
     "React hook {{hook}} depends on `{{dependency}}`, which changes every render",
 );
-const MEMOIZE: Message = Message::new(
+const MEMOIZE: &Message = &Message::new(
     "",
     "Try memoizing this variable with `useRef` or `useCallback`.",
 );
-const UNNECESSARY_OUTER_SCOPE: Message = Message::new(
+const UNNECESSARY_OUTER_SCOPE: &Message = &Message::new(
     "",
     "React Hook {{hook}} has an unnecessary dependency: {{dependency}}.",
 );
-const INFINITE_RERENDER: Message = Message::new(
+const INFINITE_RERENDER: &Message = &Message::new(
     "",
     "React Hook {{hook}} contains a call to setState. Without a list of dependencies, this can lead to an infinite chain of updates.",
 );
-const REF_IN_CLEANUP: Message = Message::new(
+const REF_IN_CLEANUP: &Message = &Message::new(
     "",
     "The ref's value `.current` is accessed directly in the effect cleanup function.",
 );
-const USE_EFFECT_EVENT: Message = Message::new(
+const USE_EFFECT_EVENT: &Message = &Message::new(
     "",
     "Functions returned from `useEffectEvent` must not be included in the dependency array.",
 );
@@ -117,14 +118,19 @@ impl<'a> Dependency<'a> {
 struct Path {
     /// The path it's a property of. 0 for a variable.
     base: u32,
-    /// True if it's read in the function.
-    is_found: bool,
-    /// True if it or one of its properties is read in the function.
-    is_found_within: bool,
+    usage: Usage,
     /// Its index in the dependency array plus 1, or 0 if it isn't there.
     declared: u32,
-    /// True if it's read in the function but missing from the array.
-    is_undeclared: bool,
+}
+
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Usage {
+    #[default]
+    Unread,
+    /// It or one of its properties is read in the function.
+    Read,
+    /// It's read in the function but missing from the array.
+    Undeclared,
 }
 
 /// One function's dependencies as a tree, where a property's parent is the path it's a property of.
@@ -357,12 +363,11 @@ impl<'a> Found<'a> {
     fn insert(&mut self, dependency: Dependency<'a>) {
         let number = self
             .paths
-            .number_of(&dependency, |it| it.is_found_within = true);
+            .number_of(&dependency, |it| it.usage = Usage::Read);
         let at = *self
             .positions
             .entry((number, dependency.symbol))
             .or_insert_with(|| {
-                self.paths.get_mut(number).is_found = true;
                 self.dependencies.push((dependency, number));
                 self.dependencies.len() as u32 - 1
             });
@@ -517,7 +522,7 @@ fn symbol_sort_keys<'a>(file: &'a File<'a>) -> Vec<(u32, u32)> {
             _ => {}
         }
     }
-    sort_keys.sort_unstable();
+    sort_keys.sort_numbers();
     sort_keys.dedup();
     sort_keys
 }
@@ -1289,13 +1294,13 @@ pub(crate) fn run<'a, R: Rule>(
         .iter()
         .filter_map(|at| found.dependencies.get(*at))
     {
-        found.paths.get_mut(*number).is_undeclared = true;
+        found.paths.get_mut(*number).usage = Usage::Undeclared;
     }
     let paths = &found.paths;
     if !undeclared.is_empty() {
-        let mutable = declared
-            .iter()
-            .find(|(it, number)| it.ends_in_current() && paths.base(*number).is_undeclared);
+        let mutable = declared.iter().find(|(it, number)| {
+            it.ends_in_current() && paths.base(*number).usage == Usage::Undeclared
+        });
         let missing: Vec<(Span, Vec<u8>)> = undeclared
             .iter()
             .filter_map(|at| found.dependencies.get(*at))
@@ -1359,12 +1364,10 @@ pub(crate) fn run<'a, R: Rule>(
             unnecessary(dependency);
         }
         let is_needed = |number: u32| {
-            paths.get(number).is_found
-                || paths.get(number).is_found_within
-                || paths.get(number).is_undeclared
+            paths.get(number).usage != Usage::Unread
                 || paths
                     .above(number)
-                    .any(|it| it.is_undeclared || it.declared != 0)
+                    .any(|it| it.usage == Usage::Undeclared || it.declared != 0)
         };
         let mut not_needed: Vec<usize> = (declared.iter().enumerate())
             .filter(|(_, it)| !is_needed(it.1))

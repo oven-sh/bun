@@ -1,8 +1,52 @@
+import { dlopen } from "bun:ffi";
 import { createSocketPair, fileSinkInternals } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, fileDescriptorLeakChecker, isLinux, isPosix, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  getMaxFD,
+  isLinux,
+  isMacOS,
+  isPosix,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "node:path";
+
+const descriptorsOfProcess = isLinux ? "/proc/self/fd" : isMacOS ? "/dev/fd" : undefined;
+
+// How many descriptors of this process are open on the file, whatever else the process opens meanwhile. Where they are
+// not listed: the lowest number that is free.
+function openDescriptors(path: string) {
+  if (!descriptorsOfProcess) return getMaxFD();
+  const { dev, ino } = fs.statSync(path, { bigint: true });
+  return fs.readdirSync(descriptorsOfProcess).filter(fd => {
+    try {
+      const file = fs.fstatSync(Number(fd), { bigint: true });
+      return file.dev === dev && file.ino === ino;
+    } catch {
+      // Closed since, like the one that the list was read from.
+      return false;
+    }
+  }).length;
+}
+
+// end() does not wait for the descriptor of the sink, which another thread closes.
+function fileDescriptorLeakChecker(path: string) {
+  const initial = descriptorsOfProcess ? 0 : getMaxFD();
+  return {
+    async [Symbol.asyncDispose]() {
+      const start = performance.now();
+      while (openDescriptors(path) > initial) {
+        if (performance.now() - start > 4000) throw new Error(`${path} is still open 4 seconds after the test.`);
+        await Bun.sleep(1);
+      }
+    },
+  };
+}
 
 describe("FileSink", () => {
   const fixturesInput = [
@@ -84,18 +128,12 @@ describe("FileSink", () => {
 
         it(`${JSON.stringify(label)}`, async () => {
           const path = getPathOrFd();
-          {
-            using _ = fileDescriptorLeakChecker();
-
-            const sink = Bun.file(path).writer();
-            for (let i = 0; i < input.length; i++) {
-              sink.write(input[i]);
-            }
-            await sink.end();
-
-            // For the file descriptor leak checker.
-            await Bun.sleep(10);
+          await using _ = fileDescriptorLeakChecker(path);
+          const sink = Bun.file(path).writer();
+          for (let i = 0; i < input.length; i++) {
+            sink.write(input[i]);
           }
+          await sink.end();
 
           if (!isPipe) {
             const output = new Uint8Array(await Bun.file(path).arrayBuffer());
@@ -112,19 +150,13 @@ describe("FileSink", () => {
 
         it(`flushing -> ${JSON.stringify(label)}`, async () => {
           const path = getPathOrFd();
-
-          {
-            using _ = fileDescriptorLeakChecker();
-            const sink = Bun.file(path).writer();
-            for (let i = 0; i < input.length; i++) {
-              sink.write(input[i]);
-              await sink.flush();
-            }
-            await sink.end();
-
-            // For the file descriptor leak checker.
-            await Bun.sleep(10);
+          await using _ = fileDescriptorLeakChecker(path);
+          const sink = Bun.file(path).writer();
+          for (let i = 0; i < input.length; i++) {
+            sink.write(input[i]);
+            await sink.flush();
           }
+          await sink.end();
 
           if (!isPipe) {
             const output = new Uint8Array(await Bun.file(path).arrayBuffer());
@@ -140,16 +172,13 @@ describe("FileSink", () => {
 
         it(`highWaterMark -> ${JSON.stringify(label)}`, async () => {
           const path = getPathOrFd();
-          {
-            using _ = fileDescriptorLeakChecker();
-            const sink = Bun.file(path).writer({ highWaterMark: 1 });
-            for (let i = 0; i < input.length; i++) {
-              sink.write(input[i]);
-              await sink.flush();
-            }
-            await sink.end();
-            await Bun.sleep(10); // For the file descriptor leak checker.
+          await using _ = fileDescriptorLeakChecker(path);
+          const sink = Bun.file(path).writer({ highWaterMark: 1 });
+          for (let i = 0; i < input.length; i++) {
+            sink.write(input[i]);
+            await sink.flush();
           }
+          await sink.end();
 
           if (!isPipe) {
             const output = new Uint8Array(await Bun.file(path).arrayBuffer());
@@ -171,12 +200,13 @@ import { spawn, type SpawnOptions } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import tty from "node:tty";
 import util from "node:util";
 
 it("end doesn't close when backed by a file descriptor", async () => {
-  using _ = fileDescriptorLeakChecker();
-  const x = tmpdirSync();
-  const fd = await util.promisify(fs.open)(path.join(x, "test.txt"), "w");
+  const x = path.join(tmpdirSync(), "test.txt");
+  await using _ = fileDescriptorLeakChecker(x);
+  const fd = await util.promisify(fs.open)(x, "w");
   const chunk = Buffer.from("1 Hello, world!");
   const file = Bun.file(fd);
   const writer = file.writer();
@@ -187,19 +217,18 @@ it("end doesn't close when backed by a file descriptor", async () => {
 });
 
 it("end does close when not backed by a file descriptor", async () => {
-  using _ = fileDescriptorLeakChecker();
-  const x = tmpdirSync();
-  const file = Bun.file(path.join(x, "test.txt"));
+  const x = path.join(tmpdirSync(), "test.txt");
+  await using _ = fileDescriptorLeakChecker(x);
+  const file = Bun.file(x);
   const writer = file.writer();
   await writer.write(Buffer.from("1 Hello, world!"));
   await writer.end();
-  await Bun.sleep(10); // For the file descriptor leak checker.
 });
 
 it("write result is not cumulative", async () => {
-  using _ = fileDescriptorLeakChecker();
-  const x = tmpdirSync();
-  const fd = await util.promisify(fs.open)(path.join(x, "test.txt"), "w");
+  const x = path.join(tmpdirSync(), "test.txt");
+  await using _ = fileDescriptorLeakChecker(x);
+  const fd = await util.promisify(fs.open)(x, "w");
   const file = Bun.file(fd);
   const writer = file.writer();
   expect(await writer.write("1 ")).toBe(2);
@@ -207,6 +236,21 @@ it("write result is not cumulative", async () => {
   expect(await writer.write("world!")).toBe(6);
   await writer.end();
   await util.promisify(fs.close)(fd);
+});
+
+// https://github.com/oven-sh/bun/issues/47817
+it.each<[string, string | Buffer]>([
+  ["bytes", Buffer.alloc(40000, "b")],
+  ["an ASCII string", Buffer.alloc(40000, "b").toString()],
+  ["a latin1 string", Buffer.alloc(20000, 0xe9).toString("latin1")],
+  ["a UTF-16 string", Buffer.alloc(40000, "\u{1F600}").toString()],
+])("write result is not cumulative when %s flushes what was buffered", async (_, chunk) => {
+  using dir = tempDir("filesink-flush-through", {});
+  const file = join(String(dir), "file");
+  const writer = Bun.file(file).writer();
+  const results = [writer.write("buffered"), writer.write(chunk)];
+  await writer.end();
+  expect({ results, size: fs.statSync(file).size }).toEqual({ results: [8, 40000], size: 40008 });
 });
 
 // A backpressured write buffers everything `write(2)` would not take, so the
@@ -247,6 +291,27 @@ it.skipIf(!isPosix)("a backpressured write() resolves to the chunk's byte count"
 
 // Strings are buffered as UTF-8, so the count the Promise reports is the
 // encoded byte count, which is what a non-pending write() returns too.
+// `bun repl -e` protects the value of the script until the event loop is empty.
+it.skipIf(!isPosix)("settling a backpressured write() leaves another holder's protection of its promise", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "repl",
+      "-e",
+      `const [readFd, writeFd] = require("bun:internal-for-testing").createSocketPair();
+       const write = Bun.file(writeFd).writer().write(Buffer.alloc(4 * 1024 * 1024));
+       write.catch(() => console.log(require("bun:jsc").heapStats().protectedObjectTypeCounts.Promise));
+       require("fs").closeSync(readFd);
+       write`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("1\n");
+  expect(exitCode).toBe(0);
+});
+
 it.skipIf(!isPosix)("a backpressured string write() resolves to its encoded byte count", async () => {
   const [readFd, writeFd] = createSocketPair();
   const sink = Bun.file(writeFd).writer();
@@ -466,7 +531,7 @@ if (isWindows) {
 }
 
 // When a write to a pollable fd returns `.pending`, FileSink takes a
-// `must_be_kept_alive_until_eof` ref on itself so it survives until the
+// `keep_alive_ref` on itself so it survives until the
 // buffered data is drained. If the write later fails (e.g. EPIPE because the
 // reader closed), neither `onError` nor `onClose` released that ref, so the
 // native FileSink (and its buffers) leaked for the rest of the process even
@@ -509,7 +574,7 @@ it.skipIf(!isPosix)("does not leak native FileSink when a pending write fails (E
   }
 
   // Before the fix, every iteration leaked one native FileSink because the
-  // `must_be_kept_alive_until_eof` ref was never released on error/close.
+  // `keep_alive_ref` was never released on error/close.
   // One straggler whose JS wrapper has not yet been finalized is acceptable;
   // more than that indicates a native leak.
   expect(fileSinkInternals.liveCount()).toBeLessThanOrEqual(baseline + 1);
@@ -534,7 +599,7 @@ it("close() does not leak the native FileSink", async () => {
   expect(fileSinkInternals.liveCount()).toBeLessThanOrEqual(baseline + 1);
 });
 
-// Now that __doClose runs finalize(), finalize() must not tear down state an
+// close() drops the wrapper's ref, which must not tear down state an
 // in-flight write still needs: clearing `pending` here would drop the
 // backpressure promise's Strong before on_write can settle it.
 it.skipIf(isWindows)("close() while a write() promise is pending still settles it", async () => {
@@ -554,6 +619,84 @@ it.skipIf(isWindows)("close() while a write() promise is pending still settles i
   await expect(p).resolves.toBeGreaterThanOrEqual(0);
   const [stderr, exitCode] = await Promise.all([child.stderr.text(), child.exited]);
   if (exitCode !== 0) expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+});
+
+// A worker runs its "exit" listeners with the VM already shutting down, and then releases the tasks that are queued.
+it.skipIf(!isPosix)("close() in a worker's exit listener leaves the sink to the task that it queued", async () => {
+  using dir = tempDir("filesink-worker-exit", {
+    "main.mjs": `
+      import { createSocketPair, fileSinkInternals } from "bun:internal-for-testing";
+      import fs from "node:fs";
+      import { Worker, isMainThread } from "node:worker_threads";
+      const before = fileSinkInternals.liveCount();
+      const report = when => fs.writeSync(1, when + ": " + (fileSinkInternals.liveCount() - before) + "\\n");
+      if (isMainThread) {
+        new Worker(import.meta.filename).on("exit", () => report("after the worker"));
+      } else {
+        const [readFd, writeFd] = createSocketPair();
+        const writer = Bun.file(writeFd).writer();
+        process.on("exit", () => {
+          writer.write(Buffer.alloc(4 * 1024 * 1024));
+          fs.closeSync(readFd);
+          writer.close();
+          report("after close()");
+        });
+      }
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("after close(): 1\nafter the worker: 0\n");
+  expect(exitCode).toBe(0);
+});
+
+// A "beforeExit" listener is not inside the event loop, so the reaction runs before the write() that settles it returns.
+// Linux only: `page` has to reach the writer's CHUNK_SIZE, which is 16 KiB on Apple Silicon.
+it.concurrent.skipIf(!isLinux).each([
+  ["bytes", `Buffer.from("x")`, 1],
+  ["a latin1 string", `"\\xe9"`, 2],
+  ["a UTF-16 string", `"\\u{1F600}"`, 4],
+])("a write() of %s survives a close() by the reaction to an earlier write()", async (_, chunk, length) => {
+  using dir = tempDir("filesink-close-inside-write", {});
+  mkfifo(join(String(dir), "fifo"), 0o666);
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { openSync, readSync, writeSync, constants } = require("node:fs");
+        const untilItWouldBlock = io => {
+          let total = 0;
+          try {
+            for (let n; (n = io()) > 0; ) total += n;
+          } catch (e) {
+            if (e.code !== "EAGAIN") throw e;
+          }
+          return total;
+        };
+        const page = Buffer.alloc(4096);
+        const reader = openSync("fifo", constants.O_RDONLY | constants.O_NONBLOCK);
+        const filler = openSync("fifo", constants.O_WRONLY | constants.O_NONBLOCK);
+        process.once("beforeExit", () => {
+          const sink = Bun.file("fifo").writer();
+          untilItWouldBlock(() => writeSync(filler, page));
+          sink.write(page).then(() => {
+            sink.close();
+            console.log("closed");
+          });
+          untilItWouldBlock(() => readSync(reader, page));
+          console.log("wrote", sink.write(${chunk}));
+          console.log("read", untilItWouldBlock(() => readSync(reader, page)));
+        });
+      `,
+    ],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe(`closed\nwrote ${length}\nread ${4096 + length}\n`);
   expect(exitCode).toBe(0);
 });
 
@@ -629,11 +772,7 @@ it("writing after end() fails during flush does not crash", async () => {
   await 1;
 });
 
-// On Windows the libuv write completion path re-enters JS (promise resolution)
-// while a `&mut WindowsStreamingWriter` is live, so without raw-ptr laundering
-// LLVM `noalias` lets release builds cache stale `is_done`/`parent` and
-// over-deref the FileSink. Spawn a subprocess so a crash there is observable
-// here as a non-zero exit code.
+// On Windows a write completion runs JS that can end the sink. A subprocess makes a crash a non-zero exit code.
 it("Bun.file(fd).writer() write/end under GC pressure does not crash", async () => {
   const dir = tmpdirSync();
   await using proc = Bun.spawn({
@@ -758,12 +897,21 @@ it.skipIf(!isLinux)("Bun.file(fd).writer() whose registration fails closes the d
   });
 });
 
-// Skipped on Windows: the Windows FileSink writer hands bytes to uv_fs_write on
-// the libuv threadpool and never registers an AutoFlusher synchronously, so the
-// on_exit drain this suite exercises is a no-op there and every process.exit()
-// variant is a threadpool-vs-ExitProcess race rather than the POSIX buffered
-// flush being tested here.
-describe.skipIf(isWindows)("FileSink buffered data is flushed on process exit", () => {
+it("flush() resolves once the bytes are in the file", async () => {
+  using dir = tempDir("filesink-flush", {});
+  const sizes = new Set<number>();
+  for (let i = 0; i < 100; i++) {
+    const path = join(String(dir), String(i));
+    const writer = Bun.file(path).writer();
+    writer.write("123456");
+    await writer.flush();
+    sizes.add(fs.statSync(path).size);
+    await writer.end();
+  }
+  expect([...sizes]).toEqual([6]);
+});
+
+describe("FileSink buffered data is flushed on process exit", () => {
   const line = "LAST-LOG-LINE:fatal error, exiting\n";
   async function check(tail: string, expected: string) {
     const dir = tmpdirSync();
@@ -984,7 +1132,7 @@ describe("FileSink on a pipe stays alive until end() has drained the buffer", ()
     return { stdoutLength: stdout.length, stderr, exitCode };
   }
 
-  // On Windows uv_write takes the whole chunk at once and end() can return a
+  // On Windows the writer takes the whole chunk at once and end() can return a
   // plain number, hence Promise.resolve().
   it.concurrent("end() without await", async () => {
     expect(
@@ -1048,7 +1196,8 @@ describe("FileSink on a pipe stays alive until end() has drained the buffer", ()
         `
           const child = Bun.spawn(
             [process.execPath, "-e", ${JSON.stringify(reader)}, ${JSON.stringify(flag)}],
-            { stdin: "pipe", stdout: "inherit", stderr: "inherit" },
+            // On Windows a non-detached child is killed with its parent, before it prints its count.
+            { stdin: "pipe", stdout: "inherit", stderr: "inherit", detached: ${isWindows} },
           );
           try {
             child.stdin.write(Buffer.alloc(${size}, 65));
@@ -1059,7 +1208,9 @@ describe("FileSink on a pipe stays alive until end() has drained the buffer", ()
           }
         `,
       ],
-      env: bunEnv,
+      // The CI runner sets BUN_FEATURE_FLAG_NO_ORPHANS on ASAN lanes. It kills the child, which prints its count after
+      // its parent is gone.
+      env: { ...bunEnv, BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -1333,6 +1484,36 @@ describe("a stream piped into a FileSink on a pipe is pumped to its end", () => 
   });
 });
 
+// Linux only: the first chunk is more than the 64 KiB the pipe holds, and one read makes room for the rest.
+it.skipIf(!isLinux)("the flush at the end of a tick covers what a resumed pull() writes to another file", async () => {
+  using dir = tempDir("filesink-write-in-pull", {});
+  const fifo = join(String(dir), "fifo");
+  mkfifo(fifo, 0o666);
+  const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const log = Bun.file(join(String(dir), "log")).writer();
+  let pulls = 0;
+  const stream = new ReadableStream(
+    {
+      pull(controller) {
+        if (pulls++ === 0) return controller.enqueue(new Uint8Array(70000));
+        log.write("done");
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  try {
+    const written = Bun.write(Bun.file(fifo), stream);
+    setImmediate(() => fs.readSync(readFd, Buffer.alloc(65536)));
+    await written;
+    await new Promise(setImmediate);
+    expect(fs.readFileSync(join(String(dir), "log"), "utf8")).toBe("done");
+  } finally {
+    fs.closeSync(readFd);
+    await log.end();
+  }
+});
+
 // FileSink::on_close tells the owner of the sink that it closed, and a Subprocess then drops its ref
 // on its stdin sink. That is the only ref when script never read `proc.stdin`, and on_close used the
 // sink after it (ASAN: heap-use-after-free in settle_stream_done). Outside tests only the stop phase
@@ -1392,7 +1573,142 @@ it("fs.promises.writeFile with iterables under GC pressure does not crash", asyn
   expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "ok", stderr: "", exitCode: 0 });
 });
 
-it.skipIf(isWindows)("throws on invalid writer options instead of crashing", async () => {
+it.skipIf(!isLinux)("Bun.write() of a stream rejects when a write fails right after the pipe drained", async () => {
+  const { socketpair } = dlopen(libcPathForDlopen(), {
+    socketpair: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" },
+  }).symbols;
+  // AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK: a packet that is larger than the send buffer fails with EMSGSIZE.
+  const fds = new Int32Array(2);
+  expect(socketpair(1, 5 | 2048, 0, fds)).toBe(0);
+  const untilEAGAIN = (io: (fd: number, buffer: Buffer) => number, fd: number) => {
+    let packets = 0;
+    try {
+      for (const buffer = Buffer.alloc(50000); ; packets++) io(fd, buffer);
+    } catch (error: any) {
+      if (error.code !== "EAGAIN") throw error;
+    }
+    return packets;
+  };
+  try {
+    expect(untilEAGAIN(fs.writeSync, fds[1])).toBeGreaterThan(0);
+    const cancelled = Promise.withResolvers<string>();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(50000));
+        controller.enqueue(new Uint8Array(16 * 1024 * 1024));
+      },
+      cancel: reason => cancelled.resolve(reason.code),
+    });
+    const written = Bun.write(Bun.file(fds[1]), stream).catch(e => e.code);
+    await new Promise(setImmediate);
+    untilEAGAIN(fs.readSync, fds[0]);
+    expect(await written).toBe("EMSGSIZE");
+    expect(await cancelled.promise).toBe("EMSGSIZE");
+  } finally {
+    fs.closeSync(fds[0]);
+    fs.closeSync(fds[1]);
+  }
+});
+
+describe.skipIf(!isLinux)("when the flush at the end of a tick fails", () => {
+  it.each(["flush", "end", "close"])("the next %s() throws its error", async method => {
+    const sink = Bun.file("/dev/full").writer() as any;
+    expect(sink.write("x")).toBe(1);
+    await new Promise(setImmediate);
+    expect(() => sink[method]()).toThrow(expect.objectContaining({ code: "ENOSPC", syscall: "write" }));
+    expect(() => sink[method]()).not.toThrow();
+  });
+
+  it("fs.promises.writeFile() of an async iterable rejects", async () => {
+    async function* chunks() {
+      yield "a";
+      await new Promise(setImmediate);
+      yield "b";
+    }
+    expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
+  });
+
+  it("fs.promises.writeFile() reports it even if the iterable throws afterwards", async () => {
+    async function* chunks() {
+      yield "a";
+      await new Promise(setImmediate);
+      throw new Error("iterable");
+    }
+    expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
+  });
+
+  it.each([
+    ["ENOSPC", undefined],
+    ["ERR_REASON", Object.assign(new Error("destroyed"), { code: "ERR_REASON" })],
+  ])("destroy() of a stream on the sink emits %s and releases the fd", async (code, reason) => {
+    const fd = fs.openSync("/dev/full", "w");
+    try {
+      const stream = new tty.WriteStream(fd);
+      stream.write("x");
+      await new Promise(setImmediate);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      stream.on("error", resolve).on("close", () => reject(new Error("closed without an error")));
+      stream.destroy(reason);
+      expect(await promise).toHaveProperty("code", code);
+      expect(stream).toHaveProperty("fd", null);
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  it("end() does not throw for a pipe whose reader has left", async () => {
+    using dir = tempDir("filesink-reader-left", {});
+    const fifo = join(String(dir), "fifo");
+    mkfifo(fifo, 0o666);
+    const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const sink = Bun.file(fifo).writer();
+    sink.write("x");
+    fs.closeSync(readFd);
+    await new Promise(setImmediate);
+    expect(await sink.end()).toBeNumber();
+  });
+});
+
+it("end() reports the error if a write() could not flush what was buffered", async () => {
+  using dir = tempDir("filesink-read-only", { file: "" });
+  const fd = fs.openSync(join(String(dir), "file"), "r");
+  try {
+    const writer = Bun.file(fd).writer();
+    const codeOf = (call: () => unknown) => Promise.try(call).then(String, error => error.code);
+    expect(writer.write("buffered")).toBe(8);
+    expect(await Promise.all([codeOf(() => writer.write(Buffer.alloc(65536))), codeOf(() => writer.end())])).toEqual([
+      "EBADF",
+      "EBADF",
+    ]);
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+it.each<[string, string, string | Buffer]>([
+  ["bytes", "buffered", Buffer.alloc(40000, "b")],
+  ["a latin1 string", "buffered", Buffer.alloc(20000, 0xe9).toString("latin1")],
+  ["a latin1 string", "", Buffer.alloc(20000, 0xe9).toString("latin1")],
+  ["a UTF-16 string", "buffered", Buffer.alloc(40000, "\u{1F600}").toString()],
+  ["a UTF-16 string", "", Buffer.alloc(40000, "\u{1F600}").toString()],
+])("a rejected write() of %s after %j is not sent later", async (_, buffered, chunk) => {
+  using dir = tempDir("filesink-rejected-write", { "read-only": "" });
+  const target = join(String(dir), "target");
+  const fd = fs.openSync(join(String(dir), "read-only"), "r");
+  try {
+    const writer = Bun.file(fd).writer();
+    writer.write(buffered);
+    const rejected = writer.write(chunk);
+    writer.start({ path: target } as any);
+    await expect(rejected).rejects.toMatchObject({ code: "EBADF" });
+    await writer.end();
+    expect(fs.readFileSync(target, "utf8")).toBe(buffered);
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+it("throws on invalid writer options instead of crashing", async () => {
   const stderr = Bun.stderr;
   const baseline = fileSinkInternals.liveCount();
   const iterations = 8;
@@ -1539,6 +1855,43 @@ describe.concurrent("start() on an open writer", () => {
     expect(result).toEqual({ target: "short", initial: "", closed: "all" });
   });
 
+  // A write to a device is still in flight when the call returns.
+  it.skipIf(!isWindows).each([
+    ["flush()", `writer.flush()`, ""],
+    ["end()", `writer.end()`, ""],
+    ["write()", `writer.write("queued")`, "queued"],
+  ])("start({ path }) on a device settles a pending %s", async (_, call, queued) => {
+    const result = await run(String.raw`
+      const target = join(dir, "target.txt");
+      const writer = Bun.file("\\\\.\\NUL").writer();
+      writer.write("first");
+      const pending = ${call};
+      const status = Bun.peek.status(pending);
+      writer.start({ path: target });
+      await pending;
+      writer.write("second");
+      await writer.end();
+      console.log(JSON.stringify({ status, target: read(target), closed: await closed() }));
+    `);
+    expect(result).toEqual({ status: "pending", target: queued + "second", closed: "all" });
+  });
+
+  it.skipIf(!isLinux)("start({ path }) moves a writer from a regular file to a FIFO and closes the file", async () => {
+    const result = await run(`
+      const target = join(dir, "fifo");
+      Bun.spawnSync(["mkfifo", target]);
+      const reader = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+      const writer = Bun.file(join(dir, "initial.txt")).writer();
+      writer.start({ path: target });
+      writer.write("short");
+      await writer.end();
+      const received = fs.readSync(reader, Buffer.alloc(16));
+      fs.closeSync(reader);
+      console.log(JSON.stringify({ received, closed: await closed() }));
+    `);
+    expect(result).toEqual({ received: 5, closed: "all" });
+  });
+
   // /dev/ptmx is a TTY that opens by path with no terminal attached, and `closed()` sees it on Linux.
   it.skipIf(!isLinux)("start({ path }) moves a writer from a TTY to a regular file", async () => {
     const result = await run(`
@@ -1582,8 +1935,28 @@ describe.concurrent("start() on an open writer", () => {
     expect(result).toEqual({ failed: syscall, buffered: 0, closed: "all" });
   });
 
+  it.skipIf(isWindows)("start({ path }) to a second FIFO closes it and keeps writing to the first", async () => {
+    const result = await run(`
+      const paths = [join(dir, "a"), join(dir, "b")];
+      Bun.spawnSync(["mkfifo", ...paths]);
+      const readers = paths.map(path => fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
+      const writer = Bun.file(paths[0]).writer();
+      const out = {};
+      try {
+        writer.start({ path: paths[1] });
+      } catch (e) {
+        out.code = e.code;
+      }
+      writer.write("short");
+      await writer.end();
+      // Reading an empty FIFO throws EAGAIN while a write end is open.
+      out.read = readers.map(fd => fs.readSync(fd, Buffer.alloc(16)));
+      console.log(JSON.stringify(out));
+    `);
+    expect(result).toEqual({ code: isLinux ? "ENOENT" : undefined, read: [5, 0] });
+  });
+
   it("start({ path }) settles a queued write and flushes it to the new path", async () => {
-    // On Windows the first chunk is in flight and the second waits in the writer's queue.
     const result = await run(`
       const a = join(dir, "a.txt");
       const b = join(dir, "b.txt");
@@ -1671,4 +2044,141 @@ console.log(await Bun.file("out.txt").text());
     stderr: "",
     exitCode: 0,
   });
+});
+
+it("Bun.file(fd).writer() holds nothing open after end() and closeSync()", async () => {
+  using dir = tempDir("filesink-fd-end", {});
+  for (let i = 0; i < 20; i++) {
+    const folder = join(String(dir), String(i));
+    fs.mkdirSync(folder);
+    const fd = fs.openSync(join(folder, "file"), "w");
+    const writer = Bun.file(fd).writer();
+    writer.write("data");
+    await writer.end();
+    fs.closeSync(fd);
+    fs.renameSync(folder, folder + "-moved");
+  }
+  expect(fs.readdirSync(String(dir)).filter(name => !name.endsWith("-moved"))).toEqual([]);
+});
+
+it.skipIf(!isWindows).each([
+  ["writer().end()", `const writer = Bun.file("a/file").writer(); writer.write("x"); await writer.end();`],
+  ["stream()", `for await (const chunk of Bun.file("a/file").stream());`],
+  [
+    "a response",
+    `const server = Bun.serve({ port: 0, fetch: () => new Response(Bun.file("a/file")) });
+     await (await fetch(server.url)).text();
+     server.stop(true);`,
+  ],
+])("the file is closed before exit listeners run after %s", async (_, use) => {
+  using dir = tempDir("filesink-closed-at-exit", { "a/file": "data" });
+  // On one CPU the thread that closes the file runs only if the main thread waits for it.
+  const script = `
+    require("bun:ffi")
+      .dlopen("kernel32.dll", { SetProcessAffinityMask: { args: ["i64", "u64"], returns: "i32" } })
+      .symbols.SetProcessAffinityMask(-1n, 1n);
+    process.on("exit", () => require("fs").renameSync("a", "b"));
+    ${use}`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  expect(await proc.stderr.text()).toBe("");
+  expect(await proc.exited).toBe(0);
+});
+
+it.skipIf(!isWindows)("a writer that is collected before its flush writes what it has buffered", async () => {
+  using dir = tempDir("filesink-collected", {});
+  const paths = Array.from({ length: 50 }, (_, i) => join(String(dir), String(i)));
+  Bun.gc(true);
+  const liveBefore = fileSinkInternals.liveCount();
+  for (const path of paths) Bun.file(path).writer().write("x");
+  Bun.gc(true);
+  expect(fileSinkInternals.liveCount()).toBeLessThan(liveBefore + paths.length);
+  await new Promise(setImmediate);
+  expect(paths.filter(path => fs.readFileSync(path, "utf8") !== "x")).toEqual([]);
+});
+
+it.skipIf(!isWindows)("start() works on a writer that was closed with queued data", async () => {
+  using dir = tempDir("filesink-restart", {
+    "writer.mjs": `export const writer = Bun.file("first").writer();`,
+    "main.mjs": `
+      const graph = new Bun.ModuleGraph({});
+      const { writer } = await graph.import(process.cwd() + "/writer.mjs");
+      writer.write("0");
+      await writer.write("1");
+      await writer.flush();
+      writer.write("a");
+      await writer.write("b");
+      writer.write("c");
+      Promise.allSettled([writer.write("d")]);
+      graph.dispose();
+      await new Promise(setImmediate);
+      writer.start({ path: "second" });
+      await writer.write("e");
+      await writer.end();
+      console.log((await Bun.file("second").text()).endsWith("e"));
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("true\n");
+  expect(await proc.exited).toBe(0);
+});
+
+it("a writer that is collected still writes what it has buffered", async () => {
+  using dir = tempDir("filesink-collected", {});
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (let i = 0; i < 20; i++) Bun.file("out" + i).writer().write("data");
+       Bun.gc(true);
+       await new Promise(setImmediate);
+       let missing = 0;
+       for (let i = 0; i < 20; i++) missing += (await Bun.file("out" + i).text()) !== "data";
+       console.log(missing);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+it.skipIf(!isPosix)("a writer that is collected waits for room in a pipe", async () => {
+  using dir = tempDir("filesink-collected-fifo", {});
+  mkfifo(join(String(dir), "fifo"), 0o666);
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { openSync, readSync, writeSync, constants } = require("node:fs");
+       const untilItWouldBlock = io => {
+         let total = 0;
+         try {
+           for (let n; (n = io()) > 0; ) total += n;
+         } catch (e) {
+           if (e.code !== "EAGAIN") throw e;
+         }
+         return total;
+       };
+       const page = Buffer.alloc(512);
+       const reader = openSync("fifo", constants.O_RDONLY | constants.O_NONBLOCK);
+       const filler = openSync("fifo", constants.O_WRONLY | constants.O_NONBLOCK);
+       let left = untilItWouldBlock(() => writeSync(filler, page)) + untilItWouldBlock(() => writeSync(filler, "x"));
+       for (let i = 0; i < 20; i++) left += Bun.file("fifo").writer().write("data");
+       Bun.gc(true);
+       for (let i = 0; i < 2; i++) await new Promise(setImmediate);
+       while (left > 0) {
+         left -= untilItWouldBlock(() => readSync(reader, page));
+         await new Promise(setImmediate);
+       }
+       console.log(left);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });

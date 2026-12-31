@@ -10,8 +10,8 @@ pub struct PreferDefaultExport {
     target_is_any: bool,
 }
 
-const SINGLE: Message = Message::new("", "Prefer default export on a file with single export.");
-const ANY: Message = Message::new("", "Prefer default export to be present on every file that has export.");
+const SINGLE: &Message = &Message::new("", "Prefer default export on a file with single export.");
+const ANY: &Message = &Message::new("", "Prefer default export to be present on every file that has export.");
 
 #[derive(Default)]
 pub struct ExportSummary {
@@ -104,7 +104,7 @@ impl Rule for PreferDefaultExport {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint only uses its module record.
-        if file.language().is_oxlint { On::new().finish() } else { Self::ON }
+        if file.language().is_oxlint() { On::new().finish() } else { Self::ON }
     }
 
     fn start<'a>(&self, _: &'a File<'a>) -> Option<ExportSummary> {
@@ -141,7 +141,7 @@ impl Rule for PreferDefaultExport {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             cx.state = ExportSummary::from_module_record(cx.file(), self.target_is_any);
         }
         let ExportSummary { is_exempt: false, count, last: Some(last) } = cx.state else { return };

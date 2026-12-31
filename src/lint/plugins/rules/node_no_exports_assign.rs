@@ -6,7 +6,7 @@ use bun_lint::rule::Plugin;
 /// Disallows assignment to `exports`.
 pub struct NoExportsAssign;
 
-const NO_EXPORTS_ASSIGN: Message = Message::new("", "Unexpected assignment to 'exports'.");
+const NO_EXPORTS_ASSIGN: &Message = &Message::new("", "Unexpected assignment to 'exports'.");
 
 impl Rule for NoExportsAssign {
     const META: Meta = Meta::oxlint(Plugin::Node, "no-exports-assign", Kind::Problem).fixable(Fixable::Code);
@@ -34,6 +34,7 @@ impl Rule for NoExportsAssign {
         {
             return;
         }
-        cx.report(target, NO_EXPORTS_ASSIGN).fix(|fixer| fixer.replace(target, "module.exports"));
+        // The module exports something else then.
+        cx.report(target, NO_EXPORTS_ASSIGN).fix_dangerously(|fixer| fixer.replace(target, "module.exports"));
     }
 }

@@ -17,36 +17,36 @@ pub struct NoMisusedSpread {
     allow: Vec<TypeOrValueSpecifier>,
 }
 
-const ADD_AWAIT: Message = Message::new("addAwait", "Add await operator.");
-const NO_ARRAY_SPREAD_IN_OBJECT: Message = Message::new(
+const ADD_AWAIT: &Message = &Message::new("addAwait", "Add await operator.");
+const NO_ARRAY_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noArraySpreadInObject",
     "Using the spread operator on an array in an object will result in a list of indices.",
 );
-const NO_CLASS_DECLARATION_SPREAD_IN_OBJECT: Message = Message::new(
+const NO_CLASS_DECLARATION_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noClassDeclarationSpreadInObject",
     "Using the spread operator on class declarations will spread only their static properties, and will lose their class prototype.",
 );
-const NO_CLASS_INSTANCE_SPREAD_IN_OBJECT: Message = Message::new(
+const NO_CLASS_INSTANCE_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noClassInstanceSpreadInObject",
     "Using the spread operator on class instances will lose their class prototype.",
 );
-const NO_FUNCTION_SPREAD_IN_OBJECT: Message = Message::new(
+const NO_FUNCTION_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noFunctionSpreadInObject",
     "Using the spread operator on a function without additional properties can cause unexpected behavior. Did you forget to call the function?",
 );
-const NO_ITERABLE_SPREAD_IN_OBJECT: Message = Message::new(
+const NO_ITERABLE_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noIterableSpreadInObject",
     "Using the spread operator on an Iterable in an object can cause unexpected behavior.",
 );
-const NO_MAP_SPREAD_IN_OBJECT: Message = Message::new(
+const NO_MAP_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noMapSpreadInObject",
     "Using the spread operator on a Map in an object will result in an empty object. Did you mean to use `Object.fromEntries(map)` instead?",
 );
-const NO_PROMISE_SPREAD_IN_OBJECT: Message = Message::new(
+const NO_PROMISE_SPREAD_IN_OBJECT: &Message = &Message::new(
     "noPromiseSpreadInObject",
     "Using the spread operator on Promise in an object can cause unexpected behavior. Did you forget to await the promise?",
 );
-const NO_STRING_SPREAD: Message = Message::new(
+const NO_STRING_SPREAD: &Message = &Message::new(
     "noStringSpread",
     "Using the spread operator on a string can mishandle special characters, as can `.split(\"\")`.\n\
      - `...` produces Unicode code points, which will decompose complex emojis into individual emojis\n\
@@ -54,7 +54,7 @@ const NO_STRING_SPREAD: Message = Message::new(
      Consider using `Intl.Segmenter` for locale-aware string decomposition.\n\
      Otherwise, if you don't need to preserve emojis or other non-Ascii characters, disable this lint rule on this line or configure the 'allow' rule option.",
 );
-const REPLACE_MAP_SPREAD_IN_OBJECT: Message = Message::new(
+const REPLACE_MAP_SPREAD_IN_OBJECT: &Message = &Message::new(
     "replaceMapSpreadInObject",
     "Replace map spread in object with `Object.fromEntries()`",
 );
@@ -143,9 +143,9 @@ fn is_iterable_map(ty: Type) -> bool {
 /// True if the array or object literal is a pattern upstream: ESLint's `ArrayPattern` or `ObjectPattern`, or something
 /// tsgolint's `patternVisitor` visits.
 fn is_pattern(literal: Expr) -> bool {
-    match literal.file().language().is_oxlint {
-        true => is_visited_as_pattern(literal),
-        false => literal.is_assignment_target(),
+    match literal.file().language().tool() {
+        Tool::Oxlint => is_visited_as_pattern(literal),
+        Tool::Eslint => literal.is_assignment_target(),
     }
 }
 
@@ -203,7 +203,7 @@ impl NoMisusedSpread {
             .in_lists
             .get_or_insert_with(ty, || is_string(ty) && !type_matches_some_specifier(ty, &self.allow));
         if is_misused
-            && !(node.file().language().is_oxlint && is_in_unvisited_computed_name(Node::Expr(node)))
+            && !(node.file().language().is_oxlint() && is_in_unvisited_computed_name(Node::Expr(node)))
         {
             cx.report(node, NO_STRING_SPREAD);
         }
@@ -248,7 +248,7 @@ impl NoMisusedSpread {
         let Some(misuse) = misuse else {
             return;
         };
-        if node.file().language().is_oxlint && is_in_unvisited_computed_name(Node::Prop(node)) {
+        if node.file().language().is_oxlint() && is_in_unvisited_computed_name(Node::Prop(node)) {
             return;
         }
         let report = cx.report(
@@ -265,7 +265,7 @@ impl NoMisusedSpread {
         );
         match misuse {
             // tsgolint adds the `await` there too, which doesn't parse.
-            Misuse::Promise if node.file().language().is_oxlint && is_outside_await_context(Node::Prop(node)) => {}
+            Misuse::Promise if node.file().language().is_oxlint() && is_outside_await_context(Node::Prop(node)) => {}
             Misuse::Promise => {
                 report.suggest(ADD_AWAIT, |fixer| match is_higher_precedence_than_await(argument) {
                     true => vec![fixer.insert_before(argument, "await ")],
@@ -278,7 +278,7 @@ impl NoMisusedSpread {
                     let is_only_property = matches!(parent.kind(), ExprKind::Object(properties) if properties.len() == 1);
                     // tsgolint removes the braces and a `,` and leaves everything else in place.
                     let file = fixer.file();
-                    if is_only_property && file.language().is_oxlint {
+                    if is_only_property && file.language().is_oxlint() {
                         let (whole, dots, spread) = (parent.span(), node.span().start, argument.outer_span());
                         let comma = file.token_after(spread).filter(|it| it.is_punctuator(","));
                         return vec![

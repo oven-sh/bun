@@ -1,0 +1,8 @@
+# -- source: main.cjs
+# const zero = JSON.parse("0"), held = JSON.parse('{"rows":[1,2,3,4,5,6,7]}');
+# function row(data, w, extra) { let s = 0; for (let i = 0; i < data[w].length; i++) { s = s + data[w][i]; data[w][i] = data[w][i] + extra; } return s; }
+# print(row([held][zero], ["rows"][zero], [2][zero]), row([held][zero], ["rows"][zero], [2][zero]), held.rows.join());
+# -- end of source
+# RUN(RIGHT): run-in-shell mechanisms=all
+# RIGHT: 28 42 5,6,7,8,9,10,11
+# RIGHT-NEXT: exited with 0

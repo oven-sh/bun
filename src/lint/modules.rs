@@ -55,10 +55,21 @@ pub struct ModuleId(pub u32);
 pub enum RequestKind {
     /// `import .. from "m"`, `export .. from "m"`
     Static,
+    /// `import type`, `import { type A, type B }`, `export type * from`. What else counts depends on the [`Flavor`].
+    StaticTypes,
     /// `import("m")`
     Dynamic,
     /// Anything else that a rule needs resolved and read, like `require("m")`. The module doesn't count as imported.
     Other,
+}
+
+impl RequestKind {
+    fn of_static(is_only_importing_types: bool) -> RequestKind {
+        match is_only_importing_types {
+            true => RequestKind::StaticTypes,
+            false => RequestKind::Static,
+        }
+    }
 }
 
 /// One module specifier in a file.
@@ -70,8 +81,6 @@ pub struct Request<'a> {
     /// The 1-based line the specifier starts on. Not set with [`Flavor::Oxlint`].
     pub line: u32,
     pub kind: RequestKind,
-    /// `import type`, `import { type A, type B }`, `export type * from`. What else counts depends on the [`Flavor`].
-    pub is_only_importing_types: bool,
     /// With [`Flavor::Oxlint`]: true if a statement with this specifier re-exports names, as in `export { a } from
     /// "m"`, `export * as a from "m"`, or `import { a } from "m"` together with `export { a }`. If `"m"` is the module
     /// itself, that doesn't count as a self-import.
@@ -83,8 +92,7 @@ pub struct Request<'a> {
 pub struct Declaration {
     pub specifier: Box<[u8]>,
     pub line: u32,
-    pub is_dynamic: bool,
-    pub is_only_importing_types: bool,
+    pub kind: RequestKind,
 }
 
 /// All of a module's imports of one other module.
@@ -168,8 +176,9 @@ pub struct Listed {
 pub type ListFiles<'h> =
     Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> + Send + Sync + 'h>;
 
-/// Takes the importing file's path, the specifier, and whether it's in a `require`. Returns the resolved path.
-pub type Resolve = Box<dyn Fn(&dyn Modules, &[u8], &[u8], bool) -> Option<Vec<u8>> + Send + Sync>;
+/// Takes the importing file's path, the specifier, and how it's loaded. Returns the resolved path.
+pub type Resolve =
+    Box<dyn Fn(&dyn Modules, &[u8], &[u8], ModuleSystem) -> Option<Vec<u8>> + Send + Sync>;
 
 /// [`Modules::resolve_by`]
 pub struct ResolveBy {
@@ -185,6 +194,22 @@ pub struct Reader {
     /// Returns true if a file with this text should be parsed at all.
     pub should_parse: fn(&[u8]) -> bool,
     pub read: for<'a> fn(&'a File<'a>) -> Box<dyn Any + Send + Sync>,
+}
+
+/// eslint-plugin-import's `moduleSystem`: how a specifier is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleSystem {
+    Import,
+    Require,
+}
+
+impl Request<'_> {
+    pub fn module_system(&self) -> ModuleSystem {
+        match self.kind == RequestKind::Other {
+            true => ModuleSystem::Require,
+            false => ModuleSystem::Import,
+        }
+    }
 }
 
 pub trait Modules: Sync {
@@ -219,7 +244,12 @@ pub trait Modules: Sync {
 
     /// Resolves `specifier` from the file at `from` the way TypeScript does, or else the way the [`Flavor`] does.
     /// `None` if there's no such file.
-    fn resolve(&self, from: &[u8], specifier: &[u8], is_require: bool) -> Option<Resolved>;
+    fn resolve(
+        &self,
+        from: &[u8],
+        specifier: &[u8],
+        module_system: ModuleSystem,
+    ) -> Option<Resolved>;
 
     /// The module's absolute path. With [`Flavor::Oxlint`], symbolic links are resolved.
     fn path(&self, module: ModuleId) -> &[u8];
@@ -242,7 +272,7 @@ pub trait Modules: Sync {
         &self,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
         lookup: &Lookup,
     ) -> Option<Vec<u8>>;
 
@@ -315,7 +345,6 @@ pub fn requests_of<'a>(file: &'a File<'a>, flavor: Flavor) -> Vec<Request<'a>> {
                 span: source.span(),
                 line: source.span().start,
                 kind: RequestKind::Dynamic,
-                is_only_importing_types: false,
                 may_reexport_itself: false,
             });
         }
@@ -367,8 +396,7 @@ fn add_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request<'a>>) 
                 specifier: specifier.bytes(),
                 span,
                 line: span.start,
-                kind: RequestKind::Static,
-                is_only_importing_types,
+                kind: RequestKind::of_static(is_only_importing_types),
                 may_reexport_itself: false,
             });
         }
@@ -456,7 +484,6 @@ fn add_oxlint_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request
                 span,
                 line: span.start,
                 kind: RequestKind::Static,
-                is_only_importing_types: false,
                 may_reexport_itself: false,
             });
         }
@@ -464,8 +491,8 @@ fn add_oxlint_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request
     if !names.spilled() {
         for (request, &(specifier, ..)) in requests[first..].iter_mut().zip(&names) {
             let mut same = names.iter().filter(|it| it.0 == specifier);
-            request.is_only_importing_types =
-                same.clone().any(|it| it.1) && !same.clone().any(|it| it.2);
+            request.kind =
+                RequestKind::of_static(same.clone().any(|it| it.1) && !same.clone().any(|it| it.2));
             request.may_reexport_itself = same.any(|it| it.3);
         }
         return;
@@ -479,7 +506,7 @@ fn add_oxlint_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request
     for (request, (specifier, ..)) in requests[first..].iter_mut().zip(&names) {
         let (has_names, has_values, exports_names) =
             by_specifier.get(specifier).copied().unwrap_or_default();
-        request.is_only_importing_types = has_names && !has_values;
+        request.kind = RequestKind::of_static(has_names && !has_values);
         request.may_reexport_itself = exports_names;
     }
 }

@@ -1,4 +1,5 @@
 import { describe } from "bun:test";
+import { delimiter } from "node:path";
 import { itBundled } from "../expectBundled";
 
 // Tests ported from:
@@ -353,6 +354,88 @@ describe("bundler", () => {
       stdout: "{}\n123",
     },
   });
+  for (const [name, options] of Object.entries({
+    ESM: {},
+    CJS: { format: "cjs" },
+    Splitting: { splitting: true },
+    Minified: { minifySyntax: true, minifyIdentifiers: true },
+  } as const)) {
+    itBundled(`packagejson/BrowserDisabledIsAnEmptyModule${name}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import file, { name } from "./node.js"
+          import * as missing from "missing"
+          import dual from "dual"
+          import * as star from "./star.js"
+          import "./style.css"
+          console.log(JSON.stringify([file, name, missing, dual, star, require("fs")(), require("./node.js")(), file ? file.f() : 0]))
+          import("./lazy.js").catch(() => console.log("fallback"))
+        `,
+        "/star.js": `export * from "./node.js"; export * from "fs"; export { a as b } from "missing"; export const own = 1`,
+        "/node.js": `invalid syntax`,
+        "/lazy.js": `invalid syntax`,
+        "/package.json": JSON.stringify({
+          browser: { "./node.js": false, "./lazy.js": false, "./style.css": false, missing: false, fs: false },
+        }),
+        "/node_modules/dual/package.json": `{ "main": "main.js", "module": "module.js", "browser": { "./module.js": false } }`,
+        "/node_modules/dual/main.js": `invalid syntax`,
+        "/node_modules/dual/module.js": `invalid syntax`,
+      },
+      ...options,
+      outdir: "/out",
+      bundleWarnings: {},
+      run: { stdout: `[null,null,{},null,{"own":1},{},{},0]\nfallback` },
+    });
+    itBundled(`packagejson/BrowserDisabledBehindExportStar${name}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { own, read, renamed } from "./index.js"
+          import * as ns from "./index.js"
+          export { read, renamed }
+          console.log(own, read, renamed, ns.write, Object.values(ns).join())
+        `,
+        "/index.js": `export * from "./star.js"; export { read as renamed } from "./star.js"`,
+        "/star.js": `export * from "./node.js"; export const own = 1`,
+        "/node.js": `export let read, write`,
+        "/package.json": `{ "browser": { "./node.js": false } }`,
+      },
+      ...options,
+      outdir: "/out",
+      bundleWarnings: {},
+      run: { stdout: "1 undefined undefined undefined 1," },
+    });
+  }
+  itBundled("packagejson/BrowserDisabledReExportedFromSharedChunk", {
+    files: {
+      "/entry.js": /* js */ `
+        import { ok, serve } from "./index.js"
+        export { serve }
+        console.log(ok, serve, JSON.stringify(Object.entries(await import("./index.js"))))
+      `,
+      "/index.js": `export { serve } from "./server.js"; export const ok = 1`,
+      "/server.js": `export let serve`,
+      "/package.json": `{ "browser": { "./server.js": false } }`,
+    },
+    splitting: true,
+    outdir: "/out",
+    run: { stdout: `1 undefined [["ok",1],["serve",null]]` },
+  });
+  itBundled("packagejson/BrowserDisabledCanBeCalled", {
+    files: {
+      "/entry.js": `const extend = require("./streams"); console.log(extend(1), require("./streams")(1))`,
+      "/package.json": `{ "browser": { "./streams": false } }`,
+    },
+    run: { stdout: "{} {}" },
+  });
+  itBundled("packagejson/BrowserDisabledForOneImporter", {
+    files: {
+      "/entry.js": `console.log({ ...require("pkg") }, require("dep"))`,
+      "/node_modules/pkg/package.json": `{ "browser": { "dep": false } }`,
+      "/node_modules/pkg/index.js": `module.exports = require("dep")`,
+      "/node_modules/dep/index.js": `module.exports = "dep"`,
+    },
+    run: { stdout: "{} dep" },
+  });
   itBundled("packagejson/BrowserMapNativeModuleDisabled", {
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
@@ -564,7 +647,6 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/BrowserNodeModulesNoExt", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import {value as a} from 'demo-pkg/no-ext'
@@ -599,7 +681,6 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/BrowserNodeModulesIndexNoExt", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import {value as a} from 'demo-pkg/no-ext'
@@ -701,8 +782,62 @@ describe("bundler", () => {
       `,
     },
   });
+  for (const [name, compilerOptions, stdout] of [
+    ["BaseUrl", { baseUrl: "." }, "a\nb"],
+    ["Paths", { paths: { "src/*": ["./src/*"] } }, "a\nb"],
+    ["PathsToAnotherFile", { baseUrl: ".", paths: { "src/db": ["./src/db.web.ts"] } }, "a\nb\ndb"],
+  ] as const) {
+    itBundled(`packagejson/BrowserFileFoundBy${name}`, {
+      files: {
+        "/src/entry.ts": `import "src/a"; import "src/b"; import "src/db"`,
+        "/src/a/index.ts": `console.log("node")`,
+        "/src/b.ts": `console.log("node")`,
+        "/src/db.ts": `console.log("node")`,
+        "/src/db.web.ts": `console.log("db")`,
+        "/web/a.ts": `console.log("a")`,
+        "/web/b.ts": `console.log("b")`,
+        "/package.json": `{ "browser": { "./src/a/index.ts": "./web/a.ts", "./src/b": "./web/b", "./src/db.ts": false } }`,
+        "/tsconfig.json": JSON.stringify({ compilerOptions }),
+      },
+      run: { stdout },
+    });
+  }
+  // The importer and what is loaded are relative to node_modules.
+  for (const [name, importer, specifier, json, loaded] of [
+    ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],
+    ["SubpathThatDoesNotExist", "../entry", "pkg/lib/b", { browser: { "./lib/b.js": "./shim" } }, "pkg/shim"],
+    ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
+    ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],
+    ["SubpathToItself", "../entry", "pkg/lib/a", { browser: { "./lib/a.js": "pkg/lib/a" } }, "pkg/lib/a"],
+    ["SubpathOnlyOnce", "../entry", "pkg/lib/a", { browser: { "lib/a.js": "./shim", "shim.js": false } }, "pkg/shim"],
+    ["SubpathDisabled", "../entry", "pkg/lib/a", { browser: { "./lib/a.js": false } }, ""],
+    ["AfterExports", "../entry", "pkg", { exports: "./lib/a.js", browser: { "./lib/a.js": "./shim" } }, "pkg/shim"],
+    ["AfterExportsDisabled", "../entry", "pkg", { exports: "./lib/a.js", browser: { "./lib/a.js": false } }, ""],
+    ["FileKeyForPackage", "pkg/entry", "dep", { browser: { "./dep": "./shim" } }, "pkg/shim"],
+    ["FileKeyForPackageWithExtension", "pkg/entry", "dep", { browser: { "./dep.js": "./shim" } }, "dep/index"],
+    ["FileKeyForPackageOtherFolder", "pkg/lib/entry", "dep", { browser: { "./dep": "./shim" } }, "dep/index"],
+    ["FileKeyForPackageSameFolder", "pkg/lib/entry", "dep", { browser: { "./lib/dep": "./shim" } }, "pkg/shim"],
+    [
+      "FileKeyForPackageInChildPackage",
+      "pkg/node_modules/child/entry",
+      "dep",
+      { browser: { "./dep": "./shim", "./node_modules/child/dep": "./shim" } },
+      "dep/index",
+    ],
+  ] as const) {
+    itBundled(`packagejson/Browser${name}`, {
+      files: {
+        "/index.js": `import "./node_modules/${importer}.js"`,
+        [`/node_modules/${importer}.js`]: `require("${specifier}")`,
+        "/node_modules/pkg/package.json": JSON.stringify(json),
+        "/node_modules/pkg/lib/a.js": `console.log("pkg/lib/a")`,
+        "/node_modules/pkg/shim.js": `console.log("pkg/shim")`,
+        "/node_modules/dep/index.js": `console.log("dep/index")`,
+      },
+      run: { stdout: loaded },
+    });
+  }
   itBundled("packagejson/BrowserESBuildIssue2002A", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": `require('pkg/sub')`,
       "/Users/user/project/src/node_modules/pkg/package.json": /* json */ `
@@ -721,7 +856,6 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/BrowserESBuildIssue2002B", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": `require('pkg/sub')`,
       "/Users/user/project/src/node_modules/pkg/package.json": /* json */ `
@@ -740,7 +874,6 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/BrowserESBuildIssue2002C", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": `require('pkg/sub')`,
       "/Users/user/project/src/node_modules/pkg/package.json": /* json */ `
@@ -909,7 +1042,6 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/DualPackageHazardImportAndRequireBrowser", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import './test-main'
@@ -1159,11 +1291,11 @@ describe("bundler", () => {
     },
     bundleErrors: {
       "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg2". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg3". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg4". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg5". Maybe you need to "bun install"?`,
+        `Could not resolve: "pkg1"`,
+        `Could not resolve: "pkg2"`,
+        `Could not resolve: "pkg3"`,
+        `Could not resolve: "pkg4"`,
+        `Could not resolve: "pkg5"`,
       ],
     },
   });
@@ -1177,10 +1309,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg2/package.json": `{ "exports": { "./foo": false } }`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg2/foo". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1"`, `Could not resolve: "pkg2/foo"`],
     },
   });
   itBundled("packagejson/ExportsErrorInvalidPackageTarget", {
@@ -1196,9 +1325,9 @@ describe("bundler", () => {
     },
     bundleErrors: {
       "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg2". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg3". Maybe you need to "bun install"?`,
+        `Could not resolve: "pkg1"`,
+        `Could not resolve: "pkg2"`,
+        `Could not resolve: "pkg3"`,
       ],
     },
   });
@@ -1208,7 +1337,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg1/package.json": `{ "exports": { ".": {} } }`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/foo". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/foo"`],
     },
   });
   itBundled("packagejson/ExportsErrorModuleNotFound", {
@@ -1217,7 +1346,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg1/package.json": `{ "exports": { ".": "./foo.js" } }`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1"`],
     },
   });
   itBundled("packagejson/ExportsErrorUnsupportedDirectoryImport", {
@@ -1231,10 +1360,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg2/foo/bar.js": `console.log(bar)`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg2". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1"`, `Could not resolve: "pkg2"`],
     },
   });
   itBundled("packagejson/ExportsRequireOverImport", {
@@ -1296,7 +1422,6 @@ describe("bundler", () => {
     },
   });
   itBundled("packagejson/ExportsEntryPointImportOverRequire", {
-    todo: true,
     files: {
       "/node_modules/pkg/package.json": /* json */ `
         {
@@ -1313,8 +1438,10 @@ describe("bundler", () => {
       "/node_modules/pkg/module.js": `console.log('FAILURE')`,
       "/node_modules/pkg/main.js": `console.log('FAILURE')`,
     },
-    entryPoints: ["pkg"],
+    entryPointsRaw: ["pkg"],
+    outfile: "out.js",
     run: {
+      file: "out.js",
       stdout: "SUCCESS",
     },
   });
@@ -1335,7 +1462,7 @@ describe("bundler", () => {
     },
     entryPointsRaw: ["pkg"],
     bundleErrors: {
-      "<bun>": [`ModuleNotFound resolving "pkg" (entry point)`],
+      "<bun>": [`Could not find the entry point "pkg"`],
     },
   });
   itBundled("packagejson/ExportsEntryPointModuleOverMain", {
@@ -1471,7 +1598,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg1/package.json": `{ "exports": { "./foo/": "./test" } }`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/foo/bar". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/foo/bar"`],
     },
   });
   itBundled("packagejson/ExportsCustomConditions", {
@@ -1565,7 +1692,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg1/dir/bar.js": `console.log('SUCCESS')`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/foo/bar". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/foo/bar"`],
     },
   });
   // An `exports`/`imports` target that is not on disk gets the same TypeScript
@@ -1656,10 +1783,7 @@ describe("bundler", () => {
       "/Users/user/project/src/m.cts": ``,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.ts": [
-        `Could not resolve: "family/c". Maybe you need to "bun install"?`,
-        `Could not resolve: "#m". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.ts": [`Could not resolve: "family/c"`, `Could not resolve: "#m"`],
     },
   });
   // Inside node_modules the `.mjs` → `.mts` and `.cjs` → `.cts` rewrites are
@@ -1683,10 +1807,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/dep/j.ts": `export const j = 'ts'`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.ts": [
-        `Could not resolve: "dep/c". Maybe you need to "bun install"?`,
-        `Could not resolve: "dep/m". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.ts": [`Could not resolve: "dep/c"`, `Could not resolve: "dep/m"`],
     },
   });
   itBundled("packagejson/ExportsNoConditionsMatch", {
@@ -1711,14 +1832,10 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg1/foo.js": `console.log('FAILURE')`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg1/foo.js". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1"`, `Could not resolve: "pkg1/foo.js"`],
     },
   });
   itBundled("packagejson/ExportsMustUseRequire", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import 'pkg1'
@@ -1737,6 +1854,9 @@ describe("bundler", () => {
         }
       `,
       "/Users/user/project/node_modules/pkg1/foo.js": `console.log('FAILURE')`,
+    },
+    bundleErrors: {
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1"`, `Could not resolve: "pkg1/foo.js"`],
     },
   });
   itBundled("packagejson/ExportsMustUseImport", {
@@ -1760,10 +1880,7 @@ describe("bundler", () => {
       "/Users/user/project/node_modules/pkg1/foo.js": `console.log('FAILURE')`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg1/foo.js". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1"`, `Could not resolve: "pkg1/foo.js"`],
     },
   });
   itBundled("packagejson/ExportsReverseLookup", {
@@ -1789,8 +1906,8 @@ describe("bundler", () => {
     },
     bundleErrors: {
       "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg/path/to/real/file". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg/path/to/other/file". Maybe you need to "bun install"?`,
+        `Could not resolve: "pkg/path/to/real/file"`,
+        `Could not resolve: "pkg/path/to/other/file"`,
       ],
     },
   });
@@ -1848,8 +1965,8 @@ describe("bundler", () => {
     },
     bundleErrors: {
       "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg/apples/red.js". Maybe you need to "bun install"?`,
-        `Could not resolve: "pkg/books/red". Maybe you need to "bun install"?`,
+        `Could not resolve: "pkg/apples/red.js"`,
+        `Could not resolve: "pkg/books/red"`,
       ],
     },
   });
@@ -1932,7 +2049,7 @@ describe("bundler", () => {
       `,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "#foo". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "#foo"`],
     },
   });
   itBundled("packagejson/ImportsErrorEqualsHash", {
@@ -1945,7 +2062,7 @@ describe("bundler", () => {
       `,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "#". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "#"`],
     },
   });
   itBundled("packagejson/ImportsErrorStartsWithHashSlash", {
@@ -1958,8 +2075,26 @@ describe("bundler", () => {
       `,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "#/foo". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "#/foo"`],
     },
+  });
+  itBundled("packagejson/ImportsHashSlashWithWildcard", {
+    files: {
+      "/entry.js": `import "#/foo.js"; import "#/bar/baz.js"; import "#/utils"`,
+      "/package.json": `{ "imports": { "#/*": "./src/*", "#/utils": "./utils.js" } }`,
+      "/src/foo.js": `console.log("foo")`,
+      "/src/bar/baz.js": `console.log("baz")`,
+      "/utils.js": `console.log("utils")`,
+    },
+    run: { stdout: "foo\nbaz\nutils" },
+  });
+  itBundled("packagejson/ExportsArraySkipsInvalidTarget", {
+    files: {
+      "/entry.js": `import "pkg"`,
+      "/node_modules/pkg/package.json": `{ "exports": ["std:pkg", null, "./fallback.js"] }`,
+      "/node_modules/pkg/fallback.js": `console.log("fallback")`,
+    },
+    run: { stdout: "fallback" },
   });
   itBundled("packagejson/MainFieldsErrorMessageDefault", {
     files: {
@@ -2149,7 +2284,7 @@ describe("bundler", () => {
     },
     outfile: "/Users/user/project/out.js",
     bundleErrors: {
-      "/Users/user/project/src/index.js": [`Could not resolve: "xyz/src/foo.js". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/index.js": [`Could not resolve: "xyz/src/foo.js"`],
     },
   });
   itBundled("packagejson/ImportSelfUsingImportFailure", {
@@ -2168,7 +2303,7 @@ describe("bundler", () => {
     },
     outfile: "/Users/user/project/out.js",
     bundleErrors: {
-      "/Users/user/project/src/index.js": [`Could not resolve: "xyz/src/foo.js". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/index.js": [`Could not resolve: "xyz/src/foo.js"`],
     },
   });
   itBundled("packagejson/CommonJSVariableInESMTypeModule", {
@@ -2194,7 +2329,8 @@ describe("bundler", () => {
       "/tmp/pkg/@scope/pkg4/package.json": `{ "exports": { ".": { "import": "./bat.js" } } }`,
       "/tmp/pkg/@scope/pkg4/bat.js": `console.log('pkg4')`,
     },
-    nodePaths: ["/usr/lib/pkg", "/lib/pkg", "/var/lib/pkg", "/tmp/pkg"],
+    env: { NODE_PATH: ["usr/lib/pkg", "lib/pkg", "var/lib/pkg", "tmp/pkg"].join(delimiter) },
+    run: { stdout: "pkg1\npkg2\npkg3\npkg4" },
   });
 });
 
@@ -2217,9 +2353,7 @@ describe("bundler", () => {
       "/Users/user/project/escaped.js": `console.log('FAILURE')`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [
-        `Could not resolve: "pkg1/%2e%2e/%2e%2e/escaped.js". Maybe you need to "bun install"?`,
-      ],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/%2e%2e/%2e%2e/escaped.js"`],
     },
   });
 });
@@ -2244,7 +2378,7 @@ describe("bundler", () => {
       "/Users/user/project/outside.js": `console.log('FAILURE')`,
     },
     bundleErrors: {
-      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/x". Maybe you need to "bun install"?`],
+      "/Users/user/project/src/entry.js": [`Could not resolve: "pkg1/x"`],
     },
   });
 });

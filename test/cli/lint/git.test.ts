@@ -1,8 +1,9 @@
 // Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
-import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -12,10 +13,14 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { endChildren, spawn } from "../children";
 
 afterAll(endChildren);
+
+// On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+if (isWindows) testsAtOnce(2 * availableParallelism());
 
 // An empty global git config, so the machine's own config doesn't affect the tests.
 const machine = tempDir("bun-lint-git-config", { "gitconfig": "" });
@@ -23,6 +28,7 @@ afterAll(() => machine[Symbol.dispose]());
 
 const env = {
   ...bunEnv,
+  PATH: pathWithGit(),
   AGENT: "0",
   CLAUDECODE: undefined,
   REPL_ID: undefined,
@@ -52,13 +58,20 @@ async function git(cwd: string, ...args: string[]) {
   return stdout;
 }
 
+// Every repository starts as a copy of this one: it is the git processes that take the time on Windows.
+const empty = join(String(machine), "empty");
+beforeAll(async () => {
+  await git(String(machine), "init", "-q", "-b", "main", "--template=", empty);
+  await git(empty, "config", "commit.gpgsign", "false");
+  await git(empty, "config", "core.autocrlf", "false");
+  await git(empty, "config", "maintenance.auto", "false");
+});
+
 /** Creates a repository on `main`. If there are any `files`, they go into a first commit. */
 async function repository(files: Record<string, string>) {
   const dir = tempDir("bun-lint-git", files);
   const root = realpathSync(String(dir));
-  await git(root, "init", "-q", "-b", "main");
-  await git(root, "config", "commit.gpgsign", "false");
-  await git(root, "config", "core.autocrlf", "false");
+  cpSync(empty, root, { recursive: true });
   if (Object.keys(files).length > 0) await commit(root);
   return { root, [Symbol.dispose]: () => dir[Symbol.dispose]() };
 }
@@ -447,10 +460,10 @@ describe.concurrent.each(commands)("bun %s", command => {
   test.skipIf(isWindows)("works in a pre-commit hook, on the index of that commit", async () => {
     using repo = await repository({ "a.js": tidy, "b.js": tidy });
     const { root } = repo;
-    const hook = join(root, ".git/hooks/pre-commit");
+    const hook = ".git/hooks/pre-commit";
     const words = [bunExe(), ...writing[command], "--staged"].map(it => `'${it}'`).join(" ");
-    writeFileSync(hook, `#!/bin/sh\nexec ${words}\n`);
-    chmodSync(hook, 0o755);
+    write(root, hook, `#!/bin/sh\nexec ${words}\n`);
+    chmodSync(join(root, hook), 0o755);
 
     write(root, "a.js", before);
     await git(root, "add", "a.js");
@@ -997,4 +1010,99 @@ test.concurrent("bun lint --staged and --changed don't warn that many files were
   expect(await warnings("--staged")).toEqual([]);
   expect(await warnings("--changed")).toEqual([]);
   expect(await warnings("--staged", "sub")).toEqual([]);
+});
+
+describe.concurrent("a fix that needs types counts what the other files of the project declare", () => {
+  const rules = ["no-unnecessary-type-assertion", "prefer-includes", "return-await"].flatMap(it => [
+    "--rule",
+    `@typescript-eslint/${it}: error`,
+  ]);
+
+  // The package that `jsx` imports adds overloads to `Kit`, and no file names it.
+  const runtime = `import "./";
+export namespace JSX { interface IntrinsicElements { p: {} } interface Element {} }
+export declare const jsx: any, jsxs: any, Fragment: any;
+`;
+  const project = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        target: "esnext",
+        module: "esnext",
+        moduleResolution: "bundler",
+        jsx: "react-jsx",
+        lib: ["esnext"],
+        types: [],
+      },
+      include: ["src"],
+    }),
+    "node_modules/react/package.json": JSON.stringify({ name: "react", version: "1.0.0", types: "./index.d.ts" }),
+    "node_modules/react/index.d.ts": `export {};
+declare global {
+  interface Kit {
+    run(name: "slow"): Promise<string>;
+    find(name: "slow"): string | { indexOf(text: string): number };
+    text(name: "slow"): string | number;
+  }
+}
+`,
+    "node_modules/react/jsx-runtime.d.ts": runtime,
+    "src/kit.d.ts": `interface Kit {
+  title: string;
+  run(name: string): string;
+  find(name: string): string;
+  text(name: string): string;
+}
+declare const kit: Kit;
+`,
+    "src/view.tsx": "export const view = <p />;\n",
+  };
+  const main = `export async function run() {
+  try {
+    return await kit.run("slow");
+  } catch {
+    return "caught";
+  }
+}
+export const found = () => kit.find("slow").indexOf("x") !== -1;
+export const size = () => (kit.text("slow") as string).length;
+`;
+  const needless = "export const title = () => kit.title as string;\n";
+  const fixed = "export const title = () => kit.title;\n";
+  const program = `globalThis.kit = {
+  title: "kit",
+  run: async () => { throw new Error("slow"); },
+  find: () => ({ indexOf: () => 1 }),
+  text: () => "text",
+};
+const { run, found, size } = await import("./src/main.ts");
+console.log(JSON.stringify([await run(), found(), size()]));
+`;
+
+  test.each([
+    ["a file", ["src/main.ts"], main + needless, main + fixed],
+    ["--staged", ["--staged"], main + needless, main + fixed],
+    ["a directory", ["src"], main + needless, main + fixed],
+    ["the whole project", [], main + needless, main + fixed],
+    ["the whole project, with nothing to fix", [], main, main],
+  ])("%s", async (_, args, text, expected) => {
+    using repo = await repository(project);
+    write(repo.root, "src/main.ts", text);
+    await git(repo.root, "add", "src/main.ts");
+    const fix = await bun(repo.root, ["lint", "--fix", ...rules, ...args]);
+    expect({ ...fix, text: read(repo.root, "src/main.ts") }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("No problems in"),
+      exitCode: 0,
+      text: expected,
+    });
+
+    using other = tempDir("bun-lint-fixed", { "program.js": program, "src/main.ts": read(repo.root, "src/main.ts") });
+    expect(await bun(String(other), ["program.js"])).toEqual({
+      stdout: `["caught",true,4]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });

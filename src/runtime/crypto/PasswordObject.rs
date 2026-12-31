@@ -1,14 +1,15 @@
 use core::fmt;
 use core::fmt::Write as _;
-use std::io::Write as _;
 
+use bun_boringssl::Secret;
 use bun_core::EncodedSlice;
 use bun_jsc::EncodedSliceJsc as _;
-use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 use bun_jsc::{JSPromise, JSPromiseStrong};
 
 use crate::generated_bindgen::password_object::{PasswordHashAlgorithm, PasswordHashOptions};
+use crate::node::crypto::{Password, copy_for_job};
 
 // The argon2/bcrypt API-surface shim lives at `crypto::pwhash` (this dir);
 // the implementation is wired there, not here.
@@ -81,15 +82,20 @@ impl AlgorithmValue {
         let invalid = |message: &str| heap.invalid_arguments(format_args!("{message}"));
 
         let algorithm = Algorithm::from_label(heap, "hash", label)?;
-        if let Algorithm::Bcrypt = algorithm {
-            let Some(rounds) = cost(heap, options.cost, "cost")? else {
-                return Ok(Self::with_defaults(algorithm));
-            };
-            if rounds.fract() != 0.0 || !(4.0..=31.0).contains(&rounds) {
-                return Err(invalid("Rounds must be an integer between 4 and 31"));
+        let with_params: fn(Argon2Params) -> AlgorithmValue = match algorithm {
+            Algorithm::Argon2id => AlgorithmValue::Argon2id,
+            Algorithm::Argon2d => AlgorithmValue::Argon2d,
+            Algorithm::Argon2i => AlgorithmValue::Argon2i,
+            Algorithm::Bcrypt => {
+                let Some(rounds) = cost(heap, options.cost, "cost")? else {
+                    return Ok(Self::with_defaults(algorithm));
+                };
+                if rounds.fract() != 0.0 || !(4.0..=31.0).contains(&rounds) {
+                    return Err(invalid("Rounds must be an integer between 4 and 31"));
+                }
+                return Ok(AlgorithmValue::Bcrypt(rounds as u8));
             }
-            return Ok(AlgorithmValue::Bcrypt(rounds as u8));
-        }
+        };
 
         let mut argon = Argon2Params::DEFAULT;
         if let Some(time_cost) = cost(heap, options.time_cost, "timeCost")? {
@@ -116,12 +122,7 @@ impl AlgorithmValue {
             }
             argon.memory_cost = memory_cost as u32;
         }
-        Ok(match algorithm {
-            Algorithm::Argon2id => AlgorithmValue::Argon2id(argon),
-            Algorithm::Argon2d => AlgorithmValue::Argon2d(argon),
-            Algorithm::Argon2i => AlgorithmValue::Argon2i(argon),
-            Algorithm::Bcrypt => unreachable!(),
-        })
+        Ok(with_params(argon))
     }
 }
 
@@ -142,10 +143,10 @@ fn cost<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>, name: &str) -> bindgen::Resul
     if value.is_undefined_or_null() || (value.is_string() && !value.to_boolean()) {
         return Ok(None);
     }
-    if !value.is_number() {
+    let Some(number) = value.get_number() else {
         return Err(invalid_argument_type(heap, "hash", name, "number"));
-    }
-    Ok(Some(value.as_number()))
+    };
+    Ok(Some(number))
 }
 
 impl Algorithm {
@@ -228,29 +229,25 @@ pub(crate) type HashError = crate::Error;
 impl PasswordObject {
     // This is purposely simple because nobody asked to make it more complicated
     pub(crate) fn hash(password: &[u8], algorithm: AlgorithmValue) -> Result<Box<[u8]>, HashError> {
+        let argon2 = |mode: pwhash::argon2::Mode, argon: Argon2Params| {
+            let mut outbuf = [0u8; 4096];
+            let hash_options = pwhash::argon2::HashOptions {
+                params: argon.to_params(),
+                // allocator dropped — global mimalloc
+                mode,
+                encoding: pwhash::Encoding::Phc,
+            };
+            // warning: argon2's code may spin up threads if paralellism is set to > 0
+            // we don't expose this option
+            // but since it parses from phc format, it's possible that it will be set
+            // eventually we should do something that about that.
+            let out_bytes = pwhash::argon2::str_hash(password, hash_options, &mut outbuf)?;
+            Ok(Box::<[u8]>::from(out_bytes))
+        };
         match algorithm {
-            AlgorithmValue::Argon2i(argon)
-            | AlgorithmValue::Argon2d(argon)
-            | AlgorithmValue::Argon2id(argon) => {
-                let mut outbuf = [0u8; 4096];
-                let hash_options = pwhash::argon2::HashOptions {
-                    params: argon.to_params(),
-                    // allocator dropped — global mimalloc
-                    mode: match algorithm {
-                        AlgorithmValue::Argon2i(_) => pwhash::argon2::Mode::Argon2i,
-                        AlgorithmValue::Argon2d(_) => pwhash::argon2::Mode::Argon2d,
-                        AlgorithmValue::Argon2id(_) => pwhash::argon2::Mode::Argon2id,
-                        _ => unreachable!(),
-                    },
-                    encoding: pwhash::Encoding::Phc,
-                };
-                // warning: argon2's code may spin up threads if paralellism is set to > 0
-                // we don't expose this option
-                // but since it parses from phc format, it's possible that it will be set
-                // eventually we should do something that about that.
-                let out_bytes = pwhash::argon2::str_hash(password, hash_options, &mut outbuf)?;
-                Ok(Box::<[u8]>::from(out_bytes))
-            }
+            AlgorithmValue::Argon2i(argon) => argon2(pwhash::argon2::Mode::Argon2i, argon),
+            AlgorithmValue::Argon2d(argon) => argon2(pwhash::argon2::Mode::Argon2d, argon),
+            AlgorithmValue::Argon2id(argon) => argon2(pwhash::argon2::Mode::Argon2id, argon),
             AlgorithmValue::Bcrypt(cost) => {
                 let mut outbuf = [0u8; 4096];
                 // bcrypt silently truncates passwords longer than 72 bytes
@@ -374,28 +371,6 @@ impl fmt::Display for PascalToUpperUnderscoreCaseFormatter<'_> {
 // both into one `PasswordJob<Op>` / `PasswordResult<Op>` parameterised on a
 // `PasswordOp` carrying exactly those three axes.
 
-/// A copy of a password or a hash, zeroed before it is freed.
-struct Sensitive(Box<[u8]>);
-
-impl From<Vec<u8>> for Sensitive {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into_boxed_slice())
-    }
-}
-
-impl core::ops::Deref for Sensitive {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for Sensitive {
-    fn drop(&mut self) {
-        bun_alloc::free_sensitive(core::mem::take(&mut self.0));
-    }
-}
-
 pub(crate) trait PasswordOp: Send + 'static {
     /// Success payload (`Box<[u8]>` for hash, `bool` for verify).
     type Value: Send;
@@ -425,7 +400,7 @@ impl PasswordOp for HashOp {
 }
 
 pub(crate) struct VerifyOp {
-    prev_hash: Sensitive,
+    prev_hash: Secret,
     algorithm: Option<Algorithm>,
 }
 impl PasswordOp for VerifyOp {
@@ -442,15 +417,13 @@ impl PasswordOp for VerifyOp {
 /// Build the JS `Error` instance for a failed hash/verify, with `code` set
 /// to `PASSWORD_<SCREAMING_SNAKE_ERROR_NAME>`.
 fn password_error_instance(err: &HashError, verb: &str, g: &JSGlobalObject) -> JSValue {
-    let mut error_code: Vec<u8> = Vec::new();
-    write!(
-        &mut error_code,
+    let error_code = format!(
         "PASSWORD{}",
         PascalToUpperUnderscoreCaseFormatter {
             input: err.name().as_bytes()
         }
     )
-    .expect("unreachable"); // bun.handleOom
+    .into_bytes();
     let instance = g.create_error_instance(format_args!(
         "Password {verb} failed with error \"{}\"",
         err.name()
@@ -472,7 +445,7 @@ fn password_error<'a>(heap: &JsHeap<'a>, err: &HashError, verb: &str) -> bindgen
 /// owned copies; the promise is the JS side.
 struct PasswordJob<Op: PasswordOp> {
     op: Op,
-    password: Sensitive,
+    password: Secret,
     value: Option<Result<Op::Value, HashError>>,
 }
 
@@ -506,7 +479,7 @@ impl<Op: PasswordOp> bun_jsc::JobContext for PasswordJob<Op> {
 // ─── hash / verify entry points ───────────────────────────────────────────
 
 /// Boxes a `PasswordJob<Op>`, refs the loop, and schedules it.
-fn schedule<Op: PasswordOp>(cx: &bun_jsc::JsThread<'_>, password: Sensitive, op: Op) -> JSValue {
+fn schedule<Op: PasswordOp>(cx: &bun_jsc::JsThread<'_>, password: Secret, op: Op) -> JSValue {
     debug_assert!(!password.is_empty()); // caller must check
 
     let promise = JSPromiseStrong::init(cx.global());
@@ -527,10 +500,10 @@ const EMPTY_PASSWORD: &str = "password must not be empty";
 
 pub(crate) fn hash<'a>(
     cx: &mut JsScope<'a>,
-    password: Vec<u8>,
+    password: StringOrJsBytes<'a>,
     algorithm: PasswordHashAlgorithm<'a>,
 ) -> bindgen::Result<'a, JSValue> {
-    let password = Sensitive::from(password);
+    let password = copy_for_job(cx, password)?;
     let algorithm = AlgorithmValue::from_argument(&cx.heap, algorithm)?;
     if password.is_empty() {
         return Err(cx.heap.invalid_arguments(format_args!("{EMPTY_PASSWORD}")));
@@ -541,10 +514,11 @@ pub(crate) fn hash<'a>(
 
 pub(crate) fn hash_sync<'a>(
     heap: &JsHeap<'a>,
-    password: &[u8],
+    password: StringOrJsBytes<'a>,
     algorithm: PasswordHashAlgorithm<'a>,
 ) -> bindgen::Result<'a, Box<[u8]>> {
     let algorithm = AlgorithmValue::from_argument(heap, algorithm)?;
+    let password = &Password::new(heap, password)?;
     if password.is_empty() {
         return Err(heap.invalid_arguments(format_args!("{EMPTY_PASSWORD}")));
     }
@@ -563,12 +537,12 @@ fn verify_algorithm<'a>(
 
 pub(crate) fn verify<'a>(
     cx: &mut JsScope<'a>,
-    password: Vec<u8>,
+    password: StringOrJsBytes<'a>,
     prev_hash: Vec<u8>,
     algorithm: Option<&'a [u8]>,
 ) -> bindgen::Result<'a, JSValue> {
-    let password = Sensitive::from(password);
-    let prev_hash = Sensitive::from(prev_hash);
+    let prev_hash = Secret::from(prev_hash);
+    let password = copy_for_job(cx, password)?;
     let algorithm = verify_algorithm(&cx.heap, algorithm)?;
     if prev_hash.is_empty() || password.is_empty() {
         return Ok(JSPromise::resolved_promise_value(
@@ -589,15 +563,17 @@ pub(crate) fn verify<'a>(
 
 pub(crate) fn verify_sync<'a>(
     heap: &JsHeap<'a>,
-    password: &[u8],
-    hash: &[u8],
+    password: StringOrJsBytes<'a>,
+    hash: bindgen::JsBytes<'a>,
     algorithm: Option<&'a [u8]>,
 ) -> bindgen::Result<'a, bool> {
     let algorithm = verify_algorithm(heap, algorithm)?;
+    let password = &Password::new(heap, password)?;
+    let hash = hash.get_or_copy_if_buffer(heap)?;
     if hash.is_empty() || password.is_empty() {
         return Ok(false);
     }
-    PasswordObject::verify(password, hash, algorithm)
+    PasswordObject::verify(password, &hash, algorithm)
         .map_err(|err| password_error(heap, &err, VerifyOp::ERR_VERB))
 }
 

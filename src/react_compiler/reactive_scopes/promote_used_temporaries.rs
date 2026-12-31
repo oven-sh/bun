@@ -9,6 +9,7 @@
 //! Corresponds to `src/ReactiveScopes/PromoteUsedTemporaries.ts`.
 
 use crate::collections::FxHashSet as HashSet;
+use bun_sort::SortByNumber;
 
 use crate::collections::IdBitSet;
 use crate::collections::IdMap;
@@ -788,7 +789,7 @@ fn promote_interposed_operands(
     if !env.has_stack() {
         return Effect::None;
     }
-    operands.sort_by_key(|place| {
+    operands.sort_by_number(|place| {
         let declaration_id = env.identifiers[place.identifier.0 as usize].declaration_id;
         std::cmp::Reverse(
             inter_state

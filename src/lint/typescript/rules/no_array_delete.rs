@@ -6,11 +6,11 @@ use bun_lint::utils::ts_utils::{is_start_of_expression_statement, needs_precedin
 /// Disallow using the `delete` operator on array values.
 pub struct NoArrayDelete;
 
-const NO_ARRAY_DELETE: Message = Message::new(
+const NO_ARRAY_DELETE: &Message = &Message::new(
     "noArrayDelete",
     "Using the `delete` operator with an array expression is unsafe.",
 );
-const USE_SPLICE: Message = Message::new("useSplice", "Use `array.splice()` instead.");
+const USE_SPLICE: &Message = &Message::new("useSplice", "Use `array.splice()` instead.");
 
 fn is_underlying_type_array(ty: Type) -> bool {
     let predicate = |t: Type| t.is_array_type() || t.is_tuple_type();
@@ -85,20 +85,20 @@ impl Rule for NoArrayDelete {
         let ExprKind::Unary { op: UnOp::Delete, operand: argument } = node.kind() else {
             return;
         };
-        let (argument, is_oxlint) = (argument.with_jsdoc_cast(), cx.language().is_oxlint);
+        let (argument, tool) = (argument.with_jsdoc_cast(), cx.language().tool());
         let (object, key, is_sequence) = match argument.kind() {
             // tsgolint only looks at `a[b]`.
-            ExprKind::Dot { .. } if is_oxlint => return,
+            ExprKind::Dot { .. } if tool == Tool::Oxlint => return,
             ExprKind::Dot { obj, name, .. } => (obj, name.span(), false),
             ExprKind::Index { obj, index, .. } => {
                 let is_sequence = matches!(index.kind(), ExprKind::Binary { op: BinOp::Comma, .. });
                 // tsgolint's output keeps the parentheses of `a[(b, c)]`.
-                (obj, index.span(), is_sequence && !(is_oxlint && index.is_parenthesized()))
+                (obj, index.span(), is_sequence && !(tool == Tool::Oxlint && index.is_parenthesized()))
             }
             _ => return,
         };
         // A `ChainExpression` for ESLint. tsgolint treats `a?.[b]` like `a[b]`.
-        if !is_oxlint && argument.is_in_optional_chain() {
+        if tool == Tool::Eslint && argument.is_in_optional_chain() {
             return;
         }
         if !is_underlying_type_array(get_constrained_type_at_location(object)) {
@@ -107,15 +107,18 @@ impl Rule for NoArrayDelete {
         // oxlint points at the array.
         let keyword = Span::new(node.span().start, node.span().start + "delete".len() as u32);
         let report = cx
-            .report(if is_oxlint { object.outer_span() } else { node.span() }, NO_ARRAY_DELETE)
+            .report(if tool == Tool::Oxlint { object.outer_span() } else { node.span() }, NO_ARRAY_DELETE)
             .comments_apply_at(keyword)
             .labels_with(|labels| {
                 labels.first("This expression evaluates to an array.");
                 labels.push(keyword, "");
             });
-        match is_oxlint {
-            true => report.suggest_behavior_change(USE_SPLICE, &[], |fixer| use_splice_as_tsgolint(fixer, node, keyword, object, argument)),
-            false => report.suggest_behavior_change(USE_SPLICE, &[], |fixer| use_splice(fixer, node, object, key, is_sequence)),
+        match tool {
+            Tool::Oxlint => report.suggest_behavior_change(USE_SPLICE, &[], |fixer| {
+                use_splice_as_tsgolint(fixer, node, keyword, object, argument)
+            }),
+            Tool::Eslint => report
+                .suggest_behavior_change(USE_SPLICE, &[], |fixer| use_splice(fixer, node, object, key, is_sequence)),
         };
     }
 }

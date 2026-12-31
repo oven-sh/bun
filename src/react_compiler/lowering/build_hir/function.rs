@@ -9,7 +9,7 @@ use crate::hir::{
     ObjectProperty, ObjectPropertyKey, ObjectPropertyType, Place, StoreStr, VariableBinding,
 };
 use bun_ast::expr::Data;
-use bun_ast::{self as ast, E, Expr, G, Loc, Ref};
+use bun_ast::{self as ast, Expr, G, Loc, Ref};
 use std::rc::Rc;
 
 use super::super::hir_builder::{HirBuilder, convert_loc};
@@ -363,11 +363,11 @@ fn lower_object_property_key(
         // the static-key path. Roped strings fall through to the
         // computed/unsupported arms below.
         Data::EString(s) if s.next.is_none() => {
-            let name = estring_to_store_str(s);
+            let name = super::helpers::estring_to_store_str(s);
             // Bun stores non-computed identifier keys as `EString`; classify as
             // Identifier when the bytes form a valid identifier so the HIR
             // matches upstream's `Expression::Identifier` arm.
-            if !computed && !s.is_utf16 && is_identifier(s.slice8()) {
+            if !computed && !s.is_utf16() && is_identifier(s.slice8()) {
                 Ok(Some(ObjectPropertyKey::Identifier { name }))
             } else {
                 Ok(Some(ObjectPropertyKey::String { name }))
@@ -406,15 +406,6 @@ fn lower_object_property_key(
             })?;
             Ok(None)
         }
-    }
-}
-
-fn estring_to_store_str(s: &E::EString) -> StoreStr {
-    debug_assert!(s.next.is_none());
-    if s.is_utf16 {
-        super::helpers::arena_str(bun_core::strings::to_utf8_alloc(s.slice16()).as_slice())
-    } else {
-        StoreStr::new(s.slice8())
     }
 }
 

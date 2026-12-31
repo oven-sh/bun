@@ -68,6 +68,14 @@ impl Constant {
     }
 }
 
+/// Not in upstream: what is folded is printed at each use, and each `s += s` doubles it. A longer string stays a variable.
+/// In bytes or in UTF-16 units: it only bounds the output.
+const MAX_FOLDED_STRING_LEN: usize = 4096;
+
+fn is_long_string(value: &PrimitiveValue) -> bool {
+    matches!(value, PrimitiveValue::String(s) if s.estring().len() > MAX_FOLDED_STRING_LEN)
+}
+
 /// Map of known constant values. Iteration order does not affect correctness —
 /// this map is only used for lookups.
 type Constants = IdMap<IdentifierId, Constant>;
@@ -153,7 +161,7 @@ fn apply_constant_propagation(
             .phis
             .iter()
             .filter_map(|phi| {
-                let value = evaluate_phi(phi, constants)?;
+                let value = evaluate_phi(phi, constants, env)?;
                 Some((phi.place.identifier, value))
             })
             .collect();
@@ -237,7 +245,7 @@ fn apply_constant_propagation(
 // Phi evaluation
 // =============================================================================
 
-fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
+fn evaluate_phi(phi: &Phi, constants: &Constants, env: &Environment) -> Option<Constant> {
     let mut value: Option<Constant> = None;
     for (_pred, operand) in &phi.operands {
         let operand_value = constants.get(operand.identifier)?;
@@ -250,8 +258,13 @@ fn evaluate_phi(phi: &Phi, constants: &Constants) -> Option<Constant> {
             }
             Some(current) => match (current, operand_value) {
                 (Constant::Primitive { value: a, .. }, Constant::Primitive { value: b, .. }) => {
-                    // Use JS strict equality semantics: NaN !== NaN
-                    if !js_strict_equal(a, b) {
+                    // To `===`, -0 and 0 are one value.
+                    let is_same = if env.config.numbers_are_those_of_the_engine {
+                        a == b
+                    } else {
+                        js_strict_equal(a, b)
+                    };
+                    if !is_same {
                         return None;
                     }
                 }
@@ -301,7 +314,10 @@ fn evaluate_instruction(
             let prop_value = read(constants, property);
             if let Some(Constant::Primitive { value: prim, .. }) = prop_value {
                 match prim {
-                    PrimitiveValue::String(s) if s.as_bytes().is_some_and(is_valid_identifier) => {
+                    PrimitiveValue::String(s)
+                        if !is_long_string(prim)
+                            && s.as_bytes().is_some_and(is_valid_identifier) =>
+                    {
                         let object = object.clone();
                         let loc = *loc;
                         let new_property = PropertyLiteral::String(crate::hir::StoreStr::new(
@@ -340,7 +356,10 @@ fn evaluate_instruction(
             let prop_value = read(constants, property);
             if let Some(Constant::Primitive { value: prim, .. }) = prop_value {
                 match prim {
-                    PrimitiveValue::String(s) if s.as_bytes().is_some_and(is_valid_identifier) => {
+                    PrimitiveValue::String(s)
+                        if !is_long_string(prim)
+                            && s.as_bytes().is_some_and(is_valid_identifier) =>
+                    {
                         let object = object.clone();
                         let store_value = value.clone();
                         let loc = *loc;
@@ -491,7 +510,12 @@ fn evaluate_instruction(
                 Some(Constant::Primitive { value: rhs, .. }),
             ) = (lhs_value, rhs_value)
             {
-                let result = evaluate_binary_op(*operator, lhs, rhs);
+                let pow = if env.config.numbers_are_those_of_the_engine {
+                    bun_ast::math::pow
+                } else {
+                    bun_ast::math::libm_pow
+                };
+                let result = evaluate_binary_op(*operator, lhs, rhs, pow);
                 if let Some(ref prim) = result {
                     let loc = *loc;
                     instr.value = InstructionValue::Primitive {
@@ -519,8 +543,7 @@ fn evaluate_instruction(
             {
                 if let PropertyLiteral::String(prop_name) = property {
                     if prop_name.slice() == b"length" {
-                        // Use UTF-16 code unit count to match JS .length semantics
-                        let len = s.len_utf16() as f64;
+                        let len = f64::from(s.estring().javascript_length());
                         let loc = *loc;
                         let result = Constant::Primitive {
                             value: PrimitiveValue::Number(FloatValue::new(len)),
@@ -591,8 +614,8 @@ fn evaluate_instruction(
                         ))
                     }
                     PrimitiveValue::String(s) => match s.as_bytes() {
-                        Some(b) => result.extend_from_slice(b),
-                        None => return None,
+                        Some(b) if !is_long_string(sub_prim) => result.extend_from_slice(b),
+                        _ => return None,
                     },
                     // TS rejects undefined subexpression values
                     PrimitiveValue::Undefined => return None,
@@ -600,6 +623,9 @@ fn evaluate_instruction(
 
                 result.extend_from_slice(quasis[quasi_index].cooked.unwrap().slice());
                 quasi_index += 1;
+                if result.len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
             }
 
             let loc = *loc;
@@ -612,6 +638,10 @@ fn evaluate_instruction(
         }
         InstructionValue::LoadLocal { place, .. } => {
             let constant = read(constants, place)?.clone();
+            // `if (s)`, `s.length` and `s === t` still fold.
+            if matches!(&constant, Constant::Primitive { value, .. } if is_long_string(value)) {
+                return Some(constant);
+            }
             // Replace the LoadLocal with the constant value (including the constant's original loc)
             instr.value = constant.clone().into_instruction_value();
             Some(constant)
@@ -805,14 +835,6 @@ fn is_reserved_word(s: &[u8]) -> bool {
     )
 }
 
-fn push_units(out: &mut Vec<u16>, s: &bun_ast::E::EString) {
-    if s.is_utf16 {
-        out.extend_from_slice(s.slice16());
-    } else {
-        out.extend(s.slice8().iter().map(|&b| b as u16));
-    }
-}
-
 /// Check if a character is valid as the start of a JS identifier (ID_Start + _ + $).
 fn is_id_start(c: char) -> bool {
     c == '_' || c == '$' || c.is_alphabetic()
@@ -852,6 +874,7 @@ fn evaluate_binary_op(
     operator: BinaryOperator,
     lhs: &PrimitiveValue,
     rhs: &PrimitiveValue,
+    pow: fn(f64, f64) -> f64,
 ) -> Option<PrimitiveValue> {
     match operator {
         BinaryOperator::Add => match (lhs, rhs) {
@@ -859,6 +882,9 @@ fn evaluate_binary_op(
                 FloatValue::new(l.value() + r.value()),
             )),
             (PrimitiveValue::String(l), PrimitiveValue::String(r)) => {
+                if l.estring().len() + r.estring().len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
                 match (l.as_bytes(), r.as_bytes()) {
                     (Some(lb), Some(rb)) => {
                         let mut joined = Vec::with_capacity(lb.len() + rb.len());
@@ -869,10 +895,7 @@ fn evaluate_binary_op(
                     _ => {
                         // Concatenate as code units: JS `+` can pair up
                         // surrogate halves split across the operands.
-                        let (le, re) = (l.estring(), r.estring());
-                        let mut units = Vec::with_capacity(le.len() + re.len());
-                        push_units(&mut units, le);
-                        push_units(&mut units, re);
+                        let units = [l.estring().code_units(), r.estring().code_units()].concat();
                         Some(PrimitiveValue::String(JsString::from_code_units(&units)))
                     }
                 }
@@ -905,7 +928,7 @@ fn evaluate_binary_op(
         },
         BinaryOperator::Exponent => match (lhs, rhs) {
             (PrimitiveValue::Number(l), PrimitiveValue::Number(r)) => Some(PrimitiveValue::Number(
-                FloatValue::new(l.value().powf(r.value())),
+                FloatValue::new(pow(l.value(), r.value())),
             )),
             _ => None,
         },
@@ -1007,46 +1030,6 @@ fn js_strict_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
     }
 }
 
-/// Convert a string to a number using JS `ToNumber` semantics.
-/// In JS: `""` → 0, `" "` → 0, `" 42 "` → 42, `"0x1A"` → 26, `"Infinity"` → Infinity.
-fn js_to_number(s: &[u8]) -> f64 {
-    let Ok(s) = core::str::from_utf8(s) else {
-        return f64::NAN;
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return 0.0;
-    }
-    if trimmed == "Infinity" || trimmed == "+Infinity" {
-        return f64::INFINITY;
-    }
-    if trimmed == "-Infinity" {
-        return f64::NEG_INFINITY;
-    }
-    // Handle hex literals (0x/0X)
-    if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
-        return match u64::from_str_radix(&trimmed[2..], 16) {
-            Ok(v) => v as f64,
-            Err(_) => f64::NAN,
-        };
-    }
-    // Handle octal literals (0o/0O)
-    if trimmed.starts_with("0o") || trimmed.starts_with("0O") {
-        return match u64::from_str_radix(&trimmed[2..], 8) {
-            Ok(v) => v as f64,
-            Err(_) => f64::NAN,
-        };
-    }
-    // Handle binary literals (0b/0B)
-    if trimmed.starts_with("0b") || trimmed.starts_with("0B") {
-        return match u64::from_str_radix(&trimmed[2..], 2) {
-            Ok(v) => v as f64,
-            Err(_) => f64::NAN,
-        };
-    }
-    trimmed.parse::<f64>().unwrap_or(f64::NAN)
-}
-
 fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
     match (lhs, rhs) {
         (PrimitiveValue::Null, PrimitiveValue::Null) => true,
@@ -1067,8 +1050,13 @@ fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
         (PrimitiveValue::Number(n), PrimitiveValue::String(s))
         | (PrimitiveValue::String(s), PrimitiveValue::Number(n)) => {
             // String is coerced to number using JS ToNumber semantics.
-            // Non-ASCII content (UTF-16 storage) cannot be numeric → NaN.
-            let sv = s.as_bytes().map(js_to_number).unwrap_or(f64::NAN);
+            // UTF-16 storage can be a number too: U+00A0 and U+FEFF are whitespace.
+            let sv = match s.as_bytes() {
+                Some(bytes) => bun_core::fmt::js_string_to_number(bytes),
+                None => bun_core::fmt::js_string_to_number(&bun_core::strings::to_utf8_alloc(
+                    s.estring().slice16(),
+                )),
+            };
             let nv = n.value();
             if nv.is_nan() || sv.is_nan() {
                 false
@@ -1095,20 +1083,13 @@ fn js_abstract_equal(lhs: &PrimitiveValue, rhs: &PrimitiveValue) -> bool {
 
 /// ECMAScript ToInt32: convert f64 to i32 with modular (wrapping) semantics.
 fn js_to_int32(n: f64) -> i32 {
-    if n.is_nan() || n.is_infinite() || n == 0.0 {
-        return 0;
-    }
-    // Truncate, then wrap to 32 bits
-    let int64 = (n.trunc() as i64) & 0xFFFFFFFF;
-    // Reinterpret as signed i32
-    if int64 >= 0x80000000 {
-        (int64 as u32) as i32
-    } else {
-        int64 as i32
-    }
+    js_to_uint32(n) as i32
 }
 
 /// ECMAScript ToUint32: convert f64 to u32 with modular (wrapping) semantics.
 fn js_to_uint32(n: f64) -> u32 {
-    js_to_int32(n) as u32
+    if !n.is_finite() {
+        return 0;
+    }
+    n.trunc().rem_euclid(4_294_967_296.0) as u32
 }

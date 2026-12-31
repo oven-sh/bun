@@ -54,12 +54,24 @@ impl Problem {
             _ => "",
         }
     }
+
+    fn stage(self) -> Stage {
+        match self {
+            Problem::CannotAssign
+            | Problem::Instantiation
+            | Problem::RestNotLast
+            | Problem::Unexpected => Stage::Fatal,
+            Problem::PatternWithOperator
+            | Problem::DefaultWithOperator
+            | Problem::BadRest
+            | Problem::CommaAfterRest => Stage::Parser,
+        }
+    }
 }
 
 struct Found {
     /// How far oxc has read when it reports the error.
     noticed: u32,
-    is_fatal: bool,
     label: Span,
     problem: Problem,
 }
@@ -104,7 +116,6 @@ impl<'a> Targets<'a> {
     fn report(&mut self, label: Span, problem: Problem) {
         self.found.push(Found {
             noticed: self.noticed,
-            is_fatal: false,
             label,
             problem,
         });
@@ -112,12 +123,7 @@ impl<'a> Targets<'a> {
 
     /// Records a fatal error. Returns `false`, which every conversion propagates so that nothing more is converted.
     fn stop(&mut self, label: Span, problem: Problem) -> bool {
-        self.found.push(Found {
-            noticed: self.noticed,
-            is_fatal: true,
-            label,
-            problem,
-        });
+        self.report(label, problem);
         false
     }
 
@@ -264,9 +270,9 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     };
     // Scan all expressions instead of using the index by kind, which may not be needed for anything else.
     for (i, raw) in file.hir.exprs.iter().enumerate() {
-        let (is_assignment, target) = match raw.kind {
-            hir::ExprKind::Assign { target, .. } => (true, target),
-            hir::ExprKind::Unary { op, operand } if is_update(op) => (false, operand),
+        let target = match raw.kind {
+            hir::ExprKind::Assign { target, .. } => target,
+            hir::ExprKind::Unary { op, operand } if is_update(op) => operand,
             _ => continue,
         };
         let target = Expr::new(file, target);
@@ -274,12 +280,11 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             continue;
         }
         targets.noticed = target.outer_span().end;
-        if !is_assignment {
+        let hir::ExprKind::Assign { op, .. } = raw.kind else {
             targets.simple(target);
             continue;
-        }
-        let has_operator = matches!(raw.kind, hir::ExprKind::Assign { op: Some(_), .. });
-        if has_operator
+        };
+        if op.is_some()
             && matches!(target.tag(), ExprTag::Array | ExprTag::Object)
             && !target.is_parenthesized()
         {
@@ -319,10 +324,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
         .map(|it| {
             SyntaxError::oxc_error(it.label, it.problem.message())
                 .help(Cow::Borrowed(it.problem.help()))
-                .stage(match it.is_fatal {
-                    true => Stage::Fatal,
-                    false => Stage::Parser,
-                })
+                .stage(it.problem.stage())
                 .noticed_at(it.noticed)
         })
         .collect()

@@ -6,6 +6,7 @@ use super::misc::{line_comment_at_end, next_line_comment};
 use super::postcss::{self, Kind, NodeId, Range, Tree};
 use super::selector_parser::{SelectorId, Selectors};
 use super::value_parser::{ValueId, Values};
+use crate::options::Flavor;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, Rejected, Rejection};
 use crate::text;
@@ -100,7 +101,7 @@ pub(crate) struct Context<'a> {
     /// `Tree::extra`
     pub(crate) extra: &'a [u8],
     pub(crate) syntax: Syntax,
-    pub(crate) is_oxfmt: bool,
+    pub(crate) flavor: Flavor,
     /// Why a node couldn't be converted.
     pub(crate) rejection: Rejection,
     pub(crate) stack: Stack,
@@ -411,8 +412,8 @@ impl<'a> Context<'a> {
             // Prettier parses `node.params`, where `postcss` has already stripped most comments. It then reads the text
             // of the remaining comments at offsets that assume nothing was stripped: `@a: b /* c */ d/* e */f` becomes
             // `@a: b d  c */ d f`.
-            let mut value = match raw.value_skips {
-                0 => {
+            let mut value = match postcss::leading_colon_len(&clean_params) {
+                None => {
                     let colon_and_whitespace_len = after_name_prefix_len(node.after_name) as u32;
                     self.concat(&[
                         Range::new(
@@ -422,7 +423,7 @@ impl<'a> Context<'a> {
                         raw.params,
                     ])
                 }
-                skips => skip(&clean_params, skips as usize),
+                Some(len) => skip(&clean_params, len),
             };
             if !bun_core::strings::trim_js_whitespace(&value).is_empty() {
                 for directive in [&b"!default"[..], b"!global"] {
@@ -589,7 +590,7 @@ impl<'a> Context<'a> {
                         true => Cow::Borrowed(self.of(raw.selector)),
                         false => self.concat(&[raw.selector, raw.between]),
                     };
-                if self.is_oxfmt
+                if self.flavor == Flavor::Oxfmt
                     && self.syntax == Syntax::Scss
                     && bun_core::strings::contains(&node.raw_selector, b"#{")
                 {
@@ -849,7 +850,7 @@ impl<'a> Context<'a> {
             && let Some(BeforeLineComment { head, comment }) =
                 self.split_line_comment(text, root_offset, self.of(raw.between))
             && match &*name.to_ascii_lowercase() {
-                b"media" | b"custom-media" => true,
+                _ if postcss::is_media_at_rule(name) => true,
                 b"import" | b"use" | b"forward" => is_comment_attached(head),
                 _ if parses_params_as_value(name) => is_comment_attached(head),
                 _ => !raw.has_block,
@@ -863,7 +864,7 @@ impl<'a> Context<'a> {
         }
         if matches!(name, b"warn" | b"error") {
             // oxfmt formats their message like any other expression.
-            match self.is_oxfmt.then(|| value(&params, values, selectors)) {
+            match (self.flavor == Flavor::Oxfmt).then(|| value(&params, values, selectors)) {
                 Some(Ok(parsed)) => node.value = Value::Parsed(parsed),
                 _ => node.params = Params::Unknown(params.clone()),
             }
@@ -899,7 +900,7 @@ impl<'a> Context<'a> {
                 text = Cow::Owned(moved);
             }
             node.value = Value::Parsed(value(&text, values, selectors)?);
-        } else if matches!(&*name.to_ascii_lowercase(), b"media" | b"custom-media") {
+        } else if postcss::is_media_at_rule(name) {
             node.params = if bun_core::strings::contains(&params, b"#{") {
                 // Prettier's result for this case is discarded, so the string from `postcss` stays.
                 Params::Text(match &raw.clean_params {

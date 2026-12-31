@@ -8,7 +8,7 @@ pub struct SortVars {
     ignore_case: bool,
 }
 
-const SORT_VARS: Message = Message::new(
+const SORT_VARS: &Message = &Message::new(
     "sortVars",
     "Variables within the same declaration block should be sorted alphabetically.",
 );
@@ -111,7 +111,7 @@ impl Rule for SortVars {
         if all.len() < 2 {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_as_oxlint(&all.iter().collect::<Vec<_>>(), cx);
         }
         let identifiers = || all.iter().filter(|it| it.pat().tag() == PatTag::Ident);

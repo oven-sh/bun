@@ -13,8 +13,8 @@ pub struct JsxPropsNoSpreading {
     exceptions: Vec<Box<[u8]>>,
 }
 
-const NO_SPREADING: Message = Message::new("noSpreading", "Prop spreading is forbidden");
-const JSX_PROPS_NO_SPREADING: Message = Message::new("", "Prop spreading is forbidden");
+const NO_SPREADING: &Message = &Message::new("noSpreading", "Prop spreading is forbidden");
+const JSX_PROPS_NO_SPREADING: &Message = &Message::new("", "Prop spreading is forbidden");
 
 impl Rule for JsxPropsNoSpreading {
     const META: Meta = Meta::plugin(Plugin::React, "jsx-props-no-spreading", Kind::None);
@@ -39,7 +39,7 @@ impl Rule for JsxPropsNoSpreading {
         if spread_attrs.peek().is_none() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let tag_name = match jsx.tag().map(Expr::kind) {
             // oxlint uses `a.b.c`. The plugin reads the object's `name`, and `a.b` has none.
             Some(ExprKind::Dot { obj, name, .. }) if !is_oxlint && obj.tag() == ExprTag::Dot => {

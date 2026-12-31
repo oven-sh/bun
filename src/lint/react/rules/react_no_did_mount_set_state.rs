@@ -3,7 +3,6 @@ use crate::react::{
     supports_unsafe_lifecycle_prefix,
 };
 use crate::util_make_no_method_set_state_rule::{Mode, Walks, method_enclosing_set_state, should_be_noop};
-use crate::util_version::get_react_version_from_context;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
@@ -19,7 +18,7 @@ struct Method {
     names: &'static [&'static str],
     /// upstream treats a private name like the plain name.
     private_names: &'static [&'static str],
-    oxlint: Message,
+    oxlint: &'static Message,
     oxlint_requires_jsx: bool,
 }
 
@@ -28,26 +27,26 @@ const METHODS: [Method; 3] = [
         rule: "no-did-mount-set-state",
         names: &["componentDidMount"],
         private_names: &["#componentDidMount"],
-        oxlint: Message::new("", "Do not use `setState` in `componentDidMount`."),
+        oxlint: &Message::new("", "Do not use `setState` in `componentDidMount`."),
         oxlint_requires_jsx: true,
     },
     Method {
         rule: "no-did-update-set-state",
         names: &["componentDidUpdate"],
         private_names: &["#componentDidUpdate"],
-        oxlint: Message::new("", "Do not use `setState` in `componentDidUpdate`."),
+        oxlint: &Message::new("", "Do not use `setState` in `componentDidUpdate`."),
         oxlint_requires_jsx: false,
     },
     Method {
         rule: "no-will-update-set-state",
         names: &["componentWillUpdate", "UNSAFE_componentWillUpdate"],
         private_names: &["#componentWillUpdate", "#UNSAFE_componentWillUpdate"],
-        oxlint: Message::new("", "Do not use `setState` in `componentWillUpdate`."),
+        oxlint: &Message::new("", "Do not use `setState` in `componentWillUpdate`."),
         oxlint_requires_jsx: true,
     },
 ];
 
-const NO_SET_STATE: Message = Message::new("noSetState", "Do not use setState in {{name}}");
+const NO_SET_STATE: &Message = &Message::new("noSetState", "Do not use setState in {{name}}");
 
 #[derive(Default)]
 pub struct State<'a> {
@@ -69,8 +68,8 @@ impl<const METHOD: usize> Rule for NoMethodSetState<METHOD> {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
         let method = &METHODS[METHOD];
-        let is_oxlint = file.language().is_oxlint;
-        let is_candidate = if is_oxlint {
+        let tool = file.language().tool();
+        let is_candidate = if tool == Tool::Oxlint {
             (!method.oxlint_requires_jsx || is_jsx(file)) && file.mentions("setState") && file.mentions_any(method.names)
         } else {
             file.mentions_any(&["setState", "#setState"])
@@ -81,18 +80,14 @@ impl<const METHOD: usize> Rule for NoMethodSetState<METHOD> {
             return None;
         }
         // oxlint doesn't support `"detect"` or `defaultVersion`.
-        let check_unsafe_prefix = method.names.len() > 1
-            && match is_oxlint {
-                true => supports_unsafe_lifecycle_prefix(file),
-                false => get_react_version_from_context(file) >= (16, 3, 0),
-            };
+        let check_unsafe_prefix = method.names.len() > 1 && supports_unsafe_lifecycle_prefix(file);
         let names = if check_unsafe_prefix { method.names } else { &method.names[..1] };
         Some(State { names, ..State::default() })
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let names = cx.state.names;
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             let name_matches = |name: &[u8]| names.iter().any(|it| it.as_bytes() == name);
             if let Some(name) = method_enclosing_set_state(e, &name_matches, self.mode, &mut cx.state.walks)
                 && let Some(callee) = e.callee()

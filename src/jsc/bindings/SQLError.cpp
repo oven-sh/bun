@@ -30,13 +30,11 @@ static Structure* sqlErrorStructure(VM& vm, Zig::GlobalObject* realm, SQLErrorCl
         return structure;
 
     // The adapter that makes the error has loaded this module, so no JavaScript runs here.
-    JSValue classes = BUN_REQUIRE_INTERNAL_MODULE(realm, InternalSqlErrors, "bun:sql", "MySQLError"_s, "PostgresError"_s);
+    JSValue constructor = isMySQL ? BUN_REQUIRE_INTERNAL_MODULE(realm, InternalSqlErrors, "bun:sql", "MySQLError"_s) : BUN_REQUIRE_INTERNAL_MODULE(realm, InternalSqlErrors, "bun:sql", "PostgresError"_s);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    RELEASE_ASSERT(classes.isObject());
-    JSValue constructor = classes.getObject()->getDirect(vm, Identifier::fromString(vm, isMySQL ? "MySQLError"_s : "PostgresError"_s));
-    RELEASE_ASSERT(constructor && constructor.isObject());
+    RELEASE_ASSERT(constructor.isObject());
     // `prototype` of a class is an own data property that user code cannot change. A compiled class makes it when it is first read.
-    JSValue prototype = constructor.getObject()->get(realm, vm.propertyNames->prototype);
+    JSValue prototype = constructor.getObject()->get(realm, JSC::Identifiers::prototypeAtom());
     RETURN_IF_EXCEPTION(scope, nullptr);
     RELEASE_ASSERT(prototype.isObject());
 
@@ -60,19 +58,19 @@ extern "C" JSC::EncodedJSValue Bun__SQLError__create(JSC::JSGlobalObject* global
         return {};
     }
 
-    auto* error = ErrorInstance::create(vm, structure, message, JSValue());
+    auto* error = ErrorInstance::create(vm, structure, message.impl(), JSValue());
     // Materialized now with no frames, so that nothing later writes a source position over the server's `line` and `column`.
-    error->setErrorInfoForEmbedderError({}, {}, String(emptyString()));
+    error->setErrorInfoForEmbedderError({}, {}, StringImpl::empty());
     error->setStackPropertyProvidedByCapturedStackTrace();
     error->materializeErrorInfoIfNeeded(vm);
     DeletePropertySlot deleteSlot;
-    JSObject::deleteProperty(error, globalObject, vm.propertyNames->line, deleteSlot);
-    JSObject::deleteProperty(error, globalObject, vm.propertyNames->column, deleteSlot);
+    JSObject::deleteProperty(error, globalObject, JSC::Identifiers::lineAtom(), deleteSlot);
+    JSObject::deleteProperty(error, globalObject, JSC::Identifiers::columnAtom(), deleteSlot);
     // The first read makes `stack`, in the code of the reader and not in the client.
-    error->putDirectCustomAccessor(vm, vm.propertyNames->stack, realm->m_lazyStackCustomGetterSetter.get(realm), PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor);
+    error->putDirectCustomAccessor(vm, JSC::Identifiers::stackAtom(), realm->m_lazyStackCustomGetterSetter.get(realm), PropertyAttribute::DontEnum | PropertyAttribute::CustomAccessor);
     // Own and enumerable, as `this.name = ...` in the constructor of the class makes it.
     auto& strings = commonStrings(vm);
-    error->putDirect(vm, vm.propertyNames->name, errorClass == SQLErrorClass::MySQL ? strings.mySQLErrorString() : strings.postgresErrorString(), 0);
+    error->putDirect(vm, JSC::Identifiers::nameAtom(), errorClass == SQLErrorClass::MySQL ? strings.mySQLErrorString() : strings.postgresErrorString(), 0);
     return JSValue::encode(error);
 }
 

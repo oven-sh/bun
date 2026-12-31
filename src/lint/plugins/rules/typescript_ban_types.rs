@@ -4,10 +4,10 @@ use bun_lint::rule::Plugin;
 /// Disallow certain types.
 pub struct BanTypes;
 
-const TYPE: Message = Message::new("", "Do not use \"{{banned_type}}\" as a type. Use \"{{suggested_type}}\" instead");
-const TYPE_LITERAL: Message = Message::new("", "Prefer explicitly define the object shape");
-const FUNCTION: Message = Message::new("", "Don't use `Function` as a type");
-const OBJECT: Message = Message::new("", "'The `Object` type actually means \"any non-nullish value\"");
+const TYPE: &Message = &Message::new("", "Do not use \"{{banned_type}}\" as a type. Use \"{{suggested_type}}\" instead");
+const TYPE_LITERAL: &Message = &Message::new("", "Prefer explicitly define the object shape");
+const FUNCTION: &Message = &Message::new("", "Don't use `Function` as a type");
+const OBJECT: &Message = &Message::new("", "'The `Object` type actually means \"any non-nullish value\"");
 
 impl Rule for BanTypes {
     const META: Meta = Meta::oxlint(Plugin::TypeScript, "ban-types", Kind::Suggestion);
@@ -36,7 +36,10 @@ impl Rule for BanTypes {
     fn ty<'a>(&self, ty: TypeNode<'a>, cx: &mut Cx<'a, Self>) {
         match ty.tag() {
             TypeTag::Object => {
-                if matches!(ty.kind(), TypeKind::Object(members) if members.is_empty()) {
+                // Not `declare module "a" with {}`.
+                if matches!(ty.kind(), TypeKind::Object(members) if members.is_empty())
+                    && !matches!(ty.parent(), Node::Stmt(it) if it.tag() == StmtTag::Module)
+                {
                     cx.report(ty, TYPE_LITERAL);
                 }
             }

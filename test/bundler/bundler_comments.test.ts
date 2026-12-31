@@ -1,6 +1,9 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { SourceMap, type SourceMapping } from "node:module";
 import { itBundled } from "./expectBundled";
+
+// A lone surrogate in a string is written to disk as U+FFFD. ED A0 80 is U+D800 and ED B0 80 is U+DC00.
+const bytes = (text: string) => Buffer.from(text, "latin1");
 
 describe("single-line comments", () => {
   itBundled("unix newlines", {
@@ -51,7 +54,7 @@ describe("single-line comments", () => {
 
   itBundled("invalid surrogate pair at beginning", {
     files: {
-      "/entry.js": `// \uDC00 invalid surrogate\nconsole.log("hello");\n`,
+      "/entry.js": bytes(`// \xED\xB0\x80 invalid surrogate\nconsole.log("hello");\n`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -60,7 +63,7 @@ describe("single-line comments", () => {
 
   itBundled("invalid surrogate pair at end", {
     files: {
-      "/entry.js": `// invalid surrogate \uD800\nconsole.log("hello");\n`,
+      "/entry.js": bytes(`// invalid surrogate \xED\xA0\x80\nconsole.log("hello");\n`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -69,7 +72,7 @@ describe("single-line comments", () => {
 
   itBundled("invalid surrogate pair in middle", {
     files: {
-      "/entry.js": `// invalid \uD800\uDC00\uD800 surrogate\nconsole.log("hello");\n`,
+      "/entry.js": bytes(`// invalid \xED\xA0\x80\xED\xB0\x80\xED\xA0\x80 surrogate\nconsole.log("hello");\n`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -345,7 +348,7 @@ describe("single-line comments", () => {
 
   itBundled("__PURE__ comment in single-line comment with invalid surrogate pair", {
     files: {
-      "/entry.js": `// \uD800 #__PURE__ \uDC00\nconsole.log("hello");`,
+      "/entry.js": bytes(`// \xED\xA0\x80 #__PURE__ \xED\xB0\x80\nconsole.log("hello");`),
     },
     onAfterBundle(api) {
       api.expectFile("/out.js").toContain("hello");
@@ -397,6 +400,198 @@ describe("single-line comments", () => {
     },
     run: {
       stdout: "123",
+    },
+  });
+});
+
+describe("legal comments", () => {
+  const icon = (name: string) => `/** @license icons */\nexport const ${name} = "${name}";`;
+  const files = {
+    "/entry.js": /* js */ `
+      /*! marked */
+      // @preserve line
+      /* @licensed to nobody, @preserved */
+      import { a, b } from "icons";
+      console.log(a, /* @license in an expression */ b);
+    `,
+    "/node_modules/icons/package.json": `{ "sideEffects": false }`,
+    "/node_modules/icons/index.js": `export * from "./a"; export * from "./b"; export * from "./unused";`,
+    "/node_modules/icons/a.js": icon("a"),
+    "/node_modules/icons/b.js": icon("b"),
+    "/node_modules/icons/unused.js": icon("unused"),
+  };
+
+  for (const [format, legalComments, expected] of [
+    ["esm", undefined, "var a=f();export{a};\n"],
+    ["iife", "eof", "(()=>{var a=f();})();\n// @license\n"],
+    ["esm", "eof", "var a=f();export{a};\n// @license\n"],
+  ] as const) {
+    itBundled(`the end of ${format} output (${legalComments})`, {
+      files: { "/entry.js": "// @license\nexport var a = f()" },
+      format,
+      legalComments,
+      minifyWhitespace: true,
+      onAfterBundle: api => api.expectFile("/out.js").toBe(expected),
+    });
+  }
+
+  for (const backend of ["api", "cli"] as const) {
+    itBundled(`by default only marked comments are kept (${backend})`, {
+      files,
+      backend,
+      minifyWhitespace: true,
+      onAfterBundle: api => api.expectFile("/out.js").toBe(`var a="a";var b="b";/*! marked */console.log(a,b);\n`),
+    });
+
+    itBundled(`at the end of the file (${backend})`, {
+      files,
+      backend,
+      legalComments: "eof",
+      minifyWhitespace: true,
+      footer: "// footer",
+      run: { stdout: "a b" },
+      onAfterBundle(api) {
+        expect(api.readFile("/out.js").split("\n")).toEqual([
+          `var a="a";var b="b";console.log(a,b);`,
+          "/*! marked */",
+          "// @preserve line",
+          "/* @license in an expression */",
+          "/*! Bundled license information:",
+          "",
+          "icons/a.js:",
+          "icons/b.js:",
+          "  (** @license icons *)",
+          "*/",
+          "",
+          "// footer",
+          "",
+        ]);
+      },
+    });
+
+    itBundled(`linked with a source map (${backend})`, {
+      files,
+      backend,
+      legalComments: "linked",
+      sourceMap: "linked",
+      onAfterBundle(api) {
+        api
+          .expectFile("/out.js")
+          .toMatch(
+            /;\n\/\*! For license information please see out.js.LEGAL.txt \*\/\n\n\/\/# debugId=\w+\n\/\/# sourceMappingURL=out.js.map\n$/,
+          );
+        api.expectFile("/out.js.LEGAL.txt").toStartWith("/*! marked */\n// @preserve line\n");
+      },
+    });
+  }
+
+  itBundled("a file with no code of its own keeps its comment", {
+    files: {
+      "/entry.js": `/** @license entry */ import "./license.js"; export * from "./a.js";`,
+      "/license.js": `/*! only a comment */`,
+      "/a.js": `export const a = 1;`,
+    },
+    legalComments: "eof",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toEndWith("};\n/*! only a comment */\n/** @license entry */\n");
+    },
+  });
+
+  itBundled("the comment of a package cannot end the list", {
+    files: {
+      "/entry.js": `import "pkg";`,
+      "/node_modules/pkg/index.js": `// @license */ throw 1; /*\n/*/ throw 2; // @license */\nconsole.log("ok");`,
+    },
+    target: "bun",
+    format: "cjs",
+    legalComments: "eof",
+    run: { stdout: "ok" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("(* @license * / throw 1; /* *)");
+    },
+  });
+
+  for (const [legalComments, expected] of [
+    [undefined, `/*! 1 */a{--x:var(--y, )}@media print{b{top:0}}\n`],
+    ["eof", `a{--x:var(--y, )}@media print{b{top:0}}\n/*! 1 */\n/* @license 2 */\n/*! 3 */\n/*! 4 */\n/*! 5 */\n`],
+    ["inline", `/*! 1 *//* @license 2 */a{--x:var(--y, )}/*! 3 */@media print{/*! 4 */b{top:0}}/*! 5 */\n`],
+    ["none", `a{--x:var(--y, )}@media print{b{top:0}}\n`],
+  ] as const) {
+    itBundled(`in CSS with ${legalComments}`, {
+      files: {
+        "/entry.css": `/*! 1 */ /* @license 2 */ a { --x: var(--y,/*!*/ /*!*/) } /*! 3 */@media print { /* no */ /*! 4 */ b { top: 0 } } /*! 5 */`,
+      },
+      outfile: "/out.css",
+      legalComments,
+      minifyWhitespace: true,
+      onAfterBundle(api) {
+        api.expectFile("/out.css").toBe(expected);
+      },
+    });
+  }
+
+  itBundled("a source map does not change the text of a comment", {
+    files: { "/entry.js": "f(function () {\n  /*!\n    a\n  */\n});" },
+    minifyWhitespace: true,
+    sourceMap: "linked",
+    onAfterBundle: api => api.expectFile("/out.js").toContain("/*!\n    a\n  */"),
+  });
+
+  test("the runtime does not keep more of them", () => {
+    function f() {
+      /* @license */
+    }
+    expect(f.toString()).not.toContain("license");
+  });
+});
+
+describe("magic comments", () => {
+  // The input, and the output if it is different.
+  const cases = [
+    [`import(/* webpackChunkName: "a" */ /* anything */ "ext");`],
+    [`import(/* @vite-ignore */ x + 1, options);`],
+    [`import(/* 日本 */ x);`],
+    [`import(/* @vite-ignore */ (x as string));`, `import(/* @vite-ignore */ x);`],
+    [`import("ext" /* webpackPrefetch: true */);`, `import(/* webpackPrefetch: true */ "ext");`],
+    [`import(\n  // webpackIgnore: true\n  x\n);`, `import(// webpackIgnore: true\nx);`],
+    [`import(/* @__PURE__ */ f(/* no */ x));`, `import(/* @__PURE__ */ f(x));`],
+    [`x = y ? (z): any => import(/* once */ z) : 0;`, `x = y ? (z) => import(/* once */ z) : 0;`],
+    [`new Worker(/* webpackChunkName: "w" */ new URL(/* turbopackIgnore: true */ x), /* @vite-ignore */ y);`],
+    [`require(/* webpackIgnore: true */ /* no */ "ext");`, `require(/* webpackIgnore: true */ "ext");`],
+    [`require(/* webpackIgnore: true */ x);`],
+    [`f(/* webpack is a bundler */ x);`, `f(x);`],
+  ];
+  const options = {
+    files: { "/entry.ts": cases.map(([input]) => input).join("\n") },
+    external: ["ext"],
+    format: "cjs" as const,
+  };
+
+  itBundled("are not prose that starts like an option", {
+    files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),
+  });
+
+  itBundled("are kept", {
+    ...options,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toEndWith(cases.map(it => `${it.at(-1)}\n`).join(""));
+    },
+  });
+
+  itBundled("end the line for bun if they are not ASCII", {
+    files: { "/entry.js": `import(/* 日本 */ x); import(/* ascii */ y);` },
+    target: "bun",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toEndWith(`import(/* 日本 */\nx);\nimport(/* ascii */ y);\n`);
+    },
+  });
+
+  itBundled("are removed with the whitespace", {
+    ...options,
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toMatch(/\/[*/]/);
     },
   });
 });

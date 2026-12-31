@@ -23,7 +23,7 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
-use crate::{BabyVec, MimallocArena};
+use crate::{ArenaVec, MimallocArena};
 
 /// Frees a block of any [`MimallocArena`], and allocates nothing. Zero-sized.
 ///
@@ -64,6 +64,22 @@ impl<'a, T: ?Sized> ArenaBox<'a, T> {
         let (raw, _) = Box::into_raw_with_allocator(boxed);
         // SAFETY: `raw` is the block of a box, which an arena that lives for
         // `'a` allocated, and `FreesOnly` frees it as that arena would.
+        ArenaBox(unsafe { Box::from_raw_in(raw, FreesOnly(PhantomData)) })
+    }
+}
+
+impl<T: ?Sized> ArenaBox<'_, T> {
+    /// Gives the block up. `from_raw` takes it back.
+    #[inline]
+    pub fn into_non_null(self) -> NonNull<T> {
+        Box::into_non_null_with_allocator(self.0).0
+    }
+
+    /// # Safety
+    /// `raw` comes from `into_non_null`, once, and its arena is alive for the lifetime of the result.
+    #[inline]
+    pub unsafe fn from_raw(raw: *mut T) -> Self {
+        // SAFETY: caller contract.
         ArenaBox(unsafe { Box::from_raw_in(raw, FreesOnly(PhantomData)) })
     }
 }
@@ -120,10 +136,10 @@ impl<'a, T> From<Vec<T, &'a MimallocArena>> for ArenaBox<'a, [T]> {
     }
 }
 
-impl<'a, T> From<BabyVec<'a, T>> for ArenaBox<'a, [T]> {
+impl<'a, T> From<ArenaVec<'a, T>> for ArenaBox<'a, [T]> {
     /// The block is resized if the vector has spare capacity.
     #[inline]
-    fn from(list: BabyVec<'a, T>) -> Self {
+    fn from(list: ArenaVec<'a, T>) -> Self {
         Self::from_box(list.into_boxed_slice())
     }
 }
@@ -197,18 +213,18 @@ impl<'v, T> IntoIterator for &'v mut ArenaBox<'_, [T]> {
     }
 }
 
-// ── `BabyVec`, compared and hashed as the slice it holds, like `Vec` ────────
+// ── `ArenaVec`, compared and hashed as the slice it holds, like `Vec` ────────
 
-impl<T: PartialEq> PartialEq for BabyVec<'_, T> {
+impl<T: PartialEq> PartialEq for ArenaVec<'_, T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<T: Eq> Eq for BabyVec<'_, T> {}
+impl<T: Eq> Eq for ArenaVec<'_, T> {}
 
-impl<T: Hash> Hash for BabyVec<'_, T> {
+impl<T: Hash> Hash for ArenaVec<'_, T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);

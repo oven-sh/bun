@@ -28,6 +28,8 @@ pub enum Error {
     UnsupportedVersion,
     #[error("InvalidSourceMap")]
     InvalidSourceMap,
+    #[error("SourceMapTooLarge")]
+    SourceMapTooLarge,
     #[error(transparent)]
     Alloc(#[from] bun_alloc::AllocError),
     #[error(transparent)]
@@ -52,6 +54,7 @@ impl Error {
             Self::InvalidJSON => "Invalid source map JSON",
             Self::UnsupportedVersion => "Unsupported source map version",
             Self::InvalidSourceMap => "Invalid source map",
+            Self::SourceMapTooLarge => "Source map is too large",
             Self::Alloc(_) => "Out of memory",
             Self::Core(e) => e.name(),
         }
@@ -74,6 +77,7 @@ impl Error {
             Self::InvalidJSON => "InvalidJSON",
             Self::UnsupportedVersion => "UnsupportedVersion",
             Self::InvalidSourceMap => "InvalidSourceMap",
+            Self::SourceMapTooLarge => "SourceMapTooLarge",
             Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
         }

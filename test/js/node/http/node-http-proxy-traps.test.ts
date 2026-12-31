@@ -28,7 +28,7 @@ test("IncomingMessage.prototype._dump reads nothing extra through a Proxy", () =
     trapsOf(Object.create(http.IncomingMessage.prototype), receiver =>
       http.IncomingMessage.prototype._dump.call(receiver),
     ),
-  ).toEqual(["_dumped", "_dumped =", "removeAllListeners", "_events", "resume", "_readableState"]);
+  ).toEqual(["_dumped", "_dumped =", "removeAllListeners", "_events", "_readableState"]);
 });
 
 test("EventEmitter.call(proxy) performs every read and store in order", () => {
@@ -60,7 +60,7 @@ test("EventEmitter.call(proxy) performs every read and store in order", () => {
 
 test("Proxy traps seen by node:http match the expected output", async () => {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), join(import.meta.dir, "../../../aot/programs/node-http-probes/http-proxy-traps.js")],
+    cmd: [bunExe(), join(import.meta.dir, "../../../aot/parallel/node-http/http-proxy-traps.js")],
     env: bunEnv,
     stdout: "pipe",
     stderr: "ignore",

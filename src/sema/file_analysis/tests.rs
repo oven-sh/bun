@@ -4,9 +4,9 @@ use crate::bind::RuntimeBindOptions;
 use crate::fold::{Constant, Decision, FoldErrorKind, FoldOptions, FoldedValue};
 use crate::hir::{
     BinOp, Call, Chain, ExportId, ExprKind, FileBuilder, Flags, FnBody, FnKind, Func, Import,
-    ImportId, ImportSpec, ImportSpecId, ListAt, NameKind, NodeData, ParamId, PatKind, Prop,
-    PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId, VarDecl,
-    VarKind, rare,
+    ImportId, ImportPhase, ImportSpec, ImportSpecId, ListAt, NameKind, NodeData, ParamId, PatKind,
+    Prop, PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange,
+    TypeNodeId, VarDecl, VarKind, rare,
 };
 use crate::hir_from_data::DataValue;
 use crate::import_sites::ImportSpecifier;
@@ -21,6 +21,7 @@ const FILE_INPUTS: FileInputs<'static> = FileInputs {
     is_library: false,
     host_values: &[],
     jsx: JsxMode::Classic,
+    own_name: b"",
 };
 
 struct Workspace<'s> {
@@ -134,10 +135,11 @@ fn add_import(
         named,
         has_named_imports: !named.is_empty(),
         type_only: false,
-        is_deferred: false,
+        phase: ImportPhase::Evaluation,
         mode: ResolutionMode::default(),
         stmt: StmtId::NONE,
         attributes: ExprId::NONE,
+        loaded_as: Atom::NONE,
     });
     file.stmt(StmtKind::Import(import), 0)
 }
@@ -245,8 +247,7 @@ fn add_async_arrow_function(file: &mut FileBuilder, body: &[StmtId]) -> StmtId {
         anchor: 0,
         start: 0,
         text_start: 0,
-        is_strict: false,
-        is_strict_by_syntax: false,
+        strictness: Strictness::Sloppy,
     });
     let function = file.expr(ExprKind::Fn(function), 0, 0);
     file.stmt(StmtKind::Expr(function), 0)
@@ -309,7 +310,7 @@ fn empty_file_format() {
         (DeclaredModuleType::CommonJs, ModuleFormat::CommonJs),
         (DeclaredModuleType::Esm, ModuleFormat::Esm),
     ];
-    let mut hir = File::empty_in(workspace.arena, &session);
+    let mut hir = File::empty_in(workspace.arena);
     hir.finish_nodes();
     for (declared_module_type, format) in cases {
         let file = FileInputs {
@@ -320,7 +321,7 @@ fn empty_file_format() {
         let analysis = &analyzed.analysis;
         assert_eq!(analysis.module_format, format);
         assert_eq!(
-            analyzed.hir.is_strict,
+            analyzed.hir.is_strict(),
             format == ModuleFormat::Esm,
             "{format:?}"
         );
@@ -366,10 +367,19 @@ fn fold_errors_precede_format_error() {
     let uses = [known::value, known::module].map(|name| {
         let ident = file.expr(ExprKind::Ident(name), 0, 0);
         let member = file.dot((ident, Chain::No), (known::value, 0), 0);
-        let member = file.expr(member, 0, 0);
-        file.stmt(StmtKind::Expr(member), 0)
+        file.expr(member, 0, 0)
     });
-    let analyzed = workspace.analyze(file, &[import, feature_import, uses[0], uses[1]]);
+    let assignment = file.expr(
+        ExprKind::Assign {
+            op: None,
+            target: uses[1],
+            value: uses[0],
+        },
+        0,
+        0,
+    );
+    let assignment = file.stmt(StmtKind::Expr(assignment), 0);
+    let analyzed = workspace.analyze(file, &[import, feature_import, assignment]);
     let expected = [
         FoldError {
             kind: FoldErrorKind::FeatureImportedTwice,
@@ -430,7 +440,7 @@ fn second_fold_replaces_limit_subjects() {
     let sum = add_sum(&mut file, text, text);
     let body = [eval, sum].map(|e| file.stmt(StmtKind::Expr(e), 0));
     let analyzed = workspace.analyze(file, &body);
-    assert!(analyzed.hir.is_strict);
+    assert!(analyzed.hir.is_strict());
     let eval_scopes = analyzed.bound.runtime.eval_scopes();
     assert_eq!(eval_scopes.len(), 1);
     assert!(!eval_scopes[0].1.is_sloppy);
@@ -539,6 +549,8 @@ fn library_decides_file_scope_constant_reads() {
         let session = Session::new();
         let workspace = Workspace::new(&session);
         let mut file = FileBuilder::default();
+        let call = add_call(&mut file, known::get, &[]);
+        let first = file.stmt(StmtKind::Expr(call), 0);
         let one = file.number(1.0);
         let init = file.expr(ExprKind::Number(one), 0, 0);
         let declaration = add_constant(&mut file, known::value, init);
@@ -548,7 +560,8 @@ fn library_decides_file_scope_constant_reads() {
             is_library,
             ..FILE_INPUTS
         };
-        let analyzed = workspace.analyze_with(file, &[declaration, statement], inputs);
+        let statements = [first, declaration, statement];
+        let analyzed = workspace.analyze_with(file, &statements, inputs);
         let decisions = &analyzed.analysis.decisions;
         let (decision, constant) = if is_library {
             let constant = FoldedValue::Constant(number(1.0));

@@ -1,9 +1,10 @@
 //! `checkstyle` and `junit`.
 
 use super::Meta;
-use super::info::Source;
+use super::info::{Level, Source};
 use crate::results::FileResult;
 use bun_core::strings::xml_escape_entity;
+use bun_lint::language::Tool;
 use std::io::Write;
 
 /// The parts of a problem that get printed.
@@ -13,7 +14,7 @@ struct Problem<'a> {
     message: &'a [u8],
     /// `eslint(no-debugger)`, or nothing.
     code: Vec<u8>,
-    is_error: bool,
+    level: Level,
 }
 
 /// A file's problems, already printed.
@@ -48,7 +49,7 @@ fn group(
                 to.name = name.to_vec();
             }
             to.all += 1;
-            to.errors += usize::from(problem.is_error);
+            to.errors += usize::from(problem.level == Level::Error);
             write_problem(&mut to.problems, problem);
         };
         let source = Source::new(result, meta);
@@ -59,7 +60,7 @@ fn group(
                 column: info.start.column,
                 message: info.message,
                 code: info.code.unwrap_or_default(),
-                is_error: info.is_error,
+                level: info.level,
             };
             add(info.filename, &problem);
         }
@@ -87,7 +88,10 @@ fn write_xml_escaped(out: &mut Vec<u8>, text: &[u8]) {
 
 pub(super) fn write_checkstyle(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let files = group(results, meta, &|out, problem| {
-        let severity = if problem.is_error { "error" } else { "warning" };
+        let severity = match problem.level {
+            Level::Error => "error",
+            Level::Warning => "warning",
+        };
         let _ = write!(
             out,
             "<error line=\"{}\" column=\"{}\" severity=\"{severity}\" message=\"",
@@ -117,7 +121,10 @@ pub(super) fn write_checkstyle(out: &mut Vec<u8>, results: &[FileResult], meta: 
 
 pub(super) fn write_junit(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let files = group(results, meta, &|out, problem| {
-        let tag = if problem.is_error { "error" } else { "failure" };
+        let tag = match problem.level {
+            Level::Error => "error",
+            Level::Warning => "failure",
+        };
         out.extend_from_slice(b"\n        <testcase name=\"");
         write_xml_escaped(out, &problem.code);
         let _ = write!(out, "\">\n            <{tag} message=\"");
@@ -128,7 +135,10 @@ pub(super) fn write_junit(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     });
     let all: usize = files.iter().map(|it| it.all).sum();
     let errors: usize = files.iter().map(|it| it.errors).sum();
-    let name = if meta.is_oxlint { "Oxlint" } else { "bun lint" };
+    let name = match meta.flavor.tool() {
+        Tool::Oxlint => "Oxlint",
+        Tool::Eslint => "bun lint",
+    };
     let _ = write!(
         out,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites name=\"{name}\" tests=\"{all}\" failures=\"{}\" errors=\"{errors}\">\n",

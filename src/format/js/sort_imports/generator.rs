@@ -4,8 +4,12 @@
 //! Functions keep their upstream names. Anything that depends on options the plugins don't set (`retainLines`,
 //! `compact`, `concise`, source maps, ..) is omitted.
 
-use super::babel::{CommentId, Model, Node, SpecifierKind, Which, attribute_key_span};
+use super::babel::{
+    CommentId, ImportKind, List, Model, Node, SpecifierKind, Which, attribute_key_span,
+};
+use crate::text::CommentKind;
 use bun_core::strings;
+use bun_lint::ast::import_phase_text;
 
 /// `_buf._last` after a string has been appended.
 const LAST_IS_TEXT: i32 = -1;
@@ -37,6 +41,48 @@ enum SkipNewLines {
     Trailing,
 }
 
+/// `PRINT_COMMENT_HINT`
+enum PrintCommentHint {
+    Skip,
+    Allow,
+    Defer,
+}
+
+/// How much of a list of comments was handled before one was deferred.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Printed {
+    Nothing,
+    Some,
+    All,
+}
+
+/// Whether the inner comments of the current node can be printed before the next token.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum InnerCommentsState {
+    Disallowed,
+    Allowed,
+    AllowedWithIndent,
+    Printed,
+}
+
+/// `importAttributesKeyword`
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum AttributesKeyword {
+    With,
+    Assert,
+    /// `with`, without braces
+    WithLegacy,
+}
+
+impl AttributesKeyword {
+    fn word(self) -> &'static [u8] {
+        match self {
+            AttributesKeyword::With | AttributesKeyword::WithLegacy => b"with",
+            AttributesKeyword::Assert => b"assert",
+        }
+    }
+}
+
 /// Controls whether the file's interpreter line and directives are printed as part of the program.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Prologue {
@@ -52,19 +98,36 @@ enum Join {
     List,
 }
 
+/// The character that is written before whatever comes next.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Queued {
+    Nothing,
+    Space,
+    Semicolon,
+    /// It belongs to a statement that's already an empty line.
+    HiddenSemicolon,
+}
+
+impl Queued {
+    fn char(self) -> Option<u8> {
+        match self {
+            Queued::Nothing => None,
+            Queued::Space => Some(b' '),
+            Queued::Semicolon | Queued::HiddenSemicolon => Some(b';'),
+        }
+    }
+}
+
 pub(super) struct Printer<'m, 'a> {
     model: &'m Model<'a>,
-    /// `importAttributesKeyword`
-    attributes_keyword: &'static [u8],
+    attributes_keyword: AttributesKeyword,
     /// The line ending.
     end_of_line: &'static [u8],
 
     // `Buffer`
     out: Vec<u8>,
     last: i32,
-    queued: u8,
-    /// The queued `;` belongs to a statement that's already an empty line.
-    is_queued_hidden: bool,
+    queued: Queued,
     /// The end of the last empty line. Nothing before it is trimmed.
     protected_len: usize,
 
@@ -73,7 +136,7 @@ pub(super) struct Printer<'m, 'a> {
     no_line_terminator: bool,
     printed_comments: Vec<bool>,
     last_comment_line: i32,
-    inner_comments_state: u8,
+    inner_comments_state: InnerCommentsState,
 
     pub(super) pieces: Vec<Piece>,
     /// A comment isn't printed verbatim, or isn't between statements.
@@ -85,7 +148,7 @@ pub(super) struct Printer<'m, 'a> {
 impl<'m, 'a> Printer<'m, 'a> {
     pub(super) fn new(
         model: &'m Model<'a>,
-        attributes_keyword: &'static [u8],
+        attributes_keyword: AttributesKeyword,
         end_of_line: &'static [u8],
     ) -> Self {
         Printer {
@@ -94,15 +157,14 @@ impl<'m, 'a> Printer<'m, 'a> {
             end_of_line,
             out: Vec::with_capacity(1024),
             last: 0,
-            queued: 0,
-            is_queued_hidden: false,
+            queued: Queued::Nothing,
             protected_len: 0,
             current: None,
             indent: 0,
             no_line_terminator: false,
             printed_comments: vec![false; model.comments.len()],
             last_comment_line: 0,
-            inner_comments_state: 0,
+            inner_comments_state: InnerCommentsState::Disallowed,
             pieces: Vec::new(),
             has_changed_comment: false,
             has_failed: false,
@@ -137,7 +199,7 @@ impl<'m, 'a> Printer<'m, 'a> {
 
         // `Buffer.get`
         let last = self.last;
-        if self.queued != b' ' {
+        if self.queued != Queued::Space {
             self.flush();
         }
         if last == i32::from(b'\n') {
@@ -154,12 +216,12 @@ impl<'m, 'a> Printer<'m, 'a> {
     // ───────────────────────────── buffer.js ─────────────────────────────
 
     fn flush(&mut self) {
-        if self.queued != 0 {
-            if !self.is_queued_hidden {
-                self.out.push(self.queued);
+        if let Some(char) = self.queued.char() {
+            if self.queued != Queued::HiddenSemicolon {
+                self.out.push(char);
             }
-            self.last = i32::from(self.queued);
-            (self.queued, self.is_queued_hidden) = (0, false);
+            self.last = i32::from(char);
+            self.queued = Queued::Nothing;
         }
     }
 
@@ -179,15 +241,14 @@ impl<'m, 'a> Printer<'m, 'a> {
     }
 
     fn get_last_char(&self, checks_queue: bool) -> i32 {
-        if checks_queue && self.queued != 0 {
-            i32::from(self.queued)
-        } else {
-            self.last
+        match self.queued.char() {
+            Some(char) if checks_queue => i32::from(char),
+            _ => self.last,
         }
     }
 
     fn get_newline_count(&self) -> i32 {
-        i32::from(self.queued == 0 && self.last == i32::from(b'\n'))
+        i32::from(self.queued == Queued::Nothing && self.last == i32::from(b'\n'))
     }
 
     fn has_content(&self) -> bool {
@@ -197,7 +258,7 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn get_current_column(&self) -> u32 {
         let line = strings::last_index_of_char(&self.out, b'\n')
             .map_or(&self.out[..], |at| &self.out[at + 1..]);
-        strings::wtf8_len_utf16(line) + u32::from(self.queued != 0)
+        strings::wtf8_len_utf16(line) + u32::from(self.queued != Queued::Nothing)
     }
 
     // ───────────────────────────── printer.js ─────────────────────────────
@@ -205,7 +266,7 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn semicolon(&mut self, is_forced: bool) {
         match is_forced {
             true => self.append_char(b';', false),
-            false => self.queue(b';'),
+            false => self.queue(Queued::Semicolon),
         }
         self.no_line_terminator = false;
     }
@@ -213,7 +274,7 @@ impl<'m, 'a> Printer<'m, 'a> {
     fn space(&mut self) {
         let last = self.get_last_char(true);
         if last != 0 && last != i32::from(b' ') && last != i32::from(b'\n') {
-            self.queue(b' ');
+            self.queue(Queued::Space);
         }
     }
 
@@ -221,7 +282,7 @@ impl<'m, 'a> Printer<'m, 'a> {
         self.maybe_print_inner_comments();
         let last = self.get_last_char(false);
         if last == LAST_IS_WORD || (last == i32::from(b'/') && text.first() == Some(&b'/')) {
-            self.queue(b' ');
+            self.queue(Queued::Space);
         }
         self.append(text);
         self.last = LAST_IS_WORD;
@@ -248,8 +309,8 @@ impl<'m, 'a> Printer<'m, 'a> {
 
     /// `_newline`
     fn newline_char(&mut self) {
-        if self.queued == b' ' {
-            self.queued = 0;
+        if self.queued == Queued::Space {
+            self.queued = Queued::Nothing;
         }
         self.append_char(b'\n', true);
     }
@@ -266,9 +327,9 @@ impl<'m, 'a> Printer<'m, 'a> {
         self.buffer_append_char(char);
     }
 
-    fn queue(&mut self, char: u8) {
+    fn queue(&mut self, queued: Queued) {
         self.flush();
-        self.queued = char;
+        self.queued = queued;
         self.last = LAST_IS_TEXT;
     }
 
@@ -294,11 +355,13 @@ impl<'m, 'a> Printer<'m, 'a> {
         no_line_terminator_after: bool,
         trailing_comments_line_offset: i32,
     ) {
-        self.inner_comments_state = 0;
+        self.inner_comments_state = InnerCommentsState::Disallowed;
         let parent = self.current.replace(node);
 
-        self.print_comments(Which::Leading, node, 0);
-        let start = self.out.len() + usize::from(self.queued != 0 && !self.is_queued_hidden);
+        let leading = self.model.comments_of(node, Which::Leading);
+        self.print_comments(Which::Leading, leading, node, 0);
+        let start =
+            self.out.len() + usize::from(matches!(self.queued, Queued::Space | Queued::Semicolon));
         self.print_node(node);
         let kind = match node {
             Node::Interpreter => Some(PieceKind::Interpreter),
@@ -314,7 +377,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                     Node::Interpreter => {
                         start + self.model.span(node).map_or(0, |span| span.len() as usize)
                     }
-                    _ => self.out.len() + usize::from(self.queued == b';'),
+                    _ => self.out.len() + usize::from(self.queued.char() == Some(b';')),
                 } as u32,
             });
         }
@@ -324,7 +387,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                 .model
                 .list(self.model.comments_of(node, Which::Trailing));
             self.has_failed |= trailing.iter().any(|it| {
-                !self.model.comments[*it as usize].is_block
+                self.model.comments[*it as usize].kind == CommentKind::Line
                     || strings::contains_js_line_break(self.model.comment_value(*it))
             });
             self.no_line_terminator = true;
@@ -334,7 +397,7 @@ impl<'m, 'a> Printer<'m, 'a> {
         }
 
         self.current = parent;
-        self.inner_comments_state = 0;
+        self.inner_comments_state = InnerCommentsState::Disallowed;
     }
 
     fn print_join(&mut self, nodes: &[Node], join: Join, trailing_comments_line_offset: i32) {
@@ -373,40 +436,46 @@ impl<'m, 'a> Printer<'m, 'a> {
     }
 
     fn print_trailing_comments(&mut self, node: Node, line_offset: i32) {
-        self.print_comments(Which::Inner, node, line_offset);
-        if self.model.comments_of(node, Which::Trailing).is_empty() {
+        let inner = self.model.comments_of(node, Which::Inner);
+        self.print_comments(Which::Trailing, inner, node, line_offset);
+        let trailing = self.model.comments_of(node, Which::Trailing);
+        if trailing.is_empty() {
             self.last_comment_line = 0;
         } else {
-            self.print_comments(Which::Trailing, node, line_offset);
+            self.print_comments(Which::Trailing, trailing, node, line_offset);
         }
     }
 
     fn maybe_print_inner_comments(&mut self) {
-        let state = self.inner_comments_state;
-        match state & 3 {
-            0 => self.inner_comments_state = 1 | 4,
-            1 => self.print_inner_comments(state & 4 != 0),
-            _ => {}
+        match self.inner_comments_state {
+            InnerCommentsState::Disallowed => {
+                self.inner_comments_state = InnerCommentsState::AllowedWithIndent;
+            }
+            InnerCommentsState::Allowed | InnerCommentsState::AllowedWithIndent => {
+                self.print_inner_comments();
+            }
+            InnerCommentsState::Printed => {}
         }
     }
 
-    fn print_inner_comments(&mut self, is_indented: bool) {
-        let Some(node) = self
-            .current
-            .filter(|node| !self.model.comments_of(*node, Which::Inner).is_empty())
+    fn print_inner_comments(&mut self) {
+        let Some((node, inner)) = (self.current)
+            .map(|node| (node, self.model.comments_of(node, Which::Inner)))
+            .filter(|(_, inner)| !inner.is_empty())
         else {
-            self.inner_comments_state = 2;
+            self.inner_comments_state = InnerCommentsState::Printed;
             return;
         };
         let has_space = self.get_last_char(true) == i32::from(b' ');
+        let is_indented = self.inner_comments_state == InnerCommentsState::AllowedWithIndent;
         if is_indented {
             self.indent += 2;
         }
-        let printed = self.print_comments_as(1, Which::Inner, node, 0);
-        if printed == 2 {
-            self.inner_comments_state = 2;
+        let printed = self.print_comments(Which::Inner, inner, node, 0);
+        if printed == Printed::All {
+            self.inner_comments_state = InnerCommentsState::Printed;
         }
-        if printed != 0 && has_space {
+        if printed != Printed::Nothing && has_space {
             self.space();
         }
         if is_indented {
@@ -415,34 +484,36 @@ impl<'m, 'a> Printer<'m, 'a> {
     }
 
     fn no_indent_inner_comments_here(&mut self) {
-        self.inner_comments_state &= !4;
+        if self.inner_comments_state == InnerCommentsState::AllowedWithIndent {
+            self.inner_comments_state = InnerCommentsState::Allowed;
+        }
     }
 
-    /// 0: no, 1: yes, 2: later.
-    fn should_print_comment(&mut self, comment: CommentId) -> u8 {
+    fn should_print_comment(&mut self, comment: CommentId) -> PrintCommentHint {
         if self.printed_comments[comment as usize] {
-            return 0;
+            return PrintCommentHint::Skip;
         }
         let value = self.model.comment_value(comment);
         if self.no_line_terminator
             && (strings::contains_js_line_break(value) || strings::contains(value, b"*/"))
         {
-            return 2;
+            return PrintCommentHint::Defer;
         }
         self.printed_comments[comment as usize] = true;
-        1
+        PrintCommentHint::Allow
     }
 
     fn print_comment(&mut self, id: CommentId, skip_new_lines: SkipNewLines) {
         let comment = self.model.comments[id as usize];
         let no_line_terminator = self.no_line_terminator;
-        let prints_new_lines =
-            comment.is_block && skip_new_lines != SkipNewLines::All && !no_line_terminator;
+        let prints_new_lines = comment.kind == CommentKind::Block
+            && skip_new_lines != SkipNewLines::All
+            && !no_line_terminator;
         if prints_new_lines && self.has_content() && skip_new_lines != SkipNewLines::Leading {
             self.newline(1);
         }
         match u8::try_from(self.get_last_char(true)) {
-            Ok(b'/') => self.queue(b' '),
+            Ok(b'/') => self.queue(Queued::Space),
             Ok(b'[' | b'{' | b'(') => {}
             _ => self.space(),
         }
@@ -452,7 +523,9 @@ impl<'m, 'a> Printer<'m, 'a> {
             self.current,
             Some(Node::Interpreter | Node::Directive(_) | Node::Import(_) | Node::Empty)
         );
-        let adjusted = match comment.is_block && strings::contains_js_line_break(source_text) {
+        let adjusted = match comment.kind == CommentKind::Block
+            && strings::contains_js_line_break(source_text)
+        {
             true => {
                 let mut indent_size = self.get_current_column();
                 if self.should_indent() > 0 {
@@ -468,7 +541,7 @@ impl<'m, 'a> Printer<'m, 'a> {
                     indent_size,
                 ))
             }
-            false if !comment.is_block && no_line_terminator => {
+            false if comment.kind == CommentKind::Line && no_line_terminator => {
                 Some([b"/*", self.model.comment_value(id), b"*/"].concat())
             }
             false => None,
@@ -485,7 +558,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             end: self.out.len() as u32,
         });
 
-        if !comment.is_block && !no_line_terminator {
+        if comment.kind == CommentKind::Line && !no_line_terminator {
             self.newline_char();
         }
         if prints_new_lines && skip_new_lines != SkipNewLines::Trailing {
@@ -493,17 +566,18 @@ impl<'m, 'a> Printer<'m, 'a> {
         }
     }
 
-    fn print_comments(&mut self, which: Which, node: Node, line_offset: i32) {
-        let kind = if which == Which::Leading { 0 } else { 2 };
-        self.print_comments_as(kind, which, node, line_offset);
-    }
-
-    /// `_printComments`. `kind` is `COMMENT_TYPE`: 0 for leading, 1 for inner, 2 for trailing.
-    fn print_comments_as(&mut self, kind: u8, which: Which, node: Node, line_offset: i32) -> u8 {
+    /// `_printComments`. `kind` is `COMMENT_TYPE`.
+    fn print_comments(
+        &mut self,
+        kind: Which,
+        comments: List,
+        node: Node,
+        line_offset: i32,
+    ) -> Printed {
         let model = self.model;
-        let comments = model.list(model.comments_of(node, which));
+        let comments = model.list(comments);
         if comments.is_empty() {
-            return 2;
+            return Printed::All;
         }
         let node_lines = model.lines(node);
         let mut has_loc = node_lines.is_some();
@@ -514,74 +588,61 @@ impl<'m, 'a> Printer<'m, 'a> {
 
         for (index, &id) in comments.iter().enumerate() {
             let comment = model.comments[id as usize];
-            let should_print = self.should_print_comment(id);
-            if should_print == 2 {
-                return u8::from(index != 0);
+            match self.should_print_comment(id) {
+                PrintCommentHint::Skip => {
+                    has_loc = false;
+                    continue;
+                }
+                PrintCommentHint::Allow => {}
+                PrintCommentHint::Defer if index == 0 => return Printed::Nothing,
+                PrintCommentHint::Defer => return Printed::Some,
             }
-            if has_loc && comment.has_loc && should_print == 1 {
+            if has_loc && comment.has_loc {
                 let offset = match kind {
-                    0 if index > 0 => comment.start_line - last_line,
-                    0 => {
+                    _ if index > 0 => comment.start_line - last_line,
+                    Which::Leading => {
                         if self.has_content()
-                            && (!comment.is_block || comment.start_line != comment.end_line)
+                            && (comment.kind == CommentKind::Line
+                                || comment.start_line != comment.end_line)
                         {
                             leading_comment_newline = 1;
                         }
                         leading_comment_newline
                     }
-                    1 => {
-                        comment.start_line
-                            - if index == 0 {
-                                node_lines.start
-                            } else {
-                                last_line
-                            }
-                    }
-                    _ => {
-                        comment.start_line
-                            - if index == 0 {
-                                node_lines.end - line_offset
-                            } else {
-                                last_line
-                            }
-                    }
+                    Which::Inner => comment.start_line - node_lines.start,
+                    Which::Trailing => comment.start_line - (node_lines.end - line_offset),
                 };
                 last_line = comment.end_line;
                 if offset > 0 && !no_line_terminator {
                     self.newline(offset);
                 }
                 self.print_comment(id, SkipNewLines::All);
-                if index + 1 == len && kind != 2 {
+                if index + 1 == len {
                     let count = match kind {
-                        0 => (node_lines.start - last_line).max(leading_comment_newline),
-                        _ => (node_lines.end - last_line).min(1),
+                        Which::Leading => {
+                            (node_lines.start - last_line).max(leading_comment_newline)
+                        }
+                        Which::Inner => (node_lines.end - last_line).min(1),
+                        Which::Trailing => 0,
                     };
                     if count > 0 && !no_line_terminator {
                         self.newline(count);
                     }
-                    last_line = if kind == 0 {
-                        node_lines.start
-                    } else {
-                        node_lines.end
-                    };
                 }
                 continue;
             }
             has_loc = false;
-            if should_print != 1 {
-                continue;
-            }
             let skip = if len == 1 {
                 let is_single_line = match comment.has_loc {
                     true => comment.start_line == comment.end_line,
                     false => !strings::contains_js_line_break(model.comment_value(id)),
                 };
                 let is_statement = matches!(node, Node::Import(_) | Node::Empty | Node::NewLine);
-                match is_single_line && !is_statement && kind != 1 {
+                match is_single_line && !is_statement && kind != Which::Inner {
                     true => SkipNewLines::All,
                     false => SkipNewLines::Default,
                 }
-            } else if kind == 1 {
+            } else if kind == Which::Inner {
                 match index {
                     0 => SkipNewLines::Leading,
                     _ if index == len - 1 => SkipNewLines::Trailing,
@@ -592,10 +653,10 @@ impl<'m, 'a> Printer<'m, 'a> {
             };
             self.print_comment(id, skip);
         }
-        if kind == 2 && has_loc && last_line != 0 {
+        if kind == Which::Trailing && has_loc && last_line != 0 {
             self.last_comment_line = last_line;
         }
-        2
+        Printed::All
     }
 
     // ───────────────────────────── generators/ ─────────────────────────────
@@ -638,7 +699,7 @@ impl<'m, 'a> Printer<'m, 'a> {
             Node::NewLine => {
                 self.print(Node::NewLineLiteral, false, 0);
                 self.semicolon(false);
-                self.is_queued_hidden = true;
+                self.queued = Queued::HiddenSemicolon;
             }
             Node::NewLineLiteral => {
                 self.maybe_print_inner_comments();
@@ -671,8 +732,8 @@ impl<'m, 'a> Printer<'m, 'a> {
                 self.space();
                 self.print(Node::Local(index), false, 0);
             }
-            SpecifierKind::Named => {
-                if specifier.is_type {
+            SpecifierKind::Named(kind) => {
+                if kind == ImportKind::Type {
                     self.word(b"type");
                     self.space();
                 }
@@ -697,10 +758,13 @@ impl<'m, 'a> Printer<'m, 'a> {
         self.flush();
         let out = &mut self.out;
         out.extend_from_slice(b"import ");
-        if declaration.is_type {
+        if declaration.import_kind == ImportKind::Type {
             out.extend_from_slice(b"type ");
-        } else if declaration.import.is_deferred() && declaration.span.is_some() {
-            out.extend_from_slice(b"defer ");
+        } else if let Some(phase) = import_phase_text(declaration.import.phase())
+            && declaration.span.is_some()
+        {
+            out.extend_from_slice(phase.as_bytes());
+            out.push(b' ');
         }
         let specifiers = model.specifiers_of(&declaration);
         let mut is_in_braces = false;
@@ -712,11 +776,11 @@ impl<'m, 'a> Printer<'m, 'a> {
             match specifier.kind {
                 SpecifierKind::Default => {}
                 SpecifierKind::Namespace => out.extend_from_slice(b"* as "),
-                SpecifierKind::Named => {
+                SpecifierKind::Named(kind) => {
                     if !std::mem::replace(&mut is_in_braces, true) {
                         out.extend_from_slice(b"{ ");
                     }
-                    if specifier.is_type {
+                    if kind == ImportKind::Type {
                         out.extend_from_slice(b"type ");
                     }
                     let is_string = specifier.imported.is_string();
@@ -734,10 +798,10 @@ impl<'m, 'a> Printer<'m, 'a> {
         }
         if is_in_braces {
             out.extend_from_slice(b" }");
-        } else if declaration.is_type && specifiers.is_empty() {
+        } else if declaration.import_kind == ImportKind::Type && specifiers.is_empty() {
             out.extend_from_slice(b"{}");
         }
-        if !specifiers.is_empty() || declaration.is_type {
+        if !specifiers.is_empty() || declaration.import_kind == ImportKind::Type {
             out.extend_from_slice(b" from ");
         }
         out.extend_from_slice(model.file.slice(model.source_span(&declaration)));
@@ -746,13 +810,9 @@ impl<'m, 'a> Printer<'m, 'a> {
             .attributes()
             .filter(|_| declaration.has_attributes)
         {
-            let is_legacy = self.attributes_keyword.ends_with(b"-legacy");
+            let is_legacy = self.attributes_keyword == AttributesKeyword::WithLegacy;
             out.push(b' ');
-            out.extend_from_slice(
-                self.attributes_keyword
-                    .strip_suffix(b"-legacy")
-                    .unwrap_or(self.attributes_keyword),
-            );
+            out.extend_from_slice(self.attributes_keyword.word());
             out.extend_from_slice(if is_legacy { b" " } else { b" { " });
             let mut is_first = true;
             for attribute in attributes.entries().iter() {
@@ -784,13 +844,15 @@ impl<'m, 'a> Printer<'m, 'a> {
         let declaration = model.declarations[index as usize];
         self.word(b"import");
         self.space();
-        if declaration.is_type {
+        if declaration.import_kind == ImportKind::Type {
             self.no_indent_inner_comments_here();
             self.word(b"type");
             self.space();
-        } else if declaration.import.is_deferred() && declaration.span.is_some() {
+        } else if let Some(phase) = import_phase_text(declaration.import.phase())
+            && declaration.span.is_some()
+        {
             self.no_indent_inner_comments_here();
-            self.word(b"defer");
+            self.word(phase.as_bytes());
             self.space();
         }
 
@@ -798,7 +860,12 @@ impl<'m, 'a> Printer<'m, 'a> {
         let has_specifiers = !specifiers.is_empty();
         let special = specifiers
             .iter()
-            .take_while(|it| model.specifiers[**it as usize].kind != SpecifierKind::Named)
+            .take_while(|it| {
+                !matches!(
+                    model.specifiers[**it as usize].kind,
+                    SpecifierKind::Named(_)
+                )
+            })
             .count();
         for (at, &specifier) in specifiers[..special].iter().enumerate() {
             self.print(Node::Specifier(specifier), false, 0);
@@ -817,11 +884,11 @@ impl<'m, 'a> Printer<'m, 'a> {
             self.print_list(&nodes);
             self.space();
             self.token_char(b'}');
-        } else if declaration.is_type && !has_specifiers {
+        } else if declaration.import_kind == ImportKind::Type && !has_specifiers {
             self.token_char(b'{');
             self.token_char(b'}');
         }
-        if has_specifiers || declaration.is_type {
+        if has_specifiers || declaration.import_kind == ImportKind::Type {
             self.space();
             self.word(b"from");
             self.space();
@@ -837,17 +904,13 @@ impl<'m, 'a> Printer<'m, 'a> {
                 self.print(source, true, 0);
                 self.space();
                 // `_printAttributes`
-                self.word(
-                    self.attributes_keyword
-                        .strip_suffix(b"-legacy")
-                        .unwrap_or(self.attributes_keyword),
-                );
+                self.word(self.attributes_keyword.word());
                 self.space();
                 let nodes: Vec<Node> = (attributes.entries().iter())
                     .filter(|it| attribute_key_span(model.file, *it).is_some())
                     .map(|it| Node::Attribute(it.span().start))
                     .collect();
-                if self.attributes_keyword.ends_with(b"-legacy") {
+                if self.attributes_keyword == AttributesKeyword::WithLegacy {
                     self.print_list(&nodes);
                 } else {
                     self.token(b"{");

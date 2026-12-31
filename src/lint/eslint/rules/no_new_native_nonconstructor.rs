@@ -3,7 +3,7 @@ use bun_lint::prelude::*;
 /// Disallow `new` operators with global non-constructor functions.
 pub struct NoNewNativeNonconstructor;
 
-const NO_NEW_NONCONSTRUCTOR: Message = Message::new(
+const NO_NEW_NONCONSTRUCTOR: &Message = &Message::new(
     "noNewNonconstructor",
     "`{{name}}` cannot be called as a constructor.",
 );
@@ -30,7 +30,7 @@ impl Rule for NoNewNativeNonconstructor {
             return;
         };
         // oxc doesn't treat `(Symbol)` as an identifier.
-        if !name.is_any(&["Symbol", "BigInt"]) || cx.language().is_oxlint && callee.is_parenthesized() {
+        if !name.is_any(&["Symbol", "BigInt"]) || cx.language().is_oxlint() && callee.is_parenthesized() {
             return;
         }
         // typescript-eslint always defines these variables, from the default library.
@@ -39,7 +39,7 @@ impl Rule for NoNewNativeNonconstructor {
         {
             // oxlint points at the `new`.
             let start = e.span().start;
-            let location = if cx.language().is_oxlint { Span::new(start, start + 3) } else { callee.span() };
+            let location = if cx.language().is_oxlint() { Span::new(start, start + 3) } else { callee.span() };
             cx.report(location, NO_NEW_NONCONSTRUCTOR).data("name", name);
         }
     }

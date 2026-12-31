@@ -5,7 +5,7 @@ use bun_lint::types::{ObjectFlags, Type};
 /// Disallow type operations that resolve to the "empty object" type.
 pub struct NoGeneratedEmptyObjectType;
 
-const NO_GENERATED_EMPTY_OBJECT_TYPE: Message = Message::new(
+const NO_GENERATED_EMPTY_OBJECT_TYPE: &Message = &Message::new(
     "noGeneratedEmptyObjectType",
     "This type resolves to `{}`, the empty object type. This was likely not intentional.",
 );
@@ -54,7 +54,7 @@ impl Rule for NoGeneratedEmptyObjectType {
                     return;
                 };
                 // tsgolint also checks the empty list in `Box<>`. There is one if the reference ends after its name.
-                let has_empty_type_arguments = node.file().language().is_oxlint
+                let has_empty_type_arguments = node.file().language().is_oxlint()
                     && name.last().is_some_and(|last| last.span().end < node.span().end);
                 if args.is_empty() && !has_empty_type_arguments {
                     return;

@@ -5,7 +5,7 @@ pub struct NoUselessComputedKey {
     enforces_for_class_members: bool,
 }
 
-const UNNECESSARILY_COMPUTED_PROPERTY: Message = Message::new(
+const UNNECESSARILY_COMPUTED_PROPERTY: &Message = &Message::new(
     "unnecessarilyComputedProperty",
     "Unnecessarily computed property [{{property}}] found.",
 );
@@ -61,7 +61,7 @@ impl NoUselessComputedKey {
             _ => false,
         };
         let location = match key.kind() {
-            _ if !(is_property && cx.language().is_oxlint) => node.span(),
+            _ if !(is_property && cx.language().is_oxlint()) => node.span(),
             KeyKind::Computed(e) => e.outer_span(),
             _ => literal,
         };

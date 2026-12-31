@@ -8,6 +8,7 @@ use super::parser::{
 };
 use crate::ir::element::{Condition, FormatElement, Group, LineMode, PrintMode, Tag, TextWidth};
 use crate::ir::formatter::Formatter;
+use crate::options::LineEnding;
 use crate::text::{
     has_newline_backwards, is_followed_by_empty_line, is_next_line_empty, is_previous_line_empty,
 };
@@ -234,17 +235,18 @@ impl<'t> Builder<'t, '_, '_> {
             .f
             .options()
             .line_ending
-            .resolve(self.f.source_text().as_bytes())
-            .as_bytes();
+            .resolve(self.f.source_text().as_bytes());
         let needs_escapes = self.needs_escapes(text);
-        if !needs_escapes && line_ending == b"\n" && !bun_core::strings::contains_char(text, b'\r')
+        if !needs_escapes
+            && line_ending == LineEnding::Lf
+            && !bun_core::strings::contains_char(text, b'\r')
         {
             return self.f.write_text(text, width);
         }
         let mut normalized = Vec::with_capacity(text.len() + 16);
         for (index, line) in bun_core::strings::split(text, b"\n").enumerate() {
             if index > 0 {
-                normalized.extend_from_slice(line_ending);
+                normalized.extend_from_slice(line_ending.as_bytes());
             }
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             match needs_escapes {

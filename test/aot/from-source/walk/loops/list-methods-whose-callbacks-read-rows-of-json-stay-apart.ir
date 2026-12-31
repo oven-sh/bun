@@ -1,0 +1,19 @@
+# -- source: list-methods-whose-callbacks-read-rows-of-json-stay-apart.ts
+# declare function print(...values: unknown[]): void;
+# interface Row { id: number; price: number; qty: number }
+# const text = JSON.stringify([1, 4, 2].map((id) => ({ id, price: id + 0.5, qty: id + 2 })));
+# const rows = JSON.parse(text);
+# function sum(list: Row[]) { let total = 0; total += list.filter((row: Row) => row.qty > 3).map((row: Row) => row.price).reduce((a: number, b: number) => a + b, 0); return total; }
+# const rounds = Number("3");
+# let total = 0;
+# for (let k = 0; k < rounds; k++) total += sum(rows);
+# const others: any = JSON.parse('[{"qty":9,"price":"p"},{"qty":"7","price":2,"id":1},{"id":"x"}]');
+# print(total + ";" + sum(others));
+# -- end of source
+# The objects of the literal stay with compiled code, so no row of the list is one of them.
+# RUN: walk f0 mechanisms=all
+# CHECK-LABEL: code f0
+# CHECK-NOT: testedType=L
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 21;00p2
+# ANSWERS-NEXT: exited with 0

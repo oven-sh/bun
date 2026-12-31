@@ -1,10 +1,10 @@
 import { file, spawn, write } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, symlinkSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync } from "fs";
 import { realpath, rm } from "fs/promises";
 import { bunEnv, bunExe } from "harness";
 import { basename, dirname, join } from "path";
-import { TestRegistry } from "registry";
+import { installEnv, TestRegistry } from "registry";
 
 // `packageExtensions` in the root package.json adds dependencies and peer dependencies that a
 // registry package forgot to declare. The fixtures `a-dep`, `no-deps`, `peer-no-deps` and
@@ -315,6 +315,26 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     });
   });
 
+  test.concurrent("removing the key that made `catalog:` peers optional resolves them to `latest`", async () => {
+    const app = await project(linker);
+    const dependencies = { "peer-deps-fixed": "1.0.0" };
+    await app.install({ dependencies }, true);
+
+    const lock = await app.lock();
+    // While the queue waits for the manifest of `a-dep`, the look-ahead reads the cached one of `no-deps`.
+    const optionalPeers = ["a-dep", "no-deps"];
+    lock.packages["peer-deps-fixed"][2] = {
+      peerDependencies: { "a-dep": "catalog:", "no-deps": "catalog:" },
+      optionalPeers,
+    };
+    delete lock.packages["no-deps"];
+    lock.packageExtensions = { "peer-deps-fixed@1.0.0": { optionalPeers } };
+    await write(join(app.dir, "bun.lock"), JSON.stringify(lock));
+
+    await app.install({ dependencies }, true);
+    expect(await app.locked()).toEqual(["a-dep@1.0.10", "no-deps@2.0.0", "peer-deps-fixed@1.0.0"]);
+  });
+
   test.concurrent("an override applies to an added dependency", async () => {
     const app = await project(linker);
     const extended = {
@@ -417,6 +437,47 @@ describe.each(["hoisted", "isolated"] as const)("packageExtensions (%s)", linker
     await app.install({ dependencies: { "a-dep": "1.0.5" } }, false, "--frozen-lockfile");
   });
 });
+
+// The override resolves the added no-deps at once, from the manifest in the cache. The key resolves it again, which
+// has to wait for left-pad.
+test.concurrent.each(["hoisted", "isolated"] as const)(
+  "the tarball of an added dependency arrives while the dependency waits (%s)",
+  async linker => {
+    let dir = "";
+    using slow = new TestRegistry({
+      async intercept({ url }) {
+        if (!url.endsWith("/left-pad")) return;
+        const deadline = Date.now() + 30_000;
+        while (!readdirSync(join(dir, ".bun-cache")).some(name => name.startsWith("no-deps@2.0.0"))) {
+          if (Date.now() > deadline) throw new Error("no-deps@2.0.0 did not reach the cache");
+          await Bun.sleep(1);
+        }
+      },
+    });
+    await slow.start();
+    dir = (await slow.createTestDir({ bunfigOpts: { linker } })).packageDir;
+    const install = async (manifest: Manifest) => {
+      await write(join(dir, "package.json"), JSON.stringify(manifest));
+      await using proc = spawn({ cmd: [bunExe(), "install"], cwd: dir, env: installEnv(dir), stderr: "pipe" });
+      const [err, , exitCode] = await Promise.all([proc.stderr.text(), proc.stdout.text(), proc.exited]);
+      expect(err).toContain("Saved lockfile");
+      expect(exitCode).toBe(0);
+    };
+
+    const dependencies = { "a-dep": "1.0.5", "one-fixed-dep": "1.0.0" };
+    await install({ dependencies });
+    await install({
+      dependencies: { ...dependencies, "left-pad": "1.0.0" },
+      overrides: { "no-deps": "2.0.0" },
+      packageExtensions: { "a-dep": { dependencies: { "no-deps": "^1.0.0" } } },
+    });
+    const { packages } = Bun.JSON5.parse(await file(join(dir, "bun.lock")).text()) as any;
+    expect([packages["a-dep"][2], packages["no-deps"][0]]).toEqual([
+      { dependencies: { "no-deps": "^1.0.0" } },
+      "no-deps@2.0.0",
+    ]);
+  },
+);
 
 test.concurrent("the same name in several groups follows the rules of a manifest", async () => {
   const app = await project("hoisted");

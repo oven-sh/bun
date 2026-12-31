@@ -2,7 +2,7 @@ import { spawnSync } from "bun";
 import { cc, dlopen, type FFIFunction } from "bun:ffi";
 import { beforeAll, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
-import { bunEnv, bunExe, canBuildNodeAddons, isASAN, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, canBuildNodeAddons, compileFixture, isASAN, isMacOS, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 
 import source from "./napi-app/ffi_addon_1.c" with { type: "file" };
@@ -38,9 +38,9 @@ beforeAll(() => {
   if (isFFIUnavailable) return;
 
   if (needsInstall()) {
-    // build gyp
+    // Only the headers: the install script builds every addon.
     const install = spawnSync({
-      cmd: [bunExe(), "install", "--verbose"],
+      cmd: [bunExe(), "install", "--ignore-scripts"],
       cwd: join(__dirname, "napi-app"),
       stderr: "inherit",
       env: bunEnv,
@@ -48,7 +48,7 @@ beforeAll(() => {
       stdin: "inherit",
     });
     if (!install.success) {
-      throw new Error("build failed");
+      throw new Error("install failed");
     }
   }
   // TinyCC's setjmp/longjmp error handling conflicts with ASan.
@@ -153,6 +153,161 @@ describe.skipIf(isWindows || !systemCC)("in-tree N-API headers", () => {
     }
   });
 });
+
+it.skipIf(isWindows || !["cc", "clang", "gcc"].some(name => Bun.which(name)))(
+  "napi_create_threadsafe_function() takes any size_t but 0 as the thread count",
+  async () => {
+    using dir = tempDir("napi-thread-count", {
+      "addon.c": `
+      #include <node_api.h>
+      #include <stdint.h>
+      #include <stdio.h>
+      static const size_t counts[] = {SIZE_MAX / 2, SIZE_MAX / 2 + 1, SIZE_MAX};
+      static napi_threadsafe_function functions[3];
+      static void call_js(napi_env env, napi_value callback, void *context, void *data) {}
+      static void finalize(napi_env env, void *data, void *hint) { puts("finalized"); }
+      NAPI_MODULE_INIT() {
+        napi_value name;
+        napi_create_string_utf8(env, "name", NAPI_AUTO_LENGTH, &name);
+        setbuf(stdout, NULL);
+        printf("create %d\\n", napi_create_threadsafe_function(env, NULL, NULL, name, 0, 0, NULL, finalize, NULL,
+                                                              call_js, &functions[0]));
+        for (int i = 0; i < 3; i++) {
+          printf("create %d", napi_create_threadsafe_function(env, NULL, NULL, name, 0, counts[i], NULL, finalize,
+                                                              NULL, call_js, &functions[i]));
+          printf(" acquire %d", napi_acquire_threadsafe_function(functions[i]));
+          printf(" release %d", napi_release_threadsafe_function(functions[i], napi_tsfn_release));
+          printf(" abort %d\\n", napi_release_threadsafe_function(functions[i], napi_tsfn_abort));
+        }
+        return exports;
+      }
+    `,
+    });
+    const addon = compileFixture(join(String(dir), "addon.c"), {
+      flags: [
+        `-I${resolve(__dirname, "../../src/runtime/napi")}`,
+        ...(isMacOS ? ["-undefined", "dynamic_lookup"] : []),
+      ],
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `process.dlopen({ exports: {} }, ${JSON.stringify(addon)})`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+      stdout: [
+        "create 1",
+        "create 0 acquire 0 release 0 abort 0",
+        "create 0 acquire 0 release 0 abort 0",
+        // napi_generic_failure. Node wraps the count around to 0.
+        "create 0 acquire 9 release 0 abort 0",
+        "finalized",
+        "finalized",
+        "finalized",
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+);
+
+it.skipIf(isWindows || isFFIUnavailable)("bytes that are not UTF-8 are replaced in names and messages", async () => {
+  using dir = tempDir("napi-invalid-utf8", {
+    "addon.c": `
+      #define NAPI_VERSION 9
+      #include <node_api.h>
+      static napi_value fail(napi_env env, napi_callback_info info) {
+        napi_throw_error(env, "code \\xff", "caf\\xe9");
+        return NULL;
+      }
+      NAPI_MODULE_INIT() {
+        napi_value symbol, function;
+        node_api_symbol_for(env, "symbol \\xff", NAPI_AUTO_LENGTH, &symbol);
+        napi_set_named_property(env, exports, "name \\xff", symbol);
+        napi_create_function(env, NULL, 0, fail, NULL, &function);
+        napi_set_named_property(env, exports, "fail", function);
+        return exports;
+      }
+    `,
+    "main.js": `
+      const addon = { exports: {} };
+      process.dlopen(addon, process.argv[2]);
+      console.log(Symbol.keyFor(addon.exports["name \\ufffd"]));
+      try {
+        addon.exports.fail();
+      } catch (error) {
+        console.log(error.code);
+        console.log(error.message);
+      }
+    `,
+  });
+  const addon = compileFixture(join(String(dir), "addon.c"), {
+    flags: [`-I${resolve(__dirname, "../../src/runtime/napi")}`, ...(isMacOS ? ["-undefined", "dynamic_lookup"] : [])],
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js", addon], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "symbol \ufffd\ncode \ufffd\ncaf\ufffd\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it.skipIf(isWindows || isFFIUnavailable)(
+  "every thread that waits for room in the queue of a threadsafe function gets its turn",
+  async () => {
+    using dir = tempDir("napi-blocked-producers", {
+      "addon.c": `
+      #include <node_api.h>
+      #include <pthread.h>
+      #include <stdio.h>
+      #include <unistd.h>
+      enum { QUEUE_SIZE = 2, THREADS = 8 };
+      static napi_threadsafe_function function;
+      static _Atomic int started;
+      static int calls;
+      static void call_js(napi_env env, napi_value callback, void *context, void *data) { calls++; }
+      static void finalize(napi_env env, void *data, void *hint) { printf("%d calls\\n", calls); }
+      static void *produce(void *unused) {
+        started++;
+        napi_call_threadsafe_function(function, NULL, napi_tsfn_blocking);
+        napi_release_threadsafe_function(function, napi_tsfn_release);
+        return NULL;
+      }
+      NAPI_MODULE_INIT() {
+        napi_value name;
+        napi_create_string_utf8(env, "name", NAPI_AUTO_LENGTH, &name);
+        setbuf(stdout, NULL);
+        napi_create_threadsafe_function(env, NULL, NULL, name, QUEUE_SIZE, THREADS, NULL, finalize, NULL, call_js,
+                                        &function);
+        for (int i = 0; i < QUEUE_SIZE; i++) napi_call_threadsafe_function(function, NULL, napi_tsfn_nonblocking);
+        for (int i = 0; i < THREADS; i++) {
+          pthread_t thread;
+          pthread_create(&thread, NULL, produce, NULL);
+          pthread_detach(thread);
+        }
+        while (started < THREADS) usleep(1000);
+        return exports;
+      }
+    `,
+    });
+    const addon = compileFixture(join(String(dir), "addon.c"), {
+      flags: [
+        `-I${resolve(__dirname, "../../src/runtime/napi")}`,
+        ...(isMacOS ? ["-undefined", "dynamic_lookup"] : []),
+      ],
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `process.dlopen({ exports: {} }, ${JSON.stringify(addon)})`],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "10 calls\n", stderr: "", exitCode: 0 });
+  },
+);
 
 describe.skipIf(isFFIUnavailable)("cc napi integration", () => {
   // fails on windows as TCC can't link the napi_ functions

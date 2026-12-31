@@ -1,13 +1,14 @@
 //! Plugin metadata on this side, and a plugin's rules as a config sets them up.
 
 use super::scopes::ConfiguredGlobals;
-use crate::language::{Global, LanguageOptions, SourceType};
+use crate::language::{Global, LanguageOptions, SourceType, Tool};
 use crate::linter::globals::config_globals_in_order;
 use crate::linter::{write_json, write_json_with};
 use crate::options::Json;
 use crate::rule::Kind;
-use std::sync::Arc;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// ESLint's `meta.schema`.
 #[derive(Clone, PartialEq, Debug)]
@@ -25,6 +26,17 @@ pub enum Schema {
 pub struct Rule {
     /// ESLint's `ruleId`: `<plugin>/<rule>`, or `<rule>` for a plugin without a name.
     pub id: Box<[u8]>,
+    /// Unset until [`Host::describe`](super::Host::describe) if the config has no use for the rule and hasn't loaded it.
+    pub(super) about: OnceLock<About>,
+    /// Its plugin's index among the plugins.
+    pub(super) plugin: u32,
+    /// Its number among the rules of all plugins.
+    pub(super) index: u32,
+}
+
+/// What a [`Rule`] says about itself.
+#[derive(Debug)]
+pub struct About {
     /// `meta.type`
     pub kind: Option<Kind>,
     /// `meta.fixable` is set.
@@ -40,10 +52,6 @@ pub struct Rule {
     pub needs_config_file: bool,
     /// JSON: the module that exports the rule itself, if there is one. A realm loads that instead of the plugin.
     pub(super) location: Option<Box<[u8]>>,
-    /// Its plugin's index among the plugins.
-    pub(super) plugin: u32,
-    /// Its number among the rules of all plugins.
-    pub(super) index: u32,
 }
 
 /// A loaded plugin.
@@ -63,13 +71,39 @@ pub struct Plugin {
 }
 
 impl Rule {
+    pub fn about(&self) -> &About {
+        static UNKNOWN: About = About {
+            kind: None,
+            is_fixable: false,
+            has_suggestions: false,
+            schema: Schema::Any,
+            default_options: Vec::new(),
+            deprecated: None,
+            needs_config_file: false,
+            location: None,
+        };
+        self.about.get().unwrap_or(&UNKNOWN)
+    }
+
     /// JSON: the module that exports the rule itself, if there is one.
     pub(crate) fn location(&self) -> Option<&[u8]> {
-        self.location.as_deref()
+        self.about().location.as_deref()
     }
 }
 
 impl Plugin {
+    /// The package that it says it is, or else the one that it was loaded from, if that's known.
+    pub(crate) fn package(&self) -> Option<Cow<'_, [u8]>> {
+        let module = || self.location.as_ref()?.get(b"module")?.as_str();
+        match &self.id {
+            Some(id) => {
+                let version = bun_core::strings::last_index_of_char(id, b'@').filter(|at| *at > 0);
+                Some(Cow::Borrowed(&id[..version.unwrap_or(id.len())]))
+            }
+            None => module().map(crate::paths::package_of),
+        }
+    }
+
     /// The rule that the plugin calls `name`.
     pub fn rule(&self, name: &[u8]) -> Option<&Arc<Rule>> {
         let skipped = self.name.len() + usize::from(!self.name.is_empty());
@@ -116,7 +150,7 @@ impl Configured {
         json.extend_from_slice(b"],");
         write_json(&mut json, &Json::String(rule.id.to_vec()));
         json.push(b',');
-        json.extend_from_slice(rule.location.as_deref().unwrap_or(b"null"));
+        json.extend_from_slice(rule.location().unwrap_or(b"null"));
         json.extend_from_slice(format!(",{}]", rule.plugin).as_bytes());
         Arc::new(Configured {
             rule,
@@ -138,6 +172,12 @@ pub struct FileSettings {
     /// the settings contain something JSON can't represent, like a function. A realm then takes them from those
     /// objects.
     pub(super) sources: Option<Box<[u8]>>,
+}
+
+impl FileSettings {
+    pub fn need_config_file(&self) -> bool {
+        self.sources.is_some()
+    }
 }
 
 /// True if `json` contains a value from the config file that JSON can't represent.
@@ -169,9 +209,9 @@ impl FileSettings {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let string = |text: &[u8]| Json::String(text.to_vec());
         // oxlint only puts the entries of `globals` itself there.
-        let config_globals = match language.is_oxlint {
-            true => &language.own_globals,
-            false => &language.globals,
+        let config_globals = match language.tool() {
+            Tool::Oxlint => &language.own_globals,
+            Tool::Eslint => &language.globals,
         };
         let globals = config_globals.iter().map(|(name, setting)| {
             let setting: &[u8] = match setting {
@@ -201,7 +241,7 @@ impl FileSettings {
                 },
             ),
         ];
-        if language.is_oxlint {
+        if language.is_oxlint() {
             let envs = language.envs.iter();
             let envs = envs.map(|it| (it.to_vec(), Json::Bool(true)));
             language_options.push((b"env".to_vec(), Json::Object(envs.collect())));
@@ -224,9 +264,11 @@ impl FileSettings {
                 Global::Off => b"off",
             }
         };
-        let globals = match language.is_oxlint {
-            true => ConfiguredGlobals::new(language.oxlint_plugin_globals(), std::iter::empty()),
-            false => {
+        let globals = match language.tool() {
+            Tool::Oxlint => {
+                ConfiguredGlobals::new(language.oxlint_plugin_globals(), std::iter::empty())
+            }
+            Tool::Eslint => {
                 let globals = config_globals_in_order(language)
                     .into_iter()
                     .map(|(name, setting)| (name.into_owned().into(), setting));
@@ -241,7 +283,7 @@ impl FileSettings {
             (b"settings".to_vec(), settings),
             (b"languageOptions".to_vec(), language_options),
             (b"globals".to_vec(), Json::Object(all_globals)),
-            (b"freezes".to_vec(), Json::Bool(language.is_oxlint)),
+            (b"freezes".to_vec(), Json::Bool(language.is_oxlint())),
             (
                 b"isLegacy".to_vec(),
                 Json::Bool(language.eslint_8.is_some()),

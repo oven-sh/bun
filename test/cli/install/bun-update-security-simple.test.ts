@@ -1,5 +1,10 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { TestRegistry } from "registry";
+
+const registry = new TestRegistry().start();
+afterAll(() => registry.stop());
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url };
 
 test("security scanner blocks bun update with fatal advisory", async () => {
   await using dir = tempDir("bun-update-security", {
@@ -7,7 +12,7 @@ test("security scanner blocks bun update with fatal advisory", async () => {
       name: "test-app",
       version: "1.0.0",
       dependencies: {
-        "left-pad": "1.3.0", // There is a real update to 1.3.1
+        "no-deps": "1.0.0", // 2.0.0 is the latest
       },
     }),
     "scanner.ts": `
@@ -32,7 +37,7 @@ test("security scanner blocks bun update with fatal advisory", async () => {
   // First install without scanner
   await using installProc = Bun.spawn({
     cmd: [bunExe(), "install"],
-    env: bunEnv,
+    env,
     cwd: dir,
     stdout: "pipe",
     stderr: "pipe",
@@ -47,8 +52,8 @@ test("security scanner blocks bun update with fatal advisory", async () => {
   await Bun.write(Bun.pathToFileURL(`${dir}/bunfig.toml`), `[install.security]\nscanner = "./scanner.ts"`);
 
   await using updateProc = Bun.spawn({
-    cmd: [bunExe(), "update", "left-pad", "--latest"],
-    env: bunEnv,
+    cmd: [bunExe(), "update", "no-deps", "--latest"],
+    env,
     cwd: dir,
     stdout: "pipe",
     stderr: "pipe",
@@ -58,7 +63,7 @@ test("security scanner blocks bun update with fatal advisory", async () => {
   const [out, exitCode] = await Promise.all([updateProc.stdout.text(), updateProc.exited]);
 
   expect(out).toContain("Security scanner received");
-  expect(out).toContain("FATAL: left-pad");
+  expect(out).toContain("FATAL: no-deps");
   expect(out).toContain("Security warning for update test");
   expect(out).toContain("Installation aborted due to fatal security advisories");
   expect(exitCode).toBe(1);
@@ -70,14 +75,14 @@ test("security scanner does not run on bun update when not configured", async ()
       name: "test-app",
       version: "1.0.0",
       dependencies: {
-        "left-pad": "1.3.0",
+        "no-deps": "1.0.0",
       },
     }),
   });
 
   await using installProc = Bun.spawn({
     cmd: [bunExe(), "install"],
-    env: bunEnv,
+    env,
     cwd: dir,
     stdout: "pipe",
     stderr: "pipe",
@@ -87,8 +92,8 @@ test("security scanner does not run on bun update when not configured", async ()
   expect(installCode).toBe(0);
 
   await using updateProc = Bun.spawn({
-    cmd: [bunExe(), "update", "left-pad", "--latest"],
-    env: bunEnv,
+    cmd: [bunExe(), "update", "no-deps", "--latest"],
+    env,
     cwd: dir,
     stdout: "pipe",
     stderr: "pipe",

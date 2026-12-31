@@ -38,6 +38,12 @@ pub enum ParseError {
     Clear,
 }
 
+fn unquote(value: &[u8]) -> &[u8] {
+    (value.strip_prefix(b"\""))
+        .and_then(|value| value.strip_suffix(b"\""))
+        .unwrap_or(value)
+}
+
 /// Parse the first usable `h3` alternative out of an `Alt-Svc` field-value, or
 /// `None` if none / `clear`. Tolerant of extra whitespace and unknown params.
 ///
@@ -64,9 +70,8 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
             continue;
         }
 
-        let mut params = strings::split(entry, b";");
-        // `splitScalar.first()` == first split segment; always present.
-        let alternative = strings::trim(params.next().unwrap(), b" \t");
+        let (alternative, params) = strings::split_once_char(entry, b';').unwrap_or((entry, b""));
+        let alternative = strings::trim(alternative, b" \t");
 
         let Some(eq) = strings::index_of_char(alternative, b'=') else {
             continue;
@@ -80,10 +85,7 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
         }
 
         // alt-authority is a quoted-string: `":443"` or `"host:443"`.
-        let mut auth = strings::trim(&alternative[eq + 1..], b" \t");
-        if auth.len() >= 2 && auth[0] == b'"' && auth[auth.len() - 1] == b'"' {
-            auth = &auth[1..auth.len() - 1];
-        }
+        let auth = unquote(strings::trim(&alternative[eq + 1..], b" \t"));
         let Some(colon) = strings::last_index_of_char(auth, b':') else {
             continue;
         };
@@ -102,14 +104,15 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
             port,
             ..Entry::default()
         };
-        for raw_param in params {
+        for raw_param in strings::split(params, b";") {
             let param = strings::trim(raw_param, b" \t");
             let Some(peq) = strings::index_of_char(param, b'=') else {
                 continue;
             };
             let peq = peq as usize;
             if strings::eql_case_insensitive_ascii(&param[..peq], b"ma", true) {
-                result.ma = strings::parse_int::<u32>(&param[peq + 1..], 10).unwrap_or(result.ma);
+                let seconds = unquote(strings::trim(&param[peq + 1..], b" \t"));
+                result.ma = strings::parse_int::<u32>(seconds, 10).unwrap_or(result.ma);
             }
             // `persist` and unknown parameters are ignored (§3.1).
         }
@@ -124,6 +127,8 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
 struct Record {
     h3_port: u16,
     expires_at: i64,
+    /// `lookup()` skips the alternative until then, see `report_unreachable()`.
+    broken_until: i64,
 }
 
 // module-level mutable state; safe because
@@ -172,11 +177,12 @@ fn sweep_expired(now: i64) {
 
 /// Remember (or refresh / clear) the h3 alternative for `origin_host:origin_port`
 /// from a received `Alt-Svc` field-value. Runs on the HTTP thread inside
-/// `handleResponseMetadata`.
-pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
+/// `handleResponseMetadata`. Returns whether the field names one.
+#[inline(never)]
+pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) -> bool {
     let mut buf = [0u8; 256 + 8];
     if origin_host.len() > 256 {
-        return;
+        return false;
     }
     let k = key(&mut buf, origin_host, origin_port);
 
@@ -187,9 +193,9 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
             // `clear`
             cache().remove(k);
             bun_core::scoped_log!(h3_client, "alt-svc clear {}", bstr::BStr::new(k));
-            return;
+            return false;
         }
-        Ok(None) => return,
+        Ok(None) => return false,
         Ok(Some(e)) => e,
     };
 
@@ -197,15 +203,21 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
     if cache().len() >= MAX_ENTRIES && !cache().contains_key(k) {
         sweep_expired(now);
         if cache().len() >= MAX_ENTRIES {
-            return;
+            return true;
         }
     }
+    // The origin repeats the header on every response, which says nothing new about the alternative.
+    let broken_until = cache()
+        .get(k)
+        .filter(|rec| rec.h3_port == entry.port)
+        .map_or(0, |rec| rec.broken_until);
     // `StringHashMap::put` dupes the key on insert.
-    let _ = cache().put(
+    cache().put(
         k,
         Record {
             h3_port: entry.port,
             expires_at: now + i64::from(entry.ma),
+            broken_until,
         },
     );
     bun_core::scoped_log!(
@@ -215,11 +227,25 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
         entry.port,
         entry.ma
     );
+    true
+}
+
+/// Forgets the alternative of an origin whose response advertises others (RFC 7838 §3.1).
+pub(crate) fn forget(origin_host: &[u8], origin_port: u16) {
+    let mut buf = [0u8; 256 + 8];
+    if origin_host.len() > 256 {
+        return;
+    }
+    if let Some(rec) = cache().get_mut(key(&mut buf, origin_host, origin_port)) {
+        // The origin can advertise it again, which doesn't make it reachable.
+        rec.expires_at = rec.broken_until;
+    }
 }
 
 /// Look up a previously-advertised h3 alternative for `origin_host:origin_port`.
 /// Expired entries are dropped on access. Runs on the HTTP thread inside
 /// `start_()`.
+#[inline(never)]
 pub(crate) fn lookup(origin_host: &[u8], origin_port: u16) -> Option<u16> {
     let mut buf = [0u8; 256 + 8];
     if origin_host.len() > 256 {
@@ -227,9 +253,30 @@ pub(crate) fn lookup(origin_host: &[u8], origin_port: u16) -> Option<u16> {
     }
     let k = key(&mut buf, origin_host, origin_port);
     let rec = *cache().get(k)?;
-    if timestamp() >= rec.expires_at {
+    let now = timestamp();
+    // Before the expiry, so that a broken alternative that is advertised again stays broken.
+    if now < rec.broken_until {
+        return None;
+    }
+    if now >= rec.expires_at {
         cache().remove(k);
         return None;
     }
     Some(rec.h3_port)
+}
+
+/// Chromium's `kDefaultBrokenAlternativeProtocolDelay`.
+const BROKEN_SECS: i64 = 300;
+
+/// No QUIC connection to the alternative `host:port` could be established, so `lookup()` skips it for `BROKEN_SECS`.
+pub(crate) fn report_unreachable(host: &[u8], port: u16) {
+    let until = timestamp() + BROKEN_SECS;
+    for (origin, rec) in cache().iter_mut() {
+        // Alternatives are same-host, so the origin's key is `host:<origin port>`.
+        let colon = strings::last_index_of_char(origin, b':').unwrap_or(0);
+        let origin_host = &origin[..colon];
+        if rec.h3_port == port && bun_url::strip_ipv6_brackets(origin_host) == host {
+            rec.broken_until = until;
+        }
+    }
 }

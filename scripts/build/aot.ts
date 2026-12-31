@@ -1,11 +1,7 @@
-import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { crateOf, debugFlag, shJoin, typesOnlyFlag, type Ctx } from "./codegen.ts";
-import type { CodegenFields, Config } from "./config.ts";
+import { codegenTarget, crateOf, generate, shJoin, typesOnlySchemas, type Ctx } from "./codegen.ts";
+import type { CodegenFields } from "./config.ts";
 import { assert } from "./error.ts";
-import type { Ninja } from "./ninja.ts";
-import { quote } from "./shell.ts";
-import { streamPath } from "./stream.ts";
 
 export interface EngineSources {
   /** `Source/JavaScriptCore` of the checkout this graph compiles. Undefined when it links a prebuilt WebKit. */
@@ -20,7 +16,6 @@ export interface EngineSources {
   /** Where the C++ half goes. Undefined when the graph links a prebuilt WebKit, which was compiled with its own. */
   schemaGeneratedDirectory: string | undefined;
   schemaOutputs: string[];
-  schemaUsers: string[];
   builtinsGeneratedDirectory: string;
   builtinTableInputs: string[];
   builtinTableOutputs: string[];
@@ -45,9 +40,6 @@ export function builtinTableTarget(cfg: Pick<CodegenFields, "os" | "abi">): Buil
 }
 
 type CodegenDirectory = Pick<CodegenFields, "codegenDir">;
-
-/** `ci` is no field of a `mode: "codegen"` graph, which has no engine either. */
-const isCI = (cfg: CodegenFields): boolean => (cfg as Partial<Config>).ci === true;
 
 export function removableFeaturesJson(cfg: CodegenDirectory): string {
   return resolve(cfg.codegenDir, "removable-features.json");
@@ -76,10 +68,6 @@ export function schemaHashHeader(cfg: CodegenDirectory): string {
   return resolve(cfg.codegenDir, "AOTSchemaHash.h");
 }
 
-export function schemaUseCheckStamp(cfg: CodegenDirectory): string {
-  return resolve(cfg.codegenDir, "aot-schema-names-are-used.stamp");
-}
-
 export function trimDirectory(cfg: Pick<CodegenFields, "cwd">): string {
   return resolve(cfg.cwd, "scripts", "build", "trim");
 }
@@ -88,79 +76,25 @@ export function trimScript(cfg: Pick<CodegenFields, "cwd">, name: string): strin
   return resolve(trimDirectory(cfg), name);
 }
 
-export function registerAotRules(n: Ninja, cfg: Config): void {
-  const q = (path: string) => quote(path, cfg.host.os === "windows");
-  n.rule("aot_check", {
-    command: `${cfg.jsRuntime} ${q(streamPath)} check --stamp=$out --cwd=$cwd ${q(cfg.bun)} $args`,
-    description: "check $desc",
-  });
-}
-
-function builtinsTableScript(cfg: Pick<CodegenFields, "cwd">, name: string): string {
-  return resolve(cfg.cwd, "src", "codegen", "builtins", name);
-}
-
-/** The generators import the scripts with or without an engine. */
-export function guardInputs({ cfg, engine }: Pick<Ctx, "cfg" | "engine">): string[] {
-  return [
-    removableFeaturesJson(cfg),
-    resolve(cfg.cwd, "src", "codegen", "removable-entry-points.ts"),
-    builtinsTableScript(cfg, "guards.ts"),
-    builtinsTableScript(cfg, "paths.ts"),
-    builtinsTableScript(cfg, "declarations.ts"),
-    builtinsTableScript(cfg, "vocabulary.ts"),
-    trimScript(cfg, "builtin-uses.ts"),
-    trimScript(cfg, "features.ts"),
-    trimScript(cfg, "types.ts"),
-    resolve(cfg.cwd, "scripts", "build", "error.ts"),
-    ...(engine === undefined ? [] : [builtinUsesJson(cfg)]),
-  ];
-}
-
-/** `guardInputs` and what else src/codegen/create-hash-table.ts imports. */
-export function hashTableInputs(ctx: Pick<Ctx, "cfg" | "engine">): string[] {
-  return [...guardInputs(ctx), builtinsTableScript(ctx.cfg, "collect-static-tables.ts")];
-}
-
-/** None in a graph without an engine: nothing compiles the C++ it generates. Two of the scripts look for `--builtin-uses` last. */
-export function builtinUsesArguments({ cfg, engine }: Pick<Ctx, "cfg" | "engine">): string[] {
-  return engine === undefined
-    ? []
-    : [`--engine-directory=${engine.directory}`, `--builtin-uses=${builtinUsesJson(cfg)}`];
-}
-
-export function emitRemovableFeatures({ n, cfg, sources, o, dirStamp }: Ctx): void {
-  const script = resolve(cfg.cwd, "src", "codegen", "generate-removable-features.ts");
+export function emitRemovableFeatures(ctx: Ctx): void {
+  const { cfg, sources, o } = ctx;
   const rust = resolve(cfg.codegenDir, "removable_features.rs");
   const header = resolve(cfg.codegenDir, "BunRemovableFeatures.h");
-  const outputs = [rust, header, removableFeaturesJson(cfg)];
 
-  n.build({
-    outputs,
-    rule: "codegen_bun",
-    inputs: [
-      script,
-      trimScript(cfg, "features.ts"),
-      trimScript(cfg, "table-format.ts"),
-      trimScript(cfg, "types.ts"),
-      resolve(cfg.cwd, "scripts", "build", "error.ts"),
-      resolve(cfg.cwd, "src", "codegen", "helpers.ts"),
-      ...sources.removableFeatures,
-    ],
-    orderOnlyInputs: [dirStamp],
-    vars: {
-      cwd: cfg.cwd,
-      desc: "removable features",
-      args: shJoin(cfg, ["run", script, cfg.cwd, cfg.codegenDir]),
-    },
+  generate(ctx, {
+    script: "src/codegen/generate-removable-features.ts",
+    needsBun: true,
+    desc: "removable features",
+    outputs: [rust, header, removableFeaturesJson(cfg)],
+    inputs: sources.removableFeatures,
+    options: { root: cfg.cwd, codegenPath: cfg.codegenDir },
   });
 
-  o.all.push(...outputs);
   o.rustInputs.push(rust);
   o.cppHeaders.push(header);
 }
 
-export function emitAotSchema({ n, cfg, o, dirStamp, engine }: Ctx): void {
+export function emitAotSchema({ n, cfg, o, engine }: Ctx): void {
   assert(engine !== undefined, "emitAotSchema needs an engine");
   const rust = schemaRustFiles(cfg);
   const header = schemaHashHeader(cfg);
@@ -169,7 +103,6 @@ export function emitAotSchema({ n, cfg, o, dirStamp, engine }: Ctx): void {
     outputs,
     rule: "codegen_bun",
     inputs: engine.schemaInputs,
-    orderOnlyInputs: [dirStamp],
     vars: {
       cwd: cfg.cwd,
       desc: "AOTSchema.def",
@@ -189,45 +122,64 @@ export function emitAotSchema({ n, cfg, o, dirStamp, engine }: Ctx): void {
   o.cppHeaders.push(header);
 }
 
-export function emitAotSchemaUseCheck({ n, cfg, sources, o, dirStamp, engine }: Ctx): void {
-  assert(engine !== undefined, "emitAotSchemaUseCheck needs an engine");
-  if (engine.javaScriptCore === undefined || !isCI(cfg)) return;
-  const stamp = schemaUseCheckStamp(cfg);
-  const usersOutsideAot = [
-    resolve(engine.javaScriptCore, "b3", "B3Limits.h"),
-    resolve(engine.javaScriptCore, "ffi", "JSFFICallback.cpp"),
-    resolve(engine.javaScriptCore, "runtime", "AbstractModuleRecord.cpp"),
-    resolve(cfg.cwd, "src", "bundler", "aot", "data_values.rs"),
-    resolve(cfg.cwd, "src", "runtime", "cli", "compile_command", "reports.rs"),
-  ];
-  n.build({
-    outputs: [stamp],
-    rule: "aot_check",
-    inputs: [...engine.schemaInputs, ...engine.schemaUsers, ...usersOutsideAot, ...sources.aotRust],
-    orderOnlyInputs: [dirStamp, ...engine.schemaOutputs],
-    vars: {
-      cwd: cfg.cwd,
-      desc: "uses of AOTSchema.def",
-      args: shJoin(cfg, [
-        "run",
-        engine.schemaGenerator,
-        "--schema",
-        engine.schema,
-        "--check-uses",
-        resolve(engine.javaScriptCore, "aot"),
-        "--check-uses",
-        resolve(cfg.cwd, "src", "aot"),
-        ...usersOutsideAot.flatMap(path => ["--check-uses", path]),
-      ]),
-    },
-  });
-  o.all.push(stamp);
-}
-
-export function emitBuiltinsTable({ n, cfg, sources, o, dirStamp, engine }: Ctx): void {
+/** src/codegen/builtins/index.ts says why it is four steps. */
+export function emitBuiltinsTable(ctx: Ctx): void {
+  const { cfg, sources, o, engine } = ctx;
   assert(engine !== undefined, "emitBuiltinsTable needs an engine");
-  const script = resolve(cfg.cwd, "src", "codegen", "builtins", "index.ts");
-  const bindings = resolve(cfg.cwd, "src", "jsc", "bindings");
+  const engineInputs = [...engine.schemaInputs, ...engine.builtinTableInputs];
+  const engineOptions = {
+    engineDirectory: engine.directory,
+    javascriptcore: engine.javaScriptCore,
+    prebuiltGenerated: engine.javaScriptCore === undefined ? engine.builtinsGeneratedDirectory : undefined,
+    leftOut: engine.builtinsLeftOut,
+  };
+  const schemaOptions = {
+    sources: sources.bindgen.map(src => `${crateOf(src)}=${src}`),
+    typesOnly: typesOnlySchemas(cfg, sources),
+  };
+
+  const declarations = resolve(cfg.codegenDir, "aot_host_declarations.json");
+  generate(ctx, {
+    script: "src/codegen/builtins/collect-declarations.ts",
+    needsBun: true,
+    desc: "declarations of built-ins",
+    outputs: [declarations],
+    inputs: [
+      ...engineInputs,
+      ...sources.builtinsTableDeclarations,
+      ...sources.js,
+      ...sources.aotPrelude,
+      ...sources.nativeModuleLoadSites,
+    ],
+    options: { ...engineOptions, ...schemaOptions, output: declarations },
+  });
+
+  const syntaxUses = resolve(cfg.codegenDir, "aot_syntax_uses.json");
+  generate(ctx, {
+    script: "src/codegen/builtins/collect-syntax-uses.ts",
+    needsBun: true,
+    desc: "uses of intrinsics",
+    outputs: [syntaxUses],
+    // The install has typescript.
+    inputs: [...engineInputs, ...sources.js, ...sources.aotPrelude, o.rootInstall],
+    options: { ...engineOptions, output: syntaxUses },
+  });
+
+  const stamp = resolve(cfg.codegenDir, "aot_native_calls.checked");
+  generate(ctx, {
+    script: "src/codegen/builtins/check-native-calls.ts",
+    needsBun: true,
+    desc: "check of native calls into src/js",
+    outputs: [stamp],
+    inputs: [
+      ...engineInputs,
+      ...sources.builtinsTableDeclarations,
+      ...sources.nativeModuleLoadSites,
+      ...sources.nativeCallSites,
+    ],
+    options: { engineDirectory: engine.directory, stamp },
+  });
+
   const rust = [
     resolve(cfg.codegenDir, "aot_builtin_ids.rs"),
     builtinTableRust(cfg),
@@ -244,126 +196,61 @@ export function emitBuiltinsTable({ n, cfg, sources, o, dirStamp, engine }: Ctx)
     resolve(cfg.codegenDir, "aot_builtin_undescribed_results.txt"),
     engineFunctionsJson(cfg),
   ];
-  const outputs = [...rust, cpp, tableHeader, ...table, ...data, ...engine.builtinTableOutputs];
 
-  n.build({
-    outputs,
-    rule: "codegen_bun",
-    inputs: [
-      script,
-      ...sources.builtinsTableCodegen.filter(path => path !== script),
-      ...sources.bindgen,
-      ...sources.js,
-      ...sources.jsCodegen,
-      ...sources.aotPrelude,
-      ...sources.nativeModuleLoadSites,
-      ...sources.nativeCallSites,
-      ...sources.removableFeatures,
-      resolve(bindings, "ZigGlobalObject.lut.txt"),
-      resolve(bindings, "JSBufferAccessors.def"),
-      resolve(bindings, "ErrorCode.ts"),
-      resolve(bindings, "js_classes.ts"),
-      resolve(cfg.cwd, "src", "js", "builtins", "BunBuiltinNames.h"),
-      resolve(cfg.cwd, "src", "resolve_builtins", "HardcodedModule.rs"),
-      trimScript(cfg, "types.ts"),
-      trimScript(cfg, "features.ts"),
-      trimScript(cfg, "builtin-uses.ts"),
-      resolve(cfg.cwd, "scripts", "build", "cmake.ts"),
-      resolve(cfg.cwd, "scripts", "build", "error.ts"),
-      resolve(cfg.cwd, "scripts", "glob-sources.ts"),
-      ...engine.schemaInputs,
-      ...engine.builtinTableInputs,
-    ],
-    implicitInputs: [o.rootInstall],
-    orderOnlyInputs: [dirStamp],
-    validations: engine.javaScriptCore === undefined || !isCI(cfg) ? [] : [schemaUseCheckStamp(cfg)],
-    vars: {
-      cwd: cfg.cwd,
-      desc: "the table of built-ins",
-      args: shJoin(cfg, [
-        "run",
-        script,
-        `--codegen-path=${cfg.codegenDir}`,
-        `--target=${builtinTableTarget(cfg)}`,
-        `--sources=${sources.bindgen.map(src => `${crateOf(src)}=${src}`).join(",")}`,
-        `--engine-directory=${engine.directory}`,
-        ...(engine.javaScriptCore === undefined
-          ? [`--prebuilt-generated=${engine.builtinsGeneratedDirectory}`]
-          : [`--javascriptcore=${engine.javaScriptCore}`, `--engine-out=${engine.builtinsGeneratedDirectory}`]),
-        ...(engine.builtinsLeftOut.length > 0 ? [`--left-out=${engine.builtinsLeftOut.join(",")}`] : []),
-        typesOnlyFlag(cfg, sources),
-      ]),
+  generate(ctx, {
+    script: "src/codegen/builtins/index.ts",
+    needsBun: true,
+    desc: "the table of built-ins",
+    outputs: [...rust, cpp, tableHeader, ...table, ...data, ...engine.builtinTableOutputs],
+    // The install is for what it runs to explain a failure.
+    inputs: [declarations, syntaxUses, ...engineInputs, ...sources.removableFeatures, o.rootInstall],
+    validations: [stamp],
+    options: {
+      ...engineOptions,
+      ...schemaOptions,
+      codegenPath: cfg.codegenDir,
+      target: builtinTableTarget(cfg),
+      engineOut: engine.javaScriptCore === undefined ? undefined : engine.builtinsGeneratedDirectory,
+      declarations,
+      syntaxUses,
     },
   });
 
-  o.all.push(...outputs);
   o.rustInputs.push(...rust);
   o.cppSources.push(cpp, ...table);
   o.builtinTableSources.push(...table);
   o.cppHeaders.push(tableHeader);
 }
 
-export function emitBuiltinSources({ n, cfg, sources, o, dirStamp, engine }: Ctx): void {
+export function emitBuiltinSources(ctx: Ctx): void {
+  const { cfg, sources, o, engine } = ctx;
   assert(engine !== undefined, "emitBuiltinSources needs an engine");
-  const script = resolve(cfg.cwd, "src", "codegen", "builtins-manifest.ts");
-  const bindings = resolve(cfg.cwd, "src", "jsc", "bindings");
   const manifest = resolve(cfg.codegenDir, "builtins.manifest");
   const archive = resolve(cfg.codegenDir, "builtin_sources.bin");
-  const bunTypes = resolve(cfg.cwd, "packages", "bun-types");
+  const generated = {
+    engineFunctions: engineFunctionsJson(cfg),
+    bundledHelpers: o.bundledHelpers,
+    evaluatedModules: o.internalModulesBin,
+  };
 
-  n.build({
+  generate(ctx, {
+    script: "src/codegen/builtins-manifest.ts",
+    needsBun: true,
+    desc: "builtin_sources.bin",
     outputs: [manifest, archive],
-    rule: "codegen_bun",
-    inputs: [
-      script,
-      ...sources.js,
-      ...sources.jsCodegen,
-      engineFunctionsJson(cfg),
-      resolve(bindings, "ErrorCode.ts"),
-      resolve(bindings, "js_classes.ts"),
-      resolve(cfg.cwd, "src", "jsc", "modules", "NativeModuleList.h"),
-      resolve(cfg.cwd, "src", "js", "tsconfig.json"),
-      resolve(cfg.cwd, "tsconfig.base.json"),
-      resolve(cfg.cwd, "src", "runtime.main.js"),
-      o.bundledNamesOfModules,
-      o.bundledHelpers,
-      o.internalModulesBin,
-      ...readdirSync(bunTypes, { recursive: true, encoding: "utf8" })
-        .filter(file => file.endsWith(".d.ts") && !file.includes("node_modules"))
-        .sort()
-        .map(file => resolve(bunTypes, file)),
-      resolve(cfg.cwd, "bun.lock"),
-    ],
-    implicitInputs: [o.rootInstall],
-    orderOnlyInputs: [dirStamp],
-    vars: {
-      cwd: cfg.cwd,
-      desc: "builtin_sources.bin",
-      args: shJoin(cfg, [
-        "run",
-        script,
-        debugFlag(cfg),
-        manifest,
-        archive,
-        `--engine-functions=${engineFunctionsJson(cfg)}`,
-        `--engine-directory=${engine.directory}`,
-        `--bundled-names-of-modules=${o.bundledNamesOfModules}`,
-        `--bundled-helpers=${o.bundledHelpers}`,
-        `--evaluated-modules=${o.internalModulesBin}`,
-      ]),
-    },
+    // The install has typescript and the types of node.
+    inputs: [...sources.js, ...sources.bunTypes, ...Object.values(generated), o.rootInstall],
+    options: { manifest, archive, ...codegenTarget(cfg), ...generated, engineDirectory: engine.directory },
   });
 
-  o.all.push(manifest, archive);
   o.builtinSourcesArchive = archive;
 }
 
-/** ninja breaks scheduling ties by emission order. */
+/** Scheduling ties go by emission order. */
 export function emitAotCodegen(ctx: Ctx): void {
   emitRemovableFeatures(ctx);
   if (ctx.engine === undefined) return;
   emitAotSchema(ctx);
-  emitAotSchemaUseCheck(ctx);
   emitBuiltinsTable(ctx);
   emitBuiltinSources(ctx);
 }

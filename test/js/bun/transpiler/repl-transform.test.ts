@@ -290,6 +290,160 @@ describe("Bun.Transpiler replMode", () => {
     });
   });
 
+  describe("a function declared in a block", () => {
+    const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
+
+    test.each([
+      [
+        "const and a switch that calls it first",
+        [
+          "const f = 1; let r; switch (0) { case 0: r = f(); break; case 1: function f() { return 5 } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "const and a switch on it",
+        ["const f = 1; let r; switch (f) { case 1: r = typeof f; function f() {} } [f, r].join()", "f"],
+        ["1,function", 1],
+      ],
+      [
+        "const and a switch with a variable",
+        [
+          "const f = 1; let r; switch (0) { case 0: let x = 2; case 1: r = f(); break; case 2: function f() { return x } } [f, r].join()",
+          "f",
+        ],
+        ["1,2", 1],
+      ],
+      [
+        "const and a switch in a switch",
+        [
+          "const f = 1; let r; { switch (2) { case 1: function f() { return 5 } case 2: switch (0) { default: r = f() } } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "const and a switch in a loop",
+        [
+          "const f = 1; const r = []; for (const it of [0, 1, 2]) switch (it) { case 1: function f() { return it } break; case 2: r.push(f()); continue; case 0: r.push(f()) } [f, r].join()",
+          "f",
+        ],
+        ["1,0,2", 1],
+      ],
+      [
+        "const and a switch with default in the middle",
+        [
+          "const f = 1; let r; switch (9) { case 1: r = 0; break; default: r = f(); case 2: function f() { return 5 } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "const and a labeled switch with two of it",
+        [
+          "const f = 1; let r; out: switch (0) { case 0: r = f(); for (;;) break out; case 1: function f() { return 4 } function f() { return 5 } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "nothing, in a switch that does not reach it",
+        ["switch (0) { case 0: break; case 1: function f() {} } f", "f"],
+        [undefined, undefined],
+      ],
+      [
+        "another in a later case",
+        ["switch (0) { case 0: function f() { return 1 } break; case 1: function f() { return 2 } } f()", "f()"],
+        [2, 2],
+      ],
+      ["nothing, in a switch, and an assignment", ["switch (1) { case 1: function f() {} } f = 7; f", "f"], [7, 7]],
+      [
+        "a function",
+        ["function f() { return 1 } { function f() { return 2 } } f.name + f()", "f.name + f()"],
+        ["f2", "f2"],
+      ],
+      [
+        "a function, read in front",
+        ["const r = f(); { function f() { return 2 } } function f() { return 1 } [r, f()].join()", "f()"],
+        ["1,2", 2],
+      ],
+      ["const", ["const f = 1; { function f() {} } f", "f"], [1, 1]],
+      ["let", ["let f = 1; { function f() {} } f", "f"], [1, 1]],
+      ["a destructured const", ["const { f } = { f: 1 }; { function f() {} } f", "f"], [1, 1]],
+      ["a class", ["class f { static value = 1 }; { function f() {} } f.value", "f.value"], [1, 1]],
+      ["const after the block", [";{ function f() {} } const f = 1; f", "f"], [1, 1]],
+      ["const and await", ["const f = await 1; { function f() {} } f", "f"], [1, 1]],
+      ["const and nested blocks", ["const f = 1; { { function f() {} } } f", "f"], [1, 1]],
+      ["const and a loop", ["const f = 1; for (const it of [1]) { function f() {} } f", "f"], [1, 1]],
+      ["const and try", ["const f = 1; try { function f() {} } catch {} f", "f"], [1, 1]],
+      ["const, switch and await", ["const f = 1; switch (1) { case 1: function f() {} } await 0; f", "f"], [1, 1]],
+      ["await", [";{ function f() {} } await 0; typeof f", "typeof f"], ["function", "function"]],
+      ["const and switch", ["const f = 1; switch (1) { case 1: function f() {} } f", "f"], [1, 1]],
+      [
+        "const and a call in the block",
+        ["const f = 1; let r; { r = f(); function f() { return 5 } } f + r", "f"],
+        [6, 1],
+      ],
+      ["const and an assignment in the block", ["const f = 1; { function f() {} f = 7 } f", "f"], [1, 1]],
+      [
+        "a let in the block around it",
+        ["let r; { let f = 1; { function f() {} } r = f } r", "typeof f"],
+        [1, "undefined"],
+      ],
+      ["nothing", [";{ function f() {} } typeof f", "typeof f"], ["function", "function"]],
+      ["nothing, read in front", ["typeof f; { function f() {} }", "typeof f"], [undefined, "function"]],
+      [
+        "nothing, read from outside before the declaration",
+        ["const g = () => typeof f; let r; { r = g(); function f() {} } r", "typeof f"],
+        ["undefined", "function"],
+      ],
+      ["eval", [';{ function f() {} eval("") } typeof f', "typeof f"], ["function", "function"]],
+      [
+        "nothing, in a switch",
+        ["switch (1) { case 1: function f() {} } typeof f", "typeof f"],
+        ["function", "function"],
+      ],
+      ["nothing, in a block that does not run", ["if (0) { function f() {} } f", "f"], [undefined, undefined]],
+      ["var", ["var f = 1; { function f() {} } typeof f", "typeof f"], ["function", "function"]],
+      ["an assignment afterwards", [";{ function f() {} } f = 7; f", "f"], [7, 7]],
+      ["a strict line", ["'use strict'; const f = 1; { function f() {} } f", "f"], [1, 1]],
+      ["const in a function", ["function g() { const f = 1; { function f() {} } return f } g()", "g()"], [1, 1]],
+      [
+        "nothing in a function",
+        ["function g() { { function f() {} } return typeof f } g()", "typeof f"],
+        ["function", "undefined"],
+      ],
+    ])("beside %s", async (_, lines, expected) => {
+      const context = vm.createContext({});
+      const values: unknown[] = [];
+      for (const line of lines) {
+        const result = await vm.runInContext(transpiler.transformSync(line), context);
+        values.push(result?.value);
+      }
+      expect(values).toEqual(expected);
+    });
+  });
+
+  test("a function beside eval in a switch does not hide a variable when minified", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", replMode: true, minify: true });
+    const context = vm.createContext();
+    vm.runInContext(transpiler.transformSync(`switch (1) { case 1: function f() {} eval(""); } f = 5`), context);
+    expect(context.f).toBe(5);
+  });
+
+  describe("import statements", () => {
+    const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
+
+    test("a source import is what import.source() resolves to, and a default import still reads .default", () => {
+      const source = transpiler.transformSync(`import source w from "./a.wasm"`);
+      // A module source is no namespace: there is no .default to read.
+      expect(source).toContain(`value: w = await import.source("./a.wasm")\n`);
+      expect(source).not.toContain(".default");
+      expect(transpiler.transformSync(`import x from "./m"`)).toContain(`value: x = (await import("./m")).default\n`);
+    });
+  });
+
   describe("replMode option", () => {
     test("replMode false by default", () => {
       const transpiler = new Bun.Transpiler({ loader: "tsx" });

@@ -1,7 +1,12 @@
-import { expect, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { afterAll, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { TestRegistry } from "registry";
 
-test("11806", () => {
+const registry = new TestRegistry().start();
+afterAll(() => registry.stop());
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url };
+
+test("11806", async () => {
   using dir = tempDir("11806", {
     "package.json": JSON.stringify({
       "name": "project",
@@ -15,24 +20,26 @@ test("11806", () => {
             "testRegex": ".*\\.spec\\.ts$",
           },
           "devDependencies": {
-            "typescript": "^5.7.3",
+            "no-deps": "^1.0.0",
           },
         }),
       },
     },
   });
 
-  const result1 = Bun.spawnSync({
+  await using result1 = Bun.spawn({
     cmd: [bunExe(), "install"],
     stdio: ["inherit", "inherit", "inherit"],
     cwd: dir + "/apps/api",
+    env,
   });
-  expect(result1.exitCode).toBe(0);
+  expect(await result1.exited).toBe(0);
 
-  const result2 = Bun.spawnSync({
-    cmd: [bunExe(), "add", "--dev", "typescript"],
+  await using result2 = Bun.spawn({
+    cmd: [bunExe(), "add", "--dev", "no-deps"],
     stdio: ["inherit", "inherit", "inherit"],
     cwd: dir + "/apps/api",
+    env,
   });
-  expect(result2.exitCode).toBe(0);
+  expect(await result2.exited).toBe(0);
 });

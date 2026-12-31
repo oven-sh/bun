@@ -1,6 +1,6 @@
 import { Archive, file, write } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { appendFile, exists } from "fs/promises";
+import { appendFile, exists, rm } from "fs/promises";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "path";
 import { TestRegistry } from "registry";
@@ -334,6 +334,71 @@ describe.concurrent("bun update rewrites bun.lock together with package.json", (
     expect((await pkg(dir)).dependencies).toStrictEqual({ aliased: "npm:no-deps@~1.0.1" });
     expect((await lock(dir)).workspaces[""].dependencies).toStrictEqual({ aliased: "npm:no-deps@~1.0.1" });
     await expectInSync(dir);
+  });
+
+  test.each([
+    ["--latest -r", "2.0.0"],
+    ["--latest --filter pkg*", "2.0.0"],
+    ["-r", "1.0.1"],
+  ])("bun update <name> %s with a workspace that only has an alias of it", async (flags, version) => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:no-deps@~1.0.0" } },
+          pkg2: { dependencies: { "no-deps": "~1.0.0" } },
+        },
+      ),
+    );
+    await run(dir, "update", "no-deps", ...flags.split(" "));
+    expect((await pkg(dir, PKG1)).dependencies).toStrictEqual({ aliased: `npm:no-deps@~${version}` });
+    expect((await pkg(dir, PKG2)).dependencies).toStrictEqual({ "no-deps": `~${version}` });
+    await expectInSync(dir, [PKG1, PKG2]);
+  });
+
+  test("bun update <names> -r with a workspace that has one of them and an alias of the other", async () => {
+    const dir = await setup(
+      WORKSPACES({}, { pkg1: { dependencies: { "a-dep": "^1.0.1", aliased: "npm:no-deps@~1.0.0" } } }),
+    );
+    await run(dir, "update", "a-dep", "no-deps", "--latest", "-r");
+    expect((await pkg(dir, PKG1)).dependencies).toStrictEqual({ "a-dep": "^1.0.10", aliased: "npm:no-deps@~2.0.0" });
+    await expectInSync(dir, [PKG1]);
+  });
+
+  test("bun update <names> -r does not print the install of a workspace that only has an alias", async () => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:no-deps@~1.0.0" } },
+          pkg2: { dependencies: { "no-deps": "~1.0.0" } },
+          pkg3: { dependencies: { "a-dep": "^1.0.1" } },
+        },
+      ),
+    );
+    await rm(join(dir, "node_modules"), { recursive: true });
+    const { stdout } = await run(dir, "update", "no-deps", "a-dep", "-r");
+    expect(stdout).toMatch(/^\+ no-deps@1\.0\.1\b/m);
+    expect(stdout).not.toContain("+ aliased@");
+  });
+
+  test("bun update <name> -r --trust does not trust the name in a workspace that only has an alias of it", async () => {
+    const dir = await setup(
+      WORKSPACES(
+        {},
+        {
+          pkg1: { dependencies: { aliased: "npm:uses-what-bin@^1.0.0" } },
+          pkg2: { dependencies: { "uses-what-bin": "^1.0.0" } },
+        },
+      ),
+    );
+    await rm(join(dir, "node_modules"), { recursive: true });
+    await run(dir, "update", "uses-what-bin", "-r", "--trust");
+    expect(await pkg(dir, PKG1)).toStrictEqual(
+      member("pkg1", { dependencies: { aliased: "npm:uses-what-bin@^1.5.0" } }),
+    );
+    expect((await pkg(dir, PKG2)).trustedDependencies).toContain("uses-what-bin");
+    await expectInSync(dir, [PKG1, PKG2]);
   });
 
   test("bun update <name>@<range>", async () => {

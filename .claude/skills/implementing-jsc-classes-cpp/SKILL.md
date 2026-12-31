@@ -1,9 +1,11 @@
 ---
 name: implementing-jsc-classes-cpp
-description: Implements JavaScript classes in C++ using JavaScriptCore. Use when creating new JS classes with C++ bindings, prototypes, or constructors.
+description: How the JavaScript classes that are written by hand in C++ are built. Use when changing one of them. For a new class use implementing-jsc-classes-rust.
 ---
 
 # Implementing JavaScript Classes in C++
+
+A new class is written in Rust, with the bindings generator: see the `implementing-jsc-classes-rust` skill. This is for the classes that are still C++.
 
 ## Class Structure
 
@@ -14,6 +16,8 @@ For publicly accessible Constructor and Prototype, create 3 classes:
 3. **`class FooConstructor : public JSC::InternalFunction`**
 
 No public constructor? Only Prototype and class needed.
+
+A wrapper around a ref-counted C++ object derives from `JSDOMInterface` and uses `JSDOMPrototype` instead (see `src/jsc/bindings/webcore/JSWasmStreamingCompiler.{h,cpp}`).
 
 ## Iso Subspaces
 
@@ -139,7 +143,7 @@ private:
 
     void finishCreation(JSC::VM& vm, JSC::JSObject* prototype) {
         Base::finishCreation(vm, 0, "Foo"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     }
 };
 ```

@@ -1,10 +1,15 @@
 // COPY ... FROM STDIN through query.writable() and COPY ... TO STDOUT through query.readable().
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, describeWithContainer, tempDir, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, describeWithContainer, tempDir, tls, withoutAsanQuarantine } from "harness";
+import { existsSync, readFileSync } from "node:fs";
+import net, { type Socket } from "node:net";
 import path from "node:path";
+import { Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { TLSSocket } from "node:tls";
 import {
+  listeningServer,
   pgCommandComplete,
   pgCopyData,
   pgCopyDone,
@@ -13,7 +18,11 @@ import {
   pgErrorResponse,
   pgHold,
   pgMockServer,
+  pgParameterDescription,
+  pgParseComplete,
   pgReadyForQuery,
+  pgRowDescription,
+  pgSSLResponse,
 } from "./wire-frames";
 
 const MiB = 1024 * 1024;
@@ -46,8 +55,11 @@ const rowsOf = async (sql: SQL) => [...(await sql`select a, b from copied order 
 
 const copyOutOfMiB = (rows: number) =>
   `copy (select repeat('x', ${MiB - 1}) from generate_series(1, ${rows})) to stdout`;
-/** In MiB. Linux lets the two sockets of a connection hold 10 MiB, and a port proxy doubles that. */
-const moreThanTheSocketsHold = 32;
+const largestBuffer = (name: string) => Number(readFileSync(`/proc/sys/net/ipv4/${name}`, "utf8").split(/\s/)[2]) / MiB;
+/** In MiB. The two sockets of a connection hold 10 MiB, or 36 since Linux 6.16, and a port proxy doubles that. */
+const moreThanTheSocketsHold = existsSync("/proc/sys/net/ipv4/tcp_rmem")
+  ? Math.ceil(2 * (largestBuffer("tcp_rmem") + largestBuffer("tcp_wmem"))) + 12
+  : 32;
 
 /** A COPY TO STDOUT whose consumer has taken one chunk and stopped. Returns once the server has stopped too. */
 async function aConsumerThatStopped(sql: SQL, monitor: SQL) {
@@ -325,6 +337,33 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
         message: "COPY from stdin failed: Error: the source broke",
       });
       expect(await rowsOf(sql)).toEqual([]);
+    });
+
+    // The first COPY example of docs/runtime/sql.mdx, with a file that does not exist.
+    test("a source file that does not open", async () => {
+      using dir = tempDir("postgres-copy", {});
+      await using sql = await session();
+      const pid = await pidOf(sql);
+      const query = sql`copy copied from stdin (format csv)`;
+      const writable = query.writable();
+      const opened = await outcome(
+        Bun.file(path.join(String(dir), "in.csv"))
+          .stream()
+          .pipeTo(writable),
+      );
+      // The pipe aborts the COPY with the open error. A COPY that nothing aborts waits for data and keeps the connection.
+      const aborted = await writable.getWriter().ready.then(
+        () => "still writable",
+        e => e,
+      );
+      if (aborted === "still writable") query.cancel();
+      expect(failure(opened)).toMatchObject({ code: "ENOENT" });
+      expect(aborted).toBe(opened);
+      expect(failure(await outcome(query))).toMatchObject({
+        errno: "57014",
+        message: expect.stringContaining("ENOENT: no such file or directory"),
+      });
+      expect([await pidOf(sql), await rowsOf(sql)]).toEqual([pid, []]);
     });
 
     // The server sends CopyInResponse, then the error, without reading a byte.
@@ -845,6 +884,65 @@ describe("the other adapters", () => {
 describe.concurrent("frames that a server cannot be made to send", () => {
   const text = (chunk: Uint8Array | undefined) => Buffer.from(chunk!).toString();
 
+  // One read that decrypts to more than 512 KiB is delivered in two pieces, even if the first one pauses the socket.
+  test.serial("over TLS, a COPY that ends in the read that paused the socket leaves it reading", async () => {
+    const copy = Buffer.concat([
+      pgCopyOutResponse([0]),
+      ...Array(512).fill(pgCopyData(Buffer.alloc(1024, "x"))),
+      pgCopyDone(),
+      pgCommandComplete("COPY 1"),
+      pgReadyForQuery(),
+    ]);
+    let asked: PromiseWithResolvers<void>;
+    const backend = await pgMockServer((type, body) => {
+      if (type !== "Q") return;
+      if (body.includes("select")) return [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+      asked.resolve();
+    });
+    let raw!: Socket, secure!: TLSSocket, held: Buffer[] | undefined;
+    const { port, server } = await listeningServer(socket => {
+      raw = socket.setNoDelay().on("error", () => {});
+      raw.once("data", () => {
+        raw.write(pgSSLResponse("S"));
+        const wire = new Duplex({
+          read() {},
+          write: (chunk, _, done) => (held ? held.push(chunk) : raw.write(chunk), done()),
+        });
+        secure = new TLSSocket(wire, { isServer: true, ...tls }).on("error", () => {});
+        const plain = net.connect(backend.port, "127.0.0.1").on("error", () => {});
+        secure.pipe(plain).pipe(secure);
+        raw.on("data", chunk => wire.push(chunk)).on("close", () => (plain.destroy(), secure.destroy()));
+      });
+    });
+    // The client shares this event loop, which polls its socket between two immediates.
+    const deliver = (bytes: Buffer) => {
+      raw.write(bytes);
+      return new Promise(resolve => setImmediate(() => setImmediate(resolve)));
+    };
+    try {
+      const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, { max: 1, tls: { ca: tls.cert } });
+      await using _ = { [Symbol.asyncDispose]: () => sql.close({ timeout: 0 }) };
+      // It takes a few rounds until the kernel's buffers have grown enough for such a read.
+      for (let i = 0; i < 6; i++) {
+        asked = Promise.withResolvers();
+        const stream = sql`copy t to stdout`.readable();
+        await asked.promise;
+        held = [];
+        await new Promise(resolve => secure.write(copy, resolve));
+        const records = Buffer.concat(held);
+        held = undefined;
+        // Less than the first record: nothing can be decrypted before the rest is there.
+        await deliver(records.subarray(0, 16_000));
+        await deliver(records.subarray(16_000));
+        expect(await byteLength(stream)).toBe(MiB / 2);
+        expect((await sql.unsafe("select")).command).toBe("SELECT");
+      }
+    } finally {
+      server.close();
+      backend.server.close();
+    }
+  });
+
   test("a CopyData that arrives in two reads", async () => {
     const second = pgCopyData(Buffer.from("22\n"));
     const { port, server, release } = await pgMockServer(type =>
@@ -872,6 +970,40 @@ describe.concurrent("frames that a server cannot be made to send", () => {
       expect(text((await reader.read()).value)).toBe("22\n333\n");
       expect(await reader.read()).toEqual({ done: true, value: undefined });
       expect(summary(await query)).toEqual(copied(3));
+    } finally {
+      server.close();
+    }
+  });
+
+  test("a query on the pool waits for another connection, not for the open stream", async () => {
+    const busy = Promise.withResolvers<() => void>();
+    const answer = [pgCommandComplete("SELECT 0"), pgReadyForQuery()];
+    const { port, server } = await pgMockServer((type, body, socket) => {
+      if (type === "c") return [pgCommandComplete("COPY 1"), pgReadyForQuery()];
+      if (type !== "Q") return;
+      if (body.includes("copy")) return pgCopyInResponse([0]);
+      if (!body.includes("busy")) return answer;
+      busy.resolve(() => void socket.write(Buffer.concat(answer)));
+    });
+    try {
+      let open = 0;
+      const full = Promise.withResolvers<void>();
+      const sql = new SQL(`postgres://u@127.0.0.1:${port}/db`, {
+        max: 2,
+        onconnect: () => void (++open === 2 && full.resolve()),
+      });
+      await using _ = { [Symbol.asyncDispose]: () => sql.close({ timeout: 0 }) };
+      await sql.connect();
+      await full.promise;
+      const writer = sql`copy t from stdin`.writable().getWriter();
+      const first = sql.unsafe("select 'busy'").execute();
+      const finish = await busy.promise;
+      // One of the two would have gone behind the stream.
+      const later = [sql.unsafe("select 1").execute(), sql.unsafe("select 2").execute()];
+      finish();
+      await Promise.all([first, ...later]);
+      await writer.write("1\n");
+      await writer.close();
     } finally {
       server.close();
     }
@@ -906,6 +1038,85 @@ describe.concurrent("frames that a server cannot be made to send", () => {
     } finally {
       server.close();
     }
+  });
+
+  describe("a COPY FROM STDIN that is refused while the client still holds data", () => {
+    /** Reads nothing behind the first row until `drain()`. */
+    async function refusingServer() {
+      const paused = Promise.withResolvers<Socket>();
+      const { port, server } = await pgMockServer((type, _, socket) => {
+        if (type === "P") return pgParseComplete();
+        if (type === "D") return [pgParameterDescription([25]), pgRowDescription([{ name: "v", typeOid: 25 }])];
+        if (type === "S") return pgReadyForQuery();
+        if (type === "Q") return pgCopyInResponse([0]);
+        if (type === "d") paused.resolve(socket.pause().removeAllListeners("data"));
+      });
+      const refusal = Buffer.concat([pgErrorResponse({ S: "ERROR", C: "22P02", M: "bad row" }), pgReadyForQuery()]);
+      return {
+        url: `postgres://u@127.0.0.1:${port}/db`,
+        refuse: async () => void (await paused.promise).write(refusal),
+        drain: async () => void (await paused.promise).resume(),
+        [Symbol.dispose]: () => void server.close(),
+      };
+    }
+
+    /** Until a write() waits for room. Windows takes the first ones whole, whatever their size. */
+    async function fillTheSocket(writer: WritableStreamDefaultWriter, bytes: number) {
+      await writer.write("first\n");
+      const chunk = Buffer.alloc(bytes);
+      const taken = () =>
+        Promise.race([writer.write(chunk).then(() => true), new Promise(r => setImmediate(r, false))]);
+      for (let i = 0; i < 4 && (await taken()); i++);
+    }
+
+    test("does not keep the script alive once the data has gone out", async () => {
+      using server = await refusingServer();
+      const script = `
+        const sql = new Bun.SQL(process.env.COPY_URL, { max: 1 });
+        const query = sql\`copy t from stdin\`;
+        await (${fillTheSocket})(query.writable().getWriter(), ${moreThanTheSocketsHold * MiB});
+        console.log("full");
+        console.log(await query.catch(e => e.errno));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: { ...bunEnv, COPY_URL: server.url },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const stdout = proc.stdout.getReader();
+      expect(text((await stdout.read()).value)).toBe("full\n");
+      await server.refuse();
+      expect(text((await stdout.read()).value)).toBe("22P02\n");
+      await server.drain();
+      expect(await proc.exited).toBe(0);
+    });
+
+    test("leaves idleTimeout counting when the query that waited for the socket throws", async () => {
+      using server = await refusingServer();
+      const closed = Promise.withResolvers<any>();
+      await using sql = new SQL(server.url, { max: 1, idleTimeout: 1, onclose: closed.resolve });
+      const thrown = new Error("refused");
+      const throwing = () =>
+        outcome(
+          sql`select ${{
+            toString() {
+              throw thrown;
+            },
+          }} as v`.execute(),
+        );
+      // It leaves the statement prepared.
+      expect(await throwing()).toBe(thrown);
+
+      const query = sql`copy t from stdin`;
+      await fillTheSocket(query.writable().getWriter(), moreThanTheSocketsHold * MiB);
+      await server.refuse();
+      expect(await outcome(query)).toMatchObject({ errno: "22P02" });
+      const waited = throwing();
+      await server.drain();
+      expect(await waited).toBe(thrown);
+      expect((await closed.promise).code).toBe("ERR_POSTGRES_IDLE_TIMEOUT");
+    });
   });
 
   test("what writable() puts on the wire", async () => {

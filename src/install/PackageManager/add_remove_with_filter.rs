@@ -3,26 +3,28 @@ use bstr::BStr;
 use crate::bun_fs::FileSystem;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile_real::package::workspace_map::{MissingWorkspace, WorkspaceMap};
-use crate::{Error, ResolutionTag};
+use crate::{Error, ResolutionKind};
 use bun_collections::{StringArrayHashMap, index_sort};
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, strings};
 use bun_install::dependency;
 use bun_install::{Lockfile, PackageID, PackageNameHash};
-use bun_paths::path_buffer_pool;
-use bun_paths::resolve_path::{self, Platform, join_abs_string_buf, platform};
+use bun_paths::{Path, dirname_or_root, from_portable, portable, strip_prefix};
 use bun_sys::{Fd, File};
 
 use super::add_catalog;
 use super::install_with_manager::install_with_manager;
 use super::options::LogLevel;
-use super::package_json_editor::EditOptions;
+use super::package_json_editor::{EditOptions, edit_update_aliases_of_requests};
 use super::package_json_write_back;
 use super::update_package_json_and_install::{
     package_json_entry_or_crash, remove_dependencies_from_package_json,
     remove_leftover_node_modules, save_entry,
 };
-use super::workspace_package_json_cache::{GetJSONOptions, GetResult, MapEntry};
+use super::update_request::VersionSource;
+use super::workspace_package_json_cache::{
+    GetJSONOptions, GetResult, MapEntry, WorkspacePackageJSONCache,
+};
 use super::workspace_selection::{self, Candidate, LinkTargets, RootSelection, WorkspaceGraph};
 use super::{
     Command, PackageManager, PackageUpdateInfo, Subcommand, UpdateRequest, UpdateTargetWorkspace,
@@ -50,21 +52,19 @@ impl WorkspaceTarget {
         lockfile: &Lockfile,
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
-        let res = lockfile.packages.items_resolution()[pkg_id as usize];
-        match res.tag {
-            ResolutionTag::Root => Some(WorkspaceTarget::root()),
-            ResolutionTag::Workspace => {
+        let res = lockfile.packages.items_resolution()[pkg_id];
+        match res.kind() {
+            ResolutionKind::Root => Some(WorkspaceTarget::root()),
+            ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
-                let top_level = FileSystem::instance().top_level_dir();
-                let mut path_buf = path_buffer_pool::get();
                 Some(WorkspaceTarget {
-                    name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
-                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
-                    package_json_path: resolve_path::join_abs_string_buf_checked::<platform::Auto>(
-                        top_level,
-                        &mut path_buf.0,
-                        &[res.workspace().slice(buf), b"package.json"],
-                    )?
+                    name: Box::from(lockfile.packages.items_name()[pkg_id].slice(buf)),
+                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id]),
+                    package_json_path: crate::lockfile::join_top_level_dir(&[
+                        workspace.slice(buf),
+                        b"package.json",
+                    ])?
+                    .as_bytes()
                     .into(),
                 })
             }
@@ -74,11 +74,13 @@ impl WorkspaceTarget {
 }
 
 pub(crate) fn root_package_json_path() -> Box<[u8]> {
-    let top_level = FileSystem::instance().top_level_dir();
-    let mut buf = path_buffer_pool::get();
-    let path: Box<[u8]> =
-        join_abs_string_buf::<platform::Auto>(top_level, &mut buf.0, &[b"package.json"]).into();
-    path
+    workspace_package_json_path(b"")
+}
+
+pub(crate) fn workspace_package_json_path(workspace_path: &[u8]) -> Box<[u8]> {
+    let top_level = FileSystem::get().top_level_dir();
+    let path = Path::resolve(&[top_level, workspace_path, b"package.json"]);
+    path.as_bytes().into()
 }
 
 pub(crate) struct WorkspaceMembers {
@@ -90,7 +92,8 @@ pub(crate) struct WorkspaceMembers {
 pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceMembers {
     let root_path = root_package_json_path();
 
-    let entry = package_json_entry_or_crash(manager, &root_path);
+    let log = manager.log;
+    let entry = package_json_entry_or_crash(manager, log, &root_path);
     let (root_expr, root_source) = (entry.root, entry.source.clone());
     let name_expr = root_expr.get(b"name");
     let root_name: Box<[u8]> = name_expr
@@ -100,7 +103,7 @@ pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceM
         .into();
 
     let mut members = WorkspaceMap::init();
-    let log = manager.log_mut();
+    let log = manager.log;
     if let Err(err) = members.process_manifest(
         &mut manager.workspace_package_json_cache,
         log,
@@ -109,13 +112,15 @@ pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceM
         MissingWorkspace::Error,
     ) {
         if log.has_errors() {
-            let _ = log.print(std::ptr::from_mut(Output::error_writer()));
+            let _ = log.print(Output::error_writer());
         } else {
             Output::err_generic(
                 "failed to load workspaces from package.json \"{}\": {}",
                 (BStr::new(&root_path), err.name()),
             );
         }
+        // An optimized build keeps no pointer to these past here, and LeakSanitizer would report them.
+        drop((root_path, root_name));
         Global::crash();
     }
 
@@ -129,24 +134,17 @@ pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceM
 pub(crate) fn select_targets(
     manager: &mut PackageManager,
     original_cwd: &[u8],
-) -> Result<Vec<WorkspaceTarget>, Error> {
-    let top_level = FileSystem::instance().top_level_dir();
+) -> Vec<WorkspaceTarget> {
+    let top_level = FileSystem::get().top_level_dir();
     let WorkspaceMembers {
         root_path,
         root_name,
         members,
     } = load_workspace_members(manager);
 
-    let mut path_buf = path_buffer_pool::get();
     let patterns = manager.options.filter_patterns;
 
-    let root_subject: Box<[u8]> =
-        strings::without_trailing_slash(join_abs_string_buf::<platform::Posix>(
-            top_level,
-            &mut path_buf.0,
-            &[b"."],
-        ))
-        .into();
+    let subject = |rel: &[u8]| workspace_selection::abs_posix_dir(top_level, rel);
     let mut candidates: Vec<(WorkspaceTarget, Box<[u8]>)> = Vec::with_capacity(members.count() + 1);
     candidates.push((
         WorkspaceTarget {
@@ -154,31 +152,18 @@ pub(crate) fn select_targets(
             name_hash: None,
             package_json_path: root_path,
         },
-        root_subject,
+        subject(b"."),
     ));
 
-    let mut package_json_buf = path_buffer_pool::get();
     for (rel, entry) in members.keys().iter().zip(members.values()) {
         let rel: &[u8] = rel;
-        let subject: Box<[u8]> =
-            strings::without_trailing_slash(join_abs_string_buf::<platform::Posix>(
-                top_level,
-                &mut path_buf.0,
-                &[rel],
-            ))
-            .into();
         candidates.push((
             WorkspaceTarget {
                 name: entry.name.clone(),
                 name_hash: Some(bun_semver::string::Builder::string_hash(&entry.name)),
-                package_json_path: join_abs_string_buf::<platform::Auto>(
-                    top_level,
-                    &mut package_json_buf.0,
-                    &[rel, b"package.json"],
-                )
-                .into(),
+                package_json_path: workspace_package_json_path(rel),
             },
-            subject,
+            subject(rel),
         ));
     }
 
@@ -221,15 +206,23 @@ pub(crate) fn select_targets(
     }
     workspace_selection::warn_unmatched(patterns, &unmatched_patterns);
 
-    Ok(targets)
+    targets
 }
 
 pub(crate) fn fetch_entry<'a>(
     manager: &'a mut PackageManager,
     target: &WorkspaceTarget,
 ) -> &'a mut MapEntry {
-    let log = manager.log_mut();
-    match manager.workspace_package_json_cache.get_with_path(
+    let log = manager.log;
+    fetch_entry_in(&mut manager.workspace_package_json_cache, log, target)
+}
+
+pub(super) fn fetch_entry_in<'a>(
+    json_cache: &'a mut WorkspacePackageJSONCache,
+    log: &bun_ast::Log,
+    target: &WorkspaceTarget,
+) -> &'a mut MapEntry {
+    match json_cache.get_with_path(
         log,
         &target.package_json_path,
         GetJSONOptions {
@@ -260,15 +253,14 @@ pub(crate) fn store_entry(
     target: &WorkspaceTarget,
     root: bun_ast::Expr,
 ) {
-    let log = manager.log_mut();
+    let log = manager.log;
     save_entry(fetch_entry(manager, target), root, log);
 }
 
 pub(crate) fn write_target(manager: &mut PackageManager, target: &WorkspaceTarget) -> bool {
     let entry = fetch_entry(manager, target);
-    let mut zbuf = path_buffer_pool::get();
-    let path = resolve_path::z(&target.package_json_path, &mut zbuf);
-    match File::write_file(Fd::cwd(), path, &entry.source.contents) {
+    let path = Path::from(&target.package_json_path);
+    match File::write_file(Fd::cwd(), &path, &entry.source.contents) {
         Ok(()) => true,
         Err(err) => {
             if target.name.is_empty() {
@@ -313,8 +305,11 @@ fn restore_order(updates: &mut [UpdateRequest], before: &[PackageNameHash]) {
 }
 
 /// The `(prefix, path)` of a positional naming a local path, which is relative to the invoking cwd.
-pub(crate) fn local_relative_path(request: &UpdateRequest) -> Option<(&'static [u8], &[u8])> {
-    let buf = request.version_buf();
+pub(crate) fn local_relative_path<'a>(
+    request: &'a UpdateRequest,
+    lockfile: &'a Lockfile,
+) -> Option<(&'static [u8], &'a [u8])> {
+    let buf = request.version_buf(lockfile);
     let literal = request.version.literal.slice(buf);
     let file_prefix: &'static [u8] = if literal.starts_with(b"file:") {
         b"file:"
@@ -322,86 +317,66 @@ pub(crate) fn local_relative_path(request: &UpdateRequest) -> Option<(&'static [
         b""
     };
     // Use the parsed path, not the literal: `file:/../lib` and `file://../lib` both mean `../lib`.
-    let (prefix, path): (&'static [u8], &[u8]) = match request.version.tag {
-        dependency::Tag::Folder => (file_prefix, request.version.folder().slice(buf)),
-        dependency::Tag::Tarball => match &request.version.tarball().uri {
+    let (prefix, path): (&'static [u8], &[u8]) = match &request.version.value {
+        dependency::Value::Folder(folder) => (file_prefix, folder.slice(buf)),
+        dependency::Value::Tarball(tarball) => match &tarball.uri {
             dependency::URI::Local(path) => (file_prefix, path.slice(buf)),
             dependency::URI::Remote(_) => return None,
         },
-        dependency::Tag::Symlink => (b"link:", literal.strip_prefix(b"link:")?),
+        dependency::Value::Symlink(_) => (b"link:", literal.strip_prefix(b"link:")?),
         _ => return None,
     };
-    let is_path = if prefix == b"link:" {
+    let is_path = if request.version.tag() == dependency::Tag::Symlink {
         dependency::is_link_path(path)
     } else {
         path.starts_with(b".") || (!path.is_empty() && !strings::contains(path, b"://"))
     };
-    (is_path && !path.starts_with(b"//") && !Platform::AUTO.is_absolute(path))
-        .then_some((prefix, path))
+    (is_path && !path.starts_with(b"//") && !bun_paths::is_absolute(path)).then_some((prefix, path))
 }
 
 #[cold]
-fn local_path_too_long(request: &UpdateRequest) -> ! {
+fn local_path_too_long(literal: &[u8]) -> ! {
     Output::err_generic(
         "Dependency \"{}\" has an unsafe folder path",
-        (BStr::new(
-            request.version.literal.slice(request.version_buf()),
-        ),),
+        (BStr::new(literal),),
     );
     Global::crash();
 }
 
-fn resolve_from_cwd<'a>(
-    cwd: &'a [u8],
-    buf: &'a mut bun_paths::PathBuffer,
-    request: &UpdateRequest,
-    path: &[u8],
-) -> &'a [u8] {
-    resolve_path::join_abs_string_buf_checked::<platform::Auto>(cwd, &mut buf.0, &[path])
-        .unwrap_or_else(|| local_path_too_long(request))
+fn resolve_from_cwd(cwd: &[u8], literal: &[u8], path: &[u8]) -> Path {
+    Path::resolve(&[cwd, &from_portable(path)])
+        .check_len()
+        .unwrap_or_else(|_| local_path_too_long(literal))
 }
 
 /// `None` means the global package.json, which stores `abs` itself, like `-g /abs/path` does.
 fn spell_relative_to(
     package_json_path: Option<&[u8]>,
     request: &UpdateRequest,
+    literal: &[u8],
     prefix: &[u8],
     abs: &[u8],
 ) -> Vec<u8> {
-    let mut buf = path_buffer_pool::get();
-    let rel: &[u8] = match package_json_path {
-        Some(package_json_path) => {
-            let target_dir = resolve_path::dirname::<platform::Auto>(package_json_path);
-            // `rel` is at most one `../` for each component of `target_dir`, then `abs`.
-            let components = target_dir
-                .iter()
-                .filter(|&&c| Platform::AUTO.is_separator(c))
-                .count()
-                + 1;
-            if abs.len() + components * b"../".len() >= buf.0.len() {
-                local_path_too_long(request);
-            }
-            resolve_path::relative_platform_buf::<platform::Auto, true>(&mut buf.0, target_dir, abs)
-        }
-        None => abs,
-    };
+    let target_dir = package_json_path.and_then(bun_paths::dirname);
+    let relative = (target_dir.map(|dir| Path::relative(dir, abs).into_portable()))
+        // In a relative path in package.json, `\` is a separator.
+        .filter(|relative| !strings::contains_char(relative, b'\\'));
+    let rel: &[u8] = &relative.unwrap_or_else(|| Path::resolve(&[abs]).into_portable());
+    if rel.len() >= bun_paths::MAX_PATH_BYTES {
+        local_path_too_long(literal);
+    }
     let mut positional = Vec::with_capacity(request.name.len() + prefix.len() + rel.len() + 4);
-    if request.is_aliased {
+    if request.is_aliased() {
         positional.extend_from_slice(request.name);
         positional.push(b'@');
     }
     positional.extend_from_slice(prefix);
-    let path_start = positional.len();
-    let escapes =
-        rel.starts_with(b"..") && rel.get(2).is_none_or(|&c| Platform::AUTO.is_separator(c));
-    if !escapes && package_json_path.is_some() {
+    if !bun_paths::climbs_out(rel) {
         positional.extend_from_slice(b"./");
     }
     positional.extend_from_slice(rel);
-    resolve_path::platform_to_posix_in_place(&mut positional[path_start..]);
     // The trailing separator is what tells a directory named `lib.tgz/` from a tarball.
-    let typed = request.version.literal.slice(request.version_buf());
-    if typed.ends_with(b"/") && !positional.ends_with(b"/") {
+    if literal.last().is_some_and(|&last| portable::is_sep(last)) && !positional.ends_with(b"/") {
         positional.push(b'/');
     }
     positional
@@ -421,28 +396,26 @@ pub(super) fn respell_local_paths(
             bun_paths::fs::FileSystem::instance().initial_top_level_dir(),
             None,
         )
-    } else if resolve_path::dirname::<platform::Auto>(&package_json_path) == original_cwd {
+    } else if strip_prefix(dirname_or_root(&package_json_path), original_cwd) == Some(b"") {
         return updates;
     } else {
         (original_cwd, Some(&*package_json_path))
     };
-    let mut buf = path_buffer_pool::get();
     let mut requests: Vec<UpdateRequest> = Vec::with_capacity(updates.len());
     for request in updates {
-        let Some((prefix, path)) = local_relative_path(&request) else {
+        let Some((prefix, path)) = local_relative_path(&request, &manager.lockfile) else {
             requests.push(request);
             continue;
         };
-        let abs = resolve_from_cwd(cwd, &mut buf, &request, path);
-        let positional = spell_relative_to(target, &request, prefix, abs);
-        let log = manager.log_mut();
-        let subcommand = manager.subcommand;
+        let literal = request.literal(&manager.lockfile);
+        let abs = resolve_from_cwd(cwd, literal, path);
+        let positional = spell_relative_to(target, &request, literal, prefix, &abs);
         UpdateRequest::parse(
-            Some(&mut *manager),
-            log,
+            &mut manager.known_npm_aliases,
+            manager.log,
             &[positional.as_slice()],
             &mut requests,
-            subcommand,
+            manager.subcommand,
         );
     }
     requests
@@ -459,21 +432,22 @@ fn assign_requests(
         Shared(PackageNameHash),
         PerTarget(Vec<Vec<u8>>),
     }
-    let mut buf = path_buffer_pool::get();
     let mut requests: Vec<UpdateRequest> = Vec::with_capacity(updates.len());
     let mut slots: Vec<Slot> = Vec::with_capacity(updates.len());
     for request in updates {
-        let Some((prefix, path)) = local_relative_path(&request) else {
+        let Some((prefix, path)) = local_relative_path(&request, &manager.lockfile) else {
             slots.push(Slot::Shared(request.name_hash));
             requests.push(request);
             continue;
         };
-        let abs: Box<[u8]> = resolve_from_cwd(original_cwd, &mut buf, &request, path).into();
+        let literal = request.literal(&manager.lockfile);
+        let abs = resolve_from_cwd(original_cwd, literal, path);
         slots.push(Slot::PerTarget(
             targets
                 .iter()
                 .map(|target| {
-                    spell_relative_to(Some(&*target.package_json_path), &request, prefix, &abs)
+                    let package_json_path = Some(&*target.package_json_path);
+                    spell_relative_to(package_json_path, &request, literal, prefix, &abs)
                 })
                 .collect(),
         ));
@@ -489,14 +463,12 @@ fn assign_requests(
         .map(Vec::as_slice)
         .collect();
     if !positionals.is_empty() {
-        let log = manager.log_mut();
-        let subcommand = manager.subcommand;
         UpdateRequest::parse(
-            Some(&mut *manager),
-            log,
+            &mut manager.known_npm_aliases,
+            manager.log,
             &positionals,
             &mut requests,
-            subcommand,
+            manager.subcommand,
         );
     }
 
@@ -508,7 +480,7 @@ fn assign_requests(
                     Slot::Shared(name_hash) => *name_hash,
                     Slot::PerTarget(spellings) => requests
                         .iter()
-                        .find(|request| request.version_buf() == spellings[i].as_slice())
+                        .find(|request| request.source == VersionSource::Cli(&spellings[i]))
                         .unwrap_or_else(|| {
                             Output::err_generic(
                                 "\"{}\" is spelled differently relative to each selected workspace; add it to one workspace at a time",
@@ -571,7 +543,7 @@ pub(crate) struct PendingWrite {
 }
 
 impl PendingWrite {
-    /// Package ids of the targets that received `request`; `clean_with_logger` resolves it from these.
+    /// Package ids of the targets that received `request`; `bind_update_requests` resolves it from these.
     pub(crate) fn workspace_ids_receiving(
         &self,
         lockfile: &Lockfile,
@@ -582,7 +554,7 @@ impl PendingWrite {
             .filter(|pending| pending.received.contains(&request))
             .filter_map(|pending| {
                 let id = lockfile.get_workspace_package_id(pending.target.name_hash);
-                (pending.target.name_hash.is_none() || id != 0).then_some(id)
+                (pending.target.name_hash.is_none() || id != PackageID::ROOT).then_some(id)
             })
             .collect()
     }
@@ -592,9 +564,12 @@ impl PendingWrite {
         &mut self,
         manager: &mut PackageManager,
         updates: &mut [UpdateRequest],
-    ) -> Result<(), Error> {
-        let dependency_list: &'static [u8] = manager.options.update.prop;
-        let exact_versions = manager.options.enable.exact_versions();
+    ) {
+        let dependency_list = manager.options.update;
+        let options = EditOptions {
+            exact_versions: manager.options.enable.exact_versions(),
+            ..Default::default()
+        };
         let summary_order: Vec<PackageNameHash> = updates.iter().map(|r| r.name_hash).collect();
 
         for pending in &mut self.targets {
@@ -611,20 +586,14 @@ impl PendingWrite {
             let summary_workspace =
                 core::mem::replace(&mut manager.workspace_name_hash, pending.target.name_hash);
             let mut root = fetch_entry_root(manager, &pending.target);
+            if manager.subcommand == Subcommand::Update {
+                // A target that has a package only under an alias did not receive its request.
+                let _ = edit_update_aliases_of_requests(manager, updates, &mut root, options);
+            }
             let mut slice: &mut [UpdateRequest] = &mut updates[..kept];
-            let result = add_catalog::edit_target(
-                manager,
-                &mut slice,
-                &mut root,
-                dependency_list,
-                EditOptions {
-                    exact_versions,
-                    ..Default::default()
-                },
-            );
+            add_catalog::edit_target(manager, &mut slice, &mut root, dependency_list, options);
             manager.workspace_name_hash = summary_workspace;
             pending.updating = core::mem::replace(&mut manager.updating_packages, outer);
-            result?;
             store_entry(manager, &pending.target, root);
         }
         restore_order(updates, &summary_order);
@@ -632,11 +601,10 @@ impl PendingWrite {
         if self.catalog_mode {
             let root_target = WorkspaceTarget::root();
             let root = fetch_entry_root(manager, &root_target);
-            if add_catalog::edit_root_after_install(manager, &root)? {
+            if add_catalog::edit_root_after_install(manager, &root) {
                 store_entry(manager, &root_target, root);
             }
         }
-        Ok(())
     }
 }
 
@@ -657,7 +625,7 @@ pub(super) fn update_filtered_workspaces_and_install(
         Global::crash();
     }
 
-    let targets = select_targets(manager, original_cwd)?;
+    let targets = select_targets(manager, original_cwd);
     if !manager.options.filter_patterns.is_empty() {
         manager.filtered_link_targets = Some(LinkTargets::from_importers(
             targets.iter().map(|target| target.name_hash),
@@ -669,14 +637,16 @@ pub(super) fn update_filtered_workspaces_and_install(
     let update_targets: Option<Box<[UpdateTargetWorkspace]>> = is_update.then(|| {
         targets
             .iter()
-            .map(|t| UpdateTargetWorkspace {
-                is_root: t.name_hash.is_none(),
-                name_hash: t.name_hash.unwrap_or(0),
-                name: t.name.clone(),
+            .map(|t| match t.name_hash {
+                None => UpdateTargetWorkspace::Root,
+                Some(name_hash) => UpdateTargetWorkspace::Member {
+                    name_hash,
+                    name: t.name.clone(),
+                },
             })
             .collect()
     });
-    let dependency_list: &'static [u8] = manager.options.update.prop;
+    let dependency_list = manager.options.update;
     let exact_versions = manager.options.enable.exact_versions();
     let catalog_mode = subcommand == Subcommand::Add && manager.options.add_catalog.is_some();
     debug_assert!(manager.root_package_id.id.is_none());
@@ -707,7 +677,7 @@ pub(super) fn update_filtered_workspaces_and_install(
             reset_e_strings(&mut updates);
             let outer = core::mem::take(&mut manager.updating_packages);
             let mut slice: &mut [UpdateRequest] = &mut updates[..wanted_len];
-            let result = add_catalog::edit_target(
+            add_catalog::edit_target(
                 manager,
                 &mut slice,
                 &mut root,
@@ -720,22 +690,21 @@ pub(super) fn update_filtered_workspaces_and_install(
             );
             let kept = slice.len();
             let mine = core::mem::replace(&mut manager.updating_packages, outer);
-            result?;
             for (name, info) in mine.iter() {
-                let entry = manager.updating_packages.get_or_put(name)?;
-                if !entry.found_existing {
-                    *entry.value_ptr = PackageUpdateInfo {
+                manager
+                    .updating_packages
+                    .entry_ref(name)
+                    .or_insert_with(|| PackageUpdateInfo {
                         original_version_literal: info.original_version_literal.clone(),
                         ..Default::default()
-                    };
-                }
+                    });
             }
             let received: Box<[PackageNameHash]> = updates[..kept]
                 .iter()
                 .filter(|r| r.e_string.is_some())
                 .map(|r| r.name_hash)
                 .collect();
-            if received.is_empty() {
+            if received.is_empty() && mine.is_empty() {
                 continue;
             }
             (received, mine)
@@ -751,7 +720,7 @@ pub(super) fn update_filtered_workspaces_and_install(
         package_json_write_back::record(
             manager,
             pending.target.clone(),
-            subcommand != Subcommand::Remove,
+            !pending.received.is_empty(),
         );
     }
     if subcommand == Subcommand::Remove && changed.is_empty() {
@@ -770,7 +739,7 @@ pub(super) fn update_filtered_workspaces_and_install(
     }
     if catalog_mode && !updates.is_empty() {
         let root = fetch_entry_root(manager, &root_target);
-        add_catalog::edit_root_before_install(manager, &root)?;
+        add_catalog::edit_root_before_install(manager, &root);
         store_entry(manager, &root_target, root);
         package_json_write_back::record(manager, root_target.clone(), false);
     }
@@ -779,7 +748,11 @@ pub(super) fn update_filtered_workspaces_and_install(
     let summary_target = changed
         .iter()
         .find(|pending| pending.received.len() == updates.len())
-        .or_else(|| changed.first());
+        .or_else(|| {
+            changed
+                .iter()
+                .find(|pending| !is_update || !pending.received.is_empty())
+        });
     manager.workspace_name_hash = summary_target.and_then(|pending| pending.target.name_hash);
     manager.to_update = is_update;
     manager.set_update_requests(updates);
@@ -793,12 +766,9 @@ pub(super) fn update_filtered_workspaces_and_install(
         }));
     }
 
-    {
-        let mut zbuf = path_buffer_pool::get();
-        let root_package_json_path = resolve_path::z(&root_target.package_json_path, &mut zbuf);
-        install_with_manager(manager, ctx, root_package_json_path, original_cwd)?;
-    }
-    package_json_write_back::flush(manager)?;
+    let root_package_json_path = Path::from(&root_target.package_json_path);
+    install_with_manager(manager, ctx, &root_package_json_path, original_cwd)?;
+    package_json_write_back::flush(manager);
     remove_leftover_node_modules(manager);
 
     Ok(())

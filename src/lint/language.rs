@@ -2,7 +2,7 @@
 
 use crate::linter::globals::{ConfigGlobals, Tables, environment};
 use crate::options::Json;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{Dialect, ParserFamily, ScriptKind, SummaryOptions};
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -160,6 +160,49 @@ impl GlobalsFromOptions {
     }
 }
 
+/// The linter whose behavior is followed where ESLint and oxlint differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    /// Also without any configuration file.
+    #[default]
+    Eslint,
+    Oxlint,
+}
+
+/// Which tool's conventions apply: what's ignored by default, what a pattern means.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum ConfigFlavor {
+    /// `eslint.config.*`
+    #[default]
+    Eslint,
+    /// `.oxlintrc.json`
+    Oxlint,
+    /// `.eslintrc.*`
+    EslintRc,
+    /// No configuration file was found.
+    BuiltIn,
+}
+
+impl ConfigFlavor {
+    #[inline]
+    pub fn tool(self) -> Tool {
+        match self {
+            ConfigFlavor::Oxlint => Tool::Oxlint,
+            ConfigFlavor::Eslint | ConfigFlavor::EslintRc | ConfigFlavor::BuiltIn => Tool::Eslint,
+        }
+    }
+
+    /// A rule setting that's only a severity keeps the options of the one it overrides.
+    pub(crate) fn keeps_options(self) -> bool {
+        self != ConfigFlavor::Oxlint
+    }
+
+    /// Any plugin that isn't built in counts as configured.
+    pub(crate) fn accepts_all_plugins(self) -> bool {
+        matches!(self, ConfigFlavor::Oxlint | ConfigFlavor::EslintRc)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LanguageOptions {
     /// The year: 2015, 2016, .. For ES3 and ES5, 3 and 5.
@@ -209,12 +252,8 @@ pub struct LanguageOptions {
     /// [`parse_error`](crate::linter::parse_error). `false` with an oxlint config, because oxlint has its own parser
     /// and no `parser` option. Then only files that Bun can't parse are rejected.
     pub rejects_what_parser_rejects: bool,
-    /// The config is an oxlint config. Where an oxlint rule behaves differently from the ESLint or plugin rule it's a
-    /// port of, follow oxlint.
-    pub is_oxlint: bool,
-    /// There's no ESLint or oxlint config, so no rule has to match an installed package's behavior.
-    pub has_no_foreign_config: bool,
-    /// Set with `has_no_foreign_config` when each file's syntax decides whether it's a module. `self` then applies to
+    pub flavor: ConfigFlavor,
+    /// Set with [`ConfigFlavor::BuiltIn`] when each file's syntax decides whether it's a module. `self` then applies to
     /// files with module syntax, and this copy applies to files without it, which are CommonJS.
     /// [`File::new`](crate::ast::File::new) picks one, so [`File::language`](crate::ast::File::language) is correct for
     /// the file. See [`LanguageOptions::resolve_source_type`].
@@ -231,13 +270,13 @@ pub struct LanguageOptions {
     /// A rule is on that can't run without types.
     pub has_rule_that_requires_types: bool,
     /// With an oxlint config where no rule forces every file's variables to be built: the parser itself watches for
-    /// names that may be declared twice, which is an error in oxlint. See `Dialect::oxc_names`.
+    /// names that may be declared twice, which is an error in oxlint. See `ParserFamily::Oxc`.
     pub parser_tracks_names: bool,
     /// Set for an ESLint 8 config: the settings that only ESLint 8 has. There, `/* eslint-env mocha */` defines an
     /// environment's variables, and espree only accepts syntax up to the configured `ecmaVersion`.
     pub eslint_8: Option<Arc<crate::linter::config::Eslint8>>,
-    /// The ESLint major version whose rule defaults, report positions and messages are used: 8 with ESLint 8 config
-    /// files, 9 with an `eslint.config.js` if the installed `eslint` is older than 10, and 10 otherwise. It's also 10
+    /// The ESLint major version whose rule defaults, report positions and messages are used: 8 or 9 if that's the
+    /// installed `eslint`. Otherwise it's 8 with ESLint 8 config files and 10 with an `eslint.config.js`. It's also 10
     /// with an oxlint config, where [`is_oxlint`](Self::is_oxlint) decides instead.
     pub eslint_major: u8,
     /// Don't read any file other than the one being linted. oxlint only does that with its `import` plugin.
@@ -250,17 +289,6 @@ pub struct LanguageOptions {
     /// Computed lazily from the fields above, which must not change afterwards.
     #[doc(hidden)]
     pub config_globals: OnceLock<ConfigGlobals>,
-}
-
-/// The per-file parser settings, passed to `bun_sema_parser::summarize_as`.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct ParseOptions {
-    /// The parser whose behavior to follow where parsers disagree about syntax. For espree that's acorn.
-    pub dialect: Dialect,
-    /// The language, if it differs from what the file name implies.
-    pub script_kind: Option<ScriptKind>,
-    pub experimental_decorators: bool,
-    pub every_file_is_a_module: bool,
 }
 
 fn is_truthy(value: Option<&Json>) -> bool {
@@ -288,6 +316,24 @@ fn source_type_of(value: Option<&Json>) -> Option<SourceType> {
 }
 
 impl LanguageOptions {
+    #[inline]
+    pub fn tool(&self) -> Tool {
+        self.flavor.tool()
+    }
+
+    /// The config is an oxlint config. Where an oxlint rule behaves differently from the ESLint or plugin rule it's a
+    /// port of, follow oxlint.
+    #[inline]
+    pub fn is_oxlint(&self) -> bool {
+        self.flavor == ConfigFlavor::Oxlint
+    }
+
+    /// There's no ESLint or oxlint config, so no rule has to match an installed package's behavior.
+    #[inline]
+    pub fn has_no_foreign_config(&self) -> bool {
+        self.flavor == ConfigFlavor::BuiltIn
+    }
+
     /// The variables that oxlint's `addGlobals` defines for a plugin, in its order: for each enabled `env` the
     /// read-only variables and then the writable ones, followed by the entries of `globals`. A name in `globals` only
     /// appears in that last group, and not at all if it's `"off"`. Unlike oxlint's own rules, plugins only get `Array`
@@ -340,8 +386,8 @@ impl LanguageOptions {
                 return Err(b"Key \"ecmaVersion\": Expected a number or \"latest\".".to_vec());
             }
         }
-        if language_options.get(b"sourceType").is_some()
-            && source_type_of(language_options.get(b"sourceType")).is_none()
+        if let Some(source_type) = language_options.get(b"sourceType")
+            && source_type_of(Some(source_type)).is_none()
         {
             return Err(
                 b"Key \"sourceType\": Expected \"script\", \"module\", or \"commonjs\".".to_vec(),
@@ -489,8 +535,7 @@ impl LanguageOptions {
                 .iter()
                 .any(|key| is_truthy(parser_options.get(key))),
             rejects_what_parser_rejects: true,
-            is_oxlint: false,
-            has_no_foreign_config: false,
+            flavor: ConfigFlavor::Eslint,
             without_module_syntax: None,
             has_oxc_scopes: false,
             rules_missing_in_oxlint: Vec::new(),
@@ -506,6 +551,32 @@ impl LanguageOptions {
         };
         options.set_source_type(source_type);
         options
+    }
+
+    /// What `@typescript-eslint/parser` does for a file that has a program: without `parserOptions.lib`, the libraries are
+    /// the program's. `libs` has the `N` of each `lib.N.d.ts`. `None` if these options stay as they are.
+    pub fn with_libs_of_program(&self, libs: &[Vec<u8>]) -> Option<LanguageOptions> {
+        if self.parser != Parser::TypeScript || self.is_oxlint() || self.lib.is_some() {
+            return None;
+        }
+        let name_in_table = |lib: &Vec<u8>| -> Box<[u8]> {
+            match lib.is_empty() {
+                true => b"lib"[..].into(),
+                false => lib[..].into(),
+            }
+        };
+        let mut other = self.clone();
+        let commonjs = other.without_module_syntax.take().map(|mut it| {
+            it.lib = Some(libs.iter().map(name_in_table).collect());
+            it.config_globals = OnceLock::new();
+            it
+        });
+        Some(LanguageOptions {
+            lib: Some(libs.iter().map(name_in_table).collect()),
+            config_globals: OnceLock::new(),
+            without_module_syntax: commonjs,
+            ..other
+        })
     }
 
     fn set_source_type(&mut self, source_type: SourceType) {
@@ -578,7 +649,7 @@ impl LanguageOptions {
     /// written in TypeScript gets a function scope around it like any other CommonJS file.
     pub fn scope_source_type(&self) -> SourceType {
         match self.parser {
-            Parser::TypeScript if self.has_no_foreign_config => self.source_type,
+            Parser::TypeScript if self.has_no_foreign_config() => self.source_type,
             Parser::TypeScript => match self.parser_source_type.unwrap_or(self.source_type) {
                 SourceType::Module => SourceType::Module,
                 _ => SourceType::Script,
@@ -595,7 +666,7 @@ impl LanguageOptions {
     }
 
     /// The parser settings for the file at `path`.
-    pub fn parse_options(&self, path: &[u8]) -> ParseOptions {
+    pub fn parse_options(&self, path: &[u8]) -> SummaryOptions {
         let by_name = ScriptKind::from_file_name(path);
         let script_kind = match self.parser {
             // typescript-estree's `getScriptKind`
@@ -618,10 +689,14 @@ impl LanguageOptions {
             },
         };
         let is_script = self.scope_source_type() != SourceType::Module;
-        ParseOptions {
+        SummaryOptions {
             dialect: Dialect {
-                oxc: !self.rejects_what_parser_rejects,
-                oxc_names: !self.rejects_what_parser_rejects && self.parser_tracks_names,
+                family: match self.rejects_what_parser_rejects {
+                    true => ParserFamily::Estree,
+                    false => ParserFamily::Oxc {
+                        tracks_names: self.parser_tracks_names,
+                    },
+                },
                 module_or_script: self.without_module_syntax.is_some(),
                 ..match self.parser {
                     Parser::Espree => Dialect::espree(is_script),
@@ -659,8 +734,7 @@ impl Default for LanguageOptions {
             isolated_declarations: false,
             wants_types: false,
             rejects_what_parser_rejects: true,
-            is_oxlint: false,
-            has_no_foreign_config: false,
+            flavor: ConfigFlavor::Eslint,
             without_module_syntax: None,
             has_oxc_scopes: false,
             rules_missing_in_oxlint: Vec::new(),

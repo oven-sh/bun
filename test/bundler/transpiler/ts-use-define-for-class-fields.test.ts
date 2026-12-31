@@ -81,6 +81,98 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.each([
+    ["useDefineForClassFields: false", { useDefineForClassFields: false }, ""],
+    ["experimentalDecorators", { experimentalDecorators: true }, "@dec"],
+  ])("%s: a field does not read the constructor's variables", async (_, compilerOptions, decorator) => {
+    using dir = tempDir("udfcf-shadowed", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        function value() { return "outer"; }
+        let key = "k";
+        key += "1";
+        class C {
+          ${decorator} field = value();
+          constructor(public value: any) {}
+        }
+        class WithKey {
+          ${decorator} [(() => key)()] = value();
+          constructor(public value: any, key: string) {
+            this[key] = value;
+          }
+        }
+        class WithFoldedKey {
+          ${decorator} [true ? key : "k3"] = value();
+          constructor(key: string) {}
+        }
+        namespace N {
+          export const inner = [value()];
+          export class InNamespace {
+            ${decorator} field = inner;
+            constructor(N: any) {}
+          }
+        }
+        console.log(JSON.stringify([new C("own"), new WithKey("own", "k2"), new WithFoldedKey("k2"), new N.InNamespace("own")]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      { field: "outer", value: "own" },
+      { k1: "outer", value: "own", k2: "own" },
+      { k1: "outer" },
+      { field: ["outer"] },
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["useDefineForClassFields: false", { useDefineForClassFields: false }, ""],
+    ["experimentalDecorators", { experimentalDecorators: true }, "@dec"],
+  ])("%s: super() can return the same object again", async (_, compilerOptions, decorator) => {
+    using dir = tempDir("udfcf-same-object", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        let value = ["outer"], only: any;
+        class Base { constructor() { return (only ??= this); } }
+        class Shadowed extends Base {
+          ${decorator} field = value;
+          constructor(value: string) { super(); }
+        }
+        new Shadowed("own");
+        console.log(JSON.stringify(new Shadowed("own")), Reflect.ownKeys(Shadowed.prototype));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(stdout).toBe('{"field":["outer"]} [ "constructor" ]\n');
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a constructor keeps its `arguments` if the key of a decorated field uses that name", async () => {
+    using dir = tempDir("udfcf-arguments", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        function make(_key: string) {
+          class C {
+            [key: string]: any;
+            @dec [arguments[0]] = 1;
+            constructor(..._args: any[]) { this.count = arguments.length; }
+          }
+          return new C("k", 2);
+        }
+        console.log(JSON.stringify(make("k")));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({ k: 1, count: 2 });
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("false: synthesizes constructor when none is declared", async () => {
     using dir = tempDir("udfcf-synth", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),
@@ -143,6 +235,216 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(JSON.parse(stdout)).toEqual({ order: ["a", "K", "b"], K: 1, called: 1 });
     expect(exitCode).toBe(0);
   });
+
+  const prelude = `// @ts-nocheck
+    const log = [];
+    const key = name => (log.push("key " + name), name);
+    class Base {
+      static inherited = "base";
+      static set a(value) { log.push("static set " + value); }
+      set a(value) { log.push("set " + value); }
+    }
+  `;
+  test.concurrent.each([
+    [
+      "a static field names its function",
+      `class A extends Base { static arrow = () => {}; static NotFound = class extends Error {}; static [key("b")] = function () {}; }
+       log.push(A.arrow.name, A.NotFound.name, A.b.name);`,
+      ["key b", "arrow", "NotFound", "b"],
+    ],
+    [
+      "an inherited read-only property does not throw",
+      `class A extends Base { static name = "B"; static [key("length")] = 1; static [Symbol.hasInstance] = () => true; }
+       class B extends WebSocket { static OPEN = 2; @(() => {}) static CLOSED = 4; }
+       class C extends Map { tag = "C"; [Symbol.toStringTag] = this.tag; static [Symbol.species] = Set; }
+       log.push(A.name, A.length, 0 instanceof A, B.OPEN, B.CLOSED, String(new C()), C[Symbol.species].name);`,
+      ["key length", "B", 1, true, 2, 4, "[object C]", "Set"],
+    ],
+    [
+      "fields next to a computed key, an accessor or a standard decorator do not throw either",
+      `const { toStringTag } = Symbol;
+       class A extends Map { [toStringTag] = "A"; }
+       class B extends Map { [key("b")] = 1; size = 2; }
+       class C extends Map { accessor c; size = 3; }
+       class D extends Map { @(() => {}) d() {} size = 4; }
+       log.push(String(new A()), new B().size, new C().size, new D().size);`,
+      ["key b", "[object A]", 2, 3, 4],
+    ],
+    [
+      "a computed key keeps its context",
+      `let read;
+       const A = class { a; [await key("b")] = 1; };
+       class B { #hidden = 2; [((read = object => object.#hidden), "c")] = 3; }
+       log.push(A.name, Object.getOwnPropertyNames(A).sort(), Object.keys(new A()), read(new B()));
+       export {};`,
+      ["key b", "A", ["length", "name", "prototype"], ["a", "b"], 2],
+    ],
+    [
+      "each class of a loop keeps its computed keys",
+      `const classes = [];
+       for (const name of ["a", "b"]) classes.push(class extends Base { [name] = 1; });
+       for (const name of ["c", "d"]) { class A { [name] = 2; } classes.push(A); }
+       log.push(classes.map(Class => new Class()));`,
+      [[{ a: 1 }, { b: 1 }, { c: 2 }, { d: 2 }]],
+    ],
+    [
+      "each class of a parameter default or a field keeps its computed keys and its name",
+      `const dec = value => () => () => value;
+       function make(k, A = class { [k] = 1; }, { B = class { accessor [k] = 2; x = this[k]; } } = {}, C = class { @dec(k) x; }) {
+         return [A, B, C];
+       }
+       class Outer { D = class { [this.k] = 3; }; list = [class { [this.k] = 4; }]; constructor(public k) {} }
+       const classes = [...make("a"), ...make("b"), ...[new Outer("c"), new Outer("d")].flatMap(o => [o.D, ...o.list])];
+       classes.push(((k, o = { [k]: class { [k] = 5; } }) => o[k])("E"));
+       log.push(classes.map(Class => Class.name + JSON.stringify(new Class())).join(" "));`,
+      [`A{"a":1} B{"x":2} C{"x":"a"} A{"b":1} B{"x":2} C{"x":"b"} {"c":3} {"c":4} {"d":3} {"d":4} E{"E":5}`],
+    ],
+    [
+      "each class of a loop head keeps its computed keys",
+      `const classes = [];
+       let i = 0;
+       for (; classes.push(class { [i++] = 1; }) < 5; classes.push(class { [i++] = 1; }));
+       while (classes.push(class { [i++] = 1; }) < 7);
+       do; while (classes.push(class { [i++] = 1; }) < 9);
+       for (const { A = class { [i++] = 1; } } of [0, 0]) classes.push(A);
+       for (const { B = class { [i++] = 1; } } in [0, 0]) classes.push(B);
+       a: for (const Class of [class { [i++] = 1; }]) for (classes.push(Class); ; ) continue a;
+       while (!classes.push(class { [await i++] = 1; }));
+       [...(function* () { while (!classes.push(class { [(yield, i++)] = 1; })); })()];
+       for (const C = class { [i++] = 1; }, D = class { @(() => {}) x = 1; }; !classes.push(C, D); );
+       log.push(classes.map(Class => Class.name + Object.keys(new Class())).join(" "));`,
+      ["0 1 2 3 4 5 6 7 8 A9 A10 B11 B12 13 14 15 C16 Dx"],
+    ],
+    [
+      "each class that cannot be wrapped in a function keeps its computed keys",
+      `const classes = [];
+       let i = 0;
+       while ((await 0, classes.push(class { [i++] = 1; }) < 2));
+       while (classes.push(class extends Base { [await i++] = 1; constructor() { if (i) super(); } }) < 4);
+       [...(function* () { while (classes.push(class { [(yield, i++)] = 1; }) < 6); })()];
+       classes.push(...["A", "B"].map((k, _, __, o = { [k]: class { [i++] = 1; } }) => o[k]));
+       log.push(classes.map(Class => Class.name + Object.keys(new Class())).join(" "));`,
+      ["0 1 2 3 4 5 A6 B7"],
+    ],
+    [
+      "fields next to accessors, standard decorators and computed keys name their functions",
+      `const dec = () => {};
+       let k = "g";
+       class A { @dec m() {} a = class { @dec x; }; b = class {}; c = () => {}; #d = () => {}; d = this.#d; }
+       class B { accessor x; e = function () {}; }
+       class C { f = class { @dec m() {} }; [k] = class { @dec x; }; }
+       log.push([A, B, C].flatMap(Class => Object.values(new Class())).map(value => value.name).join(" "));`,
+      ["a b c #d e f g"],
+    ],
+    [
+      "the computed key of a function is converted once",
+      `let n = 0;
+       const k = { toString: () => "k" + n++ }, symbol = Symbol("s");
+       class A extends Base { [k] = () => 1; static [k] = () => 2; [Object(symbol)] = () => 3; }
+       log.push(new A().k0(), new A().k0.name, A.k1(), new A()[symbol](), n);`,
+      [1, "k0", 2, 3, 2],
+    ],
+    [
+      "the computed key of a function is converted once next to a local named Reflect",
+      `let n = 0, Reflect;
+       class A { [{ toString: () => "k" + n++ }] = () => 1; }
+       log.push(new A().k0(), new A().k0.name, n);`,
+      [1, "k0", 1],
+    ],
+    [
+      "a constructor that gets no fields is left alone",
+      `const logger = { a: 1 };
+       class A extends Base { [Symbol.toStringTag] = "A"; x = logger.a; constructor(logger) { if (logger) super(); else super(1); } }
+       log.push(new A().x, String(A).includes("constructor(logger)"), String(A).includes("__super"));`,
+      [1, true, false],
+    ],
+    [
+      "a class with an accessor keeps the name of its variable",
+      `function register(Class) { log.push(Class.name); }
+       function setup() { const Model = class { accessor id = 1; }; register(Model); }
+       setup();`,
+      ["Model"],
+    ],
+  ])("false: %s", async (_, code, expected) => {
+    using dir = tempDir("udfcf", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),
+      "index.ts": `${prelude}\n${code}\nconsole.log(JSON.stringify(log));`,
+    });
+    expect(await run(String(dir))).toEqual({ stdout: JSON.stringify(expected) + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("false: with experimental decorators, a class with an accessor assigns its fields", async () => {
+    const compilerOptions = { useDefineForClassFields: false, experimentalDecorators: true };
+    using dir = tempDir("udfcf-accessor", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `// @ts-nocheck
+        class A { a = this.p.length; accessor [String("b")] = this.a + 1; accessor #c = this.b + 1; d = this.#c; constructor(public p: string) {} }
+        console.log(JSON.stringify(new A("abc")));
+      `,
+    });
+    expect(await run(String(dir))).toEqual({ stdout: `{"p":"abc","a":3,"d":5}\n`, stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("false: fields still name their functions when the output is transpiled again", async () => {
+    const tsconfig = { compilerOptions: { useDefineForClassFields: false } };
+    using dir = tempDir("udfcf-twice", {
+      "index.js": new Bun.Transpiler({ loader: "ts", tsconfig }).transformSync(`
+        class A { accessor x; a = () => {}; b = class { [process.pid] = 1; }; }
+        console.log(new A().a.name, new A().b.name);
+      `),
+    });
+    expect(await run(String(dir), "index.js")).toEqual({ stdout: "a b\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("false: in node_modules, only plain instance fields are assigned", async () => {
+    using dir = tempDir("udfcf-package", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),
+      "index.ts": `import "pkg";`,
+      "node_modules/pkg/index.ts": `${prelude}
+        class Plain extends Base { ["a"] = 1; static a = 2; static b: number; }
+        class Tagged extends Map { [Symbol.toStringTag] = "Tagged"; static [Symbol.species] = Map; }
+        class Decorated extends Base { @(() => {}) a = 3; }
+        class Accessor extends Base { a = 4; accessor b; }
+        log.push(new Plain(), Object.keys(Plain), String(new Tagged()), new Decorated(), new Accessor());
+        console.log(JSON.stringify(log));
+        export {};
+      `,
+    });
+    const stdout = JSON.stringify(["set 1", {}, ["a", "b"], "[object Tagged]", { a: 3 }, { a: 4 }]) + "\n";
+    expect(await run(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  for (const useDefineForClassFields of [true, false]) {
+    test.concurrent(`${useDefineForClassFields}: fields are initialized wherever super() is called`, async () => {
+      const bodies = [
+        "try { super(1) } finally {}",
+        "{ super(1) }",
+        "if (p) super(1); else super(2)",
+        "if (p) { super(1); return } super(2)",
+        "p ? super(1) : super(2)",
+        "key(), super(1), key()",
+        "return key(), super(1), this",
+        "return super(1)",
+        "if (super(1), this.p !== 2) throw 0",
+        "switch (super(1), this.p) { case undefined: throw 0 }",
+        "for (super(1); this.p !== 2; ) throw 0",
+        "if (super(1).a !== 3) throw 0",
+        "const init = () => super(...[1]); init()",
+        "class Inner extends Parent { [super(1).p]() {} constructor() { super(2) } } new Inner()",
+      ];
+      const classes = bodies.map(body => `class extends Parent { a = args; constructor(public p) { ${body} } }`);
+      using dir = tempDir("udfcf-super", {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields } }),
+        "index.ts": `${prelude}
+          var args = 3;
+          class Parent { constructor(public arg) {} }
+          for (const Class of [${classes.join(",\n")}]) console.log(JSON.stringify(new Class(2)));
+        `,
+      });
+      const stdout = bodies.map(() => '{"arg":1,"p":2,"a":3}\n').join("");
+      expect(await run(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+  }
 
   for (const explicit of [true, false]) {
     test.concurrent(`${explicit ? "true" : "unset"}: keeps native class-field ([[Define]]) semantics`, async () => {

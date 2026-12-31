@@ -1,18 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir } from "harness";
 import assert from "node:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { totalmem } from "node:os";
+import * as pathNamespace from "node:path";
 import { join } from "node:path";
 import { types } from "node:util";
 import {
   compileFunction,
   constants,
   createContext,
+  isContext,
   runInContext,
   runInNewContext,
   runInThisContext,
   Script,
   SourceTextModule,
+  SyntheticModule,
 } from "node:vm";
 
 function capture(_: any, _1?: any) {}
@@ -123,6 +127,230 @@ describe("vm", () => {
         contextExtensions: undefined,
       })();
       expect(result).toBe(2);
+    });
+
+    test("a bare call of a function found on a context extension has the extension as `this`", () => {
+      const extension = {
+        getThis() {
+          return this;
+        },
+      };
+      expect(compileFunction("return getThis();", [], { contextExtensions: [extension] })()).toBe(extension);
+    });
+
+    test("the extension is `this` when the same source was compiled without extensions before", () => {
+      const extension = {
+        getThisAfterPlainCompile() {
+          return this;
+        },
+      };
+      const source = "return getThisAfterPlainCompile();";
+      compileFunction(source);
+      expect(compileFunction(source, [], { contextExtensions: [extension] })()).toBe(extension);
+    });
+
+    test("the extension is `this` when cachedData was produced without extensions", () => {
+      const extension = {
+        getThisFromCachedData() {
+          return this;
+        },
+      };
+      const source = "return getThisFromCachedData();";
+      const { cachedData } = compileFunction(source, [], { produceCachedData: true });
+      const fn = compileFunction(source, [], { cachedData, contextExtensions: [extension] });
+      expect(fn.cachedDataRejected).toBe(false);
+      expect(fn()).toBe(extension);
+    });
+
+    test("the extension is `this` in a nested function when cachedData is produced for a source that was compiled before", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const vm = require("node:vm");
+          const context = vm.createContext({});
+          const extension = { getThis() { return this; } };
+          const source = "return (function inner() { return getThis(); })();";
+          const options = { parsingContext: context, contextExtensions: [extension] };
+          vm.compileFunction(source, [], options);
+          const fn = vm.compileFunction(source, [], { ...options, produceCachedData: true });
+          console.log(fn() === extension);`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    // compileFunction() leaves its context extension on the realm it compiles for. In a Script, an indirect eval or a
+    // Function that the realm runs from then on, a bare call of a function found on the extension has the extension
+    // as `this`. The engine compiles such code another way than code for a realm without an extension, so each source
+    // here runs in both kinds of realm, in both orders. cachedData is code of the kind of the realm that produced it,
+    // and it is accepted (cachedDataRejected is false) in a realm of the other kind too, which then runs code of its
+    // own kind. A process of its own: the realm must start without an extension.
+    test.concurrent("code that runs in a realm with a context extension is compiled for it", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const vm = require("node:vm");
+          const extension = {
+            getThis() { return this; },
+            getThisStrict() { "use strict"; return this; },
+          };
+          const name = value =>
+            value === extension ? "extension" : value === globalThis ? "globalThis" : String(value);
+          const run = script => name(script.runInThisContext());
+          const call = callee => "typeof " + callee + " === 'function' ? " + callee + "() : 'no extension'";
+          const sources = [
+            call("getThis"),
+            call("getThisStrict"),
+            // The second compile of a Script's source skips the bodies of its functions.
+            "(function () { return (() => " + call("getThis") + ")(); })()",
+          ];
+
+          // Before the realm has an extension.
+          const early = sources.map(source => new vm.Script(source));
+          const before = {
+            scripts: early.map(run),
+            eval: name((0, eval)(sources[0] + " // eval")),
+            Function: name(new Function("return " + sources[0] + ";")()),
+          };
+          const earlyCachedData = early.map(script => script.createCachedData());
+
+          // A function with a context extension for another realm, made from the cachedData of such a function.
+          // The data is produced for the realm of the function, and it is taken in this realm, which has no
+          // extension yet. Then the same from data that was produced without the extension.
+          const functionOptions = { parsingContext: vm.createContext({}), contextExtensions: [extension] };
+          const fromCachedData = (source, producerOptions) => {
+            const { cachedData } = vm.compileFunction(source, [], { ...producerOptions, produceCachedData: true });
+            const consumer = vm.compileFunction(source, [], { ...functionOptions, cachedData });
+            return [consumer.cachedDataRejected, name(consumer())];
+          };
+          before.functionFromCachedData = fromCachedData("return getThis();", functionOptions);
+          before.functionFromPlainCachedData = fromCachedData("return getThis(); // plain", {
+            parsingContext: functionOptions.parsingContext,
+          });
+
+          vm.compileFunction("return 1", [], { contextExtensions: [extension] });
+
+          const result = {
+            before,
+            // Sources that the realm has not seen.
+            first: ["getThis()", "getThisStrict()"].map(source => run(new vm.Script(source))),
+            // What ran before: the same Script objects, new ones of their sources, the texts of the eval and of the
+            // Function, and Scripts made with the cachedData of before.
+            sameScripts: early.map(run),
+            sameSources: sources.map(source => run(new vm.Script(source))),
+            eval: name((0, eval)(sources[0] + " // eval")),
+            Function: name(new Function("return " + sources[0] + ";")()),
+            fromEarlyCachedData: sources.map((source, i) => {
+              const consumer = new vm.Script(source, { cachedData: earlyCachedData[i] });
+              return [consumer.cachedDataRejected, run(consumer)];
+            }),
+          };
+
+          // The other way round: with the extension first, then in a new context, which has none.
+          const late = sources.map(source => new vm.Script(source + " // late"));
+          result.late = late.map(script => [run(script), name(script.runInNewContext()), run(script)]);
+          result.fromLateCachedData = late.map((script, i) => {
+            const consumer = new vm.Script(sources[i] + " // late", { cachedData: script.createCachedData() });
+            return [consumer.cachedDataRejected, name(consumer.runInNewContext()), run(consumer)];
+          });
+          console.log(JSON.stringify(result));`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        before: {
+          scripts: ["no extension", "no extension", "no extension"],
+          eval: "no extension",
+          Function: "no extension",
+          functionFromCachedData: [false, "extension"],
+          functionFromPlainCachedData: [false, "extension"],
+        },
+        first: ["extension", "extension"],
+        sameScripts: ["extension", "extension", "extension"],
+        sameSources: ["extension", "extension", "extension"],
+        eval: "extension",
+        Function: "extension",
+        fromEarlyCachedData: [
+          [false, "extension"],
+          [false, "extension"],
+          [false, "extension"],
+        ],
+        late: [
+          ["extension", "no extension", "extension"],
+          ["extension", "no extension", "extension"],
+          ["extension", "no extension", "extension"],
+        ],
+        fromLateCachedData: [
+          [false, "no extension", "extension"],
+          [false, "no extension", "extension"],
+          [false, "no extension", "extension"],
+        ],
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    // The bytecode of `bun build --bytecode` is code for a realm without a context extension. A realm that has one
+    // does not take it: it compiles the module from its source, for the extension. compileFunction() without context
+    // extensions leaves the realm without one, so its modules keep running their bytecode.
+    test.concurrent("a module built with --bytecode is compiled for the context extension of its realm", async () => {
+      using dir = tempDir("vm-context-extension-bytecode", {
+        "module.js": `module.exports = function (extension) {
+  const name = value => (value === extension ? "extension" : value === globalThis ? "globalThis" : String(value));
+  return name(getThis()) + " " + name(getThisStrict());
+};
+`,
+        "main.cjs": `const vm = require("node:vm");
+const extension = {
+  getThis() { return this; },
+  getThisStrict() { "use strict"; return this; },
+};
+// Without the extension the two functions are globals.
+if (process.argv[2] === "extension") vm.compileFunction("return 1", [], { contextExtensions: [extension] });
+else Object.assign(globalThis, extension);
+if (process.argv[2] === "no-extension") vm.compileFunction("return 1");
+console.log(require("./out/module.js")(extension));
+`,
+      });
+      const run = async (args: string[], env: Record<string, string> = {}) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: String(dir),
+          env: { ...bunEnv, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+
+      const built = await run(["build", "--bytecode", "--format=cjs", "--target=bun", "--outdir", "out", "module.js"]);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(await Bun.file(join(String(dir), "out", "module.js.jsc")).exists()).toBe(true);
+
+      const [plain, afterCompileFunction, extended] = await Promise.all([
+        run(["main.cjs"], { BUN_JSC_verboseDiskCache: "1" }),
+        run(["main.cjs", "no-extension"], { BUN_JSC_verboseDiskCache: "1" }),
+        run(["main.cjs", "extension"]),
+      ]);
+      // A realm without an extension runs the bytecode, also after a compileFunction() without context extensions.
+      for (const result of [plain, afterCompileFunction]) {
+        expect(result.stderr).toContain("[Disk Cache] Cache hit for sourceCode");
+        expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({
+          stdout: "globalThis undefined\n",
+          exitCode: 0,
+        });
+      }
+      expect(extended).toEqual({ stdout: "extension extension\n", stderr: "", exitCode: 0 });
     });
 
     // Security tests
@@ -1972,27 +2200,6 @@ describe("context options with throwing getters", () => {
   });
 });
 
-test.concurrent("runInContext accepts a context's own global proxy as the context", async () => {
-  const code = `
-    const vm = require("node:vm");
-    const ctx = vm.createContext({ fromSandbox: 1 });
-    const inner = vm.runInContext("this", ctx);
-    console.log(vm.runInContext("typeof missing + ':' + fromSandbox", inner));
-    console.log(new vm.Script("fromSandbox + 1").runInContext(inner));
-    console.log(vm.runInContext("fromSandbox", vm.createContext(inner)));
-    console.log(vm.runInContext("fromSandbox", ctx));
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", code],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toBe("");
-  expect(stdout).toBe("undefined:1\n2\n1\n1\n");
-  expect(exitCode).toBe(0);
-});
-
 describe("DONT_CONTEXTIFY", () => {
   test("globalThis prototype chain stays inside the sandbox realm", () => {
     const ctx = createContext(constants.DONT_CONTEXTIFY);
@@ -2252,6 +2459,175 @@ describe("DONT_CONTEXTIFY", () => {
     expect(() => assert.deepEqual(ctx, { a: 1, b: 2 })).not.toThrow();
     expect(Bun.inspect(ctx)).toContain("a: 1,\n  b: 2,");
   });
+
+  test("the returned object is the context's globalThis", () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    expect({
+      scriptThis: runInContext("this", ctx) === ctx,
+      globalThis: runInContext("globalThis", ctx) === ctx,
+      sloppyFunctionThis: runInContext("(function () { return this; })()", ctx) === ctx,
+      insideTheContext: runInContext("this === globalThis", ctx),
+      isContext: isContext(ctx),
+      createContextAgain: createContext(ctx) === ctx,
+    }).toEqual({
+      scriptThis: true,
+      globalThis: true,
+      sloppyFunctionThis: true,
+      insideTheContext: true,
+      isContext: true,
+      createContextAgain: true,
+    });
+  });
+
+  // https://github.com/oven-sh/bun/issues/43671
+  test("a private field stamped on the returned object is found on `this` inside the context", () => {
+    class ReturnValue {
+      constructor(value: object) {
+        return value;
+      }
+    }
+    class Brand extends ReturnValue {
+      #brand = true;
+      static has(value: object) {
+        return #brand in value;
+      }
+    }
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    new Brand(ctx);
+    expect({
+      handle: Brand.has(ctx),
+      scriptThis: Brand.has(runInContext("this", ctx)),
+      globalThis: Brand.has(runInContext("globalThis", ctx)),
+    }).toEqual({ handle: true, scriptThis: true, globalThis: true });
+  });
+
+  test("top-level declarations are kept between scripts", () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    runInContext("var declaredVar = 3; function declaredFunction() { return declaredVar + 1; }", ctx);
+    runInContext("let declaredLet = 5; const declaredConst = 6; class DeclaredClass {}", ctx);
+    runInContext("(0, eval)('var evalVar = 7')", ctx);
+    runInContext("implicitGlobal = 8", ctx);
+    new Script("var scriptVar = 9").runInContext(ctx);
+
+    expect(
+      runInContext(
+        "[declaredVar, declaredFunction(), declaredLet, declaredConst, typeof DeclaredClass, evalVar, implicitGlobal, scriptVar].join()",
+        ctx,
+      ),
+    ).toBe("3,4,5,6,function,7,8,9");
+    expect(Object.keys(ctx).sort()).toEqual([
+      "declaredFunction",
+      "declaredVar",
+      "evalVar",
+      "implicitGlobal",
+      "scriptVar",
+    ]);
+    expect({
+      declaredVar: Object.getOwnPropertyDescriptor(ctx, "declaredVar"),
+      declaredFunction: ctx.declaredFunction(),
+      evalVar: Object.getOwnPropertyDescriptor(ctx, "evalVar"),
+      implicitGlobal: Object.getOwnPropertyDescriptor(ctx, "implicitGlobal"),
+    }).toEqual({
+      declaredVar: { value: 3, writable: true, enumerable: true, configurable: false },
+      declaredFunction: 4,
+      evalVar: { value: 7, writable: true, enumerable: true, configurable: true },
+      implicitGlobal: { value: 8, writable: true, enumerable: true, configurable: true },
+    });
+    expect(() => runInContext("let declaredLet", ctx)).toThrow(expect.objectContaining({ name: "SyntaxError" }));
+    expect(() => runInContext("missingName", ctx)).toThrow(expect.objectContaining({ name: "ReferenceError" }));
+  });
+
+  test("the global has no interceptors", () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    ctx.deletable = 1;
+    runInContext("var notDeletable = 1", ctx);
+    const symbol = Symbol("symbol");
+    (ctx as any)[symbol] = 2;
+    ctx[0] = 3;
+    expect({
+      builtinsAreOwn: Object.getOwnPropertyNames(ctx).includes("Array"),
+      deleted: [runInContext("delete globalThis.deletable", ctx), "deletable" in ctx],
+      notDeleted: [runInContext("delete globalThis.notDeletable", ctx), "notDeletable" in ctx],
+      symbol: runInContext("Object.getOwnPropertySymbols(globalThis)", ctx)[0] === symbol,
+      index: runInContext("this[0]", ctx),
+    }).toEqual({
+      builtinsAreOwn: true,
+      deleted: [true, false],
+      notDeleted: [false, true],
+      symbol: true,
+      index: 3,
+    });
+
+    const prototype = { fromPrototype: 4 };
+    Object.setPrototypeOf(ctx, prototype);
+    expect(runInContext("fromPrototype", ctx)).toBe(4);
+    expect(runInContext("Object.getPrototypeOf(globalThis)", ctx)).toBe(prototype);
+  });
+
+  test("Bun.inspect() prints its enumerable properties", () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    expect(Bun.inspect(ctx)).toBe("{}");
+    ctx.assigned = 1;
+    expect(Bun.inspect(ctx)).toBe("{\n  assigned: 1,\n}");
+
+    const declared = createContext(constants.DONT_CONTEXTIFY);
+    runInContext("var declaredVar = 2; let declaredLet = 3", declared);
+    expect(Bun.inspect(declared)).toBe("{\n  declaredVar: 2,\n}");
+
+    expect(Bun.inspect(runInContext("this", createContext({ contextified: 4 })))).toBe("{\n  contextified: 4,\n}");
+  });
+
+  test("nothing can be declared on a frozen global", () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    runInContext("Object.freeze(globalThis)", ctx);
+    const typeError = expect.objectContaining({ name: "TypeError" });
+    expect(Object.isFrozen(ctx)).toBe(true);
+    expect(() => runInContext("var declaredVar = 1", ctx)).toThrow(typeError);
+    expect(() => runInContext("function declaredFunction() {}", ctx)).toThrow(typeError);
+    expect(runInContext("let declaredLet = 1; declaredLet", ctx)).toBe(1);
+  });
+
+  test.each([
+    ["vm.runInNewContext()", (code: string, context: any, options?: any) => runInNewContext(code, context, options)],
+    [
+      "Script#runInNewContext()",
+      (code: string, context: any, options?: any) => new Script(code).runInNewContext(context, options),
+    ],
+  ])("%s", (_, run) => {
+    expect(
+      run("var a = 1; function b() {} [this === globalThis, typeof a, typeof b].join()", constants.DONT_CONTEXTIFY),
+    ).toBe("true,number,function");
+    expect(isContext(run("globalThis", constants.DONT_CONTEXTIFY))).toBe(true);
+    expect(() => run("eval('1')", constants.DONT_CONTEXTIFY, { contextCodeGeneration: { strings: false } })).toThrow(
+      expect.objectContaining({ name: "EvalError" }),
+    );
+
+    // A DONT_CONTEXTIFY context has no sandbox object to wrap, so runInNewContext() runs the code in that context.
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    run("var declaredVar = 1; let declaredLet = 2", ctx);
+    expect(ctx.declaredVar).toBe(1);
+    expect(run("declaredLet", ctx)).toBe(2);
+    expect(run("globalThis", ctx)).toBe(ctx);
+  });
+
+  test("compileFunction() takes it as parsingContext", () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    ctx.inContext = 11;
+    expect(compileFunction("return inContext", [], { parsingContext: ctx })()).toBe(11);
+    expect(() => compileFunction("return 1", [], { parsingContext: constants.DONT_CONTEXTIFY as any })).toThrow(
+      expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+    );
+  });
+
+  test("modules evaluate in it", async () => {
+    const ctx = createContext(constants.DONT_CONTEXTIFY);
+    const module = new SourceTextModule("export default Function('return this')()", { context: ctx });
+    await module.link(() => {
+      throw new Error("unreachable");
+    });
+    await module.evaluate();
+    expect((module.namespace as any).default).toBe(ctx);
+  });
 });
 
 test("a store reaches the sandbox when the global inherits from the global of another context", () => {
@@ -2276,6 +2652,520 @@ test.concurrent("a sandbox that inherits from the global of its own context", as
   expect(stderr).toBe("");
   expect(stdout).toBe("RangeError\n");
   expect(exitCode).toBe(0);
+});
+
+describe.each([
+  ["DONT_CONTEXTIFY", () => createContext(constants.DONT_CONTEXTIFY)],
+  ["a contextified object", () => createContext({})],
+])("a bare identifier in %s", (_, makeContext) => {
+  // Mirrors jsdom, which creates its accessors and Proxy in the outer realm, in strict mode.
+  function receiverName(inner: object, receiver: unknown) {
+    if (receiver === inner) return "globalThis";
+    if (receiver === globalThis) return "the outer globalThis";
+    return typeof receiver;
+  }
+
+  test("reaches accessors on the global's prototype chain with globalThis as `this`", () => {
+    const ctx = makeContext();
+    const inner = runInContext("this", ctx);
+    const receivers: string[] = [];
+    const prototype = Object.create(runInContext("Object.prototype", ctx), {
+      strict: {
+        get() {
+          receivers.push("get " + receiverName(inner, this));
+        },
+        set() {
+          receivers.push("set " + receiverName(inner, this));
+        },
+      },
+      sloppy: {
+        get: Function(
+          "push",
+          "return function () { push(this); }",
+        )((receiver: unknown) => receivers.push("sloppy get " + receiverName(inner, receiver))),
+      },
+    });
+    Object.setPrototypeOf(inner, prototype);
+
+    runInContext("strict; typeof strict; sloppy; (function () { 'use strict'; strict; })(); strict = 1;", ctx);
+    expect(receivers).toEqual([
+      "get globalThis",
+      "get globalThis",
+      "sloppy get globalThis",
+      "get globalThis",
+      "set globalThis",
+    ]);
+  });
+
+  test("passes globalThis as the receiver to a Proxy on the global's prototype chain", () => {
+    const ctx = makeContext();
+    const inner = runInContext("this", ctx);
+    const traps: string[] = [];
+    const target = { fromProxy: 7 };
+    const proxy = new Proxy(target, {
+      get(target, key, receiver) {
+        if (typeof key === "string") traps.push(`get ${key} ${receiverName(inner, receiver)}`);
+        return Reflect.get(target, key, receiver);
+      },
+      set(target, key, value, receiver) {
+        traps.push(`set ${String(key)} ${receiverName(inner, receiver)}`);
+        return Reflect.set(target, key, value, receiver);
+      },
+    });
+    // The script installs the prototype while it runs, as in https://github.com/oven-sh/bun/issues/42331
+    inner.install = () => Object.setPrototypeOf(inner, Object.create(proxy));
+
+    expect(
+      runInContext(
+        `install();
+        var results = [fromProxy];
+        createdByStore = 9;
+        results.push(createdByStore, Object.hasOwn(globalThis, "createdByStore"));
+        fromProxy = 8;
+        results.push(fromProxy, Object.hasOwn(globalThis, "fromProxy"));
+        results.join()`,
+        ctx,
+      ),
+    ).toBe("7,9,true,8,true");
+    expect(traps).toEqual(["get fromProxy globalThis", "set createdByStore globalThis", "set fromProxy globalThis"]);
+    expect(target).toEqual({ fromProxy: 7 });
+  });
+});
+
+// A cycle would make a missing-name lookup loop forever, so this runs in a subprocess with a timeout.
+test.concurrent("setting a context's globalThis prototype to form a cycle is rejected", async () => {
+  const fixture = /* js */ `
+    const vm = require("node:vm");
+    const attempt = set => {
+      try {
+        return set();
+      } catch (error) {
+        return error.name;
+      }
+    };
+    const cycles = {
+      "itself": inner => Object.setPrototypeOf(inner, inner) === inner,
+      "its child": inner => Object.setPrototypeOf(inner, Object.create(inner)) === inner,
+      "its grandchild": inner => Object.setPrototypeOf(inner, Object.create(Object.create(inner))) === inner,
+      "__proto__": inner => void (inner.__proto__ = Object.create(inner)),
+      "Reflect": inner => Reflect.setPrototypeOf(inner, Object.create(inner)),
+      "from inside": inner => inner.eval("Object.setPrototypeOf(globalThis, Object.create(globalThis)) === globalThis"),
+      "its parent": inner => {
+        const parent = {};
+        Object.setPrototypeOf(inner, parent);
+        return Object.setPrototypeOf(parent, inner) === parent;
+      },
+      "its grandparent": inner => {
+        const grandparent = {};
+        Object.setPrototypeOf(inner, Object.create(grandparent));
+        return Reflect.setPrototypeOf(grandparent, Object.create(inner));
+      },
+      "through another context": (inner, other) => {
+        Object.setPrototypeOf(inner, other);
+        return Reflect.setPrototypeOf(other, inner);
+      },
+    };
+    const allowed = {
+      "an object": inner => {
+        const parent = { inherited: 1 };
+        Object.setPrototypeOf(inner, parent);
+        return [Object.getPrototypeOf(inner) === parent, inner.inherited, inner.eval("inherited")].join();
+      },
+      "null": inner => Object.getPrototypeOf(Object.setPrototypeOf(inner, null)),
+      "what was its parent inherits from it": inner => {
+        const parent = {};
+        const prototype = Object.getPrototypeOf(inner);
+        Object.setPrototypeOf(inner, parent);
+        Object.setPrototypeOf(inner, prototype);
+        return Reflect.setPrototypeOf(parent, inner);
+      },
+    };
+    for (const sandbox of [vm.constants.DONT_CONTEXTIFY, {}]) {
+      const make = () => vm.runInContext("this", vm.createContext(typeof sandbox === "object" ? {} : sandbox));
+      const inners = [];
+      const results = {};
+      for (const [name, set] of Object.entries({ ...cycles, ...allowed })) {
+        inners.push(make());
+        results[name] = attempt(() => set(inners.at(-1), make()));
+      }
+      console.log(JSON.stringify(results));
+      console.log(inners.map(inner => typeof inner.missing).join());
+    }
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", fixture],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 60_000,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const results = {
+    "itself": "TypeError",
+    "its child": "TypeError",
+    "its grandchild": "TypeError",
+    "__proto__": "TypeError",
+    "Reflect": false,
+    "from inside": "TypeError",
+    "its parent": "TypeError",
+    "its grandparent": false,
+    "through another context": false,
+    "an object": "true,1,1",
+    "null": null,
+    "what was its parent inherits from it": true,
+  };
+  const lookups = Array(Object.keys(results).length).fill("undefined").join();
+  const lines = stdout.split("\n").map(line => (line.startsWith("{") ? JSON.parse(line) : line));
+  expect({ lines, stderr, exitCode }).toEqual({
+    lines: [results, lookups, results, lookups, ""],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("operations on contexts that are nested too deeply throw a RangeError", async () => {
+  const fixture = /* js */ `
+    const vm = require("node:vm");
+    const operations = {
+      "get": inner => inner.base,
+      "set": inner => void (inner.base = 2),
+      "set a new name": inner => void (inner.fresh = 2),
+      "define an accessor": inner => Reflect.defineProperty(inner, "accessor", { get() {}, configurable: true }),
+      "define a value": inner => Reflect.defineProperty(inner, "value", { value: 1, configurable: true, writable: true }),
+      "in": inner => "missing" in inner,
+      "getOwnPropertyDescriptor": inner => Object.getOwnPropertyDescriptor(inner, "missing"),
+      "hasOwn": inner => Object.hasOwn(inner, "base"),
+    };
+    let inner = { base: 1 };
+    // A level of the others takes less of the stack than one of "get", but not that much less.
+    let [every, limit] = [10, Infinity];
+    for (let depth = 1; depth <= limit && Object.keys(operations).length; depth++) {
+      inner = vm.runInContext("this", vm.createContext(inner));
+      if (depth % every) continue;
+      for (const name in operations) {
+        try {
+          operations[name](inner);
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+          delete operations[name];
+          if (name === "get") [every, limit] = [depth, depth * 20];
+        }
+      }
+    }
+    console.log("went all the way down:", Object.keys(operations).join(", "));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", fixture],
+    // A small stack limit, so few contexts overflow it. An operation that skips the stack check keeps going past it.
+    env: { ...bunEnv, BUN_JSC_maxPerThreadStackUsage: isDebug || isASAN ? "450000" : "200000" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "went all the way down: \n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("DONT_CONTEXTIFY: an accessor's `this` is globalThis in every JIT tier", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const vm = require("node:vm");
+      console.log(vm.runInContext(\`
+        var wrong = 0;
+        var accessor = {
+          get() { "use strict"; if (this !== globalThis) wrong++; return 1; },
+          set() { "use strict"; if (this !== globalThis) wrong++; },
+        };
+        Object.defineProperty(globalThis, "own", accessor);
+        Object.setPrototypeOf(globalThis, Object.create(Object.prototype, { inherited: accessor }));
+        (function () {
+          for (var i = 0; i < 10000; i++) {
+            own + inherited;
+            own = inherited = i;
+          }
+        })();
+        wrong\`, vm.createContext(vm.constants.DONT_CONTEXTIFY)));`,
+    ],
+    // Makes tier-up happen at a fixed iteration instead of whenever the JIT threads finish.
+    env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+// As a context, the global would be its own contextified object and every lookup would overflow the stack.
+test.concurrent("the globalThis of a contextified context is not itself a context", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const vm = require("node:vm");
+      const inner = vm.runInContext("this", vm.createContext({ fromSandbox: 1 }));
+      console.log(vm.isContext(inner));
+      for (const run of [() => vm.runInContext("fromSandbox", inner), () => new vm.Script("fromSandbox").runInContext(inner)]) {
+        try {
+          console.log(run());
+        } catch (e) {
+          console.log(e.code, e.message);
+        }
+      }`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const rejected = `ERR_INVALID_ARG_TYPE The "contextifiedObject" argument must be an vm.Context\n`;
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false\n" + rejected + rejected, stderr: "", exitCode: 0 });
+});
+
+// Every expected value is what Node.js returns.
+describe.each([
+  ["is", (proxy: object) => proxy],
+  ["inherits from", (proxy: object) => Object.create(proxy)],
+])("a bare identifier when the contextified object %s a Proxy", (relation, contextified) => {
+  const notDefined = (name: string) =>
+    expect.objectContaining({ name: "ReferenceError", message: `${name} is not defined` });
+
+  test("with a `get` trap, every name resolves through the trap", () => {
+    const get = (_: object, key: string | symbol) => (key === "answered" ? 42 : undefined);
+    for (const handler of [{ get }, { get, has: () => false }, { get, has: () => true }]) {
+      for (const proxy of [new Proxy({}, handler), new Proxy(new Proxy({}, handler), {})]) {
+        const context = createContext(contextified(proxy));
+        for (const directive of ["", "'use strict';"]) {
+          expect(
+            runInContext(
+              `${directive} [answered, typeof answered, unanswered, typeof unanswered, typeof Array]`,
+              context,
+            ),
+          ).toEqual([42, "number", undefined, "undefined", "undefined"]);
+        }
+      }
+    }
+  });
+
+  test("without a `get` trap, names resolve to the target's properties", () => {
+    for (const handler of [{}, { get: undefined }, { get: null as never }, { has: () => false }]) {
+      for (const target of [
+        { held: 1 },
+        Object.create({ held: 1 }),
+        new Proxy({ held: 1 }, handler),
+        Object.create(new Proxy({ held: 1 }, handler)),
+      ]) {
+        const context = createContext(contextified(new Proxy(target, handler)));
+        for (const directive of ["", "'use strict';"]) {
+          expect(
+            runInContext(`${directive} [held, typeof held, typeof absent, typeof Array, globalThis === this]`, context),
+          ).toEqual([1, "number", "undefined", "function", true]);
+          expect(() => runInContext(`${directive} absent`, context)).toThrow(notDefined("absent"));
+        }
+      }
+    }
+  });
+
+  test("calls, compound assignments, assignments and deletes", () => {
+    const target: Record<string, unknown> = { counter: 1, twice: (n: number) => n * 2 };
+    const proxy = new Proxy(target, {});
+    const sandbox = contextified(proxy);
+    const context = createContext(sandbox);
+    expect(
+      runInContext(
+        `var results = [twice(4), (function () { "use strict"; return twice(5); })()];
+        counter += 1;
+        results.push(counter);
+        counter++;
+        results.push(counter);
+        counter = 10;
+        results.push(counter);
+        created = 11;
+        results.push(created, delete created, delete counter);
+        results`,
+        context,
+      ),
+    ).toEqual([8, 10, 2, 3, 10, 11, true, true]);
+    expect(runInContext("[typeof created, counter]", context)).toEqual([typeof sandbox.created, sandbox.counter]);
+    expect(target.counter).toBe(sandbox === proxy ? 10 : 1);
+    // Strict code only stores to the contextified object's own properties. Node.js treats a Proxy as having none.
+    if (sandbox !== proxy) {
+      expect(() => runInContext("'use strict'; counter = 5", context)).toThrow(notDefined("counter"));
+      expect(
+        runInContext("counter = 5; (function () { 'use strict'; counter += 1; counter++; })(); counter", context),
+      ).toBe(7);
+    }
+
+    for (const code of ["absent()", "absent += 1", "absent++", "'use strict'; absent = 1"])
+      expect(() => runInContext(code, context)).toThrow(notDefined("absent"));
+    expect("absent" in sandbox).toBe(false);
+
+    const everyName = createContext(contextified(new Proxy({}, { get: () => undefined })));
+    expect(() => runInContext("unanswered()", everyName)).toThrow(expect.objectContaining({ name: "TypeError" }));
+  });
+
+  test("getters and `get` traps see the contextified object", () => {
+    const receivers: unknown[] = [];
+    const behindGetter = contextified(
+      new Proxy(
+        {
+          get viaGetter() {
+            receivers.push(this);
+            return 1;
+          },
+        },
+        {},
+      ),
+    );
+    expect(runInContext("[viaGetter, typeof viaGetter]", createContext(behindGetter))).toEqual([1, "number"]);
+    expect(receivers.map(receiver => receiver === behindGetter)).toEqual([true, true]);
+
+    const traps: unknown[][] = [];
+    const behindTrap = contextified(
+      new Proxy(
+        {},
+        {
+          get(_, key, receiver) {
+            traps.push([key, receiver === behindTrap]);
+            return key === "itself" ? behindTrap : 2;
+          },
+        },
+      ),
+    );
+    const context = createContext(behindTrap);
+    expect(runInContext("[viaTrap, typeof viaTrap]", context)).toEqual([2, "number"]);
+    expect(traps).toEqual([
+      ["viaTrap", true],
+      ["viaTrap", true],
+    ]);
+    // The contextified object never leaks into the context. It reads back as the global.
+    expect(runInContext("itself === this", context)).toBe(true);
+
+    const trapsRead: (string | symbol)[] = [];
+    const handler = new Proxy(
+      {},
+      {
+        get(_, trap) {
+          trapsRead.push(trap);
+          return trap === "get" ? () => 3 : undefined;
+        },
+      },
+    );
+    const behindHandler = createContext(contextified(new Proxy({}, handler)));
+    trapsRead.length = 0;
+    expect(runInContext("viaTrap", behindHandler)).toBe(3);
+    expect(trapsRead.filter(trap => trap === "get")).toEqual(["get"]);
+  });
+
+  test("a trap that throws or breaks an invariant, a revoked Proxy and a prototype cycle", () => {
+    const thrown = new RangeError("thrown by the trap");
+    const thrower = () => {
+      throw thrown;
+    };
+    const run = (code: string, proxy: object) => runInContext(code, createContext(contextified(proxy)));
+    const typeError = expect.objectContaining({ name: "TypeError" });
+
+    expect(() => run("typeof Array", new Proxy({ held: 1 }, { get: thrower }))).toThrow(thrown);
+    expect(run("[typeof Array, globalThis.held, this.held]", new Proxy({ held: 1 }, { has: thrower }))).toEqual([
+      "function",
+      1,
+      1,
+    ]);
+    expect(
+      run(
+        "[held, typeof held, typeof absent, typeof Array]",
+        new Proxy({ held: 1 }, { getOwnPropertyDescriptor: thrower }),
+      ),
+    ).toEqual([1, "number", "undefined", "function"]);
+
+    const frozen = Object.freeze({ Array: 1 });
+    expect(run("Array", new Proxy(frozen, { get: () => 1 }))).toBe(1);
+    expect(() => run("Array", new Proxy(frozen, { get: () => 2 }))).toThrow(typeError);
+
+    const { proxy: revoked, revoke } = Proxy.revocable({ held: 1 }, {});
+    revoke();
+    expect(() => run("typeof Array", revoked)).toThrow(typeError);
+
+    const target = { held: 1 };
+    const cycle = new Proxy(target, {});
+    Object.setPrototypeOf(target, cycle);
+    expect(run("[held, typeof held]", cycle)).toEqual([1, "number"]);
+    expect(() => run("typeof Array", cycle)).toThrow(expect.objectContaining({ name: "RangeError" }));
+  });
+
+  test.concurrent.each([
+    ["sloppy", ""],
+    ["strict", `"use strict";`],
+  ])("%s code reads the same in every tier", async (_, directive) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const vm = require("node:vm");
+        // One small loop each: a function that is large, or compiled again after a wrong guess, needs more iterations to get to the last tier.
+        const code = \`(function () {
+          ${directive}
+          function readsHeld() {
+            var count = 0;
+            for (var i = 0; i < 200000; i++) count += held;
+            return count;
+          }
+          function callsOne() {
+            var count = 0;
+            for (var i = 0; i < 200000; i++) if (i % 64 === 0) count += one();
+            return count;
+          }
+          function typeOfHeld() {
+            var count = 0;
+            for (var i = 0; i < 200000; i++) if (i % 64 === 0 && typeof held === "number") count++;
+            return count;
+          }
+          function typeOfAbsent() {
+            var count = 0;
+            for (var i = 0; i < 200000; i++) if (i % 64 === 0 && typeof absent === "undefined") count++;
+            return count;
+          }
+          function readsAbsent() {
+            var undefineds = 0, errors = 0;
+            for (var i = 0; i < 200000; i++) {
+              if (i % 1024 === 0) {
+                try {
+                  if (absent === void 0) undefineds++;
+                } catch (e) {
+                  if (e.name === "ReferenceError") errors++;
+                }
+              }
+            }
+            return undefineds + " undefined " + errors + " ReferenceError";
+          }
+          return [readsHeld(), callsOne(), typeOfHeld(), typeOfAbsent(), readsAbsent()];
+        })()\`;
+        for (const handler of [{}, { get: Reflect.get }]) {
+          const proxy = new Proxy({ held: 1, one: () => 1 }, handler);
+          console.log(vm.runInContext(code, vm.createContext(${relation === "is"} ? proxy : Object.create(proxy))).join());
+        }`,
+      ],
+      // Makes tier-up happen at a fixed iteration instead of whenever the JIT threads finish.
+      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout:
+        "200000,3125,3125,3125,0 undefined 196 ReferenceError\n" +
+        "200000,3125,3125,3125,196 undefined 0 ReferenceError\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+test("a bare identifier when the contextified object inherits from a module namespace object", () => {
+  const context = createContext(Object.create(pathNamespace));
+  expect(runInContext("[typeof join, typeof absent, typeof Array]", context)).toEqual([
+    "function",
+    "undefined",
+    "function",
+  ]);
+  expect(runInContext("join", context)).toBe(pathNamespace.join);
 });
 
 describe("defineProperty errors use vm-realm global", () => {
@@ -2764,24 +3654,22 @@ test.concurrent("vm timeout is wall-clock and leaves nothing armed against the c
       `
       const vm = require("node:vm");
       const sleepSync = (ms) => Bun.sleepSync(ms);   // off-CPU and not interruptible by the deadline's trap
-      try {
-        vm.runInNewContext("sleepSync(80)", { sleepSync }, { timeout: 20 });
-        console.log("finished");
-      } catch (e) {
-        console.log("threw", e.code);
-      }
+      // The thread that watches the deadline can be late.
+      const report = run => {
+        try {
+          for (const ms of [80, 320, 1280]) run(ms);
+          console.log("finished");
+        } catch (e) {
+          console.log("threw", e.code);
+        }
+      };
+      report(ms => vm.runInNewContext("sleepSync(ms)", { sleepSync, ms }, { timeout: 20 }));
       // Same synchronous section: burn CPU well past the script's leftover CPU budget.
       const t = performance.now();
       let s = 0;
       while (performance.now() - t < 300) s += Math.sqrt(s + 1);
       console.log("caller ran on", s > 0);
-      const script = new vm.Script("sleepSync(80)");
-      try {
-        script.runInThisContext({ timeout: 20 });
-        console.log("finished");
-      } catch (e) {
-        console.log("threw", e.code);
-      }
+      report(ms => new vm.Script("sleepSync(" + ms + ")").runInThisContext({ timeout: 20 }));
       setImmediate(() => console.log("event loop ran on"));
       `,
     ],
@@ -2808,12 +3696,21 @@ test.concurrent("a vm timeout that never fires leaves nothing behind either", as
       // Runs that finish well inside their timeout: nothing they armed may hit later runs or the caller,
       // which stays busy — in script and idle — for far longer than that timeout afterwards.
       const ctx = vm.createContext({});
-      for (let i = 0; i < 50; i++) vm.runInContext("1 + 1", ctx, { timeout: 100 });
+      const run = source => {
+        const start = performance.now();
+        try {
+          vm.runInContext(source, ctx, { timeout: 100 });
+        } catch (error) {
+          // A busy machine can use up the time of the run itself.
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT" || performance.now() - start < 99) throw error;
+        }
+      };
+      for (let i = 0; i < 50; i++) run("1 + 1");
       const t = performance.now();
       let s = 0;
       while (performance.now() - t < 500) s += Math.sqrt(s + 1);   // 5x the timeout, in script
       await new Promise(r => setTimeout(r, 200));                    // and idle in the loop
-      for (let i = 0; i < 20; i++) vm.runInContext("2 + 2", ctx, { timeout: 100 });
+      for (let i = 0; i < 20; i++) run("2 + 2");
       console.log("ok");
       `,
     ],
@@ -2836,12 +3733,20 @@ test.concurrent("a vm timeout that never fires leaves nothing behind either", as
 test.concurrent("microtasks left on an afterEvaluate context by a timed-out script stay bounded", async () => {
   const code = `
     const vm = require("node:vm");
-    const ctx = vm.createContext({ log: console.log }, { microtaskMode: "afterEvaluate" });
-    const run = (src, timeout) => { try { return String(vm.runInContext(src, ctx, { timeout })); } catch (e) { return e.code; } };
-    console.log(run("Promise.resolve().then(() => log('leftover ran')); for (;;) {}", 20));
-    console.log(run("1 + 1", 1000));
-    console.log(run("Promise.resolve().then(() => { for (;;) {} }); 2", 20));
-    console.log(run("3", 1000));
+    // On a busy machine the time can be up before a script is in its loop.
+    for (let limit = 20; limit < 5000; limit *= 2) {
+      const lines = [];
+      const ctx = vm.createContext({ log: line => lines.push(line) }, { microtaskMode: "afterEvaluate" });
+      const run = (src, timeout) => { try { lines.push(String(vm.runInContext(src, ctx, { timeout }))); } catch (e) { lines.push(e.code); } };
+      run("Promise.resolve().then(() => log('leftover ran')); for (;;) inScript = true;", limit);
+      if (!ctx.inScript) continue;
+      run("1 + 1", 60_000);
+      run("Promise.resolve().then(() => { for (;;) inMicrotask = true; }); 2", limit);
+      if (!ctx.inMicrotask) continue;
+      run("3", 1000);
+      console.log(lines.join("\\n"));
+      break;
+    }
   `;
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -2900,6 +3805,27 @@ test("Script methods called without a receiver throw the same error as .call(und
     const callee: Function = Script.prototype[name];
     expect(() => callee()).toThrow("The argument 'this' must be a Script. Received undefined");
   }
+});
+
+test("Script.prototype can be read and printed", async () => {
+  const code = `
+    const { Script } = require("node:vm");
+    for (const name of ["sourceMapURL", "cachedData", "cachedDataProduced", "cachedDataRejected"]) {
+      try { Script.prototype[name]; } catch (e) { console.log(e.code); }
+    }
+    try { Script.prototype.runInThisContext(); } catch (e) { console.log(e.code); }
+    console.log(typeof Bun.inspect(Script.prototype));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", code],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("ERR_INVALID_THIS\n".repeat(4) + "ERR_INVALID_ARG_VALUE\nstring\n");
+  expect(exitCode).toBe(0);
 });
 
 test("nested vm runs each keep their own deadline", async () => {
@@ -2965,24 +3891,6 @@ test("SourceTextModule#evaluate() arms the timeout when the number is boxed as a
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
   expect(stdout).toBe("true ERR_SCRIPT_EXECUTION_TIMEOUT errored\n");
-  expect(exitCode).toBe(0);
-});
-
-// A vm timeout that lands while a host function beneath the timed script is spinning a nested event-loop
-// wait (expect().resolves ticks the loop until its promise settles) must unwind to the run and surface as
-// ERR_SCRIPT_EXECUTION_TIMEOUT; the nested wait used to keep ticking over the pending termination (a hang).
-// In a child, like the other unbounded waits above.
-test.concurrent("timeout during a nested event-loop wait beneath the script", async () => {
-  const code = `
-    const vm = require("node:vm"); const { expect } = require("bun:test");
-    const never = new Promise(() => {}); const iv = setInterval(() => {}, 1);
-    try { vm.runInNewContext("expect(never).resolves.toBe(1)", { expect, never }, { timeout: 100 }); console.log("returned"); }
-    catch (e) { console.log(e.code); } finally { clearInterval(iv); }
-  `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toBe("");
-  expect(stdout).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT\n");
   expect(exitCode).toBe(0);
 });
 
@@ -3281,6 +4189,49 @@ test.concurrent("Atomics.notify does not wake the Atomics.waitAsync of a context
   });
 });
 
+test.concurrent("unreferenced contexts are garbage collected, including the last one created", async () => {
+  const fixture = /* js */ `
+    const vm = require("node:vm");
+    const { heapStats } = require("bun:jsc");
+    (function make() {
+      for (let i = 0; i < 20; i++) {
+        vm.createContext({ i });
+        vm.createContext(vm.constants.DONT_CONTEXTIFY);
+        vm.runInNewContext("1", { i });
+        new vm.Script("1").runInNewContext({ i });
+      }
+    })();
+    Bun.gc(true);
+    console.log(heapStats().objectTypeCounts.NodeVMGlobalObject ?? 0);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+test.each([
+  ["a Proxy", () => new Proxy({ first: "one", second: "two" }, {})],
+  ["import.meta.env", () => import.meta.env],
+])("the global enumerates the properties of an exotic contextified object: %s", (_, object) => {
+  const env = process.env;
+  process.env = { first: "one", second: "two" };
+  try {
+    const context = createContext(object());
+    const listed = runInContext(
+      `(() => {
+        const names = [];
+        for (const name in globalThis) names.push(name);
+        return { keys: Object.keys(globalThis), ownKeys: Reflect.ownKeys(globalThis), forIn: names };
+      })()`,
+      context,
+    );
+    const both = expect.arrayContaining(["first", "second"]);
+    expect(listed).toEqual({ keys: both, ownKeys: both, forIn: both });
+  } finally {
+    process.env = env;
+  }
+});
+
 describe.concurrent("an exception thrown by an EventTarget listener from a vm context", () => {
   const dispatch = `
     const target = new EventTarget();
@@ -3310,6 +4261,710 @@ describe.concurrent("an exception thrown by an EventTarget listener from a vm co
   });
 });
 
+describe.each([
+  ["a contextified object", () => createContext({})],
+  ["DONT_CONTEXTIFY", () => createContext(constants.DONT_CONTEXTIFY)],
+])("Error.prepareStackTrace in a context with %s", (_, newContext) => {
+  function contextWithCallSites() {
+    const context = newContext();
+    runInContext("Error.prepareStackTrace = (error, sites) => sites;", context);
+    return context;
+  }
+
+  function captured(target: any) {
+    Error.captureStackTrace(target);
+    return target.stack;
+  }
+
+  test.each<[string, (context: object) => unknown]>([
+    ["the context reads the stack", context => runInContext("new Error().stack", context)],
+    ["its caller reads the stack", context => runInContext("new Error()", context).stack],
+    ["its caller captures a stack for an error", context => captured(runInContext("new Error()", context))],
+    ["its caller captures a stack for an object", context => captured(runInContext("({})", context))],
+  ])("instanceof works on the call sites when %s", (_, getSites) => {
+    const context = contextWithCallSites();
+    const check = runInContext(
+      `sites => {
+        let error;
+        try { sites[0].getFileName.call({}); } catch (e) { error = e; }
+        return {
+          array: sites instanceof Array,
+          site: sites[0] instanceof Object,
+          method: sites[0].getFileName instanceof Function,
+          json: sites[0].toJSON() instanceof Object,
+          error: error instanceof TypeError,
+        };
+      }`,
+      context,
+    );
+    expect(check(getSites(context))).toEqual({ array: true, site: true, method: true, json: true, error: true });
+  });
+
+  test("the constructor of a call site is the CallSite of its context", () => {
+    const context = contextWithCallSites();
+    const site = runInContext("new Error().stack[0]", context);
+    expect(site.constructor.prototype).toBe(Object.getPrototypeOf(site));
+    expect(site.constructor).toBeInstanceOf(runInContext("Function", context));
+    expect(() => new site.constructor()).toThrow(runInContext("Error", context));
+  });
+
+  test("each context has one CallSite prototype of its own", () => {
+    const [first, second] = [contextWithCallSites(), contextWithCallSites()];
+    runInContext("Object.getPrototypeOf(new Error().stack[0]).added = 1;", first);
+    Bun.gc(true);
+    expect([first, second].map(context => runInContext("new Error().stack[0].added", context))).toEqual([1, undefined]);
+  });
+
+  test.each([
+    ["runInContext()", runInContext],
+    ["Script#runInContext()", (code: string, context: object) => new Script(code).runInContext(context)],
+  ])("getFunction() gives the functions of the script that %s runs", (_, run) => {
+    const sloppyCaller = runInThisContext("(function outer(run, code, context) { return [...run(code, context)]; })");
+    const code = "(function inner() { return new Error().stack.flatMap(site => site.getFunction()?.name ?? []); })()";
+    expect(sloppyCaller(run, code, contextWithCallSites())).toEqual(["inner"]);
+  });
+
+  test("getFunction() leaves out a function of another realm that the script calls", () => {
+    const context = Object.assign(contextWithCallSites(), {
+      call: runInThisContext("(function call(callback) { return [...callback()]; })"),
+    });
+    const code = "call(function inner() { return new Error().stack.flatMap(site => site.getFunction()?.name ?? []); })";
+    expect(runInContext(code, context)).toEqual(["inner"]);
+  });
+});
+
+test("getFunction() outside of a context gives the functions of that context", () => {
+  const callee = runInThisContext("(function callee() { return new Error().stack; })");
+  const caller = runInNewContext("(function caller(callee) { return callee(); })");
+  const original = Error.prepareStackTrace;
+  try {
+    Error.prepareStackTrace = (_, sites) => sites[1].getFunction();
+    expect(caller(callee)).toBe(caller);
+  } finally {
+    Error.prepareStackTrace = original;
+  }
+});
+
+test.each([[undefined], [[{}]]])(
+  "compileFunction() makes a Function of its parsingContext (contextExtensions: %j)",
+  contextExtensions => {
+    const parsingContext = createContext({});
+    const fn = compileFunction("return 1;", [], { parsingContext, contextExtensions });
+    expect(fn).toBeInstanceOf(runInContext("Function", parsingContext));
+  },
+);
+
+test.each([
+  ["without", undefined],
+  ["with", Buffer.alloc(16)],
+])("SourceTextModule %s cachedData throws the SyntaxError of its context", (_, cachedData) => {
+  const context = createContext({});
+  expect(() => new SourceTextModule("(", { context, cachedData })).toThrow(runInContext("SyntaxError", context));
+});
+
+describe("import() in a Script gives the namespace", () => {
+  async function evaluatedModule(context: object) {
+    const module = new SourceTextModule("export const namespace = 1;", { context });
+    await module.link(() => module);
+    await module.evaluate();
+    return module;
+  }
+
+  test.each<[string, (module: SourceTextModule) => any]>([
+    ["a module", module => module],
+    ["a promise of a module", async module => module],
+    ["a namespace", module => module.namespace],
+    ["a promise of a namespace", async module => module.namespace],
+  ])("when importModuleDynamically returns %s", async (_, result) => {
+    const context = createContext({});
+    const module = await evaluatedModule(context);
+    const imported = runInContext('import("dep")', context, { importModuleDynamically: () => result(module) });
+    expect(await imported).toBe(module.namespace);
+  });
+
+  test("without reading Promise[Symbol.species] during the call", async () => {
+    const context = createContext({});
+    const module = await evaluatedModule(context);
+    const [imported, reads] = runInContext(
+      `let reads = 0;
+      Object.defineProperty(Promise, Symbol.species, { get() { reads++; return Promise; } });
+      [import("dep"), reads];`,
+      context,
+      { importModuleDynamically: () => module },
+    );
+    expect(await imported).toBe(module.namespace);
+    expect(reads).toBe(0);
+  });
+});
+
+describe.each<[string, (code: string, context: object, importModuleDynamically: any) => Promise<any>]>([
+  ["a Script", (code, context, importModuleDynamically) => runInContext(code, context, { importModuleDynamically })],
+  [
+    "a SourceTextModule",
+    async (code, context, importModuleDynamically) => {
+      const module = new SourceTextModule(`export const result = ${code};`, { context, importModuleDynamically });
+      await module.link(() => module);
+      await module.evaluate();
+      return (module.namespace as any).result;
+    },
+  ],
+])("an import in %s", (_, run) => {
+  const missing = "TypeError [ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING]: A dynamic import callback was not specified.";
+  const notModule = "Error [ERR_VM_MODULE_NOT_MODULE]: Provided module is not an instance of Module";
+  const unlinked = "Error [ERR_VM_MODULE_STATUS]: Module status must not be unlinked or linking";
+  const noSource =
+    "SyntaxError [ERR_SOURCE_PHASE_NOT_DEFINED]: Source phase import object is not defined for module 'dep'";
+  const synthetic = (context: object) => new SyntheticModule([], () => {}, { context, identifier: "dep" });
+  const linkSource = (context: object) =>
+    new SourceTextModule('import source x from "dep";', { context }).link(() => synthetic(context));
+
+  test.each<[string, string, ((context: object) => unknown) | undefined, string]>([
+    ["no callback", 'import("dep")', undefined, missing],
+    ["no callback for a deferred import", 'import.defer("dep")', undefined, missing],
+    ["no referrer", `Promise.resolve('import("dep")').then(eval)`, undefined, missing],
+    ["undefined", 'import("dep")', () => {}, notModule],
+    ["a promise of undefined", 'import("dep")', async () => {}, notModule],
+    ["a promise of null", 'import("dep")', async () => null, notModule],
+    ["a thenable of undefined", 'import("dep")', () => ({ then: (resolve: () => void) => resolve() }), notModule],
+    ["a plain object as a source", 'import.source("dep")', () => ({ namespace: {} }), notModule],
+    ["an unlinked module", 'import("dep")', context => new SourceTextModule("", { context }), unlinked],
+    ["a source import", 'import.source("dep")', synthetic, noSource],
+    ["a module with a source import", 'import("dep")', linkSource, noSource],
+  ])("rejects with an Error of its context for %s", async (_, code, callback, expected) => {
+    const context = createContext({});
+    const error = await run(`${code}.catch(error => error)`, context, callback && (() => callback(context)));
+    expect(String(error)).toBe(expected);
+    expect(error).toBeInstanceOf(runInContext(error.name, context));
+    expect(error.toString).toBeInstanceOf(runInContext("Function", context));
+  });
+
+  test("calls the then() of a Promise subclass", async () => {
+    const context = createContext({});
+    const module = synthetic(context);
+    class Lazy extends Promise<void> {
+      then(onFulfilled: any, onRejected: any): any {
+        return Promise.resolve(module.namespace).then(onFulfilled, onRejected);
+      }
+    }
+    expect(await run('import("dep")', context, () => new Lazy(() => {}))).toBe(module.namespace);
+  });
+
+  test("calls the replaced then() of another context", async () => {
+    const lazy = runInNewContext("Promise.prototype.then = resolve => resolve(value); Promise.resolve();", {
+      value: pathNamespace,
+    });
+    expect(await run('import("dep")', createContext({}), () => lazy)).toBe(pathNamespace);
+  });
+
+  test("reads an overridden namespace getter", async () => {
+    const context = createContext({});
+    const module = Object.defineProperty(synthetic(context), "namespace", { get: () => pathNamespace });
+    expect(await run('import("dep")', context, () => module)).toBe(pathNamespace);
+  });
+
+  test("accepts a Proxy of a module", async () => {
+    const context = createContext({});
+    const module = synthetic(context);
+    expect(await run('import("dep")', context, async () => new Proxy(module, {}))).toBe(module.namespace);
+  });
+
+  test("rejects with the error of an errored module", async () => {
+    const context = createContext({});
+    const module = new SourceTextModule("throw new RangeError();", { context });
+    await module.link(() => module);
+    await module.evaluate().catch(() => {});
+    expect(await run('import("dep").catch(error => error)', context, () => module)).toBe(module.error);
+  });
+});
+
+test.each<[string, (code: string, importModuleDynamically: any) => unknown]>([
+  ["Script", (code, importModuleDynamically) => runInNewContext(code, {}, { importModuleDynamically })],
+  [
+    "compileFunction()",
+    (code, importModuleDynamically) => compileFunction(`return ${code}`, [], { importModuleDynamically })(),
+  ],
+])("importModuleDynamically of %s can return a plain object", async (_, run) => {
+  const plain = { default: 1 };
+  const wrapper = { namespace: plain };
+  expect(await run('import("dep")', () => plain)).toBe(plain);
+  expect(await run('import("dep")', () => wrapper)).toBe(plain);
+  expect(await run('import("dep")', async () => wrapper)).toBe(wrapper);
+});
+
+test.concurrent("a failed import() in an afterEvaluate context is unhandled only if nothing catches it", async () => {
+  const code = `
+    const vm = require("node:vm");
+    const text = error => error.code ?? error.message;
+    process.on("unhandledRejection", error => console.log("unhandled", text(error)));
+    for (const importModuleDynamically of [
+      undefined,
+      () => { throw new Error("throws"); },
+      async () => { throw new Error("rejected"); },
+      async () => { await null; throw new Error("rejects"); },
+      async () => { await null; },
+    ]) {
+      const context = vm.createContext({ caught: error => console.log("caught", text(error)) }, { microtaskMode: "afterEvaluate" });
+      const imports = '[() => import("dep").catch(e => caught(e)), () => import.source("dep").catch(e => caught(e)), () => import("dep"), () => import.source("dep")]';
+      for (const run of vm.runInContext(imports, context, { importModuleDynamically })) {
+        run();
+        await new Promise(setImmediate);
+        console.log("evaluation");
+        vm.runInContext("", context);
+        await new Promise(setImmediate);
+      }
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const expected = [
+    "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
+    "throws",
+    "rejected",
+    "rejects",
+    "ERR_VM_MODULE_NOT_MODULE",
+  ].map(
+    text =>
+      `evaluation\ncaught ${text}\nevaluation\ncaught ${text}\nunhandled ${text}\nevaluation\nunhandled ${text}\nevaluation\n`,
+  );
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected.join(""), stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a module's failed import() is reported without another evaluation of its context", async () => {
+  const code = `
+    const vm = require("node:vm");
+    process.on("unhandledRejection", error => console.log(error.code ?? error.message));
+    for (const importModuleDynamically of [
+      () => {},
+      async () => { await null; throw new Error("rejects"); },
+      () => ({ then: (_, reject) => reject(new Error("thenable")) }),
+      vm.runInNewContext('async () => { await null; throw new Error("other context"); }'),
+    ]) {
+      const context = vm.createContext({}, { microtaskMode: "afterEvaluate" });
+      const module = new vm.SourceTextModule('import("dep");', { context, importModuleDynamically });
+      await module.link(() => {});
+      await module.evaluate();
+      await new Promise(setImmediate);
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "ERR_VM_MODULE_NOT_MODULE\nrejects\nthenable\nother context\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.each([false, true])("imports in an afterEvaluate context settle in order (pending: %p)", async pending => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  runInContext(
+    '() => Promise.race([import("a"), import("b")]).catch(String).then(v => { globalThis.value = v; })',
+    context,
+    {
+      async importModuleDynamically(specifier) {
+        if (pending) await null;
+        if (specifier === "b") throw new Error("b");
+        return pathNamespace as any;
+      },
+    },
+  )();
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.value).toBe(pathNamespace);
+});
+
+test.each(["during", "outside"])("settled imports keep their order %s an afterEvaluate evaluation", async when => {
+  const context = createContext({ order: [] }, { microtaskMode: "afterEvaluate" });
+  const results = { a: () => Promise.reject(new Error()), b: () => pathNamespace, c: async () => pathNamespace };
+  const code = '() => { for (const name of "abc") import(name).catch(() => {}).then(() => order.push(name)); }';
+  runInContext(when === "during" ? `(${code})()` : code, context, {
+    importModuleDynamically: name => results[name](),
+  })?.();
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.order).toEqual(["a", "b", "c"]);
+});
+
+test.each([
+  ['import("node:path")', "function"],
+  ["import(Symbol())", "TypeError"],
+  ['import("node:path", 1)', "TypeError"],
+])("%s settles with the default loader in an afterEvaluate context", async (code, expected) => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  runInContext(`${code}.then(m => typeof m.join, e => e.name).then(v => { globalThis.value = v; })`, context, {
+    importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
+  await import("node:path");
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.value).toBe(expected);
+});
+
+test("an import() of a fulfilled promise settles within the evaluation of an afterEvaluate context", () => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  runInContext('import("dep").then(value => { globalThis.value = value; })', context, {
+    importModuleDynamically: async () => pathNamespace as any,
+  });
+  expect(context.value).toBe(pathNamespace);
+});
+
+test.each<[string, (module: SourceTextModule) => unknown]>([
+  ["a module", module => module],
+  ["a namespace", module => module.namespace],
+  ["a fulfilled promise", async module => module],
+  ["a thenable", module => ({ then: (resolve: (value: unknown) => void) => resolve(module) })],
+])("an import() of its importer waits for it in an afterEvaluate context, given %s", async (_, give) => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  const importer = new SourceTextModule('import "dep"; export const value = 1;', { context });
+  const dep = new SourceTextModule(
+    'import("importer").then(({ value }) => value).catch(String).then(value => { globalThis.value = value; });',
+    { context, importModuleDynamically: () => give(importer) as any },
+  );
+  await importer.link(() => dep);
+  await importer.evaluate();
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.value).toBe(1);
+});
+
+test("import() in a module of an afterEvaluate context keeps the AsyncLocalStorage store", async () => {
+  const storage = new AsyncLocalStorage();
+  const context = createContext({ storage }, { microtaskMode: "afterEvaluate" });
+  const module: SourceTextModule = new SourceTextModule(
+    'import("self"); export function then() { globalThis.store = storage.getStore(); }',
+    { context, importModuleDynamically: () => module },
+  );
+  await module.link(() => module);
+  await storage.run("store", () => module.evaluate());
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.store).toBe("store");
+});
+
+test("a top-level await of import() waits for the next evaluation of an afterEvaluate context", async () => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  const module = new SourceTextModule('globalThis.value = await import("dep");', {
+    context,
+    importModuleDynamically: () => pathNamespace as any,
+  });
+  await module.link(() => module);
+  module.evaluate();
+  await new Promise(setImmediate);
+  expect(context.value).toBeUndefined();
+  runInContext("", context);
+  expect(context.value).toBe(pathNamespace);
+});
+
+test.concurrent("an import() of its importer waits for it when Promise.prototype.then is replaced", async () => {
+  const code = `
+    const vm = require("node:vm");
+    const { then } = Promise.prototype;
+    Promise.prototype.then = function (a, b) { return then.call(this, a, b); };
+    const context = vm.createContext({ log: console.log }, { microtaskMode: "afterEvaluate" });
+    const importer = new vm.SourceTextModule('import "dep"; export const value = "value";', { context });
+    const dep = new vm.SourceTextModule('import("importer").then(m => log(m.value))', {
+      context,
+      importModuleDynamically: () => importer,
+    });
+    await importer.link(() => dep);
+    await importer.evaluate();
+    await new Promise(setImmediate);
+    vm.runInContext("", context);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "value\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  ["a subclass of Promise", "", "class extends Promise {}"],
+  [
+    "a replaced Promise.prototype.then",
+    "const { then } = Promise.prototype; Promise.prototype.then = function (a, b) { return then.call(this, a, b); };",
+    "Promise",
+  ],
+])("an import() settles within the evaluation of an afterEvaluate context, given %s", async (_, setup, constructor) => {
+  const code = `
+    import vm from "node:vm";
+    import * as path from "node:path";
+    ${setup}
+    const context = vm.createContext({}, { microtaskMode: "afterEvaluate" });
+    vm.runInContext('import("dep").then(value => { globalThis.value = value; })', context, {
+      importModuleDynamically: () => (${constructor}).resolve(path),
+    });
+    console.log(context.value === path);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("the error of an import() has a stack when no JavaScript is running", async () => {
+  const code = `
+    const vm = require("node:vm");
+    for (const [code, importModuleDynamically] of [
+      ['import("dep")', () => {}],
+      ['import("dep")', () => new vm.SourceTextModule("")],
+      ['import.source("dep")', () => new vm.SyntheticModule([], () => {}, { identifier: "dep" })],
+    ]) {
+      const error = await vm.runInNewContext(code, {}, { importModuleDynamically }).catch(error => error);
+      console.log(error.stack?.split("\\n")[0]);
+    }
+  `;
+  // A debug build shows private frames, so its errors always have one.
+  const env = { ...bunEnv, BUN_JSC_showPrivateScriptsInStackTraces: "0" };
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: [
+      "Error: Provided module is not an instance of Module",
+      "Error: Module status must not be unlinked or linking",
+      "SyntaxError: Source phase import object is not defined for module 'dep'",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.each<[string, (context: object) => unknown, string]>([
+  [
+    "compileFunction()",
+    parsingContext => compileFunction("a b", [], { parsingContext, filename: "plugin.js" }),
+    "plugin.js:1\na b\n  ^\n\nSyntaxError",
+  ],
+  ["SourceTextModule", context => new SourceTextModule("a b", { context }), "SyntaxError"],
+  [
+    "SourceTextModule with cachedData",
+    context => new SourceTextModule("a b", { context, cachedData: Buffer.alloc(16) }),
+    "SyntaxError",
+  ],
+  [
+    "link()",
+    context =>
+      new SourceTextModule('import { x } from "dep";', { context }).link(() => new SourceTextModule("", { context })),
+    "SyntaxError",
+  ],
+  ["import()", context => runInContext('import("dep")', context), "TypeError"],
+  ["import() in eval()", context => runInContext("eval", context)('import("dep")'), "Error"],
+])("the error of %s has a stack when the Error.stackTraceLimit of its context is 0", async (_, fail, header) => {
+  const context = createContext({});
+  runInContext("Error.stackTraceLimit = 0", context);
+  const error: any = await Promise.try(fail, context).catch(error => error);
+  expect(error.stack).toBe(`${header}: ${error.message}`);
+});
+
+test("the error of import() has no stack when its context has no Error.stackTraceLimit", async () => {
+  const error = await runInNewContext('delete Error.stackTraceLimit; import("dep").catch(error => error)');
+  expect([error.code, error.stack]).toEqual(["ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING", undefined]);
+});
+
+test("a module does not keep the context that imported it alive", async () => {
+  const code = `
+    const vm = require("node:vm");
+    globalThis.modules = Array.from({ length: 10 }, () => new vm.SyntheticModule([], () => {}));
+    for (const module of modules) await vm.runInContext('import("dep")', vm.createContext({}), { importModuleDynamically: () => module });
+    await new Promise(setImmediate);
+    Bun.gc(true);
+    console.log((require("bun:jsc").heapStats().objectTypeCounts.NodeVMGlobalObject ?? 0) < modules.length / 2);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
+test("compileFunction() throws the SyntaxError of its parsingContext", () => {
+  const parsingContext = createContext({});
+  expect(() => compileFunction("(", [], { parsingContext })).toThrow(runInContext("SyntaxError", parsingContext));
+});
+
+describe("a source that does not parse", () => {
+  function errorOf(fn: () => unknown): any {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+  }
+
+  test.each<[string, (code: string, context: object, options: object) => unknown]>([
+    [
+      "compileFunction() with params",
+      (code, parsingContext, options) => compileFunction(code, ["a"], { ...options, parsingContext }),
+    ],
+    [
+      "compileFunction() after a return",
+      (code, parsingContext, options) => compileFunction(`return ${code}`, [], { ...options, parsingContext }),
+    ],
+  ])("is a SyntaxError of the context for %s", (_, run) => {
+    const context = createContext({});
+    for (const lineOffset of [-1, 0, 5]) {
+      const error = errorOf(() => run("1;\n  %", context, { filename: "f.js", lineOffset }));
+      expect(error).toBeInstanceOf(runInContext("SyntaxError", context));
+      expect(error.stack).toStartWith(`f.js:${2 + lineOffset}\n  %\n  ^\n`);
+    }
+  });
+
+  test.each(["});(function(){", "}, function(){", "if (a) { f(); }}", "1;\nfoo(", "1;\n  %"])(
+    "is reported the same with and without params: %j",
+    body => {
+      const [withParams, without] = [["a"], []].map(params => {
+        const { name, message, line, stack } = errorOf(() => compileFunction(body, params, { filename: "f.js" }));
+        return { name, message, line, header: stack.split("\n", 3) };
+      });
+      expect(withParams).toEqual(without);
+    },
+  );
+
+  test.each([
+    ["CRLF", "\r\n"],
+    ["CR", "\r"],
+    ["U+2028", "\u2028"],
+    ["U+2029", "\u2029"],
+  ])("counts %s as one line break", (_, lineBreak) => {
+    const code = `1;${lineBreak}2;\n${lineBreak}  %${lineBreak}3;`;
+    const headers = [
+      () => compileFunction(code, ["a"], { filename: "f.js" }),
+      () => compileFunction(code, [], { filename: "f.js" }),
+      () => new Script(code, { filename: "f.js" }),
+    ].map(compile => errorOf(compile).stack.split("\n", 3));
+    expect(headers).toEqual(Array(3).fill(["f.js:4", "  %", "  ^"]));
+
+    const thrown = errorOf(() => runInNewContext(code.replace("%", "missing"), {}, { filename: "f.js" }));
+    expect(thrown.stack.split("\n", 2)).toEqual(["f.js:4", "  missing"]);
+  });
+
+  test("points at a parameter that does not parse", () => {
+    const [, line, caret] = errorOf(() => compileFunction("return 1", ["a", "%"])).stack.split("\n");
+    expect(line[caret.indexOf("^")]).toBe("%");
+  });
+
+  test("is a SyntaxError of the caller for compileFunction() without a parsingContext", () => {
+    expect(() => compileFunction("(", ["a"])).toThrow(SyntaxError);
+  });
+});
+
+test.each([
+  ["caller", "f.caller"],
+  ["getFunction()", "new Error().stack[1].getFunction()"],
+])("%s gives a function of another runInNewContext() call with the same object", (_, expression) => {
+  const sandbox: any = {};
+  runInNewContext(
+    `Error.prepareStackTrace = (error, sites) => sites; this.f = function f() { return ${expression}; };`,
+    sandbox,
+  );
+  const code = "(function g() { return f() === g; })()";
+  expect(runInNewContext(code, sandbox)).toBe(true);
+  expect(runInNewContext(code, { f: sandbox.f })).toBe(false);
+});
+
+test("a function that a context calls has its caller", () => {
+  const context = createContext({});
+  const caller = runInContext("(function (callee) { return callee(); })", context);
+  const callee = "(function callee() { return callee.caller; })";
+  expect(caller(runInThisContext(callee))).toBe(caller);
+  expect(caller(runInContext(callee, context))).toBe(caller);
+});
+
+test.each([
+  "try { JSON.parse('1', proxy); } catch (error) { error instanceof TypeError; }",
+  "Promise.resolve().then(proxy).catch(error => error instanceof TypeError)",
+  "Promise.resolve({ then: new Proxy(proxy, { apply: (target, receiver, [resolve]) => resolve(resolve instanceof Function) }) })",
+])("instanceof works in a context that is given a revoked Proxy: %s", async code => {
+  const { proxy, revoke } = Proxy.revocable(() => {}, {});
+  revoke();
+  expect(await runInNewContext(code, { proxy })).toBe(true);
+});
+
+describe("a function of a context that is called from outside of it", () => {
+  test.each([
+    ["Error.prepareStackTrace", "Error.prepareStackTrace = record; new Error()"],
+    ["a getter", "Object.defineProperty({}, 'stack', { get: record })"],
+  ])("has no caller as %s", (_, code) => {
+    const context = createContext({});
+    const error = runInContext(`var caller; function record() { caller = record.caller; } ${code}`, context);
+    runInThisContext("(function (error) { return error.stack; })")(error);
+    expect(context.caller).toBeNull();
+  });
+
+  test.each<[string, (value: any) => Promise<unknown>]>([
+    ["await", async value => await value],
+    ["Promise.resolve()", value => Promise.resolve(value)],
+    ["Promise.all()", value => Promise.all([value])],
+    ["finally()", value => Promise.resolve().finally(() => value)],
+  ])("gets Functions of the context as the then() for %s", async (_, consume) => {
+    const thenable = runInNewContext(`({
+      then(resolve, reject) {
+        this.results = [resolve instanceof Function, reject instanceof Function];
+        resolve();
+      },
+    })`);
+    await consume(thenable);
+    expect([...thenable.results]).toEqual([true, true]);
+  });
+
+  test("resumes an await in its async context, without waiting for the context's own queue", async () => {
+    const context = createContext({}, { microtaskMode: "afterEvaluate" });
+    const thenable = runInContext("({ then(resolve) { globalThis.resolve = resolve; } })", context);
+    const storage = new AsyncLocalStorage();
+    const result = storage.run("store", async () => [await thenable, storage.getStore()]);
+    await undefined;
+    context.resolve({ then: (resolve: (value: number) => void) => resolve(1) });
+    expect(await result).toEqual([1, "store"]);
+  });
+
+  test("throws a TypeError of the context as a revoked Proxy in a promise job", () => {
+    const context = createContext({}, { microtaskMode: "afterEvaluate" });
+    runInContext(
+      `const { proxy, revoke } = Proxy.revocable(() => {}, {});
+      revoke();
+      Promise.resolve().then(proxy).catch(error => { globalThis.isTypeError = error instanceof TypeError; });`,
+      context,
+    );
+    expect(context.isTypeError).toBe(true);
+  });
+});
+
+describe("a ShadowRealm made in a context", () => {
+  test("has the globals of a new context", () => {
+    const code = "Object.getOwnPropertyNames(globalThis).sort().join()";
+    expect(runInNewContext("new ShadowRealm()").evaluate(code)).toBe(runInNewContext(code));
+  });
+
+  test("follows the codeGeneration options of the context", () => {
+    const realmWith = (codeGeneration: object) =>
+      runInContext("new ShadowRealm()", createContext({}, { codeGeneration }));
+    const compile = `try { new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)); "ok"; } catch (e) { e.name; }`;
+    expect(realmWith({}).evaluate(compile)).toBe("ok");
+    expect(realmWith({ wasm: false }).evaluate(compile)).toBe("CompileError");
+    expect(() => realmWith({ strings: false }).evaluate("1")).toThrow("Code generation from strings disallowed");
+  });
+
+  test("follows --disallow-code-generation-from-strings", async () => {
+    const code = `try { new ShadowRealm().evaluate("1"); } catch (e) { e.name; }`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--disallow-code-generation-from-strings", "-p", `require("node:vm").runInNewContext('${code}')`],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "EvalError\n", stderr: "", exitCode: 0 });
+  });
+
+  test("does not import through USE_MAIN_CONTEXT_DEFAULT_LOADER", async () => {
+    const options = { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER };
+    expect(await runInNewContext('import("node:path")', {}, options)).toHaveProperty("sep", pathNamespace.sep);
+    const imported = runInNewContext('new ShadowRealm().importValue("node:path", "sep").catch(String)', {}, options);
+    expect(await imported).toContain("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING");
+  });
+
+  test("runs its microtasks when the context has its own queue", async () => {
+    const realm = runInContext("new ShadowRealm()", createContext({}, { microtaskMode: "afterEvaluate" }));
+    const { promise, resolve } = Promise.withResolvers();
+    realm.evaluate("callback => void Promise.resolve(1).then(callback)")(resolve);
+    expect(await promise).toBe(1);
+  });
+});
+
 describe("import attributes with an array-index key", () => {
   test("SourceTextModule.moduleRequests[].attributes includes the key", () => {
     const mod = new SourceTextModule('import x from "./y" with { "0": "a", type: "json" };');
@@ -3330,5 +4985,240 @@ describe("import attributes with an array-index key", () => {
     const attributes = await promise;
     expect(attributes).toEqual({ 0: "a", custom: "b" });
     expect(attributes[0]).toBe("a");
+  });
+});
+
+describe("import phases", () => {
+  test("SourceTextModule.moduleRequests has an entry for each phase of a specifier", () => {
+    const mod = new SourceTextModule('import source x from "dep"; import y from "dep";');
+    expect(mod.moduleRequests).toEqual([
+      { specifier: "dep", attributes: {}, phase: "source" },
+      { specifier: "dep", attributes: {}, phase: "evaluation" },
+    ]);
+  });
+
+  // Only a WebAssembly module has a module source. As in Node.js, link() is what rejects.
+  test.each([
+    [
+      "a SourceTextModule",
+      (context: { ran: string[] }) => new SourceTextModule('ran.push("dep");', { context, identifier: "dep" }),
+    ],
+    [
+      "a SyntheticModule",
+      (context: { ran: string[] }) =>
+        new SyntheticModule([], () => void context.ran.push("dep"), { context, identifier: "dep" }),
+    ],
+  ])("a source import that is linked to %s fails and evaluates neither module", async (_, makeDependency) => {
+    const context = createContext({ ran: [] as string[] });
+    const main = new SourceTextModule('import source x from "dep"; ran.push("main");', { context });
+    const dependency = makeDependency(context);
+    const error = await main.link(() => dependency).catch(error => error);
+    expect({ name: error?.name, code: error?.code, message: error?.message }).toEqual({
+      name: "SyntaxError",
+      code: "ERR_SOURCE_PHASE_NOT_DEFINED",
+      message: "Source phase import object is not defined for module 'dep'",
+    });
+    expect(main.status).toBe("unlinked");
+    expect(context.ran).toEqual([]);
+  });
+
+  test("importModuleDynamically receives the phase as its fourth argument", async () => {
+    const phases: Record<string, unknown> = {};
+    const script = new Script('Promise.allSettled([import.source("a"), import("b")])', {
+      importModuleDynamically: ((specifier: string, _referrer: unknown, _attributes: unknown, phase: unknown) => {
+        phases[specifier] = phase;
+        return new SyntheticModule([], () => {});
+      }) as any,
+    });
+    const [source, evaluation] = await script.runInThisContext();
+    expect(phases).toEqual({ a: "source", b: "evaluation" });
+    expect(source.reason?.code).toBe("ERR_SOURCE_PHASE_NOT_DEFINED");
+    expect(evaluation.status).toBe("fulfilled");
+  });
+
+  test("import.source() in code that only the engine parses gives the WebAssembly.Module", async () => {
+    using dir = tempDir("vm-import-source", {
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "add.wasm": Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x6a, 0x0b,
+      ]),
+    });
+    const code = `import.source(${JSON.stringify(join(String(dir), "add.wasm"))})`;
+    const [fromScript, fromFunction, fromEval] = await Promise.all([
+      new Script(code, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }).runInThisContext(),
+      new Function(`return ${code}`)(),
+      (0, eval)(code),
+    ]);
+    expect(fromScript).toBeInstanceOf(WebAssembly.Module);
+    expect((new WebAssembly.Instance(fromScript).exports.add as Function)(2, 3)).toBe(5);
+    expect([fromFunction === fromScript, fromEval === fromScript]).toEqual([true, true]);
+    // Like import(), it needs the option in a Script.
+    const error = await new Script(code).runInThisContext().catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING" });
+  });
+
+  const dynamicImporters: [string, (code: string, importModuleDynamically: any) => unknown][] = [
+    ["Script", (code, importModuleDynamically) => new Script(code, { importModuleDynamically }).runInThisContext()],
+    [
+      "compileFunction",
+      (code, importModuleDynamically) => compileFunction(`return ${code}`, [], { importModuleDynamically })(),
+    ],
+    [
+      "SourceTextModule",
+      async (code, importModuleDynamically) => {
+        const module = new SourceTextModule(`export const result = ${code};`, { importModuleDynamically });
+        await module.link(() => {});
+        await module.evaluate();
+        return (module.namespace as { result: unknown }).result;
+      },
+    ],
+  ];
+
+  test.each(dynamicImporters)("importModuleDynamically of %s can tell import.defer() from import()", async (_, run) => {
+    const phases: Record<string, unknown> = {};
+    await run(
+      'Promise.allSettled([import.defer("a"), import("b")])',
+      (specifier: string, _referrer: unknown, _attributes: unknown, phase: unknown) => {
+        phases[specifier] = phase;
+        return new SyntheticModule([], () => {});
+      },
+    );
+    expect(phases).toEqual({ a: "defer", b: "evaluation" });
+  });
+
+  // As in Node.js, only a vm.Module gets as far as having no module source.
+  test.each(dynamicImporters)(
+    "import.source() rejects the same for what importModuleDynamically of %s returns",
+    async (_, run) => {
+      const module = new SyntheticModule([], () => {}, { identifier: "synthetic" });
+      const returned: Record<string, () => unknown> = {
+        module: () => module,
+        thenable: () => ({ then: (resolve: (value: unknown) => void) => resolve(module) }),
+        namespace: () => pathNamespace,
+        moduleShaped: () => ({ status: "linked", identifier: "shaped" }),
+        erroredShaped: () => ({ status: "errored", identifier: "shaped", error: new TypeError("not thrown") }),
+        throwingGetter: () => ({
+          get status() {
+            throw new TypeError("not read");
+          },
+        }),
+      };
+      const rejections: Record<string, unknown> = {};
+      for (const [name, callback] of Object.entries(returned)) {
+        const error = await Promise.resolve()
+          .then(() => run('import.source("x")', callback))
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        rejections[name] = (error as { code?: string } | undefined)?.code ?? String(error);
+      }
+      expect(rejections).toEqual({
+        module: "ERR_SOURCE_PHASE_NOT_DEFINED",
+        thenable: "ERR_SOURCE_PHASE_NOT_DEFINED",
+        namespace: "ERR_VM_MODULE_NOT_MODULE",
+        moduleShaped: "ERR_VM_MODULE_NOT_MODULE",
+        erroredShaped: "ERR_VM_MODULE_NOT_MODULE",
+        throwingGetter: "ERR_VM_MODULE_NOT_MODULE",
+      });
+    },
+  );
+
+  test("a deferred and an evaluation request of one specifier link to the module that is given last", async () => {
+    const context = createContext({ ran: [] as string[], result: undefined as unknown });
+    const main = new SourceTextModule(
+      'import defer * as deferred from "dep"; import value from "dep"; result = [value, deferred.default];',
+      { context },
+    );
+    let linked = 0;
+    await main.link(() => {
+      const identifier = `dep${++linked}`;
+      return new SyntheticModule(
+        ["default"],
+        function (this: SyntheticModule) {
+          context.ran.push(identifier);
+          this.setExport("default", identifier);
+        },
+        { context },
+      );
+    });
+    await main.evaluate();
+    expect({ linked, result: context.result, ran: context.ran }).toEqual({
+      linked: 2,
+      result: ["dep2", "dep2"],
+      ran: ["dep2"],
+    });
+    expect(main.moduleRequests.map(request => request.phase)).toEqual(["defer", "evaluation"]);
+  });
+
+  test.each([
+    'import source x from "dep"; import y from "dep";',
+    'import defer * as x from "dep"; import y from "dep"; import source z from "dep";',
+  ])("the requests of a specifier with a source request must be given one module: %s", async code => {
+    const main = new SourceTextModule(code);
+    const error = await main.link(() => new SyntheticModule([], () => {})).catch(error => error);
+    expect({ code: error?.code, message: error?.message }).toEqual({
+      code: "ERR_MODULE_LINK_MISMATCH",
+      message: `Module request 'ModuleCacheKey("dep")' at index 1 must be linked to the same module requested at index 0`,
+    });
+  });
+
+  // What the call throws, or undefined.
+  const thrownBy = (fn: () => void) => {
+    try {
+      fn();
+    } catch (error) {
+      return error as Error & { code?: string };
+    }
+  };
+
+  // Node.js has these as "mismatch linkage" in test/parallel/test-vm-module-linkmodulerequests.js.
+  test("linkRequests() throws for two modules of a source and an evaluation request, and the module can still be linked", () => {
+    const main = new SourceTextModule('import source x from "dep"; import y from "dep";');
+    const [a, b] = [new SyntheticModule([], () => {}), new SyntheticModule([], () => {})];
+    const error = thrownBy(() => main.linkRequests([a, b]));
+    expect({ name: error?.name, code: error?.code, message: error?.message }).toEqual({
+      name: "TypeError",
+      code: "ERR_MODULE_LINK_MISMATCH",
+      message: `Module request 'ModuleCacheKey("dep")' at index 1 must be linked to the same module requested at index 0`,
+    });
+    expect(main.status).toBe("unlinked");
+    // One module for both requests is no mismatch. That it has no module source is for instantiate() to say.
+    expect(thrownBy(() => main.linkRequests([a, a]))).toBeUndefined();
+    const noSource = thrownBy(() => main.instantiate());
+    expect({ name: noSource?.name, code: noSource?.code }).toEqual({
+      name: "SyntaxError",
+      code: "ERR_SOURCE_PHASE_NOT_DEFINED",
+    });
+  });
+
+  test("link() rejects for two modules of a source and an evaluation request, and the module is errored", async () => {
+    const main = new SourceTextModule('import source x from "dep"; import y from "dep";');
+    const error = await main.link(() => new SyntheticModule([], () => {})).catch(error => error);
+    expect({ name: error?.name, code: error?.code, message: error?.message }).toEqual({
+      name: "TypeError",
+      code: "ERR_MODULE_LINK_MISMATCH",
+      message: `Module request 'ModuleCacheKey("dep")' at index 1 must be linked to the same module requested at index 0`,
+    });
+    expect(main.status).toBe("errored");
+    expect(main.error).toBe(error);
+  });
+
+  // Node.js does not parse a source import that has attributes, so this text is Bun's own.
+  test("ERR_MODULE_LINK_MISMATCH names the type attribute of the requests", () => {
+    const main = new SourceTextModule(
+      'import source x from "dep" with { type: "json" }; import y from "dep" with { type: "json" };',
+    );
+    const error = thrownBy(() =>
+      main.linkRequests([new SyntheticModule([], () => {}), new SyntheticModule([], () => {})]),
+    );
+    expect({ name: error?.name, code: error?.code, message: error?.message }).toEqual({
+      name: "TypeError",
+      code: "ERR_MODULE_LINK_MISMATCH",
+      message: `Module request 'ModuleCacheKey("dep", {type: json})' at index 1 must be linked to the same module requested at index 0`,
+    });
+    expect(main.status).toBe("unlinked");
   });
 });

@@ -68,7 +68,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct WindowsOptions {
     pub hide_console: bool,
     pub icon: Option<Box<[u8]>>,
@@ -98,6 +98,35 @@ pub enum ForceNodeEnv {
     Unspecified,
     Development,
     Production,
+}
+
+impl ForceNodeEnv {
+    pub fn value(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Unspecified => None,
+            Self::Development => Some(b"development"),
+            Self::Production => Some(b"production"),
+        }
+    }
+}
+
+/// The mode that a build asks for.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum RequestedNodeEnv {
+    #[default]
+    Unspecified,
+    Development,
+    Production,
+    /// Unless `process.env.NODE_ENV` is defined as `"development"`.
+    ProductionByDefault,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum TreeShaking {
+    WhenBundling,
+    Always,
+    Never,
 }
 
 /// package.json `"type"` field.
@@ -182,6 +211,11 @@ pub static LOADER_API_NAMES: api::Loader = {
     b"node" => api::Loader::napi,
     b"dataurl" => api::Loader::dataurl,
     b"base64" => api::Loader::base64,
+    b"binary" => api::Loader::binary,
+    b"empty" => api::Loader::empty,
+    b"copy" => api::Loader::copy,
+    b"local-css" => api::Loader::local_css,
+    b"global-css" => api::Loader::global_css,
     b"txt" => api::Loader::text,
     b"text" => api::Loader::text,
     b"sh" => api::Loader::file,
@@ -221,6 +255,11 @@ impl LoaderExt for Loader {
             Loader::Text => api::Loader::text,
             Loader::SqliteEmbedded | Loader::Sqlite => api::Loader::sqlite,
             Loader::Md => api::Loader::md,
+            Loader::Binary => api::Loader::binary,
+            Loader::Empty => api::Loader::empty,
+            Loader::Copy => api::Loader::copy,
+            Loader::LocalCss => api::Loader::local_css,
+            Loader::GlobalCss => api::Loader::global_css,
         }
     }
 
@@ -249,6 +288,11 @@ impl LoaderExt for Loader {
             api::Loader::sqlite => Loader::Sqlite,
             api::Loader::sqlite_embedded => Loader::SqliteEmbedded,
             api::Loader::md => Loader::Md,
+            api::Loader::binary => Loader::Binary,
+            api::Loader::empty => Loader::Empty,
+            api::Loader::copy => Loader::Copy,
+            api::Loader::local_css => Loader::LocalCss,
+            api::Loader::global_css => Loader::GlobalCss,
         }
     }
 }

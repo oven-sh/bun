@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // @datadog/pprof@5.17.0 ships node-gyp-build prebuilds for linux-{x64,arm64}
 // (glibc + musl), darwin-{x64,arm64} and win32-x64 at ABI 147, matching Bun's
@@ -53,7 +54,7 @@ describe.skipIf(!hasPrebuild)("@datadog/pprof", () => {
     {
       await using install = Bun.spawn({
         cmd: [bunExe(), "install"],
-        env: bunEnv,
+        env: { ...bunEnv, ...npmAtOneMoment() },
         cwd: String(dir),
         stdout: "pipe",
         stderr: "pipe",

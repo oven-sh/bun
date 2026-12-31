@@ -173,8 +173,13 @@ tildify() {
 success "bun was installed successfully to $Bold_Green$(tildify "$exe")"
 
 if command -v bun >/dev/null; then
-    # Install completions, but we don't care if it fails
-    IS_BUN_AUTO_UPDATE=true $exe completions &>/dev/null || :
+    case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *)
+        # Install completions, but we don't care if it fails
+        IS_BUN_AUTO_UPDATE=true $exe completions &>/dev/null || :
+        ;;
+    esac
 
     echo "Run 'bun --help' to get started"
     exit

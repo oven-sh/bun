@@ -16,6 +16,7 @@
 #endif
 
 extern "C" bool JSMock__isInPreload(Zig::GlobalObject*);
+extern "C" JSC::EncodedJSValue JSMock__originalOfRestoredSpy(JSC::EncodedJSValue, bool* wasMissing);
 extern "C" bool ViUtils__isLoadingPreload(Zig::GlobalObject*);
 
 namespace Bun {
@@ -98,6 +99,22 @@ static void restoreGlobal(JSGlobalObject* globalObject, JSObject* target, JSValu
     PropertyDescriptor descriptor;
     toPropertyDescriptor(globalObject, original, descriptor);
     RETURN_IF_EXCEPTION(scope, );
+    // A spy that was restored after the stub replaced it may return `undefined`.
+    if (descriptor.isDataDescriptor()) {
+        if (JSValue value = JSValue::decode(JSMock__originalOfRestoredSpy(JSValue::encode(descriptor.value()), nullptr)))
+            descriptor.setValue(value);
+    } else if (JSValue getter = descriptor.getter(); getter && getter.isObject()) {
+        // spyOn() replaces a value that isn't a function, or a missing property, with an accessor.
+        bool wasMissing = false;
+        JSValue value = JSValue::decode(JSMock__originalOfRestoredSpy(JSValue::encode(getter), &wasMissing));
+        if (wasMissing) {
+            scope.release();
+            JSCell::deleteProperty(target, globalObject, name);
+            return;
+        }
+        if (value && value != getter)
+            descriptor = PropertyDescriptor(value, descriptor.attributes() & (PropertyAttribute::DontEnum | PropertyAttribute::DontDelete));
+    }
     scope.release();
     target->methodTable()->defineOwnProperty(target, globalObject, name, descriptor, true);
 }

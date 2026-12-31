@@ -4,6 +4,7 @@ use bun_options_types::context::RESETS_BEFORE_EACH_TEST;
 
 use super::bun_test::Calling;
 use super::jest::Jest;
+use super::timers::fake_timers::{self, FakeTimers};
 use crate::generated_bindgen::vi_utils as generated;
 
 unsafe extern "C" {
@@ -78,10 +79,15 @@ pub(crate) fn on_test_file_end(global: &JSGlobalObject, next_load_shares_global:
     if !next_load_shares_global {
         return;
     }
-    run(global, JSMock__didFinishTestFile);
-    run(global, ViUtils__unstubAllEnvs);
+    // Both can have a spy to put back, and spies are only restored where they still are.
+    fake_timers::on_test_file_end(global);
     run(global, ViUtils__unstubAllGlobals);
+    FakeTimers::take_off_stale_fakes(global);
+    run(global, JSMock__didFinishTestFile);
+    // After the spies, because one may be on `process.env`.
+    run(global, ViUtils__unstubAllEnvs);
     run(global, ViUtils__stubWhatPreloadStubbed);
+    FakeTimers::take_off_stale_fakes(global);
     ViUtils__forgetDynamicImports(global);
 }
 

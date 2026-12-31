@@ -1067,7 +1067,7 @@ pub mod pattern {
         }
 
         pub(crate) fn is_end(self, input: &[u8]) -> bool {
-            self.len as usize >= input.len() - 1
+            self.len as usize >= input.len()
         }
 
         pub(crate) fn init(
@@ -1093,8 +1093,8 @@ pub mod pattern {
 
             if offset == end {
                 return Ok(Pattern {
-                    len: offset,
-                    value: Value::Static(TinyPtr::default()),
+                    len: end + 1,
+                    value: Value::Static(TinyPtr::between(offset, end + 1)),
                 });
             }
 
@@ -1102,7 +1102,7 @@ pub mod pattern {
                 match input[i as usize] {
                     b'/' => {
                         return Ok(Pattern {
-                            len: (i + 1).min(end),
+                            len: i + 1,
                             value: Value::Static(TinyPtr::between(offset, i)),
                         });
                     }
@@ -1193,8 +1193,10 @@ pub mod pattern {
                             return Err(PatternParseError::CatchAllMustBeAtTheEnd);
                         }
 
+                        // Without a `/`, the last character is no segment: `[size]px`.
+                        let is_last = i + 1 >= end && input.get(i as usize) != Some(&b'/');
                         return Ok(Pattern {
-                            len: (i + 1).min(end),
+                            len: if is_last { end + 1 } else { i + 1 },
                             value: match kind {
                                 Kind::Dynamic => Value::Dynamic(param),
                                 Kind::CatchAll => Value::CatchAll(param),

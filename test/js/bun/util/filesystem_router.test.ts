@@ -252,6 +252,26 @@ it.each([
   expect(router.match("/bob/settings/profile")!.params).toEqual(params);
 });
 
+it.each([
+  ["[id]/a", "/7/a", "/7"],
+  ["users/[id]/page/2", "/users/7/page/2", "/users/7/page"],
+  ["a/[id]/b/c", "/a/7/b/c", "/a/7/b"],
+  ["[id]/a/index", "/7/a", "/7"],
+  ["[id]/[", "/7/[", "/7"],
+])("%s needs its last segment of one character", (route, url, shorter) => {
+  using dir = tempDir("fsr-one-character", { [`${route}.tsx`]: "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  const params = [url, shorter, `${shorter}/z`, `${url}/z`].map(it => router.match(it)?.params ?? null);
+  expect(params).toEqual([{ id: "7" }, null, null, null]);
+});
+
+it("the last character of [size]px is not a segment", () => {
+  using dir = tempDir("fsr-suffix", { "[size]px.tsx": "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  expect(router.match("/10px")?.name).toBe("/[size]px");
+  expect(router.match("/10/x")).toBeNull();
+});
+
 it("should support index routes", () => {
   // set up the test
   const { dir } = make(["index.tsx", "posts/[id].tsx", "posts.tsx", "posts/hey.tsx"]);

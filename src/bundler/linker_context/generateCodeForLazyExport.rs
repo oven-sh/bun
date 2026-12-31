@@ -7,6 +7,7 @@ use bun_alloc::AllocError;
 use bun_ast::{B, Binding, E, Expr, ExprData, G, S, Stmt, StmtData};
 use bun_ast::{ImportRecord, Source};
 use bun_js_parser::js_lexer;
+use bun_js_printer::keep_names::{PRINTED_GLOBALS, SCRIPT_ONLY_NAMES};
 
 use crate::bun_css::BundlerStyleSheet;
 use crate::bun_css::css_modules::{ComposesGraph, ComposesVisitor, ExportedName};
@@ -247,8 +248,13 @@ pub(crate) fn generate_code_for_lazy_export(
                     let alias: &[u8] = key_str.flattened(alloc).string(alloc);
 
                     // Unlike esbuild, not always: a split `import("./en.json")` would have every key twice.
-                    let local_name = if js_lexer::is_identifier(alias) {
-                        alias
+                    let local_name: &[u8] = if js_lexer::is_identifier(alias) {
+                        // The renamer does not reserve these.
+                        if SCRIPT_ONLY_NAMES.contains(&alias) || PRINTED_GLOBALS.contains(&alias) {
+                            alloc.alloc_slice_copy(&[b"_", alias].concat())
+                        } else {
+                            alias
+                        }
                     } else if this.graph.meta.items_flags()[source_index as usize].needs_string_exports
                         // An export name cannot have a lone surrogate.
                         && key_str.eql_bytes(alias)

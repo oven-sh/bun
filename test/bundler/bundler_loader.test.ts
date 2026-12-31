@@ -5,6 +5,157 @@ import { join } from "path";
 import { itBundled } from "./expectBundled";
 
 describe("bundler", async () => {
+  itBundled("loader/ImportKeyThatCannotBeDeclared", {
+    files: {
+      "/entry.js": `import { arguments as a, await as b, eval as c } from "./data.json"; console.log(a, b, c);`,
+      "/data.json": `{ "arguments": 1, "await": 2, "eval": 3 }`,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "1 2 3" },
+  });
+  describe("export * from a data file", () => {
+    for (const [extension, contents] of [
+      ["json", `{ "a": [1], "b-c": 2, "default": 3, "own": 4 }`],
+      ["toml", `a = [1]\nb-c = 2\ndefault = 3\nown = 4`],
+      ["yaml", `a: [1]\nb-c: 2\ndefault: 3\nown: 4`],
+    ]) {
+      itBundled(`loader/ExportStar-${extension}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import * as ns from "./outer.js";
+            import { a } from "./outer.js";
+            import data from "./data.${extension}";
+            console.log(JSON.stringify(Object.entries(ns).sort()), a === data.a);
+          `,
+          "/outer.js": `export * from "./inner.js";`,
+          "/inner.js": `export * from "./data.${extension}"; export const own = 5;`,
+          [`/data.${extension}`]: contents,
+        },
+        run: { stdout: `[["a",[1]],["b-c",2],["own",5]] true` },
+      });
+    }
+    for (const format of ["esm", "cjs"] as const) {
+      itBundled(`loader/ExportStarInEntryPoint-${format}`, {
+        files: {
+          "/entry.js": `export * from "./data.json";`,
+          "/data.json": `{ "a": 1, "b-c": 2, "class": 3, "arguments": 4, "await": 5, "eval": 6 }`,
+        },
+        format,
+        runtimeFiles: { "/test.js": `console.log(JSON.stringify(Object.entries(require("./out.js")).sort()));` },
+        run: { file: "/test.js", stdout: `[["a",1],["arguments",4],["await",5],["b-c",2],["class",3],["eval",6]]` },
+      });
+    }
+    for (const splitting of [false, true]) {
+      itBundled(`loader/ExportStarInLazyModule${splitting ? "-splitting" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import { a } from "./data.json";
+            import("./star.js").then(ns => console.log(JSON.stringify(Object.entries(ns).sort()), ns.a === a));
+          `,
+          "/star.js": `export * from "./data.json";`,
+          "/data.json": `{ "a": [1], "b": 2 }`,
+        },
+        splitting,
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: `[["a",[1]],["b",2]] true` },
+      });
+    }
+    itBundled("loader/ExportStarFromCSSModule", {
+      files: {
+        "/entry.js": /* js */ `
+          import * as ns from "./star.js";
+          import styles from "./styles.module.css";
+          console.log(Object.keys(ns).sort().join(), ns.a === styles.a, ns["b-c"] === styles["b-c"]);
+        `,
+        "/star.js": `export * from "./styles.module.css";`,
+        "/styles.module.css": `.a { color: red } .b-c { composes: a; color: blue }`,
+      },
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "a,b-c true true" },
+    });
+    itBundled("loader/ExportStarInCycle", {
+      files: {
+        "/entry.js": `import "./first.js"; import { a } from "./second.js"; console.log(a);`,
+        "/first.js": `export * from "./second.js"; export * from "./data.json";`,
+        "/second.js": `export * from "./first.js";`,
+        "/data.json": `{ "a": 1, "unused": "REMOVE" }`,
+      },
+      dce: true,
+      run: { stdout: "1" },
+    });
+    for (const [name, first, second, stdout] of [
+      ["BeforeSameName", "./data.json", "./version.mjs", "2 3"],
+      ["AfterSameName", "./version.mjs", "./data.json", "2 3"],
+      ["NextToCommonJS", "./data.json", "./other.cjs", "1 3"],
+      ["ThroughCommonJS", "./data.cjs", "./version.mjs", "2 undefined"],
+      ["ThroughCommonJSNextToCommonJS", "./data.cjs", "./version.cjs", "2 undefined"],
+      ["ThroughUnwrappedCommonJS", "react", "./version.mjs", "2 undefined"],
+    ]) {
+      itBundled(`loader/ExportStar${name}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import { direct, version } from "./star.js";
+            import * as ns from "./star.js";
+            console.log(direct, version, { ...ns }.key);
+          `,
+          "/star.js": `export * from "${first}"; export * from "${second}"; export * from "./direct.json";`,
+          "/direct.json": `{ "direct": true }`,
+          "/data.json": `{ "version": 1, "key": 3 }`,
+          "/data.cjs": `module.exports = require("./data.json");`,
+          "/node_modules/react/index.js": `globalThis.loaded = true; module.exports = require("../../data.json");`,
+          "/version.mjs": `export const version = 2;`,
+          "/version.cjs": `module.exports = Object.freeze({ version: 2 });`,
+          "/other.cjs": `module.exports = Object.freeze({ other: 4 });`,
+        },
+        run: { stdout: `true ${stdout}` },
+      });
+    }
+    itBundled("loader/ExportStarThroughCommonJSParsedEarlier", {
+      files: {
+        "/entry.js": `import "./data.cjs"; import * as ns from "./star.js"; console.log(Object.keys(ns).join());`,
+        "/star.js": `export * from "./data.cjs"; export * from "./direct.json";`,
+        "/direct.json": `{ "direct": true }`,
+        "/data.cjs": `module.exports = require("./data.json");`,
+        "/data.json": `{ "key": 3 }`,
+      },
+      plugins(builder) {
+        builder.onLoad({ filter: /star\.js$/ }, async ({ path, defer }) => {
+          await defer();
+          return { contents: await Bun.file(path).text(), loader: "js" };
+        });
+      },
+      run: { stdout: "direct" },
+    });
+    itBundled("loader/ExportStarKeyNamedGlobalThis", {
+      files: {
+        "/entry.js": `import { $ } from "bun"; export * from "./data.json"; console.log(typeof $);`,
+        "/data.json": `{ "globalThis": false, "other": 1 }`,
+      },
+      target: "bun",
+      runtimeFiles: { "/test.js": `console.log(require("./out.js").globalThis);` },
+      run: { file: "/test.js", stdout: "function\nfalse" },
+    });
+    itBundled("loader/ExportStarInitializesWrappedFile", {
+      files: {
+        "/entry.js": `import { a } from "pkg"; console.log(a[0]); globalThis.load = () => import("./lazy.js");`,
+        "/lazy.js": `export { a } from "pkg/data.json";`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `export * from "./data.json";`,
+        "/node_modules/pkg/data.json": `{ "a": [1] }`,
+      },
+      run: { stdout: "1" },
+    });
+    itBundled("loader/ExportStarLeavesOutAmbiguousKey", {
+      files: {
+        "/entry.js": `import * as ns from "./star.js"; console.log(Object.keys(ns).sort().join());`,
+        "/star.js": `export * from "./a.json"; export * from "./b.json"; export * from "./array.json";`,
+        "/a.json": `{ "a": 1, "both": 1 }`,
+        "/b.json": `{ "b": 2, "both": 2 }`,
+        "/array.json": `[1]`,
+      },
+      run: { stdout: "a,b" },
+    });
+  });
   for (let target of ["bun", "node"] as const) {
     describe(`${target} loader`, async () => {
       itBundled("bun/loader-yaml-file", {

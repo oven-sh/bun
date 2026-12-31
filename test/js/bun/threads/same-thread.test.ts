@@ -271,8 +271,7 @@ test.concurrent.each([10_000, 20_000, 40_000])(
   },
 );
 
-// Until the blocked Thread has installed such code, it keeps more than its weak references, and with that the target of the registry.
-test.concurrent.each([
+const workThatHoldsUpRegistry: [name: string, work: string][] = [
   [
     "an inlined function",
     `const strings = new Function("return (s => s)\`a\`");
@@ -312,8 +311,9 @@ test.concurrent.each([
     `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
      globalThis.compile = new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`");`,
   ],
-])("a FinalizationRegistry that %s holds up is no deadlock", async (_, work) => {
-  const source = `
+];
+function waitForRegistry(work: string) {
+  return `
     const { promise, resolve } = Promise.withResolvers();
     globalThis.registry = new FinalizationRegistry(resolve);
     globalThis.tag = strings => strings;
@@ -328,7 +328,77 @@ test.concurrent.each([
     }).join();
     const thread = new Thread(() => (work(), waits()));
     console.log(await thread.asyncJoin());`;
-  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+}
+
+// Until the blocked Thread has installed such code, it keeps more than its weak references, and with that the target of the registry.
+test.concurrent.each(workThatHoldsUpRegistry)(
+  "a FinalizationRegistry that %s holds up is no deadlock",
+  async (_, work) => {
+    expect(await runProgram({ "main.mjs": waitForRegistry(work) }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+  },
+);
+
+// As on a machine that gives a Thread no processor for longer than one look for a deadlock waits for it.
+const installingLate = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_jsThreadCollectionsBeforeInstalling: "2" };
+
+test.concurrent.each(workThatHoldsUpRegistry.filter(([name]) => /inline|new Baseline/.test(name)))(
+  "a FinalizationRegistry that %s holds up is no deadlock while its Thread is slow to install that",
+  async (_, work) => {
+    // One can install its code before it blocks.
+    const runs = Array.from({ length: 4 }, () => runProgram({ "main.mjs": waitForRegistry(work) }, installingLate));
+    for (const run of runs) expect(await run).toEqual(ok);
+  },
+  30_000,
+);
+
+test.concurrent.each([
+  ["a Thread that joins another", "new Thread(() => (compile(), new Thread(never).join()))"],
+  [
+    "one that does so inside of a native function",
+    "new Thread(() => [2, 1].sort(() => (compile(), new Thread(never).join())))",
+  ],
+  [
+    "one that awaits after its event loop has run",
+    "new Thread(() => new Thread(async () => (await Bun.sleep(5), compile(), await never())).join())",
+  ],
+  [
+    "the heir of an ended Thread",
+    `(() => {
+      const controller = new Thread(() => {
+        const controller = new AbortController();
+        controller.signal.addEventListener("abort", () => (compile(), Atomics.store(state, "hasRun", true)));
+        return controller;
+      }).join();
+      controller.abort();
+      while (!Atomics.load(state, "hasRun")) Bun.sleepSync(1);
+      return new Thread(() => new Thread(never).join());
+    })()`,
+  ],
+])(
+  "a deadlock is found while %s has code to install",
+  async (_, thread) => {
+    const source = `
+      const state = { hasRun: false };
+      const compile = new Function("for (let i = 0; i < 600; i++);");
+      const never = () => new Promise(() => {});
+      await ${thread}.asyncJoin();`;
+    expect(await runProgram({ "main.mjs": source }, installingLate)).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("error: Deadlock"),
+      exitCode: 1,
+    });
+  },
+  30_000,
+);
+
+test.concurrent("a deadlock is found without collections", async () => {
+  const source = `
+    await new Thread(() => new Thread(() => new Promise(() => {})).join()).asyncJoin();`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useGC: "0" })).toEqual({
+    stdout: "",
+    stderr: expect.stringContaining("error: Deadlock"),
+    exitCode: 1,
+  });
 });
 
 // The compiler needs longer than one look for a deadlock waits for it.
@@ -346,13 +416,16 @@ test("a compilation that takes very long is no deadlock", async () => {
   expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
 }, 30_000);
 
-// Each collection waits for the Thread that has deferred them, so a look takes longer than the time between two.
+// Each collection waits for the Thread that has deferred them, so a look takes longer than the time between two. That Thread can install no code.
 // $vm is in a JavaScriptCore with assertions, which a debug build and an ASAN build link.
 test.concurrent.skipIf(!isDebug && !isASAN)(
   "a deadlock is found although each look for it takes long",
   async () => {
     const source = `
-    new Thread(() => $vm.withCollectionsDeferred(() => Atomics.wait({ v: 0 }, "v", 0)));
+    new Thread(() => {
+      new Function("for (let i = 0; i < 600; i++);")();
+      $vm.withCollectionsDeferred(() => Atomics.wait({ v: 0 }, "v", 0));
+    });
     await new Thread(() => new Thread(() => new Promise(() => {})).join()).asyncJoin();`;
     expect(
       await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useDollarVM: "1" }),

@@ -387,6 +387,16 @@ impl Lockfile {
         Builder::string_hash(&crate::dedupe::label(self, id))
     }
 
+    /// Whether a rule has added `row` to the package `id`.
+    pub(crate) fn is_package_extension(&self, id: PackageID, row: &Dependency) -> bool {
+        if self.packages.items_resolution()[id].tag != ResolutionTag::Npm {
+            return false;
+        }
+        let package = self.package_extension_key(id);
+        (self.package_extensions.applied.iter())
+            .any(|it| (it.0, it.1) == (package, row.name_hash) && it.2 != Kind::OptionalPeer)
+    }
+
     fn package_extension_row(&mut self, wanted: &Wanted<'_>, log: &bun_ast::Log) -> Dependency {
         let edge = wanted.edge;
         let mut string_buf = self.string_buf();

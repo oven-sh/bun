@@ -433,7 +433,7 @@ impl PosixStreamingWriter {
         !self.force_sync.get() && self.outgoing.size() + addition < Self::CHUNK_SIZE
     }
 
-    fn is_done(&self) -> bool {
+    pub fn is_done(&self) -> bool {
         self.is_done.get() || self.base.closed_without_reporting.get()
     }
 

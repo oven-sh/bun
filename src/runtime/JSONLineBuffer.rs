@@ -40,7 +40,7 @@ pub(crate) struct Next<'a> {
 
 impl JSONLineBuffer {
     /// Compact the buffer when head exceeds this threshold.
-    const COMPACTION_THRESHOLD: u32 = 16 * 1024 * 1024; // 16 MB
+    pub(crate) const COMPACTION_THRESHOLD: u32 = 16 * 1024 * 1024; // 16 MB
 
     pub(crate) fn new(max_line: usize) -> Self {
         Self {

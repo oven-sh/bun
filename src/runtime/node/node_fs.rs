@@ -4928,7 +4928,7 @@ impl NodeFS {
                         Ok(result) => sys::File::from_fd(result),
                         Err(err) => return Err(err.with_path(args.dest.slice())),
                     };
-                    let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                    let mut out = CopyDest::new(dest_file, &stat_);
 
                     return Self::copy_file_using_read_write_loop(
                         src,
@@ -5129,7 +5129,7 @@ impl NodeFS {
                 sys::copy_file::disable_ioctl_ficlone();
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
@@ -7587,6 +7587,9 @@ impl NodeFS {
             // at least, on an M1 with an NVME SSD.
             if stat_.st_size > 128 * 1024 {
                 if !mode.shouldnt_overwrite() {
+                    if sys::lstat(dest).is_ok_and(|dest| is_same_file(&stat_, &dest)) {
+                        return Ok(());
+                    }
                     // clonefile() will fail if it already exists
                     let _ = sys::unlink(dest);
                 }
@@ -7616,7 +7619,7 @@ impl NodeFS {
 
                 let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
                 let dest_fd = dest_file.fd();
-                let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+                let mut out = CopyDest::new(dest_file, &stat_);
 
                 return Self::copy_file_using_read_write_loop(
                     src,
@@ -7711,7 +7714,7 @@ impl NodeFS {
                 sys::copy_file::disable_ioctl_ficlone();
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
@@ -7863,7 +7866,7 @@ impl NodeFS {
                 }
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
+            let mut out = CopyDest::new(dest_file, &stat_);
 
             let size: usize = stat_.st_size.max(0) as usize;
 
@@ -8508,35 +8511,40 @@ fn is_device(mode: Mode) -> bool {
 }
 
 /// A filesystem without inode numbers reports `st_ino == 0`.
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-fn is_same_file(a: &sys::Stat, b: &sys::Stat) -> bool {
+pub(crate) fn is_same_file(a: &sys::Stat, b: &sys::Stat) -> bool {
     a.st_ino != 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev
 }
 
 /// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.
 #[cfg(unix)]
-struct CopyDest {
+struct CopyDest<'a> {
     file: sys::File,
-    mode: Mode,
+    source: &'a sys::Stat,
     wrote: u64,
 }
 
 #[cfg(unix)]
-impl CopyDest {
-    fn new(file: sys::File, mode: Mode) -> Self {
+impl<'a> CopyDest<'a> {
+    fn new(file: sys::File, source: &'a sys::Stat) -> Self {
         Self {
             file,
-            mode,
+            source,
             wrote: 0,
         }
     }
 }
 
 #[cfg(unix)]
-impl Drop for CopyDest {
+impl Drop for CopyDest<'_> {
     fn drop(&mut self) {
+        // A copy onto itself that stopped halfway would cut the source.
+        if self.wrote < self.source.st_size as u64
+            && sys::fstat(self.file.fd()).is_ok_and(|dest| is_same_file(self.source, &dest))
+        {
+            return;
+        }
         let _ = sys::ftruncate(self.file.fd(), (self.wrote & ((1u64 << 63) - 1)) as i64);
-        let _ = sys::fchmod(self.file.fd(), self.mode);
+        let _ = sys::fchmod(self.file.fd(), self.source.st_mode as Mode);
     }
 }
 

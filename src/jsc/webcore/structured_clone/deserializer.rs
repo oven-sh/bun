@@ -1789,12 +1789,10 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     fn attached_value(&mut self) -> Result<JsLocal<'a>> {
         let (heap, index) = (self.heap, self.input.u32()? as usize);
         let pooled = match self.envelope()?.attached.all().get(index) {
-            Some(Attachment::Module(module)) => {
-                return Ok(module.to_js(heap).as_value());
-            }
+            Some(Attachment::Module(module)) => module.to_js(heap).as_value(),
             Some(Attachment::Memory(memory)) => {
                 let memory = heap.try_create_shared_wasm_memory(memory.as_ref());
-                return memory.map(JsLocal::as_value).ok_or(Failure::Invalid);
+                memory.map(JsLocal::as_value).ok_or(Failure::Invalid)?
             }
             Some(Attachment::Native(shared)) => shared.to_js(heap.default_realm()),
             Some(Attachment::Key(record)) => {

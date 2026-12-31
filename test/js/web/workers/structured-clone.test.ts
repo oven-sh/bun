@@ -812,6 +812,37 @@ for (const structuredCloneFn of [
   });
 }
 
+describe.each([
+  ["structuredClone", structuredClone],
+  [
+    "postMessage",
+    (value: unknown) => {
+      const { port1, port2 } = new MessageChannel();
+      try {
+        port1.postMessage(value);
+        return receiveMessageOnPort(port2)!.message;
+      } finally {
+        port1.close();
+      }
+    },
+  ],
+])("%s: a duplicated WebAssembly object keeps its identity", (_, clone) => {
+  function check(make: () => object) {
+    const [first, second, after] = [make(), make(), { x: 1 }];
+    const copy = clone([first, after, second, first, after, second, new Map([[first, after]])]);
+    expect(copy.map(it => copy.indexOf(it))).toEqual([0, 1, 2, 0, 1, 2, 6]);
+    expect(copy[0]).toBeInstanceOf(first.constructor);
+    expect(copy[0]).not.toBe(first);
+    expect(copy[6].get(copy[0])).toBe(copy[1]);
+  }
+
+  test("Module", () => check(() => new WebAssembly.Module(Buffer.from("\0asm\x01\0\0\0"))));
+
+  const memory = () => new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  // Under ASAN, `shared` is ignored without allow_user_segv_handler=1.
+  test.skipIf(isASAN && !(memory().buffer instanceof SharedArrayBuffer))("Memory", () => check(memory));
+});
+
 describe("reference pool survives a process boundary", () => {
   // One cold subprocess hop covering the whole identity matrix, so every platform object
   // type (X509Certificate, KeyObjects, Blob, File, ...) is deserialized in a fresh VM.

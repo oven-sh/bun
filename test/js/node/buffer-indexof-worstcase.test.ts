@@ -249,3 +249,34 @@ describe("Buffer#indexOf / lastIndexOf correctness", () => {
     expect(hay.lastIndexOf(needle)).toBe(at);
   });
 });
+
+describe.each([
+  ["no byte of the needle", "."],
+  ["its first and last byte", '"....."..'],
+  ["near misses", '"usXge"' + Buffer.alloc(700, ".") + '"uXage"'],
+  ["dense near misses", '"uXage"' + Buffer.alloc(30, ".")],
+])("Buffer#indexOf / lastIndexOf in a long haystack with %s", (_, filler) => {
+  const needle = Buffer.from('"usage"');
+
+  test.each([
+    [2048 + needle.length - 1, 1],
+    [2399, 1],
+    [40_000, 127],
+  ])("%d bytes", (length, step) => {
+    // A needle hangs over each end, and must not be found.
+    const outer = Buffer.alloc(length + 2, filler);
+    outer.set(needle);
+    outer.set(needle, outer.length - needle.length);
+    const hay = outer.subarray(1, -1);
+    expect([hay.indexOf(needle), hay.lastIndexOf(needle)]).toEqual([-1, -1]);
+
+    const wrong: number[] = [];
+    const original = Buffer.from(hay);
+    for (let at = 0; at + needle.length <= length; at += step) {
+      hay.set(original);
+      hay.set(needle, at);
+      if (hay.indexOf(needle) !== at || hay.lastIndexOf(needle) !== at) wrong.push(at);
+    }
+    expect(wrong).toEqual([]);
+  });
+});

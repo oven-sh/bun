@@ -1,27 +1,29 @@
 // lsquic's settings, HTTP/3 framing among them, belong to an engine. Node's options belong to a session.
-import { dlopen, FFIType, ptr } from "bun:ffi";
 import { socketFaultInjection } from "bun:internal-for-testing";
-import { afterAll, describe, expect, test } from "bun:test";
-import {
-  bunEnv,
-  bunExe,
-  expectRssDeltaBelow,
-  isASAN,
-  isLinux,
-  isWindows,
-  libcPathForDlopen,
-  normalizeBunSnapshot,
-  tempDir,
-} from "harness";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isLinux, normalizeBunSnapshot, tempDir } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { BlockList, SocketAddress } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { connect, listen, QuicEndpoint, type EndpointOptions, type SessionOptions } from "node:quic";
 import { inspect } from "node:util";
+import {
+  getsockopt,
+  IP_TTL,
+  IPPROTO_IP,
+  IPPROTO_IPV6,
+  IPV6_V6ONLY,
+  noDevFd,
+  receiveBufferSizes,
+  SO_RCVBUF,
+  SO_SNDBUF,
+  SOL_SOCKET,
+  udpSocketFd,
+} from "./udp-socket-options";
 
 const keysDir = join(import.meta.dir, "..", "test", "fixtures", "keys");
 const key = createPrivateKey(readFileSync(join(keysDir, "agent1-key.pem")));
@@ -1325,40 +1327,13 @@ describe.concurrent("the event loop", () => {
   });
 });
 
-describe.skipIf(isWindows)("endpoint UDP socket options", () => {
+describe.skipIf(noDevFd)("endpoint UDP socket options", () => {
   const listenOptions = { sni: { "*": { keys: [key], certs: [cert] } }, alpn: ["quic-test"] };
-  const [SOL_SOCKET, SO_TYPE, SO_SNDBUF, SO_RCVBUF, IP_TTL, IPV6_V6ONLY] = isLinux
-    ? [1, 3, 7, 8, 2, 26]
-    : [0xffff, 0x1008, 0x1001, 0x1002, 4, 27];
-  const [SOCK_DGRAM, IPPROTO_IP, IPPROTO_IPV6] = [2, 0, 41];
-
-  let lib: ReturnType<typeof openLibc> | undefined;
-  const openLibc = () =>
-    dlopen(libcPathForDlopen(), {
-      getsockopt: { args: [FFIType.int, FFIType.int, FFIType.int, FFIType.ptr, FFIType.ptr], returns: FFIType.int },
-      getsockname: { args: [FFIType.int, FFIType.ptr, FFIType.ptr], returns: FFIType.int },
-    });
-  afterAll(() => lib?.close());
-
-  function getsockopt(fd: number, level: number, option: number) {
-    const value = new Int32Array(1);
-    const { symbols } = (lib ??= openLibc());
-    return symbols.getsockopt(fd, level, option, ptr(value), ptr(new Uint32Array([4]))) === 0 ? value[0] : null;
-  }
-
-  // Finds this process's UDP socket bound to that address. An IPv6-only socket can get the port number that an IPv4 socket has.
-  function udpSocketFd({ family, port }: { family: string; port: number }) {
-    const sizeOfAddress = family === "ipv6" ? 28 : 16;
-    for (const fd of readdirSync("/dev/fd").map(Number)) {
-      if (getsockopt(fd, SOL_SOCKET, SO_TYPE) !== SOCK_DGRAM) continue;
-      const addr = new Uint8Array(128);
-      const size = new Uint32Array([addr.length]);
-      if (lib!.symbols.getsockname(fd, ptr(addr), ptr(size)) !== 0 || size[0] !== sizeOfAddress) continue;
-      // sin_port and sin6_port are both at offset 2, in network byte order.
-      if (((addr[2] << 8) | addr[3]) === port) return fd;
-    }
-    throw new Error(`no ${family} UDP socket is bound to port ${port}`);
-  }
+  test("an endpoint without udpReceiveBufferSize keeps the receive buffer of the OS", async () => {
+    await using server = await listen(() => {}, listenOptions);
+    const fd = udpSocketFd(server.address!);
+    expect(getsockopt(fd, SOL_SOCKET, SO_RCVBUF)).toBe(receiveBufferSizes().initial);
+  });
 
   test("udpReceiveBufferSize, udpSendBufferSize and udpTTL are set on the socket", async () => {
     await using server = await listen(() => {}, {

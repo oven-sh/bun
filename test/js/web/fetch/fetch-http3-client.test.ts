@@ -10,6 +10,15 @@ import { listen, QuicError } from "node:quic";
 import zlib from "node:zlib";
 import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
+import {
+  getsockopt,
+  HTTP3_RECV_BUFFER,
+  noDevFd,
+  receiveBufferSizes,
+  SO_RCVBUF,
+  SOL_SOCKET,
+  udpSocketFd,
+} from "../../node/quic/udp-socket-options";
 
 // In-process server with `http1: false` so the build under test binds UDP only.
 // A fetch that silently fell back to HTTP/1.1 would get ECONNREFUSED, which
@@ -220,6 +229,13 @@ describe("fetch protocol: http3", () => {
     const serve = () =>
       Bun.serve({ ...address, tls, http3: true, http1: false, fetch: () => new Response() }).stop(true);
     expect(serve).toThrow(`Failed to listen on UDP port ${port}`);
+  });
+
+  // One socket receives the packets of every connection. A burst that arrives before the HTTP thread reads again waits in its buffer.
+  test.skipIf(noDevFd)("the client's socket has a receive buffer of 1 MiB when the OS allows it", async () => {
+    const port = Number(await (await fetch(`${base}/client-port`, h3)).text());
+    const rcvbuf = getsockopt(udpSocketFd({ port }), SOL_SOCKET, SO_RCVBUF);
+    expect(rcvbuf).toBe(receiveBufferSizes(HTTP3_RECV_BUFFER).raised);
   });
 
   test("POST echo with headers", async () => {

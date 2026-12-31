@@ -116,6 +116,9 @@ pub(super) const MS_PER_SEC: u64 = 1_000;
 const CC_ALGO_CUBIC: c_uint = 1;
 const CC_ALGO_BBR: c_uint = 2;
 
+/// Node sets `SO_RCVBUF` only for a `udpReceiveBufferSize` above 0, which `apply_socket_options` does.
+const OS_DEFAULT_RECV_BUFFER: c_int = 0;
+
 struct BindConfig {
     host: Vec<u8>,
     port: u16,
@@ -918,6 +921,7 @@ impl QuicEndpoint {
                 cfg.flags,
                 on_data,
                 on_recv_error,
+                OS_DEFAULT_RECV_BUFFER,
             )
         };
         // `cfg.host` is an IP literal, so the failure is never a lookup's `dns_error`.

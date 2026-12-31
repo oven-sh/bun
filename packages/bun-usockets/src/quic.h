@@ -72,10 +72,11 @@ int us_quic_driver_is_pending(us_quic_driver_t *d);
 void us_quic_driver_set_ssl_ctx(us_quic_driver_t *d, struct ssl_ctx_st *ssl_ctx);
 
 /* A UDP socket for the driver's engines, and the `peer_ctx` of every lsquic_engine_packet_in call for it. Its user data is the us_quic_udp_t.
+ * `recv_buffer` is the SO_RCVBUF to ask for when the socket has less, or 0 for the OS default. The create does not fail when the OS gives less.
  * On failure it returns NULL, with the out-params as us_socket_group_listen describes them. */
 us_quic_udp_t *us_quic_udp_create(us_quic_driver_t *d, const char *host, int port, int flags, int *error, int *dns_error,
     void (*on_data)(struct us_udp_socket_t *, void *, int),
-    void (*on_recv_error)(struct us_udp_socket_t *, int, int))
+    void (*on_recv_error)(struct us_udp_socket_t *, int, int), int recv_buffer)
     __attribute__((nonnull(1, 5, 6)));  /* host and on_recv_error nullable */
 void *us_quic_udp_owner(us_quic_udp_t *qu);
 /* NULL once the fd has closed. */

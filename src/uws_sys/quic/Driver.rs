@@ -54,6 +54,7 @@ unsafe extern "C" {
         dns_error: *mut c_int,
         on_data: udp::DataCb<Udp>,
         on_recv_error: udp::RecvErrorCb<Udp>,
+        recv_buffer: c_int,
     ) -> Option<&Udp>;
     safe fn us_quic_udp_owner(udp: &Udp) -> *mut c_void;
     safe fn us_quic_udp_socket(udp: &Udp) -> Option<&udp::Socket>;
@@ -122,6 +123,7 @@ impl Driver {
     }
 
     /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`.
+    /// `recv_buffer` is the `SO_RCVBUF` to ask for when the socket has less, or 0 for the OS default.
     /// SAFETY: a callback does not use the `Udp` after the driver is closed or dropped.
     pub unsafe fn create_udp<H: Fn(&udp::WithUser<Udp>, udp::Packets<'_>) + Copy + 'static>(
         &self,
@@ -130,6 +132,7 @@ impl Driver {
         flags: c_int,
         _on_data: H,
         on_recv_error: udp::RecvErrorCb<Udp>,
+        recv_buffer: c_int,
     ) -> Result<&Udp, ListenError> {
         let mut failure = ListenError::default();
         // SAFETY: caller contract. C writes `failure` during the call.
@@ -143,6 +146,7 @@ impl Driver {
                 &raw mut failure.dns_error,
                 udp::on_data::<Udp, H>,
                 on_recv_error,
+                recv_buffer,
             )
         };
         udp.ok_or(failure)

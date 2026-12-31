@@ -155,6 +155,38 @@ server.stop(true);
     600_000,
   );
 
+  test.each([
+    ["a CommonJS module", 'import lib from "./lib.cjs";\nconsole.log(lib);\n'],
+    ["a namespace object", 'import * as lib from "./lib.mjs";\nconsole.log(lib);\n'],
+  ])(
+    "served page with --splitting whose script imports %s",
+    (_, script) =>
+      slot(() =>
+        expectInBothModes(
+          commandLine("--splitting"),
+          {
+            "a.html": page("A", "a.js"),
+            "a.js": script,
+            "lib.cjs": "module.exports = { a: 1 };\n",
+            "lib.mjs": "export const a = 1;\n",
+            "main.ts":
+              importPage("a") +
+              `declare const Bun: any;
+const server = Bun.serve({ port: 0, routes: { "/*": a } });
+const scripts = (a as any).files.filter((file: any) => file.loader === "js");
+for (const { path } of scripts) {
+  const response = await fetch(new URL("/" + path.split("/").pop(), server.url));
+  console.log(response.status, response.headers.get("content-type"));
+}
+server.stop(true);
+`,
+          },
+          "200 text/javascript;charset=utf-8\n".repeat(2),
+        ),
+      ),
+    600_000,
+  );
+
   test(
     "page with a plugin",
     () =>

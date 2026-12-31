@@ -281,7 +281,20 @@ impl<'a> Transpiler<'a> {
             entry_point,
             bun_ast::ImportKind::EntryPointBuild,
         ) {
-            Ok(r) if !r.flags.is_external() => return Ok(r),
+            Ok(mut r) if !r.flags.is_external() => {
+                // Dev server entry points are graph keys. An onResolve plugin can have
+                // named the link itself, which set_realpath kept in `pretty`.
+                if self.options.has_dev_server
+                    && let Some(path) = r.path()
+                    && path.is_symlink
+                    && path.is_file()
+                    && path.pretty == entry_point
+                {
+                    path.text = path.pretty;
+                    path.is_symlink = false;
+                }
+                return Ok(r);
+            }
             // A data: URL whose MIME type is not code; there is no module in it.
             Ok(r) if r.path_pair.primary.is_data_url() => {
                 Err(resolver::Error::ModuleNotFound.into())

@@ -159,20 +159,28 @@ pub fn detect_and_load_other_lockfile(
         ("yarn.lock", zstr!("yarn.lock")),
         ("pnpm-lock.yaml", zstr!("pnpm-lock.yaml")),
     ] {
-        let Ok(data) = File::openat(dir, name_z, O::RDONLY, 0).and_then(|file| file.read_to_end())
-        else {
-            continue;
-        };
-        found.push((name, name_z, data));
+        match File::openat(dir, name_z, O::RDONLY, 0).and_then(|file| file.read_to_end()) {
+            Err(err) if !err.is_unreadable_file(&bun_paths::Path::resolve(&[dir_path, name_z])) => {
+            }
+            data => found.push((name, name_z, data)),
+        }
     }
 
     for (i, &(name, name_z, ref data)) in found.iter().enumerate() {
         // The name of the lockfile to try if this one cannot be migrated.
         let next = found.get(i + 1).map(|next| next.0);
-        let migrate_result = match name {
-            "yarn.lock" => yarn::migrate_yarn_lockfile(manager, log, data, manifest_source),
-            "pnpm-lock.yaml" => migrate_pnpm_lockfile(manager, log, data, manifest_source),
-            _ => {
+        let migrate_result = match (name, data) {
+            (_, Err(err)) => Ok(LoadResult::Err(LoadResultErr {
+                step: LoadStep::ReadFile,
+                ..migrating_error(err.clone().into(), name_z)
+            })),
+            ("yarn.lock", Ok(data)) => {
+                yarn::migrate_yarn_lockfile(manager, log, data, manifest_source)
+            }
+            ("pnpm-lock.yaml", Ok(data)) => {
+                migrate_pnpm_lockfile(manager, log, data, manifest_source)
+            }
+            (_, Ok(data)) => {
                 let path = bun_paths::Path::resolve(&[dir_path, name.as_bytes()]);
                 let Ok(path) = path.check_len() else {
                     continue;
@@ -394,14 +402,16 @@ fn report_migrated(
     timer: &std::time::Instant,
     lockfile_name: &ZStr,
 ) {
-    if manager.options.log_level.is_silent() {
-        log.reset();
-        return;
-    }
+    let silent = manager.options.log_level.is_silent();
     if log.warnings.get() > 0 && !log.has_errors() {
-        Output::flush();
-        let _ = log.print(Output::error_writer());
+        if !silent {
+            Output::flush();
+            let _ = log.print(Output::error_writer());
+        }
         log.reset();
+    }
+    if silent {
+        return;
     }
     Output::print_elapsed(timer.elapsed().as_nanos() as f64 / 1_000_000.0);
     let lockfile_name = bstr::BStr::new(lockfile_name.as_bytes());

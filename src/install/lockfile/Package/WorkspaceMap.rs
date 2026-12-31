@@ -24,6 +24,28 @@ pub(crate) struct WorkspaceMap {
 
 type Map = StringArrayHashMap<Entry>;
 
+/// Of [`WorkspaceMap::process_names_array`].
+pub(crate) enum SearchError {
+    /// The search ended here. The path may be relative to the root.
+    Glob(bun_sys::Error),
+    Other(crate::Error),
+}
+
+impl From<bun_core::Error> for SearchError {
+    fn from(err: bun_core::Error) -> Self {
+        Self::Other(err.into())
+    }
+}
+
+impl From<SearchError> for crate::Error {
+    fn from(err: SearchError) -> Self {
+        match err {
+            SearchError::Glob(_) => Self::InstallFailed,
+            SearchError::Other(err) => err,
+        }
+    }
+}
+
 pub struct Entry {
     pub(crate) name: Box<[u8]>,
     pub(crate) version: Option<Box<[u8]>>,
@@ -267,8 +289,8 @@ fn add_glob_error(
     loc: bun_ast::Loc,
     user_pattern: &[u8],
     root_dir: &[u8],
-    err: &bun_sys::Error,
-) -> crate::Error {
+    err: bun_sys::Error,
+) -> SearchError {
     let failed_path = Path::resolve(&[root_dir, &err.path]);
     let _ = bun_ast::add_error_pretty!(
         log,
@@ -280,7 +302,7 @@ fn add_glob_error(
         <&'static str>::from(err.syscall),
         bun_core::fmt::escape_control_chars(&failed_path),
     );
-    crate::Error::InstallFailed
+    SearchError::Glob(err)
 }
 
 impl WorkspaceMap {
@@ -305,7 +327,7 @@ impl WorkspaceMap {
         let Some(arr) = NamesArray::from_expr(&q.expr, super::value_loc_of(source, q.loc)) else {
             return Ok(0);
         };
-        self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)
+        Ok(self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)?)
     }
 
     pub(crate) fn process_names_array(
@@ -316,7 +338,7 @@ impl WorkspaceMap {
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
         missing_workspace: MissingWorkspace<'_>,
-    ) -> crate::Result<u32> {
+    ) -> Result<u32, SearchError> {
         let workspace_names = self;
         let item_count = arr.len();
         if item_count == 0 {
@@ -339,7 +361,7 @@ impl WorkspaceMap {
                     arr.item_loc(source, i),
                     "Workspaces expects an array of strings, like:\n  <r><green>\"workspaces\"<r>: [\n    <green>\"path/to/package\"<r>\n  ]"
                 );
-                return Err(crate::Error::InvalidPackageJSON);
+                return Err(SearchError::Other(crate::Error::InvalidPackageJSON));
             };
 
             if matches!(input_path, b"" | b"." | b"./" | b".\\") {
@@ -442,7 +464,7 @@ impl WorkspaceMap {
                 walker.follow_matched_symlinks();
                 let mut iter = glob::walk::Iterator::new(&mut walker);
                 if let Err(e) = iter.init()? {
-                    return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
+                    return Err(add_glob_error(log, source, loc, user_pattern, root_dir, e));
                 }
 
                 loop {
@@ -450,13 +472,25 @@ impl WorkspaceMap {
                         Ok(Some(r)) => r,
                         Ok(None) => break,
                         Err(e) => {
+                            let dir = match path::basename(&e.path) {
+                                b"package.json" => path::dirname_or_root(&e.path),
+                                _ => &e.path,
+                            };
+                            let is_last_level = !strings::contains(glob_pattern, b"**")
+                                && path::components(glob_pattern).count()
+                                    == path::components(dir).count() + 1;
+                            if (is_last_level && negated.excludes(dir))
+                                || negated.excludes_all_in(dir)
+                            {
+                                continue;
+                            }
                             return Err(add_glob_error(
                                 log,
                                 source,
                                 loc,
                                 user_pattern,
                                 root_dir,
-                                &e,
+                                e,
                             ));
                         }
                     };
@@ -538,7 +572,7 @@ impl WorkspaceMap {
         }
 
         if orig_msgs_len != log.msgs.len() {
-            return Err(crate::Error::InstallFailed);
+            return Err(SearchError::Other(crate::Error::InstallFailed));
         }
 
         // Sort the names for determinism

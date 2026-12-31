@@ -45,12 +45,32 @@ struct InstalledFilter {
     store: BunStore,
 }
 
+/// Exits if `result` doesn't tell whether `path` exists.
+fn exists_or_exit<T>(path: &[u8], result: bun_sys::Maybe<T>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(err) if bun_install::prune::is_absent(&err) => false,
+        Err(err) => {
+            Output::err(
+                err,
+                "failed to read {}",
+                (bun_fmt::escape_control_chars(path),),
+            );
+            Global::exit(1);
+        }
+    }
+}
+
+fn exists(path: &Path) -> bool {
+    exists_or_exit(path, bun_sys::access(path, bun_sys::posix::F_OK))
+}
+
 impl InstalledFilter {
     /// `None` when there is no `node_modules`.
     fn init() -> Option<Self> {
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let node_modules = Path::from_parts(&[top_level_dir, b"node_modules"]);
-        bun_sys::exists_z(&node_modules).then(|| Self {
+        exists(&node_modules).then(|| Self {
             top_level_dir,
             store: BunStore::init(),
         })
@@ -81,7 +101,7 @@ impl InstalledFilter {
             ResolutionKind::Workspace(workspace) => {
                 // Resolve `..`: Windows treats one that is left in an absolute path as a literal name.
                 let workspace = workspace.slice(buf);
-                return bun_sys::exists_z(&Path::resolve(&[self.top_level_dir, workspace]));
+                return exists(&Path::resolve(&[self.top_level_dir, workspace]));
             }
             _ => {}
         }
@@ -89,12 +109,19 @@ impl InstalledFilter {
         let alias = lockfile.buffers.dependencies.as_slice()[dep_id]
             .name
             .slice(buf);
-        bun_sys::exists_z(&Path::from_parts(&[self.top_level_dir, dir, alias]))
-            || (or_in_store
-                && self
-                    .store
-                    .lookup(self.top_level_dir, name, resolution, buf)
-                    .is_some())
+        let is_in_store = or_in_store
+            && (self.store)
+                .lookup(self.top_level_dir, name, resolution, buf)
+                .is_some();
+        if is_in_store || exists(&Path::from_parts(&[self.top_level_dir, dir, alias])) {
+            return true;
+        }
+        if or_in_store {
+            // `BunStore` takes a folder that it cannot list for an empty one.
+            let store = Path::from_parts(&[self.top_level_dir, b"node_modules/.bun"]);
+            exists_or_exit(&store, Dir::open(&store));
+        }
+        false
     }
 }
 
@@ -149,6 +176,16 @@ impl PackageManagerCommand {
                 Global::exit(1);
             }
             LoadResult::Ok(_) => {}
+        }
+    }
+
+    /// For a command that saves the lockfile. A migration logs what it could not carry over.
+    pub(crate) fn exit_if_migration_failed(pm: &PackageManager, load_lockfile: &LoadResult) {
+        if load_lockfile.migrated_from().is_some() && pm.log.has_errors() {
+            if pm.options.log_level != LogLevel::Silent {
+                let _ = pm.log.print(Output::error_writer());
+            }
+            Global::exit(1);
         }
     }
 
@@ -812,6 +849,7 @@ impl PackageManagerCommand {
                 Global::exit(1);
             }
             Self::handle_load_lockfile_errors_for(&load_lockfile, log_level, "");
+            Self::exit_if_migration_failed(pm, &load_lockfile);
             if pm.options.dry_run {
                 if log_level != LogLevel::Silent {
                     bun_core::prettyln!(

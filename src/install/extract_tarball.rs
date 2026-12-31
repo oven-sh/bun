@@ -382,7 +382,7 @@ impl ExtractTarball {
                     }
                     let mut skipped_header = SkippedHeader(false);
 
-                    let _ = Archiver::extract_to_dir(
+                    let file_count = Archiver::extract_to_dir(
                         tgz_bytes,
                         extract_destination.fd(),
                         None,
@@ -398,6 +398,16 @@ impl ExtractTarball {
                         },
                     )?;
 
+                    if file_count == 0 {
+                        log.add_warning_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "The tarball for \"{}\" has no files below its top folder",
+                                bun_fmt::for_terminal(bstr::BStr::new(name)),
+                            ),
+                        );
+                    }
                     if skipped_header.0 {
                         self.warn_about_skipped_header(log);
                     }
@@ -529,8 +539,7 @@ impl ExtractTarball {
                 && !self.resolution.tag.is_git()
                 && let Some(scope_len) = strings::index_of_char(folder_name, b'/')
             {
-                let _ =
-                    bun_sys::make_path::make_path(cache_dir, &folder_name[..scope_len as usize]);
+                bun_sys::make_path::make_path(cache_dir, &folder_name[..scope_len as usize])?;
             }
 
             // Read it in the staging folder, so that a package.json that fails the install never

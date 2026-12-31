@@ -2274,6 +2274,88 @@ test.concurrent("isolated + publicHoistPattern: hoisted links follow their store
   expect(await file(join(nm, "no-deps", "package.json")).json()).toMatchObject({ version: "1.0.0" });
 });
 
+async function pruneWithMode(dir: string, folder: string, mode: number, ...args: string[]) {
+  chmodSync(join(dir, folder), mode);
+  try {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "prune", ...args],
+      env: installEnv(dir),
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: lines(stdout).slice(2), stderr: out(stderr), exitCode };
+  } finally {
+    chmodSync(join(dir, folder), 0o755);
+  }
+}
+
+test.concurrent.skipIf(isWindows || isRoot).each([
+  ["hoisted", "node_modules/@scope"],
+  ["hoisted", "node_modules/no-deps"],
+  ["hoisted", "node_modules/no-deps/node_modules"],
+  ["hoisted", "node_modules/one-dep/node_modules"],
+  ["hoisted", "packages/a/node_modules"],
+  ["isolated", "node_modules/@scope"],
+  ["isolated", "node_modules/.bun"],
+  ["isolated", "packages/a/node_modules"],
+] as const)("%s: a folder that cannot be opened is an error: %s", async (linker, folder) => {
+  const dir = await setupWorkspaces(linker, {
+    root: { dependencies: { "no-deps": "2.0.0", "one-dep": "1.0.0" } },
+    packages: { a: {} },
+  });
+  mkdirSync(join(dir, folder), { recursive: true });
+  const failure = { stderr: `error: failed to open ${folder}: EACCES (Permission denied)`, exitCode: 1 };
+
+  expect(await pruneWithMode(dir, folder, 0o000)).toEqual({ stdout: [], ...failure });
+
+  // The rest is still found and removed.
+  const junk = plant(dir, "node_modules/junk");
+  for (const args of [["--dry-run"], []]) {
+    expect(await pruneWithMode(dir, folder, 0o000, ...args)).toEqual({
+      stdout: expect.arrayContaining(["- junk"]),
+      ...failure,
+    });
+  }
+  expect(existsSync(junk)).toBeFalse();
+});
+
+test.concurrent.skipIf(isWindows || isRoot).each([
+  ["hoisted", "node_modules/.bin", 0o555],
+  ["hoisted", "node_modules/.bin", 0o000],
+  ["isolated", "node_modules/.bin", 0o555],
+  ["isolated", "node_modules/.bun/node_modules", 0o555],
+  ["isolated", "node_modules/.bun/node_modules", 0o000],
+] as const)("%s: a link that cannot be removed is an error: %s (%o)", async (linker, folder, mode) => {
+  const dir = await setupWithLinker(linker, { name: "foo", devDependencies: { "what-bin": "1.0.0" } });
+
+  expect(await pruneWithMode(dir, folder, mode, "--production")).toMatchObject({
+    stderr: `error: failed to ${mode ? `remove ${folder}/what-bin` : `open ${folder}`}: EACCES (Permission denied)`,
+    exitCode: 1,
+  });
+});
+
+test.concurrent
+  .skipIf(isWindows || isRoot)
+  .each([
+    "node_modules/.bun/node_modules/@scope",
+    "node_modules/.bun/no-deps@1.0.0/node_modules/no-deps",
+    "node_modules/.bun/no-deps@1.0.0/node_modules/no-deps/node_modules",
+  ])("isolated: a folder that may have dead links and cannot be opened is an error: %s", async folder => {
+  const dir = await setupWithLinker("isolated", {
+    name: "foo",
+    dependencies: { "no-deps": "1.0.0" },
+    devDependencies: { "a-dep": "1.0.1" },
+  });
+  mkdirSync(join(dir, folder), { recursive: true });
+
+  expect(await pruneWithMode(dir, folder, 0o000, "--production")).toMatchObject({
+    stderr: `error: failed to open ${folder}: EACCES (Permission denied)`,
+    exitCode: 1,
+  });
+});
+
 test.concurrent.skipIf(isWindows || isRoot)(
   "a failed deletion is reported, the rest is removed, exit code 1",
   async () => {

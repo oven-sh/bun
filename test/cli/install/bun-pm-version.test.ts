@@ -554,6 +554,26 @@ describe.concurrent("bun pm version", () => {
       expect(code3).toBe(1);
     });
 
+    it("prints what git said when the tag cannot be created", async () => {
+      const testDir = await setupGitTest();
+      expect((await runCommand(["git", "tag", "v1.0.1"], testDir)).code).toBe(0);
+
+      const { error, code } = await runCommand([bunExe(), "pm", "version", "patch"], testDir, false);
+
+      expect(error).toMatch(/^error: Git tag failed \(code: 128\)\n.*'v1\.0\.1'/);
+      expect(code).toBe(1);
+    });
+
+    it("does not call the working directory dirty when git status fails", async () => {
+      const testDir = setupTest();
+      await Bun.write(join(testDir, ".git"), "not a link to a repository");
+
+      const { error, code } = await runCommand([bunExe(), "pm", "version", "patch"], testDir, false);
+
+      expect(error).toMatch(/^error: Git status failed \(code: 128\)\n.*\.git/);
+      expect(code).toBe(1);
+    });
+
     it("allows dirty working directory with --force flag", async () => {
       const testDir = await setupGitTest();
 

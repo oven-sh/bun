@@ -618,6 +618,7 @@ pub struct PackageManager {
     pub(crate) trusted_deps_to_add_to_package_json: Vec<Box<[u8]>>,
 
     pub any_failed_to_install: bool,
+    pub removals: crate::prune::Removals,
 
     // When adding a `file:` dependency in a workspace package, we want to install it
     // relative to the workspace root, but the path provided is relative to the
@@ -949,6 +950,14 @@ impl PackageManager {
     #[inline]
     pub(crate) fn set_verbose_install(v: bool) {
         VERBOSE_INSTALL.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether a command that ran `install_with_manager` exits with 1.
+    pub fn has_failed(&self) -> bool {
+        self.any_failed_to_install || self.removals.any_failed()
+    }
+    /// False with an install command's `--silent`, and in the runtime with `logLevel = "error"`.
+    pub(crate) fn prints_warnings() -> bool {
+        (bun_ast::DEFAULT_LOG_LEVEL.load()).at_least(bun_ast::Level::Warn)
     }
 
     /// Associated-fn spelling that forwards to the free [`init`] so callers
@@ -1530,6 +1539,7 @@ fn allocate_package_manager(
         wr!(known_npm_aliases, NpmAliasMap::default());
         wr!(trusted_deps_to_add_to_package_json, Vec::new());
         wr!(any_failed_to_install, false);
+        wr!(removals, Default::default());
         wr!(updating_packages, StringArrayHashMap::default());
         wr!(updating_catalogs, Vec::new());
         wr!(update_target_workspaces, None);
@@ -1853,7 +1863,8 @@ fn find_workspace_root<'a>(
     )>,
     mut last_name: Option<&mut Box<[u8]>>,
 ) -> Result<Option<(&'a [u8], bun_sys::File, PackageNameHash)>, Error> {
-    let found = find_workspace_root_above(
+    let mut ignored = None;
+    let mut found = find_workspace_root_above(
         walk,
         child_cwd,
         log,
@@ -1861,21 +1872,34 @@ fn find_workspace_root<'a>(
             .as_mut()
             .map(|(names, cache)| (&mut **names, &mut **cache)),
         last_name.as_deref_mut(),
+        &mut ignored,
     )?;
-    if found.is_some() {
-        return Ok(found);
-    }
     // A workspace can be a symlink to a folder outside the root. The root is then only found above
     // the path that the user typed to get here.
-    let Some(child_cwd) = path_as_typed(child_cwd) else {
-        return Ok(None);
-    };
-    *walk = PackageJsonWalk::new(child_cwd);
-    walk.next_dir = directory_above(child_cwd);
-    if let Some((names, _)) = &mut members {
-        **names = Package::WorkspaceMap::WorkspaceMap::init();
+    if found.is_none()
+        && let Some(child_cwd) = path_as_typed(child_cwd)
+    {
+        *walk = PackageJsonWalk::new(child_cwd);
+        walk.next_dir = directory_above(child_cwd);
+        if let Some((names, _)) = &mut members {
+            **names = Package::WorkspaceMap::WorkspaceMap::init();
+        }
+        found = find_workspace_root_above(walk, child_cwd, log, members, last_name, &mut ignored)?;
     }
-    find_workspace_root_above(walk, child_cwd, log, members, last_name)
+    if found.is_none()
+        && let Some((root, err)) = ignored
+        && PackageManager::prints_warnings()
+    {
+        bun_core::warn!(
+            "ignoring the workspace root \"{}\": failed to read \"{}\": {}",
+            bun_core::fmt::escape_control_chars(root),
+            bun_core::fmt::escape_control_chars(&Path::resolve(&[root, &err.path])),
+            bstr::BStr::new(err.name()),
+        );
+        bun_core::note!("fix that path or exclude it in \"workspaces\"");
+        Output::flush();
+    }
+    Ok(found)
 }
 
 /// Returns `dir` as `$PWD` spells it, which keeps the symlinks that the user went through. The
@@ -1904,6 +1928,7 @@ fn path_as_typed(_: &[u8]) -> Option<&'static [u8]> {
     None
 }
 
+/// `ignored` receives a root that lists `child_cwd` and whose search failed before it got there.
 fn find_workspace_root_above<'a>(
     walk: &mut PackageJsonWalk<'a>,
     child_cwd: &[u8],
@@ -1913,6 +1938,7 @@ fn find_workspace_root_above<'a>(
         &mut WorkspacePackageJSONCache,
     )>,
     mut last_name: Option<&mut Box<[u8]>>,
+    ignored: &mut Option<(&'a [u8], bun_sys::Error)>,
 ) -> Result<Option<(&'a [u8], bun_sys::File, PackageNameHash)>, Error> {
     // Finding the workspace root must not depend on its package.json being writable.
     while let Some((parent, opened)) = walk.next(bun_sys::O::RDONLY) {
@@ -1979,9 +2005,9 @@ fn find_workspace_root_above<'a>(
                 break;
             };
             let log = bun_ast::Log::init();
-            // An error here is about some other workspace. A command that needs that workspace
-            // reports it later.
-            let _ = workspace_names.process_names_array(
+            // If `child_cwd` is found, an error is about some other workspace. A command that needs
+            // that workspace reports it later.
+            let searched = workspace_names.process_names_array(
                 workspace_package_json_cache,
                 &log,
                 names,
@@ -2001,10 +2027,30 @@ fn find_workspace_root_above<'a>(
                 return Ok(Some((parent, json_file, name_hash)));
             }
 
+            if let Err(Package::WorkspaceMap::SearchError::Glob(err)) = searched
+                && Package::WorkspaceMap::WorkspaceMap::lists(names, &json_source, child_cwd)
+                && WorkspacePackageJSONCache::default()
+                    .get_with_path(
+                        &bun_ast::Log::init(),
+                        &package_json_in(child_cwd),
+                        Default::default(),
+                    )
+                    .unwrap()
+                    .is_ok_and(|json| has_name(&json.root))
+            {
+                *ignored = Some((parent, err));
+            }
+
             break;
         }
     }
     Ok(None)
+}
+
+fn has_name(package_json: &bun_ast::Expr) -> bool {
+    package_json.get(b"name").is_some_and(
+        |name| matches!(&name.data, bun_ast::ExprData::EString(it) if !it.data.slice().is_empty()),
+    )
 }
 
 /// Returns true if `dir` is sticky and group- or world-writable, like `/tmp`. Any local user can
@@ -2063,9 +2109,7 @@ fn find_project<'a>(
         {
             Ok(json) if OF_A_PROJECT.iter().any(|key| json.root.get(key).is_some()) => {
                 project = Some(dir);
-                is_named = json.root.get(b"name").is_some_and(|name| {
-                    matches!(&name.data, bun_ast::ExprData::EString(it) if !it.data.slice().is_empty())
-                });
+                is_named = has_name(&json.root);
             }
             Ok(_) => {
                 topmost = Some(dir);
@@ -2758,6 +2802,15 @@ fn init_with_runtime_once(
     {
         match (manager.lockfile).load_from_dir(dir.fd(), Some(&manager.options), log) {
             lockfile::LoadResult::Ok(_) => {}
+            lockfile::LoadResult::Err(cause) if PackageManager::prints_warnings() => {
+                bun_core::warn!(
+                    "ignoring lockfile: failed to {} {}: {}",
+                    cause.step.verb(),
+                    bstr::BStr::new(cause.lockfile_path.as_bytes()),
+                    cause.value.name(),
+                );
+                manager.lockfile.init_empty();
+            }
             _ => manager.lockfile.init_empty(),
         }
         // Workspace paths are relative to `root_dir`. A lockfile records them relative to its own
@@ -2806,7 +2859,7 @@ fn parse_runtime_root(
 ) -> crate::Result<()> {
     let path = package_json_in(root_dir);
     // The messages in this log point into `source`.
-    let parse_log = bun_ast::Log::init();
+    let mut parse_log = bun_ast::Log::init();
     // Cloned because the `workspaces` walk below may grow the cache holding this entry.
     let (source, json) = {
         let entry = manager
@@ -2837,6 +2890,17 @@ fn parse_runtime_root(
             lockfile.append_package(&root)?;
             Ok(())
         });
+    if let Err(err) = &result
+        && PackageManager::prints_warnings()
+    {
+        // A syntax error comes before the error that names its workspace.
+        let last_error = (parse_log.msgs.get_mut().iter()).rfind(|m| m.kind == bun_ast::Kind::Err);
+        bun_core::warn!(
+            "ignoring overrides, catalogs and workspaces in {}: {}",
+            bun_core::fmt::escape_control_chars(&path),
+            bstr::BStr::new(last_error.map_or_else(|| err.name().as_bytes(), |m| &m.data.text[..])),
+        );
+    }
     if parse_log.has_errors() {
         parse_log.append_to(log);
     }

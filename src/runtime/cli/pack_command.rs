@@ -17,6 +17,7 @@ use bun_install::PackageManager;
 use bun_install::package_manager::LogLevel;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
+use bun_install::prune::is_absent;
 use bun_install_types::DependencyGroup;
 use bun_js_printer as js_printer;
 use bun_parsers::json as JSON;
@@ -459,15 +460,6 @@ fn print_ignored(
     Output::flush();
 }
 
-/// Returns true if `errno` means that nothing exists at the path. `ELOOP` comes from a cycle of
-/// symlinks.
-fn is_absent(errno: bun_sys::E) -> bool {
-    matches!(
-        errno,
-        bun_sys::E::ENOENT | bun_sys::E::ENOTDIR | bun_sys::E::ENAMETOOLONG | bun_sys::E::ELOOP
-    )
-}
-
 const ITERABLE: bun_sys::OpenDirOptions = bun_sys::OpenDirOptions {
     iterate: true,
     no_follow: false,
@@ -499,7 +491,7 @@ fn open_subdir(dir: &Dir, entry_name: &[u8], entry_subpath: &ZStr) -> Dir {
 fn open_dir_if_present(root_dir: &Dir, subpath: &ZStr) -> Option<Dir> {
     match root_dir.open_dir(subpath.as_bytes(), ITERABLE) {
         Ok(dir) => Some(dir),
-        Err(err) if is_absent(err.get_errno()) => None,
+        Err(err) if is_absent(&err) => None,
         Err(err) => fail_open_dir(err.into(), subpath.as_bytes()),
     }
 }
@@ -758,7 +750,7 @@ fn add_bundled_dep(
             b"package.json",
             bytes,
         )),
-        Err(err) if is_absent(err.get_errno()) || err.get_errno() == bun_sys::E::EISDIR => None,
+        Err(err) if is_absent(&err) || err.get_errno() == bun_sys::E::EISDIR => None,
         Err(err) => {
             Output::err(
                 err,
@@ -774,6 +766,12 @@ fn add_bundled_dep(
             .inspect(|json| drop_shadowed_properties(*json))
     };
     let mut json = parse();
+    if source.is_some() && json.is_none() && log_level != LogLevel::Silent {
+        bun_core::warn!(
+            "skipping dependencies of \"{}\": failed to parse its package.json",
+            bun_core::fmt::escape_control_chars(&subpath),
+        );
+    }
 
     // A folder whose real path below the project has no `node_modules` component is a workspace
     // or a linked folder, not an installed copy. The walk for installed copies reads no ignore
@@ -1230,7 +1228,7 @@ pub(crate) fn bin_kind_without_following_symlinks(
         // of its target.
         let stat = match bun_sys::lstat(&Path::join(&[abs_workspace_path, &bin_path[..end]])) {
             Ok(stat) => stat,
-            Err(err) if is_absent(err.get_errno()) => break,
+            Err(err) if is_absent(&err) => break,
             Err(err) => fail_file(err, "stat", bin_path),
         };
         let kind = bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode);

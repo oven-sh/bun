@@ -242,6 +242,31 @@ it("bun.lockb prints a text bun.lock without opening .env", async () => {
   ]);
 });
 
+it("only bun.lockb stands for the bun.lock of its own folder", async () => {
+  using dir = tempDir("lockb-missing", { "bun.lock": textBunLock, "project/bun.lock": textBunLock, "empty": {} });
+  const cwd = String(dir);
+  const notFound = (path: string) => ({
+    stdout: "",
+    stderr: `error: lockfile not found: "${join(cwd, path)}"\n`,
+    exitCode: 1,
+  });
+  const missing = ["other.lockb", join("missing", "bun.lockb"), join("empty", "bun.lockb")];
+
+  expect(await Promise.all(missing.map(path => run(cwd, path)))).toEqual(missing.map(notFound));
+  expect(await run(join(cwd, "empty"), join("..", "project", "bun.lockb"))).toEqual(printedTextBunLock);
+});
+
+it.skipIf(isWindows || isRoot)("a .lockb that cannot be read is an error", async () => {
+  using dir = tempDir("lockb-unreadable", { "bun.lock": textBunLock, "other.lockb": "" });
+  chmodSync(join(String(dir), "other.lockb"), 0o000);
+
+  expect(await run(String(dir), "other.lockb")).toEqual({
+    stdout: "",
+    stderr: "error reading lockfile: EACCES\n",
+    exitCode: 1,
+  });
+});
+
 // Root can list any directory, so the command runs as "nobody".
 const canRunAsNobody =
   isLinux && isRoot && !!Bun.which("runuser") && /^nobody:/m.test(readFileSync("/etc/passwd", "utf8"));

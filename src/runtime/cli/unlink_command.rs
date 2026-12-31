@@ -41,7 +41,11 @@ impl UnlinkCommand {
 
         let node_modules: Dir = link_command::open_global_node_modules(manager, &mut *ctx)?;
 
-        link_command::link_global_bins(manager, &node_modules, &lockfile, &package, true);
+        bun_install::prune::unlink_global_bins(manager, &link_path);
+        // The package stays registered, so that the command can run again.
+        if manager.removals.any_failed() {
+            Global::crash();
+        }
 
         if let Err(e) = node_modules.delete_tree(name) {
             if manager.options.log_level != LogLevel::Silent {

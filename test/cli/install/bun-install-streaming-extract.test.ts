@@ -1542,13 +1542,13 @@ function readFiles(root: string): Record<string, string> {
 // Installs `tgz` as `stream-pkg`, `installs` times with one cache, and returns what each install left.
 // "file": a `file:` tarball, which goes to the buffered extractor.
 // "buffered" and "streaming": downloaded, from the registry or as a URL dependency, and extracted that way.
-// `files`: also what `readFiles` finds in the installed package.
+// `files`: also what `readFiles` finds in the installed package. `warnings`: also the first warning.
 // `gzipEncoded`: the server compresses `tgz` and says so with `Content-Encoding: gzip`.
 type ExtractPath = "file" | "buffered" | "streaming";
 async function installStreamPkg(
   path: ExtractPath,
   tgz: Buffer,
-  { installs = 1, url = false, trusted = false, files = false, gzipEncoded = false } = {},
+  { installs = 1, url = false, trusted = false, files = false, warnings = false, gzipEncoded = false } = {},
 ) {
   const sha = (algorithm: string, encoding: "hex" | "base64") => createHash(algorithm).update(tgz).digest(encoding);
   // A tarball is streamed only if its body arrives in more than one piece. The first
@@ -1604,6 +1604,7 @@ async function installStreamPkg(
       tmp: readdirSync(tmp),
       exitCode,
       ...(files ? { files: readFiles(join(String(dir), "node_modules", "stream-pkg")) } : {}),
+      ...(warnings ? { warning: stderr.match(/^warn: .*$/m)?.[0] } : {}),
     });
   }
   // They read `tmp`, which is deleted together with `dir`.
@@ -1848,6 +1849,16 @@ describe.concurrent("gzip trailer", () => {
     expect(stderr).toContain("Streamed ");
     expect(readFiles(join(String(dir), "node_modules", "stream-pkg"))["index.js"]).toBe(`module.exports = "GOOD";\n`);
     expect(exitCode).toBe(0);
+  });
+
+  // As with npm and pnpm. The hoisted linker did not find such a package in the cache once there was a lockfile.
+  test.each([
+    ["no package.json", "package/index.js", undefined],
+    ["no top folder", "index.js", 'warn: The tarball for "stream-pkg" has no files below its top folder'],
+  ])("a registry tarball with %s installs every time (buffered)", async (_, name, warning) => {
+    const tgz = gzipSync(Buffer.concat([...tarFile(name, Buffer.from("")), Buffer.alloc(1024)]));
+    const installed = expect.objectContaining({ error: undefined, warning, installed: true, exitCode: 0 });
+    expect(await installStreamPkg("buffered", tgz, { installs: 2, warnings: true })).toEqual([installed, installed]);
   });
 
   // The tar reader skips each block as damaged: an archive without entries, which was

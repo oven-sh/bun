@@ -7,7 +7,6 @@ use bstr::BStr;
 use crate::Error;
 use crate::ShellCompletions;
 use crate::bun_fs::FileSystem;
-use bun_core::strings;
 use bun_core::{Global, Output};
 
 use super::add_catalog;
@@ -116,9 +115,7 @@ pub fn update_package_json_and_install_with_manager(
     )?;
 
     // `bun patch` prepares the patch first, and its caller exits.
-    if manager.any_failed_to_install
-        && !matches!(manager.options.patch_features, PatchFeatures::Patch)
-    {
+    if manager.has_failed() && !matches!(manager.options.patch_features, PatchFeatures::Patch) {
         Global::exit(1);
     }
     Ok(())
@@ -393,7 +390,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         && manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
         && !any_changes
     {
-        Global::exit(u32::from(manager.any_failed_to_install));
+        Global::exit(u32::from(manager.has_failed()));
     }
     remove_leftover_node_modules(manager);
 
@@ -431,7 +428,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
     let buffers = &manager.lockfile.buffers;
     for request in manager.update_requests.iter() {
         // A path or URL has no name here.
-        if request.name.is_empty() {
+        if !crate::package_installer::alias_is_safe_install_target(request.name) {
             continue;
         }
         // Only top-level folders are removed. Nested copies are left alone.
@@ -446,27 +443,14 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
                     .any(|(dep, id)| dep.name_hash == hash && id.is_some())
             }
         };
-        if !left {
-            continue;
+        if left {
+            crate::prune::remove_top_level(manager, &node_modules, request.name);
         }
-        // Don't go through a symlink at `@scope`.
-        if let Some((scope, _)) = strings::split_once_char(request.name, b'/')
-            && crate::prune::remove_planted_link(
-                &bun_sys::Dir::cwd(),
-                &bun_core::ZBox::from_bytes([b"node_modules/".as_slice(), scope].concat()),
-            )
-            .is_err()
-        {
-            continue;
-        }
-        let _ = node_modules.delete_tree(request.name);
     }
 
-    crate::prune::prune_bins(&node_modules);
+    crate::prune::prune_bins(manager, &node_modules, b"node_modules");
     if manager.options.global {
-        let mut global_node_modules = bun_paths::Path::from_top_level_dir();
-        global_node_modules.push(b"node_modules");
-        crate::prune::prune_global_bins(manager.options.bin_path.as_bytes(), &global_node_modules);
+        crate::prune::prune_global_bins(manager);
         // A removed package may have owned a bin name that a remaining package also provides.
         crate::bin_real::link_free_global_bins(&manager.lockfile, manager.options.bin_path);
     }
@@ -537,7 +521,7 @@ pub fn update_package_json_and_install_and_cli(
         patch_package::prepare_patch(manager)?;
     }
 
-    if manager.any_failed_to_install {
+    if manager.has_failed() {
         Global::exit(1);
     }
 

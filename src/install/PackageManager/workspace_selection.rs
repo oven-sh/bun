@@ -131,12 +131,16 @@ impl NegatedWorkspaces {
     /// Only call this for a `dir` that a glob entry matched. A workspace that's listed by its exact
     /// path is never excluded.
     pub fn excludes(&self, dir: &[u8]) -> bool {
-        // `dir/**` also removes `dir` itself, as in npm.
+        (self.0.iter()).any(|glob| bun_glob::r#match(glob, dir).matches())
+            || self.excludes_all_in(dir)
+    }
+
+    /// `dir/**` also removes `dir` itself, as in npm.
+    pub(crate) fn excludes_all_in(&self, dir: &[u8]) -> bool {
         self.0.iter().any(|glob| {
-            bun_glob::r#match(glob, dir).matches()
-                || glob
-                    .strip_suffix(b"/**")
-                    .is_some_and(|base| bun_glob::r#match(base, dir).matches())
+            glob.strip_suffix(b"/**").is_some_and(|base| {
+                bun_glob::r#match(base, dir).matches() || bun_glob::r#match(glob, dir).matches()
+            })
         })
     }
 }

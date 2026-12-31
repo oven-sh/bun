@@ -2194,7 +2194,7 @@ pub(crate) fn install_isolated_packages(
                             );
                             Output::flush();
                             if installer.manager().options.enable.fail_early() {
-                                Global::exit(1);
+                                installer.exit_early();
                             }
                             CompleteState::Fail
                         } else {
@@ -2408,7 +2408,7 @@ pub(crate) fn install_isolated_packages(
                             );
                             Output::flush();
                             if installer.manager().options.enable.fail_early() {
-                                Global::exit(1);
+                                installer.exit_early();
                             }
                             installer.set_step(entry_id, Step::Done);
                             installer.on_task_complete(entry_id, CompleteState::Fail);
@@ -2438,7 +2438,7 @@ pub(crate) fn install_isolated_packages(
 
             if let Some(err) = wait.err {
                 Output::err(err, "failed to install packages", format_args!(""));
-                Global::exit(1);
+                wait.installer.exit_early();
             }
         }
         installer.tasks_in_flight.wait();

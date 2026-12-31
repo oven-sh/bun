@@ -810,6 +810,110 @@ importers:
     expect(fs.readFileSync(join(dir, "bun.lock"), "utf8")).not.toContain("@w/a");
   });
 
+  const emptyPnpmLock = { "pnpm-lock.yaml": "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n" };
+
+  test.skipIf(isWindows || isRoot).each([
+    ["install", "without a lockfile", {}],
+    ["install", "with pnpm-lock.yaml", emptyPnpmLock],
+    ["install --silent", "with pnpm-lock.yaml", emptyPnpmLock],
+    ["pm migrate", "with pnpm-lock.yaml", emptyPnpmLock],
+  ])("bun %s fails when it cannot be read, %s", async (command, _, lockfile) => {
+    await using dir = tempDir("pnpm-workspace-yaml-unreadable", {
+      "package.json": JSON.stringify(rootPackageJson),
+      "pnpm-workspace.yaml": workspaceYaml,
+      ...lockfile,
+    });
+    fs.chmodSync(join(dir, "pnpm-workspace.yaml"), 0o000);
+
+    const { stderr, exitCode } = await runBun(dir, ...command.split(" "));
+    expect(stderr).toContain("error: failed to read pnpm-workspace.yaml: EACCES");
+    expect(fs.existsSync(join(dir, "bun.lock"))).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["install --silent", "pm migrate", "pm trust a"])("bun %s fails when it does not parse", async command => {
+    const manifest = JSON.stringify({ name: "a", version: "1.0.0", scripts: { postinstall: "echo ran" } });
+    await using dir = tempDir("pnpm-workspace-yaml-invalid", {
+      "package.json": JSON.stringify({ dependencies: { a: "file:./a" } }),
+      "a/package.json": manifest,
+      "node_modules/a/package.json": manifest,
+      "pnpm-workspace.yaml": "packages: [",
+      "pnpm-lock.yaml": `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: file:./a
+        version: file:a
+packages:
+  a@file:a:
+    resolution: {directory: a, type: directory}
+snapshots:
+  a@file:a: {}
+`,
+    });
+
+    const { exitCode } = await runBun(dir, ...command.split(" "));
+    expect(fs.existsSync(join(dir, "bun.lock"))).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["install", "install --silent", "pm migrate"])(
+    "bun %s fails on a manifest that does not parse",
+    async command => {
+      using registry = Bun.serve({ port: 0, fetch: () => new Response("<html>") });
+      await using dir = tempDir("pnpm-manifest-invalid", {
+        "package.json": JSON.stringify({ dependencies: { a: "npm:@scope/a@1.0.0" } }),
+        "bunfig.toml": `[install.scopes]\nscope = "${registry.url}"\n`,
+        "pnpm-lock.yaml": `lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: npm:@scope/a@1.0.0
+        version: '@scope/a@1.0.0'
+packages:
+  '@scope/a@1.0.0':
+    resolution: {integrity: sha512-${Buffer.alloc(64).toString("base64")}}
+snapshots:
+  '@scope/a@1.0.0': {}
+`,
+      });
+
+      const { exitCode } = await runBun(dir, ...command.split(" "), "--lockfile-only");
+      expect(fs.existsSync(join(dir, "bun.lock"))).toBe(false);
+      expect(exitCode).toBe(1);
+    },
+  );
+
+  test("a folder of that name is ignored, as by pnpm", async () => {
+    await using dir = tempDir("pnpm-workspace-yaml-folder", {
+      "package.json": JSON.stringify(rootPackageJson),
+      "pnpm-workspace.yaml": {},
+      ...emptyPnpmLock,
+    });
+
+    expect(await runBun(dir, "install")).toMatchObject({ stderr: expect.not.stringContaining("error:"), exitCode: 0 });
+  });
+
+  test.skipIf(isWindows || isRoot).each(["package-lock.json", "yarn.lock", "pnpm-lock.yaml"])(
+    "a %s that cannot be read is treated like one that does not parse",
+    async name => {
+      await using dir = tempDir("foreign-lockfile-unreadable", {
+        "package.json": JSON.stringify({ dependencies: { a: "file:./a" } }),
+        "a/package.json": "{}",
+        [name]: "",
+      });
+      fs.chmodSync(join(dir, name), 0o000);
+
+      const results = [];
+      for (const command of ["pm migrate", "install --frozen-lockfile", "install"])
+        results.push(await runBun(dir, ...command.split(" ")));
+      const failed = expect.stringMatching(/failed to read lockfile/);
+      expect(results).toMatchObject([1, 1, 0].map(exitCode => ({ stderr: failed, exitCode })));
+    },
+  );
+
   // A 0444 package.json does not stop root from writing it, and the mode bits mean something else on Windows.
   test.skipIf(isWindows || isRoot).each([
     ["without a lockfile", {}],

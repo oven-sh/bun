@@ -491,7 +491,7 @@ impl LoadResult {
         matches!(self, LoadResult::Ok(ok) if ok.migrated == Migrated::Pnpm)
     }
 
-    pub(crate) fn migrated_from(&self) -> Option<&'static str> {
+    pub fn migrated_from(&self) -> Option<&'static str> {
         match self {
             LoadResult::Ok(LoadResultOk { migrated, .. }) => match migrated {
                 Migrated::None => None,
@@ -1952,7 +1952,17 @@ impl<'a> Printer<'a> {
         // git's textconv hands over `<random>_bun.lockb`. `bun bun.lockb` also prints a bun.lock.
         let load_from_disk = match File::read_from(Fd::cwd(), &lockfile_path) {
             Ok(bytes) => lockfile.load_from_bytes(None, bytes, log),
-            Err(_) => lockfile.load_from_dir(Fd::cwd(), None, log),
+            Err(err) if err.is_unreadable_file(&lockfile_path) => {
+                LoadResultErr::of(LoadStep::ReadFile, err.into(), LockfileFormat::Binary)
+            }
+            Err(_)
+                if bun_paths::basename(&lockfile_path) == b"bun.lockb"
+                    && sys::chdir(&Path::from(bun_paths::dirname_or_root(&lockfile_path)))
+                        .is_ok() =>
+            {
+                lockfile.load_from_dir(Fd::cwd(), None, log)
+            }
+            Err(_) => LoadResult::NotFound,
         };
         match load_from_disk {
             crate::lockfile::LoadResult::Err(cause) => {

@@ -276,11 +276,13 @@ impl Scripts {
             resolution.tag,
             allow_node_gyp,
         );
-        // A `link:` or `file:` dependency may point to a directory without a package.json.
-        if matches!(
-            resolution.tag,
-            ResolutionTag::Symlink | ResolutionTag::Folder
-        ) && matches!(list, Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)))
+        // A `link:`, `file:` or git dependency may have no package.json.
+        if (resolution.tag.is_git()
+            || matches!(
+                resolution.tag,
+                ResolutionTag::Symlink | ResolutionTag::Folder
+            ))
+            && matches!(list, Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)))
         {
             return Ok(None);
         }

@@ -39,7 +39,7 @@ impl FileCloner<'_> {
                     let Some(parent_dest_dir) = bun_paths::dirname(self.dest_subpath) else {
                         return Err(err);
                     };
-                    let _ = Fd::cwd().make_path(parent_dest_dir);
+                    Fd::cwd().make_path(parent_dest_dir)?;
                     self.clonefileat()
                 }
                 _ => Err(err),

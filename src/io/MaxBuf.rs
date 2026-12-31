@@ -70,6 +70,12 @@ impl MaxBuf {
     /// Trims `len` to the remaining budget plus `OVERREAD_ALLOWANCE`: unclamped,
     /// a 256 KB scratch read off a socketpair overshoots `maxBuffer` by hundreds
     /// of KB. Never makes it zero (that would read as EOF).
+    #[mordant::ensures(self.remaining_bytes.get() == old(self.remaining_bytes.get()))]
+    #[mordant::ensures(result <= len && (result > 0 || len == 0))]
+    #[mordant::ensures(
+        int(result) <= int(self.remaining_bytes.get().max(0)) + int(OVERREAD_ALLOWANCE)
+    )]
+    #[mordant::ensures(result == len || int(result) > int(self.remaining_bytes.get()))]
     pub(crate) fn clamp_read_len(&self, len: usize) -> usize {
         let remaining = u64::try_from(self.remaining_bytes.get()).unwrap_or(0);
         let limit =

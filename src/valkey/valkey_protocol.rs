@@ -1,3 +1,6 @@
+#[cfg(proof)]
+mod proof;
+
 #[derive(strum::IntoStaticStr, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedisError {
     AuthenticationFailed,
@@ -92,6 +95,7 @@ pub enum RESPValue {
     BigNumber(Box<[u8]>),
 }
 
+#[mordant::invariant(self.pos <= self.buffer.len() && self.prealloc_budget <= self.buffer.len())]
 pub(crate) struct ValkeyReader<'a> {
     buffer: &'a [u8],
     pos: usize,
@@ -102,6 +106,12 @@ pub(crate) struct ValkeyReader<'a> {
 }
 
 impl<'a> ValkeyReader<'a> {
+    #[mordant::ensures(result.same(&Self {
+        buffer,
+        pos: 0,
+        prealloc_budget: buffer.len(),
+        crlf_skip: 0,
+    }))]
     pub(crate) fn init(buffer: &'a [u8]) -> ValkeyReader<'a> {
         ValkeyReader {
             buffer,
@@ -115,10 +125,18 @@ impl<'a> ValkeyReader<'a> {
     ///
     /// Callers use this to compute how many bytes a `read_value` call consumed.
     #[inline]
+    #[mordant::ensures(result == self.pos)]
     pub(crate) fn pos(&self) -> usize {
         self.pos
     }
 
+    #[mordant::ensures(match result {
+        Ok(byte) => byte == self.buffer[old(self.pos)]
+            && self.same(&Self { pos: old(self.pos) + 1, ..old(*self) }),
+        Err(why) => why == RedisError::InvalidResponse
+            && self.pos >= self.buffer.len()
+            && self.same(old(self)),
+    })]
     pub(crate) fn read_byte(&mut self) -> Result<u8, RedisError> {
         if self.pos >= self.buffer.len() {
             return Err(RedisError::InvalidResponse);
@@ -128,11 +146,28 @@ impl<'a> ValkeyReader<'a> {
         Ok(byte)
     }
 
+    #[mordant::requires(proof::may_skip(self.buffer.view(), int(self.pos), self.crlf_skip))]
+    #[mordant::ensures(self.same(&Self { pos: self.pos, crlf_skip: 0, ..old(*self) }))]
+    #[mordant::ensures(proof::agrees(
+        result.map(|text| text.view()),
+        self.pos,
+        proof::line(self.buffer.view(), int(old(self.pos))),
+    ))]
+    #[mordant::ensures(match result {
+        Ok(_) => self.pos > old(self.pos),
+        Err(_) => self.pos == old(self.pos),
+    })]
     pub(crate) fn read_until_crlf(&mut self) -> Result<&'a [u8], RedisError> {
         let buffer = &self.buffer[self.pos..];
         let limit = buffer.len().min(Self::MAX_LINE_LEN + 1);
         let start = self.crlf_skip.min(limit);
         self.crlf_skip = 0;
+        #[mordant::by(let all = self.buffer.view(); let from = int(self.pos))]
+        #[mordant::by(proof::skipping_keeps_line_end(all, from, int(start)))]
+        #[mordant::invariant({
+            let (end, seen) = (proof::line_end(all, from), from + int(start) + iterations());
+            end == proof::line_end(all, seen) || seen == all.len() && end + 1 == seen
+        })]
         for (i, &byte) in buffer.iter().enumerate().take(limit).skip(start) {
             if byte == b'\r' && buffer.len() > i + 1 && buffer[i + 1] == b'\n' {
                 let result = &buffer[0..i];
@@ -140,17 +175,37 @@ impl<'a> ValkeyReader<'a> {
                 return Ok(result);
             }
         }
+        #[mordant::by(proof::line_end_is_inside(all, from + int(limit)))]
         if buffer.len() > Self::MAX_LINE_LEN + 1 {
             return Err(RedisError::LineTooLong);
         }
         Err(RedisError::InvalidResponse)
     }
 
+    #[mordant::requires(proof::may_skip(self.buffer.view(), int(self.pos), self.crlf_skip))]
+    #[mordant::ensures(self.same(&Self { pos: self.pos, crlf_skip: 0, ..old(*self) }))]
+    #[mordant::ensures(proof::agrees(
+        result.map(int),
+        self.pos,
+        proof::integer(self.buffer.view(), int(old(self.pos))),
+    ))]
+    #[mordant::ensures(implies!(
+        result == Err(RedisError::InvalidResponse),
+        self.pos == old(self.pos),
+    ))]
+    #[mordant::ensures(implies!(result.is_ok(), self.pos > old(self.pos)))]
     pub(crate) fn read_integer(&mut self) -> Result<i64, RedisError> {
         let str = self.read_until_crlf()?;
         bun_core::fmt::parse_int::<i64>(str, 10).map_err(|_| RedisError::InvalidInteger)
     }
 
+    #[mordant::requires(self.crlf_skip == 0)]
+    #[mordant::ensures(self.same(&Self { pos: self.pos, crlf_skip: 0, ..old(*self) }))]
+    #[mordant::ensures(proof::agrees(
+        result,
+        self.pos,
+        proof::double(self.buffer.view(), int(old(self.pos))),
+    ))]
     pub(crate) fn read_double(&mut self) -> Result<f64, RedisError> {
         let str = self.read_until_crlf()?;
 
@@ -169,6 +224,13 @@ impl<'a> ValkeyReader<'a> {
         bun_core::fmt::parse_f64(str).ok_or(RedisError::InvalidDouble)
     }
 
+    #[mordant::requires(self.crlf_skip == 0)]
+    #[mordant::ensures(self.same(&Self { pos: self.pos, crlf_skip: 0, ..old(*self) }))]
+    #[mordant::ensures(proof::agrees(
+        result,
+        self.pos,
+        proof::boolean(self.buffer.view(), int(old(self.pos))),
+    ))]
     pub(crate) fn read_boolean(&mut self) -> Result<bool, RedisError> {
         let str = self.read_until_crlf()?;
         match str {
@@ -178,6 +240,13 @@ impl<'a> ValkeyReader<'a> {
         }
     }
 
+    #[mordant::requires(self.crlf_skip == 0)]
+    #[mordant::ensures(self.same(&Self { pos: self.pos, crlf_skip: 0, ..old(*self) }))]
+    #[mordant::ensures(proof::agrees(
+        result.map(|text| text.view()),
+        self.pos,
+        proof::verbatim(self.buffer.view(), int(old(self.pos))),
+    ))]
     pub(crate) fn read_verbatim_string(&mut self) -> Result<Box<[u8]>, RedisError> {
         let Ok(len @ ..=Self::MAX_BULK_LEN) = usize::try_from(self.read_integer()?) else {
             return Err(RedisError::InvalidVerbatimString);
@@ -226,18 +295,40 @@ impl<'a> ValkeyReader<'a> {
     /// cap at each of up to `MAX_NESTING_DEPTH` levels would let a hostile
     /// server amplify a few KB of nested aggregate headers carrying huge
     /// declared lengths into gigabytes of reserved capacity.
+    #[mordant::ensures(result <= len)]
+    #[mordant::ensures(self.same(&Self {
+        prealloc_budget: old(self.prealloc_budget) - result * element_size,
+        ..old(*self)
+    }))]
     fn take_prealloc_budget(&mut self, len: usize, element_size: usize) -> usize {
         let cap = len.min(self.prealloc_budget / element_size.max(1));
         self.prealloc_budget -= cap * element_size;
         cap
     }
 
+    #[mordant::requires(self.crlf_skip == 0)]
+    #[mordant::ensures(self.buffer.same(old(self.buffer)))]
+    #[mordant::ensures(proof::agrees(
+        result.map(|made| proof::seen(&made)),
+        self.pos,
+        proof::value(self.buffer.view(), int(old(self.pos)), int(0)),
+    ))]
     pub(crate) fn read_value(&mut self) -> Result<RESPValue, RedisError> {
         self.prealloc_budget = self.buffer.len() - self.pos;
         self.read_value_with_depth(0)
     }
 
+    #[mordant::requires(self.crlf_skip == 0 && depth <= Self::MAX_NESTING_DEPTH)]
+    #[mordant::ensures(self.buffer.same(old(self.buffer)) && self.crlf_skip == 0)]
+    #[mordant::ensures(self.prealloc_budget <= old(self.prealloc_budget))]
+    #[mordant::ensures(proof::agrees(
+        result.map(|made| proof::seen(&made)),
+        self.pos,
+        proof::value(self.buffer.view(), int(old(self.pos)), int(depth)),
+    ))]
+    #[mordant::decreases(Self::MAX_NESTING_DEPTH - depth)]
     fn read_value_with_depth(&mut self, depth: usize) -> Result<RESPValue, RedisError> {
+        #[mordant::by(let all = self.buffer.view(); let inner = int(depth) + 1)]
         let type_byte = self.read_byte()?;
 
         match RESPType::from_byte(type_byte).ok_or(RedisError::InvalidResponseType)? {
@@ -287,7 +378,17 @@ impl<'a> ValkeyReader<'a> {
                     Vec::with_capacity(self.take_prealloc_budget(len, size_of::<RESPValue>()));
                 // errdefer cleanup handled by Vec Drop on `?`
                 let mut i: usize = 0;
+                #[mordant::by(let first = int(self.pos))]
+                #[mordant::invariant(self.buffer.view().same(&all) && self.crlf_skip == 0)]
+                #[mordant::invariant(self.prealloc_budget <= old(self.prealloc_budget))]
+                #[mordant::invariant(i <= len && proof::has_values(
+                    &array,
+                    self.pos,
+                    proof::values(all, first, inner, int(i)),
+                ))]
+                #[mordant::decreases(len - i)]
                 while i < len {
+                    #[mordant::by(proof::error_stays(all, first, inner, int(i) + 1, int(len)))]
                     array.push(self.read_value_with_depth(depth + 1)?);
                     i += 1;
                 }
@@ -338,7 +439,17 @@ impl<'a> ValkeyReader<'a> {
                     Vec::with_capacity(self.take_prealloc_budget(len, size_of::<MapEntry>()));
                 // errdefer cleanup handled by Vec Drop on `?`
                 let mut i: usize = 0;
+                #[mordant::by(let first = int(self.pos))]
+                #[mordant::invariant(self.buffer.view().same(&all) && self.crlf_skip == 0)]
+                #[mordant::invariant(self.prealloc_budget <= old(self.prealloc_budget))]
+                #[mordant::invariant(i <= len && proof::has_pairs(
+                    &entries,
+                    self.pos,
+                    proof::pairs(all, first, inner, int(i)),
+                ))]
+                #[mordant::decreases(len - i)]
                 while i < len {
+                    #[mordant::by(proof::error_stays(all, first, inner, int(i) + 1, int(len)))]
                     let key = self.read_value_with_depth(depth + 1)?;
                     // errdefer key.deinit() — `key` drops automatically on `?` below
                     let value = self.read_value_with_depth(depth + 1)?;
@@ -359,7 +470,17 @@ impl<'a> ValkeyReader<'a> {
                     Vec::with_capacity(self.take_prealloc_budget(len, size_of::<RESPValue>()));
                 // errdefer cleanup handled by Vec Drop on `?`
                 let mut i: usize = 0;
+                #[mordant::by(let first = int(self.pos))]
+                #[mordant::invariant(self.buffer.view().same(&all) && self.crlf_skip == 0)]
+                #[mordant::invariant(self.prealloc_budget <= old(self.prealloc_budget))]
+                #[mordant::invariant(i <= len && proof::has_values(
+                    &set,
+                    self.pos,
+                    proof::values(all, first, inner, int(i)),
+                ))]
+                #[mordant::decreases(len - i)]
                 while i < len {
+                    #[mordant::by(proof::error_stays(all, first, inner, int(i) + 1, int(len)))]
                     set.push(self.read_value_with_depth(depth + 1)?);
                     i += 1;
                 }
@@ -374,7 +495,15 @@ impl<'a> ValkeyReader<'a> {
                     return Err(RedisError::InvalidAttribute);
                 }
                 // Nothing reads the pairs: the reply is the value behind them.
+                #[mordant::by(let first = int(self.pos))]
+                #[mordant::invariant(self.buffer.view().same(&all) && self.crlf_skip == 0)]
+                #[mordant::invariant(self.prealloc_budget <= old(self.prealloc_budget))]
+                #[mordant::invariant(matches!(
+                    proof::pairs(all, first, inner, iterations()),
+                    Ok((_, next)) if next == int(self.pos)
+                ))]
                 for _ in 0..len {
+                    #[mordant::by(proof::error_stays(all, first, inner, iterations() + 1, int(len)))]
                     self.read_value_with_depth(depth + 1)?;
                     self.read_value_with_depth(depth + 1)?;
                 }
@@ -412,7 +541,17 @@ impl<'a> ValkeyReader<'a> {
                     Vec::with_capacity(self.take_prealloc_budget(data_len, size_of::<RESPValue>()));
                 // errdefer cleanup handled by Vec Drop on `?`
                 let mut i: usize = 0;
+                #[mordant::by(let first = int(self.pos))]
+                #[mordant::invariant(self.buffer.view().same(&all) && self.crlf_skip == 0)]
+                #[mordant::invariant(self.prealloc_budget <= old(self.prealloc_budget))]
+                #[mordant::invariant(i <= data_len && proof::has_values(
+                    &data,
+                    self.pos,
+                    proof::values(all, first, inner, int(i)),
+                ))]
+                #[mordant::decreases(data_len - i)]
                 while i < data_len {
+                    #[mordant::by(proof::error_stays(all, first, inner, int(i) + 1, int(data_len)))]
                     data.push(self.read_value_with_depth(depth + 1)?);
                     i += 1;
                 }
@@ -452,6 +591,7 @@ pub(crate) enum ScanResult {
 /// byte is examined a bounded number of times; the allocating parser only runs
 /// once a full reply is known to be present.
 #[derive(Default)]
+#[mordant::invariant(self.stack.view().all(|&left| left > 0))]
 pub(crate) struct ReplyScanner {
     /// Byte offset of the next unscanned element, relative to the start of the
     /// buffer passed to [`ReplyScanner::scan`].
@@ -465,6 +605,7 @@ pub(crate) struct ReplyScanner {
 impl ReplyScanner {
     /// Discard all progress. Must be called whenever the underlying buffer is
     /// consumed or replaced.
+    #[mordant::ensures(self.pos == 0 && self.stack.is_empty() && self.crlf_skip == 0)]
     pub(crate) fn reset(&mut self) {
         self.pos = 0;
         self.stack.clear();
@@ -474,7 +615,29 @@ impl ReplyScanner {
     /// Resume scanning `buffer` (the connection's accumulated, unconsumed read
     /// buffer) for the end of the next complete reply. `buffer` must be the
     /// same byte stream as the previous call with zero or more bytes appended.
+    #[mordant::requires(proof::fits(self, buffer))]
+    #[mordant::ensures(proof::fits(self, buffer))]
+    #[mordant::ensures(match (result, proof::end_for(old(self), buffer)) {
+        (Ok(ScanResult::Complete), Ok(end)) => int(self.pos) == end,
+        (Ok(ScanResult::NeedMoreData), Err(why)) => why == RedisError::InvalidResponse,
+        (Err(got), Err(wanted)) => got == wanted && got != RedisError::InvalidResponse,
+        _ => false,
+    })]
+    #[mordant::ensures(matches!(result, Ok(ScanResult::Complete))
+        || proof::stop_for(old(self), buffer).same(&(int(self.pos), self.stack.view())))]
+    #[mordant::ensures(!matches!(result, Ok(ScanResult::Complete)) || self.stack.is_empty())]
+    #[mordant::ensures(implies!(
+        matches!(result, Ok(ScanResult::NeedMoreData))
+            && proof::line_end(buffer.view(), int(self.pos) + 1) + 1 >= int(buffer.len()),
+        int(self.pos) + int(self.crlf_skip) + 2 >= int(buffer.len()),
+    ))]
     pub(crate) fn scan(&mut self, buffer: &[u8]) -> Result<ScanResult, RedisError> {
+        #[mordant::invariant(proof::fits(self, buffer))]
+        #[mordant::invariant(proof::end_for(self, buffer).same(&old(proof::end_for(self, buffer))))]
+        #[mordant::invariant(
+            proof::stop_for(self, buffer).same(&old(proof::stop_for(self, buffer)))
+        )]
+        #[mordant::decreases(buffer.len() - self.pos)]
         loop {
             let mut reader = ValkeyReader {
                 buffer,
@@ -505,6 +668,12 @@ impl ReplyScanner {
             }
             // A scalar or empty aggregate finished; unwind every aggregate it
             // completes.
+            #[mordant::by(let open = self.stack.view())]
+            #[mordant::invariant(open.starts_with(self.stack.view()))]
+            #[mordant::invariant(
+                proof::left_open(open, int(self.stack.len())) == proof::left_open(open, open.len())
+            )]
+            #[mordant::decreases(self.stack.len())]
             while let Some(remaining) = self.stack.last_mut() {
                 *remaining -= 1;
                 if *remaining > 0 {
@@ -512,6 +681,7 @@ impl ReplyScanner {
                 }
                 self.stack.pop();
             }
+            #[mordant::by(assert!(self.stack.view().same(&proof::one_less(open))))]
             if self.stack.is_empty() {
                 return Ok(ScanResult::Complete);
             }
@@ -522,8 +692,25 @@ impl ReplyScanner {
     /// aggregate expecting `n` further child values, or `None` for a
     /// fully-skipped scalar. `InvalidResponse` means the element is not yet
     /// fully buffered.
+    #[mordant::requires(
+        proof::may_skip(reader.buffer.view(), int(reader.pos) + 1, reader.crlf_skip)
+    )]
+    #[mordant::ensures(reader.buffer.same(old(reader.buffer)))]
+    #[mordant::ensures(proof::agrees(
+        result.map(|count| count.map(int)),
+        reader.pos,
+        proof::element(reader.buffer.view(), int(old(reader.pos)), int(depth)),
+    ))]
+    #[mordant::ensures(implies!(result.is_ok(), reader.pos > old(reader.pos)))]
+    #[mordant::ensures(implies!(
+        result == Err(RedisError::InvalidResponse) && old(reader.pos) < reader.buffer.len(),
+        (reader.pos == old(reader.pos) + 1)
+            == (proof::line_end(reader.buffer.view(), int(old(reader.pos)) + 1) + 1
+                >= int(reader.buffer.len())),
+    ))]
     fn scan_one(reader: &mut ValkeyReader<'_>, depth: usize) -> Result<Option<u64>, RedisError> {
         let type_byte = reader.read_byte()?;
+        #[mordant::by(proof::line_end_is_inside(reader.buffer.view(), int(reader.pos)))]
         let ty = RESPType::from_byte(type_byte).ok_or(RedisError::InvalidResponseType)?;
         match ty {
             RESPType::SimpleString

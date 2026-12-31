@@ -2725,7 +2725,7 @@ pub extern "C" fn ${symbolName(type, key)}(this: &${rustPath}) -> usize {
       ? `// SAFETY: \`create_with_structure\` creates an instance of this class.
 unsafe impl bindgen::JsCreateWithStructure for ${rustPath} {
     type Wrapped = ${refCounted ? "bun_ptr::RefPtr<Self>" : type.base ? `(${type.base.rustPathIn(scope)}, Self)` : "Self"};
-    #[inline]
+    #[inline]${refCounted && scope.crate === "bun_runtime" ? trustedByProofs : ""}
     unsafe fn create_with_structure<'a>(heap: &bindgen::JsHeap<'a>, structure: *mut core::ffi::c_void, wrapped: Self::Wrapped) -> bindgen::JsWrapper<'a, Self> {
         // SAFETY: ${refCounted ? "the object takes over the ref." : "forwarded."}
         unsafe { ${
@@ -2756,6 +2756,11 @@ unsafe impl bindgen::JsStructureOnDemand for ${rustPath} {
       : ""
   }${rustForModule(type, scope)}${thunks}`;
 }
+
+/** `bun run rust:prove` asks for it. The other crates with classes don't register `mordant`. */
+const trustedByProofs = `
+    #[cfg_attr(mordant, allow(trusted_without_proof))]
+    #[mordant::trusted("the object takes over the ref")]`;
 
 const rustDeclareCreateCell = (type: ClassType) => `
 unsafe extern "C" {

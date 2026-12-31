@@ -1,0 +1,2 @@
+[bun_core]
+"trusted_without_proof:src/bun_core/fmt.rs" = 1

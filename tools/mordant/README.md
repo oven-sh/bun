@@ -148,9 +148,10 @@ Calling `disconnect` twice is now an error, and so is changing another field. Ot
 
 ```sh
 cargo mordant prove   # every workspace member that registers the tool
+bun run rust:prove    # the same on Bun, for Linux, Windows and macOS
 ```
 
-It needs the `rust-src` component, `panic = "abort"` in the profile, and the z3 that [`z3.txt`](z3.txt) pins, in `PATH` or `MORDANT_Z3`.
+It needs the `rust-src` component, `panic = "abort"` in the profile, and the z3 that [`z3.txt`](z3.txt) pins, in `PATH` or `MORDANT_Z3`. `bun run rust:prove` installs the component and z3.
 
 The prover is new, and nothing proves the prover. [`ui_proof/`](ui_proof) has programs that it accepts (`proved_*`) and rejects.
 
@@ -290,7 +291,7 @@ Each run lists its main assumptions.
 
 ### Not checked
 
-A run covers what `cargo check --release` sees for one `--target`, with Mordant's nightly, `RUSTFLAGS` and the union of the features that the workspace enables. Pass `--target` and `-Zbuild-std` if the build that ships does, because both change what is compiled.
+A run covers what `cargo check --release` sees for one `--target`, with Mordant's nightly, `RUSTFLAGS` and the union of the features that the workspace enables. Pass `--target` and `-Zbuild-std` if the build that ships does, because both change what is compiled. `bun run rust:prove` uses the flags and the generated sources of Bun's release build.
 
 | What                                                                     | The run says |
 | ------------------------------------------------------------------------ | ------------ |

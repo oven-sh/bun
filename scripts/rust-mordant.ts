@@ -3,6 +3,7 @@
  * `cargo mordant` over the workspace for every target the `mordant` job
  * checks. This file is the one place that names them: the job, `bun run
  * rust:mordant` and `bun run rust:mordant:baseline` all come through here.
+ * The matrix of the `prove` job repeats them, and `--prove` checks it.
  *
  * Several targets in one run, because `unused_pub` counts a use only from a
  * unit the run builds: a `pub fn` whose one caller is `#[cfg(windows)]` is
@@ -17,6 +18,7 @@
  *   bun run rust:mordant:baseline      # regenerate mordant-baseline
  *   bun run rust:mordant:test          # mordant's own tests and lints
  *   bun run rust:mordant --build       # only build mordant
+ *   bun run rust:prove                 # prove the `#[mordant::..]` attributes; extra args go to `cargo mordant prove`
  */
 
 import { spawnSync } from "node:child_process";
@@ -32,6 +34,8 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { resolveConfig, type Abi, type Arch, type OS, type Toolchain } from "./build/config.ts";
+import { cargoBuildInvocation, rustTriple } from "./build/rust.ts";
 
 const repo = resolve(import.meta.dirname, "..");
 const source = join(repo, "tools/mordant");
@@ -40,7 +44,12 @@ const source = join(repo, "tools/mordant");
 // Linux one is named too. One target per OS: a second Windows or macOS
 // target would lint the same `cfg(windows)` / `cfg(target_os = "macos")` code
 // again for the few dozen arch gates.
-const TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"];
+const PLATFORMS: { os: OS; arch: Arch; abi?: Abi }[] = [
+  { os: "linux", arch: "x64", abi: "gnu" },
+  { os: "windows", arch: "x64" },
+  { os: "darwin", arch: "aarch64" },
+];
+const TARGETS = PLATFORMS.map(({ os, arch, abi }) => rustTriple(os, arch, abi));
 
 // Mordant's nightly can be older than rust-toolchain.toml's, so `#[allow]`s of
 // lints added since then are unknown to it.
@@ -90,16 +99,29 @@ function z3Env(): Record<string, string> {
   return { MORDANT_Z3: program };
 }
 
+/** A proof is about the build that ships. Its flags do not depend on where the tools and sysroots are. */
+function releaseBuild(platform: (typeof PLATFORMS)[number]) {
+  const tools = "cc cxx hostCc hostCxx ar ld ld64Lld strip llvmStrip dsymutil clangResourceDir".split(" ");
+  const toolchain = Object.fromEntries(tools.map(tool => [tool, tool])) as unknown as Toolchain;
+  const sysroots = { linuxSysroot: "/none", winsysroot: "/none" };
+  const cfg = resolveConfig({ ...platform, ...sysroots, buildType: "Release", ci: true }, toolchain);
+  return cargoBuildInvocation(cfg);
+}
+
 const args = process.argv.slice(2);
 const isTest = args.includes("--test");
+const isProve = args.includes("--prove");
 
 // Idempotent, and a fraction of a second once they are there.
-const components = ["rustc-dev", "llvm-tools-preview", ...(isTest ? ["rust-src", "rustfmt", "clippy"] : [])];
+const components = ["rustc-dev", "llvm-tools-preview"];
+if (isTest || isProve) components.push("rust-src");
+if (isTest) components.push("rustfmt", "clippy");
 if (spawnSync("rustup", ["run", toolchain, "rustc", "-V"]).status !== 0) {
   must(run("rustup", ["toolchain", "install", toolchain, "--profile", "minimal"]));
 }
 must(run("rustup", ["component", "add", ...components]));
-must(run("rustup", ["target", "add", ...TARGETS]));
+// A proof reads the standard library, so it checks a copy of its own from rust-src.
+if (!isProve) must(run("rustup", ["target", "add", ...TARGETS]));
 
 // Named, so that a `build.target` in a cargo config moves neither the platform nor the directory of the binaries.
 const host = spawnSync("rustup", ["run", toolchain, "rustc", "--print", "host-tuple"], {
@@ -125,6 +147,36 @@ if (process.env.MORDANT_BIN_DIR === undefined) {
   must(run("cargo", ["build", "--release", "--locked", "--target-dir", "target", "--target", host], {}, source));
 }
 if (args.includes("--build")) process.exit(0);
+
+if (isProve) {
+  const [given, named]: string[][] = [[], []];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--target") named.push(args[++i]);
+    else if (args[i].startsWith("--target=")) named.push(args[i].slice("--target=".length));
+    else if (args[i] !== "--prove") given.push(args[i]);
+  }
+  const jobs = Number(process.env.PROVE_JOBS ?? TARGETS.length);
+  if (named.some(target => !TARGETS.includes(target)) || jobs !== TARGETS.length) {
+    console.error(`rust-mordant: the targets are ${TARGETS.join(", ")}`);
+    process.exit(1);
+  }
+  // The generated sources of a debug build name modules that a release build leaves out.
+  const build = ["scripts/build.ts", "--profile=release", "--build-dir=build/prove", "--target=codegen"];
+  build.push("--target=clone-lolhtml", "--target=clone-rust-argon2");
+  // With the real revision, each commit would check the whole workspace again.
+  const fixed = { BUN_WEBKIT_GENERATORS_ONLY: "1", GIT_SHA: "0".repeat(40) };
+  // In the cache that checkouts share, the generators would replace the whole WebKit of release builds.
+  must(run(process.execPath, [...build, "--cache-dir=build/prove/cache"], fixed));
+  const env = { ...z3Env(), BUN_CODEGEN_DIR: join(repo, "build/prove/codegen") };
+  const statuses = PLATFORMS.map((platform, i) => {
+    if (named.length > 0 && !named.includes(TARGETS[i])) return 0;
+    const { args, rustflags } = releaseBuild(platform);
+    const std = args.filter(arg => arg.startsWith("-Zbuild-std"));
+    const words = ["mordant", "prove", "--target", TARGETS[i], ...std, ...given];
+    return run(join(bin, "cargo-mordant"), words, { ...env, CARGO_ENCODED_RUSTFLAGS: rustflags.join("\x1f") });
+  });
+  process.exit(Math.max(...statuses));
+}
 
 if (!args.includes("--baseline")) {
   const harmless =

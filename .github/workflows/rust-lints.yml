@@ -183,3 +183,51 @@ jobs:
         # run rust:mordant` cannot drift apart. `cargo mordant` exits with 101 when
         # any crate has more findings than mordant-baseline allows, or fewer.
         run: MORDANT_BIN_DIR="$BIN" bun scripts/rust-mordant.ts
+
+  prove:
+    name: mordant prove (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-pc-windows-msvc, aarch64-apple-darwin]
+    runs-on: ubuntu-latest
+    if: github.event_name != 'merge_group'
+    # Advisory while it is new, like mordant.
+    continue-on-error: true
+    timeout-minutes: 30
+    env:
+      BIN: tools/mordant/target/x86_64-unknown-linux-gnu/release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup
+        uses: ./.github/actions/rust-lint-setup
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: clone-lolhtml clone-rust-argon2
+
+      - name: Restore the mordant binaries
+        # The cache of the mordant job.
+        id: mordant-bin
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.BIN }}/cargo-mordant
+            ${{ env.BIN }}/mordant-driver
+          key: mordant-bin-${{ runner.os }}-${{ hashFiles('tools/mordant/**', 'scripts/rust-mordant.ts') }}
+
+      - name: Build the mordant binaries
+        if: steps.mordant-bin.outputs.cache-hit != 'true'
+        run: bun scripts/rust-mordant.ts --prove --build
+
+      - name: mordant prove
+        # No results are kept: each run proves everything. The script fetches
+        # the z3 of tools/mordant/z3.txt, in seconds.
+        env:
+          PROVE_JOBS: ${{ strategy.job-total }}
+        run: MORDANT_BIN_DIR="$BIN" bun scripts/rust-mordant.ts --prove --target ${{ matrix.target }}

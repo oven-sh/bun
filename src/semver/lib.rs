@@ -1,3 +1,5 @@
+#![feature(register_tool)]
+#![register_tool(mordant)]
 #![forbid(unsafe_code)]
 
 // These are all extern so they can't be top-level structs.
@@ -12,6 +14,8 @@ pub use crate::semver_range::Range;
 pub use crate::sliced_string::SlicedString;
 
 mod intersects;
+#[cfg(proof)]
+mod proof;
 #[path = "SemverQuery.rs"]
 pub mod semver_query;
 #[path = "SemverRange.rs"]

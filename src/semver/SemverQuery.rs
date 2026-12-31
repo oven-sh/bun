@@ -349,6 +349,8 @@ impl Group {
     // `deinit` deleted — `next: Option<Box<..>>` chains are freed by the
     // iterative `Drop` impls on `Query` and `List`.
 
+    #[mordant::ensures(result.is_some() == crate::proof::names_one_version(self))]
+    #[mordant::ensures(result.is_none_or(|it| it.same(&self.head.head.range.left.version)))]
     pub fn get_exact_version(&self) -> Option<Version> {
         if self.head.next.is_some() {
             return None;
@@ -384,6 +386,7 @@ impl Group {
         Self::from_comparator(Comparator::null_set())
     }
 
+    #[mordant::ensures(result == crate::proof::names_one_version(self))]
     pub fn is_exact(&self) -> bool {
         self.head.next.is_none()
             && self.head.head.next.is_none()

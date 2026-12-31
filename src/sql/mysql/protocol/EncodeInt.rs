@@ -1,5 +1,7 @@
 use bun_collections::BoundedArray;
 
+#[mordant::invariant(matches!(self.bytes_read, 1 | 3 | 4 | 9))]
+#[mordant::invariant(self.bytes_read > 1 || self.value < 256)]
 pub struct DecodedLengthInt {
     pub value: u64,
     pub bytes_read: usize,
@@ -22,6 +24,7 @@ pub(crate) fn encode_length_int(value: u64) -> BoundedArray<u8, 9> {
     BoundedArray::from_slice(&buf[..len]).expect("len <= 9")
 }
 
+#[mordant::ensures(match &result { Some(it) => it.bytes_read <= bytes.len(), None => bytes.len() < 9 })]
 pub fn decode_length_int(bytes: &[u8]) -> Option<DecodedLengthInt> {
     if bytes.is_empty() {
         return None;

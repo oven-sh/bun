@@ -1,5 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types)]
 #![warn(unused_must_use)]
+#![feature(register_tool)]
+#![register_tool(mordant)]
 
 pub mod error;
 pub use error::{Error, Result};

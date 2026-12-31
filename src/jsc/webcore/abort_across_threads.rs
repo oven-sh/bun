@@ -658,7 +658,6 @@ pub(super) fn did_change_listeners<'a>(heap: &JsHeap<'a>, object: Object<'a>) {
             && (signal.add_abort_algorithm(object, heap, object.as_value().as_value())).is_ok()
         {
             id.set(links.last_id.get());
-            signal.did_lose_observer();
         }
     }
     unlist_idle(heap);
@@ -701,6 +700,8 @@ impl AbortSignal {
             let signal = AbortSignal::new(global);
             let object = signal.object_in(heap);
             signal.links().is_of_request.set(true);
+            let is_root = !original.payload_guard().across_threads.is_dependent();
+            signal.links().is_in_place_of_source.set(is_root);
             link_dependent(heap, object, sources)
                 .map_or(original, |()| object)
                 .to_js()

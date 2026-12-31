@@ -67,6 +67,8 @@ struct Links {
     algorithm_for_listeners: Cell<u64>,
     /// Then it is still behind while that signal's listeners run. On one thread, the two are one signal.
     awaits_its_steps: Cell<bool>,
+    /// That signal is its source, and not one of `any()`.
+    is_in_place_of_source: Cell<bool>,
     follower: OnceCell<Box<across_threads::Follower>>,
     /// With threads, the signals that built-in modules pass on as this one, through listeners.
     outermost: OnceCell<Vec<Weak<AbortSignal>>>,
@@ -331,7 +333,7 @@ impl AbortSignal {
         if (is_pending && has_observer)
             || (has_listener
                 && links.live_sources.get() > 0
-                && links.algorithm_for_listeners.get() == 0)
+                && !(links.is_of_request.get() && has_algorithm))
             || (has_algorithm && links.has_armed_source())
         {
             return true;
@@ -650,6 +652,12 @@ impl AbortSignal {
                     )
                 })
                 .collect();
+            for (dependent, reason) in &dependents {
+                // A listener can exit, so a child is killed first, as on one thread. This calls no script.
+                if js_threads::enabled() && dependent.links().is_in_place_of_source.get() {
+                    dependent.followers.abort(reason.to_js(), || true);
+                }
+            }
             let mut result = this.run_steps(cx, reason, so_far);
             for (dependent, reason) in dependents {
                 result = dependent.run_steps(cx, reason, result);
@@ -1016,12 +1024,20 @@ impl AbortSignalRef {
         let id = self.links().next_id();
         self.links().algorithms.borrow_mut().push(id, algorithm);
         self.did_gain_observer();
+        // Its sources keep it now.
+        if self.links().is_of_request.get() {
+            self.did_lose_observer();
+        }
         Ok(JsLocal::number(id as f64))
     }
 
     pub(crate) fn remove_abort_algorithm<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>, id: f64) {
         let removed = self.links().algorithms.borrow_mut().remove(id as u64);
         if let Some(removed) = removed {
+            // Its sources are about to let go of it.
+            if self.links().is_of_request.get() {
+                self.did_gain_observer();
+            }
             removed.release(this.base(), heap);
             self.did_lose_observer();
         }

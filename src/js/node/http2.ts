@@ -2160,12 +2160,10 @@ function isFinalWrite(stream: Http2Stream, pendingLength: number) {
     (stream._writableState.ending || stream[kEndingWithChunk] === true) &&
     stream.writableLength === pendingLength &&
     !stream[bunHTTP2WaitForTrailers] &&
-    (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0 &&
-    !(
-      USES_THREADS &&
-      (stream as any).$abortSignals &&
-      require("internal/threads").withholdsFinal(stream, stream._writableState)
-    )
+    (USES_THREADS
+      ? (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0 &&
+        !((stream as any).$abortSignals && require("internal/threads").withholdsFinal(stream, stream._writableState))
+      : (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0)
   );
 }
 

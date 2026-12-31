@@ -1833,7 +1833,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   } finally {
     if (mustClose) await fs.close(fdOrPath);
 
-    if (USES_THREADS && require("internal/threads").isAbortDue(signal)) {
+    if (USES_THREADS && !signal?.aborted && require("internal/threads").isAbortDue(signal)) {
       await require("internal/threads").waitForDueAbort(signal!);
     }
 

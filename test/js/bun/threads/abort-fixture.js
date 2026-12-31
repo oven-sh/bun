@@ -409,23 +409,42 @@ const cases = {
     await until(() => countSignals() < 150);
   },
 
-  async "an abandoned download is closed though the signal of its Request has a listener"() {
-    let closed = 0;
-    using _ = serve(
+  async "an abandoned pipe does not keep the signal of its Request alive"() {
+    using _ = serve(() => new Response("body"));
+    for (let i = 0; i < 200; i++) {
+      await onThread(async signal => {
+        const request = new Request(server.url, { signal });
+        const response = await fetch(request);
+        response.body.pipeThrough(new TransformStream({ flush: () => [signal, response] }), { signal: request.signal });
+      }, new AbortController().signal);
+    }
+    await until(() => countSignals() < 150);
+  },
+
+  async "an abandoned download is closed though the signal of its Request has a listener or a pipe"() {
+    let [closed, isDone] = [0, false];
+    using source = serve(
       () =>
         new Response(
           new ReadableStream({ start: it => it.enqueue(Buffer.alloc(1 << 20)), cancel: () => void closed++ }),
         ),
     );
-    await onThread(async () => {
-      async function abandon(signal) {
+    const thread = onThread(async () => {
+      async function abandon(signal, pipes) {
         const request = new Request(server.url, { signal });
         const response = await fetch(request);
-        request.signal.onabort = () => [signal, response];
+        const flush = () => [signal, response];
+        if (pipes) response.body.pipeThrough(new TransformStream({ flush }), { signal: request.signal });
+        else request.signal.onabort = flush;
       }
-      for (let i = 0; i < 10; i++) await abandon(await onThread(() => new AbortController().signal));
-      await until(() => (Bun.gc(true), closed >= 5));
+      for (let i = 0; i < 20; i++) await abandon(await onThread(() => new AbortController().signal), i % 2);
+      await until(() => (Bun.gc(true), closed >= 15));
+      isDone = true;
     });
+    await Promise.race([thread, until(() => isDone)]);
+    // A download that is still open would keep the Thread running until the next collection.
+    source.stop(true);
+    await thread;
   },
 
   async "a loop that retries an upload to S3 ends, and that of a Request does not start"() {

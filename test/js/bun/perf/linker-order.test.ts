@@ -1408,6 +1408,49 @@ async function expectFixtureTrace(trace: string, symbols: Map<number, string[]>)
  * truncated the trace file would wipe the entries recorded so far.
  */
 describe.skipIf(!canTrace || isWindows)("function tracer", () => {
+  it.concurrent("records the first use of an allocator that the program defines", async () => {
+    using dir = tempDir("functrace-allocator", {
+      "own.c": [
+        "#include <stddef.h>",
+        "#include <string.h>",
+        "static char heap[1 << 20];",
+        "static size_t used;",
+        "__attribute__((noinline)) static void first_use(void) { used = 16; }",
+        "void *malloc(size_t n) { if (!used) first_use(); void *p = heap + used; used += (n + 15) & ~(size_t)15; return p; }",
+        "void *calloc(size_t count, size_t size) { return malloc(count * size); }",
+        "void *realloc(void *p, size_t n) { void *q = malloc(n); return p ? memcpy(q, p, n) : q; }",
+        "void free(void *p) { (void)p; }",
+        // Enough starts for glibc's qsort to allocate.
+        ...Array.from({ length: 300 }, (_, i) => `int unused${i}(int x) { return x + ${i}; }`),
+        "int main(void) { return malloc(1) == NULL; }",
+        "",
+      ].join("\n"),
+    });
+    const root = String(dir);
+    const tracer = join(root, darwin ? "functrace.dylib" : "functrace.so");
+    const own = join(root, "own");
+    const starts = join(root, "starts.bin");
+    const trace = join(root, "trace.bin");
+
+    await Promise.all([
+      compile([...shared, "-o", tracer, join(orderfile, "functrace.c"), ...(darwin ? [] : ["-ldl", "-lpthread"])]),
+      compile(["-fno-builtin", "-o", own, join(root, "own.c")]),
+    ]);
+    const symbols = readTextSymbols(own);
+    writeStarts(starts, symbols.keys());
+
+    await using proc = Bun.spawn({
+      cmd: [own],
+      env: { ...bunEnv, [preloadVar]: tracer, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: trace },
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    expect(await proc.exited).toBe(0);
+    expect(readTrace(trace, "own").flatMap(address => symbols.get(address) ?? [])).toContain(
+      darwin ? "_first_use" : "first_use",
+    );
+  });
+
   it.concurrent("records exact entries, and keeps them across an exec'd child", async () => {
     using dir = tempDir("functrace", { "child.c": "int main(void) { return 0; }\n" });
     const root = String(dir);

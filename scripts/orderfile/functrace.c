@@ -417,10 +417,25 @@ static int remap_executable(void)
 
 // ─── setup ──────────────────────────────────────────────────────────────────
 
-static int cmp_uintptr(const void *a, const void *b)
+// Not calloc or qsort. On Linux they reach the traced program's own allocator,
+// whose first use would then happen before a breakpoint is there to record it.
+static void *zeroed(size_t count, size_t size)
 {
-    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
-    return (x > y) - (x < y);
+    void *p = mmap(NULL, count * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+// Shell sort. The last gap has to be 1, and 2 * 5 / 11 is 0.
+static void sort_addresses(uintptr_t *a, size_t n)
+{
+    for (size_t gap = n / 2; gap > 0; gap = gap == 2 ? 1 : gap * 5 / 11) {
+        for (size_t i = gap; i < n; i++) {
+            uintptr_t value = a[i];
+            size_t at = i;
+            for (; at >= gap && a[at - gap] > value; at -= gap) a[at] = a[at - gap];
+            a[at] = value;
+        }
+    }
 }
 
 static int read_starts(const char *path)
@@ -436,7 +451,7 @@ static int read_starts(const char *path)
     size_t bytes = (size_t)st.st_size;
     uint64_t n = w[2];
     starts = (w[0] == STARTS_MAGIC && w[1] == FILE_VERSION && n > 0 && n <= bytes / 8 - STARTS_HEADER_WORDS)
-                 ? calloc((size_t)n, sizeof *starts)
+                 ? zeroed((size_t)n, sizeof *starts)
                  : NULL;
     if (!starts) {
         munmap((void *)w, bytes);
@@ -453,7 +468,7 @@ static int read_starts(const char *path)
     munmap((void *)w, bytes);
     if (!start_count) return -1;
 
-    qsort(starts, start_count, sizeof *starts, cmp_uintptr);
+    sort_addresses(starts, start_count);
     // Drop duplicates, and anything whose first instruction is already a
     // breakpoint: JSC's LLInt places int3/brk at never-taken bytecode labels,
     // and restoring a breakpoint to a breakpoint loops forever.
@@ -469,8 +484,8 @@ static int read_starts(const char *path)
 
 static int install_breakpoints(void)
 {
-    originals = calloc(start_count, sizeof *originals);
-    seen = calloc(start_count, sizeof *seen);
+    originals = zeroed(start_count, sizeof *originals);
+    seen = zeroed(start_count, sizeof *seen);
     if (!originals || !seen) return -1;
     for (size_t i = 0; i < start_count; i++) {
         int r = region_of(starts[i]);

@@ -1093,6 +1093,15 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     );
     const installEnv = { BUN_INSTALL_CACHE_DIR: join(scratch, "install-cache") };
 
+    // Reads a gzip tarball and a name too long for ustar, and extracts each twice: the second time over files.
+    writeFileSync(
+      join(fixtures, "archive.js"),
+      `const longName = await new Bun.Archive({ ["a".repeat(120)]: "a" }).bytes();\n` +
+        `for (const bytes of [await Bun.file("dep/dep.tgz").bytes(), longName]) {\n` +
+        `  const archive = new Bun.Archive(bytes);\n  await archive.files();\n` +
+        `  for (let i = 0; i < 2; i++) await archive.extract("extracted");\n}\n`,
+    );
+
     await checkpoint(interrupted);
     const steps: (Workload | WorkloadGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
@@ -1102,6 +1111,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },
       { name: "bun install", args: ["install"], cwd: app, env: installEnv },
       { name: "bun install (cached)", args: ["install"], cwd: app, env: installEnv },
+      { name: "Bun.Archive", args: ["archive.js"], cwd: fixtures },
       { name: "bun cli.js (pipe)", args: [join(fixtures, "cli.js")], input: CLI_INPUT },
       {
         name: "bun cli.js (tty)",

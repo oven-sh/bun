@@ -37,8 +37,14 @@ fn has_only_bytes_of_value(value: EncodedSlice<'_>) -> bool {
 }
 
 fn has_at_either_end(value: EncodedSlice<'_>, predicate: impl Fn(u16) -> bool) -> bool {
-    value.get(0).is_some_and(&predicate)
-        || value.get(value.len.wrapping_sub(1)).is_some_and(predicate)
+    fn ends<T: Copy + Into<u16>>(units: &[T]) -> Option<(u16, u16)> {
+        Some(((*units.first()?).into(), (*units.last()?).into()))
+    }
+    let ends = match value.code_units() {
+        CodeUnits::U8(latin1) => ends(latin1),
+        CodeUnits::U16(utf16) => ends(utf16),
+    };
+    ends.is_some_and(|(first, last)| predicate(first) || predicate(last))
 }
 
 /// <https://fetch.spec.whatwg.org/#header-value>

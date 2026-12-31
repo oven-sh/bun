@@ -132,7 +132,7 @@ impl Init {
 }
 
 fn has_replacement_character(string: &WTFString) -> bool {
-    match string.to_encoded_slice().code_units() {
+    match string.code_units() {
         CodeUnits::U8(_) => false,
         CodeUnits::U16(utf16) => utf16.contains(&0xfffd),
     }

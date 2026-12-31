@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use bitflags::bitflags;
 use bstr::BStr;
 
-use bun_core::{scoped_log, strings};
+use bun_core::scoped_log;
+use bun_core::strings::{self, CodeUnits};
 use bun_http::Method as HttpMethod;
 use bun_http1::request::{Field, parse_trailers};
 use bun_jsc::JsCell;
@@ -1431,14 +1432,13 @@ fn set_response_trailers(raw_response: uws::AnyResponse, trailers: &[u8]) {
 }
 
 fn latin1_of(string: &bun_core::String) -> Cow<'_, [u8]> {
-    if string.is_8bit() {
-        return Cow::Borrowed(string.latin1());
+    match string.code_units() {
+        CodeUnits::U8(latin1) => Cow::Borrowed(latin1),
+        CodeUnits::U16(utf16) => utf16
+            .iter()
+            .map(|&unit| u8::try_from(unit).unwrap_or(b'?'))
+            .collect(),
     }
-    string
-        .utf16()
-        .iter()
-        .map(|&unit| u8::try_from(unit).unwrap_or(b'?'))
-        .collect()
 }
 
 #[repr(u8)]

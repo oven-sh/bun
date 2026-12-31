@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use bstr::BStr;
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 use bun_http_types::h2::header_block::HeaderFields;
 use bun_http_types::is_token_char;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsResult};
@@ -82,10 +82,10 @@ const MAX_NAME_LEN: usize = 4096;
 
 /// The wire bytes of a header value, an ALTSVC field or an origin: one byte per code unit like Node, or UTF-8 if a unit is above 0xFF.
 pub(crate) fn header_value_bytes<'a>(value: &'a bun_jsc::JSStringView<'_>) -> Cow<'a, [u8]> {
-    if !value.is_utf16() {
-        return Cow::Borrowed(value.latin1());
-    }
-    let units = value.utf16();
+    let units = match value.code_units() {
+        CodeUnits::U8(latin1) => return Cow::Borrowed(latin1),
+        CodeUnits::U16(units) => units,
+    };
     if units.iter().any(|&unit| unit > 0xFF) {
         return Cow::Owned(value.to_owned_slice());
     }

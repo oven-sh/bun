@@ -306,6 +306,28 @@ const cases = {
     same(heard, ["signal", "dependent"]);
   },
 
+  async "a thread that is told of an abort first does not get ahead of the aborting thread"() {
+    for (let i = 0; i < Number(process.env.STEPS); i++) {
+      const [controller, heard] = [new AbortController(), []];
+      // The aborting thread tells these too, after the main thread.
+      const listen = () => void (controller.signal.onabort = ignore);
+      const addOthers = () => Promise.all(Array.from({ length: 100 }, () => onThread(listen)));
+      await addOthers();
+      const first = await onThread(derivations["any()"], controller.signal);
+      const second = AbortSignal.any([first]);
+      const heardByMain = new Promise(resolve => (controller.signal.onabort = () => resolve()));
+      await onThread(async () => {
+        first.onabort = () => heard.push("first");
+        second.onabort = () => heard.push("second");
+        controller.signal.onabort = () => (heard.push("signal"), queueMicrotask(() => heard.push("microtask")));
+        await addOthers();
+        await Promise.all([heardByMain.then(() => heard.push("main")), onThread(() => controller.abort())]);
+        await until(() => heard.length > 4);
+      });
+      same(heard, ["signal", "first", "second", "microtask", "main"]);
+    }
+  },
+
   async "a listener of a signal is called though a later abort removes it"() {
     const [first, second, state] = [new AbortController(), new AbortController(), {}];
     first.signal.addEventListener("abort", () => (state.heard = true), { signal: second.signal });

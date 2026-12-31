@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use bun_collections::{ArrayHashMap, HashMap};
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
-use bun_threading::Guarded;
+use bun_threading::{Guarded, ResetEvent};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope, Result, WeakValue};
@@ -301,7 +301,7 @@ fn ensure_listed<'a>(heap: &JsHeap<'a>, stand_in: Object<'a>) {
     follower.is_listed.set(true);
     follower.may_be_idle(&own);
     if original.payload_guard().across_threads.is_aborted() {
-        tell(&[stand_in.to_js()], &News::Aborted);
+        tell(&[stand_in.to_js()], &News::Aborted(None));
     }
 }
 
@@ -518,9 +518,10 @@ pub(super) fn publish<'a>(
     for it in for_owner.into_iter().chain(its_own).chain(of_dependents) {
         by_owner.entry(Owner::of(it).id).or_default().push(it);
     }
-    (by_owner.values().iter())
-        .flat_map(|all| all.chunk_by(|&a, &b| Owner::of(a).vm == Owner::of(b).vm))
-        .for_each(|all| tell(all, &News::Aborted));
+    let all_are_told = (by_owner.len() > 1).then(Arc::<ResetEvent>::default);
+    if !by_owner.is_empty() {
+        tell(&by_owner.values().concat(), &News::Aborted(all_are_told));
+    }
     reason
 }
 
@@ -767,7 +768,7 @@ impl AbortSignal {
     pub fn close_after_abort(&self, file: bun_sys::File) {
         if let Some(own) = self.lagging().and_then(|it| it.this_value.try_get()) {
             // The other thread may not have got to that yet.
-            tell(&[own], &News::Aborted);
+            tell(&[own], &News::Aborted(None));
             let mut file = Some(file);
             with_backlog(&Owner::of(own), &mut |it| it.to_close.extend(file.take()));
         }
@@ -892,7 +893,8 @@ impl AbortSignalRef {
 /// For the owner of a signal or a stand-in.
 #[derive(Clone)]
 enum News {
-    Aborted,
+    /// Set once the other threads have been told too. Until then, what this one does about the abort could reach them first.
+    Aborted(Option<Arc<ResetEvent>>),
     Followed(Arc<Root>),
 }
 
@@ -927,18 +929,31 @@ fn with_backlog(thread: &Owner, change: &mut dyn FnMut(&mut Backlog)) {
     });
 }
 
-/// They all have one owner.
+/// Those of one owner are next to each other.
 #[inline(never)]
 #[optimize(size)]
 fn tell(signals: &[JSValue], news: &News) {
     let global = VirtualMachine::get().global();
-    let mut entries: Vec<_> = (signals
-        .iter()
-        .map(|&it| (Strong::create(it, global), news.clone())))
-    .collect();
-    with_backlog(&Owner::of(signals[0]), &mut |backlog| {
-        backlog.unread.append(&mut entries)
-    });
+    // First, since this can collect, and a thread that waits for the others to be told does not stop for that.
+    let mut batches = Vec::<(Owner, Vec<_>)>::new();
+    for &signal in signals {
+        let (owner, entry) = (
+            Owner::of(signal),
+            (Strong::create(signal, global), news.clone()),
+        );
+        match batches.last_mut() {
+            Some((last, entries)) if last.id == owner.id && last.vm == owner.vm => {
+                entries.push(entry)
+            }
+            _ => batches.push((owner, vec![entry])),
+        }
+    }
+    for (owner, entries) in &mut batches {
+        with_backlog(owner, &mut |backlog| backlog.unread.append(entries));
+    }
+    if let News::Aborted(Some(all_are_told)) = news {
+        all_are_told.set();
+    }
 }
 
 /// Calls no script. Gives what is to be aborted.
@@ -951,7 +966,8 @@ fn read_news(signal: &Strong, news: News) -> Option<Weak<AbortSignal>> {
         return None;
     }
     let to_abort = match news {
-        News::Aborted => {
+        News::Aborted(all_are_told) => {
+            all_are_told.iter().for_each(|it| it.wait());
             own.links().is_in_backlog.set(true);
             Some(Weak::clone(&own.this))
         }

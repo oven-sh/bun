@@ -88,7 +88,11 @@ class Handle {
     if (status === false && typeof chunk !== "string" && this.channel)
       channels().copyLast(this.channel, require("./copies").withOrigin(bytes, chunk));
     if (status === EBADF) this.bytesWritten -= bytes.length;
-    return this.above ? status || true : ((this.isWriting = !status), status);
+    if (this.above) return status || true;
+    this.isWriting = !status;
+    // If that has closed the channel, no event is left to complete the write.
+    if (!this.channel) this.#cancelWrite();
+    return status;
   }
   shutdown() {
     this.channel?.end();

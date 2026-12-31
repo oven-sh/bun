@@ -51,6 +51,9 @@ describe.skipIf(!hasTier)("a server", () => {
   );
 
   describe.each(["", "engine"])("with writes %s", engine => {
+    test("cancels a write of TLS whose stream destroys the socket in that write", async () => {
+      expect(await run(["./writes", "inside", engine])).toBe("write:ECANCELED\n");
+    }, 120_000);
     test("calls back once for a failed write of TLS over a stream, although that ends the request", async () => {
       expect(await run(["./writes", "twice", engine])).toBe("EPIPE\n");
     }, 120_000);

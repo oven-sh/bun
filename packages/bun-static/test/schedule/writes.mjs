@@ -11,6 +11,7 @@ const log = [];
 const note = event => void log.push(event);
 const ignore = () => {};
 const turn = () => new Promise(setImmediate);
+const callbackOf = name => error => note(name + ":" + (error?.code ?? "ok"));
 async function settle() {
   for (let n = 0; n < 20; n++) await turn();
 }
@@ -36,6 +37,11 @@ function overStreams() {
 }
 
 await {
+  async inside() {
+    const { socket, near } = await overStreams();
+    near._write = () => void socket.destroy();
+    socket.write("a", callbackOf("write"));
+  },
   async twice() {
     const { socket, near } = await overStreams();
     const request = http.request({ method: "POST", createConnection: () => socket }).on("error", ignore);

@@ -34,6 +34,7 @@
 //   Muła, "SIMD base64 decoding"  http://0x80.pl/notesen/2016-01-17-sse-base64-decoding.html
 //   Lemire & Boytsov, "Masked VByte"  https://arxiv.org/abs/1503.07387
 
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "highway_sourcemap.cpp"
 #include <hwy/foreach_target.h> // Must come before highway.h

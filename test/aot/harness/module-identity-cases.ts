@@ -785,15 +785,25 @@ test("z", async () => {
 /** One case in this many also runs as `looped` and as `shared`. The loops of allChoices() have even lengths and lengths of three: a stride that shares a factor with them draws one kind of case. */
 const sampledOneIn = 7;
 
-export function moduleIdentityCases(): Case[] {
+/** A case by its name. Its project is laid out for whoever runs it: a test file runs one part of the cases, and the projects of them all take seconds in a Bun with assertions. */
+export type ListedCase = Pick<Case, "variant" | "name"> & { project: () => Case };
+
+export function moduleIdentityCases(): ListedCase[] {
   const all = allChoices();
   const sample = all.filter((_, index) => index % sampledOneIn === 0);
   for (const axis of axisNames)
     for (const word of axes[axis])
       if (!sample.some(choices => choices[axis] === word)) throw new Error(`No sampled case has ${axis} ${word}.`);
+  const generated = (variant: Variant) => (choices: Choices) => ({
+    variant,
+    name: nameOf(choices),
+    project: () => projectOf(choices, variant),
+  });
   return [
-    ...Object.entries(reducedProjects).map(
-      ([name, files]): Case => ({
+    ...Object.entries(reducedProjects).map(([name, files]) => ({
+      variant: "reduced" as const,
+      name,
+      project: (): Case => ({
         variant: "reduced",
         name,
         files: { "package.json": `{ "type": "module" }\n`, ...files },
@@ -803,9 +813,9 @@ export function moduleIdentityCases(): Case[] {
           .map(file => "./" + file),
         subject: "user.mjs",
       }),
-    ),
-    ...all.map(choices => projectOf(choices, "straight")),
-    ...sample.map(choices => projectOf(choices, "looped")),
-    ...sample.map(choices => projectOf(choices, "shared")),
+    })),
+    ...all.map(generated("straight")),
+    ...sample.map(generated("looped")),
+    ...sample.map(generated("shared")),
   ];
 }

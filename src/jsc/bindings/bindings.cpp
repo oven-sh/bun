@@ -4202,12 +4202,20 @@ bool JSC__JSValue__isAnyError(JSC::EncodedJSValue JSValue0)
     return type == JSC::ErrorInstanceType;
 }
 
+static void fulfillFreshPromise(JSC::VM& vm, JSC::JSPromise* promise, JSC::JSValue value)
+{
+    // With threads it has to be noted how it lies in the order of other results.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return promise->fulfill(vm, value);
+    promise->setFlags(static_cast<uint16_t>(JSC::JSPromise::Status::Fulfilled));
+    promise->setSlot(vm, value);
+}
+
 JSC::JSPromise* JSC__JSPromise__resolvedPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue JSValue1)
 {
     auto& vm = JSC::getVM(globalObject);
     JSC::JSPromise* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    promise->setFlags(static_cast<uint16_t>(JSC::JSPromise::Status::Fulfilled));
-    promise->setSlot(vm, JSC::JSValue::decode(JSValue1));
+    fulfillFreshPromise(vm, promise, JSC::JSValue::decode(JSValue1));
     return promise;
 }
 
@@ -5232,8 +5240,7 @@ JSC::EncodedJSValue JSC__JSPromise__resolvedPromiseValue(JSC::JSGlobalObject* gl
 {
     auto& vm = JSC::getVM(globalObject);
     JSC::JSPromise* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    promise->setFlags(static_cast<uint16_t>(JSC::JSPromise::Status::Fulfilled));
-    promise->setSlot(vm, JSC::JSValue::decode(JSValue1));
+    fulfillFreshPromise(vm, promise, JSC::JSValue::decode(JSValue1));
     JSC::ensureStillAliveHere(promise);
     JSC::ensureStillAliveHere(JSC::JSValue::decode(JSValue1));
     return JSC::JSValue::encode(promise);

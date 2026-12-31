@@ -508,7 +508,7 @@ console.log(answer, Thread.current.id); // 42 0
 
 When another thread settles the promise, the result arrives through your thread's event loop, like the result of I/O. Each thread runs its callbacks for a promise in the order it added them. The callbacks of different threads can run at the same time. Results stay in memory until your thread returns to its event loop, even if the callback is only `catch(() => {})`.
 
-There is no order between two promises. If another thread settles `a` and then `b`, your `await b` can continue before your earlier `a.then()` or `a.catch()` callback has run. So don't use one promise as the sign that the callbacks of others have run. Wait for those callbacks:
+Results arrive in the order in which they were settled. If another thread settles `a` and then `b`, the callbacks that you added to `a` run before your `await b` continues:
 
 ```ts
 const results = jobs.map(() => Promise.withResolvers<number>());
@@ -517,11 +517,14 @@ new Thread(() => {
   jobs.forEach((job, i) => results[i].resolve(compute(job)));
   done.resolve();
 });
-const saves = results.map(({ promise }) => promise.then(save));
+let sum = 0;
+for (const { promise } of results) promise.then(value => (sum += value));
 
-await done.promise; // Some of the results may not be saved yet.
-await Promise.all(saves); // Now they are.
+await done.promise;
+console.log(sum); // All results are in it.
 ```
+
+That covers only the callbacks themselves. For what they start, such as the next `then()` of a chain or the rest of an `async` callback, wait with `Promise.all()`. There is also no such order for a promise that your own thread has settled: it continues at once.
 
 <Warning>
   **A blocked thread runs no callbacks.** They wait while it's in `join()`, `hold()`, `Atomics.wait()` or a

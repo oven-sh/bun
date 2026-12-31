@@ -16,6 +16,8 @@ const fixtures = {
     "a generator loses its prototype while it is stepped",
     "a store follows its continuation",
     "a store ends with a job in which another thread made the first one",
+    "results arrive in the order in which they were settled",
+    "a promise that is made fulfilled does not overtake earlier results",
   ],
   "compiled-errors-fixture.js": [
     "threads list the async callers of another thread's errors",

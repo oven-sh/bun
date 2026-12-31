@@ -310,6 +310,60 @@ const cases = {
     });
   },
 
+  async "results arrive in the order in which they were settled"() {
+    const consume = async () => {
+      for (let round = 0; round < 60 * scale; round++) {
+        const settled = Array.from({ length: 50 }, () => Promise.withResolvers());
+        const last = Promise.withResolvers();
+        const seen = [];
+        settled.forEach(({ promise }, i) => {
+          if (i % 3 === 0) promise.then(value => seen.push(value));
+          else if (i % 3 === 1) promise.catch(value => seen.push(value));
+          else (async () => seen.push(await promise))();
+        });
+        const thread = new Thread(() => {
+          settled.forEach(({ resolve, reject }, i) => (i % 3 === 1 ? reject : resolve)(i));
+          last.resolve();
+        });
+        // The last one is settled before, while or after this thread begins to wait for it.
+        if (round % 3 === 0) thread.join();
+        for (const end = performance.now() + (round % 10) / 50; performance.now() < end;);
+        await last.promise;
+        same(seen.join(), Array.from(settled, (_, i) => i).join(), `round ${round}`);
+        await thread.asyncJoin();
+      }
+    };
+    await consume();
+    await inThreads(3, consume);
+  },
+
+  async "a promise that is made fulfilled does not overtake earlier results"() {
+    const named = async () => 1;
+    const makers = {
+      async: () => (async () => 1)(),
+      named: () => named(),
+      resolve: () => Promise.resolve(1),
+      resolveNothing: () => Promise.resolve(),
+      exists: () => Bun.file(import.meta.path).exists(),
+      fetch: () => fetch("data:,x"),
+    };
+    for (const [name, make] of Object.entries(makers)) {
+      for (let round = 0; round < 10 * scale; round++) {
+        const first = Promise.withResolvers();
+        const seen = [];
+        const isDone = first.promise.then(() => seen.push("first"));
+        const [made] = new Thread(() => {
+          first.resolve();
+          return [make()];
+        }).join();
+        await made;
+        seen.push(name);
+        await isDone;
+        same(seen.join(), `first,${name}`, `round ${round}`);
+      }
+    }
+  },
+
   async "a store ends with a job in which another thread made the first one"() {
     let storage;
     setImmediate(async () => {

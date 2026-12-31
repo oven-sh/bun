@@ -1712,49 +1712,168 @@ impl Run<'_> {
         // Printed after the report, which also covers all the other files.
         let mut not_written: Vec<Vec<u8>> = Vec::new();
         let mut not_staged: Vec<Vec<u8>> = Vec::new();
+        let mut staged_only_warnings: Vec<Vec<u8>> = Vec::new();
         if options.fix {
             let portable = |it: &FileResult| paths::from_native(&it.path);
             let changed: Vec<&FileResult> = results.iter().filter(|it| it.is_fixed).collect();
             let (mut failures, mut written_paths) =
                 (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
+            let (mut only_staged, mut fixed_without_types) =
+                (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
+            // Partly staged files whose fixed text the index can't take. Nothing of them was written.
+            let mut not_kept = Guarded::new(Vec::new());
             let fixes_written = AtomicU64::new(0);
             let written_files = fs::WrittenFiles::default();
+            // The fixed text of a partly staged file went into the index as `saved`. This fixes the file on disk,
+            // which has other text, without types. `None` if it wasn't linted for that. Otherwise, whether a
+            // JavaScript rule asked for types and didn't run.
+            let fix_on_disk =
+                |only: &git::Files, result: &FileResult, path: &[u8], saved: &[u8]| {
+                    use git::OnlyStaged;
+                    let Some(text) = only.unstaged_text(path) else {
+                        return Ok(None);
+                    };
+                    let text = text.map_err(|error| {
+                        OnlyStaged::failed("could not be read", &fs::describe(&error))
+                    })?;
+                    if text == saved {
+                        return Ok(None);
+                    }
+                    let loaded = loader.for_directory(paths::dirname(path));
+                    let (Some(linted), Ok(loaded)) = (&result.linted, loaded) else {
+                        let why = b"has no config anymore. This is a bug in Bun";
+                        return Err(OnlyStaged::Failed(why.to_vec()));
+                    };
+                    let target = Target {
+                        path: path.to_vec(),
+                        size: text.len() as u64,
+                        loaded,
+                        status: Status::Matched(Arc::clone(&linted.config)),
+                    };
+                    if !matches!(target.route(), Route::Native | Route::Language) {
+                        let why = b"is linted by a processor or by eslint";
+                        return Err(OnlyStaged::Text(why.to_vec()));
+                    }
+                    // Both lists were printed before this. A text that lands on one of them wasn't linted.
+                    let set_aside = || {
+                        let unread = context
+                            .unread
+                            .lock()
+                            .iter()
+                            .filter(|it| it == &path)
+                            .count();
+                        let needs_eslint = context.needs_eslint.lock();
+                        unread + needs_eslint.iter().filter(|it| it.0 == path).count()
+                    };
+                    let set_aside_before = set_aside();
+                    let config = &linted.config;
+                    let lint = |text: Vec<u8>, waiting| {
+                        context.lint_text(&target, config, text, &|_| (), waiting)
+                    };
+                    // As for the staged text, a JavaScript rule that asks for types runs if it then reads none.
+                    let asking = Guarded::new(Vec::new());
+                    let can_ask = loader.wants_types(&target.loaded, config);
+                    let first = can_ask.then(|| lint(text.clone(), Some(&asking)));
+                    let lacked_types = !asking.lock().is_empty();
+                    let fixed = match first {
+                        Some(fixed) if !lacked_types => fixed,
+                        _ => lint(text, None),
+                    };
+                    let Some(fixed) = fixed.filter(|_| set_aside() == set_aside_before) else {
+                        let why = b"can only be read by the parser in your config or by eslint";
+                        return Err(OnlyStaged::Text(why.to_vec()));
+                    };
+                    if let Some(thrown) = &fixed.thrown {
+                        let first = strings::split(thrown, b"\n").next().unwrap_or_default();
+                        return Err(OnlyStaged::Text([b"made a rule fail: ", first].concat()));
+                    }
+                    if let Some(fatal) = fixed.messages.iter().find(|it| it.is_fatal) {
+                        let parser_message = fatal.message.strip_prefix(b"Parsing error: ");
+                        return Err(match parser_message.filter(|_| is_parse_error(fatal)) {
+                            Some(message) => {
+                                OnlyStaged::syntax_error(Some((fatal.line, fatal.column)), message)
+                            }
+                            None => OnlyStaged::Text(
+                                [b"could not be linted: ", &fatal.message[..]].concat(),
+                            ),
+                        });
+                    }
+                    let is_unfixed = |it: &LintMessage| it.fix.is_some() && context.should_fix(it);
+                    match fixed.text_to_write().filter(|_| fixed.is_fixed) {
+                        Some(text) => {
+                            fs::write_atomically(&written_files, &environment.cwd, path, text)
+                                .map_err(|why| OnlyStaged::failed("could not be written", &why))?;
+                        }
+                        // They were rolled back.
+                        None if fixed.messages.iter().any(is_unfixed) => {
+                            let why = b"has fixes that would cause a syntax error";
+                            return Err(OnlyStaged::Text(why.to_vec()));
+                        }
+                        None => {}
+                    }
+                    Ok(Some(lacked_types))
+                };
             pool.for_each(changed.len(), 1, &|index| {
                 let result = changed[index];
+                let path = portable(result);
                 let done = match result.text_to_write() {
                     // Never write an empty file instead. Fixes that delete everything produce an empty text, which is
                     // `Some` and gets saved.
                     None => Err(b"the fixed code was lost. This is a bug in Bun.".to_vec()),
                     Some(text) => {
-                        fs::write_atomically(&written_files, &environment.cwd, &result.path, text)
+                        git::save(only.as_ref(), &written_files, &environment.cwd, &path, text)
+                            .map(|saved| (saved, text))
                     }
                 };
-                match done {
-                    Ok(()) => {
-                        written_paths.lock().push(portable(result));
+                match (done, &only) {
+                    (Ok((git::Saved::InIndex, text)), Some(only)) => {
                         fixes_written.fetch_add(result.fixes as u64, Ordering::Relaxed);
+                        match fix_on_disk(only, result, &path, text) {
+                            Ok(Some(lacked_types)) if lacked_types || result.fixes_need_types => {
+                                fixed_without_types.lock().push(path);
+                            }
+                            Ok(_) => {}
+                            Err(why) => only_staged.lock().push((path, why)),
+                        }
                     }
-                    Err(why) => {
+                    (Ok(_), _) => {
+                        fixes_written.fetch_add(result.fixes as u64, Ordering::Relaxed);
+                        written_paths.lock().push(path);
+                    }
+                    (Err(why), _) => {
                         let line = [b"Cannot write ", &result.path[..], b": ", &why].concat();
-                        failures.lock().push(line);
+                        match only.as_ref().is_some_and(|it| it.is_partly_staged(&path)) {
+                            true => not_kept.lock().push(line),
+                            false => failures.lock().push(line),
+                        }
                     }
                 }
             });
             if let Some(only) = &only {
-                // See `Context::fixes_file`.
-                let is_fixable = |it: &LintMessage| it.fix.is_some() && context.should_fix(it);
-                let fixable = (results.iter()).filter(|it| it.messages.iter().any(is_fixable));
-                let mut partly_staged: Vec<Vec<u8>> = (fixable.map(portable))
-                    .filter(|it| only.is_partly_staged(it))
-                    .collect();
-                if !partly_staged.is_empty() {
-                    not_staged.push(only.partly_staged_error(&mut partly_staged, "fixed"));
+                let mut only_staged = std::mem::take(only_staged.get_mut());
+                bun_lint::utils::sort::sort_by(&mut only_staged, |a, b| a.0.cmp(&b.0));
+                for (path, why) in &only_staged {
+                    let message = only.only_staged_message(path, "fixed", why);
+                    match why.is_error() {
+                        true => not_staged.push(message),
+                        false => staged_only_warnings.push(message),
+                    }
                 }
-                not_staged.extend(only.stage(written_paths.get_mut()).err().map(|it| it.0));
+                let mut fixed_without_types = std::mem::take(fixed_without_types.get_mut());
+                bun_lint::utils::sort::sort_unstable(&mut fixed_without_types);
+                for path in &fixed_without_types {
+                    let rest = b": the file on disk has unstaged changes and was fixed without types. A fix that needs types is only in the staged version";
+                    let display_path = paths::relative(&environment.cwd, path);
+                    staged_only_warnings.push([&display_path[..], rest].concat());
+                }
+                not_staged.extend(only.finish(written_paths.get_mut()));
             }
+            let mut not_kept = std::mem::take(not_kept.get_mut());
+            bun_lint::utils::sort::sort_unstable(&mut not_kept);
             not_written = std::mem::take(failures.get_mut());
             bun_lint::utils::sort::sort_unstable(&mut not_written);
-            fixed = changed.len() - not_written.len();
+            fixed = changed.len() - not_written.len() - not_kept.len();
+            not_staged.splice(0..0, not_kept);
             fixes = fixes_written.into_inner() as usize;
         }
 
@@ -1954,6 +2073,7 @@ impl Run<'_> {
         if options.timing {
             self.write_timing(&timing, &phases, &pool, &js_plugins.loading());
         }
+        staged_only_warnings.iter().for_each(|it| self.warn(it));
         not_staged.iter().for_each(|it| self.error(it));
         if !not_written.is_empty() {
             not_written.iter().for_each(|it| self.failed(it));

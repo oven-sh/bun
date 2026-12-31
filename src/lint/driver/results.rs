@@ -69,6 +69,8 @@ pub(crate) struct FileResult {
     pub(crate) is_fixed: bool,
     /// Number of fixes applied.
     pub(crate) fixes: usize,
+    /// A built-in rule that needs types made one of them.
+    pub(crate) fixes_need_types: bool,
     /// The fixed text, if it isn't `text`. oxlint fixes once and reports the remaining problems at their original
     /// locations.
     pub(crate) fixed_text: Option<Vec<u8>>,
@@ -128,6 +130,7 @@ impl FileResult {
             line_starts: None,
             is_fixed: false,
             fixes: 0,
+            fixes_need_types: false,
             fixed_text: None,
             linted: None,
             deprecated: None,

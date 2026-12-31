@@ -157,6 +157,7 @@ pub(crate) fn suppression_errors(has_unused: bool, has_new: bool) -> Option<File
         line_starts: None,
         is_fixed: false,
         fixes: 0,
+        fixes_need_types: false,
         fixed_text: None,
         linted: None,
         deprecated: None,

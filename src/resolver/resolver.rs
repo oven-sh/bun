@@ -527,6 +527,20 @@ fn key_of_missed_package(source_dir: &[u8], import_path: &[u8], kind: ast::Impor
     [&[kind as u8][..], &length, import_path, source_dir].concat()
 }
 
+/// A program may make the names from what it is asked for, so that there is no end of them.
+pub(crate) const MAX_REMEMBERED_MISSES: usize = 1024;
+
+pub(crate) fn remember_miss<V>(
+    misses: &mut bun_collections::StringHashMap<V>,
+    key: &[u8],
+    miss: V,
+) {
+    if misses.len() >= MAX_REMEMBERED_MISSES {
+        misses.clear();
+    }
+    misses.put(key, miss);
+}
+
 impl HasDebugLogs for Resolver<'_> {
     fn debug_logs(&mut self) -> Option<&mut DebugLogs> {
         self.debug_logs.as_mut()
@@ -1009,12 +1023,7 @@ impl<'a> Resolver<'a> {
         }
         let found = self.search_executable(source_dir, import_path, kind);
         if !matches!(found, PackageLookup::Found(_)) {
-            // A program may make the names from what it is asked for, so that there is no end of them.
-            const MAX_REMEMBERED: usize = 1024;
-            if self.packages_not_in_executable.len() >= MAX_REMEMBERED {
-                self.packages_not_in_executable.clear();
-            }
-            let _ = self.packages_not_in_executable.put(&key, found);
+            remember_miss(&mut self.packages_not_in_executable, &key, found);
         }
         found
     }

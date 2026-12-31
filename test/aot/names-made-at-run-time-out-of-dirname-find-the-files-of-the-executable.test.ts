@@ -1,8 +1,11 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "./harness/default-timeout";
+import { cCompiler, without } from "./harness/capabilities";
+import { built } from "./harness/commands";
+import { run } from "./harness/run";
+import { test } from "./supported";
 
 const nameOfExecutable = isWindows ? "executable.exe" : "executable";
 
@@ -184,3 +187,93 @@ test.skipIf(isWindows)("the working directory does not answer to a\\b for the a/
   expect(await run([bunExe(), "build", ...flags, "./main.js", "./a/b.js"], "site")).toMatchObject({ exitCode: 0 });
   expect(await run([executable], "away")).toEqual({ stdout: "refused\nrefused\nrefused\n", exitCode: 0 });
 });
+
+async function build(site: string, ...flags: string[]) {
+  const executable = join(site, "..", nameOfExecutable);
+  built(await run([bunExe(), "build", "--compile", "--aot", "./main.js", ...flags, "--outfile", executable], site));
+  return executable;
+}
+
+test.concurrent("a path that is required again follows the disk and require.extensions", async () => {
+  using dir = tempDir("aot-path-required-again", {
+    "site/main.js": `
+      const fs = require("fs");
+      const at = name => require("path").join(__dirname, name);
+      const [asset, removed, late, bare] = JSON.parse(process.env.NAMES).map(at);
+      const say = (label, path) => {
+        const answers = [0, 1].map(() => {
+          try { return require(path).from; } catch (error) { return error.code; }
+        });
+        console.log(label + ":", ...answers);
+      };
+      say("an asset that the disk has", asset);
+      delete require.cache[asset];
+      // What the program itself removes is gone from the executable too.
+      Bun.spawnSync([process.env.PLAIN_BUN, "-e", "fs.rmSync(process.argv[1])", asset]);
+      fs.rmSync(removed);
+      // Until a miss drops it, the resolver's listing of the folder still has both.
+      say("a file that is not there", late);
+      say("an asset that the disk has lost", asset);
+      say("an asset that the program has removed", removed);
+      fs.writeFileSync(late, '{ "from": "late" }');
+      say("a file that was written since", late);
+      say("an unknown extension", bare);
+      require.extensions[".other.js"] = require.extensions[".js"];
+      say("an extension that was added", bare);`,
+    "site/asset.json": `{ "from": "executable" }`,
+    "site/removed.json": `{ "from": "executable" }`,
+    "site/page.other.js": `exports.from = "other";`,
+  });
+  const site = join(String(dir), "site");
+  const executable = await build(site, "./page.other.js", "--asset", "asset.json", "--asset", "removed.json");
+  await Bun.write(join(site, "asset.json"), `{ "from": "disk" }`);
+  await Bun.file(join(site, "page.other.js")).delete();
+  const NAMES = JSON.stringify(["asset.json", "removed.json", "late.json", "page"]);
+  expect(await run([executable], site, { ...bunEnv, NAMES, PLAIN_BUN: bunExe() })).toEqual({
+    stdout: `an asset that the disk has: disk disk
+a file that is not there: MODULE_NOT_FOUND MODULE_NOT_FOUND
+an asset that the disk has lost: executable executable
+an asset that the program has removed: MODULE_NOT_FOUND MODULE_NOT_FOUND
+a file that was written since: late late
+an unknown extension: MODULE_NOT_FOUND MODULE_NOT_FOUND
+an extension that was added: other other
+`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/51835
+test.concurrent.skipIf(!isLinux || !!without("C compiler")).each(["__dirname", 'require.resolve("./main.js")'])(
+  "beside %s the disk is not asked whether it wins over a file that the executable does not hold",
+  async sourcePath => {
+    using dir = tempDir("aot-path-not-held", {
+      "site/main.js": `
+        if (process.env.NEVER_SET) console.log(${sourcePath});
+        for (const path of JSON.parse(process.env.PATHS)) for (let i = 0; i < 3; i++) require(path);`,
+      "site/held.json": "{}",
+      "site/beside.json": "{}",
+      "elsewhere.json": "{}",
+      "shim.c": `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <stdio.h>
+        int access(const char* path, int mode) {
+          dprintf(1, "%s\\n", path);
+          return ((int (*)(const char*, int))dlsym(RTLD_NEXT, "access"))(path, mode);
+        }`,
+    });
+    const site = join(String(dir), "site");
+    const shim = join(String(dir), "shim.so");
+    const [executable, compiled] = await Promise.all([
+      build(site, "--asset", "held.json"),
+      run([cCompiler!, "-shared", "-fPIC", "-o", shim, "shim.c", "-ldl"], String(dir)),
+    ]);
+    expect(compiled).toMatchObject({ stderr: "", exitCode: 0 });
+    const paths = ["site/held.json", "site/beside.json", "elsewhere.json"].map(path => join(String(dir), path));
+    const env = { ...bunEnv, PATHS: JSON.stringify(paths), LD_PRELOAD: shim };
+    const { stdout, stderr, exitCode } = await run([executable], site, env);
+    const asked = paths.filter(path => stdout.split("\n").includes(path));
+    expect({ asked, stderr, exitCode }).toEqual({ asked: [paths[0]], stderr: "", exitCode: 0 });
+  },
+);

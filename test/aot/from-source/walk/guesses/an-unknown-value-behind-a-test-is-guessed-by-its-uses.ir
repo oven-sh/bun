@@ -1,0 +1,53 @@
+# What a test leaves of an unknown value says nothing of what arrives: the callee goes by how it uses it. https://github.com/oven-sh/bun/issues/51836
+# f1 = behindNull, f2 = behindUndefined, f3 = behindTypeof, f4 = behindDefault, f5 = inVariable, f6 = inStaticField, f12 = inClosure
+# -- source: an-unknown-value-behind-a-test-is-guessed-by-its-uses.mjs
+# function behindNull(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
+# function behindUndefined(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
+# function behindTypeof(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
+# function behindDefault(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
+# function inVariable() { const text = kept; let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
+# function inStaticField() { const text = Holder.kept; let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }
+# function captured(text) { const inClosure = () => { let sum = 0; for (let i = 0; i < text.length; i++) sum += text.charCodeAt(i); return sum; }; return inClosure; }
+# let kept;
+# class Holder { static kept; }
+# const source = JSON.parse("{}");
+# function run() {
+#     const text = source.text, answers = [];
+#     try {
+#         if (text !== null) answers.push(behindNull(text), captured(text)());
+#         if (text !== null) { kept = text; Holder.kept = text; answers.push(inVariable(), inStaticField()); }
+#         if (text !== undefined) answers.push(behindUndefined(text));
+#         if (typeof text !== "number") answers.push(behindTypeof(text));
+#     } catch (error) { answers.push(error.name); }
+#     answers.push(behindDefault(text ?? ""));
+#     return answers.join();
+# }
+# const values = JSON.parse('["abc", "\\u3042\\u3044", null, 7, true, []]');
+# values.push(undefined, { length: 2, charCodeAt: (at) => at + 0.5 });
+# for (let i = 0; i < values.length; i++) { source.text = values[i]; print(run()); }
+# -- end of source
+# RUN: walk f1:Body f2:Body f3:Body f4:Body f5:Body f6:Body f12:Body mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = GetStringCodeUnit
+# CHECK-LABEL: code f2:Body
+# CHECK: = GetStringCodeUnit
+# CHECK-LABEL: code f3:Body
+# CHECK: = GetStringCodeUnit
+# CHECK-LABEL: code f4:Body
+# CHECK: = GetStringCodeUnit
+# CHECK-LABEL: code f5:Body
+# CHECK: = GetStringCodeUnit
+# CHECK-LABEL: code f6:Body
+# CHECK: = GetStringCodeUnit
+# CHECK-LABEL: code f12:Body
+# CHECK: = GetStringCodeUnit
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 294,294,294,294,294,294,294
+# ANSWERS-NEXT: 24710,24710,24710,24710,24710,24710,24710
+# ANSWERS-NEXT: TypeError,0
+# ANSWERS-NEXT: 0,0,0,0,0,0
+# ANSWERS-NEXT: 0,0,0,0,0,0,0
+# ANSWERS-NEXT: 0,0,0,0,0,0,0
+# ANSWERS-NEXT: TypeError,0
+# ANSWERS-NEXT: 2,2,2,2,2,2,2
+# ANSWERS-NEXT: exited with 0

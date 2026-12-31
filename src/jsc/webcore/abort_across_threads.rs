@@ -13,9 +13,12 @@ use bun_collections::{ArrayHashMap, HashMap};
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 use bun_threading::Guarded;
 
-use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
+use super::{
+    AbortSignal, AbortSignalRef, EventTarget, MarkedList, Object, Outcome, create_common_reason, js,
+};
 use crate::bindgen::{JsHeap, JsLocal, JsScope};
-use crate::js_threads::{Locker, Owner, alarms, job, seats};
+use crate::generated_bindgen::event_target::js_EventTarget;
+use crate::js_threads::{Locker, Owner, alarms, job, runner, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, Strong, VmHandle, WeakDomContext,
@@ -29,6 +32,8 @@ pub(super) struct State {
     is_published: AtomicBool,
     /// Only for the owner: as far as it knows, another thread follows it.
     is_followed_elsewhere: Cell<bool>,
+    /// Of the JS object. Released without the lock, before another thread can reach that.
+    is_stand_in: AtomicBool,
     /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
     /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
     /// lock: only a thread that has seen it relies on it.
@@ -84,7 +89,7 @@ pub(super) fn did_gain_observer(signal: &AbortSignal) {
         && !signal.aborted()
         && signal.is_followed()
         && let Some(object) = signal.object(heap)
-        && let Some(original) = EventTarget::original_of(object.base(), heap)
+        && let Some(original) = original_of(heap, object).map(Object::to_js)
     {
         follower.is_counted.set(true);
         if follower.count.add() {
@@ -165,6 +170,10 @@ impl State {
         self.is_followed_elsewhere.get()
     }
 
+    fn is_stand_in(&self) -> bool {
+        self.is_stand_in.load(Ordering::Acquire)
+    }
+
     fn new_follower(&self) -> Box<Follower> {
         let all = self.stand_ins.take().unwrap_or_default();
         let (count, is_counted) = (Arc::clone(&all.1), Cell::new(false));
@@ -205,15 +214,41 @@ pub(super) fn published_reason<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Opt
     is_published.then(|| js::reason(signal, heap).unwrap_or(JsLocal::UNDEFINED))
 }
 
-/// The reason if `signal`, or the one it stands in for, is aborted, also before the task that aborts it here has run.
+/// What a signal of any thread stands in for. That can be a stand-in too, which script has passed on as `request.signal`.
+fn original_of<'a>(heap: &JsHeap<'a>, signal: Object<'a>) -> Option<Object<'a>> {
+    if !signal.payload_guard().across_threads.is_stand_in() {
+        return None;
+    }
+    js_EventTarget::first_kept_get_cached(signal.to_js())?.as_signal_of_any_thread(heap)
+}
+
+/// The reason if `signal`, or one that it stands in for, is aborted, also before the task that aborts it here has run.
 pub(super) fn reason_for_consumer<'a>(
     heap: &JsHeap<'a>,
     signal: Object<'a>,
 ) -> Option<JsLocal<'a>> {
-    published_reason(heap, signal).or_else(|| {
-        let original = EventTarget::original_of(signal.base(), heap)?;
-        reason_of_any_thread(original).map(|it| JsLocal::new(heap, it))
-    })
+    published_reason(heap, signal)
+        .or_else(|| reason_if_passed_on(heap, signal))
+        .or_else(|| published_reason(heap, original_of(heap, signal)?))
+}
+
+/// For a stand-in of a stand-in, which the abort only reaches through the event loop of each thread in between.
+#[inline(never)]
+pub(super) fn reason_if_passed_on<'a>(
+    heap: &JsHeap<'a>,
+    signal: Object<'a>,
+) -> Option<JsLocal<'a>> {
+    let chain = || core::iter::successors(Some(signal), |&it| original_of(heap, it));
+    let reason = chain().skip(2).find_map(|it| published_reason(heap, it))?;
+    // Script that retries until `aborted` is true would never let this thread's event loop run.
+    MarkedList::<Object<'a>>::scope(|behind| {
+        (chain().take_while(|&it| published_reason(heap, it).is_none()))
+            .for_each(|it| behind.push(it));
+        for stand_in in (0..behind.len()).rev().filter_map(|it| behind.get(it)) {
+            publish(heap, stand_in, reason);
+        }
+    });
+    Some(reason)
 }
 
 fn reason_of_any_thread(signal: JSValue) -> Option<JSValue> {
@@ -283,6 +318,10 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
         }
         let heap = JsHeap::from_global(VirtualMachine::get().global());
         let own = of_this_thread(heap, value);
+        if own.payload_guard().across_threads.is_stand_in() {
+            // `take_unneeded` must leave it alone while the caller runs script.
+            runner::will_use_event_loop();
+        }
         match reason_of_any_thread(value) {
             Some(reason) if !own.payload_guard().aborted() => {
                 AbortSignalRef::abort(heap, JsLocal::new(heap, reason)).to_js()
@@ -357,6 +396,7 @@ impl AbortSignalRef {
         let stand_in = AbortSignal::in_context(WeakDomContext::current(heap)).object_in(heap);
         EventTarget::stand_in_for(stand_in.base(), heap, original.base());
         let state = &self.across_threads;
+        (stand_in.payload_guard().across_threads.is_stand_in).store(true, Ordering::Release);
         let locker = Locker::cell(original.to_js());
         let reason = published_reason(heap, original);
         if let Some(reason) = reason
@@ -480,7 +520,8 @@ fn abort_later(id: u64, own: &Weak<AbortSignal>) {
 /// `signal` has a new JS object. The backlog of a thread only grows by such signals, so this keeps it short.
 #[inline(never)]
 pub(super) fn did_create_object<'a>(heap: &JsHeap<'a>, signal: &AbortSignal, object: Object<'a>) {
-    // Those of an earlier object went with it.
+    // The original and the stand-ins of an earlier object went with it.
+    (signal.across_threads.is_stand_in).store(false, Ordering::Release);
     if let Some(mut stand_ins) = signal.across_threads.stand_ins.take() {
         stand_ins.0.clear();
         signal.across_threads.stand_ins.set(Some(stand_ins));

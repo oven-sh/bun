@@ -67,6 +67,16 @@ impl JSValue {
         if stand_in.is_empty() { self } else { stand_in }
     }
 
+    /// Like the receiver of a member with `threads: "any"`: only its `across_threads` may be used.
+    pub(crate) fn as_signal_of_any_thread<'a>(
+        self,
+        heap: &JsHeap<'a>,
+    ) -> Option<JsWrapper<'a, crate::AbortSignalRef>> {
+        let is_signal = crate::generated_bindgen::event_target::js_AbortSignal::is_instance(self);
+        // SAFETY: it has that class, and the handle is on the stack, as that of `JsLocal::new`.
+        is_signal.then(|| unsafe { super::handle_from_extern(self, heap) })
+    }
+
     /// The struct of an instance that any Thread of this VM has made.
     pub(crate) fn payload_in_this_vm<T>(
         &self,

@@ -419,7 +419,11 @@ impl AbortSignal {
 
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
     pub fn node_abort_error_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        (self.aborted()).then(|| global.create_node_abort_error(self.js_reason(global)))
+        let reason = self.reason_if_aborted(global).or_else(|| {
+            let heap = js_threads::enabled().then(|| JsHeap::from_global(global))?;
+            across_threads::reason_if_passed_on(heap, self.object(heap)?).map(JsLocal::to_js)
+        })?;
+        Some(global.create_node_abort_error(reason))
     }
 
     /// `Some` if it is aborted.

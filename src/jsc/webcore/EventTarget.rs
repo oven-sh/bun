@@ -223,15 +223,6 @@ impl EventTarget {
         js::set_first_kept(this, heap, original.as_value().as_value());
     }
 
-    /// The target of another thread that this one stands in for.
-    pub(super) fn original_of<'a>(this: Target<'a>, heap: &JsHeap<'a>) -> Option<JSValue> {
-        let target = this.payload_guard();
-        let is_stand_in = target.listeners.get()?.is_stand_in.get();
-        js::first_kept(this, heap)
-            .filter(|_| is_stand_in)
-            .map(JsLocal::to_js)
-    }
-
     fn listeners(&self) -> &Listeners {
         self.listeners.get_or_init(Box::default)
     }

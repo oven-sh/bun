@@ -169,6 +169,143 @@ test.concurrent("a FinalizationRegistry callback follows a signal that a later T
   expect(result).toEqual({ stdout: "heard\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.each(["signal", "own"])(
+  "a FinalizationRegistry callback follows a signal (%s) that a later Thread uses meanwhile",
+  async source => {
+    const code = `
+      using server = Bun.serve({ port: 0, fetch: () => new Promise(() => controller.abort("reason")) });
+      const [{ href }, controller, state] = [server.url, new AbortController(), {}], { signal } = controller;
+      const followBriefly = () => void ((signal.onabort = () => {}), (signal.onabort = null));
+      await new Thread(async () => {
+        const own = (() => new Request(href, { signal }).signal)();
+        await Bun.sleep(1);
+        function* sources() {
+          yield ${source};
+          new Thread(followBriefly).join();
+        }
+        globalThis.registry = new FinalizationRegistry(() => {
+          if (state.isCalled) return;
+          state.isCalled = true;
+          const any = AbortSignal.any(sources());
+          const body = new ReadableStream({ start: it => it.enqueue("a") });
+          fetch(href, { signal: any, method: "POST", body }).catch(console.log);
+        });
+        for (let i = 0; i < 100; i++) registry.register({}, i);
+        Bun.gc(true);
+      }).asyncJoin();`;
+    const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+    expect(result).toEqual({ stdout: "reason\n", stderr: "", exitCode: 0 });
+  },
+);
+
+test.concurrent(
+  "a FinalizationRegistry callback follows a signal that an ended Thread's listener has used",
+  async () => {
+    const code = `
+    const [controller, later, state] = [new AbortController(), new AbortController(), {}], { signal } = controller;
+    await new Thread(() => {
+      later.signal.onabort = () => {
+        signal.onabort = () => {};
+        globalThis.registry = new FinalizationRegistry(() => {
+          if (signal.aborted) return;
+          AbortSignal.any([signal]).onabort = () => (state.heard = true);
+          controller.abort();
+        });
+        for (let i = 0; i < 100; i++) registry.register({}, i);
+        Bun.gc(true);
+      };
+    }).asyncJoin();
+    later.abort();
+    while (!state.heard && performance.now() < 60_000) await Bun.sleep(1);
+    console.log(state.heard);`;
+    const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+    expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  },
+);
+
+test.concurrent("a FinalizationRegistry callback follows a signal with options that start a Thread", async () => {
+  const code = `
+    import { getEventListeners } from "node:events";
+    const { signal } = new AbortController(), state = {};
+    const followBriefly = () => void ((signal.onabort = () => {}), (signal.onabort = null));
+    await new Thread(() => {
+      followBriefly();
+      globalThis.registry = new FinalizationRegistry(() => {
+        if (state.isCalled) return;
+        state.isCalled = true;
+        signal.addEventListener("abort", () => {}, { get once() { new Thread(followBriefly).join(); } });
+        const count = () => getEventListeners(signal, "abort").length;
+        console.log(new Thread(count).join(), count());
+      });
+      for (let i = 0; i < 100; i++) registry.register({}, i);
+      Bun.gc(true);
+    }).asyncJoin();`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "0 1\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  ["a Thread", "await new Thread(send).asyncJoin()"],
+  ["a Thread that follows the signal", "await new Thread(() => ((signal.onabort = () => {}), send())).asyncJoin()"],
+  ["the main thread", "whileCarrierIsBusy(send)"],
+])("%s starts nothing for an ended Thread's Request whose signal it has aborted", async (_, call) => {
+  const code = `
+    using server = Bun.serve({ port: 0, fetch: () => new Response() });
+    const { href } = server.url;
+    function whileCarrierIsBusy(fn) {
+      const state = { step: 0 };
+      new Thread(() => { for (Atomics.store(state, "step", 1); Atomics.load(state, "step") === 1; ); });
+      while (!Atomics.load(state, "step"));
+      try { return fn(); } finally { Atomics.store(state, "step", 2); }
+    }
+    for (const copies of [0, 1, 12]) {
+      const controller = new AbortController(), { signal } = controller;
+      let request = await new Thread(() => new Request(href, { signal, method: "POST", body: "a" })).asyncJoin();
+      for (let i = 0; i < copies; i++) request = await new Thread(() => request.clone()).asyncJoin();
+      function send() {
+        controller.abort("reason");
+        const options = { signal: request.signal };
+        const started = [
+          fetch(request),
+          Promise.try(() => Bun.spawnSync([process.execPath, "--version"], options)),
+        ];
+        Promise.allSettled(started);
+        return started.map(it => Bun.peek(it).cause ?? Bun.peek(it)).join();
+      }
+      console.log(${call});
+    }`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "reason,reason\n".repeat(3), stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  "fetch(request)",
+  "Bun.spawn([process.execPath, '--version'], { signal }).exited",
+  "new ReadableStream().pipeTo(new WritableStream(), { signal })",
+  "readFile(process.execPath, { signal })",
+])("the signal of a Request that Threads have passed on is aborted once %s has failed", async use => {
+  const code = `
+    import { readFile } from "node:fs/promises";
+    using server = Bun.serve({ port: 0, fetch: () => new Response() });
+    for (const copies of [1, 3]) {
+      const controller = new AbortController(), state = { events: 0 };
+      const requests = [new Request(server.url, { signal: controller.signal })];
+      for (let i = 0; i < copies; i++) requests.push(await new Thread(() => requests[i].clone()).asyncJoin());
+      await new Thread(async () => {
+        const request = requests[copies].clone(), { signal } = request;
+        signal.onabort = () => state.events++;
+        controller.abort("reason");
+        const error = await Promise.try(() => ${use}).catch(it => it);
+        const signals = [signal, AbortSignal.any([signal]), ...requests.map(it => it.signal)];
+        console.log(error.cause ?? error, signals.every(it => it.aborted), state.events);
+      }).asyncJoin();
+      while (!state.events && performance.now() < 60_000) await Bun.sleep(1);
+      console.log(state.events);
+    }`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "reason true 0\n1\n".repeat(2), stderr: "", exitCode: 0 });
+});
+
 test.concurrent.each([
   "request.clone().signal",
   "new Request(request).signal",

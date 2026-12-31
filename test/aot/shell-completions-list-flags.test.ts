@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isGlibc } from "harness";
+import { bunEnv, bunExe, isGlibc, tempDir } from "harness";
 import { join } from "node:path";
 
 test("the table of flags for shell completions lists every --aot flag of bun build", async () => {
@@ -68,3 +68,33 @@ test.concurrent.skipIf(!isGlibc).each(["build", "compile"])("bun.bash completes 
   expect(stdout.trim().split(" ")).toContain(word);
   expect(exitCode).toBe(0);
 });
+
+test.concurrent.skipIf(!Bun.which("zsh") || !Bun.which("jq"))(
+  "bun.zsh completes removal in a project with only devDependencies",
+  async () => {
+    using dir = tempDir("zsh-remove-completion", {
+      "package.json": JSON.stringify({ devDependencies: { "@fixture/dev": "1.0.0" } }),
+    });
+    const script = `
+      autoload -Uz compinit
+      compinit -D
+      source "$1"
+      _alternative() {
+        local candidates=\${1##* }
+        print -rl -- "\${(@P)candidates}"
+      }
+      _bun_remove_param_package_completion
+    `;
+    await using zsh = Bun.spawn({
+      cmd: ["zsh", "-f", "-c", script, "zsh", join(import.meta.dir, "..", "..", "completions", "bun.zsh")],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([zsh.stdout.text(), zsh.stderr.text(), zsh.exited]);
+    expect(stdout.trim()).toBe("@fixture/dev");
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  },
+);

@@ -1,4 +1,5 @@
 import { RedisClient, type Subprocess } from "bun";
+import { takeBoringSSLErrorQueueForTesting } from "bun:internal-for-testing";
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import { readFileSync } from "fs";
 import { bunEnv, bunExe, isIPv6, tls } from "harness";
@@ -6,7 +7,7 @@ import type { IncomingMessage } from "http";
 import { connect as netConnect } from "net";
 import { join } from "path";
 import { Duplex } from "stream";
-import { connect as tlsConnect } from "tls";
+import { createSecureContext, connect as tlsConnect } from "tls";
 import { startRecordingProxy } from "../../web/websocket/proxy-test-utils";
 let url: URL;
 let process: Subprocess<"ignore", "pipe", "inherit"> | null = null;
@@ -1535,6 +1536,39 @@ it.concurrent(
     expect(await nodeTlsEvents("TCP", quiet.endsCoalesced)).toEqual([...twoHandshakes, "end", "close false"]);
   },
 );
+
+it.concurrent("refusing such a HelloRequest does not report a failure of the 'secureConnect' listener", async () => {
+  const { context } = createSecureContext();
+  const fail = () => context.setTicketKeys(Buffer.alloc(1));
+  takeBoringSSLErrorQueueForTesting();
+  expect(fail).toThrow("Failed to set the session ticket keys");
+  expect(takeBoringSSLErrorQueueForTesting()).toEqual([expect.stringContaining("INVALID_TICKET_KEYS_LENGTH")]);
+
+  const socket = tlsConnect({
+    ca: tls.cert,
+    servername: "localhost",
+    port: quiet.staysOpenCoalesced,
+    host: "127.0.0.1",
+  });
+  const errors: unknown[] = [];
+  const closed = Promise.withResolvers<void>();
+  socket.on("secureConnect", () => {
+    socket.disableRenegotiation();
+    try {
+      fail();
+    } catch (err) {
+      errors.push((err as Error).message);
+    }
+  });
+  socket.on("error", (err: NodeJS.ErrnoException) => errors.push(err.code));
+  socket.on("close", () => closed.resolve());
+  try {
+    await closed.promise;
+    expect(errors).toEqual(["Failed to set the session ticket keys", "ERR_SSL_NO_RENEGOTIATION"]);
+  } finally {
+    socket.destroy();
+  }
+});
 
 const duplexes = ["a Duplex", "a Duplex that emits 'drain' in its write()"] as const;
 it.concurrent.each(duplexes)("sends a write made in the middle of a renegotiation once, over %s", async duplexKind => {

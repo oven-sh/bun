@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 09b5ff87b14f3f269752e1f648b062144e2e35f730b27a42d5ac44201b5f64f2.
+// Written against that file with the SHA-256 75b2a1f9740f2807dcfc2863e697efc32b8d01485ca6999f8a32a962734f9a2d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -379,7 +379,10 @@ const endDestroyed = USES_THREADS
     }
   : undefined;
 const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable, chunk: unknown, encoding?: string) {
-  if (USES_THREADS && checkOwnerOrLeaveCallToIt(this, chunk === null ? endDestroyed : undefined, null)) return false;
+  if (USES_THREADS) {
+    const method = chunk === null && !this._readableState?.ended ? endDestroyed : undefined;
+    if (checkOwnerOrLeaveCallToIt(this, method)) return false;
+  }
   $debug("push", chunk);
 
   const state: ReadableState =

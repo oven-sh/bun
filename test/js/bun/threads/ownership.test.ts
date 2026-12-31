@@ -21,6 +21,8 @@ const cases = [
   "late errors do not reach a stream that is in use again",
   "a late callback waits for a busy Thread without an event loop",
   "a late callback finds the Thread of a stream with a state of another kind",
+  "a late callback reaches a stream that was destroyed in place of its ended Thread",
+  "a finished request of another Thread takes a late destroy() and push()",
   "a stream that cannot take late callbacks refuses them",
   "a stream that is not destroyed refuses the callbacks of others",
   "a body is read by its own Thread",

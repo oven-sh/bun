@@ -345,8 +345,11 @@ function checkOtherOwner(object: unknown, owner: number | undefined, what: strin
 
 /** Before `destroy()` sets its flag. Others can then hand their late callbacks to this thread, which gets an event loop for them. */
 function takeLateCalls(stream: any): void {
-  if (stream.$owningThread !== currentThread().owner) return;
-  const marked = {};
+  if (stream.$owningThread === undefined) return;
+  // The heir of a Thread may not have owned anything yet.
+  const owner = becomeOwner();
+  if (stream.$owningThread !== owner) return;
+  const marked = { owner };
   markAsOfThisThread(marked);
   try {
     stream.$takesLateCalls = marked;
@@ -355,17 +358,12 @@ function takeLateCalls(stream: any): void {
   }
 }
 
-/** True for a stream that another thread has destroyed with `destroy()`. Otherwise as `checkOwner`. */
+/** True for a stream of another thread that is destroyed. Otherwise as `checkOwner`. */
 function checkOwnerUnlessDestroyed(stream: any): boolean {
   const owner = stream?.$owningThread;
   if (owner !== undefined) {
     if (owner === currentThread().owner) return false;
-    if (
-      stream.$takesLateCalls !== undefined &&
-      (stream._writableState || stream._readableState)?.destroyed === true &&
-      refusesThisThread(stream)
-    )
-      return true;
+    if ((stream._writableState || stream._readableState)?.destroyed === true && refusesThisThread(stream)) return true;
   }
   checkOwner(stream, "A stream");
   return false;
@@ -385,9 +383,12 @@ function checkOwnerOrLeaveCallToIt(
 ): boolean {
   if (!checkOwnerUnlessDestroyed(stream)) return false;
   if (method === undefined) return true;
+  const marked = stream.$takesLateCalls;
+  // Its prototype can be a stream of yet another thread.
+  if (marked?.owner !== stream.$owningThread) checkOwner(stream, "A stream");
   const asyncContext = $getInternalField($asyncContext as any, 0);
   const call = () => method.$call(stream, a, b, c);
-  callOnThreadOf(stream.$takesLateCalls, () => {
+  callOnThreadOf(marked, () => {
     const contextOfTask = $getInternalField($asyncContext as any, 0);
     $putInternalField($asyncContext as any, 0, asyncContext);
     process.nextTick(call);

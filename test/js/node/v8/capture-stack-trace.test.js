@@ -172,7 +172,12 @@ test.concurrent("Error.stack names the class of a method that comes from the com
         return stack;
       }
       const frame = line => line.trim().replace(/ \\(.*$/, "");
+      const key = "open";
       class Page {
+        [key]() {
+          const stack = stackHere();
+          return stack;
+        }
         method() {
           const stack = stackHere();
           return stack;
@@ -192,11 +197,18 @@ test.concurrent("Error.stack names the class of a method that comes from the com
       }
       (async () => {
         const page = new Page();
+        // A computed method has a declaring class but no static name. An assignment has only an inferred name.
+        page.assigned = function () {
+          const stack = stackHere();
+          return stack;
+        };
         // [0] is the message and [1] is stackHere().
         const frames = stack => stack.split("\\n").map(frame);
         console.log(
           JSON.stringify({
             method: frames(page.method())[2],
+            computed: [page.open.name, frames(page.open())[2]],
+            assigned: [page.assigned.name, frames(page.assigned())[2]],
             async: frames(await page.goto())[2],
             awaiting: frames(await page.awaiting()).slice(2, 4),
           }),
@@ -207,6 +219,8 @@ test.concurrent("Error.stack names the class of a method that comes from the com
   const env = { ...bunEnv, NODE_COMPILE_CACHE: String(dir) + "/cache", NODE_DEBUG_NATIVE: "COMPILE_CACHE" };
   const expected = {
     method: "at Page.method",
+    computed: ["open", "at Page.open"],
+    assigned: ["", "at <anonymous>"],
     async: "at Page.goto",
     awaiting: ["at Page.afterAwait", "at async Page.awaiting"],
   };

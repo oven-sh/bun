@@ -38,6 +38,11 @@ class WithSetter {
     return 1;
   }
 }
+const Assigned = class {
+  set a(value) {
+    throw new RangeError("set " + value);
+  }
+};
 class Filled extends WithSetter {
   fill(value) {
     return Object.assign(this, { c: 1, a: value });
@@ -66,6 +71,7 @@ const cases = {
   "setter": () => { const made = Object.assign(id(new WithSetter()), { a: 2 }); return made; },
   "setter, known class, tail": () => Object.assign(new WithSetter(), { a: 2 }),
   "setter, known class": () => { Object.assign(new WithSetter(), { a: 2 }); },
+  "setter, inferred class name": () => { Object.assign(new Assigned(), { a: 2 }); },
   "setter, this, tail": () => new Filled().fill(1),
   "setter, this": () => new Filled().fillFirst(1),
   "getter alone, tail": () => Object.assign(id(new WithSetter()), { b: 2 }),

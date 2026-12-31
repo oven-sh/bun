@@ -108,7 +108,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
 
     m_functionName.set(vm, this, stackFrame.functionName());
     if (WTF::String className = Zig::declaringClassName(frame); !className.isEmpty())
-        m_typeName.set(vm, this, JSC::jsString(vm, className));
+        m_typeName.set(vm, this, JSC::jsString(vm, className.releaseImpl()));
     m_sourceURL.set(vm, this, stackFrame.sourceURL());
     m_sourceID = stackFrame.sourceID();
 #if ENABLE(AOT)

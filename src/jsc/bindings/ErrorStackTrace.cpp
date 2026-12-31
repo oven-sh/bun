@@ -807,6 +807,12 @@ bool printsDeclaringClassName(StringView className, StringView functionName)
 
 String declaringClassName(const JSC::StackFrame& frame)
 {
+#if ENABLE(AOT)
+    if (frame.isCompiledFrame()) [[unlikely]] {
+        JSC::AOT::FunctionDescription description(frame.compiledFrame().function);
+        return declaringClassNameOf(&description);
+    }
+#endif
     JSC::FunctionExecutable* executable = nullptr;
     if (auto* codeBlock = frame.codeBlock())
         executable = dynamicDowncast<JSC::FunctionExecutable>(codeBlock->ownerExecutable());

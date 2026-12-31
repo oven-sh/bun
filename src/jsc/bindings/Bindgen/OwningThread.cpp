@@ -35,11 +35,15 @@ uint64_t becomeOwnerThatMayMove(JSC::VM& vm)
 
 uint64_t stampOfOwnerThatMayMove(JSC::VM& vm)
 {
-    constexpr uint64_t notOfAnyThread = 1ull << 52;
+    constexpr uint64_t notOfAnyThread = 1ull << (JSC::JSValue::numberOfInt52Bits - 2);
+    constexpr unsigned bitsOfIndex = 16;
+    ASSERT(!(vm.groupMember()->index() >> bitsOfIndex));
     uint64_t id = becomeOwnerThatMayMove(vm);
     JSC::JSThread* thread = vm.groupMember()->thread;
+    // Each VM starts its own heirs, so two VMs must not use the same stamp.
+    uint64_t idOnThisVM = (id << bitsOfIndex | vm.groupMember()->index()) % notOfAnyThread;
     // A task for the cell would start the heir of a Thread that is alive but cannot be found.
-    return thread && !thread->isListedAsOwner() && !thread->usesEventLoop() ? id | notOfAnyThread : id;
+    return thread && !thread->isListedAsOwner() && !thread->usesEventLoop() ? idOnThisVM | notOfAnyThread : id;
 }
 
 uint64_t becomeOwner(JSC::VM& vm)

@@ -1187,7 +1187,7 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             (runtime_hooks().cancel_timers)(vm, None);
             break;
         }
-        close_what_is_left(vm);
+        close_what_is_left(vm, ROUNDS_FOR_UNREFD);
         if vm.script_allowed() && seats::may_have_file_polls() {
             // A loop without polls skips its tick, and a wakeup that is left in it would start one heir after another.
             let loop_ = vm.uws_loop();
@@ -1195,7 +1195,11 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             vm.auto_tick_active();
             loop_.dec();
             run_event_loop(vm);
-            close_what_is_left(vm);
+            close_what_is_left(vm, ROUNDS_FOR_UNREFD);
+        }
+        // Twice, since a write that is stopped has listeners too.
+        for _ in 0..2 {
+            stop_handles_of_last_round(vm);
         }
         if !vm.script_allowed() {
             break;
@@ -1233,9 +1237,16 @@ fn threads_end_without_closing(vm: &VirtualMachine) -> bool {
         || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
 }
 
+/// Limited, because a listener can open and unref another one each time.
+const ROUNDS_FOR_UNREFD: u32 = 16;
+
+fn has_work_to_end(vm: &VirtualMachine) -> bool {
+    vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises()
+}
+
 /// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
 /// listeners start, which is often a timer to connect again.
-fn close_what_is_left(vm: &VirtualMachine) {
+fn close_what_is_left(vm: &VirtualMachine, rounds_for_unrefd: u32) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
     let _counted = seats::count_as_ending();
     let steps: [fn(&VirtualMachine); 3] = [
@@ -1244,32 +1255,42 @@ fn close_what_is_left(vm: &VirtualMachine) {
         |vm| vm.event_loop().tick_immediate_tasks(),
         VirtualMachine::auto_tick_active,
     ];
-    // Limited, because a listener can open and unref another one each time.
-    let mut rounds_for_unrefd = 0..16;
-    let mut takes_round_for_unrefd = || {
-        let has_round = rounds_for_unrefd.next().is_some();
-        // A socket can be left to the next Thread, but a server cannot.
-        if !has_round && vm.root_context.has_handles_of_thread() {
-            let scope = vm.event_loop().enter_scope();
-            vm.root_context.stop_handles_of_thread();
-            drop(scope);
-            // A stopped server is released by a task.
-            vm.tick();
-        }
-        has_round
-    };
+    let mut rounds_for_unrefd = 0..rounds_for_unrefd;
     for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
-            || !(vm.is_event_loop_alive_despite_errors()
-                || Bun__JSThreads__hasRejectedPromises()
-                || (vm.has_js_thread_left_anything_open() && takes_round_for_unrefd()))
+            || !(has_work_to_end(vm)
+                || (vm.has_js_thread_left_anything_open() && rounds_for_unrefd.next().is_some()))
             || vm.event_loop().has_concurrent_tasks()
             || seats::has_news()
         {
             return;
         }
         step(vm);
+    }
+}
+
+/// `close_what_is_left` can run out of rounds, and a server must not be left to the next Thread.
+fn stop_handles_of_last_round(vm: &VirtualMachine) {
+    if !vm.script_allowed()
+        || vm.event_loop().has_concurrent_tasks()
+        || seats::has_news()
+        || !vm.root_context.has_handles_of_thread()
+    {
+        return;
+    }
+    {
+        let _ending = vm.is_ending_js_thread.raise_for_scope();
+        let _counted = seats::count_as_ending();
+        let scope = vm.event_loop().enter_scope();
+        vm.root_context.stop_handles_of_thread();
+        drop(scope);
+        // What has been stopped is released by a task.
+        vm.tick();
+        (runtime_hooks().cancel_timers)(vm, None);
+    }
+    if has_work_to_end(vm) {
+        close_what_is_left(vm, 0);
     }
 }
 

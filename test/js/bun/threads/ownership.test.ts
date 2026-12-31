@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "ownership-fixture.js");
@@ -84,6 +84,7 @@ describe.concurrent.skipIf(isWindows)("a chain of close handlers at the end of a
     using dir = tempDir("chain", {});
     const code = `
       import { createSocketPair } from "bun:internal-for-testing";
+      import { Socket } from "node:net";
       const state = { closes: 0 }, unix = "socket";
       const serve = () => Bun.serve({ unix, routes: { "/": () => new Response() } }).unref();
       function close() { const count = ++state.closes; ${close} }
@@ -106,6 +107,54 @@ describe.concurrent.skipIf(isWindows)("a chain of close handlers at the end of a
     ["goes on after a child process", "count < 20 ? connect() : serve();", `await Bun.spawn(["true"]).exited;`, 20],
   ])("%s", async (_, close, first, count) => {
     expect(await runChain(close, first)).toEqual({ stdout: `${count} ENOENT\n`, stderr: "", exitCode: 0 });
+  });
+
+  // Elsewhere such a write fails at once.
+  describe.skipIf(!isLinux)("with a pending write", () => {
+    function runWrite(last: number, event: string, listener: string) {
+      const close = `
+        if (count < ${last}) return connect();
+        const socket = new Socket({ fd: createSocketPair()[0], readable: false, writable: true }).on("error", () => {});
+        socket.on("${event}", () => { console.log(state.isJoined ? "late" : "heard"); ${listener}; });
+        socket.write(Buffer.alloc(1 << 22));
+        socket._handle.unref();`;
+      // After a child process, the handlers get twice as many rounds.
+      return runChain(close, last > 17 ? `await Bun.spawn(["true"]).exited;` : "");
+    }
+
+    test.each([
+      [17, "error", "setInterval(() => {}, 5)"],
+      [34, "error", "setInterval(() => {}, 5)"],
+      [34, "close", "setInterval(() => {}, 5)"],
+      [34, "error", "serve()"],
+      [34, "close", "serve()"],
+      [34, "close", "setImmediate(() => setInterval(() => {}, 5))"],
+      [34, "close", "Bun.connect({ fd: createSocketPair()[0], socket: { data() {} } })"],
+    ])("of the %dth leaves nothing when its %s listener calls %s", async (last, event, listener) => {
+      const result = await runWrite(last, event, listener);
+      expect(result).toEqual({ stdout: `heard\n${last} ENOENT\n`, stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["a rejection", `process.on("unhandledRejection", report), Promise.reject()`],
+      [
+        "a fetch()",
+        `serve(), fetch("http://a/", { unix, method: "POST", body: new ReadableStream() }).then(report, report)`,
+      ],
+    ])("of the 34th sees to %s of its listener before the Thread ends", async (_, call) => {
+      const result = await runWrite(34, "close", `const report = () => console.log(!state.isJoined); ${call}`);
+      expect(result).toEqual({ stdout: "heard\ntrue\n34 ENOENT\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  test("keeps a server of the 17th for a listener that another thread has set off", async () => {
+    const close = `
+      if (count < 17) return connect();
+      serve();
+      const controller = new AbortController();
+      controller.signal.onabort = async () => console.log((await fetch("http://a/", { unix })).status);
+      new Thread(() => controller.abort()).join();`;
+    expect(await runChain(close)).toEqual({ stdout: "200\n17 ENOENT\n", stderr: "", exitCode: 0 });
   });
 });
 

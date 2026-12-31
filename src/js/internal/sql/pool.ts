@@ -19,6 +19,7 @@ const { isStoppedModuleGraphRunning, reportUncaughtException } = require("intern
 const monotonicNowMs: () => number = $bindgen("Timer.bind.ts", "monotonicNowMs");
 /// how many times `bun --hot` has reloaded the program, -1 without --hot
 const hotReloadGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
+const testIsolationGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "testIsolationGeneration");
 
 const enum PooledConnectionState {
   connecting = 0,
@@ -514,6 +515,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   #refusedAt = -Infinity;
   #tries = 0;
   public readonly generation: number = hotReloadGeneration();
+  #testFile: number = testIsolationGeneration();
   /// see retireUnusedPools()
   public asked: boolean = false;
   #closing: PromiseWithResolvers<void> | null = null;
@@ -949,6 +951,23 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     this.#closing!.resolve();
   }
 
+  /// bun test --isolate=modules: Bun.sql outlives a test file, whose end cancels the retry timers.
+  #forgetFinishedTestFile() {
+    const testFile = testIsolationGeneration();
+    if (testFile === this.#testFile) {
+      return;
+    }
+    this.#testFile = testFile;
+    // Neither run nor rejected: the running file would get their effects or their errors.
+    this.queue.length = 0;
+    const connections = this.connections.slice();
+    for (let i = 0; i < connections.length; i++) {
+      if (connections[i].retryTimer !== null) {
+        connections[i].destroy();
+      }
+    }
+  }
+
   static #closeTimerFired(self: BaseSQLAdapter<any, any>) {
     self.#teardown();
   }
@@ -959,6 +978,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   /// Every call waits for the same teardown. A timeout, of whichever call, can only bring it forward.
   async close(options?: { timeout?: number }): Promise<void> {
     const timeout = closeTimeoutMs(options);
+    this.#forgetFinishedTestFile();
     if (this.#closing === null) {
       this.#closing = Promise.withResolvers<void>();
       this.closeDedicatedConnections();
@@ -980,6 +1000,7 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
    * @param {boolean} reserved - Whether the connection is reserved, if is reserved the connection will not be released until release is called, if not release will only decrement the queryCount counter
    */
   connect(onConnected: OnConnected, reserved: boolean = false) {
+    this.#forgetFinishedTestFile();
     if (this.#closing !== null) {
       return onConnected(this.connectionClosedError(), null);
     }

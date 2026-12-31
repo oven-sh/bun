@@ -794,18 +794,32 @@ fn property_path_len(text: &[u8]) -> usize {
     end
 }
 
-fn get_property_path(global: &JSGlobalObject, object: JSValue, path: &[u8]) -> JsResult<Option<JSValue>> {
+fn get_property_path(global: &JSGlobalObject, object: JSValue, path: &[u8]) -> JsResult<Option<(JSValue, usize)>> {
     let mut value = object;
-    for key in bun_core::strings::split(path, b".") {
+    let mut keys = path.split(|&byte| byte == b'.').peekable();
+    while let Some(key) = keys.next() {
         if key.is_empty() || value.is_undefined_or_null() {
             return Ok(None);
         }
-        value = value.get_if_property_exists_from_path(global, bun_string_jsc::create_utf8_for_js(global, key)?)?;
-        if value.is_empty() {
+        let parent = value;
+        value = parent.get_if_property_exists_from_path(global, bun_string_jsc::create_utf8_for_js(global, key)?)?;
+        if !value.is_empty() {
+            continue;
+        }
+        // Prefer exact Unicode keys. Only retry the final ASCII key when
+        // adjacent non-ASCII text could be part of the title ($kindから).
+        if keys.peek().is_some() {
             return Ok(None);
         }
+        let end = key.iter().take_while(|byte| byte.is_ascii()).count();
+        if end == 0 || end == key.len() {
+            return Ok(None);
+        }
+        let prefix = bun_string_jsc::create_utf8_for_js(global, &key[..end])?;
+        let fallback = parent.get_if_property_exists_from_path(global, prefix)?;
+        return Ok((!fallback.is_empty()).then_some((fallback, key.len() - end)));
     }
-    Ok(Some(value))
+    Ok(Some((value, 0)))
 }
 
 pub(crate) fn format_label(
@@ -836,9 +850,15 @@ pub(crate) fn format_label(
                 let (path, after_path) = after.split_at(property_path_len(after));
                 rest = after_path;
                 match get_property_path(global_this, row, path)? {
-                    // https://github.com/jestjs/jest/issues/7689
-                    Some(value) if value.is_string() => write_to_string(global_this, value, &mut title)?,
-                    Some(value) => write_inspected(global_this, value, &mut title)?,
+                    Some((value, suffix_len)) => {
+                        // https://github.com/jestjs/jest/issues/7689
+                        if value.is_string() {
+                            write_to_string(global_this, value, &mut title)?;
+                        } else {
+                            write_inspected(global_this, value, &mut title)?;
+                        }
+                        title.extend_from_slice(&path[path.len() - suffix_len..]);
+                    }
                     None => {
                         title.push(b'$');
                         title.extend_from_slice(path);

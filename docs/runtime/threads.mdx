@@ -1249,7 +1249,9 @@ Don't share a generator that reads from one of these or from a stream. Its body 
 
 Any thread can use the iterator of `events.on()` over an `EventTarget` or a `MessagePort`. If another thread ends it, it keeps collecting events until its own thread has returned to the event loop and removed the listener. So end it on its own thread if a later listener needs the port's messages.
 
-The iterator of `events.on(rl, "line")` for a `readline` interface isn't checked, and can lose a line on another thread. Nor is the iterator of a ZIP archive's `keys()`, or `filehandle.writer()`: when the writes of two threads overlap, they can overwrite each other with no error. Share the `FileHandle`, and call its `write()`.
+The iterator of `events.on(rl, "line")` for a `readline` interface isn't checked, and can lose a line on another thread. Nor is the iterator of a ZIP archive's `keys()`.
+
+Threads can share a `filehandle.writer()`. With `start`, each write gets the next range of the file. `writeSync()` returns `false` while an asynchronous write of any thread is under way, and `endSync()` returns -1 while any write is.
 
 Make a new server object for each thread that listens, also if the one before it has closed its own.
 

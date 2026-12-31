@@ -1856,6 +1856,85 @@ const cases = {
     await reader.closed;
   },
 
+  async "threads share the writer of a FileHandle"() {
+    const fs = require("node:fs");
+    for (const methods of [
+      ["write", "writev"],
+      ["writeSync", "writevSync"],
+      ["write", "writeSync"],
+    ]) {
+      for (const stop of ["none", "limit", "end"]) {
+        const handle = await fs.promises.open("shared.txt", "w");
+        const writer = handle.writer({ start: 0, limit: stop === "limit" ? 800 : undefined });
+        const state = { next: 0 };
+        const written = [];
+        await race(async () => {
+          for (let step = 0; step < 100; step++) {
+            const number = Atomics.add(state, "next", 1);
+            const line = String(number).padStart(7) + "\n";
+            const method = methods[step & 1];
+            if (stop === "end" && number === 100) state.ended = writer.end();
+            try {
+              if ((await writer[method](method.includes("v") ? [line] : line)) === false) {
+                assert(stop !== "none" || methods.includes("write"));
+                await writer.write(line);
+              }
+              written.push(line);
+            } catch (error) {
+              assert.strictEqual(error.code, { limit: "ERR_OUT_OF_RANGE", end: "ERR_INVALID_STATE" }[stop]);
+            }
+          }
+        });
+        assert.deepStrictEqual(fs.readFileSync("shared.txt", "utf8").match(/.*\n/g).sort(), written.sort());
+        assert.strictEqual(await (state.ended ?? writer.end()), written.length * 8);
+        if (stop !== "end") assert.strictEqual(written.length, stop === "limit" ? 100 : state.next);
+        await handle.close();
+      }
+    }
+  },
+
+  async "threads create and end the writer of a FileHandle together"() {
+    const handle = await require("node:fs/promises").open("ended.txt", "w");
+    const writers = [];
+    await race(() => {
+      try {
+        writers.push(handle.writer({ autoClose: true }));
+      } catch (error) {
+        assert.strictEqual(error.code, "ERR_INVALID_STATE");
+      }
+    });
+    assert.strictEqual(writers.length, 1);
+    const written = writers[0].write(Buffer.alloc(1 << 20));
+    await race(async () => assert.deepStrictEqual([await writers[0].end(), handle.fd], [1 << 20, -1]));
+    await written;
+  },
+
+  async "a synchronous write that fails leaves no silent gap before that of another thread"() {
+    const fs = require("node:fs");
+    const { writeSync } = fs;
+    const full = new Error("full");
+    for (const meanwhile of ["nothing", "write", "end", "fail"]) {
+      const handle = await fs.promises.open("gap.txt", "w");
+      const writer = handle.writer({ start: 0 });
+      let ended;
+      const end = () => (ended ??= writer.end().catch(error => error));
+      fs.writeSync = () => {
+        fs.writeSync = writeSync;
+        new Thread(() => {
+          assert.strictEqual(writer.endSync(), -1);
+          if (meanwhile === "fail") writer.fail(full);
+          else if (meanwhile !== "nothing") assert(writer.writeSync("b"));
+          if (meanwhile === "end") end();
+        }).join();
+        throw full;
+      };
+      assert.deepStrictEqual([writer.writeSync("a"), writer.writeSync("c")], [false, meanwhile === "nothing"]);
+      assert.strictEqual(await end(), meanwhile === "nothing" ? 1 : full);
+      if (meanwhile === "nothing") assert.strictEqual(fs.readFileSync("gap.txt", "utf8"), "c");
+      await handle.close();
+    }
+  },
+
   async "a FileHandle call that loses to another thread's close() fails as a later call does"() {
     const writers = new Map();
     const writerOf = handle => writers.getOrInsertComputed(handle, () => handle.writer());

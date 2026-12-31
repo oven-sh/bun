@@ -1279,12 +1279,14 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         validateInteger(syncWriteThreshold, "options.chunkSize", 1);
       }
 
+      if (USES_THREADS && require("internal/threads").exclusively(() => this[kLocked] || !(this[kLocked] = true)))
+        throw $ERR_INVALID_STATE("The FileHandle is locked");
       this[kLocked] = true;
       // Acquire the ref on first actual write (like pull/pullSync defer it to
       // iteration) so an unused writer can't pin the handle and hang close().
       let refAcquired = false;
       function acquireRef() {
-        if (!refAcquired) {
+        if (USES_THREADS ? shared.takesRef() : !refAcquired) {
           refAcquired = true;
           handle[kRef]();
         }
@@ -1307,7 +1309,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         signal: AbortSignal | undefined,
       ) {
         acquireRef();
-        asyncPending++;
+        if (USES_THREADS) shared.changePending(1);
+        else asyncPending++;
         try {
           let retries = 0;
           while (length > 0) {
@@ -1323,7 +1326,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
               retries = 0;
             }
 
-            totalBytesWritten += bytesWritten;
+            if (USES_THREADS) shared.didWrite(bytesWritten);
+            else totalBytesWritten += bytesWritten;
             offset += bytesWritten;
             length -= bytesWritten;
             if (position >= 0) position += bytesWritten;
@@ -1335,7 +1339,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           if (!closed && !error) error = err;
           throw err;
         } finally {
-          if (--asyncPending === 0) {
+          if (USES_THREADS) {
+            shared.changePending(-1);
+          } else if (--asyncPending === 0) {
             runDeferredTeardown();
           }
         }
@@ -1345,7 +1351,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       // buffers and falls back to writeAll.
       async function writevAll(buffers: Uint8Array[], position: number, signal: AbortSignal | undefined) {
         acquireRef();
-        asyncPending++;
+        if (USES_THREADS) shared.changePending(1);
+        else asyncPending++;
         try {
           let totalSize = 0;
           for (let i = 0; i < buffers.length; i++) {
@@ -1368,7 +1375,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             }
             retries = 0;
 
-            totalBytesWritten += bytesWritten;
+            if (USES_THREADS) shared.didWrite(bytesWritten);
+            else totalBytesWritten += bytesWritten;
             totalSize -= bytesWritten;
             if (position >= 0) position += bytesWritten;
 
@@ -1386,7 +1394,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           if (!closed && !error) error = err;
           throw err;
         } finally {
-          if (--asyncPending === 0) {
+          if (USES_THREADS) {
+            shared.changePending(-1);
+          } else if (--asyncPending === 0) {
             runDeferredTeardown();
           }
         }
@@ -1404,7 +1414,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           } else {
             retries = 0;
           }
-          totalBytesWritten += bytesWritten;
+          if (USES_THREADS) shared.didWrite(bytesWritten);
+          else totalBytesWritten += bytesWritten;
           offset += bytesWritten;
           length -= bytesWritten;
           if (position >= 0) position += bytesWritten;
@@ -1416,10 +1427,10 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       async function cleanup() {
-        if (closed) return;
+        if (USES_THREADS ? !shared.closes(null) : closed) return;
         closed = true;
         handle[kLocked] = false;
-        if (asyncPending) {
+        if (USES_THREADS ? shared.isWriting() : asyncPending) {
           const { promise, resolve, reject } = Promise.withResolvers();
           deferredTeardown = function deferredCleanupTeardown() {
             releaseRef();
@@ -1429,6 +1440,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
               resolve(undefined);
             }
           };
+          if (USES_THREADS) shared.changePending(0);
           return promise;
         }
         releaseRef();
@@ -1436,6 +1448,125 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           await handle.close();
         }
       }
+
+      // A write reserves its range before it starts, and counts in `asyncPending` from then on, even a synchronous one.
+      const shared = USES_THREADS
+        ? (() => {
+            const { lock, unlock } = require("internal/threads");
+            let syncPending = 0;
+            function locked<T>(fn: () => T): T {
+              lock(handle);
+              try {
+                return fn();
+              } finally {
+                unlock(handle);
+              }
+            }
+            const reserve = (size: number, sync: number): number | undefined =>
+              locked(() => {
+                if (
+                  error ||
+                  closed ||
+                  (sync && asyncPending > syncPending) ||
+                  (bytesRemaining >= 0 && size > bytesRemaining)
+                )
+                  return;
+                const position = pos;
+                if (pos >= 0) pos += size;
+                if (bytesRemaining > 0) bytesRemaining -= size;
+                asyncPending++;
+                syncPending += sync;
+                return position;
+              });
+            /** With 0 after storing `deferredTeardown`, as the last write may have ended meanwhile. */
+            function changePending(change: number, sync = 0) {
+              locked(() => {
+                syncPending += sync;
+                if ((asyncPending += change) !== 0) return null;
+                const teardown = deferredTeardown;
+                if (teardown !== null) deferredTeardown = null;
+                return teardown;
+              })?.();
+            }
+            const didWrite = (size: number) => locked(() => (totalBytesWritten += size));
+            return {
+              changePending,
+              didWrite,
+              takesRef: () => locked(() => !refAcquired && (refAcquired = true)),
+              isWriting: () => locked(() => asyncPending > 0),
+              isWritingAsync: () => locked(() => asyncPending > syncPending),
+              closes: (reason: unknown, onlyIfIdle = false) =>
+                locked(() => {
+                  if (closed || (onlyIfIdle && asyncPending)) return false;
+                  if (reason !== null) error = reason;
+                  return (closed = true);
+                }),
+              end() {
+                const { promise, resolve, reject } = Promise.withResolvers<number>();
+                const first = locked(() => (pendingEndPromise ??= promise));
+                closing = true;
+                if (first === promise)
+                  cleanup().$then(() => (error ? reject(error) : resolve(totalBytesWritten)), reject);
+                return first;
+              },
+              write(name: string, size: number, start: (position: number, size: number) => Promise<void>) {
+                const position = reserve(+size, 0);
+                if (position === undefined)
+                  return Promise.$reject(
+                    error ||
+                      (closed
+                        ? $ERR_INVALID_STATE_TypeError("The writer is closed")
+                        : $ERR_OUT_OF_RANGE(name, `<= ${bytesRemaining} bytes`, size)),
+                  );
+                try {
+                  return start(position, size);
+                } finally {
+                  changePending(-1);
+                }
+              },
+              writeSync(chunks: Uint8Array[], size: number, attempt: (position: number | null) => number) {
+                const position = reserve((size = +size), 1);
+                if (position === undefined) return false;
+                let written = 0;
+                let isFirstAttempt = false;
+                try {
+                  acquireRef();
+                  isFirstAttempt = true;
+                  written = attempt(position >= 0 ? position : null) || 0;
+                  isFirstAttempt = false;
+                  didWrite(written);
+                  if (written < size)
+                    writeSyncAll(
+                      Buffer.concat(chunks),
+                      written,
+                      size - written,
+                      position >= 0 ? position + written : -1,
+                    );
+                  return true;
+                } catch (cause) {
+                  locked(() => {
+                    if (bytesRemaining >= 0) bytesRemaining += size;
+                    if (position < 0) return;
+                    if (pos === position + size) return void (pos = position + written);
+                    // Another thread writes behind the gap, so this does what fail() does.
+                    error ||= cause;
+                    if (closed) return;
+                    closed = true;
+                    deferredTeardown = () => {
+                      handle[kLocked] = false;
+                      releaseRef();
+                      if (autoClose) handle[kCloseSync]();
+                    };
+                  });
+                  if (isFirstAttempt) return false;
+                  throw cause;
+                } finally {
+                  changePending(-1, -1);
+                }
+              },
+            };
+          })()
+        : (undefined as never);
 
       return {
         __proto__: null,
@@ -1446,7 +1577,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           if (closed) {
             return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
           }
-          if (handle[kFd] === -1) {
+          if (USES_THREADS ? handle[kFd] === -1 && !closed : handle[kFd] === -1) {
             // The handle was closed before this writer took its ref.
             return Promise.$reject($ERR_INVALID_STATE("The FileHandle is closed"));
           }
@@ -1459,6 +1590,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             }
           }
           chunk = toUint8Array(chunk);
+          if (USES_THREADS)
+            return shared.write("write", chunk.byteLength, (at, size) => writeAll(chunk, 0, size, at, signal));
           let chunkByteLength;
           if (bytesRemaining >= 0 && (chunkByteLength = chunk.byteLength) > bytesRemaining) {
             return Promise.$reject($ERR_OUT_OF_RANGE("write", `<= ${bytesRemaining} bytes`, chunkByteLength));
@@ -1477,7 +1610,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           if (closed) {
             return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
           }
-          if (handle[kFd] === -1) {
+          if (USES_THREADS ? handle[kFd] === -1 && !closed : handle[kFd] === -1) {
             return Promise.$reject($ERR_INVALID_STATE("The FileHandle is closed"));
           }
           validateObject(options, "options");
@@ -1493,6 +1626,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           for (let i = 0; i < chunks.length; i++) {
             totalSize += chunks[i].byteLength;
           }
+          if (USES_THREADS) return shared.write("writev", totalSize, at => writevAll(chunks, at, signal));
           if (bytesRemaining >= 0 && totalSize > bytesRemaining) {
             return Promise.$reject($ERR_OUT_OF_RANGE("writev", `<= ${bytesRemaining} bytes`, totalSize));
           }
@@ -1503,12 +1637,14 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         writeSync(chunk) {
-          if (error || closed || asyncPending) return false;
-          if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
+          if (error || closed || (USES_THREADS ? shared.isWritingAsync() : asyncPending)) return false;
+          if (USES_THREADS ? handle[kFd] === -1 && !closed : handle[kFd] === -1)
+            throw $ERR_INVALID_STATE("The FileHandle is closed");
           chunk = toUint8Array(chunk);
           const length = chunk.byteLength;
           if (length > syncWriteThreshold) return false;
           if (length === 0) return true;
+          if (USES_THREADS) return shared.writeSync([chunk], length, at => fsSync.writeSync(fd, chunk, 0, length, at));
           if (bytesRemaining >= 0 && length > bytesRemaining) return false;
           const position = pos;
           // First attempt - if this fails, return false so pipeTo can
@@ -1540,8 +1676,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         },
 
         writevSync(chunks) {
-          if (error || closed || asyncPending) return false;
-          if (handle[kFd] === -1) throw $ERR_INVALID_STATE("The FileHandle is closed");
+          if (error || closed || (USES_THREADS ? shared.isWritingAsync() : asyncPending)) return false;
+          if (USES_THREADS ? handle[kFd] === -1 && !closed : handle[kFd] === -1)
+            throw $ERR_INVALID_STATE("The FileHandle is closed");
           chunks = convertChunks(chunks);
           let totalSize = 0;
           for (let i = 0; i < chunks.length; i++) {
@@ -1549,6 +1686,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           }
           if (totalSize > syncWriteThreshold) return false;
           if (totalSize === 0) return true;
+          if (USES_THREADS) return shared.writeSync(chunks, totalSize, at => fsSync.writevSync(fd, chunks, at));
           if (bytesRemaining >= 0 && totalSize > bytesRemaining) return false;
           const position = pos;
           let bytesWritten;
@@ -1588,6 +1726,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             return Promise.$reject(error);
           }
           if (closed) {
+            if (USES_THREADS && closing) return pendingEndPromise;
             return Promise.$resolve(totalBytesWritten);
           }
           if (closing) {
@@ -1601,6 +1740,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
               return Promise.$reject(signal.reason);
             }
           }
+          if (USES_THREADS) return shared.end();
           closing = true;
           pendingEndPromise = cleanup().$then(returnTotalBytesWritten);
           return pendingEndPromise;
@@ -1608,8 +1748,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
         endSync() {
           if (error) return -1;
-          if (closed) return totalBytesWritten;
-          if (asyncPending) return -1;
+          if (closed) return USES_THREADS && (shared.isWriting() || error) ? -1 : totalBytesWritten;
+          if (USES_THREADS ? !shared.closes(null, true) : asyncPending) return -1;
           closed = true;
           handle[kLocked] = false;
           releaseRef();
@@ -1621,7 +1761,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
         fail(reason?: unknown) {
           if (closed || error) return;
-          error = reason ?? $ERR_INVALID_STATE("Failed");
+          if (!USES_THREADS) error = reason ?? $ERR_INVALID_STATE("Failed");
+          else if (!shared.closes(reason ?? $ERR_INVALID_STATE("Failed"))) return;
           closed = true;
           handle[kLocked] = false;
           function teardown() {
@@ -1630,9 +1771,10 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
               handle[kCloseSync]();
             }
           }
-          if (asyncPending) {
+          if (USES_THREADS ? shared.isWriting() : asyncPending) {
             // an async write is still using the fd - tear down after it lands
             deferredTeardown = teardown;
+            if (USES_THREADS) shared.changePending(0);
             return;
           }
           teardown();

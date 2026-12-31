@@ -958,6 +958,39 @@ describe("copyFileSync", () => {
     expect(Bun.hash(readFileSync(tempdir + "/copyFileSync.dest.blob"))).toBe(Bun.hash(buffer.buffer));
   });
 
+  describe.skipIf(!isLinux && !isMacOS)("onto itself", () => {
+    it.each([
+      ["file", "file"],
+      ["link", "file"],
+      ["file", "link"],
+    ])("keeps the file, from %s to %s", (from, to) => {
+      // Over 128 KB, macOS clones.
+      const contents = Buffer.alloc(256 * 1024, "a").toString();
+      using dir = tempDir("copy-onto-itself", { file: contents });
+      symlinkSync("file", join(String(dir), "link"));
+
+      for (const mode of [0, constants.COPYFILE_FICLONE, ...(isLinux ? [constants.COPYFILE_FICLONE_FORCE] : [])]) {
+        copyFileSync(join(String(dir), from), join(String(dir), to), mode);
+        expect(readFileSync(join(String(dir), "file"), "utf8")).toBe(contents);
+        expect(readlinkSync(join(String(dir), "link"))).toBe("file");
+      }
+    });
+
+    it("keeps the file if a write fails", async () => {
+      using dir = tempDir("copy-onto-itself", { file: Buffer.alloc(100 * 1024, "a").toString() });
+      const script = `try { require("fs").copyFileSync("file", "file"); } catch {} console.log("copied");`;
+      await using proc = Bun.spawn({
+        cmd: ["sh", "-c", 'ulimit -f 1 && exec "$@"', "sh", bunExe(), "-e", script],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      expect(await proc.stdout.text()).toBe("copied\n");
+      expect(statSync(join(String(dir), "file")).size).toBe(100 * 1024);
+      expect(await proc.exited).toBe(0);
+    });
+  });
+
   it("constants are right", () => {
     expect(fs.constants.COPYFILE_EXCL).toBe(1);
     expect(fs.constants.COPYFILE_FICLONE).toBe(2);

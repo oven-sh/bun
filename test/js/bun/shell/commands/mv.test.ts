@@ -222,6 +222,35 @@ describe("mv", async () => {
       }
     });
 
+    async function modeOfMovedSetuidFile(name: string, wrapper: string[]) {
+      const [src, dst] = crossDevicePair(name);
+      try {
+        writeFileSync(join(src, "tool"), "payload\n");
+        chmodSync(join(src, "tool"), 0o6755);
+        await $`${wrapper} ${bunExe()} exec 'mv tool "$DST"'`
+          .cwd(src)
+          .env({ ...bunEnv, DST: dst })
+          .throws(true);
+        return (statSync(join(dst, "tool")).mode & 0o7777).toString(8);
+      } finally {
+        rmSync(src, { recursive: true, force: true });
+        rmSync(dst, { recursive: true, force: true });
+      }
+    }
+
+    test.skipIf(skip || !isLinux)("keeps setuid and setgid with the owner", async () => {
+      expect(await modeOfMovedSetuidFile("setuid-kept", [])).toBe("6755");
+    });
+
+    // A new user namespace has no users, so `fchown` fails in it.
+    const withoutUsers = ["unshare", "--user"];
+    const hasUserNamespaces =
+      isLinux && !!Bun.which("unshare") && Bun.spawnSync({ cmd: [...withoutUsers, "true"], stderr: "ignore" }).success;
+
+    test.skipIf(skip || !hasUserNamespaces)("drops setuid and setgid if it can't keep the owner", async () => {
+      expect(await modeOfMovedSetuidFile("setuid-dropped", withoutUsers)).toBe("755");
+    });
+
     test.skipIf(skip)("file -> directory across devices", async () => {
       const [src, dst] = crossDevicePair("into-dir");
       try {

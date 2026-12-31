@@ -287,6 +287,15 @@ describe.concurrent("bunshell cp src/dest validation", () => {
     },
   );
 
+  test.skipIf(isWindows)("cp -R keeps a file that a link in the target leads back to", async () => {
+    // Over 128 KB, macOS clones.
+    const contents = Buffer.alloc(256 * 1024, "a").toString();
+    using dir = tempDir("cp-link-back", { from: { sub: { f: contents } }, to: { from: {} } });
+    symlinkSync("../../from/sub", join(String(dir), "to/from/sub"));
+    expect(await cp(String(dir), "cp -R from to")).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "from/sub/f"), "utf8")).toBe(contents);
+  });
+
   test.each(['cp d/f ""', 'cp -R d/sub ""', 'cp d/f e/g ""', 'cp -R "" ../out'])(
     "an empty operand is not the working directory: %s",
     async command => {

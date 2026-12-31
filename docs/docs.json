@@ -140,6 +140,7 @@
             "pages": [
               "/runtime/environment-variables",
               "/runtime/shell",
+              "/runtime/shell-completions",
               "/runtime/child-process",
               "/runtime/webview",
               "/runtime/cron"

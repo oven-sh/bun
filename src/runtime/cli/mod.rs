@@ -488,6 +488,7 @@ pub(crate) mod help_command {
   <b><cyan>init<r>                           Start an empty Bun project from a built-in template
   <b><cyan>create<r>    <d>{:<16}<r>     Create a new project from a template <d>(bun c)<r>
   <b><cyan>upgrade<r>                        Upgrade to latest version of Bun.
+  <b><cyan>completions<r>                    Install shell completions for your shell
 
   <d>\\<command\\><r> <b><cyan>--help<r>               Print help text for command.
 "),

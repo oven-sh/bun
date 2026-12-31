@@ -1286,7 +1286,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       // iteration) so an unused writer can't pin the handle and hang close().
       let refAcquired = false;
       function acquireRef() {
-        if (USES_THREADS ? shared.takesRef() : !refAcquired) {
+        if (USES_THREADS) return shared.acquireRef();
+        if (!refAcquired) {
           refAcquired = true;
           handle[kRef]();
         }
@@ -1467,6 +1468,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
                 if (
                   error ||
                   closed ||
+                  closing ||
                   (sync && asyncPending > syncPending) ||
                   (bytesRemaining >= 0 && size > bytesRemaining)
                 )
@@ -1492,7 +1494,13 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             return {
               changePending,
               didWrite,
-              takesRef: () => locked(() => !refAcquired && (refAcquired = true)),
+              acquireRef() {
+                if (locked(() => refAcquired)) return;
+                // Before the flag, which lets other threads write. It throws if the handle has been closed.
+                handle[kRef]();
+                if (!locked(() => !refAcquired && (refAcquired = true))) handle[kUnref]();
+              },
+              hasFailed: () => locked(() => !!error),
               isWriting: () => locked(() => asyncPending > 0),
               isWritingAsync: () => locked(() => asyncPending > syncPending),
               closes: (reason: unknown, onlyIfIdle = false) =>
@@ -1502,19 +1510,19 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
                   return (closed = true);
                 }),
               end() {
-                const { promise, resolve, reject } = Promise.withResolvers<number>();
-                const first = locked(() => (pendingEndPromise ??= promise));
-                closing = true;
-                if (first === promise)
-                  cleanup().$then(() => (error ? reject(error) : resolve(totalBytesWritten)), reject);
-                return first;
+                // Not the first caller's promise: its thread may be waiting for this one.
+                if (!locked(() => !closing && (closing = true))) return Promise.$resolve(totalBytesWritten);
+                return (pendingEndPromise = cleanup().$then(() => {
+                  if (error) throw error;
+                  return totalBytesWritten;
+                }));
               },
               write(name: string, size: number, start: (position: number, size: number) => Promise<void>) {
                 const position = reserve(+size, 0);
                 if (position === undefined)
                   return Promise.$reject(
                     error ||
-                      (closed
+                      (closed || closing
                         ? $ERR_INVALID_STATE_TypeError("The writer is closed")
                         : $ERR_OUT_OF_RANGE(name, `<= ${bytesRemaining} bytes`, size)),
                   );
@@ -1525,7 +1533,9 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
                 }
               },
               writeSync(chunks: Uint8Array[], size: number, attempt: (position: number | null) => number) {
-                const position = reserve((size = +size), 1);
+                // NaN if a chunk is not a buffer.
+                if (!((size = +size) > 0)) return false;
+                const position = reserve(size, 1);
                 if (position === undefined) return false;
                 let written = 0;
                 let isFirstAttempt = false;
@@ -1726,10 +1736,10 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             return Promise.$reject(error);
           }
           if (closed) {
-            if (USES_THREADS && closing) return pendingEndPromise;
+            if (USES_THREADS && shared.hasFailed()) return Promise.$reject(error);
             return Promise.$resolve(totalBytesWritten);
           }
-          if (closing) {
+          if (!USES_THREADS && closing) {
             return pendingEndPromise;
           }
           validateObject(options, "options");
@@ -1748,7 +1758,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
 
         endSync() {
           if (error) return -1;
-          if (closed) return USES_THREADS && (shared.isWriting() || error) ? -1 : totalBytesWritten;
+          if (closed) return USES_THREADS && shared.hasFailed() ? -1 : totalBytesWritten;
           if (USES_THREADS ? !shared.closes(null, true) : asyncPending) return -1;
           closed = true;
           handle[kLocked] = false;

@@ -1251,7 +1251,7 @@ Any thread can use the iterator of `events.on()` over an `EventTarget` or a `Mes
 
 The iterator of `events.on(rl, "line")` for a `readline` interface isn't checked, and can lose a line on another thread. Nor is the iterator of a ZIP archive's `keys()`.
 
-Threads can share a `filehandle.writer()`. With `start`, each write gets the next range of the file. `writeSync()` returns `false` while an asynchronous write of any thread is under way, and `endSync()` returns -1 while any write is.
+Threads can share a `filehandle.writer()`. With `start`, each write gets the next range of the file. `writeSync()` returns `false` while an asynchronous write of any thread is under way. Call `end()` once, after the threads have finished: only its first call waits for the writes.
 
 Make a new server object for each thread that listens, also if the one before it has closed its own.
 

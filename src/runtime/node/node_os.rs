@@ -693,11 +693,13 @@ mod _impl {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let result: [f64; 3] = 'loadavg: {
             if let Ok(info) = bun_sys::posix::sysinfo() {
-                break 'loadavg [
-                    ((info.loads[0] as f64 / 65536.0) * 100.0).ceil() / 100.0,
-                    ((info.loads[1] as f64 / 65536.0) * 100.0).ceil() / 100.0,
-                    ((info.loads[2] as f64 / 65536.0) * 100.0).ceil() / 100.0,
-                ];
+                // Rounds as the kernel does for /proc/loadavg, which Node reads (fs/proc/loadavg.c).
+                const SI_LOAD_SHIFT: u32 = 16;
+                const FSHIFT: u32 = 11;
+                break 'loadavg info.loads.map(|load| {
+                    let fixed = (load >> (SI_LOAD_SHIFT - FSHIFT)) + (1 << FSHIFT) / 200;
+                    ((fixed * 100) >> FSHIFT) as f64 / 100.0
+                });
             }
             [0.0, 0.0, 0.0]
         };

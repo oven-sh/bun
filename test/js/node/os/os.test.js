@@ -361,6 +361,31 @@ void freeifaddrs(struct ifaddrs *list) {}
   ]);
 });
 
+it.concurrent.skipIf(!isGlibc || !cc)("loadavg rounds like /proc/loadavg", async () => {
+  using dir = tempDir("sysinfo-loads", {
+    "loads.c": `
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+
+int sysinfo(struct sysinfo *info) {
+  int result = syscall(SYS_sysinfo, info);
+  info->loads[0] = 1034 << 5; // 0.5049
+  info->loads[1] = 1035 << 5; // 0.5054
+  info->loads[2] = 256 << 5; // 0.125
+  return result;
+}
+`,
+  });
+  const shim = compileFixture(join(String(dir), "loads.c"));
+
+  const result = await bunRun(["-p", `JSON.stringify(require("os").loadavg())`], {
+    LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
+  });
+  expect(result).toSpawn();
+  expect(JSON.parse(result.stdout)).toEqual([0.5, 0.51, 0.12]);
+});
+
 it("machine", () => {
   const possibleValues = [
     "arm",

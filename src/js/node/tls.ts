@@ -1,6 +1,6 @@
 // Hardcoded module "node:tls"
 const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
-const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const net = require("node:net");
 const Duplex = require("internal/streams/duplex");
 const EventEmitter = require("node:events");
@@ -789,7 +789,7 @@ TLSSocket.prototype.isSessionReused = function isSessionReused() {
 };
 
 TLSSocket.prototype.renegotiate = function renegotiate(options, callback) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   // https://github.com/nodejs/node/blob/v25.2.1/lib/_tls_wrap.js#L878
   if (options === null || typeof options !== "object") {
     throw $ERR_INVALID_ARG_TYPE("options", "object", options);
@@ -833,7 +833,7 @@ TLSSocket.prototype.renegotiate = function renegotiate(options, callback) {
 };
 
 TLSSocket.prototype.disableRenegotiation = function disableRenegotiation() {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[krenegotiationDisabled] = true;
   // disable renegotiation on the socket
   return this._handle?.disableRenegotiation?.();
@@ -849,7 +849,7 @@ TLSSocket.prototype.getTLSTicket = function getTLSTicket() {
 TLSSocket.prototype[kNativeSecureContextCtor] = NativeSecureContext;
 
 TLSSocket.prototype.setKeyCert = function setKeyCert(context) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   // Serve this connection's identity from the given context (Node calls this
   // from ALPNCallback/SNICallback before the certificate is sent). Accepts a
   // SecureContext or the same options object createSecureContext takes.
@@ -884,7 +884,7 @@ TLSSocket.prototype.enableTrace = function enableTrace() {
 };
 
 TLSSocket.prototype.setServername = function setServername(name) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   validateString(name, "name");
   if (this.isServer) {
     throw $ERR_TLS_SNI_FROM_SERVER();
@@ -895,7 +895,7 @@ TLSSocket.prototype.setServername = function setServername(name) {
 };
 
 TLSSocket.prototype.setSession = function setSession(session) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[ksession] = session;
   if (typeof session === "string") session = Buffer.from(session, "latin1");
   return this._handle?.setSession?.(session);
@@ -1035,7 +1035,12 @@ function Server(options, secureConnectionListener): void {
   const contexts = (this[kSNIContexts] = new Map<string, InstanceType<typeof InternalSecureContext>>());
 
   this.addContext = function (hostname, context) {
-    if (USES_THREADS) checkCaller(listenerContext, "A TLS server");
+    if (USES_THREADS)
+      require("internal/threads").refuseOtherThreads(
+        listenerContext,
+        "A TLS server",
+        "Create the server on this thread",
+      );
     // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1571-L1574
     if (!hostname) {
       throw $ERR_TLS_REQUIRED_SERVER_NAME();
@@ -1062,7 +1067,12 @@ function Server(options, secureConnectionListener): void {
   let contextOptions: Record<string, any> = { __proto__: null };
 
   this.setSecureContext = function (options) {
-    if (USES_THREADS) checkCaller(listenerContext, "A TLS server");
+    if (USES_THREADS)
+      require("internal/threads").refuseOtherThreads(
+        listenerContext,
+        "A TLS server",
+        "Create the server on this thread",
+      );
     const isContext = options instanceof InternalSecureContext;
     // An instance names no key, as in Node.
     let given = isContext ? {} : options;

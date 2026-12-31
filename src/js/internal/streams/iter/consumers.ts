@@ -384,19 +384,10 @@ function merge(...args: unknown[]) {
 
       if (normalized.length === 0) return;
 
-      const threads = USES_THREADS ? require("internal/threads") : (undefined as never);
-      if (USES_THREADS) for (let i = 0; i < sources.length; i++) threads.checkGivenStream(sources[i]);
-      const starter = USES_THREADS ? {} : (undefined as never);
-      if (USES_THREADS) threads.markAsOfThisThread(starter);
-
       if (normalized.length === 1) {
         for await (const batch of normalized[0]) {
           signal?.throwIfAborted();
-          try {
-            yield batch;
-          } finally {
-            if (USES_THREADS && threads.isOfAnotherThread(starter)) await threads.returnToThreadOf(starter);
-          }
+          yield batch;
         }
         return;
       }
@@ -406,15 +397,6 @@ function merge(...args: unknown[]) {
       // async tick per batch. Each source has at most one pending .next()
       // at a time. Every batch from every source is preserved.
       const ready: MergeReadyItem[] = [];
-      const nextHere = USES_THREADS
-        ? (iterator: AsyncIterator<Uint8Array[]>) => {
-            try {
-              return threads.here(iterator.next());
-            } catch (refusal) {
-              return Promise.$reject(refusal);
-            }
-          }
-        : (undefined as never);
       let activeCount = normalized.length;
       let waitResolve: (() => void) | null = null;
 
@@ -427,7 +409,7 @@ function merge(...args: unknown[]) {
           ready.push(result.value);
           // Immediately request the next value from this source
           // (at most one pending .next() per source)
-          (USES_THREADS ? nextHere(iterator) : iterator.next()).then(
+          iterator.next().then(
             r => onSettled(iterator, r),
             err => {
               ready.push({ __proto__: null, error: err });
@@ -449,7 +431,7 @@ function merge(...args: unknown[]) {
       for (let i = 0; i < normalized.length; i++) {
         const iterator = normalized[i][SymbolAsyncIterator]();
         iterators.push(iterator);
-        (USES_THREADS ? nextHere(iterator) : iterator.next()).then(
+        iterator.next().then(
           r => onSettled(iterator, r),
           err => {
             ready.push({ __proto__: null, error: err });
@@ -472,7 +454,6 @@ function merge(...args: unknown[]) {
               throw item.error;
             }
             yield item;
-            if (USES_THREADS && threads.isOfAnotherThread(starter)) await threads.returnToThreadOf(starter);
           }
 
           // If sources are still active, wait for the next settlement
@@ -483,7 +464,6 @@ function merge(...args: unknown[]) {
           }
         }
       } finally {
-        if (USES_THREADS && threads.isOfAnotherThread(starter)) await threads.returnToThreadOf(starter);
         // Clean up: return all iterators
         await Promise.all(
           iterators.map(async iterator => {

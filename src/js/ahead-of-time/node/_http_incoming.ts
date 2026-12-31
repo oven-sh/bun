@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b95086a324978d770922750a412e7ed94189560e9b72a8dfa191f9c660c41ef2.
+// Written against that file with the SHA-256 ef4c41452c79f886a091b2fc91262610b6055b881a73660857813c92fd47d15a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -596,7 +596,7 @@ IncomingMessage.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
-  if (USES_THREADS) require("internal/threads").checkCaller(this, "An HTTP message");
+  if (USES_THREADS) require("internal/threads").checkCallerIfOwned(this, "An HTTP message");
   if (callback) this.on("timeout", callback);
   this.socket?.setTimeout!(msecs);
   return this;

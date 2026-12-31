@@ -40,9 +40,8 @@ function slowReadable(chunks = ["a", "b"], options) {
 /**
  * Another thread gets to the end of a stream just as its own emits 'close'. `consume` is given what that thread settles.
  * The consumer only moves there if its Thread has ended, so an heir closes the stream.
- * With `returnsToHeir` it must not go on there, because its iterator refuses that thread.
  */
-async function raceWithClose(consume, returnsToHeir = true) {
+async function raceWithClose(consume) {
   const spin = turns => {
     for (const counter = { turns }; Atomics.sub(counter, "turns", 1) > 0;);
   };
@@ -63,7 +62,7 @@ async function raceWithClose(consume, returnsToHeir = true) {
         Object.defineProperty(source, "destroyed", {
           get: () => (Thread.current !== heir && (meet(), spin(delay)), true),
         });
-        started.resolve([heir, new Thread(() => (returnsToHeir && meet(), resolve("a")))]);
+        started.resolve([heir, new Thread(resolve, "a")]);
         meet();
       });
       source.push({ [iter?.toAsyncStreamable]: () => promise });
@@ -75,7 +74,6 @@ async function raceWithClose(consume, returnsToHeir = true) {
     const [heir, settler] = await started.promise;
     await Promise.all([heir.asyncJoin(), settler.asyncJoin()]);
     while (!state.finisher) await new Promise(setImmediate);
-    if (returnsToHeir) assert.notEqual(state.finisher, settler);
     // Towards the moment at which either thread can finish.
     delay += (state.finisher === settler ? -1 : 1) * (1 + (delay >> 5));
     delay = Math.min(Math.max(delay, 0), 1e5);
@@ -337,41 +335,6 @@ const rows = {
     for (const chunk of "abcd") writable.write(chunk);
     assert.equal((await Promise.all([iter.text(readable), finished(writable.end())]))[0], "abcd");
   },
-  async "iter.pipeTo: into push() and fromWritable()"(elsewhere) {
-    const { writer, readable } = iter.push({ highWaterMark: 4 });
-    const classic = new PassThrough();
-    const texts = Promise.all([iter.text(readable), consumers.text(classic)]);
-    await Promise.all([writer, iter.fromWritable(classic)].map(to => iter.pipeTo(iterable(elsewhere, "a", "b"), to)));
-    assert.deepEqual(await texts, ["ab", "ab"]);
-  },
-  async "iter.pipeTo: with a signal, a transform or promises in an array"(elsewhere) {
-    const { signal } = new AbortController();
-    const copy = chunks => chunks;
-    const pipes = [
-      to => iter.pipeTo(iterable(elsewhere, "a"), to, { signal }),
-      to => iter.pipeTo(iterable(elsewhere, "a"), copy, to),
-      to => iter.pipeTo(iterable(elsewhere, "a"), copy, to, { signal }),
-      to => iter.pipeTo([elsewhere("a")], to),
-    ];
-    const totals = pipes.map(pipe => pipe(iter.broadcast().writer));
-    assert.deepEqual(await Promise.all(totals), [1, 1, 1, 1]);
-  },
-  async "iter.fromWritable: 'drain' of a package's stream"(elsewhere) {
-    const stream = new (require("node:events"))();
-    stream.write = () => (elsewhere().then(() => stream.emit("drain")), false);
-    const writer = iter.fromWritable(stream, { backpressure: "block" });
-    assert.equal(
-      await iter.pipeTo(
-        iterable(async value => value, "a", "b"),
-        writer,
-        { preventClose: true },
-      ),
-      2,
-    );
-  },
-  async "iter.merge: next()"(elsewhere) {
-    assert.equal(await iter.text(iter.merge(iterable(elsewhere, "a", "a"), iterable(elsewhere, "a"))), "aaa");
-  },
   async "iter.fromReadable: a chunk that is a promise"(elsewhere) {
     const readable = new Readable({ objectMode: true, read: noop });
     readable.push(elsewhere("a"));
@@ -382,19 +345,6 @@ const rows = {
   },
   async "iter.fromReadable: the last chunk, while the stream closes"() {
     await raceWithClose(source => iter.text(iter.fromReadable(source)));
-  },
-  async "iter.fromReadable: the last chunk of a package's stream, while the stream closes"() {
-    async function consume(source, promise) {
-      const stream = Object.assign(new (require("node:events"))(), {
-        readable: true,
-        pipe: noop,
-        read: () => source.read(),
-      });
-      Object.defineProperty(stream, "destroyed", { get: () => source.destroyed });
-      source.on("close", () => stream.emit("end"));
-      for await (const _ of iter.fromReadable(stream)) await promise;
-    }
-    await raceWithClose(consume, false);
   },
   async "iter.fromReadable: a chunk that rejects"(elsewhere) {
     const readable = new Readable({ objectMode: true, read: noop });

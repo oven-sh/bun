@@ -539,8 +539,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
 
   // Enable fast path
   if (fastPath) {
-    if (USES_THREADS && (fd === 1 || fd === 2))
-      require("internal/process/shared_stdio").keepListenersOnTheirThreads(this);
+    if (USES_THREADS && (fd === 1 || fd === 2)) require("internal/process/shared_stdio").markAsShared(this);
     this[kWriteStreamFastPath] = fd != null ? fastWriter : true;
     this._write = underscoreWriteFast;
     this._writev = undefined;

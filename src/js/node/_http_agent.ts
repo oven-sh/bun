@@ -380,7 +380,9 @@ Agent.prototype.createSocket = function createSocket(req, options, cb) {
   // what follows runs in the requester's frame; otherwise wherever the answer came in, as in node.
   const requesterFrame = AsyncContextFrame.current();
   const requesterGraph = AsyncContextFrame.currentGraph();
-  const oncreate = once((err, s) =>
+  const oncreate = (
+    USES_THREADS ? (require("internal/threads").onceOnThread((req as any)?.$owningThread) as typeof once) : once
+  )((err, s) =>
     requesterGraph === AsyncContextFrame.currentGraph()
       ? onSocketReady.$call(this, err, s)
       : AsyncContextFrame.run(requesterFrame, onSocketReady, this, err, s),

@@ -122,33 +122,28 @@ function testCases(command: () => string[]) {
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent.skipIf(isWindows).each(["pipe", "generator", "legacy", "duplex", "listener"])(
+  test.concurrent.skipIf(isWindows).each(["pipe", "generator", "legacy", "duplex"])(
     "what waits for stdout to drain goes on in its own thread: %s",
     kind => expectAllOfFullStdout([...command(), "pipes into a full stdout", kind]),
   );
 
-  test.concurrent.skipIf(isWindows)("no writer waits for a blocked main thread to hear 'drain'", () =>
-    expectAllOfFullStdout([...command(), "writes to a full stdout while the main thread is blocked", "once"]),
+  test.concurrent.skipIf(isWindows)("a 'drain' listener runs while the thread that added it is blocked", () =>
+    expectAllOfFullStdout([...command(), "a queue for stdout goes on from the listener of a blocked main thread"]),
   );
 
   // It needs a shell for a pipe whose reader has gone.
   test.concurrent
     .skipIf(isWindows)
-    .each([
-      "exits from a blocked main thread's listener",
-      "is handled by once() although a Thread has a pipe",
-      "is not hidden by the pipe of a blocked Thread",
-      "reaches a listener that is removed before its turn",
-      "reaches the listener of a waiting Thread",
-      "reaches the adapter of an ended Thread",
-      "reaches finished() of the main thread before the process ends",
-    ])("EPIPE %s", async kind => {
-    const script = '{ "$@"; echo " $?" >&2; } | true';
-    expect(await run(["sh", "-c", script, "sh", ...command(), "writes to a stdout that is closed", kind])).toEqual({
-      ...silent,
-      stderr: "EPIPE 0\n",
-    });
-  });
+    .each(["exits from finished() of a blocked main thread", "is handled by once() although a Thread has a pipe"])(
+    "EPIPE %s",
+    async kind => {
+      const script = '{ "$@"; echo " $?" >&2; } | true';
+      expect(await run(["sh", "-c", script, "sh", ...command(), "writes to a stdout that is closed", kind])).toEqual({
+        ...silent,
+        stderr: "EPIPE 0\n",
+      });
+    },
+  );
 
   test.concurrent.each(["stdout", "stderr"] as const)("no write to %s is lost or torn", async name => {
     const result = await run([...command(), `writes to ${name}`]);
@@ -172,16 +167,11 @@ describe.each([
 ])("another thread's calls leave the owner's objects as they were, %s", (_, prepare) => {
   const command = prepare("nodejs-owners-fixture.cjs");
   const source = readFileSync(join(import.meta.dir, "nodejs-owners-fixture.cjs"), "utf8");
-  // A compiled program has no node:stream/iter.
-  const flags = prepare === compiled ? [] : ["--experimental-stream-iter"];
-  const scenes = Array.from(source.matchAll(/^  async (\w+)\(\) \{/gm), ([, name]) => name).filter(
-    name => prepare !== compiled || !name.startsWith("iter"),
-  );
+  const scenes = Array.from(source.matchAll(/^  async (\w+)\(\) \{/gm), ([, name]) => name);
 
   describe.each(["the main thread", "a Thread"])("owned by %s", owner => {
     test.concurrent.each(scenes)("%s", async scene => {
-      const [executable, ...args] = command();
-      expect(await run([executable, ...flags, ...args, scene, owner])).toEqual({ ...silent, stdout: "finished\n" });
+      expect(await run([...command(), scene, owner])).toEqual({ ...silent, stdout: "finished\n" });
     });
   });
 });
@@ -214,23 +204,8 @@ describe("bun --useJSThreads", () => {
 
   test.concurrent.skipIf(isWindows)("each thread has its own Writer for stdout", () => {
     const flags = ["--useJSThreads", "--experimental-stream-iter", "--no-warnings"];
-    const name = "writes to a full stdout while the main thread is blocked";
-    return expectAllOfFullStdout([bunExe(), ...flags, fixture, name, "fromWritable"]);
-  });
-
-  test.concurrent("a thread hears 'drain' of its Worker's stdout itself", async () => {
-    const files = {
-      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
-      "worker.js": `
-        const { stdout } = process;
-        const added = Promise.withResolvers();
-        new Thread(async () => {
-          const heardOn = new Promise(resolve => added.resolve(stdout.once("drain", () => resolve(Thread.current))));
-          console.log((await heardOn) === Thread.current);
-        }).asyncJoin();
-        added.promise.then(() => stdout.emit("drain"));`,
-    };
-    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({ ...silent, stdout: "true\n" });
+    const name = "each thread writes to a full stdout with its own Writer";
+    return expectAllOfFullStdout([bunExe(), ...flags, fixture, name]);
   });
 
   test.concurrent.each(["stdout", "stderr"])("a thread writes to the %s of its blocked Worker", async name => {

@@ -75,7 +75,6 @@ function duplex(options: DuplexOptions = { __proto__: null }) {
       };
     },
     async close() {
-      if (USES_THREADS) require("internal/threads").checkCallerOrRelease(aWriter, "A channel", () => channelA.close());
       if (aClosed) return;
       aClosed = true;
       // End the writer (signals end-of-stream to B's readable)
@@ -107,7 +106,6 @@ function duplex(options: DuplexOptions = { __proto__: null }) {
       };
     },
     async close() {
-      if (USES_THREADS) require("internal/threads").checkCallerOrRelease(bWriter, "A channel", () => channelB.close());
       if (bClosed) return;
       bClosed = true;
       bWriter.endSync();

@@ -22,6 +22,7 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 const Duplex = require("internal/streams/duplex");
 const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const { isUint8Array } = require("node:util/types");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const EventEmitter = require("node:events");
@@ -2428,7 +2429,7 @@ function hasUnflushedWrites(connection) {
 
 function drainOnreadTail(self, fromRead?) {
   if (self[kOnreadTail] === undefined) return false;
-  if (USES_THREADS) checkCaller(self, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(self, "A socket");
   if (fromRead) self[kOnreadReadRequested] = true;
   if (!self[kOnreadDraining]) {
     self[kOnreadDraining] = true;
@@ -2596,7 +2597,7 @@ Object.defineProperty(Socket.prototype, "readyState", {
 });
 
 Socket.prototype.ref = function ref() {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[kUserUnrefed] = false;
   // An explicit ref() supersedes the hold a pause dropped on the user's behalf;
   // unrefAfterDrain must not give it up again.
@@ -2633,7 +2634,7 @@ Object.defineProperty(Socket.prototype, "remoteFamily", {
 });
 
 Socket.prototype.resetAndDestroy = function resetAndDestroy() {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   if (this._handle) {
     if (this.connecting) {
       this.once("connect", () => this._reset());
@@ -2653,7 +2654,7 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDelayMsecs = 0) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2677,7 +2678,7 @@ Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDel
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(enable = true) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 
@@ -2702,7 +2703,7 @@ function handleHasNoTypeOfService(socket, err) {
 // without a handle yet caches the value and applies it on connect.
 // https://github.com/nodejs/node/blob/614050b657e9757c1097aa85f92f2cb51149dc0d/lib/net.js#L661
 Socket.prototype.setTypeOfService = function setTypeOfService(tos) {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   if (Number.isNaN(tos)) {
     throw $ERR_INVALID_ARG_TYPE("tos", "number", tos);
   }
@@ -2748,7 +2749,7 @@ function onStreamTimeout(stream) {
 
 Socket.prototype.setTimeout = {
   setTimeout(msecs, callback) {
-    if (USES_THREADS) checkCaller(this, "A socket");
+    if (USES_THREADS) checkCallerIfOwned(this, "A socket");
     if (this.destroyed) return this;
 
     this.timeout = msecs;
@@ -2781,7 +2782,7 @@ Socket.prototype._unrefTimer = function _unrefTimer() {
 };
 
 Socket.prototype.unref = function unref() {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[kUserUnrefed] = true;
   const socket = this._handle;
   if (!socket) {
@@ -2796,7 +2797,7 @@ Socket.prototype.unref = function unref() {
 
 // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/net.js#L785
 Socket.prototype.destroySoon = function destroySoon() {
-  if (USES_THREADS) checkCaller(this, "A socket");
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   if (this.writable) this.end();
   if (this.writableFinished) this.destroy();
   else this.once("finish", this.destroy);

@@ -163,7 +163,6 @@ Stream.prototype.eventNames = function eventNames(this: $Node.Stream) {
 };
 
 function prependListener(emitter: $Node.EventEmitter, event: $Node.EventName, fn: $Node.Listener) {
-  if (USES_THREADS) require("internal/threads").allowOnAnyThread(fn);
   // Sadly this is not cacheable as some libraries bundle their own
   // event emitter implementation with them.
   if (typeof emitter.prependListener === "function") return emitter.prependListener(event, fn);

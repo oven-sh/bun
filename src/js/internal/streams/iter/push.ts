@@ -560,21 +560,11 @@ class PushQueue {
 // PushWriter Implementation
 // =============================================================================
 
-const checkWriter = USES_THREADS
-  ? (writer: PushWriter) =>
-      require("internal/threads").checkCallerOrRelease(
-        writer,
-        "A Writer",
-        (it, refusal) => it.desiredSize === null || it.fail(refusal),
-      )
-  : (undefined as never);
-
 class PushWriter {
   #queue: PushQueue;
   #syncWriteAccepted = false;
 
   constructor(queue: PushQueue) {
-    if (USES_THREADS) require("internal/threads").keepWriter(this);
     this.#queue = queue;
   }
 
@@ -583,7 +573,6 @@ class PushWriter {
   }
 
   [drainableProtocol]() {
-    if (USES_THREADS) checkWriter(this);
     const desired = this.desiredSize;
     if (desired === null) return null;
     if (desired > 0) return Promise.resolve(true);
@@ -599,7 +588,6 @@ class PushWriter {
   }
 
   write(chunk, options) {
-    if (USES_THREADS) checkWriter(this);
     if (!options?.signal && this.#queue.canWriteSync()) {
       const bytes = toUint8Array(chunk);
       this.#queue.writeSync([bytes]);
@@ -610,7 +598,6 @@ class PushWriter {
   }
 
   writev(chunks, options) {
-    if (USES_THREADS) checkWriter(this);
     if (!Array.isArray(chunks)) {
       throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
     }
@@ -624,7 +611,6 @@ class PushWriter {
   }
 
   writeSync(chunk) {
-    if (USES_THREADS) checkWriter(this);
     this.#syncWriteAccepted = false;
     const bytes = toUint8Array(chunk);
     const result = this.#queue.writeSync([bytes]);
@@ -640,7 +626,6 @@ class PushWriter {
   }
 
   writevSync(chunks) {
-    if (USES_THREADS) checkWriter(this);
     this.#syncWriteAccepted = false;
     if (!Array.isArray(chunks)) {
       throw $ERR_INVALID_ARG_TYPE("chunks", "Array", chunks);
@@ -657,7 +642,6 @@ class PushWriter {
   }
 
   end(_options) {
-    if (USES_THREADS) checkWriter(this);
     const result = this.#queue.end();
     if (result === -2) {
       // Errored: reject with stored error
@@ -679,7 +663,6 @@ class PushWriter {
   }
 
   endSync() {
-    if (USES_THREADS) checkWriter(this);
     const result = this.#queue.end();
     if (result === -2) return -1; // Errored
     if (result === -3) return -1; // Buffer not empty, can't wait
@@ -687,12 +670,10 @@ class PushWriter {
   }
 
   fail(reason?) {
-    if (USES_THREADS) checkWriter(this);
     this.#queue.fail(reason);
   }
 
   [SymbolAsyncDispose]() {
-    if (USES_THREADS) checkWriter(this);
     const state = this.#queue.writerState;
     if (state === "closing") {
       // Wait for graceful drain
@@ -714,25 +695,19 @@ class PushWriter {
 // =============================================================================
 
 function createReadable(queue: PushQueue) {
-  // A reader is not refused: once its Thread has ended, a transform can resume it on any other.
-  const threads = USES_THREADS ? require("internal/threads") : (undefined as never);
-  if (USES_THREADS) threads.keepToThisThread(queue);
   return {
     __proto__: null,
     [SymbolAsyncIterator]() {
       return {
         __proto__: null,
         async next() {
-          if (USES_THREADS && threads.refusesThisThread(queue)) await threads.returnToThreadOf(queue);
           return queue.read();
         },
         async return(): Promise<ReadResult> {
-          if (USES_THREADS && threads.refusesThisThread(queue)) await threads.returnToThreadOf(queue);
           queue.consumerReturn();
           return { __proto__: null, value: undefined, done: true };
         },
         async throw(error: unknown): Promise<ReadResult> {
-          if (USES_THREADS && threads.refusesThisThread(queue)) await threads.returnToThreadOf(queue);
           queue.consumerThrow(error);
           return { __proto__: null, value: undefined, done: true };
         },

@@ -1127,7 +1127,7 @@ Only the end waits. Writes and events go through until the listeners run, also t
 - Packages that do so: `axios` (with its `fetch` adapter too), `got`, `minipass-fetch`, `make-fetch-happen`, `node-fetch-native/node`, `@smithy/node-http-handler`, `@azure/core-rest-pipeline` and the streams of `glob`, among others.
 - The parts of something that has the signal, such as the streams inside `compose()`, or the requests of an `http2.connect()` session. Give the signal to the part that commits.
 
-A call that you give the shared signal after the abort fails at once, before the listeners have run, and a running `writeFile()` of an iterable can too. So a `finally` block can remove a listener that was about to be called, and this loop never lets the event loop run:
+A call that you give the shared signal after the abort fails at once, before the listeners have run, and a running `writeFile()` of an iterable can too. A promise that another thread's listener settles can also get there first. So a `finally` block can remove a listener that was about to be called, and this loop never lets the event loop run:
 
 ```ts
 let stopped = false;

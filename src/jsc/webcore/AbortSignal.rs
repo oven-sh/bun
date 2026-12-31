@@ -254,6 +254,11 @@ impl AbortSignal {
     }
 
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+        if js_threads::enabled()
+            && let Some(object) = self.object_that_was_taken_over()
+        {
+            return object;
+        }
         self.object_in(JsHeap::from_global(global)).to_js()
     }
 
@@ -276,6 +281,7 @@ impl AbortSignal {
         if let Some(object) = self.object(heap) {
             return object;
         }
+        debug_assert!(self.this_value.try_get().is_none());
         // These went with the one before.
         self.has_js_listener.set(false);
         if let Some(links) = self.links.get() {

@@ -784,7 +784,11 @@ fn fetch_impl(
                     ))
                 })
             },
-            |req| Ok(Some(req.abort_signal().map(|signal| signal.ref_()))),
+            |req| {
+                Ok(Some(
+                    req.abort_signal().map(|signal| signal.ref_to_follow()),
+                ))
+            },
         )?
         .flatten();
 

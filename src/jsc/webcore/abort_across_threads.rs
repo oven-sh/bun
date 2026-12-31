@@ -29,6 +29,8 @@ pub(super) struct State {
     is_published: AtomicBool,
     /// Only for the owner: as far as it knows, another thread follows it.
     is_followed_elsewhere: Cell<bool>,
+    /// Only for the threads of its VM: a `Request` that has this stand-in was copied after another Thread took it over.
+    is_copied_after_takeover: Cell<bool>,
     /// A thread that was told `aborted === false` by a signal that is not its own remembers this until its job ends (`job`). If it adds its
     /// first listener after the abort, it could not know of that, so it gets the event. 0 until there is one. Changed without the
     /// lock: only a thread that has seen it relies on it.
@@ -300,6 +302,27 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, own: Object<'a>) -> Outcome {
 }
 
 impl AbortSignal {
+    /// A `Request` keeps a stand-in that a later Thread takes over. It must not get a second JS object: the lock of
+    /// the one guards [`State`], and only that one keeps the stand-ins in there alive.
+    #[inline(never)]
+    pub(super) fn object_that_was_taken_over(&self) -> Option<JSValue> {
+        let object = (self.this_value.try_get()).filter(|it| it.belongs_to_another_thread())?;
+        self.across_threads.is_copied_after_takeover.set(true);
+        Some(object)
+    }
+
+    /// For the signal of a `Request`. The Thread that has taken it over can't close this one's streams.
+    #[inline]
+    pub fn ref_to_follow(&self) -> AbortSignalRef {
+        if crate::js_threads::enabled()
+            && self.across_threads.is_copied_after_takeover.get()
+            && let Some(own) = self.this_value.try_get().and_then(Self::ref_from_js)
+        {
+            return own;
+        }
+        self.ref_()
+    }
+
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.
     pub(super) fn is_followed(&self) -> bool {
         self.has_listener()

@@ -431,6 +431,15 @@ describe.concurrent("Bun REPL", () => {
       expect(exitCode).toBe(0);
     });
 
+    test(".load evaluates a tagged template that is not UTF-8", async () => {
+      using dir = tempDir("repl-load-test", { "test.js": Buffer.from("String.raw`a\xffb`", "latin1") });
+      const filePath = path.join(String(dir), "test.js");
+      const { outputs, stderr, exitCode } = await runRepl([`.load ${filePath}`, ".exit"]);
+      expect(outputs).toEqual([`Loading ${filePath}...\n"a\ufffdb"`]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
+
     test(".load with a nonexistent file shows the error and keeps running", async () => {
       // A relative path: Windows rejects a forward-slash absolute path with EINVAL.
       const { outputs, stderr, exitCode } = await runRepl([

@@ -2,9 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
 
-// When targeting Bun's runtime,
-// We must escape latin1 characters in raw template literals
-// This is somewhat brittle
 test("template literal", () => {
   const { stdout, exitCode } = Bun.spawnSync({
     cmd: [bunExe(), "run", join(import.meta.dir, "template-literal-fixture-test.js")],
@@ -66,7 +63,6 @@ describe("a tag whose template has non-ASCII text", () => {
     expect(exitCode).toBe(0);
   });
 
-  // The helper can't be imported with a statement there.
   test.concurrent.each([
     ["named .cjs", "tags.cjs", (source: string) => ({ "tags.cjs": source })],
     [
@@ -119,11 +115,11 @@ describe("a tag whose template has non-ASCII text", () => {
     }
   });
 
-  test.concurrent("gets it in strings.raw after bun build --target=bun, whose output is ASCII", async () => {
+  test.concurrent("gets it in strings.raw after bun build --target=bun, whose output is UTF-8", async () => {
     using dir = tempDir("template-literal-tags", {});
     const build = await Bun.build({ entrypoints: [fixture], target: "bun", outdir: String(dir) });
     expect(build.success).toBe(true);
-    expect(await build.outputs[0].text()).not.toMatch(/[^\x00-\x7f]/);
+    expect(await build.outputs[0].text()).toStartWith("// @utf8 @bun\n");
     const { stdout, stderr, exitCode } = await run(build.outputs[0].path);
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toEqual(expected);
@@ -138,5 +134,14 @@ describe("a tag whose template has non-ASCII text", () => {
     expect(stderr).toBe("");
     expect(JSON.parse(stdout)).toEqual(["é\né\né"]);
     expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("leaves the template in the text of a function", async () => {
+    using dir = tempDir("template-literal-tags", { "text.js": "console.log(String(() => String.raw`é😀`));" });
+    expect(await run(join(String(dir), "text.js"))).toEqual({
+      stdout: "() => String.raw`é😀`\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });

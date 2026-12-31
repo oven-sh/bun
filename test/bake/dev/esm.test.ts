@@ -94,6 +94,34 @@ devTest("a tagged template with non-ASCII text works on the server", {
     await dev.fetch("/").equals("日本 \\n é");
   },
 });
+devTest("the text of a function with such a template evaluates on its own on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      const text = () => String.raw\`日本 \\n é\`;
+      export default function (req, meta) {
+        return new Response(new Function("return " + text)()());
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("日本 \\n é");
+    await dev.patch("routes/index.ts", { find: "é", replace: "ü" });
+    await dev.fetch("/").equals("日本 \\n ü");
+  },
+});
+devTest("such a template works on the server after Bun.Transpiler has printed it", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": new Bun.Transpiler({ target: "bun", allowBunRuntime: true }).transformSync(
+      "export default () => new Response(String.raw`日本 \\n é`);",
+      "ts",
+    ),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("日本 \\n é");
+  },
+});
 devTest("live bindings through export clause", {
   framework: minimalFramework,
   files: {

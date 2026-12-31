@@ -738,33 +738,41 @@ impl<'a> Transpiler<'a> {
 
 use crate::bun_node_fallbacks as NodeFallbackModules;
 use crate::entry_points as EntryPoints;
+use bun_core::lexer::BunPragma;
 use bun_core::strings;
 use bun_resolver::package_json::MacroMap as MacroRemap;
 use bun_sys::Fd as FD;
 
-/// How a parsed source was found to be pre-bundled (plain source vs. cached
-/// bytecode, ESM vs. CJS).
+#[derive(Clone, Copy, PartialEq)]
+enum PrintedFor {
+    /// It goes by `BufferWriter::is_utf8`.
+    ModuleLoader,
+    User,
+}
+
+/// How a parsed source was found to be pre-bundled.
 #[derive(Default)]
 pub enum AlreadyBundled {
     #[default]
     None,
-    SourceCode,
-    SourceCodeCjs,
-    Bytecode(Box<[u8]>),
-    BytecodeCjs(Box<[u8]>),
+    /// `bytecode` is empty if there is none.
+    Yes {
+        pragma: BunPragma,
+        bytecode: Box<[u8]>,
+    },
 }
 
 impl AlreadyBundled {
     pub fn is_common_js(&self) -> bool {
-        matches!(
-            self,
-            AlreadyBundled::SourceCodeCjs | AlreadyBundled::BytecodeCjs(_)
-        )
+        matches!(self, AlreadyBundled::Yes { pragma, .. } if pragma.is_commonjs)
+    }
+    pub fn is_utf8(&self) -> bool {
+        matches!(self, AlreadyBundled::Yes { pragma, .. } if pragma.is_utf8)
     }
     pub fn into_bytecode(self) -> Box<[u8]> {
         match self {
-            AlreadyBundled::Bytecode(bytes) | AlreadyBundled::BytecodeCjs(bytes) => bytes,
-            _ => Box::default(),
+            AlreadyBundled::Yes { bytecode, .. } => bytecode,
+            AlreadyBundled::None => Box::default(),
         }
     }
 }
@@ -1339,7 +1347,8 @@ impl<'a> Transpiler<'a> {
                 // JavaScriptCore implements `using` / `await using` natively, so
                 // when targeting Bun there is no need to lower them.
                 opts.features.lower_using = !target.is_bun();
-                opts.features.ascii_only = target.is_bun();
+                // The module loader reads what is printed for it as UTF-8 if it has to.
+                opts.features.ascii_only = target.is_bun() && !this_parse.dont_bundle_twice;
 
                 opts.features.test_role = this_parse.test_role;
                 if this_parse.test_role != bun_ast::runtime::TestRunRole::EntryPoint
@@ -1424,60 +1433,33 @@ impl<'a> Transpiler<'a> {
                         already_bundled: AlreadyBundled::None,
                         empty: false,
                     },
-                    js_ast::Result::AlreadyBundled(already_bundled) => ParseResult {
+                    js_ast::Result::AlreadyBundled(pragma) => ParseResult {
                         ast: bun_ast::Ast::empty_in(arena),
-                        already_bundled: match already_bundled {
-                            js_ast::AlreadyBundled::Bun => AlreadyBundled::SourceCode,
-                            js_ast::AlreadyBundled::BunCjs => AlreadyBundled::SourceCodeCjs,
-                            js_ast::AlreadyBundled::BytecodeCjs
-                            | js_ast::AlreadyBundled::Bytecode => 'brk: {
-                                // When the parser
-                                // saw `// @bun @bytecode`, attempt to load the
-                                // sidecar `<path>.jsc` cached bytecode. Fall
-                                // back to re-parsing source on read failure or
-                                // when the sidecar fails verification.
-                                let is_cjs =
-                                    matches!(already_bundled, js_ast::AlreadyBundled::BytecodeCjs);
-                                let default_value = if is_cjs {
-                                    AlreadyBundled::SourceCodeCjs
-                                } else {
-                                    AlreadyBundled::SourceCode
-                                };
-                                if this_parse.virtual_source.is_none()
+                        already_bundled: AlreadyBundled::Yes {
+                            pragma,
+                            // When the parser saw `// @bun @bytecode`, attempt to load the sidecar `<path>.jsc`. Fall
+                            // back to re-parsing source on read failure or when the sidecar fails verification.
+                            bytecode: 'brk: {
+                                if pragma.has_bytecode
+                                    && this_parse.virtual_source.is_none()
                                     && this_parse.allow_bytecode_cache
                                 {
                                     const BYTECODE_EXT: &[u8] =
                                         crate::bytecode_sidecar::EXTENSION.as_bytes();
                                     let mut bytecode_path = bun_paths::Path::from(path.text);
                                     bytecode_path.extend_from_slice(BYTECODE_EXT);
-                                    // `bun.sys.File.toSourceAt(...)` is
-                                    // `read_from` + wrap-in-`bun_ast::Source`.
-                                    // We only need `.contents`, so call
-                                    // `read_from` directly.
                                     let dir = dirname_fd.unwrap_valid().unwrap_or_else(FD::cwd);
-                                    match bun_sys::File::read_from(dir, &bytecode_path) {
-                                        Ok(mut contents) => {
-                                            let Some(payload_len) =
-                                                crate::bytecode_sidecar::payload_len(&contents)
-                                            else {
-                                                break 'brk default_value;
-                                            };
-                                            contents.truncate(payload_len);
-                                            break 'brk if is_cjs {
-                                                AlreadyBundled::BytecodeCjs(
-                                                    contents.into_boxed_slice(),
-                                                )
-                                            } else {
-                                                AlreadyBundled::Bytecode(
-                                                    contents.into_boxed_slice(),
-                                                )
-                                            };
-                                        }
-                                        Err(_) => {}
+                                    if let Ok(mut contents) =
+                                        bun_sys::File::read_from(dir, &bytecode_path)
+                                        && let Some(payload_len) =
+                                            crate::bytecode_sidecar::payload_len(&contents)
+                                    {
+                                        contents.truncate(payload_len);
+                                        break 'brk contents.into_boxed_slice();
                                     }
                                 }
-                                default_value
-                            }
+                                Box::default()
+                            },
                         },
                         source: source.clone(),
                         loader,
@@ -1969,6 +1951,7 @@ impl<'a> Transpiler<'a> {
         format: js_printer::Format,
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
+        printed_for: PrintedFor,
     ) -> crate::Result<usize> {
         // Routed through the T0 ftrace subset like the
         // other bundler spans (`Bundler.computeChunks` etc.) —
@@ -2027,6 +2010,7 @@ impl<'a> Transpiler<'a> {
                 source_map_context,
                 exports_kind,
                 module_info,
+                printed_for,
             ),
         }
     }
@@ -2090,6 +2074,7 @@ impl<'a> Transpiler<'a> {
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         exports_kind: bun_ast::ExportsKind,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
+        printed_for: PrintedFor,
     ) -> crate::Result<usize> {
         let is_bun = self.options.target.is_bun();
         let opts = js_printer::Options {
@@ -2120,6 +2105,7 @@ impl<'a> Transpiler<'a> {
             import_meta_ref: ast.import_meta_ref,
             print_dce_annotations: self.options.emit_dce_annotations,
             inline_script: self.options.target == bun_ast::Target::Browser,
+            prints_raw_strings_as_written: printed_for == PrintedFor::ModuleLoader,
             module_info,
             hmr_ref: ast.wrapper_ref,
             mangled_props: None,
@@ -2169,6 +2155,7 @@ impl<'a> Transpiler<'a> {
             format,
             None,
             None,
+            PrintedFor::User,
         )
     }
 
@@ -2176,7 +2163,7 @@ impl<'a> Transpiler<'a> {
     // above. Keeping it non-generic collapses the four cross-crate
     // copies of `print_expr<…>` (244 KB → ~61 KB).
     /// `print_arena` is the same per-call arena that built `result.ast` —
-    /// see [`Self::print`].
+    /// see [`Self::print`]. For the module loader, which goes by `BufferWriter::is_utf8`.
     #[inline(never)]
     pub fn print_with_source_map(
         &self,
@@ -2202,6 +2189,7 @@ impl<'a> Transpiler<'a> {
                 format,
                 Some(handler),
                 module_info,
+                PrintedFor::ModuleLoader,
             );
         }
         self.print_with_source_map_maybe(
@@ -2213,6 +2201,7 @@ impl<'a> Transpiler<'a> {
             format,
             Some(handler),
             module_info,
+            PrintedFor::ModuleLoader,
         )
     }
 
@@ -2641,6 +2630,7 @@ impl<'a> Transpiler<'a> {
                     format,
                     Some(&info),
                     None,
+                    PrintedFor::User,
                 )?;
 
                 output_file.value = crate::output_file::Value::Buffer {

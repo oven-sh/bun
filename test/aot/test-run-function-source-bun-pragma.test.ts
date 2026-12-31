@@ -53,3 +53,14 @@ showsAsPlain(
   "marked.cjs",
   `// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {${texts[0]}\nexports.shown = [odd, ${texts.slice(1).join(", ")}];\n})\n`,
 );
+
+const utf8 = ["function  odd (a,b){return String.raw`é€😀`}", "é€😀"];
+
+showsAsPlain("a module in UTF-8", utf8, "marked.js", `// @utf8 @bun\n${utf8[0]}\nexport const shown = [odd, odd()];\n`);
+
+showsAsPlain(
+  "a CommonJS file in UTF-8",
+  utf8,
+  "marked.cjs",
+  `// @bun @bun-cjs @utf8\n(function(exports, require, module, __filename, __dirname) {${utf8[0]}\nexports.shown = [odd, odd()];\n})\n`,
+);

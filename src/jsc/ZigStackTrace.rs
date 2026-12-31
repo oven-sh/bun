@@ -184,6 +184,8 @@ impl SourceLine<'_> {
     /// indentation removed.
     pub(crate) fn trimmed_text(&self) -> &[u8] {
         let text = bun_core::trim(self.text.slice(), b"\n");
+        let text = text.strip_prefix("\u{2028}".as_bytes()).unwrap_or(text);
+        let text = text.strip_prefix("\u{2029}".as_bytes()).unwrap_or(text);
         bun_core::trim_right(text, b"\t ")
     }
 }

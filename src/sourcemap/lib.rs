@@ -1163,6 +1163,10 @@ fn find_source_mapping_url_u8(source: &[u8]) -> Option<bun_core::Utf8Bytes<'_>> 
     let start = found + NEEDLE.len();
     let end = bun_core::strings::index_of_char_pos(source, b'\n', start).unwrap_or(source.len());
     let url = bun_core::strings::trim_right(&source[start..end], b" \r");
+    // Only such a file was decoded. Any other still has the bytes that were read.
+    if bun_core::lexer::BunPragma::find(source).is_some_and(|(_, it)| it.is_utf8) {
+        return Some(bun_core::EncodedSlice::latin1(url).to_utf8());
+    }
     Some(bun_core::Utf8Bytes::Borrowed(url))
 }
 

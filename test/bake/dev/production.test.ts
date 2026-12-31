@@ -482,6 +482,24 @@ export default function () {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("a tagged template that is not ASCII is as written, also in the text of a function", async () => {
+    const fileSystemRouterTypes = [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
+    using dir = tempDir("bake-production-raw-text", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes })} } };`,
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default } });`,
+      "routes/index.ts":
+        "const text = () => String.raw`é`; export default text() + new Function('return ' + text)()();",
+    });
+
+    const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .env(bunEnv)
+      .cwd(String(dir))
+      .quiet()
+      .nothrow();
+    expect({ stderr: String(stderr), exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("éé");
+  });
+
   test.concurrent("functions are not restructured", async () => {
     const fileSystemRouterTypes = [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
     using dir = tempDir("bake-production-function-text", {

@@ -28,8 +28,6 @@ pub enum SymbolOrigin {
     EarlyReturnSentinel,
     ImportItem,
     ImportNamespace,
-    /// `__rawTemplate` of the runtime, which the parser calls where a tagged template has text outside ASCII.
-    RawTemplate,
 }
 
 pub struct ObservedSymbol<'a> {
@@ -157,9 +155,6 @@ impl Observation<'_> {
         if let Some(kind) = host.jsx_import_kind(reference) {
             return SymbolOrigin::JsxImport(kind);
         }
-        if host.is_raw_template(reference) {
-            return SymbolOrigin::RawTemplate;
-        }
         // The parser also lists `a` of `import { a }` and of `const { a } = require()` under a namespace, one that has
         // no name in the source.
         if host.is_module_level(reference) {
@@ -244,9 +239,6 @@ impl Host for RecordingHost<'_> {
     }
     fn is_import_item(&self, ref_: Ref) -> bool {
         self.host.is_import_item(ref_)
-    }
-    fn is_raw_template(&self, ref_: Ref) -> bool {
-        self.host.is_raw_template(ref_)
     }
     fn uses_own_name(&self) -> bool {
         self.host.uses_own_name()

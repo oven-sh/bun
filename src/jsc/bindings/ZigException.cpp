@@ -184,22 +184,20 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, Bun::O
     if (location.byte_position < 0 || static_cast<unsigned>(location.byte_position) > sourceString.length())
         return;
 
-    if (source_lines_count > 1 && source_lines != nullptr && sourceString.is8Bit() && !sourceString.isEmpty()) {
+    if (source_lines_count > 1 && source_lines != nullptr && !sourceString.isEmpty()) {
         unsigned int maxSearch = sourceString.length();
 
         // Search for the beginning of the line. byte_position equals the source length when the expression ends at the end of the source.
         unsigned int lineStart = std::min<unsigned int>(location.byte_position, maxSearch - 1);
-        while (lineStart > 0 && sourceString[lineStart] != '\n') {
+        while (lineStart > 0 && !Bun::endsLine(sourceString[lineStart])) {
             lineStart--;
         }
 
         // Search for the end of the line
         unsigned int lineEnd = location.byte_position;
-        while (lineEnd < maxSearch && sourceString[lineEnd] != '\n') {
+        while (lineEnd < maxSearch && !Bun::endsLine(sourceString[lineEnd])) {
             lineEnd++;
         }
-
-        const unsigned char* bytes = byteCast<uint8_t>(sourceString.span8().data());
 
         // Most of the time, when you look at a stack trace, you want a couple lines above.
 
@@ -216,7 +214,7 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, Bun::O
 
             {
                 // This should probably be code points instead of newlines
-                while (byte_offset_in_source_string > 0 && bytes[byte_offset_in_source_string] != '\n') {
+                while (byte_offset_in_source_string > 0 && !Bun::endsLine(sourceString[byte_offset_in_source_string])) {
                     byte_offset_in_source_string--;
                 }
 
@@ -227,7 +225,7 @@ static void populateStackFramePosition(const JSC::StackFrame& stackFrame, Bun::O
                 unsigned int end_of_line_offset = byte_offset_in_source_string;
 
                 // This should probably be code points instead of newlines
-                while (byte_offset_in_source_string > 0 && bytes[byte_offset_in_source_string] != '\n') {
+                while (byte_offset_in_source_string > 0 && !Bun::endsLine(sourceString[byte_offset_in_source_string])) {
                     byte_offset_in_source_string--;
                 }
 

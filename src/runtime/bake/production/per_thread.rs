@@ -68,6 +68,12 @@ impl PerThread {
         for (key, index) in module_indexes.keys().iter().zip(module_indexes.values()) {
             let value = &mut bundled_outputs[index.get() as usize].value;
             let source = match core::mem::replace(value, OutputFileValue::Noop) {
+                OutputFileValue::Buffer { bytes }
+                    if bun_core::lexer::BunPragma::find(&bytes)
+                        .is_none_or(|(_, it)| it.is_utf8) =>
+                {
+                    BunString::from_owned_utf8(bytes.into_vec())
+                }
                 OutputFileValue::Buffer { bytes } => {
                     BunString::create_external_globally_allocated_latin1(bytes.into_vec())
                 }

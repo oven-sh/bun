@@ -42,6 +42,28 @@ struct CacheState {
     entries: HashMap<u64, Entry, IdentityContext<u64>>,
 }
 
+/// The bytes of the string that JSC has for a module.
+#[derive(Clone)]
+enum Code {
+    Latin1(Box<[u8]>),
+    Utf16(Box<[u8]>),
+}
+
+impl Code {
+    fn new(source: &BunString) -> Code {
+        let bytes = source.byte_slice().into();
+        match source.is_utf16() {
+            true => Code::Utf16(bytes),
+            false => Code::Latin1(bytes),
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        let (Code::Latin1(bytes) | Code::Utf16(bytes)) = self;
+        bytes
+    }
+}
+
 struct Entry {
     /// `path.text` of the module (absolute file path).
     filename: Box<[u8]>,
@@ -50,7 +72,7 @@ struct Entry {
     code_size: u32,
     /// Post-transpile text; `None` when the module never transpiled
     /// successfully (parse error) — mirrors Node's "not initialized" state.
-    code: Option<Box<[u8]>>,
+    code: Option<Code>,
     /// Deserialized bytecode blob handed to JSC (the cache was accepted).
     /// Kept alive for the process — `ZigSourceProvider` wraps it, no copy.
     blob: Option<AlignedBlob>,
@@ -486,8 +508,9 @@ pub fn get_dir() -> Option<Vec<u8>> {
 pub fn fetch(
     filename: &[u8],
     system: ModuleSystem,
-    code: &[u8],
+    source: &BunString,
 ) -> Option<crate::resolved_source::Bytecode> {
+    let code = source.byte_slice();
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return None;
     }
@@ -538,7 +561,7 @@ pub fn fetch(
             type_name(system),
             display_name(filename, system)
         );
-        entry.code = Some(code.into());
+        entry.code = Some(Code::new(source));
         None
     };
     if let Some(old) = state.entries.insert(key, entry) {
@@ -785,12 +808,12 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
 /// threads, so only a single extra VM ever exists.
 struct GenJob {
     format: Format,
-    code: Box<[u8]>,
+    code: Code,
     url: Box<[u8]>,
     resp: std::sync::mpsc::SyncSender<Option<Box<[u8]>>>,
 }
 
-fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]>> {
+fn generate_bytecode(source: &PersistJob) -> Option<Box<[u8]>> {
     use std::sync::mpsc;
     static WORKER: Mutex<Option<mpsc::Sender<GenJob>>> = Mutex::new(None);
 
@@ -810,14 +833,12 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
                         let url = BunString::clone_utf8(&job.url);
                         // No bytecode optimizer: it doubles the write that lands after
                         // `exit` on every cold start. `bun build --bytecode` pays it once.
-                        let result = crate::cached_bytecode::__bun_jsc_generate_cached_bytecode(
-                            job.format,
-                            &job.code,
-                            &url,
-                            u32::MAX,
-                            false,
-                            None,
-                        );
+                        let code = match &job.code {
+                            Code::Latin1(bytes) => BunString::clone_latin1(bytes),
+                            Code::Utf16(bytes) => BunString::clone_utf16_bytes(bytes),
+                        };
+                        let result =
+                            crate::cached_bytecode::generate(job.format, &code, &url, u32::MAX);
                         let _ = job.resp.send(result);
                     }
                 });
@@ -828,9 +849,9 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
         };
         if tx
             .send(GenJob {
-                format,
-                code: code.into(),
-                url: url.into(),
+                format: source.system.into(),
+                code: source.code.clone(),
+                url: source.filename.clone(),
                 resp: resp_tx,
             })
             .is_err()
@@ -846,7 +867,7 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
 /// `(system, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
 struct PersistJob {
     key: u64,
-    code: Box<[u8]>,
+    code: Code,
     filename: Box<[u8]>,
     system: ModuleSystem,
     code_size: u32,
@@ -959,7 +980,7 @@ fn write_persist_job_locked(
     let file = &tmpfile.file;
     let write_all = || -> sys::Maybe<()> {
         file.pwrite_all(&header_bytes, 0)?;
-        file.pwrite_all(&job.code, HEADER_SIZE as i64)?;
+        file.pwrite_all(job.code.bytes(), HEADER_SIZE as i64)?;
         // The gap up to the 128-aligned blob offset is a hole (zeros).
         file.pwrite_all(blob, blob_file_offset(job.code_size) as i64)?;
         Ok(())
@@ -1005,7 +1026,7 @@ fn persist_pass() {
     // Phase 2: generate bytecode, unlocked.
     let mut generated: Vec<(PersistJob, Option<Box<[u8]>>)> = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let blob = generate_bytecode(job.system.into(), &job.code, &job.filename);
+        let blob = generate_bytecode(&job);
         if blob.is_none() {
             cclog!(
                 "[compile cache] generating cache for {} {} failed, skipping\n",

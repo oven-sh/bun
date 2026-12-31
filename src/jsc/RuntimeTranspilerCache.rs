@@ -113,7 +113,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
 /// Version 79: Source maps count lines after a malformed byte, and map a macro's JSON to its call.
 /// Version 80: In TypeScript, an arrow function between `?` and `:` is read as tsc reads it.
-const EXPECTED_VERSION: u32 = 80;
+/// Version 81: A tagged template that is not ASCII is printed as it is written, and the output is stored as UTF-8.
+const EXPECTED_VERSION: u32 = 81;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -464,7 +465,7 @@ impl Entry {
                     } else {
                         // Rare path: real multi-byte UTF-8. Transcode into a
                         // fresh WTF string; the Latin-1 scratch drops.
-                        BunString::clone_utf8(bytes)
+                        BunString::clone_printed_code(bytes, true)
                     }
                 }
                 Encoding::LATIN1 => {
@@ -769,7 +770,7 @@ impl RuntimeTranspilerCache {
 
     pub fn put(
         &self,
-        output_code: &[u8],
+        output: &bun_js_printer::BufferWriter,
         sourcemap: &[u8],
         module_info: Option<&ModuleInfo>,
     ) -> bun_js_printer::Result<()> {
@@ -800,7 +801,10 @@ impl RuntimeTranspilerCache {
             },
             sourcemap,
             &esm_record,
-            &StringView::ascii(output_code),
+            &*match output.is_utf8 {
+                true => StringView::borrow_utf8(output.get_written()),
+                false => StringView::ascii(output.get_written()),
+            },
             parsed.exports_kind,
         );
         if let Err(err) = result {

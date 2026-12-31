@@ -67,17 +67,9 @@ use bun_ast::{Ast, Ref};
 // the stack — one mimalloc-arena alloc per parsed module is far cheaper than
 // 4+ kilobyte memmoves. The other variants are already tiny.
 pub enum Result<'a> {
-    AlreadyBundled(AlreadyBundled),
+    AlreadyBundled(bun_core::lexer::BunPragma),
     Cached,
     Ast(Box<Ast<'a>>),
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum AlreadyBundled {
-    Bun,
-    BunCjs,
-    Bytecode,
-    BytecodeCjs,
 }
 
 /// `impl EqlParser for P` — moved out of `bun_ast::expr` (next to `P`).

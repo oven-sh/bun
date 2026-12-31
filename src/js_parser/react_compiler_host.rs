@@ -84,9 +84,6 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
     fn is_import_item(&self, ref_: js_ast::Ref) -> bool {
         self.p.is_import_item.contains(ref_)
     }
-    fn is_raw_template(&self, ref_: js_ast::Ref) -> bool {
-        self.p.runtime_imports.at(b"__rawTemplate") == Some(ref_)
-    }
     fn source(&self) -> &[u8] {
         &self.p.source.contents
     }

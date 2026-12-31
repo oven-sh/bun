@@ -1,4 +1,5 @@
 #include "root.h"
+#include "ErrorStackFrame.h"
 #include "JavaScriptCore/CodeBlock.h"
 #include "headers-handwritten.h"
 #include "JavaScriptCore/BytecodeIndex.h"
@@ -36,7 +37,7 @@ void adjustPositionBackwards(ZigStackFramePosition& pos, int amount, CodeBlock* 
         for (int i = 0; i < amount; i++) {
             // byte_position equals the source length when the callee ends at the end of the source.
             unsigned index = pos.byte_position - i;
-            if (index < length && source[index] == '\n') {
+            if (index < length && endsLine(source[index])) {
                 pos.line_zero_based = pos.line_zero_based - 1;
             }
         }
@@ -44,7 +45,7 @@ void adjustPositionBackwards(ZigStackFramePosition& pos, int amount, CodeBlock* 
         int columns = 0;
         // Initial -1 to skip the newline that gets counted.
         int i = pos.byte_position - amount - 1;
-        while (i > 0 && source[i] != '\n') {
+        while (i > 0 && !endsLine(source[i])) {
             columns += 1;
             i -= 1;
         }

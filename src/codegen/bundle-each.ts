@@ -27,7 +27,7 @@ export async function bundleEach(
   for (const name of texts.keys()) {
     const output = byFile.get(path.join(root, name));
     assert(output, `the bundler made nothing of ${name}`);
-    bundled.set(name, (await output.text()).replace("// @bun\n", ""));
+    bundled.set(name, (await output.text()).replace(/\/\/ (@utf8 )?@bun\n/, ""));
   }
   return bundled;
 }

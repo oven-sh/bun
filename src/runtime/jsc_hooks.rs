@@ -2296,15 +2296,19 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // already-bundled (bytecode cache hit).
                 if !matches!(parse_result.already_bundled, AlreadyBundled::None) {
                     // The bytes live
-                    // in `AlreadyBundled::Bytecode(Box<[u8]>)`, which would drop
+                    // in `AlreadyBundled::Yes`, which would drop
                     // when `parse_result` drops on return — UAF on the C++ side.
                     // Move the variant out and `heap::alloc` so ownership
                     // transfers to C++ exactly as in the spec.
                     let already_bundled = core::mem::take(&mut parse_result.already_bundled);
                     let is_commonjs_module = already_bundled.is_common_js();
+                    let is_utf8 = already_bundled.is_utf8();
                     let bytecode_cache = Bytecode::owned(already_bundled.into_bytecode());
                     return Ok(ResolvedSource {
-                        source_code: bun_core::String::clone_latin1(&source.contents),
+                        source_code: bun_core::String::clone_printed_code(
+                            &source.contents,
+                            is_utf8,
+                        ),
                         source_url: input_specifier.create_if_different(path.text),
                         already_bundled: true,
                         bytecode_cache,
@@ -2358,17 +2362,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         None
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
-                    // read `output_code` before it is consumed below. UTF-16
-                    // output would hash differently than the print path — skip.
+                    // read `output_code` before it is consumed below.
                     let node_compile_cache_blob = if bun_jsc::node_compile_cache::is_enabled()
                         && source.path.is_file()
                         && loader.is_java_script_like()
-                        && !entry.output_code.is_utf16()
                     {
                         bun_jsc::node_compile_cache::fetch(
                             source.path.text,
                             system,
-                            entry.output_code.byte_slice(),
+                            &entry.output_code,
                         )
                     } else {
                         None
@@ -2483,25 +2485,24 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
                 // Watcher path uses ref-counted source.
                 if jsc_vm.is_watcher_enabled() {
-                    let written = printer.ctx.get_written();
-                    let node_compile_cache_blob = if bun_jsc::node_compile_cache::is_enabled()
-                        && path.is_file()
-                        && loader.is_java_script_like()
-                    {
-                        bun_jsc::node_compile_cache::fetch(path.text, system, written)
-                    } else {
-                        None
-                    };
                     let mut resolved_source = jsc_vm
                         .ref_counted_resolved_source(
                             printed_ast,
-                            written,
+                            &printer.ctx,
                             input_specifier,
                             path.text,
                         )
                         .map_err(|_| global_object.throw_string_too_long())?;
                     resolved_source.module_info = module_info;
-                    resolved_source.bytecode_cache = node_compile_cache_blob.unwrap_or_default();
+                    if bun_jsc::node_compile_cache::is_enabled()
+                        && path.is_file()
+                        && loader.is_java_script_like()
+                    {
+                        let code = &resolved_source.source_code;
+                        resolved_source.bytecode_cache =
+                            bun_jsc::node_compile_cache::fetch(path.text, system, code)
+                                .unwrap_or_default();
+                    }
                     return Ok(resolved_source);
                 }
 
@@ -2538,18 +2539,18 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 };
 
                 let written = printer.ctx.get_written();
-                // Node compile cache hook (sync transpile path). `fetch` copies
-                // `written`; the printer may be replaced below.
+                let written_len = written.len();
+                let source_code =
+                    bun_core::String::clone_printed_code(written, printer.ctx.is_utf8);
+                // Node compile cache hook (sync transpile path).
                 let node_compile_cache_blob = if bun_jsc::node_compile_cache::is_enabled()
                     && path.is_file()
                     && loader.is_java_script_like()
                 {
-                    bun_jsc::node_compile_cache::fetch(path.text, system, written)
+                    bun_jsc::node_compile_cache::fetch(path.text, system, &source_code)
                 } else {
                     None
                 };
-                let written_len = written.len();
-                let source_code = bun_core::String::clone_latin1(written);
                 // `printer.ctx.buffer.deinit()`: release the
                 // large/--smol print buffer now instead of holding it until the
                 // next transpile. Replacing the printer drops the old buffer

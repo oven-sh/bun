@@ -1703,14 +1703,30 @@ impl CommandLineParser<'_> {
                 [] => {}
                 [b'@', file_name @ ..] => self.parse_response_file(file_name),
                 [b'-', ..] => i = self.parse_option_value(args, i, s),
+                _ if self.refuses_path(s) => {}
                 _ => self.parsed.paths.push(s.to_vec()),
             }
         }
     }
 
+    /// Reports the argument `path` and returns true if a response file names a server with it. Only the person who runs
+    /// the command may do that. See `host::allow_server_of`.
+    fn refuses_path(&mut self, path: &[u8]) -> bool {
+        let is_refused = !self.response_files.is_empty()
+            && host::is_refused(host::to_native(&host::from_argument(self.cwd, path)));
+        if is_refused {
+            self.parsed.errors.push(global(5116, &[path]));
+        }
+        is_refused
+    }
+
     /// `parseResponseFile`
     fn parse_response_file(&mut self, file_name: &[u8]) {
-        let file_name = join(self.cwd, file_name);
+        let file_name = host::from_argument(self.cwd, file_name);
+        if self.response_files.is_empty() {
+            host::allow_server_of(self.cwd);
+            host::allow_server_of(&file_name);
+        }
         if self.response_files.contains(&file_name) {
             return;
         }
@@ -1803,7 +1819,8 @@ impl CommandLineParser<'_> {
                 // argument.
                 let consumes_next = value != Json::Array(Vec::new());
                 if name == b"project" {
-                    self.parsed.project = value.as_str().map(<[u8]>::to_vec);
+                    let project = value.as_str().filter(|it| !self.refuses_path(it));
+                    self.parsed.project = project.map(<[u8]>::to_vec);
                 } else {
                     let options = &mut self.parsed.compiler_options;
                     options.retain(|option| option.0 != name);
@@ -2612,6 +2629,8 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         start_threads_gradually(true);
     }
     let cwd = host::from_native(request.cwd);
+    let mut given = (request.paths.iter().map(Vec::as_slice)).chain(request.project);
+    host::allow_servers_of_arguments(&cwd, &mut given);
     let applies_to_every_file = !request.plan_options.project_is_fallback;
     let named = (request.project.filter(|_| applies_to_every_file))
         .or_else(|| request.paths.first().map(Vec::as_slice));
@@ -4587,9 +4606,7 @@ fn check_with_references(
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
     let is_mapper_failure = |it: &Diagnostic| {
-        bun_sema::content_mapper::is_failure(it.code)
-            && it.external_source.is_empty()
-            && host.registers_content_mappers
+        bun_sema::content_mapper::is_failure(it.code) && it.external_source.is_empty()
     };
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
@@ -4897,7 +4914,7 @@ fn check_with_references(
         if is_reported(index) {
             report.report_task(checked);
             report.projects_checked += usize::from(reports_references);
-        } else if host.registers_content_mappers && !is_excluded[index] {
+        } else if !is_excluded[index] {
             // Except for why it lacks its mapped files, which would silently be `any`.
             let (project, mut last, mut diagnostics) = (&inputs[index].0, None, Vec::new());
             for error in &project.content_mapper_errors {

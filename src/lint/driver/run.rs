@@ -1265,6 +1265,13 @@ impl Run<'_> {
             self.out.exit_code = 2;
             return self.out;
         }
+        let given = (options.patterns.iter())
+            .chain(&options.stdin_filename)
+            .chain(&options.tsconfig);
+        bun_sema_driver::host::allow_servers_of_arguments(
+            &bun_sema_driver::host::from_native(&environment.cwd),
+            &mut given.map(Vec::as_slice),
+        );
         let store = bun_lint_graph::Store::new(&environment.cwd);
         let store = if flavor == Flavor::BuiltIn {
             store.with_nearest_tsconfig()

@@ -1401,6 +1401,11 @@ fn project_from_raw(
         options.compiler_options_for_content_mappers =
             Some(marshal_compiler_options(&compiler, config_path));
     }
+    if !host.registers_content_mappers() {
+        // What only a mapper could read is left out, like the matches of `include`.
+        validated_files
+            .retain(|name| !is_for_content_mapper(host, &raw.content_mappers, base, name));
+    }
     let literal = substitute_all(validated_files.clone());
     options.file_specs = validated_files
         .into_iter()
@@ -1524,8 +1529,10 @@ fn content_mappers(
     (containing_file, base): (&[u8], &[u8]),
     problems: &mut Vec<Problem>,
 ) -> Vec<Mapper> {
+    if !host.registers_content_mappers() {
+        return Vec::new();
+    }
     let case_sensitivity = host.case_sensitivity();
-    let is_registered = host.registers_content_mappers();
     // `rawMapper.Has`
     let writes = |index: usize, property: &[u8]| {
         let element = list.items.iter().flatten().nth(index);
@@ -1538,32 +1545,30 @@ fn content_mappers(
             continue;
         };
         let at_package = ConfigLocation::ContentMapper(index, b"package");
-        if is_registered {
-            let package = &mapper.package;
-            match resolve_content_mapper_manifest(host, session, containing_file, package) {
-                // The mapper stays without a name, and isn't used.
-                Err(mut problem) => {
-                    problem.at = at_package;
-                    problems.push(*problem);
+        let package = &mapper.package;
+        match resolve_content_mapper_manifest(host, session, containing_file, package) {
+            // The mapper stays without a name, and isn't used.
+            Err(mut problem) => {
+                problem.at = at_package;
+                problems.push(*problem);
+            }
+            Ok(manifest) => {
+                if !writes(index, b"extensions") {
+                    let Some(extensions) = manifest.default_extensions else {
+                        problems.push(Problem::new(18141, &[package], at_package));
+                        continue;
+                    };
+                    mapper.extensions = extensions;
                 }
-                Ok(manifest) => {
-                    if !writes(index, b"extensions") {
-                        let Some(extensions) = manifest.default_extensions else {
-                            problems.push(Problem::new(18141, &[package], at_package));
-                            continue;
-                        };
-                        mapper.extensions = extensions;
-                    }
-                    // `null` has no mappings, and it turns the package's off.
-                    if !writes(index, b"outputExtensions") {
-                        mapper.output_extensions = manifest.default_output_extensions;
-                    }
-                    mapper.name = manifest.name;
-                    mapper.version = manifest.version;
-                    mapper.exec = manifest.exec;
-                    mapper.dynamic_config = manifest.dynamic_config;
-                    mapper.package_directory = manifest.package_directory;
+                // `null` has no mappings, and it turns the package's off.
+                if !writes(index, b"outputExtensions") {
+                    mapper.output_extensions = manifest.default_output_extensions;
                 }
+                mapper.name = manifest.name;
+                mapper.version = manifest.version;
+                mapper.exec = manifest.exec;
+                mapper.dynamic_config = manifest.dynamic_config;
+                mapper.package_directory = manifest.package_directory;
             }
         }
         // A spec with an error stays in the list.
@@ -1634,10 +1639,6 @@ fn content_mappers(
         }
     }
     if mappers.is_empty() {
-        return Vec::new();
-    }
-    if !is_registered {
-        problems.push(Problem::new(18068, &[], ConfigLocation::ContentMappersKey));
         return Vec::new();
     }
     mappers.retain(|(_, mapper)| !mapper.name.is_empty());
@@ -1720,6 +1721,22 @@ fn content_mappers(
         }
     }
     mappers.into_iter().map(|(_, mapper)| mapper).collect()
+}
+
+/// True if the entry `name` of `files` isn't a source file and a mapper in `list` may be meant for it. No package is
+/// read, so a mapper that leaves its `extensions` to its package may be meant for any extension.
+fn is_for_content_mapper(host: &dyn Host, list: &List, base: &[u8], name: &[u8]) -> bool {
+    let may_read = |mapper: &Json| match mapper.get(b"extensions").and_then(Json::as_array) {
+        Some(extensions) => {
+            let extensions = extensions.iter().filter_map(Json::as_str);
+            !crate::content_mapper::longest_extension(name, extensions, host.case_sensitivity())
+                .is_empty()
+        }
+        None => !bun_paths::extension(name).is_empty(),
+    };
+    list.items.iter().flatten().any(may_read)
+        && known_extension(&name.to_ascii_lowercase()).is_empty()
+        && host.script_kind(&join(base, name)).is_none()
 }
 
 /// `contentmapper.Manifest`: what the `package.json` of a mapper's package says about the mapper.

@@ -14,7 +14,7 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
-use bun_sema_driver::host::{Disk, from_argument, from_native, to_native};
+use bun_sema_driver::host::{Disk, allow_server_named_in, from_argument, from_native, to_native};
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -278,7 +278,9 @@ impl<'a> PluginModules<'a> {
             Ok(Resolution::Module { namespace, path })
                 if namespace.is_empty() || namespace == FILE_NAMESPACE =>
             {
-                PluginResolution::Path(from_native(&path))
+                let path = from_native(&path);
+                allow_server_named_in(&path);
+                PluginResolution::Path(path)
             }
             Ok(Resolution::Module { namespace, path }) => {
                 let virtual_path = create_virtual_path(&namespace, &path);

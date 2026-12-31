@@ -240,7 +240,7 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncToString, (JSGlobalObject * globalObje
     WTF::StringBuilder sb;
     callSite->formatAsString(vm, globalObject, sb);
     RETURN_IF_EXCEPTION(scope, {});
-    return JSC::JSValue::encode(jsString(vm, sb.toString()));
+    return JSC::JSValue::encode(jsString(vm, sb.toString().impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncToJSON, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

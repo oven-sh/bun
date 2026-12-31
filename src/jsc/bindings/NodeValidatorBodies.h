@@ -157,14 +157,14 @@ template<typename Arguments> ALWAYS_INLINE JSC::EncodedJSValue validatePort(JSC:
     if (port.isInt32() && port.asInt32() <= 0xffff && port.asInt32() >= (allowZero.isUndefined() || allowZero.isTrue() ? 0 : 1))
         return JSValue::encode(port);
 
-    if (name.isUndefined()) name = jsString(vm, String("Port"_s));
+    if (name.isUndefined()) name = jsString(vm, String("Port"_s).releaseImpl());
     if (allowZero.isUndefined()) allowZero = jsBoolean(true);
 
     auto allowZero_b = allowZero.toBoolean(globalObject);
     if (!port.isNumber() && !port.isString()) return Bun::ERR::SOCKET_BAD_PORT(scope, globalObject, name, port, allowZero_b);
 
     if (port.isString()) {
-        auto port_str = port.getString(globalObject);
+        String port_str = port.getString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         auto trimmed = port_str.trim([](auto c) {
             // White space is the union of *WhiteSpace* and *LineTerminator*: https://tc39.es/ecma262/multipage/text-processing.html#sec-string.prototype.trim
@@ -298,7 +298,7 @@ template<typename Arguments> ALWAYS_INLINE JSC::EncodedJSValue validateEncoding(
                 length = impl->byteLength();
             }
         } else if (auto* object = data.getObject()) {
-            JSValue lengthValue = object->get(globalObject, vm.propertyNames->length);
+            JSValue lengthValue = object->get(globalObject, JSC::Identifiers::lengthAtom());
             RETURN_IF_EXCEPTION(scope, {});
             length = lengthValue.toLength(globalObject);
             RETURN_IF_EXCEPTION(scope, {});

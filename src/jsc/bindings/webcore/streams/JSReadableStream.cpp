@@ -245,7 +245,7 @@ template<> void JSReadableStreamConstructor::finishCreation(VM& vm, JSDOMGlobalO
     initializeBaseProperties(vm, 0, "ReadableStream"_s, JSReadableStream::prototype(vm, globalObject));
 
     auto* fromFunction = JSFunction::create(vm, &globalObject, 1, "from"_s, jsReadableStreamStaticFunction_from, ImplementationVisibility::Public, NoIntrinsic);
-    putDirect(vm, vm.propertyNames->from, fromFunction, 0);
+    putDirect(vm, JSC::Identifiers::fromAtom(), fromFunction, 0);
 
     m_instanceStructure.set(vm, this, getDOMStructure<JSReadableStream>(vm, globalObject));
 }
@@ -367,8 +367,8 @@ template<> void JSReadableStreamPrototype::finishCreation(VM& vm)
     Bun::reifyStaticPropertyTable(vm, JSReadableStream::info(), JSReadableStreamPrototypeTableValues, *this);
 
     // @@asyncIterator is the SAME function object as values() (WebIDL async_iterable).
-    JSValue valuesFunction = getDirect(vm, vm.propertyNames->builtinNames().valuesPublicName());
-    putDirectWithoutTransition(vm, vm.propertyNames->asyncIteratorSymbol, valuesFunction, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
+    JSValue valuesFunction = getDirect(vm, JSC::Identifiers::valuesAtom());
+    putDirectWithoutTransition(vm, JSC::Identifiers::asyncIteratorSymbol(), valuesFunction, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
 
     // Bun private-name accessor read by surviving builtins (`stream.$bunNativePtr`).
     auto& names = builtinNames(vm);
@@ -376,9 +376,9 @@ template<> void JSReadableStreamPrototype::finishCreation(VM& vm)
 
     const auto nodeStreamStateAttributes = JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly;
     const auto nodeStreamStateAnnotation = DOMAttributeAnnotation { JSReadableStream::info(), nullptr };
-    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.readable"_s)), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototypeGetter_nodeReadable, nullptr, nodeStreamStateAnnotation), nodeStreamStateAttributes);
-    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.errored"_s)), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototypeGetter_nodeErrored, nullptr, nodeStreamStateAnnotation), nodeStreamStateAttributes);
-    putDirectCustomAccessor(vm, Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.stream.disturbed"_s)), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototypeGetter_nodeDisturbed, nullptr, nodeStreamStateAnnotation), nodeStreamStateAttributes);
+    putDirectCustomAccessor(vm, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.stream.readable"_si)), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototypeGetter_nodeReadable, nullptr, nodeStreamStateAnnotation), nodeStreamStateAttributes);
+    putDirectCustomAccessor(vm, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.stream.errored"_si)), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototypeGetter_nodeErrored, nullptr, nodeStreamStateAnnotation), nodeStreamStateAttributes);
+    putDirectCustomAccessor(vm, Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.stream.disturbed"_si)), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototypeGetter_nodeDisturbed, nullptr, nodeStreamStateAnnotation), nodeStreamStateAttributes);
 
     Bun::WebStreams::installInspectCustom(vm, this, jsReadableStreamPrototype_inspectCustom);
     Bun::putToStringTagWithoutTransition(vm, this, info());

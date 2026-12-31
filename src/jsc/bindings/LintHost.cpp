@@ -85,7 +85,7 @@ Structure* LintHost::createShape(VM& vm, JSGlobalObject* globalObject, JSObject*
 void LintHost::beginFile(VM& vm, JSString* text, uint32_t flags)
 {
     m_text.set(vm, this, text);
-    m_textString = text->tryGetValue();
+    m_textString = text->tryGetValue()->get();
     m_flags = flags;
     m_isLinting = true;
     m_lineStarts.clear();
@@ -191,6 +191,16 @@ extern "C" uint64_t Bun__Lint__collectBetweenFiles(JSGlobalObject* globalObject,
     if (heap.blockBytesAllocated() > heap.sizeAfterLastCollection() + allocated * 3 / 2)
         heap.sweepSynchronously();
     return heap.totalBytesAllocated();
+}
+
+extern "C" void Bun__Lint__releaseHeapAccess(JSGlobalObject* globalObject)
+{
+    globalObject->vm().heap.releaseAccess();
+}
+
+extern "C" void Bun__Lint__acquireHeapAccess(JSGlobalObject* globalObject)
+{
+    globalObject->vm().heap.acquireAccess();
 }
 
 NEVER_INLINE void addLintFunction(JSGlobalObject* globalObject, JSObject* object, ASCIILiteral name, unsigned length, NativeFunction function)

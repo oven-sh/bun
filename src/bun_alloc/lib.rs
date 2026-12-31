@@ -12,7 +12,7 @@
 use core::alloc::Layout;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{NonNull, addr_of_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::io::{BorrowedBuf, BorrowedCursor, Write};
 
@@ -582,14 +582,13 @@ pub fn page_size() -> usize {
 
 /// Port of `WTFStringImplStruct` — must match WebKit's `WTF::StringImpl` layout.
 ///
-/// `m_ref_count` and `m_hash_and_flags` are interior-mutable: Rust, C++ and other threads write them behind a `&Self`.
+/// `m_state` is interior-mutable: Rust, C++ and other threads write it behind a `&Self`.
 #[repr(C)]
 pub struct WTFStringImplStruct {
-    /// `std::atomic<uint32_t> m_refCount` (StringImpl.h:162).
-    pub(crate) m_ref_count: AtomicU32,
-    pub(crate) m_length: u32,
+    /// `Atomic<uint64_t> m_state`: the hash and flags in its low 32 bits, the reference count in its high 32.
+    pub(crate) m_state: AtomicU64,
     pub m_ptr: WTFStringImplPtr,
-    pub(crate) m_hash_and_flags: core::cell::Cell<u32>,
+    pub(crate) m_length: u32,
 }
 
 #[repr(C)]
@@ -613,14 +612,26 @@ impl WTFStringImplStruct {
     pub(crate) const S_REF_COUNT_FLAG_IS_STATIC_STRING: u32 = 0x1;
     /// This allows us to ref / deref without disturbing the static string flag.
     pub(crate) const S_REF_COUNT_INCREMENT: u32 = 0x2;
+    /// One reference, where `m_state` counts them: `s_refCountIncrementBits`.
+    const S_REF_COUNT_INCREMENT_BITS: u64 = (Self::S_REF_COUNT_INCREMENT as u64) << 32;
 
+    /// `State::hashAndFlags`: the low half of `m_state`.
+    #[inline(always)]
+    fn hash_and_flags(&self) -> u32 {
+        self.m_state.load(Ordering::Relaxed) as u32
+    }
+    /// `State::refCount` of a value of `m_state`: its high half, the count and the static flag.
+    #[inline(always)]
+    const fn ref_count_half(state: u64) -> u32 {
+        (state >> 32) as u32
+    }
     #[inline]
     pub fn length(&self) -> u32 {
         self.m_length
     }
     #[inline]
     pub fn is_8bit(&self) -> bool {
-        (self.m_hash_and_flags.get() & Self::S_HASH_FLAG_8BIT_BUFFER) != 0
+        (self.hash_and_flags() & Self::S_HASH_FLAG_8BIT_BUFFER) != 0
     }
     #[inline]
     pub fn byte_length(&self) -> usize {
@@ -636,29 +647,26 @@ impl WTFStringImplStruct {
     }
     #[inline]
     pub fn ref_count(&self) -> u32 {
-        self.m_ref_count.load(Ordering::Relaxed) / Self::S_REF_COUNT_INCREMENT
+        Self::ref_count_half(self.m_state.load(Ordering::Relaxed)) / Self::S_REF_COUNT_INCREMENT
     }
-    #[inline(always)]
-    fn is_static(&self) -> bool {
-        let count = self.m_ref_count.load(Ordering::Relaxed);
-        count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0
-    }
-    /// Inline port of `WTF::StringImpl::ref()` (StringImpl.h:1181).
+    /// Inline port of `WTF::StringImpl::ref()`.
     ///
     /// Cross-language LTO does not inline the `Bun__WTFStringImpl__ref` C++
     /// shim into Rust callers (2151 out-of-line `callq` sites in the release
-    /// binary), so the one-instruction body is reimplemented here.
+    /// binary), so the body is reimplemented here.
     /// `Relaxed` matches WebKit's
-    /// `m_refCount.fetch_add(s_refCountIncrement, std::memory_order_relaxed)`.
-    /// A static string can be in read-only memory, so its count is never written.
+    /// `m_state.exchangeAdd<MemoryOrder::Relaxed>(s_refCountIncrementBits)`.
+    /// The count of a static string is never written: every thread uses the same static atoms, and each write to one would take its cache line away from all the other threads.
     #[inline]
     pub fn r#ref(&self) {
-        if self.is_static() {
+        let state = self.m_state.load(Ordering::Relaxed);
+        if Self::ref_count_half(state) & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        let old = self
-            .m_ref_count
-            .fetch_add(Self::S_REF_COUNT_INCREMENT, Ordering::Relaxed);
+        let old = Self::ref_count_half(
+            self.m_state
+                .fetch_add(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Relaxed),
+        );
         debug_assert!(old > 0); // hasAtLeastOneRef — also true for static (flag bit set)
         debug_assert!(
             old.wrapping_add(Self::S_REF_COUNT_INCREMENT) / Self::S_REF_COUNT_INCREMENT
@@ -666,30 +674,27 @@ impl WTFStringImplStruct {
                 || old & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0
         );
     }
-    /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
+    /// Inline port of `WTF::StringImpl::deref()`, for a reference that is not the last one.
     ///
-    /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
-    /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
+    /// The write is a compare-exchange and not a subtract because its failure tells that another thread is at the same count. WTF makes a name that threads keep meeting at immortal, and it has to see the meetings for that.
+    /// `Release` matches WebKit's compare-exchange, which `hasOneRef()` and `~StringImpl()` acquire.
     #[inline]
     pub fn deref(&self) {
-        let count = self.m_ref_count.load(Ordering::Relaxed);
+        let state = self.m_state.load(Ordering::Relaxed);
+        let count = Self::ref_count_half(state);
         if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        // Nobody can add a reference while this is the only one.
-        if count != Self::S_REF_COUNT_INCREMENT {
-            let old = self
-                .m_ref_count
-                .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
-            debug_assert!(old > 0); // hasAtLeastOneRef
-            if old != Self::S_REF_COUNT_INCREMENT {
-                return;
-            }
+        debug_assert!(count > 0); // hasAtLeastOneRef
+        let less = state.wrapping_sub(Self::S_REF_COUNT_INCREMENT_BITS);
+        if count == Self::S_REF_COUNT_INCREMENT
+            || (self.m_state)
+                .compare_exchange(state, less, Ordering::Release, Ordering::Relaxed)
+                .is_err()
+        {
+            // SAFETY: the caller's reference is still counted, and this gives it up. `self` is not touched again after this call.
+            unsafe { Bun__WTFStringImpl__derefSlowCase(self) };
         }
-        // Last reference dropped — hand the impl to C++ for
-        // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: we held the sole ref; `self` is not touched again after this call.
-        unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`
     /// union is a valid byte pointer regardless of encoding (both arms share
@@ -726,11 +731,11 @@ impl WTFStringImplStruct {
     }
     #[inline]
     pub fn is_atom(&self) -> bool {
-        (self.m_hash_and_flags.get() & Self::S_HASH_FLAG_STRING_KIND_IS_ATOM) != 0
+        (self.hash_and_flags() & Self::S_HASH_FLAG_STRING_KIND_IS_ATOM) != 0
     }
     #[inline]
     pub fn is_symbol(&self) -> bool {
-        (self.m_hash_and_flags.get() & Self::S_HASH_FLAG_STRING_KIND_IS_SYMBOL) != 0
+        (self.hash_and_flags() & Self::S_HASH_FLAG_STRING_KIND_IS_SYMBOL) != 0
     }
     #[inline]
     pub fn is_thread_isolated(&self) -> bool {
@@ -759,18 +764,124 @@ impl WTFStringImplStruct {
 unsafe extern "C" {
     // `&WTFStringImplStruct` is ABI-identical to the C++ `StringImpl*` (thin
     // non-null pointer to a `#[repr(C)]` struct). C++-side mutation lands in
-    // `m_ref_count` / `m_hash_and_flags`, both interior-mutable, so writes through
+    // `m_state`, which is interior-mutable, so writes through
     // a `&`-derived pointer are sound. The type encodes the only validity
     // precondition, so `safe fn` discharges the link-time proof.
-    // `ref`/`deref` are inlined in Rust above; only the cold last-ref
-    // `destroy` path crosses FFI. `*const` + `unsafe`: it frees the
+    // `ref`/`deref` are inlined in Rust above; only the last reference and a
+    // contended count cross FFI. `*const` + `unsafe`: it can free the
     // allocation backing the pointer.
-    pub fn Bun__WTFStringImpl__destroy(this: *const WTFStringImplStruct);
+    fn Bun__WTFStringImpl__derefSlowCase(this: *const WTFStringImplStruct);
     safe fn WTFStringImpl__isThreadIsolated(this: &WTFStringImplStruct) -> bool;
     safe fn WTFStringImpl__isThreadShareable(this: &WTFStringImplStruct) -> bool;
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
     safe fn WTFStringImpl__hash(this: &WTFStringImplStruct) -> u32;
     safe fn WTFStringImpl__borrowsCharacters(this: &WTFStringImplStruct) -> bool;
+}
+
+#[cfg(test)]
+mod wtf_string_impl_tests {
+    use super::{WTFStringImplPtr, WTFStringImplStruct};
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const STATIC: u32 = WTFStringImplStruct::S_REF_COUNT_FLAG_IS_STATIC_STRING;
+    const ONE: u32 = WTFStringImplStruct::S_REF_COUNT_INCREMENT;
+    const ATOM: u32 = WTFStringImplStruct::S_HASH_FLAG_STRING_KIND_IS_ATOM;
+    const SYMBOL: u32 = WTFStringImplStruct::S_HASH_FLAG_STRING_KIND_IS_SYMBOL;
+
+    thread_local! {
+        /// The state of the string that the `deref()` of this thread handed to C++.
+        static STATE_IN_SLOW_CASE: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// The C++ side is not linked into the tests of this crate. This stands in for it: it records the call and takes the reference.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__WTFStringImpl__derefSlowCase(this: *const WTFStringImplStruct) {
+        // SAFETY: `deref()` passes the string it was called on, and the test owns that string.
+        let state = unsafe { &(*this).m_state };
+        STATE_IN_SLOW_CASE.set(Some(state.fetch_sub(state_of(ONE, 0), Ordering::Relaxed)));
+    }
+
+    fn state_of(ref_count: u32, hash_and_flags: u32) -> u64 {
+        u64::from(ref_count) << 32 | u64::from(hash_and_flags)
+    }
+
+    fn string_with(state: u64) -> WTFStringImplStruct {
+        WTFStringImplStruct {
+            m_state: AtomicU64::new(state),
+            m_ptr: WTFStringImplPtr {
+                latin1: core::ptr::null(),
+            },
+            m_length: 0,
+        }
+    }
+
+    /// The state that `deref()` leaves in a string with this state, and the state that C++ saw if it was called.
+    fn deref(state: u64) -> (u64, Option<u64>) {
+        let string = string_with(state);
+        STATE_IN_SLOW_CASE.set(None);
+        string.deref();
+        (
+            string.m_state.load(Ordering::Relaxed),
+            STATE_IN_SLOW_CASE.take(),
+        )
+    }
+
+    #[test]
+    fn a_static_string_is_not_counted() {
+        for count in [STATIC, STATIC + ONE, STATIC + 3 * ONE] {
+            for kind in [0, ATOM, SYMBOL] {
+                let state = state_of(count, kind);
+                let string = string_with(state);
+                string.r#ref();
+                assert_eq!(string.m_state.load(Ordering::Relaxed), state);
+                assert_eq!(deref(state), (state, None));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_last_reference_goes_to_cpp() {
+        let hash_and_flags = WTFStringImplStruct::S_HASH_FLAG_8BIT_BUFFER | 0x1234 << 8;
+        for kind in [0, ATOM, SYMBOL] {
+            let with = |references| state_of(references * ONE, hash_and_flags | kind);
+            assert_eq!(deref(with(2)), (with(1), None));
+            // Still counted: a table can give out a reference to an atom or a symbol until the count is zero.
+            assert_eq!(deref(with(1)).1, Some(with(1)));
+        }
+    }
+
+    #[test]
+    fn a_count_that_threads_meet_at_goes_to_cpp() {
+        struct Shared(WTFStringImplStruct);
+        // SAFETY: the state is atomic, and the rest is not written.
+        unsafe impl Sync for Shared {}
+
+        // This reference stays, so that no thread has the last one.
+        let state = state_of(ONE, ATOM);
+        let string = Shared(string_with(state));
+        let have_met = AtomicBool::new(false);
+        // Threads meet on one core too, when one is preempted between its load and its write.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let contend = |string: &Shared| {
+            while !have_met.load(Ordering::Relaxed) && Instant::now() < deadline {
+                for _ in 0..1000 {
+                    string.0.r#ref();
+                    string.0.deref();
+                }
+                if STATE_IN_SLOW_CASE.take().is_some() {
+                    have_met.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| contend(&string));
+            scope.spawn(|| contend(&string));
+        });
+        assert!(have_met.load(Ordering::Relaxed));
+        assert_eq!(string.0.m_state.load(Ordering::Relaxed), state);
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -818,16 +929,6 @@ pub fn secure_zero(bytes: &mut [u8]) {
     // Treat the pointer as escaped so the preceding stores cannot be eliminated.
     core::hint::black_box(bytes.as_mut_ptr());
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
-/// Memory is typically not decommitted immediately when freed. Sensitive
-/// information kept in memory can be read until the OS decommits it or the
-/// allocator reuses it. Zero it before dropping.
-///
-/// Uses [`secure_zero`] so the zeroing cannot be elided by the optimizer.
-pub fn free_sensitive(mut slice: Box<[u8]>) {
-    secure_zero(&mut slice);
-    drop(slice);
 }
 
 // ──────────────────────────────────────────────────────────────────────────

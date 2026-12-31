@@ -29,6 +29,7 @@ pub mod round_trip;
 pub mod scoped;
 #[cfg(unix)]
 pub mod signal;
+pub mod text_for_json_parse;
 pub mod thread_id;
 pub mod tty;
 pub mod unfinished_file;

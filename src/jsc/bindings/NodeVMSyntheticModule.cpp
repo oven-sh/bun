@@ -104,7 +104,7 @@ void NodeVMSyntheticModule::createModuleRecord(JSGlobalObject* globalObject)
     SymbolTable* exportSymbolTable = SymbolTable::create(vm);
 
     ScopeOffset offset = exportSymbolTable->takeNextScopeOffset(NoLockingNecessary);
-    exportSymbolTable->set(NoLockingNecessary, vm.propertyNames->starNamespacePrivateName.impl(), SymbolTableEntry(VarOffset(offset)));
+    exportSymbolTable->set(NoLockingNecessary, JSC::Identifiers::starNamespacePrivateName().impl(), SymbolTableEntry(VarOffset(offset)));
 
     for (const String& exportName : m_exportNames) {
         auto offset = exportSymbolTable->takeNextScopeOffset(NoLockingNecessary);
@@ -219,7 +219,7 @@ void NodeVMSyntheticModule::setExport(JSGlobalObject* globalObject, WTF::String 
             throwOutOfMemoryError(globalObject, scope);
             return;
         }
-        throwVMError(globalObject, scope, createReferenceError(globalObject, message));
+        throwVMError(globalObject, scope, createReferenceError(globalObject, message.impl()));
         return;
     }
 

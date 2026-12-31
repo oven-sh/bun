@@ -1010,6 +1010,14 @@ describe("XML.stringify", () => {
     expect(XML.stringify({ root: { p: { "#text": "hi", b: ["1", "2"] } } }, null, 2)).toBe(
       "<root>\n  <p>hi<b>1</b><b>2</b></p>\n</root>",
     );
+    // So does what is nested deeper.
+    expect(XML.stringify({ p: { "#text": "hi", b: { i: ["1", "2"] } } }, null, 2)).toBe(
+      "<p>hi<b><i>1</i><i>2</i></b></p>",
+    );
+    const mixed = "<p>un<b><i>believ</i></b>able</p>";
+    expect(XML.stringify(XML.parse(`<r>${mixed}<q><s/></q></r>`, nodes), null, 1)).toBe(
+      `<r>\n ${mixed}\n <q>\n  <s/>\n </q>\n</r>`,
+    );
     const value = {
       root: { "@id": "1", list: { item: ["a", "b"], empty: [] }, mixed: { b: "x", "#text": "t" }, leaf: "" },
     };

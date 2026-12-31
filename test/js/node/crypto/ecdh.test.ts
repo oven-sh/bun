@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isLinux } from "harness";
 import { createECDH, ECDH, getCurves } from "node:crypto";
+import { readdirSync, readFileSync, readSync } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { createContext, runInContext } from "node:vm";
 
 // Helper function to generate test key pairs for various curves
@@ -304,4 +307,54 @@ test.each([
   bob.generateKeys();
   expect(alice.publicKeyHex()).toBe(alice.getPublicKey("hex"));
   expect(alice.computeSecret(bob.getPublicKey())).toEqual(bob.computeSecret(alice.getPublicKey()));
+});
+
+// ASAN's quarantine keeps a freed block as it is, and /proc shows it.
+test.concurrent.skipIf(!isLinux || !isASAN).each([
+  ["getPrivateKey", "", true],
+  ["getPrivateKey", ".fill(0)", false],
+  ["computeSecret", ".fill(0)", false],
+])("ECDH - the result of %s()%s is in the heap: %p", async (method, then, expected) => {
+  const ecdh = createECDH("secp521r1");
+  ecdh.generateKeys();
+  const needle = (method === "getPrivateKey" ? ecdh.getPrivateKey() : ecdh.computeSecret(ecdh.getPublicKey())).subarray(
+    -32,
+  );
+  const script = `
+    const ecdh = require("node:crypto").createECDH("secp521r1");
+    ecdh.setPrivateKey("${ecdh.getPrivateKey("hex")}", "hex");
+    globalThis.result = ecdh.${method}(${method === "computeSecret" ? "ecdh.getPublicKey()" : ""})${then};
+    console.log("ready");
+    await Bun.stdin.text();
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: { ...bunEnv, Malloc: "1" }, stdin: "pipe" });
+  expect((await proc.stdout.getReader().read()).done).toBe(false);
+  // Its mappings must not change while they are read.
+  proc.kill("SIGSTOP");
+  using _ = { [Symbol.dispose]: () => proc.kill("SIGKILL") };
+  const tasks = `/proc/${proc.pid}/task`;
+  // A thread whose file is gone has exited.
+  const isRunning = (id: string) =>
+    readFile(`${tasks}/${id}/stat`, "utf8").then(
+      it => !it.includes(") T "),
+      () => false,
+    );
+  const deadline = performance.now() + 4000;
+  while ((await Promise.all(readdirSync(tasks).map(isRunning))).includes(true)) {
+    if (performance.now() > deadline) throw new Error("the child did not stop");
+  }
+
+  await using memory = await open(`/proc/${proc.pid}/mem`);
+  let isFound = false;
+  for (const [, from, to] of readFileSync(`/proc/${proc.pid}/maps`, "utf8").matchAll(
+    /^(\w+)-(\w+) rw-p 0+ 00:00 0 *$/gm,
+  )) {
+    const [start, end] = [parseInt(from, 16), parseInt(to, 16)];
+    // What is longer is shadow memory, or only reserved.
+    if (end - start > 8 << 20) continue;
+    const bytes = Buffer.alloc(end - start);
+    readSync(memory.fd, bytes, 0, bytes.length, start);
+    isFound ||= bytes.includes(needle);
+  }
+  expect(isFound).toBe(expected);
 });

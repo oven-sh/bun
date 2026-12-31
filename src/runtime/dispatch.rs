@@ -846,7 +846,13 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
         PollTag::FileReader => {
             // SAFETY: fn contract.
             let this = unsafe { RefPtr::init_ref(owner.ptr().cast::<FileReaderSource>()) };
-            FileReader::read(&NativeRef::new(this), Some(event));
+            let this = NativeRef::new(this);
+            let has_native_sink = this.sink.get().is_some();
+            FileReader::read(&this, Some(event));
+            if has_native_sink {
+                // It settles its promise without a microtask checkpoint.
+                drop(VirtualMachine::get().enter_event_loop_scope());
+            }
         }
         PollTag::FileResponseStream => io_arm!(
             [Serve],

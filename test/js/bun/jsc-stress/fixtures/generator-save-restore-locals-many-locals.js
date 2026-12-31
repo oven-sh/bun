@@ -39,6 +39,6 @@ function check(count, rounds) {
     }
 }
 
-for (let count of [1, 2, 3, 9, 31, 32, 33, 62, 63, 64, 65, 70, 127, 128, 129, 300])
+for (let count of [1, 2, 3, 9, 31, 32, 33, 57, 58, 59, 60, 70, 127, 128, 129, 300])
     check(count, 3);
 check(64, testLoopCount);

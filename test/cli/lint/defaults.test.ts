@@ -2820,6 +2820,14 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       extension: "ts",
     },
     {
+      rule: "import/no-namespace",
+      kept: 'import * as lib from "./lib";\nexport const get = key => lib[key];\n',
+      fixed: [
+        'import * as lib from "./lib";\nexport const get = () => lib["key"];\n',
+        'import { key } from "./lib";\nexport const get = () => key;\n',
+      ],
+    },
+    {
       rule: "import/order",
       // Here the first import is the one that moves.
       kept: '/** The local one. */\nimport { b } from "./b";\nimport { a } from "a-package";\nimport { c } from "c-package";\nconsole.log(a, b, c);\n',

@@ -1067,7 +1067,7 @@ await upload(rows(own), { signal: own });
 
 A loop that polls it has to let the event loop run. Until then `fetch()` and `pipeTo()` wait without sending anything, while other calls, such as `Bun.spawn()`, `writeFile()` and the upload of a stream to `s3://`, can still start. If the source polls the shared signal instead, `toArray()`, `reduce()` and the other operators of a `Readable` can resolve with a short result.
 
-`fetch()`, `pipeTo()`, `node:stream`, `events.on()`, messages of `node:http` and `node:http2`, sockets of `node:net`, a child process's stdin, and Bun's built-in `node-fetch` and `undici` check the signal that you gave them before they end, and fail once the listeners have run. If you await one inside `asyncHold()`, the listeners run during that hold. An abort just after the last chunk can fail work that was complete. A child doesn't see the end of its stdin until then, so a synchronous wait for its output after `stdin.end()` never returns. After the abort, `end()` of a `node:http` message drops its chunk and doesn't call its callback, as for a destroyed one. If the work has a `request.signal`, a listener of the signal that you gave the `Request` can't end it gracefully either, so listen to `request.signal` for that.
+`fetch()`, `pipeTo()`, `node:stream`, `events.on()`, messages of `node:http` and `node:http2`, sockets of `node:net`, a child process's stdin, and Bun's built-in `node-fetch` and `undici` check the signal that you gave them before they end, and fail once the listeners have run. If you await one inside `asyncHold()`, the listeners run during that hold. An abort just after the last chunk can fail work that was complete. A child doesn't see the end of its stdin until then, so a synchronous wait for its output after `stdin.end()` never returns. After the abort, `end()` of a `node:http` message drops its chunk and doesn't call its callback, as for a destroyed one. If the work has a `request.signal`, a listener of the signal that you gave the `Request` can't end it gracefully either, so listen to `request.signal` for that. The given signal's listeners run first, so one that exits leaves a child of `node:child_process` running.
 
 Only the end waits. Writes and events go through until the listeners run, also to a listener that you added with `{ signal }`, except that a `node:http` request reads no more of its response. These can still take output that was cut short for the whole:
 
@@ -1078,7 +1078,7 @@ Only the end waits. Writes and events go through until the listeners run, also t
 - Packages that do so: `axios` (with its `fetch` adapter too), `got`, `minipass-fetch`, `make-fetch-happen`, `node-fetch-native/node`, `@smithy/node-http-handler`, `@azure/core-rest-pipeline` and the streams of `glob`, among others.
 - The parts of something that has the signal, such as the streams inside `compose()`, or the requests of an `http2.connect()` session. Give the signal to the part that commits.
 
-A call that you give the shared signal after the abort fails at once, before the listeners have run. So a `finally` block can remove a listener that was about to be called, and this loop never lets the event loop run:
+A call that you give the shared signal after the abort fails at once, before the listeners have run, and a running `writeFile()` of an iterable can too. So a `finally` block can remove a listener that was about to be called, and this loop never lets the event loop run:
 
 ```ts
 let stopped = false;

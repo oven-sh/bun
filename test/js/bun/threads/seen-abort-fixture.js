@@ -574,6 +574,69 @@ const cases = {
     assert(signal.aborted);
   },
 
+  async "a child with the signal of a Request is killed before the listeners of the given signal run"() {
+    const state = { isGone: 0 };
+    const close = () => (Atomics.store(state, "isGone", 1), Atomics.notify(state, "isGone"));
+    const socket = { open: () => (state.hasBegun = true), data: ignore, close };
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
+    const source = `require("node:net").connect(${server.port}, "127.0.0.1")`;
+    await onThread(async controller => {
+      await using child = Bun.spawn([process.env.BUN, "-e", source], { signal: ofRequest(controller.signal) });
+      controller.signal.onabort = () => (state.wasGone = Atomics.wait(state, "isGone", 0, 15_000) !== "timed-out");
+      await until(() => (same([child.exitCode, child.signalCode], [null, null]), state.hasBegun));
+      abortElsewhere(controller);
+      await child.exited;
+    }, new AbortController());
+    assert(state.wasGone);
+  },
+
+  async "writeFile() does not wait for the listeners of a signal that reads as aborted"() {
+    const [controller, lock, state] = [new AbortController(), new Lock(), {}];
+    const { signal } = controller;
+    signal.onabort = () => lock.hold(() => (state.heard = true));
+    await using file = await open("written", "w");
+    function* source() {
+      abortElsewhere(controller);
+      yield "half";
+    }
+    await assert.rejects(
+      lock.asyncHold(() => file.writeFile(source(), { signal })),
+      { cause: "reason" },
+    );
+    await until(() => state.heard);
+  },
+
+  async "a child with a Request that was given any() is killed after the listeners of a source"() {
+    if (process.platform === "win32") return;
+    const controller = new AbortController();
+    await onThread(async given => {
+      await using child = Bun.spawn(readsToEnd, { signal: ofRequest(given), stdin: "pipe" });
+      controller.signal.onabort = () => (Bun.sleepSync(20), child.kill("SIGKILL"));
+      abortElsewhere(controller);
+      await child.exited;
+      same(child.signalCode, "SIGKILL");
+    }, ofAny(controller.signal));
+  },
+
+  async "a child's stdin waits for the signal of a Request that nothing else follows any more"() {
+    const uses = [
+      signal => ReadableStream.from([]).pipeTo(new WritableStream(), { signal }),
+      async signal => ((signal.onabort = ignore), await null, (signal.onabort = null)),
+    ];
+    for (const use of uses) {
+      await onThread(async controller => {
+        const start = signal => (use(signal), Bun.spawn(readsToEnd, { signal, stdin: "pipe" }));
+        await using child = await Promise.resolve(controller.signal).then(ofRequest).then(start);
+        await child.stdout.getReader().read();
+        Bun.gc(true);
+        abortElsewhere(controller);
+        child.stdin.end();
+        await holdUpEventLoop();
+        assert(await child.exited, String(use));
+      }, new AbortController());
+    }
+  },
+
   async "a sealed stream can be given a signal"() {
     for (const stream of [sink().on("error", ignore), new ReadableStream()])
       addAbortSignal(new AbortController().signal, Object.seal(stream));

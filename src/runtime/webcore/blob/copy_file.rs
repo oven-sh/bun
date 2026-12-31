@@ -118,8 +118,10 @@ impl CopyFile {
                     let to = &Path::from(to.slice());
                     // The destination may exist or be on a network volume: then go on to fcopyfile.
                     let clone = || bun_sys::clonefile(from, to);
-                    if creating_parents(&mut self.mkdirp, to.as_bytes(), clone).is_ok() {
-                        return Ok(self.finish_clone(to, &stat)?);
+                    match creating_parents(&mut self.mkdirp, to.as_bytes(), clone) {
+                        Ok(()) => return Ok(self.finish_clone(to, &stat)?),
+                        Err(err) if err.syscall == bun_sys::Tag::mkdir => return Err(err.into()),
+                        Err(_) => {}
                     }
                 }
                 Some(stat)

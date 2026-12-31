@@ -1627,7 +1627,9 @@ impl NewArchiveFile<'_> {
         // The working directory can change in the meantime.
         let dir = match self.open_parent() {
             Ok(dir) => dir,
-            Err(err) if err.get_errno() == E::ENOENT => return Err(Failure::Write(err)),
+            Err(err) if err.get_errno() == E::ENOENT || err.syscall == bun_sys::Tag::mkdir => {
+                return Err(Failure::Write(err));
+            }
             Err(_) => return Ok(None),
         };
         let is_taken = match bun_sys::lstatat(&dir, &name) {
@@ -1711,7 +1713,9 @@ impl NewArchiveFile<'_> {
 
     fn name_in(&self, error: Failure) -> Failure {
         match error {
-            Failure::Write(err) => Failure::Write(err.with_path(self.path)),
+            Failure::Write(err) if err.syscall != bun_sys::Tag::mkdir => {
+                Failure::Write(err.with_path(self.path))
+            }
             error => error,
         }
     }

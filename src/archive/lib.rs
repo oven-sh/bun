@@ -10,7 +10,7 @@ use bun_core::{Output, slice_as_bytes};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, PATH_MAX_WIDE, Path, SEP};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
-use bun_sys::{self, Fd, FdExt, File};
+use bun_sys::{self, Fd, FdDirExt, File};
 use bun_wyhash::hash;
 
 mod crew;
@@ -755,19 +755,7 @@ impl Archiver {
         appender: &mut A,
         options: ExtractOptions,
     ) -> crate::Result<u32> {
-        let dir: Fd = 'brk: {
-            let cwd = Fd::cwd();
-            let _ = cwd.make_path_u8(root);
-
-            if bun_paths::is_absolute(root) {
-                break 'brk bun_sys::open_dir_absolute(root)?;
-            } else {
-                break 'brk bun_sys::open_dir_at(cwd, root)?;
-            }
-        };
-
-        let dir = File::from_fd(dir);
-
+        let dir = Fd::cwd().make_open_path(root)?;
         Self::extract_to_dir(file_buffer, dir.fd(), ctx, appender, options)
     }
 }

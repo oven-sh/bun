@@ -1435,6 +1435,23 @@ it.skipIf(!isPosix).concurrent.each(["a.txt", "package.json"])("fails if %s cann
   expect(exitCode).toBe(1);
 });
 
+it.skipIf(!isPosix || isRoot).concurrent("says why the folder for a GitHub template cannot be made", async () => {
+  using github = await serveGithub({ "a.txt": "a" });
+  using dir = tempDir("create-mkdir-fails", { "read-only": {} });
+  chmodSync(join(String(dir), "read-only"), 0o555);
+  await using proc = spawn({
+    cmd: [bunExe(), "create", "a/b", "read-only/dest", "--no-git", "--no-install"],
+    cwd: String(dir),
+    env: { ...env, ...github.env },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(err).toMatch(/^error: could not write the template into .*dest: EACCES$/m);
+  expect(exitCode).toBe(1);
+});
+
 it.concurrent("package.json is written if the extraction fails behind it", async () => {
   const tooShort = tarEntry("pkg/a.txt", Buffer.alloc(1024)).subarray(0, 1024);
   using github = await serveGithub(

@@ -1,6 +1,7 @@
 import { file, spawn } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, unprivilegedSpawnOptions } from "harness";
+import { chmodSync } from "node:fs";
 import { join, normalize } from "node:path";
 
 const xml2js = require("xml2js");
@@ -1276,6 +1277,26 @@ describe("only block", () => {
     const files = xml.match(/(?<= file=")[^"]*/g).map(normalize);
     expect([...new Set(files)]).toEqual([join(String(tmpDir), "proj-other", "a.test.js")]);
     expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(isWindows)("prints why the directory of the outfile cannot be created", async () => {
+    await using tmpDir = tempDir("junit-outfile-mkdir-fails", {
+      "passing.test.js": `test("passes", () => {});`,
+      "read-only": {},
+    });
+    using unprivileged = unprivilegedSpawnOptions(String(tmpDir));
+    chmodSync(join(String(tmpDir), "read-only"), 0o555);
+    await using proc = spawn([bunExe(), "test", "--reporter=junit", "--reporter-outfile=read-only/missing/junit.xml"], {
+      cwd: tmpDir,
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+      ...unprivileged,
+    });
+    const stderr = await proc.stderr.text();
+
+    expect(stderr).toContain(" 1 pass");
+    expect(stderr).toMatch(/Failed to write JUnit report to .*\nEACCES: read-only\/missing: /);
   });
 
   it("prints a write error when the outfile is longer than the path buffer", async () => {

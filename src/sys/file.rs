@@ -134,17 +134,19 @@ impl File {
     pub fn make_open(path: &[u8], flags: i32, mode: Mode) -> Maybe<Self> {
         Self::make_openat(Fd::cwd(), path, flags, mode)
     }
-    /// `openat`; on failure, recursively create `dirname(path)` (errors from
-    /// the mkdir are swallowed) then retry the open once. If `path` has no
-    /// dirname, the original error is returned.
+    /// `openat`; on failure, recursively create `dirname(path)` then retry the
+    /// open once. If `path` has no dirname, the original error is returned.
     pub(crate) fn make_openat(dir: impl AsFd, path: &[u8], flags: i32, mode: Mode) -> Maybe<Self> {
         let dir = dir.as_fd();
         match openat_a(dir, path, flags, mode) {
             Ok(fd) => Ok(Self::from_fd(fd)),
             Err(err) => {
                 if let Some(dir_path) = bun_paths::dirname(path) {
-                    let _ = mkdir_recursive_at(dir, dir_path);
-                    return openat_a(dir, path, flags, mode).map(Self::from_fd);
+                    let made = mkdir_recursive_at(dir, dir_path);
+                    return match (openat_a(dir, path, flags, mode), made) {
+                        (Err(err), Err(cause)) if err.get_errno() == E::ENOENT => Err(cause),
+                        (opened, _) => opened.map(Self::from_fd),
+                    };
                 }
                 Err(err)
             }

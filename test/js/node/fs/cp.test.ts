@@ -37,6 +37,39 @@ for (const [name, copy] of impls) {
       expect(fs.readFileSync(basename + "/to.txt", "utf8")).toBe("a");
     });
 
+    test.skipIf(isWindows)("reports why the file cannot be created in a directory it made", async () => {
+      await using basename = tempDir("cp", { "a.txt": "a" });
+      const dest = join(String(basename), "missing", Buffer.alloc(300, "a").toString());
+      expect(await copyShouldThrow(basename + "/a.txt", dest)).toMatchObject({ code: "ENAMETOOLONG" });
+    });
+
+    // macOS copies a large file in another way.
+    test.skipIf(isWindows).each([1, 200_000])("reports why the directory cannot be created, %d bytes", async size => {
+      await using basename = tempDir("cp", { "a.txt": Buffer.alloc(size, "a") });
+      const dest = join(String(basename), "missing", Buffer.alloc(300, "a").toString(), "a.txt");
+      expect(await copyShouldThrow(basename + "/a.txt", dest)).toMatchObject({
+        code: "ENAMETOOLONG",
+        syscall: "mkdir",
+      });
+    });
+
+    test.skipIf(!isWindows)("reports that the directory may not be created", async () => {
+      await using basename = tempDir("cp", { "a.txt": "a", "closed": {} });
+      const closed = join(String(basename), "closed");
+      expect(Bun.spawnSync({ cmd: ["icacls", closed, "/deny", "*S-1-1-0:(AD)"] }).exitCode).toBe(0);
+      expect(await copyShouldThrow(basename + "/a.txt", join(closed, "new", "a.txt"))).toMatchObject({
+        code: "EPERM",
+        syscall: "mkdir",
+        path: join(closed, "new"),
+      });
+    });
+
+    test.skipIf(isWindows)("fails if the directory is a symlink that leads nowhere", async () => {
+      await using basename = tempDir("cp", { "a.txt": "a" });
+      fs.symlinkSync("nowhere", basename + "/out");
+      expect(await copyShouldThrow(basename + "/a.txt", basename + "/out/a.txt")).toMatchObject({ code: "ENOENT" });
+    });
+
     test("refuse to copy directory with 'recursive: false'", async () => {
       await using basename = tempDir("cp", {
         "from/a.txt": "a",

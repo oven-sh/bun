@@ -244,6 +244,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// "for (var a = <b c={'x' in o} />; ; )". PERF: saving the flag in `parse_prefix` makes its frame larger.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn parse_jsx_element_in_loop_initializer(
+        &mut self,
+        loc: Loc,
+    ) -> crate::CrateResult<Expr> {
+        self.allow_in = true;
+        let element = self.parse_jsx_element(loc);
+        self.allow_in = false;
+        element
+    }
+
     pub(crate) fn parse_jsx_element(&mut self, loc: Loc) -> crate::CrateResult<Expr> {
         let p = self;
         // Nested child elements (`<a><b><c>...`) recurse back into this function,

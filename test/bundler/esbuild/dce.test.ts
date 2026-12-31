@@ -2154,6 +2154,158 @@ describe("bundler", () => {
     treeShaking: true,
     bundling: false,
   });
+  itBundled("dce/NestedVarWithNameOfTopLevelFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        function unused() {} { var unused = 1 }
+        function read() {} { console.log(typeof read); var read = 2 }
+        label: function labeled() {} { var labeled = 3 }
+        function braceless() {} if (Date) var braceless = 4;
+        console.log(read, labeled, braceless);
+      `,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "function\n2 3 4" },
+  });
+  itBundled("dce/NestedVarWithNameOfOverwrittenLabeledFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        a: function unused() {} function unused() {} { var unused = 1 }
+        b: function read() { return 1 } function read() { return 2 } { console.log(read()); var read = 3 }
+        console.log(read);
+      `,
+    },
+    outfile: "/out.mjs",
+    run: ["/entry.js", "/out.mjs"].map(file => ({ file, runtime: "node", stdout: "2\n3" })),
+  });
+  const varsWithNamesOfFunctions = /* js */ `
+    console.log(typeof top, twice(), afterLabel(), beforeLabel());
+    function top() {} var top = 1;
+    var before = 2, middle = 3, after = 4; function middle() {}
+    function pattern() {} var { pattern, other = 6 } = { pattern: 5 };
+    function constant() {} if (true) var constant = 7;
+    function twice() { return "first" } if (Date) var twice = 8; function twice() { return "last" }
+    a: function afterLabel() { return "label" } function afterLabel() { return "plain" } { var afterLabel = 9 }
+    function beforeLabel() { return "plain" } var beforeLabel; b: function beforeLabel() { return "label" }
+    function unread() {} if (Date) var unread = 1; var unread;
+    console.log(top, before, middle, after, pattern, other, constant, twice, afterLabel);
+  `;
+  for (const [name, options] of Object.entries({
+    "": {},
+    "Minified": { minifySyntax: true, minifyIdentifiers: true },
+    "Restructured": { minifyRestructure: true },
+    "WithoutTreeShaking": { treeShaking: false, minifySyntax: true },
+  })) {
+    itBundled("dce/TopLevelVarWithNameOfTopLevelFunction" + name, {
+      files: { "/entry.js": varsWithNamesOfFunctions },
+      ...options,
+      outfile: "/out.mjs",
+      run: { stdout: "function last plain label\n1 2 3 4 5 6 7 8 9" },
+    });
+  }
+  itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInESMWrapper", {
+    files: {
+      "/entry.js": `console.log("entry"); require("./lazy.mjs")`,
+      "/lazy.mjs": `import "./script.js"`,
+      "/script.js": varsWithNamesOfFunctions,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "entry\nfunction last plain label\n1 2 3 4 5 6 7 8 9" },
+  });
+  itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInEntryPointThatIsLoadedLazily", {
+    files: {
+      "/entry.js": `import("./lazy.mjs").then(() => console.log("done"))`,
+      "/lazy.mjs": `import "./script.js"; console.log("lazy")`,
+      "/script.js": `function f() {} var f = 1`,
+    },
+    entryPoints: ["/entry.js", "/script.js"],
+    entryNaming: "[name].mjs",
+    treeShaking: false,
+    run: [{ file: "/out/entry.mjs", stdout: "lazy\ndone" }, { file: "/out/script.mjs" }],
+  });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled("dce/TopLevelVarWithNameOfAsyncFunctionInLazyFile/" + format, {
+      files: {
+        "/entry.js": `require("./lazy.mjs")`,
+        "/lazy.mjs": `import "./script.js"`,
+        "/script.js": /* js */ `
+          console.log(typeof f, typeof g);
+          var f = 1, g = 2;
+          async function f() {} function* g() {}
+          console.log(f, g);
+        `,
+      },
+      format,
+      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+      run: { stdout: "function function\n1 2" },
+    });
+  }
+  const clash = `function f() {} var f = 1; console.log(f);`;
+  for (const [name, files] of Object.entries<Record<string, string>>({
+    Export: { "/entry.js": `${clash} export {}` },
+    ExportDefault: { "/entry.js": `export default ${clash}` },
+    Import: { "/entry.js": `import "node:fs"; ${clash}` },
+    ImportMeta: { "/entry.js": `${clash} console.log(import.meta.url)` },
+    TopLevelAwait: { "/entry.js": `${clash} await 0` },
+    Extension: { "/entry.js": `import "./a.mjs"`, "/a.mjs": clash },
+    PackageType: { "/entry.js": clash, "/package.json": `{ "type": "module" }` },
+  })) {
+    itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInModuleStaysAnError" + name, {
+      files,
+      target: "node",
+      outfile: "/out.mjs",
+      run: { runtime: "node", error: "SyntaxError: Identifier 'f' has already been declared" },
+    });
+  }
+  itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInScriptWithDefinedImportMeta", {
+    files: { "/entry.js": `${clash} console.log(typeof URL_OF_BUNDLE)` },
+    define: { URL_OF_BUNDLE: "import.meta.url" },
+    outfile: "/out.mjs",
+    run: { stdout: "1\nstring" },
+  });
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled("dce/VarInCatchWithNameOfTopLevelFunction/" + format, {
+      files: {
+        "/entry.js": /* js */ `
+          function mode() { return "native" }
+          var Base = globalThis.MissingBase;
+          try { class Probe extends Base {} } catch (e) { var mode = function () { return "fallback" } }
+          console.log(mode());
+        `,
+      },
+      format,
+      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+      run: { stdout: "fallback" },
+    });
+  }
+  for (const format of ["esm", "cjs"] as const) {
+    itBundled("dce/FunctionAndVarWithNameOfCommonJSParameter/" + format, {
+      files: {
+        "/entry.js": /* js */ `
+          function __dirname() { return 1 } function __filename() { return 2 } function require() { return 3 }
+          console.log(__dirname(), __filename(), require());
+          var __dirname, __filename = 4, require;
+          console.log(__filename);
+        `,
+      },
+      format,
+      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+      run: { stdout: "1 2 3\n4" },
+    });
+  }
+  itBundled("dce/TopLevelVarOutlivesUnusedFunctionOfItsName", {
+    files: {
+      "/entry.js": /* js */ `
+        function kept() { return "REMOVE" } var kept = console.log("kept");
+        function REMOVE() {} var REMOVE = 1;
+        function read() {} var read = 2;
+        console.log(read);
+      `,
+    },
+    dce: true,
+    outfile: "/out.mjs",
+    run: { stdout: "kept\n2" },
+  });
   itMinified("dce/VarInConstantIfWithoutBraces", {
     files: {
       "/entry.js": `if (ON) var unused = "REMOVE"; console.log(require("./lib.js").get())`,

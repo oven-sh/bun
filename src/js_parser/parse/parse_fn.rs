@@ -332,7 +332,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !func.flags.contains(Flags::Function::HasRestArg) && p.lexer.token == T::TEquals {
                 // p.markSyntaxFeature
                 p.lexer.next()?;
+                // "for (var f = function (a = 'x' in o) {}; ; )"
+                let old_allow_in = core::mem::replace(&mut p.allow_in, true);
                 default_value = Some(p.parse_expr(Level::Comma)?);
+                p.allow_in = old_allow_in;
             }
 
             args.push(G::Arg {

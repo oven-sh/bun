@@ -8,7 +8,7 @@ use bun_ast::{Data, Loc, Log, Range, Source};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, MultiArrayList, VecExt, index_sort};
 use bun_core::{self as bun, FeatureFlags};
 use bun_core::{string_joiner::StringJoiner, strings};
-use bun_hash::FxHashSet;
+use bun_hash::{FxHashMap, FxHashSet};
 use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMapPieces};
 // Note: alias the *module* (not the `ThreadPool` struct) so
 // `ThreadPoolLib::Task` / `ThreadPoolLib::Batch` resolve as nested items.
@@ -97,6 +97,9 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) framework: Option<&'l bake::Framework>,
 
     pub(crate) mangled_props: MangledProps,
+
+    /// In the files that `redeclares_function_in_module`, the last live top-level function of each name.
+    pub(crate) last_function_of_name: FxHashMap<Ref, Ref>,
 
     /// One name per binding that crosses a chunk boundary, shared by the
     /// chunk that exports it and every chunk that imports it
@@ -398,6 +401,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             dev_server: bundle.dev_server,
             framework: bundle.framework.as_deref(),
             mangled_props: Default::default(),
+            last_function_of_name: Default::default(),
             cross_chunk_names: Default::default(),
             renamer_rows: None,
             compile_results: Vec::new(),
@@ -744,8 +748,37 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         self.graph.symbols.follow_all();
+        self.find_last_function_of_names();
 
         Ok(chunks)
+    }
+
+    /// The other formats and the CommonJS wrapper put the file in a function body, which allows it.
+    pub(crate) fn redeclares_function_in_module(&self, id: usize) -> bool {
+        self.graph.ast.items_module_scope()[id].has_function_merged_with_var
+            && self.options.output_format == Format::Esm
+            && self.graph.meta.items_flags()[id].wrap != WrapKind::Cjs
+    }
+
+    fn find_last_function_of_names(&mut self) {
+        for (id, parts) in self.graph.ast.items_parts().iter().enumerate() {
+            if !self.redeclares_function_in_module(id) || !self.graph.files_live.is_set(id) {
+                continue;
+            }
+            for (index, part) in parts.iter().enumerate() {
+                if !self.graph.parts_live[id].is_set(index) {
+                    continue;
+                }
+                for stmt in part.stmts.slice() {
+                    if let bun_ast::StmtData::SFunction(function) = stmt.data
+                        && let Some(name) = function.func.name
+                    {
+                        let merged = self.graph.symbols.follow(name.ref_);
+                        self.last_function_of_name.insert(merged, name.ref_);
+                    }
+                }
+            }
+        }
     }
 
     #[cold]

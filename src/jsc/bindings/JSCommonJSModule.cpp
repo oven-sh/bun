@@ -1859,6 +1859,12 @@ static JSValue exportsOfRequiredNamespace(JSGlobalObject* globalObject, JSValue 
     return moduleExports.isUndefinedOrNull() ? moduleNamespace : moduleExports;
 }
 
+// JSMap::set() would inline 4 KB.
+static void addToRequireMap(JSGlobalObject* globalObject, JSMap* requireMap, JSValue key, JSValue module)
+{
+    JSC__JSMap__set(requireMap, globalObject, JSValue::encode(key), JSValue::encode(module));
+}
+
 // Waits for the thread that is loading an entry of the require map. Undefined if that has failed, or if none has begun.
 static JSValue waitForRequireMapEntry(Zig::GlobalObject* globalObject, JSValue id, JSValue entry)
 {
@@ -1900,7 +1906,7 @@ static NEVER_INLINE EncodedJSValue requireCommonJSWithThreads(Zig::GlobalObject*
         existing->load(vm, globalObject);
         RETURN_IF_EXCEPTION(throwScope, {});
     } else if (!result.toBoolean(globalObject)) {
-        requireMap->set(globalObject, specifierValue, child);
+        addToRequireMap(globalObject, requireMap, specifierValue, child);
         RETURN_IF_EXCEPTION(throwScope, {});
         ModuleLocker moduleLocker;
         result = JSValue::decode(requireCommonJS(globalObject, callframe));
@@ -2197,7 +2203,7 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
         JSC::constructEmptyObject(globalObject, globalObject->objectPrototype()), 0);
 
     if (addsToRequireMap && !isReplacedByProgram(globalObject, entry)) [[likely]] {
-        requireMapOf(globalObject, graph)->set(globalObject, filename, moduleObject);
+        addToRequireMap(globalObject, requireMapOf(globalObject, graph), filename, moduleObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
     return moduleObject;

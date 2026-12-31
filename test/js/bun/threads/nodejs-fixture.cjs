@@ -61,6 +61,38 @@ function refusesOtherThreads(...calls) {
   }).join();
 }
 
+const listenerCounts = emitter => emitter.eventNames().map(name => [name, emitter.listenerCount(name)]);
+
+function adaptersThatRead(input) {
+  const { Duplex, Readable } = require("node:stream");
+  return [
+    () => Readable.toWeb(input),
+    () => Duplex.from({ readable: input }),
+    () => require("node:readline").createInterface({ input }),
+    () => require("node:readline").createInterface({ input, terminal: true }),
+    () => require("node:readline/promises").createInterface({ input }),
+  ];
+}
+
+/** The main thread aborts after another has first read `aborted` as false, and before that one goes on. */
+function signalThatAbortsBehindCheck() {
+  const controller = new AbortController();
+  const asked = Promise.withResolvers();
+  const gate = { isOpen: false };
+  asked.promise.then(() => {
+    controller.abort();
+    setImmediate(() => (Atomics.store(gate, "isOpen", true), Atomics.notify(gate, "isOpen")));
+  });
+  return Object.defineProperty(controller.signal, "aborted", {
+    get() {
+      if (Thread.current.id === 0 || gate.isOpen) return gate.isOpen;
+      asked.resolve();
+      Atomics.wait(gate, "isOpen", false);
+      return false;
+    },
+  });
+}
+
 // Settles once the caller is back in its event loop, and so has awaited it.
 const fromThread = (value, how = "resolve") => {
   const settlers = Promise.withResolvers();
@@ -2315,9 +2347,134 @@ const cases = {
     const handled = failing.catch(error => error.exitCode);
     assert.strictEqual(await new Thread(() => handled).asyncJoin(), 3);
     const ofMain = Bun.$`exit 0`;
-    await assert.rejects(new Thread(async () => ofMain).join(), /ParsedShellScript/);
+    await assert.rejects(new Thread(async () => ofMain).join(), {
+      name: "ConcurrentAccessError",
+      message: "A shell command that has not started can only be used by the thread that created it",
+    });
     // A query is not sent to its thread, which has closed its connections.
     assert.deepStrictEqual([...(await new Thread(async () => Bun.sql`SELECT 1 AS one`).asyncJoin())], [{ one: 1 }]);
+  },
+
+  async "a shell command that has refused to start on another thread still runs on its own"() {
+    await race(async () => {
+      const command = Bun.$`echo ran`.quiet();
+      refusesOtherThreads(() => command.run());
+      assert((await new Thread(() => command.catch(error => error)).asyncJoin()) instanceof ConcurrentAccessError);
+      assert.strictEqual(await command.text(), "ran\n");
+      assert.strictEqual(await new Thread(async () => (await command).text()).asyncJoin(), "ran\n");
+    });
+  },
+
+  async "an adapter that is refused leaves no listener for when the client disconnects"() {
+    const http = require("node:http");
+    const { Duplex, PassThrough, Readable, Writable } = require("node:stream");
+    await using server = http.createServer();
+    const client = http.request({ host: "127.0.0.1", port: await listen(server), method: "POST" });
+    client.on("error", () => {}).write("a");
+    const [req, res] = await require("node:events").once(server, "request");
+    const closed = new Promise(resolve => req.on("close", resolve));
+    try {
+      const duplex = new PassThrough();
+      const destroyed = new PassThrough().destroy();
+      const before = [req, res, duplex].map(listenerCounts);
+      req.size = 1;
+      refusesOtherThreads(...adaptersThatRead(req), ...adaptersThatRead(new Proxy(req, {})));
+      assert.strictEqual(req.size, 1);
+      assert.deepStrictEqual([req, res, duplex].map(listenerCounts), before);
+      refusesOtherThreads(
+        () => Writable.toWeb(res),
+        () => Duplex.from(res),
+        () => Duplex.toWeb(duplex),
+        () => Duplex.toWeb(destroyed),
+        () => Readable.toWeb(destroyed),
+        () => require("node:readline").createInterface({ input: new PassThrough(), output: res, terminal: true }),
+      );
+      assert.deepStrictEqual([req, res, duplex].map(listenerCounts), before);
+    } finally {
+      client.destroy();
+    }
+    await closed;
+  },
+
+  async "an adapter that is refused leaves no listener on the stdin that another thread reads"() {
+    const read = text(process.stdin);
+    const before = listenerCounts(process.stdin);
+    refusesOtherThreads(...adaptersThatRead(process.stdin));
+    assert.deepStrictEqual(listenerCounts(process.stdin), before);
+    assert.strictEqual(await read, "input");
+  },
+
+  async "an adapter gets the error of a destination that any thread can write to"() {
+    const { Duplex, Writable, promises } = require("node:stream");
+    for (const stream of [process.stdout, Object.assign(new Writable(), { write: () => true })]) {
+      for (const wrap of [() => Writable.toWeb(stream).getWriter().closed, () => promises.finished(Duplex.from({ writable: stream }))]) {
+        const error = new Error("closed by the peer");
+        const wrapped = Promise.withResolvers();
+        const failed = new Thread(() => {
+          const closed = wrap();
+          wrapped.resolve();
+          return closed.catch(error => error);
+        }).asyncJoin();
+        await Promise.race([wrapped.promise, failed]);
+        stream.emit("error", error);
+        assert.strictEqual(await failed, error);
+      }
+    }
+  },
+
+  async "an adapter finishes with a destination that another thread ends for it"() {
+    const { Duplex, PassThrough, Writable, compose } = require("node:stream");
+    for (const end of [
+      stream => Writable.toWeb(stream).close(),
+      stream => new Promise(resolve => Duplex.from(stream).end(resolve)),
+      stream => new Promise(resolve => compose(new PassThrough(), stream).end(resolve)),
+    ]) {
+      const ended = Promise.withResolvers();
+      const stream = Object.assign(new Writable(), { write: () => true, end: ended.resolve });
+      ended.promise.then(() => Writable.prototype.end.call(stream));
+      assert.ifError(await new Thread(end, stream).asyncJoin());
+    }
+  },
+
+  async "a thread gets the ticks of another thread's interval"() {
+    const intervals = Array.from({ length: 60 }, () => require("node:timers/promises").setInterval(1));
+    const counts = intervals.map(() => 0);
+    async function count(interval, i) {
+      for await (const _ of interval) if (++counts[i] === 200) break;
+    }
+    // A thread that does not sleep asks for the next tick while the timer is still running.
+    await new Thread(async () => {
+      let isDone = false;
+      Promise.all(intervals.map(count)).then(() => (isDone = true));
+      for (const deadline = Date.now() + 20_000; !isDone && Date.now() < deadline; ) await new Promise(setImmediate);
+      for (const interval of intervals) interval.return();
+    }).asyncJoin();
+    assert.deepStrictEqual(new Set(counts), new Set([200]));
+  },
+
+  async "a thread that is about to wait for another thread's interval gets its abort"() {
+    const ticks = require("node:timers/promises").setInterval(1e9, null, { signal: signalThatAbortsBehindCheck() });
+    await assert.rejects(new Thread(() => ticks.next()).asyncJoin(), { name: "AbortError" });
+  },
+
+  async "a thread that leaves the loop over another thread's interval removes its abort listener"() {
+    const { signal } = new AbortController();
+    const ticks = require("node:timers/promises").setInterval(1, null, { signal });
+    await new Thread(async () => {
+      for await (const _ of ticks) break;
+    }).asyncJoin();
+    await pollUntil(() => require("node:events").getEventListeners(signal, "abort").length === 0);
+  },
+
+  async "a thread that leaves the loop over another thread's watcher closes it"() {
+    const fs = require("node:fs");
+    const { signal } = new AbortController();
+    const changes = fs.promises.watch(".", { signal });
+    using writes = setInterval(() => fs.appendFileSync("file", "a"), 1);
+    await new Thread(async () => {
+      for await (const _ of changes) break;
+    }).asyncJoin();
+    await pollUntil(() => require("node:events").getEventListeners(signal, "abort").length === 0);
   },
 
   async "an SQL client refuses other threads, and each has its own Bun.sql"() {

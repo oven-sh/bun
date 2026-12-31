@@ -231,6 +231,7 @@ function InterfaceConstructor(
   let prompt = "> ";
   let signal: AbortSignal | undefined;
 
+  if (USES_THREADS) require("internal/threads").checkReader(input?.input || input);
   if (input?.input) {
     // An options object was given
     output = input.output;
@@ -347,6 +348,8 @@ function InterfaceConstructor(
 
   this[kLineObjectStream] = undefined;
 
+  // A terminal echoes in an event of the input, where nothing can catch a refusal.
+  if (USES_THREADS && this.terminal) require("internal/threads").checkDestination(output);
   input.on("error", onerror);
 
   if (!this.terminal) {

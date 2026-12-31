@@ -85,7 +85,7 @@ class ThreadState {
 }
 
 const mainThread = new ThreadState(undefined);
-const objectsOfEveryThread = new SafeWeakMap<object, true>();
+const objectsOfEveryThread = new SafeWeakMap<object, true | (() => void)>();
 
 function currentThread(): ThreadState {
   const context: any = $asyncContext;
@@ -238,6 +238,11 @@ function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void
   return kept;
 }
 
+/** Like `eos`, but the callback runs on this thread. `checkDestination` lets some streams of other threads pass. */
+function eosHere<S>(eos: (stream: S, callback: $Node.ErrorCallback) => () => void): typeof eos {
+  return (stream, callback) => eos(stream, onThisThread(callback));
+}
+
 /** Like `then`, but the handlers run on the thread that adds them. */
 function withHandlersOnThisThread<Then extends (...args: any[]) => unknown>(then: Then): Then {
   return function (this: unknown, onFulfilled: () => unknown, onRejected: () => unknown) {
@@ -368,8 +373,17 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
   contexts?.$forEach(({ context }) => checkSecureContext(context));
 }
 
-function exemptFromOwnerCheck(object: object): void {
-  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
+function exemptFromOwnerCheck(object: object, checkIsReader?: () => void): void {
+  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, checkIsReader ?? true);
+}
+
+/** Throws what a 'data' listener would. Call it before adding any other, which would stay and run on the stream's thread. */
+function checkReader(stream: any): void {
+  if (!stream) return;
+  // A Proxy has no `$owningThread`.
+  if (refusesThisThread(stream) || checksOwner(stream.pipe)) checkOwner(stream, "A stream");
+  const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+  if (typeof checkIsReader === "function") checkIsReader();
 }
 
 const methodsThatCheckOwner = new SafeWeakMap<object, true>();
@@ -509,6 +523,7 @@ export default {
   keepToThisThread,
   checkOwnerOrCancel,
   onThisThread,
+  eosHere,
   withHandlersOnThisThread,
   here,
   iterateHere,
@@ -541,6 +556,7 @@ export default {
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
   markAsCheckingOwner,
+  checkReader,
   checkDestination,
   checkPipeline,
   guardListen,

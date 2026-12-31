@@ -179,6 +179,7 @@ export function createBunShellTemplateFunction(
       if (!this.#hasRun) {
         // Whoever joins a Thread that has returned this is the first to call `then()`.
         if (USES_THREADS && require("internal/threads").leavesCallToHeir(this.#reject, this.#run, this)) return;
+        if (USES_THREADS) require("internal/threads").checkOwner(this.#reject, "A shell command that has not started");
         this.#hasRun = true;
 
         // `then()` calls this, so a setup failure must reject, not throw.
@@ -260,7 +261,15 @@ export function createBunShellTemplateFunction(
       onfulfilled?: ((value: ShellOutput) => TResult1 | PromiseLike<TResult1>) | null,
       onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null,
     ): Promise<TResult1 | TResult2> {
-      this.#run();
+      if (USES_THREADS) {
+        try {
+          this.#run();
+        } catch (refusal) {
+          return Promise.$reject(refusal).$then(onfulfilled, onrejected);
+        }
+      } else {
+        this.#run();
+      }
 
       return super.then(onfulfilled, onrejected);
     }

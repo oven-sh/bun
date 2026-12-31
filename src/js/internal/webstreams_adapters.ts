@@ -214,6 +214,7 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
   if (!checkIfWritableOrOutgoingMessage) {
     throw $ERR_INVALID_ARG_TYPE("streamWritable", "stream.Writable", streamWritable);
   }
+  if (USES_THREADS) require("internal/threads").checkDestination(streamWritable);
 
   if (isDestroyed(streamWritable) || !isWritable(streamWritable)) {
     const writable = new WritableStream();
@@ -238,10 +239,12 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
   let closed: PromiseWithResolvers<void> | undefined;
 
   function onDrain() {
+    // Another thread can emit it, so read the variable once.
+    if (USES_THREADS) return backpressurePromise?.resolve();
     if (backpressurePromise !== undefined) backpressurePromise.resolve();
   }
 
-  const cleanup = eos(streamWritable, error => {
+  const cleanup = (USES_THREADS ? require("internal/threads").eosHere(eos) : eos)(streamWritable, error => {
     error = handleKnownInternalErrors(error);
 
     cleanup();
@@ -506,6 +509,7 @@ function newReadableStreamFromStreamReadable(
   if (optionsType !== undefined) {
     validateOneOf(optionsType, "options.type", ["bytes", undefined]);
   }
+  if (USES_THREADS) require("internal/threads").checkReader(streamReadable);
 
   const isBYOB = optionsType === "bytes";
   let controller: ReadableStreamDefaultController | ReadableByteStreamController | undefined;
@@ -660,6 +664,7 @@ function newReadableWritablePairFromDuplex(
   }
 
   validateObject(options, "options");
+  if (USES_THREADS) require("internal/threads").checkReader(duplex);
 
   const readableOptions: ReadableStreamFromStreamReadableOptions = {
     __proto__: null,

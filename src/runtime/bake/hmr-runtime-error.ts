@@ -31,13 +31,17 @@ declare const error: Uint8Array<ArrayBuffer>;
 let firstVersionPacket = true;
 
 const ws = initWebSocket({
-  [MessageId.version](dv) {
+  [MessageId.version](dv, socket) {
     if (firstVersionPacket) {
       firstVersionPacket = false;
     } else {
       // On re-connection, the server may have restarted. The route that was
       // requested could be in unqueued state. A reload is the only way to
       // ensure this bundle is enqueued.
+      //
+      // Firefox closes the socket when the reload starts, and this page runs until the new one is there.
+      // A reconnect in that time gets a version frame and starts the reload again.
+      socket.onclose = null;
       location.reload();
     }
     ws.send("se"); // IncomingMessageId.subscribe with errors

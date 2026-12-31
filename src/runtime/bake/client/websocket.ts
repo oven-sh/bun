@@ -164,6 +164,9 @@ export function initWebSocket(
       ws = wsProxy.wrapped = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
+        // Set here and not at creation: a failed attempt fires "close" too, and that would start a second loop.
+        // Set first: `onStatusChange` runs the `bun:ws:connect` listeners, and one of them can throw.
+        ws.onclose = onClose;
         console.info("[Bun] Reconnected");
         done(true);
         onStatusChange?.(true);

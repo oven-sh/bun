@@ -331,13 +331,7 @@ Readable.prototype[SymbolAsyncDispose] = function () {
 // This returns true if the highWaterMark has not been hit yet,
 // similar to how Writable.write() returns true if you should
 // write() some more.
-const endDestroyed = USES_THREADS
-  ? function (this: any) {
-      // A net.Socket may have connected again.
-      if (this._readableState.destroyed) pushingMethod.$call(this, null);
-    }
-  : undefined;
-const pushingMethod = (Readable.prototype.push = function (chunk, encoding) {
+Readable.prototype.push = function (chunk, encoding) {
   if (
     USES_THREADS &&
     require("internal/threads").checkOwnerOrLeaveCallToIt(this, chunk === null ? endDestroyed : undefined, null)
@@ -349,7 +343,14 @@ const pushingMethod = (Readable.prototype.push = function (chunk, encoding) {
   return (state[kState] & kObjectMode) === 0
     ? readableAddChunkPushByteMode(this, state, chunk, encoding)
     : readableAddChunkPushObjectMode(this, state, chunk, encoding);
-});
+};
+const endDestroyed = USES_THREADS
+  ? (pushingMethod =>
+      function (this: any) {
+        // A net.Socket may have connected again.
+        if (this._readableState.destroyed) pushingMethod.$call(this, null);
+      })(Readable.prototype.push)
+  : undefined;
 
 // Unshift should *always* be something directly out of read().
 Readable.prototype.unshift = function (chunk, encoding) {

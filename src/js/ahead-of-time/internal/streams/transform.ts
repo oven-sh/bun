@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/transform.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 44d06620b5b9edbf8b3a615a26ac444f51cd4b198ccaf68b20dc6ae3db6dac1c.
+// Written against that file with the SHA-256 ec86cbdf356f87705e512ce569abcf5fb0ab5435426279aa2dfb9c0ea51fdde6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a transform stream is a readable/writable stream where you do
@@ -50,6 +50,7 @@ const Duplex = require("internal/streams/duplex");
 const checkOwnerOrLeaveCallToIt = USES_THREADS
   ? require("internal/threads").checkOwnerOrLeaveCallToIt
   : (undefined as never);
+const finishLateWrite = USES_THREADS ? require("internal/threads").finishLateWrite : (undefined as never);
 const streamState = require("internal/streams/state");
 const { getHighWaterMark, internals, isReadableState, isWritableState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
@@ -190,7 +191,8 @@ const callBackDestroyed = USES_THREADS
   ? function (this: $Node.Transform, callback: $Node.ErrorCallback, err, length: number) {
       const { _readableState: rState, _writableState: wState } = this;
       if (err || rState.ended || wState.ended || length === rState.length || rState.length < rState.highWaterMark)
-        callback(err);
+        finishLateWrite.$call(this, err, callback);
+      else this[kCallback] = callback;
     }
   : undefined;
 

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d4da44fd415662c8000ce9772ae6f1eec6159c7043dc0d59fd730be6a8a05e12.
+// Written against that file with the SHA-256 5967a7be4e1f6da102de3ef4a821609fb012ffcfebda660e679b2dafee0cb64a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -36,6 +36,8 @@ const checkOwnerUnlessDestroyed = USES_THREADS
 const checkOwnerOrLeaveCallToIt = USES_THREADS
   ? require("internal/threads").checkOwnerOrLeaveCallToIt
   : (undefined as never);
+const finishLateWrite = USES_THREADS ? require("internal/threads").finishLateWrite : (undefined as never);
+const finishLateFinal = USES_THREADS ? require("internal/threads").finishLateFinal : (undefined as never);
 const ObjectDefineProperties = Object.defineProperties;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const ObjectDefineProperty = Object.defineProperty;
@@ -435,8 +437,8 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
 }
 
 function onwrite(stream: $Node.Writable, er): void {
-  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, onwrite, stream, er)) return;
   const state = stream._writableState;
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, finishLateWrite, er, state.onwrite)) return;
 
   if ((state[kState] & Flag.ExpectWriteCb) === 0) {
     errorOrDestroy(stream, $ERR_MULTIPLE_CALLBACK());
@@ -728,7 +730,7 @@ function needFinish(state: WritableState): boolean {
 }
 
 function onFinish(stream: $Node.Writable, state: WritableState, err): void {
-  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, onFinish, stream, state, err)) return;
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, finishLateFinal, onFinish, state, err)) return;
   if ((state[kState] & Flag.Prefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;

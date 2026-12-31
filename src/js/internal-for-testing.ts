@@ -750,6 +750,13 @@ export const linearFifoOrderedRemoveProbe = $bindgen("linear_fifo_testing.bind.t
 ) => number[];
 export const hasNonReifiedStatic = $newCppFunction("InternalForTesting.cpp", "jsFunction_hasReifiedStatic", 1);
 
+/** Whether the process has an atom with this text, and that atom is not reference counted. */
+export const isImmortalName: (text: string) => boolean = $newCppFunction(
+  "InternalForTesting.cpp",
+  "jsFunction_isImmortalName",
+  1,
+);
+
 const setNativeSocketOptions: (socket: unknown, option: 1 | 2, size: number) => void = $bindgen(
   "socket_body.bind.ts",
   "setSocketOptions",

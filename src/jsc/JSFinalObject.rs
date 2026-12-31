@@ -1,9 +1,10 @@
 use core::ops::Range;
+use std::sync::{Arc, Weak};
 
 use bun_alloc::{AllocError, WTFStringImplStruct};
 use bun_collections::smallvec::SmallVec;
 use bun_core::ffi::FfiSlice;
-use bun_core::{EncodedSlice, WTFString};
+use bun_core::{EncodedSlice, SharedString};
 
 use crate::bindgen::{DirectValue, Fresh, JsHeap, JsHidden, JsLocal, Maybe, OrEmpty};
 use crate::js_object::Identifier;
@@ -320,10 +321,13 @@ impl<'a, 'h> InlineSlots<'a, Fresh<'h, JSFinalObject>> {
 /// The names for an object with too many properties to share its structure.
 pub struct DictionaryNames {
     /// Atoms that differ, none of which names an element.
-    names: Vec<WTFString>,
+    names: Vec<SharedString>,
     /// Their addresses. The length is a power of two, and half of them at least are 0.
     seen: Vec<usize>,
 }
+
+/// Atoms that differ, none of which names an element. Any VM can make a dictionary with them.
+pub struct SharedNames(Vec<SharedString>);
 
 unsafe extern "C" {
     safe fn JSC__JSFinalObject__createWithRoomFor<'h, 'a>(
@@ -379,17 +383,21 @@ unsafe extern "C" {
     safe fn JSC__Structure__makesDictionary(property_count: usize) -> bool;
     fn JSC__Structure__createDictionary<'a>(
         heap: &JsHeap<'a>,
-        names: &FfiSlice<'_, WTFString>,
+        names: &FfiSlice<'_, SharedString>,
     ) -> Shape<'a>;
     fn JSC__JSFinalObject__createDictionary<'h, 'a>(
         heap: &'h JsHeap<'a>,
-        names: &FfiSlice<'_, WTFString>,
+        names: &FfiSlice<'_, SharedString>,
         values: &FfiSlice<'_, JSValue>,
+    ) -> New<'h, 'a>;
+    fn JSC__JSFinalObject__createBlankDictionary<'h, 'a>(
+        heap: &'h JsHeap<'a>,
+        names: &FfiSlice<'_, SharedString>,
     ) -> New<'h, 'a>;
     safe fn JSC__Identifier__createUnlessIndex(
         heap: &JsHeap<'_>,
         name: &EncodedSlice<'_>,
-    ) -> Option<WTFString>;
+    ) -> Option<SharedString>;
 }
 
 impl<'a> JsHeap<'a> {
@@ -515,7 +523,7 @@ impl DictionaryNames {
         let Some(name) = JSC__Identifier__createUnlessIndex(heap, &name) else {
             return false;
         };
-        let (address, mask) = (name.get().addr(), self.seen.len() - 1);
+        let (address, mask) = (core::ptr::from_ref(&*name).addr(), self.seen.len() - 1);
         let mut index = (address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 24) & mask;
         while self.seen[index] != 0 {
             if self.seen[index] == address {
@@ -548,6 +556,55 @@ impl DictionaryNames {
     pub fn into_shape<'a>(self, heap: &JsHeap<'a>) -> Shape<'a> {
         // SAFETY: `try_add` has made `names` what the field says.
         unsafe { JSC__Structure__createDictionary(heap, &FfiSlice::new(&self.names)) }
+    }
+}
+
+impl SharedNames {
+    /// Those of [`with_enumerable_slots`](JsLocal::with_enumerable_slots), from `recent` if they are there.
+    pub fn of<'a>(
+        heap: &JsHeap<'a>,
+        object: JsLocal<'a, JSFinalObject>,
+        recent: &[Weak<Self>],
+    ) -> Result<Arc<Self>, AllocError> {
+        object.with_enumerable_slots(heap, |all| {
+            let mut recent = recent.iter().filter_map(Weak::upgrade);
+            if let Some(same) = recent.find(|it| it.are_those_of(all)) {
+                return Ok(same);
+            }
+            let mut names = Vec::new();
+            names.try_reserve_exact(all.len()).map_err(|_| AllocError)?;
+            let atoms = all.iter().map(|it| SharedString::from_atom(it.name));
+            names.extend(atoms.map(|it| it.expect("the name of a property")));
+            Ok(Arc::new(Self(names)))
+        })?
+    }
+
+    fn are_those_of(&self, all: &[OwnProperty<'_>]) -> bool {
+        self.0.len() == all.len()
+            && (self.0.iter().zip(all))
+                .all(|(name, it)| core::ptr::eq(core::ptr::from_ref(&**name), it.name))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[SharedString] {
+        &self.0
+    }
+
+    pub fn memory_cost(&self) -> usize {
+        let overhead = size_of::<SharedString>() + size_of::<WTFStringImplStruct>();
+        self.0.iter().map(|it| overhead + it.byte_length()).sum()
+    }
+
+    /// As [`Shape::create_blank_object`]. Aborts if there are too few names for a dictionary.
+    pub fn create_blank_object<'h, 'a>(&self, heap: &'h JsHeap<'a>) -> New<'h, 'a> {
+        // SAFETY: the names of the slots of one object are what the type says.
+        unsafe { JSC__JSFinalObject__createBlankDictionary(heap, &FfiSlice::new(&self.0)) }
+    }
+
+    /// As [`DictionaryNames::into_shape`].
+    pub fn to_shape<'a>(&self, heap: &JsHeap<'a>) -> Shape<'a> {
+        // SAFETY: as above.
+        unsafe { JSC__Structure__createDictionary(heap, &FfiSlice::new(&self.0)) }
     }
 }
 

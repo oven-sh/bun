@@ -1,4 +1,5 @@
 use core::ops::Range;
+use std::sync::{Arc, Weak};
 
 use bun_core::fmt::ItoaBuf;
 use bun_core::{EncodedSlice, SharedString, WTFString, WTFStringImplStruct};
@@ -19,7 +20,7 @@ use crate::bindgen::{
 };
 use crate::crypto_key::KeyType;
 use crate::js_array::Elements;
-use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
+use crate::js_final_object::{InlineSlots, Listing, OwnProperty, SharedNames, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
 use crate::js_string::TextEncoding;
@@ -80,7 +81,11 @@ struct Lists {
     known: KnownStructures,
     /// A stack.
     sparse: Vec<Sparse>,
+    /// Also from earlier messages: a new list would write reference counts that their receivers are writing.
+    dictionaries: [Weak<SharedNames>; RECENT_DICTIONARIES],
 }
+
+const RECENT_DICTIONARIES: usize = 4;
 
 /// An array with elements in a hash table.
 struct Sparse {
@@ -112,7 +117,7 @@ struct Known {
     id: u32,
     /// In `names[OF_KNOWN]`.
     names: Range<u32>,
-    /// The number of its `NEW_SHAPE`.
+    /// The number of its `NEW_SHAPE` or `ATTACHED_SHAPE`.
     shape: Option<u32>,
 }
 
@@ -200,10 +205,12 @@ impl Scratch {
     #[cold]
     fn free(&mut self) {
         let allocation = core::mem::take(&mut self.allocation);
+        let dictionaries = core::mem::take(&mut self.lists.dictionaries);
         *self = Self {
             allocation,
             ..Self::default()
         };
+        self.lists.dictionaries = dictionaries;
     }
 }
 
@@ -558,6 +565,8 @@ struct Serializer<'s, 'a> {
     depth: u32,
     suspend_at_depth: u32,
     shape_count: u32,
+    /// As `lists.dictionaries`, for those that this message has.
+    shapes_of_dictionaries: [Option<u32>; RECENT_DICTIONARIES],
     transferred: Option<&'s Transferred>,
     held: MarkedList<'s, DirectValue<'a>>,
     entries: MarkedList<'s, JsLocal<'a, JSMapOrSetIterator>>,
@@ -615,6 +624,7 @@ pub(super) fn serialize<'a>(
             depth: 0,
             suspend_at_depth: MAX_NESTED_CALLS,
             shape_count: 0,
+            shapes_of_dictionaries: Default::default(),
             transferred,
             held: rooted.held,
             entries: rooted.entries,
@@ -1326,10 +1336,14 @@ impl<'a> Serializer<'_, 'a> {
             self.out.empty_object();
             return Ok(());
         }
-        if self.out.dialect == Dialect::Message && names.len() <= format::MAX_NAMES_OF_SHAPE {
+        if self.out.dialect == Dialect::Message {
             match shape {
                 Some(shape) => self.out.writer.tagged_u32(tag::OLD_SHAPE, shape),
-                None => self.new_shape(index),
+                None if names.len() <= format::MAX_NAMES_OF_SHAPE => self.new_shape(index),
+                None => {
+                    let shape = self.shape_of_dictionary(object)?;
+                    self.lists.known.list[index as usize].shape = Some(shape);
+                }
             }
             return self.slots::<true, OF_KNOWN>(object, index, names, &Lengths::UNCHANGED);
         }
@@ -1350,6 +1364,29 @@ impl<'a> Serializer<'_, 'a> {
         for name in &list.entries[known.names.start as usize..known.names.end as usize] {
             writer.text(list.text(name));
         }
+    }
+
+    /// Writes an `ATTACHED_SHAPE` or an `OLD_SHAPE`, and returns the number of the shape.
+    #[inline(never)]
+    fn shape_of_dictionary(&mut self, object: JsLocal<'a, JSFinalObject>) -> Result<u32> {
+        let recent = &mut self.lists.dictionaries;
+        let shapes = &mut self.shapes_of_dictionaries;
+        let names = SharedNames::of(self.world.heap(), object, recent)?;
+        let index = (recent.iter()).position(|it| it.as_ptr() == Arc::as_ptr(&names));
+        let index = index.unwrap_or_else(|| {
+            recent.rotate_right(1);
+            shapes.rotate_right(1);
+            (recent[0], shapes[0]) = (Arc::downgrade(&names), None);
+            0
+        });
+        if let Some(shape) = shapes[index] {
+            self.out.writer.tagged_u32(tag::OLD_SHAPE, shape);
+            return Ok(shape);
+        }
+        (self.out).attach(tag::ATTACHED_SHAPE, Attachment::Names(names));
+        let shape = *shapes[index].insert(self.shape_count);
+        self.shape_count += 1;
+        Ok(shape)
     }
 
     /// `None` if what it says is not true of all its objects, or if they cannot be cloned.
@@ -1480,18 +1517,26 @@ impl<'a> Serializer<'_, 'a> {
 
     #[inline(never)]
     fn object_of_unknown_structure(&mut self, object: JsLocal<'a, JSFinalObject>) -> Result<()> {
-        if !self.open(object.upcast(), tag::OBJECT)? {
+        self.check_cloneable(object.upcast())?;
+        if !self.enter(object.upcast())? {
             return Ok(());
         }
         if object.listing() == Listing::None {
+            self.out.writer.u8(tag::OBJECT);
             return self.descend_by_lookup(object.upcast());
         }
         let before = self.lengths();
         let temporary = &mut self.lists.names[TEMPORARY];
         let names = temporary.add_slots_of(self.world.heap(), object)?;
         if !object.upcast::<OrdinaryElements>().has_elements() {
+            if self.out.dialect == Dialect::Message && names.len() > format::MAX_NAMES_OF_SHAPE {
+                self.shape_of_dictionary(object)?;
+                return self.slots::<true, TEMPORARY>(object, 0, names, &before);
+            }
+            self.out.writer.u8(tag::OBJECT);
             return self.slots::<false, TEMPORARY>(object, 0, names, &before);
         }
+        self.out.writer.u8(tag::OBJECT);
         temporary.add_indices_of(object)?;
         self.descend(self.properties_since(before, names, Source::SlotsOfObject))
     }
@@ -1594,10 +1639,6 @@ impl<'a> Serializer<'_, 'a> {
             }
         }
         let before = left.lengths_before;
-        // To release the name of a deleted property can run the finalizer of an addon.
-        if self.lists.names[TEMPORARY].has_atoms_since(before.names) {
-            self.world.script()?;
-        }
         self.lists.names[TEMPORARY].rewind(before.names);
         self.held.truncate(before.held as usize);
         self.close_object(left.is_shaped);

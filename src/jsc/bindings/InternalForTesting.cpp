@@ -84,6 +84,15 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_hasReifiedStatic, (JSC::JSGlobalObject * glo
     return JSValue::encode(jsBoolean(false));
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunction_isImmortalName, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto name = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    RefPtr atom = WTF::AtomStringImpl::lookUp(name.get());
+    return JSValue::encode(jsBoolean(atom && atom->isStatic()));
+}
+
 // Side-effect-free report of whether this binary was compiled with
 // AddressSanitizer. Lets the test harness detect ASAN cheaply.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_isASANEnabled, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
@@ -574,7 +583,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_threadIsolatedCopyRefCountDelta, (
     return JSValue::encode(jsNumber(static_cast<int32_t>(after) - static_cast<int32_t>(before)));
 }
 
-// Same for BunString__makeThreadShareable on an atom: it must swap in an
+// Same for BunString__makeThreadShareable on a short atom: it must swap in an
 // isolated copy and release exactly the one ref the BunString held on the atom.
 JSC_DEFINE_HOST_FUNCTION(jsFunction_BunString_makeThreadShareableRefCountDelta, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {

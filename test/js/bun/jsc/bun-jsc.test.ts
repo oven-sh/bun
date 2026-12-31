@@ -65,6 +65,15 @@ describe("bun:jsc", () => {
     expect(stats.heapSize).toBeGreaterThan(0);
     expect(stats.objectCount).toBeGreaterThan(0);
   });
+  it("heapStats has no immortal strings in a process with one VM", async () => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-p", 'require("bun:jsc").heapStats().immortalStringSize'],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  });
   it("memoryUsage", () => {
     const usage = memoryUsage();
     expect(usage.current).toBeGreaterThan(0);

@@ -613,8 +613,12 @@ void fillWithText(void* block, size_t size, unsigned seed)
         bytes[i] = 'a' + (i + seed) % 26;
 }
 
-void takeBackText(napi_env, void* data, void* hint)
+std::atomic<unsigned> textsReturnedWithoutEnvironment { 0 };
+
+void takeBackText(napi_env env, void* data, void* hint)
 {
+    if (!env)
+        textsReturnedWithoutEnvironment++;
     auto* loan = static_cast<Loan*>(hint);
     auto* bytes = static_cast<unsigned char*>(loan->block);
     if (data != loan->block)
@@ -819,6 +823,13 @@ napi_value countBlocksOnLoan(napi_env env, napi_callback_info)
     return result;
 }
 
+napi_value countTextsReturnedWithoutEnvironment(napi_env env, napi_callback_info)
+{
+    napi_value result;
+    CALL(napi_create_uint32(env, textsReturnedWithoutEnvironment.load(), &result));
+    return result;
+}
+
 // countFinalizersFromNow(): the finalizer of the instance data, which runs after the others, prints the count.
 napi_value countFinalizersFromNow(napi_env, napi_callback_info)
 {
@@ -887,6 +898,7 @@ NAPI_MODULE_INIT()
         { "createArrayBuffer", createArrayBuffer },
         { "holdsWrittenBytes", holdsWrittenBytes },
         { "countBlocksOnLoan", countBlocksOnLoan },
+        { "countTextsReturnedWithoutEnvironment", countTextsReturnedWithoutEnvironment },
         { "countFinalizersFromNow", countFinalizersFromNow },
     };
     for (auto& entry : functions) {

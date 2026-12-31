@@ -134,10 +134,11 @@ static const WTF::String toString(EncodedSlice str)
         return {};
     }
 
+    // The caller keeps the characters only for the call. An external string gets a copy for its atom, whereas one of
+    // StringImpl::createWithoutCopying() becomes the atom itself, and any thread can then hold it past the call.
     return !isTaggedUTF16Ptr(str.ptr)
-        ? WTF::String(WTF::StringImpl::createWithoutCopying({ byteCast<Latin1Character>(untag(str.ptr)), str.len }))
-        : WTF::String(WTF::StringImpl::createWithoutCopying(
-              { reinterpret_cast<const char16_t*>(untag(str.ptr)), str.len }));
+        ? WTF::String(WTF::ExternalStringImpl::createStatic({ byteCast<Latin1Character>(untag(str.ptr)), str.len }))
+        : WTF::String(WTF::ExternalStringImpl::createStatic({ reinterpret_cast<const char16_t*>(untag(str.ptr)), str.len }));
 }
 
 static const WTF::String toStringCopy(EncodedSlice str)

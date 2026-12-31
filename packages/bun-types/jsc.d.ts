@@ -444,6 +444,13 @@ declare module "bun:jsc" {
      */
     protectedGlobalObjectCount: number;
     /**
+     * Approximate bytes of property names and other interned strings that are
+     * never freed, because several threads kept using them at the same time.
+     * This is for the whole process. It only grows, currently to at most about
+     * 10 MB.
+     */
+    immortalStringSize: number;
+    /**
      * Number of live cells of each type, keyed by JavaScriptCore's name for the
      * type: JavaScript classes such as `Object`, `Array`, `Promise`, and
      * `Function`, engine-internal types such as `Structure` and

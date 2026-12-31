@@ -17,6 +17,7 @@
 
 extern "C" bool JSMock__isInPreload(Zig::GlobalObject*);
 extern "C" bool ViUtils__isLoadingPreload(Zig::GlobalObject*);
+extern "C" void JSMock__rememberStubbingModules(Zig::GlobalObject*);
 
 namespace Bun {
 
@@ -145,6 +146,7 @@ static void stubGlobal(Zig::GlobalObject* globalObject, JSValue key, JSValue val
 JSC_DEFINE_HOST_FUNCTION(jsViStubGlobal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(lexicalGlobalObject));
+    JSMock__rememberStubbingModules(defaultGlobalObject(lexicalGlobalObject));
     stubGlobal(defaultGlobalObject(lexicalGlobalObject), callFrame->argument(0), callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(callFrame->thisValue().toThis(lexicalGlobalObject, ECMAMode::strict()));
@@ -253,6 +255,7 @@ __attribute__((minsize)) static void stubEnv(Zig::GlobalObject* globalObject, JS
 JSC_DEFINE_HOST_FUNCTION(jsViStubEnv, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(lexicalGlobalObject));
+    JSMock__rememberStubbingModules(defaultGlobalObject(lexicalGlobalObject));
     stubEnv(defaultGlobalObject(lexicalGlobalObject), callFrame->argument(0), callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(callFrame->thisValue().toThis(lexicalGlobalObject, ECMAMode::strict()));

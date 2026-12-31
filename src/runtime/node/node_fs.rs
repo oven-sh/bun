@@ -339,8 +339,16 @@ pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Err
 
 /// Whether the disk has `name`, for a program that may find in the executable what it does not have.
 pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
-    compiled_program_graph().is_none()
-        || sys::lstatat(cwd, &bun_core::ZBox::from_bytes(name)).is_ok()
+    why_not_on_disk_at(cwd, name).is_none()
+}
+
+/// Why the disk does not have `name`: ENOENT where nothing is at the path, ENOTDIR where the path lies below a file.
+fn why_not_on_disk_at(cwd: FD, name: &[u8]) -> Option<E> {
+    compiled_program_graph()?;
+    let found = sys::lstatat(cwd, &bun_core::ZBox::from_bytes(name));
+    found
+        .err()
+        .map(|err| errno_of_missing(err.get_errno(), name))
 }
 
 /// `Bun.write()` would make the folder of an embedded file that the disk does not have. The program is refused instead.
@@ -587,6 +595,14 @@ fn is_below_replaced_folder(path: &[u8]) -> bool {
     let root = program.and_then(|program| program.root_on_build_machine());
     let below = root.and_then(|root| root.strip_prefix(on_disk));
     matches!(below, Some([] | [b'/', ..])) || graph.find_dir(on_disk)
+}
+
+/// `errno` of `lstat`, for a removal: below a file that the disk has at the path of a folder of the executable, the disk has nothing: ENOENT.
+fn errno_of_missing(errno: E, path: &[u8]) -> E {
+    match cfg!(not(windows)) && errno == E::ENOTDIR && is_below_replaced_folder(path) {
+        true => E::ENOENT,
+        false => errno,
+    }
 }
 
 /// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
@@ -6975,17 +6991,30 @@ impl NodeFS {
 
     pub(crate) fn rm(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
         let path = args.path.slice();
-        let was_there = !args.force || is_on_disk_at(FD::cwd(), path);
+        let why_not_there = match args.force {
+            true => why_not_on_disk_at(FD::cwd(), path),
+            false => None,
+        };
         let result = self.rm_on_disk(args, flavor);
-        match (&result, was_there) {
-            (Ok(()), true) => forget_in_executable(args.path.slice()),
-            (Ok(()), false) => forget_unasked_files(args.path.slice()),
-            (Err(_), _) => {}
+        match (&result, why_not_there) {
+            (Ok(()), None) => forget_in_executable(path),
+            // The path lies below a file of the disk. Nothing was there to remove, so the executable forgets nothing.
+            (Ok(()), Some(E::ENOTDIR)) | (Err(_), _) => {}
+            // The same below a file of the executable that the disk does not have. Only `rmSync`
+            // with `recursive` and `force` returns there: see `rm_failed`. On Windows no path
+            // lies below a file, and `a.txt\` names `a.txt`.
+            (Ok(()), Some(_)) if cfg!(not(windows)) && lies_below_embedded_file(path) => {
+                if flavor != Flavor::Sync || !args.recursive {
+                    // `error_for_caller` reports it as ENOTDIR.
+                    return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat).with_path(path));
+                }
+            }
+            (Ok(()), Some(_)) => forget_unasked_files(path),
         }
         result
     }
 
-    fn rm_on_disk(&mut self, args: &args::Rm, _: Flavor) -> Maybe<ret::Rm> {
+    fn rm_on_disk(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
         if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::rm) {
             return match args.force && error.get_errno() == E::ENOENT {
                 true => Ok(()),
@@ -7007,11 +7036,7 @@ impl NodeFS {
                     return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat)
                         .with_path(args.path.slice()));
                 }
-                return Err(sys::Error::from_code(
-                    map_anyerror_to_errno_rm_tree(&err),
-                    sys::Tag::rm,
-                )
-                .with_path(args.path.slice()));
+                return rm_failed(path, args, flavor, map_anyerror_to_errno_rm_tree(&err));
             }
             return Ok(());
         }
@@ -7029,8 +7054,7 @@ impl NodeFS {
                     sys::Error::from_code(E::ENOENT, sys::Tag::lstat).with_path(args.path.slice())
                 );
             }
-            return Err(sys::Error::from_code(map_rm_errno_narrow(e1), sys::Tag::rm)
-                .with_path(args.path.slice()));
+            return rm_failed(dest, args, flavor, e1);
         }
         Ok(())
     }
@@ -8331,11 +8355,11 @@ impl ReaddirEntry for Box<[u8]> {
     }
 }
 
-// There are three distinct error→errno tables: rmdir-recursive,
-// rm-recursive, and rm non-recursive unlink/rmdir. An earlier draft
-// collapsed them into one, which silently mapped AccessDenied→EPERM for `rm`
-// (Node returns EACCES there) and widened the narrow table. Split back out
-// per call site.
+// There are two distinct error→errno tables: rmdir-recursive and
+// rm-recursive. An earlier draft collapsed them into one, which silently
+// mapped AccessDenied→EPERM for `rm` (Node returns EACCES there). Split back
+// out per call site. Both still report EFAULT for an errno that `dt_err` does
+// not name. A non-recursive `rm` has no table: it reports the errno of `unlink`.
 fn map_anyerror_to_errno(err: &crate::Error) -> E {
     match err.name() {
         "AccessDenied" => E::EPERM,
@@ -8381,17 +8405,36 @@ fn map_anyerror_to_errno_rm_tree(err: &crate::Error) -> E {
     }
 }
 
-// `rm` non-recursive unlink/rmdir fallback — narrower table; anything not
-// listed here falls through to EFAULT.
-//
-// `bun_sys::unlink`/`rmdir` yield a raw errno. Notably raw EPERM —
-// like EISDIR/ENOTDIR/ENOTEMPTY — intentionally falls through to EFAULT here.
-fn map_rm_errno_narrow(e: E) -> E {
-    match e {
-        E::EACCES => E::EACCES,
-        E::ELOOP | E::ENAMETOOLONG | E::ENOMEM | E::EROFS | E::EBUSY | E::ENOENT => e,
-        _ => E::EFAULT,
+/// What node reports for an `rm` that `errno` stopped.
+///
+/// Node's `validateRmOptions` (lib/internal/fs/utils.js) calls `lstat` before it removes
+/// anything, so a path that `lstat` cannot reach fails there, with that syscall. `rmSync` with
+/// `recursive` and `force` skips that `lstat`: `RmSync` (src/node_file.cc) returns when
+/// `symlink_status` finds nothing, and that is ENOTDIR as well as ENOENT.
+#[cold]
+fn rm_failed(path: &ZStr, args: &args::Rm, flavor: Flavor, errno: E) -> Maybe<ret::Rm> {
+    let from_rm = || Err(sys::Error::from_code(errno, sys::Tag::rm).with_path(args.path.slice()));
+    // With these, the removal can fail before the kernel has looked for the last name of the path.
+    if !matches!(
+        errno,
+        E::ENOTDIR | E::ELOOP | E::ENAMETOOLONG | E::EACCES | E::EROFS
+    ) {
+        return from_rm();
     }
+    let Err(lstat_err) = sys::lstat(path) else {
+        return from_rm();
+    };
+    let lstat_errno = errno_of_missing(lstat_err.get_errno(), args.path.slice());
+    if flavor == Flavor::Sync && args.recursive && args.force {
+        return match lstat_errno {
+            E::ENOENT | E::ENOTDIR => Ok(()),
+            _ => from_rm(),
+        };
+    }
+    if lstat_errno == E::ENOENT && args.force {
+        return Ok(());
+    }
+    Err(sys::Error::from_code(lstat_errno, sys::Tag::lstat).with_path(args.path.slice()))
 }
 
 #[unsafe(no_mangle)]

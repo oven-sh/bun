@@ -2503,7 +2503,14 @@ impl FetchTasklet {
     /// Cancel an in-flight request-body sink: stores the abort reason, aborts
     /// the HTTP task, and closes the sink.
     pub(crate) fn cancel_request_body_sink(&self, reason: JSValue) {
-        if self.sink.get().is_none_or(|sink| sink.ended.get()) {
+        let Some(sink) = self.sink.get() else {
+            return;
+        };
+        if sink.ended.get() {
+            // Script can write and close before another thread's abort gets here. No drain settles that write.
+            if jsc::js_threads::enabled() {
+                sink.pending.run();
+            }
             return;
         }
         if !reason.is_empty_or_undefined_or_null() && !self.abort_reason.has() {

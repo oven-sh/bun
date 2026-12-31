@@ -250,6 +250,29 @@ describe.each([
   });
 });
 
+test.concurrent.each(["close", "end"])(
+  "an upload's write settles if it and %s() come between another thread's abort and its task",
+  async close => {
+    const code = `
+    const [controller, ready, state] = [new AbortController(), Promise.withResolvers(), {}], { signal } = controller;
+    using server = Bun.serve({ port: 0, fetch: () => new Promise(() => ready.resolve()) });
+    async function pull(sink) {
+      await sink.write("a");
+      await ready.promise;
+      new Thread(() => controller.abort("reason")).join();
+      state.write = sink.write("b");
+      sink.${close}();
+      console.log(Bun.peek.status(state.write));
+      await state.write;
+    }
+    const body = new ReadableStream({ type: "direct", pull });
+    const reason = await fetch(server.url, { signal, method: "POST", body }).catch(it => it);
+    console.log(reason, Bun.peek(state.write));`;
+    const result = await run([bunExe(), "--useJSThreads", "-e", code]);
+    expect(result).toEqual({ stdout: "pending\nreason 1\n", stderr: "", exitCode: 0 });
+  },
+);
+
 test.concurrent.each([
   ["follows", "AbortSignal.any([signal]).onabort = () => console.log(signal.reason); controller.abort('reason');"],
   ["aborts", "controller.abort('reason'); console.log(signal.reason);"],

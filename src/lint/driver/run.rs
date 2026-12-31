@@ -17,7 +17,7 @@ use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::formats::Reason;
 use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
-use bun_lint::language::{Parser, Tool};
+use bun_lint::language::{OXLINT_VERSION, Parser, Tool};
 use bun_lint::linter::{
     FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
 };
@@ -1185,7 +1185,7 @@ impl Run<'_> {
         if options.env_info {
             let _ = writeln!(
                 self.out.stdout,
-                "Environment Info:\n\nBun version: {}\nESLint version: {ESLINT_VERSION} (the version bun lint is compatible with)\nTypeScript version: {}",
+                "Environment Info:\n\nBun version: {}\nESLint version: {ESLINT_VERSION} (the version bun lint is compatible with)\nTypeScript version: {}\noxlint version: {OXLINT_VERSION} (the version bun lint is compatible with)",
                 BStr::new(environment.version),
                 BStr::new(bun_sema_driver::TYPESCRIPT_VERSION.to_bytes()),
             );

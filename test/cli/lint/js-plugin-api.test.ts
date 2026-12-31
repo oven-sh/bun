@@ -2501,9 +2501,16 @@ export default { meta: { name: "lazy" }, rules: { rule, kinds } };
         ...Object.fromEntries(Object.keys(kinds).map(it => [`api/${it}`, "a;\n"])),
       };
       // One thread, so that one VM sees all the files.
-      const { raw, exitCode } = await lint(files, ["-f", "json", "--threads", "1"]);
+      const [{ raw, exitCode }, info] = await Promise.all([
+        lint(files, ["-f", "json", "--threads", "1"]),
+        lint({}, ["--env-info"]),
+      ]);
       const diagnostics: Diagnostic[] = JSON.parse(raw).diagnostics;
       const found = Object.fromEntries(diagnostics.map(it => [slashes(it.filename), it.message.split("\n")]));
+      // The version that a plugin reads is the one that `--env-info` prints.
+      const version = info.raw.match(/^oxlint version: (\S+) /m)?.[1];
+      expect(version).toBeString();
+      expect(info.exitCode).toBe(0);
       const inScript = [
         "scopeManager frozen scopes:get,globalScope:get,getDeclaredVariables,acquire",
         "getDeclaredVariables/1,acquire/2",
@@ -2514,7 +2521,7 @@ export default { meta: { name: "lazy" }, rules: { rule, kinds } };
         'parserOptions frozen sourceType:get,ecmaFeatures {"sourceType":"script","ecmaFeatures":{"jsx":true,"globalReturn":false,"impliedStrict":false}}',
         "ecmaFeatures frozen jsx:get,globalReturn:get,impliedStrict:get",
         "parser frozen name,version,parse,VisitorKeys,Syntax:get,latestEcmaVersion,supportedEcmaVersions",
-        "oxlint,1.87.0,parse/2,17",
+        `oxlint,${version},parse/2,17`,
         "Error: `context.languageOptions.parser.parse` not implemented yet.",
         "frozen 3,5,6,7,8,9,10,11,12,13,14,15,16,17",
         "Syntax true,,true,true,Program",

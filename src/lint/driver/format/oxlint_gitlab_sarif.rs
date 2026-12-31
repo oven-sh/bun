@@ -10,13 +10,10 @@ use crate::print_config::write_indented;
 use crate::results::FileResult;
 use bun_core::strings;
 use bun_lint::json::{object, text};
-use bun_lint::language::Tool;
+use bun_lint::language::{OXLINT_VERSION, Tool};
 use bun_lint::linter::{LintMessage, oxlint_category};
 use bun_lint::options::Json;
 use bun_lint::rule::Plugin;
-
-/// The oxlint version to report. With an oxlint config, this output claims to be oxlint's.
-const VERSION: &[u8] = b"1.87.0";
 
 fn for_each(results: &[FileResult], meta: &Meta, mut print: impl FnMut(&LintMessage, Info)) {
     for result in results.iter().filter(|it| !it.messages.is_empty()) {
@@ -261,7 +258,7 @@ pub(super) fn write_sarif(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     let (name, version, page): (&[u8], &[u8], &[u8]) = match meta.flavor.tool() {
         Tool::Oxlint => (
             b"oxlint",
-            VERSION,
+            OXLINT_VERSION.as_bytes(),
             b"https://oxc.rs/docs/guide/usage/linter.html",
         ),
         Tool::Eslint => (b"bun lint", meta.version, b"https://bun.com/docs/lint"),

@@ -1,5 +1,14 @@
 // The steps of node:events that have to be atomic where threads share an emitter. emit() needs no lock: a list of listeners is replaced, never changed.
-const { lock, unlock, exclusively, markAsOfThisThread, leavesCallToItsThread } = require("internal/threads");
+const {
+  lock,
+  unlock,
+  exclusively,
+  markAsOfThisThread,
+  leavesCallToItsThread,
+  becomeOwner,
+  refuseOtherThreads,
+  ofThread,
+} = require("internal/threads");
 const { FixedQueue } = require("internal/fixed_queue");
 
 type ListenerList = $Node.Listener[] & { warned?: boolean };
@@ -152,6 +161,8 @@ class Wait {
   }
 }
 
+const kForwardEvents = "Forward the events to an EventEmitter, which any thread can iterate";
+
 /** What the iterator of events.on() holds: events that nobody has asked for yet, or calls of next() that wait. */
 class EventQueue extends Wait {
   size = 0;
@@ -160,8 +171,22 @@ class EventQueue extends Wait {
   #waiting = new FixedQueue<Promise<unknown>>();
   #error: unknown = null;
   #finished = false;
+  declare $owningThread: number | undefined;
+
+  /** The iterator resumes its source and removes its listeners, which some sources allow only on their own thread. */
+  constructor(source: any, isEventTarget: boolean) {
+    super();
+    const hasOwner = source?.$owningThread !== undefined;
+    if (hasOwner) refuseOtherThreads(source, "This emitter", kForwardEvents);
+    this.$owningThread = hasOwner || isEventTarget ? becomeOwner() : undefined;
+  }
+
+  checkThread(): void {
+    if (this.$owningThread !== undefined) refuseOtherThreads(this, "This iterator", kForwardEvents);
+  }
 
   next(emitter: any, lowWatermark: number): Promise<unknown> {
+    this.checkThread();
     let value: unknown;
     let error: unknown;
     let done = false;
@@ -239,4 +264,21 @@ class EventQueue extends Wait {
   }
 }
 
-export default { add, remove, removeAllUnheard, clear, Wait, EventQueue };
+const newRejectionState = () => ({ emitter: undefined as unknown });
+
+/** In place of turning off the emitter's `kCapture` for a while, which other threads would see. */
+function emitRejection(emitter: any, error: unknown): void {
+  const state = ofThread(newRejectionState);
+  state.emitter = emitter;
+  try {
+    emitter.emit("error", error);
+  } finally {
+    state.emitter = undefined;
+  }
+}
+
+function isEmittingRejection(emitter: unknown): boolean {
+  return ofThread(newRejectionState).emitter === emitter;
+}
+
+export default { add, remove, removeAllUnheard, clear, emitRejection, isEmittingRejection, Wait, EventQueue };

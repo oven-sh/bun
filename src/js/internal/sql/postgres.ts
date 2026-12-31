@@ -305,6 +305,7 @@ class ListenSubscription {
     onlisten: OnListen | undefined,
   ) {
     this.channel = channel;
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
     this.#connection = connection;
     this.#registered = registered.add(this);
     this.#onnotify = onnotify;
@@ -312,6 +313,7 @@ class ListenSubscription {
   }
 
   unlisten(): Promise<void> {
+    if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A subscription", "Call unlisten() there");
     const connection = this.#connection;
     if (connection === null) return Promise.$resolve(undefined);
     this.#connection = null;

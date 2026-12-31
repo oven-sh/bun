@@ -35,15 +35,55 @@ function createSinkOfConsole(): any {
 }
 
 /** Not with process.emitWarning(): no tick runs during an exit, and a listener may use the same stream. */
-function warnOnce(message: string): void {
+function warnOnce(message: string, advice = ""): void {
   // --no-warnings leaves out the default listener.
   if (process.listenerCount("warning") === 0 || require("internal/threads").hasWarned(message)) return;
-  const written = writeError(`Warning: ${message}\n`);
+  const written = writeError(`Warning: ${message}${advice}\n`);
   if (typeof written !== "number") written.$then(undefined, () => {});
 }
 
-function warnOfDroppedMessage(): void {
-  warnOnce("A Console dropped a message because its stream belongs to another thread");
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
+
+function warnOfDroppedMessage({ message = "" }: Error): void {
+  const endOfFirstSentence = StringPrototypeIndexOf.$call(message, ". ");
+  const advice = endOfFirstSentence === -1 ? "" : StringPrototypeSlice.$call(message, endOfFirstSentence);
+  warnOnce("A Console dropped a message because its stream belongs to another thread", advice);
+}
+
+function ignoredByConsole() {}
+
+/** `listeners()` gives `ignoredByConsole` for that of any thread. */
+function newErrorIgnorer() {
+  const ignore = () => {};
+  ignore.listener = ignoredByConsole;
+  return ignore;
+}
+
+/** For a Console whose write has failed. Another thread could use up or remove a listener that they have in common. */
+function ignoreNextError(stream: $Node.Writable, listenerDuringWrites: Function): void {
+  // That of pipe() throws the error if there is no other.
+  const listeners = stream.listeners("error");
+  for (let i = 0; i < listeners.length; i++) {
+    if (listeners[i] !== ignoredByConsole && listeners[i] !== listenerDuringWrites) return;
+  }
+  const ignore = require("internal/threads").ofThread(newErrorIgnorer);
+  if (stream.listenerCount("error", ignore) !== 0) return;
+  stream.on("error", ignore);
+  // destroy() emits the error in a tick that it has yet to queue.
+  process.nextTick(() => process.nextTick(() => stream.removeListener("error", ignore)));
+}
+
+/** What becomes `console[Symbol.asyncIterator]`. */
+function keepLinesToReader<T extends AsyncGenerator>(stdin: ReadableStream, lines: () => T): () => T {
+  const { refuseOtherThreads, keepGenerator } = require("internal/threads");
+  const what = "The reader of stdin";
+  const instead = "Read the lines there, and pass them to other threads";
+  refuseOtherThreads(stdin, what, instead);
+  return function ConsoleAsyncIterator() {
+    refuseOtherThreads(stdin, what, instead);
+    return keepGenerator(lines(), what, instead);
+  };
 }
 
 /**
@@ -251,5 +291,7 @@ export default {
   createSinkOfConsole,
   warnOnce,
   warnOfDroppedMessage,
+  ignoreNextError,
+  keepLinesToReader,
   createStreamOfWorker,
 };

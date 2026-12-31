@@ -397,7 +397,6 @@ public:
     // These cannot wait. They leave their work to the thread that is in a call, if there is one.
     void didCollect(WebCore::JSSQLStatement*);
     void didCollectDatabase();
-    void didAbandonRun(WebCore::JSSQLStatement*, int runCount);
     static void didEndThread(Bun::ThreadState&);
 
     // Also guards VersionSqlite3::statements, and keeps those cells from being destroyed.
@@ -441,7 +440,6 @@ private:
     Seconds m_patience { defaultPatience };
     Vector<SqlitePtr<sqlite3_stmt>> m_collected;
     Vector<ThreadID> m_endedThreads;
-    Vector<std::pair<WebCore::JSSQLStatement*, int>> m_abandonedRuns;
     bool m_mustClose { false };
 
     // The rest of the call runs no script, so it cannot be waiting for a waiter.
@@ -2717,12 +2715,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_COPY_FOR_THREADS(jsSQLStatementFunctionIterateEnd,
     auto* castedThis = dynamicDowncast<JSSQLStatement>(callFrame->thisValue());
 
     ConnectionUse use;
-    if (JSC::threadsEnabled() && !use.begin(lexicalGlobalObject, castedThis)) [[unlikely]] {
-        // The generator ends with this error, so nothing else would close its cursor.
-        if (castedThis->version_db && castedThis->version_db->shared && callFrame->argument(0).isInt32())
-            castedThis->version_db->shared->didAbandonRun(castedThis, callFrame->argument(0).asInt32());
+    if (JSC::threadsEnabled() && !use.begin(lexicalGlobalObject, castedThis)) [[unlikely]]
         return {};
-    }
     if (!castedThis) [[unlikely]]
         return throwVMError(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected SQLStatement"_s));
 
@@ -3426,7 +3420,7 @@ NEVER_INLINE void SharedConnection::leave()
     if (std::exchange(m_mayHaveNewTimeout, false) && m_connection.db) [[unlikely]]
         readBusyTimeout();
     Locker locker { lock };
-    while (m_mustClose || !m_collected.isEmpty() || !m_endedThreads.isEmpty() || !m_abandonedRuns.isEmpty()) [[unlikely]]
+    while (m_mustClose || !m_collected.isEmpty() || !m_endedThreads.isEmpty()) [[unlikely]]
         cleanUp();
     m_isOnlyInSQLite.store(false, std::memory_order_relaxed);
 
@@ -3453,12 +3447,11 @@ void SharedConnection::cleanUp()
     const bool keeperHasEnded = endedThreads.contains(m_keeper);
     Vector<sqlite3_stmt*> abandonedCursors;
     for (auto* statement : m_cursors) {
-        if (auto* stmt = statement->stmt.get(); stmt && (keeperHasEnded || m_abandonedRuns.contains(std::pair { statement, WebCore::runCount(stmt) }))) {
+        if (auto* stmt = statement->stmt.get(); stmt && keeperHasEnded) {
             abandonedCursors.append(stmt);
             statement->abandonedRun = WebCore::runCount(stmt);
         }
     }
-    m_abandonedRuns.clear();
     lock.unlock();
 
     WTF::SetForScope forbidScript { Bun::sqliteScriptIsForbidden, true };
@@ -3510,15 +3503,9 @@ void SharedConnection::didCollect(WebCore::JSSQLStatement* statement)
     requestCleanup([&] {
         m_connection.statements.remove(statement);
         m_cursors.removeFirst(statement);
-        m_abandonedRuns.removeAllMatching([&](auto& run) { return run.first == statement; });
         if (statement->stmt)
             m_collected.append(WTF::move(statement->stmt));
     });
-}
-
-void SharedConnection::didAbandonRun(WebCore::JSSQLStatement* statement, int runCount)
-{
-    requestCleanup([&] { m_abandonedRuns.append({ statement, runCount }); });
 }
 
 void SharedConnection::didCollectDatabase()

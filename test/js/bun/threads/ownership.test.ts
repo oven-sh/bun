@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { compiled, interpreted } from "./schedules";
 
 const fixture = join(import.meta.dir, "ownership-fixture.js");
 
-async function run(cmd: string[], env = {}) {
-  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+async function run(cmd: string[], env = {}, options = {}) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe", ...options });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
@@ -60,11 +62,13 @@ const envOfCase: Record<string, object> = {
   "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
 };
 
+const carriers: [string, object][] = [
+  ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
+  ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
+];
+
 function testCases(command: () => string[]) {
-  describe.each([
-    ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
-    ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
-  ])("%s", (_, env) => {
+  describe.each(carriers)("%s", (_, env) => {
     async function check(name: string) {
       const result = await run([...command(), name], { ...env, ...envOfCase[name] });
       expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
@@ -235,4 +239,41 @@ describe("bun compile", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   testCases(() => [executable()]);
+});
+
+describe.each([
+  ["interpreted", interpreted],
+  ["compiled", compiled],
+])("another thread is refused before anything changes, %s", (_, build) => {
+  const file = "ownership-refusals-fixture.js";
+  const command = build(file);
+  const source = readFileSync(join(import.meta.dir, file), "utf8");
+  const names = Array.from(source.matchAll(/^  async "(.+)"\(\) \{/gm), ([, name]) => name);
+
+  test.concurrent("code that outlives its Thread fails the process, and a Console warns", async () => {
+    const advice =
+      "That thread has ended. To keep it alive, return or await the promise of its work in the Thread's function";
+    const { stderr, exitCode } = await run([...command(), "outlive"]);
+    expect(stderr.match(/^(Warning|ConcurrentAccessError): .*/gm)).toEqual([
+      `Warning: A Console dropped a message because its stream belongs to another thread. ${advice}`,
+      `ConcurrentAccessError: A stream can only be used by the thread that created it. ${advice}`,
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("no case is left out", async () => {
+    expect(await run([...command(), "list"])).toEqual({ stdout: names.join("\n") + "\n", stderr: "", exitCode: 0 });
+  });
+
+  describe.each(carriers)("%s", (_, env) => {
+    test.concurrent.each(names)("%s", async name => {
+      using dir = tempDir("threads-refusals", { dir: { a: "", b: "", c: "" } });
+      const result = await run(
+        [...command(), name],
+        { ...env, COMMAND: JSON.stringify(command()) },
+        { cwd: String(dir), stdin: Buffer.from("a\nb\nc") },
+      );
+      expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+    });
+  });
 });

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 63bc5b875d0f0a3dd7f2678873ded379a135bf0fea3787c98f72476af1ce1897.
+// Written against that file with the SHA-256 233069b68f15d8d1525376196cf33331330e380aaaadabf08c98b6d9df948d38.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -975,7 +975,7 @@ function writeFast(
     return result;
   }
 }
-if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast, true);
 
 // One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
 function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStream["_writableState"] | undefined) {
@@ -1048,6 +1048,7 @@ writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | 
 };
 
 writeStreamPrototype.close = function (this: $Node.WriteStream, cb?: ErrorCallback) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   if (cb) {
     if (this.closed) {
       process.nextTick(cb);

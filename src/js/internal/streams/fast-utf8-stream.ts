@@ -109,7 +109,7 @@ class Utf8Stream extends EventEmitter {
     } = options as any;
 
     super();
-    if (USES_THREADS) require("internal/threads").takeOwnership(this);
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
 
     fd ??= dest;
 
@@ -886,5 +886,7 @@ function mergeBuf(bufs, len) {
 
   return Buffer.concat(bufs, len);
 }
+
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Utf8Stream.prototype.write);
 
 export default Utf8Stream;

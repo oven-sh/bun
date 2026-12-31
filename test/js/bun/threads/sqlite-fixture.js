@@ -319,15 +319,19 @@ const cases = {
     release();
   },
 
-  "what becomes of the iterator of an ended thread is told"() {
+  async "what becomes of the iterator of an ended thread is told"() {
     using db = open(1, "cursor.db");
     const leave = text =>
       elsewhere(() => {
         const iterator = db.prepare(text).iterate();
         iterator.next();
-        return iterator;
+        // This runs on the thread that takes the place of the ended one.
+        const pull = () => iterator.next();
+        return { iterator, response: new Response(new ReadableStream({ pull }, { highWaterMark: 0 })) };
       });
-    refused(() => leave("values (1), (2)").next(), /thread that began it has ended/);
+    const { iterator, response } = leave("values (1), (2)");
+    refused(() => iterator.next(), /^The iterator of a statement can only be used by the thread that created it/);
+    await assert.rejects(response.text(), { name: "ConcurrentAccessError", message: /thread that began it has ended/ });
     using reader = open(1, "cursor.db");
     reader.run("begin; select * from t");
     leave("insert into t (n) values (1) returning n");
@@ -385,14 +389,22 @@ const cases = {
 
   "closing an iterator after a timeout does not wait again"() {
     doesNotWait(db => {
-      const iterator = db.prepare("values (1), (2)").iterate();
+      const meet = barrier(2);
+      const keep = elsewhere(() => db.transaction(() => (meet(), meet())));
+      const statement = db.prepare("values (1), (2)");
+      const iterator = statement.iterate();
       iterator.next();
-      return elsewhere(() => {
-        timesOut(() => numbers(db));
-        const start = performance.now();
-        timesOut(() => iterator.return());
-        return performance.now() - start;
-      });
+      // It takes the cursor from the iterator, so that another thread can get the connection.
+      statement.all();
+      const thread = new Thread(keep);
+      meet();
+      timesOut(() => numbers(db));
+      const start = performance.now();
+      timesOut(() => iterator.return());
+      const time = performance.now() - start;
+      meet();
+      thread.join();
+      return time;
     });
   },
 
@@ -419,7 +431,7 @@ const cases = {
     });
   },
 
-  "an iterator that is refused lets go of the connection"() {
+  "an iterator that has refused a thread keeps its rows and the connection"() {
     using db = open(20);
     const statement = db.prepare("values (1), (2), (3)");
     function start() {
@@ -429,10 +441,17 @@ const cases = {
     }
     for (const method of ["next", "return"]) {
       const iterator = start();
-      elsewhere(() => (timesOut(() => iterator[method]()), same(numbers(db), [])));
+      elsewhere(() => (refused(() => iterator[method](), /^The iterator/), timesOut(() => numbers(db))));
+      same([...iterator], [{ column1: 2 }, { column1: 3 }]);
+      elsewhere(() => same(numbers(db), []));
     }
+    const wrapped = start();
+    elsewhere(() => refused(() => wrapped.map(String).next(), /^The iterator/));
+    wrapped.return();
+    elsewhere(() => same(numbers(db), []));
     const [stale, current] = [start(), start()];
-    elsewhere(() => timesOut(() => stale.return()));
+    elsewhere(() => refused(() => stale.return(), /^The iterator/));
+    stale.return();
     same([...current], [{ column1: 2 }, { column1: 3 }]);
   },
 
@@ -590,13 +609,15 @@ const cases = {
 
   "no thread sees exit close an iterator"() {
     const db = open();
-    let rows;
+    const statement = db.prepare("values (1), (2), (3)");
+    let run;
     function keep(stay) {
-      rows = db.prepare("values (1), (2), (3)").iterate();
-      rows.next();
+      statement.iterate().next();
+      run = statement.native.runCount;
       stay();
     }
-    exitWhileKept(keep, () => rows.next(), 1);
+    // The iterator itself would refuse the thread without a wait.
+    exitWhileKept(keep, () => statement.native.iterateNext(run), 1);
   },
 
   "what stays with one thread"() {

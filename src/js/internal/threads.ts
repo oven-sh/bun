@@ -7,6 +7,8 @@ const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "js
 /** This Thread does not report it as uncaught or unhandled. It must be new. */
 const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
+/** `becomeOwner` for an object that may never be checked. That function and every check keep a Thread on its VM. */
+const becomeOwnerThatMayMove: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwnerThatMayMove", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
 const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsTakeOwnership", 1);
 /** `takeOwnership` of an object that `callOnThreadOf` may be given. */
@@ -25,7 +27,8 @@ const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFu
   "jsCallOnThreadOf",
   2,
 );
-const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
+/** If a Thread owns `object`, the error also tells how to keep that from ending. */
+const throwConcurrentAccessError: (message: string, object?: unknown, owningThread?: number) => never = $newCppFunction(
   "InternalThreads.cpp",
   "jsThrowConcurrentAccessError",
   1,
@@ -297,7 +300,7 @@ function returnToThreadOf(marked: object) {
 function refusesThisThread(stream: any): boolean {
   const owner = stream.$owningThread;
   if (owner === undefined || owner === currentThread().owner) return false;
-  return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+  return isKeptToAnotherThread(stream, owner);
 }
 
 /** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
@@ -364,13 +367,57 @@ function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): 
 }
 
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
-  if (isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
-    throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
+  if (isKeptToAnotherThread(object, owner))
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it`, object, owner);
+}
+
+function isKeptToAnotherThread(object: unknown, owner: number | undefined): boolean {
+  return isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object);
+}
+
+/** `checkOwner`, with a sentence that tells the program what to do instead. */
+function refuseOtherThreads(object: any, what: string, instead: string): void {
+  const owner = object?.$owningThread;
+  if (owner !== currentThread().owner && isKeptToAnotherThread(object, owner))
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it. ${instead}`, object, owner);
+}
+
+/** Keeps a generator to this thread, or to that of `owned`. A refusal from inside would finish it, and its owner would see a clean end. */
+function keepGenerator<T extends Generator | AsyncGenerator>(
+  generator: T,
+  what: string,
+  instead: string,
+  owned: object = { $owningThread: becomeOwner() },
+): T {
+  return {
+    __proto__: Object.$getPrototypeOf(generator),
+    next(value: unknown) {
+      refuseOtherThreads(owned, what, instead);
+      return generator.next(value);
+    },
+    return(value: unknown) {
+      refuseOtherThreads(owned, what, instead);
+      return generator.return(value);
+    },
+    throw(error: unknown) {
+      refuseOtherThreads(owned, what, instead);
+      return generator.throw(error);
+    },
+  } as unknown as T;
+}
+
+/** To put in place of a generator method without parameters, whose body cannot refuse the call. */
+function keepGeneratorsOf<T extends Generator | AsyncGenerator>(method: () => T, what: string, instead: string) {
+  function kept(this: object): T {
+    refuseOtherThreads(this, what, instead);
+    return keepGenerator(method.$call(this), what, instead, this);
+  }
+  return Object.$defineProperty(kept, "name", { __proto__: null, value: method.name } as PropertyDescriptor);
 }
 
 /** Throws what native code would throw for this native SecureContext when it is too late. */
 function checkSecureContext(context: unknown): void {
-  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
+  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread", context);
 }
 
 function refusalOfSecureContext(context: unknown): Error | undefined {
@@ -412,11 +459,11 @@ function checkReader(stream: any): void {
   if (typeof checkIsReader === "function") checkIsReader();
 }
 
-const methodsThatCheckOwner = new SafeWeakMap<object, true>();
+const methodsThatCheckOwner = new SafeWeakMap<object, boolean>();
 
 /** What a program puts in its place may work on any thread. */
-function markAsCheckingOwner(method: object): void {
-  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, true);
+function markAsCheckingOwner(method: object, exceptForStdio = false): void {
+  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, exceptForStdio);
 }
 
 function checksOwner(method: object): boolean {
@@ -427,7 +474,8 @@ function checksOwner(method: object): boolean {
 function checkDestination(stream: any): void {
   if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
   // The sink of a tty.WriteStream for one of these is shared.
-  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+  if (WeakMapPrototypeGet.$call(methodsThatCheckOwner, stream.write) && (stream.fd === 1 || stream.fd === 2)) return;
+  checkOwner(stream, "A stream");
 }
 
 /** Like `failsForSecureContext`. */
@@ -453,6 +501,9 @@ function checkPipeline(streams: unknown[]): void {
     if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkOwner(stream, "A stream");
     else checkDestination(stream);
   }
+  // Last, because it can make this thread the reader of process.stdin.
+  const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, streams[0] as object);
+  if (typeof checkIsReader === "function") checkIsReader();
 }
 
 const threadsInListen = new SafeWeakMap<object, object | undefined>();
@@ -564,6 +615,10 @@ function withCheckForFinished<Eos extends Function>(unchecked: Eos): Eos {
   return Object.assign(eos, unchecked);
 }
 
+function checkHandleToSend(handle: object): void {
+  refuseOtherThreads(handle, "A server or socket", "Start the child process on that thread, and call send() there");
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -602,6 +657,7 @@ export default {
   currentThread,
   noTickWaits,
   becomeOwner,
+  becomeOwnerThatMayMove,
   ofThread,
   perThread,
   lock,
@@ -613,6 +669,9 @@ export default {
   claimNumber,
   hasWarned,
   checkOwner,
+  refuseOtherThreads,
+  keepGenerator,
+  keepGeneratorsOf,
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,
@@ -632,6 +691,7 @@ export default {
   wasCutOff,
   excuseIfQuiet,
   excuseIfThreadIsEnding,
+  checkHandleToSend,
   checkNotSpawned,
   throwConcurrentAccessError,
   captureCallSites,

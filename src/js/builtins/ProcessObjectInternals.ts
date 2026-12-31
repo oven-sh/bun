@@ -287,6 +287,20 @@ export function getStdinStream(
     };
   }
 
+  if (USES_THREADS) {
+    const { pipe, unpipe } = stream;
+    stream.pipe = function (destination, options) {
+      // First, or a refused call could make this thread the reader.
+      require("internal/threads").checkDestination(destination);
+      checkIsReader();
+      return pipe.$call(this, destination, options);
+    };
+    stream.unpipe = function (destination) {
+      if (isOpen() && !isExiting()) checkIsReader();
+      return unpipe.$call(this, destination);
+    };
+  }
+
   const originalPause = stream.pause;
   stream.pause = function () {
     // "exit" listeners run on whichever thread exits.

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1dcdaafd3c84245e7dbb9840ca7ef175e41924fba90c83dffc18eedec3e5e40d.
+// Written against that file with the SHA-256 176be64f67a9528f8743ab943853dfbd4e91a1c394e087911cda1ba487f924bb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -367,6 +367,8 @@ function emitUnhandledRejectionOrErr(
 ) {
   if (typeof emitter[kRejection] === "function") {
     emitter[kRejection](err, type, ...args);
+  } else if (USES_THREADS) {
+    require("internal/shared_events").emitRejection(emitter, err);
   } else {
     // If the error handler throws, it is not catchable and it will end up in 'uncaughtException'.
     // We restore the previous value of kCapture in case the uncaughtException is present
@@ -1074,7 +1076,9 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
   let error: unknown = null;
   let finished = false;
   let size = 0;
-  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)() : undefined!;
+  const sharedQueue = USES_THREADS
+    ? new (require("internal/shared_events").EventQueue)(emitter, require("node:util/types").isEventTarget(emitter))
+    : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
@@ -1112,10 +1116,12 @@ function on(emitter: EmitterOrTarget, event: $Node.EventName, options: OnOptions
       },
 
       return() {
+        if (USES_THREADS) sharedQueue.checkThread();
         return closeHandler();
       },
 
       throw(err: unknown) {
+        if (USES_THREADS) sharedQueue.checkThread();
         if (!err || !(err instanceof Error)) {
           throw $ERR_INVALID_ARG_TYPE("EventEmitter.AsyncIterator", "Error", err);
         }
@@ -1440,7 +1446,7 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
     // from this[kCapture]. The default branch reads super.emit at call time
     // (Node routes through super.emit) so a userland monkeypatch of
     // EventEmitter.prototype.emit is observed like it is for plain emitters.
-    if (this[kCapture]) {
+    if (this[kCapture] && !(USES_THREADS && require("internal/shared_events").isEmittingRejection(this))) {
       ("unlikely");
       ArrayPrototypeUnshift.$call(args, emitWithRejectionCapture, this, event);
     } else {

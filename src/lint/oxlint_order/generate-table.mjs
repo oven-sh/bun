@@ -45,16 +45,24 @@ const both = {
   "unicorn/prefer-number-properties": "Once",
 };
 
+// The rules that follow a later oxlint than `OXC_DIR`, with how that version's `rule_runner_impls.rs` runs them.
+const later = {
+  // oxlint 1.94.0 (oxc#28252)
+  "vitest/require-awaited-expect-poll": { runs: "Run", kinds: ["CallExpression"] },
+};
+
 const kebab = module => module.split("::")[0].replaceAll("_", "-");
 const rules = [];
 const impls = readFileSync(join(generated, "rule_runner_impls.rs"), "utf8");
 for (const [, plugin, module, body] of impls.matchAll(
   /impl RuleRunner\s+for\s+crate::rules::(\w+)::([\w:]+)::\w+\s*\{(.*?)\n\}/gs,
 )) {
-  const types = /NODE_TYPES: Option<&AstTypesBitset> =\s*(None|Some\(.*?\));/s.exec(body)[1];
-  const kinds = types === "None" ? undefined : [...types.matchAll(/AstType::(\w+)/g)].map(it => it[1]).sort();
-  const runs = /RuleRunFunctionsImplemented::(\w+)/.exec(body)[1];
   const name = kebab(module);
+  const types = /NODE_TYPES: Option<&AstTypesBitset> =\s*(None|Some\(.*?\));/s.exec(body)[1];
+  const { kinds, runs } = later[`${plugin}/${name}`] ?? {
+    kinds: types === "None" ? undefined : [...types.matchAll(/AstType::(\w+)/g)].map(it => it[1]).sort(),
+    runs: /RuleRunFunctionsImplemented::(\w+)/.exec(body)[1],
+  };
   if (notBuiltIn.includes(plugin)) continue;
   if (!plugins[plugin]) throw new Error(`a new plugin: ${plugin}`);
   const when =

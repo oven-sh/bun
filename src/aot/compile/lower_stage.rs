@@ -873,6 +873,15 @@ impl Build<'_> {
             texts.extend([promised_types()]);
             texts
         };
+        let provide = |already_read| {
+            let loaders = self.options.load.loaders.iter();
+            let schemas = loaders.filter(|it| it.1 == bun_ast::Loader::Proto);
+            driver::host::Provided {
+                already_read,
+                schema_extensions: Some(schemas.map(|it| it.0.clone()).collect()),
+                ..Default::default()
+            }
+        };
         let request = driver::Request {
             cwd: &self.options.code.working_directory,
             project: self.options.code.tsconfig_override.as_deref(),
@@ -920,10 +929,7 @@ impl Build<'_> {
         // By file: where an error about something other than a name starts, and the furthest end of those up to it.
         let mut spans: FxHashMap<Vec<u8>, Vec<(u32, u32)>> = FxHashMap::default();
         let mut reported_by_project: Vec<driver::Diagnostic> = Vec::new();
-        let provided = driver::host::Provided {
-            already_read: read_texts_of_build(),
-            ..Default::default()
-        };
+        let provided = provide(read_texts_of_build());
         let (reported, unasked): (Places, FxHashSet<Vec<u8>>) =
             driver::check_provided_then(&request, provided, |report| {
                 let reported = report.diagnostics.iter();
@@ -982,10 +988,7 @@ impl Build<'_> {
         others.retain(|path| paths.binary_search(path).is_err());
         others.shared_sort();
         if !others.is_empty() {
-            let provided = driver::host::Provided {
-                already_read: read_texts_of_build(),
-                ..Default::default()
-            };
+            let provided = provide(read_texts_of_build());
             let request = driver::Request {
                 paths: &others,
                 ..request
@@ -1017,10 +1020,7 @@ impl Build<'_> {
         candidates.dedup();
         let mut already_read = read_texts_of_build();
         already_read.extend(runtime_types::read_all());
-        let provided = driver::host::Provided {
-            already_read,
-            ..Default::default()
-        };
+        let provided = provide(already_read);
         let request = driver::Request {
             paths: &candidates,
             // The libraries are the build's: without a configuration file they don't have the DOM.

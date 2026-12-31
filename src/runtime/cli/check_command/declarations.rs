@@ -25,8 +25,8 @@ use bun_threading::Guarded;
 use super::typed_files::NotedModuleTypes;
 use super::{
     Entries, KillSwitch, Paths, already_read, command_runs_external_code, has_types_with,
-    log_data_of, provided_content_mappers, request, script_kind_of, script_kinds_by_extension,
-    with_pages,
+    log_data_of, provided_content_mappers, request, schema_extensions, script_kind_of,
+    script_kinds_by_extension, with_pages,
 };
 
 /// A package without a configuration file is written for every runtime: it gets the globals that all of them have.
@@ -44,8 +44,8 @@ const PRIVATE_FIELD_IS_NOT_DECLARED: u32 = 1111;
 
 pub(crate) struct DeclarationFile {
     pub(crate) source: Vec<u8>,
-    /// `source` with the extension of its declaration file (`ChangeToDeclarationExtension`). Empty unless the checker
-    /// emitted the file, or inferred it from data.
+    /// `source` with the extension of its declaration file (`ChangeToDeclarationExtension`). Empty for a schema, and
+    /// unless the checker emitted the file or inferred it from data.
     pub(crate) beside_source: Vec<u8>,
     /// The build spells its module specifiers for the place where it writes the file.
     pub(crate) declarations: Declarations,
@@ -296,6 +296,7 @@ fn emit_declarations(
         };
         let provided = Provided {
             already_read: already_read(cwd, &mut sources.iter().copied()),
+            schema_extensions: schema_extensions(loaders),
             content_mappers: provided_content_mappers(content_mappers.cloned()),
             build_files: BuildFiles {
                 publishes_types: true,
@@ -650,8 +651,12 @@ fn emit_file(
         let files = checker.p.files;
         let (options, case_sensitivity) = (files.options, files.case_sensitivity);
         let source = checker.file_path(file);
-        let beside_source = change_to_declaration_extension(options, source, case_sensitivity);
-        found.beside_source = bundler_path(&beside_source);
+        let is_mapped = options.content_mapper_file_matcher.find(source).is_some();
+        // `a.d.proto.ts` takes `allowArbitraryExtensions`, and `a.proto.d.ts` doesn't.
+        if is_mapped || !source.ends_with(b".proto") {
+            let beside_source = change_to_declaration_extension(options, source, case_sensitivity);
+            found.beside_source = bundler_path(&beside_source);
+        }
     }
     let is_written_for_it = emitted.is_none() && found.declarations.is_module;
     for it in entry_points {

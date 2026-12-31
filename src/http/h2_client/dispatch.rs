@@ -32,6 +32,9 @@ pub(crate) fn parse_frames(session: &mut ClientSession, buf: &[u8]) -> usize {
                 consumed += FRAME_HEADER_SIZE + payload.len();
             }
             Ok(NextFrame::NeedHeader | NextFrame::Partial { .. }) => break,
+            Err(_) if !session.settings_received && buf.starts_with(b"HTTP/1.") => {
+                session.fatal_error = Some(crate::Error::HTTP2Unsupported);
+            }
             Err(err) => session.fatal_error = Some(error_for(err.code)),
         }
     }
@@ -169,7 +172,13 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
                 Some(stream_ptr) => {
                     session.stream_progressed = true;
                     session.liveness_ping_spent = false;
-                    stream_mut(stream_ptr).headers_end_stream = end_stream;
+                    let stream = stream_mut(stream_ptr);
+                    if stream.remote_closed() {
+                        stream
+                            .fatal_error
+                            .get_or_insert(crate::Error::HTTP2ProtocolError);
+                    }
+                    stream.headers_end_stream = end_stream;
                 }
                 None if is_idle_stream(session, stream_id) => {
                     session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
@@ -263,15 +272,17 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
             let had_response = stream.remote_closed();
             stream.rst_done = true;
             stream.state = StreamState::Closed;
-            // RFC 9113 §8.1: RST_STREAM(NO_ERROR) is the server's "stop
-            // uploading, I've already sent the full response" signal —
-            // valid only if END_STREAM had already arrived. Otherwise the
-            // body is truncated and must surface as an error.
-            stream.fatal_error = match code {
-                ErrorCode::NO_ERROR if had_response => None,
-                ErrorCode::REFUSED_STREAM => Some(crate::Error::HTTP2RefusedStream),
-                _ => Some(crate::Error::HTTP2StreamReset),
-            };
+            // RFC 9113 §8.1: after END_STREAM it only says "stop uploading". Before it, the body is truncated.
+            if had_response {
+                return;
+            }
+            stream.fatal_error = Some(match code {
+                ErrorCode::REFUSED_STREAM => crate::Error::HTTP2RefusedStream,
+                ErrorCode::CANCEL => crate::Error::HTTP2Cancel,
+                ErrorCode::ENHANCE_YOUR_CALM => crate::Error::HTTP2EnhanceYourCalm,
+                ErrorCode::INADEQUATE_SECURITY => crate::Error::HTTP2InadequateSecurity,
+                _ => crate::Error::HTTP2StreamReset,
+            });
             stream.http1_required = code == ErrorCode::HTTP_1_1_REQUIRED;
         }
         Frame::GoAway {
@@ -343,7 +354,7 @@ fn decode_and_discard(session: &mut ClientSession, block: &[u8]) {
 
 /// HPACK-decode a header block at parse time. Runs for every
 /// END_HEADERS so the dynamic table stays in sync regardless of how many
-/// HEADERS frames arrive in one read. 1xx and trailers are decoded then
+/// HEADERS frames arrive in one read. 1xx is decoded then
 /// dropped; the final response is stored on the stream for delivery.
 fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: &[u8]) {
     let mut status: u32 = 0;
@@ -390,7 +401,7 @@ fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: 
             continue;
         }
         seen_regular = true;
-        if stream.status_code != 0 || malformed {
+        if (stream.status_code != 0 && !stream.wants_trailers) || malformed {
             continue;
         }
         if is_malformed_response_field(result.name, result.value) {
@@ -420,6 +431,8 @@ fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: 
     if stream.status_code != 0 {
         if !stream.headers_end_stream {
             stream.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+        } else if stream.wants_trailers {
+            stream.trailers = Some(Box::new(headers));
         }
         return;
     }

@@ -189,6 +189,7 @@ pub(crate) enum Counts {
     Everything,
     /// `[lint]` and `[fmt]`: the file is above the working directory.
     OnlyForTheTool,
+    OnlyLoaders,
 }
 
 impl<'a> SectionParser<'a> {
@@ -460,8 +461,10 @@ impl Parser<'_, '_> {
             self.add_error(json.loc, b"bunfig expects an object { } at the root")?;
         }
 
-        if self.counts == Counts::OnlyForTheTool {
-            return self.read_for_tool(&json);
+        match self.counts {
+            Counts::Everything => {}
+            Counts::OnlyForTheTool => return self.read_for_tool(&json),
+            Counts::OnlyLoaders => return self.load_loaders(&json),
         }
 
         if let Some(expr) = json.get(b"logLevel") {
@@ -1223,6 +1226,10 @@ impl Parser<'_, '_> {
             }
         }
 
+        self.load_loaders(&json)
+    }
+
+    fn load_loaders(&mut self, json: &Expr) -> crate::Result<()> {
         if let Some(expr) = json.get(b"loader") {
             let obj = self.expect_object(&expr)?;
             let properties = obj.properties.slice();

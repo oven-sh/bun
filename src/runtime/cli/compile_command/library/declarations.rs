@@ -24,7 +24,7 @@ use bun_sema_driver::host::{package_around, to_native};
 use super::package_files::find_own_names;
 use crate::cli::check_command::{DeclarationFile, Origin, has_types};
 
-const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
+const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 9] = [
     (b".tsx", b".d.ts"),
     (b".ts", b".d.ts"),
     (b".mts", b".d.mts"),
@@ -33,6 +33,7 @@ const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
     (b".js", b".d.ts"),
     (b".mjs", b".d.mts"),
     (b".cjs", b".d.cts"),
+    (b".proto", b".proto.d.ts"),
 ];
 const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 4] = [
     (b".d.ts", b".js"),

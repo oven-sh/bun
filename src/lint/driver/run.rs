@@ -98,6 +98,8 @@ pub struct Environment<'e> {
     pub is_github_action: bool,
     /// TypeScript's `lib.*.d.ts`, for the rules that need types.
     pub libs: bun_sema_driver::Libs<'e>,
+    /// `Provided::schema_extensions`
+    pub schema_extensions: &'e (dyn Fn() -> Option<Vec<Vec<u8>>> + Sync),
     /// Writes the start of a long report to standard output. The rest is in [`Outcome::stdout`].
     pub print_early: &'e (dyn Fn(&[u8]) + Sync),
     /// Runs a script to completion. `Ok` is what it printed to standard output. `Err` is why it failed.

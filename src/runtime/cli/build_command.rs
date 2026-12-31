@@ -23,6 +23,19 @@ fn cli_start_time() -> i128 {
     crate::cli::start_time()
 }
 
+fn warn_about_schemas_as_entry_points(args: &api::TransformOptions) {
+    let chosen = || args.loaders.iter().flat_map(|it| &it.extensions);
+    let mut schemas = args
+        .entry_points
+        .iter()
+        .filter(|it| it.ends_with(b".proto"));
+    if schemas.any(|path| !chosen().any(|extension| path.ends_with(extension))) {
+        bun_core::warn!(
+            "A .proto entry point is compiled to a module. To embed the file instead, pass --loader=.proto:file"
+        );
+    }
+}
+
 pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
     !entry_points.is_empty() && entry_points.iter().all(|path| path.ends_with(b".html"))
 }
@@ -81,6 +94,10 @@ impl BuildCommand {
 
         if ctx.bundler_options.library {
             super::compile_command::configure_library(ctx);
+        }
+
+        if ctx.bundler_options.compile {
+            warn_about_schemas_as_entry_points(&ctx.args);
         }
 
         let mut globstar = bun_glob::walk::Globstar::StopsAtSymlinks;

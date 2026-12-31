@@ -10,7 +10,7 @@ use bun_lint_driver::cli::{Options, UsageError};
 use bun_lint_driver::{Environment, Outcome, Script, Stream, bunfig, git};
 use bun_sys::{Fd, File};
 
-use super::check_command::working_directory;
+use super::check_command::{schema_extensions_of_the_runtime, working_directory};
 use super::command::{ContextData, Tag};
 use super::lint_js::Engines;
 use super::script_or_command::{arguments_before, directory_of_cwd, place_of_command};
@@ -54,7 +54,7 @@ fn cwd_before(command: &[u8]) -> Option<&'static [u8]> {
 
 /// Returns `--config=<path>` from `bun`'s own flags, which precede `command`. Without the `=`, the path is parsed as
 /// the command.
-fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
     (arguments_before(command).into_iter())
         .filter_map(|arg| {
             arg.strip_prefix(b"--config=")
@@ -334,6 +334,7 @@ pub(crate) fn run_and_exit(
     };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     let js_engine = Engines::default();
+    let schema_extensions = || schema_extensions_of_the_runtime(js_engine.cli_args()?);
     // `path.win32.resolve` needs it when a path is on a different drive than its base.
     bun_paths::fs::FileSystem::init(&working_directory());
     let environment = Environment {
@@ -350,6 +351,7 @@ pub(crate) fn run_and_exit(
         is_ai_agent: Output::is_ai_agent(),
         is_github_action: Output::is_github_action(),
         libs: bun_sema_driver::Libs::Bundled(super::typescript_libs::BUNDLED),
+        schema_extensions: &schema_extensions,
         print_early: &print_part,
         run_script: &run_script,
         run_git: &run_git,

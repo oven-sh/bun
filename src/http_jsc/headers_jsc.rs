@@ -27,6 +27,15 @@ pub fn from_fetch_headers(
     fetch_headers: Option<&FetchHeaders>,
     body_content_type: Option<&[u8]>,
 ) -> JsResult<Headers> {
+    try_from_fetch_headers(fetch_headers, body_content_type)
+        .ok_or_else(|| throw_headers_too_large(global))
+}
+
+/// `None` where [`from_fetch_headers`] throws.
+pub fn try_from_fetch_headers(
+    fetch_headers: Option<&FetchHeaders>,
+    body_content_type: Option<&[u8]>,
+) -> Option<Headers> {
     let content_type = body_content_type
         .filter(|_| !fetch_headers.is_some_and(|it| it.fast_has(HTTPHeaderName::ContentType)));
     let (mut count, mut length) = fetch_headers.map_or((0, 0), FetchHeaders::count);
@@ -34,9 +43,7 @@ pub fn from_fetch_headers(
         count += 1;
         length += b"Content-Type".len() + content_type.len();
     }
-    if u32::try_from(length).is_err() {
-        return Err(throw_headers_too_large(global));
-    }
+    u32::try_from(length).ok()?;
     let mut headers = Headers::default();
     headers.buf.reserve_exact(length);
     bun_core::handle_oom(headers.entries.ensure_total_capacity(count));
@@ -47,7 +54,7 @@ pub fn from_fetch_headers(
     if let Some(content_type) = content_type {
         headers.append(b"Content-Type", content_type);
     }
-    Ok(headers)
+    Some(headers)
 }
 
 pub(crate) fn h2_live_counts() -> H2LiveCounts {

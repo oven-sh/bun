@@ -754,7 +754,7 @@ declare module "bun" {
      * {@link Bun.embeddedFiles} entry) is served from memory, like
      * `new Response(blob)`. An {@link S3File} is rejected.
      */
-    type BaseRouteValue = Response | false | HTMLBundle | Blob | DirectoryRouteOptions;
+    type BaseRouteValue = Response | false | HTMLBundle | Blob | DirectoryRouteOptions | import("bun:grpc").Route;
 
     type Routes<WebSocketData, R extends string> = {
       [Path in R]:
@@ -763,7 +763,8 @@ declare module "bun" {
         | Partial<
             Record<
               HTTPMethod,
-              Handler<BunRequest<Path>, Server<WebSocketData>, Response> | Exclude<BaseRouteValue, false>
+              | Handler<BunRequest<Path>, Server<WebSocketData>, Response>
+              | Exclude<BaseRouteValue, false | import("bun:grpc").Route>
             >
           >;
     };
@@ -776,7 +777,7 @@ declare module "bun" {
             Record<
               HTTPMethod,
               | Handler<BunRequest<Path>, Server<WebSocketData>, Response | undefined | void>
-              | Exclude<BaseRouteValue, false>
+              | Exclude<BaseRouteValue, false | import("bun:grpc").Route>
             >
           >;
     };

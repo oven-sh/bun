@@ -92,7 +92,8 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // A third exception: the engine of WebKit 21abe0163801 (oven-sh/WebKit#1234). At its commit 0dc4110ba2 CI measured 71,453,020 and 19,433,820, against 70,371,648 and
 // 19,339,584 with the engine before it. The first bound is that and 346,980 of room for the commits behind 0dc4110ba2, which CI had not measured when this was set: with
 // them, and with what main got in the meantime, all of Bun is 234,112 bytes larger in a local link.
-const mostMappedBytes: Record<string, number> = { "": 71_800_000, "--trim": 27_340_000 };
+// And by 230,000 with oven-sh/bun#49414: before that engine it measured 70,601,103 with gRPC, against 70,371,648 without.
+const mostMappedBytes: Record<string, number> = { "": 72_030_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.

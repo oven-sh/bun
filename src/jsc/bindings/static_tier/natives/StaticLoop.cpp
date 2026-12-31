@@ -1042,6 +1042,11 @@ struct Wish {
     std::atomic<uint32_t> isAnswered = 0;
 };
 
+struct Sleeper : std::condition_variable {
+    // What "unpacedJobs" was when this thread last finished one.
+    uint64_t lastUnpaced = 0;
+};
+
 // To make it must not call malloc, as a deque would, since that may ask for it. See renewCreditOfThread.
 struct Pool {
     // It spins briefly. A loop that sleeps for the lock loses the time of many small jobs.
@@ -1055,7 +1060,18 @@ struct Pool {
     bool isLoopAway = false;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
-    std::vector<std::condition_variable*> sleepers;
+    std::vector<Sleeper*> sleepers;
+    uint64_t unpacedJobs = 0;
+    Sleeper* takeSleeper()
+    {
+        auto next = sleepers.rbegin();
+        // Each burst of calls on files shuffles them. Jobs like those of zlib would go round, and leave their large buffers with every thread.
+        // But a busy server takes 3% more CPU time unless it wakes the last one.
+        if (!waiting.front().isPaced && !Memory::hasServed)
+            next = std::ranges::max_element(next, sleepers.rend(), {}, &Sleeper::lastUnpaced);
+        auto* sleeper = *next;
+        return sleepers.erase(std::next(next).base()), sleeper;
+    }
     // Those that are suspended count as running.
     std::list<Job> waiting, running;
     // Once the queue has been long.
@@ -1210,8 +1226,8 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
         return pool().isWaking = true, locker.unlock(), pool().hasCaughtUp.notify_one();
     if (pool().isWaking || pool().sleepers.empty())
         return locker.unlock();
-    auto* sleeper = pool().sleepers.back();
-    pool().sleepers.pop_back(), pool().isWaking = true;
+    auto* sleeper = pool().takeSleeper();
+    pool().isWaking = true;
     locker.unlock(), sleeper->notify_one();
 }
 
@@ -1616,10 +1632,10 @@ static void freeSpare() { Bun__StaticCodec__freeSpare(), free(std::exchange(File
 static void* runJobs(void* formerHelper)
 {
     // It may be notified after this thread has ended.
-    auto& hasWork = *new std::condition_variable;
+    auto& hasWork = *new Sleeper;
     isInPool = true;
     std::unique_lock locker(pool().lock);
-    for (pool().starting -= !formerHelper;; runNextJob(locker)) {
+    for (pool().starting -= !formerHelper;;) {
         pool().idle++;
         for (bool hasSpare = true; !pool().letsThreadLeave() && !findsJob(locker);) {
             pool().sleepers.insert(hasSpare ? pool().sleepers.end() : pool().sleepers.begin(), &hasWork);
@@ -1638,6 +1654,9 @@ static void* runJobs(void* formerHelper)
             pool().threads--, pool().mustShrink = false, pool().leaver = syscall(SYS_gettid);
             return unlockAndWake(locker), freeSpare(), nullptr;
         }
+        bool isPaced = pool().waiting.front().isPaced;
+        if (runNextJob(locker); !isPaced)
+            hasWork.lastUnpaced = ++pool().unpacedJobs;
     }
 }
 

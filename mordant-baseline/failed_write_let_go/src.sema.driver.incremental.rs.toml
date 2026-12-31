@@ -1,0 +1,2 @@
+[bun_sema_driver]
+"failed_write_let_go:src/sema/driver/incremental.rs" = 1

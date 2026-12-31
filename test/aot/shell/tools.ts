@@ -6,7 +6,7 @@
 //   testaot         $TESTAOT, or `testaot` in the same three folders
 //   front end       $FRONT_END, or the Bun under test if `bun compile --aot-out=<file>` writes the program
 //   engine tests    the folder of the engine's IR text tests: $AOT_ENGINE_TESTS, or `aot-tests` beside the Bun under test, or
-//                   Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH, or in vendor/WebKit. No script in this folder needs it
+//                   Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH, or in vendor/jsc. No script in this folder needs it
 //   python3         on $PATH
 import { existsSync } from "fs";
 import { bunEnv, bunExe, isCI, isWindows } from "harness";
@@ -33,7 +33,7 @@ export const engineTests =
   process.env.AOT_ENGINE_TESTS ??
   [
     join(bunDirectory, "aot-tests"),
-    ...[process.env.BUN_WEBKIT_PATH, join(repository, "vendor", "WebKit")]
+    ...[process.env.BUN_WEBKIT_PATH, join(repository, "vendor", "jsc")]
       .filter(path => path !== undefined)
       .map(path => join(path, "Source", "JavaScriptCore", "aot", "tests")),
   ].find(existsSync);

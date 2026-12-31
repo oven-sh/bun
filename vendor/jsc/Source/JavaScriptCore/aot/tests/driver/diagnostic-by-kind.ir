@@ -1,0 +1,20 @@
+# a diagnostic is expected by its kind, with a count
+# RUN: verify
+# DIAGNOSTIC: EntryParametersMismatch 1
+
+module m0 path="main.js" displayPath="main.js"
+entry module=m0
+function f0 name="staleType" parameters=[{type=number}, {type=number}] results=[{type=number}] {
+  b0(v0: number, v1: boolean):
+    v2 = Add v0, v1
+    v3 = Mul v0, v0
+    v4 = Sub v3, v0
+    Return v4
+}
+function f1 name="typeOfTheSignature" parameters=[{type=number}, {type=number}] results=[{type=number}] {
+  b0(v0: number, v1: number):
+    v2 = Add v0, v1
+    v3 = Mul v0, v0
+    v4 = Sub v3, v0
+    Return v4
+}

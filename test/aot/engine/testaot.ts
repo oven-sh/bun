@@ -2,7 +2,7 @@
 // Bun's table of built-ins. `testaot` runs them. CI packs it beside the Bun under test, with `jsc` and the folder `aot-tests`.
 //
 //   testaot      $TESTAOT, or beside the Bun under test, or in build/release-local, or in build/release
-//   aot-tests    $AOT_ENGINE_TESTS, or beside the Bun under test, or aot/tests in $BUN_WEBKIT_PATH or vendor/WebKit
+//   aot-tests    $AOT_ENGINE_TESTS, or beside the Bun under test, or aot/tests in $BUN_WEBKIT_PATH or vendor/jsc
 //
 // By hand:
 //   testaot run <file or folder>.. --show-output      IR tests: a .ir file says what is run on it and what must be printed
@@ -28,7 +28,7 @@ export const engineTests =
   process.env.AOT_ENGINE_TESTS ??
   [
     join(besideBun, "aot-tests"),
-    ...[process.env.BUN_WEBKIT_PATH, join(repository, "vendor", "WebKit")]
+    ...[process.env.BUN_WEBKIT_PATH, join(repository, "vendor", "jsc")]
       .filter(path => path !== undefined)
       .map(path => join(path, "Source", "JavaScriptCore", "aot", "tests")),
   ].find(existsSync);
@@ -97,7 +97,7 @@ export const whyNoEngineTests =
   whyNoTestaot ??
   (engineTests
     ? undefined
-    : "the engine's tests were not found: $AOT_ENGINE_TESTS is not set, there is no aot-tests folder next to the Bun under test, and there is no Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH or vendor/WebKit");
+    : "the engine's tests were not found: $AOT_ENGINE_TESTS is not set, there is no aot-tests folder next to the Bun under test, and there is no Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH or vendor/jsc");
 /** `run-in-shell` and the native tests start the `jsc` that lies beside `testaot`. */
 export const whyNoShell =
   whyNoTestaot ??

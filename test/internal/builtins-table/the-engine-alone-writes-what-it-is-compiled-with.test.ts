@@ -9,14 +9,10 @@ import { generateForEngine } from "../../../src/codegen/builtins/engine.ts";
 import { generate } from "../../../src/codegen/builtins/index.ts";
 
 const bunRoot = dirname(realpathSync(join(import.meta.dir, "..", "..", "..", "src")));
-const javaScriptCore = join(
-  process.env.BUN_WEBKIT_PATH ?? join(bunRoot, "vendor", "WebKit"),
-  "Source",
-  "JavaScriptCore",
-);
+const javaScriptCore = join(process.env.BUN_WEBKIT_PATH ?? join(bunRoot, "vendor", "jsc"), "Source", "JavaScriptCore");
 const hasCheckout = existsSync(join(javaScriptCore, "aot", "builtins", "AOTBuiltinTable.cmake"));
 if (!hasCheckout)
-  console.error(`SKIPPED: ${basename(import.meta.path)}: no checkout of WebKit in $BUN_WEBKIT_PATH or vendor/WebKit`);
+  console.error(`SKIPPED: ${basename(import.meta.path)}: no checkout of WebKit in $BUN_WEBKIT_PATH or vendor/jsc`);
 
 test.skipIf(!hasCheckout)(
   "with its stand-in host the engine writes the files that Bun's generator writes for it",

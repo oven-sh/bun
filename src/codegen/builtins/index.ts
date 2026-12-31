@@ -7,7 +7,7 @@ import { BuildError } from "../../../scripts/build/error.ts";
 import { serializeBuiltinUses } from "../../../scripts/build/trim/builtin-uses.ts";
 import { loadFeatures } from "../../../scripts/build/trim/features.ts";
 import type { FeatureModel } from "../../../scripts/build/trim/types.ts";
-import type { Schema } from "../../../vendor/WebKit/Source/JavaScriptCore/aot/ir/generator/load.ts";
+import type { Schema } from "../../../vendor/jsc/Source/JavaScriptCore/aot/ir/generator/load.ts";
 import type { EngineFunctions } from "../builtins-manifest-model.ts";
 import { engineDirectory, engineFile } from "../engine-directory.ts";
 import { fail, readOptions, writeOutputs } from "../generator.ts";
@@ -33,7 +33,7 @@ import { engineFlags, engineOptionsOf, exitWithError, loadEngine, ownBunRoot, ty
 import { compareBytes } from "./paths.ts";
 import { targetPlatforms, type TargetPlatform } from "./vocabulary.ts";
 
-const { loadSchema }: typeof import("../../../vendor/WebKit/Source/JavaScriptCore/aot/ir/generator/load.ts") =
+const { loadSchema }: typeof import("../../../vendor/jsc/Source/JavaScriptCore/aot/ir/generator/load.ts") =
   await import(engineFile("ir/generator/load.ts"));
 
 export interface GenerateOptions extends EngineOptions, HostOptions {

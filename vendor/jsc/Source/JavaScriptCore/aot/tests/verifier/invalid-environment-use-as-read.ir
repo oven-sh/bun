@@ -1,0 +1,27 @@
+# in a program as read GetEnvironmentField and PutEnvironmentField reach only environments
+# RUN: verify
+# DIAGNOSTIC: InvalidEnvironmentUse 2
+
+module m0 path="main.js" displayPath="main.js"
+entry module=m0
+layout L0 kind=Environment fields=[{key="c" declared={type=number}}]
+layout L1 fields=[{key="a" declared={type=number}}]
+function f0 name="badReadOfRecordField" parameters=[{type=L1}] results=[{type=undefined}] {
+    v1 = GetEnvironmentField v0 layout=L1 field=0
+    Return
+}
+function f1 name="badStoreToRecordField" parameters=[{type=L1}, {type=number}] results=[{type=undefined}] {
+    PutEnvironmentField v0, v1 layout=L1 field=0
+    Return
+}
+function f2 name="good" captures=[{type=env L0}] parameters=[{type=number}] results=[{type=undefined}] {
+  b0(v0: env L0, v1: number):
+    v2 = GetEnvironmentField v0 layout=L0 field=0
+    PutEnvironmentField v0, v1 layout=L0 field=0
+    v4 = NewClosure v0 function=f3
+    Return
+}
+function f3 name="closure" captures=[{type=env L0}] results=[{type=undefined}] {
+  b0(v0: env L0):
+    Return
+}

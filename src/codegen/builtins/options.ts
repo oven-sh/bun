@@ -11,7 +11,7 @@ import { collectEngine, engineDeclarationsName } from "./engine.ts";
 const {
   SchemaError,
   SchemaErrors,
-}: typeof import("../../../vendor/WebKit/Source/JavaScriptCore/aot/ir/generator/source.ts") = await import(
+}: typeof import("../../../vendor/jsc/Source/JavaScriptCore/aot/ir/generator/source.ts") = await import(
   engineFile("ir/generator/source.ts")
 );
 

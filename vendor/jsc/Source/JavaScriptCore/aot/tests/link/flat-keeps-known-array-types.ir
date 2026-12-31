@@ -1,0 +1,47 @@
+# `grid.flat()` opens the arrays among the elements of `grid` and keeps none of them, so what is known of `row` stays known. So does `grid.flat(1)`.
+#   const row = ["a"]; const grid = [row]; grid.flat()[0]; row[0];
+#   const column = ["a"]; const table = [column]; table.flat(1)[0]; column[0];
+#   const line = ["a"]; const page = [line]; page.flat(2); line[0];
+# While the row of flat() said that its result keeps all that its receiver leads to, every list below the receiver was one that unseen code holds, and none of the four reads was proven.
+# The last read says that an answer by a depth that may be past 1 still lets `line` go.
+# RUN: link accesses mechanisms=all
+# CHECK: read f0 v6 proven=undefined|string
+# CHECK: read f0 v8 proven=undefined|string
+# CHECK: read f0 v16 proven=undefined|string
+# CHECK: read f0 v18 proven=undefined|string
+# CHECK-NOT: read f0 v26
+
+module m0 path="flat.js" displayPath="flat.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="a"
+    v1 = NewArray v0 contents=anything
+    v2 = NewArray v1 contents=anything
+    v3 = PropGet v2 key="flat"
+    v4 = Call v3, v2 calleeKey="flat" calleeName="grid.flat"
+    v5 = Integer
+    v6 = ElemGet v4, v5
+    v7 = Integer
+    v8 = ElemGet v1, v7
+    v9 = String string="a"
+    v10 = NewArray v9 contents=anything
+    v11 = NewArray v10 contents=anything
+    v12 = PropGet v11 key="flat"
+    v13 = Integer integer=1
+    v14 = Call v12, v11, v13 calleeKey="flat" calleeName="table.flat"
+    v15 = Integer
+    v16 = ElemGet v14, v15
+    v17 = Integer
+    v18 = ElemGet v10, v17
+    v19 = String string="a"
+    v20 = NewArray v19 contents=anything
+    v21 = NewArray v20 contents=anything
+    v22 = PropGet v21 key="flat"
+    v23 = Integer integer=2
+    v24 = Call v22, v21, v23 calleeKey="flat" calleeName="page.flat"
+    v25 = Integer
+    v26 = ElemGet v20, v25
+    v27 = Undefined
+    Return v27
+}

@@ -1,0 +1,83 @@
+# function total(one: Uint8Array, two: Uint8Array, table: Uint8Array, end: number) { let sum = 0;
+#   for (let i = 0; i < end; i++) { sum += table[one[i]]; sum += table[two[i]]; } return sum; }
+# A table read under a byte is asked once whether it holds every byte (`255 < length`). A table that is shorter is not read in the loop as it is written: the copy that the loop falls back to is typed too,
+# and asks each key whether it lies inside.
+# RUN: walk f1 mechanisms=all
+# CHECK: isLoopHead=true
+# CHECK: = GetTypedArrayElement {{*}}isInsideView
+# CHECK: isLoopHead=true
+# CHECK: = Less
+# CHECK: = GetTypedArrayElement {{*}}isInsideView
+# RUN(SHELL): run-in-shell let asked = 0; const all = [new Uint8Array([0, 1, 2]), new Uint8Array([2, 1, 0]), new Uint8Array([10, 20, 30]), 3, new Uint8Array([0, 1, 9]), new Uint8Array([0, 0, 0]), new Uint8Array([10, 20, 30]), 3]; globalThis.hidden = () => all[asked++]; globalThis.sink = (one, other) => { print(one + " " + other); };
+# SHELL: 120 NaN
+# SHELL: exited with 0
+
+module m0 path="main.ts" displayPath="main.ts" body=f0 namespaceLayout=L(m0)
+entry module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = Builtin builtin=GlobalThis @1
+    v3 = PropGet v2 key="hidden" [isFreeName] @1
+    v4 = Call v3 calleeName="hidden" @1
+    v5 = Convert v4 declared={type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion @1
+    v6 = Builtin builtin=GlobalThis @1
+    v7 = PropGet v6 key="hidden" [isFreeName] @1
+    v8 = Call v7 calleeName="hidden" @1
+    v9 = Convert v8 declared={type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion @1
+    v10 = Builtin builtin=GlobalThis @1
+    v11 = PropGet v10 key="hidden" [isFreeName] @1
+    v12 = Call v11 calleeName="hidden" @1
+    v13 = Convert v12 declared={type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion @1
+    v14 = Builtin builtin=GlobalThis @1
+    v15 = PropGet v14 key="hidden" [isFreeName] @1
+    v16 = Call v15 calleeName="hidden" @1
+    v17 = Convert v16 declared={type=number} illTypedCause=Assertion @1
+    v18 = Call v1, -, v5, v9, v13, v17 calleeName="total" @1
+    v19 = Builtin builtin=GlobalThis @1
+    v20 = PropGet v19 key="hidden" [isFreeName] @1
+    v21 = Call v20 calleeName="hidden" @1
+    v22 = Convert v21 declared={type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion @1
+    v23 = Builtin builtin=GlobalThis @1
+    v24 = PropGet v23 key="hidden" [isFreeName] @1
+    v25 = Call v24 calleeName="hidden" @1
+    v26 = Convert v25 declared={type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion @1
+    v27 = Builtin builtin=GlobalThis @1
+    v28 = PropGet v27 key="hidden" [isFreeName] @1
+    v29 = Call v28 calleeName="hidden" @1
+    v30 = Convert v29 declared={type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion @1
+    v31 = Builtin builtin=GlobalThis @1
+    v32 = PropGet v31 key="hidden" [isFreeName] @1
+    v33 = Call v32 calleeName="hidden" @1
+    v34 = Convert v33 declared={type=number} illTypedCause=Assertion @1
+    v35 = Call v1, -, v22, v26, v30, v34 calleeName="total" @1
+    v36 = Builtin builtin=GlobalThis @1
+    v37 = PropGet v36 key="sink" [isFreeName] @1
+    v38 = Call v37, -, v18, v35 calleeName="sink" @1
+    v39 = Undefined @1
+    Return v39 @1
+}
+function f1 name="total" module=m0 position=84 flags=[IsChecked, HasExplicitName] length=4 thisType={type=anything} parameters=[{type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|Uint8Array flags=[OmitsNull, OmitsUndefined]}, {type=number}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|Uint8Array, v1: undefined|null|Uint8Array, v2: undefined|null|Uint8Array, v3: number):
+    v4 = Integer integer=0 @1
+    Jump -> next b1(v4, v4) @1
+  b1(v5: number, v6: number):
+    LoopHint @1
+    v8 = Less v5, v3 @1
+    Branch v8 -> taken b2(), notTaken b3() @1
+  b2():
+    v9 = ElemGet v0, v5 @1
+    v10 = ElemGet v2, v9 @1
+    v11 = Add v6, v10 @1
+    v12 = ElemGet v1, v5 @1
+    v13 = ElemGet v2, v12 @1
+    v14 = Add v11, v13 @1
+    v15 = Convert v14 declared={type=number} @1
+    v16 = ToNumeric v5 @1
+    v17 = Increment v16 @1
+    v18 = Convert v17 declared={type=number} @1
+    Jump -> next b1(v18, v15) @1
+  b3():
+    Return v6 @1
+}

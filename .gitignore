@@ -148,7 +148,7 @@ tmp
 codegen-for-zig-team.tar.gz
 
 # Dependencies
-/vendor
+/vendor/*
 
 # Dependencies (before CMake)
 # These can be removed in the far future
@@ -216,3 +216,9 @@ src/runtime/hawk_root.rs
 __pycache__/
 rustc-ice-*.txt
 fuzz-out/
+
+# Last, so that no pattern above hides a source of JavaScriptCore.
+!/vendor/jsc
+!/vendor/jsc/**
+/vendor/jsc/**/__pycache__/
+/vendor/jsc/**/.DS_Store

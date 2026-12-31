@@ -1,0 +1,10 @@
+# The bytes of a string go to the reader as the text has them, and the verifier refuses a byte that starts no code point
+# RUN: verify
+# DIAGNOSTIC: StringNotCanonical
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="f" results=[{type=undefined}] {
+  b0():
+    v0 = String string="\xff"
+    Return
+}

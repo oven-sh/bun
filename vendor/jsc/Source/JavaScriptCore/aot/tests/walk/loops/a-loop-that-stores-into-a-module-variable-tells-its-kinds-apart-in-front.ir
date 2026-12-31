@@ -1,0 +1,71 @@
+# let target; globalThis.use = t => { target = t; };
+# globalThis.write = (s, p) => { for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 128) target[p++] = c; } return p; };
+# Nothing is known of what the variable of the module holds. Its kinds are told apart in front of the loop that stores into it, though a turn may make no store.
+# RUN: walk f2:Body mechanisms=all
+# CHECK-LABEL: code f2:Body
+# CHECK: = GetModuleVariable variable=g0
+# CHECK: = TypeTest {{*}}testedType=Array<number>
+# CHECK: = TypeTest {{*}}testedType=Buffer|Uint8Array
+# CHECK: isLoopHead=true
+# RUN(SHELL): run-in-shell globalThis.check = () => { const text = String.fromCharCode(97, 233, 98); const show = t => { use(t); const p = write(text, 0); print(p, t[0], t[1], t[2]); }; show([7, 7, 7]); show(new Uint8Array(3)); show([]); show({}); show(new Float64Array(3)); try { use(null); write(text, 0); } catch (e) { print(e.name); } use(undefined); print(write("", 4)); };
+# SHELL: 2 97 98 7
+# SHELL-NEXT: 2 97 98 0
+# SHELL-NEXT: 2 97 98 undefined
+# SHELL-NEXT: 2 97 98 undefined
+# SHELL-NEXT: 2 97 98 0
+# SHELL-NEXT: TypeError
+# SHELL-NEXT: 4
+# SHELL-NEXT: exited with 0
+
+module m0 path="/m.mjs" displayPath="m.mjs" body=f0
+entry module=m0
+variable g0 name="target" module=m0 declared={type=anything|absent} place=1
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined @0
+    PutModuleVariable v0 variable=g0 @0
+    v2 = Builtin builtin=GlobalThis @26
+    v3 = NewClosure function=f1 @43
+    PropSet v2, v3 key="use" @26
+    v5 = NewClosure function=f2 @103
+    PropSet v2, v5 key="write" @84
+    v7 = PropGet v2 key="check" [isFreeName] @90
+    v8 = Call v7 calleeName="check" @90
+    Return v8 @90
+}
+function f1 module=m0 position=43 kind=Arrow length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything):
+    PutModuleVariable v0 variable=g0 @55
+    v2 = Undefined @67
+    Return v2 @67
+}
+function f2 module=m0 position=103 kind=Arrow length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything, v1: anything):
+    v2 = Integer @200
+    v3 = Convert v2 declared={type=i32 flags=[IsExpected]} @200
+    Jump -> next b1(v1, v3) @196
+  b1(v4, v5):
+    LoopHint @196
+    v7 = PropGet v0 key="length" @207
+    v8 = Less v5, v7 @203
+    Branch v8 -> taken b2(), notTaken b5() @203
+  b2():
+    v9 = PropGet v0 key="charCodeAt" @233
+    v10 = Call v9, v0, v5 calleeKey="charCodeAt" calleeName="s.charCodeAt" @239
+    v11 = Integer integer=128 @263
+    v12 = Less v10, v11 @258
+    Branch v12 -> taken b3(), notTaken b4(v4) @258
+  b3():
+    v13 = GetModuleVariable variable=g0 @269
+    v14 = CheckInitialized v13 name="target" @269
+    v15 = ToNumeric v4 @276
+    v16 = Increment v15 @276
+    ElemSet v14, v15, v10 @269
+    Jump -> next b4(v16) @269
+  b4(v18):
+    v19 = Increment v5 @221
+    v20 = Convert v19 declared={type=i32 flags=[IsExpected]} @221
+    Jump -> next b1(v18, v20) @221
+  b5():
+    Return v4 @784
+}

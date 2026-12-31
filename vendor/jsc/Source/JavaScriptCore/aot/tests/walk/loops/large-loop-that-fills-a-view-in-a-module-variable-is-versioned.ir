@@ -1,0 +1,233 @@
+# globalThis.use = (t, p) => { target = t; position = p; };
+# globalThis.write = (value) => { .. for (let i = 0; i < value.length; i++) { c1 = value.charCodeAt(i); if (c1 < 0x80) target[p++] = c1; else if (c1 < 0x800) { target[p++] = c1 >> 6 | 0xc0; .. } .. } return p; };
+# The loop holds more than a hundred operations. It is built for views all the same: it stores nine computed numbers under one name, the variable of the module.
+# RUN: walk f2:Body mechanisms=all
+# CHECK-LABEL: code f2:Body
+# CHECK: (v{{*}}: number|string @JSValue, v{{*}}) isInLoop=true isLoopHead=true:
+# CHECK: (v{{*}}: int[0, 9007199254740992] @Int64, v{{*}}) isInLoop=true isLoopHead=true:
+
+module m0 path="/m.mjs" displayPath="m.mjs" body=f0
+entry module=m0
+variable g0 name="target" module=m0 declared={type=undefined|null|absent|Array<number> flags=[IsExpected]} place=1
+variable g1 name="position" module=m0 declared={type=number|absent flags=[IsExpected]} place=2
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined @0
+    v1 = Convert v0 declared={type=undefined|null|Array<number> flags=[IsExpected]} @0
+    PutModuleVariable v1 variable=g0 @0
+    v3 = Integer @23
+    v4 = Convert v3 declared={type=number flags=[IsExpected]} @23
+    PutModuleVariable v4 variable=g1 @12
+    v6 = Builtin builtin=GlobalThis @26
+    v7 = PropGet v6 key="globalThis" [isFreeName] @26
+    v8 = Convert v7 declared={type=builtin(GlobalThis) flags=[IsExpected]} @26
+    v9 = NewClosure function=f1 @43
+    PropSet v8, v9 key="use" @26
+    v11 = Builtin builtin=GlobalThis @84
+    v12 = PropGet v11 key="globalThis" [isFreeName] @84
+    v13 = Convert v12 declared={type=builtin(GlobalThis) flags=[IsExpected]} @84
+    v14 = NewClosure function=f2 @103
+    PropSet v13, v14 key="write" @84
+    v16 = Undefined @84
+    Return v16 @84
+}
+function f1 module=m0 position=43 kind=Arrow length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything, v1: anything):
+    v2 = GetModuleVariable variable=g0 @55
+    v3 = CheckInitialized v2 name="target" @55
+    v4 = Convert v0 declared={type=undefined|null|Array<number> flags=[IsExpected]} @55
+    PutModuleVariable v4 variable=g0 @55
+    v6 = GetModuleVariable variable=g1 @67
+    v7 = CheckInitialized v6 name="position" @67
+    v8 = Convert v1 declared={type=number flags=[IsExpected]} @67
+    PutModuleVariable v8 variable=g1 @67
+    v10 = Undefined @67
+    Return v10 @67
+}
+function f2 module=m0 position=103 kind=Arrow length=1 thisType={type=anything} parameters=[{type=undefined|null|string flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|string):
+    v1 = TypeTest v0 testedType=string @120
+    Branch v1 -> taken b1(| 0), notTaken b15(| 0) @120
+  b1(v2):
+    v3 = NarrowByTest v0, v2 @120
+    v4 = Undefined @157
+    v5 = Convert v4 declared={type=undefined|number flags=[IsExpected]} @157
+    v6 = Undefined @157
+    v7 = Convert v6 declared={type=undefined|number flags=[IsExpected]} @157
+    v8 = GetModuleVariable variable=g1 @173
+    v9 = CheckInitialized v8 name="position" @173
+    v10 = Integer integer=1 @184
+    v11 = Add v9, v10 @173
+    v12 = Convert v11 declared={type=number flags=[IsExpected]} @173
+    v13 = Integer @200
+    v14 = Convert v13 declared={type=number flags=[IsExpected]} @200
+    Jump -> next b2(v12, v14) @196
+  b2(v15, v16):
+    LoopHint @196
+    v18 = PropGet v0 key="length" @207
+    v19 = Less v16, v18 @203
+    Branch v19 -> taken b3(), notTaken b14() @203
+  b3():
+    v20 = PropGet v3 key="charCodeAt" @233
+    v21 = Call v20, v3, v16 calleeKey="charCodeAt" calleeName="value.charCodeAt" @239
+    v22 = Convert v21 declared={type=undefined|number flags=[IsExpected]} @228
+    v23 = Integer integer=128 @263
+    v24 = Less v22, v23 @258
+    Branch v24 -> taken b4(), notTaken b5() @258
+  b4():
+    v25 = GetModuleVariable variable=g0 @269
+    v26 = CheckInitialized v25 name="target" @269
+    v27 = ToNumeric v15 @276
+    v28 = Increment v27 @276
+    v29 = Convert v28 declared={type=number flags=[IsExpected]} @276
+    ElemSet v26, v27, v22 @269
+    Jump -> next b13(v16, v29) @269
+  b5():
+    v31 = Integer integer=2048 @301
+    v32 = Less v22, v31 @296
+    Branch v32 -> taken b6(), notTaken b7() @296
+  b6():
+    v33 = GetModuleVariable variable=g0 @310
+    v34 = CheckInitialized v33 name="target" @310
+    v35 = ToNumeric v15 @317
+    v36 = Increment v35 @317
+    v37 = Convert v36 declared={type=number flags=[IsExpected]} @317
+    v38 = Integer integer=6 @330
+    v39 = RShift v22, v38 @324
+    v40 = Integer integer=192 @334
+    v41 = BitOr v39, v40 @324
+    ElemSet v34, v35, v41 @310
+    v43 = GetModuleVariable variable=g0 @340
+    v44 = CheckInitialized v43 name="target" @340
+    v45 = ToNumeric v37 @347
+    v46 = Increment v45 @347
+    v47 = Convert v46 declared={type=number flags=[IsExpected]} @347
+    v48 = Integer integer=63 @359
+    v49 = BitAnd v22, v48 @354
+    v50 = Integer integer=128 @366
+    v51 = BitOr v49, v50 @354
+    ElemSet v44, v45, v51 @340
+    Jump -> next b12(v16, v47) @340
+  b7():
+    v53 = Integer integer=64512 @389
+    v54 = BitAnd v22, v53 @384
+    v55 = Integer integer=55296 @401
+    v56 = StrictEq v54, v55 @384
+    Branch v56 -> taken b8(), notTaken b10() @384
+  b8():
+    v57 = PropGet v3 key="charCodeAt" @418
+    v58 = Integer integer=1 @439
+    v59 = Add v16, v58 @435
+    v60 = Call v57, v3, v59 calleeKey="charCodeAt" calleeName="value.charCodeAt" @424
+    v61 = Convert v60 declared={type=undefined|number flags=[IsExpected]} @413
+    v62 = Integer integer=64512 @445
+    v63 = BitAnd v61, v62 @412
+    v64 = Integer integer=56320 @457
+    v65 = StrictEq v63, v64 @412
+    Branch v65 -> taken b9(), notTaken b10() @412
+  b9():
+    v66 = Integer integer=65536 @472
+    v67 = Integer integer=1023 @489
+    v68 = BitAnd v22, v67 @484
+    v69 = Integer integer=10 @500
+    v70 = LShift v68, v69 @483
+    v71 = Add v66, v70 @472
+    v72 = Integer integer=1023 @512
+    v73 = BitAnd v61, v72 @507
+    v74 = Add v71, v73 @472
+    v75 = Convert v74 declared={type=undefined|number flags=[IsExpected]} @467
+    v76 = Increment v16 @521
+    v77 = Convert v76 declared={type=number flags=[IsExpected]} @521
+    v78 = GetModuleVariable variable=g0 @526
+    v79 = CheckInitialized v78 name="target" @526
+    v80 = ToNumeric v15 @533
+    v81 = Increment v80 @533
+    v82 = Convert v81 declared={type=number flags=[IsExpected]} @533
+    v83 = Integer integer=18 @546
+    v84 = RShift v75, v83 @540
+    v85 = Integer integer=240 @551
+    v86 = BitOr v84, v85 @540
+    ElemSet v79, v80, v86 @526
+    v88 = GetModuleVariable variable=g0 @557
+    v89 = CheckInitialized v88 name="target" @557
+    v90 = ToNumeric v82 @564
+    v91 = Increment v90 @564
+    v92 = Convert v91 declared={type=number flags=[IsExpected]} @564
+    v93 = Integer integer=12 @577
+    v94 = RShift v75, v93 @571
+    v95 = Integer integer=63 @582
+    v96 = BitAnd v94, v95 @571
+    v97 = Integer integer=128 @589
+    v98 = BitOr v96, v97 @571
+    ElemSet v89, v90, v98 @557
+    v100 = GetModuleVariable variable=g0 @595
+    v101 = CheckInitialized v100 name="target" @595
+    v102 = ToNumeric v92 @602
+    v103 = Increment v102 @602
+    v104 = Convert v103 declared={type=number flags=[IsExpected]} @602
+    v105 = Integer integer=6 @615
+    v106 = RShift v75, v105 @609
+    v107 = Integer integer=63 @619
+    v108 = BitAnd v106, v107 @609
+    v109 = Integer integer=128 @626
+    v110 = BitOr v108, v109 @609
+    ElemSet v101, v102, v110 @595
+    v112 = GetModuleVariable variable=g0 @632
+    v113 = CheckInitialized v112 name="target" @632
+    v114 = ToNumeric v104 @639
+    v115 = Increment v114 @639
+    v116 = Convert v115 declared={type=number flags=[IsExpected]} @639
+    v117 = Integer integer=63 @651
+    v118 = BitAnd v75, v117 @646
+    v119 = Integer integer=128 @658
+    v120 = BitOr v118, v119 @646
+    ElemSet v113, v114, v120 @632
+    Jump -> next b11(v77, v116) @632
+  b10():
+    v122 = GetModuleVariable variable=g0 @673
+    v123 = CheckInitialized v122 name="target" @673
+    v124 = ToNumeric v15 @680
+    v125 = Increment v124 @680
+    v126 = Convert v125 declared={type=number flags=[IsExpected]} @680
+    v127 = Integer integer=12 @693
+    v128 = RShift v22, v127 @687
+    v129 = Integer integer=224 @698
+    v130 = BitOr v128, v129 @687
+    ElemSet v123, v124, v130 @673
+    v132 = GetModuleVariable variable=g0 @704
+    v133 = CheckInitialized v132 name="target" @704
+    v134 = ToNumeric v126 @711
+    v135 = Increment v134 @711
+    v136 = Convert v135 declared={type=number flags=[IsExpected]} @711
+    v137 = Integer integer=6 @724
+    v138 = RShift v22, v137 @718
+    v139 = Integer integer=63 @728
+    v140 = BitAnd v138, v139 @718
+    v141 = Integer integer=128 @735
+    v142 = BitOr v140, v141 @718
+    ElemSet v133, v134, v142 @704
+    v144 = GetModuleVariable variable=g0 @741
+    v145 = CheckInitialized v144 name="target" @741
+    v146 = ToNumeric v136 @748
+    v147 = Increment v146 @748
+    v148 = Convert v147 declared={type=number flags=[IsExpected]} @748
+    v149 = Integer integer=63 @760
+    v150 = BitAnd v22, v149 @755
+    v151 = Integer integer=128 @767
+    v152 = BitOr v150, v151 @755
+    ElemSet v145, v146, v152 @741
+    Jump -> next b11(v16, v148) @741
+  b11(v154, v155):
+    Jump -> next b12(v154, v155) @741
+  b12(v156, v157):
+    Jump -> next b13(v156, v157) @741
+  b13(v158, v159):
+    v160 = Increment v158 @221
+    v161 = Convert v160 declared={type=number flags=[IsExpected]} @221
+    Jump -> next b2(v159, v161) @221
+  b14():
+    Return v15 @784
+  b15(v162):
+    v163 = Integer @154
+    Return v163 @154
+}

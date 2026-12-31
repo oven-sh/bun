@@ -1,0 +1,33 @@
+# import { counted, broken, missing } from "./mocked.js"; sink((text, mock) => eval(text));
+# An assignment to an imported name throws a TypeError behind its right side, and runs no getter of the mock that answers for the name.
+# `+=` and `++` read the name first, so what its getter throws comes before that TypeError. A name that has no value yet throws a ReferenceError.
+# LIBRARY: own
+# RUN: run-in-shell globalThis.sink = evaluate => { const calls = []; globalThis.side = () => { calls.push("side"); return 7; }; const mock = { get counted() { calls.push("get"); return 1; }, get broken() { calls.push("get"); throw new RangeError("broken"); } }; for (const text of ["counted = side()", "counted += side()", "counted++", "broken = side()", "broken += side()", "broken++", "missing = side()"]) { calls.length = 0; try { evaluate(text, mock); } catch (error) { print(text, "|", error.name, "|", calls.join()); } } };
+# CHECK: counted = side() | TypeError | side
+# CHECK-NEXT: counted += side() | TypeError | get,side
+# CHECK-NEXT: counted++ | TypeError | get
+# CHECK-NEXT: broken = side() | TypeError | side
+# CHECK-NEXT: broken += side() | RangeError | get
+# CHECK-NEXT: broken++ | RangeError | get
+# CHECK-NEXT: missing = side() | ReferenceError | side
+# CHECK-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+evalscope e0 flags=[IsInFunction, AllowsNewTarget] bindings=[{name="counted" kind=ImportedName depth=1 operand=0 function=1}, {name="broken" kind=ImportedName depth=1 operand=0 function=2}, {name="missing" kind=ImportedName depth=1 operand=3 function=1}]
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = Call v1, -, v2
+    Return
+}
+function f1 name="evaluate" module=m0 flags=[HasThis, HasNewTarget, HasExplicitName] length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything, v2: anything, v3: anything):
+    v4 = String string="counted"
+    v5 = String string="broken"
+    v6 = Absent
+    v7 = DirectEval v2, v0, v1, v3, v4, v5, v6 evalScope=e0
+    Return v7
+}

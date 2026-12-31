@@ -143,6 +143,7 @@ const generatorTimeout = 60_000;
 /** Only recorded in the graph: no emitter reads the files. */
 function engineAt(javaScriptCore: string | undefined): EngineSources {
   return {
+    version: "fake",
     javaScriptCore,
     schema: "/fake/engine/aot/ir/AOTSchema.def",
     schemaGenerator: "/fake/engine/aot/ir/generator/index.ts",

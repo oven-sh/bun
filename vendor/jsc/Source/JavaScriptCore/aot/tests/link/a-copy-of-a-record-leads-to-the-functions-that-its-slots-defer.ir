@@ -1,0 +1,70 @@
+# var flag = 1;
+# const say = (f) => { let r; try { r = f(); } catch { } report(r); };
+# var held = (() => { var p = flag ? { other() { return A; } } : {}; var A = 5; return p; })();
+# say(() => ({ ...held }).of);
+# A copy of a record has the record's layout. Whoever allocates an object of a layout names the functions that slots of the layout defer: here say(), which holds a copy of the arrow function.
+# RUN: link functions
+# CHECK: function f4 {{*}}
+# CHECK: referrers f2, f3
+# RUN(SHELL): run-in-shell mechanisms=all globalThis.report = value => print(String(value));
+# SHELL: undefined
+# SHELL-NEXT: exited with 0
+
+layout L0 module=m0
+layout L1 module=m0 fields=[{key="other" declared={type=anything} flags=[IsRequired, IsMethod]}] ownFieldCount=1
+layout L2 kind=Environment module=m0 fields=[{key=@"0" declared={type=anything} flags=[IsRequired, IsImmutable] variableName="A"}] ownFieldCount=1
+variable g0 name="held" module=m0 declared={type=anything}
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClosure function=f2
+    v2 = Call v1
+    PutModuleVariable v2 variable=g0
+    v4 = NewClosure function=f3
+    v5 = Call v0, -, v4 calleeName="say"
+    v6 = Undefined
+    Return v6
+}
+function f1 name="say" module=m0 kind=Arrow length=1 thisType={type=anything} parameters=[{type=undefined|null|function flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|function):
+    v1 = Undefined
+    Jump -> next b1()
+  b1() handler=b2():
+    v2 = Call v0 calleeName="f"
+    Jump -> next b3(v2)
+  b2() role=CatchHandler:
+    v3 = CatchValue
+    Jump -> next b3(v1)
+  b3(v4):
+    v5 = Builtin builtin=GlobalThis
+    v6 = PropGet v5 key="report" [isFreeName]
+    v7 = Call v6, -, v4 calleeName="report"
+    v8 = Undefined
+    Return v8
+}
+function f2 module=m0 kind=Arrow thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined
+    v1 = NewObject -, v0 layout=L2 fields=[0]
+    v2 = NewClosure v1 function=f4
+    v3 = NewObject -, v2 layout=L1 fields=[0]
+    v4 = FinishObject v3
+    v5 = Integer integer=5
+    PutEnvironmentField v1, v5 layout=L2
+    Return v4
+}
+function f3 module=m0 kind=Arrow thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = GetModuleVariable variable=g0
+    v1 = CheckInitialized v0 name="held"
+    v2 = CopyObject v1
+    v3 = PropGet v2 key="of"
+    Return v3
+}
+function f4 name="other" module=m0 kind=Method flags=[HasExplicitName] captures=[{type=env L2 flags=[IsFromCompiler]}] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: env L2):
+    v1 = GetEnvironmentField v0 layout=L2
+    Return v1
+}

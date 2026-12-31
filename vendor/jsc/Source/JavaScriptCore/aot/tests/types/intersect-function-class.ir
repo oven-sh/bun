@@ -1,0 +1,24 @@
+# A closure is an instance of Function, so a class of functions met with a listed function is the function: it covers its closures. Met with `function` it stays the class, whichever of the two comes first
+# RUN: intersect
+# CHECK: t0 & t1 = f1
+# CHECK-NEXT: t0 - t1 = f1
+# CHECK-NEXT: t0 & t2 = f1
+# CHECK: t0 & t3 = never
+# CHECK: t1 & t0 = f1
+# CHECK-NEXT: t1 - t0 = Function
+# CHECK: t1 & t2 = Function
+# CHECK: t1 & t4 = f1|f2
+# CHECK: t2 & t0 = f1
+# CHECK: t2 & t1 = Function
+# CHECK: t4 & t1 = f1|f2
+# CHECK: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="types" role=Signature parameters=[{type=f1}, {type=Function}, {type=function}, {type=Map}, {type=number|f1|f2}] results=[{type=undefined}]
+function f1 name="listed" results=[{type=anything}] {
+    Return
+}
+function f2 name="other" results=[{type=anything}] {
+    Return
+}
+entry module=m0

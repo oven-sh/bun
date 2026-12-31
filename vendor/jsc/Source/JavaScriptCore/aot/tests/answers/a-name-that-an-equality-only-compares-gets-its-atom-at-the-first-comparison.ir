@@ -1,0 +1,170 @@
+# if (next() === "wren") in a loop, where the type of the value is written as a union of texts: the comparison expects a name and holds the word of the cell against the slot of the name.
+# Three such comparisons, each with a name that the program writes in no other place and that no object has as a key:
+#   a value that may be anything is held against "wren", whose characters are compared in line
+#   a string is held against "linnet", whose characters a stub compares
+#   a value that may be anything is held against a text of 45 characters, which is too long for the code in line and goes to a stub
+# The slot of a name is empty until somebody asks for the atom, and against an empty slot a pointer proves nothing.
+# A string that holds an atom had its characters read at every turn for as long as the slot stayed empty: for good, where the program only compares the name.
+# The comparison that reads the slot as empty now has the run time fill it and holds the string against the atom: one call for each name, and none after that.
+# A proxy has the flag that a string made by the image has, and no string in its second word: with the slot empty both words are zero, and it is still no string. Behind the filled slot it is held against the atom.
+# A copy of the characters that holds no atom, an object, a number, null and undefined go the way they went.
+# RUN: run-in-shell --aotCountsPath=/dev/null globalThis.publish = (countAmongValues, countAmongTexts, countAmongLongTexts) => { const calls = () => aotOperationCount("operationAOTAtomOfName"); let subjects = []; let at = 0; globalThis.next = () => subjects[at++]; const run = (count, ...list) => { subjects = list; at = 0; globalThis.rounds = list.length; return count(); }; const copy = text => text.split("").join(""); const [short, middle, other] = JSON.parse('["wren","linnet","gannet","wren","linnet","gannet"]').slice(3); const long = "a-black-tailed-godwit-on-its-way-to-the-north"; const proxy = new Proxy({}, {}); print(run(countAmongValues, proxy, short, short, other), calls()); print(run(countAmongValues, short, other, copy(short), proxy, {}, 7, null, undefined, short), calls()); print(run(countAmongTexts, other, middle), calls()); print(run(countAmongTexts, middle, other, copy(middle), 7, middle), calls()); print(run(countAmongLongTexts, long, long, other), calls()); print(run(countAmongLongTexts, copy(long), long, proxy, {}, long, long), calls()); };
+# CHECK: 2 1
+# CHECK-NEXT: 3 1
+# CHECK-NEXT: 1 2
+# CHECK-NEXT: 3 2
+# CHECK-NEXT: 2 3
+# CHECK-NEXT: 4 3
+# CHECK-NEXT: exited with 0
+# The same under the net that holds every call to the effects that its row declares: the call that fills a slot changes nothing that the net watches.
+# RUN(NET): run-in-shell testing=CheckEffectsAtRunTime --aotCountsPath=/dev/null globalThis.publish = (countAmongValues, countAmongTexts, countAmongLongTexts) => { const calls = () => aotOperationCount("operationAOTAtomOfName"); let subjects = []; let at = 0; globalThis.next = () => subjects[at++]; const run = (count, ...list) => { subjects = list; at = 0; globalThis.rounds = list.length; return count(); }; const copy = text => text.split("").join(""); const [short, middle, other] = JSON.parse('["wren","linnet","gannet","wren","linnet","gannet"]').slice(3); const long = "a-black-tailed-godwit-on-its-way-to-the-north"; const proxy = new Proxy({}, {}); print(run(countAmongValues, proxy, short, short, other), calls()); print(run(countAmongValues, short, other, copy(short), proxy, {}, 7, null, undefined, short), calls()); print(run(countAmongTexts, other, middle), calls()); print(run(countAmongTexts, middle, other, copy(middle), 7, middle), calls()); print(run(countAmongLongTexts, long, long, other), calls()); print(run(countAmongLongTexts, copy(long), long, proxy, {}, long, long), calls()); };
+# NET: 2 1
+# NET-NEXT: 3 1
+# NET-NEXT: 1 2
+# NET-NEXT: 3 2
+# NET-NEXT: 2 3
+# NET-NEXT: 4 3
+# NET-NEXT: exited with 0
+# RUN(BUILT): compile LiteralHeadersCompared
+# BUILT: statistic LiteralHeadersCompared 3
+
+variable g0 name="isWren" module=m0 declared={type=f2 flags=[IsFromCompiler]} initialization=Function function=f2 flags=[IsImmutable]
+variable g1 name="isLinnet" module=m0 declared={type=f4 flags=[IsFromCompiler]} initialization=Function function=f4 flags=[IsImmutable]
+variable g2 name="isGodwitOnItsWay" module=m0 declared={type=f6 flags=[IsFromCompiler]} initialization=Function function=f6 flags=[IsImmutable]
+module m0 path="main.ts" displayPath="main.ts" body=f0 namespaceLayout=L(m0)
+entry module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClosure function=f3
+    v2 = NewClosure function=f5
+    v3 = Builtin builtin=GlobalThis
+    v4 = PropGet v3 key="publish" [isFreeName]
+    v5 = Call v4, -, v0, v1, v2
+    v6 = Undefined
+    Return v6
+}
+function f1 name="countAmongValues" module=m0 flags=[IsChecked, HasExplicitName] thisType={type=anything} results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {
+  b0():
+    v0 = GetModuleVariable variable=g0
+    v1 = Builtin builtin=GlobalThis
+    v2 = Integer
+    v3 = Convert v2 declared={type=number}
+    Jump -> next b1(v3, v3)
+  b1(v4: number, v5: number):
+    LoopHint
+    v7 = PropGet v1 key="rounds" [isFreeName]
+    v8 = Convert v7 declared={type=number} illTypedCause=Assertion
+    v9 = Less v5, v8
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = PropGet v1 key="next" [isFreeName]
+    v11 = Call v10, -
+    v12 = Convert v11 declared={type=undefined|null|"gannet"|"wren" flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion
+    v13 = Call v0, -, v12 calleeName="isWren"
+    v14 = Convert v13 declared={type=number}
+    v15 = Add v4, v14
+    v16 = Convert v15 declared={type=number}
+    v17 = Increment v5
+    v18 = Convert v17 declared={type=number}
+    Jump -> next b1(v16, v18)
+  b3():
+    Return v4
+}
+function f2 name="isWren" module=m0 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|"gannet"|"wren" flags=[OmitsNull, OmitsUndefined]}] results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|"gannet"|"wren"):
+    v1 = String string="wren"
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v3):
+    v4 = Integer integer=1
+    v5 = Convert v4 declared={type=number}
+    Return v5
+  b2(v6):
+    v7 = Integer
+    v8 = Convert v7 declared={type=number}
+    Return v8
+}
+function f3 name="countAmongTexts" module=m0 flags=[IsChecked, HasExplicitName] thisType={type=anything} results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {
+  b0():
+    v0 = GetModuleVariable variable=g1
+    v1 = Builtin builtin=GlobalThis
+    v2 = Integer
+    v3 = Convert v2 declared={type=number}
+    Jump -> next b1(v3, v3)
+  b1(v4: number, v5: number):
+    LoopHint
+    v7 = PropGet v1 key="rounds" [isFreeName]
+    v8 = Convert v7 declared={type=number} illTypedCause=Assertion
+    v9 = Less v5, v8
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = PropGet v1 key="next" [isFreeName]
+    v11 = Call v10, -
+    v12 = ToString v11
+    v13 = Convert v12 declared={type=undefined|null|"gannet"|"linnet" flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion
+    v14 = Call v0, -, v13 calleeName="isLinnet"
+    v15 = Convert v14 declared={type=number}
+    v16 = Add v4, v15
+    v17 = Convert v16 declared={type=number}
+    v18 = Increment v5
+    v19 = Convert v18 declared={type=number}
+    Jump -> next b1(v17, v19)
+  b3():
+    Return v4
+}
+function f4 name="isLinnet" module=m0 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|"gannet"|"linnet" flags=[OmitsNull, OmitsUndefined]}] results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|"gannet"|"linnet"):
+    v1 = String string="linnet"
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v3):
+    v4 = Integer integer=1
+    v5 = Convert v4 declared={type=number}
+    Return v5
+  b2(v6):
+    v7 = Integer
+    v8 = Convert v7 declared={type=number}
+    Return v8
+}
+function f5 name="countAmongLongTexts" module=m0 flags=[IsChecked, HasExplicitName] thisType={type=anything} results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {
+  b0():
+    v0 = GetModuleVariable variable=g2
+    v1 = Builtin builtin=GlobalThis
+    v2 = Integer
+    v3 = Convert v2 declared={type=number}
+    Jump -> next b1(v3, v3)
+  b1(v4: number, v5: number):
+    LoopHint
+    v7 = PropGet v1 key="rounds" [isFreeName]
+    v8 = Convert v7 declared={type=number} illTypedCause=Assertion
+    v9 = Less v5, v8
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = PropGet v1 key="next" [isFreeName]
+    v11 = Call v10, -
+    v12 = Convert v11 declared={type=undefined|null|"a-black-tailed-godwit-on-its-way-to-the-north"|"gannet" flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion
+    v13 = Call v0, -, v12 calleeName="isGodwitOnItsWay"
+    v14 = Convert v13 declared={type=number}
+    v15 = Add v4, v14
+    v16 = Convert v15 declared={type=number}
+    v17 = Increment v5
+    v18 = Convert v17 declared={type=number}
+    Jump -> next b1(v16, v18)
+  b3():
+    Return v4
+}
+function f6 name="isGodwitOnItsWay" module=m0 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|"a-black-tailed-godwit-on-its-way-to-the-north"|"gannet" flags=[OmitsNull, OmitsUndefined]}] results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|"a-black-tailed-godwit-on-its-way-to-the-north"|"gannet"):
+    v1 = String string="a-black-tailed-godwit-on-its-way-to-the-north"
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v3):
+    v4 = Integer integer=1
+    v5 = Convert v4 declared={type=number}
+    Return v5
+  b2(v6):
+    v7 = Integer
+    v8 = Convert v7 declared={type=number}
+    Return v8
+}

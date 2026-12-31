@@ -1,0 +1,74 @@
+enum OwnKeysKind { | engine Keys Names Symbols All }
+enum PrototypeQuery { | engine ObjectGetPrototypeOf ReflectGetPrototypeOf }
+enum PrototypeChange { | engine ObjectSetPrototypeOf ReflectSetPrototypeOf }
+enum DateField { | engine FullYear Month Date Day Hours Minutes Seconds TimezoneOffset Year }
+enum TimeZone { | engine Local UTC }
+enum MathFunctionKind { | engine Sin Sinh Cos Cosh Tan Tanh ASin ASinh ACos ACosh ATan ATanh Log Log10 Log2 Cbrt Exp Expm1 Log1p }
+enum AtomicsOperation { | engine Load Store Add And CompareExchange Exchange Or Sub Xor }
+enum AccessDirection { | engine Read Write }
+enum NumberKind { | engine Signed Unsigned Float BigInt }
+enum Endianness { | engine Little Big }
+enum SearchValueKind { | engine String RegExp }
+enum ByteLiteralKind { | engine BufferFrom Uint8ArrayFromBase64 Uint8ArrayFromHex }
+
+inline ArrayAt ; reads(ArrayStorage, Elements[Array]) ; family ArrayBuiltin
+inline ArrayIndexOf ArrayIncludes ; ResolvesRopes reads(ArrayStorage, Elements[Array]) ; family ArrayBuiltin
+inline ArrayJoin ArrayConcat ArrayShift ArrayPop ArraySlice ArraySplice ArrayUnshift ArrayWith ArrayToReversed ArrayToSpliced ; asOverload ; family ArrayBuiltin
+inline ArrayIterator(IterationKind) ; Allocates ; family ArrayBuiltin ; optionalSlowPath
+inline ArrayPush ; GrowsArray ; family ArrayStorageBuiltin
+inline ArrayIsArray ; none ; family ArrayStorageBuiltin
+inline ArrayLength ; reads(ArrayStorage, ArrayLengths) ; family ArrayStorageBuiltin ; optionalSlowPath
+inline TypedArrayLength TypedArrayByteLength TypedArrayByteOffset ViewLength ViewIsOutOfBounds ; reads(TypedArrayStorage) ; family ArrayBufferViewBuiltin
+inline TypedArrayWithLength ; Allocates throws ; family ArrayBufferViewBuiltin ; optionalSlowPath
+inline TypedArraySet ; reads(TypedArrayStorage, TypedArrayElements) writes(TypedArrayElements) ; family ArrayBufferViewBuiltin
+inline ByteLiteral(ByteLiteralKind) ; Allocates throws ; family ArrayBufferViewBuiltin ; optionalSlowPath
+inline OwnPropertyKeys(OwnKeysKind) ObjectGetOwnPropertyDescriptor ObjectDefineProperty ReflectSet ; asOverload ; family OwnPropertyBuiltin
+inline ObjectHasOwn ObjectIsPrototypeOf ObjectPropertyIsEnumerable ObjectValues ObjectEntries ; asOverload ; family OwnPropertyBuiltin ; optionalSlowPath
+inline GetPrototypeOf(PrototypeQuery) ; reads(ShapeWords, NamedProperties, PrototypeLinks) ; family ObjectBuiltin
+inline ObjectCreate SetPrototypeOf(PrototypeChange) CallObjectConstructor ObjectPrototypeToString ObjectAssign ; asOverload ; family ObjectBuiltin
+inline ObjectIs ReturnThis ; none ; family ObjectBuiltin ; optionalSlowPath
+inline SymbolDescription SymbolToString ; asOverload ; family ObjectBuiltin ; optionalSlowPath
+inline NewMap NewSet NewWeakMap NewWeakSet ; Allocates ; family HashTableBuiltin ; optionalSlowPath
+inline MapGet MapHas SetHas ; CreatesConstant ResolvesRopes reads(CollectionStorage, CollectionEntries) ; family HashTableBuiltin ; optionalSlowPath
+inline MapSet SetAdd ; Allocates ResolvesRopes reads(CollectionStorage, CollectionEntries) writes(CollectionStorage, CollectionEntries) ; family HashTableBuiltin ; optionalSlowPath
+inline MapSize SetSize ; reads(CollectionStorage) ; family HashTableBuiltin ; optionalSlowPath
+inline SetFromIterable MapFromEntries ; asOverload ; family MapSetBuiltin
+inline WeakMapGet WeakMapHas WeakSetHas ; reads(CollectionStorage, CollectionEntries) ; family MapSetBuiltin ; optionalSlowPath
+inline MapDelete SetDelete MapClear SetClear ; asOverload ; family MapSetBuiltin ; optionalSlowPath
+inline MapIterator(IterationKind) SetIterator(IterationKind) ; Allocates reads(CollectionStorage) writes(CollectionStorage) ; family MapSetBuiltin ; optionalSlowPath
+
+inline PromiseResolve ; asOverload ; family PromiseBuiltin
+inline PromiseThen PromiseCatch ; asOverload ; family PromiseBuiltin ; optionalSlowPath
+inline DataViewByteLength ; reads(TypedArrayStorage) ; family BufferBuiltin
+inline ArrayBufferIsView ; none ; family BufferBuiltin ; optionalSlowPath
+inline ArrayBufferByteLength ; reads(TypedArrayStorage) ; family BufferBuiltin ; optionalSlowPath
+inline DataViewGet(TypedArrayType) ; Allocates reads(TypedArrayStorage, TypedArrayElements) throws ; family BufferBuiltin
+inline DataViewSet(TypedArrayType) ; reads(TypedArrayStorage) writes(TypedArrayElements) throws ; family BufferBuiltin
+inline Atomics(AtomicsOperation) ; Allocates reads(TypedArrayStorage, TypedArrayElements) writes(TypedArrayElements) throws ; family BufferBuiltin
+inline BufferAccess(AccessDirection, UInt8, NumberKind, Endianness) ; asOverload ; family BufferBuiltin
+inline BufferCopy ; reads(TypedArrayStorage, TypedArrayElements) writes(TypedArrayElements) ; family BufferBuiltin
+inline CallNumberConstructor NumberToString ParseInt ; asOverload ; family MathBuiltin
+inline MathAbs MathFloor MathCeil MathTrunc MathRound MathFround ; none ; family MathBuiltin ; optionalSlowPath ; reckonsInLine
+inline MathF16Round ; none ; family MathBuiltin ; optionalSlowPath
+inline MathSqrt ; none ; family MathBuiltin ; optionalSlowPath ; reckonsInLine
+inline MathPow ; none ; family MathBuiltin ; optionalSlowPath
+inline MathMin MathMax MathImul MathClz32 MathSign ; none ; family MathBuiltin ; optionalSlowPath ; reckonsInLine
+inline MathFunction(MathFunctionKind) MathATan2 MathHypot ; none ; family MathBuiltin ; optionalSlowPath
+inline IsNaN IsFinite NumberIsNaN NumberIsFinite NumberIsInteger NumberIsSafeInteger ; none ; family MathBuiltin ; optionalSlowPath ; reckonsInLine
+inline MathRandom ; UsesRuntime ; family MathBuiltin ; optionalSlowPath
+inline DateGetField(DateField, TimeZone) DateToISOString ; asOverload ; family DateBuiltin
+inline DateNow ; reads(ExternalState) writes(ExternalState) ; family DateBuiltin ; optionalSlowPath
+inline DateGetTime DateGetMilliseconds ; reads(InternalFields) ; family DateBuiltin ; optionalSlowPath
+inline DateSetTime ; writes(InternalFields) ; family DateBuiltin ; optionalSlowPath
+inline FunctionBind ReflectApply ReflectConstruct ; asOverload ; family FunctionBuiltin
+inline FunctionApply ; asOverload ; family FunctionBuiltin ; optionalSlowPath
+
+inline StringRepeat StringPadStart StringPadEnd StringIsWellFormed StringToWellFormed StringNormalize StringFromCodePoint CallStringConstructor StringUTF8ByteLength ; asOverload ; family StringBuiltin
+inline StringLength ; none ; family StringBuiltin ; optionalSlowPath
+inline StringAt StringCharAt StringCharCodeAt StringCodePointAt StringSlice StringSubstring StringSubstr StringStartsWith StringEndsWith StringIncludes StringIndexOf StringLastIndexOf StringToLowerCase StringToUpperCase StringTrim StringTrimStart StringTrimEnd StringLocaleCompare StringConcat StringFromCharCode ; CreatesString ; family StringBuiltin ; optionalSlowPath
+inline NewRegExp ; asOverload ; family RegExpBuiltin
+inline StringMatch StringSearch ; asOverload ; family RegExpBuiltin ; optionalSlowPath
+inline RegExpExec RegExpTest RegExpFlags RegExpSource StringReplace(SearchValueKind) StringReplaceAll(SearchValueKind) StringSplit(SearchValueKind) RegExpFlag(RegExpFlags) RegExpGetLastIndex ; asOverload ; family RegExpBuiltin ; optionalSlowPath
+inline NewError(ErrorKind) ; asOverload ; family ErrorBuiltin
+inline ErrorIsError ; none ; family ErrorBuiltin ; optionalSlowPath
+inline FormatDateTime FormatNumber ; asOverload ; family IntlBuiltin

@@ -1,0 +1,84 @@
+# A store under a name read from a constant object of strings is a store under one of its strings, or under "undefined": it doesn't reach the other fields.
+# A name of Object.prototype finds a function there, whose text is the name of the store, so the object may still gain a property. The first version ended the process there.
+# const names = { open: "onOpen", close: "onClose" };
+# class Parser { constructor() { this.onOpen = null; this.onClose = null; this.level = 1; } on(event, handler) { this[names[event]] = handler; } }
+# const parser = new Parser();
+# parser.on(give(), "laid");
+# print(parser.onOpen, parser.onClose, parser.level, Object.keys(parser).length);
+# OPTIONS: mechanisms=all
+# RUN(LINK): link layouts fields mechanisms=all
+# LINK: layout L0 changes=[GainsProperty] stays-with-compiled-code
+# LINK: field L0.0 "onOpen" proven=null|string
+# LINK: field L0.2 "level" proven=int[0, 2147483647]
+# RUN(LISTED): run-in-shell give = () => "open";
+# LISTED: laid null 1 3
+# LISTED-NEXT: exited with 0
+# RUN(UNLISTED): run-in-shell give = () => "none";
+# UNLISTED: null null 1 4
+# UNLISTED-NEXT: exited with 0
+# RUN(INHERITED): run-in-shell give = () => "toString";
+# INHERITED: null null 1 4
+# INHERITED-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+layout L0 kind=Instance name="Parser" module=m0 constructor=f1 fields=[{key="onOpen" declared={type=anything} flags=[IsRequired]}, {key="onClose" declared={type=anything} flags=[IsRequired]}, {key="level" declared={type=anything} flags=[IsRequired]}] ownFieldCount=3
+layout L1 module=m0 fields=[{key="close" declared={type=anything} flags=[IsRequired]}, {key="open" declared={type=anything} flags=[IsRequired]}] declaredOrder=[1, 0] ownFieldCount=2
+variable g0 name="names" module=m0 declared={type=undefined|null|absent|L1 flags=[IsExpected]} flags=[IsImmutable]
+variable g1 module=m0 declared={type=f1 flags=[IsFromCompiler]} flags=[IsImmutable]
+data d0 root=Object{layout=L1 members=[{key="open" value=String{value="onOpen"}}, {key="close" value=String{value="onClose"}}]} module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClass v0 layout=L0
+    PutModuleVariable v1 variable=g1
+    v3 = NewClosure function=f2
+    DefineMethod v1, v3 layout=L0 key="on"
+    v5 = FinishClass v1 layout=L0
+    v6 = Convert v5 declared={type=f1 flags=[IsFromCompiler]}
+    v7 = Convert v5 declared={type=f1 flags=[IsFromCompiler]}
+    v8 = Data data=d0
+    PutModuleVariable v8 variable=g0
+    v10 = Construct v7 calleeName="Parser"
+    v11 = PropGet v10 key="on"
+    v12 = Builtin builtin=GlobalThis
+    v13 = PropGet v12 key="give" [isFreeName]
+    v14 = Call v13 calleeName="give"
+    v15 = String string="laid"
+    v16 = Call v11, v10, v14, v15 calleeKey="on" calleeName="parser.on"
+    v17 = Builtin builtin=GlobalThis
+    v18 = PropGet v17 key="print" [isFreeName]
+    v19 = PropGet v10 key="onOpen"
+    v20 = PropGet v10 key="onClose"
+    v21 = PropGet v10 key="level"
+    v22 = Builtin builtin=Object
+    v23 = Builtin builtin=ObjectKeys
+    v24 = Call v23, v22, v10 calleeName="Object.keys"
+    v25 = PropGet v24 key="length"
+    v26 = Call v18, -, v19, v20, v21, v25 calleeName="print"
+    v27 = Undefined
+    Return v27
+}
+function f1 name="Parser" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    v3 = Convert v2 declared={type=L0}
+    v4 = Null
+    PropSet v3, v4 key="onOpen"
+    v6 = Null
+    PropSet v3, v6 key="onClose"
+    v8 = Integer integer=1
+    PropSet v3, v8 key="level"
+    v10 = Undefined
+    Return v3
+}
+function f2 name="on" module=m0 kind=Method flags=[HasThis, HasExplicitName] length=2 thisType={type=L0 flags=[IsExpected]} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0, v1: anything, v2: anything):
+    v3 = GetModuleVariable variable=g0
+    v4 = CheckInitialized v3 name="names"
+    v5 = ElemGet v4, v1
+    ElemSet v0, v5, v2
+    v7 = Undefined
+    Return v7
+}

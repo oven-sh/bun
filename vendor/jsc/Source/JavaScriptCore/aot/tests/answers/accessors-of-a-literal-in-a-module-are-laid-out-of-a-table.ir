@@ -1,0 +1,69 @@
+# const wide = { get a() { return 1; }, get b() { return 2; }, set b(v) { print(v); }, get c() { return 3; } };   in the body of a module
+# No function captures anything and nothing else takes one: the code of the module makes none of them. One call hands the run time a table of fields and functions, and the object has its accessors, under its names in their order.
+# RUN(CODE): bytes f0 mechanisms=all
+# CODE: Number Request
+# CODE-NEXT: operationAOTDefineAccessorsInSlots
+# CODE-NOT: NewSlimClosure
+# RUN(ANSWERS): run-in-shell mechanisms=all
+# ANSWERS: a,b,c
+# ANSWERS-NEXT: 1 2 3
+# ANSWERS-NEXT: 7
+# ANSWERS-NEXT: exited with 0
+# RUN(PROOFS): run-in-shell mechanisms=all testing=CheckProofsAtRunTime
+# PROOFS: 1 2 3
+# PROOFS-NEXT: 7
+# PROOFS-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+layout L0 module=m0 fields=[{key="a" declared={type=anything} flags=[IsRequired]}, {key="b" declared={type=anything} flags=[IsRequired]}, {key="c" declared={type=anything} flags=[IsRequired]}] ownFieldCount=3
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewObject layout=L0
+    v1 = NewClosure function=f1
+    DefineGetter v0, v1 key="a"
+    v3 = NewClosure function=f2
+    DefineGetter v0, v3 key="b"
+    v5 = NewClosure function=f3
+    DefineSetter v0, v5 key="b"
+    v7 = NewClosure function=f4
+    DefineGetter v0, v7 key="c"
+    v9 = FinishObject v0
+    v10 = Builtin builtin=GlobalThis
+    v11 = PropGet v10 key="print" [isFreeName]
+    v12 = Builtin builtin=ObjectKeys
+    v13 = Builtin builtin=Object
+    v14 = Call v12, v13, v9 calleeName="Object.keys"
+    v15 = Call v11, -, v14 calleeName="print"
+    v16 = PropGet v9 key="a"
+    v17 = PropGet v9 key="b"
+    v18 = PropGet v9 key="c"
+    v19 = Call v11, -, v16, v17, v18 calleeName="print"
+    v20 = Integer integer=7
+    PropSet v9, v20 key="b"
+    v22 = Undefined
+    Return v22
+}
+function f1 name="a" module=m0 kind=Getter flags=[HasThis] thisType={type=anything} results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=1
+    Return v1
+}
+function f2 name="b" module=m0 kind=Getter flags=[HasThis] thisType={type=anything} results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=2
+    Return v1
+}
+function f3 name="b" module=m0 kind=Setter flags=[HasThis] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Builtin builtin=GlobalThis
+    v3 = PropGet v2 key="print" [isFreeName]
+    v4 = Call v3, -, v1 calleeName="print"
+    v5 = Undefined
+    Return v5
+}
+function f4 name="c" module=m0 kind=Getter flags=[HasThis] thisType={type=anything} results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=3
+    Return v1
+}

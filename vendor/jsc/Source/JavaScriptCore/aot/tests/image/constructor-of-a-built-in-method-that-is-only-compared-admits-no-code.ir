@@ -1,0 +1,21 @@
+# if (something.at.constructor === something) {}
+# Nobody calls the constructor of what is read under the name of a method: it is only compared, and lets no code in. The control, where it is called: constructor-of-a-built-in-method-that-is-called-admits-code.ir.
+# OPTIONS: exclude=CodeOutsideImage
+# RUN: image
+# CHECK: flags
+# CHECK-NOT: AdmitsUnknownJavaScript
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="something" [isFreeName]
+    v2 = PropGet v1 key="at"
+    v3 = PropGet v2 key="constructor"
+    v4 = StrictEq v3, v1
+    Branch v4 -> taken b1(), notTaken b1()
+  b1():
+    v5 = Undefined
+    Return v5
+}

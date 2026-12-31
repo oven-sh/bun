@@ -262,16 +262,21 @@ export function configure(cfg: Config, toolchain: Toolchain): ConfigureResult {
   const identities = toolIdentities(cfg);
   mark("toolIdentities");
 
-  if (cfg.webkit === "local" && findSystemTool("perl") === undefined) {
-    throw new BuildError("perl not found in PATH", { hint: "JavaScriptCore's code generators need it" });
-  }
-
   // Glob all source lists — one pass, consistent filesystem snapshot.
   const sources = globAllSources();
   mark("globAllSources");
 
   const emit = () => emitGraph(cfg, sources, identities, mark);
   return { ...emit(), again: () => emit().graph, env: ccacheEnv(cfg), exe: exeOf(cfg) };
+}
+
+/** For a build that compiles the engine. One that unpacks it runs none of its generators. */
+export function checkEngineGenerators(): void {
+  if (findSystemTool("perl") === undefined) {
+    throw new BuildError("perl not found in PATH", {
+      hint: "This build compiles JavaScriptCore, whose code generators need it",
+    });
+  }
 }
 
 const exeOf = (cfg: Config): string => bunExeName(cfg) + (shouldStrip(cfg) ? " → bun (stripped)" : "");
@@ -306,7 +311,11 @@ function emitGraph(
   // auto-trigger).
   const targets = [output.strippedExe !== undefined ? n.rel(output.strippedExe) : "bun"];
   if (output.dsym !== undefined) targets.push(n.rel(output.dsym));
-  if (cfg.ci) targets.push("engine-test-programs");
+  // No lane runs the tests for Android or FreeBSD, and each program is another link of the whole engine.
+  if (cfg.ci && !cfg.freebsd && cfg.abi !== "android") {
+    targets.push("engine-test-programs", ...(cfg.vendoredJsc ? ["testFFI"] : []));
+  }
+  if (cfg.ci && cfg.vendoredJsc) targets.push("engine-manifest.json");
   n.default(targets);
 
   // Seed an empty symbol ordering file so the link flag always points at

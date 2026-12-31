@@ -1,0 +1,86 @@
+# class R { reset(b) { this.b = b } }
+# function go(b, n) { const r = new R(); let s = 0; for (let k = 0; k < n; k++) { r.reset(b); for (let i = 0; i < r.b.length; i++) s += r.b[i] } return s }
+# Every read of the field finds it filled, but only because each turn fills it first: in front of the outer loop the slot is still empty.
+# RUN: run-in-shell globalThis.report = value => print(value);
+# CHECK: 6
+# CHECK-NEXT: exited with 0
+
+layout L0 kind=Instance name="R" module=m0 constructor=f2 fields=[{key="b" declared={type=anything}}] ownFieldCount=1
+variable g0 name="R" module=m0 declared={type=absent|f2 flags=[IsFromCompiler]} flags=[IsImmutable]
+data d0 root=Array{contents=anything elements=[Number{value=1}, Number{value=2}]} module=m0
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = NewClosure function=f2
+    v3 = NewClass v2 layout=L0
+    v4 = NewClosure function=f3
+    DefineMethod v3, v4 layout=L0 key="reset"
+    v6 = FinishClass v3 layout=L0
+    v7 = Convert v6 declared={type=f2 flags=[IsFromCompiler]}
+    PutModuleVariable v7 variable=g0
+    v9 = Builtin builtin=GlobalThis
+    v10 = PropGet v9 key="report" [isFreeName]
+    v11 = Data data=d0
+    v12 = Integer integer=2
+    v13 = Call v1, -, v11, v12 calleeName="go"
+    v14 = Call v10, -, v13 calleeName="report"
+    v15 = Undefined
+    Return v15
+}
+function f1 name="go" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|Array<number> flags=[IsExpected]}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|Array<number>, v1: anything):
+    v2 = GetModuleVariable variable=g0
+    v3 = CheckInitialized v2 name="R"
+    v4 = Construct v3 calleeName="R"
+    v5 = Integer
+    v6 = Convert v5 declared={type=number flags=[IsExpected]}
+    v7 = Integer
+    v8 = Convert v7 declared={type=number flags=[IsExpected]}
+    Jump -> next b1(v6, v8)
+  b1(v9, v10):
+    LoopHint
+    v12 = Less v10, v1
+    Branch v12 -> taken b2(), notTaken b6()
+  b2():
+    v13 = PropGet v4 key="reset"
+    v14 = Call v13, v4, v0 calleeKey="reset" calleeName="r.reset"
+    v15 = Integer
+    v16 = Convert v15 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b3(v9, v16)
+  b3(v17, v18):
+    LoopHint
+    v20 = PropGet v4 key="b"
+    v21 = PropGet v20 key="length"
+    v22 = Less v18, v21
+    Branch v22 -> taken b4(), notTaken b5()
+  b4():
+    v23 = PropGet v4 key="b"
+    v24 = ElemGet v23, v18
+    v25 = Add v17, v24
+    v26 = Convert v25 declared={type=number flags=[IsExpected]}
+    v27 = Increment v18
+    v28 = Convert v27 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b3(v26, v28)
+  b5():
+    v29 = Increment v10
+    v30 = Convert v29 declared={type=number flags=[IsExpected]}
+    Jump -> next b1(v17, v30)
+  b6():
+    Return v9
+}
+function f2 name="R" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    v3 = Convert v2 declared={type=L0}
+    Return v3
+}
+function f3 name="reset" module=m0 kind=Method flags=[HasThis, HasExplicitName] length=1 thisType={type=L0 flags=[IsExpected]} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L0, v1: anything):
+    PropSet v0, v1 key="b"
+    v3 = Undefined
+    Return v3
+}

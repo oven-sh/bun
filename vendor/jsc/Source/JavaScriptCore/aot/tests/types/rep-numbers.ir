@@ -1,0 +1,31 @@
+# Booleans, integers by range, numbers, and numbers beside a marker. The slot of an integer is the narrowest one that holds its range.
+# RUN: rep boolean true int[0,255] int[-128,127] int[0,65535] int[-32768,32767] i32 int[0,4294967295] int number double undefined|int null|number int|absent int[0,256] int[-1,255] int[-1,4294967295] int[-2147483649,0] whole fractional int[0,9]|whole undefined|whole boolean|int
+# CHECK: t0: rep Boolean cells no
+# CHECK-NEXT: t1: rep Boolean cells no
+# CHECK-NEXT: t2: rep Int32 cells no
+# CHECK-NEXT: t3: rep Int32 cells no
+# CHECK-NEXT: t4: rep Int32 cells no
+# CHECK-NEXT: t5: rep Int32 cells no
+# CHECK-NEXT: t6: rep Int32 cells no
+# CHECK-NEXT: t7: rep Int64 cells no
+# CHECK-NEXT: t8: rep Int64 cells no
+# CHECK-NEXT: t9: rep Double cells no
+# CHECK-NEXT: t10: rep Double cells no
+# CHECK-NEXT: t11: rep OptionalInt64 cells no
+# CHECK-NEXT: t12: rep OptionalDouble cells no
+# CHECK-NEXT: t13: rep OptionalInt64 cells no
+# CHECK-NEXT: t14: rep Int32 cells no
+# CHECK-NEXT: t15: rep Int32 cells no
+# CHECK-NEXT: t16: rep Int64 cells no
+# CHECK-NEXT: t17: rep Int64 cells no
+# CHECK-NEXT: t18: rep Double cells no
+# CHECK-NEXT: t19: rep Double cells no
+# CHECK-NEXT: t20: rep Double cells no
+# CHECK-NEXT: t21: rep OptionalDouble cells no
+# CHECK-NEXT: t22: rep JSValue cells yes
+# CHECK-NEXT: Void: never
+# CHECK: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="types" role=Signature results=[{type=undefined}]
+entry module=m0

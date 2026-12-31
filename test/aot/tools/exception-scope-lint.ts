@@ -1,6 +1,6 @@
 // scripts/jsc-exception-lint's checker over the C++ of --aot: the engine's aot/{runtime,object,builtins} and the files of src/jsc/bindings that call into AOT::.
 // The checker models JSC's exception-scope validator (BUN_JSC_validateExceptionChecks=1, which CI's sanitizer lane sets) over the control flow of every function, so it also sees the paths that no test runs.
-// Its own driver, run.ts, wants a prebuilt engine. Here the engine is compiled from its sources, and the compile database of the build names every unit.
+// Its own driver, run.ts, leaves out aot/. Here the compile database of the build names every unit.
 //
 // What a run needs to mean anything. Each of these, left out, gave a list that looked like a result:
 // - clang's own headers (-resource-dir): the checker does not stand in the toolchain.

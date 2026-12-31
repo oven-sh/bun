@@ -1,0 +1,12 @@
+enum InitializationState { | engine Unknown StoredBeforeEveryRead }
+enum ExecutionCount { | engine Unknown AtMostOnce }
+enum BaseState { | engine Unknown None Layout }
+enum BuiltinLocationState { | engine Unknown Constant }
+
+flags ObjectMutation {
+    | engine DeleteField RedefineProperty AddProperty ChangeIntegrity ChangePrototype BecomePrototype
+    StoreOfOtherType ConstructDirectly
+}
+flags FieldStability { | engine IsNeverDeleted IsNeverRedefined }
+
+record ClassMember engine { key: PropertyKey? side: ClassSide kind: MethodKind function: Function(Dispatch)? isAssignedByProgram: Bool }

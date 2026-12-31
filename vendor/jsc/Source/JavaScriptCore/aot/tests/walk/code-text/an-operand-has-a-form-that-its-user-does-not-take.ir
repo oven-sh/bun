@@ -1,0 +1,18 @@
+# Return takes a boxed value
+# RUN: verify-code
+# CHECK: WrongRepresentation: {{*}}
+# -- code
+# code f0:Body {
+#   b0(v0: anything @JSValue, v1: anything @JSValue) entry=0:
+#     v2: boolean @Boolean = TypeTest v0 testedType=undefined
+#     Return v2
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="picks" parameters=[{type=anything}, {type=i32}] results=[{type=anything}] {
+  b0(v0: anything, v1: i32):
+    v2 = String string="abcdefgh"
+    Return v0
+}
+entry module=m0

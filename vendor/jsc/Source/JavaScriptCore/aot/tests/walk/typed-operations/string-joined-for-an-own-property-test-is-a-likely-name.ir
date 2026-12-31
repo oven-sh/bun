@@ -1,0 +1,65 @@
+# function own(o, n) { return o.hasOwnProperty(`a${n}`); }  function called(o, n) { return Object.prototype.hasOwnProperty.call(o, `a${n}`); }  function asked(o, n) { return Object.hasOwn(o, `a${n}`); }  function other(o, n) { return Object.prototype.hasOwnProperty.call(`a${n}`, o); }
+# A text that is joined to ask whether an object has a property of that name is made as a name, as one that is read under is. In the last function it is the object that is asked, and stays an ordinary text.
+# f1 = own, f2 = called, f3 = asked, f4 = other
+# RUN: walk f1:Body mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = Strcat {{*}}[isLikelyKey, isLikelyName]
+# RUN(CALLED): walk f2:Body mechanisms=all
+# CALLED-LABEL: code f2:Body
+# CALLED: = Strcat {{*}}[isLikelyKey, isLikelyName]
+# RUN(ASKED): walk f3:Body mechanisms=all
+# ASKED-LABEL: code f3:Body
+# ASKED: = Strcat {{*}}[isLikelyKey, isLikelyName]
+# RUN(OTHER): walk f4:Body mechanisms=all
+# OTHER-LABEL: code f4:Body
+# OTHER: = Strcat
+# OTHER-NOT: isLikelyKey
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = NewClosure function=f3
+    v5 = NewClosure function=f4
+    v6 = Call v1, -, v2, v3, v4, v5
+    Return v6
+}
+function f1 name="own" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = String string="a"
+    v3 = Strcat v2, v1
+    v4 = PropGet v0 key="hasOwnProperty"
+    v5 = Call v4, v0, v3 calleeKey="hasOwnProperty"
+    Return v5
+}
+function f2 name="called" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = String string="a"
+    v3 = Strcat v2, v1
+    v4 = Builtin builtin=ObjectPrototypeHasOwnProperty
+    v5 = PropGet v4 key="call"
+    v6 = Call v5, v4, v0, v3 calleeKey="call"
+    Return v6
+}
+function f3 name="asked" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = String string="a"
+    v3 = Strcat v2, v1
+    v4 = Builtin builtin=Object
+    v5 = Builtin builtin=ObjectHasOwn
+    v6 = Call v5, v4, v0, v3
+    Return v6
+}
+function f4 name="other" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = String string="a"
+    v3 = Strcat v2, v1
+    v4 = Builtin builtin=ObjectPrototypeHasOwnProperty
+    v5 = PropGet v4 key="call"
+    v6 = Call v5, v4, v3, v0 calleeKey="call"
+    Return v6
+}

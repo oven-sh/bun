@@ -1,0 +1,14 @@
+# a function of the library that the run time calls by number captures nothing
+# RUN: verify
+# DIAGNOSTIC: InvalidCreatorRecord 1
+
+module m0 path="main" displayPath="main"
+entry module=m0
+runtimefunction id=PromiseConstructorPromise function=f0
+runtimefunction id=DisposableStackPrototypeAddDisposableResource function=f1
+function f0 name="good" role=Library enclosingRuntimeFunction=PromiseConstructorPromise results=[{type=anything}] {
+    Return
+}
+function f1 name="badCapture" role=Library enclosingRuntimeFunction=DisposableStackPrototypeAddDisposableResource captures=[{type=anything}] results=[{type=anything}] {
+    Return
+}

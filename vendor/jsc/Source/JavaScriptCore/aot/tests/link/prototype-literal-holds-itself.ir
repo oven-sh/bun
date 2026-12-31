@@ -1,0 +1,42 @@
+# A literal that has become a prototype is stored into itself, and is used through that name.
+#   function Query() { this.x = 1; }
+#   const members = { m: function wanted() {} };
+#   Query.prototype = members;
+#   members.fn = members;
+#   new Query().fn.m();
+# RUN: link
+# CHECK-NOT: function f2 unreached
+# CHECK: function f2 {{*}}result=
+
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 kind=Instance name="Query" module=m0 constructor=f1 fields=[{key="x" declared={type=anything} flags=[IsRequired]}] flags=[IsConstructorFunction] place=0 ownFieldCount=1
+layout L1 module=m0 flags=[IsNeverAllocated] place=0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = NewDictionary
+    v3 = NewClosure function=f2
+    PropDefine v2, v3 key="m"
+    PropSet v1, v2 key="prototype"
+    PropSet v2, v2 key="fn"
+    v7 = Construct v1 calleeName="Query"
+    v8 = PropGet v7 key="fn"
+    v9 = PropGet v8 key="m"
+    v10 = Call v9, v8 calleeKey="m" calleeName="m"
+    v11 = Undefined
+    Return v11
+}
+function f1 name="Query" module=m0 flags=[HasThis, HasExplicitName] thisType={type=L0 flags=[IsExpected]} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: L0):
+    v1 = Integer integer=1
+    PropSet v0, v1 key="x"
+    v3 = Undefined
+    Return v3
+}
+function f2 name="wanted" module=m0 flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined
+    Return v0
+}

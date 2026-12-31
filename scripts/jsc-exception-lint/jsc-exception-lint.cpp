@@ -491,7 +491,7 @@ public:
         continue;
       std::string file = P.getFilename();
       if (!matchesAny(file, under) ||
-          file.find("vendor/WebKit") != std::string::npos)
+          file.find("vendor/jsc") != std::string::npos)
         continue;
       os << mangledKey(FD) << "\t" << summaryKey(FD) << "\t"
          << Summary::kindName(s.kind) << "\t" << s.exitStates << "\t"
@@ -1066,7 +1066,7 @@ private:
       m_analyzer.analyzeFunction(FD);
     else if (!ExportSummaries.empty() &&
              Analyzer::matchesAny(file, m_exportUnder) &&
-             file.find("vendor/WebKit") == std::string::npos)
+             file.find("vendor/jsc") == std::string::npos)
       m_analyzer.summarizeForExport(FD);
   }
 

@@ -13,7 +13,7 @@
  */
 
 import { resolve } from "node:path";
-import { webkitVersionName, type Config } from "./config.ts";
+import type { Config } from "./config.ts";
 import { allDeps } from "./deps/index.ts";
 import type { Graph } from "./graph.ts";
 import type { Source } from "./source.ts";
@@ -50,11 +50,7 @@ function computeVersions(cfg: Config): [string, string][] {
     if (dep.versionMacro === undefined) continue;
     const source = dep.source(cfg);
     const id = sourceIdentifier(source);
-    // WebKit special case: prebuilt.identity carries the artifact suffix, but
-    // process.versions wants the version.
-    if (dep.name === "WebKit") {
-      versions.push([dep.versionMacro, webkitVersionName(cfg.webkitVersion)]);
-    } else if (id !== undefined) {
+    if (id !== undefined) {
       versions.push([dep.versionMacro, id]);
     }
     // local/in-tree with no identifier: omit (consumer does #ifdef)
@@ -110,4 +106,9 @@ export function generateDepVersionsHeader(n: Graph, cfg: Config): string {
   ];
 
   return n.file(outPath, lines.join("\n"));
+}
+
+/** A source of its own, not a line of the header: every edit to the engine changes it, and its readers are slow to compile. */
+export function generateWebKitVersionSource(n: Graph, cfg: Config, version: string): string {
+  return n.file(resolve(cfg.buildDir, "bun_webkit_version.c"), `const char Bun__webkitVersion[] = "${version}";\n`);
 }

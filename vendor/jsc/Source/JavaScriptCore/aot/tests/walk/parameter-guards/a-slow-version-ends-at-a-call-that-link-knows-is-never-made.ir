@@ -1,0 +1,151 @@
+# Any value arrives at qs, so parse has a fast version and a slow one, which is walked without what Link knows of the parameters.
+# Link knows that sep is undefined, and reaches codes() nowhere: the plan has no unit of it to enter.
+# The slow version ends where codes() would be called. It was an internal compiler error.
+# const d = [38];
+# function parse(qs, sep) { .. const c = !sep ? d : codes(String(sep)); .. }
+# function codes(s) { .. }
+# print(Object.keys(parse(given + 1)).length);
+# f1 = parse, f2 = codes
+# RUN(LINK): link functions mechanisms=all
+# LINK: function f2 unreached
+# RUN: walk f1:SlowBody mechanisms=all
+# CHECK-LABEL: code f1:SlowBody
+# CHECK: Unreachable
+# RUN(NEVER): walk f1:SlowBody mechanisms=all
+# NEVER-NOT: function=f2
+# RUN(NUMBER): run-in-shell mechanisms=all globalThis.given = 1;
+# NUMBER: 0
+# NUMBER-NEXT: exited with 0
+# RUN(TEXT): run-in-shell mechanisms=all globalThis.given = "a&b";
+# TEXT: 2
+# TEXT-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+data d0 root=Array{contents=number elements=[Number{value=38}]} module=m0
+data d1 root=Array{contents=number} module=m0
+variable g0 name="parse" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable] place=3
+variable g1 name="d" module=m0 declared={type=undefined|null|absent|Array<number> flags=[IsExpected, OmitsNull, OmitsUndefined]} flags=[IsImmutable] place=4
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Data data=d0 @144
+    v1 = Convert v0 declared={type=undefined|null|Array<number> flags=[IsExpected, OmitsNull, OmitsUndefined]} @144
+    PutModuleVariable v1 variable=g1 @140
+    v3 = Builtin builtin=GlobalThis @600
+    v4 = PropGet v3 key="print" [isFreeName] @600
+    v5 = Builtin builtin=Object @606
+    v6 = Builtin builtin=ObjectKeys @606
+    v7 = GetModuleVariable variable=g0 @618
+    v8 = Builtin builtin=GlobalThis @624
+    v9 = PropGet v8 key="given" [isFreeName] @624
+    v10 = Integer integer=1 @632
+    v11 = Add v9, v10 @624
+    v12 = Call v7, -, v11 calleeName="parse" @618
+    v13 = Call v6, v5, v12 calleeName="Object.keys" @606
+    v14 = Convert v13 declared={type=undefined|null|Array<undefined|null|string> flags=[OmitsNull, OmitsUndefined]} @606
+    v15 = PropGet v14 key="length" @635
+    v16 = Call v4, -, v15 calleeName="print" @600
+    v17 = Undefined @600
+    Return v17 @600
+}
+function f1 name="parse" module=m0 position=150 flags=[IsChecked, HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|string flags=[OmitsNull]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|string, v1: undefined|null|string):
+    v2 = Builtin builtin=Object @224
+    v3 = Builtin builtin=ObjectCreate @224
+    v4 = Null @238
+    v5 = Call v3, v2, v4 calleeName="Object.create" @231
+    v6 = TypeTest v0 testedType=string @251
+    Branch v6 -> taken b1(| 0), notTaken b13() @251
+  b1(v7):
+    v8 = NarrowByTest v0, v7 @251
+    v9 = PropGet v8 key="length" @277
+    v10 = Integer @291
+    v11 = StrictEq v9, v10 @277
+    Branch v11 -> taken b2(| 0), notTaken b3(| 0) @277
+  b2(v12):
+    v13 = NarrowByField v8, v12 key="length" @277
+    Jump -> next b13() @277
+  b3(v14):
+    v15 = ToBoolean v1 @319
+    Branch v15 -> taken b4(| 0), notTaken b5(| 0) @319
+  b4(v16):
+    v17 = NarrowByTest v1, v16 @319
+    v18 = Undefined @329
+    v19 = Builtin builtin=String @335
+    v20 = Call v19, -, v17 calleeName="String" @335
+    v21 = Convert v20 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} illTypedCause=DeclarationWithoutBody @335
+    v22 = CallDirect v21 function=f2 @329
+    Jump -> next b6(v22) @329
+  b5(v23):
+    v24 = GetModuleVariable variable=g1 @325
+    v25 = CheckInitialized v24 name="d" @325
+    Jump -> next b6(v25) @325
+  b6(v26):
+    v27 = String string="" @361
+    v28 = Convert v27 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} @361
+    v29 = Integer @380
+    v30 = Convert v29 declared={type=number} @380
+    Jump -> next b7(v28, v30) @376
+  b7(v31: undefined|null|string, v32: number):
+    LoopHint @376
+    v34 = PropGet v0 key="length" @387
+    v35 = Less v32, v34 @383
+    Branch v35 -> taken b8(), notTaken b12() @383
+  b8():
+    v36 = PropGet v0 key="charCodeAt" @415
+    v37 = Call v36, v0, v32 calleeKey="charCodeAt" calleeName="qs.charCodeAt" @418
+    v38 = Convert v37 declared={type=number} illTypedCause=DeclarationWithoutBody @415
+    v39 = Integer @443
+    v40 = ElemGet v26, v39 @443
+    v41 = StrictEq v38, v40 @437
+    Branch v41 -> taken b9(), notTaken b10() @437
+  b9():
+    ElemSet v5, v31, v32 @451
+    v43 = String string="" @471
+    v44 = Convert v43 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} @465
+    Jump -> next b11(v44) @465
+  b10():
+    v45 = PropGet v0 key="slice" @489
+    v46 = Integer integer=1 @505
+    v47 = Add v32, v46 @501
+    v48 = Call v45, v0, v32, v47 calleeKey="slice" calleeName="qs.slice" @492
+    v49 = Convert v48 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} illTypedCause=DeclarationWithoutBody @489
+    v50 = Add v31, v49 @489
+    v51 = Convert v50 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} @482
+    Jump -> next b11(v51) @482
+  b11(v52: undefined|null|string):
+    v53 = Increment v32 @400
+    v54 = Convert v53 declared={type=number} @400
+    Jump -> next b7(v52, v54) @400
+  b12():
+    v55 = Integer integer=1 @524
+    ElemSet v5, v31, v55 @513
+    Return v5 @536
+  b13():
+    Return v5 @301
+}
+function f2 name="codes" module=m0 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}] results=[{type=undefined|null|Array<number> flags=[OmitsNull, OmitsUndefined]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|string):
+    v1 = Data data=d1 @58
+    v2 = Convert v1 declared={type=undefined|null|Array<number> flags=[OmitsNull, OmitsUndefined]} @58
+    v3 = Integer @75
+    v4 = Convert v3 declared={type=number} @75
+    Jump -> next b1(v4) @71
+  b1(v5: number):
+    LoopHint @71
+    v7 = PropGet v0 key="length" @82
+    v8 = Less v5, v7 @78
+    Branch v8 -> taken b2(), notTaken b3() @78
+  b2():
+    v9 = PropGet v2 key="push" @97
+    v10 = PropGet v0 key="charCodeAt" @104
+    v11 = Call v10, v0, v5 calleeKey="charCodeAt" calleeName="s.charCodeAt" @106
+    v12 = Convert v11 declared={type=number} illTypedCause=DeclarationWithoutBody @104
+    v13 = Call v9, v2, v12 calleeKey="push" calleeName="r.push" @99
+    v14 = Convert v13 declared={type=number} illTypedCause=DeclarationWithoutBody @97
+    v15 = Increment v5 @92
+    v16 = Convert v15 declared={type=number} @92
+    Jump -> next b1(v16) @92
+  b3():
+    Return v2 @129
+}

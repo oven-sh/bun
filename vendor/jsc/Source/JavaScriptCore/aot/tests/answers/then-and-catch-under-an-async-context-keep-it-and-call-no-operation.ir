@@ -1,0 +1,41 @@
+# `p.then(f)` and `p.catch(f)` under an async context: on a pending promise the stub makes the reaction that keeps the context, and on a fulfilled one it queues the job with the context. The first reactions call the operation: an IsoSubspace makes its first cells one by one.
+# LIBRARY: own
+# function callCatch(p, f) { return p.catch(f); }  function callThen(p, f) { return p.then(f); }
+# RUN: run-in-shell --useDollarVM=1 --aotCountsPath=/dev/null drive = function (callCatch, callThen) { const count = () => Number(aotOperationCount("operationAOTPromiseThen")); const pending = () => { let settle; const promise = new Promise((resolve, reject) => { settle = [resolve, reject]; }); return [promise, ...settle]; }; const says = name => value => { print(name + " " + value + " " + $vm.asyncContext()); return name; }; $vm.setAsyncContext("first"); for (let i = 0; i < 20; i++) callThen(pending()[0], says("never")); let before = count(); const [a, resolveA] = pending(), [b, , rejectB] = pending(), [c, resolveC] = pending(), [d, , rejectD] = pending(); callThen(callThen(a, says("a")), says("behind a")); callCatch(b, says("b")); callThen(callCatch(c, says("not c")), says("c")); callCatch(callThen(d, says("not d")), says("d")); callThen(Promise.resolve(1), says("fulfilled")); callThen(callCatch(Promise.resolve(2), says("not e")), says("e")); print("operations: " + (count() - before)); before = count(); callThen(a, says("second of a")); print("second reaction: " + (count() - before)); $vm.setAsyncContext("other"); resolveA(3); rejectB(4); resolveC(5); rejectD(6); callThen(a, says("a under other")); $vm.setAsyncContext(undefined); callThen(a, says("a under none")); };
+# CHECK: operations: 0
+# CHECK-NEXT: second reaction: 1
+# CHECK-NEXT: fulfilled 1 first
+# CHECK-NEXT: a 3 first
+# CHECK-NEXT: second of a 3 first
+# CHECK-NEXT: b 4 first
+# CHECK-NEXT: a under other 3 other
+# CHECK-NEXT: a under none 3 undefined
+# CHECK-NEXT: e 2 first
+# CHECK-NEXT: behind a a first
+# CHECK-NEXT: c 5 first
+# CHECK-NEXT: d 6 first
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="drive" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = Builtin builtin=Promise
+    v5 = Call v1, -, v2, v3, v4
+    Return v5
+}
+function f1 name="callCatch" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = PropGet v0 key="catch"
+    v3 = Call v2, v0, v1 calleeKey="catch" calleeName="catch"
+    Return v3
+}
+function f2 name="callThen" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = PropGet v0 key="then"
+    v3 = Call v2, v0, v1 calleeKey="then" calleeName="then"
+    Return v3
+}

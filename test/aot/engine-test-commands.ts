@@ -13,7 +13,7 @@ export const whySkipped = !testaot
 export const whyEngineTestsSkipped =
   whySkipped ??
   (!engineTests
-    ? "two tests need the engine's test files, which were not found: $AOT_ENGINE_TESTS is not set, there is no aot-tests folder next to the Bun under test, and there is no Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH or vendor/WebKit"
+    ? "two tests need the engine's test files, which were not found: $AOT_ENGINE_TESTS is not set, there is no aot-tests folder next to the Bun under test, and there is no Source/JavaScriptCore/aot/tests in $BUN_WEBKIT_PATH or vendor/jsc"
     : undefined);
 export const whyNativeTestsSkipped =
   whyEngineTestsSkipped ??

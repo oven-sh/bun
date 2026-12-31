@@ -1,0 +1,28 @@
+# A name that begins with two underscores holds what is stored under it on the global object, as any other name does.
+# OPTIONS: exclude=CodeOutsideImage,UnlistedGlobals
+# RUN: link functions mechanisms=all
+# CHECK: function f1 callers-known
+# CHECK-NOT: function f2 callers-known
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClosure function=f2
+    v2 = Builtin builtin=GlobalThis
+    PropSet v2, v0 key="__registered" mode=Strict
+    PropSet v2, v1 key="__tracePointStart" mode=Strict
+    v5 = PropGet v2 key="__registered"
+    v6 = Integer integer=1
+    v7 = Call v5, -, v6 calleeName="__registered"
+    Return
+}
+function f1 name="registered" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}
+function f2 name="replaced" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}

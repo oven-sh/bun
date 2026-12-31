@@ -20,7 +20,7 @@ The heap is a graph. GC does a breadth-first search from **roots** → marks eve
 
 ## How the VM gathers roots
 
-Roots are not a hardcoded list — they are **marking constraints** registered with `Heap::addMarkingConstraint()` and run to fixpoint. The built-in set lives in `Heap::addCoreConstraints()` (`vendor/WebKit/Source/JavaScriptCore/heap/Heap.cpp:2970`):
+Roots are not a hardcoded list — they are **marking constraints** registered with `Heap::addMarkingConstraint()` and run to fixpoint. The built-in set lives in `Heap::addCoreConstraints()` (`vendor/jsc/Source/JavaScriptCore/heap/Heap.cpp:2970`):
 
 | Tag   | Name              | What it marks                                                                                                                                                           |
 | ----- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -62,7 +62,7 @@ Liveness = `isMarked || isNewlyAllocated` (with logical-versioning so blocks are
 
 ## CellState and the write barrier
 
-`vendor/WebKit/Source/JavaScriptCore/heap/CellState.h`:
+`vendor/jsc/Source/JavaScriptCore/heap/CellState.h`:
 
 ```cpp
 PossiblyBlack   = 0   // visited (or old-space-pending-rescan during full GC)
@@ -95,7 +95,7 @@ if (obj->cellState <= blackThreshold)   // 0 normally, bumped while GC is markin
 
 ## Conservative stack scanning — what it does and doesn't guarantee
 
-`vendor/WebKit/Source/JavaScriptCore/heap/ConservativeRoots.cpp` walks the native stack/registers word-by-word (after `MachineThreads::tryCopyOtherThreadStacks` snapshots them). Any aligned word inside a live `MarkedBlock` cell or `PreciseAllocation` is a root.
+`vendor/jsc/Source/JavaScriptCore/heap/ConservativeRoots.cpp` walks the native stack/registers word-by-word (after `MachineThreads::tryCopyOtherThreadStacks` snapshots them). Any aligned word inside a live `MarkedBlock` cell or `PreciseAllocation` is a root.
 
 **This means:** a `JSCell*` / `JSValue` in a C++/Rust local variable _usually_ keeps the object alive — no `Handle`/`Local` ceremony like V8.
 
@@ -193,12 +193,12 @@ The opaque-root set is just a `HashSet<void*>` rebuilt each cycle. It's how DOM 
 
 ## `JSC::Weak<T>`, `WeakImpl`, `WeakBlock`, `WeakHandleOwner`
 
-`JSC::Weak<T>` (`vendor/WebKit/Source/JavaScriptCore/heap/Weak.h`) is the GC-aware weak pointer. It does **not** keep its target alive; `.get()` returns `nullptr` after the target is collected.
+`JSC::Weak<T>` (`vendor/jsc/Source/JavaScriptCore/heap/Weak.h`) is the GC-aware weak pointer. It does **not** keep its target alive; `.get()` returns `nullptr` after the target is collected.
 
 Under the hood:
 
-- Each `Weak<T>` owns a `WeakImpl*` (`vendor/WebKit/Source/JavaScriptCore/heap/WeakImpl.h`): `{ JSValue, WeakHandleOwner* (low bits = state), void* context }`. State is `Live → Dead → Finalized → Deallocated`.
-- `WeakImpl`s are slab-allocated in 1KB **`WeakBlock`s** (`vendor/WebKit/Source/JavaScriptCore/heap/WeakBlock.h`, `blockSize = 1024`). Every `MarkedBlock` and `PreciseAllocation` has a `WeakSet` — a linked list of `WeakBlock`s for cells in that container.
+- Each `Weak<T>` owns a `WeakImpl*` (`vendor/jsc/Source/JavaScriptCore/heap/WeakImpl.h`): `{ JSValue, WeakHandleOwner* (low bits = state), void* context }`. State is `Live → Dead → Finalized → Deallocated`.
+- `WeakImpl`s are slab-allocated in 1KB **`WeakBlock`s** (`vendor/jsc/Source/JavaScriptCore/heap/WeakBlock.h`, `blockSize = 1024`). Every `MarkedBlock` and `PreciseAllocation` has a `WeakSet` — a linked list of `WeakBlock`s for cells in that container.
 - During the `Ws` constraint, each `WeakBlock::visit()` walks its `WeakImpl`s; for each one whose target is **not yet marked**, it calls `WeakHandleOwner::isReachableFromOpaqueRoots(handle, context, visitor, &reason)`. Return `true` → the target is marked (the weak ref is "upgraded" this cycle). This is how `hasPendingActivity()` and opaque-root reachability keep wrappers alive even when nothing strongly references them.
 - After marking, `WeakBlock::reap()` flips unmarked `Live` impls to `Dead`. `WeakBlock::sweep()` later runs `WeakHandleOwner::finalize(handle, context)` on each `Dead` impl, then frees the slot. **`finalize` runs on the mutator thread but the cell is already dead — do not touch its JS fields.** Typical use: drop the wrapper from a native→JS wrapper cache.
 
@@ -282,7 +282,7 @@ In a `.bind.ts` class, `estimatedSize: true` generates both sides; you implement
 
 ## `HeapAnalyzer` — heap snapshots and labelling
 
-`vendor/WebKit/Source/JavaScriptCore/heap/HeapAnalyzer.h` is the abstract visitor used to build heap snapshots (Web Inspector "Heap Snapshot", and Bun's V8-compatible `BunV8HeapSnapshotBuilder`). When a snapshot is requested, marking runs with an analyzer attached and each cell's `analyzeHeap` static is called:
+`vendor/jsc/Source/JavaScriptCore/heap/HeapAnalyzer.h` is the abstract visitor used to build heap snapshots (Web Inspector "Heap Snapshot", and Bun's V8-compatible `BunV8HeapSnapshotBuilder`). When a snapshot is requested, marking runs with an analyzer attached and each cell's `analyzeHeap` static is called:
 
 ```cpp
 void JSFoo::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer) {
@@ -355,13 +355,13 @@ If GC runs constantly with little garbage → missing `reportExtraMemoryVisited`
 
 ## Key source files
 
-- `vendor/WebKit/Source/JavaScriptCore/heap/Heap.cpp` — `collectImpl`, `addCoreConstraints` (root list)
-- `vendor/WebKit/Source/JavaScriptCore/heap/SlotVisitor.cpp` / `SlotVisitorInlines.h` — `drain()`, `append`, `addOpaqueRoot`, `reportExtraMemoryVisited`
-- `vendor/WebKit/Source/JavaScriptCore/heap/MarkedBlock.h`, `vendor/WebKit/Source/JavaScriptCore/heap/PreciseAllocation.h` — cell containers, `isLive`
-- `vendor/WebKit/Source/JavaScriptCore/heap/CellState.h`, `runtime/WriteBarrier.h`, `runtime/WriteBarrierInlines.h`
-- `vendor/WebKit/Source/JavaScriptCore/heap/ConservativeRoots.cpp`, `vendor/WebKit/Source/JavaScriptCore/heap/MachineStackMarker.cpp`
-- `vendor/WebKit/Source/JavaScriptCore/heap/Weak.h`, `vendor/WebKit/Source/JavaScriptCore/heap/WeakImpl.h`, `vendor/WebKit/Source/JavaScriptCore/heap/WeakBlock.h`, `vendor/WebKit/Source/JavaScriptCore/heap/WeakSet.h`, `vendor/WebKit/Source/JavaScriptCore/heap/WeakHandleOwner.h`
-- `vendor/WebKit/Source/JavaScriptCore/heap/HeapAnalyzer.h`, `vendor/WebKit/Source/JavaScriptCore/heap/HeapSnapshotBuilder.cpp`, Bun: `vendor/WebKit/Source/JavaScriptCore/heap/BunV8HeapSnapshotBuilder.cpp`
-- `vendor/WebKit/Source/JavaScriptCore/heap/DeferGC.h`, `vendor/WebKit/Source/JavaScriptCore/heap/Strong.h`, `vendor/WebKit/Source/JavaScriptCore/heap/HandleSet.h`
+- `vendor/jsc/Source/JavaScriptCore/heap/Heap.cpp` — `collectImpl`, `addCoreConstraints` (root list)
+- `vendor/jsc/Source/JavaScriptCore/heap/SlotVisitor.cpp` / `SlotVisitorInlines.h` — `drain()`, `append`, `addOpaqueRoot`, `reportExtraMemoryVisited`
+- `vendor/jsc/Source/JavaScriptCore/heap/MarkedBlock.h`, `vendor/jsc/Source/JavaScriptCore/heap/PreciseAllocation.h` — cell containers, `isLive`
+- `vendor/jsc/Source/JavaScriptCore/heap/CellState.h`, `runtime/WriteBarrier.h`, `runtime/WriteBarrierInlines.h`
+- `vendor/jsc/Source/JavaScriptCore/heap/ConservativeRoots.cpp`, `vendor/jsc/Source/JavaScriptCore/heap/MachineStackMarker.cpp`
+- `vendor/jsc/Source/JavaScriptCore/heap/Weak.h`, `vendor/jsc/Source/JavaScriptCore/heap/WeakImpl.h`, `vendor/jsc/Source/JavaScriptCore/heap/WeakBlock.h`, `vendor/jsc/Source/JavaScriptCore/heap/WeakSet.h`, `vendor/jsc/Source/JavaScriptCore/heap/WeakHandleOwner.h`
+- `vendor/jsc/Source/JavaScriptCore/heap/HeapAnalyzer.h`, `vendor/jsc/Source/JavaScriptCore/heap/HeapSnapshotBuilder.cpp`, Bun: `vendor/jsc/Source/JavaScriptCore/heap/BunV8HeapSnapshotBuilder.cpp`
+- `vendor/jsc/Source/JavaScriptCore/heap/DeferGC.h`, `vendor/jsc/Source/JavaScriptCore/heap/Strong.h`, `vendor/jsc/Source/JavaScriptCore/heap/HandleSet.h`
 - `runtime/JSCell.h` / `JSCellInlines.h` — header layout, `visitChildren` base
 - Bun: `src/jsc/bindings/BunGCOutputConstraint.cpp`, `Generated*.cpp` in the build's codegen directory (generated `visitChildren`)

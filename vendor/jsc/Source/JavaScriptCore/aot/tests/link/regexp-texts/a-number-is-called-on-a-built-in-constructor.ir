@@ -1,0 +1,22 @@
+# What is called with a built-in constructor for its receiver need not be a cell.
+# export const which = new RegExp("a".toUpperCase()); Array.length();
+# RUN: regexp-texts mechanisms=all
+# CHECK: text /A/
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="which" module=m0 declared={type=anything|absent} flags=[IsImmutable]
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="a"
+    v1 = PropGet v0 key="toUpperCase"
+    v2 = Call v1, v0
+    v3 = Builtin builtin=RegExp
+    v4 = Construct v3, -, v2
+    PutModuleVariable v4 variable=g0
+    v6 = Builtin builtin=Array
+    v7 = PropGet v6 key="length"
+    v8 = Call v7, v6
+    v9 = Undefined
+    Return v9
+}

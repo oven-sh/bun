@@ -1,0 +1,53 @@
+# A call of call() that lists no function of the program is not one whose callee is still to come: it may enter a built-in, which returns and fills nothing.
+# L0   function Borrows(stores) { this.valueOf.call(this); if (stores) this.x = 1; }
+# L1   function Forwards() { (function () { this.x = 1; }).call(this); }
+# RUN: link fields mechanisms=all
+# CHECK-NOT: field L0.0 "x" {{*}} filled
+# CHECK: field L1.0 "x" {{*}} filled
+
+layout L0 kind=Instance name="Borrows" module=m0 constructor=f1 fields=[{key="x" declared={type=anything}}] flags=[IsConstructorFunction] ownFieldCount=1
+layout L1 kind=Instance name="Forwards" module=m0 constructor=f2 fields=[{key="x" declared={type=anything}}] flags=[IsConstructorFunction] ownFieldCount=1
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Boolean
+    v2 = Construct v0, -, v1
+    v3 = Boolean boolean=true
+    v4 = Construct v0, -, v3
+    v5 = NewClosure function=f2
+    v6 = Construct v5
+    v7 = Undefined
+    Return v7
+}
+function f1 name="Borrows" module=m0 flags=[HasThis] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] constructedClass=L0 {
+  b0(v0: anything, v1: anything):
+    v2 = PropGet v0 key="valueOf"
+    v3 = PropGet v2 key="call"
+    v4 = Call v3, v2, v0
+    v5 = ToBoolean v1
+    Branch v5 -> taken b1(), notTaken b2()
+  b1():
+    v6 = Integer integer=1
+    PropSet v0, v6 key="x"
+    Jump -> next b2()
+  b2():
+    v8 = Undefined
+    Return v8
+}
+function f2 name="Forwards" module=m0 flags=[HasThis] thisType={type=anything} results=[{type=anything}] constructedClass=L1 {
+  b0(v0: anything):
+    v1 = NewClosure function=f3
+    v2 = PropGet v1 key="call"
+    v3 = Call v2, v1, v0
+    v4 = Undefined
+    Return v4
+}
+function f3 module=m0 flags=[HasThis] thisType={type=anything} results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=1
+    PropSet v0, v1 key="x"
+    v3 = Undefined
+    Return v3
+}

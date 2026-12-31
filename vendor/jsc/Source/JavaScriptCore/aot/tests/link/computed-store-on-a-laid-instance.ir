@@ -1,0 +1,72 @@
+# An instance that has become a prototype is stored into under a computed key, through a name that its constructor left behind.
+#   function Base() { this.self = this; }
+#   function Derived() { this.y = 1; }
+#   Derived.prototype = new Base();
+#   Derived.prototype.self[Math.random() > 2 ? "p" + Math.random() : "q"] = 5;
+#   function wanted() { return new Derived().q; }
+#   wanted();
+# RUN: link
+# CHECK: layout L1 {{*}}ChangesPrototype
+
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 kind=Instance name="Base" module=m0 constructor=f2 fields=[{key="self" declared={type=anything} flags=[IsRequired]}] flags=[IsConstructorFunction] place=0 ownFieldCount=1
+layout L1 kind=Instance name="Derived" module=m0 base=L0 constructor=f1 fields=[{key="y" declared={type=anything} flags=[IsRequired]}, {key="self" declared={type=anything} flags=[IsRequired, IsInherited] originLayout=L0 originField=0}] flags=[IsConstructorFunction] place=38 ownFieldCount=1
+variable g0 name="Derived" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable] place=2
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f2
+    v1 = Convert v0 declared={type=f2 flags=[IsFromCompiler]}
+    v2 = NewClosure function=f3
+    v3 = Convert v2 declared={type=f3 flags=[IsFromCompiler]}
+    v4 = GetModuleVariable variable=g0
+    v5 = Construct v1 calleeName="Base"
+    PropSet v4, v5 key="prototype"
+    v7 = GetModuleVariable variable=g0
+    v8 = PropGet v7 key="prototype"
+    v9 = PropGet v8 key="self"
+    v10 = Builtin builtin=Math
+    v11 = PropGet v10 key="random"
+    v12 = Convert v11 declared={type=builtin(MathRandom) flags=[IsExpected]}
+    v13 = Call v12, v10 calleeKey="random" calleeName="Math.random"
+    v14 = Integer integer=2
+    v15 = Greater v13, v14
+    Branch v15 -> taken b1(), notTaken b2()
+  b1():
+    v16 = String string="p"
+    v17 = Builtin builtin=Math
+    v18 = PropGet v17 key="random"
+    v19 = Convert v18 declared={type=builtin(MathRandom) flags=[IsExpected]}
+    v20 = Call v19, v17 calleeKey="random" calleeName="Math.random"
+    v21 = Add v16, v20
+    Jump -> next b3(v21)
+  b2():
+    v22 = String string="q"
+    Jump -> next b3(v22)
+  b3(v23):
+    v24 = Integer integer=5
+    ElemSet v9, v23, v24
+    v26 = Call v3 calleeName="wanted"
+    v27 = Undefined
+    Return v27
+}
+function f1 name="Derived" module=m0 flags=[HasThis, HasExplicitName] thisType={type=L1 flags=[IsExpected]} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L1 {
+  b0(v0: L1):
+    v1 = Integer integer=1
+    PropSet v0, v1 key="y"
+    v3 = Undefined
+    Return v3
+}
+function f2 name="Base" module=m0 flags=[HasThis, HasExplicitName] thisType={type=L0 flags=[IsExpected]} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: L0):
+    PropSet v0, v0 key="self"
+    v2 = Undefined
+    Return v2
+}
+function f3 name="wanted" module=m0 flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = GetModuleVariable variable=g0
+    v1 = Construct v0 calleeName="Derived"
+    v2 = PropGet v1 key="q"
+    Return v2
+}

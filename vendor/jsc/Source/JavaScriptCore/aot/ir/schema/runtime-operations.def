@@ -1,0 +1,281 @@
+effects RuntimeAllocates = reads(all) writes(AllocatorState, RuntimeState) collects
+effects RuntimeCreatesConstant = reads(all) writes(AllocatorState, RuntimeState)
+effects RuntimeCreatesString = reads(all) writes(StringStorage, AllocatorState, RuntimeState) throws collects
+effects RuntimeGrowsArray = reads(all) writes(Elements, ArrayStorage, AllocatorState, RuntimeState) throws collects
+effects RuntimeCreatesField = reads(all) writes(ObjectFields, OrderWords, AllocatorState, RuntimeState)
+
+runtime ScopeHasBinding : size_t (EncodedJSValue scope, uint32_t key) ; unknownCode
+
+runtime NewClassToken : JSCell* (uint32_t classIndex) ; RuntimeAllocates
+runtime PrivateGet, PrivateHas : EncodedJSValue (EncodedJSValue object, JSCell* token, uint32_t field) ; reads(all) throws
+runtime PrivateSet : void (EncodedJSValue object, JSCell* token, uint32_t field, EncodedJSValue value) ; reads(all) writes(ObjectFields, NamedProperties, ShapeWords, OrderWords, AllocatorState, RuntimeState) throws collects
+runtime PrivateDefine : void (EncodedJSValue object, JSCell* token, uint32_t field, EncodedJSValue value) ; reads(all) writes(ObjectFields, NamedProperties, ShapeWords, OrderWords, ArrayStorage, Elements, AllocatorState, RuntimeState) throws collects
+
+runtime GetSuperBase : EncodedJSValue (EncodedJSValue home, uint32_t homeKind) ; RuntimeCreatesConstant
+runtime GetSuperPropertyById : EncodedJSValue (EncodedJSValue base, EncodedJSValue receiver, uint32_t key) ; unknownCode
+runtime GetSuperPropertyOfClassById : EncodedJSValue (EncodedJSValue classObject, EncodedJSValue receiver, uint32_t key) ; unknownCode
+runtime SuperGet : EncodedJSValue (EncodedJSValue base, EncodedJSValue property, EncodedJSValue receiver) ; unknownCode
+runtime SuperSet : void (EncodedJSValue base, EncodedJSValue property, EncodedJSValue value, EncodedJSValue receiver, uint32_t mode) ; unknownCode
+
+runtime DefineById : void (EncodedJSValue object, uint32_t key, EncodedJSValue value) ; unknownCode
+runtime DefineField : void (EncodedJSValue object, EncodedJSValue property, EncodedJSValue value) ; unknownCode
+runtime DefineOwnProperty : void (EncodedJSValue object, EncodedJSValue property, EncodedJSValue valueOrGetter, EncodedJSValue setter, uint32_t descriptorBits) ; unknownCode
+runtime DefineAccessor : void (EncodedJSValue object, EncodedJSValue property, EncodedJSValue function, uint32_t accessorFlags) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, StringStorage, AllocatorState, RuntimeState) throws collects
+runtime DefineAccessors : void (JSCell* object, uint32_t count, uint32_t getters, uint32_t enumerable, const EncodedJSValue* keysAndFunctions) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, AllocatorState, RuntimeState) throws collects
+runtime DefineAccessorsOfLiteral : void (EncodedJSValue object, uint32_t request) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, AllocatorState, RuntimeState) throws collects
+runtime DefineAccessorsInSlots : void (JSCell* object, uint32_t request, uint32_t expectedOrderWord, uint32_t orderWord) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, AllocatorState, RuntimeState) throws collects
+runtime DefineMethod : void (JSCell* classObject, EncodedJSValue property, JSCell* function, uint32_t sideAndKind) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, StringStorage, AllocatorState, RuntimeState) throws collects
+runtime TryDefineLiveBinding : size_t (EncodedJSValue target, EncodedJSValue source, EncodedJSValue sourceKey, EncodedJSValue targetKey, JSCell* getter) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, AllocatorState, RuntimeState) collects
+runtime TryReExportFields : size_t (EncodedJSValue target, EncodedJSValue source, uint32_t getter, uint32_t rule) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, AllocatorState, RuntimeState) collects
+runtime SetFunctionName : void (JSCell* function, EncodedJSValue name, uint32_t methodKind) ; reads(all) writes(NamedProperties, StringStorage, AllocatorState, RuntimeState) throws collects
+runtime SetLiteralPrototype : void (JSCell* object, EncodedJSValue prototype, uint32_t refusesOtherValues) ; reads(all) writes(PrototypeLinks, ShapeWords, MemberGuards, NamedProperties, Elements[Object], AllocatorState, RuntimeState) throws collects
+
+runtime Construct : EncodedJSValue (EncodedJSValue callee, EncodedJSValue newTarget, uint32_t count, const EncodedJSValue* arguments) ; unknownCode
+runtime Apply : EncodedJSValue (EncodedJSValue callee, EncodedJSValue thisValue, EncodedJSValue list) ; unknownCode
+runtime NewArgumentList : JSCell* (EncodedJSValue arrayLike) ; unknownCode
+runtime NewArrayOfGiven : JSCell* (EncodedJSValue given) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ReadArgumentList : JSCell* (JSCell* list) ; unknownCode
+runtime NewListOfArguments : JSCell* (uint32_t count, const EncodedJSValue* words, JSCell* list) ; RuntimeGrowsArray
+runtime ConstructWithArray : EncodedJSValue (EncodedJSValue callee, EncodedJSValue newTarget, EncodedJSValue list) ; unknownCode
+runtime SuperConstruct : EncodedJSValue (EncodedJSValue parent, EncodedJSValue newTarget, uint32_t count, const EncodedJSValue* arguments) ; unknownCode
+runtime SuperConstructList : EncodedJSValue (EncodedJSValue parent, EncodedJSValue newTarget, JSCell* list) ; unknownCode
+runtime ThrowBecauseParentMadeNoObject : EncodedJSValue () ; reads(all) throws
+runtime ThrowUnlessCallable : void (EncodedJSValue callee) ; reads(all) throws
+runtime ThrowUnlessForwardedCallCanBeMade : void (EncodedJSValue callee, EncodedJSValue receiver, EncodedJSValue list) ; unknownCode
+runtime CreateThis : JSCell* (JSCell* constructor, JSCell* newTarget) ; unknownCode
+
+runtime ResolveHeritage : EncodedJSValue (EncodedJSValue heritage) ; unknownCode
+runtime NewClass : JSCell* (uint32_t request, EncodedJSValue constructor, EncodedJSValue heritage, EncodedJSValue prototypeParent) ; reads(all) writes(ShapeWords, MemberGuards, OrderWords, NamedProperties, ObjectFields, PrototypeLinks, AllocatorState, RuntimeState) throws collects
+runtime GetClassPrototype : JSCell* (JSCell* classObject) ; RuntimeCreatesConstant
+runtime BeginMemberGuards : void (uint32_t classIndex, uint32_t endsTopLevelOfModule) ; reads(all) writes(MemberGuards, AllocatorState, RuntimeState)
+runtime RememberStructureOfClass : size_t (JSCell* cell, uint32_t classIndex, uint32_t offsetOfStructures) ; reads(all) writes(RuntimeState)
+runtime GetConstructPrototype : JSCell* (EncodedJSValue newTarget) ; unknownCode
+runtime SetConstructPrototype : JSCell* (JSCell* object, JSCell* prototype, uint32_t allocation, uint32_t holdsNoField) ; RuntimeAllocates writes(MemberGuards)
+
+runtime AllocateSlow : JSCell* (uint32_t allocation) ; RuntimeAllocates writes(MemberGuards)
+runtime AllocateSlowFromTemplate : JSCell* (uint32_t allocation, const uint8_t* body) ; RuntimeAllocates writes(MemberGuards)
+runtime GetHeaderOfAllocation : uint64_t (uint32_t allocation) ; RuntimeAllocates writes(MemberGuards)
+runtime NewDictionary : JSCell* () ; RuntimeAllocates
+runtime NewFromData, NewSetFromData, NewMapFromData : JSCell* (uint32_t request) ; RuntimeAllocates throws
+runtime CopyDataProperties : void (JSCell* target, EncodedJSValue source, uint32_t excludedRun, uint32_t count, const EncodedJSValue* excludedKeys) ; unknownCode
+runtime CopyObject, AssignToNewObject : JSCell* (EncodedJSValue source, uint32_t excludedRun, uint32_t count, const EncodedJSValue* excludedKeys) ; unknownCode
+runtime CopyObjectAndDefine : JSCell* (EncodedJSValue source, uint32_t firstName, uint32_t count, const EncodedJSValue* list) ; unknownCode
+runtime TryCopyTwoObjects : JSCell* (EncodedJSValue first, EncodedJSValue second) ; reads(all) writes(ObjectFields, ShapeWords, OrderWords, NamedProperties, MemberGuards, AllocatorState, RuntimeState) collects
+runtime NewClosureSlow : JSCell* (uint64_t request, uint64_t, uint64_t, uint64_t, uint64_t) ; RuntimeAllocates
+runtime MoveClosureToHeap : JSCell* (JSCell* closureInFrame) ; RuntimeAllocates
+runtime BarrierSlow : void (JSCell* cell) ; reads(all) writes(RuntimeState)
+runtime RememberElement : void (JSCell* array, EncodedJSValue element) ; reads(all) writes(RuntimeState)
+runtime RememberObjects : void (JSCell* first, JSCell* second) ; reads(all) writes(RuntimeState)
+
+runtime NewArray : JSCell* (uint32_t count, const EncodedJSValue* values) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewArrayOfList : JSCell* (JSCell* list, uint32_t capacityAndKind) ; RuntimeAllocates
+runtime NewArrayOfView : JSCell* (JSCell* view, uint32_t roomAndKind) ; RuntimeAllocates
+runtime NewArrayOfHoles : JSCell* (uint32_t lengthAndCapacity, uint32_t flags) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewArrayAtReviewedSite : JSCell* (void* profile, uint32_t seedIndexingType) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime NewArrayWithLengthAtReviewedSite : JSCell* (void* profile, uint32_t seedAndLengthAndCapacity) ; reads(all) writes(AllocatorState, RuntimeState) collects
+runtime ArrayPush : EncodedJSValue (JSCell* array, EncodedJSValue value) ; unknownCode
+runtime ArraySlice : EncodedJSValue (JSCell* array, int64_t from, int64_t to) ; unknownCode
+runtime ArrayCopy : EncodedJSValue (JSCell* array) ; unknownCode
+runtime AppendElements : void (JSCell* array, JSCell* source) ; RuntimeGrowsArray
+runtime SetArrayLength, SetArrayLengthInSloppyCode : void (JSCell* array, uint32_t length) ; RuntimeGrowsArray writes(ShapeWords, ArrayLengths)
+runtime AppendMembers : void (JSCell* array, JSCell* source) ; RuntimeGrowsArray writes(CollectionStorage)
+runtime AppendValuesOfMap : void (JSCell* array, JSCell* source) ; RuntimeGrowsArray writes(CollectionStorage)
+runtime AppendHole : JSCell* (JSCell* array) ; RuntimeGrowsArray
+runtime ReserveArrayCapacity : void (JSCell* array, uint64_t capacity) ; reads(all) writes(ArrayCapacity, AllocatorState, RuntimeState) collects
+runtime GrowFilledArray : void (JSCell* array, uint64_t capacity) ; reads(all) writes(Elements, ArrayStorage, ArrayCapacity, AllocatorState, RuntimeState) collects
+runtime CopyElements, CopyElementsDown : size_t (EncodedJSValue target, EncodedJSValue source, uint64_t targetIndex, uint64_t sourceIndex, uint64_t count) ; reads(all) writes(Elements, ArrayStorage, ArrayCapacity, ArrayLengths, TypedArrayElements, ShapeWords, AllocatorState, RuntimeState) collects
+runtime CountCopyableElements : size_t (EncodedJSValue target, EncodedJSValue source, uint64_t index, uint64_t count, uint64_t isCounted) ; reads(all) writes(Elements, ArrayStorage, ArrayCapacity, ShapeWords, AllocatorState, RuntimeState) collects
+runtime CopyCountedElements : size_t (EncodedJSValue target, EncodedJSValue source, uint64_t index, uint64_t count) ; reads(all) writes(Elements, ArrayStorage, ArrayCapacity, ArrayLengths, TypedArrayElements, ShapeWords, AllocatorState, RuntimeState) collects
+runtime FillElements : size_t (EncodedJSValue target, EncodedJSValue value, uint64_t targetIndex, uint64_t count) ; reads(all) writes(Elements, ArrayStorage, ArrayCapacity, ArrayLengths, TypedArrayElements, ShapeWords, AllocatorState, RuntimeState) collects
+runtime ConvertToDoubleStorage : void (JSCell* array) ; reads(all) writes(Elements, ArrayStorage, ShapeWords, AllocatorState, RuntimeState) collects
+runtime TryFinishBirth : void (JSCell* object) ; reads(all) writes(RuntimeState)
+runtime AreHeldFieldsFilled : size_t (JSCell* object) ; reads(all)
+runtime AreStoresPassedAbove : size_t (JSCell* object) ; reads(all) writes(RuntimeState)
+runtime ArrayPutAtIndex, ArrayPutAtIndexInSloppyCode, ArrayPutNumberAtIndex : void (JSCell* array, EncodedJSValue value, uint64_t position) ; unknownCode
+runtime ArrayPutAtNumber : void (JSCell* array, EncodedJSValue value, double position) ; unknownCode
+
+runtime NewTypedArray : JSCell* (uint32_t type, double length) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime CopyByteLiteral : JSCell* (const uint8_t* bytes, uint32_t size, uint32_t isBuffer) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime TypedArrayPut : void (JSCell* view, uint64_t position, double value) ; reads(all) writes(TypedArrayElements)
+runtime TypedArrayLength : uint64_t (JSCell* view) ; reads(all) ; leaf
+runtime RefreshViewMirror : uint64_t (uint64_t variable, void* instance) ; reads(all) writes(TypedArrayStorage) ; leaf
+runtime PrefetchElements : uint64_t (JSCell* array, uint64_t position, uint32_t request, void* instance) ; reads(ArrayStorage, RuntimeState) writes(RuntimeState) ; leaf
+runtime ThrowIfTypedArrayIsDetached : void (JSCell* view) ; reads(all) throws
+
+runtime Concat : JSCell* (JSCell* left, JSCell* right) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ConcatThree : JSCell* (JSCell*, JSCell*, JSCell*) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ConcatenateStringsAndInteger : JSCell* (JSCell*, JSCell*, uint64_t) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ConcatenateInteger : JSCell* (JSCell*, uint64_t, JSCell*) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ConcatenateIntegersAroundString : JSCell* (uint64_t, JSCell*, uint64_t) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime Substring : JSCell* (JSCell* string, int32_t from, int32_t to) ; RuntimeCreatesString
+runtime Flatten : void* (JSCell* string) ; RuntimeCreatesString
+runtime CompareStrings : size_t (JSCell* left, JSCell* right) ; RuntimeCreatesString
+runtime StringHasAt, StringIndexOfFrom : size_t (JSCell* string, JSCell* other, int32_t position) ; RuntimeCreatesString
+runtime IntToString : JSCell* (uint64_t bits) ; reads(all) writes(StringStorage, AllocatorState, RuntimeState) collects
+runtime DoubleToString : JSCell* (double) ; RuntimeAllocates
+runtime CharToString : JSCell* (uint32_t) ; RuntimeAllocates
+runtime StringOfCodeUnits : JSCell* (uint64_t codeUnits, uint32_t count) ; RuntimeAllocates
+
+runtime ConcatenatePair : JSCell* (uint32_t isLikelyKey, const EncodedJSValue* parts, uint32_t unused) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime Concatenate : JSCell* (uint32_t count, const EncodedJSValue* parts, uint32_t isLikelyKey) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StringBuilderBegin : JSCell* () ; reads(all) writes(StringBuilderContents, AllocatorState, RuntimeState) collects
+runtime StringBuilderAppend : void (JSCell* builder, uint32_t count, const EncodedJSValue* parts) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StringBuilderAppendString : void (JSCell* builder, JSCell* string) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StringBuilderAppendStringRange : void (JSCell* builder, JSCell* string, int32_t start, int32_t end) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StringBuilderReserve : uint8_t* (JSCell* builder, uint64_t size) ; reads(all) writes(StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StringBuilderRollBack : void (JSCell* builder, uint32_t checkpoint) ; reads(all) writes(StringBuilderContents, RuntimeState)
+runtime StringBuilderToString, StringBuilderFinish : JSCell* (JSCell* builder, uint32_t isLikelyKey) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StringBuilderDiscard : void (JSCell* builder) ; reads(all) writes(StringBuilderContents, RuntimeState)
+runtime StackStringBuilderGrow : uint8_t* (uint8_t* builder, uint8_t* cursor) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StackStringBuilderAppend : uint8_t* (uint8_t* builder, uint8_t* cursor, EncodedJSValue primitive) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StackStringBuilderAppendCodeUnit : uint8_t* (uint8_t* builder, uint8_t* cursor, uint32_t codeUnit) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StackStringBuilderAppendStringRange : uint8_t* (uint8_t* builder, uint8_t* cursor, JSCell* string, int32_t start, int32_t end) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StackStringBuilderToString : JSCell* (uint8_t* builder, uint8_t* cursor) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StackStringBuilderFinish : JSCell* (uint8_t* builder, uint8_t* cursor, uint32_t isLikelyKey) ; reads(all) writes(StringStorage, StringBuilderContents, AllocatorState, RuntimeState) throws collects
+runtime StackStringBuilderDiscard : void (uint8_t* builder) ; reads(all) writes(StringBuilderContents, RuntimeState)
+
+runtime ValueAdd, ValueSub, ValueMul, ValueDiv, ValueMod, ValuePow, ValueBitAnd, ValueBitOr, ValueBitXor, ValueLShift, ValueRShift, ValueURShift : EncodedJSValue (EncodedJSValue, EncodedJSValue) ; unknownCode
+runtime ValueNegate, ValueBitNot, ToNumeric, ToKey, Increment, Decrement : EncodedJSValue (EncodedJSValue) ; unknownCode
+runtime ToNumber : double (EncodedJSValue) ; unknownCode
+runtime ToString : JSCell* (EncodedJSValue) ; unknownCode
+runtime ToBoolean : size_t (EncodedJSValue) ; reads(all)
+runtime ToObject : JSCell* (EncodedJSValue value, uint32_t message) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime ToThis : EncodedJSValue (EncodedJSValue value) ; RuntimeAllocates
+runtime TypeOf : JSCell* (EncodedJSValue) ; reads(all)
+runtime IsCallable : size_t (JSCell*) ; reads(all)
+runtime CompareLess, CompareLessEq, CompareGreater, CompareGreaterEq, CompareEq : size_t (EncodedJSValue, EncodedJSValue) ; unknownCode
+runtime CompareStrictEq : size_t (EncodedJSValue, EncodedJSValue) ; RuntimeCreatesString
+runtime TryAddBigInts, TrySubBigInts, TryMulBigInts, TryDivBigInts, TryModBigInts : EncodedJSValue (EncodedJSValue left, EncodedJSValue right, void* instance) ; reads(all) writes(AllocatorState, RuntimeState) ; leaf
+runtime TryAddBigIntsInFrame, TrySubBigIntsInFrame, TryMulBigIntsInFrame, TryDivBigIntsInFrame, TryModBigIntsInFrame : EncodedJSValue (EncodedJSValue left, EncodedJSValue right, void* place) ; reads(all) writes(RuntimeState) ; leaf
+runtime TryRemainderOfProduct : EncodedJSValue (EncodedJSValue left, EncodedJSValue right, EncodedJSValue divisor, void* instance) ; reads(all) writes(AllocatorState, RuntimeState) ; leaf
+runtime TryModBigIntsByQuotient : EncodedJSValue (EncodedJSValue left, EncodedJSValue right, EncodedJSValue quotient, void* instance) ; reads(all) writes(AllocatorState, RuntimeState) ; leaf
+runtime TryModBigIntsByQuotientInFrame : EncodedJSValue (EncodedJSValue left, EncodedJSValue right, EncodedJSValue quotient, void* place) ; reads(all) writes(RuntimeState) ; leaf
+runtime TryNegateBigInt, TryIncrementBigInt, TryDecrementBigInt : EncodedJSValue (EncodedJSValue value, void* instance) ; reads(all) writes(AllocatorState, RuntimeState) ; leaf
+runtime TryNegateBigIntInFrame, TryIncrementBigIntInFrame, TryDecrementBigIntInFrame : EncodedJSValue (EncodedJSValue value, void* place) ; reads(all) writes(RuntimeState) ; leaf
+runtime TryRemainderOfProductInFrame : EncodedJSValue (EncodedJSValue left, EncodedJSValue right, EncodedJSValue divisor, void* place) ; reads(all) writes(RuntimeState) ; leaf
+runtime CopyBigIntToHeap : EncodedJSValue (EncodedJSValue value) ; RuntimeAllocates
+runtime Fmod, Pow : double (double, double) ; none ; leaf
+runtime AddToCheckedSum : int64_t (int64_t word, int64_t addend) ; none ; leaf
+runtime ToInt32 : size_t (double) ; none ; leaf
+runtime TryConvertToInteger : int64_t (EncodedJSValue value) ; none ; leaf
+runtime RoundToIntegerBound : int64_t (double number, uint32_t roundsUpAndTakesGreatestForNaN) ; none ; leaf
+runtime AddNumberAndValueAsNumber, SubNumberAndValueAsNumber, MulNumberAndValueAsNumber, DivNumberAndValueAsNumber : double (EncodedJSValue value, uint32_t typeAndNumberSide, double number) ; unknownCode
+runtime InstanceOfAndCache : size_t (EncodedJSValue value, EncodedJSValue constructor) ; unknownCode
+runtime DefaultHasInstance : size_t (EncodedJSValue value, EncodedJSValue prototype) ; unknownCode
+
+runtime DestructureIterable : void (EncodedJSValue iterable, uint32_t count, EncodedJSValue* results) ; unknownCode
+runtime AppendIterable : void (JSCell* array, EncodedJSValue iterable) ; unknownCode
+runtime ListOfIterable : JSCell* (EncodedJSValue iterable) ; unknownCode
+runtime GetPropertyEnumerator : JSCell* (EncodedJSValue object) ; unknownCode
+runtime EnumeratorNext : UGPRPair (JSCell* enumerator, EncodedJSValue object, uint64_t position) ; unknownCode
+runtime EnumeratorGetByVal : EncodedJSValue (EncodedJSValue object, EncodedJSValue property, JSCell* enumerator) ; RuntimeCreatesConstant writes(ObjectFields) throws
+runtime CreateAsyncFromSyncIterator : JSCell* (JSCell* iterator, EncodedJSValue next) ; RuntimeAllocates
+runtime ReserveTableCapacity : void (JSCell* table, EncodedJSValue source) ; reads(all) writes(CollectionStorage, CollectionEntries, AllocatorState, RuntimeState) collects
+runtime NextSetElement : EncodedJSValue (EncodedJSValue iterator) ; reads(all) writes(InternalFields, CollectionStorage, AllocatorState, RuntimeState)
+runtime ThrowNotIterable : void (EncodedJSValue iterable, uint32_t isSpread) ; RuntimeAllocates throws
+runtime ThrowIfTooLongForList : void (JSCell* source) ; RuntimeCreatesString
+
+runtime NewPromise : JSCell* () ; RuntimeAllocates
+runtime CreatePromise : JSCell* (EncodedJSValue constructor) ; unknownCode
+runtime ResolvePromise : void (JSCell* promise, EncodedJSValue value) ; unknownCode
+runtime ResolvePromiseOrReturnResult : EncodedJSValue (JSCell* promise, EncodedJSValue value, const uint64_t* frame) ; unknownCode
+runtime RejectPromise : void (JSCell* promise, EncodedJSValue reason) ; reads(all) writes(PromiseState, ExternalState, AllocatorState, RuntimeState) collects
+runtime RejectWithException : JSCell* (uint64_t frame) ; unknownCode
+runtime NewGenerator : JSCell* (EncodedJSValue closure) ; reads(all) writes(ShapeWords, NamedProperties, AllocatorState, RuntimeState) collects
+runtime NewAsyncGenerator, NewGeneratorOfLibrary : JSCell* (EncodedJSValue closure) ; unknownCode
+runtime GetGeneratorPrototype : JSCell* (EncodedJSValue closure) ; RuntimeAllocates
+runtime TakeGeneratorLeftInPlace : EncodedJSValue (JSCell* holder, JSCell* words, void* resumeAddress, uint32_t leavesAtOnce, uint32_t isHeldByIteration) ; reads(all) writes(ShapeWords, InternalFields, AllocatorState, RuntimeState) collects
+runtime NewHeapFrame : JSCell* (uint32_t numberOfWords, void* resumeAddress) ; reads(all) writes(AllocatorState, RuntimeState, InternalFields) collects
+runtime TakeGeneratorPrototype : void (JSCell* generator, EncodedJSValue closure) ; unknownCode
+runtime SaveFrameAndAwait, SaveFrameAndAwaitCall, SaveFrameAndAwaitInModuleBody, SaveFrameAndAwaitResolution : JSCell* (EncodedJSValue awaited, uint64_t* frame, const uint64_t* bottom, void* resumeAddress, const uint64_t* suspensionWords) ; unknownCode suspends
+runtime AwaitWithSavedFrame, AwaitCallWithSavedFrame, AwaitWithSavedFrameInModuleBody, AwaitResolutionWithSavedFrame : JSCell* (EncodedJSValue awaited, JSCell* savedFrame) ; unknownCode suspends
+runtime SettleAwaitedPromise : size_t (uint64_t instance, JSCell* promise) ; reads(all) writes(RuntimeState) ; leaf
+runtime SaveFrameAndYield : JSCell* (JSCell* generator, uint64_t* frame, const uint64_t* bottom, void* resumeAddress, const uint64_t* suspensionWords) ; unknownCode suspends
+runtime AsyncIteratorStep : EncodedJSValue (JSCell* iterator, EncodedJSValue sent) ; unknownCode
+runtime FinishAsyncIteratorStep : EncodedJSValue (JSCell* generator, EncodedJSValue returned, uint32_t consumerMayContinue) ; unknownCode
+runtime PromiseThen : JSCell* (JSCell* promise, EncodedJSValue onFulfilled, EncodedJSValue onRejected, JSCell* derived) ; unknownCode
+runtime PromiseCatch : JSCell* (JSCell* promise, EncodedJSValue onRejected) ; unknownCode
+runtime NewSettledResult : JSCell* (EncodedJSValue value, uint32_t status) ; RuntimeAllocates
+runtime NewReactionChain : JSCell* (uint32_t description) ; RuntimeAllocates
+runtime StartReactionChain : void (JSCell* promise, JSCell* chain) ; reads(all) writes(PromiseState, ExternalState, AllocatorState, RuntimeState) collects
+runtime StartReactionChainOfValue : void (EncodedJSValue value, JSCell* chain) ; reads(all) writes(PromiseState, ExternalState, AllocatorState, RuntimeState) collects
+runtime PromiseAll : JSCell* (uint32_t count, const EncodedJSValue* elements, uint32_t directCalls) ; unknownCode
+
+runtime Throw, ThrowToHandlerInFunction : void (EncodedJSValue value) ; reads(all) writes(RuntimeState) throws
+runtime ThrowAfterCleanup : void (EncodedJSValue value, uint64_t kept) ; reads(all) writes(RuntimeState) throws
+runtime AddressOfThrow : uint64_t () ; reads(RuntimeState)
+runtime Catch, CatchException : EncodedJSValue () ; RuntimeAllocates
+runtime CatchValueAndException : UGPRPair () ; RuntimeAllocates
+runtime ThrowAtSite : void (const uint64_t* registers, const uint32_t* site, uint32_t source) ; reads(all) writes(AllocatorState, RuntimeState) throws
+runtime ThrowStackOverflowError : void () ; reads(all) throws
+runtime NewRuntimeError : JSCell* (uint32_t errorKind) ; RuntimeAllocates
+runtime NewRuntimeErrorWithName : JSCell* (uint32_t errorKind, uint32_t name) ; RuntimeAllocates
+runtime NewSuppressedError : JSCell* (EncodedJSValue error, EncodedJSValue suppressed) ; RuntimeAllocates
+runtime ThrowRuntimeError : void (uint32_t errorKind) ; reads(all) writes(AllocatorState, RuntimeState) throws
+runtime StopAtNativeResult : void (EncodedJSValue found, uint32_t written) ; reads(all) writes(ExternalState)
+runtime StopAtHostResult : void (EncodedJSValue found, JSCell* function, uint32_t kinds) ; reads(all) writes(ExternalState)
+runtime StopUnlessNativeResultIsIntegerAsWritten : void (EncodedJSValue found, uint32_t written) ; reads(all) writes(ExternalState)
+runtime CheckFreshResult : void (EncodedJSValue result, uint64_t collectionsBefore, uint32_t builtin, EncodedJSValue receiver, EncodedJSValue firstArgument) ; reads(all) writes(ExternalState)
+runtime PoisonCell : void (JSCell* cell, uint32_t function) ; reads(all) writes(ShapeWords, OrderWords, NamedProperties, ObjectFields, ArrayStorage, Elements, AllocatorState, RuntimeState)
+runtime StopAtFalseProof : void (EncodedJSValue found, uint32_t function, uint32_t position, uint32_t source) ; reads(all) writes(ExternalState)
+runtime StopAtStaleLoad : void (uint32_t function, uint32_t position) ; reads(all) writes(ExternalState)
+runtime StopUnlessValueHasType : void (uint32_t kindsAndSource, uint32_t type, EncodedJSValue value) ; reads(all) writes(AllocatorState, RuntimeState, ExternalState)
+runtime StopAtFalseEffects : void (uint32_t function, uint32_t position, uint32_t part, uint32_t rows, uint64_t differs) ; reads(all) writes(ExternalState)
+runtime DigestForEffectsNet : uint64_t (EncodedJSValue value, uint64_t lanes) ; reads(all) ; leaf
+runtime CollectionsForEffectsNet : uint64_t (uint64_t vm) ; reads(all) ; leaf
+runtime PollSlow : void () ; reads(all) writes(AllocatorState, RuntimeState) throws terminates collects
+runtime PollBeforeEntering : void (void* stackPointerOfCaller) ; reads(all) writes(AllocatorState, RuntimeState) throws terminates collects
+runtime PollAtPrologue : void* (uint8_t* returnAddress) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime PollAtPrologueWithoutCollecting : void* (uint8_t* returnAddress) ; reads(all) writes(AllocatorState, RuntimeState) throws
+
+runtime DirectEval : EncodedJSValue (EncodedJSValue text, uint32_t request, uint32_t count, const EncodedJSValue* operands) ; unknownCode
+
+runtime StringConstant, KeyConstant, BuiltinCell : JSCell* (uint32_t index) ; RuntimeCreatesConstant
+runtime MethodCalledBoxed : JSCell* (uint32_t builtin) ; RuntimeCreatesConstant
+runtime FunctionOfBuiltinAsBuilt : JSCell* (uint32_t form) ; RuntimeCreatesConstant
+runtime ModuleBuiltinCell : JSCell* (uint32_t builtin, uint32_t module) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime FillBuiltinValue : EncodedJSValue (uint32_t cellKey) ; unknownCode
+runtime FillWatchedBuiltinValue : EncodedJSValue (uint32_t cellKey) ; unknownCode
+runtime CallCustomGetter : EncodedJSValue (EncodedJSValue thisValue, uint32_t overload, uint32_t key) ; unknownCode
+runtime BigIntConstant : EncodedJSValue (uint32_t index) ; RuntimeCreatesConstant
+runtime SingletonClosure : JSCell* (uint32_t function) ; RuntimeCreatesConstant
+runtime NewTemplateObject : JSCell* (uint32_t request, uint32_t module, uint32_t offsetOfCell) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+
+runtime CreateUnmappedArguments : JSCell* (uint32_t count, JSCell* rest, const EncodedJSValue* parameters) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime CreateMappedArguments : JSCell* (JSCell* callee, uint32_t count, JSCell* rest, const EncodedJSValue* parameters) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime GetMappedArgument : EncodedJSValue (JSCell* arguments, uint32_t index) ; reads(all)
+runtime SetMappedArgument : void (JSCell* arguments, uint32_t index, EncodedJSValue value) ; reads(all) writes(Elements, RuntimeState)
+
+runtime GetModuleNamespace : JSCell* (uint32_t module, uint32_t phase) ; unknownCode
+runtime GetNamespaceOfModuleItself : JSCell* (uint32_t module) ; unknownCode
+runtime IsNamespaceOfModule : size_t (JSCell* cell, uint32_t module) ; none ; leaf
+runtime ImportModule : EncodedJSValue (uint32_t module, EncodedJSValue options, uint32_t referrer) ; unknownCode
+runtime RequireModule : EncodedJSValue (uint32_t module, uint32_t referrer) ; unknownCode
+runtime RequireModuleWithRequirer : EncodedJSValue (uint32_t module, uint32_t referrer, EncodedJSValue requirerObject) ; unknownCode
+runtime RecordRequire : void (uint32_t module, uint32_t referrer, uint32_t fromCreatedRequire) ; unknownCode
+runtime RecordRequireWithRequirer : void (uint32_t module, uint32_t referrer, uint32_t fromCreatedRequire, uint32_t followsLoad, EncodedJSValue requirerObject) ; unknownCode
+runtime RequireIfImported : EncodedJSValue (uint32_t module, uint32_t referrer) ; unknownCode
+runtime WasLoadedSynchronously : size_t (uint32_t module) ; reads(ExternalState) writes(ExternalState)
+runtime SeesMockOf : size_t (uint32_t module, uint32_t referrer, uint32_t reader, uint32_t keepingOriginalNames) ; reads(ExternalState) writes(ExternalState)
+runtime IsLinkedBelow : size_t (uint32_t module, uint32_t referrer) ; reads(ExternalState) writes(ExternalState)
+runtime MockSeenBy : EncodedJSValue (uint32_t module, uint32_t referrer, uint32_t reader) ; reads(ExternalState) writes(ExternalState)
+runtime NamespaceSeenBy : EncodedJSValue (uint32_t module, uint32_t referrer, uint32_t reader) ; unknownCode
+runtime InstanceNamespace : EncodedJSValue (JSCell* instance, uint32_t module, uint32_t phase) ; unknownCode
+runtime InstanceImportMeta : EncodedJSValue (JSCell* instance, uint32_t module) ; unknownCode
+runtime OriginalArgument : EncodedJSValue (uint32_t module, uint32_t index) ; reads(ExternalState) writes(ExternalState)
+runtime LinkedMock : EncodedJSValue (EncodedJSValue word) ; reads(ExternalState)
+runtime KeepsOriginalNames : size_t (EncodedJSValue word) ; reads(ExternalState)
+runtime HasNameInMock : size_t (EncodedJSValue word, uint32_t key, uint32_t outsideCycles) ; unknownCode
+runtime AreLoaderFunctionsStored : size_t () ; reads(ExternalState)
+runtime CountExecution : void (uint32_t module, uint32_t description, uint32_t counter) ; reads(ExternalState) writes(ExternalState)
+runtime ResolveModule : EncodedJSValue (uint32_t module, uint32_t referrer, uint32_t specifier, uint32_t isURL) ; unknownCode
+runtime ThrowModuleFailure : void (uint32_t failure, uint32_t isForRequire) ; reads(all) writes(AllocatorState, RuntimeState) throws collects
+runtime EnterBodyThatRunsOnce : void (uint32_t function) ; reads(RuntimeState) writes(RuntimeState)
+runtime BeginModuleEvaluation : size_t (uint32_t module) ; unknownCode
+runtime StopLoadingBehindFile : size_t (uint32_t module) ; unknownCode
+runtime AbandonModuleEvaluation : void (uint32_t module, JSCell* exception) ; reads(all) writes(ExternalState, AllocatorState, RuntimeState) collects
+runtime ResumeLoadAfterThrow : size_t (uint32_t module, JSCell* exception, uint32_t failedStep) ; unknownCode
+runtime ImportDynamic : EncodedJSValue (EncodedJSValue specifier, EncodedJSValue options, uint32_t referrer) ; unknownCode
+runtime RequireDynamic : EncodedJSValue (EncodedJSValue specifier, uint32_t referrer) ; unknownCode
+runtime RequireDynamicWithRequirer : EncodedJSValue (EncodedJSValue specifier, uint32_t referrer, EncodedJSValue requirerObject) ; unknownCode
+runtime ResolveDynamic : EncodedJSValue (EncodedJSValue specifier, uint32_t referrer, uint32_t isURL, uint32_t isForRequire) ; unknownCode

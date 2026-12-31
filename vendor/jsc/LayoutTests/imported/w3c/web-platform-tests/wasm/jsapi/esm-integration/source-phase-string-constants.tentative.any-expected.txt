@@ -1,0 +1,5 @@
+
+PASS String constants from wasm:js/string-constants should be supported in source phase imports
+PASS Source phase import should properly expose string constants exports
+PASS Source phase import should handle string constants import reflection correctly
+

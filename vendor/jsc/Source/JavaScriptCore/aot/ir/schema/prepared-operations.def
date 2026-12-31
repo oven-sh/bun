@@ -1,0 +1,231 @@
+enum BuiltinCallForm { | engine Whole AnyReceiver }
+enum QuotientRounding { | engine Floor Ceil Truncate Round ToInt32 }
+enum AsyncGeneratorStepStatus { | engine Result Yielded Completed }
+enum SuspendedIterationKind { | engine Keys Values Entries Protocol State Matches }
+
+parameters SlotStamp (key: PropertyKey, receivers: LayoutSet, level: KnowledgeLevel)
+
+enum MemberConditionKind { | engine MemberUnchanged PrototypeLinkUnchanged ClassEvaluatedOnce InstancePrototypeUnchanged MemberNotHidden MemberPassedByStores MemberUnchangedAbove MemberAssigned }
+record MemberConditionRecord engine { kind: MemberConditionKind layout: Layout side: ClassSide key: PropertyKey? }
+
+family Guard Prepared..Placed ; branches = May ; interpreted = Test
+operation ShapeTest (object: Any/inspects, layouts: LayoutSet) [| engine rejectsMarkedObjects asksInFull] -> natural(boolean) ; reads(ShapeWords[layouts], NamedProperties) ; proves = Shape ; form = Open
+operation IsSlotFilled (object: Object/inspects, with SlotStamp) [holdsDeclaredType] -> natural(boolean) ; reads(ObjectFields[key]) ; proves = SlotFilled ; relies = Shape ; access = Has ; receiver = object ; accessClass = Slot ; replaces = PropHas, PropHasOwn, PrivateHas ; formDependsOnLoop = true ; openUnder = Always, FieldLeftOutByMakers, FieldInExtension ; openIn = Loop ; closedIn = RareBlock
+operation HasNoExtraProperties (object: Object/inspects) [| engine hasNoFieldOutsideSlot] -> natural(boolean) ; reads(NamedProperties) ; proves = NoExtraProperties ; relies = Shape ; form = Open
+operation HasNoFieldOutsideSlot (object: Object/inspects) [mayMeetUnfinishedObject] -> natural(boolean) ; reads(NamedProperties) ; proves = NoFieldOutsideSlot ; relies = Shape ; form = Open
+operation IsNotFrozen (object: Object/inspects) [| engine hasNoExtraProperties hasNoFieldOutsideSlot isExtensible] -> natural(boolean) ; reads(ShapeWords, OrderWords, NamedProperties) ; proves = NotFrozen ; relies = Shape ; form = Open
+operation HasLayoutPrototype (object: Object/inspects) [| engine hasNoFieldOutsideSlot] -> natural(boolean) ; reads(PrototypeLinks, NamedProperties) ; proves = PrototypeLinkUnchanged ; relies = Shape ; form = Open
+operation IsPristine (value: Any/inspects, builtinClass: BuiltinClass, aspects: PristineAspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; hasKnownValueRule = true ; proves = Pristine ; replaces = IsPristineArray, CallBuiltin ; form = Open
+engine operation HasStructureOfClass (value: Any/inspects, layout: Layout) [| engine asksElements] -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; proves = StructureOfClass ; runtime = RememberStructureOfClass ; form = Open
+engine operation PassesStoresAbove (object: Object/inspects) -> natural(boolean) ; reads(ShapeWords, NamedProperties, PrototypeLinks, RuntimeState) writes(RuntimeState) ; runtime = AreStoresPassedAbove ; form = Open
+engine operation IsMemberAsBuilt (builtin: Builtin) -> natural(boolean) ; reads(NamedProperties) ; form = Open
+engine operation BindsNoTrapAnswer (target: Object/inspects) -> natural(boolean) ; reads(ShapeWords, OrderWords, NamedProperties, PrototypeLinks, ArrayStorage) ; form = Open
+engine operation HasNumberOfBoundArguments (function: Object/inspects, count: UInt32) -> natural(boolean) ; reads(RuntimeState) ; form = Open
+engine operation IsUnmodifiedAsyncGenerator (generator: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; form = Open
+engine operation MakesPlainGenerators (function: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks, RuntimeState) ; form = Open
+engine operation IsPlainGeneratorPrototype (prototype: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; form = Open
+engine operation GetWordOfBoundFunction (function: Object/inspects, index: UInt32) -> unknown ; reads(RuntimeState) ; form = Open
+engine operation GetAssignedMember (conditions: List<MemberConditionRecord>) [readsGetterSetter] -> unknown ; reads(MemberGuards[conditions]) ; form = Open
+operation IsHolderWithoutAddedNames (builtin: Builtin) -> natural(boolean) ; reads(NamedProperties) ; AsRead..Placed ; flow = TableProves ; form = Open
+operation HasArrayStorage (array: Array/inspects, arrayStorage: ArrayStorage, engine data?: Data) [isWritable | engine admitsInt32Storage] -> natural(boolean) ; reads(ArrayStorage) ; proves = ArrayStorage ; form = Open
+operation IsElementPresent (array: Array/inspects, position: Number/inspects, storage?: ArrayStoragePointer/inspects, holdsDoubles?: Boolean/inspects, length...: Integer/inspects, arrayStorage: ArrayStorage) [keyIsIntegral | engine admitsInt32Storage isInBounds listHasNoHoles] -> natural(boolean) ; reads(ArrayStorage, Elements[Array]) ; proves = InBounds ; relies = ArrayStorage ; form = Open
+operation IsNotThenable (value: Any/inspects) -> natural(boolean) ; reads(NamedProperties, ObjectFields, PrototypeLinks, RuntimeState) ; proves = NotThenable ; replaces = ReturnAsyncResult, ResolvePromise ; formDependsOnLoop = true ; openIn = Loop ; form = Closed
+operation AreMembersUnchanged (conditions: List<MemberConditionRecord>) -> natural(boolean) ; reads(MemberGuards[conditions]) ; proves = MemberUnchanged ; form = Open
+operation HasKeyOrder (object: Layout/inspects, layout: Layout, fields: List<Field>) [| engine hasNoFlags] -> natural(boolean) ; reads(OrderWords) ; proves = KeyOrder ; relies = Shape ; form = Open
+operation AreHeldFieldsFilled (object: Layout/inspects, layout: Layout) -> natural(boolean) ; reads(ObjectFields, OrderWords, NamedProperties) ; proves = HeldFieldsFilled ; relies = Shape ; runtime = AreHeldFieldsFilled ; form = Open
+operation IsClosureOf (function: Function(Dispatch), value: Any/inspects) -> natural(boolean) ; none ; AsRead..Placed ; proves = ExactFunction ; flow = TableProves ; hasOwnFoldingRule = true ; form = Open
+operation IsEnumeratorCurrent (enumerator: Enumerator/inspects, object: Any/inspects, position: Integer/inspects, currentNames?: Integer/inspects) -> natural(boolean) ; reads(ShapeWords, OrderWords, NamedProperties) ; proves = EnumeratorCurrent ; form = Open
+
+family GuardValue Prepared..Placed
+
+family SlotAccess Prepared..Placed ; receiver = object ; accessClass = Slot
+operation GetSlot (object: Object/inspects, with SlotStamp) [holdsDeclaredType | engine isFilledWhereShapeFits receiverMayBeInBirth] -> declared(key) ; reads(ObjectFields[key]) ; access = Read ; relies = Shape, SlotFilled ; interpreted = Read ; replaces = PropGet, PrivateGet ; formDependsOnLoop = true ; openUnder = Always, FieldLeftOutByMakers, FieldInExtension ; openIn = Loop ; closedIn = RareBlock
+operation GetSlotOrUndefined (object: Object/inspects, conditions: List<MemberConditionRecord>, with SlotStamp) [| engine receiverMayBeInBirth looksAboveEmptySlot] -> declared(key) ; reads(ObjectFields[key], MemberGuards[conditions]) ; access = Read ; relies = Shape ; interpreted = Read ; replaces = PropGet ; formDependsOnLoop = true ; openUnder = Always, FieldLeftOutByMakers, FieldInExtension ; openIn = Loop ; closedIn = RareBlock
+operation GetSlotGetter (object: Object/inspects, with SlotStamp) -> declared(key) ; reads(ObjectFields[key]) ; access = Read ; relies = Shape, SlotFilled ; replaces = PropGet ; formDependsOnLoop = true ; openUnder = Always, FieldLeftOutByMakers, FieldInExtension ; openIn = Loop ; closedIn = RareBlock
+operation GetSlotSetter (object: Object/inspects, with SlotStamp) [isInStrictCode] -> declared(key) ; reads(ObjectFields[key]) ; access = Read ; relies = Shape, SlotFilled ; replaces = PropSet ; formDependsOnLoop = true ; openUnder = Always, FieldLeftOutByMakers, FieldInExtension ; openIn = Loop ; closedIn = RareBlock
+operation GetDeferredClosureSlot (object: Object/inspects, with SlotStamp) [holdsDeclaredType] -> declared(key) ; AllocatesCells reads(ObjectFields[key]) writes(ObjectFields[key]) ; access = Read ; relies = Shape, SlotFilled ; replaces = PropGet ; runtime = MaterializeDeferredClosure ; writesOnlyItsAnswer = true ; form = Open
+operation GetDeferredClosureSlotOrUndefined (object: Object/inspects, with SlotStamp) -> declared(key) ; AllocatesCells reads(ObjectFields[key], NamedProperties, OrderWords) writes(ObjectFields[key]) ; access = Read ; relies = Shape ; replaces = PropGet ; runtime = MaterializeDeferredClosure ; writesOnlyItsAnswer = true ; form = Open
+operation PutSlot (object: Object/inspects, value: Declared/retains(object), with SlotStamp, mode: ECMAMode) [isDefinition | engine undoesIterationStore] -> none ; writes(ObjectFields[key]) ; access = Store ; stored = value ; relies = Shape, NotFrozen ; interpreted = Store ; replaces = PropSet, PropDefine, PrivateSet, PrivateDefine ; runsOwnerBarrier = true ; remembersOwner = true ; form = Open
+operation PutSlotOrAdd (object: Object/inspects, value: Declared/retains(object), conditions: List<MemberConditionRecord>, with SlotStamp, mode: ECMAMode, orderWordAfter?: OrderWord) [isDefinition | engine isExpectedToCreate receiverMayBeInBirth] -> none ; AllocatesWithoutCollecting reads(ObjectFields[key], OrderWords, RuntimeState, MemberGuards[conditions]) writes(ObjectFields[key], OrderWords, MemberGuards, RuntimeState) ; access = Store ; stored = value ; relies = Shape, NotFrozen ; interpreted = Store ; replaces = PropSet, PropDefine, PrivateDefine ; runtime = DidCreateField ; runsOwnerBarrier = true ; remembersOwner = true ; formDependsOnLoop = true ; openUnder = Always ; closedUnder = FieldInExtension ; openIn = Loop ; closedIn = UnlikelyBlock, RareBlock
+
+family Allocation Prepared..Placed
+operation FinishBirth (object: Object/inspects) -> none ; reads(ObjectFields) writes(RuntimeState) ; form = Open
+operation TryFinishBirth (object: Object/inspects) -> none ; reads(ObjectFields, OrderWords) writes(RuntimeState) ; runtime = TryFinishBirth ; runtimeUnder = Always ; openUnder = BirthFieldsInCell
+
+family OwnAccess Prepared..Placed
+operation PropHasOwn (object: Any/inspects+runs(OwnKeys), key: PropertyKey, calledBuiltin?: Builtin, with AccessStamp) -> natural(boolean) ; Allocates UsesRuntime reads(ObjectFields, NamedProperties, Elements, ArrayStorage, ShapeWords, OrderWords) writes(ObjectFields) throws by Access ; access = Has ; receiver = object ; interpreted = Test ; accessClass = ByName ; branches = May ; replaces = CallBuiltin ; runtime = HasOwnByIdAndCache ; form = Closed
+
+family Access Prepared..Placed
+operation TryCopyFields (object: Object/inspects, source: Object/inspects+retainsContents, layout: Layout, engine sourceLayout?: Layout, engine fields: List<Field>) -> natural(boolean) ; reads(ShapeWords, ObjectFields, OrderWords, NamedProperties) writes(ObjectFields, OrderWords) ; branches = May ; replaces = CopyDataProperties ; form = Open
+operation GetGlobalBinding (key: PropertyKey, level: KnowledgeLevel) [seesScriptBindings isForTypeOf] -> unknown => declared(key) ; unknownCode ; accessClass = Slot ; replaces = PropGet ; runtime = GetGlobalBinding ; formDependsOnLoop = true ; form = Closed ; openIn = Loop
+operation SetGlobalBinding (key: PropertyKey, mode: ECMAMode, value: Any/retains, level: KnowledgeLevel) [seesScriptBindings] -> none ; unknownCode ; accessClass = Slot ; replaces = PropSet ; runtime = SetGlobalBinding ; formDependsOnLoop = true ; form = Closed ; openIn = Loop ; runtimeIn = CodeThatRunsOnce
+engine operation GetGlobalPropertyAddress (key: PropertyKey) [seesScriptBindings | engine precedesStore] -> natural(PropertyAddress) ; reads(NamedProperties, RuntimeState) ; replaces = PropGet ; form = Open
+engine operation IsPropertyFiled (address: PropertyAddress/inspects) -> natural(boolean) ; none ; branches = May ; form = Open
+engine operation GetGlobalProperty (address: PropertyAddress/inspects, key: PropertyKey) -> unknown ; reads(NamedProperties) ; replaces = PropGet ; form = Open
+engine operation PutGlobalBinding (address: PropertyAddress/inspects, key: PropertyKey, value: Any/retains) [| engine undoesIterationStore] -> none ; writes(NamedProperties) ; replaces = PropSet ; form = Open
+engine operation GetKeyedPropertyAddress (object: Any/retains, property: Any/inspects, key?: PropertyKey) [| engine findsOnlyFields fitsFieldTypes takesFunctions findsPlaceInGlobalObject skipsCompiledObjects] -> natural(PropertyAddress) ; reads(ShapeWords, OrderWords, NamedProperties) ; replaces = ElemGet ; form = Open
+engine operation GetKeyedProperty (address: PropertyAddress/inspects, object: Any/inspects) -> unknown ; reads(NamedProperties, ObjectFields) ; replaces = ElemGet ; form = Open
+engine operation PutKeyedProperty (address: PropertyAddress/inspects, object: Any/inspects, value: Any/retains) [| engine undoesIterationStore] -> none ; writes(NamedProperties, ObjectFields) ; replaces = ElemSet ; form = Open
+engine operation FinishAccessThroughProxy (target: Any/inspects, answer: Any/inspects, stored?: Any/inspects, name: Any/inspects, mode: ECMAMode) -> none ; unknownCode ; runtime = FinishAccessThroughProxy ; form = Runtime
+engine operation GetTemplateObjectRaw (templateObject: Array/inspects) -> natural(Array) ; reads(NamedProperties, ArrayCapacity) ; form = Closed
+engine operation GetKeyedValueOrAbsent (object: Any/inspects, property: Any/inspects, valueType: Type) [| engine findsOnlyFields] -> declared(valueType) ; reads(ShapeWords, OrderWords, NamedProperties, ObjectFields) ; replaces = ElemGet ; form = Closed
+operation GetValueAtSiteOrAbsent (object: Any/inspects, key: PropertyKey, valueType: Type) [receiverIsNoObjectOfCompiledCode mayHoldLength isErrorMessageExpected mayLackProperty asksNewestAnswer] -> declared(valueType) ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, ArrayLengths, TypedArrayStorage, RuntimeState) writes(RuntimeState) ; replaces = PropGet ; form = Closed
+operation HasPropertyOrAbsent (object: Any/inspects, key: PropertyKey, valueType: Type) -> declared(valueType) ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, RuntimeState) writes(RuntimeState) ; replaces = PropHas ; form = Closed
+operation GetOwnValueUnderKeyOrAbsent (object: Any/inspects, property: Any/inspects, valueType: Type) -> declared(valueType) ; reads(ShapeWords, NamedProperties) ; replaces = ElemGet ; form = Closed
+operation GetValueUnderKeyOrAbsent (object: Any/inspects, property: Any/inspects, valueType: Type) -> declared(valueType) ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, StringStorage, RuntimeState) writes(StringStorage, RuntimeState) ; replaces = ElemGet ; form = Closed
+operation ElemGetOrOwnAccessor (object: Object/retains, property: Any/inspects) -> unknown ; unknownCode ; accessClass = ByName ; replaces = ElemGet ; runtime = GetByValAndCache ; form = Closed
+operation GetGetterOfAccessorOrUndefined (value: Any/inspects) [| engine readsSetter] -> unknown ; reads(ShapeWords, RuntimeState) ; replaces = ElemGet ; form = Open
+operation GetCachedGetter (object: Object/inspects, key: PropertyKey) [isBeforeLoop | engine asksRuntimeOnMiss] -> unknown ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, RuntimeState) writes(RuntimeState) ; replaces = PropGet ; form = Closed
+engine operation GetCachedSetter (object: Object/inspects, key: PropertyKey) [isBeforeLoop asksRuntimeOnMiss] -> unknown ; reads(ShapeWords, NamedProperties, ObjectFields, PrototypeLinks, ArrayStorage, RuntimeState) writes(RuntimeState) ; replaces = PropSet ; form = Closed
+engine operation GetPropertyOfHeir (object: Object/inspects, layout: Layout, field: Field) -> unknown ; reads(NamedProperties) ; replaces = PropGet ; form = Open
+engine operation PutPropertyOfHeir (object: Object/inspects, value: Any/retains(object), layout: Layout, field: Field) [| engine undoesIterationStore] -> none ; writes(NamedProperties) ; replaces = PropSet ; form = Open
+operation ElemGetByKeyParts (object: Any/retains, firstPart: Any/inspects, secondPart: Any/inspects) -> unknown ; unknownCode ; accessClass = ByName ; replaces = ElemGet, Strcat ; runtime = GetByValAndCache ; form = Closed
+
+family ElementAccess Prepared..Placed
+operation GetArrayLength (array: Array/inspects, engine storage?: ArrayStoragePointer/inspects) -> natural(uint32) ; reads(ArrayStorage, ArrayLengths) ; relies = Pristine, ArrayStorage ; interpreted = Read ; form = Open
+engine operation GetArrayStorage (array: Array/inspects) -> natural(ArrayStoragePointer) ; reads(ArrayStorage, ArrayCapacity) ; base = array ; form = Open
+engine operation GetObjectStorage (object: Object/inspects) -> natural(ArrayStoragePointer) ; reads(ShapeWords, ArrayStorage, ArrayCapacity) ; base = object ; form = Open
+engine operation GetObjectStorageLength (object: Object/inspects) [| engine countsDoubles] -> natural(uint32) ; reads(ShapeWords, ArrayStorage, ArrayLengths) ; form = Open
+engine operation GetArrayCapacity (array: Array/inspects) -> natural(uint32) ; reads(ArrayStorage, ArrayCapacity) ; form = Open
+engine operation ExtendArrayLength (array: Array/inspects+writesContents, position: Integer/inspects, storage?: ArrayStoragePointer/inspects) -> none ; reads(ArrayStorage) writes(Elements[Array], ArrayLengths) ; form = Open
+engine operation ShortenArray (array: Array/inspects+writesContents, position: Integer/inspects, arrayStorage: ArrayStorage) -> none ; reads(ArrayStorage) writes(Elements[Array], ArrayLengths, LoweredArrayLengths) ; form = Open
+engine operation RestoreArrayStore (array: Array/inspects+writesContents, position: Integer/inspects, value: Number/inspects, length: Integer/inspects, arrayStorage: ArrayStorage) [| engine undoesIterationStore] -> none ; reads(ArrayStorage, ArrayLengths) writes(Elements[Array], ArrayLengths) ; form = Open
+engine operation GetElementWord (array: Array/inspects+readsContents, position: Integer/inspects, storage?: ArrayStoragePointer/inspects) [| engine isOfAnyStorage] -> natural(ElementWord) ; reads(ArrayStorage, Elements[Array]) ; form = Open
+engine operation RestoreElementWord (array: Array/inspects+writesContents, position: Integer/inspects, value: ElementWord/inspects, storage?: ArrayStoragePointer/inspects) [| engine undoesIterationStore isOfAnyStorage] -> none ; reads(ArrayStorage) writes(Elements[Array]) ; form = Open
+engine operation SetArrayLength (array: Array/inspects+writesContents, length: Integer/inspects, mode: ECMAMode) -> none ; GrowsArray writes(ShapeWords, ArrayLengths) ; replaces = PropSet ; runtime = SetArrayLength ; accessClass = Slot ; formDependsOnLoop = true ; openIn = Loop ; form = Closed
+operation GetArrayElement (array: Array/inspects+readsContents, position: Number/inspects, storage?: ArrayStoragePointer/inspects, holdsDoubles?: Boolean/inspects, length...: Integer/inspects, arrayStorage: ArrayStorage, level: KnowledgeLevel) [keyIsIntegral isInBounds isPresent readsHoleAsNaN | engine admitsInt32Storage asksCellWhereNothingIsFound listHasNoHoles mayHaveNumberNames] -> unknown => declared(array) ; CreatesString reads(ArrayStorage, Elements[Array], NamedProperties) ; relies = Pristine, ArrayStorage, InBounds ; interpreted = Read ; replaces = ElemGet ; accessClass = Slot ; formDependsOnLoop = true ; openIn = Loop ; form = Open
+operation PutArrayElement(array: Array/inspects+writesContents, position: Number/inspects, value: Any/retains(array), storage?: ArrayStoragePointer/inspects, arrayStorage: ArrayStorage, mode: ECMAMode, level: KnowledgeLevel) [keyIsIntegral isInBounds | engine storageIsWritable fillsPlaceOfListMadeHere] -> none ; GrowsArray writes(NamedProperties) ; relies = Pristine, ArrayStorage, InBounds ; interpreted = Store ; replaces = ElemSet, ElemDefine ; accessClass = Slot ; runtime = ArrayPutAtIndex ; runsOwnerBarrier = true ; formDependsOnLoop = true ; openUnder = Always ; closedUnder = ValueNeverFitsStorage ; openIn = Loop
+operation HasArrayElement (array: Array/inspects, position: Number/inspects, length...: Integer/inspects, arrayStorage: ArrayStorage, level: KnowledgeLevel) [keyIsIntegral | engine asksCellWhereNothingIsFound] -> natural(boolean) ; CreatesString reads(ArrayStorage, Elements[Array], NamedProperties) ; relies = Pristine, ArrayStorage ; interpreted = Test ; replaces = ElemHas ; accessClass = Slot ; branches = May ; form = Open
+operation AppendElements (array: Array/inspects+writesContents, source: Array/Listed) -> none ; GrowsArray ; relies = Pristine, ArrayStorage ; interpreted = List ; replaces = AppendSpread ; runtime = AppendElements ; form = Closed
+operation AppendMembers (array: Array/inspects+writesContents, source: Object/inspects+readsContents+retainsContents+writesContents) -> none ; GrowsArray reads(CollectionStorage, CollectionEntries) writes(CollectionStorage) ; relies = Pristine ; replaces = AppendSpread ; runtime = AppendMembers ; form = Closed
+operation AppendValuesOfMap (array: Array/inspects+writesContents, source: Object/inspects+readsContents+retainsContents+writesContents) -> none ; GrowsArray reads(CollectionStorage, CollectionEntries) writes(CollectionStorage) ; relies = Pristine ; replaces = AppendSpread ; runtime = AppendValuesOfMap ; form = Closed
+engine operation ReserveArrayCapacity (array: Array/inspects+writesContents, capacity: Number/inspects, held...: Any/inspects) -> none ; AllocatesCells reads(ArrayStorage, ArrayCapacity, ArrayLengths, Elements) writes(ArrayCapacity) ; runtime = ReserveArrayCapacity ; form = Closed
+engine operation CopyElements (target: Any/retains, source: Any/retains, targetIndex: Integer/inspects, sourceIndex: Integer/inspects, count: Integer/inspects) [elementsAreCounted] -> natural(int[0, 2147483647]) ; AllocatesCells reads(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayStorage, TypedArrayElements, ShapeWords) writes(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayElements, ShapeWords) ; runtime = CopyElements ; form = Closed
+engine operation CopyElementsDown (target: Any/retains, source: Any/retains, targetIndex: Integer/inspects, sourceIndex: Integer/inspects, count: Integer/inspects) -> natural(int[0, 2147483647]) ; AllocatesCells reads(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayStorage, TypedArrayElements, ShapeWords) writes(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayElements, ShapeWords) ; runtime = CopyElementsDown ; form = Closed
+engine operation CountCopyableElements (target: Any/retains, source: Any/retains, index: Integer/inspects, count: Integer/inspects) [sourceIsCounted] -> natural(int[0, 2147483647]) ; AllocatesCells reads(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayStorage, ShapeWords) writes(ArrayStorage, ArrayCapacity, Elements, ShapeWords) ; runtime = CountCopyableElements ; form = Closed
+engine operation FillElements (target: Any/retains, value: Any/retains, targetIndex: Integer/inspects, count: Integer/inspects) -> natural(int[0, 2147483647]) ; AllocatesCells reads(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayStorage, ShapeWords) writes(ArrayStorage, ArrayCapacity, ArrayLengths, Elements, TypedArrayElements, ShapeWords) ; runtime = FillElements ; form = Closed
+engine operation ConvertToDoubleStorage (array: Array/inspects+writesContents) -> none ; AllocatesCells reads(ArrayStorage, Elements) writes(ArrayStorage, Elements, ShapeWords) ; runtime = ConvertToDoubleStorage ; form = Open
+operation GetTypedArrayLength (view: Object/inspects, typedArrayType: TypedArrayType, engine from Selected offset: UInt32) [| engine isCapped] -> natural(int[0, 17179869184]) ; reads(TypedArrayStorage) ; form = Open
+operation GetTypedArrayVector (view: Object/inspects) -> natural(ViewVector) ; reads(TypedArrayStorage) ; base = view ; form = Open
+engine operation GetMirroredLength (view: Any/inspects, variable: Variable, typedArrayType: TypedArrayType) [isOfBuffer] -> natural(int[0, 17179869184]) ; reads(ModuleVariables[variable], TypedArrayStorage) ; form = Open
+engine operation GetMirroredVector (view: Any/inspects, variable: Variable) -> natural(ViewVector) ; reads(ModuleVariables[variable], TypedArrayStorage) ; base = view ; form = Open
+operation GetTypedArrayElement (view: Object/inspects, position: Number/inspects, vector?: ViewVector/inspects, length...: Integer/inspects, typedArrayType: TypedArrayType, level: KnowledgeLevel) [keyIsIntegral isInsideView | engine isMirroredView] -> natural(number | bigint | undefined) ; AllocatesCells reads(TypedArrayStorage, TypedArrayElements) ; relies = InBounds ; replaces = ElemGet ; accessClass = Slot ; form = Open
+operation PutTypedArrayElement (view: Object/inspects+writesContents, position: Number/inspects, value: Any/inspects, vector?: ViewVector/inspects, length...: Integer/inspects, typedArrayType: TypedArrayType, mode: ECMAMode, level: KnowledgeLevel) [keyIsIntegral isInsideView | engine isMirroredView] -> none ; reads(TypedArrayStorage) writes(TypedArrayElements) ; relies = InBounds ; replaces = ElemSet ; accessClass = Slot ; form = Open
+engine operation IsBelowLength (position: Integer/inspects, length: Integer/inspects) -> natural(boolean) ; none ; proves = PositionBelowLength ; branches = May ; form = Open
+engine operation GetDataViewLimit (view: Object/inspects, typedArrayType: TypedArrayType) -> natural(int[0, 17179869184]) ; reads(TypedArrayStorage) ; form = Open
+engine operation GetDataViewElement (view: Object/inspects, position: Integer/inspects, vector: ViewVector/inspects, littleEndian?: Boolean/inspects, typedArrayType: TypedArrayType) [isLittleEndian] -> natural(number) ; reads(TypedArrayStorage, TypedArrayElements) ; relies = InBounds ; form = Open
+engine operation PutDataViewElement (view: Object/inspects+writesContents, position: Integer/inspects, value: Number/inspects, vector: ViewVector/inspects, littleEndian?: Boolean/inspects, typedArrayType: TypedArrayType) [isLittleEndian] -> none ; reads(TypedArrayStorage) writes(TypedArrayElements) ; relies = InBounds ; form = Open
+operation GetEnumeratorIndexedLength (enumerator: Enumerator/inspects) -> natural(uint32) ; none ; form = Open
+operation IsElementInStorage (object: Any/inspects, position: Number/inspects) -> natural(boolean) ; reads(ArrayStorage, Elements[Array]) ; branches = May ; form = Open
+operation GetElementInStorageOrAbsent (object: Any/inspects, position: Number/inspects, elements?: ArrayStoragePointer/inspects, numberOfValues?: Integer/inspects, numberOfDoubles?: Integer/inspects, valueType: Type) -> declared(valueType) ; reads(ArrayStorage, ArrayLengths, Elements) ; replaces = ElemGet ; form = Open
+operation GetStringLength (string: String/inspects) -> natural(int[0, 2147483647]) ; none ; interpreted = Read ; hasKnownValueRule = true ; form = Open
+operation GetStringCodeUnit (string: String/inspects, position: Integer/inspects) -> natural(int[0, 65535]) ; ResolvesRopes ; interpreted = Read ; hasOwnFoldingRule = true ; form = Closed
+
+family Arguments Prepared..Placed ; boundTo = Frame
+operation GetArgument (argumentIndex: UInt32) -> unknown ; none ; form = Open
+operation GetRestLength (firstArgument: UInt32) -> natural(int[0, 2147483647]) ; none ; form = Open
+operation CreateRest (firstArgument: UInt32, storage: AllocationStorage) -> allocation(Array) ; AllocatesCells ; interpreted = Allocation ; allocatesInline = true ; runtime = NewArray ; form = Closed
+
+family Environment Prepared..Placed
+operation GetCapture (function: Function(Dispatch), index: UInt32, closure: Callable/inspects) -> declared(function) ; none ; AsRead..Placed ; interpreted = Read ; flow = Copies ; form = Open
+operation MarkEnvironmentEscaped (environment: Environment/inspects) -> none ; writes(RuntimeState) ; boundTo = Frame ; form = Open
+operation ReleaseEnvironment (environment: Environment/inspects) -> none ; reads(RuntimeState) writes(AllocatorState, RuntimeState) ; boundTo = Frame ; form = Open
+
+family BuiltinCall Prepared..Placed
+operation CallBuiltin (overload: BuiltinOverload, builtinCallForm: BuiltinCallForm, receiver?: Any/retains+returns+calls, arguments...: Any/retains+returns+calls, calleeName?: String, expectedResult?: ExpectedResult) [isDoneInPlace] -> declared(overload) ; unknownCode by Builtin ; accessClass = DirectCall ; interpreted = Allocation ; replaces = Call, Construct, PropGet, PropSet, CallList, CallBuiltin, NewArray, AppendSpread ; hasOwnFoldingRule = true ; form = Closed
+operation DivideIntegers (dividend: Integer/inspects, divisor: Integer/inspects, rounding: QuotientRounding) -> natural(integer) ; none ; form = Open
+operation RemainderOfIntegers (dividend: Integer/inspects, divisor: Integer/inspects) -> natural(integer) ; none ; form = Open
+operation MultiplyIntegers (multiplicand: Integer/inspects, multiplier: Integer/inspects) -> natural(integer) ; none ; form = Open
+operation MultiplyAddIntegers (multiplicand: Integer/inspects, multiplier: Integer/inspects, addend: Integer/inspects, carry?: Integer/inspects) -> natural(integer) ; none ; form = Open
+operation ReciprocalOfDivisor (divisor: Integer/inspects) -> natural(Reciprocal) ; none ; form = Open
+operation RemainderByReciprocal (dividend: Integer/inspects, divisor: Integer/inspects, reciprocal: Reciprocal/inspects) -> natural(integer) ; none ; form = Open
+operation WholeDivisor (divisor: Number/inspects) -> natural(integer) ; none ; form = Open
+operation RemainderByWholeDivisor (dividend: Number/inspects, divisor: Number/inspects, wholeDivisor: Integer/inspects) -> natural(number) ; none ; form = Open
+operation ToInt32 (value: Number/inspects) [| engine givesOnlyLowestBits] -> natural(int32) ; none ; runtime = ToInt32 ; hasKnownValueRule = true ; form = Open
+operation ToUint32 (value: Number/inspects) -> natural(uint32) ; none ; runtime = ToInt32 ; hasKnownValueRule = true ; form = Open
+operation ToIntegerOrInfinity (value: Number/inspects) -> natural(number) ; none ; form = Open
+operation NewSetFromData (data: Data) -> allocation(Set) ; Allocates throws ; runtime = NewSetFromData ; replaces = CallBuiltin ; form = Runtime
+operation NewMapFromData (data: Data) -> allocation(Map) ; Allocates throws ; runtime = NewMapFromData ; replaces = CallBuiltin ; form = Runtime
+operation NewFormatterWithPattern (valueType: Type, formatPattern: List<UInt32>) -> declared(valueType) ; Allocates UsesRuntime reads(ExternalState) ; runtime = NewFormatterWithPattern ; replaces = CallBuiltin ; form = Runtime
+operation SetUpFormatterWithOptions (formatter: Object/inspects, options: Object/retains) -> none ; unknownCode ; runtime = SetUpFormatterWithOptions ; replaces = CallBuiltin ; form = Runtime
+operation FormatDateWithPattern (date: Object/inspects, formatPattern: List<UInt32>) -> natural(string | null) ; Allocates UsesRuntime reads(InternalFields, ExternalState) ; runtime = FormatWithPattern ; replaces = CallBuiltin ; form = Runtime
+operation FormatNumberWithPattern (number: Number/inspects, formatPattern: List<UInt32>) -> natural(string | null) ; Allocates UsesRuntime reads(ExternalState) ; runtime = FormatWithPattern ; replaces = CallBuiltin ; form = Runtime
+operation NewArgumentList (arrayLike: Any/retains) -> allocation(Array) ; unknownCode ; runtime = NewArgumentList ; form = Runtime
+engine operation NewArrayOfGiven (given: Any/retains) -> allocation(Array) ; Allocates throws ; runtime = NewArrayOfGiven ; replaces = CallBuiltin ; form = Closed
+operation SharedRegExpLiteral (pattern: String, regExpFlags: RegExpFlags) -> natural(RegExp) ; CreatesConstant ; runtime = SharedRegExpLiteral ; boundTo = Site ; form = Open
+operation GetBuiltinValue (builtin: Builtin, overload: BuiltinOverload) -> declared(overload) ; unknownCode ; runtime = FillBuiltinValue ; replaces = PropGet ; form = Open
+operation GetWatchedBuiltinValue (builtin: Builtin) -> unknown ; unknownCode ; runtime = FillWatchedBuiltinValue ; replaces = PropGet ; form = Open
+engine operation GetWatchedBuiltinValueOrAbsent (builtin: Builtin, valueType: Type) -> declared(valueType) ; reads(NamedProperties, RuntimeState) ; replaces = PropGet ; form = Open
+operation InitializeBuiltin (builtin: Builtin) -> none ; CreatesConstant reads(ExternalState) writes(ExternalState) ; runtime = BuiltinCell ; replaces = PropGet, CallBuiltin ; form = Closed
+
+family ExpandedIteration Prepared..Placed
+operation DestructureIterable (iterable: Any/Iterated, count: UInt32) [readsListsByIndex] -> results(unknown, ..) ; Allocates throws ; interpreted = List ; runtime = DestructureIterable ; replaces = IteratorOpen, IteratorResume, IteratorClose ; formDependsOnLoop = true ; form = Runtime ; openIn = Loop
+operation AppendIterable (array: Array/inspects+writesContents, iterable: Any/Iterated) [readsListsByIndex] -> none ; GrowsArray ; interpreted = List ; runtime = AppendIterable ; replaces = AppendSpread ; form = Runtime
+operation EnumeratorGetByVal (object: Any/inspects, property: Any/inspects, enumerator: Enumerator/inspects, position: Integer/inspects) -> unknown ; Allocates UsesRuntime reads(NamedProperties, ObjectFields, ArrayStorage) writes(ObjectFields) ; receiver = object ; accessClass = Slot ; replaces = ElemGet ; runtime = EnumeratorGetByVal ; relies = EnumeratorCurrent ; writesOnlyItsAnswer = true ; form = Open
+operation RequireAttachedTypedArray (view: Object/inspects) -> none ; reads(TypedArrayStorage) throws ; runtime = ThrowIfTypedArrayIsDetached ; form = Open
+operation RequireLengthFitsList (source: Any/inspects, length?: Integer/inspects) -> none ; CreatesString reads(TypedArrayStorage) ; runtime = ThrowIfTooLongForList ; form = Open
+operation CreateAsyncFromSyncIterator (iterator: Object/retains(result), next: Any/retains(result)) -> natural(object) ; Allocates ; runtime = CreateAsyncFromSyncIterator ; form = Runtime
+engine operation ReserveTableCapacity (table: Object/inspects+writesContents, source: Any/inspects) -> none ; AllocatesCells reads(ArrayLengths, ShapeWords, CollectionStorage, CollectionEntries) writes(CollectionStorage, CollectionEntries) ; runtime = ReserveTableCapacity ; form = Runtime
+operation NextSetElement (iterator: Any/inspects) -> unknown ; CreatesConstant reads(InternalFields, CollectionStorage, CollectionEntries) writes(InternalFields, CollectionStorage) ; runtime = NextSetElement ; replaces = IteratorResume ; form = Closed
+operation ThrowNotIterable (iterable: Any/inspects) [isSpread] -> natural(never) ; Allocates UsesRuntime throws ; runtime = ThrowNotIterable ; form = Runtime
+
+family StringBuilder Prepared..Placed
+operation StringBuilderBegin () -> natural(StringBuilder) ; AllocatesCells UsesRuntime writes(StringBuilderContents) ; runtime = StringBuilderBegin ; form = Open
+operation StringBuilderAppend (builder: StringBuilder/inspects, parts...: Any/inspects) -> none ; AppendsToBuilder ; Prepared..Prepared ; runtime = StringBuilderAppend
+operation StringBuilderLength (builder: StringBuilder/inspects) -> natural(int[0, 2147483647]) ; reads(StringBuilderContents) ; form = Open
+operation StringBuilderToString (builder: StringBuilder/inspects) -> natural(string) ; AppendsToBuilder ; runtime = StringBuilderToString ; form = Runtime
+operation StringBuilderFinish (builder: StringBuilder/inspects) [isLikelyKey] -> natural(string) ; AppendsToBuilder ; runtime = StringBuilderFinish ; form = Runtime
+operation StringBuilderDiscard (builder: StringBuilder/inspects) -> none ; reads(StringBuilderContents, RuntimeState) writes(StringBuilderContents, RuntimeState) ; runtime = StringBuilderDiscard ; form = Closed
+operation StringBuilderCheckpoint (builder: StringBuilder/inspects) -> natural(int32) ; reads(StringBuilderContents) ; form = Open
+operation StringBuilderRollBack (builder: StringBuilder/inspects, checkpoint: Integer/inspects) -> none ; writes(StringBuilderContents) ; runtime = StringBuilderRollBack ; form = Runtime
+engine operation StackStringBuilderBegin () -> natural(StringBuilder) ; writes(StringBuilderContents) ; form = Open
+engine operation StackStringBuilderStart (builder: StringBuilder/inspects) -> natural(BuilderCursor) ; none ; base = builder ; form = Open
+engine operation StackStringBuilderCursor (builder: StringBuilder/inspects) -> natural(BuilderCursor) ; reads(StringBuilderContents) ; base = builder ; form = Open
+engine operation StackStringBuilderLength (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects) -> natural(int[0, 2147483647]) ; reads(StringBuilderContents) ; form = Open
+engine operation StackStringBuilderIsOnStack (builder: StringBuilder/inspects) -> natural(boolean) ; reads(StringBuilderContents) ; form = Open
+engine operation StackStringBuilderToNumber (builder: StringBuilder/inspects, length: Integer/inspects) -> natural(number) ; reads(StringBuilderContents) ; form = Runtime
+engine operation StackStringBuilderParseInt (builder: StringBuilder/inspects, length: Integer/inspects, radix: UInt32) -> natural(number) ; reads(StringBuilderContents) ; form = Runtime
+engine operation StackStringBuilderEqualsLiteral (builder: StringBuilder/inspects, literal: String) -> natural(boolean) ; reads(StringBuilderContents) ; form = Open
+engine operation StackStringBuilderToString (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects) -> natural(string) ; AppendsToBuilder ; runtime = StackStringBuilderToString ; form = Runtime
+engine operation StackStringBuilderFinish (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects) -> natural(string) ; AppendsToBuilder ; runtime = StackStringBuilderFinish ; form = Runtime
+engine operation StackStringBuilderDiscard (builder: StringBuilder/inspects) -> none ; reads(StringBuilderContents, RuntimeState) writes(StringBuilderContents, RuntimeState) ; runtime = StackStringBuilderDiscard ; form = Open
+
+family SavedFrame Prepared..Placed
+operation NewGenerator (function: Function(Dispatch), callee?: Callable/inspects) [getsHeapFrame] -> allocation(Generator) ; Allocates UsesRuntime reads(NamedProperties) writes(ShapeWords, NamedProperties) ; runtime = NewGenerator ; interpreted = Allocation ; form = Open
+operation NewGeneratorOfLibrary (function: Function(Dispatch), callee: Callable/inspects+runs(Named(prototype))) -> allocation(Generator) ; Allocates UsesRuntime reads(NamedProperties) writes(ShapeWords, NamedProperties) throws ; runtime = NewGeneratorOfLibrary ; form = Open
+operation NewAsyncGenerator (function: Function(Dispatch), callee: Callable/inspects+runs(Named(prototype))) -> allocation(AsyncGenerator) ; Allocates UsesRuntime reads(NamedProperties) writes(ShapeWords, NamedProperties) throws ; runtime = NewAsyncGenerator ; form = Closed
+engine operation GetGeneratorPrototype (function: Object/inspects) -> natural(object) ; Allocates UsesRuntime reads(NamedProperties, PrototypeLinks) ; runtime = GetGeneratorPrototype ; form = Open
+engine operation TakeGeneratorLeftInPlace (holder?: Object/inspects, words?: Any/retains, function?: Function(Dispatch)) [| engine leavesAtOnce isHeldByIteration] -> unknown ; Allocates UsesRuntime reads(NamedProperties, PrototypeLinks) writes(ShapeWords, InternalFields) ; runtime = TakeGeneratorLeftInPlace ; form = Open
+engine operation IsCallDelegated (callee: Callable/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks, ShapeWords, InternalFields, RuntimeState) ; boundTo = Frame ; branches = May ; form = Open
+engine operation GiveDelegatedResult (value: Any/retains) -> unknown ; writes(RuntimeState) ; form = Open
+engine operation CallDelegate (callee: Any/calls, thisValue?: Any/retains, arguments...: Any/retains, calleeName?: String) -> results(DelegatedCallResult: unknown, natural(boolean)) ; unknownCode ; form = Closed
+operation TakeGeneratorPrototype (generator: Object/inspects+changesPrototype, callee: Callable/inspects+runs(Named(prototype))) -> none ; Allocates reads(NamedProperties, PrototypeLinks, ShapeWords) writes(PrototypeLinks, ShapeWords, RuntimeState) throws ; runtime = TakeGeneratorPrototype ; flow = Copies ; form = Runtime
+operation StepAsyncGenerator (generator: Object/inspects+calls, value: Any/retains, driver: Any/inspects, goesByDriver?: Boolean/inspects, held...: Convertible/retains, calledBuiltin?: Builtin) -> results(StepGeneratorResult: unknown, natural(AsyncGeneratorStepStatus)) ; unknownCode suspends ; runtime = AsyncIteratorStep ; boundTo = Frame ; form = Closed
+operation AwaitMayContinue () -> natural(boolean) ; reads(RuntimeState, PromiseState) ; boundTo = Frame ; branches = May ; replaces = AwaitBySavingFrame ; form = Open
+operation AwaitBySavingFrame (awaited: Any/retains+runs(Thenable), promise: Any/inspects, held...: Convertible/retains) [awaitsResolution | engine readsThenInFrame] -> unknown => declared(awaited) ; unknownCode suspends ; runtime = SaveFrameAndAwait ; boundTo = Frame ; replaces = Await ; form = Closed
+operation AwaitCallBySavingFrame (function: Function(Call), promise: Any/inspects, numberOfHeld?: UInt32, arguments...: Declared/retains, role: CodeRole, numberOfBoundArguments: UInt32) -> unknown ; unknownCode suspends by Call ; accessClass = DirectCall ; runtime = SaveFrameAndAwaitCall ; boundTo = Frame ; replaces = AwaitBySavingFrame, CallDirect ; runsBeforeCallee = true ; form = Closed
+operation YieldBySavingFrame (generator: Object/inspects, value: Any/retains, held...: Convertible/retains) -> results(YieldResult: unknown, natural(ResumeMode)) ; unknownCode suspends ; runtime = SaveFrameAndYield ; boundTo = Frame ; replaces = Yield, InitialYield ; form = Closed
+operation GetHeapFrameWord (frame: Any/inspects, index: UInt32, valueType: Type) -> declared(valueType) ; reads(InternalFields) ; form = Open
+operation PutHeapFrameWord (frame: Any/inspects, index: UInt32, value: Any/retains) [remembersFrame] -> none ; writes(InternalFields) ; form = Open
+engine operation PutHeapFrameScope (frame: Any/inspects, index: UInt32, scope: Environment/retains) -> none ; writes(InternalFields) ; form = Open
+operation NewHeapWords (numberOfWords: UInt32) -> unknown ; AllocatesCells UsesRuntime writes(InternalFields) ; runtime = NewHeapFrame ; form = Closed
+engine operation NewSuspendedIteration (subject: Any/retains, position: Any/retains, table: Any/retains, suspendedKind: SuspendedIterationKind) [| engine positionIsBeforeStep] -> unknown ; Allocates UsesRuntime reads(Elements, ArrayStorage, InternalFields) writes(ShapeWords, InternalFields) ; runtime = NewSuspendedIteration ; form = Open
+engine operation NewSuspendedEnumeration (enumerator: Enumerator/retains, position: Any/retains) -> unknown ; Allocates UsesRuntime reads(Elements, ArrayStorage, InternalFields) writes(ShapeWords, InternalFields) ; runtime = NewSuspendedEnumeration ; form = Open
+operation AsyncGeneratorYield (generator: Object/inspects, value: Any/retains+runs(Thenable), held...: Convertible/retains) -> results(YieldResult: unknown, natural(ResumeMode)) ; unknownCode suspends ; runtime = SaveFrameAndYield ; boundTo = Frame ; replaces = Await, Yield ; form = Closed
+operation ReturnAsyncResult (promise: Any/inspects+returns+writesContents, value: Any/retains+returns+runs(Thenable)) -> unknown ; Allocates UsesRuntime reads(PromiseState, NamedProperties, ObjectFields, PrototypeLinks) writes(PromiseState) ; runtime = ResolvePromiseOrReturnResult ; boundTo = Frame ; form = Closed
+engine operation StartReactionChain (receiver: Any/retains, promise: Object/retains, handlers: List<UInt32>, captures...: Convertible/retains) [| engine receiverIsValue] -> none ; Allocates UsesRuntime reads(PromiseState) writes(PromiseState, ExternalState) ; runtime = StartReactionChain ; replaces = CallBuiltin ; form = Closed
+operation PromiseAllOfElements (contents: Type, directCalls: UInt32, elements...: Any/retains+runs(Thenable)) -> allocation(Promise<contents>) ; unknownCode ; runtime = PromiseAll ; replaces = CallBuiltin ; form = Runtime
+
+family Operator Prepared..Placed
+operation HasInPrototypeChain (value: Any/inspects+runs(PrototypeChain), prototype: Object/inspects) -> natural(boolean) ; Allocates reads(PrototypeLinks) throws ; runtime = DefaultHasInstance ; branches = May ; replaces = InstanceOf ; hasOwnFoldingRule = true ; form = Closed
+engine operation TryFindInPrototypeChain (value: Any/inspects, prototype: Object/inspects) -> natural(int[0, 2]) ; reads(PrototypeLinks) ; form = Closed
+engine operation HasDefaultHasInstance (constructor: Object/inspects) -> natural(boolean) ; reads(NamedProperties, PrototypeLinks) ; form = Closed
+
+family Module Prepared..Placed
+operation BeginModuleEvaluation (module: Module(Target)) -> natural(boolean) ; unknownCode ; runtime = BeginModuleEvaluation ; branches = May ; form = Open
+operation FinishModuleEvaluation (module: Module(Target)) -> none ; writes(ExternalState) ; form = Open
+operation EnterBodyThatRunsOnce (functionNumber: UInt32) -> none ; reads(RuntimeState) writes(RuntimeState) ; runtime = EnterBodyThatRunsOnce ; form = Runtime
+operation EvaluateRequiredModule (module: Module(Target), referrer: Module(Referrer), specifier: String, calledBuiltin?: Builtin) -> none ; unknownCode ; runtime = RequireModule ; form = Open
+
+family Control Prepared..Placed
+terminator SwitchOnShape (subject: Object/inspects, layoutSets: List<LayoutSet>) -> case...(proof), otherwise ; reads(ShapeWords) ; proves = Shape

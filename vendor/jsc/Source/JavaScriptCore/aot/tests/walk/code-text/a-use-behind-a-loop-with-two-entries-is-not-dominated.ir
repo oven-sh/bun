@@ -1,0 +1,27 @@
+# a dominator that only the second round finds: each block of the loop can be left without the other
+# RUN: verify-code
+# CHECK: UseNotDominated: {{*}}the definition of an operand does not stand in front of the use on every path: v4 (Box)
+# -- code
+# code f0:Body {
+#   b0(v0: anything @JSValue, v1: anything @JSValue) entry=0:
+#     v2: boolean @Boolean = TypeTest v0 testedType=undefined
+#     v3: boolean @Boolean = TypeTest v0 testedType=number
+#     Branch v3 -> taken b1(), notTaken b2()
+#   b1():
+#     v4: boolean @JSValue = Box v2
+#     Jump -> next b2()
+#   b2():
+#     v5: boolean @Boolean = TypeTest v0 testedType=number
+#     Branch v5 -> taken b1(), notTaken b3()
+#   b3():
+#     Return v4
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="picks" parameters=[{type=anything}, {type=i32}] results=[{type=anything}] {
+  b0(v0: anything, v1: i32):
+    v2 = String string="abcdefgh"
+    Return v0
+}
+entry module=m0

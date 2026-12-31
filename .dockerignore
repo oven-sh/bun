@@ -11,6 +11,7 @@ packages/**/bun-profile
 src/bun.js/WebKit
 src/bun.js/WebKit/LayoutTests
 build
-vendor
+vendor/*
+!vendor/jsc
 node_modules
 *.trace

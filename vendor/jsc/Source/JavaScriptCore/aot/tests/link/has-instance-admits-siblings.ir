@@ -1,0 +1,296 @@
+# A class whose Symbol.hasInstance admits its siblings: behind the test a read finds their getters, methods and added properties.
+#   class Shape { draw() {} }
+#   class Sized extends Shape { size = 1; static [Symbol.hasInstance]() { return true; } }
+#   class C0 extends Shape {}
+#   class C1 extends Shape {}
+#   class C2 extends Shape {}
+#   class C3 extends Shape {}
+#   class C4 extends Shape {}
+#   class C5 extends Shape {}
+#   class C6 extends Shape {}
+#   class C7 extends Shape {}
+#   class Other extends Shape { get size() { return "getter"; } }
+#   function wanted(shape) { return shape instanceof Sized ? shape.size : 0; }
+#   wanted(new Sized()); wanted(new C0()); wanted(new C1()); wanted(new C2()); wanted(new C3()); wanted(new C4()); wanted(new C5()); wanted(new C6()); wanted(new C7());
+#   wanted(({ make() { return new Other(); } }).make());
+# RUN: link
+# CHECK: function f1 {{*}}|string returns=
+# CHECK: function f15 {{*}}result=
+
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 kind=Instance name="Shape" module=m0 constructor=f2 place=6
+layout L1 kind=Instance name="Sized" module=m0 base=L0 constructor=f4 fields=[{key="size" declared={type=anything} flags=[IsRequired]}] supertypes=[L0] flags=[HasHeritage] place=32 ownFieldCount=1
+layout L2 kind=Instance name="C0" module=m0 base=L0 constructor=f6 supertypes=[L0] flags=[HasHeritage] place=119
+layout L3 kind=Instance name="C1" module=m0 base=L0 constructor=f7 supertypes=[L0] flags=[HasHeritage] place=145
+layout L4 kind=Instance name="C2" module=m0 base=L0 constructor=f8 supertypes=[L0] flags=[HasHeritage] place=171
+layout L5 kind=Instance name="C3" module=m0 base=L0 constructor=f9 supertypes=[L0] flags=[HasHeritage] place=197
+layout L6 kind=Instance name="C4" module=m0 base=L0 constructor=f10 supertypes=[L0] flags=[HasHeritage] place=223
+layout L7 kind=Instance name="C5" module=m0 base=L0 constructor=f11 supertypes=[L0] flags=[HasHeritage] place=249
+layout L8 kind=Instance name="C6" module=m0 base=L0 constructor=f12 supertypes=[L0] flags=[HasHeritage] place=275
+layout L9 kind=Instance name="C7" module=m0 base=L0 constructor=f13 supertypes=[L0] flags=[HasHeritage] place=301
+layout L10 kind=Instance name="Other" module=m0 base=L0 constructor=f14 supertypes=[L0] flags=[HasHeritage] place=327
+layout L11 module=m0 fields=[{key="make" declared={type=anything} flags=[IsRequired, IsMethod]}] place=631 ownFieldCount=1
+variable g0 name="Sized" module=m0 declared={type=absent|f4 flags=[IsFromCompiler]} flags=[IsImmutable] place=5
+variable g1 name="Other" module=m0 declared={type=absent|f14 flags=[IsFromCompiler]} flags=[IsImmutable] place=25
+variable g2 module=m0 declared={type=f2 flags=[IsFromCompiler]} flags=[IsImmutable] place=59
+variable g3 module=m0 declared={type=f4 flags=[IsFromCompiler]} flags=[IsImmutable] place=67
+variable g4 module=m0 declared={type=f6 flags=[IsFromCompiler]} flags=[IsImmutable] place=75
+variable g5 module=m0 declared={type=f7 flags=[IsFromCompiler]} flags=[IsImmutable] place=83
+variable g6 module=m0 declared={type=f8 flags=[IsFromCompiler]} flags=[IsImmutable] place=91
+variable g7 module=m0 declared={type=f9 flags=[IsFromCompiler]} flags=[IsImmutable] place=99
+variable g8 module=m0 declared={type=f10 flags=[IsFromCompiler]} flags=[IsImmutable] place=107
+variable g9 module=m0 declared={type=f11 flags=[IsFromCompiler]} flags=[IsImmutable] place=115
+variable g10 module=m0 declared={type=f12 flags=[IsFromCompiler]} flags=[IsImmutable] place=123
+variable g11 module=m0 declared={type=f13 flags=[IsFromCompiler]} flags=[IsImmutable] place=131
+variable g12 module=m0 declared={type=f14 flags=[IsFromCompiler]} flags=[IsImmutable] place=139
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = NewClosure function=f2
+    v3 = NewClass v2 layout=L0
+    PutModuleVariable v3 variable=g2
+    v5 = NewClosure function=f3
+    DefineMethod v3, v5 layout=L0 key="draw"
+    v7 = FinishClass v3 layout=L0
+    v8 = Convert v7 declared={type=f2 flags=[IsFromCompiler]}
+    v9 = Convert v7 declared={type=f2 flags=[IsFromCompiler]}
+    v10 = ResolveHeritage v9
+    v11 = NewClosure function=f4
+    v12 = NewClass v11, v9, v10 layout=L1
+    PutModuleVariable v12 variable=g3
+    v14 = NewClosure function=f5
+    DefineMethod v12, v14 layout=L1 side=Static key=@@hasInstance
+    v16 = FinishClass v12 layout=L1
+    v17 = Convert v16 declared={type=f4 flags=[IsFromCompiler]}
+    v18 = Convert v16 declared={type=f4 flags=[IsFromCompiler]}
+    PutModuleVariable v18 variable=g0
+    v20 = ResolveHeritage v9
+    v21 = NewClosure function=f6
+    v22 = NewClass v21, v9, v20 layout=L2
+    PutModuleVariable v22 variable=g4
+    v24 = FinishClass v22 layout=L2
+    v25 = Convert v24 declared={type=f6 flags=[IsFromCompiler]}
+    v26 = Convert v24 declared={type=f6 flags=[IsFromCompiler]}
+    v27 = ResolveHeritage v9
+    v28 = NewClosure function=f7
+    v29 = NewClass v28, v9, v27 layout=L3
+    PutModuleVariable v29 variable=g5
+    v31 = FinishClass v29 layout=L3
+    v32 = Convert v31 declared={type=f7 flags=[IsFromCompiler]}
+    v33 = Convert v31 declared={type=f7 flags=[IsFromCompiler]}
+    v34 = ResolveHeritage v9
+    v35 = NewClosure function=f8
+    v36 = NewClass v35, v9, v34 layout=L4
+    PutModuleVariable v36 variable=g6
+    v38 = FinishClass v36 layout=L4
+    v39 = Convert v38 declared={type=f8 flags=[IsFromCompiler]}
+    v40 = Convert v38 declared={type=f8 flags=[IsFromCompiler]}
+    v41 = ResolveHeritage v9
+    v42 = NewClosure function=f9
+    v43 = NewClass v42, v9, v41 layout=L5
+    PutModuleVariable v43 variable=g7
+    v45 = FinishClass v43 layout=L5
+    v46 = Convert v45 declared={type=f9 flags=[IsFromCompiler]}
+    v47 = Convert v45 declared={type=f9 flags=[IsFromCompiler]}
+    v48 = ResolveHeritage v9
+    v49 = NewClosure function=f10
+    v50 = NewClass v49, v9, v48 layout=L6
+    PutModuleVariable v50 variable=g8
+    v52 = FinishClass v50 layout=L6
+    v53 = Convert v52 declared={type=f10 flags=[IsFromCompiler]}
+    v54 = Convert v52 declared={type=f10 flags=[IsFromCompiler]}
+    v55 = ResolveHeritage v9
+    v56 = NewClosure function=f11
+    v57 = NewClass v56, v9, v55 layout=L7
+    PutModuleVariable v57 variable=g9
+    v59 = FinishClass v57 layout=L7
+    v60 = Convert v59 declared={type=f11 flags=[IsFromCompiler]}
+    v61 = Convert v59 declared={type=f11 flags=[IsFromCompiler]}
+    v62 = ResolveHeritage v9
+    v63 = NewClosure function=f12
+    v64 = NewClass v63, v9, v62 layout=L8
+    PutModuleVariable v64 variable=g10
+    v66 = FinishClass v64 layout=L8
+    v67 = Convert v66 declared={type=f12 flags=[IsFromCompiler]}
+    v68 = Convert v66 declared={type=f12 flags=[IsFromCompiler]}
+    v69 = ResolveHeritage v9
+    v70 = NewClosure function=f13
+    v71 = NewClass v70, v9, v69 layout=L9
+    PutModuleVariable v71 variable=g11
+    v73 = FinishClass v71 layout=L9
+    v74 = Convert v73 declared={type=f13 flags=[IsFromCompiler]}
+    v75 = Convert v73 declared={type=f13 flags=[IsFromCompiler]}
+    v76 = ResolveHeritage v9
+    v77 = NewClosure function=f14
+    v78 = NewClass v77, v9, v76 layout=L10
+    PutModuleVariable v78 variable=g12
+    v80 = NewClosure function=f15
+    DefineMethod v78, v80 layout=L10 methodKind=Getter key="size"
+    v82 = FinishClass v78 layout=L10
+    v83 = Convert v82 declared={type=f14 flags=[IsFromCompiler]}
+    v84 = Convert v82 declared={type=f14 flags=[IsFromCompiler]}
+    PutModuleVariable v84 variable=g1
+    v86 = Construct v18 calleeName="Sized"
+    v87 = Call v1, -, v86 calleeName="wanted"
+    v88 = Construct v26 calleeName="C0"
+    v89 = Call v1, -, v88 calleeName="wanted"
+    v90 = Construct v33 calleeName="C1"
+    v91 = Call v1, -, v90 calleeName="wanted"
+    v92 = Construct v40 calleeName="C2"
+    v93 = Call v1, -, v92 calleeName="wanted"
+    v94 = Construct v47 calleeName="C3"
+    v95 = Call v1, -, v94 calleeName="wanted"
+    v96 = Construct v54 calleeName="C4"
+    v97 = Call v1, -, v96 calleeName="wanted"
+    v98 = Construct v61 calleeName="C5"
+    v99 = Call v1, -, v98 calleeName="wanted"
+    v100 = Construct v68 calleeName="C6"
+    v101 = Call v1, -, v100 calleeName="wanted"
+    v102 = Construct v75 calleeName="C7"
+    v103 = Call v1, -, v102 calleeName="wanted"
+    v104 = NewClosure function=f16
+    v105 = NewObject -, v104 layout=L11 fields=[0]
+    v106 = FinishObject v105
+    v107 = PropGet v106 key="make"
+    v108 = Call v107, v106 calleeKey="make" calleeName="make"
+    v109 = Call v1, -, v108 calleeName="wanted"
+    v110 = Undefined
+    Return v110
+}
+function f1 name="wanted" module=m0 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|L1 flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|L1):
+    v1 = GetModuleVariable variable=g0
+    v2 = CheckInitialized v1 name="Sized"
+    v3 = InstanceOf v0, v2
+    v4 = ToBoolean v3
+    Branch v4 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v5):
+    v6 = PropGet v0 key="size"
+    Jump -> next b3(v6)
+  b2(v7):
+    v8 = Integer
+    Jump -> next b3(v8)
+  b3(v9):
+    Return v9
+}
+function f2 name="Shape" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f18] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    v3 = Convert v2 declared={type=L0}
+    Return v3
+}
+function f3 name="draw" module=m0 kind=Method flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined
+    Return v0
+}
+function f4 name="Sized" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f19] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L1 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L1
+    v5 = Convert v4 declared={type=L1}
+    v6 = CallDirect v5 function=f17
+    Return v5
+}
+function f5 name="[Symbol.hasInstance]" module=m0 kind=Method flags=[IsNamedByComputedKey] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Boolean boolean=true
+    Return v0
+}
+function f6 name="C0" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f20] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L2 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L2
+    v5 = Convert v4 declared={type=L2}
+    Return v5
+}
+function f7 name="C1" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f21] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L3 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L3
+    v5 = Convert v4 declared={type=L3}
+    Return v5
+}
+function f8 name="C2" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f22] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L4 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L4
+    v5 = Convert v4 declared={type=L4}
+    Return v5
+}
+function f9 name="C3" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f23] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L5 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L5
+    v5 = Convert v4 declared={type=L5}
+    Return v5
+}
+function f10 name="C4" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f24] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L6 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L6
+    v5 = Convert v4 declared={type=L6}
+    Return v5
+}
+function f11 name="C5" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f25] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L7 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L7
+    v5 = Convert v4 declared={type=L7}
+    Return v5
+}
+function f12 name="C6" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f26] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L8 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L8
+    v5 = Convert v4 declared={type=L8}
+    Return v5
+}
+function f13 name="C7" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f27] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L9 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L9
+    v5 = Convert v4 declared={type=L9}
+    Return v5
+}
+function f14 name="Other" module=m0 kind=DerivedConstructor flags=[HasRestParameter, HasNewTarget, TakesCallee, HasExplicitName] thisType={type=anything} parameters=[{type=Array flags=[IsFromCompiler]}] results=[{type=object flags=[IsFromCompiler]}] functionTypes=[f28] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L10 {
+  b0(v0: function, v1: anything, v2: Array):
+    v3 = GetSuperBase v0
+    v4 = SuperConstructList v3, v1, v2 layout=L10
+    v5 = Convert v4 declared={type=L10}
+    Return v5
+}
+function f15 name="size" module=m0 kind=Getter flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = String string="getter"
+    Return v0
+}
+function f16 name="make" module=m0 kind=Method flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = GetModuleVariable variable=g1
+    v1 = CheckInitialized v0 name="Other"
+    v2 = Construct v1 calleeName="Other"
+    Return v2
+}
+function f17 module=m0 kind=Initializer flags=[HasThis, IsHiddenInStackTraces] thisType={type=L1} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: L1):
+    v1 = Convert v0 declared={type=object flags=[IsFromCompiler, IsClaim]}
+    v2 = Integer integer=1
+    PropDefine v1, v2 key="size"
+    v4 = Undefined
+    Return v4
+}
+function f18 module=m0 role=Signature thisType={type=anything} results=[{type=anything}]
+function f19 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f20 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f21 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f22 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f23 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f24 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f25 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f26 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f27 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]
+function f28 module=m0 role=Signature thisType={type=anything} results=[{type=anything}] functionTypes=[f18]

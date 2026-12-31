@@ -1,0 +1,26 @@
+# `[].concat(...rows)` takes the elements out of the lists in `rows` and keeps none of the lists, so what is known of `row` stays known.
+#   const row = ["a"]; const rows = [row]; [].concat(...rows)[0]; row[0];
+# concat() reads what it is handed under any key. While that counted as handed to unseen code, neither read was proven.
+# RUN: link accesses mechanisms=all
+# CHECK: read f0 v9 proven=undefined|string
+# CHECK: read f0 v11 proven=undefined|string
+
+module m0 path="concat.js" displayPath="concat.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="a"
+    v1 = NewArray v0 contents=anything
+    v2 = NewArray v1 contents=anything
+    v3 = NewArray contents=anything
+    v4 = PropGet v3 key="concat"
+    v5 = NewArray contents=anything
+    AppendSpread v5, v2
+    v7 = CallList v4, v3, v5 calleeKey="concat" calleeName="concat"
+    v8 = Integer
+    v9 = ElemGet v7, v8
+    v10 = Integer
+    v11 = ElemGet v1, v10
+    v12 = Undefined
+    Return v12
+}

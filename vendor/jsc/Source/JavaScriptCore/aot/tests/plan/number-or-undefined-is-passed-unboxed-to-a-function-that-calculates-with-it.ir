@@ -1,0 +1,68 @@
+# function span(from, to) { return (to - from) * 2 }
+# function pick(list, at) { return list[at] + (at - 1) }
+# `at` and `from` may be undefined, which the link proves of both. A function that calculates with such a number takes it unboxed. One that reads an element under it would have to make an integer of it again.
+# RUN: plan units mechanisms=all
+# CHECK: unit f1:Body ({{*}}OptionalDouble, Double)
+# CHECK: unit f2:Body ({{*}}JSValue, JSValue)
+# RUN(RUNS): run-in-shell mechanisms=all globalThis.flags = [1, 0];
+# RUNS: 4
+# RUNS-NEXT: NaN
+# RUNS-NEXT: exited with 0
+# RUN(CHECKED): run-in-shell mechanisms=all testing=CheckProofsAtRunTime globalThis.flags = [1, 0];
+# CHECKED: 4
+# CHECKED-NEXT: NaN
+# CHECKED-NEXT: exited with 0
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="span" module=m0 declared={type=function} initialization=Function function=f1 flags=[IsImmutable]
+variable g1 name="pick" module=m0 declared={type=function} initialization=Function function=f2 flags=[IsImmutable]
+variable g2 name="numberOrUndefined" module=m0 declared={type=function} initialization=Function function=f3 flags=[IsImmutable]
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = PropGet v0 key="flags" [isFreeName]
+    v3 = Integer integer=0
+    v4 = Integer integer=1
+    v5 = ElemGet v2, v3
+    v6 = ElemGet v2, v4
+    v7 = GetModuleVariable variable=g2
+    v8 = Call v7, -, v5 calleeName="numberOrUndefined"
+    v9 = Call v7, -, v6 calleeName="numberOrUndefined"
+    v10 = GetModuleVariable variable=g0
+    v11 = Double number=3.5
+    v12 = Call v10, -, v8, v11 calleeName="span"
+    v13 = Call v1, -, v12 calleeName="print"
+    v14 = Call v10, -, v9, v11 calleeName="span"
+    v15 = Call v1, -, v14 calleeName="print"
+    v16 = GetModuleVariable variable=g1
+    v17 = Call v16, -, v2, v8 calleeName="pick"
+    v18 = Call v16, -, v2, v9 calleeName="pick"
+    Return
+}
+function f1 name="span" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Sub v1, v0
+    v3 = Integer integer=2
+    v4 = Mul v2, v3
+    Return v4
+}
+function f2 name="pick" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = ElemGet v0, v1
+    v3 = Integer integer=1
+    v4 = Sub v1, v3
+    v5 = Add v2, v4
+    Return v5
+}
+function f3 name="numberOrUndefined" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Branch v0 -> taken b1(), notTaken b2()
+  b1():
+    v1 = Double number=1.5
+    Return v1
+  b2():
+    v2 = Undefined
+    Return v2
+}

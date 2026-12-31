@@ -1,0 +1,8 @@
+enum SlotRepresentation {
+    | engine JSValue Cell Cell32 OptionalCell32 Int32 OptionalInt32 Uint32 Int64 OptionalInt64 Double OptionalDouble Float Boolean OptionalBoolean Uint8 Int8
+    Uint16 Int16 DeferredClosure
+}
+enum CellTestKind { | engine IsObject IsCallable CellTypeIs ShapeIn InheritsClassInfo IsPristine IsBuiltinCell IsClosureOf IsSymbol SharingModeIs IsNamespaceOf }
+enum PutMode { | engine Strict Sloppy Define }
+enum StubExit { | engine Miss Cannot }
+enum EvaluationState { | engine SeenTwice PredictedOnce ProvenOnce }

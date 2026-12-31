@@ -13,6 +13,7 @@
 import type { Dependency } from "../source.ts";
 import { boringssl } from "./boringssl.ts";
 import { highway } from "./highway.ts";
+import { icuSources, zstdSources } from "./icu.ts";
 import { lolhtml } from "./lolhtml.ts";
 import { lsqpack } from "./lsqpack.ts";
 import { lsquic } from "./lsquic.ts";
@@ -42,10 +43,15 @@ export const allDeps: readonly Dependency[] = [
   // a DirectBuild dep its .o files go straight on the link line so static
   // link order doesn't apply.
   lsquic,
+  icuSources,
+  zstdSources,
   // WebKit LAST in link order — WTF/JSC provide symbols that everything
   // above might reference (via JavaScriptCore types in headers).
   webkit,
 ];
+
+/** The deps whose edges an engine archive stands for (../engine-cache.ts). */
+export const engineDeps: readonly Dependency[] = [icuSources, zstdSources, webkit];
 
 // Re-export individuals for direct import when needed.
 export { boringssl, highway, lolhtml, lsqpack, lsquic, nodejsHeaders, rustArgon2, sqlite, tinycc, webkit };

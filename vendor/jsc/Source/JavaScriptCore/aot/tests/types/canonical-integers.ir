@@ -1,0 +1,12 @@
+# Ranges unite to one range. The three kinds of number stay apart until all three are there with every integer.
+# RUN: canonical int[0,9] int[100,200] whole fractional int
+# CHECK: t0..t0 = int[0, 9]
+# CHECK-NEXT: t0..t1 = int[0, 200]
+# CHECK-NEXT: t0..t2 = int[0, 200]|whole
+# CHECK-NEXT: t0..t3 = int[0, 200]|double
+# CHECK-NEXT: t0..t4 = number
+# CHECK-NEXT: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="types" role=Signature results=[{type=undefined}]
+entry module=m0

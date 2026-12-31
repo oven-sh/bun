@@ -1,0 +1,13 @@
+# On the wire every generator reaches its InitialYield
+# RUN: verify
+# DIAGNOSTIC: InvalidSuspension 1
+
+module m0 path="main.js" displayPath="main.js"
+entry module=m0
+function f0 name="badStartUnreachable" flags=[IsGenerator, TakesCallee] parameters=[{type=anything}] results=[{type=undefined}] {
+    Throw v1
+}
+function f1 name="good" flags=[IsGenerator, TakesCallee] parameters=[{type=anything}] results=[{type=undefined}] {
+    InitialYield
+    Throw v1
+}

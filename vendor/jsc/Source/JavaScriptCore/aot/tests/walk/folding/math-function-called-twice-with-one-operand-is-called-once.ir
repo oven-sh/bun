@@ -1,0 +1,36 @@
+# function f(x, object) { if (typeof x !== "number") return x; return [Math.sin(x), object.a, Math.sin(x), Math.cos(x), object.b, Math.cos(x)]; }
+# Math.sin and its like are called once for one operand, whatever runs between the two calls. Functions that share an inline form stay apart.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK-COUNT-2: = CallInline
+# CHECK-NOT: = CallInline
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = Call v1, -, v2
+    Return v3
+}
+function f1 name="f" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = TypeTest v0 testedType=number
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v3):
+    v4 = Builtin builtin=Math
+    v5 = Builtin builtin=MathSin
+    v6 = Builtin builtin=MathCos
+    v7 = Call v5, v4, v3 calleeKey="sin" calleeName="Math.sin"
+    v8 = PropGet v1 key="a"
+    v9 = Call v5, v4, v3 calleeKey="sin" calleeName="Math.sin"
+    v10 = Call v6, v4, v3 calleeKey="cos" calleeName="Math.cos"
+    v11 = PropGet v1 key="b"
+    v12 = Call v6, v4, v3 calleeKey="cos" calleeName="Math.cos"
+    v13 = NewArray v7, v8, v9, v10, v11, v12 contents=anything
+    Return v13
+  b2(v14):
+    Return v14
+}

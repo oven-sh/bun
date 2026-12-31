@@ -1,0 +1,58 @@
+# Array.prototype.some = () => "laid"; print(last(turns));
+# function last(count: number) { let found; for (let at = 0; at < count; at++) found = [at].some(x => x > 1); return found; }
+# A stub runs such a callback over an array without calling the method: it looks at the array alone, not at what lies above arrays under the key.
+# In a test run a spy or mock may lie there, so no such stub stands in front of a call that names its method by the key alone.
+# OPTIONS: admit=ReplacedBuiltins
+# RUN: run-in-shell mechanisms=all globalThis.turns = 2;
+# CHECK: laid
+# CHECK-NEXT: exited with 0
+
+module m0 path="/a.test.ts" displayPath="a.test.ts" body=f0
+entry module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = NewClosure function=f1
+    v2 = NewClosure function=f3
+    v3 = PropGet v0 key="Array" [isFreeName]
+    v4 = PropGet v3 key="prototype"
+    PropSet v4, v2 key="some"
+    v6 = PropGet v0 key="print" [isFreeName]
+    v7 = PropGet v0 key="turns" [isFreeName]
+    v8 = Call v1, -, v7
+    v9 = Call v6, -, v8
+    Return v9
+}
+function f1 name="last" module=m0 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=number}] results=[{type=anything}] {
+  b0(v0: number):
+    v1 = Integer integer=0
+    v2 = Convert v1 declared={type=number}
+    v3 = Undefined
+    v4 = Convert v3 declared={type=anything}
+    Jump -> next b1(v2, v4)
+  b1(v5: number, v6: anything):
+    LoopHint
+    v8 = Less v5, v0
+    Branch v8 -> taken b2(), notTaken b3()
+  b2():
+    v9 = NewArray v5 contents=anything
+    v10 = PropGet v9 key="some"
+    v11 = NewClosure function=f2
+    v12 = Call v10, v9, v11 calleeKey="some"
+    v13 = Increment v5
+    v14 = Convert v13 declared={type=number}
+    Jump -> next b1(v14, v12)
+  b3():
+    Return v6
+}
+function f2 module=m0 kind=Arrow length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=1
+    v2 = Greater v0, v1
+    Return v2
+}
+function f3 module=m0 kind=Arrow thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="laid"
+    Return v0
+}

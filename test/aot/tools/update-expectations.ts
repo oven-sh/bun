@@ -4,7 +4,7 @@
 //
 // 1. src/codegen/builtins/data/own-properties.txt and module-exports.txt, from the objects and modules of that Bun.
 //    The table of built-ins is generated from them, so if one changed: build Bun again, then run this again.
-// 2. test/aot/engine-tests, and aot/tests of the engine where $BUN_WEBKIT_PATH or vendor/WebKit has its sources: the IR of each test that
+// 2. test/aot/engine-tests, and aot/tests of the engine where $BUN_WEBKIT_PATH or vendor/jsc has its sources: the IR of each test that
 //    holds its source, the listings below `# -- generated:`, and the numbers in a check line that fails by its numbers alone
 //    (./update-ir-tests.ts --counts, which prints each such line before and after).
 // 3. test/aot/ir: the check lines below `GENERATED:` (AOT_IR_UPDATE=1 cargo test -p bun_aot --test ir_tests).

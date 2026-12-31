@@ -3,18 +3,14 @@
 //
 //   bun scripts/generate-protocol.ts [path/to/CombinedDomains.json] [--v8]
 //
-// CombinedDomains.json is what JavaScriptCore's build produces from
-// Source/JavaScriptCore/inspector/protocol/*.json. The bun-webkit prebuilt
-// tarball ships it at its top level, so after `bun bd` it can be found in the
-// build cache for the WEBKIT_VERSION pinned in scripts/build/deps/webkit.ts;
-// that is what is used when no path is given. A local WebKit build writes it
-// to <build>/JavaScriptCore/Scripts/CombinedDomains.json.
+// Without a path it reads vendor/jsc's Source/JavaScriptCore/inspector/protocol/*.json.
+// CombinedDomains.json is what JavaScriptCore's build concatenates those into:
+// pass one to describe another WebKit.
 //
 // Pass --v8 to also refresh src/protocol/v8 from the Chrome DevTools protocol
 // repository (requires network access).
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { Domain, Property, Protocol } from "../src/protocol/schema";
 
@@ -172,29 +168,13 @@ function toComment(description?: string): string {
 
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
 
-/** The CombinedDomains.json of the prebuilt WebKit pinned by scripts/build/deps/webkit.ts, if it has been downloaded. */
-function findPinnedCombinedDomains(): string | undefined {
-  const webkitTs = readFileSync(path.join(repoRoot, "scripts", "build", "deps", "webkit.ts"), "utf-8");
-  const version = /^export const WEBKIT_VERSION = "([^"]+)";/m.exec(webkitTs)?.[1];
-  if (!version) {
-    throw new Error("Could not find WEBKIT_VERSION in scripts/build/deps/webkit.ts");
-  }
-  // Mirrors prebuiltDestDir() in scripts/build/deps/webkit.ts:
-  // <cache>/webkit-<version>[-<os>][-<arch>][-debug|-lto][-asan]/
-  const dirVersion = version.startsWith("autobuild-") ? version.slice("autobuild-".length) : version.slice(0, 16);
-  // The build cache, as sharedCacheDir() in scripts/build/config.ts resolves it.
-  const bunInstall = process.env.BUN_INSTALL
-    ? path.resolve(repoRoot, process.env.BUN_INSTALL)
-    : path.join(homedir(), ".bun");
-  const cacheDir = process.env.BUN_BUILD_CACHE_DIR
-    ? path.resolve(repoRoot, process.env.BUN_BUILD_CACHE_DIR)
-    : path.join(bunInstall, "build-cache");
-  if (!existsSync(cacheDir)) {
-    return undefined;
-  }
-  const glob = new Bun.Glob(`webkit-${dirVersion}*/CombinedDomains.json`);
-  const [match] = [...glob.scanSync({ cwd: cacheDir })].sort();
-  return match && path.join(cacheDir, match);
+const readJson = (file: string) => JSON.parse(readFileSync(file, "utf-8"));
+
+function readVendoredDomains(): Domain[] {
+  const dir = path.join(repoRoot, "vendor", "jsc", "Source", "JavaScriptCore", "inspector", "protocol");
+  return readdirSync(dir)
+    .filter(name => name.endsWith(".json"))
+    .map(name => readJson(path.join(dir, name)));
 }
 
 /**
@@ -207,16 +187,8 @@ const domainsWithoutAgent = new Set(["File", "Process"]);
 
 const args = process.argv.slice(2);
 const includeV8 = args.includes("--v8");
-const combinedDomainsPath = args.find(arg => !arg.startsWith("--")) ?? findPinnedCombinedDomains();
-if (!combinedDomainsPath) {
-  console.error(
-    "Could not find CombinedDomains.json for the pinned WebKit version. " +
-      "Run `bun bd` first or pass the path to a WebKit build's CombinedDomains.json.",
-  );
-  process.exit(1);
-}
-console.log(`Reading ${combinedDomainsPath}`);
-const combinedDomains: { domains: Domain[] } = await Bun.file(combinedDomainsPath).json();
+const combinedDomainsPath = args.find(arg => !arg.startsWith("--"));
+const jscDomains: Domain[] = combinedDomainsPath ? readJson(combinedDomainsPath).domains : readVendoredDomains();
 
 const protocolDir = path.resolve(import.meta.dir, "..", "src", "protocol");
 const written: string[] = [];
@@ -234,7 +206,7 @@ const jsc: Protocol = {
     major: 1,
     minor: 4,
   },
-  domains: combinedDomains.domains
+  domains: jscDomains
     .filter(domain => domain.debuggableTypes?.includes("javascript") && !domainsWithoutAgent.has(domain.domain))
     .sort((a, b) => a.domain.localeCompare(b.domain)),
 };

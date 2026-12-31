@@ -1,0 +1,46 @@
+# One caller passes true and a later one false: both stores are made, and `hear` is called.
+# function set(o, on) { if (on) o.x = 1; else { o.x = "a"; hear("a"); } }  function hear(v) { return v; }  const o = { x: null };  set(o, true);  set(o, false);
+# RUN(FIELDS): link fields mechanisms=all
+# FIELDS: field L0.0 {{*}}proven=null|{{*}}string
+# RUN: link functions mechanisms=all
+# CHECK: function f2
+# CHECK-NEXT: parameter 0 {{*}}proven=string
+
+layout L0 module=m0 fields=[{key="x" declared={type=anything} flags=[IsRequired]}]
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Null
+    v1 = NewObject -, v0 layout=L0 fields=[0]
+    v2 = FinishObject v1
+    v3 = NewClosure function=f1
+    v4 = Boolean boolean=true
+    v5 = Call v3, -, v2, v4 calleeName="set"
+    v6 = Boolean boolean=false
+    v7 = Call v3, -, v2, v6 calleeName="set"
+    v8 = Undefined
+    Return v8
+}
+function f1 name="set" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = ToBoolean v1
+    Branch v2 -> taken b1(), notTaken b2()
+  b1():
+    v3 = Integer integer=1
+    PropSet v0, v3 key="x"
+    Jump -> next b3()
+  b2():
+    v5 = String string="a"
+    PropSet v0, v5 key="x"
+    v7 = NewClosure function=f2
+    v8 = Call v7, -, v5 calleeName="hear"
+    Jump -> next b3()
+  b3():
+    v9 = Undefined
+    Return v9
+}
+function f2 name="hear" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}

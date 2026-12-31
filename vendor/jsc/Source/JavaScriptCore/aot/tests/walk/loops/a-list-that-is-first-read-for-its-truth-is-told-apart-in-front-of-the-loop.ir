@@ -1,0 +1,62 @@
+# let target; globalThis.use = t => { target = t; };
+# globalThis.sum = n => { let s = 0; for (let i = 0; i < n; i++) { if (target[i]) s = s + target[i] * 2; } return s; };
+# The first read of the list in a turn is only asked for its truth. The second goes through an operator, so the list is told apart in front of the loop.
+# RUN: walk f2:Body mechanisms=all
+# CHECK-LABEL: code f2:Body
+# CHECK: = TypeTest {{*}}testedType=Array<number>
+# CHECK: isLoopHead=true
+# CHECK: = GetArrayElement {{*}}arrayStorage=Double level=Proven
+
+module m0 path="/m.mjs" displayPath="m.mjs" body=f0
+entry module=m0
+variable g0 name="target" module=m0 declared={type=anything|absent} place=1
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined @0
+    PutModuleVariable v0 variable=g0 @0
+    v2 = Builtin builtin=GlobalThis @26
+    v3 = NewClosure function=f1 @43
+    PropSet v2, v3 key="use" @26
+    v5 = NewClosure function=f2 @103
+    PropSet v2, v5 key="sum" @84
+    v7 = PropGet v2 key="check" [isFreeName] @90
+    v8 = Call v7 calleeName="check" @90
+    Return v8 @90
+}
+function f1 module=m0 position=43 kind=Arrow length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything):
+    PutModuleVariable v0 variable=g0 @55
+    v2 = Undefined @67
+    Return v2 @67
+}
+function f2 module=m0 position=103 kind=Arrow length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything):
+    v1 = Integer @200
+    v2 = Convert v1 declared={type=number flags=[IsExpected]} @200
+    v3 = Integer @201
+    v4 = Convert v3 declared={type=i32 flags=[IsExpected]} @201
+    Jump -> next b1(v2, v4) @202
+  b1(v5, v6):
+    LoopHint @202
+    v8 = Less v6, v0 @203
+    Branch v8 -> taken b2(), notTaken b5() @203
+  b2():
+    v9 = GetModuleVariable variable=g0 @210
+    v10 = CheckInitialized v9 name="target" @210
+    v11 = ElemGet v10, v6 @211
+    Branch v11 -> taken b3(), notTaken b4(v5) @211
+  b3():
+    v12 = GetModuleVariable variable=g0 @220
+    v13 = CheckInitialized v12 name="target" @220
+    v14 = ElemGet v13, v6 @221
+    v15 = Integer integer=2 @222
+    v16 = Mul v14, v15 @222
+    v17 = Add v5, v16 @223
+    Jump -> next b4(v17) @223
+  b4(v18):
+    v19 = Increment v6 @224
+    v20 = Convert v19 declared={type=i32 flags=[IsExpected]} @224
+    Jump -> next b1(v18, v20) @224
+  b5():
+    Return v5 @225
+}

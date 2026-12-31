@@ -1,0 +1,6 @@
+{
+  "commit": "21abe01638014658be82e8099eae0211c2bb4345",
+  "deletedTests": [
+    "JSTests/stress/line-start-table-not-built-by-ordinary-parse.js"
+  ]
+}

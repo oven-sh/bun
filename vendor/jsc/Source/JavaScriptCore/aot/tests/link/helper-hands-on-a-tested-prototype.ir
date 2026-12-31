@@ -1,0 +1,77 @@
+# A helper that links two constructor functions hands a prototype to another function, behind a test that it is no function.
+#   function Base() {}
+#   function Derived() {}
+#   Base.prototype.m = function wanted() {};
+#   function use(prototype) { prototype.m(); }
+#   function inherit(child, parent) { child.prototype = Object.create(parent.prototype); const p = parent.prototype; if (typeof p === "object") use(p); }
+#   inherit(Derived, Base);
+# RUN: link
+# CHECK-NOT: function f5 unreached
+# CHECK: function f5 {{*}}result=
+
+module m0 path="main.js" displayPath="main.js" body=f0 namespaceLayout=L(m0)
+entry module=m0
+layout L0 kind=Instance name="Base" module=m0 constructor=f2 flags=[IsConstructorFunction] place=0
+layout L1 kind=Instance name="Derived" module=m0 base=L0 constructor=f3 flags=[IsConstructorFunction] place=19
+variable g0 name="use" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable] place=3
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f2
+    v1 = Convert v0 declared={type=f2 flags=[IsFromCompiler]}
+    v2 = NewClosure function=f3
+    v3 = Convert v2 declared={type=f3 flags=[IsFromCompiler]}
+    v4 = NewClosure function=f4
+    v5 = Convert v4 declared={type=f4 flags=[IsFromCompiler]}
+    v6 = PropGet v1 key="prototype"
+    v7 = NewClosure function=f5
+    PropSet v6, v7 key="m"
+    v9 = Call v5, -, v3, v1 calleeName="inherit"
+    v10 = Undefined
+    Return v10
+}
+function f1 name="use" module=m0 flags=[HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|L0 flags=[IsFromCompiler, IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|L0):
+    v1 = PropGet v0 key="m"
+    v2 = Call v1, v0 calleeKey="m" calleeName="prototype.m"
+    v3 = Undefined
+    Return v3
+}
+function f2 name="Base" module=m0 flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] functionTypes=[f6] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0():
+    v0 = Undefined
+    Return v0
+}
+function f3 name="Derived" module=m0 flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] functionTypes=[f7] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L1 {
+  b0():
+    v0 = Undefined
+    Return v0
+}
+function f4 name="inherit" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|function|f3 flags=[IsExpected]}, {type=undefined|null|function|f2 flags=[IsExpected]}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|function|f3, v1: undefined|null|function|f2):
+    v2 = Builtin builtin=Object
+    v3 = Builtin builtin=ObjectCreate
+    v4 = PropGet v1 key="prototype"
+    v5 = Call v3, v2, v4 calleeName="Object.create"
+    PropSet v0, v5 key="prototype"
+    v7 = PropGet v1 key="prototype"
+    v8 = TypeTest v7 testedType=function
+    Branch v8 -> taken b3(), notTaken b1(| 0)
+  b1(v9):
+    v10 = TypeTest v9 testedType=null|object
+    Branch v10 -> taken b2(| 0), notTaken b3()
+  b2(v11):
+    v12 = NarrowByTest v7, v11
+    v13 = GetModuleVariable variable=g0
+    v14 = Call v13, -, v12 calleeName="use"
+    Jump -> next b3()
+  b3():
+    v15 = Undefined
+    Return v15
+}
+function f5 name="wanted" module=m0 flags=[HasExplicitName] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Undefined
+    Return v0
+}
+function f6 module=m0 role=Signature thisType={type=anything} results=[{type=anything}]
+function f7 module=m0 role=Signature thisType={type=anything} results=[{type=anything}]

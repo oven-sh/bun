@@ -1,0 +1,147 @@
+# A value is one of three known classes. Only Writer declares `bits` and `valid`; a store such as `state.bits = ..` gives the names to the two others as well, since the value may be one of them.
+# The only class that declares the name is guessed all the same. The first version guessed nothing there, so every read and store asked by name, and knowing less of the value was faster.
+# class Writer { constructor() { this.bits = 0; this.valid = 0; } }
+# class Reader { constructor() { this.held = 1; } }
+# class Third { constructor() { this.other = "t"; this[name()] = 2; } }
+# function send(state, value) { state.bits = state.bits + value; state.valid = state.valid + 1; state.bits = state.bits + state.valid; }
+# const which = give();
+# const chosen = which === 0 ? new Writer() : which === 1 ? new Reader() : which === 2 ? new Third() : null;
+# send(chosen, 5);
+# send(chosen, 6);
+# print(chosen.bits, chosen.valid);
+# OPTIONS: mechanisms=all
+# RUN(WALK): walk f1
+# WALK: GetSlot {{*}} key="bits" receivers=[L0] level=Proven
+# WALK: PutSlot {{*}} key="valid" receivers=[L0] level=Proven
+# RUN(WRITER): run-in-shell give = () => 0; name = () => "x";
+# WRITER: 14 2
+# WRITER-NEXT: exited with 0
+# RUN(READER): run-in-shell give = () => 1; name = () => "x";
+# READER: NaN NaN
+# READER-NEXT: exited with 0
+# RUN(THIRD): run-in-shell give = () => 2; name = () => "bits";
+# THIRD: NaN NaN
+# THIRD-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+layout L0 kind=Instance name="Writer" module=m0 constructor=f2 fields=[{key="bits" declared={type=anything} flags=[IsRequired]}, {key="valid" declared={type=anything} flags=[IsRequired]}] ownFieldCount=2
+layout L1 kind=Instance name="Reader" module=m0 constructor=f3 fields=[{key="held" declared={type=anything} flags=[IsRequired]}] ownFieldCount=1
+layout L2 kind=Instance name="Third" module=m0 constructor=f4 fields=[{key="other" declared={type=anything} flags=[IsRequired]}] ownFieldCount=1
+variable g0 module=m0 declared={type=f2 flags=[IsFromCompiler]} flags=[IsImmutable]
+variable g1 module=m0 declared={type=f3 flags=[IsFromCompiler]} flags=[IsImmutable]
+variable g2 module=m0 declared={type=f4 flags=[IsFromCompiler]} flags=[IsImmutable]
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]}
+    v2 = NewClosure function=f2
+    v3 = NewClass v2 layout=L0
+    PutModuleVariable v3 variable=g0
+    v5 = FinishClass v3 layout=L0
+    v6 = Convert v5 declared={type=f2 flags=[IsFromCompiler]}
+    v7 = Convert v5 declared={type=f2 flags=[IsFromCompiler]}
+    v8 = NewClosure function=f3
+    v9 = NewClass v8 layout=L1
+    PutModuleVariable v9 variable=g1
+    v11 = FinishClass v9 layout=L1
+    v12 = Convert v11 declared={type=f3 flags=[IsFromCompiler]}
+    v13 = Convert v11 declared={type=f3 flags=[IsFromCompiler]}
+    v14 = NewClosure function=f4
+    v15 = NewClass v14 layout=L2
+    PutModuleVariable v15 variable=g2
+    v17 = FinishClass v15 layout=L2
+    v18 = Convert v17 declared={type=f4 flags=[IsFromCompiler]}
+    v19 = Convert v17 declared={type=f4 flags=[IsFromCompiler]}
+    v20 = Builtin builtin=GlobalThis
+    v21 = PropGet v20 key="give" [isFreeName]
+    v22 = Call v21 calleeName="give"
+    v23 = Integer
+    v24 = StrictEq v22, v23
+    Branch v24 -> taken b1(), notTaken b2()
+  b1():
+    v25 = Construct v7 calleeName="Writer"
+    Jump -> next b7(v25)
+  b2():
+    v26 = Integer integer=1
+    v27 = StrictEq v22, v26
+    Branch v27 -> taken b3(), notTaken b4()
+  b3():
+    v28 = Construct v13 calleeName="Reader"
+    Jump -> next b7(v28)
+  b4():
+    v29 = Integer integer=2
+    v30 = StrictEq v22, v29
+    Branch v30 -> taken b5(), notTaken b6()
+  b5():
+    v31 = Construct v19 calleeName="Third"
+    Jump -> next b7(v31)
+  b6():
+    v32 = Null
+    Jump -> next b7(v32)
+  b7(v33):
+    v34 = Integer integer=5
+    v35 = Call v1, -, v33, v34 calleeName="send"
+    v36 = Integer integer=6
+    v37 = Call v1, -, v33, v36 calleeName="send"
+    v38 = Builtin builtin=GlobalThis
+    v39 = PropGet v38 key="print" [isFreeName]
+    v40 = PropGet v33 key="bits"
+    v41 = PropGet v33 key="valid"
+    v42 = Call v39, -, v40, v41 calleeName="print"
+    v43 = Undefined
+    Return v43
+}
+function f1 name="send" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=anything flags=[IsExpected]}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: anything, v1: anything):
+    v2 = PropGet v0 key="bits"
+    v3 = Add v2, v1
+    PropSet v0, v3 key="bits"
+    v5 = PropGet v0 key="valid"
+    v6 = Integer integer=1
+    v7 = Add v5, v6
+    PropSet v0, v7 key="valid"
+    v9 = PropGet v0 key="bits"
+    v10 = PropGet v0 key="valid"
+    v11 = Add v9, v10
+    PropSet v0, v11 key="bits"
+    v13 = Undefined
+    Return v13
+}
+function f2 name="Writer" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    v3 = Convert v2 declared={type=L0}
+    v4 = Integer
+    PropSet v3, v4 key="bits"
+    v6 = Integer
+    PropSet v3, v6 key="valid"
+    v8 = Undefined
+    Return v3
+}
+function f3 name="Reader" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L1 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L1
+    v2 = NewObject v1 layout=L1
+    v3 = Convert v2 declared={type=L1}
+    v4 = Integer integer=1
+    PropSet v3, v4 key="held"
+    v6 = Undefined
+    Return v3
+}
+function f4 name="Third" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} results=[{type=object flags=[IsFromCompiler]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] constructedClass=L2 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L2
+    v2 = NewObject v1 layout=L2
+    v3 = Convert v2 declared={type=L2}
+    v4 = String string="t"
+    PropSet v3, v4 key="other"
+    v6 = Builtin builtin=GlobalThis
+    v7 = PropGet v6 key="name" [isFreeName]
+    v8 = Call v7 calleeName="name"
+    v9 = Integer integer=2
+    ElemSet v3, v8, v9
+    v11 = Undefined
+    Return v3
+}

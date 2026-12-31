@@ -1,0 +1,85 @@
+# What has passed IsClosureOf is what its type shares with the closures of that function, and never more than the type held. A built-in is a closure of no function of the application, so it does not pass. One that is implemented in JavaScript may be a closure of the function the program registers for it, and an instance of Function may be a closure of any function: both may pass, and a refusal takes neither away
+# RUN: edge-results
+# RUN(EDGES): edges
+# RUN(WRONG): edges
+# TYPES: f7
+
+module m0 path="main.js" displayPath="main.js"
+entry module=m0
+runtimefunction id=FunctionPrototypeCall function=f1
+function f0 name="callee" captures=[{type=number}] results=[{type=number}] {
+    Return v0
+}
+function f1 name="call" role=Library flags=[HasRestParameter, HasThis] enclosingRuntimeFunction=FunctionPrototypeCall thisType={type=anything} parameters=[{type=anything}, {type=Array<anything>}] results=[{type=anything}] {
+    v3 = CallList v0, v1, v2
+    Return v3
+}
+function f2 name="builtinFunction" parameters=[{type=builtin(ArrayPrototypeSort)}] results=[{type=number}] {
+    v1 = IsClosureOf v0 function=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Unreachable
+  b2(v3):
+    v4 = Integer integer=0
+    Return v4
+}
+# CHECK-LABEL: name="builtinFunction"
+# CHECK: b0 -> b1 proof: ExactFunction test: v1 subject: v0 operand index: 0 side: taken parameter: v2
+# CHECK: b0 -> b2 proof: ExactFunction test: v1 subject: v0 operand index: 0 side: notTaken parameter: v3
+function f3 name="builtinOrCallee" parameters=[{type=builtin(ArrayPrototypeSort)|f0|string}] results=[{type=number}] {
+    v1 = IsClosureOf v0 function=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    v3 = GetCapture v2 function=f0
+    Return v3
+  b2(v4):
+    v5 = Integer integer=0
+    Return v5
+}
+function f4 name="builtinAgainstItsOwnFunction" parameters=[{type=builtin(FunctionPrototypeCall)}] results=[{type=undefined}] {
+    v1 = IsClosureOf v0 function=f1
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Return
+  b2(v3):
+    Return
+}
+function f5 name="instanceOfFunction" parameters=[{type=Function}] results=[{type=number}] {
+    v1 = IsClosureOf v0 function=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    v3 = GetCapture v2 function=f0
+    Return v3
+  b2(v4):
+    v5 = Integer integer=0
+    Return v5
+}
+function f6 name="neverClosure" parameters=[{type=string|f1}] results=[{type=undefined}] {
+    v1 = IsClosureOf v0 function=f0
+    Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+  b1(v2):
+    Unreachable
+  b2(v3):
+    Return
+}
+# CHECK-LABEL: name="builtinOrCallee"
+# CHECK-COUNT-8: proof: ExactFunction test: v1 subject: v0 operand index: 0 side:
+# CHECK-NOT: proof:
+function f7 name="types" parameters=[{type=builtin(ArrayPrototypeSort)}, {type=builtin(ArrayPrototypeSort)|f0|string}, {type=builtin(FunctionPrototypeCall)}, {type=Function}, {type=string|f1}, {type=f0}, {type=f1}] results=[{type=undefined}] {
+    Return
+}
+# EDGES: t0 passing t5 = never
+# EDGES: t0 failing t5 = builtin(ArrayPrototypeSort)
+# EDGES: t1 passing t5 = f0
+# EDGES: t1 failing t5 = string|builtin(ArrayPrototypeSort)
+# EDGES: t2 passing t6 =
+# EDGES: t2 failing t6 = builtin(FunctionPrototypeCall)
+# EDGES: t3 passing t5 =
+# EDGES: t3 failing t5 = Function
+# EDGES: t4 passing t5 = never
+# EDGES: t4 failing t5 = string|f1
+# EDGES: laws hold
+# WRONG-NOT: t1 failing t5 = string|builtin(ArrayPrototypeSort)|f0
+# WRONG-NOT: t2 passing t6 = never
+# WRONG-NOT: t2 passing t6 = {{*}}f1
+# WRONG-NOT: t3 passing t5 = never

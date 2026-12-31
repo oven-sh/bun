@@ -41,6 +41,7 @@ import {
   stampPrebuilt,
   unpackGithubArchive,
 } from "./build/download.ts";
+import { depSource } from "./build/source.ts";
 
 const dest = process.argv[2];
 if (dest === undefined) {
@@ -54,7 +55,8 @@ const extractedDir = resolve(dest, "extracted");
 // Enumerate URL-affecting config variants for the current host.
 //
 // github-archive sources are config-independent, so one base config covers
-// them. WebKit prebuilt URL varies by (musl, baseline, debug|lto, asan).
+// them, and one with vendor/jsc covers the sources of ICU and zstd.
+// WebKit prebuilt URL varies by (musl, baseline, debug|lto, asan).
 // Iterate the cross-product, dedupe URLs.
 // ───────────────────────────────────────────────────────────────────────────
 
@@ -62,7 +64,7 @@ const toolchain = resolveToolchain();
 const base: PartialConfig = { buildType: "Release", ci: true, webkit: "prebuilt" };
 const baseCfg = resolveConfig(base, toolchain);
 
-const variants: PartialConfig[] = [];
+const variants: PartialConfig[] = [{ ...base, webkit: "vendored" }];
 for (const asan of [false, true]) {
   for (const lto of [false, true]) {
     for (const baseline of baseCfg.x64 ? [false, true] : [false]) {
@@ -120,7 +122,7 @@ for (const partial of variants) {
 
   for (const dep of allDeps) {
     if (dep.enabled !== undefined && !dep.enabled(cfg)) continue;
-    const src = dep.source(cfg);
+    const src = depSource(cfg, dep);
     if (src.kind === "github-archive") {
       add({ url: githubArchiveUrl(src.repo, src.commit), sha256OfFiles: src.sha256 });
     } else if (src.kind === "prebuilt") {

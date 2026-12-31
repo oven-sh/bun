@@ -1,0 +1,42 @@
+# An expression of the compiler's half that aot/image/AOTRuntimeFacts.def cannot evaluate, and what holds its value instead. aot/image/generator/runtime-facts.ts reads the part in front of the bar.
+AOT_INSTANCE_OFFSET(allocation.inlineAllocations[kind].allocator) | `kind` is a variable; the first element's two offsets and sizeof(InlineAllocationData) are among the facts
+AOT_INSTANCE_OFFSET(allocation.inlineAllocations[kind].header) | `kind` is a variable; the first element's two offsets and sizeof(InlineAllocationData) are among the facts
+Extension::offsetOfGranuleBits() | a nested type; spelled in a static_assert alone, which holds it to offsetOfExtensionGranuleBits
+MapBucket::offsetOfKey() | a name that a function gives to WeakMapBucket<WeakMapBucketDataKeyValue>, whose offsetOfKey() and size are among the facts
+MapBucket::offsetOfValue() | a name that a function gives to WeakMapBucket<WeakMapBucketDataKeyValue>, whose offsetOfKey() and size are among the facts
+OBJECT_OFFSETOF(AllocatorWithoutRoom, freeList) | a nested type; spelled in a static_assert alone, which holds it to LocalAllocator::offsetOfFreeList()
+OBJECT_OFFSETOF(CacheEntry, header) | a name that a function gives to ObjectCreateCacheEntry, which static_asserts in AOTBuiltinWords.h hold to 16 bytes with the prototype first
+OBJECT_OFFSETOF(CacheEntry, prototype) | a name that a function gives to ObjectCreateCacheEntry, which static_asserts in AOTBuiltinWords.h hold to 16 bytes with the prototype first
+OBJECT_OFFSETOF(ClassPrototype, m_memberRow) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(Closure, m_entry) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_environmentShapePage) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_extensionSlot) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_extraKeysAndCellSize.extraPropertiesCellSize) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_extraKeysAndCellSize.numberOfExtraKeys) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_extraPropertiesSlot) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_flags) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_furtherFlags) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_layout) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_namedStructureAndRareData.extraPropertiesStructureID) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_successorByPrivateName) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_highBitsOfRareData) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(CompiledStructure, m_namedStructureAndRareData.lowBitsOfRareData) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(RareData, heldExtraProperties) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+OBJECT_OFFSETOF(Extension, m_granuleBits) | the body of Extension::offsetOfGranuleBits()
+OBJECT_OFFSETOF(Plan::FastField, acceptedValues) | a name that a function gives to ObjectBuilderPlan; spelled in a static_assert alone, which holds it to a number
+OBJECT_OFFSETOF(Plan::FastField, offset) | a name that a function gives to ObjectBuilderPlan; spelled in a static_assert alone, which holds it to a number
+OBJECT_OFFSETOF(Plan::FastField, representation) | a name that a function gives to ObjectBuilderPlan; spelled in a static_assert alone, which holds it to a number
+OBJECT_OFFSETOF(SlimClosure, m_word) | the body of the accessor of that member, which is among the facts wherever compiled code asks it
+SavedFrame::offsetOfResumeAddress() | private; a static_assert in AOTSavedCodeAddresses.cpp holds it to the word in front of offsetOfPromiseOrWaiter(), which is among the facts
+SetBucket::offsetOfKey() | a name that a function gives to WeakMapBucket<WeakMapBucketDataKey>; spelled in static_asserts alone, which hold it to MapBucket's
+Storage::offsetOfCharacters() | a name that a function gives to StringBuilderStorage, whose offsetOfCharacters() is among the facts
+Storage::offsetOfLengthOutsideBuffer() | a name that a function gives to StringBuilderStorage, whose offsetOfLengthOutsideBuffer() is among the facts
+Storage::offsetOfLimit() | a name that a function gives to StringBuilderStorage, whose offsetOfLimit() is among the facts
+Storage::offsetOfNextFree() | a name that a function gives to StringBuilderStorage, whose offsetOfNextFree() is among the facts
+Storage::offsetOfPosition() | a name that a function gives to StringBuilderStorage, whose offsetOfPosition() is among the facts
+DirectArguments::storageOffset() | no constant expression; it is sizeof(DirectArguments) rounded up, which is among the facts
+EntryFrame::vmEntryRecordOffset() | no constant expression: the interpreter's assembly works it out of sizeof(VMEntryRecord), which is among the facts, and of the registers that the architecture saves
+JSMap::offsetOfDeletedPrefix() | no constant expression; OBJECT_OFFSETOF(JSMap, m_deletedPrefix) is among the facts
+JSMap::offsetOfStorage() | no constant expression; OBJECT_OFFSETOF(JSMap, m_storage) is among the facts
+JSSet::offsetOfStorage() | no constant expression; OBJECT_OFFSETOF(JSSet, m_storage) is among the facts
+WeakMapBucket<WeakMapBucketDataKeyValue>::offsetOfValue() | no constant expression; the bucket's offsetOfKey() and size are among the facts

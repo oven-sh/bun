@@ -17,9 +17,9 @@ function findEngineDirectory(): string {
     [checkoutFlag.slice(0, -1), javaScriptCore && join(javaScriptCore, "aot")],
     ["$AOT_ENGINE_DIRECTORY", process.env.AOT_ENGINE_DIRECTORY],
     ["$BUN_WEBKIT_PATH", process.env.BUN_WEBKIT_PATH && inCheckout(process.env.BUN_WEBKIT_PATH)],
-    ["vendor/WebKit", inCheckout(resolve(import.meta.dirname, "..", "..", "vendor", "WebKit"))],
     // Where CI puts it for the machines that only run tests.
     ["aot-engine beside the Bun that runs this", join(dirname(realpathSync(process.execPath)), "aot-engine")],
+    ["vendor/jsc", inCheckout(resolve(import.meta.dirname, "..", "..", "vendor", "jsc"))],
   ];
   for (const [, directory] of places) {
     if (directory !== undefined && directory !== "" && existsSync(join(directory, "builtins", "generator"))) {

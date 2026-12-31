@@ -1,0 +1,17 @@
+# the constant is in the register that its structure would be loaded into
+# (module (type $s (sub (struct (field i32)))) (type $t (sub $s (struct (field i32) (field i32))))
+#   (func (export "f") (result i32) (ref.test (ref $t) (ref.null $s))))
+# RUN: run-in-shell --useBBQJIT=0 --useOMGJIT=0 --crashIfInterpreterIsUsed=1 globalThis.sink = text => { const e = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.fromBase64(text))).exports; print(e.f()); };
+# CHECK: 0
+# CHECK-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = String string="AGFzbQEAAAABFANQAF8BfwBQAQBfAn8AfwBgAAF/AwIBAgcFAQFmAAAKCQEHANAA+xQBCwAOBG5hbWUEBwIAAXMBAXQ="
+    v3 = Call v1, -, v2
+    Return
+}

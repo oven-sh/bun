@@ -1,0 +1,29 @@
+# const got = id(7);
+# print(typeof got);
+# print("went on");
+# check=ClaimsOfFlow, beside testing=CheckProofsAtRunTime: what Link says of a value is checked where the value comes, whether or not code rests on it.
+# This is the failing control of that check.
+# Fault injection, testing=AssumeUnknownCallsReturnUndefined: Link assumes that the shell's `id` returns undefined. `typeof` asks the value all the same, so nothing else reveals it.
+# OPTIONS: testing=CheckProofsAtRunTime,AssumeUnknownCallsReturnUndefined check=ClaimsOfFlow
+# RUN(ENDS): run-in-shell mechanisms=all globalThis.unused = 0;
+# ENDS: bun: internal AOT error: type check failed
+# ENDS-NEXT: found int32 in the result of an operation
+# ENDS-NOT: went on
+# ENDS: crashed with
+
+module m0 path="claims.js" displayPath="claims.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = Builtin builtin=GlobalThis @0
+    v1 = PropGet v0 key="id" [isFreeName] @0
+    v2 = Integer integer=7 @0
+    v3 = Call v1, -, v2 calleeName="id" @0
+    v4 = PropGet v0 key="print" [isFreeName] @0
+    v5 = TypeOf v3 @0
+    v6 = Call v4, -, v5 calleeName="print" @0
+    v7 = String string="went on" @0
+    v8 = Call v4, -, v7 calleeName="print" @0
+    v9 = Undefined @0
+    Return v9 @0
+}

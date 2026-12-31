@@ -1,0 +1,27 @@
+# Literal strings and symbols are compared by list, and string and symbol hold all of them
+# The wire has no list of symbols: t7, t8 and t9 are arguments, and the layout is there for its keys alone.
+# RUN: subset symbol("p")@m0:10 symbol("p")@m0:10|symbol("q")@m0:20 @@iterator
+# CHECK: t0 <= t1: yes overlaps: yes
+# CHECK: t0 <= t2: yes overlaps: yes
+# CHECK: t0 <= t3: yes overlaps: yes
+# CHECK: t0 <= t4: no overlaps: no
+# CHECK: t0 <= t6: yes overlaps: yes
+# CHECK: t0 <= t7: no overlaps: no
+# CHECK: t1 <= t0: no overlaps: yes
+# CHECK: t1 <= t2: yes overlaps: yes
+# CHECK: t2 <= t0: no overlaps: yes
+# CHECK: t2 <= t1: no overlaps: yes
+# CHECK: t3 <= t0: no overlaps: yes
+# CHECK: t5 <= t8: no overlaps: yes
+# CHECK: t7 <= t5: yes overlaps: yes
+# CHECK: t7 <= t6: yes overlaps: yes
+# CHECK: t7 <= t8: yes overlaps: yes
+# CHECK: t7 <= t9: no overlaps: no
+# CHECK: t8 <= t7: no overlaps: yes
+# CHECK: t9 <= t5: yes overlaps: yes
+# CHECK: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+layout L0 kind=Instance name="Keys" fields=[{key=symbol("p")@m0:10 declared={type=number}}, {key=symbol("q")@m0:20 declared={type=number}}, {key=@@iterator declared={type=number}}]
+function f0 name="types" role=Signature parameters=[{type="a"}, {type="a"|"b"}, {type=string}, {type=undefined|"a"}, {type="c"}, {type=symbol}, {type=anything}] results=[{type=undefined}]
+entry module=m0

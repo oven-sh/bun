@@ -1,0 +1,35 @@
+# A type of cells only is a Cell, one marker alone needs no bits, every other mix is a JSValue
+# The wire has no list of symbols: t22 is an argument, and L2 is there for its key alone.
+# RUN: rep symbol("p")@m0:10
+# CHECK: t0: rep Void cells no
+# CHECK-NEXT: t1: rep Void cells no
+# CHECK-NEXT: t2: rep JSValue cells yes
+# CHECK-NEXT: t3: rep Cell cells yes
+# CHECK-NEXT: t4: rep JSValue cells yes
+# CHECK-NEXT: t5: rep Cell cells yes
+# CHECK-NEXT: t6: rep JSValue cells yes
+# CHECK-NEXT: t7: rep Cell cells yes
+# CHECK-NEXT: t8: rep Cell cells yes
+# CHECK-NEXT: t9: rep Cell cells yes
+# CHECK-NEXT: t10: rep Cell cells yes
+# CHECK-NEXT: t11: rep JSValue cells yes
+# CHECK-NEXT: t12: rep Cell cells yes
+# CHECK-NEXT: t13: rep Cell cells yes
+# CHECK-NEXT: t14: rep Cell cells yes
+# CHECK-NEXT: t15: rep Cell cells yes
+# CHECK-NEXT: t16: rep JSValue cells yes
+# CHECK-NEXT: t17: rep Void cells no
+# CHECK-NEXT: t18: rep Void cells no
+# CHECK-NEXT: t19: rep JSValue cells yes
+# CHECK-NEXT: t20: rep Cell cells yes
+# CHECK-NEXT: t21: rep Cell cells yes
+# CHECK-NEXT: t22: rep Cell cells yes
+# CHECK: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+layout L0
+layout L1
+layout L2 kind=Instance name="Keys" fields=[{key=symbol("p")@m0:10 declared={type=number}}]
+function f0 name="types" role=Signature parameters=[{type=never}, {type=undefined}, {type=undefined|boolean}, {type=string}, {type=undefined|string}, {type="a"}, {type=null|"a"}, {type=symbol}, {type=bigint}, {type=L0}, {type=L0|L1}, {type=undefined|L0}, {type=function}, {type=f1}, {type=Array<number>}, {type=object}, {type=anything}, {type=absent}, {type=null}, {type=undefined|null}, {type=string|"a"|L0}, {type="a"|L0}] results=[{type=undefined}]
+function f1 name="listed" role=Signature results=[{type=anything}]
+entry module=m0

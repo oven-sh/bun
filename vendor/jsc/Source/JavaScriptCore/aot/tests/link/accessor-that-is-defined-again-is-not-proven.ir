@@ -1,0 +1,82 @@
+# L0   Object.defineProperties(make(), Object.getOwnPropertyDescriptors({ set value(next) { } }))   takes away the getter that make() lays
+# L1   o = { }; Object.defineProperty(o, "value", { get() { .. }, configurable: true })             fills the object being made
+#      Object.defineProperty(definedAtBirth(), "value", { set(next) { }, configurable: true })      leaves that getter alone
+# RUN: link fields accesses mechanisms=all
+# CHECK: field L1.0 "value" {{*}}accessor-from-birth
+# CHECK-NOT: accessors L0.0 {{*}}proven
+# CHECK: accessors L1.0 "value" getter=f5 proven setter=f6
+
+layout L0 module=m0 fields=[{key="value" declared={type=anything}}] ownFieldCount=1
+layout L1 module=m0 fields=[{key="value" declared={type=anything}}] ownFieldCount=1
+layout L2 fields=[{key="value" declared={type=anything}}] ownFieldCount=1
+layout L3 fields=[{key="configurable" declared={type=anything}}, {key="get" declared={type=anything}}, {key="set" declared={type=anything}}] ownFieldCount=3
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Call v0
+    v2 = NewObject layout=L2
+    v3 = NewClosure function=f3
+    DefineSetter v2, v3 key="value"
+    v5 = FinishObject v2
+    v6 = Builtin builtin=CompilerHelpersDescribeUnlessOrdinary [isNotReadFromHolder]
+    v7 = Call v6, -, v5
+    v8 = Builtin builtin=CompilerHelpersDefinePropertiesFrom [isNotReadFromHolder]
+    v9 = Call v8, -, v1, v7, v5
+    v10 = NewClosure function=f4
+    v11 = Call v10
+    v12 = Builtin builtin=Object
+    v13 = Builtin builtin=ObjectDefineProperty
+    v14 = String string="value"
+    v15 = NewClosure function=f6
+    v16 = Boolean boolean=true
+    v17 = NewObject -, v16, v15 layout=L3 fields=[0, 2]
+    v18 = FinishObject v17
+    v19 = Call v13, v12, v11, v14, v18
+    v20 = PropGet v1 key="value"
+    v21 = PropGet v11 key="value"
+    Return v21
+}
+function f1 name="make" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewObject layout=L0
+    v1 = NewClosure function=f2
+    DefineGetter v0, v1 key="value"
+    v3 = FinishObject v0
+    Return v3
+}
+function f2 name="value" module=m0 kind=Getter thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=1
+    Return v0
+}
+function f3 name="value" module=m0 kind=Setter length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Undefined
+    Return v1
+}
+function f4 name="definedAtBirth" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewObject layout=L1
+    v1 = FinishObject v0
+    v2 = Builtin builtin=Object
+    v3 = Builtin builtin=ObjectDefineProperty
+    v4 = String string="value"
+    v5 = NewClosure function=f5
+    v6 = Boolean boolean=true
+    v7 = NewObject -, v6, v5 layout=L3 fields=[0, 1]
+    v8 = FinishObject v7
+    v9 = Call v3, v2, v1, v4, v8
+    Return v1
+}
+function f5 name="get" module=m0 kind=Method thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=2
+    Return v0
+}
+function f6 name="set" module=m0 kind=Method length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Undefined
+    Return v1
+}

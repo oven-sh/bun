@@ -17,7 +17,7 @@ It needs a configured debug build (`build/debug/compile_commands.json` and
 the generated headers) and the LLVM 23 development package (`libclang-cpp`,
 `clang/` headers). Set `LLVM_DIR` if it is not under `/usr/lib/llvm-23`.
 
-The first run also parses the JavaScriptCore sources under `vendor/WebKit`
+The first run also parses the JavaScriptCore sources under `vendor/jsc`
 to learn which JSC functions can throw. That takes about ten minutes and is
 cached in `build/debug/jsc-exception-lint/` per WebKit version.
 

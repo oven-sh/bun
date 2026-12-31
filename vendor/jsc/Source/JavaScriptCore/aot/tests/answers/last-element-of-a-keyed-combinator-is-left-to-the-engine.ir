@@ -1,0 +1,32 @@
+# async function wait(make, report) { await null; report(await make()); }
+# Promise.allKeyed and Promise.allSettledKeyed hold their keys and values in turn in one list, and the engine makes the object of it when the last element settles.
+# The loop of jobs takes the elements before the last and leaves the last to the engine, because the loop fulfills a promise with the list.
+# Each call has a turn of its own, so that the jobs of its elements are the next in the queue when `wait` suspends. The engine settles the first list, and from then on the loop knows that a list is no thenable.
+# The loop makes the record of a settlement before it looks at the element: two records say that it took both elements of Promise.allSettledKeyed.
+# RUN: run-in-shell --useAwaitDictionary=1 --aotCountsPath=/dev/null globalThis.register = wait => { const describe = result => (Array.isArray(result) ? "a list " : Object.getPrototypeOf(result) === null ? "an object without a prototype " : "another object ") + JSON.stringify(result); const inTurn = (make, next) => setTimeout(() => wait(make, result => { print(describe(result)); next(); }), 0); inTurn(() => Promise.all([Promise.resolve(0)]), () => inTurn(() => Promise.allKeyed({ first: Promise.resolve(1), second: Promise.resolve(2) }), () => inTurn(() => Promise.allSettledKeyed({ kept: Promise.resolve(1), broken: Promise.reject(2) }), () => print("records of a settlement that the loop made: " + aotOperationCount("operationAOTNewSettledResult"))))); };
+# CHECK: a list [0]
+# CHECK-NEXT: an object without a prototype {"first":1,"second":2}
+# CHECK-NEXT: an object without a prototype {"kept":{"status":"fulfilled","value":1},"broken":{"status":"rejected","reason":2}}
+# CHECK-NEXT: records of a settlement that the loop made: 2
+# CHECK-NEXT: exited with 0
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="register" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = Call v1, -, v2
+    Return v3
+}
+function f1 name="wait" module=m0 flags=[IsAsync, HasExplicitName] length=2 syntax=[HasLiveAwait] thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Null
+    v3 = Await v2, v0, v1
+    v4 = Call v0, -
+    v5 = Await v4, v1
+    v6 = Call v1, -, v5
+    v7 = Undefined
+    Return v7
+}

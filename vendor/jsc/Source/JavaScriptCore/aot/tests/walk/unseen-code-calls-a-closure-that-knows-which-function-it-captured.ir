@@ -1,0 +1,46 @@
+# function make() { const twice = n => { let sum = 0; for (let i = 0; i < n; i++) sum += hold(i); return sum; }; return { add(n) { return twice(n); } }.add; }  sink(make());
+# Unseen code calls `add`, so nothing is known of what it passes. What `add` has captured is known all the same: whoever makes the closure tests that it is `twice`, and the call goes to its code.
+# RUN: walk f3 mechanisms=all-Inlining
+# CHECK: CallDirect {{*}} function=f2
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = Call v2, - calleeName="make"
+    v4 = Call v1, -, v3 calleeName="sink"
+    Return v4
+}
+function f1 name="make" module=m0 thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f2
+    v1 = NewClosure v0 function=f3
+    Return v1
+}
+function f2 name="twice" module=m0 kind=Arrow length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=GlobalThis
+    v2 = PropGet v1 key="hold" [isFreeName]
+    v3 = Integer
+    v4 = Integer integer=1
+    Jump -> next b1(v3, v3)
+  b1(v5, v6):
+    LoopHint
+    v8 = Less v5, v0
+    Branch v8 -> taken b2(), notTaken b3()
+  b2():
+    v9 = Call v2, -, v5 calleeName="hold"
+    v10 = Add v6, v9
+    v11 = Add v5, v4
+    Jump -> next b1(v11, v10)
+  b3():
+    Return v6
+}
+function f3 name="add" module=m0 length=1 captures=[{type=anything variableName="twice"}] thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Call v0, -, v1 calleeName="twice"
+    Return v2
+}

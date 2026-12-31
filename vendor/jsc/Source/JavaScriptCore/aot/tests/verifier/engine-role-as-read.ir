@@ -1,0 +1,17 @@
+# a program as read has only the roles a front end sends
+# RUN: verify
+# DIAGNOSTIC: EngineOnlyOnWire 1
+
+module m0 path="main.js" displayPath="main.js"
+entry module=m0
+runtimefunction id=PromiseConstructorPromise function=f1
+function f0 name="goodSource" results=[{type=anything}] {
+    Return
+}
+function f1 name="goodLibrary" role=Library enclosingRuntimeFunction=PromiseConstructorPromise results=[{type=anything}] {
+    Return
+}
+function f2 name="goodModel" role=Model results=[{type=anything}] {
+    Return
+}
+function f3 name="badOutlinedBody" role=OutlinedBody results=[{type=anything}]

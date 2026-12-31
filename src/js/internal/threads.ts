@@ -349,12 +349,9 @@ function checkReaderOfLines(lines: object): void {
 function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): void {
   const guarded = (method: Function) =>
     function (this: unknown, argument?: unknown) {
-      if (!isOfAnotherThread(lines)) return method.$call(this, argument);
-      // A loop that its Thread doesn't wait for goes on elsewhere once that has ended, but no more lines come.
-      if (!isOfEndedThread(lines)) checkReaderOfLines(lines);
-      const result = method.$call(this, argument);
-      if ($isPromise(result) && $isPromisePending(result)) checkReaderOfLines(lines);
-      return result;
+      // A loop that its Thread doesn't wait for goes on elsewhere once that has ended.
+      if (isOfAnotherThread(lines) && !isOfEndedThread(lines)) checkReaderOfLines(lines);
+      return method.$call(this, argument);
     };
   iterator.next = guarded(iterator.next);
   iterator.return = guarded(iterator.return!);

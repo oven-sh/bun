@@ -1762,13 +1762,15 @@ const cases = {
       await loop;
       assert.strictEqual(heard.join(""), last ? "ab" : "abc");
     }
+    const rest = Promise.withResolvers();
     const unfinished = await new Thread(() => {
-      const input = new (require("node:stream").PassThrough)();
-      input.write("a\n");
+      const input = require("node:stream").Readable.from(["a\n", rest.promise]);
       return require("node:readline").createInterface({ input })[Symbol.asyncIterator]();
     }).asyncJoin();
     assert.strictEqual((await unfinished.next()).value, "a");
-    assert.throws(() => unfinished.next(), ConcurrentAccessError);
+    const waiting = unfinished.next();
+    rest.resolve("b\n");
+    assert.strictEqual((await waiting).value, "b");
   },
 
   async "no built-in module changes the stack traces of other threads"() {

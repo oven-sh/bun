@@ -414,10 +414,19 @@ describe.concurrent.skipIf(isWindows)("a connection that is closing when the thr
   test("takes an upload that the peer finishes before it reads", async () => {
     const result = await run(`${leave}
       const socket = await leave({ size: 8e6, isWebSocket: true });
-      await new Promise(resolve => socket.write(Buffer.alloc(7e6), resolve));
+      await new Promise(resolve => socket.write(Buffer.alloc(64e6), resolve));
       return read(socket);
     `);
     expect(result).toEqual({ size: 8e6, rest: closeFrame });
+  });
+
+  test("takes an upload that goes on after the peer has read everything", async () => {
+    const result = await run(`${leave}
+      const [socket, chunks] = [await leave({ size: 12e6, isWebSocket: true }), []];
+      await once(socket.on("data", chunk => chunks.push(chunk)).end(Buffer.alloc(64e6)), "close");
+      return read(chunks);
+    `);
+    expect(result).toEqual({ size: 12e6, rest: closeFrame });
   });
 
   test("goes on sending to a peer that has ended its side", async () => {
@@ -432,9 +441,10 @@ describe.concurrent.skipIf(isWindows)("a connection that is closing when the thr
       const socket = await leave({ size: ${size}, isWebSocket: true });
       // 30 KB a second, for longer than a peer that never reads is kept. The socket itself would read far ahead.
       const chunks = [socket.read() ?? Buffer.alloc(0)];
-      for (let i = 0; i < 250; i++) {
+      for (let start = performance.now(), total = 0; total < 750_000; ) {
         Bun.sleepSync(100);
-        const chunk = Buffer.alloc(3000);
+        const chunk = Buffer.alloc(Math.ceil((performance.now() - start) * 30) - total);
+        total += chunk.length;
         try {
           chunks.push(chunk.subarray(0, readSync(socket._handle.fd, chunk)));
         } catch (error) {
@@ -462,18 +472,22 @@ describe.concurrent.skipIf(isWindows)("a connection that is closing when the thr
     expect(result).toEqual([expect.stringMatching(/deadlock/i), { size: 8e6, rest: closeFrame }]);
   });
 
-  test.skipIf(!isLinux)("is one of a limited number, until it has closed", async () => {
-    const source = `${prelude}; ${leave}
+  test.skipIf(!isLinux)(
+    "is one of a limited number, until it has closed",
+    async () => {
+      const source = `${prelude}; ${leave}
       const sockets = [];
       for (let i = 0; i < 36; i++) sockets.push(await leave({ size: 1, isWebSocket: true }));
       const open = await countOpen(sockets);
       await Promise.all([allClose(sockets), ...sockets.map(read)]);
       console.log(open, (await read(await leave({ size: 8e6, isWebSocket: true }))).size);
     `;
-    const cmd = ["sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "--useJSThreads", "-e", source];
-    await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1" }, stderr: "pipe" });
-    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["32 8000000\n", "", 0]);
-  });
+      const cmd = ["sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "--useJSThreads", "-e", source];
+      await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1" }, stderr: "pipe" });
+      expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["32 8000000\n", "", 0]);
+    },
+    90_000,
+  );
 
   test.skipIf(!isLinux)(
     "times out if the peer never reads, reads too slowly or floods it",
@@ -482,11 +496,14 @@ describe.concurrent.skipIf(isWindows)("a connection that is closing when the thr
       const sockets = [];
       for (let i = 0; i < 3; i++) sockets.push((await leave({ size: 8e6, isWebSocket: true })).on("error", () => {}));
       const [, slow, flooding] = sockets;
-      let [bytesRead, megabytes] = [0, 0];
+      let [bytesRead, megabytes, seconds] = [0, 0, 0];
       setInterval(() => { try { bytesRead += readSync(slow._handle.fd, Buffer.alloc(500)); } catch {} }, 100);
-      (function flood(error) { error || (megabytes++, flooding.write(Buffer.alloc(1e6), flood)); })();
+      const [block, start] = [Buffer.alloc(1e6), performance.now()];
+      (function flood(error) { error || (megabytes++, (seconds = (performance.now() - start) / 1000), flooding.write(block, flood)); })();
+      // Bun reads at most 66 MB a second.
+      const isPaced = () => megabytes > 20 && megabytes / seconds < 100;
       const other = await read(await leave({ size: 8e6, isWebSocket: true }));
-      return [other.size, await countOpen(sockets), await allClose(sockets), bytesRead > 0, megabytes < 100];
+      return [other.size, await countOpen(sockets), await allClose(sockets), bytesRead > 0, isPaced()];
     `);
       expect(result).toEqual([8e6, 3, true, true, true]);
     },

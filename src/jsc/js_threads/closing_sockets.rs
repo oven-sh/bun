@@ -19,15 +19,12 @@ unsafe extern "C" {
 /// A peer has this long, and earns more by taking output. It does that in bursts, however steadily it reads.
 const GRACE_MS: u64 = 16_000;
 const BYTES_TO_EARN_MS: u64 = 16;
-
-/// Past this much, input is left in the kernel.
-const MOST_INPUT: usize = 8 * 1024 * 1024;
+const MOST_EARNED_MS: u64 = 32_000;
 
 struct Connection {
     socket: File,
     output: Vec<u8>,
     sent: usize,
-    received: usize,
     has_input_ended: bool,
     /// What the peer had yet to take when the deadline was set.
     undelivered: usize,
@@ -99,7 +96,6 @@ fn take(sockets: Vec<ClosingSocket<'_>>) {
                 socket: copy,
                 output,
                 sent: 0,
-                received: 0,
                 has_input_ended: false,
                 undelivered: 0,
                 deadline_ms: now_ms() + GRACE_MS,
@@ -153,8 +149,13 @@ fn run(woken: &File) {
             })
             .collect();
         let result = poll(&mut polls, deadline.saturating_sub(now_ms()) as i32);
-        // Or a peer could cause a round with each byte that it sends.
-        if result.is_err() || polls.iter().any(|it| it.revents & POLL_IN != 0) {
+        // This slows down a peer that floods. To stop reading would hang one that has to finish an upload.
+        if result.is_err()
+            || polls
+                .iter()
+                .take(all.len())
+                .any(|it| it.revents & POLL_IN != 0)
+        {
             back_off();
         }
         let (now, mut polls) = (now_ms(), polls.iter());
@@ -166,11 +167,7 @@ fn run(woken: &File) {
 
 impl Connection {
     fn events(&self) -> i16 {
-        let input = if self.has_input_ended || self.received >= MOST_INPUT {
-            0
-        } else {
-            POLL_IN
-        };
+        let input = if self.has_input_ended { 0 } else { POLL_IN };
         input | if self.output.is_empty() { 0 } else { POLL_OUT }
     }
 
@@ -187,10 +184,10 @@ impl Connection {
         self.output.len() - self.sent + in_kernel
     }
 
-    fn add_earned_time(&mut self) {
+    fn add_earned_time(&mut self, now: u64) {
         let left = self.count_undelivered();
         let taken = core::mem::replace(&mut self.undelivered, left).saturating_sub(left);
-        self.deadline_ms += taken as u64 / BYTES_TO_EARN_MS;
+        self.deadline_ms = now + (taken as u64 / BYTES_TO_EARN_MS).min(MOST_EARNED_MS);
     }
 
     /// False once both sides have ended, or the connection has failed or timed out.
@@ -208,14 +205,13 @@ impl Connection {
         }
         if ready & !POLL_OUT != 0 {
             match bun_sys::read(self.socket.handle(), scratch) {
-                Ok(0) => self.has_input_ended = true,
-                Ok(count) => self.received += count,
+                Ok(count) => self.has_input_ended = count == 0,
                 Err(error) if error.is_retry() => {}
                 Err(_) => return false,
             }
         }
         if now >= self.deadline_ms {
-            self.add_earned_time();
+            self.add_earned_time(now);
         }
         now < self.deadline_ms && !(self.has_input_ended && self.output.is_empty())
     }

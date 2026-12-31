@@ -75,7 +75,15 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     "but not beside an idle listener",
     async () => {
       using server = await start("serve", 1000, 840);
-      expect(+(await server.ask("/alone"))).toBeGreaterThan(858);
+      expect(+(await server.ask("/alone/0"))).toBeGreaterThan(858);
+    },
+    120_000,
+  );
+  test.skipIf(!isInParts)(
+    "nor if its last request has brought on a collection between two turns",
+    async () => {
+      using server = await start("serve", 1000, 700);
+      expect(+(await server.ask("/alone/840"))).toBeGreaterThan(858);
     },
     120_000,
   );

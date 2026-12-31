@@ -229,12 +229,12 @@ static bool turnHasTraffic;
 static uint64_t quietFrom;
 static uint32_t turns;
 static int64_t turnOfLoop() { return turns; }
-static void endTurn()
+static void endTraffic()
 {
-    turns++;
     if (std::exchange(turnHasTraffic, false))
         quietFrom = us_internal_coarse_ms() + afterTraffic;
 }
+static void endTurn() { turns++, endTraffic(); }
 // The open connections of acceptors.js.
 static BitVector* clients;
 void noteClient(int fd)
@@ -605,6 +605,8 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             lookAtEngine(loop), endTurn(), reviewTurn(true), answerThreads(), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
             beginTick(loop);
+            // The events stay until the next wait, so a collection just now has found them again. They are no traffic of the next turn.
+            endTraffic();
         });
 }
 

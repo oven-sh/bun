@@ -21,10 +21,15 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  annotateSkipped,
+  armedShortfall,
   demangleRust,
   generateOrderFile,
   hintNames,
+  matchCode,
   NO_PROXY_SETTINGS,
+  optionally,
+  readArmed,
   readFeatures,
   readHintList,
   readNameList,
@@ -34,6 +39,7 @@ import {
   runCommandAsync,
   runGroup,
   sameCode,
+  startsIn,
   writeStarts as writeStartsFile,
   type GroupPolicy,
 } from "../../../../scripts/orderfile/generate.ts";
@@ -1750,6 +1756,392 @@ describe.skipIf(!canTrace || isWindows)("function tracer, following children", (
     const { stdout, stderr, exitCode, traces } = await traceSelfExec(await following(), "trace.bin");
     expect(stderr.trim().split("\n")).toEqual([expect.stringContaining("needs %p in BUN_FUNCTRACE_OUT")]);
     expect({ stdout, exitCode, traces }).toEqual({ stdout: ["4", "3"], exitCode: 0, traces: {} });
+  });
+});
+
+/**
+ * `bun build --compile --aot` and `--trim` write an executable that has parts
+ * of bun's code and not the rest: the pages it keeps are where bun has them,
+ * each run of them a segment of its own, and a function removed from a page
+ * that stays is filled with traps. The generator and hints.ts trace such an
+ * executable with the starts it still has, and the tracer arms every segment.
+ */
+describe("an executable with parts of the profile's code left out", () => {
+  const COUNT = 24;
+  const STRIDE = 1 << 16;
+  // A function per 64 KiB, whatever the page size, so that the code can be cut between any two.
+  const spread = (salt: number) =>
+    [
+      "#include <stdio.h>",
+      "#include <stdlib.h>",
+      `#define F(n) __attribute__((noinline, aligned(${STRIDE}))) unsigned long long f##n(unsigned long long x) { return x + n + ${salt}; }`,
+      Array.from({ length: COUNT }, (_, i) => `F(${i})`).join(" "),
+      `static unsigned long long (*const volatile fns[${COUNT}])(unsigned long long) = { ${Array.from({ length: COUNT }, (_, i) => `f${i}`).join(", ")} };`,
+      // Calls the functions its arguments number, in that order.
+      "int main(int argc, char **argv) {",
+      "    unsigned long long sum = 0;",
+      "    for (int i = 1; i < argc; i++) sum = fns[atoi(argv[i])](sum);",
+      '    printf("%llu\\n", sum);',
+      "    return 0;",
+      "}",
+      "",
+    ].join("\n");
+
+  interface Cut {
+    /** How many segments the code becomes. */
+    pieces: number;
+    /** Link-time addresses whose piece is left out of the executable. */
+    without?: number[];
+    /** Link-time [start, end) ranges filled with traps. */
+    filled?: [number, number][];
+  }
+
+  /** The most segments `cutElf` makes of the code. */
+  const MOST_PIECES = 20;
+
+  /**
+   * Rewrites a 64-bit ELF the way bun's writer leaves one: the segment its
+   * functions are in becomes `pieces` segments, with no byte of it moved. The program
+   * headers no longer fit where they were, so they go to the end of the file,
+   * in a segment of their own at the address the file offset implies (which is
+   * where a kernel before 5.18 takes them to be).
+   *
+   * The table always has room for `MOST_PIECES`, the rest of it PT_NULL, so
+   * that the ELF header says the same for any number of pieces. bun's own
+   * link keeps its headers out of the code, and a cut leaves the code as it
+   * was. GNU ld on arm64 starts the code segment with the ELF header, where a
+   * different count of program headers would be a different byte of "code". So
+   * the profile of these tests is the linked program written by `cutElf` in
+   * one piece.
+   */
+  function cutElf(from: string, to: string, { pieces, without = [], filled = [] }: Cut) {
+    const file = readFileSync(from);
+    const [phoff, phentsize, phnum] = [Number(file.readBigUInt64LE(32)), file.readUInt16LE(54), file.readUInt16LE(56)];
+    const headers = Array.from({ length: phnum }, (_, i) => file.subarray(phoff + i * phentsize, phoff + (i + 1) * phentsize)); // prettier-ignore
+    const [type, flags] = [(h: Buffer) => h.readUInt32LE(0), (h: Buffer) => h.readUInt32LE(4)];
+    const [offset, address, size] = [8, 16, 32].map(at => (h: Buffer) => Number(h.readBigUInt64LE(at)));
+    const place = (h: Buffer, fileOffset: number, vaddr: number, length: number) => {
+      h.writeBigUInt64LE(BigInt(fileOffset), 8);
+      for (const at of [16, 24]) h.writeBigUInt64LE(BigInt(vaddr), at);
+      for (const at of [32, 40]) h.writeBigUInt64LE(BigInt(length), at);
+      return h;
+    };
+    const loads = headers.filter(h => type(h) === 1);
+    // The segment the functions are in: a linker may give .init and .plt, which are not aligned as they are, one of their own.
+    const code = loads.filter(h => flags(h) & 1).reduce((a, b) => (size(b) > size(a) ? b : a));
+    const [start, end] = [address(code), address(code) + size(code)];
+    const toOffset = (vaddr: number) => offset(code) + (vaddr - start);
+
+    const bounds = [start];
+    for (let at = Math.ceil((start + 1) / STRIDE) * STRIDE; at < end && bounds.length < pieces; at += STRIDE) bounds.push(at); // prettier-ignore
+    expect(bounds.length).toBe(pieces);
+    expect(pieces).toBeLessThanOrEqual(MOST_PIECES);
+    bounds.push(end);
+    const kept = bounds
+      .slice(0, -1)
+      .map((from, i) => [from, bounds[i + 1]!] as const)
+      .filter(([from, to]) => !without.some(at => from <= at && at < to))
+      .map(([from, to]) => place(Buffer.from(code), toOffset(from), from, to - from));
+
+    const base = address(loads[0]!) - offset(loads[0]!);
+    const top = Math.max(file.length, ...loads.map(h => address(h) + Number(h.readBigUInt64LE(40)) - base));
+    const tableOffset = Math.ceil(top / STRIDE) * STRIDE;
+    const tableSize = (phnum + MOST_PIECES) * phentsize;
+    const table = place(Buffer.from(loads[0]!), tableOffset, base + tableOffset, tableSize);
+    table.writeUInt32LE(4 /* PF_R */, 4);
+    const rewritten = headers.flatMap(h => {
+      if (h === code) return kept;
+      if (h === loads.at(-1)) return [h, table];
+      if (type(h) === 6 /* PT_PHDR */) return [place(Buffer.from(h), tableOffset, base + tableOffset, tableSize)];
+      return [h];
+    });
+    expect(rewritten.length).toBe(phnum + kept.length);
+
+    // Zeroes past the headers written are PT_NULL, which every loader passes over.
+    const out = Buffer.alloc(tableOffset + tableSize);
+    file.copy(out);
+    Buffer.concat(rewritten).copy(out, tableOffset);
+    out.writeBigUInt64LE(BigInt(tableOffset), 32);
+    out.writeUInt16LE(phnum + MOST_PIECES, 56);
+    const trap = out.readUInt16LE(18) === 183 /* EM_AARCH64 */ ? 0x00 : 0xf4; // udf #0 is the zero word, hlt one byte
+    for (const [from, to] of filled) out.fill(trap, toOffset(from), toOffset(to));
+    writeFileSync(to, out);
+    chmodSync(to, 0o755);
+  }
+
+  /** The link-time address of each function of the fixture, by its number. */
+  const functions = (symbols: Map<number, string[]>) => {
+    const at = new Map<number, number>();
+    for (const [address, names] of symbols) {
+      for (const name of names) if (/^f\d+$/.test(name)) at.set(Number(name.slice(1)), address);
+    }
+    expect(at.size).toBe(COUNT);
+    return at;
+  };
+
+  /** Runs `exe` under the tracer with `starts`, and returns the fixture's functions in the order the trace has them. */
+  async function traced(root: string, exe: string, starts: number[], symbols: Map<number, string[]>, calls: number[]) {
+    const [startsPath, trace] = [`${exe}.starts`, `${exe}.trace`];
+    writeStarts(startsPath, starts);
+    await using proc = Bun.spawn({
+      cmd: [exe, ...calls.map(String)],
+      env: { ...bunEnv, LD_PRELOAD: join(root, "functrace.so"), BUN_FUNCTRACE_STARTS: startsPath, BUN_FUNCTRACE_OUT: trace }, // prettier-ignore
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const names = readTrace(trace, exe).flatMap(address => symbols.get(address) ?? []);
+    return {
+      stdout: stdout.trim(),
+      stderr,
+      exitCode,
+      entered: names.filter(name => /^f\d+$/.test(name)),
+      // What the generator refuses a trace for: starts the tracer did not arm, because it did not map their code.
+      shortfall: armedShortfall("cut", readArmed(trace), starts.length),
+    };
+  }
+
+  const all = Array.from({ length: COUNT }, (_, i) => i);
+  const sum = (calls: number[]) => String(calls.reduce((total, n) => total + n, 0));
+
+  describe.skipIf(process.platform !== "linux" || !canTrace)("in an ELF", () => {
+    it.concurrent.each([10, 20])("the tracer records entries in every one of %d segments of code", async pieces => {
+      using dir = tempDir("functrace-cut", { "spread.c": spread(0) });
+      const root = String(dir);
+      const [linked, whole, cut] = ["linked", "whole", "cut"].map(name => join(root, name));
+      await Promise.all([
+        compile(["-shared", "-fPIC", "-o", join(root, "functrace.so"), join(orderfile, "functrace.c"), "-ldl", "-lpthread"]), // prettier-ignore
+        compile(["-o", linked, join(root, "spread.c")]),
+      ]);
+      cutElf(linked, whole, { pieces: 1 });
+      cutElf(linked, cut, { pieces });
+      const symbols = readTextSymbols(whole);
+
+      const match = matchCode(whole, cut);
+      expect(match.kind).toBe("cut");
+      expect(startsIn(match, symbols)).toEqual([...symbols.keys()].sort((a, b) => a - b));
+      // Backwards, so that the order is the trace's and not the addresses'.
+      const calls = all.toReversed();
+      expect(await traced(root, cut, [...symbols.keys()], symbols, calls)).toEqual({
+        stdout: sum(calls),
+        stderr: "",
+        exitCode: 0,
+        entered: calls.map(n => `f${n}`),
+        shortfall: undefined,
+      });
+    });
+
+    it.concurrent("tells what such an executable still has, and traces it with those starts only", async () => {
+      using dir = tempDir("orderfile-cut-code", { "spread.c": spread(0), "other.c": spread(1) });
+      const root = String(dir);
+      const [linked, whole, cut, otherLinked, other, otherCut] = [
+        "linked",
+        "whole",
+        "cut",
+        "other-linked",
+        "other",
+        "other-cut",
+      ].map(name => join(root, name));
+      await Promise.all([
+        compile(["-shared", "-fPIC", "-o", join(root, "functrace.so"), join(orderfile, "functrace.c"), "-ldl", "-lpthread"]), // prettier-ignore
+        compile(["-o", linked, join(root, "spread.c")]),
+        // Another build: one operand differs in each function, nothing else.
+        compile(["-o", otherLinked, join(root, "other.c")]),
+      ]);
+      cutElf(linked, whole, { pieces: 1 });
+      cutElf(otherLinked, other, { pieces: 1 });
+      const symbols = readTextSymbols(whole);
+      const at = functions(symbols);
+      // Its page is not in the file; its page stays, with traps where it was.
+      const [gone, trapped] = [5, 9];
+      const removal: Cut = { pieces: 12, without: [at.get(gone)!], filled: [[at.get(trapped)!, at.get(trapped)! + 4]] };
+      cutElf(linked, cut, removal);
+      cutElf(otherLinked, otherCut, removal);
+
+      const match = matchCode(whole, cut);
+      if (match.kind !== "cut") throw new Error(`expected a cut executable, got ${match.kind}`);
+      expect(all.filter(n => !match.has(at.get(n)!))).toEqual([gone, trapped]);
+      expect(sameCode(whole, cut)).toBe(false);
+      expect(matchCode(whole, whole).kind).toBe("identical");
+      // Traps where the profile has code are the only difference that is not another build.
+      expect(matchCode(whole, other).kind).toBe("different");
+      expect(matchCode(whole, otherCut).kind).toBe("different");
+      expect(matchCode(whole, join(root, "functrace.so")).kind).toBe("different");
+
+      const starts = startsIn(match, symbols)!;
+      expect([gone, trapped].filter(n => starts.includes(at.get(n)!))).toEqual([]);
+      const calls = all.filter(n => n !== gone && n !== trapped);
+      expect(await traced(root, cut, starts, symbols, calls)).toEqual({
+        stdout: sum(calls),
+        stderr: "",
+        exitCode: 0,
+        entered: calls.map(n => `f${n}`),
+        shortfall: undefined,
+      });
+
+      // hints.ts takes the same executable, and lists what a session of it entered.
+      const hints = join(root, "cut.hints");
+      await traceHints({ profile: whole, exe: cut, command: ["{}", ...calls.map(String)], outPath: hints });
+      expect(readNameList(hints).filter(name => /^f\d+$/.test(name))).toEqual(calls.map(n => `f${n}`));
+      await expect(traceHints({ profile: whole, exe: otherCut, command: ["{}"], outPath: hints })).rejects.toThrow(
+        /other-cut was not compiled with the bun that .*whole is the profile of/,
+      );
+    });
+
+    it("a trace taken with most of its starts unarmed says so", () => {
+      expect(armedShortfall("aot hello", 63_974, 64_175)).toBeUndefined();
+      // What the tracer armed of an --aot hello while it stopped at eight segments.
+      expect(armedShortfall("aot hello", 27_720, 64_175)).toBe(
+        'workload "aot hello" ran with 27720 of its 64175 function starts armed, so its trace lacks what it entered of the rest',
+      );
+    });
+  });
+
+  /** The link-time address an executable starts at: `_start` of an ELF, `main` of a Mach-O. */
+  function entryPoint(exe: string): number {
+    const file = readFileSync(exe);
+    if (file.readUInt32BE(0) === 0x7f454c46) return Number(file.readBigUInt64LE(24));
+    let [text, entry] = [0, 0];
+    for (let at = 32, n = 0; n < file.readUInt32LE(16); n++, at += file.readUInt32LE(at + 4)) {
+      const command = file.readUInt32LE(at);
+      if (command === 0x80000028 /* LC_MAIN */) entry = Number(file.readBigUInt64LE(at + 8));
+      // The segment the file starts with is what LC_MAIN counts from.
+      if (
+        command === 0x19 /* LC_SEGMENT_64 */ &&
+        file.readBigUInt64LE(at + 40) === 0n &&
+        file.readBigUInt64LE(at + 48) > 0n
+      ) {
+        text = Number(file.readBigUInt64LE(at + 24));
+      }
+    }
+    return text + entry;
+  }
+
+  // The real writer, and the tracer in what it wrote. A second with a release bun. Not with a debug or ASAN bun,
+  // which is over a gigabyte to copy and compare: the release lanes write the same segments.
+  const realWriter = !(isDebug || isASAN || !canTrace || isWindows);
+  // A bun that was linked without a build id refuses --aot, before it looks for the entry point: then there is no
+  // such executable to trace, and the test is skipped, not passed. Asked only where the test would run.
+  const refusesAot =
+    realWriter &&
+    /^error: --aot (only supports|isn't available)/m.test(
+      Bun.spawnSync({
+        cmd: [bunExe(), "build", "--compile", "--aot", "./no-such-file.ts"],
+        cwd: import.meta.dir,
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      }).stderr.toString(),
+    );
+  it.skipIf(!realWriter || refusesAot)("the tracer arms the code that bun build --compile --aot kept", async () => {
+    using dir = tempDir("orderfile-cut-compiled", { "app.js": "console.log(1);\n" });
+    const root = String(dir);
+    const compiled = join(root, "app");
+    const tracer = join(root, darwin ? "functrace.dylib" : "functrace.so");
+    await compile([...shared, "-o", tracer, join(orderfile, "functrace.c"), ...(darwin ? [] : ["-ldl", "-lpthread"])]);
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--aot", join(root, "app.js"), "--outfile", compiled],
+      env: bunEnv,
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    expect({ compiled: /compile\s+\S*app\b/.test(stdout), stderr: stderr.includes("error"), exitCode }).toEqual({
+      compiled: true,
+      stderr: false,
+      exitCode: 0,
+    });
+
+    // Cut where this bun was linked for --trim, as a release is; else all of bun's code and the program's.
+    const match = matchCode(bunExe(), compiled);
+    // A stripped bun names no function, but where it starts is in its header.
+    const entry = entryPoint(bunExe());
+    expect({ kind: match.kind, entry: match.kind !== "cut" || match.has(entry) }).toEqual({
+      kind: expect.stringMatching(/^(cut|identical)$/),
+      entry: true,
+    });
+
+    const [starts, trace] = [join(root, "starts.bin"), join(root, "trace.bin")];
+    writeStarts(starts, [entry]);
+    await using proc = Bun.spawn({
+      cmd: [compiled],
+      env: { ...bunEnv, [preloadVar]: tracer, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: trace },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const ran = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(ran).toEqual(["1\n", "", 0]);
+    expect(readTrace(trace, "app")).toEqual([entry]);
+  });
+});
+
+describe("an optional workload group", () => {
+  it("is a warning when it fails, and nothing else", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const running = new AbortController().signal;
+      expect(await optionally("aot", running, () => "traced")).toBe("traced");
+      expect(warn).not.toHaveBeenCalled();
+      const failed = await optionally("aot", running, async () => {
+        throw new Error("bun build --compile --aot (hello) failed");
+      });
+      expect(failed).toBeUndefined();
+      expect(warn.mock.calls).toEqual([
+        [expect.stringMatching(/without the aot workloads.*\n.*bun build --compile --aot \(hello\) failed/)],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("is said on the build when it was skipped, and in the log when the build cannot be told", () => {
+    type Run = NonNullable<Parameters<typeof annotateSkipped>[1]>;
+    const ran = (status: number, stderr = "") =>
+      ({ status, signal: null, stderr: Buffer.from(stderr) }) as ReturnType<Run>;
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const posted: { cmd: string[]; input?: string }[] = [];
+      annotateSkipped(["aot", "aot app"], (cmd, options) => {
+        posted.push({ cmd, input: options?.input });
+        return ran(0);
+      });
+      expect(posted).toEqual([
+        {
+          cmd: ["buildkite-agent", "annotate", "--style", "warning", "--context", expect.stringMatching(/^orderfile-/)],
+          input: expect.stringContaining("written without the aot and the aot app workloads"),
+        },
+      ]);
+      expect(warn).not.toHaveBeenCalled();
+
+      // The agent ran and refused: no token, or its API is down.
+      annotateSkipped(["aot"], () => ran(1, "fatal: Failed to annotate build: POST 401 Unauthorized\n"));
+      // It is not there at all.
+      annotateSkipped(["aot"], () => {
+        throw new Error("buildkite-agent: spawnSync buildkite-agent ENOENT");
+      });
+      expect(warn.mock.calls.map(([message]) => String(message).split("\n").slice(0, 2))).toEqual([
+        [
+          "warning: could not annotate the build: buildkite-agent annotate exited 1",
+          "fatal: Failed to annotate build: POST 401 Unauthorized",
+        ],
+        [
+          "warning: could not annotate the build: buildkite-agent: spawnSync buildkite-agent ENOENT",
+          expect.stringContaining("written without the aot workloads"),
+        ],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("still ends with the generator when that is being stopped", async () => {
+    const stopping = new AbortController();
+    stopping.abort(new Error("interrupted by SIGTERM"));
+    const work = optionally("aot", stopping.signal, () => {
+      throw stopping.signal.reason;
+    });
+    await expect(work).rejects.toThrow("interrupted by SIGTERM");
   });
 });
 

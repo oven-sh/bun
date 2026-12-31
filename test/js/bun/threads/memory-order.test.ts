@@ -53,6 +53,8 @@ describe.skipIf(availableParallelism() < 2)("a join of two tables loses no match
     "the first Map.set() against forEach()",
     "the first Set.add() against forEach()",
     "the first Map.getOrInsert() against forEach()",
+    "the first Map.getOrInsertComputed() against forEach()",
+    "has() of an empty Map against forEach()",
     "WeakMap.set()",
     "WeakMap.set() of an old key",
     "WeakSet.add()",

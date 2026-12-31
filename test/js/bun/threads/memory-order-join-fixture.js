@@ -54,11 +54,28 @@ function firstAgainstLater(mine, other, id, me) {
   return (!me && other[(id + 1) % rows].has(-1)) || hasSeen;
 }
 
-// Unlike a compiled has(), this takes no lock to find that a table has never had an entry.
-function hasAny(table) {
+// Unlike a compiled has(), this finds that a table has never had an entry without a lock or a fence.
+function sizeByIteration(table) {
   let count = 0;
   table.forEach(() => count++);
-  return count > 0;
+  return count;
+}
+
+// Spread arguments lead to the native has(). A Map that its maker has iterated stays its maker's when another thread does.
+const keyOne = JSON.parse("[1]");
+function emptyAndIterated() {
+  const iterated = new Map();
+  iterated.set(0, 0);
+  if (sizeByIteration(iterated) !== 1) throw new Error("wrong size");
+  return { empty: new Map(), iterated };
+}
+function hasAgainstForEach(mine, other, id, me) {
+  const next = other[(id + 1) % rows];
+  const changed = me ? mine[id].empty : mine[id].iterated;
+  const searched = me ? other[id].iterated : other[id].empty;
+  changed.set(1, 1);
+  const hasSeen = me ? sizeByIteration(searched) > 1 : searched.has(...keyOne);
+  return sizeByIteration(me ? next.iterated : next.empty) > 2 || hasSeen;
 }
 
 // No lookup is a tail call, which takes long enough to hide a missing fence.
@@ -77,9 +94,11 @@ const cases = {
   "the first Set.add()": perRow(() => new Set(), (mine, other) => (mine.add(1), !!other.has(1))),
   "the first Map.getOrInsert()": perRow(() => new Map(), (mine, other) => (mine.getOrInsert(1, 1), !!other.get(1))),
   "the first Map.set() against a later one": [() => ids.map(() => new Map()), firstAgainstLater],
-  "the first Map.set() against forEach()": perRow(() => new Map(), (mine, other) => (mine.set(1, 1), !!hasAny(other))),
-  "the first Set.add() against forEach()": perRow(() => new Set(), (mine, other) => (mine.add(1), !!hasAny(other))),
-  "the first Map.getOrInsert() against forEach()": perRow(() => new Map(), (mine, other) => (mine.getOrInsert(1, 1), !!hasAny(other))),
+  "the first Map.set() against forEach()": perRow(() => new Map(), (mine, other) => (mine.set(1, 1), sizeByIteration(other) > 0)),
+  "the first Set.add() against forEach()": perRow(() => new Set(), (mine, other) => (mine.add(1), sizeByIteration(other) > 0)),
+  "the first Map.getOrInsert() against forEach()": perRow(() => new Map(), (mine, other) => (mine.getOrInsert(1, 1), sizeByIteration(other) > 0)),
+  "the first Map.getOrInsertComputed() against forEach()": perRow(() => new Map(), (mine, other) => (mine.getOrInsertComputed(1, Number), sizeByIteration(other) > 0)),
+  "has() of an empty Map against forEach()": [() => ids.map(emptyAndIterated), hasAgainstForEach],
   "WeakMap.set()": [() => new WeakMap(), (mine, other, id) => (mine.set(objects[id], 1), !!other.get(objects[id]))],
   "WeakMap.set() of an old key": [() => new WeakMap([[ids, -1]]), (mine, other, id) => (mine.set(ids, id), other.get(ids) >= id)],
   "WeakSet.add()": [() => new WeakSet(), (mine, other, id) => (mine.add(objects[id]), !!other.has(objects[id]))],

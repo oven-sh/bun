@@ -313,20 +313,24 @@ impl HTTPClient<'_> {
             }
             _ => (true, self.compress.is_none().then_some(body.len() as u64)),
         };
+        Hop {
+            method: Self::method_name(self.method, &self.header_buf).into(),
+            origin: self.origin(),
+            path: self.url.get().pathname.into(),
+            headers,
+            has_body,
+            content_length,
+        }
+    }
+
+    pub(crate) fn origin(&self) -> Vec<u8> {
         let url = self.url.get();
         let scheme: &[u8] = if url.is_https() {
             b"https://"
         } else {
             b"http://"
         };
-        Hop {
-            method: Self::method_name(self.method, &self.header_buf).into(),
-            origin: [scheme, url.host].concat(),
-            path: url.pathname.into(),
-            headers,
-            has_body,
-            content_length,
-        }
+        [scheme, url.host].concat()
     }
 }
 

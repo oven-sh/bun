@@ -1,9 +1,11 @@
 //! Where each member of `fetch(input, init)` and `new Request(input, init)` comes from, and how the members they share are read.
 
+use bun_http::FetchRedirect;
 use bun_jsc::{
     AbortSignalRef, BuiltinName, CommonString, JSGlobalObject, JSValue, JsError, JsResult,
 };
 
+use crate::generated_bindgen::response::js_Request;
 use crate::webcore::response::HeadersRef;
 use crate::webcore::{AbortSignal, FetchHeaders, Request};
 
@@ -95,6 +97,27 @@ pub(crate) fn signal_member(
         Some(signal) => Ok(Some(Some(signal))),
         None => Err(not_a_signal()),
     }
+}
+
+pub(crate) fn redirect_member(
+    global: &JSGlobalObject,
+    object: JSValue,
+) -> JsResult<Option<FetchRedirect>> {
+    let value = object.fast_get(global, BuiltinName::redirect)?;
+    (value.filter(|it| !it.is_null()))
+        .map(|it| it.to_enum(global, "redirect"))
+        .transpose()
+}
+
+/// The `dispatcher` member. A Request has no such property, but keeps the one it was made with.
+pub(crate) fn dispatcher_member(
+    global: &JSGlobalObject,
+    object: JSValue,
+) -> JsResult<Option<JSValue>> {
+    let own = object.get_common_string(global, CommonString::FetchOptionDispatcher)?;
+    Ok(own.filter(|value| value.to_boolean()).or_else(|| {
+        (object.is::<Request>().then_some(object)).and_then(js_Request::dispatcher_get_cached)
+    }))
 }
 
 /// A `headers` member that has fields.

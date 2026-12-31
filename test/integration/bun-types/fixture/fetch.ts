@@ -397,3 +397,11 @@ if (typeof process !== "undefined") {
   const request: Request = new Request("https://example.com").clone();
   request.textStream();
 }
+
+// `dispatcher`, with and without lib.dom
+{
+  fetch("https://example.com", { dispatcher: {} as import("undici-types").Agent });
+  new Request("https://example.com", { dispatcher: undefined });
+  // @ts-expect-error not a dispatcher
+  fetch("https://example.com", { dispatcher: {} });
+}

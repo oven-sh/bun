@@ -77,6 +77,7 @@ const bodyOfAnyKind = [
 const requestOptionNames = [
   "body",
   "cache",
+  "dispatcher",
   "headers",
   "keepalive",
   "method",

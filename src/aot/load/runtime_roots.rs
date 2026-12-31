@@ -55,6 +55,7 @@ pub(crate) struct StartOfRun {
     pub keeps_code_without_names: bool,
     pub stays_in_compiled_files: bool,
     pub may_ask_module_loader: bool,
+    pub names_global_dispatcher: bool,
 }
 
 pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) -> Vec<BuiltinId> {
@@ -72,6 +73,8 @@ pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) ->
         .then_some(BuiltinId::ModuleLoaderOfTestRuns);
     let further = warnings.into_iter().chain(interpreted);
     let further = further.chain(interpreted_async).chain(module_loader);
+    let dispatchers = (start.names_global_dispatcher).then_some(BuiltinId::GlobalDispatchers);
+    let further = further.chain(dispatchers);
     features.filter_map(read_for).chain(further).collect()
 }
 

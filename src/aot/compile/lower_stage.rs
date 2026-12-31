@@ -539,6 +539,7 @@ impl Build<'_> {
             keeps_code_without_names: loaded.keeps_library_code_without_names,
             stays_in_compiled_files: self.stays_in_compiled_files,
             may_ask_module_loader: false,
+            names_global_dispatcher: loaded.contents.names_global_dispatcher,
         };
         let used_at_start = builtins_used_at_start(self.options.aot, start);
         let rewrites_no_text = self.options.load.react_compiler == ReactCompilerMode::Disabled;

@@ -2705,6 +2705,14 @@ describe("undici:* of fetch()", () => {
       `),
     ).toEqual(["exit"]);
   });
+
+  test("process.exit() in a subscriber that fetch() itself calls", async () => {
+    const script = `
+      dc.subscribe("undici:request:create", () => (console.log("exit"), process.exit(0)));
+      fetch("http://127.0.0.1:1/");
+    `;
+    expect(await run(script, { env: { BUN_DESTRUCT_VM_ON_EXIT: "1" } })).toEqual(["exit"]);
+  });
 });
 
 describe("undici:* of WebSocket", () => {

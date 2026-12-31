@@ -1,6 +1,6 @@
 //! Automatic request-body compression for `fetch({ compress })`.
 //!
-//! Runs on the HTTP thread inside `HTTPClient::compress_body_for_send()` so it can reuse
+//! Runs inside `HTTPClient::compress_body_for_send()`. On the HTTP thread it reuses
 //! [`CompressorState`]'s 512 KiB scratch buffer and cached compressor
 //! (the same struct that backs the response-decompression fast path).
 //! gzip/deflate go through `one_shot`; brotli/zstd take one call of their

@@ -66,7 +66,19 @@ const standardStreamModulesThatTestsCanWatch = standardStreamModules.map(load =>
   when: b.whenTestsReplaceBuiltins,
 }));
 
+const calledByFetch = b.calledByHost({ times: "Repeatedly", this: b.undefined, args: [], otherArgs: b.nativeMemory });
+const exportsForFetch = ["carry", "fallbackOf", "routeOf"].map(name => b.exportRead(name, calledByFetch));
+const dispatchOfFetch = [{ module: "internal/fetch_dispatcher", exports: exportsForFetch }];
+// What has a `url` may be a Request, which keeps the dispatcher that it was made with.
+const dispatchOfOperands = ["input", "init"].flatMap(operand =>
+  ["dispatcher", "url"].map(name => ({ ...dispatchOfFetch[0], when: b.whenOperandHasProperty(operand, name) })),
+);
+
 const loadedModulesByPath: Readonly<Record<b.BuiltinPath, readonly b.ModuleLoadSpec[]>> = {
+  "Bun.fetch": dispatchOfOperands,
+  "fetch": dispatchOfOperands,
+  "native:Bindgen:fetch.bind.ts:routeOrDispatcher": dispatchOfFetch,
+  "undici": dispatchOfFetch,
   "node:fs/promises": evaluates("internal/fifo"),
   "node:repl": standardStreamModules,
   "node:worker_threads": evaluates("internal/worker/stdio"),
@@ -466,6 +478,13 @@ const nodeCryptoBinding = ["native:Cpp:node_crypto_binding.cpp:createNodeCryptoB
 const warningsOfRejections = "%WarningsOfRejections%";
 const promises = [warningsOfRejections];
 
+// The global object keeps what it answers when a read finds nothing under a symbol of undici. No text can name this entry: the build names it for a program that has the text of such a symbol.
+const globalDispatchers = "%GlobalDispatchers%";
+const defaultDispatcher = b.functionUsed(
+  b.functionIn("builtins/GlobalDispatcher", "getDefault"),
+  b.calledByHost({ times: "Repeatedly", this: b.undefined, args: [] }),
+);
+
 // A test run may run a file from source. Compiled code never calls these functions: the interpreter does. No text can name these entries: the build names them for test runs.
 // The second function calls functions of others, which only code that the build did not see keeps.
 const interpretedFiles = "%InterpretedFiles%";
@@ -853,6 +872,7 @@ const undeclaredNativeCode = "%UndeclaredNativeCode%";
 export default b.declarations(
   b.namespace(undeclaredNativeCode, {}, { callsFunctions: warningFunctionsOfUndeclaredCode }),
   b.namespace(warningsOfRejections, {}, { listsAllMembers: true }),
+  b.namespace(globalDispatchers, {}, { callsFunctions: [defaultDispatcher], loads: dispatchOfFetch }),
   b.namespace(interpretedFiles, {}, { callsFunctions: functionsOfInterpreter }),
   b.namespace(interpretedAsyncFiles, {}, { callsFunctions: asyncFunctionsOfInterpreter }),
   b.namespace(

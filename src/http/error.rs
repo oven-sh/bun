@@ -31,6 +31,8 @@ pub enum Error {
     UnableToEncode,
     #[error("Timeout")]
     Timeout,
+    #[error("PhaseTimeout")]
+    PhaseTimeout(crate::Phase),
     #[error("AbortedBeforeConnecting")]
     AbortedBeforeConnecting,
     #[error("InvalidURL")]
@@ -271,6 +273,7 @@ impl Error {
             Self::HTTP2CompressionError => "HTTP2CompressionError",
             Self::UnableToEncode => "UnableToEncode",
             Self::Timeout => "Timeout",
+            Self::PhaseTimeout(_) => "PhaseTimeout",
             Self::AbortedBeforeConnecting => "AbortedBeforeConnecting",
             Self::InvalidURL => "InvalidURL",
             Self::ERR_TLS_CERT_ALTNAME_INVALID => "ERR_TLS_CERT_ALTNAME_INVALID",

@@ -295,6 +295,9 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:virtual_machine_exports.bind.ts:rustDomainsForTesting": [
     'import { dedicatedByteRange } from "bun:internal-for-testing";\ndedicatedByteRange.rustDomains()',
   ],
+  "native:Bindgen:fetch.bind.ts:fetchWithoutDispatcher": [
+    'import { fetchDispatcherInternals } from "bun:internal-for-testing";\nfetchDispatcherInternals.fetchWithoutDispatcher("data:,x")',
+  ],
   "native:Bindgen:headers_jsc.bind.ts:h2LiveCounts": [
     'import { fetchH2Internals } from "bun:internal-for-testing";\nfetchH2Internals.liveCounts()',
   ],

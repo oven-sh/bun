@@ -18,6 +18,14 @@ console.log(await fetched("deflate", "eJzLSM3JyVfIQJAAOi4GfQ=="));
 console.log(await fetched("br", "GxAA+I2Ubt5EVYaWbCBvAU8cYBw="));
 //// fetch-decodes-zstd
 console.log(await fetched("zstd", "KLUv/SARZQAAMGhlbGxvIAEAMUoR"));
+//// fetch-goes-through-a-dispatcher
+//@ alone
+//@ file cwd/body.txt "from a file"
+const dispatcher = { async dispatch(opts, handler) { const controller = { abort() {}, pause() {}, resume() {} }; handler.onRequestStart(controller); handler.onResponseStart(controller, opts.path === "/" ? 307 : 200, { location: "/next" }); for await (const chunk of opts.body) handler.onResponseData(controller, chunk); handler.onResponseEnd(controller); } };
+console.log(await (await fetch("http://127.0.0.1:1", { method: "POST", body: "from init", dispatcher })).text());
+console.log(await (await Bun.fetch(new Request("http://127.0.0.1:1/file", { method: "POST", body: Bun.file("body.txt").stream(), dispatcher }))).text());
+globalThis[Symbol.for("undici.globalDispatcher.1")] = { isMockActive: true, dispatch(opts, handler) { handler.onError(opts.body); } };
+console.log(await fetch("http://127.0.0.1:1", { method: "POST", body: "to a m\u00f6ck" }).catch(error => error.message + " " + error.cause));
 //// util-diff-of-inputs-with-nothing-in-common
 //@ alone
 //@ removes Bun.diff

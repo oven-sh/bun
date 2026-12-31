@@ -26,6 +26,22 @@ impl Response {
         }
     }
 
+    /// For the head of a final response that no parser has read. It is held to what [`ResponseParser`] accepts.
+    pub fn from_unparsed(status_code: u32, status_text: &[u8], headers: Headers) -> Result<Self> {
+        let is_content = |bytes: &[u8]| CONTENT.prefix_len(bytes) == bytes.len();
+        let is_token = |name: &[u8]| !name.is_empty() && TOKEN.prefix_len(name) == name.len();
+        if !matches!(status_code, 200..=999)
+            || !is_content(status_text)
+            || !(headers.iter()).all(|field| is_token(field.name()) && is_content(field.value()))
+        {
+            return Err(Error::MalformedHead);
+        }
+        let mut response = Self::from_fields(status_code, headers);
+        response.status_text = pointer(response.headers.buf.len(), status_text);
+        response.headers.buf.extend_from_slice(status_text);
+        Ok(response)
+    }
+
     pub fn status_text(&self) -> &[u8] {
         self.headers.as_str(self.status_text)
     }

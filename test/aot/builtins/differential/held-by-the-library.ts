@@ -94,6 +94,7 @@ const openLibraryOfFFI: Open = realm => {
 
 export const openersOfWhatTheLibraryHolds: Open[] = [
   receiverOf("%ParsedShellScript%.prototype", "setEnv", () => void Bun.$`true`.env({})),
+  receiverOf("%FetchDispatch%.prototype", "end", () => fetch("http://127.0.0.1:1", { dispatcher: { dispatch: (_: unknown, handler: any) => handler.onComplete() } } as any).catch(noop)),
   sourceOf("Blob", () => new Blob(["text"]).stream()),
   sourceOf("File", () => Bun.file("native-contract-scratch.txt").stream()),
   sourceOf("Bytes", createStreamOfResponse),

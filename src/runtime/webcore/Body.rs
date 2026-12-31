@@ -224,7 +224,7 @@ impl BodySourceHandle {
     ) {
         match self {
             Self::FetchResponseBody(tasklet) => removable_body_behind_value!(Fetch, {
-                tasklet.on_readable_stream_available(global, source)
+                tasklet.on_readable_stream_available(source)
             }),
             Self::ServerRequestBody(ctx) => removable_body_behind_value!(Serve, {
                 ctx.on_request_body_readable_stream_available(global, readable)

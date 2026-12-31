@@ -119,6 +119,7 @@ export default b.declarations(
   extendAll(["CryptoGlobal", "CryptoObject"], "crypto"),
 
   extendAll(["StructuredClone", "RegExp"], "structuredClone"),
+  extendAll(["StructuredClone"], ...nativeBindings("Bindgen", "StructuredClone.bind.ts", "findUint8Arrays")),
 
   extendAll(["TextDecoder", "LegacyEncodings"], "TextDecoder"),
   extendAll(["TextDecoderStream", "LegacyEncodings", "WebStreams"], "TextDecoderStream"),

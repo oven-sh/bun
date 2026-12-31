@@ -380,6 +380,11 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         name: &EncodedSlice<'_>,
     ) -> Maybe<'a>;
+    safe fn JSC__JSObject__getOwnDataByImpl<'a>(
+        object: JsLocal<'a, JSObject>,
+        global: &JSGlobalObject,
+        name: &WTFStringImplStruct,
+    ) -> Maybe<'a>;
     safe fn JSC__JSObject__getOwnPropertyByImpl<'a>(
         object: JsLocal<'a, JSObject>,
         global: &JSGlobalObject,
@@ -654,6 +659,18 @@ impl<'a> JsLocal<'a, JSObject> {
         let global = cx.global();
         crate::call_check_slow(global, || {
             JSC__JSObject__getOwnDataByBuiltinName(self, global, key).get()
+        })
+    }
+
+    /// As [`get_own_data`](Self::get_own_data).
+    pub fn get_own_data_by_impl(
+        self,
+        cx: &mut JsScope<'a>,
+        name: &WTFStringImplStruct,
+    ) -> JsResult<Option<JsLocal<'a>>> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__getOwnDataByImpl(self, global, name).get()
         })
     }
 

@@ -34,6 +34,8 @@ mod names;
 mod serializer;
 #[path = "structured_clone/table.rs"]
 mod table;
+#[path = "structured_clone/uint8_arrays.rs"]
+mod uint8_arrays;
 #[path = "structured_clone/value.rs"]
 mod value;
 
@@ -198,6 +200,7 @@ pub(crate) struct Scratch {
     serializer: Kept<serializer::Scratch>,
     deserializer: Kept<deserializer::Scratch>,
     copier: Kept<copier::Scratch>,
+    uint8_arrays: Kept<uint8_arrays::Scratch>,
     memory_of_strings: deserializer::UnreportedMemory,
 }
 
@@ -388,6 +391,19 @@ pub(crate) fn serialize<'a>(
     let bytes = to_bytes(cx, value, Purpose::STORAGE);
     let bytes = bytes.map_err(|failure| failure.into_error(&cx.heap))?;
     Ok(cx.heap.share_bytes(bytes.into_vec(), kind)?)
+}
+
+pub(crate) fn find_uint8_arrays<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+) -> bindgen::Result<'a, Option<JsLocal<'a, JSArray>>> {
+    MarkedList::scope(|found| {
+        uint8_arrays::find(cx, value, found).map_err(|failure| failure.into_error(&cx.heap))?;
+        let all = (0..found.len()).filter_map(|index| found.get(index));
+        (found.len() != 0)
+            .then(|| cx.heap.create_array(all, |_, it| Ok(it.as_value())))
+            .transpose()
+    })
 }
 
 pub(crate) fn deserialize<'a>(

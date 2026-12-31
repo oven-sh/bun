@@ -42,6 +42,73 @@ describe("v8 serialize/deserialize Buffer identity", () => {
     expect(Buffer.isBuffer(value.v)).toBe(true);
   });
 
+  test.each<[string, (buffer: Buffer) => unknown, (copy: any) => unknown]>([
+    ["an array, after numbers", b => [1, 2.5, b], it => it[2]],
+    ["a named property of an array of numbers", b => Object.assign([1, 2], { b }), it => it.b],
+    ["a sparse array", b => Object.assign([], { [2 ** 31]: b }), it => it[2 ** 31]],
+    ["a frozen array", b => Object.freeze([b]), it => it[0]],
+    ["a subclass of Array", b => class extends Array {}.of(b), it => it[0]],
+    ["an element of an object", b => ({ 0: b }), it => it[0]],
+    ["a sparse element of an object", b => ({ [2 ** 31]: b }), it => it[2 ** 31]],
+    ["an object without a prototype", b => ({ __proto__: null, b }), it => it.b],
+    ["a large object", b => ({ ...Object.fromEntries([...Array(500).keys()].map(i => ["k" + i, i])), b }), it => it.b],
+    ["a large Set", b => new Set([...Array(70_000).keys(), b]), it => [...it][70_000]],
+    ["a large Map", b => new Map([...Array(500).entries(), [500, b]]), it => it.get(500)],
+    // Node leaves these three out.
+    ["a hidden element of an array", b => Object.defineProperty([], 0, { value: b }), it => it[0]],
+    ["a named property of a Map", b => Object.assign(new Map(), { b }), it => it.b],
+    ["a named property of a Set", b => Object.assign(new Set(), { b }), it => it.b],
+  ])("a Buffer in %s", (_, wrap, unwrap) => {
+    const copy = unwrap(v8.deserialize(v8.serialize(wrap(Buffer.from("hi")))));
+    expect([Buffer.isBuffer(copy), String(copy)]).toEqual([true, "hi"]);
+  });
+
+  test.each([
+    ["an object", {}, "a"],
+    ["an element of an object", {}, "0"],
+    ["an array", [], "a"],
+    ["an element of an array", [], "0"],
+  ])("a getter of %s runs once", (_, holder, key) => {
+    let calls = 0;
+    Object.defineProperty(holder, key, { enumerable: true, get: () => ++calls });
+    const copy = v8.deserialize(v8.serialize(Object.assign(holder, { b: Buffer.from("hi") })));
+    expect([calls, copy[key], Buffer.isBuffer(copy.b)]).toEqual([1, 1, true]);
+  });
+
+  test("a Buffer in a property that is not serialized is not written", () => {
+    const b = Buffer.from("left out");
+    const bytes = v8.serialize([
+      { [Symbol()]: b },
+      Object.defineProperty({}, "b", { value: b }),
+      Object.create({ b }),
+      Object.assign(new Date(0), { b }),
+      Object.assign(new Error("x"), { b }),
+    ]);
+    expect(bytes.includes(b)).toBe(false);
+  });
+
+  test("Buffers and Uint8Arrays side by side", () => {
+    const copy = v8.deserialize(v8.serialize([new Uint8Array(1), Buffer.alloc(1), new Uint8Array(1)]));
+    expect(copy.map(Buffer.isBuffer)).toEqual([false, true, false]);
+  });
+
+  test.each([100, 5000])("%d objects that occur twice, in one call after another", count => {
+    const items = Array.from({ length: count }, () => ({ b: Buffer.alloc(1) }));
+    for (let round = 0; round < 2; round++) {
+      const copy = v8.deserialize(v8.serialize([...items, ...items]));
+      expect(new Set(copy.map(it => it.b).filter(Buffer.isBuffer)).size).toBe(count);
+    }
+  });
+
+  test("a Proxy is refused without running its traps", () => {
+    let calls = 0;
+    const proxy = new Proxy({}, { ownKeys: () => (calls++, []) });
+    expect(() => v8.serialize({ proxy })).toThrow(
+      expect.objectContaining({ name: "DataCloneError", message: "The object can not be cloned." }),
+    );
+    expect(calls).toBe(0);
+  });
+
   test("Buffer-free payloads keep the bare format (old readers still work)", () => {
     const jsc = require("bun:jsc");
     const bytes = v8.serialize({ n: 1, s: "x" });

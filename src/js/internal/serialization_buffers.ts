@@ -6,49 +6,22 @@ const { Buffer }: { Buffer: BufferConstructor } = require("node:buffer");
 const { isUint8Array } = require("node:util/types");
 const BufferPrototype = Buffer.prototype;
 const isBuffer = Buffer.isBuffer;
-const ObjectKeys = Object.keys;
-const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
-const ObjectPrototypeHasOwnProperty = Object.prototype.hasOwnProperty;
-const SafeSet = Set;
+const findUint8Arrays = $bindgen("StructuredClone.bind.ts", "findUint8Arrays");
 
 /** Returns null when `value` holds no Buffers, else the [value, buffers] envelope. */
 function tagBuffers(value: unknown): [unknown, unknown[]] | null {
-  let buffers: unknown[] | null = null;
-  let visited: Set<object> | null = null;
-  const stack = [value];
-  while (stack.length !== 0) {
-    const current = stack[stack.length - 1];
-    stack.length--;
-    if (current === null || typeof current !== "object") continue;
-    visited ??= new SafeSet();
-    if (visited.$has(current)) continue;
-    visited.$add(current);
-    if ($isTypedArrayView(current)) {
-      if (isBuffer(current)) $arrayPush((buffers ??= []), current);
-      // Other ArrayBuffer views round-trip with their type already.
-      continue;
-    }
-    if ($isMap(current)) {
-      current.$forEach((entry, key) => {
-        $arrayPush(stack, key);
-        $arrayPush(stack, entry);
-      });
-      continue;
-    }
-    if ($isSet(current)) {
-      current.$forEach(entry => $arrayPush(stack, entry));
-      continue;
-    }
-    // Objects, arrays and errors: the serializer walks own enumerable
-    // properties. Only data properties are descended so no getter runs here.
-    const keys = ObjectKeys(current);
-    for (let i = 0; i < keys.length; i++) {
-      const desc = ObjectGetOwnPropertyDescriptor(current, keys[i]);
-      if (desc && ObjectPrototypeHasOwnProperty.$call(desc, "value")) $arrayPush(stack, desc.value);
-    }
+  const views = findUint8Arrays(value);
+  if (views === null) return null;
+  const { length } = views;
+  let count = 0;
+  for (let i = 0; i < length; i++) {
+    const view = views[i];
+    if (isBuffer(view)) views[count++] = view;
   }
-  return buffers === null ? null : [value, buffers];
+  if (count === 0) return null;
+  if (count !== length) views.length = count;
+  return [value, views];
 }
 
 /**

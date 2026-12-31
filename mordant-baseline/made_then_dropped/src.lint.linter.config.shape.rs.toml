@@ -1,0 +1,2 @@
+[bun_lint]
+"made_then_dropped:src/lint/linter/config/shape.rs" = 1

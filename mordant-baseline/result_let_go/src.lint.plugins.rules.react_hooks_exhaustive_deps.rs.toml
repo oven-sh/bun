@@ -1,0 +1,2 @@
+[bun_lint_plugins]
+"result_let_go:src/lint/plugins/rules/react_hooks_exhaustive_deps.rs" = 2

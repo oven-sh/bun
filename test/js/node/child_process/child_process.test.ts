@@ -1364,6 +1364,19 @@ describe("spawn()", () => {
     },
   );
 
+  it.skipIf(isWindows)("stdin.destroy() emits its reason if the write that was backed up fails", async () => {
+    const child = spawn("sleep", ["30"], { env: bunEnv, stdio: ["pipe", "ignore", "ignore"] });
+    try {
+      expect(child.stdin!.write(Buffer.alloc(8 * 1024 * 1024))).toBe(false);
+      const closed = once(child.stdin!, "close");
+      child.stdin!.destroy(new Error("the reason"));
+      child.kill("SIGKILL");
+      await expect(closed).rejects.toThrow("the reason");
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+
   it.skipIf(isWindows)("stdin write to a child that exits before draining it fails with EPIPE", async () => {
     // The child exits with most of the 16 MiB (more than any socket buffer
     // holds) unread. Whether the kernel fails the next send or the exit handler

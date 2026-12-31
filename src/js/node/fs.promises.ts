@@ -1664,6 +1664,7 @@ function throwEBADFIfNecessary(fn: string, fd) {
 
 async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: AbortSignal | null) {
   const writer = Bun.file(fd).writer() as $Node.FileSink;
+  $bindgen("FileSink.bind.ts", "reportClosedReader")(writer);
 
   const mustRencode = !(encoding === "utf8" || encoding === "utf-8" || encoding === "binary" || encoding === "buffer");
 
@@ -1680,8 +1681,10 @@ async function writeFileAsyncIteratorInner(fd, iterable, encoding, signal: Abort
         throw $ERR_INVALID_ARG_TYPE("chunk", ["string", "ArrayBufferView", "ArrayBuffer"], chunk);
       }
 
-      const prom = writer.write(chunk);
+      const prom: unknown = writer.write(chunk);
       if ($isPromise(prom)) await prom;
+      // The sink took nothing. If an earlier chunk has failed, this throws why.
+      else if (prom === true) await writer.flush();
     }
   } finally {
     await writer.end();

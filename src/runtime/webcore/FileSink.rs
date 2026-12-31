@@ -50,8 +50,10 @@ pub(crate) struct FileSink {
     pub(crate) fd: Cell<Fd>,
 
     pub(crate) auto_flusher: AutoFlusher,
-    /// Why an auto-flush lost bytes with no promise or stream to tell. The next `flush()`, `end()` or `close()` throws it.
-    auto_flush_error: Cell<Option<sys::Error>>,
+    /// Why bytes were lost with no promise or stream to tell. The next `flush()`, `end()`, `close()` or `start()` throws it.
+    unreported_error: Cell<Option<sys::Error>>,
+    /// Whether they throw it if it is that the reader has left.
+    reports_closed_reader: Cell<bool>,
     run_pending_armed: Cell<bool>,
 
     /// While `assign_to_stream` (spawn stdin) or `pipe_stream` (`Bun.write`) pipes a stream in: the controller cell that holds the stream, `pipe_stream`'s done-promise and a JS failure value.
@@ -92,6 +94,12 @@ pub(crate) static LIVE_COUNT: AtomicI32 = AtomicI32::new(0);
 
 pub(crate) fn live_count() -> i32 {
     LIVE_COUNT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn report_closed_reader(sink: Option<&JSSink>) {
+    if let Some(sink) = sink {
+        sink.with_taken_sink(|sink| sink.reports_closed_reader.set(true));
+    }
 }
 
 /// `bun_sys` does not yet export
@@ -221,11 +229,6 @@ impl FileSink {
     }
 
     pub(crate) fn on_writer_io(&self, event: IoEvent) {
-        // A file writer calls `on_close`, which reads the error, before `on_error`.
-        #[cfg(windows)]
-        if let Some(err) = event.write_error() {
-            self.record_write_error(err);
-        }
         #[cfg(windows)]
         let is_teardown = event.is_write_teardown();
         self.writer.on_io(self, event);
@@ -310,18 +313,7 @@ impl WriteHandler for FileSink {
 
     fn on_error(&self, err: sys::Error) {
         bun_core::scoped_log!(FileSink, "onError({:?})", err);
-        self.record_write_error(&err);
-        if self.pending.is_pending() {
-            self.pending.set_result(Err(err));
-            if let Some(vm) = self.js_vm() {
-                if vm.is_inside_deferred_task_queue.get() {
-                    self.run_pending_later();
-                    return;
-                }
-            }
-
-            self.run_pending();
-        }
+        self.fail(err);
     }
 
     fn on_close(&self) {
@@ -677,6 +669,12 @@ impl FileSink {
         stream_start: &streams::Start,
         context: &bun_jsc::ScriptExecutionContext,
     ) -> sys::Result<()> {
+        self.take_unreported_error()?;
+        // Or the writes that follow would replace its result. Promise reactions run after `start()` returns.
+        if self.run_pending_armed.replace(false) {
+            self.pending.run();
+            self.js_sink_ref.clear();
+        }
         match stream_start {
             streams::Start::Err(err) => {
                 return sys::Result::Err(err.clone());
@@ -692,6 +690,11 @@ impl FileSink {
                 }
             }
             _ => {}
+        }
+        // The Windows writer sends what was queued as it starts.
+        #[cfg(windows)]
+        if let Some(err) = self.unreported_error.take() {
+            return sys::Result::Err(err);
         }
 
         self.done.set(false);
@@ -731,15 +734,8 @@ impl FileSink {
             WriteResult::Err(err) => {
                 self.update_ref(false);
                 // On POSIX and for a disk file, `flush()` does not call `on_error`, and `pending` still has `Ok(consumed)`.
-                self.record_write_error(&err);
-                self.done.set(true);
-                if self.pending.is_pending() {
-                    self.pending.set_result(Err(err));
-                } else if self.pipe.cell().is_none() && !self.reader_closed() {
-                    self.auto_flush_error.set(Some(err));
-                }
+                self.fail(err);
                 self.writer.end(self);
-                self.run_pending_later();
                 self.auto_flusher.registered.set(false);
                 return false;
             }
@@ -765,8 +761,10 @@ impl FileSink {
         is_registered
     }
 
-    fn take_auto_flush_error(&self) -> sys::Result<()> {
-        self.auto_flush_error.take().map_or(Ok(()), Err)
+    fn take_unreported_error(&self) -> sys::Result<()> {
+        (self.unreported_error.take())
+            .filter(|err| self.reports_closed_reader.get() || !is_reader_closed(err))
+            .map_or(Ok(()), Err)
     }
 
     pub(crate) fn flush_from_js(
@@ -781,7 +779,7 @@ impl FileSink {
         }
 
         if self.done.get() {
-            self.take_auto_flush_error()?;
+            self.take_unreported_error()?;
             return sys::Result::Ok(JSValue::UNDEFINED);
         }
 
@@ -895,9 +893,24 @@ impl FileSink {
         self.record_stream_error(streams::StreamError::Error(err.clone()));
     }
 
+    /// Runs no JS: the writer has yet to close, and may be inside a `write()` that has to return the pending promise.
+    fn fail(&self, err: sys::Error) {
+        self.record_write_error(&err);
+        self.done.set(true);
+        #[cfg(windows)]
+        self.writer.discard_queued();
+        // `on_close` can drop the last other ref, and a native source calls `end` after the `write` that failed.
+        self.run_pending_later();
+        if self.pending.is_pending() {
+            return self.pending.set_result(Err(err));
+        }
+        if self.pipe.cell().is_none() {
+            self.unreported_error.set(Some(err));
+        }
+    }
+
     fn note_write_error(&self, err: &sys::Error) {
-        if !self.has_stream_error() && matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET)
-        {
+        if !self.has_stream_error() && is_reader_closed(err) {
             self.reader_closed.set(true);
         }
     }
@@ -989,7 +1002,7 @@ impl FileSink {
 
     pub(crate) fn end(&self, _err: Option<sys::Error>) -> sys::Result<()> {
         if self.done.get() {
-            return self.take_auto_flush_error();
+            return self.take_unreported_error();
         }
 
         // A backpressured `write()` may have left its promise in `self.pending`;
@@ -1048,7 +1061,7 @@ impl FileSink {
             if self.pending.is_pending() {
                 return sys::Result::Ok(self.pending.promise(cx));
             }
-            self.take_auto_flush_error()?;
+            self.take_unreported_error()?;
             return sys::Result::Ok(JSValue::js_number(self.written.get() as f64));
         }
 
@@ -1128,6 +1141,10 @@ impl FileSink {
     pub(crate) fn update_ref(&self, value: bool) {
         self.writer.update_ref(value);
     }
+}
+
+fn is_reader_closed(err: &sys::Error) -> bool {
+    matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET)
 }
 
 pub(crate) type JSSink = crate::webcore::sink::JSSink<FileSink>;
@@ -1247,7 +1264,18 @@ impl FileSink {
                     self.run_pending_later();
                     return streams::Writable::Pending(&self.pending);
                 }
+                // The writer may have called `on_error` with it too.
+                self.unreported_error.set(None);
                 streams::Writable::Err(err)
+            }
+            // No poll could be registered for the rest, so `on_error` and `on_close` have run.
+            WriteResult::Pending(_) if self.done.get() => {
+                // A pump would wait for `ready`, as above.
+                if self.pending.is_pending() && self.pump_promise_ref.is_none() {
+                    return streams::Writable::Pending(&self.pending);
+                }
+                (self.unreported_error.take())
+                    .map_or(streams::Writable::Done, streams::Writable::Err)
             }
             WriteResult::Pending(_) => {
                 // On Windows `inflight_write_ref` keeps the sink alive.
@@ -1299,7 +1327,8 @@ impl FileSink {
             force_sync: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
-            auto_flush_error: Cell::new(None),
+            unreported_error: Cell::new(None),
+            reports_closed_reader: Cell::new(false),
             run_pending_armed: Cell::new(false),
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),

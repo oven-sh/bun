@@ -839,7 +839,10 @@ writeStreamPrototype._destroy = function (err, cb) {
     try {
       const end = sink.end(err);
       if ($isPromise(end)) {
-        end.then(() => cb(err), cb);
+        end.then(
+          () => cb(err),
+          writeError => cb(err || writeError),
+        );
         return;
       }
     } catch (writeError) {

@@ -204,6 +204,35 @@ await p.exited;
 console.log(JSON.stringify({ cancelReason, childTruncated: childGot < total, exitCode: p.exitCode }));
 `;
 
+// Bun.spawn stdin: a small write is sent after write() has returned. The failure ends the child's input.
+const STDIN_BUFFERED_FIXTURE = /* js */ `
+const p = Bun.spawn(["sh", "-c", "exec wc -c"], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+const { stdin } = p;
+const write = stdin.write("small");
+const childGot = Number((await p.stdout.text()).trim());
+await p.exited;
+const end = await Promise.try(() => stdin.end()).then(() => "ok", e => e.code);
+console.log(JSON.stringify({ write, childGot, end }));
+`;
+
+// The same through node:child_process, where it is destroy() that ends the sink.
+const CHILD_PROCESS_STDIN_BUFFERED_FIXTURE = /* js */ `
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+async function errorOf(reason) {
+  const child = spawn("sh", ["-c", "cat; echo eof; exec sleep 30"], { stdio: ["pipe", "pipe", "inherit"] });
+  try {
+    child.stdin.write("small");
+    await once(child.stdout, "data");
+    child.stdin.destroy(reason);
+    return await once(child.stdin, "close").then(() => "no error", error => error.code ?? error.message);
+  } finally {
+    child.kill();
+  }
+}
+console.log(JSON.stringify([await errorOf(), await errorOf(new Error("the reason"))]));
+`;
+
 // Bun.spawn stdout: the read rejects with the error and the child's write end
 // sees the close, so exited settles.
 const STDOUT_STREAM_FIXTURE = /* js */ `
@@ -383,6 +412,8 @@ beforeAll(async () => {
   dir = tempDir("spawn-stdio-syscall-error", {
     "shim.c": SHIM_C,
     "stdin-stream.mjs": STDIN_STREAM_FIXTURE,
+    "stdin-buffered.mjs": STDIN_BUFFERED_FIXTURE,
+    "child-process-stdin-buffered.mjs": CHILD_PROCESS_STDIN_BUFFERED_FIXTURE,
     "stdout-stream.mjs": STDOUT_STREAM_FIXTURE,
     "stdout-stream-bytes.mjs": STDOUT_STREAM_BYTES_FIXTURE,
     "stdout-text.mjs": STDOUT_TEXT_FIXTURE,
@@ -607,6 +638,22 @@ describe.skipIf(!isLinux || !cc)("subprocess stdio syscall errors", () => {
         stderr: "",
         exitCode: 0,
       });
+    });
+  });
+
+  test.concurrent("Bun.spawn: stdin.end() throws the error of a buffered write", async () => {
+    expect(await runWithFault("stdin-buffered.mjs", { SPAWN_FAULT_SEND_AT: "1" })).toEqual({
+      parsed: { write: 5, childGot: 0, end: "ENOBUFS" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("child_process: stdin.destroy() emits its reason, or the error of a buffered write", async () => {
+    expect(await runWithFault("child-process-stdin-buffered.mjs", { SPAWN_FAULT_SEND_AT: "1" })).toEqual({
+      parsed: ["ENOBUFS", "the reason"],
+      stderr: "",
+      exitCode: 0,
     });
   });
 });

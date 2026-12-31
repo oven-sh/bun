@@ -15,6 +15,7 @@ import {
 } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "node:path";
+import { fill, openFifo } from "../io/fifo-helpers";
 
 const descriptorsOfProcess = isLinux ? "/proc/self/fd" : isMacOS ? "/dev/fd" : undefined;
 
@@ -1706,6 +1707,390 @@ it.each<[string, string, string | Buffer]>([
   } finally {
     fs.closeSync(fd);
   }
+});
+
+describe("a buffered write that fails after write() has returned", () => {
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  const outcomeOf = (call: () => unknown) =>
+    Promise.try(call).then(
+      () => "ok",
+      error => error.code,
+    );
+
+  function spawnScript(script: string, stdin: "pipe" | "ignore" | number, ...args: string[]) {
+    const proc = Bun.spawn({ cmd: [bunExe(), "-e", script, ...args], env: bunEnv, stdin, stdout: "pipe" });
+    const output = proc.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    return Object.assign(proc, {
+      async says(line: string) {
+        let said = "";
+        for (let chunk; !said.endsWith("\n") && !(chunk = await output.read()).done;) said += chunk.value;
+        expect(said).toBe(line + "\n");
+      },
+    });
+  }
+
+  async function run(dir: string, script: string) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const fs = require("node:fs");
+         const outcomeOf = call => Promise.try(call).then(() => "ok", error => error.code);
+         ${script}`,
+      ],
+      cwd: dir,
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it.concurrent.each(["flush", "end", "close", "start"])("is thrown once, by %s()", async method => {
+    using dir = tempDir("filesink-deferred-error", { "read-only": "" });
+    const fd = fs.openSync(join(String(dir), "read-only"), "r");
+    try {
+      const writer: any = Bun.file(fd).writer();
+      expect(writer.write("buffered")).toBe(8);
+      await nextTurn();
+      // Not a rejection, which would be unhandled for the callers that do not await write().
+      expect(writer.write("more")).toBe(true);
+      expect(await outcomeOf(() => writer[method]())).toBe("EBADF");
+      expect(await outcomeOf(() => writer[method]())).toBe("ok");
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  it.concurrent("is thrown by start({ path }) before it creates the file", async () => {
+    using dir = tempDir("filesink-deferred-error-start", { "read-only": "" });
+    const path = join(String(dir), "next.txt");
+    const fd = fs.openSync(join(String(dir), "read-only"), "r");
+    try {
+      const writer: any = Bun.file(fd).writer();
+      writer.write("buffered");
+      await nextTurn();
+      expect(await outcomeOf(() => writer.start({ path }))).toBe("EBADF");
+      expect(fs.existsSync(path)).toBe(false);
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  // Not concurrent: the poll finds out only if this process is idle. The flush that follows every script would be first.
+  it.skipIf(!isPosix)("rejects fs.promises.writeFile() if a full pipe delayed it", async () => {
+    using dir = tempDir("filesink-deferred-poll-error", {});
+    using fifo = openFifo(String(dir));
+    await using reader = spawnScript(
+      `process.on("SIGHUP", () => (require("fs").closeSync(0), console.log("closed")));
+       console.log("ready");
+       setInterval(() => {}, 1e9);`,
+      fifo.reader,
+    );
+    await reader.says("ready");
+    fifo.close(fifo.reader);
+    fill(fifo.writer);
+    async function* source() {
+      yield "buffered";
+      await nextTurn();
+      reader.kill("SIGHUP");
+      await reader.says("closed");
+      await nextTurn();
+    }
+    expect(await outcomeOf(() => fs.promises.writeFile(fifo.path, source()))).toBe("EPIPE");
+  });
+
+  it.concurrent("cancels a stream that Bun.write() pipes in, and is reported only by Bun.write()", async () => {
+    using dir = tempDir("filesink-deferred-error-piped", { "read-only": "" });
+    const result = await run(
+      String(dir),
+      `const stream = new ReadableStream({
+         type: "direct",
+         pull(controller) {
+           controller.write("buffered");
+           return new Promise(() => {});
+         },
+         cancel(reason) {
+           console.log("cancel", reason.code);
+         },
+       });
+       console.log(await outcomeOf(() => Bun.write(Bun.file(fs.openSync("read-only", "r")), stream)));`,
+    );
+    expect(result).toEqual({ stdout: "cancel EBADF\nEBADF\n", stderr: "", exitCode: 0 });
+  });
+
+  describe.concurrent.skipIf(!isLinux)("when no poll can be armed", () => {
+    async function runWithFifos(script: string) {
+      using dir = tempDir("filesink-cannot-poll", {});
+      mkfifo(join(String(dir), "first"));
+      mkfifo(join(String(dir), "second"));
+      return await run(
+        String(dir),
+        `const open = path => fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+         const fd = open("first");
+         // Another FIFO takes the number of the sink's descriptor, for which epoll has no entry.
+         function replaceDescriptor() {
+           const copy = fs.readdirSync("/proc/self/fd").map(Number).find(other => {
+             try {
+               return other !== fd && fs.readlinkSync("/proc/self/fd/" + other).endsWith("/first");
+             } catch {}
+           });
+           fs.closeSync(copy);
+           if (open("second") !== copy) throw new Error("the number was not reused");
+           // Or the entry of the first FIFO would outlive the poll that it points to.
+           fs.closeSync(fd);
+         }
+         ${script}`,
+      );
+    }
+
+    it.each([
+      ["is buffered", 0, 8, { shared: false, write: "ok", end: "ENOENT" }],
+      ["backs up", 0, 1024 * 1024, { shared: false, write: "ENOENT", end: "ok" }],
+      ["is queued behind another", 1024 * 1024, 8, { shared: true, write: "ENOENT", end: "ok" }],
+    ])("is reported once for a write that %s", async (_, earlierSize, size, expected) => {
+      const result = await runWithFifos(
+        `const writer = Bun.file(fd).writer();
+         const earlier = writer.write(Buffer.alloc(${earlierSize}));
+         replaceDescriptor();
+         const written = writer.write(Buffer.alloc(${size}));
+         const write = await outcomeOf(() => written);
+         const end = await outcomeOf(() => writer.end());
+         writer.start({ path: "next.txt" });
+         writer.write("next");
+         await writer.end();
+         const next = fs.readFileSync("next.txt", "utf8").slice(0, 16);
+         console.log(JSON.stringify({ shared: written === earlier, write, end, next }));`,
+      );
+      expect(result).toEqual({ stdout: JSON.stringify({ ...expected, next: "next" }) + "\n", stderr: "", exitCode: 0 });
+    });
+
+    it("rejects the pending write() even if start() comes first", async () => {
+      const result = await runWithFifos(
+        `const writer = Bun.file(fd).writer();
+         const earlier = outcomeOf(() => writer.write(Buffer.alloc(1024 * 1024)));
+         replaceDescriptor();
+         writer.write("queued");
+         writer.start({ path: "next.txt" });
+         writer.write("next");
+         await writer.end();
+         console.log(await earlier, fs.readFileSync("next.txt", "utf8").slice(0, 16));`,
+      );
+      expect(result).toEqual({ stdout: "ENOENT next\n", stderr: "", exitCode: 0 });
+    });
+
+    it("is reported by the Bun.write() of a stream that a flush has resumed", async () => {
+      const result = await runWithFifos(
+        `const { liveCount } = require("bun:internal-for-testing").fileSinkInternals;
+         const before = liveCount();
+         const cancelled = Promise.withResolvers();
+         const source = new ReadableStream({
+           start(controller) {
+             controller.enqueue(new Uint8Array(70000));
+             controller.enqueue(new Uint8Array(1024 * 1024));
+           },
+           cancel: reason => cancelled.resolve(reason.code),
+         });
+         const written = outcomeOf(() => Bun.write(Bun.file(fd), source));
+         await new Promise(resolve => setImmediate(resolve));
+         // The second FIFO has room for the rest of the first chunk.
+         replaceDescriptor();
+         const outcomes = [await written, await cancelled.promise];
+         await new Promise(resolve => setImmediate(resolve));
+         console.log(...outcomes, "leaked", liveCount() - before);`,
+      );
+      expect(result).toEqual({ stdout: "ENOENT ENOENT leaked 0\n", stderr: "", exitCode: 0 });
+    });
+
+    // `send()` makes the source deliver more than a FIFO holds.
+    it.each([
+      [
+        "a response body",
+        `let controller;
+         using server = Bun.serve({
+           port: 0,
+           fetch: () => new Response(new ReadableStream({ start: c => void (controller = c).enqueue(new Uint8Array(1)) })),
+         });
+         const source = await fetch(server.url);
+         const send = () => controller.enqueue(new Uint8Array(1024 * 1024));`,
+      ],
+      [
+        "the stdout of a process",
+        `await using child = Bun.spawn(["sh", "-c", "read _; exec head -c 1048576 /dev/zero"], { stdin: "pipe", stderr: "ignore" });
+         const source = new Response(child.stdout);
+         const send = () => (child.stdin.write("\\n"), child.stdin.end());`,
+      ],
+      [
+        "a direct stream",
+        `const { promise, resolve: send } = Promise.withResolvers();
+         const source = new ReadableStream({
+           type: "direct",
+           async pull(controller) {
+             await promise;
+             await controller.write(new Uint8Array(1024 * 1024));
+             controller.close();
+           },
+         });`,
+      ],
+    ])("is reported by the Bun.write() that pipes in %s", async (_, source) => {
+      const result = await runWithFifos(
+        `${source}
+         const written = outcomeOf(() => Bun.write(Bun.file(fd), source));
+         replaceDescriptor();
+         const full = open("second");
+         try {
+           for (;;) fs.writeSync(full, Buffer.alloc(4096));
+         } catch {}
+         send();
+         console.log(await written);`,
+      );
+      expect(result).toEqual({ stdout: "ENOENT\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  describe.concurrent.skipIf(!isWindows)("on a named pipe", () => {
+    // Accepts and never reads.
+    function spawnServer() {
+      const path = `\\\\.\\pipe\\filesink-${crypto.randomUUID()}`;
+      const server = spawnScript(
+        `require("net")
+           .createServer({ pauseOnConnect: true }, () => console.log("accepted"))
+           .listen(process.argv[1], () => console.log("listening"))`,
+        "ignore",
+        path,
+      );
+      return Object.assign(server, {
+        async connect() {
+          await server.says("listening");
+          const writer = Bun.file(path).writer();
+          await server.says("accepted");
+          return writer;
+        },
+      });
+    }
+
+    it("does not leave the end() that follows a rejected write() pending", async () => {
+      await using server = spawnServer();
+      const writer = await server.connect();
+      writer.write(Buffer.alloc(1024 * 1024));
+      const queued = writer.write("queued");
+      expect(queued).toBeInstanceOf(Promise);
+      const outcomes = outcomeOf(() => queued).then(async write => [write, await outcomeOf(() => writer.end())]);
+      server.kill();
+      expect(await outcomes).toEqual(["EPIPE", "ok"]);
+    });
+
+    it("does not send a rejected chunk to the file that start() opens", async () => {
+      using dir = tempDir("filesink-pipe-restart", {});
+      const path = join(String(dir), "next.txt");
+      await using server = spawnServer();
+      const writer: any = await server.connect();
+      writer.write(Buffer.alloc(1024 * 1024));
+      const queued = outcomeOf(() => writer.write("queued"));
+      server.kill();
+      expect(await queued).toBe("EPIPE");
+      writer.start({ path });
+      writer.write("next");
+      await writer.end();
+      expect(fs.readFileSync(path, "utf8")).toBe("next");
+    });
+
+    // An overlapped write to a pipe with no reader fails before it is queued.
+    it.each([
+      [
+        "start()",
+        "has left",
+        `const writer = Bun.file("first.txt").writer();
+         writer.write("buffered");
+         console.log(await outcomeOf(() => writer.start({ fd })), await outcomeOf(() => writer.end()));`,
+        "EPIPE ok",
+      ],
+      [
+        "write()",
+        "has left",
+        `const writer = Bun.file(fd).writer();
+         console.log(await outcomeOf(() => writer.write("refused")), await outcomeOf(() => writer.end()));`,
+        "EPIPE ok",
+      ],
+      [
+        "write()",
+        "has yet to connect",
+        `const writer = Bun.file(fd).writer();
+         const write = await outcomeOf(() => writer.write("refused"));
+         console.log(["ok", "EPIPE"].includes(write) ? write : "failed", await outcomeOf(() => writer.end()));`,
+        "failed ok",
+      ],
+      [
+        "Bun.write()",
+        "has left",
+        `await using child = Bun.spawn([process.execPath, "-e", "process.stdin.pipe(process.stdout)"], { stdin: "pipe" });
+         const written = outcomeOf(() => Bun.write(Bun.file(fd), new Response(child.stdout)));
+         child.stdin.write("refused");
+         console.log(await written);`,
+        "EPIPE",
+      ],
+    ])("is reported once, by %s, if the reader %s", async (_, reader, script, expected) => {
+      using dir = tempDir("filesink-broken-pipe", {});
+      const result = await run(
+        String(dir),
+        String.raw`
+          const { CreateNamedPipeW } = require("bun:ffi").dlopen("kernel32.dll", {
+            CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
+          }).symbols;
+          const PIPE_ACCESS_DUPLEX = 3;
+          const FILE_FLAG_OVERLAPPED = 0x40000000;
+          const path = "\\\\.\\pipe\\filesink-" + crypto.randomUUID();
+          const name = Buffer.from(path + "\0", "utf16le");
+          const windowsHandle = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 0, 0, 0, null);
+          if (${reader === "has left"}) fs.closeSync(fs.openSync(path, "r"));
+          const { fd } = fs.createReadStream(null, { windowsHandle, autoClose: false });
+          ${script}
+        `,
+      );
+      expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  // A write to a device is still in flight when the call returns.
+  it.concurrent.skipIf(!isWindows)("is reported for a device", async () => {
+    using dir = tempDir("filesink-deferred-error-device", {});
+    const result = await run(
+      String(dir),
+      String.raw`
+        const device = () => Bun.file(fs.openSync("\\\\.\\NUL", "r"));
+        const ignored = device().writer();
+        console.log(ignored.write("refused"));
+
+        const restarted = device().writer();
+        restarted.write("refused");
+        console.log(await outcomeOf(() => restarted.flush()));
+        restarted.start({ path: "next.txt" });
+        await new Promise(resolve => setImmediate(resolve));
+        restarted.write("next");
+        await restarted.end();
+        console.log(fs.readFileSync("next.txt", "utf8"));
+
+        console.log(await outcomeOf(() => Bun.write(device(), new Blob(["refused"]).stream())));
+        console.log(await outcomeOf(() => ignored.end()), await outcomeOf(() => ignored.end()));
+      `,
+    );
+    expect(result).toEqual({ stdout: "7\nEBADF\nnext\nEBADF\nEBADF ok\n", stderr: "", exitCode: 0 });
+  });
+
+  // A write cannot tell that from an exit, and the stdin of a process that has exited throws nothing.
+  // On Windows closeSync(0) leaves the handle open.
+  it.concurrent.skipIf(!isPosix)("is not thrown by the stdin of a process that has stopped reading", async () => {
+    await using proc = spawnScript(
+      `require("fs").closeSync(0); console.log("closed"); setInterval(() => {}, 1e9)`,
+      "pipe",
+    );
+    await proc.says("closed");
+    const stdin: any = proc.stdin;
+    expect(stdin.write("buffered")).toBe(8);
+    await nextTurn();
+    expect(stdin.write("more")).toBe(true);
+    expect(await outcomeOf(() => stdin.end())).toBe("ok");
+  });
 });
 
 it("throws on invalid writer options instead of crashing", async () => {

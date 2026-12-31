@@ -607,7 +607,7 @@ export default b.declarations(
     },
   ]),
 
-  extendAll(["FileSink"], "%FileSink%"),
+  extendAll(["FileSink"], "%FileSink%", ...nativeBindings("Bindgen", "FileSink.bind.ts", "reportClosedReader")),
 
   extendAll(["WebAssembly"], "node:wasi"),
   // The loader makes the module of a WebAssembly file as it makes that of a data file.

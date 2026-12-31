@@ -38,8 +38,9 @@ function sourceIdentifier(source: Source): string | undefined {
 }
 
 /**
- * (macro_name, value) pairs. Values that can't be determined are omitted
- * from output (CMake behavior — consumers check #ifdef).
+ * (macro_name, value) pairs. A value that can't be determined is left out.
+ * The constants are `constexpr`, not macros: BunProcess.cpp doesn't compile
+ * if it names one that is missing.
  */
 function computeVersions(cfg: Config): [string, string][] {
   const versions: [string, string][] = [];
@@ -57,7 +58,7 @@ function computeVersions(cfg: Config): [string, string][] {
     } else if (id !== undefined) {
       versions.push([dep.versionMacro, id]);
     }
-    // local/in-tree with no identifier: omit (consumer does #ifdef)
+    // local/in-tree with no identifier: no constant.
   }
 
   // ─── Non-dep versions ───
@@ -100,6 +101,9 @@ export function generateDepVersionsHeader(n: Graph, cfg: Config): string {
     "",
     "// C string constants for easy access",
     ...versions.map(([name, val]) => `static constexpr const char* BUN_VERSION_${name} = "${val}";`),
+    "",
+    // constructVersions() in BunProcess.cpp asserts that its table has a row for each of these.
+    `#define BUN_FOR_EACH_VERSION_CONSTANT(V) ${versions.map(([name]) => `V(BUN_VERSION_${name})`).join(" ")}`,
     "",
     "#ifdef __cplusplus",
     "}",

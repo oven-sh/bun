@@ -23,6 +23,7 @@ export const lsxpackDefines = { LSXPACK_MAX_STRLEN: 0xffff_ffff }; // UINT32_MAX
 
 export const lsqpack: Dependency = {
   name: "lsqpack",
+  versionMacro: "LSQPACK",
 
   source: () => ({
     kind: "github-archive",

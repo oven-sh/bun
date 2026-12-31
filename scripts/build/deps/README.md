@@ -10,7 +10,10 @@ libraries/headers it provides.
 2. Fill in `name`, `repo`, `commit`, `sha256`, `sources`, `includes`, `provides.includes`
 3. Add `import { <name> } from "./<name>.ts"` + entry in `allDeps` array in `index.ts`
 4. Add the name to `DepName` in `../source.ts`
-5. `bun run scripts/build/phase3-test.ts` to verify it builds
+5. Set `versionMacro` and give it its `process.versions` key: a row in `versions[]` in
+   `constructVersions()` (`src/jsc/bindings/BunProcess.cpp`) and an entry in the `deps` map of the
+   `process.versions` test (`test/js/node/process/process.test.js`)
+6. `bun run scripts/build/phase3-test.ts` to verify it builds
 
 That's it. For most deps you're done. A dep with several libraries, its own
 generators or helper executables adds `groups` and `steps` to the same
@@ -30,6 +33,8 @@ Case-sensitive filesystems enforce this.
 1. Delete `<name>.ts`
 2. Remove from `allDeps` in `index.ts`, and from `DepName` in `../source.ts`
 3. If any other dep has `fetchDeps: ["<name>"]`, remove that reference
+4. Delete its row in `versions[]` in `constructVersions()` and its entry in the `process.versions`
+   test. A key that Node.js doesn't have goes with its library.
 
 ## Updating a commit
 
@@ -103,8 +108,9 @@ export const mydep: Dependency = {
     sha256: "...",
   }),
 
-  // Optional: macro name for bun_dependency_versions.h (process.versions).
-  // Omit if this dep shouldn't appear there.
+  // BUN_VERSION_MYDEP in bun_dependency_versions.h: this dep's commit, for
+  // its process.versions key. BunProcess.cpp doesn't compile until
+  // constructVersions() has a row for it.
   versionMacro: "MYDEP",
 
   // Optional: .patch files applied after extraction.

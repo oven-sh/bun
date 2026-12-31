@@ -422,10 +422,12 @@ export interface Dependency {
    * `BUN_VERSION_<macro>`. The value is derived from
    * `source(cfg)`: `github-archive.commit`, `prebuilt.identity`, etc.
    *
-   * Omit for deps that shouldn't appear in `process.versions` (e.g.
-   * nodejs-headers — they're build-time only). The naming is constrained
-   * by what BunProcess.cpp already expects; some have `_HASH` suffix for
-   * historical reasons.
+   * `constructVersions` in BunProcess.cpp needs a row for the constant, or
+   * it doesn't compile: that row is the dep's `process.versions` key.
+   *
+   * Omit only where there is no pin to report (nodejs-headers, sqlite), and
+   * add the dep to the list in
+   * test/internal/source-lints/webkit-prebuilt-url.test.ts.
    */
   versionMacro?: string;
 }

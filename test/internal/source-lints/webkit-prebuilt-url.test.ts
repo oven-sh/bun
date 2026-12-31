@@ -13,6 +13,7 @@ import {
   type PartialConfig,
   type Toolchain,
 } from "../../../scripts/build/config.ts";
+import { allDeps } from "../../../scripts/build/deps/index.ts";
 import { previewCommit, webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
 import { pinnedSha256 } from "../../../scripts/build/download.ts";
 
@@ -94,6 +95,15 @@ describe("process.versions.webkit", () => {
     expect(() => previewCommit(preview, "01234567")).toThrow("doesn't belong to");
     expect(() => previewCommit(preview, commit.replace("0", "f"))).toThrow("doesn't belong to");
     expect(() => previewCommit(commit, commit)).toThrow("doesn't belong to");
+  });
+});
+
+describe("process.versions", () => {
+  test("has the pin of every dependency that has one", () => {
+    // Neither has a pin of its own to report: `node`, `v8` and `modules` are REPORTED_NODEJS_*, and `sqlite` is what
+    // sqlite3_libversion() returns at run time. Every other dependency sets `versionMacro`, and constructVersions()
+    // in BunProcess.cpp doesn't compile without a row for its constant.
+    expect(allDeps.filter(dep => dep.versionMacro === undefined).map(dep => dep.name)).toEqual(["nodejs", "sqlite"]);
   });
 });
 

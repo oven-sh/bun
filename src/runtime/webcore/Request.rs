@@ -1406,10 +1406,7 @@ impl Request {
     /// A copy with its own headers and body, at `url` if there is one.
     fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
         self.ensure_url();
-        let body = match self.body_value() {
-            BodyValue::Used if js_threads::enabled() => BodyValue::Used,
-            _ => self.clone_body_value_via_cached_stream(cx)?,
-        };
+        let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
         Ok(Self::from_members(
             url.unwrap_or_else(|| self.url.get().clone()),

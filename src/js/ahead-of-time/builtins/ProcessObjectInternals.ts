@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 562ff1bdede446ee1c9bf4108d097aee554b504241d53117620b00467df72137.
+// Written against that file with the SHA-256 dc754760205f8d861f0f96a277bd8fb9ee3bfa55da3fd84b5315036ecde13039.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -111,8 +111,10 @@ export function getStdioWriteStream(
     };
   }
 
-  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
-  if (USES_THREADS) require("internal/threads").markAsStandardOutput(stream);
+  if (USES_THREADS) {
+    require("internal/threads").exemptFromOwnerCheck(stream);
+    require("internal/threads").markAsStandardOutput(stream);
+  }
 
   stream._isStdio = true;
   stream.fd = fd;

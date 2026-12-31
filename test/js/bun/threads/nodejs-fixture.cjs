@@ -482,7 +482,13 @@ const cases = {
       const shared = promises.finished(stream.end().resume());
       assert.deepStrictEqual(await Promise.all([called, new Thread(() => shared).asyncJoin()]), [undefined, undefined]);
       await isRefused(stream);
-      for (const output of [process.stdout, process.stderr]) finished(output, assert.fail)();
+      for (const output of [
+        process.stdout,
+        process.stderr,
+        new Proxy(process.stdout, {}),
+        Object.create(process.stdout),
+      ])
+        finished(output, assert.fail)();
     });
   },
 
@@ -1737,6 +1743,32 @@ const cases = {
     );
     refusesListeners(lines);
     assert.deepStrictEqual(await Array.fromAsync(lines), ["b"]);
+  },
+
+  async "a loop over the lines of a readline interface outlives its thread"() {
+    for (const last of ["b", undefined]) {
+      const job = Promise.withResolvers();
+      const heard = [];
+      async function read() {
+        const input = new (require("node:stream").PassThrough)().end("a\nb\nc\n");
+        for await (const line of require("node:readline").createInterface({ input })) {
+          await job.promise;
+          heard.push(line);
+          if (line === last) break;
+        }
+      }
+      const { loop } = await new Thread(() => ({ loop: read() })).asyncJoin();
+      job.resolve();
+      await loop;
+      assert.strictEqual(heard.join(""), last ? "ab" : "abc");
+    }
+    const unfinished = await new Thread(() => {
+      const input = new (require("node:stream").PassThrough)();
+      input.write("a\n");
+      return require("node:readline").createInterface({ input })[Symbol.asyncIterator]();
+    }).asyncJoin();
+    assert.strictEqual((await unfinished.next()).value, "a");
+    assert.throws(() => unfinished.next(), ConcurrentAccessError);
   },
 
   async "no built-in module changes the stack traces of other threads"() {

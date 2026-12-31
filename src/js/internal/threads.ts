@@ -349,8 +349,12 @@ function checkReaderOfLines(lines: object): void {
 function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): void {
   const guarded = (method: Function) =>
     function (this: unknown, argument?: unknown) {
-      checkReaderOfLines(lines);
-      return method.$call(this, argument);
+      if (!isOfAnotherThread(lines)) return method.$call(this, argument);
+      // A loop that its Thread doesn't wait for goes on elsewhere once that has ended, but no more lines come.
+      if (!isOfEndedThread(lines)) checkReaderOfLines(lines);
+      const result = method.$call(this, argument);
+      if ($isPromise(result) && $isPromisePending(result)) checkReaderOfLines(lines);
+      return result;
     };
   iterator.next = guarded(iterator.next);
   iterator.return = guarded(iterator.return!);
@@ -516,10 +520,11 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
+/** By their state, which a Proxy or an heir of one has too. */
 const standardOutputs = new SafeWeakMap<object, true>();
 
-function markAsStandardOutput(stream: object): void {
-  WeakMapPrototypeSet.$call(standardOutputs, stream, true);
+function markAsStandardOutput(stream: any): void {
+  WeakMapPrototypeSet.$call(standardOutputs, stream._writableState, true);
 }
 
 /** finished() tests a stream's state and then listens, so it would miss what the stream's thread does in between. */
@@ -531,7 +536,7 @@ function checkForFinished(stream: any): void {
     takeOwnership(stream);
   }
   if (owner === currentThread().owner || !isOfAnotherThread(stream, owner)) return;
-  if (WeakMapPrototypeGet.$call(standardOutputs, stream)) return;
+  if (WeakMapPrototypeGet.$call(standardOutputs, stream._writableState)) return;
   throwConcurrentAccessError(
     "finished() can't wait for a stream of another thread. Call it on the stream's thread, and share the promise",
   );

@@ -87,8 +87,10 @@ export function getStdioWriteStream(
     };
   }
 
-  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
-  if (USES_THREADS) require("internal/threads").markAsStandardOutput(stream);
+  if (USES_THREADS) {
+    require("internal/threads").exemptFromOwnerCheck(stream);
+    require("internal/threads").markAsStandardOutput(stream);
+  }
 
   stream._isStdio = true;
   stream.fd = fd;

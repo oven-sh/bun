@@ -216,7 +216,7 @@ function InterfaceConstructor(
   completer?: Completer,
   terminal?: boolean,
 ) {
-  if (USES_THREADS) require("internal/threads").takeOwnership(this);
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(this);
   this[kSawReturnAt] = 0;
   // upstream-todo(BridgeAR): Document this property. The name is not ideal, so we
   // might want to expose an alias and document that instead.

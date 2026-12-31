@@ -515,10 +515,6 @@ const cases = {
         );
         await assert.rejects(send(kept), { name: "AbortError" });
         await assert.rejects(kept.text(), { name: "AbortError" });
-        await assert.rejects(async () => send(copy(kept)));
-        const used = copy(await answered({ method: "POST", body: "c" }));
-        await assert.rejects(used.text(), { name: "AbortError" });
-        await assert.rejects(run(async () => send(copy(used))));
         same(await (await answered()).text(), "");
         same(await send(copy(kept)), "b");
       }

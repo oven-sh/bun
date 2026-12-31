@@ -19,6 +19,8 @@ pub(crate) struct Assigns<'a> {
     pub node: &'a [ast::Assign<'a>],
     pub(crate) state: AssignsState,
     pub ctx: AssignCtx,
+    /// Exit code of the last `$(...)` in the values, else 0.
+    cmd_subst_exit: ExitCode,
 }
 
 #[derive(Default)]
@@ -44,6 +46,7 @@ impl<'a> Assigns<'a> {
             node,
             state: AssignsState::Idle,
             ctx,
+            cmd_subst_exit: 0,
         }))
     }
 
@@ -72,8 +75,14 @@ impl<'a> Assigns<'a> {
                     return Expansion::start(interp, child);
                 }
                 AssignsState::Done => {
-                    let parent = interp.as_assigns(this).base.parent;
-                    return interp.child_done(parent, this, 0);
+                    let me = interp.as_assigns(this);
+                    let parent = me.base.parent;
+                    let exit = match me.ctx {
+                        AssignCtx::Shell => me.cmd_subst_exit,
+                        // The command's own status counts.
+                        AssignCtx::Cmd => 0,
+                    };
+                    return interp.child_done(parent, this, exit);
                 }
             }
         }
@@ -97,7 +106,10 @@ impl<'a> Assigns<'a> {
         interp.deinit_node(child);
 
         let (node, ctx, shell) = {
-            let me = interp.as_assigns(this);
+            let me = interp.as_assigns_mut(this);
+            if let Some(exit) = out.cmd_subst_exit {
+                me.cmd_subst_exit = exit;
+            }
             (me.node, me.ctx, me.base.shell)
         };
         let AssignsState::Expanding { idx } = &mut interp.as_assigns_mut(this).state else {

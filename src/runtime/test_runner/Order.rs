@@ -53,7 +53,8 @@ impl<'a> Order<'a> {
         let mut open: Vec<OpenDescribe<'a>> = Vec::new();
         open.extend(self.enter_describe(root));
         while let Some(frame) = open.last_mut() {
-            let Some(&entry) = frame.children.get(frame.next_child) else {
+            let children = frame.shuffled.as_ref().unwrap_or(&frame.registered);
+            let Some(&entry) = children.get(frame.next_child) else {
                 let frame = open.pop().expect("non-empty");
                 self.exit_describe(frame);
                 continue;
@@ -99,22 +100,25 @@ impl<'a> Order<'a> {
         };
 
         // shuffle entries if randomize flag is set
-        let mut children = current.entries.take();
+        // Only a copy, because a collector that is created later lists `scope.entries` in the order they were registered.
+        let registered = current.entries.take();
+        let mut shuffled = None;
         match (current.inherited.shuffle, self.cfg.randomize.as_mut()) {
             (Some(false), _) | (None, None) => {}
-            (None, Some(random)) => shuffle_with_index(random, &mut children),
+            (None, Some(random)) => shuffle_with_index(random, shuffled.insert(registered.clone())),
             // Uses its own PRNG, so `--seed` reproduces this order even though it also shuffles everything else.
             (Some(true), _) => {
                 let name = bun_wyhash::hash(current.base.name.as_deref().unwrap_or_default());
                 let mut random = bun_core::rand::DefaultPrng::init(self.cfg.seed.wrapping_add(name));
-                shuffle_with_index(&mut random, &mut children);
+                shuffle_with_index(&mut random, shuffled.insert(registered.clone()));
                 self.shuffled = true;
             }
         }
 
         Some(OpenDescribe {
             scope: current,
-            children,
+            registered,
+            shuffled,
             next_child: 0,
             hooks,
             use_hooks,
@@ -145,7 +149,7 @@ impl<'a> Order<'a> {
             self.generate_all_order(&frame.hooks.around_all_teardown, has_callback);
         }
 
-        frame.scope.entries.set(frame.children);
+        frame.scope.entries.set(frame.registered);
     }
 
     /// `open` is the scopes around the test, outermost first.
@@ -244,7 +248,8 @@ impl<'a> Order<'a> {
 struct OpenDescribe<'a> {
     scope: &'a DescribeScope,
     /// `scope.entries`, until `exit_describe` puts them back.
-    children: Vec<TestScheduleEntry>,
+    registered: Vec<TestScheduleEntry>,
+    shuffled: Option<Vec<TestScheduleEntry>>,
     next_child: usize,
     hooks: Hooks,
     use_hooks: bool,

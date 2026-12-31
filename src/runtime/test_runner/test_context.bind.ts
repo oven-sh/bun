@@ -66,6 +66,8 @@ export const annotate = b.fn({
 
 /** `TestRunner.getCurrentTest()` */
 export const getCurrentTest = b.fn({ export: "Bun__TestContext__getCurrentTest", returns: b.any, ...js });
+/** `TestRunner.getCurrentSuite()` */
+export const getCurrentSuite = b.fn({ export: "Bun__TestContext__getCurrentSuite", returns: b.any, ...js });
 /** `this` is the reason. */
 export const rejectWithThis = b.fn({
   export: "Bun__TestContext__rejectWithThis",

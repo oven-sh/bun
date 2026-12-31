@@ -129,8 +129,7 @@ unsafe extern "C" fn Bun__JSThreads__postToOwner(vm: *const c_void, id: u64, tas
     Owner { vm, id }.post::<CppTask>(task);
 }
 
-/// The `JSThread` whose event loop runs the owner's tasks. None while that is not known, also when an heir has tasks
-/// that were sent before the owner started another event loop.
+/// The `JSThread` whose event loop runs the owner's tasks, if there is one.
 ///
 /// # Safety
 /// `vm` is alive. Any thread, which uses the `JSThread` only while it has heap access.
@@ -141,10 +140,7 @@ unsafe extern "C" fn Bun__JSThreads__threadOfOwner(
 ) -> Option<NonNull<c_void>> {
     // SAFETY: fn contract. The field is `Sync`.
     let state = unsafe { &(*vm).owners }.0.lock();
-    match state.inboxes.get(&id)?.as_slice() {
-        [inbox] => inbox.thread(),
-        _ => None,
-    }
+    state.inboxes.get(&id)?.thread()
 }
 
 /// Those of one VM.
@@ -153,8 +149,7 @@ pub(crate) struct Owners(Guarded<State>);
 
 #[derive(Default)]
 struct State {
-    /// A Thread that has ended its event loop can start another, when it has an heir already.
-    inboxes: HashMap<u64, Vec<&'static Inbox>>,
+    inboxes: HashMap<u64, &'static Inbox>,
     tasks_for_heirs: HashMap<u64, Vec<OwnedConcurrentTask>>,
     /// One for each Thread that has been requested.
     in_need_of_heir: VecDeque<u64>,
@@ -178,7 +173,7 @@ impl Owners {
             drop(unsafe { PostToJs::post((*vm).handle_ref(), task) });
             return false;
         }
-        if let Some(inbox) = state.inboxes.get(&id).and_then(|inboxes| inboxes.last()) {
+        if let Some(inbox) = state.inboxes.get(&id) {
             // SAFETY: fn contract.
             assert!(unsafe { inbox.deliver(vm, task) }.is_none());
             return false;
@@ -203,7 +198,8 @@ impl Owners {
 
     pub(super) fn add(&self, vm: &VirtualMachine, id: u64, inbox: &'static Inbox) {
         let mut state = self.0.lock();
-        state.inboxes.entry(id).or_default().push(inbox);
+        let earlier = state.inboxes.insert(id, inbox);
+        assert!(earlier.is_none(), "two Threads are the same owner");
         for task in state.tasks_for_heirs.remove(&id).into_iter().flatten() {
             // SAFETY: it is this thread's VM.
             assert!(unsafe { inbox.deliver(vm, task) }.is_none());
@@ -222,14 +218,11 @@ impl Owners {
     }
 
     /// No task comes between the test and the removal.
-    pub(super) fn remove_if(&self, id: u64, inbox: &Inbox, test: impl FnOnce() -> bool) -> bool {
+    pub(super) fn remove_if(&self, id: u64, test: impl FnOnce() -> bool) -> bool {
         let mut state = self.0.lock();
         let should_remove = test();
-        if should_remove && let Some(inboxes) = state.inboxes.get_mut(&id) {
-            inboxes.retain(|each| !core::ptr::eq(*each, inbox));
-            if inboxes.is_empty() {
-                state.inboxes.remove(&id);
-            }
+        if should_remove {
+            state.inboxes.remove(&id);
         }
         should_remove
     }

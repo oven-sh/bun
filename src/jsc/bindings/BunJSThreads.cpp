@@ -800,6 +800,11 @@ extern "C" void Bun__JSThreads__shutDown(VM* vm)
     vm->group()->scheduler().shutDownThreads();
 }
 
+extern "C" bool Bun__JSThreads__tryGiveEventLoopTo(VM* vm, uint64_t threadID)
+{
+    return ThreadScheduler::tryGiveEventLoopTo(*vm, threadID);
+}
+
 extern "C" void Bun__JSThreads__requestThread(VM* vm)
 {
     ThreadScheduler::requestThread(*vm);

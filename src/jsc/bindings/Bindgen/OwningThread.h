@@ -22,6 +22,7 @@ uint64_t becomeOwner(JSC::VM&);
 uint64_t becomeOwnerThatTakesTasks(JSC::VM&);
 // Except for a cell that any thread can use in full. On another VM its maker is just such a thread.
 uint64_t becomeOwnerThatMayMove(JSC::VM&);
+uint64_t stampOfOwnerThatMayMove(JSC::VM&);
 
 struct Owner {
     JSC::VM& vm;

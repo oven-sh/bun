@@ -46,6 +46,53 @@ async function besideBusyThreads(run) {
   await Promise.all(threads);
 }
 
+const raise = (state, name) => (Atomics.store(state, name, true), Atomics.notify(state, name));
+
+// The registry's callback is still queued when the event loop finds nothing left to do, and closes the database.
+function afterEventLoop(run, database = new Database(), attempts = 10) {
+  assert(attempts, "the event loop has not ended");
+  let isCalled = false;
+  globalThis.registry = new FinalizationRegistry(() => {
+    if (isCalled) return;
+    isCalled = true;
+    try {
+      database.run("select 1");
+    } catch (error) {
+      assert.match(error.message, /closed/);
+      return run();
+    }
+    // A loop that has a child process polls once more.
+    process.nextTick(afterEventLoop, run, database, attempts - 1);
+  });
+  for (let i = 0; i < 100; i++) globalThis.registry.register({}, i);
+  Bun.gc(true);
+}
+
+const waysToWait = {
+  blocks: state => Atomics.wait(state, "isSent", false),
+  joins: state => new Thread(() => Atomics.wait(state, "isSent", false)).join(),
+  computes(state) {
+    while (!Atomics.load(state, "isSent"));
+  },
+  awaits: state => Atomics.waitAsync(state, "isHeard", false),
+};
+
+async function abortAfterEventLoop(start) {
+  for (const [name, wait] of Object.entries(waysToWait)) {
+    const [controller, heard] = [new AbortController(), Promise.withResolvers()];
+    const state = { isCalled: false, isSent: false, isHeard: false };
+    await start(() => {
+      const [id, sink] = [Thread.current.id, new Bun.ArrayBufferSink()];
+      controller.signal.onabort = () => (raise(state, "isHeard"), heard.resolve(Thread.current.id === id));
+      afterEventLoop(() => (sink.write("a"), raise(state, "isCalled"), wait(state)));
+    });
+    await Atomics.waitAsync(state, "isCalled", false).value;
+    controller.abort();
+    raise(state, "isSent");
+    assert(await heard.promise, name);
+  }
+}
+
 async function besideBlockedThread(run) {
   const [hasStarted, isDone] = [barrier(2), barrier(2)];
   const thread = new Thread(() => (hasStarted(), isDone()));
@@ -385,6 +432,57 @@ const cases = {
       controller.abort();
       while (state.left || !dependent.aborted || !request.signal.aborted) await Bun.sleep(1);
     }),
+
+  "a Thread that goes on after its event loop runs its own listeners": () =>
+    abortAfterEventLoop(run => void new Thread(run)),
+
+  "the listener of a Thread that has ended keeps its objects after its event loop": () =>
+    abortAfterEventLoop(async run => {
+      const controller = new AbortController();
+      await onThread(() => void (controller.signal.onabort = run));
+      controller.abort();
+    }),
+
+  async "a Thread that goes on after its event loop hears its child process exit"() {
+    const state = { hasExited: false };
+    const thread = new Thread(() => {
+      const onExit = () => ((state.listener = Thread.current.id), raise(state, "hasExited"));
+      const cmd = isWindows ? ["ping", "-n", "100", "127.0.0.1"] : ["sleep", "100"];
+      const child = Bun.spawn({ cmd, stdout: "ignore", onExit });
+      child.unref();
+      afterEventLoop(() => (process.kill(child.pid), Atomics.waitAsync(state, "hasExited", false)));
+    });
+    await thread.asyncJoin();
+    assert.strictEqual(state.listener, thread.id);
+  },
+
+  async "a reaction that comes as its Thread ends keeps that Thread's listeners there"() {
+    for (let round = 0, delay = 0.02; round < 200; round++) {
+      const [controller, trigger] = [new AbortController(), Promise.withResolvers()];
+      const state = { isEnding: false, isCalled: false, isHeard: false };
+      let isOnOwner, listener;
+      const thread = new Thread(() => {
+        const id = Thread.current.id;
+        controller.signal.onabort = () => ((listener = Thread.current.id), raise(state, "isHeard"));
+        trigger.promise.then(() => {
+          isOnOwner = Thread.current.id === id;
+          raise(state, "isCalled");
+          if (isOnOwner) Atomics.waitAsync(state, "isHeard", false);
+        });
+        raise(state, "isEnding");
+      });
+      while (!Atomics.load(state, "isEnding"));
+      for (const end = performance.now() + Math.random() * delay; performance.now() < end;);
+      trigger.resolve();
+      await Atomics.waitAsync(state, "isCalled", false).value;
+      controller.abort();
+      await thread.asyncJoin();
+      await Atomics.waitAsync(state, "isHeard", false).value;
+      assert.strictEqual(listener === thread.id, isOnOwner);
+      // It closes in on the moment at which the Thread ends.
+      delay = Math.min(1, delay * (isOnOwner ? 1.1 : 0.9));
+    }
+  },
 
   "what a Thread has written is flushed by that Thread": () =>
     besideBusyThreads(() =>

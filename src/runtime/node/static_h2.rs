@@ -316,6 +316,8 @@ impl Call<'_> {
             block.insert(0, padding);
             block.resize(block.len() + usize::from(padding), 0);
         }
+        // As in h2_frame_parser.rs, the frame is sent whatever the state of the stream.
+        #[cfg_attr(mordant, allow(result_let_go))]
         let _ = self.engine.streams.apply(stream, StreamEvent::SendHeaders);
         stream.sent_final_headers.set(is_final);
         stream.final_headers_end_stream.set(ends);
@@ -335,6 +337,8 @@ impl Call<'_> {
             &self.encode(None, text, usize::MAX)?,
         ]
         .concat();
+        // As in h2_frame_parser.rs, the frame is sent whatever the state of the stream.
+        #[cfg_attr(mordant, allow(result_let_go))]
         let _ = self
             .engine
             .streams

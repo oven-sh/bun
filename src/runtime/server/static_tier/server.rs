@@ -283,6 +283,8 @@ pub(super) fn stop(call: &mut Call<'_>) -> Outcome {
     if was_listening {
         STATE.stopping.borrow_mut().push(Rc::clone(&server));
         if path.first().is_some_and(|&first| first != 0) {
+            // As in the engine, the server stops even if its socket file cannot be removed.
+            #[cfg_attr(mordant, allow(result_let_go))]
             let _ = bun_sys::unlink(ZBox::from_bytes(&*path).as_zstr());
         }
     }

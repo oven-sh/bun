@@ -308,6 +308,8 @@ fn start_loop(_: &mut Call<'_>) -> Outcome {
 
 fn tick(call: &mut Call<'_>) -> Outcome {
     if call.flag() {
+        // This only clears the count of expirations, if there is one.
+        #[cfg_attr(mordant, allow(result_let_go))]
         let _ = bun_sys::read(bun_sys::Fd::from_native(STATE.timer.get()), &mut [0; 8]);
         STATE.timer_due.set(i64::MAX);
     }

@@ -147,7 +147,8 @@ impl Sending {
         self.remaining > Some(0) || response.should_close_connection()
     }
 
-    /// Whether it has no more than what has just been read.
+    /// Whether it has no more than what has just been read. An error is left to the next read.
+    #[cfg_attr(mordant, allow(error_taken_as_absent))]
     fn is_at_end(&self, buffer: &Vec<u8>) -> bool {
         self.remaining.map_or(self.offset == self.end, |remaining| {
             remaining == 0

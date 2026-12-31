@@ -1,2 +1,3 @@
 #!/bin/bash
+bash "$BUILDKITE_HOOKS_PATH/annotate-failure" || true
 exec /usr/local/bin/bun "$BUILDKITE_HOOKS_PATH/pre-exit.ts"

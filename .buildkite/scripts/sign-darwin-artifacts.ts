@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { output, run } from "../../scripts/agent.ts";
 import { getEnv, getReleaseVersion, readSecret, startGroup } from "../../scripts/buildkite.ts";
+import { downloadArtifact } from "./download-artifact.ts";
 
 const teamId = "7FRXF46ZSN";
 const work = mkdtempSync(join(tmpdir(), "sign-"));
@@ -89,7 +90,7 @@ async function sign(zip: string, step: string): Promise<void> {
     ? join(import.meta.dirname, "entitlements.profile.plist")
     : join(import.meta.dirname, "..", "..", "entitlements.plist");
 
-  await run(["buildkite-agent", "artifact", "download", zip, ".", "--step", step], { cwd: work });
+  await downloadArtifact(zip, step, work);
   await run(["unzip", "-q", zip], { cwd: work });
   rmSync(join(work, zip));
   const flags = ["--options", "runtime", "--force", "--timestamp", "-vvvv", "--deep", "--strict"];

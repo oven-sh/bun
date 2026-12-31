@@ -15,7 +15,7 @@ import { isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { artifacts, getBaselineAlias } from "../../../.buildkite/scripts/upload-release.ts";
+import { artifacts, getBaselineAlias, getBuildStep, getDraftStep } from "../../../.buildkite/scripts/upload-release.ts";
 import { platforms } from "../../../packages/bun-release/src/platform.ts";
 import { computeBunTriplet } from "../../../scripts/build/ci.ts";
 import type { Config } from "../../../scripts/build/config.ts";
@@ -69,6 +69,17 @@ test("upload-release.ts fetches the zips that the builds of ci.ts upload, and no
 
   expect(targets.length).toBeGreaterThanOrEqual(8);
   expect(sorted(fetched)).toEqual(sorted(triplets.flatMap(triplet => [triplet, `${triplet}-profile`])));
+});
+
+test("upload-release.ts fetches each zip from the step of ci.ts that makes it", () => {
+  const [, body] = /^function getTargetKey\(target: Target\): string (\{[\s\S]*?^\})/m.exec(ciScript)!;
+  const getTargetKey = new Function("target", body) as (target: Target) => string;
+  const expected = targets.flatMap(target => {
+    const canary = `${getTargetKey(target)}-build-bun`;
+    const draft = ciScript.includes(`key: "${target.os}-sign"`) ? `${target.os}-sign` : canary;
+    return [".zip", "-profile.zip"].map(suffix => `${getTargetTriplet(target)}${suffix} ${canary} ${draft}`);
+  });
+  expect(sorted(artifacts.map(zip => `${zip} ${getBuildStep(zip)} ${getDraftStep(zip)}`))).toEqual(sorted(expected));
 });
 
 test("ci.ts asks for a build's zips by the name that scripts/build/ci.ts gives them", () => {

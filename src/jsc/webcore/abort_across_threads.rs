@@ -18,6 +18,9 @@ use std::sync::{Arc, OnceLock};
 
 use bun_collections::{ArrayHashMap, HashMap};
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
+use bun_ptr::RefPtr;
+use bun_spawn::Process;
+use bun_sys::SignalCode;
 use bun_threading::{Guarded, ResetEvent};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
@@ -134,6 +137,52 @@ pub(crate) struct FollowedSignals {
     /// They have `is_followed_elsewhere`.
     elsewhere: RefCell<Vec<(Weak<AbortSignal>, Arc<Root>)>>,
     maybe_idle: OnceCell<MaybeIdle>,
+    pub(crate) children: Cell<Vec<Child>>,
+}
+
+/// A process that a signal or a stand-in is to kill.
+pub(crate) struct Child {
+    signal: Weak<AbortSignal>,
+    process: RefPtr<Process>,
+    /// What a listener is to send. None if it is one of the signal's `followers`.
+    kill_signal: Option<SignalCode>,
+}
+
+impl VirtualMachine {
+    /// Only once nothing can stop this thread's exit: script would take the end of such a child for an ordinary one.
+    #[inline]
+    pub fn kill_children_whose_abort_is_due(&self) {
+        if crate::js_threads::enabled() {
+            kill_due_children(self);
+        }
+    }
+}
+
+/// Calls no script.
+#[inline(never)]
+#[optimize(size)]
+fn kill_due_children(vm: &VirtualMachine) {
+    let (all, heap) = (
+        &vm.followed_signals.children,
+        JsHeap::from_global(vm.global()),
+    );
+    let children = all.take();
+    for child in &children {
+        if let Some(signal) = child.signal.upgrade()
+            && !child.process.has_exited()
+            // Another Thread of this VM can still catch up.
+            && signal.object(heap).is_some()
+            && signal.is_behind()
+        {
+            match child.kill_signal {
+                // Many programs take a second signal for a forced quit.
+                Some(_) if child.process.was_signalled() => {}
+                Some(code) => _ = child.process.kill(code.0),
+                None => signal.followers.abort(JSValue::UNDEFINED, || true),
+            }
+        }
+    }
+    all.set(children);
 }
 
 /// Stand-ins for `unlist_idle` to look at. The sweeper adds some, and can't change a signal's list itself.
@@ -518,9 +567,9 @@ pub(super) fn publish<'a>(
     for it in for_owner.into_iter().chain(its_own).chain(of_dependents) {
         by_owner.entry(Owner::of(it).id).or_default().push(it);
     }
-    let all_are_told = (by_owner.len() > 1).then(Arc::<ResetEvent>::default);
     if !by_owner.is_empty() {
-        tell(&by_owner.values().concat(), &News::Aborted(all_are_told));
+        let all = by_owner.values().concat();
+        tell(&all, &News::Aborted((all.len() > 1).then(Arc::default)));
     }
     reason
 }
@@ -772,6 +821,21 @@ impl AbortSignal {
             let mut file = Some(file);
             with_backlog(&Owner::of(own), &mut |it| it.to_close.extend(file.take()));
         }
+    }
+
+    /// See [`Child`].
+    #[inline(never)]
+    #[optimize(size)]
+    pub fn add_child(&self, process: &RefPtr<Process>, kill_signal: Option<SignalCode>) {
+        let all = &VirtualMachine::get().followed_signals.children;
+        let mut children = all.take();
+        prune(&mut children, |it| !it.process.has_exited());
+        children.push(Child {
+            signal: Weak::clone(&self.this),
+            process: process.clone(),
+            kill_signal,
+        });
+        all.set(children);
     }
 
     /// An abort crosses threads through JS objects, so passive followers and dependents count too.

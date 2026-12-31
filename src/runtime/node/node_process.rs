@@ -121,6 +121,7 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
     if vm.is_js_thread() {
         vm.exit_from_js_thread();
     } else if let Some(worker) = vm.worker_ref() {
+        vm.kill_children_whose_abort_is_due();
         // @190n: we may need to use requestTerminate or throwTerminationException
         // instead to terminate the worker sooner
         worker.exit();

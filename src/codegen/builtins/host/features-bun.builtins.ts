@@ -417,6 +417,7 @@ export default b.declarations(
   extendAll(["BunSpawnSync", ...spawnFeatures], "Bun.spawnSync"),
   extendAll(["Spawn"], "%Subprocess%", "%ResourceUsage%"),
   extendAll(["BunSpawn", ...spawnFeatures, ...externalValueFeatures], "Bun.spawn"),
+  extendAll(spawnFeatures, ...nativeBindings("Bindgen", "subprocess.bind.ts", "killAtExitIfAbortIsDue")),
 
   extendAll(
     ["Sockets", "X509", ...tlsSocketFeatures],

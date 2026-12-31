@@ -195,6 +195,20 @@ bun_jsc::impl_abort_handle_owner!(Subprocess, abort_handle, |this, cause| {
     let _ = this.try_kill(signal);
 });
 
+pub(crate) fn kill_at_exit_if_abort_is_due(
+    cx: &mut JsScope<'_>,
+    subprocess: Option<&RefPtr<Subprocess>>,
+    signal: JsLocal<'_>,
+    kill_signal: Option<u8>,
+) {
+    if let Some(subprocess) = subprocess
+        && let Some(signal) = AbortSignal::of_this_thread(cx.global(), signal.to_js())
+    {
+        let kill_signal = kill_signal.map_or(SignalCode::DEFAULT, SignalCode);
+        signal.add_child(&subprocess.process, Some(kill_signal));
+    }
+}
+
 bun_spawn::link_impl_ProcessExit! {
     Subprocess for Subprocess => |this| {
         // The ref outlasts a wrapper that script lets go of while the exit is reported.

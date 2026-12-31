@@ -119,6 +119,7 @@ pub struct Process {
     /// The signal that `kill` terminated the process with, or 0.
     #[cfg(windows)]
     exit_signal: Cell<u8>,
+    was_signalled: Cell<bool>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
     #[cfg(unix)]
@@ -233,6 +234,11 @@ impl Process {
 
     pub fn has_exited(&self) -> bool {
         self.status.get().is_some()
+    }
+
+    /// By [`Self::kill`].
+    pub fn was_signalled(&self) -> bool {
+        self.was_signalled.get()
     }
 
     pub fn has_killed(&self) -> bool {
@@ -573,6 +579,7 @@ impl Process {
     }
 
     pub fn kill(&self, signal: u8) -> Maybe<()> {
+        self.was_signalled.update(|it| it || signal != 0);
         // It takes no signal anymore, and something else may have reaped it.
         #[cfg(target_os = "macos")]
         if self.was_gone_when_watched() {
@@ -1275,6 +1282,7 @@ impl SpawnResultExt for SpawnResult {
             exit_wait: JsCell::new(None),
             #[cfg(windows)]
             exit_signal: Cell::new(0),
+            was_signalled: Cell::new(false),
             status: reaped.map_or_default(OnceCell::from),
             exit_handler: Cell::default(),
         }))

@@ -297,8 +297,8 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function jsFollowSignal (^|\s)Bun::jsFollowSignal\(
   cxx-function jsIsAbortDue (^|\s)Bun::jsIsAbortDue\(
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$
-  cxx-function across_threads ^<?bun_jsc::webcore::abort_signal::across_threads::(did_change_listeners|did_create_object|did_(gain|lose)_observer|ensure_listed|will_abort_dependents|link_dependent|of_this_thread|publish|published_reason|reason_for_consumer|roots_of|run_backlog|tell|unlist_idle|visible_reason|with_backlog|with_stand_ins|read_news|StandInsOfVm>::prune|State>::(did_answer|expect_event))$
-  cxx-function abort_signal ^<bun_jsc::webcore::abort_signal::AbortSignal(Ref)?>::(aborted_for_this_thread|close_after_abort|for_each_outermost|for_request|is_abort_due|lagging|stand_in)$
+  cxx-function across_threads ^<?bun_jsc::webcore::abort_signal::across_threads::(did_change_listeners|did_create_object|did_(gain|lose)_observer|ensure_listed|kill_due_children|will_abort_dependents|link_dependent|of_this_thread|publish|published_reason|reason_for_consumer|roots_of|run_backlog|tell|unlist_idle|visible_reason|with_backlog|with_stand_ins|read_news|StandInsOfVm>::prune|State>::(did_answer|expect_event))$
+  cxx-function abort_signal ^<bun_jsc::webcore::abort_signal::AbortSignal(Ref)?>::(aborted_for_this_thread|add_child|close_after_abort|for_each_outermost|for_request|is_abort_due|lagging|stand_in)$
   cxx-function forget_all ^bun_jsc::js_threads::job::did_end::forget_all$
   cxx-function alarms ^bun_jsc::js_threads::alarms::(try_set|cancel_all)$
   cxx-function closing_sockets ^bun_jsc::js_threads::closing_sockets::take_from_(group|loop)$

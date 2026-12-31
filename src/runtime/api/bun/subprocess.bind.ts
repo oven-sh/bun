@@ -75,6 +75,14 @@ export const Subprocess = b.class({
   },
 });
 
+/** With threads, once a listener of `signal` is there to kill it. The thread can exit before that is called. */
+export const killAtExitIfAbortIsDue = b.fn({
+  rustPath: "crate::api::bun::subprocess::kill_at_exit_if_abort_is_due",
+  args: { subprocess: Subprocess.otherAsNull, signal: b.any, killSignal: b.u8.optional },
+  capability: "js",
+  uses: { subprocess: table.retainedByNativeCode, signal: table.retainedByNativeCode },
+});
+
 export const injectStdioReadError = b.fn({
   args: { subprocess: Subprocess, kind: b.string.loose },
   returns: b.bool,

@@ -897,6 +897,7 @@ impl ExitHandler {
         if vm.script_allowed() && !vm.exit_handler.skip_exit_listeners.get() {
             Process__dispatchOnExit(vm.global(), exit_code);
         }
+        vm.kill_children_whose_abort_is_due();
         if vm.is_main_thread() {
             Bun__WebView__closeAllForTermination();
         }
@@ -2439,6 +2440,7 @@ impl Drop for VirtualMachine {
         debug_assert!(self.event_loop.is_drained());
         // These `Process`es and `FileSink`s hold slots of `rare_data.file_polls`.
         self.auto_killer.clear();
+        drop(self.followed_signals.children.take());
         drop(self.test_isolation_state.at_retirement.take());
         drop(self.rare_data.take());
         let state = self.runtime_state.replace(core::ptr::null_mut());

@@ -206,6 +206,7 @@ function spawn(file, args, options) {
       if (USES_THREADS) {
         const { stdin } = child;
         if (stdin) require("internal/threads").stopsWithSignal(stdin, signal, false);
+        $bindgen("subprocess.bind.ts", "killAtExitIfAbortIsDue")(child[kHandle], signal, killSignal);
       }
     }
 

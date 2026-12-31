@@ -563,6 +563,7 @@ impl FileSink {
     /// Before the pipe closes. It's an unhandled rejection, so that no listener runs inside the sink.
     #[cold]
     #[inline(never)]
+    #[cfg_attr(mordant, allow(promise_abandoned))]
     fn report_refusal(&self, child: &bun_spawn::Process, error: JSValue) {
         if bun_jsc::js_threads::is_concurrent_access_error(error)
             && let Some(global) = self.js_global()

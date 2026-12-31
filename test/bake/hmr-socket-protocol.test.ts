@@ -496,3 +496,63 @@ test.concurrent.skipIf(!isDebug && !Bun.version_with_sha.includes("-canary"))(
     expect(await res.text(), dev.stderr()).toBe("fallback");
   },
 );
+
+test.concurrent("SetUrl (n) finds the HTML route that serves the page", async () => {
+  const routes = {
+    "/": "index",
+    "/users/:id": "user",
+    "/users/me": "me",
+    "/users/:id/files/*": "files",
+    "/users/:id/files/:file": "file",
+    "/users/*/edit": "unreachable",
+    "/*": "other",
+  };
+  using dir = tempDir("hmr-socket-seturl-routes", {
+    ...Object.fromEntries(Object.values(routes).map(name => [name + ".html", indexHtml])),
+    "entry.ts": `console.log("entry");`,
+    "server.ts": `
+      ${Object.values(routes)
+        .map(name => `import ${name} from "./${name}.html";`)
+        .join("\n")}
+      const server = Bun.serve({
+        port: 0,
+        development: { hmr: true, console: false },
+        routes: {${Object.entries(routes).map(([pattern, name]) => `${JSON.stringify(pattern)}: ${name}`)}},
+      });
+      console.log("PORT=" + server.port);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "server.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const port = await watchDevServer(proc).port;
+
+  let response = Promise.withResolvers<string>();
+  using hmr = await connectHmr(
+    port,
+    (id, body) => void (id === "n" && response.resolve(Buffer.from(body).toString("hex"))),
+    err => response.reject(err),
+  );
+
+  for (const [path, name] of Object.entries({
+    "/users/me": "me",
+    "/users/5": "user",
+    "/users/me/files/a/b": "files",
+    "/users/5/files/a": "file",
+    "/users": "other",
+    "/": "index",
+    "/users/": "other",
+    "/users/7": "user",
+    "/users/7/edit": "other",
+  })) {
+    const html = await (await fetch(`http://127.0.0.1:${port}${path}`)).text();
+    const script = html.match(/\/_bun\/client\/([a-z]+)-([0-9a-f]{8})[0-9a-f]{8}\.js/)!;
+    response = Promise.withResolvers<string>();
+    hmr.ws.send("n" + path);
+    expect([path, script[1], await response.promise]).toEqual([path, name, script[2]]);
+  }
+});

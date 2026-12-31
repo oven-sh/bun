@@ -52,7 +52,8 @@ takes it back if it frees in it.
 The scavenger's thread purges slices that stay free, within `purge_delay`. A thread that is about to block calls
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`). Sweeps skip the orphans that are already swept, and the threads that have not woken
-since their last sweep. So a remote free in such a page always moves or posts it.
+since their last sweep. So a remote free in such a page always moves or posts it. After a thread ends, or sweeps itself and leaves
+recent pages, the scavenger sweeps the main heap's orphans by itself.
 
 On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
@@ -63,7 +64,10 @@ discarded, and of the rest only the pages that do not read as zeros are cleared.
 On Windows, `MIMALLOC_ALLOW_THP=1` gives arenas pages of 64 KiB: fewer page faults, and more memory that is resident.
 
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
-zeros. The records of heaps and threads are only kept for reuse.
+zeros. So do the records of destroyed heaps (`heap_pool.rs`). Those of threads and of further shards are only kept for reuse.
+
+Without domains, arenas are never unmapped. Once they cover 64 GiB, a block of 32 MiB or more that fits in none gets a mapping of its own.
+No block grows in place there or under the profiler, so `realloc` gives a huge one up to an eighth of room.
 
 ## VM objects on macOS
 
@@ -72,13 +76,14 @@ slices gets its own object before it is first used (`os/mach.rs`), and threads i
 Arenas from `mi_manage_os_memory_ex` are left as they are.
 
 On Apple silicon, a purge of a whole group maps over it, which frees the object, unless there is an `RLIMIT_AS` or
-`RLIMIT_DATA` or the build has ASAN. Pages that are purged any other way do not count towards the footprint when they are used again.
+`RLIMIT_DATA` or the build has ASAN. Pages that are purged any other way do not count towards the footprint when they are used again,
+except the records of heaps.
 
 Mapping over part of an object is no substitute: the old pages stay in it, and before macOS 26 `MADV_FREE_REUSABLE` silently
 does nothing for an object that two map entries share.
 
 Unless there is an `RLIMIT_AS` or `RLIMIT_DATA`, `realloc` of 8 MiB or more puts the new block as far into a group as the old
-one, and moves the objects of its whole groups with `mach_vm_remap`.
+one, and moves the objects of its whole groups with `mach_vm_remap`. It copies where either block is in no arena.
 
 ## Running out of address space
 
@@ -87,7 +92,8 @@ more after a collection. Once no arena fits, the first block of 64 KiB to 16 MiB
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
 buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a
-commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena.
+commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena. 1 MiB of those is
+committed from the start.
 
 ## Domains
 
@@ -121,7 +127,7 @@ No fast path takes one. `thread::fork` has all of them in the order in which the
 the process registers its handlers, so no other thread may `fork` during that one.
 
 On macOS a lock holds the Mach port of its holder, so that a thread that waits for it lends the holder its priority.
-There `fork` copies one mapping at a time while other threads run. Its child must not allocate if they were allocating.
+There `fork` copies one mapping at a time while other threads run. Its child must not allocate or free if they were doing either.
 
 ## `unsafe`
 

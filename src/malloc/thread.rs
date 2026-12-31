@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use crate::bitmap::Stash;
 use crate::cell::{Link, Plain};
-use crate::heap::{HEAPS, Heap, MAIN, RECENT};
+use crate::heap::{Heap, MAIN, RECENT};
 use crate::inbox::Inbox;
 use crate::list::List;
 use crate::lock::Lock;
@@ -14,7 +14,7 @@ use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::shard::Shard;
 use crate::spares::Spares;
-use crate::{arena, map, orphans, os, sample, scavenger, slab, stats, sweep};
+use crate::{arena, heap_pool, map, orphans, os, sample, scavenger, slab, stats, sweep};
 
 #[repr(C)]
 pub(crate) struct Thread {
@@ -177,11 +177,12 @@ impl Thread {
             heap.abandon(shard, self);
         }
         if let Some(heap) = self.spare_heap.take() {
-            HEAPS.put(heap);
+            heap_pool::put(heap);
         }
         self.spares.release_all();
         self.homes.iter().for_each(arena::Home::leave);
         sweep::forget(self);
+        scavenger::did_leave_orphans();
         stats::THREADS.sub(1);
         os::tls::set(&ENDED);
         THREADS.put(self);
@@ -284,10 +285,11 @@ mod fork {
     use crate::{bitmap, heap, meta, profile};
 
     /// Once these are held, no record is added.
-    static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &HEAPS.lock, &SHARDS.lock];
+    static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &heap_pool::LOCK, &SHARDS.lock];
 
     /// In the order in which they nest.
-    fn inner() -> impl Iterator<Item = &'static Lock> {
+    #[inline(never)]
+    fn for_each_inner(each: fn(&Lock)) {
         (heap::all().map(|it| &it.lock))
             .chain(THREADS.all().map(|it| &it.lock))
             .chain(THREADS.all().map(|it| &it.inbox.lock))
@@ -296,6 +298,12 @@ mod fork {
             .chain([&profile::LOCK, &arena::GROW_LOCK, &arena::PURGE_LOCK])
             .chain([&arena::MAP_LOCK])
             .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
+            .for_each(each);
+    }
+
+    fn unlock_all() {
+        for_each_inner(Lock::unlock);
+        OUTER.into_iter().for_each(Lock::unlock);
     }
 
     /// Only whoever has the allocator's locks uses this.
@@ -314,7 +322,7 @@ mod fork {
             os::_IO_list_lock();
         }
         OUTER.into_iter().for_each(Lock::hold);
-        inner().for_each(Lock::hold);
+        for_each_inner(Lock::hold);
         #[cfg(target_env = "gnu")]
         HAS_STREAM_LIST.set(has_stream_list);
     }
@@ -324,12 +332,12 @@ mod fork {
         if HAS_STREAM_LIST.get() {
             os::_IO_list_unlock();
         }
-        inner().chain(OUTER).for_each(Lock::unlock);
+        unlock_all();
     }
 
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
-        inner().chain(OUTER).for_each(Lock::unlock);
+        unlock_all();
         os::tls::get().take_port_for_locks();
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]

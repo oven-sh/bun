@@ -6,6 +6,7 @@ use core::sync::atomic::Ordering::{Relaxed, SeqCst};
 use crate::arena::Home;
 use crate::cell::Plain;
 use crate::class::SLAB_CLASSES;
+use crate::heap::MAIN;
 use crate::list::List;
 use crate::options::Opt;
 use crate::page::{Kind, Page};
@@ -77,6 +78,12 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
     let looks_again = sweep.kept_orphan && !thread.looks_again.get();
     thread.looks_again.set(looks_again);
     !(sweep.left_something || looks_again)
+}
+
+/// Leaves a recent orphan for the next call.
+pub(crate) fn orphans_of_main_heap() {
+    let is_due = |page: &Page| page.age.fetch_max(1, Relaxed) != 0;
+    orphans::for_each(&MAIN, &|| false, is_due, punch_holes);
 }
 
 fn count_epoch(thread: &Thread) {

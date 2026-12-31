@@ -457,9 +457,9 @@ const cases = {
     const { PassThrough, finished, promises } = require("node:stream");
     const { getEventListeners } = require("node:events");
     assert.strictEqual(require("node:util").promisify(finished), promises.finished);
-    const refusal = { name: "ConcurrentAccessError", message: /share the promise/ };
-    const isRefused = stream =>
+    const isRefused = (stream, message = /share the promise/) =>
       new Thread(async () => {
+        const refusal = { name: "ConcurrentAccessError", message };
         const { signal } = new AbortController();
         assert.throws(() => finished(stream, assert.fail), refusal);
         assert.throws(() => finished(stream, { signal }, assert.fail), refusal);
@@ -470,7 +470,7 @@ const cases = {
     const file = require("node:fs").createReadStream(process.execPath);
     refusesOtherThreads(() => file.close(assert.fail));
     await new Promise(resolve => file.close(resolve));
-    await isRefused(process.stdin);
+    await isRefused(process.stdin, /Use pipeline/);
     finished(process.stdin, assert.fail)();
     await race(async () => {
       const message = new (require("node:http").OutgoingMessage)();
@@ -490,6 +490,11 @@ const cases = {
       ])
         finished(output, assert.fail)();
     });
+  },
+
+  async "reduce() of the standard input on a thread rejects for its signal"() {
+    const reduce = () => process.stdin.reduce(assert.fail, "", { signal: AbortSignal.abort() });
+    await assert.rejects(new Thread(reduce).asyncJoin(), { name: "AbortError" });
   },
 
   async "finished() calls back once when threads emit an error of the standard output together"() {

@@ -237,7 +237,7 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, Ca
     return JSValue::encode(jsBoolean(isAnotherThread(vm, owningThread)));
 }
 
-extern "C" bool Bun__JSThreads__isNodeStreamOfAnotherThread(JSGlobalObject* globalObject, EncodedJSValue value)
+extern "C" NEVER_INLINE bool Bun__JSThreads__isNodeStreamOfAnotherThread(JSGlobalObject* globalObject, EncodedJSValue value)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);

@@ -535,7 +535,9 @@ function checkForFinished(stream: any): void {
   if (owner === currentThread().owner || !isOfAnotherThread(stream, owner)) return;
   if (WeakMapPrototypeGet.$call(standardOutputs, stream._writableState)) return;
   throwConcurrentAccessError(
-    "finished() can't wait for a stream of another thread. Call it on the stream's thread, and share the promise",
+    WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)
+      ? "finished() can't wait for process.stdin on a Thread. Use pipeline() on the thread that reads it"
+      : "finished() can't wait for a stream of another thread. Call it on the stream's thread, and share the promise",
   );
 }
 

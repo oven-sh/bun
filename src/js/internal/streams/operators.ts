@@ -265,7 +265,12 @@ async function reduce(
   if (options?.signal?.aborted) {
     const err = $makeAbortError(undefined, { cause: options.signal.reason });
     this.once("error", () => {}); // The error is already propagated
-    await finished(this.destroy(err));
+    // finished() refuses process.stdin on a Thread.
+    await (USES_THREADS
+      ? new Promise<void>((resolve, reject) =>
+          require("internal/streams/end-of-stream")(this.destroy(err), error => (error ? reject(error) : resolve())),
+        )
+      : finished(this.destroy(err)));
     throw err;
   }
   const ac = new AbortController();

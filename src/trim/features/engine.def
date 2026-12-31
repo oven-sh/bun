@@ -302,5 +302,8 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function switch_to ^<bun_jsc::js_threads::seats::Seats>::switch_to$
   cxx-function swap_seat ^bun_runtime::jsc_hooks::swap_seat$
   cxx-function FileSink ^<bun_runtime::webcore::file_sink::FileSink>::(keep_alive_until_flushed|(assign_to_stream|on_auto_flush)_with_threads|report_refusal)$
+  cxx-function SavedHead ^<bun_runtime::webcore::request::SavedHead>::(header|to_headers)$
+  cxx-function save_head ^<bun_runtime::webcore::request::Request>::save_head$
+  c-function Bun__JSThreads__isNodeStreamOfAnotherThread
   c-function Bun__JSThreads__excuseError Bun__JSThreads__isExcusedError
   c-function us_internal_async_wakeup_closable

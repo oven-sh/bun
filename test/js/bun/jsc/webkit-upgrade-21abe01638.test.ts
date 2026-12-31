@@ -1647,9 +1647,9 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
       "holder.onThis": unnamed,
       "exports.exported": unnamed,
       "module.exports.other": unnamed,
-      "Named.prototype.method": named("method"),
-      "Named.fixed": named("fixed"),
-      "accessor of Named": named("get accessor", "accessor"),
+      "Named.prototype.method": named("method", "Named.method"),
+      "Named.fixed": named("fixed", "Named.fixed"),
+      "accessor of Named": named("get accessor", "Named.accessor"),
       "field of Named": named("field"),
     };
     const column = (index: number) =>

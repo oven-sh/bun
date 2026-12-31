@@ -267,7 +267,7 @@ function fromAsyncGen(
 // `false` for a side that is missing is only ever tested for truth, like `undefined`.
 function _duplexify(pair: { readable?: $Node.Readable | false; writable?: $Node.Writable | false }) {
   if (USES_THREADS) {
-    require("internal/threads").checkDestination(pair.writable);
+    require("internal/threads").checkWriter(pair.writable);
     require("internal/threads").checkReader(pair.readable);
   }
   const r = (
@@ -343,6 +343,8 @@ function _duplexify(pair: { readable?: $Node.Readable | false; writable?: $Node.
     w!.on("finish", function () {
       if (onfinish) {
         const cb = onfinish;
+        // The thread of `d` can have cleared it since.
+        if (USES_THREADS && !cb) return;
         onfinish = null;
         cb();
       }
@@ -399,8 +401,14 @@ function _duplexify(pair: { readable?: $Node.Readable | false; writable?: $Node.
       callback(err);
     } else {
       onclose = callback;
-      // Its own thread has emitted 'finish', and may not have destroyed it yet.
-      if (!(USES_THREADS && w && d.writableFinished && require("internal/threads").refusesThisThread(w)))
+      // Its own thread has emitted 'finish', and is about to close it unless it is still readable.
+      if (!(
+        USES_THREADS &&
+        writable &&
+        d.writableFinished &&
+        !isReadable(w) &&
+        require("internal/threads").refusesThisThread(w)
+      ))
         destroyer(w, err);
       destroyer(r, err);
     }

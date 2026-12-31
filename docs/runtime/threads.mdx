@@ -1220,7 +1220,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 - `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread. A listener that another thread adds to an `AbortSignal.timeout()` has no store. For a promise from `join()` or `asyncJoin()`, an `"unhandledRejection"` listener has the store that it was rejected in, the joiner's store, or none.
 - `FileHandle`, but don't close or transfer one while another thread is using it. A call such as `fs.promises.writeFile(handle, data)` can then reach another file that has reused the descriptor. So can its streams and any call that is under way, if `autoClose` closes it synchronously: in `pullSync()`, in a writer's `endSync()` or `fail()`, or when `using` or `await using` disposes of an unfinished writer. Its streams are closed by their own threads, so `close()` waits while one of those is blocked. `close()` can miss a stream that another thread creates before it settles, and then waits until that thread closes or cancels the stream.
 - The channels of `node:diagnostics_channel`.
-- The iterators of `fs.promises.watch()` and of `setInterval()` from `node:timers/promises`, by one loop at a time. They yield nothing new while the thread that created them is blocked.
+- The iterators of `fs.promises.watch()` and of `setInterval()` from `node:timers/promises`, by one loop at a time. They yield nothing new while the thread that created them is blocked. With `ref: false` or `persistent: false` they hang once it has ended.
 
 **One for each thread.** The queue of `process.nextTick()`, the connections of an `http.Agent` (so `maxSockets` counts for each thread), the connections of `Bun.sql`, the watchers of `fs.watchFile()` and the active domain.
 
@@ -1235,7 +1235,12 @@ createServer(async (req, res) => {
 });
 ```
 
-`Readable.toWeb()`, `Writable.toWeb()`, `Duplex.toWeb()`, `Duplex.from()` and `readline.createInterface()` throw that error instead of wrapping another thread's stream, but accept the same destinations as `pipe()`. `Duplex.from()` returns a `Duplex` as it is, and `createInterface()` only checks its `output` for a terminal.
+`Readable.toWeb()`, `Writable.toWeb()`, `Duplex.toWeb()`, `Duplex.from()` and `readline.createInterface()` throw that error instead of wrapping another thread's `Readable` or `Writable`. They don't refuse these:
+
+- A legacy `Stream`, or a `Thread`'s hash that hasn't been used as a stream yet.
+- A `Duplex` that you pass to `Duplex.from()`, which returns it as it is, or the `output` of an interface that isn't a terminal.
+- `process.stdin` after another thread has read it to its end. The second reader gets nothing, or hangs.
+- As a destination only: `process.stdout`, `process.stderr`, a hash, or a stream whose `write()` has been replaced. The wrapper of the last can hang if its owner destroys it at the same time. That wrapper, or one from `compose()`, also fails unless the destination's `end()` and `destroy()` work on any thread, which those of a `Worker`'s output don't.
 
 Don't count on the `ConcurrentAccessError` to protect such an object from another thread:
 

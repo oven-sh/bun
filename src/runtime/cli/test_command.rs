@@ -2076,9 +2076,11 @@ impl CommandLineReporter {
 
     pub(crate) fn update_summary(&self, update: impl FnOnce(&mut Summary)) {
         self.jest.summary.with_taken(update);
-        if bun_jsc::js_threads::enabled() && self.has_failures() {
-            VirtualMachine::did_fail_test_run();
-        }
+    }
+
+    fn count_failure(&self) {
+        self.update_summary(|summary| summary.fail += 1);
+        VirtualMachine::did_fail_test_run();
     }
 
     pub(crate) fn count_error_between_tests(&self) {
@@ -2087,10 +2089,8 @@ impl CommandLineReporter {
     }
 
     pub(crate) fn count_failed_file(&self) {
-        self.update_summary(|summary| {
-            summary.fail += 1;
-            summary.files += 1;
-        });
+        self.count_failure();
+        self.update_summary(|summary| summary.files += 1);
     }
 
     pub(crate) fn with_junit(&self, f: impl FnOnce(&mut JunitReporter)) {
@@ -2227,7 +2227,7 @@ impl CommandLineReporter {
             | R::FailBecauseTimeoutWithDoneCallback
             | R::FailBecauseHookTimeout
             | R::FailBecauseHookTimeoutWithDoneCallback => {
-                this.update_summary(|summary| summary.fail += 1);
+                this.count_failure();
 
                 if this.summary().fail == this.jest.bail {
                     this.bail_out(VirtualMachine::get());
@@ -4070,7 +4070,7 @@ impl TestCommand {
             }
 
             if failed_to_load {
-                reporter.update_summary(|summary| summary.fail += 1);
+                reporter.count_failure();
                 // It has no test to list under "N tests failed:".
                 if !reporter.reporters.dots && !reporter.reporters.only_failures {
                     let mut failures = reporter.failures_to_repeat_buf.take();

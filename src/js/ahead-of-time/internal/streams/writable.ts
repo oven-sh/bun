@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e3cc654673e8e25b9b179aec62094e02f50f9b2733541706feb3219f6947908.
+// Written against that file with the SHA-256 c8a48345c3939cf0c3abf2319ab03c0c23e2b75f8dc685e331e7da505113949d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -30,6 +30,7 @@ type AfterWriteTickInfo = import("internal/streams/state").AfterWriteTickInfo;
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const leavesCallbackToHeir = USES_THREADS ? require("internal/threads").leavesCallbackToHeir : (undefined as never);
 const ObjectDefineProperties = Object.defineProperties;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const ObjectDefineProperty = Object.defineProperty;
@@ -428,7 +429,7 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
 }
 
 function onwrite(stream: $Node.Writable, er): void {
-  if (USES_THREADS) checkOwner(stream, "A stream");
+  if (USES_THREADS && leavesCallbackToHeir(stream, onwrite, stream, er)) return;
   const state = stream._writableState;
 
   if ((state[kState] & Flag.ExpectWriteCb) === 0) {
@@ -721,7 +722,7 @@ function needFinish(state: WritableState): boolean {
 }
 
 function onFinish(stream: $Node.Writable, state: WritableState, err): void {
-  if (USES_THREADS) checkOwner(stream, "A stream");
+  if (USES_THREADS && leavesCallbackToHeir(stream, onFinish, stream, state, err)) return;
   if ((state[kState] & Flag.Prefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;

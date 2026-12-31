@@ -80,7 +80,7 @@ function _destroy(self, err, cb) {
   let called = false;
 
   function onDestroy(err) {
-    if (USES_THREADS) require("internal/threads").checkOwner(self, "A stream");
+    if (USES_THREADS && require("internal/threads").leavesCallbackToHeir(self, onDestroy, err)) return;
     if (called) {
       return;
     }
@@ -251,7 +251,7 @@ function constructNT(stream) {
   let called = false;
 
   function onConstruct(err) {
-    if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+    if (USES_THREADS && require("internal/threads").leavesCallbackToHeir(stream, onConstruct, err)) return;
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;

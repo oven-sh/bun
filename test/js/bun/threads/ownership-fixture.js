@@ -14,7 +14,8 @@ import net from "node:net";
 import { devNull } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
-import { Duplex, PassThrough, Readable, Writable } from "node:stream";
+import { Duplex, PassThrough, Readable, Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { WebSocket as WS } from "ws";
 
@@ -127,7 +128,7 @@ const keptToOneThread = {
   "ReadableStreamDefaultReader": [() => new ReadableStream().getReader(), it => it.releaseLock()],
   "WritableStream": [() => new WritableStream(), it => it.getWriter()],
   "Response": [() => new Response(new ReadableStream()), it => it.clone()],
-  "Readable": [() => new Readable({ read: ignore }), it => it.push("text")],
+  "Readable": [() => new Readable({ read: ignore }), it => it.unshift("text")],
   "Writable": [() => new Writable({ write: ignore }), it => it.write("text")],
   "PassThrough": [() => new PassThrough(), it => it.end()],
   "Gzip": [() => zlib.createGzip(), it => it.destroy()],
@@ -198,7 +199,207 @@ async function whileEnding(port, close) {
 const s3File = server =>
   new Bun.S3Client({ endpoint: server.url.href, bucket: "b", accessKeyId: "a", secretAccessKey: "s" }).file("file");
 
+// Each stream gives `later` a callback that it waits for.
+const streamsThatWait = {
+  write: later => new Writable({ write: (chunk, encoding, done) => later(done) }).end("a"),
+  writeFails: later => new Writable({ write: (chunk, encoding, done) => later(() => done(new Error("a"))) }).end("a"),
+  writev: later => new Writable({ writev: (chunks, done) => later(done) }).end("a"),
+  final: later => new Writable({ write: (chunk, encoding, done) => done(), final: later }).end("a"),
+  destroy: later => new Writable({ destroy: (error, done) => later(() => done(error)) }).destroy(new Error("a")),
+  construct: later => new Writable({ construct: later, write: (chunk, encoding, done) => done() }).end("a"),
+  transform: later =>
+    quietly(new Transform({ transform: (chunk, encoding, done) => later(() => done(null, "b")) })).end("a"),
+  flush: later =>
+    quietly(
+      new Transform({ transform: (chunk, encoding, done) => done(), flush: done => later(() => done(null, "b")) }),
+    ).end("a"),
+  push: later => {
+    let left = 3;
+    const fill = it => {
+      while (left > 0 && it.push(String(left--)));
+      if (left === 0) (left--, it.push(null));
+    };
+    return new Readable({
+      read() {
+        if (left === 3) later(() => fill(this));
+        else fill(this);
+      },
+    });
+  },
+  // It ignores read() until it is done with push(), which the stream must not answer earlier.
+  pushWhileBusy: later => {
+    let [left, isBusy] = [3, false];
+    const fill = it => {
+      while (it.push(left ? String(left) : null) && left--);
+      left--;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      isBusy = false;
+    };
+    return new Readable({
+      highWaterMark: 1,
+      read() {
+        if (isBusy || left < 0) return;
+        isBusy = true;
+        if (left === 3) later(() => fill(this));
+        else fill(this);
+      },
+    });
+  },
+  writeCallsBackTwice: later =>
+    new Writable({ write: (chunk, encoding, done) => later(() => (done(), done())) }).end("a"),
+  from: later =>
+    Readable.from(
+      (async function* () {
+        yield "a";
+        await new Promise(later);
+        yield "b";
+      })(),
+    ),
+};
+const quietly = stream => stream.setEncoding("utf8");
+
+// The events of each stream, whose callbacks the main thread calls once `run` is done.
+async function eventsOfStreams(run) {
+  const [events, callbacks, ended] = [{}, [], []];
+  await run(async () => {
+    for (const [name, make] of Object.entries(streamsThatWait)) {
+      const gate = Promise.withResolvers();
+      callbacks.push(gate.resolve);
+      const stream = make(callback => void gate.promise.then(() => callback()));
+      const seen = (events[name] = []);
+      for (const event of ["data", "end", "finish", "error"])
+        stream.on(event, value => seen.push(value === undefined ? event : `${event} ${value.message ?? value}`));
+      ended.push(new Promise(resolve => stream.on("close", resolve)));
+    }
+    await new Promise(setImmediate);
+  });
+  for (const call of callbacks) call();
+  await Promise.all(ended);
+  return events;
+}
+
 const cases = {
+  "the callbacks of a stream work after its Thread has ended": async () => {
+    const expected = await eventsOfStreams(run => run());
+    assert.deepStrictEqual(expected.push, ["data 3", "data 2", "data 1", "end"]);
+    await besideAnyThreads(async () => assert.deepStrictEqual(await eventsOfStreams(onThread), expected));
+  },
+
+  async "a pipeline whose peer is gone does not fail after its Thread has ended"() {
+    const [hasWritten, gate] = [Promise.withResolvers(), Promise.withResolvers()];
+    const server = net.createServer(socket => {
+      quiet(socket).write("a");
+      hasWritten.promise.then(() => socket.resetAndDestroy());
+    });
+    await listening(server);
+    const { port } = server.address();
+    const code = await onThread(async () => {
+      const write = (chunk, encoding, done) => (hasWritten.resolve(), void gate.promise.then(() => done()));
+      return pipeline(net.connect(port, "127.0.0.1"), new Writable({ write })).catch(error => error.code);
+    });
+    assert.strictEqual(code, "ECONNRESET");
+    gate.resolve();
+    await onThread(() => Bun.sleep(1));
+  },
+
+  async "a stream loses no late callback while its Thread ends"() {
+    const collect = async round => {
+      const [hasStarted, gate, hasEnded] = [{ is: 0 }, Promise.withResolvers(), Promise.withResolvers()];
+      const seen = [];
+      const ended = onThread(async () => {
+        if (round % 2) await new Promise(setImmediate);
+        const it = new Readable({ read: ignore }).setEncoding("utf8");
+        it.on("data", text => seen.push(text))
+          .on("end", hasEnded.resolve)
+          .on("error", hasEnded.reject);
+        gate.promise.then(() => ["a", "b", "c", null].forEach(text => it.push(text)));
+        Atomics.store(hasStarted, "is", 1);
+      });
+      while (!Atomics.load(hasStarted, "is"));
+      for (let i = 0; i < (round * 7) % 2000; i++);
+      gate.resolve();
+      await ended;
+      await hasEnded.promise;
+      assert.strictEqual(seen.join(""), "abc");
+    };
+    for (let round = 0; round < 1000; round++) await collect(round);
+  },
+
+  async "a late callback of a stream works just before the exit"() {
+    const gate = Promise.withResolvers();
+    await onThread(() => {
+      const write = (chunk, encoding, done) => void gate.promise.then(() => done());
+      new Writable({ write }).on("finish", () => setImmediate(() => fs.writeSync(1, "ok\n"))).end("a");
+    });
+    process.once("beforeExit", () => gate.resolve());
+    console.log = ignore;
+  },
+
+  async "a late callback that throws does not drop those behind it"() {
+    const [gate, isDone, seen] = [Promise.withResolvers(), Promise.withResolvers(), []];
+    process.once("unhandledRejection", error => seen.push(error.message));
+    await onThread(() => {
+      const it = new Readable({ read: ignore });
+      it.on("data", data => {
+        if (seen.push(String(data)) === 1) throw new Error("thrown");
+      });
+      it.on("end", isDone.resolve);
+      gate.promise.then(() => ["a", "b", null].forEach(text => it.push(text)));
+    });
+    gate.resolve();
+    await isDone.promise;
+    while (seen.length < 3) await Bun.sleep(1);
+    assert.deepStrictEqual(seen.sort(), ["a", "b", "thrown"]);
+  },
+
+  async "a late producer stops when the buffer of its stream is full"() {
+    const [gate, isFull, state] = [Promise.withResolvers(), Promise.withResolvers(), { pushed: 0, read: 0 }];
+    await onThread(() => {
+      const fill = it => {
+        while ((state.pushed++, it.push("a")));
+      };
+      let isFirst = true;
+      const it = new Readable({
+        highWaterMark: 4,
+        read() {
+          if (isFirst) gate.promise.then(() => fill(this));
+          else fill(this);
+          isFirst = false;
+        },
+      });
+      it.on("readable", () => {
+        // Only now and then, so that a producer that did not stop would run ahead.
+        setImmediate(() => {
+          if (it.read(1)) state.read++;
+          if (state.read === 100) (it.destroy(), isFull.resolve());
+        });
+      });
+    });
+    gate.resolve();
+    await isFull.promise;
+    assert.ok(state.pushed < state.read + 10, `${state.pushed} pushed, ${state.read} read`);
+  },
+
+  "a stream refuses the callbacks of others while its Thread is there": async () => {
+    for (const usesEventLoop of [false, true]) {
+      const [isDone, kept] = [Promise.withResolvers(), {}];
+      const isReady = Promise.withResolvers();
+      const owner = onThread(async () => {
+        if (usesEventLoop) await new Promise(setImmediate);
+        kept.readable = new Readable({ read: ignore });
+        new Writable({ write: (chunk, encoding, done) => void (kept.done = done) }).write("a");
+        isReady.resolve();
+        await isDone.promise;
+        kept.done();
+      });
+      await isReady.promise;
+      assert.throws(() => kept.done(), ConcurrentAccessError);
+      assert.throws(() => kept.readable.push("a"), ConcurrentAccessError);
+      isDone.resolve();
+      await owner;
+    }
+  },
+
   "a Thread cannot use the objects of its joiner": () =>
     expectAllRefused((make, use, end = ignore) =>
       onThread(async () => {

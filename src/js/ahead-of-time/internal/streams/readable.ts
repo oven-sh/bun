@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 581a4123bfe83b551335ea98da313d084a2a0050a454cef999c66f6e03f2f564.
+// Written against that file with the SHA-256 ce3174d3879def02894b2681ce1de8f5513ff5f950bfed22bfdc22b26e663349.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -24,6 +24,7 @@ const { validateAbortSignal, validateObject } = require("internal/validators");
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const leavesCallbackToHeir = USES_THREADS ? require("internal/threads").leavesCallbackToHeir : (undefined as never);
 const { StringDecoder } = require("node:string_decoder");
 const from = require("internal/streams/from");
 const { SafeSet } = require("internal/primordials");
@@ -370,7 +371,8 @@ Readable.prototype[SymbolAsyncDispose] = function (this: $Node.Readable) {
 // similar to how Writable.write() returns true if you should
 // write() some more.
 const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable, chunk: unknown, encoding?: string) {
-  if (USES_THREADS) checkOwner(this, "A stream");
+  // As if the buffer were full: the heir asks for more with _read().
+  if (USES_THREADS && leavesCallbackToHeir(this, pushingMethod, chunk, encoding)) return false;
   $debug("push", chunk);
 
   const state: ReadableState =

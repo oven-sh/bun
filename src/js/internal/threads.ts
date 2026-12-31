@@ -16,11 +16,15 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   "jsIsOfAnotherThread",
   1,
 );
-const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
+const isOfEndedThread: (object: object, owningThread?: number) => boolean = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsIsOfEndedThread",
+  1,
+);
 /** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
 const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
 /** In a task of its event loop. If it is a `resolve` function, what is awaiting that goes on there. */
-const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
+const callOnThreadOf: (object: object, callback: () => void, owningThread?: number) => void = $newCppFunction(
   "InternalThreads.cpp",
   "jsCallOnThreadOf",
   2,
@@ -343,6 +347,66 @@ function checkOtherOwner(object: unknown, owner: number | undefined, what: strin
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 
+/**
+ * In place of `checkOwner`, where the program calls back a stream.
+ * A promise that settles after the stream's Thread has ended does that on any thread. The heir of that Thread then calls `method`.
+ */
+function leavesCallbackToHeir(
+  stream: any,
+  method: (...args: any[]) => unknown,
+  a?: unknown,
+  b?: unknown,
+  c?: unknown,
+  d?: unknown,
+  e?: unknown,
+  f?: unknown,
+): boolean {
+  const owner = stream.$owningThread;
+  if (owner === currentThread().owner) return false;
+  ("unlikely");
+  if (owner === undefined || !refusesThisThread(stream) || !isOfEndedThread(stream, owner)) {
+    checkOwner(stream, "A stream");
+    return false;
+  }
+  const late = ofThread(createLateCallbacks);
+  if (late.ofStreams === undefined) {
+    late.ofStreams = new SafeMap();
+    // A stream answers in a tick at the earliest, when the program's function has returned.
+    process.nextTick(sendLateCallbacks, late);
+  }
+  const call = () => method.$call(stream, a, b, c, d, e, f);
+  const calls = MapPrototypeGet.$call(late.ofStreams, stream);
+  if (calls === undefined) MapPrototypeSet.$call(late.ofStreams, stream, [call]);
+  else $arrayPush(calls, call);
+  return true;
+}
+
+const SafeMap = Map;
+const MapPrototypeGet = Map.prototype.get;
+const MapPrototypeSet = Map.prototype.set;
+const MapPrototypeForEach = Map.prototype.forEach;
+
+type LateCallbacks = { ofStreams: Map<any, (() => unknown)[]> | undefined };
+const createLateCallbacks = (): LateCallbacks => ({ ofStreams: undefined });
+
+function sendLateCallbacks(late: LateCallbacks): void {
+  const { ofStreams } = late;
+  late.ofStreams = undefined;
+  MapPrototypeForEach.$call(ofStreams, (calls: (() => unknown)[], stream: any) => {
+    const owner = stream.$owningThread;
+    let next = 0;
+    const callRest = () => {
+      try {
+        while (next < calls.length) calls[next++]();
+      } finally {
+        // A listener of the program has thrown.
+        if (next < calls.length) callOnThreadOf(stream, callRest, owner);
+      }
+    };
+    callOnThreadOf(stream, callRest, owner);
+  });
+}
+
 /** Throws what native code would throw for this native SecureContext when it is too late. */
 function checkSecureContext(context: unknown): void {
   if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
@@ -534,6 +598,7 @@ export default {
   claimNumber,
   hasWarned,
   checkOwner,
+  leavesCallbackToHeir,
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,

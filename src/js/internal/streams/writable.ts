@@ -565,7 +565,7 @@ function onwriteError(stream, state, er, cb) {
 }
 
 function onwrite(stream, er) {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS && require("internal/threads").leavesCallbackToHeir(stream, onwrite, stream, er)) return;
   const state = stream._writableState;
 
   if ((state[kState] & kExpectWriteCb) === 0) {
@@ -842,7 +842,7 @@ function needFinish(state) {
 }
 
 function onFinish(stream, state, err) {
-  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
+  if (USES_THREADS && require("internal/threads").leavesCallbackToHeir(stream, onFinish, stream, state, err)) return;
   if ((state[kState] & kPrefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;

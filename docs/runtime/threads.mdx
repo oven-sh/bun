@@ -553,7 +553,9 @@ When a thread rejects a promise that another thread created, the report of an un
 
 ### Callbacks of a thread that has ended
 
-A thread stays alive while the promise that `fn` returned is pending. It doesn't stay for any other promise, such as a `then()` that `fn` didn't return, or an `async` function that it called without `await`. If the thread has ended when such a promise settles, the callback runs on the thread that settles it, once that thread isn't blocked. There it sees that thread's `ThreadLocal` values, and gets a `ConcurrentAccessError` from the ended thread's streams and sockets. So does an `import()` whose `importModuleDynamically` resolves to a `vm.Module` of the ended thread. To avoid that, `await` the work in `fn`.
+A thread stays alive while the promise that `fn` returned is pending. It doesn't stay for any other promise, such as a `then()` that `fn` didn't return, or an `async` function that it called without `await`. If the thread has ended when such a promise settles, the callback runs on the thread that settles it, once that thread isn't blocked. There it sees that thread's `ThreadLocal` values, and gets a `ConcurrentAccessError` if it uses the ended thread's streams, sockets or other objects that are kept to one thread. So does an `import()` whose `importModuleDynamically` resolves to a `vm.Module` of the ended thread. To avoid that, `await` the work in `fn`.
+
+It can still finish what a `node:stream` waits for, with the callback of `write()`, `writev()`, `final()`, `transform()`, `flush()`, `destroy()` or `construct()`, or with `push()`. The stream then goes on, and emits its events, on a new thread that stands in for the ended one. There `push()` returns `false`, and the stream calls `read()` again when it wants more. Web streams have no such exception, and neither do the other methods of a stream, such as `write()` and `destroy()`.
 
 ```ts
 new Thread(() => void ready.then(work)); // work() can run on the thread that resolves `ready`
@@ -1201,7 +1203,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 
 If a thread uses `process.nextTick()` before the main thread has, as a write to `process.stdout` can, the ticks that the entry point queues run after its promise callbacks instead of before them. To keep the usual order, call `process.nextTick(() => {})` before you start the first thread.
 
-**Kept to one thread.** Streams, sockets, listening servers, HTTP requests and responses, child processes and `new SQL()` clients run on the event loop of the thread that created them. Any other thread that uses one, or calls a callback that a stream handed out, gets a `ConcurrentAccessError`. Pass the data to the thread instead, and wait with `asyncJoin()`:
+**Kept to one thread.** Streams, sockets, listening servers, HTTP requests and responses, child processes and `new SQL()` clients run on the event loop of the thread that created them. Any other thread that uses one, or calls a callback that a stream handed out, gets a `ConcurrentAccessError`. The one exception is [a callback of a stream whose thread has ended](#callbacks-of-a-thread-that-has-ended). Pass the data to the thread instead, and wait with `asyncJoin()`:
 
 ```ts
 createServer(async (req, res) => {

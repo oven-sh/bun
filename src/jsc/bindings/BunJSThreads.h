@@ -41,6 +41,8 @@ struct ThreadState {
     std::atomic<JSC::JSWeakMap*> ownersOfCells { nullptr };
     // Only its VM adds to it.
     std::atomic<JSC::JSWeakMap*> excusedErrors { nullptr };
+    // Those whose JavaScript objects have an `$owningThread`. Only its VM adds to it.
+    std::atomic<JSC::JSWeakMap*> threadsThatOwn { nullptr };
     unsigned numberOfEventLoops { 0 };
     // Pointers, so that a program without these modules links none of their code.
     void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };

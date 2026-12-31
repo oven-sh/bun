@@ -272,7 +272,7 @@ describe("bun --useJSThreads", () => {
 
   // A debug build has one text of each module.
   test.concurrent.skipIf(isDebug)("without threads a built-in module has none of their code", async () => {
-    const source = `console.log(String(/checkOwner/.test(require("node:stream").Readable.prototype.push)))`;
+    const source = `console.log(String(/checkOwner/.test(require("node:stream").Readable.prototype.read)))`;
     expect(await run([bunExe(), "-e", source])).toEqual({ ...silent, stdout: "false\n" });
     expect(await run([bunExe(), "--useJSThreads", "-e", source])).toEqual({ ...silent, stdout: "true\n" });
   });

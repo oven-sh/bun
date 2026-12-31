@@ -997,6 +997,7 @@ const cases = {
     };
     for (const [name, make] of Object.entries(kinds)) {
       const board = new Map();
+      const finished = new Set();
       await all(async k => {
         const [own, foreign] = make();
         board.set(k, foreign);
@@ -1006,6 +1007,9 @@ const cases = {
           same(await own(n), n, "owner of " + name);
           same(await (async () => other())().catch(e => e.name), "ConcurrentAccessError", name);
         }
+        // A push() to a stream whose owner has ended is not refused.
+        finished.add(k);
+        await until(() => finished.size == threads, "others");
       });
     }
   },

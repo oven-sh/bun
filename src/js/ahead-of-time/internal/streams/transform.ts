@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/transform.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e2e0c32288f31c0de96d74880b6aaed952f0b859eb672f0176a9287b5d55d31a.
+// Written against that file with the SHA-256 f4ac05240888c8ec6981b189c4403c9588918f188ac5a1c1d314eaf28475397b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // a transform stream is a readable/writable stream where you do
@@ -47,7 +47,7 @@
 "use strict";
 
 const Duplex = require("internal/streams/duplex");
-const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const leavesCallbackToHeir = USES_THREADS ? require("internal/threads").leavesCallbackToHeir : (undefined as never);
 const streamState = require("internal/streams/state");
 const { getHighWaterMark, internals, isReadableState, isWritableState } = streamState;
 const kState: typeof streamState.kState = streamState.kState;
@@ -135,7 +135,8 @@ $toClass(Transform, "Transform", Duplex);
 
 function final(this: $Node.Transform, cb?: $Node.ErrorCallback) {
   if (typeof this._flush === "function" && !this.destroyed) {
-    this._flush((er, data) => {
+    const onFlushed = (er, data) => {
+      if (USES_THREADS && leavesCallbackToHeir(this, onFlushed, er, data)) return;
       if (er) {
         if (cb) {
           cb(er);
@@ -152,7 +153,8 @@ function final(this: $Node.Transform, cb?: $Node.ErrorCallback) {
       if (cb) {
         cb();
       }
-    });
+    };
+    this._flush(onFlushed);
   } else {
     this.push(null);
     if (cb) {
@@ -183,6 +185,48 @@ function pushOfNoFunction(this: any, val: unknown): void {
   this.push(val);
 }
 
+function afterTransform(
+  this: $Node.Transform,
+  rState: ReadableState,
+  wState: WritableState,
+  length: number,
+  callback: $Node.ErrorCallback,
+  err,
+  val,
+): void {
+  if (USES_THREADS && leavesCallbackToHeir(this, afterTransform, rState, wState, length, callback, err, val)) return;
+  if (err) {
+    callback(err);
+    return;
+  }
+
+  if (val != null) {
+    if (IS_COMPILED_AHEAD_OF_TIME) {
+      const push = this.push;
+      if (push === internals.pushingMethod) internals.pushToReadable!(this, this._readableState, val, undefined);
+      else if (typeof push === "function") push.$call(this, val);
+      else pushOfNoFunction.$call({ push }, val);
+    } else {
+      this.push(val);
+    }
+  }
+
+  if (isReadableState(rState as unknown) ? (rState[kState] & ReadableFlag.Ended) !== 0 : rState.ended) {
+    // If user has called this.push(null) we have to
+    // delay the callback to properly propagate the new
+    // state.
+    process.nextTick(callback);
+  } else if (
+    (isWritableState(wState as unknown) ? (wState[kState] & WritableFlag.Ended) !== 0 : wState.ended) || // Backwards compat.
+    length === rState.length || // Backwards compat.
+    rState.length < rState.highWaterMark
+  ) {
+    callback();
+  } else {
+    this[kCallback] = callback;
+  }
+}
+
 Transform.prototype._write = function (
   this: $Node.Transform,
   chunk: unknown,
@@ -194,37 +238,7 @@ Transform.prototype._write = function (
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
-    if (USES_THREADS) checkOwner(this, "A stream");
-    if (err) {
-      callback(err);
-      return;
-    }
-
-    if (val != null) {
-      if (IS_COMPILED_AHEAD_OF_TIME) {
-        const push = this.push;
-        if (push === internals.pushingMethod) internals.pushToReadable!(this, this._readableState, val, undefined);
-        else if (typeof push === "function") push.$call(this, val);
-        else pushOfNoFunction.$call({ push }, val);
-      } else {
-        this.push(val);
-      }
-    }
-
-    if (isReadableState(rState as unknown) ? (rState[kState] & ReadableFlag.Ended) !== 0 : rState.ended) {
-      // If user has called this.push(null) we have to
-      // delay the callback to properly propagate the new
-      // state.
-      process.nextTick(callback);
-    } else if (
-      (isWritableState(wState as unknown) ? (wState[kState] & WritableFlag.Ended) !== 0 : wState.ended) || // Backwards compat.
-      length === rState.length || // Backwards compat.
-      rState.length < rState.highWaterMark
-    ) {
-      callback();
-    } else {
-      this[kCallback] = callback;
-    }
+    afterTransform.$call(this, rState, wState, length, callback, err, val);
   });
 };
 

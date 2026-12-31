@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/destroy.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7e716d85371e8b61d5432a85370828334f5733bde03b9a76e2d755999de77703.
+// Written against that file with the SHA-256 e3214c8dc2e261c9b64c604161dc52a23d0869be5cf4139a7d345d9d9537e84d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -28,6 +28,7 @@ const enum Flag {
 
 const { nextTick: originalNextTick, enqueueTick1 } = require("internal/process/next_tick_queue");
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const leavesCallbackToHeir = USES_THREADS ? require("internal/threads").leavesCallbackToHeir : (undefined as never);
 const ProcessNextTick = process.nextTick;
 
 const kDestroy = Symbol("kDestroy");
@@ -131,7 +132,7 @@ function _destroy(self: $Node.StreamWithState, err: Error | null | undefined, cb
   let called = false;
 
   function onDestroy(err?: Error | null) {
-    if (USES_THREADS) checkOwner(self, "A stream");
+    if (USES_THREADS && leavesCallbackToHeir(self, onDestroy, err)) return;
     if (called) {
       return;
     }
@@ -377,7 +378,7 @@ function constructNT(stream: $Node.StreamWithState) {
   let called = false;
 
   function onConstruct(err?: Error | null) {
-    if (USES_THREADS) checkOwner(stream, "A stream");
+    if (USES_THREADS && leavesCallbackToHeir(stream, onConstruct, err)) return;
     if (called) {
       errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
       return;

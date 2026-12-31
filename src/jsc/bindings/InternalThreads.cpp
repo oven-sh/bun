@@ -235,7 +235,19 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, Ca
 JSC_DEFINE_HOST_FUNCTION(jsBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))
 {
     VM& vm = globalObject->vm();
-    return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwner(vm) : 0));
+    if (!vm.isThreadVM())
+        return JSValue::encode(jsNumber(0));
+    uint64_t id = Bindgen::becomeOwner(vm);
+    // An heir is found by its event loop.
+    auto& slot = threadState(vm)->threadsThatOwn;
+    JSWeakMap* threads = slot;
+    if (!threads) {
+        vm.heap.protect(threads = JSWeakMap::create(vm, globalObject->weakMapStructure()));
+        slot = threads;
+    }
+    CellLocker locker { threads };
+    threads->set(vm, vm.groupMember()->thread, jsBoolean(true));
+    return JSValue::encode(jsNumber(id));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -254,14 +266,54 @@ JSC_DEFINE_HOST_FUNCTION(jsMarkAsOfThisThread, (JSGlobalObject * globalObject, C
 
 extern "C" JSThread* Bun__JSThreads__threadOfOwner(void* bunVM, uint64_t id);
 
+// None if it has been collected.
+static JSThread* findThreadThatOwns(VM& vm, uint64_t id)
+{
+    JSWeakMap* threads = vm.isThreadVM() ? threadState(vm)->threadsThatOwn.load() : nullptr;
+    if (!threads)
+        return nullptr;
+    MarkedArgumentBuffer threadsAndOwners;
+    threads->takeSnapshot(threadsAndOwners);
+    RELEASE_ASSERT(!threadsAndOwners.hasOverflowed());
+    for (size_t i = 0; i < threadsAndOwners.size(); i += 2) {
+        if (auto* thread = uncheckedDowncast<JSThread>(threadsAndOwners.at(i)); thread->id() == id)
+            return thread;
+    }
+    return nullptr;
+}
+
+// The second argument is the `$owningThread` of an object that has one. Another Thread may have allocated the object.
+static Bindgen::Owner ownerOf(JSObject* object, JSValue owningThread)
+{
+    if (!owningThread.isNumber())
+        return Bindgen::ownerOf(object);
+    VM& vmOfObject = object->owningVM();
+    uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
+    if (!id || findThreadThatOwns(vmOfObject, id))
+        return { vmOfObject, id };
+    for (VM* vm : vmOfObject.group()->vms()) {
+        if (findThreadThatOwns(*vm, id))
+            return { *vm, id };
+    }
+    return { vmOfObject, id };
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsIsOfEndedThread, (JSGlobalObject*, CallFrame* callFrame))
 {
     JSObject* object = callFrame->argument(0).getObject();
     if (!threadsEnabled() || !object)
         return JSValue::encode(jsBoolean(false));
-    auto owner = Bindgen::ownerOf(object);
-    JSThread* thread = Bun__JSThreads__threadOfOwner(WebCore::clientData(owner.vm)->bunVM, owner.id);
-    return JSValue::encode(jsBoolean(owner.id && (!thread || thread->id() != owner.id)));
+    auto owner = ownerOf(object, callFrame->argument(1));
+    if (!owner.id || !owner.vm.isThreadVM())
+        return JSValue::encode(jsBoolean(false));
+    if (JSThread* thread = Bun__JSThreads__threadOfOwner(WebCore::clientData(owner.vm)->bunVM, owner.id))
+        return JSValue::encode(jsBoolean(thread->id() != owner.id));
+    // It may have no event loop.
+    JSThread* thread = findThreadThatOwns(owner.vm, owner.id);
+    // Shortly before it finishes, its reactions already run on other threads.
+    for (unsigned tries = 20; thread && !thread->isFinished() && tries--;)
+        WTF::Thread::yield();
+    return JSValue::encode(jsBoolean(!thread || thread->isFinished()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject*, CallFrame* callFrame))
@@ -283,7 +335,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallF
             awaited->leaveReactionsToSettler();
     }
     JSObject* object = callFrame->argument(0).getObject();
-    postToThreadOf(object ? object : arrival, [arrival = Strong<JSPromise>(vm, arrival)] {
+    postToOwner(ownerOf(object ? object : arrival, callFrame->argument(2)), [arrival = Strong<JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), jsUndefined());
     });
     return encodedJSUndefined();

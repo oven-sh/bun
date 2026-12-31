@@ -92,7 +92,8 @@ $toClass(Transform, "Transform", Duplex);
 
 function final(cb?) {
   if (typeof this._flush === "function" && !this.destroyed) {
-    this._flush((er, data) => {
+    const onFlushed = (er, data) => {
+      if (USES_THREADS && require("internal/threads").leavesCallbackToHeir(this, onFlushed, er, data)) return;
       if (er) {
         if (cb) {
           cb(er);
@@ -109,7 +110,8 @@ function final(cb?) {
       if (cb) {
         cb();
       }
-    });
+    };
+    this._flush(onFlushed);
   } else {
     this.push(null);
     if (cb) {
@@ -130,36 +132,44 @@ Transform.prototype._transform = function (_chunk, _encoding, _callback) {
   throw $ERR_METHOD_NOT_IMPLEMENTED("_transform()");
 };
 
+function afterTransform(rState, wState, length, callback, err, val) {
+  if (
+    USES_THREADS &&
+    require("internal/threads").leavesCallbackToHeir(this, afterTransform, rState, wState, length, callback, err, val)
+  )
+    return;
+  if (err) {
+    callback(err);
+    return;
+  }
+
+  if (val != null) {
+    this.push(val);
+  }
+
+  if (rState.ended) {
+    // If user has called this.push(null) we have to
+    // delay the callback to properly propagate the new
+    // state.
+    process.nextTick(callback);
+  } else if (
+    wState.ended || // Backwards compat.
+    length === rState.length || // Backwards compat.
+    rState.length < rState.highWaterMark
+  ) {
+    callback();
+  } else {
+    this[kCallback] = callback;
+  }
+}
+
 Transform.prototype._write = function (chunk, encoding, callback) {
   const rState = this._readableState;
   const wState = this._writableState;
   const length = rState.length;
 
   this._transform(chunk, encoding, (err, val) => {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
-    if (err) {
-      callback(err);
-      return;
-    }
-
-    if (val != null) {
-      this.push(val);
-    }
-
-    if (rState.ended) {
-      // If user has called this.push(null) we have to
-      // delay the callback to properly propagate the new
-      // state.
-      process.nextTick(callback);
-    } else if (
-      wState.ended || // Backwards compat.
-      length === rState.length || // Backwards compat.
-      rState.length < rState.highWaterMark
-    ) {
-      callback();
-    } else {
-      this[kCallback] = callback;
-    }
+    afterTransform.$call(this, rState, wState, length, callback, err, val);
   });
 };
 

@@ -163,6 +163,24 @@ bun --revision
 
 ---
 
+## Shell completions
+
+On macOS and Linux, the install script and `bun upgrade` try to install completions for your shell (Bash, Zsh, or Fish). To install them manually, run this command in your terminal:
+
+```bash terminal icon="terminal"
+bun completions
+```
+
+Bun reads `$SHELL` to choose the script. This can still point to your login shell after you switch shells.
+
+Redirecting the output writes the script to a file instead of installing it. For example, to save the Fish script from Bash, set `SHELL` for one command:
+
+```bash terminal icon="terminal"
+SHELL=fish bun completions > bun.fish
+```
+
+---
+
 ## Upgrading
 
 Once installed, the binary can upgrade itself:

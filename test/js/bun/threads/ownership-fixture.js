@@ -459,6 +459,51 @@ const cases = {
     }
   },
 
+  async "a late callback reaches a stream that was destroyed in place of its ended Thread"() {
+    const controller = new AbortController();
+    const [done, seen] = await onThread(() => {
+      const seen = [];
+      let done;
+      const write = (chunk, encoding, callback) => void (done = callback);
+      const it = new Writable({ signal: controller.signal, write });
+      it.on("error", error => seen.push(error.name)).on("close", () => seen.push("close"));
+      it.write("a", () => seen.push(`a ${Thread.current !== main}`));
+      return [done, seen];
+    });
+    const waitFor = async length => {
+      for (const end = Date.now() + 10_000; seen.length < length && Date.now() < end;) await Bun.sleep(1);
+    };
+    controller.abort();
+    await waitFor(2);
+    done();
+    await waitFor(3);
+    assert.deepStrictEqual(seen, ["AbortError", "close", "a true"]);
+  },
+
+  async "a finished request of another Thread takes a late destroy() and push()"() {
+    const isDone = Promise.withResolvers();
+    const isReady = Promise.withResolvers();
+    const owner = onThread(async () => {
+      const server = await listening(http.createServer());
+      const response = fetch(`http://127.0.0.1:${server.address().port}/`);
+      const [request, answer] = await once(server, "request");
+      const isClosed = once(request, "close");
+      request.resume();
+      answer.end("a");
+      await (await response).text();
+      await isClosed;
+      isReady.resolve([request]);
+      await isDone.promise;
+      server.close();
+    });
+    const [request] = await isReady.promise;
+    assert.ok(request.destroyed);
+    assert.strictEqual(request.destroy(), request);
+    assert.deepStrictEqual([request.push("a"), request.push(null)], [false, false]);
+    isDone.resolve();
+    await owner;
+  },
+
   "a stream that cannot take late callbacks refuses them": async () => {
     const isDone = Promise.withResolvers();
     const isReady = Promise.withResolvers();
@@ -468,6 +513,12 @@ const cases = {
       sealed.write("a");
       Object.seal(sealed).destroy();
       assert.ok(sealed.destroyed);
+      // It inherits what another Thread's stream has for them.
+      const heir = new Writable({ write: (chunk, encoding, done) => void calls.push(done) });
+      heir.write("a");
+      const ofAnother = new Thread(() => [new Writable({ write: ignore }).destroy()]).join()[0];
+      Object.seal(Object.setPrototypeOf(heir, ofAnother));
+      Writable.prototype.destroy.call(heir);
       const flagged = new Readable({ read: ignore });
       flagged._readableState.destroyed = true;
       // Nothing notes on this one which Thread has made it, but for its cell.
@@ -479,7 +530,7 @@ const cases = {
       await isDone.promise;
     });
     const [calls] = await isReady.promise;
-    assert.strictEqual(calls.length, 4);
+    assert.strictEqual(calls.length, 5);
     for (const call of calls) assert.throws(call, ConcurrentAccessError);
     isDone.resolve();
     await owner;

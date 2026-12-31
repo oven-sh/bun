@@ -378,9 +378,13 @@ impl<'a> Format<'a> for ParameterList<'a> {
         let params = self.func.params_with_this();
         match self.layout {
             ParameterLayout::Default => {
-                // Nothing can follow a rest parameter, not even a comma.
-                let trailing_separator = match self.func.params().last().is_some_and(Param::is_rest)
-                {
+                // Nothing can follow a rest parameter, not even a comma. Nor the parameter of a setter: Prettier and
+                // oxfmt print one, which JavaScriptCore rejects. Compilers of TypeScript leave it out.
+                let is_comma_disallowed = self.func.params().last().is_some_and(Param::is_rest)
+                    || (self.func.kind() == FnKind::Setter
+                        && self.func.has_body()
+                        && f.file().is_javascript());
+                let trailing_separator = match is_comma_disallowed {
                     true => TrailingSeparator::Disallowed,
                     false => FormatTrailingCommas::Arguments.trailing_separator(f.options()),
                 };

@@ -72,22 +72,22 @@ impl Parser<'_> {
     fn is_sorted_in(&self, root: Id, leaf: Id) -> P<bool> {
         let follows_plugin = self.tailwind?.follows_plugin;
         let is_template = self.kind(leaf) == K::Template;
-        let (mut current, mut is_sorted) = (leaf, None);
+        let (mut current, mut is_sorted) = (leaf, true);
         while current != root {
             current = self.node(current).parent;
             let node = self.node(current);
             match node.kind {
                 K::Call if self.may_be_class_function(node.a) => return Some(false),
-                K::Call if !follows_plugin && !is_template => _ = is_sorted.get_or_insert(false),
+                K::Call if !follows_plugin => is_sorted = false,
                 K::Template | K::Binary if is_template => return None,
-                K::Template => _ = is_sorted.get_or_insert(true),
                 K::Args | K::Call | K::Dot | K::Index | K::NonNull | K::Spread | K::Unary => {}
                 K::Cond | K::Logical | K::Binary | K::Array | K::Object | K::Prop => {}
+                K::Template => {}
                 K::JsxContainer if current == root => {}
                 _ => return None,
             }
         }
-        Some(is_sorted.unwrap_or(true))
+        Some(is_sorted)
     }
 
     fn are_texts_unchanged(&self, template: Id, tailwind: &Tailwind) -> bool {

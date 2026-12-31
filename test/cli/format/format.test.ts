@@ -1603,6 +1603,39 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  describe("the parameter of a setter", () => {
+    const parameter = "milliseconds = Settings.defaultTimeoutInMillisecondsForAllRequests";
+    const inClass = (comma: string) => `class Settings {\n  set timeout(\n    ${parameter}${comma}\n  ) {}\n}\n`;
+    const inObject = (comma: string) => `x = {\n  set timeoutOfIt(\n    ${parameter}${comma}\n  ) {},\n};\n`;
+
+    // Prettier 3.9.9 and oxfmt print a comma after it, which JavaScriptCore rejects.
+    test.each([
+      ["a class", inClass],
+      ["an object", inObject],
+    ])("has no comma after it in %s", async (_, text) => {
+      expect(() => new Function(text(","))).toThrow(SyntaxError);
+      expect(() => new Function(text(""))).not.toThrow();
+      const files = { "a.js": text("").replace(/\(\s+(.*)\s+\)/, "($1)"), "b.js": text(","), "c.js": text("") };
+      for (const config of [{}, { ".oxfmtrc.json": '{ "printWidth": 80 }' }]) {
+        const result = await format({ ...config, ...files }, Object.keys(files), { reads: Object.keys(files) });
+        expect(result.files).toEqual({ "a.js": text(""), "b.js": text(""), "c.js": text("") });
+        expect(result.exitCode).toBe(0);
+      }
+    });
+
+    test("keeps Prettier's comma in TypeScript, as do methods", async () => {
+      const type = "SomeVeryLongNameOfAType<WithAnArgument> | AndAnotherVeryLongName";
+      const files = {
+        "a.ts": `class A {\n  set timeout(\n    value: ${type},\n  ) {}\n}\n`,
+        "b.js": inClass(",").replace("set timeout", "setTimeouts"),
+        "c.js": inClass(",").replace("set timeout", "static set"),
+      };
+      for (const env of [{}, formatsAll]) {
+        expect((await format(files, [], { reads: Object.keys(files), env })).files).toEqual(files);
+      }
+    });
+  });
+
   test("writes a comment that no printer handles after its statement", async () => {
     // The file used to be rejected with "The formatter failed". Once a printer handles this input's `/* a */`, which
     // would be the right fix, switch to another input that `bun fmt --debug-unprinted-comments <directory> <file>`
@@ -1896,6 +1929,42 @@ describe.concurrent("bun fmt", () => {
     };
     const result = await formatChecked(files, ["--no-semi", `--flavor=${flavor}`], { reads: Object.keys(files) });
     expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
+  });
+
+  describe("--no-semi keeps the `;` between a declaration without a body and a block", () => {
+    // Prettier 3.9.9 and oxfmt leave it out, which makes the block the body.
+    const block = "{\n  a()\n}\n";
+    test.each([
+      ["function f(): void;\n"],
+      ["declare function f(): void;\n"],
+      ["export function f(): void;\n"],
+      ["export default function f(): void;\n"],
+      ['declare module "b";\n'],
+      ["function f(): void; // c\n// d\n"],
+      ["function f(): void;\n", "function f(): void;;\n;"],
+      ["b()\nfunction f(): void;\n", "b();\nfunction f(): void;"],
+      ["// prettier-ignore\nfunction   f(): void;\n"],
+      ["// prettier-ignore\nexport function   f(): void;\n"],
+    ])("%j", async (after, before = after) => {
+      const indented = (after + block).replace(/^(?=.)/gm, "  ");
+      const files = { "a.ts": `${before}{ a() }\n`, "b.ts": `${after}${block}c()\n` };
+      const expected = { "a.ts": after + block, "b.ts": files["b.ts"] };
+      if (!/export|module/.test(after)) files["c.ts"] = expected["c.ts"] = `function g() {\n${indented}  c()\n}\n`;
+      for (const config of [{}, { ".oxfmtrc.json": "{}" }]) {
+        const names = Object.keys(files);
+        const result = await formatChecked({ ...config, ...files }, ["--no-semi", ...names], { reads: names });
+        expect(result.files).toEqual(expected);
+        expect(result.exitCode).toBe(0);
+      }
+    });
+
+    test("and leaves it out before anything else", async () => {
+      const files = {
+        "a.ts": 'function f(): void;\nfunction f() {}\ndeclare module "a";\nif (a) {\n}\ntype B = C;\n{\n}\nd;\n{\n}\n',
+      };
+      const result = await formatChecked(files, ["--no-semi"], { reads: ["a.ts"] });
+      expect(result.files["a.ts"]).toBe(files["a.ts"].replaceAll(";", ""));
+    });
   });
 
   describe("a Handlebars template whose meaning Prettier changes", () => {
@@ -2311,6 +2380,47 @@ describe.concurrent("bun fmt", () => {
         const result = await format(files, [], { reads: Object.keys(files) });
         expect(result.files).toEqual({ "a.md": after, "b.md": after });
         expect(result.exitCode).toBe(0);
+      });
+    });
+
+    describe("a code span after backticks that are text", () => {
+      // Each row is the text, Bun's output and Prettier 3.9.9's output, whose fence closes the backticks before it.
+      test.each([
+        ["a ` b ``c``\n", "a ` b ``c``\n", "a ` b `c`\n"],
+        ["# a ` b ``c``\n", "# a ` b ``c``\n", "# a ` b `c`\n"],
+        ["a ` b ```c``` ```d```\n", "a ` b ``c`` ``d``\n", "a ` b `c` `d`\n"],
+        ["a ` b `` c ````d````\n", "a ` b `` c ```d```\n", "a ` b `` c `d`\n"],
+        ["a `` b ```c`d```\n", "a `` b ```c`d```\n", "a `` b ``c`d``\n"],
+        ["a \\`` b ```c```\n", "a \\`` b ``c``\n", "a \\`` b `c`\n"],
+        ["a \\\\` b ``c``\n", "a \\\\` b ``c``\n", "a \\\\` b `c`\n"],
+        ["- > _a `_\n  > **b ``c``**\n", "- > _a `_\n  > **b ``c``**\n", "- > _a `_\n  > **b `c`**\n"],
+        ["![a ` b](c) ``d``\n", "![a ` b](c) ``d``\n", "![a ` b](c) `d`\n"],
+        ["a ` <b> ``c``\n", "a ` <b> ``c``\n", "a ` <b> `c`\n"],
+        // Prettier is right about these.
+        ["`a` ``b`` `c`\n", "`a` `b` `c`\n", null],
+        ["a \\` b ``c``\n", "a \\` b `c`\n", null],
+        ["a `` b ```c```\n", "a `` b `c`\n", null],
+        ["a `\n\n``b``\n", "a `\n\n`b`\n", null],
+        ['<a title="`"> ``b``\n', '<a title="`"> `b`\n', null],
+        ["[a](b`c) ``d``\n", "[a](b`c) `d`\n", null],
+        ['[a](b "`c`") ``d``\n', '[a](b "`c`") `d`\n', null],
+        ["[a][`b`] ``c``\n\n[`b`]: d\n", "[a][`b`] `c`\n\n[`b`]: d\n", null],
+        ["<http://a/`> ``b``\n", "<http://a/`> `b`\n", null],
+        ["| `   | ``a`` |\n| --- | --- |\n", "| `   | `a` |\n| --- | --- |\n", null],
+      ])("%j", async (before, after, byPrettier) => {
+        expect(after).not.toBe(byPrettier);
+        expect(Bun.markdown.html(after)).toBe(Bun.markdown.html(before));
+        const files = { "a.md": before, "b.md": after };
+        for (const config of [{}, { ".oxfmtrc.json": "{}" }]) {
+          const result = await format({ ...config, ...files }, Object.keys(files), { reads: Object.keys(files) });
+          expect(result.files).toEqual({ "a.md": after, "b.md": after });
+          expect(result.exitCode).toBe(0);
+        }
+      });
+
+      test("in a JSDoc comment", async () => {
+        const files = { "a.js": "/** A _b_ ` c ``d`` */\nlet a;\n" };
+        expect((await format(files, ["--jsdoc"], { reads: ["a.js"] })).files).toEqual(files);
       });
     });
 
@@ -2952,6 +3062,43 @@ describe.concurrent("bun fmt", () => {
         expect(result.exitCode).toBe(0);
       },
     );
+
+    describe("an escaped space or tab in double quotes", () => {
+      // Prettier 3.9.9 ends the line with the backslash, which then escapes the line break.
+      test.each([
+        ["always", 'a: "bbbbbb\\ cccccc dd"\n', 'a:\n  "bbbbbb\\ cccccc\n  dd"\n'],
+        ["always", 'a: "bbbbbb\\\\\\ cccccc dd"\n', 'a:\n  "bbbbbb\\\\\\ cccccc\n  dd"\n'],
+        ["always", 'a: "bbbbbb\\\t cccccc dd"\n', 'a:\n  "bbbbbb\\\t cccccc\n  dd"\n'],
+        ["always", 'a: "b\\ \n  c\\\t\n  d"\n', 'a: "b\\ \n  c\\\t\n  d"\n'],
+        ["never", 'a: "b\\ \n  c\n  d"\n', 'a: "b\\ \n  c d"\n'],
+        ["never", '? "b\\ \n  c"\n: d\n', '? "b\\ \n  c"\n: d\n'],
+        ["never", 'a: "b\\\\ \n  c"\n', 'a: "b\\\\\n  c"\n'],
+        ["preserve", 'a: "b\\   \n  c\\\t\n  d"\n', 'a: "b\\ \n  c\\\t\n  d"\n'],
+        // The backslash is escaped, or it's no escape.
+        ["always", 'a: "bbbbbb\\\\ cccccc"\n', 'a:\n  "bbbbbb\\\\\n  cccccc"\n'],
+        ["always", "a: 'bbbbbb\\ cccccc'\n", "a:\n  'bbbbbb\\\n  cccccc'\n"],
+        ["always", "a: bbbbbb\\ cccccc\n", "a:\n  bbbbbb\\\n  cccccc\n"],
+        // A tab beside a space, and a line break beside a quote.
+        ["always", "a: bbbbbb\t cccccc dd\n", "a:\n  bbbbbb\t cccccc\n  dd\n"],
+        ["always", "a: >\n  bbbbbb \tcccccc dd\n", "a: >\n  bbbbbb \tcccccc\n  dd\n"],
+        ["never", 'a: "\n  b"\n', 'a: "\n  b"\n'],
+        ["never", "a: 'b\n  '\n", 'a: "b\n  "\n'],
+        // The comment stays out of the next value.
+        [
+          "never",
+          'a: [b: "\n  " # c\n  , d: "e\n\n  f"]\n',
+          'a: [\n    b: "\n    ", # c\n    d: "e\n\n      f",\n  ]\n',
+        ],
+      ])("--prose-wrap=%s %j", async (proseWrap, before, after) => {
+        expect(Bun.YAML.parse(after)).toEqual(Bun.YAML.parse(before));
+        const files = { "a.yaml": before };
+        const flags = [`--prose-wrap=${proseWrap}`, "--print-width=12"];
+        const result = await formatChecked(files, flags, { reads: ["a.yaml"] });
+        expect(result.files).toEqual({ "a.yaml": after });
+        const again = await formatChecked({ "a.yaml": after }, flags, { reads: ["a.yaml"] });
+        expect(Bun.YAML.parse(again.files["a.yaml"]!)).toEqual(Bun.YAML.parse(before));
+      });
+    });
 
     test("--debug-check reports a scalar that would change", async () => {
       // With no indentation, as in Prettier, the text of the scalar becomes the next key: `a: >\nb: c\n`.
@@ -3678,6 +3825,25 @@ describe.concurrent("bun fmt", () => {
     ])("a <textarea> that contains one space stays attached to its neighbors: %j", async html => {
       const result = await formatChecked({ "a.vue": inTemplate(html) }, [], { reads: ["a.vue"] });
       expect(result.files).toEqual({ "a.vue": inTemplate(html) });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // Vue reads a handler without a `;` as one expression. Prettier 3.9.9 drops every `;` of the first four.
+    test.each([
+      ['<a @click="b = 1; c()" />', '<a\n    @click="\n      b = 1;\n      c();\n    "\n  />'],
+      ['<a @click="if (b) c();" />', '<a @click="if (b) c();" />'],
+      [
+        '<a v-on:click="if (b) { c(); }" />',
+        '<a\n    v-on:click="\n      if (b) {\n        c();\n      }\n    "\n  />',
+      ],
+      ['<a @click="if (b) { c() };" />', '<a\n    @click="\n      if (b) {\n        c();\n      }\n    "\n  />'],
+      ['<a @click="b = 1;" />', '<a @click="b = 1" />'],
+      ['<a @click=";[b(), c()]" />', '<a @click=";[b(), c()]" />'],
+      ['<a @click="b()\n;[c].d()" />', '<a\n    @click="\n      b()\n      ;[c].d()\n    "\n  />'],
+    ])("a handler with statements keeps its semicolons under --no-semi: %j", async (before, after) => {
+      const files = { "a.vue": inTemplate(before), "b.vue": inTemplate(after) };
+      const result = await formatChecked(files, ["--no-semi"], { reads: ["a.vue", "b.vue"] });
+      expect(result.files).toEqual({ "a.vue": inTemplate(after), "b.vue": inTemplate(after) });
       expect(result.exitCode).toBe(0);
     });
 
@@ -4711,6 +4877,45 @@ exports.format = async (text, options) => {
       },
       timeout,
     );
+
+    test.each(["prettier-plugin-astro", "./own.js"])(
+      "a file that an override gives the parser of %s, whatever it's called",
+      async plugin => {
+        const overrides = [{ files: ["hooks/*", "c.html"], options: { parser: "astro" } }];
+        const project = {
+          ...packages,
+          ".prettierrc": JSON.stringify({ plugins: [plugin], overrides }),
+          "hooks/pre-commit": "a   b\n",
+          "c.html": "c   d\n",
+        };
+        const names = ["hooks/pre-commit", "c.html"];
+        const [result, piped] = await Promise.all([
+          format(project, names, { reads: names }),
+          format(project, ["--stdin-filepath", names[0]], { stdin: "e   f\n" }),
+        ]);
+        expect(result.files).toEqual({ "hooks/pre-commit": "a b\n", "c.html": "c d\n" });
+        expect(result.exitCode).toBe(0);
+        expect(piped).toMatchObject({ raw: "e f\n", exitCode: 0 });
+      },
+      timeout,
+    );
+
+    test("a file that is not UTF-8 is left as it is", async () => {
+      const before = (dir: string) => writeFileSync(join(dir, "a.astro"), Buffer.from("é   a\n", "latin1"));
+      const result = await format(files, ["a.astro"], { before, reads: ["a.astro"] });
+      expect(result.files).toEqual({ "a.astro": "\ufffd   a\n" });
+      expect(result.stderr).toContain("a.astro: This file is not UTF-8");
+      expect(result.exitCode).toBe(2);
+    });
+
+    test("a file that gets the parser from bunfig.toml, which Prettier doesn't read, is left unformatted", async () => {
+      const bunfig = `[[fmt.overrides]]\nfiles = ["c.html"]\noptions = { parser = "astro" }\n`;
+      const project = { ...files, "bunfig.toml": bunfig, "c.html": "c   d\n" };
+      const result = await format(project, ["c.html"], { reads: ["c.html"] });
+      expect(result.files).toEqual({ "c.html": "c   d\n" });
+      expect(result.stderr).toContain("does not support its language yet: 1 .html\n");
+      expect(result.exitCode).toBe(2);
+    });
 
     test("passes native paths to Prettier and its plugins, also on Windows", async () => {
       const worker = join(import.meta.dir, "../../../src/lint/js_plugin/worker");

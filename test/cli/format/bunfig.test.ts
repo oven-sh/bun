@@ -763,6 +763,14 @@ let a = 1;
     expect(both.files["a.svelte"]).toBe(byTable);
   });
 
+  test("prettier-plugin-organize-imports leaves the imports that only the markup uses", async () => {
+    const config = { plugins: ["prettier-plugin-svelte", "prettier-plugin-organize-imports"] };
+    const component = '<script>\n  import B from "./B.svelte";\n  import { c } from "c";\n</script>\n\n<B a={$c} />\n';
+    const files = { "a.svelte": component, "a.md": "```svelte\n" + component + "```\n" };
+    const result = await format({ ".prettierrc": JSON.stringify(config) + "\n", ...files });
+    expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
+  });
+
   test("can be turned on, turned off and configured for some files", async () => {
     const files = { "a.svelte": input, "src/b.svelte": input, "src/old/c.svelte": input };
     const config = `[fmt]

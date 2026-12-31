@@ -121,6 +121,8 @@ pub struct Node {
     pub checkbox: Option<Checkbox>,
     pub reference_type: ReferenceType,
     /// For oxfmt: 1 for HTML that ends at a specific text (`-->`, `</script>` ..), 1 for indented code.
+    /// For a code span: bit `n - 1` is set if a run of `n` backticks before it in its block is text. Its fence would
+    /// close that run if it had the same length.
     /// A heading's `depth`, an ordered list's `start`, a table's column count (the columns are at
     /// `Tree::aligns[first_align..]`), a sentence's token count (the tokens are at `Tree::tokens[first_align..]`). For
     /// a list: how many lists of its kind are right before it.

@@ -1052,6 +1052,11 @@ impl Parser<'_> {
                 require(!self.tree.list(params).iter().any(has_value))?;
                 if flags & flag::DECLARATION != 0 {
                     self.semicolon()?;
+                    // The `;` stays before a block, which the formatter has to see.
+                    require(
+                        self.style.semicolons.is_always()
+                            || !matches!(self.token(), T::OpenBrace | T::Semicolon),
+                    )?;
                 }
                 NONE
             }

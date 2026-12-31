@@ -901,12 +901,15 @@ fn write_ignored_statement<'a>(statement: Stmt<'a>, span: Span, f: &mut Formatte
     }
     let needs_leading_semicolon =
         print::statements::ignored_statement_needs_semicolon(statement, span.start, f);
+    let keeps_semicolon =
+        has_semicolon && print::semicolon::would_take_next_block_as_body(statement, f);
     f.track_cursor(span, |f| {
         write!(
             f,
             [
                 needs_leading_semicolon.then_some(";"),
-                FormatSuppressedNode(span)
+                FormatSuppressedNode(span),
+                keeps_semicolon.then_some(";")
             ]
         )
     });
@@ -945,12 +948,15 @@ fn write_ignored_statement_without_terminator<'a>(
     let needs_leading_semicolon =
         print::statements::ignored_statement_needs_semicolon(statement, content.start, f)
             && !print::statements::follows_type_cast_comment(content.start, f);
+    let keeps_semicolon = content.end < statement.span().end
+        && print::semicolon::would_take_next_block_as_body(statement, f);
     f.track_cursor(content, |f| {
         write!(
             f,
             [
                 needs_leading_semicolon.then_some(";"),
-                FormatSuppressedNode(content)
+                FormatSuppressedNode(content),
+                keeps_semicolon.then_some(";")
             ]
         )
     });

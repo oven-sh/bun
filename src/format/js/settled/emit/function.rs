@@ -321,7 +321,11 @@ impl Emitter<'_, '_> {
         }
         let modifiers = flag::ACCESSIBILITY | flag::OVERRIDE | flag::READONLY;
         let has_modifiers = params.iter().any(|&it| self.node(it).has(modifiers));
-        let has_rest = self.node(last).has(flag::REST);
+        let owner = self.node(node.parent);
+        let is_setter =
+            matches!(owner.kind, K::Method | K::Prop) && owner.op == T::Set && owner.b == id;
+        let is_comma_disallowed =
+            self.node(last).has(flag::REST) || (is_setter && self.language.is_javascript());
         self.soft_block_indent(|e| {
             e.items(
                 node.params(),
@@ -334,7 +338,7 @@ impl Emitter<'_, '_> {
                 |e, param| e.shortcut(param, |e| e.formal_parameter(param, false)),
                 |e, _, is_last| match is_last {
                     false => e.token(","),
-                    true if has_rest => {}
+                    true if is_comma_disallowed => {}
                     true => e.trailing_comma(FormatTrailingCommas::Arguments),
                 },
             );

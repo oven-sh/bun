@@ -1,6 +1,6 @@
 // Tests for oxfmt's `sortTailwindcss`. cases.json has the inputs from oxfmt's
 // apps/oxfmt/test/api/sort_tailwindcss.test.ts (MIT: see LICENSE) plus some more, with oxfmt 0.72's output for them
-// with tailwindcss 4.3.3. order.json has the classes in them that Tailwind knows, in Tailwind's order.
+// with tailwindcss 4.3.3 (0.77's for a template in a call of another function). order.json has the classes in them that Tailwind knows, in Tailwind's order.
 // test/cli/format/oracle/tailwind/make-fixtures.ts generates both.
 //
 // The order comes from the project's `tailwindcss` package. Here that's a stub that knows the classes in order.json.
@@ -78,6 +78,29 @@ describe.concurrent("sortTailwindcss", () => {
   const [sorted, reversed] = ['<a className="m-2 flex p-4" />;\n', '<a className="p-4 flex m-2" />;\n'];
 
   const unknown = "sortTailwindcss could not find the order of some classes.";
+
+  // As oxfmt since 0.77.
+  test("leaves a template alone in a call of a function that doesn't take classes", async () => {
+    const same = [
+      'cn("p-4", path.startsWith(`/admin  /x`) && "flex");',
+      'cn(other(`a  ${x ? "p-4 flex" : ""}`));',
+      "cn(other({ [`p-4  flex`]: 1 }));",
+      "cn(other?.(`p-4  flex`));",
+      "cn(\n  other(`p-4\n   flex ${a}\n  b`),\n);",
+      "<a className={text.replace(/a/, `p-4  flex`)} />;",
+    ];
+    const rows = [
+      ...same.map(it => [it, it]),
+      ["cn(other(cn(`p-4 flex`)));", "cn(other(cn(`flex p-4`)));"],
+      ["cn(other(() => <a className={`p-4 flex`} />));", "cn(other(() => <a className={`flex p-4`} />));"],
+      ["cn(`p-4 flex ${other(`p-4  flex`)}`, `p-4 flex`);", "cn(`flex p-4 ${other(`p-4  flex`)}`, `flex p-4`);"],
+    ];
+    const names = rows.map((_, index) => `${index}.jsx`);
+    const files = Object.fromEntries(rows.map((row, index) => [names[index], `${row[0]}\n`]));
+    const config = '{ "sortTailwindcss": { "functions": ["cn"] } }';
+    const result = await format({ ...version4, ".oxfmtrc.json": config, ...files }, names);
+    expect(result).toMatchObject({ stderr: "", files: rows.map(row => `${row[1]}\n`), exitCode: 0 });
+  });
 
   const listed = (root: string) => readdirSync(root, { recursive: true, encoding: "utf8" }).sort();
 

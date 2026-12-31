@@ -244,6 +244,23 @@ impl EventTarget {
         self.count(name.to_js_string(heap)) > 0
     }
 
+    pub(super) fn id_of_listener<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: EventName,
+        callback: Callback<'a>,
+    ) -> Option<u64> {
+        (self.listeners.get()?).with_group(name.to_js_string(heap).atom(), |it| {
+            it.find(callback, Flags::empty())
+        })
+    }
+
+    pub(super) fn has_listener_with_id(&self, id: u64) -> bool {
+        (self.listeners.get()).is_some_and(|all| {
+            (all.groups.borrow_mut().iter_mut()).any(|it| it.listeners.get_mut(id).is_some())
+        })
+    }
+
     // ── values that the object keeps alive ──
 
     pub(super) fn keep<'a>(

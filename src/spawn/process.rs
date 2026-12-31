@@ -119,7 +119,6 @@ pub struct Process {
     /// The signal that `kill` terminated the process with, or 0.
     #[cfg(windows)]
     exit_signal: Cell<u8>,
-    was_signalled: Cell<bool>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
     #[cfg(unix)]
@@ -234,11 +233,6 @@ impl Process {
 
     pub fn has_exited(&self) -> bool {
         self.status.get().is_some()
-    }
-
-    /// By [`Self::kill`].
-    pub fn was_signalled(&self) -> bool {
-        self.was_signalled.get()
     }
 
     pub fn has_killed(&self) -> bool {
@@ -578,8 +572,35 @@ impl Process {
         return self.kill(signal);
     }
 
+    /// For a thread that will not hear of its exit. False if no signal was sent.
+    pub fn kill_unless_reaped(&self, signal: u8) -> bool {
+        if self.has_exited() {
+            return false;
+        }
+        cfg_select! {
+            any(target_os = "linux", target_os = "android") => {
+                let pidfd = self.pidfd.read(|it| it.as_ref().map(bun_sys::File::fd));
+                pidfd.is_some_and(|it| bun_sys::pidfd_send_signal(it, signal).is_ok())
+            }
+            unix => {
+                let mut action = bun_core::signal::CurrentAction::default();
+                let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                let peek = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+                // This cannot rule out an addon that reaps children which it has not started.
+                !self.is_on_waiter_thread()
+                    && bun_core::signal::sigaction(libc::SIGCHLD, None, Some(&mut action)) == 0
+                    && action.handler() != libc::SIG_IGN
+                    && action.flags() & libc::SA_NOCLDWAIT == 0
+                    // SAFETY: it only writes to `info`.
+                    && unsafe { libc::waitid(libc::P_PID, self.pid as _, info.as_mut_ptr(), peek) } == 0
+                    && self.kill(signal).is_ok()
+            }
+            // That goes through its handle.
+            windows => self.kill(signal).is_ok(),
+        }
+    }
+
     pub fn kill(&self, signal: u8) -> Maybe<()> {
-        self.was_signalled.update(|it| it || signal != 0);
         // It takes no signal anymore, and something else may have reaped it.
         #[cfg(target_os = "macos")]
         if self.was_gone_when_watched() {
@@ -1282,7 +1303,6 @@ impl SpawnResultExt for SpawnResult {
             exit_wait: JsCell::new(None),
             #[cfg(windows)]
             exit_signal: Cell::new(0),
-            was_signalled: Cell::new(false),
             status: reaped.map_or_default(OnceCell::from),
             exit_handler: Cell::default(),
         }))

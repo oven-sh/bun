@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { names } from "./abort-fixture.js";
 
@@ -85,7 +85,11 @@ describe.skipIf(isWindows)("at an exit", () => {
     ["TERM", "an exit listener delivers the abort"],
     ["TERM", "an exit listener kills it"],
     ["TERM", "an exit listener checks that it is alive"],
+    ["TERM", "an exit listener sends it another signal"],
+    ["TERM", "the abort comes while it starts"],
     ["USR1", "it has a killSignal"],
+    ["nothing", "its listener has been removed"],
+    ["nothing", "a replaced kill() has spared it"],
     ["nothing", "nothing is aborted"],
   ];
 
@@ -107,4 +111,16 @@ describe.skipIf(isWindows)("at an exit", () => {
     testChildren(() => [bunExe(), "--useJSThreads", fixture], [...cases, ["TERM", "that listener is in a Worker"]]));
 
   describe("bun compile", () => testChildren(compiled(fixture), cases));
+
+  test.concurrent.skipIf(!isLinux)("a child gets nothing on Linux without pidfds", async () => {
+    const result = await run([bunExe(), "--useJSThreads", fixture, "its thread exits before it hears of the abort"], {
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
+    });
+    expect({ ...result, stdout: result.stdout.trim().split("\n").sort() }).toEqual({
+      stdout: ["Bun.spawn nothing", "child_process nothing"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });

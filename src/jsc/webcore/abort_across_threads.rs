@@ -25,6 +25,7 @@ use bun_threading::{Guarded, ResetEvent};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope, Result, WeakValue};
+use crate::generated_bindgen::event::EventName;
 use crate::js_threads::{Locker, Owner, alarms, job, runner, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
@@ -143,9 +144,34 @@ pub(crate) struct FollowedSignals {
 /// A process that a signal or a stand-in is to kill.
 pub(crate) struct Child {
     signal: Weak<AbortSignal>,
+    killer: Killer,
+    owner: u64,
     process: RefPtr<Process>,
-    /// What a listener is to send. None if it is one of the signal's `followers`.
-    kill_signal: Option<SignalCode>,
+    kill_signal: SignalCode,
+    /// Many programs take a second `kill_signal` for a forced quit.
+    was_killed: bool,
+    was_killed_at_exit: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Killer {
+    Follower,
+    /// By id. Script can remove it.
+    Listener(u64),
+    /// The signal was aborted by the time that the child had started.
+    NextTick,
+}
+
+impl Child {
+    fn is_due(&self, heap: &JsHeap<'_>) -> bool {
+        let behind = self.signal.upgrade().filter(|it| it.is_behind());
+        match self.killer {
+            Killer::Follower => behind.is_some(),
+            Killer::Listener(id) => (behind.and_then(|it| it.object(heap)))
+                .is_some_and(|it| it.base().payload_guard().has_listener_with_id(id)),
+            Killer::NextTick => true,
+        }
+    }
 }
 
 impl VirtualMachine {
@@ -156,33 +182,50 @@ impl VirtualMachine {
             kill_due_children(self);
         }
     }
+
+    /// `process.kill()`, for one that script may have given a signal.
+    #[inline]
+    pub fn kill_child(process: &Process, code: SignalCode) -> bun_sys::Result<()> {
+        if crate::js_threads::enabled() {
+            return kill_child(process, code);
+        }
+        process.kill(code.0)
+    }
+}
+
+#[inline(never)]
+#[optimize(size)]
+fn kill_child(process: &Process, code: SignalCode) -> bun_sys::Result<()> {
+    let all = &VirtualMachine::get().followed_signals.children;
+    let mut children = all.take();
+    let child = (children.iter_mut())
+        .find(|it| core::ptr::eq(it.process.as_ptr(), process) && it.kill_signal == code);
+    let result = match child {
+        // The steps of the abort go on while the thread unwinds.
+        Some(child) if child.was_killed_at_exit => Ok(()),
+        Some(child) => process.kill(code.0).inspect(|()| child.was_killed = true),
+        None => process.kill(code.0),
+    };
+    all.set(children);
+    result
 }
 
 /// Calls no script.
 #[inline(never)]
 #[optimize(size)]
 fn kill_due_children(vm: &VirtualMachine) {
-    let (all, heap) = (
-        &vm.followed_signals.children,
-        JsHeap::from_global(vm.global()),
-    );
-    let children = all.take();
-    for child in &children {
-        if let Some(signal) = child.signal.upgrade()
-            && !child.process.has_exited()
-            // Another Thread of this VM can still catch up.
-            && signal.object(heap).is_some()
-            && signal.is_behind()
+    let mut children = vm.followed_signals.children.take();
+    for child in &mut children {
+        // Another Thread of this VM can still catch up.
+        if child.owner == seats::owner()
+            && !child.was_killed
+            && child.is_due(JsHeap::from_global(vm.global()))
+            && child.process.kill_unless_reaped(child.kill_signal.0)
         {
-            match child.kill_signal {
-                // Many programs take a second signal for a forced quit.
-                Some(_) if child.process.was_signalled() => {}
-                Some(code) => _ = child.process.kill(code.0),
-                None => signal.followers.abort(JSValue::UNDEFINED, || true),
-            }
+            (child.was_killed, child.was_killed_at_exit) = (true, true);
         }
     }
-    all.set(children);
+    vm.followed_signals.children.set(children);
 }
 
 /// Stand-ins for `unlist_idle` to look at. The sweeper adds some, and can't change a signal's list itself.
@@ -824,16 +867,58 @@ impl AbortSignal {
     }
 
     /// See [`Child`].
+    #[inline]
+    pub fn add_child_that_follows(&self, process: &RefPtr<Process>, kill_signal: SignalCode) {
+        self.add_child(process, kill_signal, Killer::Follower);
+    }
+
+    /// `listener` is to kill it. In its place, `true` says that a tick is to, and `false` that the tick has come.
+    #[inline]
+    pub fn add_child_of_script<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        process: &RefPtr<Process>,
+        kill_signal: SignalCode,
+        listener: JsLocal<'a>,
+    ) {
+        let killer = match listener.downcast() {
+            Some(listener) => (self.object(heap))
+                .and_then(|it| {
+                    it.base()
+                        .payload_guard()
+                        .id_of_listener(heap, EventName::Abort, listener)
+                })
+                .map(Killer::Listener),
+            None if listener.to_js() == JSValue::TRUE => Some(Killer::NextTick),
+            None => {
+                let all = &VirtualMachine::get().followed_signals.children;
+                let mut children = all.take();
+                (children
+                    .iter_mut()
+                    .filter(|it| it.process.as_ptr() == process.as_ptr()))
+                .for_each(|it| it.was_killed = true);
+                return all.set(children);
+            }
+        };
+        if let Some(killer) = killer {
+            self.add_child(process, kill_signal, killer);
+        }
+    }
+
     #[inline(never)]
     #[optimize(size)]
-    pub fn add_child(&self, process: &RefPtr<Process>, kill_signal: Option<SignalCode>) {
+    fn add_child(&self, process: &RefPtr<Process>, kill_signal: SignalCode, killer: Killer) {
         let all = &VirtualMachine::get().followed_signals.children;
         let mut children = all.take();
         prune(&mut children, |it| !it.process.has_exited());
         children.push(Child {
             signal: Weak::clone(&self.this),
+            killer,
+            owner: seats::owner(),
             process: process.clone(),
             kill_signal,
+            was_killed: false,
+            was_killed_at_exit: false,
         });
         all.set(children);
     }

@@ -573,6 +573,19 @@ pub(crate) fn pidfd_open(pid: i32, flags: u32) -> Result<Fd, i32> {
     .map(to_fd)
 }
 
+#[inline]
+pub(crate) fn pidfd_send_signal(pidfd: Fd, signal: u8) -> Result<(), i32> {
+    let (fd, signal) = (pidfd.native(), usize::from(signal));
+    // SAFETY: the kernel validates both, and the `siginfo_t` is null.
+    once(unsafe {
+        raw_or_libc!(
+            syscall(libc::SYS_pidfd_send_signal, fd, [signal, 0, 0]),
+            libc::syscall(libc::SYS_pidfd_send_signal, fd, signal, 0usize, 0usize),
+        )
+    })
+    .map(drop)
+}
+
 /// `getdents64(2)` into a caller-provided byte buffer — libc-convention return
 /// (matches the existing `WrappedIterator` parser which decodes the raw
 /// `linux_dirent64` records itself).

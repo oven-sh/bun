@@ -57,6 +57,7 @@ test("those that keep them get no syscall that takes a path", () => {
     "madvise",
     "mprotect",
     "pidfd_open",
+    "pidfd_send_signal",
     "pread64",
     "pwrite64",
     "read",

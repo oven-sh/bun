@@ -1122,11 +1122,13 @@ A loop that polls it has to let the event loop run. Until then `fetch()` and `pi
 
 `fetch()`, `pipeTo()`, `node:stream`, `events.on()`, messages of `node:http` and `node:http2`, sockets of `node:net`, a child process's stdin, and Bun's built-in `node-fetch` and `undici` check the signal that you gave them before they end, and fail once the listeners have run. If you await one inside `asyncHold()`, the listeners run during that hold. An abort just after the last chunk can fail work that was complete. A child doesn't see the end of its stdin until then, so a synchronous wait for its output after `stdin.end()` never returns. After the abort, `end()` of a `node:http` message drops its chunk and doesn't call its callback, as for a destroyed one. If the work has a `request.signal`, a listener of the signal that you gave the `Request` can't end it gracefully either, so listen to `request.signal` for that.
 
-A thread can end the process, with `process.exit()` or an uncaught error, before the abort has reached a child process that it gave the signal or a `request.signal`. The child then gets its `killSignal` after the `"exit"` listeners, unless it's from `node:child_process` and you have already signalled it with `child.kill()`. After `process.kill(child.pid)` it gets both signals. A child can be left running if:
+A thread can end the process, with `process.exit()` or an uncaught error, before the abort has reached a child process that it gave the signal or a `request.signal`. The child then gets its `killSignal` after the `"exit"` listeners, unless you have already sent that one with `child.kill()`. Bun sends it directly, even if you have replaced `child.kill` or used `process.kill(child.pid)`. A child can be left running if:
 
 - Another thread ends the process, even with `controller.abort(); process.exit()`. Wait for the child's thread first.
-- A listener ends the process with `process.kill()` or `process.execve()`.
-- It was started after the abort, or its signal is aborted by a listener of yours.
+- A listener ends the process with `process.kill()` or `process.execve()`, or `--watch` restarts it.
+- `worker.terminate()` or a timeout of `node:vm` interrupts a listener.
+- The Linux kernel has no `pidfd_open()`, or `SIGCHLD` is ignored on macOS or FreeBSD.
+- Its signal is aborted by a listener of yours.
 - It's from `node:child_process`, and an earlier listener of the same signal exits or throws.
 - It has an `AbortSignal.any()`, and an earlier listener of that abort exits or throws.
 
@@ -1139,7 +1141,7 @@ Only the end waits. Writes and events go through until the listeners run, also t
 - Packages that do so: `axios` (with its `fetch` adapter too), `got`, `minipass-fetch`, `make-fetch-happen`, `node-fetch-native/node`, `@smithy/node-http-handler`, `@azure/core-rest-pipeline` and the streams of `glob`, among others.
 - The parts of something that has the signal, such as the streams inside `compose()`, or the requests of an `http2.connect()` session. Give the signal to the part that commits.
 
-A call that you give the shared signal after the abort fails at once, before the listeners have run, and a running `writeFile()` of an iterable can too. A promise that another thread's listener settles can also get there first. So a `finally` block can remove a listener that was about to be called, and this loop never lets the event loop run:
+A call that you give the shared signal after the abort fails at once, before the listeners have run, and a running `writeFile()` of an iterable can too. What another thread's listener does, such as settling a promise or posting a message, can also get there first. So a `finally` block can remove a listener that was about to be called, and this loop never lets the event loop run:
 
 ```ts
 let stopped = false;

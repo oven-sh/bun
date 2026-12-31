@@ -1439,7 +1439,7 @@ fn spawn_maybe_sync(
                 pipe.signal_of_child.set(Some(signal.ref_()));
             }
             if sync_loop.is_none() {
-                signal.add_child(&subprocess.process, None);
+                signal.add_child_that_follows(&subprocess.process, subprocess.kill_signal);
             }
         }
         subprocess.abort_handle.set_aborts_silently();

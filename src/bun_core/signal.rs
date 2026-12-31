@@ -27,6 +27,11 @@ impl CurrentAction {
     pub fn handler(&self) -> sighandler_t {
         self.0.sa_sigaction
     }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub fn flags(&self) -> c_int {
+        self.0.sa_flags
+    }
 }
 
 unsafe extern "C" {

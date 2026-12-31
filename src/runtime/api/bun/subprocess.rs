@@ -195,17 +195,20 @@ bun_jsc::impl_abort_handle_owner!(Subprocess, abort_handle, |this, cause| {
     let _ = this.try_kill(signal);
 });
 
-pub(crate) fn kill_at_exit_if_abort_is_due(
-    cx: &mut JsScope<'_>,
+#[inline(never)]
+pub(crate) fn kill_at_exit_if_abort_is_due<'a>(
+    cx: &mut JsScope<'a>,
     subprocess: Option<&RefPtr<Subprocess>>,
-    signal: JsLocal<'_>,
+    signal: JsLocal<'a>,
+    listener: JsLocal<'a>,
     kill_signal: Option<u8>,
 ) {
-    if let Some(subprocess) = subprocess
+    if bun_core::js_threads::enabled()
+        && let Some(subprocess) = subprocess
         && let Some(signal) = AbortSignal::of_this_thread(cx.global(), signal.to_js())
     {
         let kill_signal = kill_signal.map_or(SignalCode::DEFAULT, SignalCode);
-        signal.add_child(&subprocess.process, Some(kill_signal));
+        signal.add_child_of_script(&cx.heap, &subprocess.process, kill_signal, listener);
     }
 }
 
@@ -519,7 +522,7 @@ impl Subprocess {
         if self.has_exited() {
             return bun_sys::Result::Ok(());
         }
-        self.process().kill(sig.0)
+        VirtualMachine::VirtualMachine::kill_child(self.process(), sig)
     }
 
     fn has_called_getter(&self, getter: ObservableGetter) -> bool {

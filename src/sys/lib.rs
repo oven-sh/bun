@@ -3279,6 +3279,13 @@ mod posix_impl {
             .map(move_above_stdio)
     }
 
+    /// `pidfd_send_signal(2)`. `ESRCH` once the process has been reaped.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn pidfd_send_signal(pidfd: Fd, signal: u8) -> Maybe<()> {
+        super::linux_syscall::pidfd_send_signal(pidfd, signal)
+            .map_err(|e| Error::from_code_int(e, Tag::kill))
+    }
+
     // ── macOS clonefile / copyfile ──
     #[cfg(target_os = "macos")]
     mod darwin_copy {

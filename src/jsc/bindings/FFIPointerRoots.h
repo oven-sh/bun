@@ -30,6 +30,23 @@ private:
     void didGarbageCollect(JSC::CollectionScope) final {}
     void visitRoots(JSC::AbstractSlotVisitor&) final;
 
+    // One call of `ptr()` in one frame. It has at most one root.
+    struct Place {
+        const void* callSite;
+        const JSC::CallFrame* frame;
+        unsigned callSiteIndex { 0 };
+
+        bool operator==(const Place&) const = default;
+        bool operator<(const Place& other) const
+        {
+            if (frame != other.frame)
+                return frame > other.frame;
+            if (callSite != other.callSite)
+                return callSite < other.callSite;
+            return callSiteIndex < other.callSiteIndex;
+        }
+    };
+
     // The function that called `ptr()`.
     struct Caller {
         const JSC::CallFrame* frame;
@@ -45,6 +62,8 @@ private:
         bool isCompiled { false };
         // Below `frame`: that of the stub through which compiled code called `ptr()`.
         const JSC::CallFrame* stubFrame { nullptr };
+
+        Place place() const { return { callSite, frame, callSiteIndex }; }
     };
 
     struct Root {
@@ -53,6 +72,7 @@ private:
     };
 
     void clearUnlessSameEntry();
+    size_t indexFor(Place) const;
     std::optional<Caller> callerOf(JSC::CallFrame* frameOfPtr) const;
     std::optional<Caller> callerByWalkingStack(JSC::CallFrame* frameOfPtr) const;
     static Caller callerInBytecode(const JSC::CallFrame*, const void* callSite, JSC::EntryFrame*);
@@ -63,8 +83,10 @@ private:
     const void* m_stackOrigin;
     // Of the entry from the event loop during which `m_roots` was filled.
     uint64_t m_entryCount { 0 };
-    // Sorted by frame. The innermost function is last.
+    // Sorted by place. The innermost function is last.
     Vector<Root> m_roots;
+    // Only a hint: roots can have been removed since.
+    size_t m_lastIndex { 0 };
 };
 
 } // namespace Bun

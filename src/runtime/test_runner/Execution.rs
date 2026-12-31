@@ -51,6 +51,7 @@ use super::bun_test::{
     StepResult,
 };
 use super::expect::expect_deferred::ExpectDeferred;
+use super::expect::{Bun__hasRejectedPromises, Bun__holdRejectedPromises, Bun__releaseRejectedPromises};
 use super::test_context::{self, Deferred, TestContext};
 use super::test_context_around::{self, AroundHook};
 use super::test_context_fixtures::{Next as NextFixture, TestFixtures};
@@ -88,6 +89,38 @@ pub(crate) struct Execution {
     /// The entry whose callback is on the stack, which `get_current_state_data()` can't name in a concurrent group.
     /// Cleared before the call's microtasks drain, because those can resume other tests in the group.
     pub(crate) on_stack: Cell<Option<EntryData>>,
+    held_rejections: HeldRejections,
+}
+
+/// What entries left rejected as they ended, until the entries that run next have had their chance to handle it.
+///
+/// As in Node.js, a rejected promise can get its handler until the microtasks are drained. So an `afterEach` can handle
+/// what its test left, and the first test what a `beforeAll` left, unless a callback waits for something before that.
+#[derive(Default)]
+struct HeldRejections {
+    /// Of hooks that aren't of a single test, such as `beforeAll`. Reported as errors between tests.
+    of_hooks: Cell<Option<Held>>,
+    /// Of the test whose later hooks run, which is charged. Held after `of_hooks`, so released first.
+    of_test: Cell<Option<Held>>,
+    /// Of that test's later hooks, such as `afterEach`. Reported as errors between tests. Held last, so released first.
+    of_later_hooks: Cell<Option<Held>>,
+    /// The one that's being reported
+    reporting: Cell<Option<ChargedTo>>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    mark: usize,
+    /// `VirtualMachine::is_running_vitest_entry` when they were left
+    is_of_vitest_entry: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChargedTo {
+    /// The test of the active sequence, one of whose later hooks is the active entry
+    EarlierTest,
+    /// None, so it's an error between tests
+    NoTest,
 }
 
 struct LoadedOrder {
@@ -215,8 +248,12 @@ impl ExecutionSequence {
 
     /// Call once the active entry's callback is done. An entry that already errored doesn't wait.
     fn waits_for_matchers(&self) -> bool {
-        self.callback_done.set(self.pending_matchers.get() > 0 && !self.maybe_skip.get());
+        self.callback_done.set(self.has_matchers_to_wait_for());
         self.callback_done.get()
+    }
+
+    pub(crate) fn has_matchers_to_wait_for(&self) -> bool {
+        self.pending_matchers.get() > 0 && !self.maybe_skip.get()
     }
 
     fn entry_mode(&self, buntest: &BunTest) -> ScopeMode {
@@ -253,6 +290,20 @@ impl ExecutionSequence {
 
     pub(crate) fn test_follows(&self, buntest: &BunTest, entry: SequenceEntryId) -> bool {
         self.test_is_at_or_after(buntest, buntest.sequence_entry(entry).next.get())
+    }
+
+    /// Whether a hook runs after `entry`, which is the test or a later hook and about to end.
+    fn hook_follows(&self, buntest: &BunTest, entry: SequenceEntryId) -> bool {
+        let entry = buntest.sequence_entry(entry);
+        let next = match self.maybe_skip.get() {
+            true => entry.failure_skip_past.get().and_then(|id| buntest.sequence_entry(id).next.get()),
+            false => entry.next.get(),
+        };
+        self.deferred.with_taken(|deferred| {
+            // The ones that `take_deferred` runs. An `onTestFailed` callback needs a test that has failed by then.
+            next.is_some()
+                || deferred.iter().any(|(when, _)| *when != Deferred::OnTestFailed || self.attempt_failed(buntest))
+        })
     }
 
     /// Whether an `aroundEach` hook has yet to start. The active entry may be setting up a fixture for it.
@@ -447,7 +498,73 @@ impl Execution {
             order: OnceCell::new(),
             group_index: Cell::new(0),
             on_stack: Cell::new(None),
+            held_rejections: HeldRejections::default(),
         }
+    }
+
+    /// Reports what is rejected, or holds it. Call when the callback of the entry in `data` has returned, and when the
+    /// entry ends if that's later.
+    pub(crate) fn settle_rejections(&self, buntest: &BunTest, data: &RefDataValue, has_ended: bool) {
+        let global = VirtualMachine::get().global();
+        let HeldRejections { of_hooks, of_test, of_later_hooks, .. } = &self.held_rejections;
+        if !Bun__hasRejectedPromises(global) && [of_hooks, of_test, of_later_hooks].iter().all(|held| held.get().is_none()) {
+            return;
+        }
+        let current = self.get_current_and_valid_execution_sequence(data);
+        if let Some((sequence, group)) = current
+            && let Some(entry) = sequence.active_entry.get()
+        {
+            if group.sequences(self).len() > 1 {
+                // The other tests of the group start before `of_hooks` is reported.
+                report_rejections(global);
+                return;
+            }
+            if has_ended {
+                let hold = |held: &Cell<Option<Held>>| {
+                    if Bun__hasRejectedPromises(global) {
+                        let mark = Bun__holdRejectedPromises(global);
+                        let is_of_vitest_entry = global.bun_vm().is_running_vitest_entry.get();
+                        held.set(held.get().or(Some(Held { mark, is_of_vitest_entry })));
+                    }
+                };
+                if sequence.test_entry.is_none() {
+                    return hold(of_hooks);
+                }
+                if sequence.test_follows(buntest, entry) {
+                    report_rejections(global);
+                    return;
+                }
+                if sequence.hook_follows(buntest, entry) {
+                    return hold(if sequence.test_entry == Some(entry) { of_test } else { of_later_hooks });
+                }
+            }
+        }
+        report_rejections(global);
+        self.report_held_rejections(global);
+    }
+
+    fn report_held_rejections(&self, global: &JSGlobalObject) {
+        let HeldRejections { of_hooks, of_test, of_later_hooks, reporting } = &self.held_rejections;
+        for (held, charged_to) in [
+            (of_later_hooks, ChargedTo::NoTest),
+            (of_test, ChargedTo::EarlierTest),
+            (of_hooks, ChargedTo::NoTest),
+        ] {
+            if let Some(Held { mark, is_of_vitest_entry }) = held.take() {
+                Bun__releaseRejectedPromises(global, mark);
+                reporting.set(Some(charged_to));
+                let is_running_vitest_entry = &global.bun_vm().is_running_vitest_entry;
+                let outer = is_running_vitest_entry.replace(is_of_vitest_entry);
+                let _ = global.handle_rejected_promises();
+                is_running_vitest_entry.set(outer);
+                reporting.set(None);
+            }
+        }
+    }
+
+    /// Whom to charge for the rejection that's being reported, if it was held.
+    pub(crate) fn held_rejection_charged_to(&self) -> Option<ChargedTo> {
+        self.held_rejections.reporting.get()
     }
 
     pub(crate) fn load_from_order(&self, order: Order::Order<'_>) {
@@ -524,6 +641,13 @@ impl Execution {
                 debug_assert!(sequence.active_entry.get().is_some());
                 if sequence.waits_for_matchers() {
                     return Ok(StepResult::Waiting { timeout: Timespec::EPOCH });
+                }
+                // A test can still handle what its `beforeEach` left, and another test of a concurrent group what it's
+                // about to await.
+                if group.sequences(this).len() == 1
+                    && sequence.active_entry.get().is_some_and(|entry| !sequence.test_follows(buntest, entry))
+                {
+                    this.settle_rejections(buntest, data, true);
                 }
                 Execution::advance_sequence(buntest, sequence, group);
 
@@ -614,6 +738,11 @@ impl Execution {
         }
         sequence.callback_done.set(false);
         if let Some(active_entry) = sequence.active_entry.get() {
+            // The hook failed after its callback was done, so the hooks that could have handled them don't run.
+            let HeldRejections { of_test, of_later_hooks, .. } = &buntest.execution.held_rejections;
+            if (of_test.get().is_some() || of_later_hooks.get().is_some()) && !sequence.hook_follows(buntest, active_entry) {
+                buntest.execution.report_held_rejections(VirtualMachine::get().global());
+            }
             let sequence_entry = buntest.sequence_entry(active_entry);
             let entry = buntest.entry(sequence_entry.entry);
             if entry.added_in_phase == AddedInPhase::Preload {
@@ -648,6 +777,11 @@ impl Execution {
 
         if sequence.active_entry.get().is_none() {
             // just completed the sequence
+            let execution = &buntest.execution;
+            if sequence.result.get().is_fail() {
+                // `--bail` may exit before the next test.
+                execution.report_held_rejections(VirtualMachine::get().global());
+            }
             sequence.flip_fails(buntest);
             let test_failed = sequence.result.get().is_fail();
             let test_passed = sequence.result.get().is_pass(PendingIs::PendingIsPass);
@@ -875,7 +1009,11 @@ impl Execution {
             return HandleUncaughtExceptionResult::ShowUnhandledErrorBetweenTests;
         };
 
-        sequence.maybe_skip.set(true);
+        // A later hook is running, and it hasn't failed.
+        let is_of_earlier_test = buntest.execution.held_rejection_charged_to() == Some(ChargedTo::EarlierTest);
+        if !is_of_earlier_test {
+            sequence.maybe_skip.set(true);
+        }
         if sequence.result.get() == Result::Skip && sequence.context.is_some() {
             // Vitest reports a test that called `skip()` as skipped, whatever it throws.
             return HandleUncaughtExceptionResult::HideError;
@@ -884,7 +1022,7 @@ impl Execution {
             sequence.set_result_if_pending(Result::Fail);
             return HandleUncaughtExceptionResult::HideError;
         }
-        if sequence.active_entry.get() != sequence.test_entry {
+        if sequence.active_entry.get() != sequence.test_entry && !is_of_earlier_test {
             // executing hook
             sequence.set_result_if_pending(Result::Fail);
             return HandleUncaughtExceptionResult::ShowHandledError;
@@ -926,6 +1064,18 @@ impl Execution {
     }
 }
 
+/// Reports until no report leaves another rejection behind.
+fn report_rejections(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    loop {
+        let prev_unhandled_count = vm.unhandled_error_counter.get();
+        let _ = global.handle_rejected_promises();
+        if vm.unhandled_error_counter.get() == prev_unhandled_count {
+            break;
+        }
+    }
+}
+
 #[optimize(size)]
 fn step_group(
     buntest: &BunTestPtr,
@@ -937,6 +1087,7 @@ fn step_group(
 
     loop {
         let Some(group) = this.active_group() else {
+            this.report_held_rejections(global_this);
             return Ok(ExpectDeferred::step_file_end(buntest, global_this, now));
         };
         if !group.executing.replace(true) {
@@ -946,6 +1097,9 @@ fn step_group(
         // loop over items in the group and advance their execution
 
         let status = step_group_one(buntest, global_this, group, now)?;
+        if group.sequences(this).len() > 1 {
+            this.report_held_rejections(global_this);
+        }
         match status {
             AdvanceStatus::Execute { timeout } => {
                 return Ok(StepResult::Waiting { timeout });
@@ -967,6 +1121,8 @@ fn step_group(
             group.pending_matchers.set(0);
             ExpectDeferred::group_timed_out(buntest, global_this, this.group_index.get());
         }
+        // What the group left rejected isn't the next group's failure.
+        global_this.handle_rejected_promises()?;
         group.executing.set(false);
         Execution::on_group_completed(global_this);
 

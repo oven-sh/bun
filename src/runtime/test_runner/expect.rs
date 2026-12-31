@@ -536,8 +536,9 @@ pub(crate) enum Received {
 }
 
 unsafe extern "C" {
-    safe fn Bun__holdRejectedPromises(global: &JSGlobalObject) -> usize;
-    safe fn Bun__releaseRejectedPromises(global: &JSGlobalObject, mark: usize);
+    pub(crate) safe fn Bun__hasRejectedPromises(global: &JSGlobalObject) -> bool;
+    pub(crate) safe fn Bun__holdRejectedPromises(global: &JSGlobalObject) -> usize;
+    pub(crate) safe fn Bun__releaseRejectedPromises(global: &JSGlobalObject, mark: usize);
 }
 
 /// `toThrow()` takes a rejection that nothing handles during the call for what the function threw. What was rejected

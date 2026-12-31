@@ -103,6 +103,10 @@ impl Collection {
         let _g = group::begin();
 
         if !matches!(data, RefDataValue::Start) {
+            // Report what the describe() callback left rejected while its scope is still the one that gets charged.
+            // Each report also queues a result that ends the callback. It has ended, so that would end the next one.
+            let _ = global_this.handle_rejected_promises();
+            buntest.result_queue.take();
             Self::run_one_completed(buntest, data);
         }
 

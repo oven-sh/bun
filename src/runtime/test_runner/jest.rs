@@ -26,6 +26,7 @@ use super::timers::fake_timers;
 use super::{vi_utils, vi_wait};
 use bun_test::js_fns::{GenericHookTag, create_hook};
 use bun_test::{BaseScopeCfg, Flavor, RefDataValue, ScopeMode};
+use bun_test::Execution::ChargedTo;
 
 struct FileHeader {
     title: Box<[u8]>,
@@ -610,12 +611,19 @@ pub(crate) mod on_unhandled_rejection {
             }
             // mark unhandled errors as belonging to the currently active test. note that this can be misleading.
             let mut current_state_data = buntest.get_current_state_data();
-            if let Some(entry) = current_state_data.entry(buntest) {
-                let mode = buntest.entry_of(entry).base.mode;
+            let held = buntest.execution.held_rejection_charged_to();
+            if held == Some(ChargedTo::NoTest) {
+                current_state_data = RefDataValue::Start;
+            } else if let Some(entry) = current_state_data.entry(buntest) {
                 if let Some(sequence) = current_state_data.sequence(buntest) {
-                    if sequence.test_entry != Some(entry)
+                    let is_of_earlier_test = held == Some(ChargedTo::EarlierTest);
+                    let charged = if is_of_earlier_test { sequence.test_entry.unwrap_or(entry) } else { entry };
+                    let mode = buntest.entry_of(charged).base.mode;
+                    if sequence.test_entry != Some(charged)
                         // An expected failure has to come from the test's own callback, not from a stray rejection.
                         || matches!(mode, ScopeMode::Failing | ScopeMode::Fails)
+                        // Only what `skip()` throws is hidden.
+                        || sequence.result.get() == bun_test::Execution::Result::Skip
                     {
                         // mark errors in hooks as 'unhandled error between tests'
                         current_state_data = RefDataValue::Start;
@@ -630,6 +638,9 @@ pub(crate) mod on_unhandled_rejection {
                     true,
                     &current_state_data,
                 );
+            }
+            if held == Some(ChargedTo::EarlierTest) {
+                return; // the hook that's running goes on
             }
             buntest.add_result(current_state_data);
             // The JS that reported the error may still be on the stack, so don't start the next test under it.

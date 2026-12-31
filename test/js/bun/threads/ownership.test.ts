@@ -172,6 +172,34 @@ test.concurrent.skipIf(isWindows).each([
   expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.skipIf(isWindows).each([
+  ["joins", "new Thread(other).join();"],
+  ["waits for", `new Thread(other); Atomics.wait(state, "isDone", 0);`],
+])("a chain of close handlers that is cut off does not affect a Thread that it %s", async (_, wait) => {
+  const code = `
+    import { createSocketPair } from "bun:internal-for-testing";
+    const state = { closes: 0, isDone: 0, calls: [] };
+    const connect = close =>
+      Bun.connect({ fd: createSocketPair()[0], socket: { open: socket => void socket.unref(), data() {}, close } });
+    async function other() {
+      (await connect(() => void state.calls.push("other"))).terminate();
+      Atomics.store(state, "isDone", 1);
+      Atomics.notify(state, "isDone");
+    }
+    function close() {
+      connect(close);
+      if (++state.closes !== 17) return;
+      // Its listener still runs after the cut.
+      const { port1 } = (state.channel = new MessageChannel());
+      port1.addEventListener("close", () => { ${wait} connect(() => void state.calls.push("own")); });
+      port1.unref();
+    }
+    await new Thread(() => void connect(close)).asyncJoin();
+    console.log(state.closes, ...state.calls);`;
+  const result = await run([bunExe(), "--useJSThreads", "-e", code], oneCarrier);
+  expect(result).toEqual({ stdout: "17 other\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent("a Thread ends though the ShadowRealm of its download is collected", async () => {
   const code = `
     const start = controller => controller.enqueue("a");

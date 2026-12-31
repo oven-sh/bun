@@ -471,6 +471,33 @@ describe.concurrent("an exit with 0 under bun test", () => {
     const result = await run([bunExe(), "test", "--useJSThreads", "--isolate", ...paths]);
     expect(result).toMatchObject({ stdout: expect.not.stringContaining("next file"), exitCode });
   });
+
+  test("keeps a failure under --parallel", async () => {
+    using dir = tempDir("threads-same-thread", { "a.test.js": fails + asFileEnds, "b.test.js": exits("") });
+    const result = await run([bunExe(), "test", "--useJSThreads", "--parallel=2", String(dir)]);
+    expect(result).toMatchObject({ stderr: expect.stringContaining("(fail) fails"), exitCode: 1 });
+  });
+
+  test("keeps a failure for low coverage, on a Thread", async () => {
+    using dir = tempDir("threads-same-thread", {
+      "bunfig.toml": "[test]\ncoverageThreshold = 1.0",
+      "lib.js": "export function unused() {\n  return 1;\n}",
+      "a.test.js": `import "./lib.js";
+        test("leaves a Thread that is exiting", () => {
+          const state = { isExiting: 0 };
+          process.on("exit", () => {
+            Atomics.store(state, "isExiting", 1);
+            Atomics.notify(state, "isExiting");
+            while (!process.exitCode) Bun.sleepSync(1);
+            process.exit(0);
+          });
+          new Thread(() => process.exit(0));
+          Atomics.wait(state, "isExiting", 0);
+        });`,
+    });
+    const result = await run([bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--coverage"]);
+    expect(result).toMatchObject({ stderr: expect.stringMatching(/1 pass\s+0 fail/), exitCode: 1 });
+  });
 });
 
 test.concurrent("a timeout that an ended Thread has dropped does not put off the exit with 13", async () => {

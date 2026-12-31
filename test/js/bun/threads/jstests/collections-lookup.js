@@ -34,3 +34,37 @@ for (const keyOf of [i => i, i => "key" + i, i => BigInt(i) << 70n]) {
         }
     });
 }
+
+// Readers stay right behind a writer that adds keys in order and then takes them out. What one lookup has seen, the next one sees too.
+for (let round = 0; round < 8; ++round) {
+    const count = 2000, keys = Array.from({ length: count }, (_, i) => round % 2 ? "key" + i : i);
+    const map = new Map;
+    const follow = (write, read) => {
+        const writer = { isDone: false };
+        inParallel(3, thread => {
+            if (!thread) {
+                keys.forEach(write);
+                Atomics.store(writer, "isDone", true);
+                return;
+            }
+            for (let i = 0; i < count;) {
+                const isDone = Atomics.load(writer, "isDone");
+                if (read(keys[i], i))
+                    ++i;
+                else
+                    assert(!isDone, "a change was lost");
+            }
+        });
+    };
+    follow((key, i) => map.set(key, { i }), (key, i) => {
+        if (!map.has(key))
+            return false;
+        assert(map.get(key).i === i && map.has(keys[i >> 1]) && (i % 16 || map.size > i));
+        return true;
+    });
+    follow((key, i) => i < count - 100 ? map.delete(key) : map.clear(), (key, i) => {
+        const value = map.get(key);
+        assert(value ? value.i === i : !map.has(key) && (i % 16 || map.size < count - i));
+        return !value;
+    });
+}

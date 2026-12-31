@@ -9,7 +9,7 @@ path = "lib.rs"
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))'.dependencies]
 bun_core.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

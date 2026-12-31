@@ -1,7 +1,7 @@
 //! Statement node payloads (`S.*`).
 //!
 //! All slice fields in this module are arena-owned by the parser's
-//! `Stmt.Data.Store` / AST arena and are bulk-freed; they are represented as
+//! AST arena and are bulk-freed; they are represented as
 //! `StoreSlice<T>` / `StoreStr` (lifetime-erased arena slice newtypes — see
 //! `crate::StoreSlice` doc).
 

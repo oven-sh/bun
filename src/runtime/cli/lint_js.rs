@@ -278,7 +278,6 @@ fn start_vm(
         ]
         .concat()
     };
-    bun_ast::initialize_store();
     static ARGV: std::sync::LazyLock<Vec<Box<[u8]>>> =
         std::sync::LazyLock::new(|| bun_core::argv().iter().skip(1).map(Box::from).collect());
     let options = jsc::VirtualMachineInitOptions {

@@ -172,9 +172,7 @@ fn process_workspace_name(
             log,
             abs_package_json_path,
             GetJSONOptions {
-                init_reset_store: false,
                 guess_indentation: true,
-                ..Default::default()
             },
         )
         .unwrap()?;

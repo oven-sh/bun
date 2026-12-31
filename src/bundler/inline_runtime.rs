@@ -8,7 +8,7 @@
 //! No renamer runs without the linker, so the helpers need a scope of their own. Each use calls the
 //! function because an import cycle can run a hoisted function before the file's first statement.
 
-use bun_alloc::Arena;
+use bun_alloc::AstArena;
 use bun_ast::symbol::Kind;
 use bun_ast::{Ast, PartTag, Ref, StmtData};
 use bun_collections::{AutoBitSet, StringHashMap};
@@ -30,7 +30,7 @@ pub(crate) struct RuntimeCache(StringHashMap<Helpers>);
 
 /// Returns the code that has to follow the printed file.
 pub(crate) fn replace_runtime_import<'a>(
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
     options: &BundleOptions,
     cache: &mut RuntimeCache,
     file: &mut ParseResult<'a>,
@@ -83,7 +83,7 @@ fn function_name(options: &BundleOptions, key: &[u8]) -> String {
 }
 
 fn print_helpers(
-    arena: &Arena,
+    arena: &AstArena,
     options: &BundleOptions,
     names: &[&[u8]],
 ) -> crate::Result<Helpers> {

@@ -207,7 +207,7 @@ use crate::resolvers::folder_resolver::{
 use bun_install::lockfile::{self, Lockfile};
 use bun_install::{
     DependencyID, NetworkTask, OptionalPackageID, PackageID, PackageManifestMap,
-    PackageNameAndVersionHash, PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
+    PackageNameAndVersionHash, PackageNameHash, PatchTask, TaskCallbackContext,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -502,12 +502,9 @@ pub(crate) static THREAD_POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
 
 pub struct PackageManager {
     pub root_dir: &'static fs::DirEntry,
-    // allocator dropped per §Allocators (was `bun.default_allocator`). For the
-    // handful of sites that allocated AST nodes via `Expr.allocate(manager.allocator, …)`
-    // — i.e. nodes that must outlive `Expr.Data.Store.reset()` across workspace
-    // iterations — use `ast_arena` instead. The manager is a leaked singleton, so
-    // this arena has process lifetime.
-    pub(crate) ast_arena: bun_alloc::Arena,
+    /// For the nodes that edits add to cached package.json trees. `'static` stands for the borrow of `_backing_arena`.
+    pub(crate) ast_arena: Box<bun_alloc::AstArena<'static>>,
+    _backing_arena: bun_ptr::AliasableBox<bun_alloc::Arena>,
     pub log: &'static bun_ast::Log,
     pub(crate) timestamp_for_manifest_cache_control: u32,
     pub(crate) extracted_count: u32,
@@ -1456,7 +1453,13 @@ fn allocate_package_manager(
         wr!(retry_queue, Default::default());
         wr!(log, log);
         wr!(root_dir, root_dir);
-        wr!(ast_arena, bun_alloc::Arena::new());
+        let backing_arena = bun_ptr::AliasableBox::new(bun_alloc::Arena::new());
+        // SAFETY: moving the box keeps its address, and `_backing_arena` is declared after `ast_arena`.
+        wr!(
+            ast_arena,
+            Box::new(bun_alloc::AstArena::new_in(&*backing_arena.as_ptr()))
+        );
+        wr!(_backing_arena, backing_arena);
         wr!(env, bun_ptr::BackRef::new_mut(env));
         wr!(lockfile, Box::new(Lockfile::default()));
         wr!(
@@ -1743,7 +1746,7 @@ fn env_ignores_scripts(env: &dot_env::Loader) -> bool {
 
 /// Returns true if the configuration makes `bun install` in `cwd`, the working directory, skip
 /// lifecycle scripts even without `--ignore-scripts`. This is for `bun create`, which has no
-/// `PackageManager`. It resets the AST store.
+/// `PackageManager`.
 #[must_use]
 pub fn config_ignores_scripts(ctx: Command::Context, env: &dot_env::Loader, cwd: &[u8]) -> bool {
     bun_bunfig::arguments::load_config(
@@ -1759,7 +1762,6 @@ pub fn config_ignores_scripts(ctx: Command::Context, env: &dot_env::Loader, cwd:
     if let Some(ignore_scripts) = bunfig.ignore_scripts {
         return ignore_scripts;
     }
-    initialize_store();
     let npmrc = load_npmrc_files(
         bunfig,
         env,
@@ -1780,7 +1782,6 @@ pub fn user_cache_directory(env: &dot_env::Loader, cwd: &[u8]) -> Option<Box<[u8
     if bunfig.cache_directory.is_some() {
         return bunfig.cache_directory;
     }
-    initialize_store();
     let diagnostics = ini::NpmrcDiagnostics::Discard;
     load_npmrc_files(&bunfig, env, cwd, &mut core::iter::empty(), diagnostics).cache_directory
 }
@@ -1926,17 +1927,12 @@ fn find_workspace_root_above<'a>(
         // drive or outside the project.
         let json_source =
             bun_ast::Source::init_path_string(walk.path.as_bytes(), &json_buf[..json_len]);
-        initialize_store();
         let parsed = crate::bun_json::ParsedJson::parse_package_json(&json_source, log)?;
         let json = parsed.root;
         if let Some(last_name) = last_name.as_deref_mut() {
-            if let Some(name) = json.get(b"name").and_then(|e| {
-                if let bun_ast::ExprData::EString(s) = &e.data {
-                    Some(s.data.slice())
-                } else {
-                    None
-                }
-            }) {
+            if let Some(name) = json.get(b"name")
+                && let Some(name) = name.as_utf8_string_literal()
+            {
                 *last_name = Box::<[u8]>::from(name);
             }
         }
@@ -2101,7 +2097,6 @@ fn find_project<'a>(
 
 /// [`find_project`] for `bunx`, which has no `PackageManager`.
 pub fn project_directory(cwd: &[u8]) -> Option<&[u8]> {
-    initialize_store();
     find_project(
         without_trailing_sep(cwd),
         &mut WorkspacePackageJSONCache::default(),
@@ -2370,8 +2365,6 @@ pub fn init(
     // security scanner get a copy of this map.
     env.map.remove(b"BUN_INTERNAL_BUNX_INSTALL");
     env.map.remove(b"BUN_INTERNAL_BUNX_HAS_COPY");
-
-    initialize_store();
 
     {
         // npmrc < bunfig < CLI

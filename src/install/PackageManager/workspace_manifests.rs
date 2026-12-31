@@ -104,7 +104,6 @@ impl ScratchManifests {
                 &bun_ast::Log::init(),
                 &target.package_json_path,
                 GetJSONOptions {
-                    init_reset_store: false,
                     guess_indentation: true,
                 },
             )

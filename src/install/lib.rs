@@ -42,8 +42,6 @@ pub(crate) mod bun_progress {
     pub(crate) use bun_core::Progress::{NodeId, Progress};
 }
 
-use core::cell::Cell;
-
 pub enum LinkedSignatures {}
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -853,36 +851,6 @@ pub(crate) fn buntaghashbuf_make(buf: &mut BuntagHashBuf, patch_hash: u64) -> &m
 // these bytes are skipped
 // so we just make it repeat bun bun bun bun bun bun bun bun bun
 pub(crate) static ALIGNMENT_BYTES_TO_REPEAT_BUFFER: [u8; 144] = [0u8; 144];
-
-#[inline(never)]
-pub(crate) fn initialize_store() {
-    bun_ast::initialize_store_or_reset();
-}
-
-/// The default store we use pre-allocates around 16 MB of memory per thread
-/// That adds up in multi-threaded scenarios.
-/// ASTMemoryAllocator uses a smaller fixed buffer allocator
-pub(crate) fn initialize_mini_store() {
-    use bun_ptr::{AliasableBox, CellExt as _};
-    use core::mem::ManuallyDrop;
-
-    type MiniStore = AliasableBox<bun_ast::ASTMemoryAllocator<'static>>;
-    thread_local! {
-        /// The allocator is never popped, so it must not be dropped at thread exit.
-        static INSTANCE: ManuallyDrop<Cell<Option<MiniStore>>> =
-            const { ManuallyDrop::new(Cell::new(None)) };
-    }
-
-    INSTANCE.with(|instance| {
-        let mut memory_store = instance
-            .take()
-            .unwrap_or_else(|| MiniStore::new(Default::default()));
-        // The `AstAlloc` state stays installed, so this resets it in place when it recycles the heap.
-        memory_store.reset_retain_with_limit(8 * 1024 * 1024);
-        memory_store.push();
-        instance.put_back(Some(memory_store));
-    });
-}
 
 // They live in `bun_install_types::resolver_hooks`, which `bun_resolver` shares.
 pub use bun_install_types::{

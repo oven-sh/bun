@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use crate::Error;
 use bun_alloc::AllocError;
-use bun_collections::{IdSet, StringHashMap, VecExt};
+use bun_collections::{IdSet, StringHashMap};
 use bun_core::ZStr;
 use bun_core::strings;
 #[cfg(windows)]

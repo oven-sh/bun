@@ -9,7 +9,7 @@
 //!
 //! Reference: https://spec.json5.org/
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::AstArena;
 use bun_core::StackCheck;
 // `is_identifier_start/_part` landed in `bun_core::lexer`; route through there.
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
@@ -34,7 +34,7 @@ pub enum Dialect {
 pub struct JSON5Parser<'a> {
     source: &'a [u8],
     pos: usize,
-    bump: &'a Bump,
+    bump: &'a AstArena<'a>,
     stack_check: StackCheck,
     token: Token<'a>,
     /// Set for [`SourceTokens`]: comments become tokens, and a string without escapes is a slice of the source.
@@ -124,7 +124,11 @@ pub struct SourceTokens<'a>(JSON5Parser<'a>);
 
 impl<'a> SourceTokens<'a> {
     /// Returns `None` if the text is too long.
-    pub fn new(text: &'a [u8], bump: &'a Bump, dialect: Dialect) -> Option<SourceTokens<'a>> {
+    pub fn new(
+        text: &'a [u8],
+        bump: &'a AstArena<'a>,
+        dialect: Dialect,
+    ) -> Option<SourceTokens<'a>> {
         i32::try_from(text.len()).ok()?;
         Some(SourceTokens(JSON5Parser {
             source: text,
@@ -370,8 +374,13 @@ impl<'a> JSON5Parser<'a> {
         }
     }
 
-    pub fn parse(source: &'a Source<'a>, log: &Log, bump: &'a Bump) -> Result<Expr, ExternalError> {
+    pub fn parse(
+        source: &'a Source<'a>,
+        log: &Log,
+        bump: &'a AstArena<'a>,
+    ) -> Result<Expr, ExternalError> {
         source.check_parseable_len(log, "JSON5 document")?;
+        bump.reserve_for_source(source.contents.len());
         let mut parser = JSON5Parser {
             source: source.contents.as_ref(),
             pos: 0,
@@ -635,7 +644,7 @@ impl<'a> JSON5Parser<'a> {
             TokenData::LeftBracket => self.parse_array(),
             TokenData::String(s) => {
                 self.scan()?;
-                Ok(Expr::init(E::String::init(s), loc))
+                Ok(Expr::allocate(self.bump, E::String::init(s), loc))
             }
             TokenData::Number(n) => {
                 self.scan()?;
@@ -702,9 +711,10 @@ impl<'a> JSON5Parser<'a> {
         }
 
         self.scan()?; // advance past '}'
-        Ok(Expr::init(
+        Ok(Expr::allocate(
+            self.bump,
             E::Object {
-                properties: bun_alloc::AstAlloc::vec_from_iter(properties),
+                properties: G::PropertyList::from_slice_in(&properties, self.bump),
                 ..Default::default()
             },
             loc,
@@ -716,11 +726,11 @@ impl<'a> JSON5Parser<'a> {
         match self.token.data {
             TokenData::String(s) => {
                 self.scan()?;
-                Ok(Expr::init(E::String::init(s), loc))
+                Ok(Expr::allocate(self.bump, E::String::init(s), loc))
             }
             TokenData::Identifier(s) => {
                 self.scan()?;
-                Ok(Expr::init(E::String::init(s), loc))
+                Ok(Expr::allocate(self.bump, E::String::init(s), loc))
             }
             TokenData::Number(_) => Err(ParseError::InvalidIdentifier),
             TokenData::Boolean(b) => {
@@ -761,9 +771,10 @@ impl<'a> JSON5Parser<'a> {
         }
 
         self.scan()?; // advance past ']'
-        Ok(Expr::init(
+        Ok(Expr::allocate(
+            self.bump,
             E::Array {
-                items: bun_alloc::AstAlloc::vec_from_iter(items),
+                items: bun_ast::ExprNodeList::from_slice_in(&items, self.bump),
                 ..Default::default()
             },
             loc,

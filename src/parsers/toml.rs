@@ -23,10 +23,9 @@
 //! - strings are UTF-8; non-ASCII content is re-encoded to UTF-16 EStrings
 //!   so both the JS conversion and the printer paths agree
 
-use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
-use bun_ast::expr::Store;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::{self, E, Expr, ExprData, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
 use bun_core::{self, StackCheck};
@@ -203,7 +202,7 @@ impl TOML {
     pub fn tokens(text: &[u8]) -> Result<Vec<Token>, (Vec<u8>, usize)> {
         let source = Source::init_path_string(b"".as_slice(), text);
         let mut log = Log::init();
-        let bump = Bump::new();
+        let bump = Arena::new();
         let is_short_enough = source.check_parseable_len(&log, "TOML document").is_ok();
         let mut tokenizer = Tokenizer {
             scanner: Scanner {
@@ -232,10 +231,11 @@ impl TOML {
     pub fn parse<'a>(
         source: &'a Source<'a>,
         log: &Log,
-        bump: &'a Bump,
+        bump: &'a AstArena<'a>,
         redact_logs: bool,
     ) -> crate::Result<Expr> {
         source.check_parseable_len(log, "TOML document")?;
+        bump.reserve_for_source(source.contents.len());
         let mut parser = Parser {
             scanner: Scanner {
                 src: source.contents.as_ref(),
@@ -268,7 +268,7 @@ const UNDERSCORE_IN_NUMBER: &[u8] = b"Underscores in numbers must be surrounded 
 
 /// TOML says excess fractional-second precision "should be truncated, not
 /// rounded"; Temporal rejects more than its 9 digits, so drop the rest here.
-fn truncate_fractional_seconds<'a>(text: &'a [u8], bump: &'a Bump) -> &'a [u8] {
+fn truncate_fractional_seconds<'a>(text: &'a [u8], bump: &'a Arena) -> &'a [u8] {
     let Some(dot) = bun_core::strings::index_of_char_usize(text, b'.') else {
         return text;
     };
@@ -306,7 +306,7 @@ fn loc_of(pos: usize) -> Loc {
 struct Scanner<'a, 'log> {
     src: &'a [u8],
     pos: usize,
-    bump: &'a Bump,
+    bump: &'a Arena,
     source: &'a Source<'a>,
     log: &'log Log,
     redact: bool,
@@ -1210,7 +1210,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
     /// Copies the borrowed prefix `src[start..end]` into a buffer the first
     /// time decoding has to diverge from the source bytes.
     fn materialize<'b>(
-        bump: &'a Bump,
+        bump: &'a Arena,
         src: &'a [u8],
         start: usize,
         end: usize,
@@ -1704,7 +1704,7 @@ const MAX_SCANNED_KEYS: usize = 64;
 /// access to source bytes; every decision is made on a typed token.
 struct Parser<'a, 'log> {
     scanner: Scanner<'a, 'log>,
-    bump: &'a Bump,
+    bump: &'a AstArena<'a>,
     stack_check: StackCheck,
     /// Keyed by `E::Object::as_ptr()` / `E::Array::as_ptr()` addresses.
     meta: HashMap<usize, Meta>,
@@ -1729,7 +1729,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     fn parse_root(&mut self) -> PResult<Expr> {
         let start = self.scanner.init_document()?;
 
-        let root_ptr = Store::append(E::Object::default());
+        let root_ptr = StoreRef::new_in(E::Object::default(), self.bump);
         let root = Expr {
             loc: loc_of(start),
             data: ExprData::EObject(root_ptr),
@@ -1873,7 +1873,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             cur = self.append_aot_elem(arr, seg.pos);
                         } else {
                             // Descend into the most recent element.
-                            let items = arr.items.as_slice();
+                            let items = arr.items.slice();
                             let last_elem = items.last().expect("AoT arrays are never empty");
                             cur = last_elem.data.e_object().expect("AoT elements are tables");
                         }
@@ -1966,7 +1966,11 @@ impl<'a, 'log> Parser<'a, 'log> {
             ValueData::Number(n) => Ok(Expr::init(E::Number::new(n), loc)),
             ValueData::DateTime { text, kind } => {
                 let text = truncate_fractional_seconds(text, self.bump);
-                Ok(Expr::init(E::String::init_toml_datetime(text, kind), loc))
+                Ok(Expr::allocate(
+                    self.bump,
+                    E::String::init_toml_datetime(text, kind),
+                    loc,
+                ))
             }
             ValueData::Boolean(b) => Ok(Expr::init(E::Boolean { value: b }, loc)),
             ValueData::ArrayOpen => self.parse_array(token.pos),
@@ -1976,9 +1980,13 @@ impl<'a, 'log> Parser<'a, 'log> {
 
     fn string_expr(&self, text: &'a [u8], is_ascii: bool, loc: Loc) -> Expr {
         if is_ascii {
-            Expr::init(E::String::init(text), loc)
+            Expr::allocate(self.bump, E::String::init(text), loc)
         } else {
-            Expr::init(E::String::init_re_encode_utf8(text, self.bump), loc)
+            Expr::allocate(
+                self.bump,
+                E::String::init_re_encode_utf8(text, self.bump),
+                loc,
+            )
         }
     }
 
@@ -2055,7 +2063,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     // ── table bookkeeping ──────────────────────────────────────────────────
 
     fn new_table(&mut self, pos: usize, kind: Kind) -> (Expr, StoreRef<E::Object>) {
-        let ptr = Store::append(E::Object::default());
+        let ptr = StoreRef::new_in(E::Object::default(), self.bump);
         let expr = Expr {
             loc: loc_of(pos),
             data: ExprData::EObject(ptr),
@@ -2071,7 +2079,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 
     fn new_array(&mut self, pos: usize, kind: Kind) -> (Expr, StoreRef<E::Array>) {
-        let ptr = Store::append(E::Array::default());
+        let ptr = StoreRef::new_in(E::Array::default(), self.bump);
         let expr = Expr {
             loc: loc_of(pos),
             data: ExprData::EArray(ptr),
@@ -2109,11 +2117,15 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
         let key_loc = loc_of(seg.pos);
         let key_expr = if seg.text.is_ascii() {
-            Expr::init(E::String::init(seg.text), key_loc)
+            Expr::allocate(self.bump, E::String::init(seg.text), key_loc)
         } else {
-            Expr::init(E::String::init_re_encode_utf8(seg.text, self.bump), key_loc)
+            Expr::allocate(
+                self.bump,
+                E::String::init_re_encode_utf8(seg.text, self.bump),
+                key_loc,
+            )
         };
-        obj.append_property(key_expr, value);
+        obj.append_property(self.bump, key_expr, value);
         if obj.properties.len() > MAX_SCANNED_KEYS {
             self.index_key(obj, seg.text, value);
         }

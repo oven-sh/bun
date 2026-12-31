@@ -1753,7 +1753,7 @@ fn resolve_content_mapper_manifest(
     let directory = directory.ok_or_else(|| error(18075))?;
     let contents = host.read(&join(&directory, b"package.json"));
     let contents = contents.ok_or_else(|| error(18075))?;
-    let fields = host.parse_json(session.arena(), &contents);
+    let fields = host.parse_json(&contents);
     let fields = fields.filter(|it| it.as_object().is_some());
     let fields = fields.ok_or_else(|| error(18076))?;
     let text = |name: &[u8]| fields.get(name).and_then(Json::as_str).unwrap_or_default();

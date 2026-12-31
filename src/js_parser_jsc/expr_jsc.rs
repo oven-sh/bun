@@ -3,7 +3,6 @@
 //! only the JS-materialization lives here.
 
 use bun_ast::{E, Expr, ExprData, G, ToJSError};
-use bun_collections::VecExt;
 use bun_core::ffi::FfiSlice;
 use bun_core::{StackCheck, String as BunString, strings};
 use bun_jsc::{JSGlobalObject, JSValue, JsError, StringJsc as _};
@@ -77,6 +76,7 @@ fn data_to_js_with_check(
             }
             string_to_js(e, global)
         }
+        ExprData::EStringJSON(e) => utf8_bytes_to_js(&e.data(), global),
         ExprData::ENull(_) => Ok(JSValue::NULL),
         ExprData::EUndefined(_) => Ok(JSValue::UNDEFINED),
         ExprData::EBoolean(boolean) | ExprData::EBranchBoolean(boolean) => Ok(if boolean.value {

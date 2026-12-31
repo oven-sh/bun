@@ -387,7 +387,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
             return;
         }
         match &e.data {
-            Data::EObjectJSON(_) | Data::EArrayJSON(_) => {}
+            Data::EObjectJSON(_) | Data::EArrayJSON(_) | Data::EStringJSON(_) => {}
             Data::EIdentifier(id) => self.check_captured_reference(id.ref_),
             Data::EImportIdentifier(id) => self.check_captured_reference(id.ref_),
 

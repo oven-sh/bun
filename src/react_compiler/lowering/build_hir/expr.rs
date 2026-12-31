@@ -28,7 +28,9 @@ pub(crate) fn lower_expression(
     }
     let loc = convert_loc(expr.loc);
     match &expr.data {
-        Data::EObjectJSON(_) | Data::EArrayJSON(_) => Ok(unsupported_node("JSONValue", loc)),
+        Data::EObjectJSON(_) | Data::EArrayJSON(_) | Data::EStringJSON(_) => {
+            Ok(unsupported_node("JSONValue", loc))
+        }
         Data::EIdentifier(ident) => lower_identifier_reference(builder, ident.ref_, loc),
         Data::EImportIdentifier(ident) => lower_identifier_reference(builder, ident.ref_, loc),
         Data::ENull(_) => Ok(InstructionValue::Primitive {
@@ -44,7 +46,7 @@ pub(crate) fn lower_expression(
             loc,
         }),
         Data::EString(lit) => Ok(InstructionValue::Primitive {
-            value: PrimitiveValue::String(convert_js_string(*lit)),
+            value: PrimitiveValue::String(convert_js_string(builder.host().arena(), *lit)),
             loc,
         }),
         Data::EUndefined(_) => {
@@ -1526,11 +1528,11 @@ fn is_module_level_or_global(builder: &HirBuilder, ref_: Ref) -> bool {
 // Conversion helpers
 // =============================================================================
 
-fn convert_js_string(s: StoreRef<E::EString>) -> JsString {
+fn convert_js_string(arena: &bun_alloc::AstArena, s: StoreRef<E::EString>) -> JsString {
     if !s.is_utf16()
         && let Cow::Owned(bytes) = s.wtf8()
     {
-        return JsString::from_wtf8_bytes(&bytes);
+        return JsString::from_wtf8_bytes(arena, &bytes);
     }
     JsString::new(s)
 }

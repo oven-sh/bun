@@ -208,10 +208,10 @@ pub fn types_named_for(
         }
     }
     let path = from_native(path);
-    let (session, disk) = (Session::new(), UncachedDisk::new(&path));
+    let disk = UncachedDisk::new(&path);
     let (directory, name) = bun_sema::program::package_around(&disk, &path)?;
     let text = disk.read(&inside(directory, b"package.json"))?;
-    let json = parse_json_object(session.arena(), &text)?;
+    let json = parse_json_object(&text)?;
     let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
     let is_implied = types.is_none() && json.get(b"exports").is_none();
     let types = types.or_else(|| is_implied.then_some(b"index.d.ts"));
@@ -1589,13 +1589,11 @@ fn unmarshal_fields(object: &ObjectJSON, has_duplicates: bool) -> Option<Json> {
 
 /// `packagejson.Parse`. Bun's JSON parser, which builds the values, also accepts input that isn't JSON, so the text is
 /// validated first.
-fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
+fn parse_package_json(text: &[u8]) -> Option<Json> {
     use bun_parsers::json::ParsedJson;
     if !is_valid(text) {
         return None;
     }
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
-    let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"package.json".as_slice(), text);
     let log = bun_ast::Log::init();
     let parsed = ParsedJson::parse_json(&source, &log).ok()?;
@@ -1612,7 +1610,7 @@ pub fn receive_from_content_mapper(
     bytes: &[u8],
 ) -> Result<Vec<u8>, CallError> {
     connection.receive(bytes, &|text| {
-        parse_json_with(&Arena::new(), text, DuplicateNames::Rejected)
+        parse_json_with(text, DuplicateNames::Rejected)
     })
 }
 
@@ -1624,17 +1622,15 @@ enum DuplicateNames {
 }
 
 /// `Host::parse_json`
-fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json> {
-    parse_json_with(arena, text, DuplicateNames::Allowed)
+fn parse_json(text: &[u8]) -> Option<Json> {
+    parse_json_with(text, DuplicateNames::Allowed)
 }
 
-fn parse_json_with(arena: &Arena, text: &[u8], duplicate_names: DuplicateNames) -> Option<Json> {
+fn parse_json_with(text: &[u8], duplicate_names: DuplicateNames) -> Option<Json> {
     use bun_parsers::json::ParsedJson;
     if !is_valid(text) {
         return None;
     }
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
-    let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"value.json".as_slice(), text);
     let log = bun_ast::Log::init();
     let parsed = ParsedJson::parse_json(&source, &log).ok()?;
@@ -1652,13 +1648,11 @@ fn parse_json_with(arena: &Arena, text: &[u8], duplicate_names: DuplicateNames) 
 }
 
 /// Every member of a JSON object, such as a source map.
-pub(crate) fn parse_json_object(arena: &Arena, text: &[u8]) -> Option<Json> {
+pub(crate) fn parse_json_object(text: &[u8]) -> Option<Json> {
     use bun_parsers::json::ParsedJson;
     if !is_valid(text) {
         return None;
     }
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
-    let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(b"object.json".as_slice(), text);
     let log = bun_ast::Log::init();
     let parsed = ParsedJson::parse_json(&source, &log).ok()?;
@@ -1762,11 +1756,11 @@ impl Host for UncachedDisk<'_> {
             options.reads_as_bun_run,
         )
     }
-    fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
-        parse_package_json(arena, text)
+    fn parse_package_json(&self, text: &[u8]) -> Option<Json> {
+        parse_package_json(text)
     }
-    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
-        parse_json(arena, text)
+    fn parse_json(&self, text: &[u8]) -> Option<Json> {
+        parse_json(text)
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         (0..count).for_each(work);
@@ -1989,11 +1983,11 @@ impl Host for Disk {
             options.reads_as_bun_run,
         )
     }
-    fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
-        parse_package_json(arena, text)
+    fn parse_package_json(&self, text: &[u8]) -> Option<Json> {
+        parse_package_json(text)
     }
-    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
-        parse_json(arena, text)
+    fn parse_json(&self, text: &[u8]) -> Option<Json> {
+        parse_json(text)
     }
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.content_mapper_processes.as_ref()

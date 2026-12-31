@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use bstr::{BStr, ByteSlice};
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::load::source_provider::{DataFailure, SourceFile, is_short_blank_text};
@@ -161,7 +161,8 @@ fn parse_structured_value<'s>(
     log: &mut Log,
 ) -> Result<&'s DataValue<'s>, DataFailure> {
     let errors_before = log.errors.get();
-    with_ast_scope(|scratch| {
+    with_ast_scope(|backing_arena| {
+        let scratch = &AstArena::new_in(backing_arena);
         let Some(root) = parse_tree(format, source, log, scratch) else {
             if log.errors.get() == errors_before {
                 let path = BStr::new(source.path.text);
@@ -184,7 +185,7 @@ fn parse_tree<'a>(
     format: StructuredFormat,
     source: &'a Source,
     log: &mut Log,
-    scratch: &'a Arena,
+    scratch: &'a AstArena<'a>,
 ) -> Option<Expr> {
     match format {
         StructuredFormat::Json => {

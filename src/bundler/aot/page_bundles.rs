@@ -421,7 +421,8 @@ mod tests {
             let options = bun_js_parser::ParserOptions::init(Default::default(), Loader::Js);
             let define = bun_js_parser::Define::default();
             let mut log = Log::init();
-            let parser = bun_js_parser::Parser::init(options, &mut log, &source, &define, heap)
+            let arena = heap.alloc_ast_arena();
+            let parser = bun_js_parser::Parser::init(options, &mut log, &source, &define, arena)
                 .expect("the parser starts");
             let bun_js_parser::Result::Ast(ast) = parser.parse().expect("the entry parses") else {
                 panic!("the entry is an ordinary module");

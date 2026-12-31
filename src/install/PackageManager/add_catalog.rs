@@ -1,6 +1,5 @@
 use bstr::BStr;
 use bun_ast::{E, Expr, ExprData, Loc, StoreRef, StoreStr};
-use bun_collections::VecExt as _;
 use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::for_terminal;
 use bun_core::{Global, Output, strings};
@@ -22,8 +21,6 @@ use super::options::LogLevel;
 use super::package_json_editor::{self as PackageJSONEditor, EditOptions};
 use super::update_package_json_and_install::{package_json_entry_or_crash, save_entry};
 use super::{PackageManager, Subcommand, UpdateRequest};
-
-type ExprDisabler = bun_ast::expr::Disabler;
 
 type RootEntry = (Box<[u8]>, Box<[u8]>);
 
@@ -163,7 +160,7 @@ fn refuse_declared(literal: &[u8], target: &[u8], name: &[u8], flag: &[u8]) -> !
     Global::crash();
 }
 
-fn estring(arena: &bun_alloc::Arena, bytes: &[u8]) -> Expr {
+pub(crate) fn string_expr(arena: &bun_alloc::AstArena, bytes: &[u8]) -> Expr {
     Expr::allocate(
         arena,
         E::EString::init(arena.alloc_slice_copy(bytes)),
@@ -181,17 +178,22 @@ fn reference_literal<'a>(arena: &'a bun_alloc::Arena, name: &[u8]) -> &'a [u8] {
     arena.alloc_slice_copy(&literal)
 }
 
-fn set_property(mut obj: StoreRef<E::Object>, arena: &bun_alloc::Arena, key: &[u8], value: Expr) {
+fn set_property(
+    mut obj: StoreRef<E::Object>,
+    arena: &bun_alloc::AstArena,
+    key: &[u8],
+    value: Expr,
+) {
     match obj.as_property(key) {
         Some(q) => obj.properties.slice_mut()[q.i as usize].value = Some(value),
-        None => obj.append_property(estring(arena, key), value),
+        None => obj.append_property(arena, string_expr(arena, key), value),
     }
 }
 
 fn object_property(
     mut obj: StoreRef<E::Object>,
     key: &[u8],
-    create: Option<&bun_alloc::Arena>,
+    create: Option<&bun_alloc::AstArena>,
 ) -> Option<StoreRef<E::Object>> {
     let existing = obj.as_property(key);
     if let Some(q) = &existing
@@ -200,14 +202,14 @@ fn object_property(
         return Some(object);
     }
     let arena = create?;
-    let created = StoreRef::from_bump(arena.alloc(E::Object::default()));
+    let created = StoreRef::new_in(E::Object::default(), arena);
     let value = Expr {
         loc: Loc::EMPTY,
         data: ExprData::EObject(created),
     };
     match existing {
         Some(q) => obj.properties.slice_mut()[q.i as usize].value = Some(value),
-        None => obj.append_property(estring(arena, key), value),
+        None => obj.append_property(arena, string_expr(arena, key), value),
     }
     Some(created)
 }
@@ -253,7 +255,7 @@ fn entries_object(
     root: &Expr,
     group: &[u8],
     dep: &[u8],
-    create: Option<&bun_alloc::Arena>,
+    create: Option<&bun_alloc::AstArena>,
 ) -> Option<StoreRef<E::Object>> {
     let Some(container) = catalogs_container(root) else {
         if create.is_some() {
@@ -846,7 +848,6 @@ pub(crate) fn edit_root_before_install(manager: &mut PackageManager, root_packag
     let quiet = manager.options.log_level == LogLevel::Silent;
     let mut replaced: Vec<(usize, Box<[u8]>)> = Vec::new();
     {
-        let _guard = ExprDisabler::scope();
         let arena = &manager.ast_arena;
         let adds = &mut manager.catalog_add.adds;
 
@@ -864,7 +865,7 @@ pub(crate) fn edit_root_before_install(manager: &mut PackageManager, root_packag
             add.outcome = match (existing, &add.candidate) {
                 (Some(entry), Candidate::Explicit(wanted)) if *entry == **wanted => Outcome::Reused,
                 (Some(entry), Candidate::Explicit(wanted)) => {
-                    set_property(entries, arena, &add.name, estring(arena, wanted));
+                    set_property(entries, arena, &add.name, string_expr(arena, wanted));
                     if exact_within(wanted, &entry) {
                         Outcome::Moved { entry }
                     } else {
@@ -882,7 +883,7 @@ pub(crate) fn edit_root_before_install(manager: &mut PackageManager, root_packag
                         entries,
                         arena,
                         &add.name,
-                        estring(arena, candidate.literal()),
+                        string_expr(arena, candidate.literal()),
                     );
                     appended.push(i);
                     Outcome::Seeded
@@ -952,7 +953,6 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
     if adds.is_empty() {
         return false;
     }
-    let _guard = ExprDisabler::scope();
 
     let arena = &manager.ast_arena;
     let exact = manager.options.enable.exact_versions();
@@ -1017,7 +1017,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
                 if current.is_none() {
                     appended.push(i);
                 }
-                set_property(entries, arena, &add.name, estring(arena, literal));
+                set_property(entries, arena, &add.name, string_expr(arena, literal));
                 changed = true;
                 continue;
             }
@@ -1063,7 +1063,7 @@ pub(crate) fn edit_root_after_install(manager: &PackageManager, root_package_jso
         if q.expr.as_utf8_string_literal() == Some(&literal[..]) {
             continue;
         }
-        obj.properties.slice_mut()[q.i as usize].value = Some(estring(arena, &literal));
+        obj.properties.slice_mut()[q.i as usize].value = Some(string_expr(arena, &literal));
         changed = true;
     }
     alphabetize_appended(root_package_json, adds, &appended);

@@ -8,7 +8,6 @@ use std::io::Write as _;
 use bstr::BStr;
 use bun_alloc::Arena as Bump;
 use bun_archive::tar;
-use bun_collections::VecExt as _;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::strings;
@@ -364,15 +363,16 @@ fn package_name_in(tree: &Tree) -> Vec<u8> {
 }
 
 fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
-    let bump = Bump::new();
+    let backing_arena = Bump::new();
+    let bump = &bun_alloc::AstArena::new_in(&backing_arena);
     let src: &[u8] = bump.alloc_slice_copy(bytes);
     let json = bun_parsers::json::parse_package_json_utf8(
         &bun_ast::Source::init_path_string(b"package.json", src),
         &bun_ast::Log::init(),
-        &bump,
+        bump,
     )
     .ok()?;
-    let name = json.get_string_cloned(&bump, b"name")?;
+    let name = json.get_string_cloned(bump, b"name")?;
     is_npm_name(name).then(|| name.to_vec())
 }
 
@@ -633,14 +633,14 @@ fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> T
     // bins — not the whole checkout with its vendor/ and build/.
     'package: {
         if let Ok(pkg) = bun_sys::File::read_from(&root_dir, b"package.json") {
-            // This has to come before the parse below, because it parses other package.json files.
             let manifests = as_published_by.and_then(|pm| manifests_for(pm, root, &pkg));
-            let bump = Bump::new();
+            let backing_arena = Bump::new();
+            let bump = &bun_alloc::AstArena::new_in(&backing_arena);
             let src: &[u8] = bump.alloc_slice_copy(&pkg);
             if let Ok(json) = bun_parsers::json::parse_package_json_utf8(
                 &bun_ast::Source::init_path_string(b"package.json", src),
                 &bun_ast::Log::init(),
-                &bump,
+                bump,
             ) {
                 crate::cli::pack_command::drop_shadowed_properties(json);
                 // pack crashes on a malformed `files`; here that just means "not a package we understand": full walk.
@@ -648,7 +648,7 @@ fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> T
                     f.as_array().is_some_and(|mut a| {
                         let mut ok = true;
                         while let Some(e) = a.next() {
-                            ok &= e.as_string(&bump).is_some();
+                            ok &= e.as_string(bump).is_some();
                         }
                         ok
                     })
@@ -662,7 +662,7 @@ fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> T
                     &root_dir,
                     root,
                     &json,
-                    &bump,
+                    bump,
                     bun_install::package_manager::LogLevel::Silent,
                 );
                 for path in queue.into_paths() {
@@ -838,7 +838,8 @@ fn fetch_registry_tree(
     name: &[u8],
     version: &[u8],
 ) -> Result<Tree, crate::Error> {
-    let bump = Bump::new();
+    let backing_arena = Bump::new();
+    let bump = &bun_alloc::AstArena::new_in(&backing_arena);
     let scope = pm.scope_for_package_name(name);
 
     let manifest_url = format!(
@@ -926,14 +927,14 @@ fn fetch_registry_tree(
     let registry_entry = bun_parsers::json::parse_utf8(
         &bun_ast::Source::init_path_string(b"", body.list.as_slice()),
         &bun_ast::Log::init(),
-        &bump,
+        bump,
     )
     .ok()
     .and_then(|document| document.get_object(b"versions"))
     .and_then(|versions| {
         let versions = versions.data.e_object()?;
         versions.properties.slice().iter().find_map(|entry| {
-            let key = entry.key.as_ref()?.as_string(&bump)?;
+            let key = entry.key.as_ref()?.as_string(bump)?;
             let parsed = bun_semver::Version::parse(bun_semver::SlicedString::init(key, key));
             if !parsed.is_valid() || !parsed.version.min().eql(found.version) {
                 return None;
@@ -2713,14 +2714,14 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
         return;
     }
-    bun_ast::initialize_store();
-    let bump = Bump::new();
+    let backing_arena = Bump::new();
+    let bump = &bun_alloc::AstArena::new_in(&backing_arena);
     let parse = |bytes: &[u8]| {
         let src: &[u8] = bump.alloc_slice_copy(bytes);
         bun_parsers::json::parse_package_json_utf8(
             &bun_ast::Source::init_path_string(b"package.json", src),
             &bun_ast::Log::init(),
-            &bump,
+            bump,
         )
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
@@ -2744,13 +2745,13 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
             let Some(entry) = &entry else { break };
             // This command requests the abbreviated registry manifest, which omits `libc`.
             if (field == b"libc" && entry.get(field).is_none())
-                || install_view(entry, field, &bump) == install_view(&file, field, &bump)
+                || install_view(entry, field, bump) == install_view(&file, field, bump)
             {
                 continue;
             }
             overridden.push(field);
             let text = |json: &bun_ast::Expr| match json.get(field) {
-                Some(value) => expr_text(&value, &bump),
+                Some(value) => expr_text(&value, bump),
                 None => b"nothing".to_vec(),
             };
             let (theirs, ours) = (text(entry), text(&file));
@@ -2781,7 +2782,7 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
             .properties
             .slice()
             .iter()
-            .filter_map(|p| p.key.as_ref()?.as_string(&bump));
+            .filter_map(|p| p.key.as_ref()?.as_string(bump));
         let mut seen = BTreeSet::new();
         for key in keys {
             if !seen.insert(key) {
@@ -2806,8 +2807,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     let old_scripts = old.file.get_object(b"scripts");
     let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key));
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key));
+        let o = old_scripts.and_then(|s| s.get_string_cloned(bump, key));
+        let n = new_scripts.and_then(|s| s.get_string_cloned(bump, key));
         match (o, n) {
             (None, Some(n)) => notes.push(note!(
                 colors,
@@ -2827,8 +2828,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"optionalDependencies",
         b"peerDependencies",
     ] {
-        let o = string_pairs(old.get(field).as_ref(), &bump);
-        let n = string_pairs(new.get(field).as_ref(), &bump);
+        let o = string_pairs(old.get(field).as_ref(), bump);
+        let n = string_pairs(new.get(field).as_ref(), bump);
         // A version bump goes from one range to another, like `^1.0.0` → `^1.0.1`. A range that
         // becomes a URL, a repository or an alias of another package is not a bump.
         let is_range = |version: &[u8]| {
@@ -2941,7 +2942,7 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         let Some((o, n)) = change else { continue };
         match (o, n) {
             (Some(o), Some(n)) => {
-                let (o, n) = (expr_text(&o, &bump), expr_text(&n, &bump));
+                let (o, n) = (expr_text(&o, bump), expr_text(&n, bump));
                 let at = first_difference(&o, &n);
                 notes.push(note!(
                     colors,
@@ -2958,7 +2959,7 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
                 "<b>{}<r> added: {}",
                 &[
                     (BStr::new(field)).to_string(),
-                    (BStr::new(&clip(&expr_text(&n, &bump), 0))).to_string(),
+                    (BStr::new(&clip(&expr_text(&n, bump), 0))).to_string(),
                 ],
             )),
             (Some(_), None) => notes.push(note!(

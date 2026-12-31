@@ -98,8 +98,6 @@ pub(crate) fn parse<R>(body: &[u8], read: impl FnOnce(Node<'_>) -> R) -> Option<
         return None;
     }
     let arena = bun_alloc::Arena::default();
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _ast_scope = ast_memory_allocator.enter();
     let log = bun_ast::Log::init();
     let source = bun_ast::Source::init_path_string(b"response.xml", body);
     let options = xml::Options {

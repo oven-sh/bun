@@ -27,7 +27,7 @@
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
-use bun_ast::expr::{Data, Store};
+use bun_ast::expr::Data;
 use bun_ast::{self as ast, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
@@ -2528,7 +2528,7 @@ impl<'a> Tape<'a> {
         self.props.truncate(mark);
         // SAFETY: as above — the tape's own pointer, and it outlives the node.
         let object = unsafe { E::ObjectJSON::new(self.tape, first, count, false, loc) };
-        Store::append(object)
+        tape.alloc_node(object)
     }
 
     /// Moves the items staged since `mark` to the tape as one array.
@@ -2548,15 +2548,16 @@ impl<'a> Tape<'a> {
     }
 
     fn array_of(
-        mut tape: core::ptr::NonNull<E::JsonTape<'a>>,
+        mut tape_ptr: core::ptr::NonNull<E::JsonTape<'a>>,
         items: &[(E::JsonValue, Loc)],
         loc: Loc,
     ) -> StoreRef<E::ArrayJSON> {
         // SAFETY: see `object_from`.
-        let (first, count) = unsafe { tape.as_mut() }.append_located_items(items);
+        let tape = unsafe { tape_ptr.as_mut() };
+        let (first, count) = tape.append_located_items(items);
         // SAFETY: see `object_from`.
-        let array = unsafe { E::ArrayJSON::new(tape, first, count, false, loc) };
-        Store::append(array)
+        let array = unsafe { E::ArrayJSON::new(tape_ptr, first, count, false, loc) };
+        tape.alloc_node(array)
     }
 
     fn root(object: StoreRef<E::ObjectJSON>, loc: Loc) -> Expr {

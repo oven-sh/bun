@@ -404,7 +404,8 @@ mod tests {
         let (options, mut log) = fold_configured(
             |options, scratch| {
                 let mut table = create_table(&[("LEVEL", "41")], &[], scratch);
-                let call = Expr::init(E::Call::default(), Loc::EMPTY);
+                let call =
+                    Expr::allocate(scratch.alloc_ast_arena(), E::Call::default(), Loc::EMPTY);
                 let unusable = bun_js_parser::DefineData::init_constant(call.data);
                 table.insert(&[b"config", b"BAD"], unusable);
                 options.define = table;

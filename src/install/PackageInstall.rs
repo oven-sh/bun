@@ -22,7 +22,7 @@ use crate::package_manager::package_manager_lifecycle::PreinstallStates;
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::{
     BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, Resolution,
-    TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, initialize_store, resolution,
+    TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, resolution,
 };
 
 bun_output::declare_scope!(install, hidden);
@@ -1178,8 +1178,6 @@ impl<'a> PackageInstall<'a> {
         }
 
         let log = bun_ast::Log::init();
-
-        initialize_store();
 
         let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &log);
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {

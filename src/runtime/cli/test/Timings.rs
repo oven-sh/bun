@@ -86,7 +86,6 @@ impl Timings {
         if contents.is_empty() {
             return;
         }
-        bun_ast::initialize_store();
         let source = bun_ast::Source::init_path_string(path, &contents[..]);
         let log = bun_ast::Log::init();
         let parsed = match bun_json::ParsedJson::parse_json(&source, &log) {
@@ -131,8 +130,6 @@ impl Timings {
         {
             *workers = (*workers).max(count.round().min(u32::MAX as f64) as u32);
         }
-        bun_ast::Expr::data_store_reset();
-        bun_ast::Stmt::data_store_reset();
     }
 
     pub(crate) fn workers(&self) -> u32 {

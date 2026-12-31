@@ -1,6 +1,6 @@
+use crate::StoreRef;
 use crate::expr::{self, Expr};
 use crate::s as S;
-use crate::{DebugOnlyDisabler, StoreRef};
 
 #[derive(Clone, Copy)]
 pub struct Stmt {
@@ -9,25 +9,11 @@ pub struct Stmt {
 }
 
 impl Stmt {
-    /// Associated wrapper so downstream crates can call
-    /// `crate::Stmt::data_store_reset()` without naming the thread-local
-    /// Store module path.
-    #[inline]
-    pub fn data_store_reset() {
-        data::Store::reset();
-    }
-
-    /// Initializes the thread-local statement-data `Store` for the current
-    /// thread; counterpart of `data_store_reset()`.
-    #[inline]
-    pub fn data_store_create() {
-        data::Store::create();
-    }
-
-    pub fn assign(a: Expr, b: Expr) -> Stmt {
-        Stmt::alloc(
+    pub fn assign(bump: &bun_alloc::AstArena, a: Expr, b: Expr) -> Stmt {
+        Stmt::allocate(
+            bump,
             S::SExpr {
-                value: Expr::assign(a, b),
+                value: Expr::assign(bump, a, b),
                 ..Default::default()
             },
             a.loc,
@@ -87,10 +73,8 @@ const NONE: S::Empty = S::Empty {};
 pub trait StatementData: Sized {
     /// Wrap an already-allocated payload.
     fn wrap_ref(ptr: StoreRef<Self>) -> Data;
-    /// Store-append `self` and wrap.
-    fn store_alloc(self) -> Data;
     /// Arena-allocate `self` and wrap.
-    fn arena_alloc(self, bump: &bun_alloc::Arena) -> Data;
+    fn into_data(self, bump: &bun_alloc::AstArena) -> Data;
 }
 
 impl Stmt {
@@ -102,48 +86,18 @@ impl Stmt {
         }
     }
 
-    #[inline]
-    fn comptime_alloc<T: StatementData>(orig_data: T, loc: crate::Loc) -> Stmt {
-        Stmt {
-            loc,
-            data: orig_data.store_alloc(),
-        }
-    }
-
-    fn allocate_data<T: StatementData>(
-        bump: &bun_alloc::Arena,
-        orig_data: T,
-        loc: crate::Loc,
-    ) -> Stmt {
-        Stmt {
-            loc,
-            data: orig_data.arena_alloc(bump),
-        }
-    }
-
-    #[inline]
-    pub fn alloc<T: StatementData>(orig_data: T, loc: crate::Loc) -> Stmt {
-        data::Store::assert();
-        Stmt::comptime_alloc(orig_data, loc)
-    }
-}
-
-pub type Disabler = DebugOnlyDisabler<Stmt>;
-
-impl Stmt {
-    /// When the lifetime of an Stmt.Data's pointer must exist longer than reset() is called, use this function.
-    /// Be careful to free the memory (or use an arena that does it for you)
-    /// Also, prefer Stmt.init or Stmt.alloc when possible. This will be slower.
     pub fn allocate<T: StatementData>(
-        bump: &bun_alloc::Arena,
+        bump: &bun_alloc::AstArena,
         orig_data: T,
         loc: crate::Loc,
     ) -> Stmt {
-        data::Store::assert();
-        Stmt::allocate_data(bump, orig_data, loc)
+        Stmt {
+            loc,
+            data: orig_data.into_data(bump),
+        }
     }
 
-    pub fn allocate_expr(bump: &bun_alloc::Arena, expr: Expr) -> Stmt {
+    pub fn allocate_expr(bump: &bun_alloc::AstArena, expr: Expr) -> Stmt {
         Stmt::allocate(
             bump,
             S::SExpr {
@@ -158,7 +112,7 @@ impl Stmt {
 // ─── StatementData impls ───────────────────────────────────────────────────
 
 macro_rules! impl_statement_data {
-    // Pointer-payload variants: stored via Store / arena.
+    // Pointer-payload variants: stored in the arena.
     ( ptr: $( ($ty:ty, $variant:ident) ),* $(,)?
       ; inline: $( ($ity:ty, $ivariant:ident) ),* $(,)? ) => {
         $(
@@ -166,16 +120,8 @@ macro_rules! impl_statement_data {
                 #[inline]
                 fn wrap_ref(ptr: StoreRef<Self>) -> Data { Data::$variant(ptr) }
                 #[inline]
-                fn store_alloc(self) -> Data {
-                    Data::$variant(data::Store::append(self))
-                }
-                #[inline]
-                fn arena_alloc(self, bump: &bun_alloc::Arena) -> Data {
-                    // `StoreRef::from_bump` is the settled crate-wide arena-ref
-                    // convention (see its docs in nodes.rs); expr.rs
-                    // `arena_alloc` does the same. No separate `&'bump` ref
-                    // type is planned.
-                    Data::$variant(StoreRef::from_bump(bump.alloc(self)))
+                fn into_data(self, bump: &bun_alloc::AstArena) -> Data {
+                    Data::$variant(StoreRef::new_in(self, bump))
                 }
             }
         )*
@@ -184,9 +130,7 @@ macro_rules! impl_statement_data {
                 #[inline]
                 fn wrap_ref(_ptr: StoreRef<Self>) -> Data { Data::$ivariant(<$ity>::default()) }
                 #[inline]
-                fn store_alloc(self) -> Data { Data::$ivariant(self) }
-                #[inline]
-                fn arena_alloc(self, _bump: &bun_alloc::Arena) -> Data { Data::$ivariant(self) }
+                fn into_data(self, _bump: &bun_alloc::AstArena) -> Data { Data::$ivariant(self) }
             }
         )*
     };
@@ -420,47 +364,4 @@ impl Data {
     // These variants store the payload directly (no `StoreRef`); all are
     // zero-sized `Copy` types. Returned by value for symmetry with
     // `expr::Data::e_boolean()` etc.
-}
-
-// `new_store!` emits `pub mod stmt_store { pub struct Store; ... }` with
-// `create/append/reset/destroy`.
-crate::new_store!(
-    stmt_store,
-    [
-        S::Block,
-        S::Break,
-        S::Class,
-        S::Comment,
-        S::Continue,
-        S::Directive,
-        S::DoWhile,
-        S::Enum,
-        S::ExportClause,
-        S::ExportDefault,
-        S::ExportEquals,
-        S::ExportFrom,
-        S::ExportStar,
-        S::SExpr,
-        S::ForIn,
-        S::ForOf,
-        S::For,
-        S::Function,
-        S::If,
-        S::Import,
-        S::Label,
-        S::Local,
-        S::Namespace,
-        S::Return,
-        S::Switch,
-        S::Throw,
-        S::Try,
-        S::While,
-        S::With,
-    ],
-    128
-);
-
-pub mod data {
-    use super::*;
-    crate::thread_local_ast_store!(stmt_store::Store, "Stmt");
 }

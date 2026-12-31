@@ -3,7 +3,7 @@
 //! undoes the tricks minifiers use to save bytes — `var a = 1, b = 2, …` chains and `a(), b(), c()` comma statements
 //! — so a bundle reads one thing per line. All of it is meaning-preserving.
 
-use bun_alloc::Arena;
+use bun_alloc::AstArena;
 use bun_ast::binding::Data as B;
 use bun_ast::expr::Data as E;
 use bun_ast::stmt::Data as S;
@@ -12,7 +12,7 @@ use bun_core::StackCheck;
 use core::cell::Cell;
 
 /// `None` if the tree is too deep to walk.
-pub(crate) fn relayout(arena: &Arena, ast: &mut bun_ast::Ast<'_>, split: bool) -> Option<()> {
+pub(crate) fn relayout(arena: &AstArena, ast: &mut bun_ast::Ast<'_>, split: bool) -> Option<()> {
     let cx = Cx {
         arena,
         split,
@@ -26,7 +26,7 @@ pub(crate) fn relayout(arena: &Arena, ast: &mut bun_ast::Ast<'_>, split: bool) -
 }
 
 struct Cx<'a> {
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
     split: bool,
     stack: StackCheck,
     is_complete: Cell<bool>,

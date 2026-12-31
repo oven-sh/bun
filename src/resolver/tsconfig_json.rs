@@ -15,106 +15,43 @@ pub mod options {
 }
 
 /// Selects strict JSON vs JSONC (comments + trailing commas) parsing in
-/// `JsonCache::parse_json`.
+/// [`parse_json`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JsonMode {
     Json,
     Jsonc,
 }
 
-/// JSON parse cache. Lives below `bun_bundler::cache` so the resolver names it
-/// directly — `bun_parsers::json_parser` is lower-tier than the resolver, so no
-/// cycle exists.
-///
-/// The arena is lazy-initialized on first `parse()`. `Resolver::for_worker`
-/// creates one `CacheSet` (and thus one `JsonCache`) per bundler worker thread,
-/// but those workers share the global `DirInfo` cache and almost never call
-/// `parse_*` themselves — eagerly constructing `Arena::new()` here costs one
-/// `mi_heap_new` per worker (≈11 empty heaps on a typical build/elysia run).
-pub struct JsonCache {
-    bump: Option<bun_alloc::Arena>,
+/// Parses a package.json or tsconfig.json into the immutable row AST.
+#[inline]
+pub(crate) fn parse_rows(
+    log: &bun_ast::Log,
+    source: &bun_ast::Source,
+    func: fn(
+        &bun_ast::Source,
+        &bun_ast::Log,
+    ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
+) -> Option<json_parser::ParsedJson> {
+    let temp_log = bun_ast::Log::init();
+    let result = func(source, &temp_log).ok();
+    temp_log.append_to(log);
+    result
 }
 
-impl JsonCache {
-    pub(crate) fn init() -> JsonCache {
-        JsonCache { bump: None }
-    }
-
-    #[inline]
-    fn parse(
-        &mut self,
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-        func: fn(
-            &bun_ast::Source,
-            &bun_ast::Log,
-            &bun_alloc::Arena,
-        ) -> Result<bun_ast::Expr, bun_parsers::Error>,
-    ) -> Option<bun_ast::Expr> {
-        let temp_log = bun_ast::Log::init();
-        let bump = self.bump.get_or_insert_with(bun_alloc::Arena::new);
-        let result = func(source, &temp_log, bump).ok();
-        temp_log.append_to(log);
-        result
-    }
-
-    #[inline]
-    fn parse_rows(
-        &mut self,
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-        func: fn(
-            &bun_ast::Source,
-            &bun_ast::Log,
-        ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
-    ) -> Option<json_parser::ParsedJson> {
-        let temp_log = bun_ast::Log::init();
-        let result = func(source, &temp_log).ok();
-        temp_log.append_to(log);
-        result
-    }
-
-    /// Parses tsconfig.json/jsconfig.json source as JSONC into the immutable row AST.
-    #[inline]
-    pub(crate) fn parse_tsconfig(
-        &mut self,
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-    ) -> Option<json_parser::ParsedJson> {
-        self.parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)
-    }
-
-    /// Parses package.json source into the immutable row AST.
-    #[inline]
-    pub(crate) fn parse_package_json(
-        &mut self,
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-    ) -> Option<json_parser::ParsedJson> {
-        self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
-    }
-
-    /// Parses JSON source into the cache arena using `mode` to pick strict
-    /// JSON vs JSONC.
-    #[inline]
-    pub fn parse_json(
-        &mut self,
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-        mode: JsonMode,
-    ) -> Option<bun_ast::Expr> {
-        // tsconfig.* and jsconfig.* files are JSON files, but they are not valid JSON files.
-        // They are JSON files with comments and trailing commas.
-        // Sometimes tooling expects this to work.
-        self.parse(
-            log,
-            source,
-            match mode {
-                JsonMode::Jsonc => json_parser::parse_ts_config,
-                JsonMode::Json => json_parser::parse_utf8,
-            },
-        )
-    }
+#[inline]
+pub fn parse_json(
+    log: &bun_ast::Log,
+    source: &bun_ast::Source,
+    mode: JsonMode,
+    bump: &bun_alloc::AstArena,
+) -> Option<bun_ast::Expr> {
+    let temp_log = bun_ast::Log::init();
+    let result = match mode {
+        JsonMode::Jsonc => json_parser::parse_ts_config(source, &temp_log, bump),
+        JsonMode::Json => json_parser::parse_utf8(source, &temp_log, bump),
+    };
+    temp_log.append_to(log);
+    result.ok()
 }
 
 // Heuristic: you probably don't have 100 of these
@@ -480,11 +417,7 @@ impl TSConfigJSON {
     }
 
     #[inline(never)]
-    pub fn parse(
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-        json_cache: &mut JsonCache,
-    ) -> Option<Box<TSConfigJSON>> {
+    pub fn parse(log: &bun_ast::Log, source: &bun_ast::Source) -> Option<Box<TSConfigJSON>> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -495,7 +428,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = json_cache.parse_tsconfig(log, source)?;
+        let parsed = parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)?;
         let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

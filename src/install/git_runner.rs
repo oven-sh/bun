@@ -376,14 +376,12 @@ fn strip_node_modules(checkout: &bun_sys::Dir) -> bun_sys::Maybe<()> {
         Err(err) if err.get_errno() == bun_sys::E::ENOENT => return Ok(()),
         Err(_) => {}
     }
-    crate::initialize_mini_store();
     if bundles_dependencies(checkout) {
         return Ok(());
     }
     checkout.delete_tree(b"node_modules")
 }
 
-/// The caller must initialize an AST store on this thread first.
 pub(crate) fn bundles_dependencies(package_dir: &bun_sys::Dir) -> bool {
     let Ok(contents) = read_package_json_in(package_dir) else {
         return false;

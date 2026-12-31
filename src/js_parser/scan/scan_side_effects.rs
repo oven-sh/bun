@@ -1,6 +1,6 @@
 #![warn(unused_must_use)]
 use crate::p::P;
-use bun_alloc::Arena as Bump;
+use bun_alloc::AstArena;
 use bun_ast::known_value::{self, Known};
 use bun_ast::simplify::{self, HelperContext};
 use bun_ast::symbol;
@@ -11,7 +11,7 @@ pub struct SideEffects;
 
 impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
     #[inline]
-    fn arena(&self) -> &'a Bump {
+    fn arena(&self) -> &'a AstArena<'a> {
         self.arena
     }
 
@@ -121,7 +121,7 @@ impl SideEffects {
     }
 
     /// "for (var {a, b = c} of d)" => "for (var [a, b] of d)". esbuild prints "for (var a, b of d)", which does not parse.
-    fn should_keep_loop_variables(init: Stmt, bump: &Bump) -> bool {
+    fn should_keep_loop_variables(init: Stmt, bump: &AstArena) -> bool {
         let should_keep = Self::should_keep_stmt_in_dead_control_flow(init, bump);
         if let StmtData::SLocal(mut local) = init.data
             && local.decls.len() > 1
@@ -144,7 +144,7 @@ impl SideEffects {
 
     pub(crate) fn should_keep_stmts_in_dead_control_flow(
         stmts: bun_ast::StmtNodeList,
-        bump: &Bump,
+        bump: &AstArena,
     ) -> bool {
         for child in stmts.slice() {
             if Self::should_keep_stmt_in_dead_control_flow(*child, bump) {
@@ -155,7 +155,10 @@ impl SideEffects {
     }
 
     /// Whether one of the statements must be kept. If so, only those that must be are left in the list.
-    fn trim_stmts_in_dead_control_flow(stmts: &mut bun_ast::StoreSlice<Stmt>, bump: &Bump) -> bool {
+    fn trim_stmts_in_dead_control_flow(
+        stmts: &mut bun_ast::StoreSlice<Stmt>,
+        bump: &AstArena,
+    ) -> bool {
         let list = stmts.slice();
         let must_be_kept = |stmt: &Stmt| Self::should_keep_stmt_in_dead_control_flow(*stmt, bump);
         let Some(first) = list.iter().position(must_be_kept) else {
@@ -199,7 +202,7 @@ impl SideEffects {
     /// assign to a global variable instead.
     ///
     /// Caller is expected to first check `p.options.dead_code_elimination` so we only check it once.
-    pub(crate) fn should_keep_stmt_in_dead_control_flow(stmt: Stmt, bump: &Bump) -> bool {
+    pub(crate) fn should_keep_stmt_in_dead_control_flow(stmt: Stmt, bump: &AstArena) -> bool {
         match stmt.data {
             // Omit these statements entirely
             StmtData::SEmpty(_)

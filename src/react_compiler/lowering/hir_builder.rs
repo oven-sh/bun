@@ -909,7 +909,7 @@ impl<'h> HirBuilder<'h> {
         let stored_candidate = if candidate == name {
             stored_name
         } else {
-            StoreStr::new(bun_ast::data_store_dupe_str(candidate.as_bytes()))
+            StoreStr::new(self.host.arena().alloc_slice_copy(candidate.as_bytes()))
         };
         if candidate != name {
             if let Some(start) = loc.as_ref().and_then(|l| l.start.index) {

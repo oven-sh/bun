@@ -2780,11 +2780,7 @@ impl VirtualMachine {
                 args,
                 env_loader,
             )
-        };
-        let transpiler = transpiler.inspect_err(|_| {
-            bun_ast::expr::data::Store::deinit();
-            bun_ast::stmt::data::Store::deinit();
-        })?;
+        }?;
         let cli_args = opts.cli_args.take();
         let global_cache = opts.global_cache;
         transpiler.configure(move |t| {

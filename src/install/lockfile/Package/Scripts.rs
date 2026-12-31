@@ -5,7 +5,7 @@ use bun_core::fmt::{PathSep, escape_control_chars};
 use bun_core::strings;
 use bun_install::lockfile::Lockfile;
 use bun_install::lockfile::Scripts as LockfileScripts;
-use bun_install::{Resolution, ResolutionTag, initialize_store};
+use bun_install::{Resolution, ResolutionTag};
 use bun_paths::{Path, SEP_STR};
 use bun_semver::String as SemverString;
 use bun_sys::{self, Fd};
@@ -298,7 +298,6 @@ impl Scripts {
         let json_buf = bun_sys::File::read_from(Fd::cwd(), &json_path)?;
         let json_src = bun_ast::Source::init_path_string(json_path.as_bytes(), json_buf.as_slice());
 
-        initialize_store();
         let parsed = bun_json::ParsedJson::parse_package_json(&json_src, log)?;
         let json: Expr = parsed.root;
 
@@ -347,7 +346,6 @@ fn read_gypfile(package_dir: &[u8]) -> bool {
     };
     let json_src = bun_ast::Source::init_path_string(path.as_bytes(), json_buf.as_slice());
     let log = bun_ast::Log::init();
-    initialize_store();
     bun_json::ParsedJson::parse_package_json(&json_src, &log)
         .map_or(true, |parsed| gypfile_from_json(parsed.root))
 }

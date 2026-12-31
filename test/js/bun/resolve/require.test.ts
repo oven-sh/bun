@@ -40,6 +40,34 @@ describe("require(specifier)", () => {
       );
     });
 
+    it.concurrent.each([
+      ["toml", (i: number) => `[[row]]\nid = "${i}"\ntags = ["a${i}", "b${i}"]\n`, "", "", ""],
+      ["yaml", (i: number) => `  - {id: "${i}", tags: [a${i}, b${i}]}\n`, "row:\n", "", ""],
+      ["json5", (i: number) => `{id: '${i}', tags: ['a${i}', 'b${i}']}`, "{row: [", ",", "]}"],
+      ["jsonc", (i: number) => `{"id": "${i}", "tags": ["a${i}", "b${i}"]}`, `{"row": [`, ",", "]}"],
+      ["xml", (i: number) => `<row><id>${i}</id><tags>a${i}</tags><tags>b${i}</tags></row>`, "<root>", "", "</root>"],
+    ])("require('*.%s') of a large file produces every row", async (extension, row, start, separator, end) => {
+      const code = `exports.error = (() => new Error())();`;
+      const x_padding = Array.from({ length: 30_000 }, () => []);
+      const map = { version: 3, sources: ["original.ts"], sourcesContent: [code], mappings: ";AAAA", x_padding };
+      const url = `data:application/json;base64,${btoa(JSON.stringify(map))}`;
+      const withSourceMap = `// @bun @bun-cjs\n(function(exports, require, module) {${code}})\n//# sourceMappingURL=${url}\n`;
+      using dir = tempDir("bun-test-require-large-data", {
+        [`data.${extension}`]: start + Array.from({ length: 2000 }, (_, i) => row(i)).join(separator) + end,
+        "first.cjs": withSourceMap,
+        "second.cjs": withSourceMap,
+        "index.cjs": `
+          Bun.gc(true);
+          globalThis.errors = [require("./first.cjs").error, require("./second.cjs").error];
+          const data = require("./data.${extension}");
+          const rows = (data.root ?? data).row;
+          console.log(rows.filter((row, i) => [row.id, ...row.tags].join() === [i, "a" + i, "b" + i].join()).length);
+        `,
+      });
+      const env = { BUN_JSC_gcMaxHeapSize: "65536", BUN_JSC_useConcurrentGC: "0" };
+      expect(await bunRun(path.join(String(dir), "index.cjs"), env)).toSpawn("2000");
+    });
+
     it.todo("require('*.html') synchronously produces a string");
     it.todo("require('*.wasm') produces a WebAssembly.Module");
     it.todo("require('*.db') wraps a sqlite file in a Database object and exports it");

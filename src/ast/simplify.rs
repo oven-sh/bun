@@ -8,12 +8,12 @@ use crate::{
     E, Expr, ExprData, ExprNodeList, G, Loc, OpCode, OptionalChain, Ref, StoreRef, StoreSlice,
     flags,
 };
-use bun_alloc::{Arena, ArenaVec, AstAlloc};
+use bun_alloc::{ArenaVec, AstArena};
 use bun_collections::smallvec::SmallVec;
 use bun_core::StackCheck;
 
 pub trait HelperContext<'a> {
-    fn arena(&self) -> &'a Arena;
+    fn arena(&self) -> &'a AstArena<'a>;
     fn stack_check(&self) -> StackCheck;
     fn is_unbound(&self, ref_: Ref) -> bool;
     fn must_keep_read(&self, ref_: Ref) -> bool {
@@ -45,26 +45,26 @@ pub fn operand_of(expr: Expr, op: OpCode) -> Option<Expr> {
     (e.op == op).then_some(e.value)
 }
 
-pub fn binary(op: OpCode, left: Expr, right: Expr) -> Expr {
-    Expr::init(E::Binary { op, left, right }, left.loc)
+pub fn binary(arena: &AstArena, op: OpCode, left: Expr, right: Expr) -> Expr {
+    Expr::allocate(arena, E::Binary { op, left, right }, left.loc)
 }
 
-pub fn unary(op: OpCode, value: Expr, loc: Loc) -> Expr {
+pub fn unary(arena: &AstArena, op: OpCode, value: Expr, loc: Loc) -> Expr {
     let flags = E::UnaryFlags::empty();
-    Expr::init(E::Unary { op, value, flags }, loc)
+    Expr::allocate(arena, E::Unary { op, value, flags }, loc)
 }
 
-pub fn join_with_and(left: Expr, right: Expr) -> Expr {
-    Expr::join_with_left_associative_op(OpCode::BinLogicalAnd, left, right)
+pub fn join_with_and(arena: &AstArena, left: Expr, right: Expr) -> Expr {
+    Expr::join_with_left_associative_op(arena, OpCode::BinLogicalAnd, left, right)
 }
 
-pub fn join_with_or(left: Expr, right: Expr) -> Expr {
-    Expr::join_with_left_associative_op(OpCode::BinLogicalOr, left, right)
+pub fn join_with_or(arena: &AstArena, left: Expr, right: Expr) -> Expr {
+    Expr::join_with_left_associative_op(arena, OpCode::BinLogicalOr, left, right)
 }
 
-fn join_with_comma(left: Option<Expr>, right: Option<Expr>) -> Option<Expr> {
+fn join_with_comma(arena: &AstArena, left: Option<Expr>, right: Option<Expr>) -> Option<Expr> {
     match (left, right) {
-        (Some(left), Some(right)) => Some(left.join_with_comma(right)),
+        (Some(left), Some(right)) => Some(left.join_with_comma(arena, right)),
         _ => left.or(right),
     }
 }
@@ -88,22 +88,23 @@ fn is_unchanged(before: Expr, after: Expr) -> bool {
     }
 }
 
-fn with_operands(expr: Expr, e: &E::Binary, left: Expr, right: Expr) -> Expr {
+fn with_operands(arena: &AstArena, expr: Expr, e: &E::Binary, left: Expr, right: Expr) -> Expr {
     if is_unchanged(e.left, left) && is_unchanged(e.right, right) {
         return expr;
     }
-    Expr::init(E::Binary { left, right, ..*e }, expr.loc)
+    Expr::allocate(arena, E::Binary { left, right, ..*e }, expr.loc)
 }
 
-fn with_branches(expr: Expr, e: &E::If, yes: Expr, no: Expr) -> Expr {
+fn with_branches(arena: &AstArena, expr: Expr, e: &E::If, yes: Expr, no: Expr) -> Expr {
     if is_unchanged(e.yes, yes) && is_unchanged(e.no, no) {
         return expr;
     }
-    Expr::init(E::If { yes, no, ..*e }, expr.loc)
+    Expr::allocate(arena, E::If { yes, no, ..*e }, expr.loc)
 }
 
 /// Simplifies an expression of which only the truthiness is used.
 pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -> Expr {
+    let arena = ctx.arena();
     let stack_check = ctx.stack_check();
     if !stack_check.is_safe_to_recurse() {
         return expr;
@@ -127,7 +128,7 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
 
             let value = simplify_boolean_expr(ctx, e.value);
             if !is_unchanged(e.value, value) {
-                return unary(OpCode::UnNot, value, expr.loc);
+                return unary(arena, OpCode::UnNot, value, expr.loc);
             }
         }
 
@@ -146,7 +147,7 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
                 return if is_neutral(right) {
                     left
                 } else {
-                    with_operands(expr, &e, left, right)
+                    with_operands(arena, expr, &e, left, right)
                 };
             }
         }
@@ -161,7 +162,7 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
                     // "if ((a >>> b) !== 0)" => "if (a >>> b)"
                     OpCode::BinStrictNe | OpCode::BinLooseNe => return e.left,
                     // "if ((a >>> b) === 0)" => "if (!(a >>> b))"
-                    OpCode::BinStrictEq | OpCode::BinLooseEq => return e.left.not(),
+                    OpCode::BinStrictEq | OpCode::BinLooseEq => return e.left.not(arena),
                     _ => {}
                 }
             }
@@ -173,14 +174,14 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
             let no = simplify_boolean_expr(ctx, e.no);
             return match (constant(yes), constant(no)) {
                 // "if (a ? true : b)" => "if (a || b)"
-                (Some(true), _) => join_with_or(e.test, no),
+                (Some(true), _) => join_with_or(arena, e.test, no),
                 // "if (a ? false : b)" => "if (!a && b)"
-                (Some(false), _) => join_with_and(e.test.not(), no),
+                (Some(false), _) => join_with_and(arena, e.test.not(arena), no),
                 // "if (a ? b : true)" => "if (!a || b)"
-                (None, Some(true)) => join_with_or(e.test.not(), yes),
+                (None, Some(true)) => join_with_or(arena, e.test.not(arena), yes),
                 // "if (a ? b : false)" => "if (a && b)"
-                (None, Some(false)) => join_with_and(e.test, yes),
-                (None, None) => with_branches(expr, &e, yes, no),
+                (None, Some(false)) => join_with_and(arena, e.test, yes),
+                (None, None) => with_branches(arena, expr, &e, yes, no),
             };
         }
 
@@ -217,6 +218,7 @@ fn is_int32_or_uint32(expr: Expr, stack_check: StackCheck) -> bool {
 
 /// The side effects of an expression whose value is not used, if it has any.
 pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -> Option<Expr> {
+    let arena = ctx.arena();
     if !ctx.stack_check().is_safe_to_recurse() {
         return Some(expr);
     }
@@ -273,8 +275,8 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
             {
                 return Some(expr);
             }
-            let items = AstAlloc::vec_from_slice(&items);
-            Some(Expr::init(E::Array { items, ..*e }, expr.loc))
+            let items = ExprNodeList::from_slice_in(&items, arena);
+            Some(Expr::allocate(arena, E::Array { items, ..*e }, expr.loc))
         }
 
         ExprData::EObject(e) => simplify_unused_object(ctx, expr, &e),
@@ -286,10 +288,10 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
             // "foo() ? 1 : 2" => "foo()"
             (None, None) => simplify_unused_expr(ctx, e.test),
             // "foo() ? 1 : bar()" => "foo() || bar()"
-            (None, Some(no)) => Some(join_with_or(e.test, no)),
+            (None, Some(no)) => Some(join_with_or(arena, e.test, no)),
             // "foo() ? bar() : 2" => "foo() && bar()"
-            (Some(yes), None) => Some(join_with_and(e.test, yes)),
-            (Some(yes), Some(no)) => Some(with_branches(expr, &e, yes, no)),
+            (Some(yes), None) => Some(join_with_and(arena, e.test, yes)),
+            (Some(yes), Some(no)) => Some(with_branches(arena, expr, &e, yes, no)),
         },
 
         ExprData::EUnary(e) => match (e.op, e.value.data) {
@@ -320,7 +322,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
         }
         ExprData::ETemplate(e) if e.tag.is_some_and(|tag| tag.can_be_unwrapped_if_unused) => {
             e.parts().iter().fold(None, |result, part| {
-                join_with_comma(result, simplify_unused_expr(ctx, part.value))
+                join_with_comma(arena, result, simplify_unused_expr(ctx, part.value))
             })
         }
         ExprData::ENew(e) if can_unwrap(e.can_be_unwrapped_if_unused, &e.args) => {
@@ -360,15 +362,15 @@ pub fn simplify_unused_args<'a>(ctx: &mut impl HelperContext<'a>, args: &[Expr])
     args.iter().fold(None, |result, &arg| {
         let effects = if is_spread(&arg) {
             let array = E::Array {
-                items: AstAlloc::vec_from_iter([arg]),
+                items: ExprNodeList::from_slice_in(&[arg], ctx.arena()),
                 is_single_line: true,
                 ..Default::default()
             };
-            Some(Expr::init(array, arg.loc))
+            Some(Expr::allocate(ctx.arena(), array, arg.loc))
         } else {
             simplify_unused_expr(ctx, arg)
         };
-        join_with_comma(result, effects)
+        join_with_comma(ctx.arena(), result, effects)
     })
 }
 
@@ -378,6 +380,7 @@ fn simplify_unused_object<'a>(
     expr: Expr,
     e: &E::Object,
 ) -> Option<Expr> {
+    let arena = ctx.arena();
     let is_computed = |property: &G::Property| property.flags.contains(flags::Property::IsComputed);
 
     // "..." runs getters and a computed key runs "toString". No operator does the
@@ -410,14 +413,18 @@ fn simplify_unused_object<'a>(
         if !is_changed {
             return Some(expr);
         }
-        let properties = AstAlloc::vec_from_slice(&properties);
-        return Some(Expr::init(E::Object { properties, ..*e }, expr.loc));
+        let properties = G::PropertyList::from_slice_in(&properties, arena);
+        return Some(Expr::allocate(
+            arena,
+            E::Object { properties, ..*e },
+            expr.loc,
+        ));
     }
 
     (e.properties.iter())
         .filter_map(|property| property.value)
         .fold(None, |result, value| {
-            join_with_comma(result, simplify_unused_expr(ctx, value))
+            join_with_comma(arena, result, simplify_unused_expr(ctx, value))
         })
 }
 
@@ -463,7 +470,11 @@ fn simplify_unused_binary<'a>(
             if matches!(e.right.data, ExprData::ENumber(_)) && !is_zero(e.right) =>
         {
             let right = Expr::init(E::Number::new(0.0), e.right.loc);
-            Some(Expr::init(E::Binary { right, ..*e }, expr.loc))
+            Some(Expr::allocate(
+                ctx.arena(),
+                E::Binary { right, ..*e },
+                expr.loc,
+            ))
         }
 
         OpCode::BinLogicalAnd | OpCode::BinLogicalOr | OpCode::BinNullishCoalescing => {
@@ -486,14 +497,15 @@ fn simplify_unused_binary<'a>(
                 {
                     return Some(chain);
                 }
-                return Some(with_operands(expr, e, left, right));
+                return Some(with_operands(ctx.arena(), expr, e, left, right));
             }
-            Some(with_operands(expr, e, e.left, right))
+            Some(with_operands(ctx.arena(), expr, e, e.left, right))
         }
 
-        OpCode::BinAdd if ctx.should_mangle() => {
-            Some(simplify_unused_string_addition_chain(expr, ctx.stack_check()).unwrap_or(expr))
-        }
+        OpCode::BinAdd if ctx.should_mangle() => Some(
+            simplify_unused_string_addition_chain(ctx.arena(), expr, ctx.stack_check())
+                .unwrap_or(expr),
+        ),
 
         _ => Some(expr),
     }
@@ -520,9 +532,9 @@ fn simplify_unused_comma_chain<'a>(
     while let Some((expr, e)) = chain.pop() {
         result = match (result, simplify_unused_expr(ctx, e.right)) {
             (Some(left), Some(right)) if e.op == OpCode::BinComma => {
-                Some(with_operands(expr, &e, left, right))
+                Some(with_operands(ctx.arena(), expr, &e, left, right))
             }
-            (left, right) => join_with_comma(left, right),
+            (left, right) => join_with_comma(ctx.arena(), left, right),
         };
     }
     result
@@ -548,7 +560,8 @@ fn simplify_unused_template<'a>(ctx: &mut impl HelperContext<'a>, e: &E::Templat
                 ..*part
             }));
             let parts = StoreSlice::from_bump(parts);
-            Some(Expr::init(
+            Some(Expr::allocate(
+                ctx.arena(),
                 E::Template {
                     head: empty(),
                     parts,
@@ -557,28 +570,32 @@ fn simplify_unused_template<'a>(ctx: &mut impl HelperContext<'a>, e: &E::Templat
                 first.value.loc,
             ))
         };
-        result = join_with_comma(result, effects);
+        result = join_with_comma(ctx.arena(), result, effects);
     }
     result
 }
 
 /// `None` unless this adds strings.
-fn simplify_unused_string_addition_chain(expr: Expr, stack_check: StackCheck) -> Option<Expr> {
+fn simplify_unused_string_addition_chain(
+    arena: &AstArena,
+    expr: Expr,
+    stack_check: StackCheck,
+) -> Option<Expr> {
     match expr.data {
         // "'x' + y" => "'' + y"
         ExprData::EString(e) if e.is_blank() => Some(expr),
-        ExprData::EString(_) => Some(Expr::init(E::String::default(), expr.loc)),
+        ExprData::EString(_) => Some(Expr::allocate(arena, E::String::default(), expr.loc)),
 
         ExprData::EBinary(e) if e.op == OpCode::BinAdd && stack_check.is_safe_to_recurse() => {
-            let left = simplify_unused_string_addition_chain(e.left, stack_check);
+            let left = simplify_unused_string_addition_chain(arena, e.left, stack_check);
             match (left, e.right.data) {
                 // "('' + x) + 'y'" => "'' + x"
                 (Some(_), ExprData::EString(_)) => left,
-                (Some(left), _) => Some(with_operands(expr, &e, left, e.right)),
+                (Some(left), _) => Some(with_operands(arena, expr, &e, left, e.right)),
                 // "x + 'y'" => "x + ''"
                 (None, ExprData::EString(_)) => {
-                    simplify_unused_string_addition_chain(e.right, stack_check)
-                        .map(|right| with_operands(expr, &e, e.left, right))
+                    simplify_unused_string_addition_chain(arena, e.right, stack_check)
+                        .map(|right| with_operands(arena, expr, &e, e.left, right))
                 }
                 (None, _) => None,
             }
@@ -610,7 +627,7 @@ fn null_check(expr: Expr) -> Option<(Expr, bool)> {
 
 /// The rules for a binary operator whose operands are not both constant.
 #[inline(never)]
-pub fn mangle_binary_expr(expr: Expr, e: &E::Binary) -> Expr {
+pub fn mangle_binary_expr(arena: &AstArena, expr: Expr, e: &E::Binary) -> Expr {
     let (mut op, mut left, mut right) = (e.op, e.left, e.right);
     match op {
         OpCode::BinComma => return expr,
@@ -625,7 +642,7 @@ pub fn mangle_binary_expr(expr: Expr, e: &E::Binary) -> Expr {
                     return if boolean.value == is_equal {
                         left
                     } else {
-                        left.not()
+                        left.not(arena)
                     };
                 }
 
@@ -641,7 +658,7 @@ pub fn mangle_binary_expr(expr: Expr, e: &E::Binary) -> Expr {
         OpCode::BinLogicalAnd | OpCode::BinLogicalOr | OpCode::BinNullishCoalescing => {
             // "a || (b || c)" => "a || b || c"
             if operands_of(right, op).is_some() {
-                return Expr::join_with_left_associative_op(op, left, right);
+                return Expr::join_with_left_associative_op(arena, op, left, right);
             }
 
             // "a === null || a === undefined" => "a == null"
@@ -671,13 +688,13 @@ pub fn mangle_binary_expr(expr: Expr, e: &E::Binary) -> Expr {
 
     // "(a, b) + c" => "a, b + c"
     if let Some((before, last)) = operands_of(left, OpCode::BinComma) {
-        return before.join_with_comma(binary(op, last, right));
+        return before.join_with_comma(arena, binary(arena, op, last, right));
     }
 
     if op == e.op {
         expr
     } else {
-        Expr::init(E::Binary { op, left, right }, expr.loc)
+        Expr::allocate(arena, E::Binary { op, left, right }, expr.loc)
     }
 }
 
@@ -795,7 +812,8 @@ fn try_to_insert_optional_chain<'a>(
     match expr.data {
         ExprData::EDot(e) if !e.is_import_property_use => {
             let (target, optional_chain) = link(e.target, e.optional_chain)?;
-            Some(Expr::init(
+            Some(Expr::allocate(
+                ctx.arena(),
                 E::Dot {
                     target,
                     optional_chain,
@@ -809,7 +827,8 @@ fn try_to_insert_optional_chain<'a>(
                 && !matches!(e.index.data, ExprData::EPrivateIdentifier(_)) =>
         {
             let (target, optional_chain) = link(e.target, e.optional_chain)?;
-            Some(Expr::init(
+            Some(Expr::allocate(
+                ctx.arena(),
                 E::Index {
                     target,
                     optional_chain,
@@ -825,11 +844,12 @@ fn try_to_insert_optional_chain<'a>(
                 && e.can_be_unwrapped_if_unused == E::CallUnwrap::Never =>
         {
             let (target, optional_chain) = link(e.target, e.optional_chain)?;
-            Some(Expr::init(
+            Some(Expr::allocate(
+                ctx.arena(),
                 E::Call {
                     target,
                     optional_chain,
-                    args: e.args.clone(),
+                    args: ExprNodeList::from_slice_in(&e.args, ctx.arena()),
                     ..*e
                 },
                 expr.loc,
@@ -864,14 +884,15 @@ pub fn mangle_if_expr<'a>(
     mut yes: Expr,
     mut no: Expr,
 ) -> Expr {
-    let conditional = |test, yes, no| Expr::init(E::If { test, yes, no }, loc);
+    let arena = ctx.arena();
+    let conditional = |test, yes, no| Expr::allocate(arena, E::If { test, yes, no }, loc);
     if !ctx.stack_check().is_safe_to_recurse() || is_nested_too_deep(no) {
         return conditional(test, yes, no);
     }
 
     // "(a, b) ? c : d" => "a, b ? c : d"
     if let Some((before, last)) = operands_of(test, OpCode::BinComma) {
-        return before.join_with_comma(mangle_if_expr(ctx, last.loc, last, yes, no));
+        return before.join_with_comma(arena, mangle_if_expr(ctx, last.loc, last, yes, no));
     }
 
     // "!a ? b : c" => "a ? c : b"
@@ -884,7 +905,7 @@ pub fn mangle_if_expr<'a>(
         return if ctx.can_be_removed_if_unused(&test) {
             yes
         } else {
-            test.join_with_comma(yes)
+            test.join_with_comma(arena, yes)
         };
     }
 
@@ -894,34 +915,34 @@ pub fn mangle_if_expr<'a>(
         && yes.value != no.value
     {
         return if yes.value {
-            test.not().not()
+            test.not(arena).not(arena)
         } else {
-            test.not()
+            test.not(arena)
         };
     }
 
     // "a ? a : b" => "a || b"
     if is_same_variable(test, yes) {
-        return join_with_or(test, no);
+        return join_with_or(arena, test, no);
     }
 
     // "a ? b : a" => "a && b"
     if is_same_variable(test, no) {
-        return join_with_and(test, yes);
+        return join_with_and(arena, test, yes);
     }
 
     // "a ? b ? c : d : d" => "a && b ? c : d"
     if let ExprData::EIf(inner) = yes.data
         && values_look_the_same(ctx, inner.no, no)
     {
-        return conditional(join_with_and(test, inner.test), inner.yes, no);
+        return conditional(join_with_and(arena, test, inner.test), inner.yes, no);
     }
 
     // "a ? b : c ? b : d" => "a || c ? b : d"
     if let ExprData::EIf(inner) = no.data
         && values_look_the_same(ctx, yes, inner.yes)
     {
-        return conditional(join_with_or(test, inner.test), yes, inner.no);
+        return conditional(join_with_or(arena, test, inner.test), yes, inner.no);
     }
 
     // "a ? c : (b, c)" => "(a || b), c"
@@ -931,7 +952,7 @@ pub fn mangle_if_expr<'a>(
         && let (b, c) = (inner.left, inner.right)
         && values_look_the_same(ctx, yes, c)
     {
-        return binary(inner.op, join_with_or(test, b), c);
+        return binary(arena, inner.op, join_with_or(arena, test, b), c);
     }
 
     // "a ? (b, c) : c" => "(a && b), c"
@@ -941,12 +962,12 @@ pub fn mangle_if_expr<'a>(
         && let (b, c) = (inner.left, inner.right)
         && values_look_the_same(ctx, c, no)
     {
-        return binary(inner.op, join_with_and(test, b), c);
+        return binary(arena, inner.op, join_with_and(arena, test, b), c);
     }
 
     // "a ? b(c, d) : b(e, d)" => "b(a ? c : e, d)"
     if let (ExprData::ECall(y), ExprData::ECall(n)) = (yes.data, no.data)
-        && let ([yes_arg, rest @ ..], [no_arg, ..]) = (y.args.as_slice(), n.args.as_slice())
+        && let ([yes_arg, rest @ ..], [no_arg, ..]) = (y.args.slice(), n.args.slice())
         && is_spread(yes_arg) == is_spread(no_arg)
         && calls_look_the_same(ctx, &y, &n, 1)
         // The test moves past the target
@@ -958,12 +979,13 @@ pub fn mangle_if_expr<'a>(
             // "a ? b(...c) : b(...e)" => "b(...a ? c : e)"
             (ExprData::ESpread(yes), ExprData::ESpread(no)) => {
                 let value = mangle_if_expr(ctx, loc, test, yes.value, no.value);
-                Expr::init(E::Spread { value }, loc)
+                Expr::allocate(arena, E::Spread { value }, loc)
             }
             _ => mangle_if_expr(ctx, loc, test, *yes_arg, *no_arg),
         };
-        let args = AstAlloc::vec_from_iter(core::iter::once(first).chain(rest.iter().copied()));
-        return Expr::init(E::Call { args, ..*y }, loc);
+        let args =
+            ExprNodeList::from_iter_in(core::iter::once(first).chain(rest.iter().copied()), arena);
+        return Expr::allocate(arena, E::Call { args, ..*y }, loc);
     }
 
     if let Some((check, is_null)) = null_check(test)
@@ -974,6 +996,7 @@ pub fn mangle_if_expr<'a>(
         // "a != null ? a : b" => "a ?? b"
         if values_look_the_same(ctx, check, when_non_null) {
             return Expr::join_with_left_associative_op(
+                arena,
                 OpCode::BinNullishCoalescing,
                 check,
                 when_null,
@@ -992,30 +1015,33 @@ pub fn mangle_if_expr<'a>(
 }
 
 /// "[1, ...[2, 3], 4]" => "[1, 2, 3, 4]"
-pub fn inline_spreads_of_array_literals(values: &[Expr]) -> Option<ExprNodeList> {
+pub fn inline_spreads_of_array_literals(arena: &AstArena, values: &[Expr]) -> Option<ExprNodeList> {
     let literal_of = |value: &Expr| value.data.e_spread()?.value.data.e_array();
     values.iter().find_map(literal_of)?;
 
-    let mut result = AstAlloc::vec();
+    let mut result = ExprNodeList::new();
     for value in values {
         match literal_of(value) {
-            Some(array) => result.extend(array.items.iter().map(|&item| match item.data {
-                ExprData::EMissing(_) => Expr::init(E::Undefined {}, item.loc),
-                _ => item,
-            })),
-            None => result.push(*value),
+            Some(array) => result.extend(
+                arena,
+                array.items.iter().map(|&item| match item.data {
+                    ExprData::EMissing(_) => Expr::init(E::Undefined {}, item.loc),
+                    _ => item,
+                }),
+            ),
+            None => result.push(arena, *value),
         }
     }
     Some(result)
 }
 
-pub fn inline_spreads_in_arguments(args: &[Expr]) -> Option<ExprNodeList> {
+pub fn inline_spreads_in_arguments(arena: &AstArena, args: &[Expr]) -> Option<ExprNodeList> {
     // V8 does not parse a call with 65,535 arguments, but it spreads more than that
-    inline_spreads_of_array_literals(args).filter(|args| args.len() < 65_000)
+    inline_spreads_of_array_literals(arena, args).filter(|args| args.len() < 65_000)
 }
 
 /// "{a, ...{b, c}, d}" => "{a, b, c, d}"
-pub fn mangle_object_spread(properties: &[G::Property]) -> G::PropertyList {
+pub fn mangle_object_spread(arena: &AstArena, properties: &[G::Property]) -> G::PropertyList {
     // A getter runs during the spread, and reads the other properties of its own object.
     // In a method, "super" is the prototype of the object that it is written in.
     let can_be_inlined = |property: &G::Property| match property.kind {
@@ -1028,8 +1054,7 @@ pub fn mangle_object_spread(properties: &[G::Property]) -> G::PropertyList {
         _ => false,
     };
 
-    let mut result = AstAlloc::vec();
-    result.reserve(properties.len());
+    let mut result = G::PropertyList::with_capacity_in(properties.len(), arena);
     for property in properties {
         let spread = property
             .value
@@ -1047,9 +1072,9 @@ pub fn mangle_object_spread(properties: &[G::Property]) -> G::PropertyList {
                 | ExprData::EArrow(_),
             ) => {}
             Some(ExprData::EObject(object)) if object.properties.iter().all(can_be_inlined) => {
-                result.extend_from_slice(&object.properties);
+                result.extend_from_slice(arena, &object.properties);
             }
-            _ => result.push(*property),
+            _ => result.push(arena, *property),
         }
     }
     result

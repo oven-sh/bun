@@ -3,7 +3,7 @@
 
 use super::pm_diff_command::Threads;
 use super::pm_diff_relayout::relayout;
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::Symbol;
 use bun_sort::{SharedSort, SortByNumber};
 use core::cell::Cell;
@@ -103,13 +103,14 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
     let mut out = match kind_for(path)? {
         Kind::Js(loader) => {
             let printed = {
-                let _store = StoreScope::enter();
-                let arena = Arena::new();
+                let backing_arena = Arena::new();
+                let arena = &AstArena::new_in(&backing_arena);
+                let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
                 let source = bun_ast::Source::init_path_string(path, bytes);
-                let mut ast = parse_js(&arena, &source, loader, options)?;
+                let mut ast = parse_js(arena, &source, loader, options)?;
                 let symbols = take_symbols(&mut ast);
-                relayout(&arena, &mut ast, options.relayout)?;
-                print_js(&arena, &ast, symbols, &source, options)
+                relayout(arena, &mut ast, options.relayout)?;
+                print_js(arena, &ast, symbols, &source, options)
             };
             printed.map(|printed| printed.decode(bytes))
         }
@@ -125,10 +126,11 @@ pub(crate) fn parse_only(path: &[u8], bytes: &[u8], options: Options) -> Option<
     let Kind::Js(loader) = kind_for(path).filter(|_| bytes.len() <= MAX_BYTES)? else {
         return normalize(path, bytes, options);
     };
-    let _store = StoreScope::enter();
-    let arena = Arena::new();
+    let backing_arena = Arena::new();
+    let arena = &AstArena::new_in(&backing_arena);
+    let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
     let source = bun_ast::Source::init_path_string(path, bytes);
-    parse_js(&arena, &source, loader, options).map(|_| Normalized {
+    parse_js(arena, &source, loader, options).map(|_| Normalized {
         text: Vec::new(),
         map: Vec::new(),
         imports: Vec::new(),
@@ -225,19 +227,15 @@ fn print_pair(
         threads.try_join(
             old.len().min(new.len()),
             || {
-                let store = StoreScope::enter();
-                let printed = print_with(
-                    &Input::new(path, old),
-                    loader,
-                    options[0],
-                    !all_names,
-                    |o| {
-                        let (o, n) = renaming.symbols_for(o, locals.recv().ok()?).unzip();
-                        send_symbols.send(n).ok()?;
-                        o
-                    },
-                );
-                drop(store);
+                let old_input = Input::new(path, old);
+                let ast_scope = bun_ast::ScopedAstAlloc::with_spill(&old_input.arena);
+                let printed = print_with(&old_input, loader, options[0], !all_names, |o| {
+                    let (o, n) = renaming.symbols_for(o, locals.recv().ok()?).unzip();
+                    send_symbols.send(n).ok()?;
+                    o
+                });
+                drop(ast_scope);
+                drop(old_input);
                 let printed = decode(printed, old);
                 // If `old` is not parsed, the other thread still waits for its symbols. Otherwise this waits for it to end.
                 if let Ok(n) = locals.recv() {
@@ -247,51 +245,43 @@ fn print_pair(
             },
             // Drops `send_locals` when it ends, which ends a wait for them.
             move || {
-                let store = StoreScope::enter();
-                let printed = print_with(
-                    &Input::new(path, new),
-                    loader,
-                    options[1],
-                    !all_names,
-                    |n| {
-                        // SAFETY: only the lifetime changes. `recv` blocks until the other thread has sent back or
-                        // dropped `n.symbols` and dropped the rest (`send_symbols` outlives the join), and
-                        // `symbols_for` cannot store the names elsewhere.
-                        let n = unsafe { core::mem::transmute::<Locals<'_>, Locals<'_>>(n) };
-                        send_locals.send(n).ok()?;
-                        symbols.recv().ok()?
-                    },
-                );
-                drop(store);
+                let new_input = Input::new(path, new);
+                let ast_scope = bun_ast::ScopedAstAlloc::with_spill(&new_input.arena);
+                let printed = print_with(&new_input, loader, options[1], !all_names, |n| {
+                    // SAFETY: only the lifetime changes. `recv` blocks until the other thread has sent back or
+                    // dropped `n.symbols` and dropped the rest (`send_symbols` outlives the join), and
+                    // `symbols_for` cannot store the names elsewhere.
+                    let n = unsafe { core::mem::transmute::<Locals<'_>, Locals<'_>>(n) };
+                    send_locals.send(n).ok()?;
+                    symbols.recv().ok()?
+                });
+                drop(ast_scope);
+                drop(new_input);
                 decode(printed, new)
             },
         )
     };
     let on_this_thread = || {
-        let store = StoreScope::enter();
+        let new_input = Input::new(path, new);
+        let ast_scope = bun_ast::ScopedAstAlloc::with_spill(&new_input.arena);
         let mut printed_o = None;
-        let printed_n = print_with(
-            &Input::new(path, new),
-            loader,
-            options[1],
-            !all_names,
-            |n| {
-                let (mut n, mut symbols_n) = (Some(n), None);
-                printed_o = print_with(
-                    &Input::new(path, old),
-                    loader,
-                    options[0],
-                    !all_names,
-                    |o| {
-                        let (o, n) = renaming.symbols_for(o, n.take()?)?;
-                        symbols_n = Some(n);
-                        Some(o)
-                    },
-                );
-                symbols_n.or_else(|| renaming.not_renamed(n?))
-            },
-        );
-        drop(store);
+        let printed_n = print_with(&new_input, loader, options[1], !all_names, |n| {
+            let (mut n, mut symbols_n) = (Some(n), None);
+            printed_o = print_with(
+                &Input::new(path, old),
+                loader,
+                options[0],
+                !all_names,
+                |o| {
+                    let (o, n) = renaming.symbols_for(o, n.take()?)?;
+                    symbols_n = Some(n);
+                    Some(o)
+                },
+            );
+            symbols_n.or_else(|| renaming.not_renamed(n?))
+        });
+        drop(ast_scope);
+        drop(new_input);
         (decode(printed_o, old), decode(printed_n, new))
     };
     let (o, n) = threads
@@ -372,12 +362,16 @@ impl<'t> Input<'t> {
 /// Parses a file, and prints it with the symbols that `symbols_for` returns. If it says that they are renamed,
 /// `also_apart` asks for a second print, with the names as written and no source map.
 fn print_with<'a>(
-    Input { source, arena }: &'a Input<'a>,
+    Input {
+        source,
+        arena: backing_arena,
+    }: &'a Input<'a>,
     loader: bun_ast::Loader,
     options: Options,
     also_apart: bool,
     symbols_for: impl FnOnce(Locals<'a>) -> Option<SymbolsToPrint<'a>>,
 ) -> Option<(Printed, Option<Printed>)> {
+    let arena = backing_arena.alloc_ast_arena();
     let mut ast = parse_js(arena, source, loader, options)?;
     let locals = Locals::take_from(&mut ast)?;
     let as_parsed = also_apart.then(|| locals.symbols.iter().map(copy_symbol).collect());
@@ -501,26 +495,8 @@ pub(crate) fn looks_minified(bytes: &[u8]) -> bool {
     bytes.len() > 256 && long * 2 > bytes.len()
 }
 
-/// The parser allocates AST nodes and vectors from thread-local stores; keep them alive in this scope. Its end frees
-/// the stores, so scopes must not nest.
-struct StoreScope(bun_ast::StoreAstAllocHeap);
-impl StoreScope {
-    fn enter() -> StoreScope {
-        bun_ast::expr::data::Store::create();
-        bun_ast::stmt::data::Store::create();
-        StoreScope(bun_ast::StoreAstAllocHeap::new())
-    }
-}
-impl Drop for StoreScope {
-    fn drop(&mut self) {
-        // A reset would keep their memory.
-        bun_ast::expr::data::Store::deinit();
-        bun_ast::stmt::data::Store::deinit();
-    }
-}
-
 fn parse_js<'a>(
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
     source: &'a bun_ast::Source<'a>,
     loader: bun_ast::Loader,
     options: Options,
@@ -609,7 +585,7 @@ struct Printed {
 }
 
 fn print_js<'a>(
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
     ast: &bun_ast::Ast<'a>,
     symbols: Vec<Symbol>,
     source: &'a bun_ast::Source<'a>,
@@ -1269,10 +1245,10 @@ fn normalize_css(bytes: &[u8]) -> Option<Normalized> {
 }
 
 fn normalize_json(path: &[u8], bytes: &[u8]) -> Option<Normalized> {
-    let _store = StoreScope::enter();
-    let arena = Arena::new();
+    let backing_arena = Arena::new();
+    let arena = &AstArena::new_in(&backing_arena);
     let source = bun_ast::Source::init_path_string(path, bytes);
-    let expr = bun_parsers::json::parse_utf8(&source, &bun_ast::Log::init(), &arena).ok()?;
+    let expr = bun_parsers::json::parse_utf8(&source, &bun_ast::Log::init(), arena).ok()?;
     let mut writer = bun_js_printer::BufferWriter::init();
     writer.append_newline = true;
     let mut printer = bun_js_printer::BufferPrinter::init(writer);

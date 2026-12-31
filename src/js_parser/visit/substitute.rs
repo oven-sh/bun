@@ -535,7 +535,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     !matches!(it.data, ExprData::EClass(class) if class.extends.is_none())
                         || !self.can_skip_evaluating(it)
                 });
-                Some(effects.map_or(taken, |effects| effects.join_with_comma(taken)))
+                Some(effects.map_or(taken, |effects| effects.join_with_comma(self.arena, taken)))
             }
             _ => None,
         }

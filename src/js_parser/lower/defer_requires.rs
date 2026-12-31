@@ -16,7 +16,7 @@
 
 #![cfg_attr(mordant, allow(generic_body_not_generic))]
 
-use bun_alloc::Arena;
+use bun_alloc::AstArena;
 use bun_ast::binding::Data as BindingData;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
@@ -784,7 +784,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     fn call(&mut self, function: Ref, args: &[Expr], loc: Loc) -> Expr {
         let call = E::Call {
             target: Expr::init_identifier(function, loc),
-            args: js_ast::ExprNodeList::from_slice(args),
+            args: js_ast::ExprNodeList::from_slice_in(args, self.arena),
             ..Default::default()
         };
         self.new_expr(call, loc)
@@ -834,7 +834,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         match object.data {
             _ if keys.is_empty() => {}
             ExprData::EIdentifier(id) if id.ref_ == names.it => {
-                let items = js_ast::ExprNodeList::from_slice(&keys);
+                let items = js_ast::ExprNodeList::from_slice_in(&keys, self.arena);
                 let keys = E::Array {
                     items,
                     ..Default::default()
@@ -903,7 +903,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                         },
                         loc,
                     ),
-                    args: js_ast::ExprNodeList::from_slice(&[left.target, key, right, is_strict]),
+                    args: js_ast::ExprNodeList::from_slice_in(
+                        &[left.target, key, right, is_strict],
+                        self.arena,
+                    ),
                     ..Default::default()
                 };
                 statement.value = self.new_expr(set, loc);
@@ -967,13 +970,14 @@ fn replace_require(value: &mut Expr, with: Expr) {
     }
 }
 
-fn arrow(arena: &Arena, parameter: Ref, body: Stmt) -> Expr {
+fn arrow(arena: &AstArena, parameter: Ref, body: Stmt) -> Expr {
     let loc = body.loc;
     let args = arena.alloc_slice_fill_iter([G::Arg {
         binding: js_ast::Binding::alloc(arena, B::Identifier { r#ref: parameter }, loc),
         ..Default::default()
     }]);
-    Expr::init(
+    Expr::allocate(
+        arena,
         E::Arrow {
             args: js_ast::StoreSlice::new_mut(args),
             body: G::FnBody {

@@ -12,7 +12,7 @@
 //!   attributes in order. The lowering turns it back into a `JsxExpression`.
 
 use crate::compile::Flavor;
-use bun_alloc::{Arena, AstAlloc, AstVec};
+use bun_alloc::{AstAlloc, AstArena, AstVec};
 use bun_ast::base::RefTag;
 use bun_ast::{
     ArrayBinding, B, Binding, Case, Catch, E, Expr as JsExpr, Finally, G, Loc, LocRef, OpCode,
@@ -161,7 +161,7 @@ enum Named {
 
 pub(crate) struct Converter<'a, 'x> {
     file: &'a File<'a>,
-    arena: &'x Arena,
+    arena: &'x AstArena<'x>,
     flavor: Flavor,
     /// The range of the function being compiled.
     root: Span,
@@ -185,7 +185,7 @@ pub(crate) struct Converter<'a, 'x> {
 /// `func` must have a body. The caller must have entered an AST allocator scope that outlives the result.
 pub(crate) fn convert<'a>(
     file: &'a File<'a>,
-    arena: &Arena,
+    arena: &AstArena,
     func: Func<'a>,
     flavor: Flavor,
 ) -> Converts<Converted<'a>> {
@@ -447,7 +447,8 @@ impl<'a> Converter<'a, '_> {
             binding,
             value: Some(JsExpr::init_identifier(r#ref, loc)),
         });
-        first.push(JsStmt::alloc(
+        first.push(JsStmt::allocate(
+            self.arena,
             S::Local {
                 kind: S::Kind::KLet,
                 decls,
@@ -473,7 +474,11 @@ impl<'a> Converter<'a, '_> {
             FnBody::Expr(value) => {
                 let mut stmts = first;
                 let value = self.expr(value)?;
-                stmts.push(JsStmt::alloc(S::Return { value: Some(value) }, value.loc));
+                stmts.push(JsStmt::allocate(
+                    self.arena,
+                    S::Return { value: Some(value) },
+                    value.loc,
+                ));
                 leak(stmts)
             }
         };
@@ -546,8 +551,9 @@ impl<'a> Converter<'a, '_> {
     fn function_expr(&mut self, func: Func<'a>, span: Span) -> Converts<JsExpr> {
         let loc = self.loc(span);
         Ok(match func.is_arrow() {
-            true => JsExpr::init(self.arrow(func)?, loc),
-            false => JsExpr::init(
+            true => JsExpr::allocate(self.arena, self.arrow(func)?, loc),
+            false => JsExpr::allocate(
+                self.arena,
                 E::Function {
                     func: self.function(func)?,
                 },
@@ -683,7 +689,7 @@ impl<'a> Converter<'a, '_> {
     // ───────────────────────────── keys and properties ─────────────────────────────
 
     fn string(&mut self, value: &[u8], span: Span) -> JsExpr {
-        JsExpr::init(E::EString::init(value), self.loc(span))
+        JsExpr::allocate(self.arena, E::EString::init(value), self.loc(span))
     }
 
     /// `at` overrides the span of a key that isn't computed.
@@ -773,9 +779,9 @@ impl<'a> Converter<'a, '_> {
     }
 
     fn properties(&mut self, props: List<'a, Prop<'a>>) -> Converts<G::PropertyList> {
-        let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(props.len());
+        let mut properties = G::PropertyList::with_capacity_in(props.len(), self.arena);
         for prop in props {
-            properties.push(self.property(prop)?);
+            properties.push(self.arena, self.property(prop)?);
         }
         Ok(properties)
     }
@@ -790,17 +796,17 @@ impl<'a> Converter<'a, '_> {
                 ref_: this.declared(class.symbol(), name.name()),
             });
             let extends = class.extends().map(|it| this.expr(it)).transpose()?;
-            let mut properties: AstVec<G::Property> =
-                AstAlloc::vec_with_capacity(class.members().len());
+            let mut properties =
+                G::PropertyList::with_capacity_in(class.members().len(), this.arena);
             for member in class.members() {
                 if let Some(property) = this.member(member)? {
-                    properties.push(property);
+                    properties.push(this.arena, property);
                 }
             }
             Ok(G::Class {
                 class_name,
                 extends,
-                properties: leak(properties),
+                properties: properties.into(),
                 ..G::Class::default()
             })
         })
@@ -820,10 +826,10 @@ impl<'a> Converter<'a, '_> {
             for statement in statements {
                 stmts.push(self.stmt(statement)?);
             }
-            let block = self.arena.alloc(G::ClassStaticBlock { stmts, loc });
+            let block = G::ClassStaticBlock { stmts, loc };
             return Ok(Some(G::Property {
                 kind: G::PropertyKind::ClassStaticBlock,
-                class_static_block: Some(bun_ast::StoreRef::from_bump(block)),
+                class_static_block: Some(bun_ast::StoreRef::new_in(block, self.arena)),
                 ..G::Property::default()
             }));
         }
@@ -863,9 +869,9 @@ impl<'a> Converter<'a, '_> {
     // ───────────────────────────── expressions ─────────────────────────────
 
     fn exprs(&mut self, list: List<'a, Expr<'a>>) -> Converts<bun_ast::ExprNodeList> {
-        let mut converted: bun_ast::ExprNodeList = AstAlloc::vec_with_capacity(list.len());
+        let mut converted = bun_ast::ExprNodeList::with_capacity_in(list.len(), self.arena);
         for expr in list {
-            converted.push(self.expr(expr)?);
+            converted.push(self.arena, self.expr(expr)?);
         }
         Ok(converted)
     }
@@ -921,12 +927,15 @@ impl<'a> Converter<'a, '_> {
             ExprKind::True => JsExpr::init(E::Boolean { value: true }, loc),
             ExprKind::False => JsExpr::init(E::Boolean { value: false }, loc),
             ExprKind::Number(value) => JsExpr::init(E::Number::new(value), loc),
-            ExprKind::String(value) => JsExpr::init(E::EString::init(value.bytes()), loc),
+            ExprKind::String(value) => {
+                JsExpr::allocate(self.arena, E::EString::init(value.bytes()), loc)
+            }
             // oxc's lowering supports them. The compiler treats all primitives alike, so a number will do.
             ExprKind::BigInt(_) if self.flavor == Flavor::Oxlint => {
                 JsExpr::init(E::Number::new(0.0), loc)
             }
-            ExprKind::BigInt(value) => JsExpr::init(
+            ExprKind::BigInt(value) => JsExpr::allocate(
+                self.arena,
                 E::BigInt {
                     value: StoreStr::new(value.bytes()),
                 },
@@ -935,7 +944,8 @@ impl<'a> Converter<'a, '_> {
             ExprKind::Regex(regex) => {
                 let text = expr.text();
                 let flags_offset = text.len().checked_sub(regex.flags().len());
-                JsExpr::init(
+                JsExpr::allocate(
+                    self.arena,
                     E::RegExp {
                         value: StoreStr::new(text),
                         flags_offset: flags_offset
@@ -945,7 +955,9 @@ impl<'a> Converter<'a, '_> {
                     loc,
                 )
             }
-            ExprKind::Template(template) => JsExpr::init(self.template(template, None)?, loc),
+            ExprKind::Template(template) => {
+                JsExpr::allocate(self.arena, self.template(template, None)?, loc)
+            }
             ExprKind::TaggedTemplate(call) => {
                 let tag = self.expr(call.callee())?;
                 match call.template().map(Expr::kind) {
@@ -953,7 +965,8 @@ impl<'a> Converter<'a, '_> {
                     Some(ExprKind::Template(template))
                         if self.flavor == Flavor::Oxlint && !template.exprs().is_empty() =>
                     {
-                        JsExpr::init(
+                        JsExpr::allocate(
+                            self.arena,
                             E::Call {
                                 target: tag,
                                 kind: E::CallKind::of(&tag),
@@ -964,28 +977,31 @@ impl<'a> Converter<'a, '_> {
                         )
                     }
                     Some(ExprKind::Template(template)) => {
-                        JsExpr::init(self.template(template, Some(tag))?, loc)
+                        JsExpr::allocate(self.arena, self.template(template, Some(tag))?, loc)
                     }
                     _ => JsExpr::init(E::Missing {}, loc),
                 }
             }
-            ExprKind::Array(items) => JsExpr::init(
+            ExprKind::Array(items) => JsExpr::allocate(
+                self.arena,
                 E::Array {
                     items: self.exprs(items)?,
                     ..E::Array::default()
                 },
                 loc,
             ),
-            ExprKind::Object(props) => JsExpr::init(
+            ExprKind::Object(props) => JsExpr::allocate(
+                self.arena,
                 E::Object {
                     properties: self.properties(props)?,
                     ..E::Object::default()
                 },
                 loc,
             ),
-            ExprKind::Class(class) => JsExpr::init(self.class(class)?, loc),
+            ExprKind::Class(class) => JsExpr::allocate(self.arena, self.class(class)?, loc),
             ExprKind::Dot { obj, name, chain } => self.dot(obj, name, chain, loc)?,
-            ExprKind::Index { obj, index, chain } => JsExpr::init(
+            ExprKind::Index { obj, index, chain } => JsExpr::allocate(
+                self.arena,
                 E::Index {
                     target: self.expr(obj)?,
                     index: self.expr(index)?,
@@ -1005,9 +1021,10 @@ impl<'a> Converter<'a, '_> {
                     name_loc: target.loc,
                     ..E::Dot::default()
                 };
-                JsExpr::init(
+                JsExpr::allocate(
+                    self.arena,
                     E::Call {
-                        target: JsExpr::init(now, target.loc),
+                        target: JsExpr::allocate(self.arena, now, target.loc),
                         ..E::Call::default()
                     },
                     loc,
@@ -1015,7 +1032,8 @@ impl<'a> Converter<'a, '_> {
             }
             ExprKind::Call(call) => {
                 let target = self.expr(call.callee())?;
-                JsExpr::init(
+                JsExpr::allocate(
+                    self.arena,
                     E::Call {
                         target,
                         kind: E::CallKind::of(&target),
@@ -1026,7 +1044,8 @@ impl<'a> Converter<'a, '_> {
                     loc,
                 )
             }
-            ExprKind::New(call) => JsExpr::init(
+            ExprKind::New(call) => JsExpr::allocate(
+                self.arena,
                 E::New {
                     target: self.expr(call.callee())?,
                     args: self.exprs(call.args())?,
@@ -1046,7 +1065,8 @@ impl<'a> Converter<'a, '_> {
                     }
                     _ => E::UnaryFlags::empty(),
                 };
-                JsExpr::init(
+                JsExpr::allocate(
+                    self.arena,
                     E::Unary {
                         op: unary_op(op),
                         value,
@@ -1055,7 +1075,8 @@ impl<'a> Converter<'a, '_> {
                     loc,
                 )
             }
-            ExprKind::Binary { op, left, right } => JsExpr::init(
+            ExprKind::Binary { op, left, right } => JsExpr::allocate(
+                self.arena,
                 E::Binary {
                     left: self.expr(left)?,
                     right: self.expr(right)?,
@@ -1071,9 +1092,10 @@ impl<'a> Converter<'a, '_> {
                     self.recorded.truncate(recorded);
                 }
                 let op = assign_op(op);
-                JsExpr::init(E::Binary { left, right, op }, loc)
+                JsExpr::allocate(self.arena, E::Binary { left, right, op }, loc)
             }
-            ExprKind::Cond { test, yes, no } => JsExpr::init(
+            ExprKind::Cond { test, yes, no } => JsExpr::allocate(
+                self.arena,
                 E::If {
                     test: self.expr(test)?,
                     yes: self.expr(yes)?,
@@ -1081,19 +1103,22 @@ impl<'a> Converter<'a, '_> {
                 },
                 loc,
             ),
-            ExprKind::Spread(value) => JsExpr::init(
+            ExprKind::Spread(value) => JsExpr::allocate(
+                self.arena,
                 E::Spread {
                     value: self.expr(value)?,
                 },
                 loc,
             ),
-            ExprKind::Await(value) => JsExpr::init(
+            ExprKind::Await(value) => JsExpr::allocate(
+                self.arena,
                 E::Await {
                     value: self.expr(value)?,
                 },
                 loc,
             ),
-            ExprKind::Yield { value, star } => JsExpr::init(
+            ExprKind::Yield { value, star } => JsExpr::allocate(
+                self.arena,
                 E::Yield {
                     value: value.map(|it| self.expr(it)).transpose()?,
                     is_star: star,
@@ -1110,7 +1135,8 @@ impl<'a> Converter<'a, '_> {
                     Some(ImportPhase::Source) => bun_ast::ImportPhase::Source,
                     Some(ImportPhase::Evaluation) | None => bun_ast::ImportPhase::Evaluation,
                 };
-                JsExpr::init(
+                JsExpr::allocate(
+                    self.arena,
                     E::Import {
                         expr: args.get(0).map_or(Ok(missing), |it| self.expr(it))?,
                         options: args.get(1).map_or(Ok(missing), |it| self.expr(it))?,
@@ -1138,7 +1164,8 @@ impl<'a> Converter<'a, '_> {
         let optional_chain = Self::chain(chain);
         if name.bytes().starts_with(b"#") {
             let ref_ = self.ref_of_name(Named::Private, name.name());
-            return Ok(JsExpr::init(
+            return Ok(JsExpr::allocate(
+                self.arena,
                 E::Index {
                     target,
                     index: JsExpr::init(E::PrivateIdentifier { ref_ }, name_loc),
@@ -1148,7 +1175,8 @@ impl<'a> Converter<'a, '_> {
                 loc,
             ));
         }
-        Ok(JsExpr::init(
+        Ok(JsExpr::allocate(
+            self.arena,
             E::Dot {
                 target,
                 name: StoreStr::new(name.bytes()),
@@ -1223,44 +1251,52 @@ impl<'a> Converter<'a, '_> {
             }
         }
         let children = jsx.children();
-        let mut args: bun_ast::ExprNodeList = AstAlloc::vec_with_capacity(children.len() + 2);
-        args.push(match jsx.tag() {
-            Some(tag) => self.jsx_tag(tag)?,
-            None => JsExpr::init_identifier(self.fragment, self.loc(jsx.opening_span())),
-        });
+        let mut args = bun_ast::ExprNodeList::with_capacity_in(children.len() + 2, self.arena);
+        args.push(
+            self.arena,
+            match jsx.tag() {
+                Some(tag) => self.jsx_tag(tag)?,
+                None => JsExpr::init_identifier(self.fragment, self.loc(jsx.opening_span())),
+            },
+        );
         let attrs = jsx.attrs();
         let props_loc = self.loc(jsx.opening_span());
-        args.push(match attrs.is_empty() {
-            true => JsExpr::init(E::Null {}, props_loc),
-            false => {
-                let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(attrs.len());
-                for attr in attrs {
-                    let mut property = self.property(attr)?;
-                    if property.kind != G::PropertyKind::Spread && property.value.is_none() {
-                        let loc = self.loc(attr.span());
-                        property.value = Some(JsExpr::init(E::Boolean { value: true }, loc));
+        args.push(
+            self.arena,
+            match attrs.is_empty() {
+                true => JsExpr::init(E::Null {}, props_loc),
+                false => {
+                    let mut properties = G::PropertyList::with_capacity_in(attrs.len(), self.arena);
+                    for attr in attrs {
+                        let mut property = self.property(attr)?;
+                        if property.kind != G::PropertyKind::Spread && property.value.is_none() {
+                            let loc = self.loc(attr.span());
+                            property.value = Some(JsExpr::init(E::Boolean { value: true }, loc));
+                        }
+                        properties.push(self.arena, property);
                     }
-                    properties.push(property);
+                    JsExpr::allocate(
+                        self.arena,
+                        E::Object {
+                            properties,
+                            ..E::Object::default()
+                        },
+                        props_loc,
+                    )
                 }
-                JsExpr::init(
-                    E::Object {
-                        properties,
-                        ..E::Object::default()
-                    },
-                    props_loc,
-                )
-            }
-        });
+            },
+        );
         for child in children {
             if !child.is_missing() {
-                args.push(self.expr(child)?);
+                args.push(self.arena, self.expr(child)?);
             }
         }
         let close_paren_loc = match jsx.closing_span() {
             Some(span) => self.loc(span),
             None => Loc::EMPTY,
         };
-        Ok(JsExpr::init(
+        Ok(JsExpr::allocate(
+            self.arena,
             E::Call {
                 target: JsExpr::init_identifier(self.create_element, Loc::EMPTY),
                 args,
@@ -1320,7 +1356,8 @@ impl<'a> Converter<'a, '_> {
                 value: decl.init().map(|it| self.expr(it)).transpose()?,
             });
         }
-        Ok(JsStmt::alloc(
+        Ok(JsStmt::allocate(
+            self.arena,
             S::Local {
                 kind,
                 decls: converted,
@@ -1338,12 +1375,13 @@ impl<'a> Converter<'a, '_> {
         let loc = self.loc(stmt.span());
         if let Some(value) = stmt.directive() {
             let value = StoreStr::new(value);
-            return Ok(JsStmt::alloc(S::Directive { value }, loc));
+            return Ok(JsStmt::allocate(self.arena, S::Directive { value }, loc));
         }
         Ok(match stmt.kind() {
-            StmtKind::Empty => JsStmt::alloc(S::Empty {}, loc),
-            StmtKind::Debugger => JsStmt::alloc(S::Debugger {}, loc),
-            StmtKind::Expr(value) => JsStmt::alloc(
+            StmtKind::Empty => JsStmt::allocate(self.arena, S::Empty {}, loc),
+            StmtKind::Debugger => JsStmt::allocate(self.arena, S::Debugger {}, loc),
+            StmtKind::Expr(value) => JsStmt::allocate(
+                self.arena,
                 S::SExpr {
                     value: self.expr(value)?,
                     ..S::SExpr::default()
@@ -1351,7 +1389,8 @@ impl<'a> Converter<'a, '_> {
                 loc,
             ),
             StmtKind::Var(decls) => self.local(decls, loc)?,
-            StmtKind::Fn(func) if func.has_body() => JsStmt::alloc(
+            StmtKind::Fn(func) if func.has_body() => JsStmt::allocate(
+                self.arena,
                 S::Function {
                     func: self.function(func)?,
                 },
@@ -1359,9 +1398,10 @@ impl<'a> Converter<'a, '_> {
             ),
             // Type-only declarations.
             StmtKind::Fn(_) | StmtKind::Interface(_) | StmtKind::TypeAlias(_) => {
-                JsStmt::alloc(S::TypeScript::default(), loc)
+                JsStmt::allocate(self.arena, S::TypeScript::default(), loc)
             }
-            StmtKind::Class(class) => JsStmt::alloc(
+            StmtKind::Class(class) => JsStmt::allocate(
+                self.arena,
                 S::Class {
                     class: self.class(class)?,
                     is_export: false,
@@ -1369,7 +1409,8 @@ impl<'a> Converter<'a, '_> {
                 loc,
             ),
             // The compiler doesn't look at enums or namespaces.
-            StmtKind::Enum(it) => JsStmt::alloc(
+            StmtKind::Enum(it) => JsStmt::allocate(
+                self.arena,
                 S::Enum {
                     name: LocRef {
                         loc: self.loc(it.name().span()),
@@ -1381,7 +1422,8 @@ impl<'a> Converter<'a, '_> {
                 },
                 loc,
             ),
-            StmtKind::Module(it) => JsStmt::alloc(
+            StmtKind::Module(it) => JsStmt::allocate(
+                self.arena,
                 S::Namespace {
                     name: LocRef {
                         loc: self.loc(it.name_span()),
@@ -1393,13 +1435,15 @@ impl<'a> Converter<'a, '_> {
                 },
                 loc,
             ),
-            StmtKind::Return(value) => JsStmt::alloc(
+            StmtKind::Return(value) => JsStmt::allocate(
+                self.arena,
                 S::Return {
                     value: value.map(|it| self.expr(it)).transpose()?,
                 },
                 loc,
             ),
-            StmtKind::If { test, yes, no } => JsStmt::alloc(
+            StmtKind::If { test, yes, no } => JsStmt::allocate(
+                self.arena,
                 S::If {
                     test: self.expr(test)?,
                     yes: self.stmt(yes)?,
@@ -1413,7 +1457,8 @@ impl<'a> Converter<'a, '_> {
                 test,
                 update,
                 body,
-            } => JsStmt::alloc(
+            } => JsStmt::allocate(
+                self.arena,
                 S::For {
                     init: init.map(|it| self.stmt(it)).transpose()?,
                     test: match (test, self.flavor) {
@@ -1429,7 +1474,8 @@ impl<'a> Converter<'a, '_> {
                 },
                 loc,
             ),
-            StmtKind::ForIn { left, expr, body } => JsStmt::alloc(
+            StmtKind::ForIn { left, expr, body } => JsStmt::allocate(
+                self.arena,
                 S::ForIn {
                     init: self.stmt(left)?,
                     value: self.expr(expr)?,
@@ -1442,7 +1488,8 @@ impl<'a> Converter<'a, '_> {
                 expr,
                 body,
                 is_await,
-            } => JsStmt::alloc(
+            } => JsStmt::allocate(
+                self.arena,
                 S::ForOf {
                     is_await,
                     init: self.stmt(left)?,
@@ -1451,28 +1498,32 @@ impl<'a> Converter<'a, '_> {
                 },
                 loc,
             ),
-            StmtKind::While { test, body } => JsStmt::alloc(
+            StmtKind::While { test, body } => JsStmt::allocate(
+                self.arena,
                 S::While {
                     test: self.expr(test)?,
                     body: self.stmt(body)?,
                 },
                 loc,
             ),
-            StmtKind::DoWhile { body, test } => JsStmt::alloc(
+            StmtKind::DoWhile { body, test } => JsStmt::allocate(
+                self.arena,
                 S::DoWhile {
                     body: self.stmt(body)?,
                     test: self.expr(test)?,
                 },
                 loc,
             ),
-            StmtKind::Block(statements) => JsStmt::alloc(
+            StmtKind::Block(statements) => JsStmt::allocate(
+                self.arena,
                 S::Block {
                     stmts: self.stmts(statements)?,
                     ..S::Block::default()
                 },
                 loc,
             ),
-            StmtKind::With { object, body } => JsStmt::alloc(
+            StmtKind::With { object, body } => JsStmt::allocate(
+                self.arena,
                 S::With {
                     value: self.expr(object)?,
                     body: self.stmt(body)?,
@@ -1490,7 +1541,8 @@ impl<'a> Converter<'a, '_> {
                         body: self.stmts(case.body())?,
                     });
                 }
-                JsStmt::alloc(
+                JsStmt::allocate(
+                    self.arena,
                     S::Switch {
                         test,
                         body_loc: loc,
@@ -1545,7 +1597,8 @@ impl<'a> Converter<'a, '_> {
                     }
                     None => None,
                 };
-                JsStmt::alloc(
+                JsStmt::allocate(
+                    self.arena,
                     S::Try {
                         body_loc,
                         body,
@@ -1555,19 +1608,22 @@ impl<'a> Converter<'a, '_> {
                     loc,
                 )
             }
-            StmtKind::Throw(value) => JsStmt::alloc(
+            StmtKind::Throw(value) => JsStmt::allocate(
+                self.arena,
                 S::Throw {
                     value: self.expr(value)?,
                 },
                 loc,
             ),
-            StmtKind::Break(_) => JsStmt::alloc(
+            StmtKind::Break(_) => JsStmt::allocate(
+                self.arena,
                 S::Break {
                     label: self.label(stmt),
                 },
                 loc,
             ),
-            StmtKind::Continue(_) => JsStmt::alloc(
+            StmtKind::Continue(_) => JsStmt::allocate(
+                self.arena,
                 S::Continue {
                     label: self.label(stmt),
                 },
@@ -1581,7 +1637,8 @@ impl<'a> Converter<'a, '_> {
                         ref_: self.ref_of_name(Named::Label, label),
                     },
                 };
-                JsStmt::alloc(
+                JsStmt::allocate(
+                    self.arena,
                     S::Label {
                         name,
                         stmt: self.stmt(body)?,
@@ -1596,7 +1653,9 @@ impl<'a> Converter<'a, '_> {
             | StmtKind::ExportStar { .. }
             | StmtKind::ExportDefault(_)
             | StmtKind::ExportAssign(_)
-            | StmtKind::ExportAsNamespace(_) => JsStmt::alloc(S::ExportClause::default(), loc),
+            | StmtKind::ExportAsNamespace(_) => {
+                JsStmt::allocate(self.arena, S::ExportClause::default(), loc)
+            }
         })
     }
 }

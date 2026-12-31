@@ -39,6 +39,9 @@ impl<'p, 'a, 'log, const TS: bool> ReactCompilerHost<'p, 'a, 'log, TS> {
 }
 
 impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, '_, TS> {
+    fn arena(&self) -> &bun_alloc::AstArena<'_> {
+        self.p.arena
+    }
     fn symbols(&self) -> &[js_ast::Symbol<'_>] {
         self.p.symbols.as_slice()
     }

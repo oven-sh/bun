@@ -279,13 +279,14 @@ impl Tree {
 }
 
 pub(crate) fn parse(text: &[u8], options: Options) -> Result<(Tree, Vec<Comment>), SyntaxError> {
-    let memory = Arena::new();
+    let backing_arena = Arena::new();
+    let arena = &bun_alloc::AstArena::new_in(&backing_arena);
     let mut tree = Tree::default();
     let dialect = match options.mode {
         Mode::Jsonc => Dialect::Jsonc,
         Mode::Json | Mode::Json5 => Dialect::Json5,
     };
-    let result = match SourceTokens::new(text, &memory, dialect) {
+    let result = match SourceTokens::new(text, arena, dialect) {
         Some(tokens) => {
             let mut reader = Reader {
                 text,

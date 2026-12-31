@@ -1,6 +1,6 @@
 use bstr::BStr;
 use bun_alloc::Arena as Bump;
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::StringArrayHashMap;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::fmt::escape_control_chars;
@@ -60,7 +60,8 @@ pub(crate) fn view(
     fields: &[&[u8]],
     json_output: bool,
 ) -> Result<(), crate::Error> {
-    let bump = Bump::new();
+    let backing_arena = Bump::new();
+    let bump = &bun_alloc::AstArena::new_in(&backing_arena);
     let (name, mut version) = dependency::split_name_and_version_or_latest('brk: {
         // Extremely best effort.
         if spec_ == b"." || spec_ == b"" {
@@ -95,10 +96,10 @@ pub(crate) fn view(
                 let str: &[u8] = bump.alloc_slice_copy(&str);
                 let source = &bun_ast::Source::init_path_string(b"package.json", str);
                 let pkg_log = bun_ast::Log::init();
-                let Ok(pkg_json) = JSON::parse_utf8(source, &pkg_log, &bump) else {
+                let Ok(pkg_json) = JSON::parse_utf8(source, &pkg_log, bump) else {
                     break 'from_package_json;
                 };
-                if let Some(name) = string_of(&pkg_json, &bump, b"name").filter(|n| !n.is_empty()) {
+                if let Some(name) = string_of(&pkg_json, bump, b"name").filter(|n| !n.is_empty()) {
                     break 'brk name;
                 }
             }
@@ -145,7 +146,7 @@ pub(crate) fn view(
 
     let log = bun_ast::Log::init();
     let source = &bun_ast::Source::init_path_string(b"view.json", response_buf.list.as_slice());
-    let json: ast::Expr = match JSON::parse_utf8(source, &log, &bump) {
+    let json: ast::Expr = match JSON::parse_utf8(source, &log, bump) {
         Ok(j) => j,
         Err(err) => {
             Output::err(err, "failed to parse response body as JSON", ());
@@ -197,7 +198,7 @@ pub(crate) fn view(
                 };
 
                 for prop in versions {
-                    let Some(version_str) = prop.key.and_then(|key| key.as_string(&bump)) else {
+                    let Some(version_str) = prop.key.and_then(|key| key.as_string(bump)) else {
                         continue;
                     };
                     let sliced_version = Semver::SlicedString::init(version_str, version_str);
@@ -295,7 +296,7 @@ pub(crate) fn view(
         let mut keys: Vec<(Semver::Version, &[u8], ast::Expr)> = Vec::with_capacity(versions_len);
         for prop in versions_e_obj.properties.slice() {
             let Some(key) = prop.key else { continue };
-            let Some(text) = key.as_string(&bump) else {
+            let Some(text) = key.as_string(bump) else {
                 continue;
             };
             let parsed = Semver::Version::parse(Semver::SlicedString::init(text, text));
@@ -304,14 +305,18 @@ pub(crate) fn view(
             }
         }
         bun_collections::index_sort::sort_slice_by(&mut keys, |a, b| a.0.order(b.0, a.1, b.1));
-        let versions_array = ast::Expr::init(
+        let versions_array = ast::Expr::allocate(
+            bump,
             ast::E::Array {
-                items: bun_alloc::AstAlloc::vec_from_iter(keys.into_iter().map(|(_, _, key)| key)),
+                items: bun_ast::ExprNodeList::from_iter_in(
+                    keys.into_iter().map(|(_, _, key)| key),
+                    bump,
+                ),
                 ..Default::default()
             },
             bun_ast::Loc { start: -1 },
         );
-        manifest.set(&bump, b"versions", versions_array);
+        manifest.set(bump, b"versions", versions_array);
     }
 
     // Like `npm view`, add the package-level fields (`dist-tags`, `time`). The readme is only added
@@ -321,7 +326,7 @@ pub(crate) fn view(
             && (key != b"readme" || !fields.is_empty())
             && manifest.get(key).is_none()
         {
-            manifest.set(&bump, key, value);
+            manifest.set(bump, key, value);
         }
     });
 
@@ -386,9 +391,10 @@ pub(crate) fn view(
                 }
             }
             (labels, values) if json_output => {
-                let mut object = ast::Expr::init(ast::E::Object::default(), bun_ast::Loc::EMPTY);
+                let mut object =
+                    ast::Expr::allocate(bump, ast::E::Object::default(), bun_ast::Loc::EMPTY);
                 for (label, value) in labels.iter().zip(values) {
-                    object.set(&bump, label, *value);
+                    object.set(bump, label, *value);
                 }
                 Output::print(format_args!(
                     "{}\n",
@@ -418,7 +424,7 @@ pub(crate) fn view(
         return Ok(());
     }
 
-    let string = |key: &[u8]| string_of(&manifest, &bump, key);
+    let string = |key: &[u8]| string_of(&manifest, bump, key);
     let pkg_name: &[u8] = string(b"name").unwrap_or(name);
     let pkg_version: &[u8] = string(b"version").unwrap_or(version);
     // `license` is a string, or the legacy `{ "type": "MIT", "url": ... }`.
@@ -426,8 +432,8 @@ pub(crate) fn view(
         .get(b"license")
         .and_then(|license| {
             license
-                .as_string(&bump)
-                .or_else(|| string_of(&license, &bump, b"type"))
+                .as_string(bump)
+                .or_else(|| string_of(&license, bump, b"type"))
         })
         .filter(|license| !license.is_empty())
         .unwrap_or(b"Proprietary");
@@ -460,7 +466,7 @@ pub(crate) fn view(
         let mut keywords = MutableString::init(64);
         let mut first = true;
         while let Some(kw_expr) = iter.next() {
-            if let Some(kw) = kw_expr.as_string(&bump) {
+            if let Some(kw) = kw_expr.as_string(bump) {
                 if !first {
                     keywords.append_slice(b", ");
                 } else {
@@ -498,8 +504,8 @@ pub(crate) fn view(
     }
     for prop in dependencies {
         let (Some(dep_name), Some(dep_version)) = (
-            prop.key.and_then(|key| key.as_string(&bump)),
-            prop.value.and_then(|value| value.as_string(&bump)),
+            prop.key.and_then(|key| key.as_string(bump)),
+            prop.value.and_then(|value| value.as_string(bump)),
         ) else {
             continue;
         };
@@ -512,17 +518,17 @@ pub(crate) fn view(
 
     if let Some(dist) = manifest.get_object(b"dist") {
         prettyln!("\n<d><r><b>dist<r>");
-        if let Some(t) = string_of(&dist, &bump, b"tarball") {
+        if let Some(t) = string_of(&dist, bump, b"tarball") {
             prettyln!(
                 " <d>.<r>tarball<d>:<r> {}",
                 bun_fmt::for_terminal(BStr::new(t))
             );
         }
-        if let Some(s) = string_of(&dist, &bump, b"shasum") {
+        if let Some(s) = string_of(&dist, bump, b"shasum") {
             let s = escape_control_chars(s);
             prettyln!(" <d>.<r>shasum<r><d>:<r> <green>{}<r>", s);
         }
-        if let Some(i) = string_of(&dist, &bump, b"integrity") {
+        if let Some(i) = string_of(&dist, bump, b"integrity") {
             let i = escape_control_chars(i);
             prettyln!(" <d>.<r>integrity<r><d>:<r> <green>{}<r>", i);
         }
@@ -538,8 +544,8 @@ pub(crate) fn view(
         prettyln!("\n<b>dist-tags<r><d>:<r>");
         for prop in tags_obj.properties.slice() {
             let (Some(tag), Some(val)) = (
-                prop.key.and_then(|key| key.as_string(&bump)),
-                prop.value.and_then(|value| value.as_string(&bump)),
+                prop.key.and_then(|key| key.as_string(bump)),
+                prop.value.and_then(|value| value.as_string(bump)),
             ) else {
                 continue;
             };
@@ -558,8 +564,8 @@ pub(crate) fn view(
     if let Some(mut iter) = json.get_array(b"maintainers") {
         prettyln!("\nmaintainers<r><d>:<r>");
         while let Some(m) = iter.next() {
-            let nm = escape_control_chars(string_of(&m, &bump, b"name").unwrap_or(b""));
-            let em = escape_control_chars(string_of(&m, &bump, b"email").unwrap_or(b""));
+            let nm = escape_control_chars(string_of(&m, bump, b"name").unwrap_or(b""));
+            let em = escape_control_chars(string_of(&m, bump, b"email").unwrap_or(b""));
             if !em.0.is_empty() {
                 prettyln!("<d>-<r> {} <d>\\<{}\\><r>", nm, em);
             } else if !nm.0.is_empty() {
@@ -569,7 +575,7 @@ pub(crate) fn view(
     }
 
     if let Some(time_obj) = json.get_object(b"time") {
-        let time = |key: &[u8]| string_of(&time_obj, &bump, key);
+        let time = |key: &[u8]| string_of(&time_obj, bump, key);
         // TODO: use a relative time formatter
         if let Some(published_time) = time(pkg_version).or_else(|| time(b"modified")) {
             let published_time = escape_control_chars(published_time);

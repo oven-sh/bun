@@ -573,9 +573,10 @@ impl TrustCommand {
             package_json_contents.as_slice(),
         );
 
-        let bump = Bump::new();
+        let backing_arena = Bump::new();
+        let bump = &bun_alloc::AstArena::new_in(&backing_arena);
         let mut package_json: bun_ast::Expr =
-            match bun_parsers::json::parse_utf8(&package_json_source, ctx.log, &bump) {
+            match bun_parsers::json::parse_utf8(&package_json_source, ctx.log, bump) {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = ctx.log.print(Output::error_writer());
@@ -622,6 +623,7 @@ impl TrustCommand {
         }
 
         PackageJSONEditor::edit_trusted_dependencies(
+            bump,
             &mut package_json,
             package_names_to_add.keys_mut(),
         );

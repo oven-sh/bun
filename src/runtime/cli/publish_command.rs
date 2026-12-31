@@ -1,8 +1,7 @@
-use bun_collections::VecExt;
 use std::io::Write as _;
 
 use crate::Error;
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, AstArena};
 use bun_archive::tar;
 use bun_ast::{E, Expr, G};
 use bun_core::MutableString;
@@ -79,18 +78,27 @@ fn archive_ok<T>(result: Result<T, tar::Error>, message: &str) -> Result<T, Pack
 }
 
 /// `E::String` erases the lifetime of its bytes, so these have to outlive the printing of the AST.
-fn string_property(key: &'static [u8], value: &'static [u8]) -> G::Property {
+fn string_property(bump: &AstArena, key: &'static [u8], value: &'static [u8]) -> G::Property {
     G::Property {
-        key: Some(Expr::init(E::String::init(key), bun_ast::Loc::EMPTY)),
-        value: Some(Expr::init(E::String::init(value), bun_ast::Loc::EMPTY)),
+        key: Some(Expr::allocate(
+            bump,
+            E::String::init(key),
+            bun_ast::Loc::EMPTY,
+        )),
+        value: Some(Expr::allocate(
+            bump,
+            E::String::init(value),
+            bun_ast::Loc::EMPTY,
+        )),
         ..Default::default()
     }
 }
 
-fn object_expr(properties: Vec<G::Property>) -> Expr {
-    Expr::init(
+fn object_expr(bump: &AstArena, properties: &[G::Property]) -> Expr {
+    Expr::allocate(
+        bump,
         E::Object {
-            properties: bun_alloc::AstAlloc::vec_from_iter(properties),
+            properties: G::PropertyList::from_slice_in(properties, bump),
             ..Default::default()
         },
         bun_ast::Loc::EMPTY,
@@ -278,9 +286,10 @@ impl Context {
         };
         let package_json_contents: &'static [u8] = crate::cli::cli_adopt(package_json_contents);
 
-        let bump = bun_alloc::Arena::new();
+        let backing_arena = bun_alloc::Arena::new();
+        let bump = &AstArena::new_in(&backing_arena);
         let json_source = bun_ast::Source::init_path_string(b"package.json", package_json_contents);
-        let mut json = match json_mod::parse_package_json_utf8(&json_source, manager.log, &bump) {
+        let mut json = match json_mod::parse_package_json_utf8(&json_source, manager.log, bump) {
             Ok(j) => j,
             Err(bun_parsers::Error::Alloc(_)) => return Err(PackError::OutOfMemory),
             Err(_) => {
@@ -296,12 +305,12 @@ impl Context {
         }
 
         let package_name = json
-            .get_string_cloned(&bump, b"name")
+            .get_string_cloned(bump, b"name")
             .ok_or(PackError::MissingPackageName)?;
-        let package_name = PackageName::with_publish_config(manager, &json, &bump, package_name)?;
+        let package_name = PackageName::with_publish_config(manager, &json, bump, package_name)?;
 
         let package_version = json
-            .get_string_cloned(&bump, b"version")
+            .get_string_cloned(bump, b"version")
             .ok_or(PackError::MissingPackageVersion)?;
         let package_version: Box<[u8]> = pack::published_version(package_version)
             .ok_or(PackError::InvalidPackageVersion)?
@@ -323,6 +332,7 @@ impl Context {
             PackageFiles::Tarball(&files),
             &package_name,
             &package_version,
+            bump,
             &mut json,
             &json_source,
             shasum,
@@ -696,8 +706,9 @@ impl PublishCommand {
 
         let source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
         let log = bun_ast::Log::init();
-        let bump = bun_alloc::Arena::new();
-        let Ok(json) = json_mod::parse_utf8(&source, &log, &bump) else {
+        let backing_arena = bun_alloc::Arena::new();
+        let bump = &AstArena::new_in(&backing_arena);
+        let Ok(json) = json_mod::parse_utf8(&source, &log, bump) else {
             return false;
         };
 
@@ -925,12 +936,13 @@ impl PublishCommand {
         registry: &Npm::Registry::Scope,
         response_buf: &mut MutableString,
     ) -> Result<Box<[u8]>, AllocError> {
-        let bump = bun_alloc::Arena::new();
+        let backing_arena = bun_alloc::Arena::new();
+        let bump = &AstArena::new_in(&backing_arena);
         let manager_log: &bun_ast::Log = manager.log;
         let res_source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
 
         'try_web: {
-            let json = match json_mod::parse_utf8(&res_source, manager_log, &bump) {
+            let json = match json_mod::parse_utf8(&res_source, manager_log, bump) {
                 Ok(json) => json,
                 Err(bun_parsers::Error::Alloc(_)) => return Err(AllocError),
                 // https://github.com/npm/cli/blob/63d6a732c3c0e9c19fd4d147eaa5cc27c29b168d/node_modules/npm-registry-fetch/lib/check-response.js#L65
@@ -938,7 +950,7 @@ impl PublishCommand {
                 Err(_) => break 'try_web,
             };
 
-            let Some(auth_url_str) = json.get_string_cloned(&bump, b"authUrl") else {
+            let Some(auth_url_str) = json.get_string_cloned(bump, b"authUrl") else {
                 break 'try_web;
             };
             // The thread that opens it outlives `bump`.
@@ -949,7 +961,7 @@ impl PublishCommand {
             let auth_url_is_web = (auth_url.is_http() || auth_url.is_https())
                 && shown_auth_url.as_bytes() == auth_url_str;
 
-            let Some(done_url_str) = json.get_string_cloned(&bump, b"doneUrl") else {
+            let Some(done_url_str) = json.get_string_cloned(bump, b"doneUrl") else {
                 break 'try_web;
             };
             let done_url = URL::parse(cli_dupe(done_url_str));
@@ -1040,11 +1052,12 @@ impl PublishCommand {
                             *auth_url = None;
                         }
 
-                        let done_bump = bun_alloc::Arena::new();
+                        let done_backing_arena = bun_alloc::Arena::new();
+                        let done_bump = &AstArena::new_in(&done_backing_arena);
                         let otp_done_source =
                             bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
                         let otp_done_json =
-                            match json_mod::parse_utf8(&otp_done_source, manager_log, &done_bump) {
+                            match json_mod::parse_utf8(&otp_done_source, manager_log, done_bump) {
                                 Ok(j) => j,
                                 Err(bun_parsers::Error::Alloc(_)) => return Err(AllocError),
                                 Err(_) => {
@@ -1053,7 +1066,7 @@ impl PublishCommand {
                                 }
                             };
 
-                        let Some(token) = otp_done_json.get_string_cloned(&done_bump, b"token")
+                        let Some(token) = otp_done_json.get_string_cloned(done_bump, b"token")
                         else {
                             Output::err("WebLogin", "missing `token` field in response JSON", ());
                             Global::crash();
@@ -1095,6 +1108,7 @@ impl PublishCommand {
         files: PackageFiles<'_>,
         package_name: &[u8],
         package_version: &[u8],
+        bump: &AstArena,
         json: &mut Expr,
         json_source: &bun_ast::Source,
         shasum: SHA1Digest,
@@ -1103,14 +1117,13 @@ impl PublishCommand {
     ) -> Result<Box<[u8]>, AllocError> {
         debug_assert!(json.is_object());
 
-        let bump = bun_alloc::Arena::new();
         let registry = manager.scope_for_package_name(package_name);
 
         let version_without_build_tag = dependency::without_build_tag(package_version);
 
         // `E::String` erases the lifetime of its bytes, so `cli_dupe` keeps them alive through
         // printing.
-        Expr::set_string(json, &bump, b"version", cli_dupe(version_without_build_tag));
+        Expr::set_string(json, bump, b"version", cli_dupe(version_without_build_tag));
 
         let integrity_fmt = cli_dupe(
             bun_fmt::integrity::<false>(integrity)
@@ -1124,24 +1137,24 @@ impl PublishCommand {
             bstr::BStr::new(version_without_build_tag)
         );
 
-        Expr::set_string(json, &bump, b"_id", cli_dupe(id.as_bytes()));
-        Expr::set_string(json, &bump, b"_integrity", integrity_fmt);
+        Expr::set_string(json, bump, b"_id", cli_dupe(id.as_bytes()));
+        Expr::set_string(json, bump, b"_integrity", integrity_fmt);
         Expr::set_string(
             json,
-            &bump,
+            bump,
             b"_nodeVersion",
             Environment::REPORTED_NODEJS_VERSION.as_bytes(),
         );
         // TODO: npm version
-        Expr::set_string(json, &bump, b"_npmVersion", b"10.8.3");
-        Expr::set_string(json, &bump, b"integrity", integrity_fmt);
-        Expr::set_string(json, &bump, b"shasum", shasum_fmt);
+        Expr::set_string(json, bump, b"_npmVersion", b"10.8.3");
+        Expr::set_string(json, bump, b"integrity", integrity_fmt);
+        Expr::set_string(json, bump, b"shasum", shasum_fmt);
 
         // Like `npm publish` does. A `readme` in package.json takes precedence.
         if let Some(r) = readme {
             if json.get(b"readme").is_none() {
-                Expr::set_string(json, &bump, b"readme", cli_dupe(&r.contents));
-                Expr::set_string(json, &bump, b"readmeFilename", cli_dupe(&r.filename));
+                Expr::set_string(json, bump, b"readme", cli_dupe(&r.contents));
+                Expr::set_string(json, bump, b"readmeFilename", cli_dupe(&r.filename));
             }
         }
 
@@ -1157,16 +1170,19 @@ impl PublishCommand {
         );
 
         json.set(
-            &bump,
+            bump,
             b"dist",
-            object_expr(vec![
-                string_property(b"integrity", integrity_fmt),
-                string_property(b"shasum", shasum_fmt),
-                string_property(b"tarball", cli_dupe(tarball.as_bytes())),
-            ]),
+            object_expr(
+                bump,
+                &[
+                    string_property(bump, b"integrity", integrity_fmt),
+                    string_property(bump, b"shasum", shasum_fmt),
+                    string_property(bump, b"tarball", cli_dupe(tarball.as_bytes())),
+                ],
+            ),
         );
 
-        Self::normalize_bin(json, &bump, package_name, &files);
+        Self::normalize_bin(json, bump, package_name, &files);
 
         let buffer_writer = bun_js_printer::BufferWriter::init();
         let mut writer = bun_js_printer::BufferPrinter::init(buffer_writer);
@@ -1211,6 +1227,7 @@ impl PublishCommand {
 
     /// Adds `key: value`, unless `value` is the package root or outside of it.
     fn push_bin(
+        bump: &AstArena,
         bin_props: &mut Vec<G::Property>,
         key: &[u8],
         value: &[u8],
@@ -1226,12 +1243,16 @@ impl PublishCommand {
                 bun_fmt::escape_control_chars(target.as_bytes()),
             );
         }
-        bin_props.push(string_property(cli_dupe(key), cli_dupe(target.as_bytes())));
+        bin_props.push(string_property(
+            bump,
+            cli_dupe(key),
+            cli_dupe(target.as_bytes()),
+        ));
     }
 
     fn normalize_bin(
         json: &mut Expr,
-        bump: &bun_alloc::Arena,
+        bump: &AstArena,
         package_name: &[u8],
         files: &PackageFiles<'_>,
     ) {
@@ -1242,7 +1263,13 @@ impl PublishCommand {
             let mut bin_props: Vec<G::Property> = Vec::new();
             match &bin_query.expr.data {
                 ExprData::EString(bin_str) => {
-                    Self::push_bin(&mut bin_props, package_name, bin_str.string(bump), files);
+                    Self::push_bin(
+                        bump,
+                        &mut bin_props,
+                        package_name,
+                        bin_str.string(bump),
+                        files,
+                    );
                 }
                 ExprData::EObject(bin_obj) => {
                     for bin_prop in bin_obj.properties.slice() {
@@ -1262,14 +1289,15 @@ impl PublishCommand {
                         else {
                             continue;
                         };
-                        Self::push_bin(&mut bin_props, &key, value.string(bump), files);
+                        Self::push_bin(bump, &mut bin_props, &key, value.string(bump), files);
                     }
                 }
                 // It isn't empty either, so "directories" isn't checked.
                 _ => return,
             }
 
-            root.properties.slice_mut()[bin_query.i as usize].value = Some(object_expr(bin_props));
+            root.properties.slice_mut()[bin_query.i as usize].value =
+                Some(object_expr(bump, &bin_props));
         }
 
         // An empty "bin" is `{}` by now. The listing replaces it.
@@ -1295,6 +1323,7 @@ impl PublishCommand {
                         .is_some_and(|below| matches!(below, [b'/', _, ..]))
                     {
                         bin_props.push(string_property(
+                            bump,
                             cli_dupe(bun_paths::basename(path)),
                             cli_dupe(path),
                         ));
@@ -1307,7 +1336,7 @@ impl PublishCommand {
                     );
                     return;
                 }
-                return json.set(bump, b"bin", object_expr(bin_props));
+                return json.set(bump, b"bin", object_expr(bump, &bin_props));
             }
         };
 
@@ -1368,7 +1397,7 @@ impl PublishCommand {
                     continue;
                 }
 
-                bin_props.push(string_property(cli_dupe(name.as_bytes()), subpath));
+                bin_props.push(string_property(bump, cli_dupe(name.as_bytes()), subpath));
 
                 if entry.kind() == bun_sys::EntryKind::Directory {
                     let Ok(subdir) = bun_sys::openat(&dir, name, bun_sys::O::DIRECTORY, 0) else {
@@ -1379,7 +1408,7 @@ impl PublishCommand {
             }
         }
 
-        json.set(bump, b"bin", object_expr(bin_props))
+        json.set(bump, b"bin", object_expr(bump, &bin_props))
     }
 
     fn construct_publish_headers(

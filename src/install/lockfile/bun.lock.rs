@@ -1621,6 +1621,14 @@ impl<T> PkgMap<T> {
     }
 }
 
+fn as_object_expr(value: &JSON::E::JsonValue, loc: bun_ast::Loc) -> Option<Expr> {
+    let JSON::E::JsonValue::Object(object) = *value else {
+        return None;
+    };
+    let data = bun_ast::ExprData::EObjectJSON(object);
+    Some(Expr { loc, data })
+}
+
 fn object_rows(expr: &Expr) -> &[JSON::E::PropertyJSON] {
     match &expr.data {
         ExprData::EObjectJSON(o) => o.get().properties(),
@@ -2069,17 +2077,16 @@ pub(crate) fn parse_into_binary_lockfile(
 
     let mut maybe_root_pkg: Option<Expr> = None;
     // The (last) row of each name, in the order of `workspace_paths`.
-    let mut member_rows: Vec<&JSON::E::PropertyJSON> = Vec::new();
+    let mut member_rows: Vec<(&JSON::E::PropertyJSON, Expr)> = Vec::new();
 
     for row in object_rows(&workspaces_obj) {
-        if row.value.as_object().is_none() {
+        let Some(value) = as_object_expr(&row.value, row.key_loc) else {
             fail!(
                 InvalidWorkspaceObject,
                 at_value(row.key_loc),
                 b"Expected an object"
             );
-        }
-        let value = Expr::from_json_value(&row.value, row.key_loc);
+        };
 
         let path = row.key.slice();
 
@@ -2116,8 +2123,8 @@ pub(crate) fn parse_into_binary_lockfile(
             .workspace_paths
             .insert(name_hash, sbuf!(lockfile).append(path));
         match listed_before.and_then(|_| lockfile.workspace_paths.get_index(&name_hash)) {
-            Some(index) => member_rows[index] = row,
-            None => member_rows.push(row),
+            Some(index) => member_rows[index] = (row, value),
+            None => member_rows.push((row, value)),
         }
 
         // versions are optional
@@ -2234,9 +2241,7 @@ pub(crate) fn parse_into_binary_lockfile(
 
     if lockfile_version != Version::V0 {
         // these are the `workspaceOnly` packages
-        for row in &member_rows {
-            let value = Expr::from_json_value(&row.value, row.key_loc);
-
+        for &(row, value) in &member_rows {
             let mut pkg = Package {
                 resolution: Resolution::init(crate::resolution::TaggedValue::Workspace(
                     sbuf!(lockfile).append(row.key.slice()),
@@ -2524,15 +2529,18 @@ pub(crate) fn parse_into_binary_lockfile(
 
                         let deps_idx = i;
                         i += 1;
-                        let Some(deps_os_cpu_libc_bin_bundle_obj) = pkg_info[deps_idx].as_object()
-                        else {
+                        let JSON::E::JsonValue::Object(object) = pkg_info[deps_idx] else {
                             fail!(
                                 InvalidPackageInfo,
                                 at_item(key_loc, deps_idx),
                                 b"Expected an object"
                             );
                         };
-                        let deps_expr = Expr::from_json_value(&pkg_info[deps_idx], key_loc);
+                        let deps_os_cpu_libc_bin_bundle_obj = object.get();
+                        let deps_expr = Expr {
+                            loc: key_loc,
+                            data: ExprData::EObjectJSON(object),
+                        };
 
                         let (off, len) = parse_append_dependencies(
                             lockfile,
@@ -2579,14 +2587,13 @@ pub(crate) fn parse_into_binary_lockfile(
                         }
                         let bin_obj_idx = i;
                         i += 1;
-                        if pkg_info[bin_obj_idx].as_object().is_none() {
+                        let Some(bin_obj) = as_object_expr(&pkg_info[bin_obj_idx], key_loc) else {
                             fail!(
                                 InvalidPackageInfo,
                                 at_item(key_loc, bin_obj_idx),
                                 b"Expected an object"
                             );
-                        }
-                        let bin_obj = Expr::from_json_value(&pkg_info[bin_obj_idx], key_loc);
+                        };
                         pkg.bin = parse_bin(&bin_obj, lockfile)?;
                     }
                     _ => {}
@@ -3344,7 +3351,7 @@ fn parse_append_dependencies(
     // For an entry of `packages`: its path, and the paths that are marked bundled.
     bundled: Option<(&[u8], &PkgPathSet)>,
     // Only for the root: the workspaces, each of which is added as a workspace dependency.
-    member_rows: Option<&[&JSON::E::PropertyJSON]>,
+    member_rows: Option<&[(&JSON::E::PropertyJSON, Expr)]>,
     catalogs_apply: bool,
 ) -> Result<(u32, u32), ParseError> {
     let at_value = |key_loc| value_loc_of(source, key_loc);
@@ -3479,9 +3486,7 @@ fn parse_append_dependencies(
     }
 
     if let Some(member_rows) = member_rows {
-        for row in member_rows {
-            let value = Expr::from_json_value(&row.value, row.key_loc);
-
+        for &(row, value) in member_rows {
             let name_expr = value.get(b"name").unwrap();
             let name = name_expr
                 .as_utf8_string_literal()

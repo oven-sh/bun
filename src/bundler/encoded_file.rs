@@ -62,17 +62,20 @@ pub(crate) fn get_ast(
     options: &BundleOptions,
     define: &'static bun_js_parser::Define,
     parser_options: bun_js_parser::ParserOptions<'static, '_>,
-    bump: &'static bun_alloc::Arena,
+    bump: &'static bun_alloc::AstArena<'static>,
     source: &'static Source<'static>,
     loader: Loader,
 ) -> crate::Result<BundledAst<'static>> {
     let (path, contents) = (source.path.text, source.contents());
     let is_dev_server = options.output_format == Format::InternalBakeDev;
     let concat = |parts: &[&[u8]]| -> &'static [u8] { bump.alloc_slice_copy(&parts.concat()) };
-    let string = |text| Expr::init(E::String::init(text), Loc { start: 0 });
+    let string = |text| Expr::allocate(bump, E::String::init(text), Loc { start: 0 });
 
     let (value, url_for_css): (Expr, &[u8]) = match loader {
-        Loader::Empty => (Expr::init(E::Object::default(), Loc::EMPTY), b"data:,"),
+        Loader::Empty => (
+            Expr::allocate(bump, E::Object::default(), Loc::EMPTY),
+            b"data:,",
+        ),
         Loader::Copy if is_dev_server => {
             let text = b"The development server does not support the \"copy\" loader";
             log.add_error(Some(source), Loc::EMPTY, text);

@@ -459,11 +459,11 @@ impl Host for Virtual<'_> {
     ) -> Option<bun_sema::hir::File<'s>> {
         self.disk.parse_head(arena, path, text, atoms, options)
     }
-    fn parse_package_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
-        self.disk.parse_package_json(arena, text)
+    fn parse_package_json(&self, text: &[u8]) -> Option<Json> {
+        self.disk.parse_package_json(text)
     }
-    fn parse_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
-        self.disk.parse_json(arena, text)
+    fn parse_json(&self, text: &[u8]) -> Option<Json> {
+        self.disk.parse_json(text)
     }
     fn content_mapper_processes(&self) -> Option<&bun_sema::content_mapper::Processes> {
         self.content_mapper_processes.as_ref()

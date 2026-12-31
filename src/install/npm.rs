@@ -1,4 +1,3 @@
-use bun_collections::VecExt;
 use std::sync::LazyLock;
 
 use crate::Error;
@@ -24,7 +23,7 @@ use crate::package_manager::THREAD_POOL;
 use crate::package_manager::directories::TemporaryDirectory;
 use crate::{
     Aligner, ExternalSlice, ExternalStringList, ExternalStringMap, PackageManager, PackageNameHash,
-    VersionSlice, initialize_mini_store as initialize_store,
+    VersionSlice,
 };
 
 /// Which of the registry's two documents about a package.
@@ -2300,11 +2299,6 @@ impl PackageManifest {
         format: ManifestFormat,
     ) -> Option<PackageManifest> {
         let source = bun_ast::Source::init_path_string(expected_name, json_buffer);
-        initialize_store();
-        // `initialize_mini_store` deliberately keeps the allocator pushed
-        // across calls (the AstAlloc state stays installed for the re-arm) and
-        // bulk-frees via `reset_retain_with_limit` on the next call — see
-        // `initialize_mini_store` in lib.rs for why.
         let parsed = match JSON::ParsedJson::parse_npm_manifest(&source, log) {
             Ok(j) => j,
             Err(_) => {

@@ -134,12 +134,12 @@ impl Class {
 
 pub(crate) fn deep_clone_decorators(
     decorators: &[ExprNodeIndex],
-    bump: &bun_alloc::Arena,
+    bump: &bun_alloc::AstArena,
     stack_check: bun_core::StackCheck,
 ) -> crate::Result<StoreSlice<ExprNodeIndex>> {
     let mut clones = bun_alloc::ArenaVec::with_capacity_in(decorators.len(), bump);
     for decorator in decorators {
-        clones.push(decorator.deep_clone_no_detach(bump, stack_check)?);
+        clones.push(decorator.deep_clone(bump, stack_check)?);
     }
     Ok(clones.into())
 }
@@ -183,7 +183,7 @@ pub struct Property {
     pub ts_metadata: TypeScript::Metadata,
 }
 
-pub type PropertyList = Vec<Property, bun_alloc::AstAlloc>;
+pub type PropertyList = crate::AstArenaVec<Property>;
 
 impl Default for Property {
     fn default() -> Self {
@@ -220,20 +220,20 @@ impl Property {
 
     pub(crate) fn deep_clone(
         &self,
-        bump: &bun_alloc::Arena,
+        bump: &bun_alloc::AstArena,
         stack_check: bun_core::StackCheck,
     ) -> crate::Result<Property> {
         let mut class_static_block: Option<crate::StoreRef<ClassStaticBlock>> = None;
         if let Some(csb_ref) = self.class_static_block_ref() {
-            let new_block: &mut ClassStaticBlock = bump.alloc(ClassStaticBlock {
+            let new_block = ClassStaticBlock {
                 loc: csb_ref.loc,
                 stmts: bun_alloc::AstAlloc::vec_from_slice(csb_ref.stmts.slice()),
-            });
-            class_static_block = Some(crate::StoreRef::from_bump(new_block));
+            };
+            class_static_block = Some(crate::StoreRef::new_in(new_block, bump));
         }
         Ok(Property {
             initializer: match self.initializer {
-                Some(init) => Some(init.deep_clone_no_detach(bump, stack_check)?),
+                Some(init) => Some(init.deep_clone(bump, stack_check)?),
                 None => None,
             },
             kind: self.kind,
@@ -241,11 +241,11 @@ impl Property {
             class_static_block,
             ts_decorators: deep_clone_decorators(&self.ts_decorators, bump, stack_check)?,
             key: match self.key {
-                Some(key) => Some(key.deep_clone_no_detach(bump, stack_check)?),
+                Some(key) => Some(key.deep_clone(bump, stack_check)?),
                 None => None,
             },
             value: match self.value {
-                Some(value) => Some(value.deep_clone_no_detach(bump, stack_check)?),
+                Some(value) => Some(value.deep_clone(bump, stack_check)?),
                 None => None,
             },
             ts_metadata: self.ts_metadata,
@@ -274,9 +274,9 @@ pub struct FnBody {
 }
 
 impl FnBody {
-    pub fn init_return_expr(bump: &bun_alloc::Arena, expr: ExprNodeIndex) -> FnBody {
+    pub fn init_return_expr(bump: &bun_alloc::AstArena, expr: ExprNodeIndex) -> FnBody {
         let stmts: &mut [Stmt] = bump.alloc_slice_fill_with(1, |_| {
-            Stmt::alloc(crate::s::Return { value: Some(expr) }, expr.loc)
+            Stmt::allocate(bump, crate::s::Return { value: Some(expr) }, expr.loc)
         });
         FnBody {
             stmts: StoreSlice::new_mut(stmts),
@@ -320,7 +320,7 @@ impl Default for Fn {
 impl Fn {
     pub(crate) fn deep_clone(
         &self,
-        bump: &bun_alloc::Arena,
+        bump: &bun_alloc::AstArena,
         stack_check: bun_core::StackCheck,
     ) -> crate::Result<Fn> {
         let src_args: &[Arg] = self.args.slice();
@@ -367,14 +367,14 @@ impl Default for Arg {
 impl Arg {
     pub(crate) fn deep_clone(
         &self,
-        bump: &bun_alloc::Arena,
+        bump: &bun_alloc::AstArena,
         stack_check: bun_core::StackCheck,
     ) -> crate::Result<Arg> {
         Ok(Arg {
             ts_decorators: deep_clone_decorators(&self.ts_decorators, bump, stack_check)?,
             binding: self.binding,
             default: match self.default {
-                Some(d) => Some(d.deep_clone_no_detach(bump, stack_check)?),
+                Some(d) => Some(d.deep_clone(bump, stack_check)?),
                 None => None,
             },
             is_typescript_ctor_field: self.is_typescript_ctor_field,

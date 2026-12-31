@@ -3,7 +3,7 @@
 use bun_sort::SharedSort;
 use std::borrow::Cow;
 
-use bun_alloc::Arena;
+use bun_alloc::AstArena;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
@@ -126,18 +126,26 @@ struct Expansion<'a> {
 }
 
 impl Expansion<'_> {
-    fn import_call(&self, path: &[u8], loc: Loc) -> (Expr, TransposeState) {
+    fn import_call(&self, arena: &AstArena, path: &[u8], loc: Loc) -> (Expr, TransposeState) {
         let mut state = TransposeState {
             loc,
             ..Default::default()
         };
         if let Some(r#type) = self.import_type {
             state.import_options = object_of(
+                arena,
                 b"with",
-                object_of(b"type", Expr::init(E::String::init(r#type), loc)),
+                object_of(
+                    arena,
+                    b"type",
+                    Expr::allocate(arena, E::String::init(r#type), loc),
+                ),
             );
         }
-        (Expr::init(E::String::init(path), self.path_loc), state)
+        (
+            Expr::allocate(arena, E::String::init(path), self.path_loc),
+            state,
+        )
     }
 }
 
@@ -406,7 +414,7 @@ fn find_files(
 struct Arguments<'a, 'log> {
     log: &'log bun_ast::Log,
     source: &'a bun_ast::Source<'a>,
-    arena: &'a Arena,
+    arena: &'a AstArena<'a>,
 }
 
 impl<'a> Arguments<'a, '_> {
@@ -810,7 +818,7 @@ impl<'a> Arguments<'a, '_> {
             let (name, _, value) = self.option(property, loc)?;
             let text = match value.data {
                 ExprData::ENumber(_) | ExprData::EBoolean(_) => {
-                    let empty = Expr::init(E::String::init(b""), value.loc);
+                    let empty = Expr::allocate(self.arena, E::String::init(b""), value.loc);
                     fold_string_addition(value, empty, self.arena, FoldStringAdditionKind::Normal)
                         .unwrap_or(value)
                 }
@@ -839,14 +847,18 @@ impl<'a> Arguments<'a, '_> {
     }
 }
 
-pub(crate) fn object_of(key: &'static [u8], value: Expr) -> Expr {
-    Expr::init(
+pub(crate) fn object_of(arena: &AstArena, key: &'static [u8], value: Expr) -> Expr {
+    Expr::allocate(
+        arena,
         E::Object {
-            properties: G::PropertyList::init_one(G::Property {
-                key: Some(Expr::init(E::String::init(key), value.loc)),
-                value: Some(value),
-                ..Default::default()
-            }),
+            properties: G::PropertyList::from_slice_in(
+                &[G::Property {
+                    key: Some(Expr::allocate(arena, E::String::init(key), value.loc)),
+                    value: Some(value),
+                    ..Default::default()
+                }],
+                arena,
+            ),
             is_single_line: true,
             ..Default::default()
         },
@@ -854,13 +866,14 @@ pub(crate) fn object_of(key: &'static [u8], value: Expr) -> Expr {
     )
 }
 
-fn arrow_of(arena: &Arena, args: &[js_ast::Ref], body: Stmt) -> Expr {
+fn arrow_of(arena: &AstArena, args: &[js_ast::Ref], body: Stmt) -> Expr {
     let loc = body.loc;
     let args = arena.alloc_slice_fill_iter(args.iter().map(|&r#ref| G::Arg {
         binding: js_ast::Binding::alloc(arena, B::Identifier { r#ref }, loc),
         ..Default::default()
     }));
-    Expr::init(
+    Expr::allocate(
+        arena,
         E::Arrow {
             args: js_ast::StoreSlice::new_mut(args),
             body: G::FnBody {
@@ -874,25 +887,29 @@ fn arrow_of(arena: &Arena, args: &[js_ast::Ref], body: Stmt) -> Expr {
     )
 }
 
-fn arrow(arena: &Arena, args: &[js_ast::Ref], value: Expr) -> Expr {
+fn arrow(arena: &AstArena, args: &[js_ast::Ref], value: Expr) -> Expr {
     arrow_of(
         arena,
         args,
-        Stmt::alloc(S::Return { value: Some(value) }, value.loc),
+        Stmt::allocate(arena, S::Return { value: Some(value) }, value.loc),
     )
 }
 
 #[optimize(size)]
-fn throwing_function(arena: &Arena, type_error: js_ast::Ref, message: &[u8], loc: Loc) -> Expr {
-    let value = Expr::init(
+fn throwing_function(arena: &AstArena, type_error: js_ast::Ref, message: &[u8], loc: Loc) -> Expr {
+    let value = Expr::allocate(
+        arena,
         E::New {
             target: Expr::init(E::Identifier::init(type_error), loc),
-            args: js_ast::ExprNodeList::init_one(Expr::init(E::String::init(message), loc)),
+            args: js_ast::ExprNodeList::from_slice_in(
+                &[Expr::allocate(arena, E::String::init(message), loc)],
+                arena,
+            ),
             ..Default::default()
         },
         loc,
     );
-    arrow_of(arena, &[], Stmt::alloc(S::Throw { value }, loc))
+    arrow_of(arena, &[], Stmt::allocate(arena, S::Throw { value }, loc))
 }
 
 fn is_import_meta_glob(expr: Expr) -> bool {
@@ -918,8 +935,9 @@ pub(crate) fn is_object_keys_call(symbols: &[js_ast::Symbol], call: &E::Call) ->
         && object.original_name == b"Object"
 }
 
-fn dot(target: Expr, name: &[u8]) -> Expr {
-    Expr::init(
+fn dot(arena: &AstArena, target: Expr, name: &[u8]) -> Expr {
+    Expr::allocate(
+        arena,
         E::Dot {
             target,
             name: name.into(),
@@ -931,12 +949,16 @@ fn dot(target: Expr, name: &[u8]) -> Expr {
 }
 
 #[optimize(size)]
-fn then_export(arena: &Arena, import: Expr, parameter: js_ast::Ref, name: &[u8]) -> Expr {
+fn then_export(arena: &AstArena, import: Expr, parameter: js_ast::Ref, name: &[u8]) -> Expr {
     let namespace = Expr::init(E::Identifier::init(parameter), import.loc);
-    Expr::init(
+    Expr::allocate(
+        arena,
         E::Call {
-            target: dot(import, b"then"),
-            args: js_ast::ExprNodeList::init_one(arrow(arena, &[parameter], dot(namespace, name))),
+            target: dot(arena, import, b"then"),
+            args: js_ast::ExprNodeList::from_slice_in(
+                &[arrow(arena, &[parameter], dot(arena, namespace, name))],
+                arena,
+            ),
             ..Default::default()
         },
         import.loc,
@@ -1065,24 +1087,24 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             ImportMetaGlobUse::Expanded
         });
 
-        let mut properties: G::PropertyList = bun_alloc::AstAlloc::vec();
-        properties.reserve(expansion.entries.len());
+        let mut properties = G::PropertyList::with_capacity_in(expansion.entries.len(), self.arena);
         for &(key, path) in &expansion.entries {
             let value = if only_keys {
                 Expr::init(E::Number::new(0.0), loc)
             } else {
                 self.import_meta_glob_value(&expansion, path, loc)
             };
-            VecExt::append(
-                &mut properties,
+            properties.push(
+                self.arena,
                 G::Property {
-                    key: Some(Expr::init(E::String::init(key), loc)),
+                    key: Some(Expr::allocate(self.arena, E::String::init(key), loc)),
                     value: Some(value),
                     ..Default::default()
                 },
             );
         }
-        *e = Expr::init(
+        *e = Expr::allocate(
+            self.arena,
             E::Object {
                 properties,
                 ..Default::default()
@@ -1095,7 +1117,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             && self.esm_export_keyword.len == 0
             && self.top_level_await_keyword.len == 0
         {
-            *e = Expr::init(
+            *e = Expr::allocate(
+                self.arena,
                 E::Call {
                     target: arrow(self.arena, &[], *e),
                     ..Default::default()
@@ -1146,8 +1169,12 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             b"\"import.meta.glob\" is expanded at transpile time, so call it directly and pass literals",
             loc,
         );
-        let value = Expr::assign(dot(Expr::init(E::ImportMeta {}, loc), b"glob"), function);
-        Some(Stmt::alloc(
+        let value = Expr::assign(
+            self.arena,
+            dot(self.arena, Expr::init(E::ImportMeta {}, loc), b"glob"),
+            function,
+        );
+        Some(self.s(
             S::SExpr {
                 value,
                 ..Default::default()
@@ -1166,7 +1193,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             return self.import_meta_glob_static_import(expansion, path, loc);
         }
 
-        let (specifier, state) = expansion.import_call(path, loc);
+        let (specifier, state) = expansion.import_call(self.arena, path, loc);
         let mut value = self.transpose_import(specifier, &state);
         if !expansion.import.is_empty() {
             // Record the export as used, or the bundler tree-shakes it out of the `import()`.

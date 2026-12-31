@@ -5,7 +5,7 @@ use crate::cli::cli_arena;
 use crate::cli::command::Context;
 use bun_ast::{E, Expr, ExprData};
 use bun_ast::{Loc, Log, Source};
-use bun_collections::{StringArrayHashMap, VecExt};
+use bun_collections::StringArrayHashMap;
 use bun_core::fmt::quote;
 use bun_core::strings;
 use bun_core::{Global, Output};
@@ -164,7 +164,7 @@ impl PmPkgCommand {
             },
             &source,
             log,
-            cli_arena(),
+            cli_arena().alloc_ast_arena(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -187,6 +187,7 @@ impl PmPkgCommand {
     }
 
     fn exec_get(ctx: &Context, args: &[&[u8]], cwd: &[u8]) -> Result<(), Error> {
+        let bump = cli_arena().alloc_ast_arena();
         let pkg = Self::load_package_json(ctx, cwd);
 
         if args.is_empty() {
@@ -216,9 +217,9 @@ impl PmPkgCommand {
             values => {
                 let mut object = E::Object::default();
                 for (key, value) in found.keys().iter().zip(values) {
-                    object.put(cli_arena(), key, *value);
+                    object.put(bump, key, *value);
                 }
-                Expr::init(object, Loc::EMPTY)
+                Expr::allocate(bump, object, Loc::EMPTY)
             }
         };
 
@@ -233,6 +234,7 @@ impl PmPkgCommand {
         args: &[&[u8]],
         cwd: &[u8],
     ) -> Result<(), Error> {
+        let bump = cli_arena().alloc_ast_arena();
         if args.is_empty() {
             Output::err_generic(
                 bun_core::pretty_str!(
@@ -271,7 +273,7 @@ impl PmPkgCommand {
                 Global::exit(1);
             }
 
-            Self::set_value(&mut root, key, value, parse_json)?;
+            Self::set_value(bump, &mut root, key, value, parse_json)?;
         }
 
         Self::save_package_json(root, &pkg, pm.options.dry_run);
@@ -319,7 +321,13 @@ impl PmPkgCommand {
             let lowercase: Vec<u8> = name_str.iter().map(|b| b.to_ascii_lowercase()).collect();
 
             if !strings::eql(name_str, &lowercase) {
-                Self::set_value(&mut root, b"name", &lowercase, false)?;
+                Self::set_value(
+                    cli_arena().alloc_ast_arena(),
+                    &mut root,
+                    b"name",
+                    &lowercase,
+                    false,
+                )?;
                 modified = true;
             }
         }
@@ -476,20 +484,27 @@ impl PmPkgCommand {
         Ok(segments)
     }
 
-    fn set_value(root: &mut Expr, key: &[u8], value: &[u8], parse_json: bool) -> Result<(), Error> {
+    fn set_value(
+        bump: &bun_alloc::AstArena,
+        root: &mut Expr,
+        key: &[u8],
+        value: &[u8],
+        parse_json: bool,
+    ) -> Result<(), Error> {
         let path = Self::parse_key_path(key)?;
         if path.is_empty() {
             return Err(crate::Error::EmptyKey);
         }
 
-        let expr = Self::parse_value(key, value, parse_json);
-        Self::set_in_container(root, b"package.json", key, &path, expr);
+        let expr = Self::parse_value(bump, key, value, parse_json);
+        Self::set_in_container(bump, root, b"package.json", key, &path, expr);
         Ok(())
     }
 
     /// Like in npm, only the final segment may replace a value. Any other value in the way is an
     /// error.
     fn set_in_container(
+        bump: &bun_alloc::AstArena,
         container: &mut Expr,
         container_name: &[u8],
         key: &[u8],
@@ -526,15 +541,16 @@ impl PmPkgCommand {
                 }
             };
             if index == len {
-                array.push(cli_arena(), Expr::init(E::Null {}, Loc::EMPTY));
+                array.push(bump, Expr::init(E::Null {}, Loc::EMPTY));
             }
             let Some(next) = rest.first() else {
                 array.items[index] = value;
                 return;
             };
-            let mut child = Self::child_container(Some(array.items[index]), *next, key, slot_name);
+            let mut child =
+                Self::child_container(bump, Some(array.items[index]), *next, key, slot_name);
             array.items[index] = child;
-            return Self::set_in_container(&mut child, slot_name, key, rest, value);
+            return Self::set_in_container(bump, &mut child, slot_name, key, rest, value);
         }
 
         if segment.is_append() {
@@ -550,16 +566,17 @@ impl PmPkgCommand {
             .e_object_mut()
             .expect("set_value checks the root and child_container only returns arrays or objects");
         let Some(next) = rest.first() else {
-            object.put(cli_arena(), name, value);
+            object.put(bump, name, value);
             return;
         };
-        let mut child = Self::child_container(object.get(name), *next, key, slot_name);
-        object.put(cli_arena(), name, child);
-        Self::set_in_container(&mut child, slot_name, key, rest, value)
+        let mut child = Self::child_container(bump, object.get(name), *next, key, slot_name);
+        object.put(bump, name, child);
+        Self::set_in_container(bump, &mut child, slot_name, key, rest, value)
     }
 
     /// A missing or `null` slot gets a new container shaped for `next`.
     fn child_container(
+        bump: &bun_alloc::AstArena,
         existing: Option<Expr>,
         next: Segment<'_>,
         key: &[u8],
@@ -574,21 +591,21 @@ impl PmPkgCommand {
                 );
                 Global::exit(1);
             }
-            _ if next.creates_array() => Expr::init(E::Array::default(), Loc::EMPTY),
-            _ => Expr::init(E::Object::default(), Loc::EMPTY),
+            _ if next.creates_array() => Expr::allocate(bump, E::Array::default(), Loc::EMPTY),
+            _ => Expr::allocate(bump, E::Object::default(), Loc::EMPTY),
         }
     }
 
     /// With `--json` a value that is not JSON is an error, as in `npm pkg set --json`.
-    fn parse_value(key: &[u8], value: &[u8], parse_json: bool) -> Expr {
+    fn parse_value(bump: &bun_alloc::AstArena, key: &[u8], value: &[u8], parse_json: bool) -> Expr {
         let data: &[u8] = cli_arena().alloc_slice_copy(value);
         if !parse_json {
-            return Expr::init(E::String::init(data), Loc::EMPTY);
+            return Expr::allocate(bump, E::String::init(data), Loc::EMPTY);
         }
 
         let source = Source::init_path_string(key, data);
         let mut log = Log::init();
-        match json::parse_utf8_impl::<true>(&source, &log, cli_arena()) {
+        match json::parse_utf8_impl::<true>(&source, &log, bump) {
             Ok(expr) if Self::has_only_json_literals(expr, data) => expr,
             _ => {
                 let reason: &[u8] = log

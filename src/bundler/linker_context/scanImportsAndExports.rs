@@ -65,6 +65,7 @@ pub(crate) fn scan_imports_and_exports(
 ) -> Result<(), ScanImportsAndExportsError> {
     let _outer_trace = perf::trace("Bundler.scanImportsAndExports");
     let output_format = this.options.output_format;
+    let arena = this.arena().alloc_ast_arena();
 
     // `reachable_files` is borrowed out of `this.graph` while the
     // body also calls `&mut this.graph` methods. Snapshot the indices.
@@ -523,7 +524,7 @@ pub(crate) fn scan_imports_and_exports(
                 // generation is done here because at this point we know that the
                 // "ExportsKind" field has its final value and will not be changed.
                 if this.graph.ast.items_flags()[id].contains(AstFlags::HAS_LAZY_EXPORT) {
-                    this.generate_code_for_lazy_export(log, id as u32)?;
+                    this.generate_code_for_lazy_export(arena, log, id as u32)?;
                 }
 
                 // Propagate exports for export star statements
@@ -632,7 +633,7 @@ pub(crate) fn scan_imports_and_exports(
                 }
 
                 if flag.wrap == WrapKind::Esm {
-                    split_top_level_using(&mut this.graph, source_index_.get())?;
+                    split_top_level_using(arena, &mut this.graph, source_index_.get())?;
                 }
 
                 // Create the wrapper part for wrapped files. This is needed by a later step.
@@ -1548,10 +1549,11 @@ fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRec
 ///
 /// The declaration stays in the wrapper, but functions and exports refer to "a" from outside of it.
 fn split_top_level_using(
+    arena: &bun_alloc::AstArena,
     graph: &mut LinkerGraph,
     source_index: IndexInt,
 ) -> Result<(), bun_alloc::AllocError> {
-    let (id, arena) = (source_index as usize, graph.arena());
+    let id = source_index as usize;
     for part_index in 0..graph.ast.items_parts()[id].len() {
         let stmts = graph.ast.items_parts()[id][part_index].stmts;
         let mut hoisted = S::Local::default();

@@ -184,13 +184,13 @@ pub(crate) fn parse(heap: &JsHeap<'_>, source: &[u8]) -> JsResult<JSValue> {
     let global = unsafe { heap.global() };
     let env = global.bun_vm().transpiler.get().env();
     let source = bun_ast::Source::init_path_string(b"<src>", source);
-    let arena = bun_alloc::Arena::new();
-    let mut parser = Parser::init(&source, env);
-    parser.parse(&arena)?;
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &bun_alloc::AstArena::new_in(&backing_arena);
+    let root = Parser::init(&source, env).parse(arena)?;
 
     let out = bun_ast::Expr {
         loc: bun_ast::Loc::EMPTY,
-        data: bun_ast::ExprData::EObject(parser.out),
+        data: bun_ast::ExprData::EObject(root),
     };
     match bun_js_parser_jsc::expr_to_js(&out, global) {
         Ok(v) => Ok(v),

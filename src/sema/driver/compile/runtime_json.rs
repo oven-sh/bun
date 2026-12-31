@@ -1,7 +1,6 @@
 use bun_ast::e::{JsonValue, ObjectJSON};
 use bun_parsers::json::ParsedJson;
 use bun_sema::json::Json;
-use bun_sema::session::Arena;
 
 fn runtime_json_value(value: &JsonValue) -> Option<Json> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
@@ -35,14 +34,11 @@ fn runtime_json_object(object: &ObjectJSON) -> Option<Json> {
 }
 
 fn parse_runtime_json(
-    arena: &Arena,
     name: &'static [u8],
     text: &[u8],
     parse: fn(&bun_ast::Source, &bun_ast::Log) -> bun_parsers::Result<ParsedJson>,
     in_place_of_another_value: Option<Json>,
 ) -> Option<Json> {
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
-    let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(name, text);
     let log = bun_ast::Log::init();
     let parsed = parse(&source, &log).ok()?;
@@ -52,12 +48,12 @@ fn parse_runtime_json(
     }
 }
 
-pub(super) fn parse_runtime_package_json(arena: &Arena, text: &[u8]) -> Option<Json> {
+pub(super) fn parse_runtime_package_json(text: &[u8]) -> Option<Json> {
     let parse = ParsedJson::parse_package_json;
-    parse_runtime_json(arena, b"package.json", text, parse, None)
+    parse_runtime_json(b"package.json", text, parse, None)
 }
 
-pub(super) fn parse_runtime_tsconfig(arena: &Arena, text: &[u8]) -> Option<Json> {
+pub(super) fn parse_runtime_tsconfig(text: &[u8]) -> Option<Json> {
     let (parse, empty) = (ParsedJson::parse_jsonc, Json::Object(Vec::new()));
-    parse_runtime_json(arena, b"tsconfig.json", text, parse, Some(empty))
+    parse_runtime_json(b"tsconfig.json", text, parse, Some(empty))
 }

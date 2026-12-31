@@ -1625,11 +1625,7 @@ pub mod dir_entry_accessor {
 pub use dir_entry_accessor::DirEntryAccessor;
 
 // ──────────────────────────────────────────────────────────────────────────
-// `cache` — `Set`/`Fs`/`Entry`/
-// `Json`). These types live below `bun_bundler` in
-// the crate graph because `Resolver.caches` is typed by them and the bundler
-// constructs/assigns it (`transpiler.resolver.caches = Set::init()`). The
-// bundler crate re-exports/extends these as `bun_bundler::cache::*`.
+// `cache` — `Fs`/`Entry`. The bundler crate re-exports/extends these as `bun_bundler::cache::*`.
 // ──────────────────────────────────────────────────────────────────────────
 pub mod cache {
     use core::ffi::c_void;
@@ -1640,20 +1636,8 @@ pub mod cache {
     use crate::fs::{
         self as fs_mod, ByteOrderMark, read_file_contents, read_file_contents_in_arena,
     };
-    pub use crate::tsconfig_json::JsonCache as Json;
 
     bun_core::declare_scope!(CacheFs, visible);
-
-    /// Bundle of the per-transpiler caches.
-    pub struct Set {
-        pub json: Json,
-    }
-
-    impl Set {
-        pub(crate) fn init() -> Set {
-            Set { json: Json::init() }
-        }
-    }
 
     pub struct Fs;
 

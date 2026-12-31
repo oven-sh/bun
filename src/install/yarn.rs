@@ -15,7 +15,7 @@ use bun_collections::StringHashMap;
 use bun_core::strings;
 use bun_install::bin::Bin;
 use bun_install::dependency::{self, Dependency, DependencyExt as _, Tag as DepTag, TagExt as _};
-use bun_install::install::{self, OptionalPackageID, PackageID, PackageManager};
+use bun_install::install::{OptionalPackageID, PackageID, PackageManager};
 use bun_install::integrity::Integrity;
 use bun_install::npm;
 use bun_paths::{Path, from_portable};
@@ -615,7 +615,6 @@ pub(crate) fn migrate_yarn_lockfile(
     yarn_lock.parse(data);
 
     manager.lockfile.init_empty();
-    install::initialize_store();
     bun_core::analytics::Features::yarn_migration_inc(1);
 
     let root = append_package_json(manager, log, None)?;

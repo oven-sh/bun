@@ -2,17 +2,18 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::sync::SyncView;
 use std::borrow::Cow;
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::{Arena, AstArena, BumpAlloc};
 
-use bun_collections::{VecExt, index_sort};
+use bun_collections::index_sort;
 use bun_core::strings;
 
 use crate::{Expr, ExprNodeIndex, ExprNodeList, G, OptionalChain, Ref, StoreRef};
 use bun_alloc::ArenaVecExt as _;
 
-// AST string fields are arena-owned (bulk-freed via Store/arena reset; never
+// AST string fields are arena-owned (bulk-freed with the arena; never
 // individually freed). `StoreStr` is `StoreRef`'s `[u8]` sibling: a thin
 // lifetime-erased pointer with safe construction (no `transmute`) and
 // `Deref<Target=[u8]>` under the same valid-until-arena-reset contract.
@@ -49,7 +50,7 @@ pub struct Array {
 impl Default for Array {
     fn default() -> Self {
         Self {
-            items: bun_alloc::AstAlloc::vec(),
+            items: ExprNodeList::new(),
             comma_after_spread: crate::Loc::EMPTY,
             is_single_line: false,
             is_parenthesized: false,
@@ -60,10 +61,8 @@ impl Default for Array {
 }
 // Live subset of `Array` accessors needed by downstream crates.
 impl Array {
-    /// `Vec::append` uses the global arena; `_bump` is kept
-    /// for call-site shape parity and the eventual bump-arena Vec.
-    pub fn push(&mut self, _bump: &Bump, item: Expr) {
-        VecExt::append(&mut self.items, item);
+    pub fn push(&mut self, bump: &AstArena, item: Expr) {
+        self.items.push(bump, item);
     }
 
     #[inline]
@@ -191,7 +190,7 @@ impl Default for New {
     fn default() -> Self {
         Self {
             target: ExprNodeIndex::EMPTY,
-            args: bun_alloc::AstAlloc::vec(),
+            args: ExprNodeList::new(),
             can_be_unwrapped_if_unused: CallUnwrap::Never,
             close_parens_loc: crate::Loc::EMPTY,
             is_in_tail_position: false,
@@ -254,7 +253,7 @@ impl Default for Call {
     fn default() -> Self {
         Self {
             target: ExprNodeIndex::EMPTY,
-            args: bun_alloc::AstAlloc::vec(),
+            args: ExprNodeList::new(),
             optional_chain: None,
             kind: CallKind::AsPrinted,
             close_paren_loc: crate::Loc::EMPTY,
@@ -306,7 +305,7 @@ pub struct Dot {
     // target is Node
     pub target: ExprNodeIndex,
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
-    // at `Store::reset()` — see `nodes.rs` StoreStr docs).
+    // with the arena — see `nodes.rs` StoreStr docs).
     pub name: Str,
     pub name_loc: crate::Loc,
     pub optional_chain: Option<OptionalChain>,
@@ -622,8 +621,8 @@ impl Default for JSXElement {
     fn default() -> Self {
         Self {
             tag: None,
-            properties: bun_alloc::AstAlloc::vec(),
-            children: bun_alloc::AstAlloc::vec(),
+            properties: G::PropertyList::new(),
+            children: ExprNodeList::new(),
             flags: crate::flags::JSXElementBitset::default(),
             close_tag_loc: crate::Loc::EMPTY,
         }
@@ -689,11 +688,11 @@ impl Number {
     /// by calling out to the APIs in WebKit which are responsible for this operation.
     ///
     /// This can return `None` in wasm builds to avoid linking JSC
-    pub(crate) fn to_string(self, bump: &Bump) -> Option<Str> {
+    pub(crate) fn to_string(self, bump: &Arena) -> Option<Str> {
         Self::to_string_from_f64(self.value(), bump)
     }
 
-    pub(crate) fn to_string_from_f64(value: f64, bump: &Bump) -> Option<Str> {
+    pub(crate) fn to_string_from_f64(value: f64, bump: &Arena) -> Option<Str> {
         if value == value.trunc() && (value < i32::MAX as f64 && value > i32::MIN as f64) {
             let int_value = value as i64;
             let abs = int_value.unsigned_abs();
@@ -746,7 +745,7 @@ impl Number {
 
 pub struct BigInt {
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
-    // at `Store::reset()` — see `nodes.rs` StoreStr docs).
+    // with the arena — see `nodes.rs` StoreStr docs).
     pub value: Str,
 }
 impl BigInt {
@@ -864,11 +863,27 @@ const _: () = assert!(core::mem::offset_of!(PropertyJSON, key) == 0);
 const _: () = assert!(core::mem::offset_of!(PropertyJSON, key_loc) == 12);
 const _: () = assert!(core::mem::offset_of!(PropertyJSON, value) == 16);
 
+/// `Data::EStringJSON`: the string in a row of a UTF-8 tape.
+#[derive(Clone, Copy)]
+pub struct StringJSON(StoreRef<Str>);
+
+impl StringJSON {
+    #[inline]
+    pub(crate) fn new(string_in_row: &Str) -> Self {
+        StringJSON(core::ptr::NonNull::from_ref(string_in_row).into())
+    }
+
+    #[inline]
+    pub fn data(self) -> Str {
+        *self.0
+    }
+}
+
 /// Where a [`JsonTape`]'s buffers (and, in arena mode, the tape itself) live.
 #[derive(Clone, Copy)]
 pub enum TapeAlloc<'a> {
     Global,
-    Arena(&'a Bump),
+    Arena(&'a Arena),
 }
 
 // SAFETY: both arms forward to allocators that uphold the `Allocator` contract.
@@ -914,13 +929,12 @@ pub struct JsonTape<'a> {
     items: Vec<JsonValue, TapeAlloc<'a>>,
     prop_value_locs: Vec<crate::Loc, TapeAlloc<'a>>,
     item_locs: Vec<crate::Loc, TapeAlloc<'a>>,
-    str_chunks: Vec<Vec<u8, TapeAlloc<'a>>, TapeAlloc<'a>>,
+    bump: SyncView<BumpAlloc<TapeAlloc<'a>>>,
+    has_copied_strings: bool,
     pub encoding: StrEncoding,
 }
 
 impl<'a> JsonTape<'a> {
-    const STR_CHUNK: usize = 4096;
-
     pub fn empty() -> Self {
         Self::empty_in(TapeAlloc::Global)
     }
@@ -931,7 +945,8 @@ impl<'a> JsonTape<'a> {
             items: Vec::new_in(alloc),
             prop_value_locs: Vec::new_in(alloc),
             item_locs: Vec::new_in(alloc),
-            str_chunks: Vec::new_in(alloc),
+            bump: SyncView::new(BumpAlloc::new_in(alloc)),
+            has_copied_strings: false,
             encoding: StrEncoding::Utf8,
         }
     }
@@ -942,6 +957,8 @@ impl<'a> JsonTape<'a> {
         self.prop_value_locs.reserve(props);
         self.items.reserve(items);
         self.item_locs.reserve(items);
+        // An item can be a node, and so can the values of a few properties, which `items` does not count.
+        (self.bump.as_mut()).reserve_first_chunk((items + 10) * size_of::<ObjectJSON>());
     }
 
     /// The tape allocation's own pointer, for [`ObjectJSON::new`] /
@@ -955,11 +972,6 @@ impl<'a> JsonTape<'a> {
     #[inline]
     pub fn root_ptr(&mut self) -> core::ptr::NonNull<Self> {
         core::ptr::NonNull::from(self)
-    }
-
-    #[inline]
-    fn alloc(&self) -> TapeAlloc<'a> {
-        *self.props.allocator()
     }
 
     #[inline]
@@ -995,30 +1007,22 @@ impl<'a> JsonTape<'a> {
         (first, rows.len() as u32)
     }
 
-    /// Copy decoded string bytes into the tape; chunks grow only within capacity and so never move.
+    /// Copy decoded string bytes into the tape; they never move.
     pub fn alloc_str(&mut self, bytes: &[u8]) -> Str {
-        self.alloc_str_join(bytes, b"")
+        self.has_copied_strings = true;
+        let copy = (self.bump.as_mut()).bump_alloc_uninit_slice(bytes.len());
+        Str::new(copy.write_copy_of_slice(bytes))
     }
 
-    /// [`alloc_str`](Self::alloc_str) of the concatenation `a ++ b`.
-    pub fn alloc_str_join(&mut self, a: &[u8], b: &[u8]) -> Str {
-        let len = a.len() + b.len();
-        let chunk = match self.str_chunks.last_mut() {
-            Some(c) if c.capacity() - c.len() >= len => c,
-            _ => {
-                let cap = len.max(Self::STR_CHUNK);
-                let chunk = Vec::with_capacity_in(cap, self.alloc());
-                self.str_chunks.push_mut(chunk)
-            }
-        };
-        let start = chunk.len();
-        if len <= 32 {
-            chunk.extend(a.iter().chain(b));
-        } else {
-            chunk.extend_from_slice(a);
-            chunk.extend_from_slice(b);
-        }
-        Str::new(&chunk[start..])
+    /// `node` is an [`ObjectJSON`] or [`ArrayJSON`] of this tape, or the [`EString`] that is the whole document.
+    #[inline]
+    pub fn alloc_node<T>(&mut self, node: T) -> StoreRef<T> {
+        StoreRef::from_bump(self.bump.as_mut().bump_alloc(node))
+    }
+
+    /// The number of property rows and of item rows.
+    pub fn property_and_item_counts(&self) -> (usize, usize) {
+        (self.props.len(), self.items.len())
     }
 
     /// The row buffers, for a reader that resolves spans itself.
@@ -1044,15 +1048,32 @@ impl<'a> JsonTape<'a> {
         &self.props[first as usize..first as usize + count as usize]
     }
 
-    /// Returns one object's properties, given the row range from its [`ObjectJSON::rows`].
-    #[inline]
-    pub fn properties(&self, rows: core::ops::Range<u32>) -> &[PropertyJSON] {
-        &self.props[rows.start as usize..rows.end as usize]
-    }
-
     #[inline]
     fn items_span(&self, first: u32, count: u32) -> &[JsonValue] {
         &self.items[first as usize..first as usize + count as usize]
+    }
+}
+
+/// The rows of a [`JsonTape`], kept for their strings once nothing reads its nodes.
+pub struct JsonTapeRows(Box<JsonTape<'static>>);
+
+impl JsonTape<'static> {
+    pub fn into_rows(mut self: Box<Self>) -> JsonTapeRows {
+        if !self.has_copied_strings {
+            self.bump = SyncView::new(BumpAlloc::new_in(*self.props.allocator()));
+        }
+        JsonTapeRows(self)
+    }
+}
+
+impl JsonTapeRows {
+    /// The keys and values of one object's string properties, given its [`ObjectJSON::rows`].
+    pub fn string_valued_properties(
+        &self,
+        rows: core::ops::Range<u32>,
+    ) -> impl DoubleEndedIterator<Item = (&[u8], &[u8])> {
+        let rows = &self.0.props[rows.start as usize..rows.end as usize];
+        (rows.iter()).filter_map(|row| Some((row.key.slice(), row.value.as_str()?)))
     }
 }
 
@@ -1116,12 +1137,11 @@ impl ObjectJSON {
         if self.count == 0 {
             return &[];
         }
-        // SAFETY: per the constructor's contract the tape outlives this node.
-        unsafe { self.tape.as_ref() }.props_span(self.first, self.count)
+        self.tape().props_span(self.first, self.count)
     }
 
     /// The tape rows that hold [`Self::properties`]. Code that keeps the tape alive longer than
-    /// this node can store the range and read it back with [`JsonTape::properties`].
+    /// this node can store the range and read it back with [`JsonTapeRows::string_valued_properties`].
     #[inline]
     pub fn rows(&self) -> core::ops::Range<u32> {
         self.first..self.first + self.count
@@ -1133,8 +1153,7 @@ impl ObjectJSON {
         if self.count == 0 {
             return Some(&[]);
         }
-        // SAFETY: see `properties`.
-        unsafe { self.tape.as_ref() }.prop_value_locs_span(self.first, self.count)
+        self.tape().prop_value_locs_span(self.first, self.count)
     }
 
     #[inline]
@@ -1186,7 +1205,7 @@ impl ArrayJSON {
     /// The tape this node's rows live on.
     #[inline]
     pub fn tape(&self) -> &JsonTape<'_> {
-        // SAFETY: see `ObjectJSON::properties`.
+        // SAFETY: see `ObjectJSON::tape`.
         unsafe { self.tape.as_ref() }
     }
 
@@ -1195,8 +1214,7 @@ impl ArrayJSON {
         if self.count == 0 {
             return &[];
         }
-        // SAFETY: see `ObjectJSON::properties`.
-        unsafe { self.tape.as_ref() }.items_span(self.first, self.count)
+        self.tape().items_span(self.first, self.count)
     }
 
     /// Parallel to [`Self::items`]; `None` unless the parse recorded item locations.
@@ -1205,8 +1223,7 @@ impl ArrayJSON {
         if self.count == 0 {
             return Some(&[]);
         }
-        // SAFETY: see `ObjectJSON::properties`.
-        unsafe { self.tape.as_ref() }.item_locs_span(self.first, self.count)
+        self.tape().item_locs_span(self.first, self.count)
     }
 }
 
@@ -1222,7 +1239,7 @@ pub struct Object {
 impl Default for Object {
     fn default() -> Self {
         Self {
-            properties: bun_alloc::AstAlloc::vec(),
+            properties: G::PropertyList::new(),
             comma_after_spread: crate::Loc::EMPTY,
             is_single_line: false,
             is_parenthesized: false,
@@ -1240,7 +1257,7 @@ pub struct Rope<'a> {
     pub next: Option<&'a mut Rope<'a>>,
 }
 impl<'a> Rope<'a> {
-    pub fn append(&mut self, expr: Expr, bump: &'a Bump) {
+    pub fn append(&mut self, expr: Expr, bump: &'a Arena) {
         // Walk to the tail iteratively: recursing once per node overflows the
         // native stack on adversarially deep ropes (e.g. an `.npmrc` section
         // header with thousands of dot-separated segments).
@@ -1303,13 +1320,13 @@ impl Object {
         false
     }
 
-    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) {
+    pub fn put(&mut self, bump: &AstArena, key: &[u8], expr: Expr) {
         if let Some(q) = self.as_property(key) {
             self.properties.slice_mut()[q.i as usize].value = Some(expr);
         } else {
             let key = Expr::allocate(bump, EString::init(key), expr.loc);
-            VecExt::append(
-                &mut self.properties,
+            self.properties.push(
+                bump,
                 G::Property {
                     flags: own_key_property_flags(&key),
                     key: Some(key),
@@ -1320,7 +1337,7 @@ impl Object {
         }
     }
 
-    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) {
+    pub fn put_string(&mut self, bump: &AstArena, key: &[u8], value: &[u8]) {
         self.put(
             bump,
             key,
@@ -1330,7 +1347,11 @@ impl Object {
 
     /// Walks `rope` segments, creating nested objects as needed, and returns
     /// the leaf `E.Object` expression.
-    pub fn get_or_put_object(&mut self, rope: &Rope<'_>, _bump: &Bump) -> Result<Expr, SetError> {
+    pub fn get_or_put_object(
+        &mut self,
+        rope: &Rope<'_>,
+        bump: &AstArena,
+    ) -> Result<Expr, SetError> {
         let head_key = match rope.head.data.e_string() {
             Some(s) => s.data,
             None => return Err(SetError::Clobber),
@@ -1343,7 +1364,7 @@ impl Object {
                     };
                     if let Some(last) = array.items.last() {
                         if let crate::expr::Data::EObject(mut obj) = last.data {
-                            return obj.get_or_put_object(next, _bump);
+                            return obj.get_or_put_object(next, bump);
                         }
                         return Err(SetError::Clobber);
                     }
@@ -1351,7 +1372,7 @@ impl Object {
                 }
                 crate::expr::Data::EObject(mut object) => {
                     if let Some(next) = rope.next.as_deref() {
-                        return object.get_or_put_object(next, _bump);
+                        return object.get_or_put_object(next, bump);
                     }
                     return Ok(existing);
                 }
@@ -1360,13 +1381,13 @@ impl Object {
         }
 
         if let Some(next) = rope.next.as_deref() {
-            let obj = Expr::init(Object::default(), rope.head.loc);
+            let obj = Expr::allocate(bump, Object::default(), rope.head.loc);
             let out = match obj.data {
-                crate::expr::Data::EObject(mut o) => o.get_or_put_object(next, _bump)?,
+                crate::expr::Data::EObject(mut o) => o.get_or_put_object(next, bump)?,
                 _ => unreachable!(),
             };
-            VecExt::append(
-                &mut self.properties,
+            self.properties.push(
+                bump,
                 G::Property {
                     key: Some(rope.head),
                     value: Some(obj),
@@ -1377,9 +1398,9 @@ impl Object {
             return Ok(out);
         }
 
-        let out = Expr::init(Object::default(), rope.head.loc);
-        VecExt::append(
-            &mut self.properties,
+        let out = Expr::allocate(bump, Object::default(), rope.head.loc);
+        self.properties.push(
+            bump,
             G::Property {
                 key: Some(rope.head),
                 value: Some(out),
@@ -1408,9 +1429,9 @@ impl Object {
     /// Appends a property without checking for an existing key. Callers that
     /// need duplicate detection must check `as_property` with UTF-8 bytes
     /// first — a UTF-16 EString key's raw `data` view is not byte-comparable.
-    pub fn append_property(&mut self, key: Expr, value: Expr) {
-        VecExt::append(
-            &mut self.properties,
+    pub fn append_property(&mut self, bump: &AstArena, key: Expr, value: Expr) {
+        self.properties.push(
+            bump,
             G::Property {
                 flags: own_key_property_flags(&key),
                 key: Some(key),
@@ -1500,7 +1521,7 @@ pub struct EString {
     // It did not improve benchmarks. Neither did converting this from a heap-allocated type to a stack-allocated type.
     // TODO: change this to *const anyopaque and change all uses to either .slice8() or .slice16()
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
-    // at `Store::reset()` — see `nodes.rs` StoreStr docs).
+    // with the arena — see `nodes.rs` StoreStr docs).
     pub data: Str,
 
     // A very simple rope implementation
@@ -1615,7 +1636,7 @@ impl EString {
             content: StringContent::Utf8,
         }
     }
-    /// `data` is arena-owned (source text or `Expr.Data.Store` / bump arena)
+    /// `data` is arena-owned (source text or bump arena)
     /// and bulk-freed; `StoreStr` records it under the `StoreRef` contract.
     pub fn init(data: &[u8]) -> Self {
         Self {
@@ -1654,7 +1675,7 @@ impl EString {
     /// E.String containing non-ascii characters may not fully work.
     /// https://github.com/oven-sh/bun/issues/11963
     /// More investigation is needed.
-    pub fn init_re_encode_utf8(utf8: &[u8], bump: &Bump) -> EString {
+    pub fn init_re_encode_utf8(utf8: &[u8], bump: &Arena) -> EString {
         if strings::first_non_ascii(utf8).is_none() {
             Self::init(utf8)
         } else {
@@ -1666,7 +1687,7 @@ impl EString {
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    pub fn to_utf8(&mut self, bump: &Bump) {
+    pub fn to_utf8(&mut self, bump: &Arena) {
         if !self.is_utf16() {
             return;
         }
@@ -1700,7 +1721,7 @@ impl EString {
 
     /// Flatten any rope and return UTF-8 bytes.
     /// Resolves the rope into the bump arena, then transcodes if UTF-16.
-    pub fn slice<'b>(&mut self, bump: &'b Bump) -> &'b [u8] {
+    pub fn slice<'b>(&mut self, bump: &'b Arena) -> &'b [u8] {
         self.resolve_rope_if_needed(bump);
         self.string(bump)
     }
@@ -1742,7 +1763,7 @@ impl EString {
     }
 
     /// Flatten in place. Parser only; shared-AST readers use [`Self::flattened`].
-    pub fn resolve_rope_if_needed(&mut self, bump: &Bump) {
+    pub fn resolve_rope_if_needed(&mut self, bump: &Arena) {
         if self.next.is_none() || !self.is_utf8() {
             return;
         }
@@ -1752,7 +1773,7 @@ impl EString {
     }
 
     /// `self` if not a rope, else a copy flattened into `bump`. Never writes to `self`.
-    pub fn flattened(&self, bump: &Bump) -> Flattened<'_> {
+    pub fn flattened(&self, bump: &Arena) -> Flattened<'_> {
         if self.next.is_none() || !self.is_utf8() {
             return Flattened::Borrowed(self);
         }
@@ -1762,7 +1783,7 @@ impl EString {
     }
 
     /// The rope's bytes, concatenated into a fresh `bump` slice.
-    fn flatten_rope<'b>(&self, bump: &'b Bump) -> &'b [u8] {
+    fn flatten_rope<'b>(&self, bump: &'b Arena) -> &'b [u8] {
         let mut bytes = bun_alloc::ArenaVec::<u8>::with_capacity_in(self.rope_len as usize, bump);
         bytes.extend_from_slice(&self.data);
         let mut str_ = self.next;
@@ -1805,7 +1826,7 @@ impl EString {
 
     /// Return UTF-8 bytes, transcoding if UTF-16.
     /// The transcode allocates via the global arena then copies into `bump`.
-    pub fn string<'b>(&self, bump: &'b Bump) -> &'b [u8] {
+    pub fn string<'b>(&self, bump: &'b Arena) -> &'b [u8] {
         if self.is_utf8() {
             // `self.data` is arena-owned with the same lifetime as `bump`;
             // StoreStr re-borrows under that contract.
@@ -1816,7 +1837,7 @@ impl EString {
         }
     }
 
-    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> &'b [u8] {
+    pub(crate) fn string_cloned<'b>(&self, bump: &'b Arena) -> &'b [u8] {
         if self.is_utf8() {
             bump.alloc_slice_copy(&self.data)
         } else {
@@ -1840,7 +1861,7 @@ impl EString {
 // ── EString surface ────────────────────────────────────────────────────────
 // Ordering / equality / rope-mutation helpers.
 impl EString {
-    pub fn is_identifier(&mut self, bump: &Bump) -> bool {
+    pub fn is_identifier(&mut self, bump: &Arena) -> bool {
         if !self.is_utf8() {
             return crate::lexer_tables::is_identifier_utf16(self.slice16());
         }
@@ -1916,9 +1937,7 @@ impl EString {
 
     /// Link `other` onto this string's rope tail. Mutates both ropes: neither may have another owner.
     ///
-    /// `other` MUST be Store/arena-allocated (callers pass
-    /// `Expr::init(EString, ...).data.e_string_mut()` or a freshly
-    /// `Store::append`ed node); its address is captured as a `StoreRef`.
+    /// `other` MUST be arena-allocated; its address is captured as a `StoreRef`.
     pub(crate) fn push(&mut self, other: &mut EString) {
         debug_assert!(self.is_utf8());
         debug_assert!(other.is_utf8());
@@ -1931,8 +1950,6 @@ impl EString {
         }
         self.rope_len += other.rope_len;
 
-        // Caller contract — `other` lives in the AST Store/arena and outlives
-        // the next reset, so capturing its address as a `StoreRef` is sound.
         let other_ref = StoreRef::from_bump(other);
         if self.next.is_none() {
             self.next = Some(other_ref);
@@ -1942,7 +1959,7 @@ impl EString {
             while end.get().next.is_some() {
                 end = end.get().end.unwrap();
             }
-            // `end` points into the live Store; rope nodes are mutated in
+            // `end` points into the live arena; rope nodes are mutated in
             // place via `StoreRef::DerefMut` (single-threaded visitor).
             end.next = Some(other_ref);
             self.end = Some(other_ref);
@@ -2071,12 +2088,12 @@ impl TemplateContents {
 
 impl Template {
     /// "`a${'b'}c`" => "`abc`"
-    pub fn fold(&mut self, bump: &Bump, loc: crate::Loc) -> Expr {
+    pub fn fold(&mut self, bump: &AstArena, loc: crate::Loc) -> Expr {
         if self.tag.is_some()
             || (matches!(self.head, TemplateContents::Cooked(_)) && !self.head.cooked().is_utf8())
         {
             // we only fold utf-8/ascii for now
-            // `self` is Store/arena-allocated, so capturing its address as a
+            // `self` is arena-allocated, so capturing its address as a
             // `StoreRef` is sound.
             return Expr {
                 data: crate::expr::Data::ETemplate(StoreRef::from_bump(self)),
@@ -2087,12 +2104,12 @@ impl Template {
         debug_assert!(matches!(self.head, TemplateContents::Cooked(_)));
 
         if self.parts().is_empty() {
-            return Expr::init(core::mem::take(self.head.cooked_mut()), loc);
+            return Expr::allocate(bump, core::mem::take(self.head.cooked_mut()), loc);
         }
 
         let mut parts =
             bun_alloc::ArenaVec::<TemplatePart>::with_capacity_in(self.parts().len(), bump);
-        let mut head = Expr::init(core::mem::take(self.head.cooked_mut()), loc);
+        let mut head = Expr::allocate(bump, core::mem::take(self.head.cooked_mut()), loc);
         for part_src in self.parts() {
             // Field-wise copy (TemplatePart is not `Copy` only
             // because `EString` does not derive it; all fields are structurally `Copy`).
@@ -2108,24 +2125,26 @@ impl Template {
             match &part.value.data {
                 crate::expr::Data::ENumber(n) => {
                     if let Some(s) = n.to_string(bump) {
-                        part.value = Expr::init(EString::init(&s), part.value.loc);
+                        part.value = Expr::allocate(bump, EString::init(&s), part.value.loc);
                     }
                 }
                 crate::expr::Data::ENull(_) => {
-                    part.value = Expr::init(EString::init(b"null"), part.value.loc);
+                    part.value = Expr::allocate(bump, EString::init(b"null"), part.value.loc);
                 }
                 crate::expr::Data::EBoolean(b) => {
-                    part.value = Expr::init(
+                    part.value = Expr::allocate(
+                        bump,
                         EString::init(if b.value { &b"true"[..] } else { &b"false"[..] }),
                         part.value.loc,
                     );
                 }
                 crate::expr::Data::EUndefined(_) => {
-                    part.value = Expr::init(EString::init(b"undefined"), part.value.loc);
+                    part.value = Expr::allocate(bump, EString::init(b"undefined"), part.value.loc);
                 }
                 crate::expr::Data::EBigInt(value) => {
                     if !BigInt::has_radix(&value.value) {
-                        part.value = Expr::init(EString::init(&value.value), part.value.loc);
+                        part.value =
+                            Expr::allocate(bump, EString::init(&value.value), part.value.loc);
                     }
                 }
                 _ => {}
@@ -2141,7 +2160,7 @@ impl Template {
                             .e_string_mut()
                             .expect("infallible: variant checked")
                             .push(
-                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                Expr::allocate(bump, value.shallow_clone(), crate::Loc::EMPTY)
                                     .data
                                     .e_string_mut()
                                     .unwrap(),
@@ -2153,10 +2172,14 @@ impl Template {
                             .e_string_mut()
                             .expect("infallible: variant checked")
                             .push(
-                                Expr::init(core::mem::take(part.tail.cooked_mut()), part.tail_loc)
-                                    .data
-                                    .e_string_mut()
-                                    .unwrap(),
+                                Expr::allocate(
+                                    bump,
+                                    core::mem::take(part.tail.cooked_mut()),
+                                    part.tail_loc,
+                                )
+                                .data
+                                .e_string_mut()
+                                .unwrap(),
                             );
                     }
 
@@ -2168,7 +2191,7 @@ impl Template {
                     if prev_part.tail.cooked().is_utf8() {
                         if value.len() > 0 {
                             prev_part.tail.cooked_mut().push(
-                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                Expr::allocate(bump, value.shallow_clone(), crate::Loc::EMPTY)
                                     .data
                                     .e_string_mut()
                                     .unwrap(),
@@ -2177,10 +2200,14 @@ impl Template {
 
                         if part.tail.cooked().len() > 0 {
                             prev_part.tail.cooked_mut().push(
-                                Expr::init(core::mem::take(part.tail.cooked_mut()), part.tail_loc)
-                                    .data
-                                    .e_string_mut()
-                                    .unwrap(),
+                                Expr::allocate(
+                                    bump,
+                                    core::mem::take(part.tail.cooked_mut()),
+                                    part.tail_loc,
+                                )
+                                .data
+                                .e_string_mut()
+                                .unwrap(),
                             );
                         }
                     } else {
@@ -2203,7 +2230,8 @@ impl Template {
 
         // Arena-owned mutable slice; `into_bump_slice_mut()` preserves write
         // provenance for downstream mutators.
-        Expr::init(
+        Expr::allocate(
+            bump,
             Template {
                 tag: None,
                 parts: crate::StoreSlice::from_bump(parts),
@@ -2221,7 +2249,7 @@ impl Template {
 
 pub struct RegExp {
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
-    // at `Store::reset()` — see `nodes.rs` StoreStr docs).
+    // with the arena — see `nodes.rs` StoreStr docs).
     pub value: Str,
 
     /// This exists for JavaScript bindings
@@ -2295,7 +2323,7 @@ pub struct RequireResolveString {
 pub struct InlinedEnum {
     pub value: ExprNodeIndex,
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
-    // at `Store::reset()` — see `nodes.rs` StoreStr docs).
+    // with the arena — see `nodes.rs` StoreStr docs).
     pub comment: Str,
 }
 
@@ -2448,12 +2476,43 @@ mod json_tape_tests {
         let tape = TapeOwner::new();
         let a = tape.get().alloc_str(b"first");
         // Force a fresh chunk: bigger than what is left in the current one.
-        let big = vec![b'x'; JsonTape::STR_CHUNK + 1];
+        let big = vec![b'x'; 4097];
         let b = tape.get().alloc_str(&big);
         let c = tape.get().alloc_str(b"third");
         assert_eq!(a.slice(), b"first");
         assert_eq!(b.slice(), &big[..]);
         assert_eq!(c.slice(), b"third");
+    }
+
+    #[test]
+    fn strings_are_read_through_an_expr_and_after_into_rows() {
+        for is_decoded in [false, true] {
+            let mut tape = bun_ptr::AliasableBox::new(JsonTape::empty());
+            let value = match is_decoded {
+                true => tape.alloc_str(b"value"),
+                false => Str::new(b"value"),
+            };
+            let rows = [
+                prop(Str::new(b"a"), JsonValue::Null),
+                prop(Str::new(b"b"), JsonValue::String(value)),
+            ];
+            let (first, count) = tape.append_props(&rows, &[]);
+            // SAFETY: the tape's own pointer.
+            let object =
+                unsafe { ObjectJSON::new(tape.as_non_null(), first, count, true, Loc::EMPTY) };
+            let object = tape.alloc_node(object);
+            let root = Expr {
+                data: crate::ExprData::EObjectJSON(object),
+                loc: Loc::EMPTY,
+            };
+            let b = root.get(b"b").unwrap();
+            assert_eq!(b.as_utf8_string_literal(), Some(&b"value"[..]));
+
+            let rows = object.rows();
+            let tape = tape.into_box().into_rows();
+            let expected = (&b"b"[..], &b"value"[..]);
+            assert!(tape.string_valued_properties(rows).eq([expected]));
+        }
     }
 
     /// `Parser::new`'s arena arm roots the tape at the `&mut JsonTape` the

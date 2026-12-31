@@ -11,7 +11,7 @@ use bun_sys::{self, Fd, File, O};
 use crate::bin::Bin;
 use crate::dependency::{self, Behavior, Dependency};
 use crate::external_slice::ExternalSlice;
-use crate::install::{self as Install, PackageID, PackageManager, Subcommand};
+use crate::install::{PackageID, PackageManager, Subcommand};
 use crate::lockfile::{
     Format as LockfileFormat, LoadResult, LoadResultErr, LoadResultOk, LoadStep, Lockfile,
     Migrated, Package,
@@ -49,11 +49,11 @@ macro_rules! string_bytes {
 }
 pub(crate) use {sbuf, string_bytes};
 
-/// YAML and package.json strings are backed by the Store. The `'static` is the field's own
-/// lifetime.
+/// The `'static` is the field's own lifetime: the bytes are in the source or in the arena or tape of the parse.
 pub(crate) fn as_str(expr: &Expr) -> Option<&'static [u8]> {
     match &expr.data {
         ExprData::EString(s) if s.is_utf8() => Some(s.data.slice()),
+        ExprData::EStringJSON(s) => Some(s.data().slice()),
         _ => None,
     }
 }
@@ -65,7 +65,7 @@ pub(crate) fn get_str(expr: &Expr, key: &[u8]) -> Option<&'static [u8]> {
 /// Returns the entries of a mapping, or nothing for any other value.
 pub(crate) fn props(expr: &Expr) -> impl Iterator<Item = (&Expr, &Expr)> {
     let properties = match &expr.data {
-        ExprData::EObject(object) => object.properties.as_slice(),
+        ExprData::EObject(object) => object.properties.slice(),
         _ => &[],
     };
     properties
@@ -421,7 +421,6 @@ fn migrate_npm_lockfile(
     debug!("begin lockfile migration");
 
     manager.lockfile.init_empty();
-    Install::initialize_store();
 
     let json_src = bun_ast::Source::init_path_string(abs_path, data);
     let parsed_json = bun_parsers::json::ParsedJson::parse_json(&json_src, log)

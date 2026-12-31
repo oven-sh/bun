@@ -1,21 +1,35 @@
 //! Implements [`Host`], the parser interface that the compiler needs, on top of a [`Converted`] function.
 
 use crate::convert::Converted;
+use bun_alloc::AstArena;
 use bun_ast::{Expr, ImportKind, ImportRecord, Loc, Ref, Symbol, scope::Members};
+use bun_lint::ast::File;
 use bun_react_compiler::{Host, JsxImportKind};
 
-pub(crate) struct LintHost<'c> {
+pub(crate) struct LintHost<'c, 'a> {
     converted: &'c Converted<'c>,
-    source: &'c [u8],
+    file: &'a File<'a>,
+    arena: &'c AstArena<'c>,
 }
 
-impl<'c> LintHost<'c> {
-    pub(crate) fn new(converted: &'c Converted<'c>, source: &'c [u8]) -> Self {
-        LintHost { converted, source }
+impl<'c, 'a> LintHost<'c, 'a> {
+    pub(crate) fn new(
+        converted: &'c Converted<'c>,
+        file: &'a File<'a>,
+        arena: &'c AstArena<'c>,
+    ) -> Self {
+        LintHost {
+            converted,
+            file,
+            arena,
+        }
     }
 }
 
-impl Host for LintHost<'_> {
+impl Host for LintHost<'_, '_> {
+    fn arena(&self) -> &AstArena<'_> {
+        self.arena
+    }
     fn symbols(&self) -> &[Symbol<'_>] {
         &self.converted.symbols
     }
@@ -43,7 +57,7 @@ impl Host for LintHost<'_> {
         is_outside.copied().unwrap_or(true)
     }
     fn source(&self) -> &[u8] {
-        self.source
+        self.file.text()
     }
     fn ref_name(&self, ref_: Ref) -> &[u8] {
         let symbol = self.converted.symbols.get(ref_.inner_index() as usize);

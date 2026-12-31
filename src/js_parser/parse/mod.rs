@@ -572,9 +572,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             extends,
             close_brace_loc,
             // `class_opts` holds a shared slice; the visit pass writes to this one.
-            ts_decorators: ExprNodeList::from_arena_slice(class_opts.ts_decorators)
-                .leak()
-                .into(),
+            ts_decorators: ExprNodeList::from_slice_in(class_opts.ts_decorators, p.arena).into(),
             class_keyword,
             body_loc,
             properties: bun_ast::StoreSlice::new_mut(properties.into_bump_slice_mut()),
@@ -674,7 +672,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_paren_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseParen)?;
         Ok(ExprListLoc {
-            list: ExprNodeList::from_arena_slice(&args),
+            list: ExprNodeList::from_slice_in(&args, p.arena),
             loc: close_paren_loc,
         })
     }
@@ -755,7 +753,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             {
                 p.lexer.next()?;
                 let rhs = p.parse_expr(Level::Comma)?;
-                item = Expr::assign(item, rhs);
+                item = Expr::assign(p.arena, item, rhs);
             }
 
             items_list.push(item);
@@ -958,7 +956,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 E::Call {
                     target: async_expr,
                     kind: E::CallKind::Plain,
-                    args: ExprNodeList::from_arena_slice(items),
+                    args: ExprNodeList::from_slice_in(items, p.arena),
                     ..Default::default()
                 },
                 loc,
@@ -966,7 +964,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Is this a chain of expressions and comma operators?
-        if let Some(mut value) = items.iter().copied().reduce(Expr::join_with_comma) {
+        if let Some(mut value) =
+            (items.iter().copied()).reduce(|left, right| left.join_with_comma(p.arena, right))
+        {
             p.log_expr_errors(&mut errors);
             if spread_range.len > 0 {
                 p.log()
@@ -1787,7 +1787,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let directive = S::Directive {
             value: bun_ast::StoreStr::new(value),
         };
-        Some(Stmt::alloc(directive, loc).data)
+        Some(p.s(directive, loc).data)
     }
 
     pub(crate) fn parse_stmts_up_to(

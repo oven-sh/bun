@@ -1,7 +1,6 @@
-use bun_collections::VecExt;
 use std::sync::Arc;
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::AstArena;
 use bun_archive::input::Input;
 use bun_core::MutableString;
 use bun_core::UnwrapOrOom as _;
@@ -254,10 +253,9 @@ impl UpgradeCommand {
         let log = bun_ast::Log::init();
         let source =
             bun_ast::Source::init_path_string(b"releases.json", metadata_body.list.as_slice());
-        bun_ast::initialize_store();
         // `JSON::parse_utf8` needs a bump arena; this is a one-shot
         // CLI path so use the process-lifetime CLI arena.
-        let bump: &'static Bump = crate::cli::cli_arena();
+        let bump: &'static AstArena<'static> = crate::cli::cli_arena().alloc_ast_arena();
         let expr = match JSON::parse_utf8(&source, &log, bump) {
             Ok(e) => e,
             Err(err) => {

@@ -40,8 +40,7 @@ use crate::update_request::{UpdateRequest, VersionSource};
 use crate::{
     self as Install, DependencyID, ExternalSlice, Features, OptionalPackageID, PackageID,
     PackageManager, PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash,
-    dependency, dependency::Dependency, dependency::DependencyExt as _, initialize_store,
-    npm as Npm,
+    dependency, dependency::Dependency, dependency::DependencyExt as _, npm as Npm,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -621,7 +620,6 @@ impl Lockfile {
 
         if lockfile_format == LockfileFormat::Text {
             let source = bun_ast::Source::init_path_string(b"bun.lock", buf.as_slice());
-            initialize_store();
             let parsed = match JSON::ParsedJson::parse_package_json(&source, log) {
                 Ok(j) => j,
                 Err(e) => return LoadResultErr::of(LoadStep::ParseFile, e.into(), lockfile_format),

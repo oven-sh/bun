@@ -1,21 +1,10 @@
 //! Thread-local arena allocator for AST-interior `Vec`s.
 //!
-//! Strategy B for the require-cache ESM leak (docs/BABYLIST_REPLACEMENT.md):
-//! `G::DeclList` / `G::PropertyList` / `ExprNodeList` / `ClassStaticBlock::stmts`
-//! use global-heap `Vec<T>`. The AST *nodes*
-//! that embed those `Vec` headers live in `ASTMemoryAllocator`'s `MimallocArena`
-//! and are bulk-freed (no `Drop`) on `enter()` → `arena.reset()`, so the global
-//! buffers leak — one full AST's worth of `Vec` backing storage per imported
-//! module in `RuntimeTranspilerStore`.
-//!
 //! `AstAlloc` is a ZST `core::alloc::Allocator` that routes `allocate`/`grow`
 //! to the thread's active [`AstAllocState`] (installed by
-//! `ASTMemoryAllocator::push`/`Scope::enter` and friends), and makes
+//! [`ScopedAstAlloc`]), and makes
 //! `deallocate` a **no-op**. Everything allocated through a state is bulk-freed
-//! when its owner resets or releases it. When no state is installed the
-//! allocator falls back to global mimalloc (`mi_malloc`), matching the
-//! pre-Strategy-B behaviour for the bundler / `Stmt.Data.Store` block-store
-//! path.
+//! when its owner releases it. When no state is installed the allocator falls back to global mimalloc (`mi_malloc`).
 //!
 //! `deallocate` being a no-op preserves the `Expr::Data::clone_in` invariant
 //! (`src/js_parser/ast/Expr.rs:2178`): payloads are `core::ptr::read`-copied
@@ -25,12 +14,13 @@
 //! the bitwise copy sound.
 //!
 //! Placed in `bun_alloc` (not `js_parser`) so that `bun_ast::
-//! ExprNodeList` and `bun_collections::VecExt` — both below `js_parser` in the
+//! G::DeclList` and `bun_collections::VecExt` — both below `js_parser` in the
 //! crate graph — can name `Vec<T, AstAlloc>`.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::cell::Cell;
-use core::mem::MaybeUninit;
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
 
 use crate::{MimallocArena, mimalloc};
@@ -56,13 +46,8 @@ const BUMP_CHUNK: usize = 16 * 1024;
 pub struct AstAllocState {
     /// Offset of the next free byte in `bump_chunk`.
     bump_cursor: usize,
-    /// Spill target for allocations the chunk can't serve. Set by the
-    /// installing scope from its own arena ([`Self::set_spill_heap`]); the
-    /// installer guarantees the heap outlives the installed window. `None` when
-    /// the installer has no arena — `owned_spill` is then created lazily.
-    spill: Option<&'static mimalloc::Heap>,
-    /// Backing storage for `spill` when no borrowed target was provided.
-    owned_spill: Option<MimallocArena>,
+    /// For what the chunk can't serve: the heap of the arena that the installing [`ScopedAstAlloc`] borrows.
+    spill: &'static mimalloc::Heap,
     /// Inline small-allocation buffer.
     bump_chunk: [MaybeUninit<u8>; BUMP_CHUNK],
 }
@@ -72,31 +57,9 @@ impl AstAllocState {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
             bump_cursor: 0,
-            spill: None,
-            owned_spill: None,
+            spill: mimalloc::mi_heap_main(),
             bump_chunk: [MaybeUninit::uninit(); BUMP_CHUNK],
         })
-    }
-
-    /// Bulk-free everything allocated through this state. Any pointer
-    /// previously returned by [`AstAlloc`] under this state is invalidated.
-    #[inline]
-    pub fn reset(&mut self) {
-        self.bump_cursor = 0;
-        self.spill = None;
-        self.owned_spill = None;
-    }
-
-    /// Point spill allocations at `heap` (the installing scope's arena), which
-    /// must outlive the installed window. Called on every install so an arena
-    /// reset between installs is picked up.
-    #[inline]
-    pub fn set_spill_heap(&mut self, heap: &'static mimalloc::Heap) {
-        debug_assert!(
-            self.owned_spill.is_none(),
-            "AstAllocState: switching an owned spill heap to a borrowed one would strand its contents"
-        );
-        self.spill = Some(heap);
     }
 
     /// Carve `size` bytes at `align` (a power of two `<= MI_MAX_ALIGN_SIZE`)
@@ -111,19 +74,6 @@ impl AstAllocState {
         let block = self.bump_chunk.get_mut(start..)?.get_mut(..size)?;
         self.bump_cursor = start + size;
         Some(block.as_mut_ptr().cast())
-    }
-
-    /// The state's spill `mi_heap_t`: the borrowed target installed by
-    /// [`Self::set_spill_heap`], or a lazily created owned heap when none was
-    /// provided.
-    #[inline]
-    fn heap_ptr(&mut self) -> &'static mimalloc::Heap {
-        if let Some(heap) = self.spill {
-            return heap;
-        }
-        let heap = self.owned_spill.insert(MimallocArena::new()).heap_ptr();
-        self.spill = Some(heap);
-        heap
     }
 }
 
@@ -162,7 +112,7 @@ fn active_state<'a>() -> Option<&'a mut AstAllocState> {
 
 /// Take the recycled spare state for this thread, or allocate a fresh one.
 #[inline]
-pub fn acquire_state() -> Box<AstAllocState> {
+fn acquire_state() -> Box<AstAllocState> {
     AST_ALLOC_SPARE
         .try_with(Cell::take)
         .ok()
@@ -173,8 +123,8 @@ pub fn acquire_state() -> Box<AstAllocState> {
 /// Bulk-free `state`'s allocations and park the clean box in the recycler.
 /// If the slot is occupied (or the thread is tearing down) the box is freed.
 #[inline]
-pub fn release_state(mut state: Box<AstAllocState>) {
-    state.reset();
+fn release_state(mut state: Box<AstAllocState>) {
+    state.bump_cursor = 0;
     drop(AST_ALLOC_SPARE.try_with(|slot| slot.replace(Some(state))));
 }
 
@@ -182,82 +132,40 @@ pub fn release_state(mut state: Box<AstAllocState>) {
 /// caller passes the previous occupant back when its scope exits; `None`
 /// detaches to the global-mimalloc fallback.
 #[inline]
-pub fn swap_state(state: Option<Box<AstAllocState>>) -> Option<Box<AstAllocState>> {
+fn swap_state(state: Option<Box<AstAllocState>>) -> Option<Box<AstAllocState>> {
     AST_ALLOC.replace(state)
 }
 
-/// Address of the active state (null when none is installed). Identity checks
-/// only; never dereferenced.
-#[inline]
-pub fn active_state_id() -> *const AstAllocState {
-    // SAFETY: see `active_state` — shared read of the thread-local slot.
-    unsafe { (*AST_ALLOC.as_ptr()).as_deref() }.map_or(core::ptr::null(), core::ptr::from_ref)
-}
-
-/// Bulk-free the *installed* state in place. For owners that keep their state
-/// installed across resets and so cannot reach the box through their own
-/// field. No-op when no state is installed.
-#[inline]
-pub fn reset_active_state() {
-    if let Some(state) = active_state() {
-        state.reset();
-    }
-}
-
-/// [`AstAllocState::set_spill_heap`] on the *installed* state. No-op when no
-/// state is installed.
-#[inline]
-pub fn set_active_spill_heap(heap: &'static mimalloc::Heap) {
-    if let Some(state) = active_state() {
-        state.set_spill_heap(heap);
-    }
-}
-
-/// RAII guard: for its lifetime, [`AstAlloc`] allocates on **global** mimalloc
-/// instead of the active per-parse state. Use when constructing
-/// `AstVec`/`StoreRef` data that must outlive the current parse arena
-/// (e.g. `Expr::deep_clone` for `WorkspacePackageJSONCache`). Without this,
-/// the next `ASTMemoryAllocator::reset()` frees buffers the cache still holds.
-///
-/// Restores the prior state on drop, so it nests correctly inside an
-/// `ASTMemoryAllocator` scope.
-pub struct DetachAstHeap(Option<Box<AstAllocState>>);
-impl DetachAstHeap {
-    #[inline]
-    pub fn new() -> Self {
-        Self(swap_state(None))
-    }
-}
-impl Drop for DetachAstHeap {
-    #[inline]
-    fn drop(&mut self) {
-        let displaced = swap_state(self.0.take());
-        debug_assert!(
-            displaced.is_none(),
-            "AstAlloc scope installed during a DetachAstHeap window was not uninstalled"
-        );
-    }
-}
-
 /// RAII scope that installs a fresh (or recycled) [`AstAllocState`] for its
-/// lifetime and bulk-frees everything allocated through it on drop. For
-/// callers that want arena-lifetime `AstVec`s without an `ASTMemoryAllocator`.
-pub struct ScopedAstAlloc {
+/// lifetime and bulk-frees everything allocated through it on drop.
+pub struct ScopedAstAlloc<'a> {
     prev: Option<Box<AstAllocState>>,
+    /// Behind a raw pointer, so that the guard stays on its thread.
+    _spill: PhantomData<*const &'a MimallocArena>,
 }
-impl ScopedAstAlloc {
-    /// Install a state whose spill allocations land in `spill_heap`, which
-    /// must stay live (and not be reset) for the guard's entire lifetime.
+impl<'a> ScopedAstAlloc<'a> {
+    /// Install a state whose spill allocations land in `spill_arena`.
     #[inline]
-    pub fn with_spill(spill_heap: &'static mimalloc::Heap) -> Self {
-        let mut state = acquire_state();
-        state.set_spill_heap(spill_heap);
+    pub fn with_spill(spill_arena: &'a MimallocArena) -> Self {
+        Self::with_state(None, spill_arena)
+    }
+
+    /// [`Self::with_spill`], going on with what [`Self::into_state`] returned for the same arena.
+    pub fn with_state(state: Option<Box<AstAllocState>>, spill_arena: &'a MimallocArena) -> Self {
+        let mut state = state.unwrap_or_else(acquire_state);
+        state.spill = spill_arena.heap_ptr();
         Self {
             prev: swap_state(Some(state)),
+            _spill: PhantomData,
         }
     }
+
+    /// Ends the scope without freeing: its `AstVec`s live as long as the result and the arena.
+    pub fn into_state(self) -> Option<Box<AstAllocState>> {
+        swap_state(ManuallyDrop::new(self).prev.take())
+    }
 }
-impl Drop for ScopedAstAlloc {
+impl Drop for ScopedAstAlloc<'_> {
     #[inline]
     fn drop(&mut self) {
         match swap_state(self.prev.take()) {
@@ -318,21 +226,18 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
             return p;
         }
     }
-    mimalloc::patient::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align())
-        .cast()
+    mimalloc::patient::mi_heap_malloc_auto_align(state.spill, layout.size(), layout.align()).cast()
 }
 
 // SAFETY:
 // - `allocate`/`grow` return blocks carved from the active state's inline
 //   chunk, from `mi_heap_malloc[_aligned]` on its spill heap, or from global
 //   `mi_malloc[_aligned]` when no state is installed; all satisfy `layout`.
-//   State-owned blocks are bulk-freed when the owner resets/releases the
-//   state.
+//   State-owned blocks are bulk-freed when the owner releases the state.
 // - `deallocate` is a no-op (permitted: the trait only requires that memory
 //   *may* be reclaimed). This preserves the `Expr::Data::clone_in` invariant
 //   (two `Vec` headers may alias one buffer; neither frees it). Under the
-//   global fallback the buffer leaks until process exit — the documented
-//   pre-Strategy-B status quo.
+//   global fallback the buffer leaks until process exit.
 // - `grow` tries `mi_expand` (extend the existing block in place — never moves
 //   it, so it stays in whatever heap owns it) *only when `old.size() > BUMP_MAX`*:
 //   a smaller block may be a bump-chunk interior pointer (see `heap_alloc`), on
@@ -345,7 +250,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
 //   thread (`BundleV2::create_linker_graph` does exactly this), so passing it to
 //   `mi_realloc` would be unsound. The old block is abandoned (same leak
 //   semantics as `deallocate` — and under a state it, like every other block,
-//   is reclaimed when the owner resets the state).
+//   is reclaimed when the owner releases the state).
 // - `allocate_zeroed` is `mi_*zalloc` (skips the redundant `memset` mimalloc
 //   would otherwise need over already-zero OS pages); same lifetime as
 //   `allocate`.
@@ -353,7 +258,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
 //   the "pointers may be freed by any clone" requirement is satisfied.
 // - `Send + Sync` (auto-derived for a fieldless ZST) is sound: each call reads
 //   the *calling* thread's `AST_ALLOC`, and allocation is gated to that thread
-//   by `ASTMemoryAllocator`'s single-threaded contract (see
+//   by the spill arena's single-threaded contract (see
 //   `MimallocArena::assert_owning_thread`). The no-op
 //   `deallocate` removes the only cross-thread hazard a `Vec<_,A>: Send` would
 //   otherwise introduce.
@@ -373,7 +278,7 @@ unsafe impl Allocator for AstAlloc {
         let (size, align) = (layout.size(), layout.align());
         let p = match active_state() {
             None => mimalloc::patient::mi_zalloc_auto_align(size, align),
-            Some(state) => mimalloc::patient::mi_heap_zalloc_aligned(state.heap_ptr(), size, align),
+            Some(state) => mimalloc::patient::mi_heap_zalloc_aligned(state.spill, size, align),
         };
         alloc_result(p.cast::<u8>(), layout.size())
     }
@@ -382,7 +287,7 @@ unsafe impl Allocator for AstAlloc {
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // Unconditional no-op — see SAFETY block above and the module doc's
         // `Expr::Data::clone_in` invariant. Under an installed state the block
-        // is reclaimed when the owner resets/releases the state; under the
+        // is reclaimed when the owner releases the state; under the
         // global fallback it leaks (cannot prove `ptr`'s provenance).
         let _ = (ptr, layout);
     }
@@ -427,7 +332,7 @@ unsafe impl Allocator for AstAlloc {
         // Slow path: allocate-new (possibly bump-carved) + copy + abandon-old.
         // Not `mi_realloc`: `ptr` may be a bump-chunk interior pointer or a
         // block from another scope's heap (see SAFETY above); the old block is
-        // reclaimed when its owning state is reset.
+        // reclaimed when its owning state is released.
         let p = NonNull::new(heap_alloc(new)).ok_or(AllocError)?;
         // SAFETY: `p` is a fresh `new.size()`-byte block disjoint from `ptr`;
         // `old.size()` bytes at `ptr` are initialized per the `grow` contract;

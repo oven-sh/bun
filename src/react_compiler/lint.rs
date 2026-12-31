@@ -168,7 +168,7 @@ fn run(
         true => None,
         false => Some(&is_followed),
     };
-    pipeline::run_analysis_passes(&mut hir, env, context, is_followed)?;
+    pipeline::run_analysis_passes(host.arena(), &mut hir, env, context, is_followed)?;
     if late_passes.run(&hir, env) {
         debug_assert!(
             was_followed.get(),

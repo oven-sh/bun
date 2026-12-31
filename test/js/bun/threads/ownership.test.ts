@@ -172,6 +172,7 @@ test.concurrent.skipIf(isWindows).each([
   expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
 });
 
+// Windows has no createSocketPair().
 test.concurrent.skipIf(isWindows).each([
   ["joins", "new Thread(other).join();"],
   ["waits for", `new Thread(other); Atomics.wait(state, "isDone", 0);`],

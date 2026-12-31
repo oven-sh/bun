@@ -475,7 +475,7 @@ describe.concurrent("an exit with 0 under bun test", () => {
   test("keeps a failure under --parallel", async () => {
     using dir = tempDir("threads-same-thread", { "a.test.js": fails + asFileEnds, "b.test.js": exits("") });
     const result = await run([bunExe(), "test", "--useJSThreads", "--parallel=2", String(dir)]);
-    expect(result).toMatchObject({ stderr: expect.stringContaining("(fail) fails"), exitCode: 1 });
+    expect(result).toMatchObject({ stderr: expect.stringContaining("worker crashed: exit code 1"), exitCode: 1 });
   });
 
   test("keeps a failure for low coverage, on a Thread", async () => {
@@ -489,6 +489,7 @@ describe.concurrent("an exit with 0 under bun test", () => {
             Atomics.store(state, "isExiting", 1);
             Atomics.notify(state, "isExiting");
             while (!process.exitCode) Bun.sleepSync(1);
+            console.error("exits with 0");
             process.exit(0);
           });
           new Thread(() => process.exit(0));
@@ -496,7 +497,7 @@ describe.concurrent("an exit with 0 under bun test", () => {
         });`,
     });
     const result = await run([bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--coverage"]);
-    expect(result).toMatchObject({ stderr: expect.stringMatching(/1 pass\s+0 fail/), exitCode: 1 });
+    expect(result).toMatchObject({ stderr: expect.stringMatching(/1 pass\s+0 fail[^]*exits with 0/), exitCode: 1 });
   });
 });
 

@@ -245,12 +245,12 @@ struct SequenceConverter {
     using GenericConverter = GenericSequenceConverter<IDLType, VectorType>;
     using ReturnType = typename GenericConverter::ReturnType;
 
+    // These take a hole for undefined, so the caller holds the array's lock from its test of the iterator protocol on.
     template<Bun::IDLConversionContext Ctx>
     static ReturnType convertArray(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSArray* array, Ctx& ctx)
     {
         auto& vm = lexicalGlobalObject.vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        JSC::SharedCellLocker locker { array };
         unsigned length = array->length();
 
         ReturnType result;
@@ -301,7 +301,6 @@ struct SequenceConverter {
     {
         auto& vm = lexicalGlobalObject.vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        JSC::SharedCellLocker locker { array };
         unsigned length = array->length();
 
         ReturnType result;
@@ -352,10 +351,10 @@ struct SequenceConverter {
             RELEASE_AND_RETURN(scope, (GenericConverter::convert(lexicalGlobalObject, object, ctx)));
 
         JSC::JSArray* array = JSC::asArray(object);
-        if (!array->isIteratorProtocolFastAndNonObservable())
-            RELEASE_AND_RETURN(scope, (GenericConverter::convert(lexicalGlobalObject, object, ctx)));
+        if (JSC::SharedCellLocker locker { array }; array->isIteratorProtocolFastAndNonObservable())
+            RELEASE_AND_RETURN(scope, (convertArray(lexicalGlobalObject, array, ctx)));
 
-        RELEASE_AND_RETURN(scope, (convertArray(lexicalGlobalObject, array, ctx)));
+        RELEASE_AND_RETURN(scope, (GenericConverter::convert(lexicalGlobalObject, object, ctx)));
     }
 
     template<Bun::IDLConversionContext Ctx>
@@ -407,10 +406,10 @@ struct SequenceConverter {
             RELEASE_AND_RETURN(scope, (GenericConverter::convert(lexicalGlobalObject, object, std::forward<ExceptionThrower>(exceptionThrower))));
 
         JSC::JSArray* array = JSC::asArray(object);
-        if (!array->isIteratorProtocolFastAndNonObservable())
-            RELEASE_AND_RETURN(scope, (GenericConverter::convert(lexicalGlobalObject, object, std::forward<ExceptionThrower>(exceptionThrower))));
+        if (JSC::SharedCellLocker locker { array }; array->isIteratorProtocolFastAndNonObservable())
+            RELEASE_AND_RETURN(scope, (convertArray(lexicalGlobalObject, array, std::forward<ExceptionThrower>(exceptionThrower))));
 
-        RELEASE_AND_RETURN(scope, (convertArray(lexicalGlobalObject, array, std::forward<ExceptionThrower>(exceptionThrower))));
+        RELEASE_AND_RETURN(scope, (GenericConverter::convert(lexicalGlobalObject, object, std::forward<ExceptionThrower>(exceptionThrower))));
     }
 
     static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSObject* object, JSC::JSValue method)
@@ -422,10 +421,10 @@ struct SequenceConverter {
             return GenericConverter::convert(lexicalGlobalObject, object, method);
 
         JSC::JSArray* array = JSC::asArray(object);
-        if (!array->isIteratorProtocolFastAndNonObservable())
-            return GenericConverter::convert(lexicalGlobalObject, object, method);
+        if (JSC::SharedCellLocker locker { array }; array->isIteratorProtocolFastAndNonObservable())
+            return convertArray(lexicalGlobalObject, array);
 
-        return convertArray(lexicalGlobalObject, array);
+        return GenericConverter::convert(lexicalGlobalObject, object, method);
     }
 };
 

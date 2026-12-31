@@ -1007,6 +1007,24 @@ const cases: Record<string, () => unknown> = {
     assert.equal(gate.notFound, 0);
   },
 
+  "an array argument that has or inherits an element at every moment"() {
+    const holder = { __proto__: Array.prototype, 2: "+c" };
+    const make = () => Array.of("+a", "+b", "+c");
+    const hunk = { oldStart: 1, lines: make() };
+    whileChanging(
+      step => {
+        const lines = make();
+        Atomics.store(hunk, "lines", lines);
+        for (let delay = step % 32; delay; delay--) Atomics.load(hunk, "oldStart");
+        Object.setPrototypeOf(lines, holder);
+        delete lines[2];
+      },
+      () => {
+        for (let i = 0; i < 30; i++) assert.equal(Bun.diff.applyPatch("", [hunk]), "a\nb\nc\n");
+      },
+    );
+  },
+
   "FormData.from() of bytes that change"() {
     const bytes = Buffer.alloc(1 << 14, "a");
     whileChanging(

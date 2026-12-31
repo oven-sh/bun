@@ -761,7 +761,8 @@ where
             deflate
         } else if !is_101 {
             let status = BunString::create_format(format_args!("{}", response.status_code));
-            return self.fail(ErrorCode::Expected101StatusCode, BunString::EMPTY, status);
+            let code = ErrorCode::Expected101StatusCode(response.status_code as u16);
+            return self.fail(code, BunString::EMPTY, status);
         } else {
             match self.validate_upgrade(response) {
                 Ok(deflate) => deflate,
@@ -827,7 +828,7 @@ where
             let code = if response.status_code == 407 {
                 ErrorCode::ProxyAuthenticationRequired
             } else {
-                ErrorCode::ProxyConnectFailed
+                ErrorCode::ProxyConnectFailed(response.status_code as u16)
             };
             let mut status_line = response.status_code.to_string().into_bytes();
             if !response.status_text().is_empty() {

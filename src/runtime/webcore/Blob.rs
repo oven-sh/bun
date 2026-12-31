@@ -4498,6 +4498,57 @@ fn is_open_ended(slice: &Blob) -> bool {
     slice.offset.get().saturating_add(slice.size.get()) >= MAX_SIZE
 }
 
+/// Prepares a slice of a file for a command that runs in `dir`, where a relative path starts.
+pub(crate) fn locate_file_slice(blob: &Blob, dir: &[u8]) {
+    if !is_slice_of_its_own(blob) {
+        return;
+    }
+    let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return;
+    };
+    if let PathOrFileDescriptor::Path(path) = &file.pathlike
+        && !dir.is_empty()
+        && !bun_paths::is_absolute(path.slice())
+    {
+        let parts = [dir, path.slice()];
+        // Keeps `..` on POSIX, which follows a link before it goes up.
+        let path = match cfg!(windows) {
+            true => bun_paths::Path::resolve(&parts),
+            false => bun_paths::Path::from_parts(&parts),
+        };
+        let path = PathOrFileDescriptor::Path(PathLike::owned(path.as_bytes().to_vec()));
+        let store = Store::init_file(path, None);
+        blob.store.set(store.ok());
+    }
+    count_from_known_end(blob);
+}
+
+/// `slice(-7)` of a missing file counts from `MAX_SIZE`. This counts from the size of the file that `slice` has now.
+fn count_from_known_end(slice: &Blob) {
+    const FROM_END: SizeType = MAX_SIZE / 2;
+    let start = slice.offset.get();
+    let end = start.saturating_add(slice.size.get()).min(MAX_SIZE);
+    if start < FROM_END && (end < FROM_END || end == MAX_SIZE) {
+        return;
+    }
+    let Some(store::Data::File(file)) = slice.store().map(|store| &store.data) else {
+        return;
+    };
+    if let Some(file_size) = (stat_file(file).ok()).and_then(|stat| size_of_regular_file(&stat)) {
+        let [start, end] = [start, end].map(|index| match index < FROM_END {
+            true => index,
+            false => file_size.saturating_sub(MAX_SIZE - index.min(MAX_SIZE)),
+        });
+        slice.offset.set(start);
+        slice.size.set(end.saturating_sub(start));
+    }
+}
+
+/// `check_readable` for a file that has not been looked at yet.
+pub(crate) fn check_file_opens(file: &store::File) -> bun_sys::Result<()> {
+    check_readable(&file.pathlike, &stat_file(file)?)
+}
+
 /// What a child process reads for a slice of a file. Not the file itself, whose position is not where every program starts to read.
 pub(crate) enum PartForChild {
     Bytes(Vec<u8>),

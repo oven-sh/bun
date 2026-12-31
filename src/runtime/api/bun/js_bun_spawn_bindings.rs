@@ -547,73 +547,6 @@ fn spawn_maybe_sync(
 
             argv = get_argv(cx.global(), cmd_value, path, cwd, argv0)?;
 
-            if let Some(stdio_val) = args.get(cx.global(), "stdio")? {
-                if !stdio_val.is_empty_or_undefined_or_null() {
-                    if stdio_val.js_type().is_array() {
-                        let mut stdio_iter = stdio_val.array_iterator(cx.global())?;
-                        let mut i: i32 = 0;
-                        while let Some(value) = stdio_iter.next()? {
-                            Stdio::extract(&mut stdio[i as usize], cx, i, value, flavor)?;
-                            if i == 2 {
-                                break;
-                            }
-                            i += 1;
-                        }
-                        i += 1;
-
-                        while let Some(value) = stdio_iter.next()? {
-                            // extract() leaves `out_stdio` untouched when `value` is undefined, so this
-                            // must be initialized to a sane default instead of `undefined`.
-                            let mut new_item: Stdio = Stdio::Ignore;
-                            Stdio::extract(&mut new_item, cx, i, value, flavor)?;
-
-                            let opt = match new_item.as_spawn_option(i) {
-                                stdio::ResultT::Result(opt) => opt,
-                                stdio::ResultT::Err(e) => {
-                                    return Err(e.throw_js(cx.global()));
-                                }
-                            };
-                            let is_ipc = matches!(opt, SpawnOptionsStdio::Ipc);
-                            if is_ipc {
-                                ipc_channel = i32::try_from(extra_fds.len()).expect("int cast");
-                            }
-                            extra_fds.push(opt);
-                            i += 1;
-                        }
-                    } else {
-                        return Err(cx
-                            .global()
-                            .throw_invalid_arguments(format_args!("stdio must be an array")));
-                    }
-                }
-            } else {
-                if let Some(value) = args.get(cx.global(), "stdin")? {
-                    Stdio::extract(&mut stdio[0], cx, 0, value, flavor)?;
-                }
-
-                if let Some(value) = args.get(cx.global(), "stderr")? {
-                    Stdio::extract(&mut stdio[2], cx, 2, value, flavor)?;
-                }
-
-                if let Some(value) = args.get(cx.global(), "stdout")? {
-                    Stdio::extract(&mut stdio[1], cx, 1, value, flavor)?;
-                }
-            }
-
-            if flavor == Flavor::Async {
-                if let Some(lazy_val) = args.get(cx.global(), "lazy")? {
-                    if let Some(lazy_val) = lazy_val.get_boolean() {
-                        lazy = lazy_val;
-                    }
-                }
-            }
-
-            if let Some(detached_val) = args.get(cx.global(), "detached")? {
-                if let Some(detached_val) = detached_val.get_boolean() {
-                    detached = detached_val;
-                }
-            }
-
             // Node semantics: uid/gid are int32s passed through to the OS
             // (negative values are cast to uid_t/gid_t, matching libuv).
             if let Some(uid_value) = args.get(cx.global(), "uid")? {
@@ -645,6 +578,90 @@ fn spawn_maybe_sync(
                         },
                     )?;
                     gid = Some(gid_int as u32);
+                }
+            }
+
+            // Where the child opens a `Bun.file()`. On Windows that comes before the change of directory, and on macOS if
+            // the system's `posix_spawn` runs the command.
+            let opens_in_cwd = match cfg!(target_os = "macos") {
+                true => uid.is_some() || gid.is_some(),
+                false => !cfg!(windows),
+            };
+            let stdio_cwd: &[u8] = match user_specified_cwd && opens_in_cwd {
+                true => cwd,
+                false => b"",
+            };
+            if let Some(stdio_val) = args.get(cx.global(), "stdio")? {
+                if !stdio_val.is_empty_or_undefined_or_null() {
+                    if stdio_val.js_type().is_array() {
+                        let mut stdio_iter = stdio_val.array_iterator(cx.global())?;
+                        let mut i: i32 = 0;
+                        while let Some(value) = stdio_iter.next()? {
+                            Stdio::extract(
+                                &mut stdio[i as usize],
+                                cx,
+                                i,
+                                value,
+                                flavor,
+                                stdio_cwd,
+                            )?;
+                            if i == 2 {
+                                break;
+                            }
+                            i += 1;
+                        }
+                        i += 1;
+
+                        while let Some(value) = stdio_iter.next()? {
+                            // extract() leaves `out_stdio` untouched when `value` is undefined, so this
+                            // must be initialized to a sane default instead of `undefined`.
+                            let mut new_item: Stdio = Stdio::Ignore;
+                            Stdio::extract(&mut new_item, cx, i, value, flavor, stdio_cwd)?;
+
+                            let opt = match new_item.as_spawn_option(i) {
+                                stdio::ResultT::Result(opt) => opt,
+                                stdio::ResultT::Err(e) => {
+                                    return Err(e.throw_js(cx.global()));
+                                }
+                            };
+                            let is_ipc = matches!(opt, SpawnOptionsStdio::Ipc);
+                            if is_ipc {
+                                ipc_channel = i32::try_from(extra_fds.len()).expect("int cast");
+                            }
+                            extra_fds.push(opt);
+                            i += 1;
+                        }
+                    } else {
+                        return Err(cx
+                            .global()
+                            .throw_invalid_arguments(format_args!("stdio must be an array")));
+                    }
+                }
+            } else {
+                if let Some(value) = args.get(cx.global(), "stdin")? {
+                    Stdio::extract(&mut stdio[0], cx, 0, value, flavor, stdio_cwd)?;
+                }
+
+                if let Some(value) = args.get(cx.global(), "stderr")? {
+                    Stdio::extract(&mut stdio[2], cx, 2, value, flavor, stdio_cwd)?;
+                }
+
+                if let Some(value) = args.get(cx.global(), "stdout")? {
+                    Stdio::extract(&mut stdio[1], cx, 1, value, flavor, stdio_cwd)?;
+                }
+            }
+
+            if flavor == Flavor::Async {
+                if let Some(lazy_val) = args.get(cx.global(), "lazy")? {
+                    if let Some(lazy_val) = lazy_val.get_boolean() {
+                        lazy = lazy_val;
+                    }
+                }
+            }
+
+            if let Some(detached_val) = args.get(cx.global(), "detached")? {
+                if let Some(detached_val) = detached_val.get_boolean() {
+                    detached = detached_val;
                 }
             }
 

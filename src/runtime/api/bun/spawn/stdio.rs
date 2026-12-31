@@ -259,11 +259,12 @@ impl Stdio {
         i: i32,
         body: &mut webcore::body::Value,
         flavor: Flavor,
+        cwd: &[u8],
     ) -> JsResult<()> {
         body.to_blob_if_possible();
 
         if let Some(blob) = body.try_use_as_any_blob() {
-            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor, cwd);
         }
 
         if matches!(body, webcore::body::Value::Locked(_)) {
@@ -306,6 +307,7 @@ impl Stdio {
         i: i32,
         value: JSValue,
         flavor: Flavor,
+        cwd: &[u8],
     ) -> JsResult<()> {
         if value.is_empty() {
             return Ok(());
@@ -397,17 +399,17 @@ impl Stdio {
             return Ok(());
         } else if let Some(blob) = value.as_class_ref::<webcore::Blob>() {
             let blob = webcore::blob::Any::Blob(blob.dupe());
-            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
+            return out_stdio.extract_blob_or_slice(cx, blob, i, flavor, cwd);
         } else if let Some(req) = value.as_class_ref::<webcore::Request>() {
-            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor);
+            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor, cwd);
         } else if let Some(res) = value.as_class_ref::<webcore::Response>() {
-            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor);
+            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor, cwd);
         }
 
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
             let mut stream = stream_;
             if let Some(blob) = stream.to_any_blob(cx.global()) {
-                return out_stdio.extract_blob_or_slice(cx, blob, i, flavor);
+                return out_stdio.extract_blob_or_slice(cx, blob, i, flavor, cwd);
             }
 
             let name: &'static [u8] = match i {
@@ -474,11 +476,15 @@ impl Stdio {
         blob: webcore::blob::Any,
         i: i32,
         flavor: Flavor,
+        cwd: &[u8],
     ) -> JsResult<()> {
         let global = cx.global();
         let webcore::blob::Any::Blob(slice) = &blob else {
             return self.extract_blob(global, blob, i);
         };
+        if i == 0 {
+            webcore::blob::locate_file_slice(slice, cwd);
+        }
         let Some(part) = (i == 0)
             .then(|| webcore::blob::part_for_child(slice, flavor))
             .flatten()

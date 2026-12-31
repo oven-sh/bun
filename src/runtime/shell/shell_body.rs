@@ -13,8 +13,12 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer,
 };
+use bun_ptr::RefPtr;
 use bun_simdutf_sys::simdutf;
 use bun_sys::{self as sys, SystemError};
+
+use crate::webcore::body::{self, Body};
+use crate::webcore::response::Response;
 
 // ───────────────────────────── re-exports ─────────────────────────────
 
@@ -307,6 +311,7 @@ pub(crate) fn handle_template_value(
     jsobjref_buf: &mut [u8],
     depth: u32,
 ) -> JsResult<()> {
+    let is_stdin = out_script.trim_ascii_end().ends_with(b"<");
     let mut builder = ShellSrcBuilder::init(global, out_script, jsstrings);
     if !template_value.is_empty() {
         if let Some(_array_buffer) = template_value.as_array_buffer(global) {
@@ -327,6 +332,20 @@ pub(crate) fn handle_template_value(
         }
 
         if let Some(blob) = template_value.as_class_ref::<crate::webcore::Blob>() {
+            // A path would be the whole file, so this is `< ${new Response(slice)}`.
+            if is_stdin && crate::webcore::blob::is_slice_of_its_own(&blob) {
+                let body = Body::new(body::Value::Blob(blob.dupe()));
+                let response = Response::init(Default::default(), body, BunString::EMPTY, false);
+                return handle_template_value(
+                    global,
+                    RefPtr::new(response).to_js(global),
+                    out_jsobjs,
+                    out_script,
+                    jsstrings,
+                    jsobjref_buf,
+                    depth,
+                );
+            }
             if let Some(store) = blob.store.get().as_deref() {
                 if let crate::webcore::blob::store::Data::File(file) = &store.data {
                     if let crate::node::PathOrFileDescriptor::Path(p) = &file.pathlike {

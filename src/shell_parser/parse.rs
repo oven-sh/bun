@@ -1317,6 +1317,8 @@ impl<'bump> Parser<'bump> {
         let _ = self.advance();
         let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
             let _ = self.advance();
+            // The end of a command substitution puts one after the object.
+            let _ = self.r#match(TokenTag::Delimit);
             Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
         } else {
             match self.parse_atom()? {

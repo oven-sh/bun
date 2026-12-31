@@ -460,6 +460,11 @@ impl Builtin {
         cmd: NodeId,
         (redirect, jsbuf): JsRedirect,
     ) -> crate::jsc::JsResult<Option<Yield>> {
+        if let Some(message) = StdinPipe::locate_slice(interp, cmd, (redirect, jsbuf))? {
+            return Ok(Some(interp.with_mut(|interp| {
+                Self::cmd_write_failing_error(interp, cmd, format_args!("{message}"))
+            })));
+        }
         let (global, jsval) = interp.global_and_jsobj(jsbuf.idx)?;
         let set_stdin = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdin = it);
         let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);

@@ -217,6 +217,14 @@ const racedResults: [string, string, string][] = [
   ["(list => i => list.push(i))([])", "got(i)", "last(0)"],
 ];
 
+const unseen = "the build did not see a member of Thread.prototype being replaced";
+
+/** Why the two runs may print these two texts: the executable refused the replacement, and the result is as it was before. */
+export function meant(plain: string, compiled: string): string | undefined {
+  const [before] = plain.split("\n");
+  return compiled === `${before}\n${unseen}\n${before}\n` ? unseen : undefined;
+}
+
 export function generate(random: Random): string {
   const unusual = random.weighted([[3, "start"], [2, "pass"], [5, "join"], [4, "current"]]); // prettier-ignore
   const pick = (part: string, ways: string[]) =>
@@ -260,6 +268,9 @@ console.log("kept", ${reads});
   }
   const [result, changes, reads] = random.pick(results);
   const isFresh = random.chance(0.4);
+  const join = pick("join", [...joins, ...joinsByAddedMembers]);
+  // The build has to see a replacement, and can't where the prototype comes from a thread that is hidden from it.
+  const mayBeUnseen = /getPrototypeOf\(thread\)|thread\.constructor/.test(join) && thread !== `(${starts[0]})`;
   return `${head}${isFresh ? "" : `const kept = ${result};`}
 function work() {
   return ${isFresh ? result : "kept"};
@@ -269,11 +280,11 @@ ${isFresh ? "const kept = thread.join();" : ""}
 console.log("kept", ${reads});
 try {
   let got;
-  ${pick("join", [...joins, ...joinsByAddedMembers])}
+  ${join}
   ${random.pick(changes)};
   console.log(got === kept);
 } catch (error) {
-  console.log(error.name);
+  console.log(${mayBeUnseen ? `/Thread.prototype.*the build didn't see/.test(error.message) ? "${unseen}" : ` : ""}error.name);
 }
 console.log("kept", ${reads});
 `;

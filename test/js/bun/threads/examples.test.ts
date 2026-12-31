@@ -80,6 +80,27 @@ test("the thread pool of the documentation", async () => {
   expect(await run(executable)).toEqual({ stdout, stderr: "", exitCode: 0 });
 }, 120_000);
 
+test("count() of the documentation", async () => {
+  const docs = await Bun.file(join(import.meta.dir, "../../../../docs/runtime/threads.mdx")).text();
+  using dir = tempDir("threads-examples", {
+    "count.ts": `${/```ts count\.ts .*([^]*?)```/.exec(docs)![1]}
+      const started = { n: 0 };
+      function work() {
+        Atomics.add(started, "n", 1);
+        while (Atomics.load(started, "n") < 4);
+        for (let i = 0; i < 20000; i++) count("word" + (i >> 1));
+      }
+      for (const thread of Array.from({ length: 4 }, () => new Thread(work))) thread.join();
+      console.log(counts.size, ...new Set(counts.values().map(entry => entry.n)));`,
+  });
+  const source = join(String(dir), "count.ts");
+  const executable = join(String(dir), isWindows ? "count.exe" : "count");
+  const expected = { stdout: "10000 8", stderr: "", exitCode: 0 };
+  expect(await run(bunExe(), "--useJSThreads", source)).toEqual(expected);
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual(expected);
+}, 120_000);
+
 test("mapOnThreads() of the documentation", async () => {
   const docs = await Bun.file(join(import.meta.dir, "../../../../docs/runtime/threads.mdx")).text();
   const texts = ["1", "1 2 3 4 5 6"];

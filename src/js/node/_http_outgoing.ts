@@ -2,6 +2,7 @@
 // This is a port of Node.js's lib/_http_outgoing.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js
 const { Stream } = require("internal/stream");
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const { validateString } = require("internal/validators");
 const { isUint8Array } = require("node:util/types");
 const { deprecate } = require("internal/util/deprecate");
@@ -297,6 +298,7 @@ ObjectDefineProperty(OutgoingMessage.prototype, "closed", {
 ObjectDefineProperty(OutgoingMessage.prototype, "writableFinished", {
   __proto__: null,
   get() {
+    if (USES_THREADS && this.$abortSignals && require("internal/threads").isEndWithheld(this)) return false;
     // The socket stand-ins of serverless adapters have no writableLength.
     return this.finished && this.outputSize === 0 && (!this[kSocket] || !this[kSocket].writableLength);
   },
@@ -375,6 +377,7 @@ OutgoingMessage.prototype._renderHeaders = function _renderHeaders() {
 };
 
 OutgoingMessage.prototype.cork = function cork() {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this[kCorked]++;
   if (this[kSocket]) {
     this[kSocket].cork();
@@ -382,6 +385,7 @@ OutgoingMessage.prototype.cork = function cork() {
 };
 
 OutgoingMessage.prototype.uncork = function uncork() {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this[kCorked]--;
   const socket = this[kSocket];
   try {
@@ -454,6 +458,7 @@ function runChunkCallbacks(callbacks, err) {
 }
 
 OutgoingMessage.prototype.setTimeout = function setTimeout(msecs, callback) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (callback) {
     this.on("timeout", callback);
   }
@@ -807,6 +812,7 @@ function parseUniqueHeadersOption(headers) {
 }
 
 OutgoingMessage.prototype.setHeader = function setHeader(name, value) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("set");
   }
@@ -821,6 +827,7 @@ OutgoingMessage.prototype.setHeader = function setHeader(name, value) {
 };
 
 OutgoingMessage.prototype.setHeaders = function setHeaders(headers) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("set");
   }
@@ -858,6 +865,7 @@ OutgoingMessage.prototype.setHeaders = function setHeaders(headers) {
 };
 
 OutgoingMessage.prototype.appendHeader = function appendHeader(name, value) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   if (this._header) {
     throw $ERR_HTTP_HEADERS_SENT("append");
   }
@@ -941,6 +949,7 @@ OutgoingMessage.prototype.hasHeader = function hasHeader(name) {
 };
 
 OutgoingMessage.prototype.removeHeader = function removeHeader(name) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   validateString(name, "name");
 
   if (this._header) {
@@ -1138,6 +1147,7 @@ function connectionCorkNT(conn) {
 }
 
 OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
+  if (USES_THREADS) checkCallerIfOwned(this, "An HTTP message");
   this._trailer = "";
   const keys = ObjectKeys(headers);
   const isArray = ArrayIsArray(headers);
@@ -1212,6 +1222,8 @@ function onFinish(outmsg, err?) {
 
 OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
+  if (USES_THREADS && this?.$abortSignals && require("internal/threads").withholdsEndOfMessage(this, chunk))
+    return this;
   if (typeof chunk === "function") {
     callback = chunk;
     chunk = null;

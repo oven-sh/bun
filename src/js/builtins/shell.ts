@@ -177,8 +177,13 @@ export function createBunShellTemplateFunction(
 
     #run() {
       if (!this.#hasRun) {
-        // Whoever joins a Thread that has returned this is the first to call `then()`.
-        if (USES_THREADS && require("internal/threads").leavesCallToHeir(this.#reject, this.#run, this)) return;
+        if (USES_THREADS && require("internal/threads").isOfAnotherThread(this.#reject)) {
+          // Whoever joins a Thread that has returned this is the first to call `then()`.
+          if (require("internal/threads").leavesCallToHeir(this.#reject, this.#run, this)) return;
+          require("internal/threads").throwConcurrentAccessError(
+            "This shell command belongs to another thread. Start it there, as with text(), and share that promise",
+          );
+        }
         this.#hasRun = true;
 
         // `then()` calls this, so a setup failure must reject, not throw.
@@ -268,6 +273,18 @@ export function createBunShellTemplateFunction(
     static get [Symbol.species]() {
       return Promise;
     }
+  }
+
+  if (USES_THREADS) {
+    const thenOrThrow = ShellPromise.prototype.then;
+    ShellPromise.prototype.then = function then(this: ShellPromise, onfulfilled, onrejected): Promise<any> {
+      try {
+        return thenOrThrow.$call(this, onfulfilled, onrejected);
+      } catch (error) {
+        if ((error as Error)?.name !== "ConcurrentAccessError") throw error;
+        return Promise.$reject(error).$then(onfulfilled, onrejected);
+      }
+    };
   }
 
   var defaultEnv = process.env || {};

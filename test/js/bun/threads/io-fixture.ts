@@ -710,5 +710,259 @@ const scenarios: Record<string, () => unknown> = {
   },
 };
 
+const HEAD = "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+const UPGRADE_HEAD = "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n";
+const chunk = (text: string) => `${text.length.toString(16)}\r\n${text}\r\n`;
+const FLOOD_LIMIT = 1024;
+const filler = Buffer.alloc(1 << 16, ".").toString();
+
+/** The thread that would report an error may be blocked. */
+function fail(error: unknown): never {
+  console.error(error);
+  process.exit(1);
+}
+
+/** The server of one request, on its own thread. `tell()` makes it act. The body is `<p id=0><p id=1>...`. */
+function startPeer(tls?: Bun.TLSOptions, upgrades = false) {
+  const state = { url: "", control: "", received: "", sent: 0, hasEnded: false, isReady: 0 };
+  async function listen() {
+    const connected = Promise.withResolvers<Bun.Socket>();
+    connected.promise.catch(fail);
+    let socket: Bun.Socket;
+    let unsent = "";
+    let head = upgrades ? UPGRADE_HEAD : HEAD;
+    let floods = false;
+    let isOver = false;
+    const frame = upgrades ? String : chunk;
+    const next = (padding = "") => frame(`<p id=${state.sent++}>${padding}`);
+    function send(text: string) {
+      unsent += head + text;
+      head = "";
+      unsent = unsent.slice(Math.max(0, socket.write(unsent)));
+      if (upgrades && isOver && !unsent) socket.shutdown();
+    }
+    function flood() {
+      while (floods && !unsent && state.sent < FLOOD_LIMIT) send(next(filler));
+    }
+    const listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls,
+      allowHalfOpen: upgrades,
+      socket: {
+        end: () => void (state.hasEnded = true),
+        handshake: it => connected.resolve(it),
+        data: (it, data) => ((state.received += data), connected.resolve(it)),
+        drain: () => void (unsent && (send(""), flood())),
+        error: (_, error) => connected.reject(error),
+        close: () => connected.reject(new Error("closed before the request")),
+      },
+    });
+    const actions: Record<string, () => unknown> = {
+      nothing() {},
+      head: () => send(""),
+      chunk: () => send(next()),
+      large: () => send(next(filler)),
+      flood: () => ((floods = true), flood()),
+      last: () => ((floods = false), (isOver = true), send(next() + frame(""))),
+      reset: () => socket.terminate(),
+      redirect: () =>
+        socket.write(`HTTP/1.1 303 See Other\r\nLocation: ${control.url}nothing\r\nContent-Length: 0\r\n\r\n`),
+    };
+    const control = serve(async request => {
+      const action = new URL(request.url).pathname.slice(1);
+      if (action === "stop") (listener.stop(true), control.stop());
+      else ((socket = await connected.promise), actions[action]());
+      return new Response("<p id=control>");
+    });
+    state.url = `${tls ? "https" : "http"}://127.0.0.1:${listener.port}/`;
+    state.control = control.url.href;
+    Atomics.store(state, "isReady", 1);
+    Atomics.notify(state, "isReady");
+  }
+  new Thread(() => listen().catch(fail));
+  Atomics.wait(state, "isReady", 0);
+
+  /** Blocks until the HTTP thread has seen what the peer did: it has finished a later request. */
+  function tell(...actions: string[]) {
+    new Thread(async () => {
+      for (const action of actions) for (const path of [action, "nothing"]) await get(state.control + path).catch(fail);
+    }).join();
+  }
+  return { state, tell, stop: () => get(state.control + "stop") };
+}
+
+type Transfer = ReturnType<typeof startPeer> & {
+  tls?: Bun.TLSOptions;
+  controller: AbortController;
+  ids: string[];
+  callback(): any;
+  onLaterElement?(): void;
+};
+
+async function upload(it: Transfer, pull: () => void, didStart = () => {}) {
+  const body = new ReadableStream({ pull }, { highWaterMark: 0 });
+  const tls = it.tls && checking(it, () => it.tell("nothing"));
+  const response = fetch(it.state.url, { method: "POST", body, tls, signal: it.controller.signal });
+  didStart();
+  for (const [, id] of (await (await response).text()).matchAll(/id=(\w+)/g)) it.ids.push(id);
+}
+
+const checking = ({ tls, state }: Transfer, check: () => any) => ({
+  ca: tls!.cert,
+  checkServerIdentity() {
+    const verdict = check();
+    return state.received ? fail("sent before the verdict") : verdict;
+  },
+});
+
+function rewrite(it: Transfer, response: Response) {
+  const element = (p: any) => (it.ids.push(p.getAttribute("id")) === 1 ? it.callback() : it.onLaterElement?.());
+  const text = new HTMLRewriter().on("p", { element }).transform(response).text();
+  it.tell("chunk");
+  return text;
+}
+
+async function upgrade(it: Transfer, { halfCloses = false } = {}) {
+  const body = new ReadableStream({ pull: stream => void (halfCloses && stream.close()) }, { highWaterMark: 0 });
+  const headers = { Connection: "upgrade", Upgrade: "test" };
+  const response = fetch(it.state.url, { headers, body, signal: it.controller.signal });
+  it.tell("head");
+  const upgraded = await response;
+  it.tell("nothing");
+  if (it.state.hasEnded !== halfCloses) fail(`half-closed: ${it.state.hasEnded}`);
+  return rewrite(it, upgraded);
+}
+
+/** Each calls `callback` once, while it handles news from the HTTP thread. */
+const callbacksOfTransfer: Record<string, (it: Transfer) => Promise<unknown>> = {
+  "the first pull": it => upload(it, it.callback),
+  "the first pull after checkServerIdentity": it => upload(it, it.callback),
+  // Microtasks run right after that pull if the response is there already.
+  "a microtask of the first pull": it =>
+    upload(
+      it,
+      () => queueMicrotask(it.callback),
+      () => it.tell("chunk"),
+    ),
+  async "a handler of the body"(it) {
+    const response = fetch(it.state.url, { signal: it.controller.signal });
+    it.tell("head");
+    return rewrite(it, await response);
+  },
+  "a handler of an upgraded connection": it => upgrade(it),
+  "a handler of a half-closed upgraded connection": it => upgrade(it, { halfCloses: true }),
+  "a handler of an S3 download"(it) {
+    const client = new Bun.S3Client({ endpoint: it.state.url, bucket: "b", accessKeyId: "a", secretAccessKey: "s" });
+    return rewrite(it, new Response(client.file("key").stream()));
+  },
+  "checkServerIdentity": it => fetch(it.state.url, { tls: checking(it, it.callback), signal: it.controller.signal }),
+};
+
+const eventsOfTransfer: Record<string, (it: Transfer) => unknown> = {
+  "more chunks": ({ tell }) => (tell("chunk", "chunk"), void setImmediate(tell, "last")),
+  "the last chunk": ({ tell }) => tell("chunk", "last"),
+  "a reset": ({ tell }) => tell("reset"),
+  "a chunk and a reset": ({ tell }) => tell("chunk", "reset"),
+  "a reset and a refusal": ({ tell }) => (tell("reset"), new RangeError("refused")),
+  "a reset in a getter of the result": ({ tell }) =>
+    Object.defineProperty(Promise.resolve(), "constructor", { get: () => (tell("reset"), Promise) }),
+  "a redirect": ({ tell }) => tell("redirect", "nothing", "nothing"),
+  "an abort": ({ tell, controller }) => (tell("nothing"), controller.abort(), tell("nothing")),
+  "a flood"({ tell, state }) {
+    tell("flood");
+    for (let before = -1; before !== state.sent; tell("nothing", "nothing")) before = state.sent;
+    if (state.sent >= FLOOD_LIMIT) fail("no backpressure");
+    tell("last");
+  },
+  "a chunk for each call, one in each turn of the event loop"(it) {
+    let callsInTurn = 0;
+    it.onLaterElement = () => {
+      if (!callsInTurn++)
+        setImmediate(() => (callsInTurn > 1 ? fail(`${callsInTurn} calls in a turn`) : (callsInTurn = 0)));
+      if (it.ids.length <= 12) it.tell(it.ids.length < 12 ? "chunk" : "last");
+    };
+    it.onLaterElement();
+  },
+};
+
+async function transfer(place: string, event: (it: Transfer) => unknown) {
+  const tls = place.includes("checkServerIdentity") ? JSON.parse(process.env.TEST_TLS!) : undefined;
+  const it: Transfer = {
+    ...startPeer(tls, place.includes("upgraded")),
+    tls,
+    controller: new AbortController(),
+    ids: [],
+    callback() {
+      const result = event(it);
+      Bun.gc(true);
+      return result;
+    },
+  };
+  const outcome = await callbacksOfTransfer[place](it).then(
+    () => (it.ids.length && it.ids.join() === range(it.state.sent).join() ? "whole" : it.ids.join()),
+    error => [...it.ids, typeof error.code === "string" ? error.code : error.name].join(),
+  );
+  await it.stop();
+  return outcome;
+}
+
+for (const place in callbacksOfTransfer) {
+  for (const [name, event] of Object.entries(eventsOfTransfer))
+    scenarios[`${name} during ${place}`] = async () => [
+      await transfer(place, event),
+      await onThread(() => transfer(place, event)),
+    ];
+
+  scenarios[`the thread is terminated during ${place}`] = () => {
+    const state = { isInside: 0 };
+    function stay({ tell }: Transfer) {
+      tell("chunk");
+      Atomics.store(state, "isInside", 1);
+      Atomics.notify(state, "isInside");
+      Atomics.wait(state, "isInside", 1);
+    }
+    new Thread(() => transfer(place, stay).then(fail, fail));
+    Atomics.wait(state, "isInside", 0);
+    console.log('"exiting"');
+    process.exit(0);
+  };
+}
+
+scenarios["unread body"] = async () => {
+  const { heapStats } = await import("bun:jsc");
+  const extra = () => heapStats().extraMemorySize - process.memoryUsage().arrayBuffers;
+  const { state, tell, stop } = startPeer();
+  const body = new ReadableStream({ pull: () => tell("head") }, { highWaterMark: 0 });
+  const response = await fetch(state.url, { method: "POST", body });
+  await new Promise(setImmediate);
+  const before = extra();
+  tell("large", "large", "large");
+  // With small socket buffers they take many round trips.
+  let isCounted = false;
+  for (let i = 0; i < 100 && !isCounted; i++) {
+    await Bun.sleep(30);
+    isCounted = extra() - before >= 3 * filler.length;
+  }
+  tell("last");
+  const text = await response.text();
+  await stop();
+  return [isCounted, text.replaceAll(filler, "")];
+};
+
+scenarios["downloads after an uncaught error"] = () =>
+  void setImmediate(async () => {
+    reportError("uncaught");
+    for (const place of ["a handler of the body", "a handler of an S3 download"])
+      console.log(await transfer(place, eventsOfTransfer["the last chunk"]));
+    process.exit(0);
+  });
+
+scenarios["download() for the REPL"] = () => {
+  const download = (place: string) =>
+    void transfer(place, it => (Object.assign(globalThis, { ids: it.ids }), it.tell("chunk", "chunk")));
+  Object.assign(globalThis, { download });
+};
+
 const result = await scenarios[process.argv[2]]();
 if (result !== undefined) console.log(JSON.stringify(result));

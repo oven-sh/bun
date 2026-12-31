@@ -568,6 +568,13 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
             return false;
         };
     }
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        // Other threads take the lock too, so this comes first.
+        OpenDatabaseOwner owner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) };
+        WTF::Locker locker { openDatabasesLock };
+        openDatabases().set(db, owner);
+        return;
+    }
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });
 }
@@ -576,6 +583,15 @@ static void unregisterOpenDatabase(JSDatabaseSync* db)
 {
     WTF::Locker locker { openDatabasesLock };
     openDatabases().remove(db);
+}
+
+void removeBusyHandlersOfNodeSqlite(JSC::VM& vm)
+{
+    WTF::Locker locker { openDatabasesLock };
+    for (auto& [db, owner] : openDatabases()) {
+        if (sqlite3* handle = owner.vm == &vm ? db->connectionEvenIfClosing() : nullptr)
+            sqlite3_busy_timeout(handle, 0);
+    }
 }
 
 JSDatabaseSync::~JSDatabaseSync()

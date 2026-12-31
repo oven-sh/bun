@@ -137,6 +137,7 @@ function Agent(options): void {
         return;
       }
       const req = requests.shift();
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req, socket);
       const reqAsyncRes = req[kRequestAsyncResource];
       if (reqAsyncRes) {
         // Run request within the original async context.
@@ -335,6 +336,7 @@ Agent.prototype.addRequest = function addRequest(req, options, port /* legacy */
     req[kRequestAsyncResource] = new (require("node:async_hooks").AsyncResource)("QueuedRequest");
 
     this.requests[name].push(req);
+    if (USES_THREADS) require("internal/threads").didQueueRequest(req);
 
     // It can take no pooled socket, and only maxTotalSockets blocks it: an idle socket gives up its slot.
     if (options[kPerRequestCheckServerIdentity]) destroyOneFreeSocket(this);
@@ -380,7 +382,9 @@ Agent.prototype.createSocket = function createSocket(req, options, cb) {
   // what follows runs in the requester's frame; otherwise wherever the answer came in, as in node.
   const requesterFrame = AsyncContextFrame.current();
   const requesterGraph = AsyncContextFrame.currentGraph();
-  const oncreate = once((err, s) =>
+  const oncreate = (
+    USES_THREADS ? (require("internal/threads").onceOnThread((req as any)?.$owningThread) as typeof once) : once
+  )((err, s) =>
     requesterGraph === AsyncContextFrame.currentGraph()
       ? onSocketReady.$call(this, err, s)
       : AsyncContextFrame.run(requesterFrame, onSocketReady, this, err, s),
@@ -560,6 +564,7 @@ function onSocketCreatedForPending(this: any, req, queueName, err, socket) {
     const index = queue ? queue.indexOf(req) : -1;
     if (index !== -1) {
       queue.splice(index, 1);
+      if (USES_THREADS) require("internal/threads").forgetQueuedRequest(req);
       if (queue.length === 0) delete this.requests[queueName];
     }
     dropEmptySocketsEntry(this, queueName);

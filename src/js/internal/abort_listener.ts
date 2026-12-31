@@ -10,7 +10,8 @@ function addAbortListener(signal: AbortSignal, listener: (event?: object) => voi
 
   let removeEventListener: (() => void) | undefined;
   if (signal.aborted) {
-    queueMicrotask(() => listener());
+    // Another thread can abort it right after the caller's own check, and undici's listener needs `this`.
+    queueMicrotask(() => (USES_THREADS ? listener.$call(signal) : listener()));
   } else {
     // TODO(atlowChemi) add { subscription: true } and return directly
     signal.addEventListener("abort", listener, resistStopPropagation({ __proto__: null, once: true }));

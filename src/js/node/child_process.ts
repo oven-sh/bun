@@ -203,6 +203,10 @@ function spawn(file, args, options) {
       const remove = () => signal.removeEventListener("abort", onAbortListener);
       child.once("exit", remove);
       child.once("close", remove);
+      if (USES_THREADS) {
+        const { stdin } = child;
+        if (stdin) require("internal/threads").stopsWithSignal(stdin, signal, false);
+      }
     }
 
     function onAbortListener() {

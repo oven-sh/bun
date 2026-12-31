@@ -1,6 +1,17 @@
 // Ways from one thread to another through host objects. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
-import { analyze, expectAsListed, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
+import {
+  analyze,
+  analyzeAsIs,
+  expectAsListed,
+  inBothModes,
+  isExact,
+  lose,
+  nothingAdded,
+  passed,
+  withLog,
+  type HeadsAndBodies,
+} from "./harness/sharing";
 import { test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
@@ -187,4 +198,28 @@ test.concurrent("a thread that may print an instance does not read the statics o
     thread.join();
     console.log(Job.cache.size === 1);`;
   await expectAsListed("the statics of a printed instance", program);
+});
+
+test.concurrent.each([
+  "Bun.$",
+  "[Bun][0].$",
+  "Bun.sql",
+  "Bun.SQL",
+  "console.Console",
+  "process.allowedNodeEnvironmentFlags",
+  "process.finalization",
+])("a thread that may be the first to read %s runs the library", async member => {
+  const program = `const read = () => typeof ${member};
+    console.log(new Thread(read).join() !== "undefined");`;
+  expect(await analyzeAsIs(program, nothingAdded)).toMatchObject({
+    untracked: expect.arrayContaining([expect.stringContaining("may run untracked code")]),
+    run: passed,
+  });
+});
+
+test.concurrent("the shell on the main thread shares nothing with a thread", async () => {
+  const program = `const thread = new Thread(() => [1, 2].length);
+    const text = await Bun.$\`echo a\`.text();
+    console.log(text.length === thread.join());`;
+  expect(await analyze(program)).toMatchObject(isExact);
 });

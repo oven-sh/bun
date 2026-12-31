@@ -548,6 +548,12 @@ class SourceTextModule extends Module {
 
   async [kLink](linker: ModuleLinker) {
     validateModule(this, "SourceTextModule");
+    if (USES_THREADS)
+      require("internal/threads").refuseOtherThreads(
+        this[kNative],
+        "A vm.Module",
+        "Pass its source text to other threads",
+      );
 
     if (this[kNative].getStatusCode() >= kLinked) {
       throw $ERR_VM_MODULE_ALREADY_LINKED();

@@ -1264,6 +1264,7 @@ impl Value {
     }
 
     /// To clone such a body turns it into a stream.
+    #[inline(always)]
     pub(crate) fn yields_bytes_once(&self) -> bool {
         matches!(self, Value::Blob(it) if it.store().is_some_and(blob::store_yields_bytes_once))
     }
@@ -1722,9 +1723,25 @@ pub(crate) fn refuse_if_of_another_thread(global: &JSGlobalObject, value: JSValu
         && ((js_Request::is_instance(value) && !value.is::<webcore::Request>())
             || (js_Response::is_instance(value) && !value.is::<webcore::Response>()))
     {
-        return value.throw_belongs_to_another_thread(global);
+        return throw_claimed_by_another_thread(global, value);
     }
     Ok(())
+}
+
+/// The error is about the thread that has claimed it, which need not have made it.
+#[cold]
+#[inline(never)]
+fn throw_claimed_by_another_thread(global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
+    use jsc::bindgen::threads::{Claimable, owned_form};
+    fn claimed<T: Claimable>(value: JSValue) -> Option<JSValue> {
+        let _locker = jsc::js_threads::Locker::cell(value);
+        // SAFETY: null, or the struct of that wrapper.
+        owned_form(unsafe { T::struct_of(value).as_ref() }?, value, false)
+    }
+    let owned = claimed::<webcore::Request>(value).or_else(|| claimed::<webcore::Response>(value));
+    owned
+        .unwrap_or(value)
+        .throw_belongs_to_another_thread(global)
 }
 
 /// `value`, or a copy if it is a `Request` or `Response` that to cast would claim.

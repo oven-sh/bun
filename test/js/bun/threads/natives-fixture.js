@@ -2,8 +2,9 @@
 import assert from "node:assert";
 import { EventEmitter, addAbortListener, once } from "node:events";
 import { statSync } from "node:fs";
+import { maxHeaderSize } from "node:http";
 import { Module, SourceMap } from "node:module";
-import { BlockList, SocketAddress } from "node:net";
+import { BlockList, SocketAddress, connect } from "node:net";
 import { createHistogram } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
 import { inspect } from "node:util";
@@ -89,6 +90,8 @@ function latch() {
 }
 
 const refusal = name => ({ name: "ConcurrentAccessError", message: `This ${name} belongs to another thread` });
+const advice = ". If that thread has ended, return or await the promise of its work in the Thread's function";
+const refusalWithAdvice = name => ({ ...refusal(name), message: refusal(name).message + advice });
 const textOrError = response => response.text().catch(error => error.name);
 const streamOf = text => new ReadableStream({ pull: it => (it.enqueue(Buffer.from(text)), it.close()) });
 
@@ -116,7 +119,7 @@ const cases = {
     port1.close();
 
     const made = await onThread(() => new Bun.Transpiler());
-    assert.throws(() => made.transformSync("1"), refusal("Transpiler"));
+    assert.throws(() => made.transformSync("1"), refusalWithAdvice("Transpiler"));
   },
 
   async "an instance of another thread is refused as an argument"() {
@@ -395,7 +398,7 @@ const cases = {
     request.headers.set("a", "header:");
     same(await onThread(async () => (await fetch(request)).text()), "header:body");
     same([request.method, request.headers.get("a")], ["POST", "header:"]);
-    await assert.rejects(async () => fetch(request), refusal("Request"));
+    await assert.rejects(async () => fetch(request), refusalWithAdvice("Request"));
 
     const response = await onThread(() => new Response("text", { status: 202, headers: { a: "b" } }));
     assert.strictEqual(response.body, response.body);
@@ -437,8 +440,91 @@ const cases = {
       }
     }
     same(await (await ask("/blocking")).text(), "b/blocking");
-    same(await (await ask("/stream")).text(), refusal("Response").message);
+    same(await (await ask("/stream")).text(), refusalWithAdvice("Response").message);
     same(await (await ask("/static")).text(), "static");
+  },
+
+  async "a thread reads the URL of a request that has been answered"() {
+    let request;
+    function handle(it) {
+      request = it;
+      if (it.method === "DELETE") throw new Error();
+      if (it.method === "PATCH") return new Response(Bun.file(process.execPath).slice(0, 1));
+      return it.method === "PUT" ? Promise.resolve(new Response()) : new Response();
+    }
+    using server = Bun.serve({ port: 0, routes: { "/route": handle }, fetch: handle, error: () => new Response() });
+    for (const url of [server.url + "route", server.url + "other?a"]) {
+      for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE"]) {
+        await (await fetch(url, { method })).text();
+        same([method, await onThread(() => request.url)], [method, url]);
+      }
+    }
+  },
+
+  async "threads read the same head after the response as the handler would have"() {
+    const head = (target, ...fields) => [`GET ${target} HTTP/1.1`, ...fields, "\r\n"].join("\r\n");
+    const ofSize = size => head("/", "Host: a", "B: " + Buffer.alloc(size - head("/", "Host: a", "B: ").length, "c"));
+    const heads = [
+      head("/route", "Host: a", "B: 1", "b: 2", "Cookie: c=1", "Cookie: d=2", "Set-Cookie: e", "Set-Cookie: f"),
+      head("/a/../b?c=\xe9", "hOsT: EXAMPLE.com:80", "Empty:", "Blanks: \t a b ", "Latin: \xe9\xff", "Referrer: r"),
+      head("/", "Host: not/a host"),
+      head("/", "Host: [::1]:1"),
+      head("http://other/path?query", "Host: a"),
+      head("http://other?query", "Host: a"),
+      head("/" + Buffer.alloc(300, "a"), "Host: a"),
+      head("/", "Host: a", ...Array.from({ length: 197 }, (_, index) => `f${index}: ${index}`)),
+      ofSize(maxHeaderSize),
+      "POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nB: 1\r\n",
+      "GET /no-host HTTP/1.0\r\n\r\n",
+    ];
+    const read = it => [it.url, [...it.headers], it.referrer, it.cookies?.toJSON()];
+    async function pipelined(text, keep) {
+      const kept = [];
+      const handle = request => (kept.push(keep(request)), new Response());
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", routes: { "/route": handle }, fetch: handle });
+      const socket = connect(server.port, "127.0.0.1").resume();
+      socket.write(text, "latin1");
+      await once(socket, "close");
+      return kept;
+    }
+    const expected = await pipelined(heads.join(""), read);
+    same(expected.length, heads.length);
+    same(await pipelined(ofSize(maxHeaderSize + 1), read), []);
+    for (let step = 0; step < STEPS / 10; step++) {
+      const requests = await pipelined(heads.join(""), request => request);
+      same(await together(() => requests.map(read)), Array(THREADS).fill(expected));
+    }
+  },
+
+  async "a thread forwards a copy of a request that has been answered"() {
+    let kept;
+    const keep = request => ((kept = request), new Response());
+    using server = Bun.serve({ port: 0, fetch: it => (kept ? new Response(it.headers.get("a")) : keep(it)) });
+    async function answered(init) {
+      kept = undefined;
+      await (await fetch(server.url, { ...init, headers: { a: "b" } })).text();
+      return kept;
+    }
+    const send = async request => (await fetch(request)).text();
+    for (const run of [onThread, fn => fn()]) {
+      for (const copy of [it => it.clone(), it => new Request(it), it => new Request(it, {})]) {
+        const bodiless = copy(await answered({ method: "DELETE" }));
+        same(await run(() => send(bodiless)), "b");
+        const cut = copy(await answered({ method: "POST", body: "c" }));
+        await assert.rejects(
+          run(() => send(cut)),
+          { name: "AbortError" },
+        );
+        await assert.rejects(send(kept), { name: "AbortError" });
+        await assert.rejects(kept.text(), { name: "AbortError" });
+        same(await (await answered()).text(), "");
+        same(await send(copy(kept)), "b");
+      }
+      await answered();
+      same(await run(async () => (await fetch(kept.url, { headers: kept.headers })).text()), "b");
+    }
+    same(await send(await answered()), "b");
+    same(await (await server.fetch(await answered())).text(), "b");
   },
 
   async "threads read a request while the server finishes with it"() {
@@ -453,13 +539,9 @@ const cases = {
       while (!Atomics.load(shared, "isOver")) {
         const request = Atomics.load(shared, "request");
         if (!request) continue;
-        assert([url, ""].includes(request.url));
-        try {
-          same(request.headers.get("a"), "b");
-          request.cookies.set("c", "d");
-        } catch (error) {
-          same(error.name, "ConcurrentAccessError");
-        }
+        same(request.url, url);
+        same(request.headers.get("a"), "b");
+        request.cookies.set("c", "d");
       }
     });
     for (let step = 0; step < STEPS; step++)
@@ -804,7 +886,7 @@ const cases = {
     countSignals();
     for (const end = Date.now() + 20_000; !caughtUp.aborted && Date.now() < end;) await sleep(1);
     same([last.signal.aborted, caughtUp.aborted], [true, true]);
-    same([...new Set(dependents.map(it => it.aborted))], [true]);
+    same([...new Set(dependents.map(it => it.aborted && it.reason.name))], ["AbortError"]);
     same([...new Set(await Promise.all(responses.map(textOrError)))], ["AbortError"]);
   },
 
@@ -830,6 +912,77 @@ const cases = {
     shutdown.abort();
     last.abort();
     same([...new Set(await results)], ["AbortError"]);
+  },
+
+  async "a pipe that a thread abandons on a dependent signal is collected with its controller"() {
+    for (const wrap of [signal => signal, signal => AbortSignal.any([signal])]) {
+      const before = countSignals();
+      for (let i = 0; i < 200; i++) {
+        const controller = new AbortController();
+        const source = { cancel: () => controller.abort() };
+        const pipe = signal => void new ReadableStream(source).pipeTo(new WritableStream(), { signal: wrap(signal) });
+        await new Thread(pipe, AbortSignal.any([controller.signal])).asyncJoin();
+      }
+      same(Math.max(countSignals() - before, 100), 100);
+    }
+  },
+
+  async "a source lets go of a dependent signal that other threads no longer follow"() {
+    const shutdown = new AbortController();
+    const followBriefly = signal => void ((signal.onabort = () => {}), (signal.onabort = null));
+    async function share() {
+      const signal = AbortSignal.any([shutdown.signal]);
+      await new Thread(followBriefly, signal).asyncJoin();
+      return new WeakRef(signal);
+    }
+    for (const run of [share, () => onThread(share)]) {
+      const refs = [];
+      for (let i = 0; i < 400; i++) refs.push(await run());
+      await new Promise(setImmediate);
+      countSignals();
+      same(Math.max(refs.filter(it => it.deref()).length, 200), 200);
+    }
+    shutdown.abort();
+  },
+
+  async "a dependent signal that only another thread follows is kept by its sources"() {
+    const [controller, client, served] = [new AbortController(), new AbortController(), latch()];
+    const state = { heard: 0 };
+    const listen = signal => void (signal.onabort = () => Atomics.add(state, "heard", 1));
+    async function share(source) {
+      for (let i = 0; i < 5; i++) await new Thread(listen, AbortSignal.any([source()])).asyncJoin();
+    }
+    const neverAnswered = new Promise(() => {});
+    using server = Bun.serve({
+      port: 0,
+      fetch: request => (share(() => request.signal).then(served.open), neverAnswered),
+    });
+    const response = fetch(server.url, { signal: client.signal }).catch(() => {});
+    await served.opened();
+    await share(() => controller.signal);
+    await onThread(() => share(() => controller.signal));
+    await new Thread(signal => share(() => signal), AbortSignal.any([controller.signal])).asyncJoin();
+    await new Promise(setImmediate);
+    countSignals();
+    controller.abort();
+    client.abort();
+    await response;
+    for (const end = Date.now() + 20_000; state.heard < 20 && Date.now() < end;) await sleep(1);
+    same(state.heard, 20);
+  },
+
+  async "a dependent signal that only another thread follows is kept while its timeout is armed"() {
+    const listen = signal => void (signal.onabort = () => {});
+    async function share() {
+      const signal = AbortSignal.any([AbortSignal.timeout(1e9)]);
+      await new Thread(listen, signal).asyncJoin();
+      return new WeakRef(signal);
+    }
+    const refs = [];
+    for (let i = 0; i < 10; i++) refs.push(await share(), await onThread(share));
+    await new Promise(setImmediate);
+    countSignals();
+    same(refs.filter(it => it.deref()).length, 20);
   },
 
   async "a timeout fires after its thread has ended, which does not wait for it"() {

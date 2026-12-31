@@ -22,6 +22,7 @@ uint64_t becomeOwner(JSC::VM&);
 uint64_t becomeOwnerThatTakesTasks(JSC::VM&);
 // Except for a cell that any thread can use in full. On another VM its maker is just such a thread.
 uint64_t becomeOwnerThatMayMove(JSC::VM&);
+uint64_t stampOfOwnerThatMayMove(JSC::VM&);
 
 struct Owner {
     JSC::VM& vm;
@@ -110,6 +111,8 @@ private:
     }
 };
 
+// For the end of the message of a refusal.
+ASCIILiteral adviceAboutOwner(uint64_t id);
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject*, const JSC::JSCell*);
 
 // The thread of the cell calls the method on it. This thread stays alive for the promise, and settles it.

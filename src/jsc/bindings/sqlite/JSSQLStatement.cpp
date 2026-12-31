@@ -260,6 +260,8 @@ int Bun::pollDuringSqliteQuery(void*)
     return state && vm->entryScope && vm->groupMember()->isTerminated.load();
 }
 
+static void removeBusyHandlers(JSC::VM&);
+
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
 // is SQLITE_MISUSE after init). extern "C" for the cross-TU forward-declare.
@@ -280,9 +282,14 @@ extern "C" void Bun__initializeSQLite()
             sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
             static auto* sleep = vfs->xSleep;
             vfs->xSleep = [](sqlite3_vfs* vfs, int microseconds) {
-                // Such a Thread cannot park, and would sleep through the whole timeout.
-                if (JSC::VM* vm = JSC::VMGroup::currentVM(); vm && vm->isThreadVM() && vm->group()->endsScriptAfterCalls() && vm->hasPendingTerminationException())
-                    return microseconds;
+                if (JSC::VM* vm = JSC::VMGroup::currentVM(); vm && vm->isThreadVM()) {
+                    // Skipping the sleep is not enough: the handler of Apple's library reads a clock.
+                    if (vm->groupMember()->isTerminated.load())
+                        removeBusyHandlers(*vm);
+                    // With the exception it cannot park. SQLite also sleeps outside of the handler, between attempts to read the WAL.
+                    if (vm->group()->endsScriptAfterCalls() && vm->hasPendingTerminationException())
+                        return microseconds;
+                }
                 if (tryLetOtherThreadsOfVMRun(Seconds::fromMicroseconds(microseconds)))
                     return microseconds;
                 JSC::BlockingScope blocking;
@@ -368,6 +375,11 @@ public:
         Locker locker { lock };
         return m_keeper == thread;
     }
+    bool isInCallOf(ThreadID thread)
+    {
+        Locker locker { lock };
+        return m_caller == thread;
+    }
 
     // Between enter() and leave(). False with an exception pending.
     void didPrepare(sqlite3_stmt*);
@@ -398,6 +410,7 @@ private:
     static constexpr ThreadID unknownThread = std::numeric_limits<ThreadID>::max();
     static ThreadID currentThread(JSC::VM& vm) { return vm.isThreadVM() ? cleaner + JSC::ThreadScheduler::becomeOwner(vm) : mainThread; }
     static constexpr Seconds defaultPatience = 5_s;
+    static constexpr size_t maxTimedOut = 1024;
 
     bool waitForTurn(JSC::VM&, ThreadID) WTF_REQUIRES_LOCK(lock);
     void wakeNext();
@@ -419,8 +432,10 @@ private:
         Ref<JSC::ThreadWaiter> sleeper;
     };
     Vector<Waiter> m_waiters;
-    // Since when the current turn has kept a thread waiting. Zero if it has not.
+    // Since when the keeper, or else the current call, has kept a thread waiting. Zero if it has not.
     MonotonicTime m_contendedSince;
+    // The latest threads to time out since then. They get no new limit, or each cleanup after the error would wait as long again.
+    Vector<ThreadID> m_timedOut;
     // A switch of threads costs more than most calls, so the queue is only served once in a while.
     MonotonicTime m_endOfOvertaking;
     Seconds m_patience { defaultPatience };
@@ -544,6 +559,8 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
 
 VersionSqlite3::~VersionSqlite3()
 {
+    // This can commit, so removeBusyHandlers() still has to find the connection.
+    orphans.clear();
     if (vm)
         leaveVM();
 }
@@ -1509,6 +1526,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
         WTF::Locker locker { sqlite3_handle_lock };
         if (sqlite3_handle) {
             if (selectedSQLitePath.isNull() || selectedSQLitePath != requestedPath) {
+                // The error can start a collection, for which a Thread that waits for this lock does not stop.
+                locker.unlockEarly();
                 throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "SQLite already loaded\nA custom SQLite path can only be selected before SQLite is loaded. Repeating a path is allowed only when that path selected the loaded library."_s));
                 return {};
             }
@@ -1518,6 +1537,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
             sqlite3_lib_path = selectedSQLitePath.legacyCStringPointer();
             WTF::String msg;
             if (lazyLoadSQLiteUnlocked(&msg) == -1) {
+                locker.unlockEarly();
                 throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, msg.impl()));
                 return {};
             }
@@ -3247,6 +3267,25 @@ static void watchForTransactions(Bun::ThreadState& state)
     };
 }
 
+static thread_local VersionSqlite3* connectionInCleanup;
+
+// SQLite looks for the handler again before each further attempt. Nothing puts it back: Threads are only terminated with their realm.
+static void removeBusyHandlers(JSC::VM& vm)
+{
+    Bun::removeBusyHandlersOfNodeSqlite(vm);
+    auto removeFrom = [](VersionSqlite3* record) {
+        if (record && record->db)
+            sqlite3_busy_timeout(record->db.get(), 0);
+    };
+    removeFrom(connectionInCleanup);
+    for (auto* record : WebCore::clientData(vm)->sqliteDatabases())
+        removeFrom(record);
+    for (auto& use : usesOfSharedConnections(*Bun::threadState(vm))) {
+        if (use.connection->shared->isInCallOf(use.thread))
+            removeFrom(use.connection.ptr());
+    }
+}
+
 // Threads are terminated one after the other. A later one must not catch the errors that the cleanup of an earlier one causes.
 static bool throwIfBeingTerminated(JSC::VM& vm)
 {
@@ -3298,6 +3337,7 @@ bool SharedConnection::waitForTurn(JSC::VM& vm, ThreadID thread)
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto position = [&] { return m_waiters.findIf([&](auto& waiter) { return waiter.thread == thread; }); };
     m_waiters.append({ thread, JSC::ThreadWaiter::createSync(vm) });
+    const MonotonicTime arrival = m_timedOut.contains(thread) ? MonotonicTime() : MonotonicTime::now();
     bool hasTurn = false;
     while (!hasTurn) {
         MonotonicTime now = MonotonicTime::now();
@@ -3306,9 +3346,14 @@ bool SharedConnection::waitForTurn(JSC::VM& vm, ThreadID thread)
         // Only one waiter is woken, and its native thread may be busy with something else.
         MonotonicTime deadline = now + (isFreeFor(thread) ? 5_ms : 250_ms);
         if (bool isKept = m_keeper && m_keeper != thread; isKept || (m_caller && m_caller != cleaner && !m_isOnlyInSQLite))
-            deadline = std::min(deadline, m_contendedSince + (isKept ? m_patience : std::max(m_patience, defaultPatience)));
-        if (deadline <= now)
+            deadline = std::min(deadline, std::max(m_contendedSince, arrival) + (isKept ? m_patience : std::max(m_patience, defaultPatience)));
+        if (deadline <= now) {
+            m_timedOut.removeFirst(thread);
+            m_timedOut.append(thread);
+            if (m_timedOut.size() > maxTimedOut)
+                m_timedOut.removeAt(m_timedOut.first() == mainThread ? 1 : 0);
             break;
+        }
 
         Ref sleeper = JSC::ThreadWaiter::createSync(vm);
         m_waiters[position()].sleeper = sleeper.copyRef();
@@ -3390,8 +3435,12 @@ NEVER_INLINE void SharedConnection::leave()
     if (m_cursors.isEmpty() && (!db || m_hasLostTransaction || sqlite3_get_autocommit(db))) {
         m_keeper = nobody;
         m_contendedSince = {};
-    } else if (!m_keeper)
+        m_timedOut.clear();
+    } else if (!m_keeper) {
         m_keeper = m_caller;
+        m_contendedSince = m_waiters.isEmpty() ? MonotonicTime() : MonotonicTime::now();
+        m_timedOut.clear();
+    }
     if (std::exchange(m_caller, nobody) != m_keeper)
         wakeNext();
 }
@@ -3413,6 +3462,7 @@ void SharedConnection::cleanUp()
     lock.unlock();
 
     WTF::SetForScope forbidScript { Bun::sqliteScriptIsForbidden, true };
+    WTF::SetForScope inCleanup { connectionInCleanup, &m_connection };
     auto endRun = [&](sqlite3_stmt* stmt) {
         const bool commits = Bun::sqliteCommitsWhenFinalized(stmt);
         m_hasLostTransaction |= sqlite3_reset(stmt) != SQLITE_OK && commits;

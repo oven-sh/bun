@@ -123,6 +123,10 @@ async function pumpToNode(iterable, writable, finish, { end }) {
     if (end) {
       if (USES_THREADS && require("internal/threads").refusesThisThread(writable))
         await require("internal/threads").returnToThreadOf(resume);
+      if (USES_THREADS) {
+        const abort = require("internal/threads").dueAbortOf(finish);
+        if (abort) await abort;
+      }
       writable.end();
       await wait();
     }
@@ -213,7 +217,12 @@ function pipelineImpl(streams, callback, opts?) {
 
   function finish(err) {
     if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
+    if (USES_THREADS && !err && require("internal/threads").putsOff(finish, finish)) return;
     finishImpl(err, --finishCount === 0);
+  }
+  if (USES_THREADS && outerSignal) {
+    require("internal/threads").stopsWithSignal(finish, outerSignal);
+    require("internal/threads").followSignal(outerSignal, signal);
   }
   if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 
@@ -264,6 +273,7 @@ function pipelineImpl(streams, callback, opts?) {
       if (end) {
         const { destroy, cleanup } = destroyer(stream, reading, writing);
         destroys.push(destroy);
+        if (USES_THREADS && outerSignal) require("internal/threads").stopsWithSignal(stream, signal);
 
         if (isReadable(stream) && isLastStream) {
           lastStreamCleanup.push(cleanup);
@@ -430,6 +440,7 @@ function pipe(src, dst, finish, finishOnlyHandleError, { end }) {
 
     function endFn() {
       ended = true;
+      if (USES_THREADS && require("internal/threads").putsOff(finish, endFn)) return;
       dst.end();
     }
 

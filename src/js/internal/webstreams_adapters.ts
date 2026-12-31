@@ -214,6 +214,7 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
   if (!checkIfWritableOrOutgoingMessage) {
     throw $ERR_INVALID_ARG_TYPE("streamWritable", "stream.Writable", streamWritable);
   }
+  if (USES_THREADS) require("internal/threads").checkWriter(streamWritable);
 
   if (isDestroyed(streamWritable) || !isWritable(streamWritable)) {
     const writable = new WritableStream();
@@ -238,10 +239,12 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
   let closed: PromiseWithResolvers<void> | undefined;
 
   function onDrain() {
+    // Another thread can emit it, so read the variable once.
+    if (USES_THREADS) return backpressurePromise?.resolve();
     if (backpressurePromise !== undefined) backpressurePromise.resolve();
   }
 
-  const cleanup = eos(streamWritable, error => {
+  const cleanup = (USES_THREADS ? require("internal/threads").eosHere(eos) : eos)(streamWritable, error => {
     error = handleKnownInternalErrors(error);
 
     cleanup();
@@ -284,7 +287,8 @@ function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
         if (!streamWritable.writableObjectMode && isAnyArrayBuffer(chunk)) {
           chunk = new Uint8Array(chunk);
         }
-        const needDrainBefore = streamWritable.writableNeedDrain;
+        // With threads, another one can have filled the stream.
+        const needDrainBefore = USES_THREADS ? false : streamWritable.writableNeedDrain;
         if (needDrainBefore || !streamWritable.write(chunk)) {
           backpressurePromise = PromiseWithResolvers();
           // write() may set writableNeedDrain; the post-write value is
@@ -506,6 +510,7 @@ function newReadableStreamFromStreamReadable(
   if (optionsType !== undefined) {
     validateOneOf(optionsType, "options.type", ["bytes", undefined]);
   }
+  if (USES_THREADS) require("internal/threads").checkWrapped(streamReadable);
 
   const isBYOB = optionsType === "bytes";
   let controller: ReadableStreamDefaultController | ReadableByteStreamController | undefined;
@@ -537,6 +542,7 @@ function newReadableStreamFromStreamReadable(
       : (options.strategy ?? new (objectMode ? CountQueuingStrategy : ByteLengthQueuingStrategy)({ highWaterMark }));
   }
   const readableStream = new ReadableStream(underlyingSource, strategy);
+  if (USES_THREADS) require("internal/threads").checkReader(streamReadable);
 
   // When adapting a Duplex as a ReadableStream, readable completion should not
   // wait for a half-open writable side to finish as well.
@@ -660,6 +666,7 @@ function newReadableWritablePairFromDuplex(
   }
 
   validateObject(options, "options");
+  if (USES_THREADS) require("internal/threads").checkWrapped(duplex);
 
   const readableOptions: ReadableStreamFromStreamReadableOptions = {
     __proto__: null,

@@ -28,6 +28,16 @@ function collectWarnings() {
   return codes;
 }
 
+/** The result checks that there has been exactly that warning. */
+function expectCutOff(what) {
+  const messages = [];
+  process.removeAllListeners("warning").on("warning", ({ message }) => messages.push(message.split(" because")[0]));
+  return async () => {
+    await pollUntil(() => messages.length > 0);
+    assert.deepStrictEqual(messages, [`${what} was cut off`]);
+  };
+}
+
 /** The thread ends without waiting for the promise of `fn`. */
 const leftByThread = async fn => (await new Thread(() => [fn()]).asyncJoin())[0];
 
@@ -59,6 +69,38 @@ function refusesOtherThreads(...calls) {
   new Thread(() => {
     for (const call of calls) assert.throws(call, ConcurrentAccessError);
   }).join();
+}
+
+const listenerCounts = emitter => emitter.eventNames().map(name => [name, emitter.listenerCount(name)]);
+
+function adaptersThatRead(input) {
+  const { Duplex, Readable } = require("node:stream");
+  return [
+    () => Readable.toWeb(input),
+    () => Duplex.from({ readable: input }),
+    () => require("node:readline").createInterface({ input }),
+    () => require("node:readline").createInterface({ input, terminal: true }),
+    () => require("node:readline/promises").createInterface({ input }),
+  ];
+}
+
+/** The main thread aborts after another has first read `aborted` as false, and before that one goes on. */
+function signalThatAbortsBehindCheck() {
+  const controller = new AbortController();
+  const asked = Promise.withResolvers();
+  const gate = { isOpen: false };
+  asked.promise.then(() => {
+    controller.abort();
+    setImmediate(() => (Atomics.store(gate, "isOpen", true), Atomics.notify(gate, "isOpen")));
+  });
+  return Object.defineProperty(controller.signal, "aborted", {
+    get() {
+      if (Thread.current.id === 0 || gate.isOpen) return gate.isOpen;
+      asked.resolve();
+      Atomics.wait(gate, "isOpen", false);
+      return false;
+    },
+  });
 }
 
 // Settles once the caller is back in its event loop, and so has awaited it.
@@ -426,6 +468,61 @@ const cases = {
     }).asyncJoin();
   },
 
+  async "each thread writes to a full stdout with its own Writer"() {
+    const { fromWritable } = process.getBuiltinModule("node:stream/iter");
+    const chunk = Buffer.alloc(250_000, "a");
+    const writers = new Set();
+    const started = { count: 0 };
+    async function copy() {
+      const writer = fromWritable(process.stdout, { backpressure: "block" });
+      writers.add(writer);
+      const first = writer.write(chunk);
+      if (Atomics.add(started, "count", 1) === 3) require("node:fs").writeSync(2, "queued");
+      await first;
+      for (let i = 1; i < 8; i++) await writer.write(chunk);
+    }
+    await Promise.all([1, 2, 3, 4].map(() => new Thread(copy)).map(thread => thread.join()));
+    assert.deepStrictEqual([writers.size, process.stdout.listenerCount("drain")], [4, 0]);
+  },
+
+  async "a queue for stdout goes on from the listener of a blocked main thread"() {
+    const lock = new Lock();
+    const queue = Array(32).fill(Buffer.alloc(250_000, "a"));
+    const flush = () =>
+      lock.hold(() => {
+        while (queue.length > 0 && process.stdout.write(queue.shift()));
+      });
+    process.stdout.on("drain", flush);
+    new Thread(() => (flush(), require("node:fs").writeSync(2, "queued"))).join();
+    process.exit(0);
+  },
+
+  async "writes to a stdout that is closed"() {
+    const { Stream, finished, PassThrough } = require("node:stream");
+    const report = ({ code }) => require("node:fs").writeSync(2, code);
+    const write = () => new Promise(resolve => process.stdout.write("a", resolve));
+    await {
+      "exits from finished() of a blocked main thread"() {
+        finished(process.stdout, error => (report(error), process.exit(0)));
+        new Thread(() => void setInterval(write, 1)).join();
+      },
+      async "is handled by once() although a Thread has a pipe"() {
+        process.stdout.once("error", report);
+        new Thread(() => void new PassThrough().pipe(process.stdout)).join();
+        new Thread(() => void Stream.prototype.pipe.call(new PassThrough(), process.stdout)).join();
+        while (!(await write())) await Bun.sleep(1);
+      },
+    }[process.argv[3]]();
+  },
+
+  async "writes to stdout through a web stream"() {
+    const { Writable } = require("node:stream");
+    process.stdout.cork();
+    Writable.prototype.write.call(process.stdout, Buffer.alloc(100_000, "a"));
+    await new Thread(() => Writable.toWeb(process.stdout).getWriter().write("b")).join();
+    process.stdout.uncork();
+  },
+
   async "stdout outlives the thread that made it"() {
     new Thread(() => {
       console.write("a");
@@ -451,6 +548,50 @@ const cases = {
       assert(source.destroyed && Thread.current === thread);
       clearInterval(keepAlive);
     });
+  },
+
+  async "finished() refuses a stream of another thread before it listens"() {
+    const { PassThrough, finished, promises } = require("node:stream");
+    const { getEventListeners } = require("node:events");
+    assert.strictEqual(require("node:util").promisify(finished), promises.finished);
+    const isRefused = (stream, message = /share the promise/) =>
+      new Thread(async () => {
+        const refusal = { name: "ConcurrentAccessError", message };
+        const { signal } = new AbortController();
+        assert.throws(() => finished(stream, assert.fail), refusal);
+        assert.throws(() => finished(stream, { signal }, assert.fail), refusal);
+        await assert.rejects(promises.finished(stream, { signal }), refusal);
+        assert.deepStrictEqual(getEventListeners(signal, "abort"), []);
+      }).asyncJoin();
+    await isRefused(require("node:crypto").createHash("sha256"));
+    const file = require("node:fs").createReadStream(process.execPath);
+    refusesOtherThreads(() => file.close(assert.fail));
+    await new Promise(resolve => file.close(resolve));
+    await isRefused(process.stdin, /Use pipeline/);
+    finished(process.stdin, assert.fail)();
+    await race(async () => {
+      const message = new (require("node:http").OutgoingMessage)();
+      for (const other of [new ReadableStream(), new WritableStream(), message]) await isRefused(other);
+      const stream = new PassThrough();
+      await isRefused(stream);
+      assert.strictEqual(stream.listenerCount("close") + stream.listenerCount("error"), 0);
+      const called = new Promise(resolve => finished(stream, resolve));
+      const shared = promises.finished(stream.end().resume());
+      assert.deepStrictEqual(await Promise.all([called, new Thread(() => shared).asyncJoin()]), [undefined, undefined]);
+      await isRefused(stream);
+      for (const output of [
+        process.stdout,
+        process.stderr,
+        new Proxy(process.stdout, {}),
+        Object.create(process.stdout),
+      ])
+        finished(output, assert.fail)();
+    });
+  },
+
+  async "reduce() of the standard input on a thread rejects for its signal"() {
+    const reduce = () => process.stdin.reduce(assert.fail, "", { signal: AbortSignal.abort() });
+    await assert.rejects(new Thread(reduce).asyncJoin(), { name: "AbortError" });
   },
 
   async "finished() calls back once when threads emit an error of the standard output together"() {
@@ -591,6 +732,32 @@ const cases = {
     process.stdin.resume();
     process.on("exit", () => (process.exitCode = process.stdin.pause().isPaused() ? 0 : 2));
     setImmediate(() => new Thread(() => process.exit(3)));
+  },
+
+  async "open stdin: a listener of another thread's exit can close its readline interface"() {
+    const lines = require("node:readline").createInterface(process.stdin);
+    process.on("exit", () => (lines.close(), (process.exitCode = lines.closed ? 0 : 2)));
+    setImmediate(() => new Thread(() => process.exit(3)));
+  },
+
+  async "open stdin: only its reader can close() it"() {
+    const { stdin } = process;
+    stdin.resume();
+    refusesOtherThreads(() => stdin.close(assert.fail));
+    await require("node:events").once(stdin, "data");
+    await new Promise(resolve => stdin.close(resolve));
+    refusesOtherThreads(() => stdin.close(assert.fail));
+  },
+
+  async "the iterator of stdin refuses other threads and stays usable"() {
+    const chunks = process.stdin[Symbol.asyncIterator]();
+    process.stdin.unshift((await chunks.next()).value);
+    await assert.rejects(new Thread(async () => chunks.next()).asyncJoin(), {
+      name: "ConcurrentAccessError",
+      message:
+        "The iterator of a stream can only be used by the thread that created it. Make this call there, and pass only the data between threads",
+    });
+    assert.strictEqual(await text(chunks), "input");
   },
 
   async "open stdin: a thread can pause it during its reader's exit"() {
@@ -788,6 +955,54 @@ const cases = {
     assert.strictEqual(await text(stream.end("b")), "ab");
   },
 
+  async "spawn() refuses a stream of another thread as the input"() {
+    const stream = new (require("node:stream").PassThrough)().end("abc");
+    const echo = [process.env.BUN_EXE, "-e", "Bun.stdin.text().then(console.log)"];
+    refusesOtherThreads(
+      () => Bun.spawn(echo, { stdin: process.stdin }),
+      () => Bun.spawn(echo, { stdin: stream }),
+      () => Bun.spawn(echo, { stdio: [stream, "ignore", "ignore"] }),
+      () => Bun.spawnSync(echo, { stdin: stream }),
+    );
+    const outputFor = stdin => Bun.spawn(echo, { stdin }).stdout.text();
+    assert.strictEqual(await outputFor(stream), "abc\n");
+    const ofOwnStream = () => outputFor(require("node:stream").Readable.from(["own"]));
+    assert.strictEqual(await new Thread(ofOwnStream).asyncJoin(), "own\n");
+  },
+
+  async "a child whose input is refused is killed, and the error is reported once"() {
+    const stream = new Thread(() => new (require("node:stream").PassThrough)()).join();
+    const reader = [process.env.BUN_EXE, "-e", "Bun.stdin.text()"];
+    const nextTurn = () => new Promise(setImmediate);
+    async function* chunks() {
+      yield "first";
+      await nextTurn();
+      yield* stream;
+    }
+    const pulled = () => new ReadableStream({ pull: controller => controller.enqueue(stream.read()) });
+    const rewritten = body => new HTMLRewriter().transform(new Response(body)).body;
+    const errors = [];
+    const spawn = stdin => Bun.spawn(reader, { stdin });
+    async function countKilled() {
+      await assert.rejects(Bun.write("output", new Response(chunks())), ConcurrentAccessError);
+      await assert.rejects(Bun.$`${reader} < ${new Response(chunks())}`.text(), ConcurrentAccessError);
+      const refusedAlready = [pulled(), rewritten(pulled())];
+      await nextTurn();
+      const inputs = [...refusedAlready, stream.map(chunk => chunk), pulled(), chunks(), rewritten(chunks())];
+      const children = inputs.map(spawn);
+      await Promise.all(children.map(child => child.exited));
+      return children.filter(child => child.signalCode === "SIGKILL").length;
+    }
+    process.on("unhandledRejection", error => errors.push(error.name));
+    try {
+      assert.deepStrictEqual(await Promise.all([countKilled(), new Thread(countKilled).asyncJoin()]), [6, 6]);
+      await pollUntil(() => errors.length >= 12);
+    } finally {
+      process.removeAllListeners("unhandledRejection");
+    }
+    assert.deepStrictEqual(errors, Array(12).fill("ConcurrentAccessError"));
+  },
+
   async "an HTTP exchange refuses other threads and stays usable"() {
     const http = require("node:http");
     const server = http.createServer(async (req, res) => {
@@ -813,6 +1028,7 @@ const cases = {
   },
 
   async "what a thread has left of a connection does not end as if it were whole"() {
+    const checkWarning = expectCutOff("A paused connection");
     const net = require("node:net");
     const tls = require("node:tls");
     const http2 = require("node:http2");
@@ -852,6 +1068,7 @@ const cases = {
       // Nobody reads this one, or listens to its errors.
       await new Thread(async () => void (await open()).on("end", assert.fail)).asyncJoin();
     }
+    await checkWarning();
   },
 
   async "a socket whose thread has ended hands out what has arrived, and then fails"() {
@@ -950,6 +1167,7 @@ const cases = {
   },
 
   async "a pipe into a socket is cut short with its thread, unless that is kept alive"() {
+    const checkWarning = expectCutOff("A half-open connection");
     const net = require("node:net");
     const { once } = require("node:events");
     const { Readable } = require("node:stream");
@@ -986,6 +1204,7 @@ const cases = {
       server.close();
     }
     assert.deepStrictEqual(received, { nothing: "a", timer: "ab", waitAsync: "ab" });
+    await checkWarning();
   },
 
   async "a socket whose handle is unref'd closes quietly with its thread"() {
@@ -1054,6 +1273,7 @@ const cases = {
   },
 
   async "a pipe that its thread cuts off is an uncaught error"() {
+    const checkWarning = expectCutOff("A paused connection");
     const net = require("node:net");
     const tls = require("node:tls");
     const send = socket => socket.on("error", () => {}).write(Buffer.alloc(4e6, "HTTP/1.1 200 OK\r\n\r\n"));
@@ -1076,6 +1296,7 @@ const cases = {
       const { code } = await uncaughtErrorOf(drain);
       assert.deepStrictEqual([code, sink.writableEnded, !!source.complete], ["ECONNRESET", false, false], String(open));
     }
+    await checkWarning();
 
     const warnings = collectWarnings();
     async function accept({ createServer, connect }, event) {
@@ -1618,6 +1839,72 @@ const cases = {
       const lines = await Array.fromAsync(require("node:readline").createInterface({ input }));
       assert.deepStrictEqual(lines, Array(2000).fill(word));
     });
+  },
+
+  async "another thread cannot listen for the lines of a readline interface"() {
+    const { PassThrough } = require("node:stream");
+    const adders = ["on", "addListener", "once", "prependListener", "prependOnceListener"];
+    const refusesListeners = lines =>
+      refusesOtherThreads(
+        () => lines[Symbol.asyncIterator](),
+        () => require("node:events").on(lines, "line"),
+        ...adders.map(name => () => lines[name]("line", () => {})),
+      );
+    await race(async () => {
+      for (const { createInterface } of [require("node:readline"), require("node:readline/promises")]) {
+        const lines = createInterface({ input: new PassThrough().end("a\nb\n") });
+        refusesListeners(lines);
+        assert.strictEqual(lines.listenerCount("line"), 0);
+        assert.strictEqual(new Thread(() => lines.on("close", () => {})).join(), lines);
+        const heard = [];
+        lines.pause();
+        refusesListeners(lines);
+        lines.on("line", line => heard.push(line)).resume();
+        await require("node:events").once(lines, "close");
+        assert.deepStrictEqual(heard, ["a", "b"]);
+        refusesListeners(lines);
+      }
+    });
+    require("node:fs").writeFileSync("lines", "a\nb\n");
+    const lines = (await require("node:fs/promises").open("lines")).readLines();
+    refusesListeners(lines);
+    const iterator = lines[Symbol.asyncIterator]();
+    assert.strictEqual((await iterator.next()).value, "a");
+    refusesOtherThreads(
+      () => iterator.next(),
+      () => iterator.return(),
+      () => iterator.throw(new Error()),
+    );
+    refusesListeners(lines);
+    assert.deepStrictEqual(await Array.fromAsync(lines), ["b"]);
+  },
+
+  async "a loop over the lines of a readline interface outlives its thread"() {
+    for (const last of ["b", undefined]) {
+      const job = Promise.withResolvers();
+      const heard = [];
+      async function read() {
+        const input = new (require("node:stream").PassThrough)().end("a\nb\nc\n");
+        for await (const line of require("node:readline").createInterface({ input })) {
+          await job.promise;
+          heard.push(line);
+          if (line === last) break;
+        }
+      }
+      const { loop } = await new Thread(() => ({ loop: read() })).asyncJoin();
+      job.resolve();
+      await loop;
+      assert.strictEqual(heard.join(""), last ? "ab" : "abc");
+    }
+    const rest = Promise.withResolvers();
+    const unfinished = await new Thread(() => {
+      const input = require("node:stream").Readable.from(["a\n", rest.promise]);
+      return require("node:readline").createInterface({ input })[Symbol.asyncIterator]();
+    }).asyncJoin();
+    assert.strictEqual((await unfinished.next()).value, "a");
+    const waiting = unfinished.next();
+    rest.resolve("b\n");
+    assert.strictEqual((await waiting).value, "b");
   },
 
   async "no built-in module changes the stack traces of other threads"() {
@@ -2315,9 +2602,190 @@ const cases = {
     const handled = failing.catch(error => error.exitCode);
     assert.strictEqual(await new Thread(() => handled).asyncJoin(), 3);
     const ofMain = Bun.$`exit 0`;
-    await assert.rejects(new Thread(async () => ofMain).join(), /ParsedShellScript/);
+    await assert.rejects(new Thread(async () => ofMain).join(), {
+      name: "ConcurrentAccessError",
+      message: "This shell command belongs to another thread. Start it there, as with text(), and share that promise",
+    });
     // A query is not sent to its thread, which has closed its connections.
     assert.deepStrictEqual([...(await new Thread(async () => Bun.sql`SELECT 1 AS one`).asyncJoin())], [{ one: 1 }]);
+  },
+
+  async "a shell command that has refused to start on another thread still runs on its own"() {
+    await race(async () => {
+      const command = Bun.$`echo ran`.quiet();
+      refusesOtherThreads(() => command.run());
+      assert((await new Thread(() => command.catch(error => error)).asyncJoin()) instanceof ConcurrentAccessError);
+      assert.strictEqual(await command.text(), "ran\n");
+      assert.strictEqual(await new Thread(async () => (await command).text()).asyncJoin(), "ran\n");
+    });
+  },
+
+  async "an adapter that is refused leaves no listener for when the client disconnects"() {
+    const http = require("node:http");
+    const { Duplex, PassThrough, Readable, Writable } = require("node:stream");
+    await using server = http.createServer();
+    const client = http.request({ host: "127.0.0.1", port: await listen(server), method: "POST" });
+    client.on("error", () => {}).write("a");
+    const [req, res] = await require("node:events").once(server, "request");
+    const closed = new Promise(resolve => req.on("close", resolve));
+    try {
+      const duplex = new PassThrough();
+      const destroyed = new PassThrough().destroy();
+      const before = [req, res, duplex].map(listenerCounts);
+      req.size = 1;
+      refusesOtherThreads(...adaptersThatRead(req), ...adaptersThatRead(new Proxy(req, {})));
+      assert.strictEqual(req.size, 1);
+      assert.deepStrictEqual([req, res, duplex].map(listenerCounts), before);
+      refusesOtherThreads(
+        () => Writable.toWeb(res),
+        () => Duplex.from(res),
+        () => Duplex.from({ writable: res }),
+        () => Duplex.toWeb(duplex),
+        () => Duplex.toWeb(destroyed),
+        () => Readable.toWeb(destroyed),
+        () => require("node:readline").createInterface({ input: new PassThrough(), output: res, terminal: true }),
+      );
+      assert.deepStrictEqual([req, res, duplex].map(listenerCounts), before);
+      for (const wrap of [() => Readable.toWeb(req), () => Writable.toWeb(res)]) {
+        assert.throws(() => new Thread(wrap).join(), {
+          message: "This stream belongs to another thread. Wrap it there, and pass the data between the threads",
+        });
+      }
+    } finally {
+      client.destroy();
+    }
+    await closed;
+  },
+
+  async "an adapter that is refused leaves no listener on the stdin that another thread reads"() {
+    const read = text(process.stdin);
+    const before = listenerCounts(process.stdin);
+    process.stdin.size = 1;
+    refusesOtherThreads(...adaptersThatRead(process.stdin));
+    assert.strictEqual(process.stdin.size, 1);
+    assert.deepStrictEqual(listenerCounts(process.stdin), before);
+    assert.strictEqual(await read, "input");
+  },
+
+  async "an adapter that throws for its other arguments does not take stdin"() {
+    const { PassThrough, Readable } = require("node:stream");
+    const { createInterface } = require("node:readline");
+    const [input, output] = [process.stdin, new PassThrough()];
+    new Thread(() => {
+      assert.throws(() => createInterface({ input, completer: 1 }), { code: "ERR_INVALID_ARG_VALUE" });
+      assert.throws(() => createInterface({ input, output, terminal: true }), ConcurrentAccessError);
+      assert.throws(() => Readable.toWeb(input, { strategy: { highWaterMark: -1 } }), RangeError);
+    }).join();
+    assert.strictEqual(await text(input), "input");
+  },
+
+  async "an adapter gets the error of a destination that any thread can write to"() {
+    const { Duplex, Writable, promises } = require("node:stream");
+    for (const stream of [process.stdout, Object.assign(new Writable(), { write: () => true })]) {
+      for (const wrap of [() => Writable.toWeb(stream).getWriter().closed, () => promises.finished(Duplex.from({ writable: stream }))]) {
+        const error = new Error("closed by the peer");
+        const wrapped = Promise.withResolvers();
+        const failed = new Thread(() => {
+          const closed = wrap();
+          wrapped.resolve();
+          return closed.catch(error => error);
+        }).asyncJoin();
+        await Promise.race([wrapped.promise, failed]);
+        stream.emit("error", error);
+        assert.strictEqual(await failed, error);
+      }
+    }
+  },
+
+  async "an adapter finishes with a destination that another thread ends for it"() {
+    const { Duplex, PassThrough, Writable, compose } = require("node:stream");
+    for (const end of [
+      stream => Writable.toWeb(stream).close(),
+      stream => new Promise(resolve => Duplex.from(stream).end(resolve)),
+      stream => new Promise(resolve => compose(new PassThrough(), stream).end(resolve)),
+    ]) {
+      const ended = Promise.withResolvers();
+      const stream = Object.assign(new Writable(), { write: () => true, end: ended.resolve });
+      ended.promise.then(() => Writable.prototype.end.call(stream));
+      assert.ifError(await new Thread(end, stream).asyncJoin());
+    }
+  },
+
+  async "Duplex.from() destroys another thread's destination that does not close by itself"() {
+    const { Duplex, PassThrough, Writable } = require("node:stream");
+    for (const [stream, method] of [
+      [new PassThrough(), "end"],
+      [new PassThrough().end(), "destroy"],
+      [new Writable({ final() {} }).end(), "destroy"],
+    ]) {
+      const ended = Promise.withResolvers();
+      let wasDestroyed = false;
+      Object.assign(stream, { write: () => true, end: ended.resolve, destroy: () => (wasDestroyed = true) });
+      ended.promise.then(() => Writable.prototype.end.call(stream));
+      await new Thread(() => {
+        Duplex.from({ writable: stream })[method]();
+        return pollUntil(() => wasDestroyed);
+      }).asyncJoin();
+    }
+  },
+
+  async "an adapter that is refused leaves no listener on the main thread's hash"() {
+    const hash = require("node:crypto").createHash("md5");
+    refusesOtherThreads(...adaptersThatRead(hash));
+    assert.deepStrictEqual([hash.listenerCount("error"), hash.listenerCount("end")], [0, 0]);
+    assert.strictEqual(await text(hash.setEncoding("hex").end()), "d41d8cd98f00b204e9800998ecf8427e");
+  },
+
+  async "readline always refuses an ended Thread's hash that is not a stream yet"() {
+    const read = input => require("node:readline").createInterface({ input });
+    const refusal = { name: "ConcurrentAccessError", message: /thread has ended/ };
+    await race(async () => {
+      for (let i = 0; i < 10; i++) {
+        const hash = await new Thread(() => require("node:crypto").createHash("md5")).asyncJoin();
+        await assert.rejects(new Thread(read, hash).asyncJoin(), refusal);
+      }
+    });
+  },
+
+  async "a thread gets the ticks of another thread's interval"() {
+    const counts = Array(8).fill(0);
+    async function count(ticks, i) {
+      for await (const _ of ticks) if (++counts[i] === 500) break;
+    }
+    // Waking a thread that sleeps takes long enough for it to ask for the next tick while the timer is still running.
+    const { setInterval } = require("node:timers/promises");
+    await Promise.all(counts.map((_, i) => new Thread(count, setInterval(1), i).asyncJoin()));
+    assert.deepStrictEqual(counts, Array(8).fill(500));
+  },
+
+  async "a thread that is about to wait for another thread's interval gets its abort"() {
+    const ticks = require("node:timers/promises").setInterval(1e9, null, { signal: signalThatAbortsBehindCheck() });
+    await assert.rejects(new Thread(() => ticks.next()).asyncJoin(), { name: "AbortError" });
+  },
+
+  async "a thread that is about to take the event of another thread's watcher gets an AbortError"() {
+    const changes = require("node:fs").promises.watch(".", { signal: signalThatAbortsBehindCheck() });
+    await assert.rejects(new Thread(() => changes[Symbol.asyncIterator]().next()).asyncJoin(), { code: "ABORT_ERR" });
+  },
+
+  async "a thread that leaves the loop over another thread's interval removes its abort listener"() {
+    const { signal } = new AbortController();
+    const ticks = require("node:timers/promises").setInterval(1, null, { signal });
+    await new Thread(async () => {
+      for await (const _ of ticks) break;
+    }).asyncJoin();
+    await pollUntil(() => require("node:events").getEventListeners(signal, "abort").length === 0);
+  },
+
+  async "a thread that leaves the loop over another thread's watcher closes it"() {
+    const fs = require("node:fs");
+    const { signal } = new AbortController();
+    const changes = fs.promises.watch(".", { signal });
+    using writes = setInterval(() => fs.appendFileSync("file", "a"), 1);
+    await new Thread(async () => {
+      for await (const _ of changes) break;
+    }).asyncJoin();
+    await pollUntil(() => require("node:events").getEventListeners(signal, "abort").length === 0);
   },
 
   async "an SQL client refuses other threads, and each has its own Bun.sql"() {

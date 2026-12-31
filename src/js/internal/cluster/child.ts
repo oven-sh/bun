@@ -388,6 +388,7 @@ function sendClose(key: string) {
 
 // Extend generic Worker with methods specific to worker processes.
 Worker.prototype.disconnect = function (this: ClusterWorker) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A cluster worker", "Make the call there");
   if (this.state !== "disconnecting" && this.state !== "destroying") {
     this.state = "disconnecting";
     this._disconnect!();
@@ -430,6 +431,7 @@ Worker.prototype._disconnect = function (this: ClusterWorker, primaryInitiated?)
 };
 
 Worker.prototype.destroy = function (this: ClusterWorker) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("A cluster worker", "Make the call there");
   if (this.state === "destroying") return;
 
   this.exitedAfterDisconnect = true;

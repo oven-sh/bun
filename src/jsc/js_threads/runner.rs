@@ -114,6 +114,8 @@ pub struct Group {
     /// The exit code of `bun test` so far, only while it waits for Threads between tests.
     failure_of_test_run: AtomicU8,
     time_that_tests_waited: Guarded<Duration>,
+    /// Only the first is posted: they would pile up while the root is blocked, and repeat `beforeExit`.
+    did_post_call_after_end: AtomicBool,
     /// Released before the threads are terminated, so that they see it and the exit code when they unwind.
     is_exit_requested: AtomicBool,
     /// Released before the root terminates its threads. A thread that waits for it polls.
@@ -195,6 +197,7 @@ impl Group {
             failed_threads: Guarded::new(Some(Vec::new())),
             failure_of_test_run: AtomicU8::new(0),
             time_that_tests_waited: Guarded::default(),
+            did_post_call_after_end: AtomicBool::new(false),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
             unrefd_waits_begun: AtomicU64::new(0),
@@ -338,6 +341,7 @@ impl VirtualMachine {
     }
 
     /// Only a thread that has failed can turn its fatal error into success.
+    #[optimize(size)]
     pub(crate) fn store_exit_code(&self, code: u8) {
         if code == 0 {
             self.code_of_fatal_error.set(0);
@@ -446,6 +450,7 @@ impl VirtualMachine {
     }
 
     /// The errors that are still put off fail the run.
+    #[optimize(size)]
     pub fn end_test_file_for_js_threads(
         &self,
         is_last: bool,
@@ -512,6 +517,11 @@ impl VirtualMachine {
             group.is_reporting_for_thread.load(Ordering::Relaxed)
                 || Bun__JSThreads__mayBeReportingForThread(self.jsc_vm())
         })
+    }
+
+    /// From now on a Thread's exit does not end with 0. One that a test has left running can exit at any time.
+    pub fn did_fail_test_run() {
+        HAS_TEST_RUN_FAILED.store(true, Ordering::SeqCst);
     }
 
     /// While this is set, an exit does not end with 0.
@@ -625,6 +635,7 @@ impl VirtualMachine {
 
     /// Ends the process, or the Worker, from one of its threads. The `exit` listeners run here,
     /// unless they have run. The root does the rest, and this thread unwinds.
+    #[optimize(size)]
     pub fn exit_from_js_thread(&self) {
         // The main thread can be in a system call or in WebAssembly for any time.
         const PATIENCE: Duration = Duration::from_secs(1);
@@ -641,6 +652,10 @@ impl VirtualMachine {
 
         if let Some(worker) = self.worker_ref() {
             return exit_worker(self, worker);
+        }
+        if HAS_TEST_RUN_FAILED.load(Ordering::SeqCst) {
+            group.failure_of_thread.fetch_max(1, Ordering::SeqCst);
+            self.keep_failure();
         }
         group.is_exit_requested.store(true, Ordering::Release);
         group.root_handle.request_termination();
@@ -664,6 +679,9 @@ const NO_THREAD: u64 = u64::MAX;
 
 /// Keeps a program without threads out of `JSC::DeferredErrors`, whose locks order the errors themselves.
 static HAS_ANY_ERROR_BEEN_PUT_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Not in the `Group`, since a test can fail before the first Thread starts.
+static HAS_TEST_RUN_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// For `bun test`. It has ended after the warning of an error.
 /// It publishes nothing else, and is set before the Worker's parent hears of its exit.
@@ -704,6 +722,7 @@ fn report_at_exit(vm: &VirtualMachine, report: &dyn Fn()) {
 
 /// For `process.exit()`, which errors that have been put off for other threads get ahead of.
 // HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
+#[optimize(size)]
 pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
     if vm.js_thread_group().is_some() && !vm.is_handling_uncaught_exception.get() {
         report_at_exit(vm, &|| vm.judge_deferred_errors());
@@ -873,6 +892,7 @@ fn huge_pages_are_off() -> bool {
 /// `group` is what `will_start_thread` returned, and `body` a `ScopedLambda<void()>` that creates
 /// and destroys this thread's `JSC::VM`.
 #[unsafe(no_mangle)]
+#[optimize(size)]
 unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body: *const c_void) {
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
@@ -1175,7 +1195,7 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             (runtime_hooks().cancel_timers)(vm, None);
             break;
         }
-        close_what_is_left(vm);
+        close_what_is_left(vm, ROUNDS_FOR_UNREFD);
         if vm.script_allowed() && seats::may_have_file_polls() {
             // A loop without polls skips its tick, and a wakeup that is left in it would start one heir after another.
             let loop_ = vm.uws_loop();
@@ -1183,7 +1203,11 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             vm.auto_tick_active();
             loop_.dec();
             run_event_loop(vm);
-            close_what_is_left(vm);
+            close_what_is_left(vm, ROUNDS_FOR_UNREFD);
+        }
+        // Twice, since a write that is stopped has listeners too.
+        for _ in 0..2 {
+            stop_handles_of_last_round(vm);
         }
         if !vm.script_allowed() {
             break;
@@ -1202,13 +1226,23 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             seats::leave_file_polls_to_heir(vm, owner);
             #[cfg(not(windows))]
             seats::age_buffers_now_and_then();
+            if let Some(callback) = seats::call_after_end().take()
+                && let Some(group) = vm.js_thread_group()
+                && !group.did_post_call_after_end.swap(true, Ordering::Relaxed)
+            {
+                post_to_root(vm.global(), callback.get(), |global, callback| {
+                    callback.call(global, JSValue::UNDEFINED, &[]).map(drop)
+                });
+            }
             break;
         }
     }
     if !vm.script_allowed() {
         vm.event_loop().release_pending_immediates();
     }
+    seats::call_after_end().set(None);
     seats::try_release(true);
+    // Nothing may park after the release: an heir could start, and this Thread may yet get mail.
     vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
     vm.event_loop().entered_event_loop_count.set(1);
@@ -1221,9 +1255,16 @@ fn threads_end_without_closing(vm: &VirtualMachine) -> bool {
         || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
 }
 
+/// Limited, because a listener can open and unref another one each time.
+const ROUNDS_FOR_UNREFD: u32 = 16;
+
+fn has_work_to_end(vm: &VirtualMachine) -> bool {
+    vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises()
+}
+
 /// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
 /// listeners start, which is often a timer to connect again.
-fn close_what_is_left(vm: &VirtualMachine) {
+fn close_what_is_left(vm: &VirtualMachine, rounds_for_unrefd: u32) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
     let _counted = seats::count_as_ending();
     let steps: [fn(&VirtualMachine); 3] = [
@@ -1232,13 +1273,15 @@ fn close_what_is_left(vm: &VirtualMachine) {
         |vm| vm.event_loop().tick_immediate_tasks(),
         VirtualMachine::auto_tick_active,
     ];
-    // Limited, because a listener can open and unref another one each time.
-    let mut rounds_for_unrefd = 0..16;
+    let mut rounds_for_unrefd = 0..rounds_for_unrefd;
     for step in steps.iter().cycle() {
+        #[cfg(unix)]
+        if vm.script_allowed() {
+            super::closing_sockets::take_from_loop(vm.uws_loop());
+        }
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
-            || !(vm.is_event_loop_alive_despite_errors()
-                || Bun__JSThreads__hasRejectedPromises()
+            || !(has_work_to_end(vm)
                 || (vm.has_js_thread_left_anything_open() && rounds_for_unrefd.next().is_some()))
             || vm.event_loop().has_concurrent_tasks()
             || seats::has_news()
@@ -1249,9 +1292,40 @@ fn close_what_is_left(vm: &VirtualMachine) {
     }
 }
 
+/// `close_what_is_left` can run out of rounds, and a server must not be left to the next Thread.
+fn stop_handles_of_last_round(vm: &VirtualMachine) {
+    if !vm.script_allowed()
+        || vm.event_loop().has_concurrent_tasks()
+        || seats::has_news()
+        || !vm.root_context.has_handles_of_thread()
+    {
+        return;
+    }
+    {
+        let _ending = vm.is_ending_js_thread.raise_for_scope();
+        let _counted = seats::count_as_ending();
+        let scope = vm.event_loop().enter_scope();
+        vm.root_context.stop_handles_of_thread();
+        drop(scope);
+        // What has been stopped is released by a task.
+        vm.tick();
+        (runtime_hooks().cancel_timers)(vm, None);
+    }
+    if has_work_to_end(vm) {
+        close_what_is_left(vm, 0);
+    }
+}
+
 // HOST_EXPORT(Bun__JSThreads__isEnding, c)
 pub fn is_ending(vm: &VirtualMachine) -> bool {
     vm.is_ending_js_thread.get()
+}
+
+// HOST_EXPORT(Bun__JSThreads__setCallAfterEnd, c)
+pub fn set_call_after_end(vm: &VirtualMachine, callback: JSValue) {
+    will_use_event_loop();
+    seats::call_after_end()
+        .set((!callback.is_undefined()).then(|| crate::Strong::create(callback, vm.global())));
 }
 
 pub(crate) fn excuse_error_if_ending(error: JSValue) {
@@ -1452,6 +1526,7 @@ pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
 }
 
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
+#[optimize(size)]
 pub fn will_destroy_vm(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
     // If its Threads have ended by themselves during the exit, no termination has done this.
@@ -1464,6 +1539,7 @@ pub fn will_destroy_vm(vm: &VirtualMachine) {
 
 /// An error of a task or an unhandled rejection that no listener of `process` took. As on the
 /// root's own thread, it ends the process or the Worker.
+#[optimize(size)]
 fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSValue) {
     let group = vm.js_thread_group().expect("a thread has a group");
     // Where it is not fatal, it does not stop this event loop either.
@@ -1582,6 +1658,7 @@ pub fn rejections_only_set_exit_code(vm: &VirtualMachine) -> bool {
 }
 
 /// This thread is exiting, and their own threads have not got to them. See `JSC::DeferredErrors`.
+#[optimize(size)]
 fn fail_for_overdue_errors(vm: &VirtualMachine, group: &Group) -> bool {
     let text = Bun__JSThreads__takeOverdueErrors(vm.global(), true);
     if text.is_undefined() {

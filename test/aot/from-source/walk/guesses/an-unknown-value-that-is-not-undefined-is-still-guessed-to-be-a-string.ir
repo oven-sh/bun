@@ -4,6 +4,7 @@
 # const queue = JSON.parse(process.argv[2]);
 # for (let text; (text = queue.pop()) !== undefined; ) console.log(sum(text));
 # -- end of source
+# OPTIONS: admit=Threads
 # RUN: walk f1 mechanisms=all
 # CHECK-LABEL: code f1:Body
 # CHECK: = GetStringCodeUnit

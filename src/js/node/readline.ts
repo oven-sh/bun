@@ -175,6 +175,7 @@ Interface.prototype.question = function question(
   options?: QuestionOptions | QuestionCallback | null,
   cb?: QuestionCallback,
 ) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A readline interface");
   cb = typeof options === "function" ? options : cb;
   if (options === null || typeof options !== "object") {
     options = kEmptyObject as QuestionOptions;

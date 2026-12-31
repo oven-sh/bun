@@ -266,6 +266,10 @@ impl WebSockets {
         BackRef::new(context)
     }
 
+    pub(crate) fn for_each_socket_group(&self, f: &mut dyn FnMut(&SocketGroup)) {
+        self.contexts.borrow().iter().for_each(|it| f(&it.group));
+    }
+
     fn shared(&self) -> &SharedDeflate {
         // SAFETY: the loop owns it, and outlives its sockets.
         (self.shared).get_or_init(|| unsafe { &*c::uws_loop_shared_deflate().cast() })
@@ -678,6 +682,23 @@ impl AnyWebSocket {
 
     pub fn is_paused(&self) -> bool {
         c::uws_socket_is_paused(self.socket())
+    }
+
+    /// Only the rest of its output and the peer's FIN are left.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.state().is_shutting_down() && self.state().is_close_frame_sent.get()
+    }
+
+    /// # Safety
+    /// Until the next write or the close.
+    pub(crate) unsafe fn buffered_bytes(&self) -> &[u8] {
+        match self.get_buffered_amount() {
+            0 => &[],
+            // SAFETY: fn contract.
+            len => unsafe {
+                core::slice::from_raw_parts(c::uws_socket_buffered_bytes(self.socket()), len)
+            },
+        }
     }
 
     fn has_stopped_reading(&self) -> bool {
@@ -1213,7 +1234,7 @@ extern "C" fn on_end(ws: &AnyWebSocket) -> *mut us_socket_t {
     socket
 }
 
-mod c {
+pub(crate) mod c {
     use super::*;
 
     /// `uWS::SendBufferAttribute`
@@ -1233,7 +1254,7 @@ mod c {
         pub(super) safe fn uws_res_parked_bytes(res: &Http1Response, len: &mut usize) -> *const u8;
         /// SAFETY: called once per socket, from its `on_close` handler.
         pub(super) fn uws_socket_on_upgraded_close(socket: &AnyWebSocket);
-        pub(super) safe fn uws_socket_next(socket: &us_socket_t) -> *mut us_socket_t;
+        pub(crate) safe fn uws_socket_next(socket: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn uws_socket_is_paused(socket: &us_socket_t) -> bool;
         /// SAFETY: `socket` is open, or the caller uncorks it before uSockets frees it.
         pub(super) fn uws_socket_cork(socket: &AsyncSocket);
@@ -1251,6 +1272,7 @@ mod c {
         pub(super) safe fn uws_socket_write(socket: &AsyncSocket, bytes: &UsIoVec<'_>) -> bool;
         pub(super) safe fn uws_socket_buffer(socket: &AnyWebSocket, bytes: &UsIoVec<'_>);
         pub(super) safe fn uws_socket_buffered_amount(socket: &AsyncSocket) -> usize;
+        pub(super) safe fn uws_socket_buffered_bytes(socket: &AsyncSocket) -> *const u8;
         pub(super) safe fn uws_socket_buffer_capacity(socket: &AsyncSocket) -> usize;
         pub(super) safe fn uws_socket_clear_buffer(socket: &AnyWebSocket);
     }

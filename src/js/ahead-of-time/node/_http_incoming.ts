@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b7ca85b5aa1438dc227045b2919412fe72bb0d530599a4dc01ab5ff4a0400e00.
+// Written against that file with the SHA-256 ef4c41452c79f886a091b2fc91262610b6055b881a73660857813c92fd47d15a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -596,6 +596,7 @@ IncomingMessage.prototype.setTimeout = function setTimeout(
   msecs: number,
   callback?: () => void,
 ) {
+  if (USES_THREADS) require("internal/threads").checkCallerIfOwned(this, "An HTTP message");
   if (callback) this.on("timeout", callback);
   this.socket?.setTimeout!(msecs);
   return this;
@@ -1766,6 +1767,8 @@ function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
 }
 
 function emitBodyEnd(req: $Node.IncomingMessage, state: $Node.ReadableState) {
+  if (USES_THREADS && (req as any).$abortSignals && require("internal/threads").putsOff(req, endOnNextTick, state, req))
+    return;
   state[kState] |= kEndEmitted;
   if (!emitsToListeners(req, "end")) req.emit("end");
   return finishEnd(state, req);

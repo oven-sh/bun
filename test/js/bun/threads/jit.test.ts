@@ -199,6 +199,28 @@ test.concurrent.skipIf(!isLinux || isASAN || process.getuid!() === 0)(
   },
 );
 
+test.concurrent("optimized code follows the prototype of a built-in constructor", async () => {
+  using dir = tempDir("threads-jit-prototype", {
+    "main.js": `
+      import { noInline, numberOfDFGCompiles } from "bun:jsc";
+      import { IncomingMessage } from "node:http";
+      import { Readable } from "node:stream";
+      const stale = [IncomingMessage, Readable].filter(Made => {
+        // Otherwise the prototype is not cached.
+        Object.defineProperty(Made, "prototype", { configurable: false });
+        const create = new Function("Made", "return () => new Made(); // " + Made.name)(Made);
+        noInline(create);
+        while (!numberOfDFGCompiles(create)) create();
+        const other = new Thread(() => (Made.prototype = Object.create(Made.prototype))).join();
+        return Object.getPrototypeOf(create()) !== other;
+      });
+      console.log(JSON.stringify(stale.map(Made => Made.name)));`,
+  });
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useConcurrentJIT: "0" };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "--useJSThreads", `${dir}/main.js`], {}, env);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[]\n", stderr: "", exitCode: 0 });
+});
+
 // Most run one at a time: a Thread that gets no core for too long is taken for stuck.
 describe("a queue of busy Threads", () => {
   /** Each defines `input()`, which waits for some. */
@@ -306,8 +328,11 @@ describe("a queue of busy Threads", () => {
     expect(await countOf(source, { ...noFreeCore, BUN_JSC_jsThreadsKeptApart: "0" })).toBe(3);
   });
 
-  test.concurrent("keeps getting more VMs when input has stopped, while a Thread from that time waits", async () => {
-    const source = `const url = serve(), counts = Array.from({ length: 1000 }, () => start(1, 50));
+  // Not concurrent: input is only steady if its threads get a core without waiting out the time slices of other tests.
+  test("keeps getting more VMs when input has stopped, while a Thread from that time waits", async () => {
+    const source = `const url = serve();
+      await fetch(url);
+      const counts = Array.from({ length: 1000 }, () => start(1, 50));
       for (const end = performance.now() + 300; performance.now() < end; ) await fetch(url);
       start(1, 0);
       // Input counts as steady for up to 600 ms.
@@ -316,15 +341,19 @@ describe("a queue of busy Threads", () => {
       for (const count of counts) if (Bun.peek.status(count) === "pending") count.then(([count]) => later.push(count));
       while (later.length < 12 && counts.some(count => Bun.peek.status(count) === "pending")) await Bun.sleep(10);
       exitWith(later.filter(count => count > 1).length);`;
-    expect(await countOf(source, noFreeCore), dependsOnLoad).toBeGreaterThan(2);
+    expect(await countOf(source, noFreeCore, { needsSteadyInput: true }), dependsOnLoad).toBeGreaterThan(2);
   });
 
+  // Each VM has its own seed. With time slices longer than a job, no more run at once than there are free cores.
   test.each(inputs)("gets more VMs during steady input from %s", async (_, define) => {
     const source = `${define}
-      const counts = start(12, 120);
+      const { getRandomSeed } = require("bun:jsc"), seeds = new Set(), { promise, resolve: enough } = Promise.withResolvers();
+      state.onStart = () => seeds.add(getRandomSeed()).size > 3 && enough();
+      const jobs = start(36, 120);
       (async () => { for (;;) await input(); })();
-      exitWith((await counts).sort((a, b) => a - b)[6]);`;
-    expect(await countOf(source), dependsOnLoad).toBeGreaterThan(3);
+      await Promise.race([jobs, promise]);
+      exitWith(seeds.size);`;
+    expect(await countOf(source, {}, { needsSteadyInput: true }), dependsOnLoad).toBeGreaterThan(3);
   });
 
   test.each([...inputs, ["a timer", "const input = () => Bun.sleep(1);"]])(

@@ -64,11 +64,8 @@ pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
     headers: OnceCell<HeadersRef>,
-    // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
-    // `Arc` of an opaque ZST is meaningless (its payload address is not the
-    // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
-    // Clone/Drop to the C++ ref/unref.
-    signal: OnceCell<AbortSignalRef>,
+    /// With threads it only counts until there is a wrapper: `prepare_for_threads` can clear it.
+    signal: JsCell<Option<AbortSignalRef>>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
     /// hold their own `+1` on the same slot.
@@ -84,8 +81,107 @@ pub(crate) struct Request {
     /// Other threads fill `url` and `headers` through `request_context`, and set its cookies.
     pub(crate) head_lock: SharedStateLock,
     pub(crate) flags: Flags,
+    saved_head: OnceCell<SavedHead>,
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
+}
+
+// A size class of the allocator.
+#[cfg(not(debug_assertions))]
+const _: () = assert!(size_of::<Request>() <= 128);
+
+/// The target of an HTTP/1 request, then the name and value of each field, each behind its length.
+/// It costs much less to make than `url` and `headers`. A string is a buffer that takes one word.
+struct SavedHead(core::mem::ManuallyDrop<WTFString>);
+
+impl Drop for SavedHead {
+    /// Out of line, so that a request without one only pays for the test.
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: this is its last use.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) }
+    }
+}
+
+impl SavedHead {
+    fn new(req: &bun_uws::Request) -> Self {
+        let fields = req.parsed().fields();
+        let size = |part: &[u8]| size_of::<u32>() + part.len();
+        let sizes = fields.clone().map(|it| size(it.name) + size(it.value));
+        let total = size(req.url()) + sizes.sum::<usize>();
+        let bytes = WTFString::try_latin1_with(total, |mut bytes| {
+            let mut add = |part: &[u8]| {
+                bytes.append(&(part.len() as u32).to_ne_bytes());
+                bytes.append(part);
+            };
+            add(req.url());
+            for field in fields {
+                add(field.name);
+                add(field.value);
+            }
+        });
+        Self(core::mem::ManuallyDrop::new(bun_core::handle_oom(bytes)))
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &[u8]> + Clone {
+        let mut rest = self.0.latin1_slice();
+        core::iter::from_fn(move || {
+            let (length, after) = rest.split_first_chunk()?;
+            let part;
+            (part, rest) = after.split_at(u32::from_ne_bytes(*length) as usize);
+            Some(part)
+        })
+    }
+
+    fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        let mut parts = self.parts().skip(1);
+        core::iter::from_fn(move || parts.next().zip(parts.next()))
+    }
+
+    #[inline(never)]
+    fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        let (_, value) = (self.fields())
+            .find(|it| strings::eql_case_insensitive_ascii_check_length(it.0, name))?;
+        (!value.is_empty()).then_some(value)
+    }
+
+    #[inline(never)]
+    fn to_headers(&self) -> HeadersRef {
+        HeadersRef::of_message(self.fields())
+    }
+}
+
+/// What `url` and `headers` of a server's request are made from.
+#[derive(Clone, Copy)]
+enum Head<'a> {
+    Live(&'a bun_uws::Request),
+    Saved(&'a SavedHead),
+}
+
+impl<'a> Head<'a> {
+    #[inline]
+    fn url(self) -> &'a [u8] {
+        match self {
+            Self::Live(req) => req.url(),
+            Self::Saved(saved) => saved.parts().next().unwrap_or_default(),
+        }
+    }
+
+    #[inline]
+    fn header(self, name: &[u8]) -> Option<&'a [u8]> {
+        match self {
+            Self::Live(req) => req.header(name),
+            Self::Saved(saved) => saved.header(name),
+        }
+    }
+
+    #[inline]
+    fn to_headers(self) -> HeadersRef {
+        match self {
+            Self::Live(req) => HeadersRef::create_from_request(req),
+            Self::Saved(saved) => saved.to_headers(),
+        }
+    }
 }
 
 // A `#[repr(C)]` 4-byte struct for direct
@@ -200,6 +296,26 @@ impl Request {
         unsafe { &mut (*self.body.as_ptr()).value }
     }
 
+    #[inline]
+    fn head(&self) -> Option<Head<'_>> {
+        match AnyRequestContext::get_request(&self.request_context) {
+            Some(req) => Some(Head::Live(req)),
+            None => self.saved_head.get().map(Head::Saved),
+        }
+    }
+
+    /// For other threads. Call it before script has the request.
+    #[inline(never)]
+    pub(crate) fn save_head(&self, req: &bun_uws::Request) {
+        self.saved_head.get_or_init(|| SavedHead::new(req));
+    }
+
+    fn size_of_saved_head(&self) -> usize {
+        self.saved_head
+            .get()
+            .map_or(0, |it| it.0.latin1_slice().len())
+    }
+
     pub(crate) fn get_or_copy_headers<'a>(
         &self,
         req: impl Into<bun_uws::AnyRequest<'a>>,
@@ -234,9 +350,9 @@ impl Request {
             return Ok(headers);
         }
 
-        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
+        if let Some(req) = self.head() {
             // we have a request context, so we can get the headers from it
-            Ok(self.get_or_copy_headers(req))
+            Ok(self.headers.get_or_init(|| req.to_headers()))
         } else {
             // we don't have a request context, so we need to create an empty headers object
             let headers = HeadersRef::create_empty();
@@ -266,7 +382,8 @@ impl Request {
         let headers = match self.headers.get() {
             Some(headers) => headers,
             None => {
-                self.get_or_copy_headers(AnyRequestContext::get_request(&self.request_context)?)
+                let head = self.head()?;
+                self.headers.get_or_init(|| head.to_headers())
             }
         };
         if headers.is_empty() {
@@ -295,7 +412,7 @@ impl Request {
         // Nothing but the body could say what they are.
         if self.sharing.get() == Sharing::Owned
             && self.headers.get().is_none()
-            && AnyRequestContext::get_request(&self.request_context).is_none()
+            && self.head().is_none()
             && let Some(wrapper) = self.wrapper_of_another_thread()
         {
             wrapper.throw_belongs_to_another_thread(global)?;
@@ -305,6 +422,7 @@ impl Request {
         Ok(headers.to_js(global))
     }
 
+    #[inline(always)]
     pub(crate) fn clone_headers(&self) -> Option<HeadersRef> {
         (self.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this)
     }
@@ -316,7 +434,7 @@ impl Request {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Some(value);
             }
-        } else if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
+        } else if let Some(req) = self.head() {
             if let Some(value) = req.header(b"content-type") {
                 return Some(bun_core::Utf8Bytes::Borrowed(value));
             }
@@ -331,6 +449,7 @@ impl Request {
     pub(crate) fn memory_cost(&self) -> usize {
         self.request_context.get().memory_cost()
             + self.url.get().byte_slice().len()
+            + self.size_of_saved_head()
             + self.body_value().memory_cost()
     }
 }
@@ -346,7 +465,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: headers.map_or_default(OnceCell::from),
-            signal: OnceCell::new(),
+            signal: JsCell::new(None),
             body,
             js_ref: JsRef::empty(),
             method,
@@ -356,6 +475,7 @@ impl Request {
             weak_ptr_data: WeakPtrData::EMPTY,
             sharing: Cell::new(Sharing::Owned),
             head_lock: SharedStateLock::new(),
+            saved_head: OnceCell::new(),
             reported_estimated_size: Cell::new(0),
         }
     }
@@ -364,9 +484,13 @@ impl Request {
         self.reported_estimated_size.get()
     }
 
+    #[inline(always)]
     pub(crate) fn calculate_estimated_byte_size(&self) {
-        self.reported_estimated_size
-            .set(self.body_value().estimated_size() + self.estimated_size_of_url());
+        self.reported_estimated_size.set(
+            self.body_value().estimated_size()
+                + self.estimated_size_of_url()
+                + self.size_of_saved_head(),
+        );
     }
 }
 
@@ -383,19 +507,25 @@ impl Request {
 
     /// For one that no server knows of.
     fn for_script(self) -> RefPtr<Self> {
-        if js_threads::enabled() && !matches!(self.body_value(), BodyValue::Locked(_)) {
-            self.sharing.set(Sharing::Shared);
+        let this = RefPtr::new(self);
+        if js_threads::enabled() && !matches!(this.body_value(), BodyValue::Locked(_)) {
+            this.sharing.set(Sharing::Shared);
         }
-        RefPtr::new(self)
+        this
     }
 
-    /// Only this thread may use `signal`. The others go through its JS object.
+    /// From now on each thread goes through the JS object of the signal.
     #[inline]
     pub(crate) fn prepare_for_threads(&self, wrapper: JSValue, global: &JSGlobalObject) {
         if js_threads::enabled()
             && let Some(signal) = self.signal.get()
         {
-            js::signal_set_cached(wrapper, global, signal.to_js(global));
+            let object = signal.for_request(global);
+            js::signal_set_cached(wrapper, global, object);
+            if object != signal.to_js(global) {
+                // The reference would keep its stand-in listed.
+                self.signal.set(None);
+            }
         }
     }
 
@@ -407,15 +537,8 @@ impl Request {
         (self.js_ref.try_get()).filter(|it| it.belongs_to_another_thread())
     }
 
-    fn signal_for_this_thread(&self) -> Option<AbortSignalRef> {
-        match self.wrapper_of_another_thread() {
-            Some(wrapper) => AbortSignal::ref_from_js(js::signal_get_cached(wrapper)?),
-            None => self.signal.get().cloned(),
-        }
-    }
-
     fn with_parts(&self, headers: Option<HeadersRef>, body: BodyValue) -> Self {
-        let (url, signal) = (self.url.get().clone(), self.signal_for_this_thread());
+        let (url, signal) = (self.url.get().clone(), self.abort_signal());
         Self::from_members(url, self.method.clone(), headers, signal, body, self.flags)
     }
 
@@ -618,8 +741,21 @@ impl Request {
 
     /// The `AbortSignal` this request was constructed with or lazily created
     /// for its `signal` getter, if any.
-    pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
-        self.signal.get()
+    #[inline]
+    pub(crate) fn abort_signal(&self) -> Option<AbortSignalRef> {
+        if js_threads::enabled() {
+            return self.abort_signal_with_threads();
+        }
+        self.signal.get().clone()
+    }
+
+    #[inline(never)]
+    fn abort_signal_with_threads(&self) -> Option<AbortSignalRef> {
+        let Some(wrapper) = self.js_ref.try_get() else {
+            return self.signal.get().clone();
+        };
+        let global = bun_jsc::virtual_machine::VirtualMachine::get().global();
+        AbortSignal::of_this_thread(global, js::signal_get_cached(wrapper)?)
     }
 
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -637,8 +773,7 @@ impl Request {
         js_signal.ensure_still_alive();
         if let Some(signal) = AbortSignal::ref_from_js(js_signal) {
             // `ref_from_js` already bumped the C++ refcount.
-            let set = self.signal.set(signal);
-            debug_assert!(set.is_ok());
+            self.signal.set(Some(signal));
         }
         js_signal
     }
@@ -706,7 +841,7 @@ impl Request {
             return url.byte_slice().len();
         }
 
-        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
+        if let Some(req) = self.head() {
             let req_url = Self::request_target_path(req.url());
             if req_url.first() == Some(&b'/') {
                 if let Some(host) = req
@@ -793,7 +928,7 @@ impl Request {
             return;
         }
 
-        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
+        if let Some(req) = self.head() {
             let req_url = Self::request_target_path(req.url());
             if req_url.first() == Some(&b'/') {
                 if let Some(host) = req
@@ -1042,7 +1177,7 @@ impl Request {
         Request {
             url: JsCell::new(url),
             headers: headers.map_or_default(OnceCell::from),
-            signal: signal.map_or_default(OnceCell::from),
+            signal: JsCell::new(signal),
             body: body::hive_alloc(body),
             js_ref: JsRef::empty(),
             method,
@@ -1052,6 +1187,7 @@ impl Request {
             weak_ptr_data: WeakPtrData::EMPTY,
             sharing: Cell::new(Sharing::Owned),
             head_lock: SharedStateLock::new(),
+            saved_head: OnceCell::new(),
             reported_estimated_size: Cell::new(0),
         }
     }
@@ -1269,23 +1405,28 @@ impl Request {
         owned.clone_owned(owned.to_js(), cx)
     }
 
+    #[inline(always)]
     fn clone_owned(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        let js_wrapper = self.clone(cx)?.for_script().to_js(global_this);
+        let js_wrapper = self.cloned(cx, None)?.for_script().to_js(global_this);
         self.sync_cloned_body_stream_caches(wrapper, js_wrapper, global_this);
         Ok(js_wrapper)
     }
 
     /// A copy with its own headers and body, at `url` if there is one.
+    #[inline(always)]
     fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
-        self.ensure_url();
+        // With threads, `url` can only be tested under the lock.
+        if js_threads::enabled() || self.url.get().is_empty() {
+            self.ensure_url();
+        }
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
         Ok(Self::from_members(
             url.unwrap_or_else(|| self.url.get().clone()),
             self.method.clone(),
             headers,
-            self.signal.get().cloned(),
+            self.abort_signal(),
             body,
             self.flags,
         ))
@@ -1307,7 +1448,7 @@ impl Request {
         Request {
             url: JsCell::new(BunString::EMPTY),
             headers: OnceCell::new(),
-            signal: signal.map_or_default(OnceCell::from),
+            signal: JsCell::new(signal),
             body,
             js_ref: JsRef::empty(),
             method: method.into(),
@@ -1320,6 +1461,7 @@ impl Request {
             weak_ptr_data: WeakPtrData::EMPTY,
             sharing: Cell::new(Sharing::Owned),
             head_lock: SharedStateLock::new(),
+            saved_head: OnceCell::new(),
             reported_estimated_size: Cell::new(0),
         }
     }

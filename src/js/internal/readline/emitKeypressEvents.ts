@@ -36,6 +36,7 @@ interface KeypressOptions {
 }
 
 function emitKeypressEvents(stream: KeypressStream, iface: KeypressOptions = {}) {
+  if (USES_THREADS) require("internal/threads").checkGivenStream(stream);
   if (stream[KEYPRESS_DECODER]) return;
 
   stream[KEYPRESS_DECODER] = new StringDecoder("utf8");

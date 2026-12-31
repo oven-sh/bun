@@ -391,6 +391,8 @@ function toReadableSync(source: Iterable<Uint8Array[]>, options = kNullPrototype
 
 // Cache: one Writer adapter per Writable instance.
 const fromWritableCache = new WeakMap<object, Map<string, object>>();
+// Every thread can write to process.stdout, but not with the same Writer.
+const newFromWritableCache = USES_THREADS ? (): typeof fromWritableCache => new WeakMap() : (undefined as never);
 
 /**
  * Create a stream/iter Writer adapter from a classic Writable (or duck-type).
@@ -445,13 +447,14 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
 
   // Return cached adapter if available. Backpressure policy changes writer
   // behavior, so cache one adapter per policy.
-  let cachedByBackpressure = fromWritableCache.get(writable);
+  const cache = USES_THREADS ? require("internal/threads").ofThread(newFromWritableCache) : fromWritableCache;
+  let cachedByBackpressure = cache.get(writable);
   if (cachedByBackpressure !== undefined) {
     const cached = cachedByBackpressure.get(backpressure);
     if (cached !== undefined) return cached;
   } else {
     cachedByBackpressure = new Map();
-    fromWritableCache.set(writable, cachedByBackpressure);
+    cache.set(writable, cachedByBackpressure);
   }
 
   // Fall back to sensible defaults for duck-typed streams that may not
@@ -464,24 +467,47 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
   // a list. A single persistent 'drain' listener and 'error' listener
   // (installed once lazily) resolve or reject all waiters to avoid
   // accumulating per-write listeners on the stream.
+  // With threads it is changed under the lock of `writer`: any thread emits the events of process.stdout.
   let waiters: DrainWaiter[] = [];
   let listenersInstalled = false;
   let onDrain: (() => void) | undefined;
   let onError: ((err: unknown) => void) | undefined;
 
+  // Nothing ends a Thread's Writer of process.stdout, so its listeners go once its writes are done.
+  let writeToShared: ((bytes: Uint8Array) => boolean) | undefined;
+  if (
+    USES_THREADS &&
+    require("internal/threads").onSpawnedThread() &&
+    require("internal/process/shared_stdio").isShared(writable)
+  ) {
+    let unfinished = 0;
+    writeToShared = bytes => {
+      unfinished++;
+      return writable.write(bytes, err => {
+        if (--unfinished === 0 && !err && waiters.length === 0) cleanup();
+        // After the 'error' event, unless another thread's write has had it.
+        if (err) process.nextTick(process.nextTick, () => unfinished === 0 && cleanup(err));
+      });
+    };
+  }
+
   function installListeners() {
     if (listenersInstalled) return;
     listenersInstalled = true;
     onDrain = () => {
+      if (USES_THREADS) require("internal/threads").lock(writer);
       const pending = waiters;
       waiters = [];
+      if (USES_THREADS) require("internal/threads").unlock(writer);
       for (let i = 0; i < pending.length; i++) {
         pending[i].resolve();
       }
     };
     onError = err => {
+      if (USES_THREADS) require("internal/threads").lock(writer);
       const pending = waiters;
       waiters = [];
+      if (USES_THREADS) require("internal/threads").unlock(writer);
       for (let i = 0; i < pending.length; i++) {
         pending[i].reject(err);
       }
@@ -492,8 +518,10 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
 
   // Reject all pending waiters and remove the drain/error listeners.
   function cleanup(err?) {
+    if (USES_THREADS) require("internal/threads").lock(writer);
     const pending = waiters;
     waiters = [];
+    if (USES_THREADS) require("internal/threads").unlock(writer);
     for (let i = 0; i < pending.length; i++) {
       pending[i].reject(err ?? $makeAbortError());
     }
@@ -505,7 +533,10 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
 
   function waitForDrain() {
     const { promise, resolve, reject } = PromiseWithResolvers<void>();
-    waiters.push({ __proto__: null, resolve, reject });
+    if (USES_THREADS) require("internal/threads").lock(writer);
+    if (USES_THREADS) $arrayPush(waiters, { __proto__: null, resolve, reject });
+    else waiters.push({ __proto__: null, resolve, reject });
+    if (USES_THREADS) require("internal/threads").unlock(writer);
     installListeners();
     return promise;
   }
@@ -527,7 +558,7 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
     for (let i = 0; i < chunks.length; i++) {
       const bytes = toUint8Array(chunks[i]);
       totalBytes += bytes.byteLength;
-      ok = writable.write(bytes);
+      ok = USES_THREADS && writeToShared ? writeToShared(bytes) : writable.write(bytes);
     }
     return ok;
   }
@@ -590,7 +621,7 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
       }
 
       totalBytes += bytes.byteLength;
-      const ok = writable.write(bytes);
+      const ok = USES_THREADS && writeToShared ? writeToShared(bytes) : writable.write(bytes);
       if (ok) return Promise.resolve();
 
       // backpressure === 'block' (or strict with room that filled on
@@ -711,7 +742,7 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
       return Promise.resolve(true);
     }
     const { promise, resolve } = PromiseWithResolvers();
-    waiters.push({
+    const waiter: DrainWaiter = {
       __proto__: null,
       resolve() {
         resolve(true);
@@ -719,7 +750,11 @@ function fromWritable(writable: $Node.Writable, options = kNullPrototype) {
       reject() {
         resolve(false);
       },
-    });
+    };
+    if (USES_THREADS) require("internal/threads").lock(writer);
+    if (USES_THREADS) $arrayPush(waiters, waiter);
+    else waiters.push(waiter);
+    if (USES_THREADS) require("internal/threads").unlock(writer);
     installListeners();
     return promise;
   };

@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn Bun__JSThreads__willWake(mailbox: NonNull<c_void>);
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
+    safe fn Bun__JSThreads__tryGiveEventLoopTo(vm: &VM, id: u64) -> bool;
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
     safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
     #[cfg(not(windows))]
@@ -303,6 +304,9 @@ struct Seat {
     is_claimed: Cell<bool>,
     /// The ID of its Thread, or of the one whose heir that is.
     owner: Cell<u64>,
+    /// The Thread that has last claimed it, and as which owner. An heir that has mail claims it again.
+    last_claim: Cell<(u64, u64)>,
+    call_after_end: Cell<Option<crate::Strong>>,
     poller: Cell<Option<&'static Poller>>,
     // These are empty while it is in the VM.
     refs: Cell<u32>,
@@ -322,7 +326,7 @@ struct Seats {
     /// The last is used next.
     free_pollers: RefCell<VecDeque<&'static Poller>>,
     /// With what outlives its Thread, as a child process does. By owner.
-    pollers_for_heirs: RefCell<HashMap<u64, VecDeque<&'static Poller>>>,
+    pollers_for_heirs: RefCell<HashMap<u64, &'static Poller>>,
     poller: Cell<&'static Poller>,
     #[cfg(not(windows))]
     suspended_dispatches: Cell<u32>,
@@ -496,6 +500,7 @@ pub(super) fn create(vm: &VirtualMachine) {
 }
 
 /// From here on the VM has one event loop.
+#[optimize(size)]
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     vm.owners.close(vm);
     #[cfg(not(windows))]
@@ -506,7 +511,7 @@ pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     debug_assert!((seats.all.borrow().iter()).all(|it| it.inbox.state.lock().mailbox.is_none()));
     // For `visit_others_that_poll`.
     #[cfg(windows)]
-    for poller in seats.pollers_for_heirs.take().values().flatten() {
+    for poller in seats.pollers_for_heirs.take().values() {
         poller.loop_.port().stop_watching();
         seats.create_seat().poller.set(Some(poller));
     }
@@ -575,34 +580,42 @@ extern "C" fn Bun__JSThreads__claimEventLoop(
     thread: Option<NonNull<c_void>>,
     id: u64,
 ) -> *const c_void {
-    let seat = seats().current.get();
-    seat.is_claimed.set(true);
-    let mut state = seat.inbox.state.lock();
-    (state.mailbox, state.thread) = (Some(mailbox), thread);
-    drop(state);
-    if seat.owner.get() == 0 {
-        seat.owner.set(id);
-    }
-    let vm = VirtualMachine::get();
-    vm.owners.add(vm, seat.owner.get(), &seat.inbox);
-    ptr::from_ref(seat).cast()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn Bun__JSThreads__becomeHeir() {
     let (vm, seats) = (VirtualMachine::get(), seats());
-    let Some(owner) = vm.owners.take_one_in_need_of_heir() else {
-        return;
+    let seat = seats.current.get();
+    let owner = match (seat.owner.get(), seat.last_claim.get()) {
+        (0, (last, owner)) if last == id => owner,
+        (0, _) => id,
+        (inherited, _) => inherited,
     };
-    let mut all = seats.pollers_for_heirs.borrow_mut();
-    if let Some(poller) = all.get_mut(&owner).and_then(VecDeque::pop_front) {
+    seat.owner.set(owner);
+    seat.last_claim.set((id, owner));
+    if let Some(poller) = seats.pollers_for_heirs.borrow_mut().remove(&owner) {
         poller.as_waker_of_heir.set(None);
         #[cfg(windows)]
         poller.loop_.port().stop_watching();
         let unused = seats.replace_poller(vm, poller);
         seats.free_pollers.borrow_mut().push_back(unused);
     }
-    seats.current.get().owner.set(owner);
+    seat.is_claimed.set(true);
+    let mut state = seat.inbox.state.lock();
+    (state.mailbox, state.thread) = (Some(mailbox), thread);
+    drop(state);
+    vm.owners.add(vm, owner, &seat.inbox);
+    ptr::from_ref(seat).cast()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__becomeHeir() {
+    let vm = VirtualMachine::get();
+    let Some(owner) = vm.owners.take_one_in_need_of_heir() else {
+        return;
+    };
+    // It is alive, and has not needed an event loop so far.
+    if Bun__JSThreads__tryGiveEventLoopTo(vm.jsc_vm(), owner) {
+        return;
+    }
+    debug_assert!(!seats().current.get().is_claimed.get());
+    seats().current.get().owner.set(owner);
     super::runner::will_use_event_loop();
 }
 
@@ -699,20 +712,16 @@ pub fn close_idle_loops(vm: &VirtualMachine) {
 
 /// The Thread of `owner` has released the seat.
 pub(super) fn leave_file_polls_to_heir(vm: &VirtualMachine, owner: u64) {
+    if !may_have_file_polls() {
+        return;
+    }
     let seats = seats();
-    let mut all = seats.pollers_for_heirs.borrow_mut();
-    let mut pollers = all.remove(&owner).unwrap_or_default();
-    if may_have_file_polls() {
-        let counted = Some(super::runner::count_waker_of_heir(vm));
-        seats.poller.get().as_waker_of_heir.set(counted);
-        pollers.push_back(seats.replace_poller(vm, seats.take_free_poller(vm)));
-    }
-    for poller in &pollers {
-        poller.wake_owner_when_ready(vm, owner);
-    }
-    if !pollers.is_empty() {
-        all.insert(owner, pollers);
-    }
+    let counted = Some(super::runner::count_waker_of_heir(vm));
+    seats.poller.get().as_waker_of_heir.set(counted);
+    let poller = seats.replace_poller(vm, seats.take_free_poller(vm));
+    poller.wake_owner_when_ready(vm, owner);
+    let earlier = seats.pollers_for_heirs.borrow_mut().insert(owner, poller);
+    debug_assert!(earlier.is_none());
 }
 
 /// 0 if the current Thread has no event loop.
@@ -721,6 +730,11 @@ pub fn owner() -> u64 {
     SEATS
         .get()
         .map_or(0, |seats| seats.current.get().owner.get())
+}
+
+/// The root calls that of the first Thread that still has one when it has ended.
+pub(super) fn call_after_end() -> &'static Cell<Option<crate::Strong>> {
+    &seats().current.get().call_after_end
 }
 
 /// Unlike `is_ending_js_thread`, this is not set aside while other Threads run.
@@ -750,8 +764,7 @@ pub(super) fn enqueue_task(vm: &VirtualMachine, id: SeatId, task: bun_event_loop
 
 /// False if something has come, unless that is to be ignored.
 pub(super) fn try_release(despite_news: bool) -> bool {
-    let inbox = &seats().current.get().inbox;
-    (VirtualMachine::get().owners).remove_if(owner(), inbox, || try_release_inbox(despite_news))
+    (VirtualMachine::get().owners).remove_if(owner(), || try_release_inbox(despite_news))
 }
 
 fn try_release_inbox(despite_news: bool) -> bool {

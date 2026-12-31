@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 581a4123bfe83b551335ea98da313d084a2a0050a454cef999c66f6e03f2f564.
+// Written against that file with the SHA-256 77f3bb81cd92b871f01af5d249a0d58e81b548356f650c21b9560aae24963d18.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -24,6 +24,9 @@ const { validateAbortSignal, validateObject } = require("internal/validators");
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkOwnerUnlessDestroyed = USES_THREADS
+  ? require("internal/threads").checkOwnerUnlessDestroyed
+  : (undefined as never);
 const { StringDecoder } = require("node:string_decoder");
 const from = require("internal/streams/from");
 const { SafeSet } = require("internal/primordials");
@@ -266,6 +269,7 @@ function Readable(this: $Node.Readable, options?: $Node.ReadableOptions): void {
   this._events ??= preallocatedEvents() as unknown as $Node.Events;
 
   if (USES_THREADS) this.$owningThread = becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {
@@ -357,6 +361,7 @@ Readable.prototype[EE.captureRejectionSymbol] = function (this: $Node.Readable, 
 };
 
 Readable.prototype[SymbolAsyncDispose] = function (this: $Node.Readable) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.readableEnded ? null : $makeAbortError();
@@ -369,8 +374,17 @@ Readable.prototype[SymbolAsyncDispose] = function (this: $Node.Readable) {
 // This returns true if the highWaterMark has not been hit yet,
 // similar to how Writable.write() returns true if you should
 // write() some more.
+const endDestroyed = USES_THREADS
+  ? function (this: $Node.Readable) {
+      // A net.Socket may have connected again.
+      if (this._readableState.destroyed) pushingMethod.$call(this, null);
+    }
+  : undefined;
 const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable, chunk: unknown, encoding?: string) {
-  if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS && checkOwnerUnlessDestroyed(this)) {
+    const method = chunk === null && !this._readableState?.ended ? endDestroyed : undefined;
+    if (require("internal/threads").checkOwnerOrLeaveCallToIt(this, method)) return false;
+  }
   $debug("push", chunk);
 
   const state: ReadableState =
@@ -1488,6 +1502,8 @@ const removingAllMethod = (Readable.prototype.removeAllListeners = function (
   this: $Node.Readable,
   ev?: $Node.EventName,
 ) {
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable"))
+    require("internal/threads").checkCaller(this, "A stream");
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {
@@ -1646,6 +1662,7 @@ function flow(stream: $Node.Readable) {
 // This is *not* part of the readable stream interface.
 // It is an ugly unfortunate mess of history.
 Readable.prototype.wrap = function (this: $Node.Readable, stream: $Node.LegacyReadable) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let paused = false;
 
   // TODO (ronag): Should this.destroy(err) emit
@@ -1770,7 +1787,9 @@ function streamToAsyncIterator(stream: $Node.Readable, options?: $Node.ReadableI
     stream = Readable.wrap(stream, { objectMode: true });
   }
 
-  const iter: $Node.ReadableIterator = createAsyncIterator(stream, options);
+  const iter: $Node.ReadableIterator = USES_THREADS
+    ? require("internal/threads").keepIteratorOf(stream, createAsyncIterator(stream, options))
+    : createAsyncIterator(stream, options);
   iter.stream = stream;
   return iter;
 }
@@ -2196,6 +2215,12 @@ function endReadable(stream: $Node.Readable) {
 
 function endReadableNT(state: ReadableState, stream: $Node.Readable): void {
   $debug("endReadableNT");
+  if (
+    USES_THREADS &&
+    (stream as any)?.$abortSignals &&
+    require("internal/threads").putsOff(stream, endReadableNT, state, stream)
+  )
+    return;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (Flag.Errored | Flag.CloseEmitted | Flag.EndEmitted)) === 0 && state.length === 0) {

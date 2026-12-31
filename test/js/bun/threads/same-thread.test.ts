@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -250,6 +250,244 @@ describe("a deadlock of a Thread's join()", () => {
   });
 });
 
+// The Thread blocks while its function is compiled. Code that is ready, but that it cannot install, refers to the target of the registry.
+// How long the function runs decides whether the Thread gets to install the code before it blocks.
+test.concurrent.each([10_000, 20_000, 40_000])(
+  "a FinalizationRegistry that optimized code of a blocked Thread holds up is no deadlock, after %d turns",
+  async turns => {
+    const source = `
+      const { promise, resolve } = Promise.withResolvers();
+      globalThis.registry = new FinalizationRegistry(resolve);
+      function work() {
+        const list = Array.from({ length: ${turns} }, () => ({ n: 0 }));
+        const add = () => { for (let i = 0; i < list.length; i++) list[i].n++; };
+        add();
+        registry.register(list);
+      }
+      const waits = () => new Thread(async () => (await promise, "ok")).join();
+      const thread = new Thread(() => (work(), waits()));
+      console.log(await thread.asyncJoin());`;
+    expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+  },
+);
+
+const workThatHoldsUpRegistry: [name: string, work: string][] = [
+  [
+    "an inlined function",
+    `const strings = new Function("return (s => s)\`a\`");
+     const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i & 255 ? 0 : strings().length; return sum; };
+     registry.register(strings());
+     for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(400);`,
+  ],
+  [
+    "an inlined closure",
+    `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
+     globalThis.add = new Function("functions", "n", "let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum;");
+     registry.register(functions[0]());
+     for (let i = 0; i < 3; i++) add(functions, 200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(functions, 400);`,
+  ],
+  [
+    "a closure that optimized code of a closure inlines",
+    `const make = new Function("return () => tag\`a\`"), functions = [make(), make()];
+     const add = n => { let sum = 0; for (let i = 0; i < n; i++) sum += i > 1 ? 0 : functions[i]().length; return sum; };
+     registry.register(functions[0]());
+     for (let i = 0; i < 3; i++) add(200), letCompilerWork();
+     for (let i = 0; i < 5; i++) add(400);`,
+  ],
+  [
+    "a function with new Baseline code",
+    `const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\`");
+     registry.register(strings());`,
+  ],
+  [
+    "a function that takes long to compile",
+    `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
+     registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());`,
+  ],
+  [
+    "a function that takes long to compile for the Thread that waits",
+    `const unused = Buffer.alloc(170_000, "x.a = x.b + x(x);").toString();
+     globalThis.compile = new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`");`,
+  ],
+];
+function waitForRegistry(work: string) {
+  return `
+    const { promise, resolve } = Promise.withResolvers();
+    globalThis.registry = new FinalizationRegistry(resolve);
+    globalThis.tag = strings => strings;
+    const letCompilerWork = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+    function work() {
+      ${work}
+    }
+    const waits = () => new Thread(async () => {
+      if (globalThis.compile) registry.register(compile()), (globalThis.compile = null);
+      await promise;
+      return "ok";
+    }).join();
+    const thread = new Thread(() => (work(), waits()));
+    console.log(await thread.asyncJoin());`;
+}
+
+// Until the blocked Thread has installed such code, it keeps more than its weak references, and with that the target of the registry.
+test.concurrent.each(workThatHoldsUpRegistry)(
+  "a FinalizationRegistry that %s holds up is no deadlock",
+  async (_, work) => {
+    expect(await runProgram({ "main.mjs": waitForRegistry(work) }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+  },
+);
+
+// As on a machine that gives a Thread no processor for longer than one look for a deadlock waits for it.
+const installingLate = { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_jsThreadCollectionsBeforeInstalling: "2" };
+
+test.concurrent.each(workThatHoldsUpRegistry.filter(([name]) => /inline|new Baseline/.test(name)))(
+  "a FinalizationRegistry that %s holds up is no deadlock while its Thread is slow to install that",
+  async (_, work) => {
+    // One can install its code before it blocks.
+    const runs = Array.from({ length: 4 }, () => runProgram({ "main.mjs": waitForRegistry(work) }, installingLate));
+    for (const run of runs) expect(await run).toEqual(ok);
+  },
+  30_000,
+);
+
+test.concurrent.each([
+  ["a Thread that joins another", "new Thread(() => (compile(), new Thread(never).join()))"],
+  [
+    "one that does so inside of a native function",
+    "new Thread(() => [2, 1].sort(() => (compile(), new Thread(never).join())))",
+  ],
+  [
+    "one that awaits after its event loop has run",
+    "new Thread(() => new Thread(async () => (await Bun.sleep(5), compile(), await never())).join())",
+  ],
+  [
+    "the heir of an ended Thread",
+    `(() => {
+      const controller = new Thread(() => {
+        const controller = new AbortController();
+        controller.signal.addEventListener("abort", () => (compile(), Atomics.store(state, "hasRun", true)));
+        return controller;
+      }).join();
+      controller.abort();
+      while (!Atomics.load(state, "hasRun")) Bun.sleepSync(1);
+      return new Thread(() => new Thread(never).join());
+    })()`,
+  ],
+])(
+  "a deadlock is found while %s has code to install",
+  async (_, thread) => {
+    const source = `
+      const state = { hasRun: false };
+      const compile = new Function("for (let i = 0; i < 600; i++);");
+      const never = () => new Promise(() => {});
+      await ${thread}.asyncJoin();`;
+    expect(await runProgram({ "main.mjs": source }, installingLate)).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("error: Deadlock"),
+      exitCode: 1,
+    });
+  },
+  30_000,
+);
+
+test.concurrent("a deadlock is found without collections", async () => {
+  const source = `
+    await new Thread(() => new Thread(() => new Promise(() => {})).join()).asyncJoin();`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useGC: "0" })).toEqual({
+    stdout: "",
+    stderr: expect.stringContaining("error: Deadlock"),
+    exitCode: 1,
+  });
+});
+
+// The compiler needs longer than one look for a deadlock waits for it.
+test("a compilation that takes very long is no deadlock", async () => {
+  const size = isDebug || isASAN ? 10_000 : 240_000;
+  const source = `
+    const { promise, resolve } = Promise.withResolvers();
+    globalThis.registry = new FinalizationRegistry(resolve);
+    const thread = new Thread(() => {
+      const unused = Buffer.alloc(${size} * 17, "x.a = x.b + x(x);").toString();
+      registry.register(new Function("x", "for (let i = 0; i < 600; i++); if (x) {" + unused + "} return (s => s)\`a\`")());
+      return new Thread(async () => (await promise, "ok")).join();
+    });
+    console.log(await thread.asyncJoin());`;
+  expect(await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" })).toEqual(ok);
+}, 30_000);
+
+// Each collection waits for the Thread that has deferred them, so a look takes longer than the time between two. That Thread can install no code.
+// $vm is in a JavaScriptCore with assertions, which a debug build and an ASAN build link.
+test.concurrent.skipIf(!isDebug && !isASAN)(
+  "a deadlock is found although each look for it takes long",
+  async () => {
+    const source = `
+    new Thread(() => {
+      new Function("for (let i = 0; i < 600; i++);")();
+      $vm.withCollectionsDeferred(() => Atomics.wait({ v: 0 }, "v", 0));
+    });
+    await new Thread(() => new Thread(() => new Promise(() => {})).join()).asyncJoin();`;
+    expect(
+      await runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_useDollarVM: "1" }),
+    ).toEqual({ stdout: "", stderr: expect.stringContaining("error: Deadlock"), exitCode: 1 });
+  },
+  30_000,
+);
+
+// Until it is installed, the compilation keeps alive what the code refers to. Bun's own idle collections would install it later.
+test.concurrent("finished code for the main thread is installed while that waits in its event loop", async () => {
+  const source = `
+    const state = { isCompiled: 0, target: null };
+    function compile(name) {
+      // Functions with the same source would share their code.
+      const strings = new Function("for (let i = 0; i < 600; i++); return (s => s)\`a\` //" + name);
+      state.target = strings();
+    }
+    // It is there before, because starting a Thread wakes the main thread.
+    const watcher = new Thread(() => {
+      Atomics.wait(state, "isCompiled", 0);
+      const reference = new Thread(() => {
+        const reference = new WeakRef(state.target);
+        state.target = null;
+        return reference;
+      }).join();
+      // Nothing shows when the compiler has finished. There is only one look, because a collection leaves work that wakes the main thread too.
+      Bun.sleepSync(600);
+      Bun.gc(true);
+      return new Thread(() => (reference.deref() ? "still held" : "ok")).join();
+    });
+    setTimeout(compile, 1, "first");
+    // By then the first has been installed.
+    setTimeout(() => {
+      compile("second");
+      Atomics.store(state, "isCompiled", 1);
+      Atomics.notify(state, "isCompiled");
+    }, 150);
+    console.log(await watcher.asyncJoin());`;
+  const env = { BUN_JSC_useJSThreadsJIT: "1", BUN_IDLE_GC_SECONDS: "0", BUN_GC_TIMER_DISABLE: "1" };
+  expect(await runProgram({ "main.mjs": source }, env)).toEqual(ok);
+});
+
+test("beforeExit is not emitted again for each function that is compiled for a Thread that only waits for others", async () => {
+  const source = `
+    let count = 0;
+    process.on("beforeExit", () => count++).on("exit", () => console.log(count === 1 ? "ok" : count));
+    new Thread(async () => {
+      const unused = Buffer.alloc(30 * 17, "x.a = x.b + x(x);");
+      const functions = Array.from({ length: 20 }, (_, i) => new Function("n", "x", "for (let i = 0; i < n; i++); if (x) {" + unused + "} //" + i));
+      for (const func of functions) func(1);
+      const server = Bun.serve({ port: 0, fetch: () => new Response() });
+      await Bun.sleep(150);
+      for (const func of functions) func(600);
+      server.unref();
+      await new Promise(() => {});
+    });`;
+  const runs = Array.from({ length: isDebug || isASAN ? 4 : 12 }, () =>
+    runProgram({ "main.mjs": source }, { BUN_JSC_useJSThreadsJIT: "1" }),
+  );
+  for (const run of runs) expect(await run).toEqual(ok);
+});
+
 test.concurrent.each(["pair()", "new Thread(pair).join()", "await new Thread(pair).asyncJoin()"])(
   "the failure that has led to a deadlock is printed first, after %s",
   async main => {
@@ -384,6 +622,99 @@ describe.skipIf(!isLinux)("Threads that await for good", () => {
     const timesReused = ids.length - new Set(ids).size;
     expect(timesReused).toBeGreaterThan(10);
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("an exit with 0 under bun test", () => {
+  const fails = `test("fails", () => { throw new Error(); });`;
+  const failsBetweenTests = `describe("fails", () => { throw new Error(); });`;
+  const exits = (code: string) => `test("exits", async () => { ${code} });`;
+  const onThread = (exit: string) => exits(`new Thread(() => ${exit}).join();`);
+  const vitest = `import { afterEach, test } from "vitest";`;
+  const skipsFailures = `afterEach(context => { if (context.task.result?.state === "fail") context.skip(); });`;
+  const passesOnRetry = `let tries = 0; test("flaky", () => expect(tries++).toBe(1), { retry: 1 });`;
+  const inAfterEach = `afterEach(() => new Thread(() => process.exit(0)).join());`;
+  // The WebSocket is closed just before the Threads of the file are ended.
+  const asFileEnds = exits(`
+    const state = { go: 0 };
+    const thread = new Thread(() => (Atomics.wait(state, "go", 0), process.exit(0)));
+    const close = () => (Atomics.store(state, "go", 1), Atomics.notify(state, "go"), thread.join());
+    await new Promise((open, reject) => {
+      const websocket = { open, message() {}, close };
+      const { port } = Bun.serve({ port: 0, fetch: (request, server) => void server.upgrade(request), websocket });
+      new WebSocket("ws://localhost:" + port).onerror = reject;
+    });`);
+  const inWorker =
+    `import { Worker } from "node:worker_threads";` +
+    exits(`
+    const worker = new Worker("new Thread(() => process.exit(0))", { eval: true });
+    process.exit(40 + (await new Promise(resolve => worker.on("exit", resolve))));`);
+
+  test.each([
+    ["keeps a failure, on a Thread whose file has just ended", [fails + asFileEnds], 1],
+    ["keeps the failure of an earlier file, on a Thread", [fails, onThread("process.exit(0)")], 1],
+    ["keeps an error between tests, on a Thread", [failsBetweenTests + onThread("process.exit()")], 1],
+    ["keeps a failure to load, on a Thread", ["throw new Error();", onThread("process.exit(0)")], 1],
+    ["stays 0 if the test is expected to fail", [fails.replace("test", "test.failing") + inAfterEach], 0],
+    [
+      "is not implied by process.exitCode",
+      [fails + onThread("process.exit((process.exitCode = 0) + 40 + process.exitCode)")],
+      40,
+    ],
+    [
+      "keeps a test.failing() that has passed, on a Thread",
+      [`test.failing("passes", () => {});` + onThread("process.exit(0)")],
+      1,
+    ],
+    [
+      "keeps a failure while the main thread resets the code",
+      [fails + exits("new Thread(() => process.exit(0)); for (;;) process.exitCode = 0;")],
+      1,
+    ],
+    ["stays 0 after a retry that has passed", [passesOnRetry + onThread("process.exit(0)")], 0],
+    ["stays 0 after a test.fails()", [vitest + fails.replace("test", "test.fails") + onThread("process.exit(0)")], 0],
+    [
+      "stays 0 after a failure that a hook has skipped",
+      [vitest + skipsFailures + fails + onThread("process.exit(0)")],
+      0,
+    ],
+    ["stays 0 if nothing has failed", [asFileEnds], 0],
+    ["stays 0 on the main thread", [fails + exits("new Thread(() => {}).join(); process.exit(0);")], 0],
+    ["stays 0 on the Thread of a Worker", [fails + inWorker], 40],
+  ])("%s", async (_, sources, exitCode) => {
+    const files = [...sources, `console.log("next file");`].map((source, i) => [`${i}.test.js`, source]);
+    using dir = tempDir("threads-same-thread", Object.fromEntries(files));
+    const paths = files.map(([name]) => join(String(dir), name));
+    const result = await run([bunExe(), "test", "--useJSThreads", "--isolate", ...paths]);
+    expect(result).toMatchObject({ stdout: expect.not.stringContaining("next file"), exitCode });
+  });
+
+  test("keeps a failure under --parallel", async () => {
+    using dir = tempDir("threads-same-thread", { "a.test.js": fails + asFileEnds, "b.test.js": exits("") });
+    const result = await run([bunExe(), "test", "--useJSThreads", "--parallel=2", String(dir)]);
+    expect(result).toMatchObject({ stderr: expect.stringContaining("worker crashed: exit code 1"), exitCode: 1 });
+  });
+
+  test("keeps a failure for low coverage, on a Thread", async () => {
+    using dir = tempDir("threads-same-thread", {
+      "bunfig.toml": "[test]\ncoverageThreshold = 1.0",
+      "lib.js": "export function unused() {\n  return 1;\n}",
+      "a.test.js": `import "./lib.js";
+        test("leaves a Thread that is exiting", () => {
+          const state = { isExiting: 0 };
+          process.on("exit", () => {
+            Atomics.store(state, "isExiting", 1);
+            Atomics.notify(state, "isExiting");
+            while (!process.exitCode) Bun.sleepSync(1);
+            console.error("exits with 0");
+            process.exit(0);
+          });
+          new Thread(() => process.exit(0));
+          Atomics.wait(state, "isExiting", 0);
+        });`,
+    });
+    const result = await run([bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--coverage"]);
+    expect(result).toMatchObject({ stderr: expect.stringMatching(/1 pass\s+0 fail[^]*exits with 0/), exitCode: 1 });
   });
 });
 

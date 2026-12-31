@@ -23,6 +23,11 @@ function addAbortSignal(signal: AbortSignal, stream) {
   if (!isNodeStream(stream) && !isWebStream(stream)) {
     throw $ERR_INVALID_ARG_TYPE("stream", ["ReadableStream", "WritableStream", "Stream"], stream);
   }
+  if (USES_THREADS) {
+    const { checkCaller, checkGivenStream } = require("internal/threads");
+    if ($inheritsReadableStream(stream) || $inheritsWritableStream(stream)) checkCaller(stream, "A stream");
+    else checkGivenStream(stream);
+  }
   return addAbortSignalNoValidate(signal, stream);
 }
 
@@ -30,7 +35,8 @@ function addAbortSignalNoValidate(signal: AbortSignal, stream) {
   if (typeof signal !== "object" || !("aborted" in signal)) {
     return stream;
   }
-  const onAbort = isNodeStream(stream)
+  const nodeState = USES_THREADS ? require("internal/threads").stateOfNodeStream(stream) : isNodeStream(stream);
+  const onAbort = nodeState
     ? () => {
         stream.destroy!($makeAbortError(undefined, { cause: signal.reason }));
       }
@@ -51,6 +57,7 @@ function addAbortSignalNoValidate(signal: AbortSignal, stream) {
     addAbortListener ??= require("internal/abort_listener").addAbortListener;
     const disposable = addAbortListener(signal, onAbort);
     eos(stream, disposable[SymbolDispose]);
+    if (USES_THREADS && nodeState) require("internal/threads").stopsWithSignal(stream, signal, true, nodeState);
   }
   return stream;
 }

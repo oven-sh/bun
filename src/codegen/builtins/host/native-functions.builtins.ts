@@ -396,6 +396,12 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsBecomeOwnerThatMayMove"), {
+    returns: b.f64,
+    capability: "heap",
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsAddToRequireCacheIfAbsent"), {
     args: { key: b.any, owner: b.any, namespace: b.any, requireMap: b.any, module: b.any },
     returns: b.any,
@@ -440,10 +446,19 @@ export default b.declarations(
     implementation: b.hostCall,
   }),
   b.static(cpp("InternalThreads.cpp", "jsFollowSignal"), {
-    args: { signal: b.any },
+    args: { signal: b.any, inner: b.any.optional },
     returns: b.undefined,
     capability: "heap",
-    uses: { signal: b.retainedByNativeCode },
+    uses: { signal: b.retainedByNativeCode, inner: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsIsAbortDue"), {
+    args: { signal: b.any, onAnotherThread: b.any.optional },
+    returns: b.bool,
+    capability: "heap",
+    uses: { signal: b.retainedByNativeCode, onAnotherThread: b.inspected },
+    reads: externalState,
     writes: externalState,
     implementation: b.hostCall,
   }),
@@ -461,6 +476,25 @@ export default b.declarations(
     capability: "heap",
     uses: {
       object: b.inspected,
+      callback: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Later",
+          this: b.undefined,
+          args: [],
+          result: "Escapes",
+        }),
+      ],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsSetCallAfterEndOfThread"), {
+    args: { callback: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: {
       callback: [
         b.retained,
         b.called({
@@ -523,10 +557,10 @@ export default b.declarations(
   b.static(cpp("InternalThreads.cpp", "jsLockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsUnlockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsThrowConcurrentAccessError"), {
-    args: { message: b.any },
+    args: { message: b.any, object: b.any.optional, owningThread: b.any.optional },
     returns: b.never,
     ...operandCodeOnly,
-    uses: { message: converted },
+    uses: { message: converted, object: b.inspected, owningThread: b.inspected },
     implementation: b.hostCall,
   }),
   // The call sites are objects of a class that the table does not have.

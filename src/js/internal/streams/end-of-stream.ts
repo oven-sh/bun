@@ -171,6 +171,14 @@ function eos(stream, options, callback?) {
   // null means "finished without error": invoke with no error argument at all,
   // not an explicit null/undefined.
   const invokeImmediate = () => {
+    // An end that is withheld looks like one that is over.
+    if (USES_THREADS && immediateResult === null && stream.$abortSignals) {
+      const lookAgain = () => {
+        immediateResult = getEosErrored(stream);
+        invokeImmediate();
+      };
+      if (require("internal/threads").putsOff(stream, lookAgain)) return;
+    }
     if (immediateResult === null) {
       callback.$call(stream);
     } else {
@@ -312,6 +320,7 @@ function eos(stream, options, callback?) {
       disposable[SymbolDispose]();
       originalCallback.$apply(stream, args);
     });
+    if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
   }
 
   return cleanup;
@@ -342,6 +351,7 @@ function eosWeb(stream, options, callback) {
         disposable[SymbolDispose]();
         originalCallback.$apply(stream, args);
       });
+      if (USES_THREADS) callback = require("internal/threads").unlessAbortIsDue(signal, callback);
     }
   }
   const resolverFn = (...args) => {
@@ -366,6 +376,7 @@ function finished(stream, opts?) {
     autoCleanup = opts.cleanup;
   }
   return new Promise<void>((resolve, reject) => {
+    if (USES_THREADS) require("internal/threads").checkForFinished(stream);
     const cleanup = eos(stream, opts, err => {
       if (autoCleanup) {
         cleanup();

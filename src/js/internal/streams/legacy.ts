@@ -15,6 +15,8 @@ declare global {
     interface Stream extends EventEmitter {
       /** Only with threads: `becomeOwner` of internal/threads. */
       $owningThread?: number;
+      /** Only with threads: `takeLateCalls` of internal/threads. Constructors declare it, as compiled code adds a property slowly. */
+      $takesLateCalls?: { owner: number };
       /** The destination is whatever has `write()`, `end()` and emits: a `Writable`, a response of node:http, an old-style stream. */
       pipe<T extends AnyStream>(destination: T, options?: PipeOptions): T;
     }
@@ -66,6 +68,7 @@ function Stream(this: $Node.Stream, opts?: $Node.EventEmitterOptions) {
 $toClass(Stream, "Stream", EE);
 
 Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStream, options?: $Node.PipeOptions) {
+  if (USES_THREADS) require("internal/threads").checkDestination(dest);
   const source = this;
 
   function ondata(chunk: unknown) {
@@ -121,7 +124,9 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
 
   // Remove all the event listeners that were added.
   function cleanup() {
-    source.removeListener("data", ondata);
+    if (USES_THREADS && require("internal/threads").refusesThisThread(source))
+      require("internal/threads").callOnThreadOf(ondrain, () => source.removeListener("data", ondata));
+    else source.removeListener("data", ondata);
     dest.removeListener("drain", ondrain);
 
     source.removeListener("end", onend);

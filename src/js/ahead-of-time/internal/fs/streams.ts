@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b6c01dd973e9fb6e57fdd9382c890dc6236aaab2021b9bd74f0ab67e7e07f7da.
+// Written against that file with the SHA-256 bdefb97120116e75aadf5abd34f90b8d956bff29e1f9238139386167dcee027a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -505,7 +505,9 @@ readStreamPrototype._destroy = function (this: $Node.ReadStream, err: Error | nu
 };
 
 readStreamPrototype.close = function (this: $Node.ReadStream, cb?: ErrorCallback) {
-  if (typeof cb === "function") finished(this as $Node.Readable, cb);
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (typeof cb === "function")
+    (USES_THREADS ? require("internal/streams/end-of-stream") : finished)(this as $Node.Readable, cb);
   this.destroy();
 };
 
@@ -659,6 +661,7 @@ function WriteStream(
 
   // Enable fast path
   if (fastPath) {
+    if (USES_THREADS && (fd === 1 || fd === 2)) require("internal/process/shared_stdio").markAsShared(this);
     this[kWriteStreamFastPath] = fd != null ? fastWriter : true;
     this._write = underscoreWriteFast;
     this._writev = undefined;
@@ -973,7 +976,7 @@ function writeFast(
     return result;
   }
 }
-if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast, true);
 
 // One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
 function handWritesToWritable(stream: $Node.WriteStream, state: $Node.WriteStream["_writableState"] | undefined) {
@@ -1022,6 +1025,12 @@ writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.Ch
 writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | null, cb: ErrorCallback) {
   const sink = this[kWriteStreamFastPath];
   if (sink && sink !== true) {
+    if (
+      USES_THREADS &&
+      (this as any)?.$abortSignals &&
+      require("internal/threads").putsOff(this, writeStreamPrototype._destroy, err, cb)
+    )
+      return;
     try {
       const end = sink.end(err!);
       if ($isPromise(end)) {
@@ -1046,6 +1055,7 @@ writeStreamPrototype._destroy = function (this: $Node.WriteStream, err: Error | 
 };
 
 writeStreamPrototype.close = function (this: $Node.WriteStream, cb?: ErrorCallback) {
+  if (USES_THREADS) require("internal/threads").refuseOtherThreads(this, "A stream", "Call close() there");
   if (cb) {
     if (this.closed) {
       process.nextTick(cb);

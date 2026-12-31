@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { compiled, interpreted } from "./schedules";
 
 const fixture = join(import.meta.dir, "nodejs-fixture.cjs");
 const cases = Array.from(readFileSync(fixture, "utf8").matchAll(/^  async "(.+)"\(\) \{/gm), ([, name]) => name);
@@ -11,7 +12,7 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
   using dir = tempDir("threads-nodejs", files);
   await using proc = Bun.spawn({
     cmd,
-    env: { ...bunEnv, TLS_OPTIONS: JSON.stringify(tls), DATABASE_URL: ":memory:" },
+    env: { ...bunEnv, TLS_OPTIONS: JSON.stringify(tls), DATABASE_URL: ":memory:", BUN_EXE: bunExe() },
     cwd: String(dir),
     stdin: Buffer.from("input"),
     stderr: "pipe",
@@ -38,6 +39,18 @@ function repeatedHeaders(directory: string) {
     }`;
 }
 
+async function expectAllOfFullStdout(cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe", lazy: true });
+  const stderr = proc.stderr.getReader();
+  expect(Buffer.from((await stderr.read()).value!).toString()).toBe("queued");
+  const [stdout, rest, exitCode] = await Promise.all([proc.stdout.bytes(), stderr.read(), proc.exited]);
+  expect({ length: stdout.length, stderr: Buffer.from(rest.value ?? []).toString(), exitCode }).toEqual({
+    length: 8_000_000,
+    stderr: "",
+    exitCode: 0,
+  });
+}
+
 function testCases(command: () => string[]) {
   test.concurrent.each(cases.filter(name => !/stdout|stderr|^open stdin/.test(name)))("%s", async name => {
     expect(await run([...command(), name])).toEqual(silent);
@@ -53,6 +66,13 @@ function testCases(command: () => string[]) {
       expect(error).toMatchObject({ code: "EPIPE" });
     }
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["", "", 0]);
+  });
+
+  test.concurrent("a thread's web stream writes to stdout while the main thread is blocked", async () => {
+    expect(await run([...command(), "writes to stdout through a web stream"])).toEqual({
+      ...silent,
+      stdout: "b" + Buffer.alloc(100_000, "a"),
+    });
   });
 
   test.concurrent("stdout outlives the thread that made it", async () => {
@@ -104,20 +124,23 @@ function testCases(command: () => string[]) {
 
   test.concurrent.skipIf(isWindows).each(["pipe", "generator", "legacy", "duplex"])(
     "what waits for stdout to drain goes on in its own thread: %s",
+    kind => expectAllOfFullStdout([...command(), "pipes into a full stdout", kind]),
+  );
+
+  test.concurrent.skipIf(isWindows)("a 'drain' listener runs while the thread that added it is blocked", () =>
+    expectAllOfFullStdout([...command(), "a queue for stdout goes on from the listener of a blocked main thread"]),
+  );
+
+  // It needs a shell for a pipe whose reader has gone.
+  test.concurrent
+    .skipIf(isWindows)
+    .each(["exits from finished() of a blocked main thread", "is handled by once() although a Thread has a pipe"])(
+    "EPIPE %s",
     async kind => {
-      await using proc = Bun.spawn({
-        cmd: [...command(), "pipes into a full stdout", kind],
-        env: bunEnv,
-        stderr: "pipe",
-        lazy: true,
-      });
-      const stderr = proc.stderr.getReader();
-      expect(Buffer.from((await stderr.read()).value!).toString()).toBe("queued");
-      const [stdout, rest, exitCode] = await Promise.all([proc.stdout.bytes(), stderr.read(), proc.exited]);
-      expect({ length: stdout.length, stderr: Buffer.from(rest.value ?? []).toString(), exitCode }).toEqual({
-        length: 8_000_000,
-        stderr: "",
-        exitCode: 0,
+      const script = '{ "$@"; echo " $?" >&2; } | true';
+      expect(await run(["sh", "-c", script, "sh", ...command(), "writes to a stdout that is closed", kind])).toEqual({
+        ...silent,
+        stderr: "EPIPE 0\n",
       });
     },
   );
@@ -138,8 +161,60 @@ function testCases(command: () => string[]) {
   });
 }
 
+describe.each([
+  ["from source", interpreted],
+  ["compiled", compiled],
+])("another thread's calls leave the owner's objects as they were, %s", (_, prepare) => {
+  const command = prepare("nodejs-owners-fixture.cjs");
+  const source = readFileSync(join(import.meta.dir, "nodejs-owners-fixture.cjs"), "utf8");
+  const scenes = Array.from(source.matchAll(/^  async (\w+)\(\) \{/gm), ([, name]) => name);
+
+  describe.each(["the main thread", "a Thread"])("owned by %s", owner => {
+    test.concurrent.each(scenes)("%s", async scene => {
+      expect(await run([...command(), scene, owner])).toEqual({ ...silent, stdout: "finished\n" });
+    });
+  });
+});
+
 describe("bun --useJSThreads", () => {
   testCases(() => [bunExe(), "--useJSThreads", fixture]);
+
+  async function expectWritersToFail(declaration: string, output: string, code: string) {
+    const program = `
+      async function write() {
+        try {
+          ${declaration} writer = require("node:stream/iter").fromWritable(process.stdout, { backpressure: "block" });
+          for (;;) await writer.write("a");
+        } catch (error) { return error.code; }
+      }
+      console.error(await new Thread(write).asyncJoin(), await new Thread(write).asyncJoin());`;
+    const bun = [bunExe(), "--useJSThreads", "--experimental-stream-iter", "--no-warnings", "-e", program];
+    const result = await run(["sh", "-c", `{ "$@"; echo $? >&2; } ${output}`, "sh", ...bun]);
+    expect(result).toEqual({ ...silent, stderr: `${code} ${code}\n0\n` });
+  }
+
+  test.concurrent.skipIf(isWindows).each(["const", "await using"])(
+    "each Thread's Writer of stdout hears of a closed pipe, with %s",
+    declaration => expectWritersToFail(declaration, "| true", "EPIPE"),
+  );
+
+  test.concurrent.skipIf(!isLinux)("each Thread's Writer of stdout hears of a full disk", () =>
+    expectWritersToFail("await using", "> /dev/full", "ENOSPC"),
+  );
+
+  test.concurrent.each(["answer(error)", "setImmediate(answer, error)"])(
+    "a deadlock is reported after a Thread's lookup has called %s",
+    async call => {
+      const code = `
+      const error = new Error("unknown"), lookup = (host, options, answer) => ${call};
+      new Thread(async () => {
+        await new Promise(resolve => require("node:net").connect({ host: "a.test", port: 1, lookup }).on("error", resolve));
+        await new Promise(resolve => (globalThis.resolve = resolve));
+      }).join();`;
+      const result = await run([bunExe(), "--useJSThreads", "-e", code]);
+      expect(result).toMatchObject({ stderr: expect.stringContaining("Deadlock"), exitCode: 1 });
+    },
+  );
 
   test.concurrent("a thread is the first to load node:worker_threads, and a thread of its Worker prints", async () => {
     const files = {
@@ -161,6 +236,74 @@ describe("bun --useJSThreads", () => {
     expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
       ...silent,
       stdout: "true 0\nbefore\njoined\nbytes\ncallback\nafter\nnot joined\n",
+    });
+  });
+
+  // A compiled program cannot replace Promise.withResolvers.
+  test.concurrent.each([
+    ["event", 'using _ = setInterval(() => fs.appendFileSync("watched/file", "a"), 1); await queued.promise;', "file"],
+    ["abort", "controller.abort();", "AbortError"],
+    ["return()", "changes.return();", "done"],
+  ])("a thread that is about to wait for another thread's watcher gets its %s", async (_, meanwhile, result) => {
+    const source = `
+      const fs = require("node:fs");
+      const [arrived, queued] = [Promise.withResolvers(), Promise.withResolvers()];
+      const gate = { isOpen: false };
+      fs.mkdirSync("watched");
+      const ignore = name => name !== "file" || gate.isOpen || (queued.resolve(), false);
+      const controller = new AbortController();
+      const changes = fs.promises.watch("watched", { ignore, signal: controller.signal })[Symbol.asyncIterator]();
+      // next() calls this between finding no event and waiting for one.
+      const { withResolvers } = Promise;
+      Promise.withResolvers = function () {
+        arrived.resolve();
+        Atomics.wait(gate, "isOpen", false);
+        return withResolvers.call(this);
+      };
+      const next = new Thread(() => changes.next()).asyncJoin();
+      await arrived.promise;
+      Promise.withResolvers = withResolvers;
+      { ${meanwhile} }
+      await new Promise(setImmediate);
+      Atomics.store(gate, "isOpen", true);
+      Atomics.notify(gate, "isOpen");
+      console.log(await next.then(({ done, value }) => (done ? "done" : value.filename), error => error.name));
+      changes.return();`;
+    expect(await run([bunExe(), "--useJSThreads", "main.mjs"], { "main.mjs": source })).toEqual({
+      ...silent,
+      stdout: result + "\n",
+    });
+  });
+
+  test.concurrent("a thread's Writable.toWeb() writes to the stdout that its Worker has filled", async () => {
+    const files = {
+      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
+      "worker.js": `
+        process.stdout.write(Buffer.alloc(process.stdout.writableHighWaterMark, " "));
+        new Thread(() => void require("node:stream").Writable.toWeb(process.stdout).getWriter().write("a")).join();`,
+    };
+    const result = await run([bunExe(), "--useJSThreads", "main.js"], files);
+    expect({ ...result, stdout: result.stdout.trim() }).toEqual({ ...silent, stdout: "a" });
+  });
+
+  test.concurrent.skipIf(isWindows)("each thread has its own Writer for stdout", () => {
+    const flags = ["--useJSThreads", "--experimental-stream-iter", "--no-warnings"];
+    const name = "each thread writes to a full stdout with its own Writer";
+    return expectAllOfFullStdout([bunExe(), ...flags, fixture, name]);
+  });
+
+  test.concurrent.each(["stdout", "stderr"])("a thread writes to the %s of its blocked Worker", async name => {
+    const files = {
+      "main.js": `new (require("node:worker_threads").Worker)("./worker.js");`,
+      "worker.js": `
+        process.${name}.write(Buffer.alloc(100_000, "a"));
+        new Thread(() => require("node:stream").Writable.toWeb(process.${name}).getWriter().write("b")).join();
+        new Thread(() => require("node:stream/promises").pipeline(["c"], process.${name}, { end: false })).join();
+        process.${name}.write(String(new Thread(() => process.${name}.writableLength).join()));`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
+      ...silent,
+      [name]: Buffer.alloc(100_000, "a") + "bc0",
     });
   });
 

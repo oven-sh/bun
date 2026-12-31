@@ -130,6 +130,16 @@ function wasMadeElsewhereAfter(serial: number, entry: ZipEntry) {
   return origin !== undefined && origin.serial > serial && origin.maker !== currentMaker();
 }
 
+const kKept = "A ZIP archive or entry";
+const kInstead = "Pass its path or its bytes to other threads";
+const checkThread = USES_THREADS
+  ? (it: object) => require("internal/threads").refuseOtherThreads(it, kKept, kInstead)
+  : (undefined as never);
+const keepGenerator = USES_THREADS
+  ? <T extends Generator | AsyncGenerator>(generator: T) =>
+      require("internal/threads").keepGenerator(generator, kKept, kInstead)
+  : (undefined as never);
+
 function noop() {}
 
 function warn() {
@@ -348,6 +358,7 @@ class ZipEntry {
 
   constructor(token: symbol, member: Member, name: string, archive: Buffer | null, handle: Handle | null) {
     if (token !== kToken) throw $ERR_ILLEGAL_CONSTRUCTOR();
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.#member = member;
     this.#name = name;
     this.#archive = archive;
@@ -358,6 +369,7 @@ class ZipEntry {
     return this.#member.method !== kStore;
   }
   get rawContent() {
+    if (USES_THREADS) checkThread(this);
     return this.#rawContent();
   }
   get method() {
@@ -431,6 +443,7 @@ class ZipEntry {
   }
 
   #toBeBuffered(options: ReadOptions | undefined) {
+    if (USES_THREADS) checkThread(this);
     this.#assertWithin(options?.maxSize ?? maxContentSize);
     const { size } = this.#member;
     if (size > kMaxLength) {
@@ -480,6 +493,10 @@ class ZipEntry {
   }
 
   contentIterator(options?: ReadOptions) {
+    if (USES_THREADS) {
+      checkThread(this);
+      return keepGenerator(this.#decode(this.#handle === null ? this.#inMemory() : null, options));
+    }
     return this.#decode(this.#handle === null ? this.#inMemory() : null, options);
   }
 
@@ -508,10 +525,18 @@ class ZipEntry {
   }
 
   [SymbolIterator]() {
+    if (USES_THREADS) {
+      checkThread(this);
+      return keepGenerator(this.#serializeSync({}));
+    }
     return this.#serializeSync({});
   }
 
   [SymbolAsyncIterator]() {
+    if (USES_THREADS) {
+      checkThread(this);
+      return keepGenerator(this.#serialize({}));
+    }
     return this.#serialize({});
   }
 
@@ -599,10 +624,12 @@ class ZipEntry {
   }
 
   [SymbolDispose]() {
+    if (USES_THREADS) checkThread(this);
     this.#dispose();
   }
 
   async [SymbolAsyncDispose]() {
+    if (USES_THREADS) checkThread(this);
     await this.#disposeAsync();
   }
 
@@ -626,6 +653,7 @@ class ZipEntry {
 
   static read(buffer: Binary) {
     warn();
+    if (USES_THREADS) return keepGenerator(readEntries(buffer));
     return readEntries(buffer);
   }
 
@@ -737,10 +765,11 @@ class ZipEntry {
     };
 
     dispose = entry => {
-      if (isEntry(entry)) entry.#dispose();
+      if (isEntry(entry) && !(USES_THREADS && require("internal/threads").refusesThisThread(entry))) entry.#dispose();
     };
     disposeAsync = async entry => {
-      if (isEntry(entry)) await entry.#disposeAsync();
+      if (isEntry(entry) && !(USES_THREADS && require("internal/threads").refusesThisThread(entry)))
+        await entry.#disposeAsync();
     };
   }
 }
@@ -758,6 +787,7 @@ function* readEntries(buffer: Binary) {
 
 function validateEntry(entry: unknown): asserts entry is ZipEntry {
   if (!isEntry(entry)) throw $ERR_INVALID_ARG_TYPE("entry", ["ZipEntry"], entry);
+  if (USES_THREADS) checkThread(entry);
 }
 
 function normalizeArchiveOptions(options: ArchiveOptions | undefined) {
@@ -963,6 +993,7 @@ function* generateArchiveSync(queue: Queue, options: ArchiveOptions | undefined)
 
 function createZipArchiveSync(entries: Iterable<ZipEntry>, options?: ArchiveOptions) {
   warn();
+  if (USES_THREADS) return keepGenerator(generateArchiveSync(new Queue(entries, false), options));
   return generateArchiveSync(new Queue(entries, false), options);
 }
 
@@ -1091,6 +1122,7 @@ class ZipBuffer {
   #index: $Bindgen.ZipIndex;
 
   constructor(buffer: Binary) {
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     warn();
     this.#archive = toBuffer(buffer, "buffer");
     this.#index = readIndex(this.#archive);
@@ -1106,10 +1138,12 @@ class ZipBuffer {
     return this.#index.comment();
   }
   has(name: string) {
+    if (USES_THREADS) checkThread(this);
     validateString(name, "name");
     return this.#entries.$has(name);
   }
   get(name: string) {
+    if (USES_THREADS) checkThread(this);
     validateString(name, "name");
     return this.#get(name);
   }
@@ -1123,25 +1157,31 @@ class ZipBuffer {
     return entry;
   }
   addEntry(entry: ZipEntry) {
+    if (USES_THREADS) checkThread(this);
     validateEntry(entry);
     this.#entries.$set(nameOf(entry), entry);
     return entry;
   }
   async add(filename: string, data: Binary, options?: EntryOptions) {
+    if (USES_THREADS) checkThread(this);
     return this.addEntry(await ZipEntry.create(filename, data, options));
   }
   addSync(filename: string, data: Binary, options?: EntryOptions) {
+    if (USES_THREADS) checkThread(this);
     return this.addEntry(ZipEntry.createSync(filename, data, options));
   }
   delete(name: string) {
+    if (USES_THREADS) checkThread(this);
     validateString(name, "name");
     return this.#entries.$delete(name);
   }
   clear() {
+    if (USES_THREADS) checkThread(this);
     this.#entries.$clear();
     this.#archive = kEmpty;
   }
   keys() {
+    if (USES_THREADS) checkThread(this);
     return this.#entries.$keys();
   }
   *values() {
@@ -1151,6 +1191,7 @@ class ZipBuffer {
     for (const name of this.#entries.$keys()) yield [name, this.#get(name)];
   }
   get size() {
+    if (USES_THREADS) checkThread(this);
     return this.#entries.$size;
   }
   [SymbolIterator]() {
@@ -1160,6 +1201,7 @@ class ZipBuffer {
     return "ZipBuffer";
   }
   forEach(callback: Visitor<ZipEntry, ZipBuffer>, thisArg?: unknown) {
+    if (USES_THREADS) checkThread(this);
     validateFunction(callback, "callback");
     for (const name of this.#entries.$keys()) {
       callback.$call(thisArg === undefined ? this : thisArg, this.#get(name), name, this);
@@ -1170,15 +1212,18 @@ class ZipBuffer {
     return { comment: comment ?? (this.#index.rawComment() as Buffer), baseOffset };
   }
   async toBuffer(options?: ArchiveOptions) {
+    if (USES_THREADS) checkThread(this);
     const chunks: Buffer[] = [];
     const queue = new Queue(this.values(), false);
     for await (const chunk of generateArchive(queue, this.#withComment(options))) $arrayPush(chunks, chunk);
     return BufferConcat(chunks);
   }
   toBufferSync(options?: ArchiveOptions) {
+    if (USES_THREADS) checkThread(this);
     return concatArchiveSync(this.values(), this.#withComment(options));
   }
   [SymbolDispose]() {
+    if (USES_THREADS) checkThread(this);
     this.#entries.$clear();
     this.#archive = kEmpty;
   }
@@ -1215,6 +1260,7 @@ class ZipFile {
 
   constructor(token: symbol, fd: number, index: $Bindgen.ZipIndex, writable: boolean) {
     if (token !== kToken) throw $ERR_ILLEGAL_CONSTRUCTOR();
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     const { appendOffset } = index;
     if (writable && appendOffset === undefined) {
       throw $ERR_ZIP_UNSUPPORTED_FEATURE(
@@ -1249,6 +1295,7 @@ class ZipFile {
     return this.#closed !== undefined || this.#handle.closing;
   }
   #assertOpen() {
+    if (USES_THREADS) checkThread(this);
     if (this.#isClosed()) throw $ERR_INVALID_STATE("the ZipFile has been closed");
   }
   #assertNotBusy() {
@@ -1525,6 +1572,7 @@ class ZipFile {
     return this.#handle.fd;
   }
   close() {
+    if (USES_THREADS) checkThread(this);
     const handle = this.#handle;
     if (this.#isClosed()) return this.#closed ?? Promise.$resolve();
     // What is in line before it may have to read from this file.
@@ -1540,6 +1588,7 @@ class ZipFile {
     }));
   }
   closeSync() {
+    if (USES_THREADS) checkThread(this);
     if (this.#isClosed()) return;
     this.#assertNotBusy();
     if (this.#handle.reads > 0) {
@@ -1583,6 +1632,20 @@ class ZipFile {
       throw error;
     }
   }
+}
+
+if (USES_THREADS) {
+  const keep = <T extends Generator | AsyncGenerator>(method: () => T) =>
+    require("internal/threads").keepGeneratorsOf(method, kKept, kInstead);
+  const ofBuffer = ZipBuffer.prototype;
+  const ofFile = ZipFile.prototype;
+  ofBuffer.values = keep(ofBuffer.values);
+  ofBuffer.entries = keep(ofBuffer.entries);
+  ofFile.values = keep(ofFile.values);
+  ofFile.valuesSync = keep(ofFile.valuesSync);
+  ofFile.entries = keep(ofFile.entries);
+  ofFile.entriesSync = keep(ofFile.entriesSync);
+  ofFile[SymbolAsyncIterator] = keep(ofFile[SymbolAsyncIterator]);
 }
 
 function isToBeWritable(filename: string, options: { writable?: boolean } | undefined) {

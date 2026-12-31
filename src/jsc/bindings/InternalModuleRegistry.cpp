@@ -115,19 +115,37 @@ static std::span<const uint8_t> patchOfInternalModule(uint32_t id)
 // src/codegen/text-patch.ts
 static String applyTextPatch(StringView base, std::span<const uint8_t> patch)
 {
-    StringBuilder text;
+    enum Kind { Inserted,
+        BaseAndMove,
+        Base,
+        Earlier };
+    using InternalModuleRegistryConstants::dictionaryForThreads;
+    Vector<uint8_t> text;
+    constexpr size_t usualGrowthPerByte = 16;
+    text.reserveInitialCapacity(sizeof(dictionaryForThreads) + base.length() + patch.size() * usualGrowthPerByte);
+    text.append(std::span<const uint8_t> { dictionaryForThreads });
+    uint32_t cursorInBase = 0;
     for (const uint8_t* cursor = patch.data(); cursor < patch.data() + patch.size();) {
-        uint32_t offset = readVarint(cursor);
-        uint32_t length = readVarint(cursor);
-        if (offset < base.length())
-            text.append(base.substring(offset, length));
-        else // A copy, because append() can move the characters.
-            text.append(StringView { text }.substring(offset - base.length(), length).toString());
-        uint32_t insertedLength = readVarint(cursor);
-        text.append(byteCast<Latin1Character>(std::span { cursor, insertedLength }));
-        cursor += insertedLength;
+        uint32_t header = readVarint(cursor);
+        uint32_t kind = header & 3;
+        uint32_t length = header >> 2;
+        size_t position = text.size();
+        text.grow(position + length);
+        std::span<const uint8_t> source;
+        if (kind == Inserted) {
+            source = { cursor, length };
+            cursor += length;
+        } else if (uint32_t distance = readVarint(cursor); kind == Earlier)
+            source = text.subspan(position - distance, length);
+        else {
+            uint32_t offset = cursorInBase + ((distance >> 1) ^ -(distance & 1));
+            source = byteCast<uint8_t>(base.span8().subspan(offset, length));
+            if (kind == BaseAndMove)
+                cursorInBase = offset + length;
+        }
+        memcpySpan(text.mutableSpan().subspan(position), source);
     }
-    return text.toString();
+    return String(byteCast<Latin1Character>(text.subspan(sizeof(dictionaryForThreads))));
 }
 
 // src/codegen/lazy-function-table.ts

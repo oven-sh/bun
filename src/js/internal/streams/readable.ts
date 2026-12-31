@@ -282,6 +282,7 @@ function Readable(options): void {
   };
 
   if (USES_THREADS) this.$owningThread = require("internal/threads").becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {
@@ -318,6 +319,7 @@ Readable.prototype[EE.captureRejectionSymbol] = function (err) {
 };
 
 Readable.prototype[SymbolAsyncDispose] = function () {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.readableEnded ? null : $makeAbortError();
@@ -331,7 +333,10 @@ Readable.prototype[SymbolAsyncDispose] = function () {
 // similar to how Writable.write() returns true if you should
 // write() some more.
 Readable.prototype.push = function (chunk, encoding) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
+  if (USES_THREADS && require("internal/threads").checkOwnerUnlessDestroyed(this)) {
+    const method = chunk === null && !this._readableState?.ended ? endDestroyed : undefined;
+    if (require("internal/threads").checkOwnerOrLeaveCallToIt(this, method)) return false;
+  }
   $debug("push", chunk);
 
   const state = this._readableState;
@@ -339,6 +344,13 @@ Readable.prototype.push = function (chunk, encoding) {
     ? readableAddChunkPushByteMode(this, state, chunk, encoding)
     : readableAddChunkPushObjectMode(this, state, chunk, encoding);
 };
+const endDestroyed = USES_THREADS
+  ? (pushingMethod =>
+      function (this: any) {
+        // A net.Socket may have connected again.
+        if (this._readableState.destroyed) pushingMethod.$call(this, null);
+      })(Readable.prototype.push)
+  : undefined;
 
 // Unshift should *always* be something directly out of read().
 Readable.prototype.unshift = function (chunk, encoding) {
@@ -1122,6 +1134,8 @@ Readable.prototype.removeListener = function (ev, fn) {
 Readable.prototype.off = Readable.prototype.removeListener;
 
 Readable.prototype.removeAllListeners = function (ev) {
+  if (USES_THREADS && (ev === undefined || ev === "data" || ev === "readable"))
+    require("internal/threads").checkCaller(this, "A stream");
   const res = Stream.prototype.removeAllListeners.$apply(this, arguments);
 
   if (ev === "readable" || ev === undefined) {
@@ -1242,6 +1256,7 @@ function flow(stream) {
 // This is *not* part of the readable stream interface.
 // It is an ugly unfortunate mess of history.
 Readable.prototype.wrap = function (stream) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let paused = false;
 
   // TODO (ronag): Should this.destroy(err) emit
@@ -1361,7 +1376,9 @@ function streamToAsyncIterator(stream, options?) {
     stream = Readable.wrap(stream, { objectMode: true });
   }
 
-  const iter: StreamAsyncIterator = createAsyncIterator(stream, options);
+  const iter: StreamAsyncIterator = USES_THREADS
+    ? require("internal/threads").keepIteratorOf(stream, createAsyncIterator(stream, options))
+    : createAsyncIterator(stream, options);
   iter.stream = stream;
   return iter;
 }
@@ -1706,6 +1723,12 @@ function endReadable(stream) {
 
 function endReadableNT(state, stream) {
   $debug("endReadableNT");
+  if (
+    USES_THREADS &&
+    stream?.$abortSignals &&
+    require("internal/threads").putsOff(stream, endReadableNT, state, stream)
+  )
+    return;
 
   // Check that we didn't get one last unshift.
   if ((state[kState] & (kErrored | kCloseEmitted | kEndEmitted)) === 0 && state.length === 0) {

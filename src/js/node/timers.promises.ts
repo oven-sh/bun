@@ -187,7 +187,19 @@ function setInterval(after = 1, value?, options: TimerOptions = {}) {
   try {
     let notYielded = 0;
     let callback: (() => void) | undefined;
+    // Another thread can call `next()`. Waking it without a tick would end its loop, so the two change together.
+    const wake = USES_THREADS
+      ? (ticks: number) => {
+          require("internal/threads").lock(options);
+          notYielded += ticks;
+          const waiting = callback;
+          callback = undefined;
+          require("internal/threads").unlock(options);
+          waiting?.();
+        }
+      : (undefined as never);
     interval = setIntervalGlobal(() => {
+      if (USES_THREADS) return wake(1);
       notYielded++;
       if (callback) {
         callback();
@@ -200,6 +212,7 @@ function setInterval(after = 1, value?, options: TimerOptions = {}) {
     if (signal) {
       onCancel = () => {
         clearIntervalGlobal(interval);
+        if (USES_THREADS) return wake(0);
         if (callback) {
           callback();
           callback = undefined;
@@ -208,11 +221,22 @@ function setInterval(after = 1, value?, options: TimerOptions = {}) {
       signal.addEventListener("abort", onCancel, resistStopPropagation({ __proto__: null, once: true }));
     }
 
+    const removeAbortListener =
+      USES_THREADS && signal
+        ? require("internal/threads").onThisThread(() => signal.removeEventListener("abort", onCancel!))
+        : undefined;
+
     return asyncIterator({
       next: function () {
         return new Promise<void>((resolve, reject) => {
           if (!signal?.aborted) {
-            if (notYielded === 0) {
+            if (USES_THREADS) {
+              require("internal/threads").lock(options);
+              const hasTick = notYielded > 0;
+              if (!hasTick) callback = resolve;
+              require("internal/threads").unlock(options);
+              if (hasTick || signal?.aborted) resolve();
+            } else if (notYielded === 0) {
               callback = resolve;
             } else {
               resolve();
@@ -224,7 +248,9 @@ function setInterval(after = 1, value?, options: TimerOptions = {}) {
           }
         }).then(() => {
           if (notYielded > 0) {
+            if (USES_THREADS) require("internal/threads").lock(options);
             notYielded = notYielded - 1;
+            if (USES_THREADS) require("internal/threads").unlock(options);
             return { done: false, value: value };
           } else if (signal?.aborted) {
             throw $makeAbortError(undefined, { cause: signal.reason });
@@ -234,7 +260,8 @@ function setInterval(after = 1, value?, options: TimerOptions = {}) {
       },
       return: function () {
         clearIntervalGlobal(interval);
-        signal?.removeEventListener("abort", onCancel!);
+        if (USES_THREADS) removeAbortListener?.();
+        else signal?.removeEventListener("abort", onCancel!);
         return Promise.$resolve({});
       },
     });

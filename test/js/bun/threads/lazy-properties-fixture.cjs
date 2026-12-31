@@ -98,21 +98,13 @@ function checkValueOutlastsFirstRead(exports, key, change) {
   );
 }
 
-function checkDefinitionOutlastsStore(exports, key) {
-  const lazy = getOwnPropertyDescriptor(exports, key);
-  const define = it => changes["a definition"](it, key);
-  // What an assignment does that has found the setter just before.
-  lazy.set.call(exports, "first");
-  lazy.set.call(exports, "second");
-  same(exports[key], "second");
-  elsewhere(() => define(exports));
-  lazy.set.call(exports, "mine");
-  same(exports[key], "theirs");
-
-  const make = () => defineProperty(exports, key, lazy);
-  const assign = it => Reflect.set(it, key, "mine");
-  same([key, countRaces(make, assign, define, it => it[key] !== "theirs", STEPS * 4)], [key, 0]);
-}
+const exportsThatStayLazy = () => [
+  [require("node:util"), ["format", "formatWithOptions", "inspect", "stripVTControlCharacters"]],
+  [require("node:net"), ["BlockList", "SocketAddress"]],
+  [require("node:readline"), ["promises"]],
+  [require("node:assert"), ["AssertionError", "CallTracker"]],
+  [require("node:assert/strict"), ["AssertionError", "CallTracker"]],
+];
 
 function makeMessage() {
   const message = new (require("node:http").IncomingMessage)();
@@ -167,9 +159,38 @@ const cases = {
   "https.Server is assigned at its first read": () =>
     checkValueOutlastsFirstRead(require("node:https"), "Server", changes["a store"]),
 
-  "fs.ReadStream is defined while it is assigned": () => checkDefinitionOutlastsStore(fs, "ReadStream"),
+  "the setter of an export that was saved earlier replaces a read-only value"() {
+    const all = [...exportsThatStayLazy(), [require("node:https"), ["Server"]], [fs, ["ReadStream"]]];
+    for (const [exports, keys] of all) {
+      for (const key of keys) {
+        const lazy = getOwnPropertyDescriptor(exports, key);
+        changes["a definition"](exports, key);
+        lazy.set.call(exports, "mine");
+        const value = exports[key];
+        defineProperty(exports, key, lazy);
+        same([key, value], [key, "mine"]);
+      }
+    }
+  },
 
-  "https.Server is defined while it is assigned": () => checkDefinitionOutlastsStore(require("node:https"), "Server"),
+  "the setters of util, net, readline and assert throw once they are not configurable"() {
+    for (const [exports, keys] of exportsThatStayLazy()) {
+      for (const key of keys) {
+        defineProperty(exports, key, { configurable: false });
+        require("node:assert").throws(() => Reflect.set(exports, key, 1), TypeError);
+      }
+    }
+  },
+
+  "the setters of assert take any receiver"() {
+    const assert = require("node:assert");
+    for (const key of ["AssertionError", "CallTracker"]) {
+      assert.throws(() => Reflect.set(assert, key, 1, "primitive"), TypeError);
+      const target = {};
+      Reflect.set(assert, key, 1, new Proxy(target, {}));
+      same(target[key], 1);
+    }
+  },
 
   "zlib.ZipFile is defined at its first read": () =>
     checkValueOutlastsFirstRead(require("node:zlib"), "ZipFile", changes["a definition"]),
@@ -200,6 +221,19 @@ const cases = {
     const workers = many(() => new (require("node:worker_threads").Worker)(fs.realpathSync("empty.mjs")), STEPS / 25);
     await Promise.all(workers.map(worker => once(worker, "exit")));
     checkFirstReadsAgree(i => workers[i], "performance", workers.length);
+  },
+
+  "a property is defined while a native setter is called for it"() {
+    const fields = Object.fromEntries(many((_, i) => ["field" + i, i], 200));
+    // Each has its own assignment, so that it gets an inline cache. With that many fields it stays generic.
+    for (const [key, make, assign] of [
+      ["mtime", () => fs.statSync("."), it => (it.mtime = "mine")],
+      ["atime", () => Object.assign(fs.statSync("."), fields), it => (it.atime = "mine")],
+      ["ppid", () => Object.create(process), it => (it.ppid = "mine")],
+    ]) {
+      const define = it => changes["the definition of an accessor"](it, key);
+      same([key, countRaces(make, assign, define, it => it[key] !== "theirs", STEPS * 4)], [key, 0]);
+    }
   },
 
   "a property is defined while it is assigned through a Proxy"() {
@@ -361,6 +395,15 @@ const withoutRaces = {
     set.call(new Error(), "mine");
     Error.prepareStackTrace = prepareStackTrace;
     same(calls, 0);
+  },
+
+  "the descriptors of any two built-in classes are copied to one object, as merge-descriptors does"() {
+    const { Readable, Writable } = require("node:stream");
+    const classes = [Readable, Readable.ReadableState, Writable.WritableState];
+    classes.push(require("node:events"), require("node:tty").ReadStream, require("node:url").Url);
+    const merge = (target, source) => Object.defineProperties(target, Object.getOwnPropertyDescriptors(source));
+    for (const first of classes)
+      for (const second of classes) assert.strictEqual(merge(merge({}, first), second).prototype, second.prototype);
   },
 
   "a header line reads the headers"() {

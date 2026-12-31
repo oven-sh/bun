@@ -54,6 +54,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
       filename = path;
     }
   }
+  // With threads it is never cleared, which could drop the one that another thread has just stored.
   let nextEventResolve: (() => void) | null = null;
   if (typeof options === "string") {
     options = { encoding: options };
@@ -93,19 +94,22 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
       return;
     }
+    if (USES_THREADS) require("internal/threads").lock(queue);
     queue.push({ __proto__: null, eventType, filename });
+    if (USES_THREADS) require("internal/threads").unlock(queue);
     if (nextEventResolve) {
       const resolve = nextEventResolve;
-      nextEventResolve = null;
+      if (!USES_THREADS) nextEventResolve = null;
       resolve();
     }
   });
 
   function onAbort() {
     watcher.close();
+    if (USES_THREADS) require("internal/threads").synchronize(queue);
     if (nextEventResolve) {
       const resolve = nextEventResolve;
-      nextEventResolve = null;
+      if (!USES_THREADS) nextEventResolve = null;
       resolve();
     }
   }
@@ -113,8 +117,14 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
   // {once: true} only auto-removes when the event fires; detach explicitly on
   // the other exit paths so a long-lived signal doesn't retain this closure.
   function removeAbortListener() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(removeAbortListener)) return;
     signal?.removeEventListener("abort", onAbort);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(removeAbortListener);
+  const closeWatcher = USES_THREADS ? require("internal/threads").onThisThread(() => watcher.close()) : undefined!;
+  const shiftEvent = USES_THREADS
+    ? () => require("internal/threads").storeUnderLock(queue, undefined, () => queue.shift())
+    : undefined!;
 
   return {
     [Symbol.asyncIterator]() {
@@ -127,7 +137,12 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
               throw makeAbortError();
             }
             let event: Event;
-            while ((event = queue.shift()!)) {
+            while ((event = (USES_THREADS ? shiftEvent() : queue.shift())!)) {
+              // It can be the event of an abort on another thread.
+              if (USES_THREADS && signal?.aborted) {
+                closed = true;
+                throw makeAbortError();
+              }
               if (event.eventType === "close") {
                 closed = true;
                 removeAbortListener();
@@ -135,7 +150,8 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
               }
               if (event.eventType === "error") {
                 closed = true;
-                watcher.close();
+                if (USES_THREADS) closeWatcher();
+                else watcher.close();
                 removeAbortListener();
                 throw event.filename;
               }
@@ -143,6 +159,12 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
             }
             const { promise, resolve } = Promise.withResolvers<void>();
             nextEventResolve = resolve;
+            if (USES_THREADS) {
+              require("internal/threads").lock(queue);
+              const hasEvent = queue.isNotEmpty();
+              require("internal/threads").unlock(queue);
+              if (hasEvent || closed || signal?.aborted) continue;
+            }
             await promise;
           }
           return { value: undefined, done: true };
@@ -150,12 +172,14 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
 
         return() {
           if (!closed) {
-            watcher.close();
+            if (USES_THREADS) closeWatcher();
+            else watcher.close();
             closed = true;
+            if (USES_THREADS) require("internal/threads").synchronize(queue);
             removeAbortListener();
             if (nextEventResolve) {
               const resolve = nextEventResolve;
-              nextEventResolve = null;
+              if (!USES_THREADS) nextEventResolve = null;
               resolve();
             }
           }
@@ -1808,6 +1832,10 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
     await writeFileAsyncIteratorInner(fdOrPath, iterable, encoding, signal);
   } finally {
     if (mustClose) await fs.close(fdOrPath);
+
+    if (USES_THREADS && !signal?.aborted && require("internal/threads").isAbortDue(signal)) {
+      await require("internal/threads").waitForDueAbort(signal!);
+    }
 
     // Abort signal shadows other errors
     if (signal?.aborted) {

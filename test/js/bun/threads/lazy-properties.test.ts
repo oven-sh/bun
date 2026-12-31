@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug, isWindows, libcPathForDlopen, tempDir, tls } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
 import { pgCommandComplete, pgMockServer, pgReadyForQuery, pgRowDescription } from "../../sql/wire-frames";
@@ -160,7 +161,19 @@ async function compile(dir: string, name: string) {
   return executable;
 }
 
-const sizeOfProgram = async (dir: string, name: string) => Bun.file(await compile(dir, name)).size;
+/** `Offsets.byte_count` of the embedded program. The size of the file also depends on how much of Bun is cut out. */
+async function sizeOfProgram(source: string) {
+  using dir = tempDir("threads-lazy-size", { "main.js": source });
+  const file = readFileSync(await compile(String(dir), "main"));
+  return Number(file.readBigUInt64LE(file.lastIndexOf("\n---- Bun! ----\n") - 32));
+}
+
+const withThread = (source: string) => `${source} new Thread(() => {}).join();`;
+
+async function sizeWithThreads(source: string) {
+  const [plain, threads] = await Promise.all([source, withThread(source)].map(sizeOfProgram));
+  return { total: threads, added: threads - plain };
+}
 
 // The fixture hands the modules to code that the compiler does not follow. In these it knows every use.
 test.concurrent.skipIf(isWindows)(
@@ -169,24 +182,33 @@ test.concurrent.skipIf(isWindows)(
     using dir = tempDir("threads-lazy-stop", {
       "main.js": `
       import fs from "node:fs";
+      import https from "node:https";
+      import net from "node:net";
+      import zlib from "node:zlib";
       import { dlopen } from "bun:ffi";
       const symbols = { socketpair: { args: ["i32", "i32", "i32", "ptr"] }, write: { args: ["i32", "ptr", "usize"], returns: "i32" } };
       const libc = () => dlopen(${JSON.stringify(libcPathForDlopen())}, symbols).symbols;
       const fds = new Int32Array(2), buffer = Buffer.alloc(1 << 16), pages = 64;
       libc().socketpair(1, 1, 0, fds);
       const copy = Object.defineProperty({ mtimeMs: 5 }, "mtime", Object.getOwnPropertyDescriptor(fs.Stats.prototype, "mtime"));
-      globalThis.kept = [copy, fs.WriteStream];
+      globalThis.kept = [copy, fs.WriteStream, https.createServer(), zlib.ZipBuffer];
       // A call that uses a memory which can move is not interrupted, and the first few cannot move.
       const writer = new Thread(() => {
         globalThis.memories = Array.from({ length: 20 }, () => new WebAssembly.Memory({ initial: pages }));
         libc().write(fds[0], new Uint8Array(memories.at(-1).buffer), pages << 16);
       });
       let left = (pages << 16) - fs.readSync(fds[1], buffer);
-      console.log(typeof fs.ReadStream, +copy.mtime);
+      console.log(typeof fs.ReadStream, typeof https.Server, typeof zlib.ZipFile, +copy.mtime);
+      fs.FileReadStream = net.BlockList = 6;
+      for (const [it, key] of [[fs, "ReadStream"], [https, "Server"], [zlib, "ZipFile"], [fs, "FileReadStream"], [net, "BlockList"]])
+        if (!Object.getOwnPropertyDescriptor(it, key).value) console.log(key, "is still an accessor");
       while (left) left -= fs.readSync(fds[1], buffer);
       writer.join();`,
     });
-    expect(await run([await compile(String(dir), "main")])).toEqual({ ...passed, stdout: "function 5\n" });
+    expect(await run([await compile(String(dir), "main")])).toEqual({
+      ...passed,
+      stdout: "function function function 5\n",
+    });
   },
   120_000,
 );
@@ -194,13 +216,13 @@ test.concurrent.skipIf(isWindows)(
 test.concurrent(
   "a compiled program that assigns a lazy export does not get the whole module",
   async () => {
-    const program = (use: string) => `import util from "node:util"; ${use}; new Thread(() => {}).join();`;
-    using dir = tempDir("threads-lazy-size", {
-      "reads.js": program("console.log(util.inspect(5))"),
-      "assigns.js": program("util.inspect = 5"),
-    });
-    const [reads, assigns] = await Promise.all(["reads", "assigns"].map(name => sizeOfProgram(String(dir), name)));
-    expect(assigns - reads).toBeLessThan(500_000);
+    const program = (use: string) => `import util from "node:util"; ${use};`;
+    const [reads, assigns] = await Promise.all([
+      sizeOfProgram(withThread(program("console.log(util.inspect(5))"))),
+      sizeWithThreads(program("util.inspect = 5")),
+    ]);
+    expect(assigns.total - reads).toBeLessThan(500_000);
+    expect(assigns.added).toBeLessThan(500_000);
   },
   120_000,
 );
@@ -208,29 +230,29 @@ test.concurrent(
 test.concurrent(
   "a lazy export does not bring the others into a compiled program",
   async () => {
-    const program = `import https from "node:https"; console.log(typeof https.Server);`;
-    using dir = tempDir("threads-lazy-size", {
-      "plain.js": program,
-      "threads.js": `${program} new Thread(() => {}).join();`,
-    });
-    const [plain, threads] = await Promise.all(["plain", "threads"].map(name => sizeOfProgram(String(dir), name)));
-    expect(threads - plain).toBeLessThan(500_000);
+    const { added } = await sizeWithThreads(`import https from "node:https"; console.log(typeof https.Server);`);
+    expect(added).toBeLessThan(500_000);
   },
   120_000,
 );
 
 test.concurrent.each([
-  ["fs", ["ReadStream", "WriteStream", "FileReadStream", "FileWriteStream", "Utf8Stream"]],
-  // To replace one of these, the engine stops the other threads.
-  ["zlib", ["ZipFile", "ZipEntry", "ZipBuffer"]],
+  ["fs", ["ReadStream", "WriteStream", "FileReadStream", "FileWriteStream", "Utf8Stream"], ""],
+  ["zlib", ["ZipFile", "ZipEntry", "ZipBuffer"], ""],
+  // To replace an accessor of a prototype that they use, the engine stops the other threads.
+  [
+    "zlib",
+    ["ZipFile", "ZipEntry", "ZipBuffer"],
+    "for (let i = 0; i < 2000; i++) (gate.heir ??= Object.create(it)).crc32.length;",
+  ],
 ])(
-  "a compiled program defines exports of node:%s that it names at their first read",
-  async (module, keys) => {
+  "a compiled program defines exports of node:%s that it names at their first read (%#)",
+  async (module, keys, use) => {
     using dir = tempDir("threads-lazy-exports", {
       "main.js": `
       import it from "node:${module}";
       const gate = { arrived: 0 };
-      const meet = () => { for (const before = Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") <= (before | 1); ); };
+      const meet = () => { ${use} for (const before = Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") <= (before | 1); ); };
       const reader = new Thread(() => [${keys.map(key => `(meet(), it.${key})`)}]);
       ${keys.map(key => `meet(), Object.defineProperty(it, "${key}", { value: 1 })`)};
       reader.join();

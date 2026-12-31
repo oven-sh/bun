@@ -34,13 +34,21 @@ inline bool isInURI(StringView uri)
         }
         return decoded.toString();
     };
-    uri = uri.left(uri.find('#'));
-    size_t query = uri.find('?');
+    // StringView::find() would inline its vector loops three times.
+    auto find = [](StringView text, char character) -> size_t {
+        for (unsigned i = 0; i < text.length(); ++i) {
+            if (text[i] == character)
+                return i;
+        }
+        return notFound;
+    };
+    uri = uri.left(find(uri, '#'));
+    size_t query = find(uri, '?');
     if (query == notFound || !uri.startsWith("file:"_s))
         return false;
     bool isShared = false;
     for (auto parameter : uri.substring(query + 1).split('&')) {
-        if (size_t equals = parameter.find('='); equals != notFound && decode(parameter.left(equals)) == "cache"_s)
+        if (size_t equals = find(parameter, '='); equals != notFound && decode(parameter.left(equals)) == "cache"_s)
             isShared = decode(parameter.substring(equals + 1)) == "shared"_s;
     }
     return isShared;

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
 import { compiled, interpreted, run, withJIT } from "./schedules";
@@ -28,6 +29,59 @@ describe.each([
     const result = await run([...command(), "a frozen lastIndex", "a field", "4"]);
     expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   }, 120_000);
+});
+
+describe.skipIf(availableParallelism() < 2)("a join of two tables loses no match", () => {
+  const fixture = "memory-order-join-fixture.js";
+  const noneLost = { stdout: "0\n", stderr: "", exitCode: 0 };
+  const inStripes = [
+    "Map.set()",
+    "Map.set() of a string",
+    "Map.set() of an old key",
+    "Map.getOrInsert()",
+    "Map.delete()",
+    "Set.add()",
+    "Set.delete()",
+  ];
+  const changes = [
+    ...inStripes,
+    "Set.clear()",
+    "Set.clear() after add()",
+    "the first Map.set()",
+    "the first Set.add()",
+    "the first Map.getOrInsert()",
+    "the first Map.set() against a later one",
+    "the first Map.set() against forEach()",
+    "the first Set.add() against forEach()",
+    "the first Map.getOrInsert() against forEach()",
+    "the first Map.getOrInsertComputed() against forEach()",
+    "has() of an empty Map against forEach()",
+    "WeakMap.set()",
+    "WeakMap.set() of an old key",
+    "WeakSet.add()",
+    "WeakSet.delete()",
+  ];
+  const executable = compiled(fixture);
+
+  describe.each([
+    ["interpreted", interpreted(fixture), { BUN_JSC_useJSThreadsJIT: "0" }],
+    ["with the JIT", interpreted(fixture), { BUN_JSC_useJSThreadsJIT: "1", BUN_JSC_validateDoesGC: "0" }],
+    ["compiled", executable, {}],
+  ])("%s", (_, command, env) => {
+    test.each(changes)("%s", async change => {
+      expect(await run([...command(), change], { env })).toEqual(noneLost);
+    });
+  });
+
+  describe.each([
+    ["never", "0"],
+    ["always", "1"],
+  ])("compiled and %s striped", (stripes, writes) => {
+    const env = { BUN_JSC_contendedWritesToStripeMap: writes, BUN_JSC_pauseFactorAfterSettlingMap: "0" };
+    test.each(inStripes)("%s", async change => {
+      expect(await run([...executable(), change, stripes], { env })).toEqual(noneLost);
+    });
+  });
 });
 
 test("a namespace that another module exports is there for both threads that ask first", async () => {

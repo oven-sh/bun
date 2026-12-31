@@ -1175,6 +1175,13 @@ fn spawn_maybe_sync(
         _ => None,
     };
 
+    // The stream can end before its sink has `signal_of_child`.
+    let open_stdin = (spawned_stdin.as_ref())
+        .filter(|_| {
+            abort_signal.is_some() && stdin_stream.is_some() && bun_core::js_threads::enabled()
+        })
+        .and_then(|it| crate::webcore::file_sink::keep_open(it.fd()));
+
     // SAFETY: the `Ok` arm stores it in `subprocess.stdin`.
     match unsafe {
         Writable::init(
@@ -1427,9 +1434,17 @@ fn spawn_maybe_sync(
     // Adding the abort listener may call the onAbortSignal callback immediately if it was already aborted
     // Therefore, we must do this at the very end.
     if let Some(signal) = abort_signal.take() {
+        if bun_core::js_threads::enabled()
+            && let Writable::Pipe(pipe) = subprocess.stdin.get()
+        {
+            pipe.signal_of_child.set(Some(signal.ref_()));
+        }
         subprocess.abort_handle.set_aborts_silently();
         // SAFETY: `subprocess_ptr` is live and heap-pinned.
         unsafe { bun_jsc::AbortHandle::follow_owner(subprocess_ptr, signal) };
+        if let (Some(stdin), Some(signal)) = (open_stdin, subprocess.abort_handle.signal()) {
+            signal.close_after_abort(stdin);
+        }
     }
 
     let Some(sync_loop) = &sync_loop else {

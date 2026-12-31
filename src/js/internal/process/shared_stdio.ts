@@ -4,6 +4,18 @@ type Write = (data: unknown) => number | Promise<number>;
 const writeOutput: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink", 1);
 const writeError: Write = $newCppFunction("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink", 1);
 
+const ObjectDefineProperties = Object.defineProperties;
+const sharedStreams = new WeakSet<object>();
+const { add: WeakSetPrototypeAdd, has: WeakSetPrototypeHas } = WeakSet.prototype;
+
+function isShared(stream: object): boolean {
+  return WeakSetPrototypeHas.$call(sharedStreams, stream);
+}
+
+function markAsShared(stream: object): void {
+  WeakSetPrototypeAdd.$call(sharedStreams, stream);
+}
+
 /** What internal/fs/streams asks of a FileSink. No other write lands inside one. */
 function createSink(fd: number): any {
   const write = (data: unknown) => (fd === 1 ? writeOutput(data) : writeError(data));
@@ -35,15 +47,73 @@ function createSinkOfConsole(): any {
 }
 
 /** Not with process.emitWarning(): no tick runs during an exit, and a listener may use the same stream. */
-function warnOnce(message: string): void {
+function warnOnce(message: string, advice = ""): void {
   // --no-warnings leaves out the default listener.
   if (process.listenerCount("warning") === 0 || require("internal/threads").hasWarned(message)) return;
-  const written = writeError(`Warning: ${message}\n`);
+  const written = writeError(`Warning: ${message}${advice}\n`);
   if (typeof written !== "number") written.$then(undefined, () => {});
 }
 
-function warnOfDroppedMessage(): void {
-  warnOnce("A Console dropped a message because its stream belongs to another thread");
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
+
+function warnOfDroppedMessage({ message = "" }: Error): void {
+  const endOfFirstSentence = StringPrototypeIndexOf.$call(message, ". ");
+  const advice = endOfFirstSentence === -1 ? "" : StringPrototypeSlice.$call(message, endOfFirstSentence);
+  warnOnce("A Console dropped a message because its stream belongs to another thread", advice);
+}
+
+/** For each stream: the Consoles whose error may be on its way, and whether one has come since the last of them failed. */
+const ignoredErrors = new WeakMap<object, { expecting: number; hasCome: boolean }>();
+const WeakMapPrototypeGetOrInsert = WeakMap.prototype.getOrInsert;
+
+function updateIgnoring(stream: any, change: number, hasCome?: boolean): void {
+  const { add, remove } = require("internal/shared_events");
+  const { lock, unlock } = require("internal/threads");
+  const state = WeakMapPrototypeGetOrInsert.$call(ignoredErrors, stream, { expecting: 0, hasCome: false });
+  lock(stream);
+  try {
+    state.expecting += change;
+    state.hasCome = hasCome ?? state.hasCome;
+    if (state.expecting === 0 && state.hasCome) remove(stream, "error", ignoredByConsole, () => true);
+    else if (change > 0 && !isIgnoring(stream._events.error)) add(stream, "error", ignoredByConsole, false, true);
+  } finally {
+    unlock(stream);
+  }
+}
+
+function isIgnoring(listeners: Function | Function[] | undefined): boolean {
+  if (typeof listeners !== "object") return listeners === ignoredByConsole;
+  for (let i = 0; i < listeners.length; i++) if (listeners[i] === ignoredByConsole) return true;
+  return false;
+}
+
+function ignoredByConsole(this: object) {
+  updateIgnoring(this, 0, true);
+}
+
+/** For a Console whose write has failed. Another thread could use up a once() listener. */
+function ignoreNextError(stream: $Node.Writable, listenerDuringWrites: Function): void {
+  // That of pipe() throws the error if there is no other.
+  const listeners = stream.listeners("error");
+  for (let i = 0; i < listeners.length; i++) {
+    if (listeners[i] !== ignoredByConsole && listeners[i] !== listenerDuringWrites) return;
+  }
+  updateIgnoring(stream, 1, false);
+  // destroy() emits the error in a tick that it has yet to queue.
+  process.nextTick(() => process.nextTick(updateIgnoring, stream, -1));
+}
+
+/** What becomes `console[Symbol.asyncIterator]`. */
+function keepLinesToReader<T extends AsyncGenerator>(stdin: ReadableStream, lines: () => T): () => T {
+  const { refuseOtherThreads, keepGenerator } = require("internal/threads");
+  const what = "The reader of stdin";
+  const instead = "Read the lines there, and pass them to other threads";
+  refuseOtherThreads(stdin, what, instead);
+  return function ConsoleAsyncIterator() {
+    refuseOtherThreads(stdin, what, instead);
+    return keepGenerator(lines(), what, instead);
+  };
 }
 
 /**
@@ -173,6 +243,8 @@ function createStreamOfWorker(
     removeEventListener: () => port.removeEventListener("message", onAck),
   });
   takeOwnership(stream);
+  require("internal/threads").markAsStandardOutput(stream);
+  markAsShared(stream);
   const prototype = Object.getPrototypeOf(stream);
   const { write, _write, _writev, _writableState: state, [kFlushSync]: completeWrite } = stream as any;
 
@@ -209,6 +281,12 @@ function createStreamOfWorker(
     return result;
   }
 
+  // Only its own thread's writes wait for 'drain', and that thread may be in join().
+  const getter = (get: () => unknown) => ({ __proto__: null, get, configurable: true });
+  ObjectDefineProperties(stream, {
+    writableNeedDrain: getter(() => !isOfAnotherThread(stream) && Reflect.get(prototype, "writableNeedDrain", stream)),
+    writableLength: getter(() => (isOfAnotherThread(stream) ? 0 : state.length)),
+  });
   stream.uncork = function (this: unknown) {
     if (!isOfAnotherThread(stream)) firstEntry = state.buffered[0];
     prototype.uncork.$call(this);
@@ -246,9 +324,13 @@ function createStreamOfWorker(
 
 export default {
   writeForConsole,
+  isShared,
+  markAsShared,
   createSink,
   createSinkOfConsole,
   warnOnce,
   warnOfDroppedMessage,
+  ignoreNextError,
+  keepLinesToReader,
   createStreamOfWorker,
 };

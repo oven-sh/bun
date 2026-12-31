@@ -1544,7 +1544,7 @@ impl BunTest {
             HandleUncaughtExceptionResult::ShowUnhandledErrorBetweenTests
                 | HandleUncaughtExceptionResult::ShowUnhandledErrorInDescribe
         ) {
-            self.reporter.jest.unhandled_errors_between_tests.update(|errors| errors + 1);
+            self.reporter.count_error_between_tests();
             if let Some(group) = self.execution.active_group()
                 && group.sequences(&self.execution).iter().any(|it| it.wait_for_threads.get().is_some())
             {

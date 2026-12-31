@@ -41,6 +41,7 @@ const enum uSockets {
 }
 
 const internalDgram = require("internal/dgram");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
 const kStateSymbol: typeof internalDgram.kStateSymbol = internalDgram.kStateSymbol;
 const guessHandleType = internalDgram.guessHandleType;
 const kOwnerSymbol = Symbol("owner symbol");
@@ -329,6 +330,8 @@ function defaultLookup(address: string, family: number, callback: LookupCallback
     process.nextTick(callback, null, address, family);
     return;
   }
+  if (USES_THREADS)
+    return require("internal/threads").answeringHere(require("node:dns").lookup)(address, family, callback);
   return require("node:dns").lookup(address, family, callback);
 }
 
@@ -337,6 +340,7 @@ function newHandle(type: string, lookup: LookupFunction | undefined) {
     lookup = defaultLookup;
   } else {
     validateFunction(lookup, "lookup");
+    if (USES_THREADS) lookup = require("internal/threads").answeringHere(lookup);
   }
 
   const handle: UDPHandle = {
@@ -633,6 +637,7 @@ const bufferSizeFn = $bindgen("udp_socket.bind.ts", "bufferSize") as (
 ) => number;
 
 function bufferSize(self: $Node.DgramSocket, size: number, buffer: boolean) {
+  if (USES_THREADS) checkCaller(self, "A socket");
   if (size >>> 0 !== size) throw $ERR_SOCKET_BAD_BUFFER_SIZE();
 
   const syscall = `uv_${buffer === RECV_BUFFER ? "recv" : "send"}_buffer_size`;
@@ -1041,6 +1046,7 @@ function doConnect(
 const disconnectFn = $bindgen("udp_socket.bind.ts", "disconnect") as (socket: $Node.UDPSocketHandle) => void;
 
 Socket.prototype.disconnect = function (this: $Node.DgramSocket) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   const state = this[kStateSymbol];
   if (state.connectState !== CONNECT_STATE_CONNECTED) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
 
@@ -1058,6 +1064,7 @@ Socket.prototype.sendto = function (
   address: string,
   callback?: SendCallback,
 ) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   validateNumber(offset, "offset");
   validateNumber(length, "length");
   validateNumber(port, "port");
@@ -1239,6 +1246,8 @@ function doSend(
       return;
     }
 
+    // The lookup was answered after the thread had closed this socket and ended.
+    if (USES_THREADS && !state.handle && ex.name === "ConcurrentAccessError") return;
     process.nextTick(() => self.emit("error", ex));
     return;
   }
@@ -1392,6 +1401,7 @@ Socket.prototype.address = function (this: $Node.DgramSocket) {
 };
 
 Socket.prototype.remoteAddress = function (this: $Node.DgramSocket) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   healthCheck(this);
 
   const state = this[kStateSymbol];
@@ -1407,6 +1417,7 @@ Socket.prototype.remoteAddress = function (this: $Node.DgramSocket) {
 };
 
 Socket.prototype.setBroadcast = function (this: $Node.DgramSocket, arg: boolean) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
     throw new ErrnoException(UV_EBADF, "setBroadcast");
@@ -1415,6 +1426,7 @@ Socket.prototype.setBroadcast = function (this: $Node.DgramSocket, arg: boolean)
 };
 
 Socket.prototype.setTTL = function (this: $Node.DgramSocket, ttl: number) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   validateNumber(ttl, "ttl");
 
   const handle = this[kStateSymbol].handle;
@@ -1434,6 +1446,7 @@ Socket.prototype.setTTL = function (this: $Node.DgramSocket, ttl: number) {
 };
 
 Socket.prototype.setMulticastTTL = function (this: $Node.DgramSocket, ttl: number) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   validateNumber(ttl, "ttl");
 
   const handle = this[kStateSymbol].handle;
@@ -1451,6 +1464,7 @@ Socket.prototype.setMulticastTTL = function (this: $Node.DgramSocket, ttl: numbe
 };
 
 Socket.prototype.setMulticastLoopback = function (this: $Node.DgramSocket, arg: boolean) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
     throw new ErrnoException(UV_EBADF, "setMulticastLoopback");
@@ -1459,6 +1473,7 @@ Socket.prototype.setMulticastLoopback = function (this: $Node.DgramSocket, arg: 
 };
 
 Socket.prototype.setMulticastInterface = function (this: $Node.DgramSocket, interfaceAddress: string) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   validateString(interfaceAddress, "interfaceAddress");
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
@@ -1474,6 +1489,7 @@ Socket.prototype.addMembership = function (
   multicastAddress: string,
   interfaceAddress?: string,
 ) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   if (!multicastAddress) {
     throw $ERR_MISSING_ARGS("multicastAddress");
   }
@@ -1499,6 +1515,7 @@ Socket.prototype.dropMembership = function (
   multicastAddress: string,
   interfaceAddress?: string,
 ) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   if (!multicastAddress) {
     throw $ERR_MISSING_ARGS("multicastAddress");
   }
@@ -1522,6 +1539,7 @@ Socket.prototype.addSourceSpecificMembership = function (
   groupAddress: string,
   interfaceAddress?: string,
 ) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   validateString(sourceAddress, "sourceAddress");
   validateString(groupAddress, "groupAddress");
   if (typeof interfaceAddress !== "undefined") {
@@ -1547,6 +1565,7 @@ Socket.prototype.dropSourceSpecificMembership = function (
   groupAddress: string,
   interfaceAddress?: string,
 ) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   validateString(sourceAddress, "sourceAddress");
   validateString(groupAddress, "groupAddress");
   if (typeof interfaceAddress !== "undefined") {
@@ -1567,6 +1586,7 @@ Socket.prototype.dropSourceSpecificMembership = function (
 };
 
 Socket.prototype.ref = function (this: $Node.DgramSocket) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   const socket = this[kStateSymbol].handle?.socket;
 
   if (socket) socket.ref();
@@ -1577,6 +1597,7 @@ Socket.prototype.ref = function (this: $Node.DgramSocket) {
 };
 
 Socket.prototype.unref = function (this: $Node.DgramSocket) {
+  if (USES_THREADS) checkCaller(this, "A socket");
   const socket = this[kStateSymbol].handle?.socket;
 
   if (socket) {

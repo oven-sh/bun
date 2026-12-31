@@ -40,6 +40,7 @@ using namespace JSC;
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
     macro(abort) \
+    macro(abortSignals) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
@@ -198,6 +199,7 @@ using namespace JSC;
     macro(storage) \
     macro(stream) \
     macro(syscall) \
+    macro(takesLateCalls) \
     macro(text) \
     macro(textDecoderStreamDecoder) \
     macro(textEncoderStreamEncoder) \
@@ -225,6 +227,7 @@ using namespace JSC;
 // Among the names above: those that only src/js reads and writes, never native code. A property under one of them is an
 // ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
 #define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
+    macro(abortSignals) \
     macro(exchange) \
     macro(ignoresNonReadEvents) \
     macro(isOpen) \
@@ -232,7 +235,8 @@ using namespace JSC;
     macro(ownReadableState) \
     macro(owningThread) \
     macro(requestListener) \
-    macro(resumeUnlessFlowing)
+    macro(resumeUnlessFlowing) \
+    macro(takesLateCalls)
 
 class BunBuiltinNames {
     WTF_MAKE_NONCOPYABLE(BunBuiltinNames);

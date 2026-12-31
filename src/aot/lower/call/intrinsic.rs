@@ -150,10 +150,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let names = self.file.inputs.builtin_names;
                 let name = names.get_private(atom).or_else(|| names.get(atom));
                 let name = name.expect("the resolver found the name of an intrinsic in the table");
-                if self.file.inputs.options.uses_threads
-                    && table::own_member(BuiltinId::PrivateGlobals, name)
-                        == Some(BuiltinId::PrivateGlobalsAsyncContext)
-                {
+                let member_with_threads = (self.file.inputs.options.uses_threads)
+                    .then(|| table::own_member(BuiltinId::PrivateGlobals, name))
+                    .flatten();
+                // Link has to see that it defines a value. Or the accessor gets a slot, and replacing it stops all threads.
+                if let Some(id @ BuiltinId::PrivateGlobalsDefineIfStillLazy) = member_with_threads {
+                    return Ok(self.emit_builtin_itself(id));
+                }
+                if member_with_threads == Some(BuiltinId::PrivateGlobalsAsyncContext) {
                     let getter =
                         self.emit_builtin_itself(BuiltinId::PrivateGlobalsAsyncContextOfThisThread);
                     return Ok(emit_call(self, getter, None, &[]));

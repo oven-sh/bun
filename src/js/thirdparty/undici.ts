@@ -113,6 +113,7 @@ class BodyReadable extends ReadableFromWeb {
 
   // https://github.com/nodejs/undici/blob/v6.21.3/lib/api/readable.js#L158-L199
   async dump(opts?: { limit?: number; signal?: AbortSignal | null }) {
+    if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
     const signal = opts?.signal;
     if (signal != null && (typeof signal !== "object" || !("aborted" in signal))) {
       throw new InvalidArgumentError("signal must be an AbortSignal");

@@ -4,9 +4,17 @@
 const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
 /** While it closes what did not keep it alive. */
 const isThreadEnding: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsThreadEnding", 0);
+/** Each Thread has one. The main thread calls only that of the first Thread that still has one when it has ended. */
+const setCallAfterEndOfThread: (callback: (() => void) | undefined) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsSetCallAfterEndOfThread",
+  1,
+);
 /** This Thread does not report it as uncaught or unhandled. It must be new. */
 const excuseError: (error: object) => void = $newCppFunction("InternalThreads.cpp", "jsExcuseError", 1);
 const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
+/** `becomeOwner` for an object that may never be checked. That function and every check keep a Thread on its VM. */
+const becomeOwnerThatMayMove: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwnerThatMayMove", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
 const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsTakeOwnership", 1);
 /** `takeOwnership` of an object that `callOnThreadOf` may be given. */
@@ -17,15 +25,29 @@ const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $n
   1,
 );
 const isOfEndedThread: (marked: object) => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOfEndedThread", 1);
-/** Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event. */
-const followSignal: (signal: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFollowSignal", 1);
+/**
+ * Before reading `aborted` of the program's signal. Otherwise a `true` counts as told to the program, whose next listener gets no event.
+ * `inner` is a signal that a listener of this one is to abort, so that an abort is due for both.
+ */
+const followSignal: (signal: unknown, inner?: unknown) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsFollowSignal",
+  2,
+);
+/** Another thread has aborted it, and a task is about to call the listener that the caller has, on this thread or on another. */
+const isAbortDue: (signal: unknown, onAnotherThread?: boolean) => boolean = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsIsAbortDue",
+  2,
+);
 /** In a task of its event loop. If it is a `resolve` function, what is awaiting that goes on there. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
   "jsCallOnThreadOf",
   2,
 );
-const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
+/** If a Thread owns `object`, the error also tells how to keep that from ending. */
+const throwConcurrentAccessError: (message: string, object?: unknown, owningThread?: number) => never = $newCppFunction(
   "InternalThreads.cpp",
   "jsThrowConcurrentAccessError",
   1,
@@ -66,6 +88,7 @@ class ThreadState {
   values: WeakMap<object, object> | undefined;
   ofHttpOutgoing: object | undefined;
   ofHttpServer: object | undefined;
+  queuedRequests: { isWaiting: WeakMap<object, boolean>; count: number } | undefined;
 
   constructor(tickQueue: any) {
     this.tickQueue = tickQueue;
@@ -81,11 +104,12 @@ class ThreadState {
     this.values = undefined;
     this.ofHttpOutgoing = undefined;
     this.ofHttpServer = undefined;
+    this.queuedRequests = undefined;
   }
 }
 
 const mainThread = new ThreadState(undefined);
-const objectsOfEveryThread = new SafeWeakMap<object, true>();
+const objectsOfEveryThread = new SafeWeakMap<object, true | ((takes: boolean) => void)>();
 
 function currentThread(): ThreadState {
   const context: any = $asyncContext;
@@ -207,9 +231,9 @@ function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown)
   return true;
 }
 
-/** Whether the Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
+/** Whether the other Thread that marked it has ended, in whose name `method` is then called. One that is alive may be waiting for this one. */
 function leavesCallToHeir(marked: object, method: () => void, receiver: object): boolean {
-  if (!isOfAnotherThread(marked) || !isOfEndedThread(marked)) return false;
+  if (!isOfEndedThread(marked)) return false;
   // Once the caller has added its handlers, or a failure could be reported as unhandled.
   Promise.$resolve().$then(() => callOnThreadOf(marked, () => method.$call(receiver)));
   return true;
@@ -219,6 +243,117 @@ function leavesCallToHeir(marked: object, method: () => void, receiver: object):
 function keepToThisThread(object: any): void {
   markAsOfThisThread(object);
   object.$owningThread = becomeOwner();
+}
+
+type WatchForEnd = { timer: any; users: number };
+const newSlotOfWatch = (): { watch?: WatchForEnd } => ({ watch: undefined });
+function doNothing() {}
+
+/** A task revives a Thread that is ending, but not the unref'd timers that it has canceled, such as that of a socket. */
+function watchForEnd(): WatchForEnd {
+  const slot = ofThread(newSlotOfWatch);
+  let { watch } = slot;
+  if (watch === undefined || watch.timer._destroyed)
+    watch = slot.watch = { timer: setInterval(doNothing, 2 ** 31 - 1).unref(), users: 0 };
+  watch.users++;
+  return watch;
+}
+
+/** No deadlock is reported while a Thread has a timer. */
+function stopWatching(watch: WatchForEnd): void {
+  if (--watch.users === 0) clearInterval(watch.timer);
+}
+
+type Answer = (error: unknown, result?: any, family?: unknown) => void;
+
+/**
+ * Calls `deliver` on this thread. Another thread that calls claims the answer, or a later call here would overtake its task.
+ * Only an error can follow that, and cancels a result that has not arrived. Until then every call counts, as without threads.
+ */
+function answerHere(deliver: Answer, hasBegunToEnd?: () => boolean, isNeeded?: () => boolean): Answer {
+  const asker = currentThread();
+  let isClaimed = false;
+  let isDenied = false;
+  let hasDeliveredError = false;
+  let hasAskerAnswered = false;
+  const arrive: Answer = (error, result, family) => {
+    synchronize(answer);
+    if (error ? hasDeliveredError : isDenied) return;
+    try {
+      if (!error && (currentThread() !== asker || hasBegunToEnd?.()))
+        throwConcurrentAccessError(
+          "The thread of this socket ended before the callback was called. Await the socket there",
+        );
+    } catch (refusal) {
+      if (hasAskerAnswered) return;
+      if (isNeeded?.()) warnOnceOfCutOff("A connection that was waiting for its lookup");
+      return arrive(refusal);
+    }
+    if (error) hasDeliveredError = true;
+    deliver(error, result, family);
+  };
+  const answer: Answer = (error, result, family) => {
+    const isAsker = currentThread() === asker;
+    lock(answer);
+    const isLate = isClaimed;
+    if (!isAsker) isClaimed = true;
+    if (error) isDenied = true;
+    unlock(answer);
+    if (isAsker && !isLate) {
+      if (error) hasDeliveredError = true;
+      deliver(error, result, family);
+      hasAskerAnswered = true;
+      return;
+    }
+    if (isLate && !error) return;
+    if (isOfAnotherThread(answer)) callOnThreadOf(answer, () => process.nextTick(arrive, error, result, family));
+    else arrive(error, result, family);
+  };
+  markAsOfThisThread(answer);
+  return answer;
+}
+
+function firstAnswerHere(deliver: Answer): Answer {
+  return require("internal/shared").once(answerHere(deliver));
+}
+
+function copyAddresses(addresses: ArrayLike<{ address: unknown; family: unknown }>) {
+  const copy: object[] = [];
+  for (let i = 0, { length } = addresses; i < length; i++) {
+    const entry = addresses[i];
+    $arrayPush(copy, { address: entry?.address, family: entry?.family });
+  }
+  return copy;
+}
+
+/** A cache that threads share can answer on any of them. An answer is dropped if `connection()` has changed since the question. */
+function answeringHere<Lookup extends Function>(
+  lookup: Lookup,
+  connection?: () => unknown,
+  isNeeded?: () => boolean,
+): Lookup {
+  return function (host: string, options: any, callback: Answer) {
+    const { all } = options;
+    const askedFor = connection?.();
+    let watch: WatchForEnd | undefined;
+    let isAnswered = false;
+    const deliver: Answer = (error, result, family) => {
+      if (connection?.() === askedFor) callback(error, result, family);
+      isAnswered = true;
+      if (watch !== undefined) stopWatching(watch);
+      watch = undefined;
+    };
+    const answer = answerHere(
+      deliver,
+      () => watch?.timer._destroyed === true,
+      () => connection?.() === askedFor && isNeeded?.() === true,
+    );
+    const returned = lookup(host, options, (error: unknown, result: any, family: unknown) =>
+      answer(error, all && !error && $isObject(result) ? copyAddresses(result as any) : result, family),
+    );
+    if (!isAnswered && connection && onSpawnedThread()) watch = watchForEnd();
+    return returned;
+  } as Function as Lookup;
 }
 
 /** Its other users get the error too, as they could be waiting for the one that is refused. */
@@ -236,6 +371,11 @@ function onThisThread(fn: (argument?: any) => unknown): (argument?: any) => void
   const kept = (argument?: unknown) => void (leavesCallToItsThread(kept, argument) || fn(argument));
   markAsOfThisThread(kept);
   return kept;
+}
+
+/** Like `eos`, but the callback runs on this thread. `checkWriter` lets some streams of other threads pass. */
+function eosHere<S>(eos: (stream: S, callback: $Node.ErrorCallback) => () => void): typeof eos {
+  return (stream, callback) => eos(stream, onThisThread(callback));
 }
 
 /** Like `then`, but the handlers run on the thread that adds them. */
@@ -292,7 +432,7 @@ function returnToThreadOf(marked: object) {
 function refusesThisThread(stream: any): boolean {
   const owner = stream.$owningThread;
   if (owner === undefined || owner === currentThread().owner) return false;
-  return isOfAnotherThread(stream, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+  return isKeptToAnotherThread(stream, owner);
 }
 
 /** Whether the iterator of a Readable would throw on this thread, if another one has begun it. Any thread can read the end. */
@@ -338,14 +478,152 @@ function checkOwner(object: any, what: string): void {
   }
 }
 
+/** Its thread emits lines from the start, so a listener or an iterator of another would miss some. */
+function checkReaderOfLines(lines: object): void {
+  if (isOfAnotherThread(lines))
+    throwConcurrentAccessError(
+      "This readline interface belongs to another thread. Create it on the thread that reads its lines",
+    );
+}
+
+function guardIteratorOfLines(iterator: AsyncIterator<unknown>, lines: object): void {
+  const guarded = (method: (...args: any[]) => any) =>
+    function (this: unknown, argument?: unknown) {
+      // A loop that its Thread doesn't wait for goes on elsewhere once that has ended.
+      if (isOfAnotherThread(lines) && !isOfEndedThread(lines)) checkReaderOfLines(lines);
+      return method.$call(this, argument);
+    };
+  iterator.next = guarded(iterator.next);
+  iterator.return = guarded(iterator.return!);
+  iterator.throw = guarded(iterator.throw!);
+}
+
 function checkOtherOwner(object: unknown, owner: number | undefined, what: string): void {
-  if (isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
-    throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
+  if (isKeptToAnotherThread(object, owner))
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it`, object, owner);
+}
+
+function isKeptToAnotherThread(object: unknown, owner: number | undefined): boolean {
+  return isOfAnotherThread(object, owner) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object);
+}
+
+/** `checkOwner`, with a sentence that tells the program what to do instead. */
+function refuseOtherThreads(object: any, what: string, instead: string): void {
+  const owner = object?.$owningThread;
+  if (owner !== currentThread().owner && isKeptToAnotherThread(object, owner))
+    throwConcurrentAccessError(`${what} can only be used by the thread that created it. ${instead}`, object, owner);
+}
+
+/** Keeps a generator to this thread, or to that of `owned`. A refusal from inside would finish it, and its owner would see a clean end. */
+function keepGenerator<T extends Generator | AsyncGenerator>(
+  generator: T,
+  what: string,
+  instead: string,
+  owned: object = { $owningThread: becomeOwner() },
+): T {
+  const checked = (method: (...args: any[]) => any) =>
+    ({
+      __proto__: null,
+      writable: true,
+      configurable: true,
+      value(argument: unknown) {
+        refuseOtherThreads(owned, what, instead);
+        return method.$call(generator, argument);
+      },
+    }) as PropertyDescriptor;
+  Object.$defineProperty(generator, "next", checked(generator.next));
+  Object.$defineProperty(generator, "return", checked(generator.return));
+  Object.$defineProperty(generator, "throw", checked(generator.throw));
+  return generator;
+}
+
+/** To put in place of a generator method without parameters, whose body cannot refuse the call. */
+function keepGeneratorsOf<T extends Generator | AsyncGenerator>(method: () => T, what: string, instead: string) {
+  function kept(this: object): T {
+    refuseOtherThreads(this, what, instead);
+    return keepGenerator(method.$call(this), what, instead, this);
+  }
+  return Object.$defineProperty(kept, "name", { __proto__: null, value: method.name } as PropertyDescriptor);
+}
+
+/** Before `destroy()` sets its flag. Others can then hand their late callbacks to this thread, which gets an event loop for them. */
+function takeLateCalls(stream: any): void {
+  if (stream.$owningThread === undefined) return;
+  // The heir of a Thread may not have owned anything yet.
+  const owner = becomeOwner();
+  if (stream.$owningThread !== owner) return;
+  const marked = { owner };
+  markAsOfThisThread(marked);
+  try {
+    stream.$takesLateCalls = marked;
+  } catch {
+    // It is frozen, and goes on refusing them.
+  }
+}
+
+/** True for a stream of another thread that is destroyed. Otherwise as `checkOwner`. */
+function checkOwnerUnlessDestroyed(stream: any): boolean {
+  const owner = stream?.$owningThread;
+  if (owner !== undefined) {
+    if (owner === currentThread().owner) return false;
+    if ((stream._writableState || stream._readableState)?.destroyed === true && refusesThisThread(stream)) return true;
+  }
+  checkOwner(stream, "A stream");
+  return false;
+}
+
+/**
+ * In place of `checkOwner`, where the program calls back a stream. If the stream has been destroyed, its own thread calls `method`.
+ * Such a call has no data for the stream: it ends what that thread has begun, as a write that was in flight when a pipeline() failed.
+ * By then that Thread has often ended, and the promise behind the call settles on any other.
+ */
+function checkOwnerOrLeaveCallToIt(
+  stream: any,
+  method: ((...args: any[]) => unknown) | undefined,
+  a?: unknown,
+  b?: unknown,
+  c?: unknown,
+): boolean {
+  if (!checkOwnerUnlessDestroyed(stream)) return false;
+  if (method === undefined) return true;
+  const marked = stream.$takesLateCalls;
+  // Its prototype can be a stream of yet another thread.
+  if (marked?.owner !== stream.$owningThread) checkOwner(stream, "A stream");
+  const asyncContext = $getInternalField($asyncContext as any, 0);
+  const call = () => method.$call(stream, a, b, c);
+  callOnThreadOf(marked, () => {
+    const contextOfTask = $getInternalField($asyncContext as any, 0);
+    $putInternalField($asyncContext as any, 0, asyncContext);
+    process.nextTick(call);
+    $putInternalField($asyncContext as any, 0, contextOfTask);
+  });
+  return true;
+}
+
+/** Called on a stream whose write was in flight when it was destroyed. A net.Socket may have connected again, and still counts that write. */
+function finishLateWrite(this: any, error: any, callback: $Node.ErrorCallback): void {
+  const state = this._writableState;
+  if (state.destroyed) return callback(error);
+  if (!state.writing) return;
+  const { writecb } = state;
+  // The error is not one of the new connection.
+  if (error && writecb) state.writecb = () => writecb(error);
+  callback();
+}
+
+function finishLateFinal(
+  this: any,
+  onFinish: (stream: any, state: any, error: unknown) => void,
+  state: any,
+  error: unknown,
+): void {
+  if (state.destroyed) onFinish(this, state, error);
+  else state.pendingcb--;
 }
 
 /** Throws what native code would throw for this native SecureContext when it is too late. */
 function checkSecureContext(context: unknown): void {
-  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread");
+  if (isOfAnotherThread(context)) throwConcurrentAccessError("This SecureContext belongs to another thread", context);
 }
 
 function refusalOfSecureContext(context: unknown): Error | undefined {
@@ -368,15 +646,43 @@ function checkContextsOfServerNames(contexts: Map<string, any> | null | undefine
   contexts?.$forEach(({ context }) => checkSecureContext(context));
 }
 
-function exemptFromOwnerCheck(object: object): void {
-  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
+/** Its reader is whoever comes first. For finished() and Bun.spawn(), whose refusals must not depend on that, it is the main thread's. */
+function shareStandardInput(stream: any, checkIsReader: (takes: boolean) => void): void {
+  exemptFromOwnerCheck(stream, checkIsReader);
+  stream.$owningThread = 0;
 }
 
-const methodsThatCheckOwner = new SafeWeakMap<object, true>();
+function exemptFromOwnerCheck(object: object, checkIsReader?: (takes: boolean) => void): void {
+  WeakMapPrototypeSet.$call(objectsOfEveryThread, object, checkIsReader ?? true);
+}
+
+/** Before an adapter adds a listener, which would stay after a later refusal and run on the stream's thread. */
+function checkWrapped(stream: any, takesStdin = false): void {
+  if (!stream) return;
+  if (refusesThisThread(stream))
+    throwConcurrentAccessError(
+      "This stream belongs to another thread. Wrap it there, and pass the data between the threads",
+      stream,
+      stream.$owningThread,
+    );
+  const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, stream);
+  if (typeof checkIsReader === "function") checkIsReader(takesStdin);
+}
+
+function checkWriter(stream: any): void {
+  if (refusesWrites(stream)) checkWrapped(stream);
+}
+
+/** This takes a process.stdin that nobody reads yet, so validate the arguments first. */
+function checkReader(stream: any): void {
+  checkWrapped(stream, true);
+}
+
+const methodsThatCheckOwner = new SafeWeakMap<object, boolean>();
 
 /** What a program puts in its place may work on any thread. */
-function markAsCheckingOwner(method: object): void {
-  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, true);
+function markAsCheckingOwner(method: object, exceptForStdio = false): void {
+  WeakMapPrototypeSet.$call(methodsThatCheckOwner, method, exceptForStdio);
 }
 
 function checksOwner(method: object): boolean {
@@ -385,9 +691,27 @@ function checksOwner(method: object): boolean {
 
 /** Throws if the first chunk would be refused, which happens in an event, where nothing can catch it. */
 function checkDestination(stream: any): void {
-  if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return;
+  if (refusesWrites(stream)) checkEndOfPipe(stream);
+}
+
+function refusesWrites(stream: any): boolean {
+  if (!stream || !refusesThisThread(stream) || !checksOwner(stream.write)) return false;
   // The sink of a tty.WriteStream for one of these is shared.
-  if (stream.fd !== 1 && stream.fd !== 2) checkOwner(stream, "A stream");
+  return !(WeakMapPrototypeGet.$call(methodsThatCheckOwner, stream.write) && (stream.fd === 1 || stream.fd === 2));
+}
+
+function checkEndOfPipe(stream: any): void {
+  const isHashOrCipher = typeof stream.update === "function";
+  refuseOtherThreads(
+    stream,
+    "A stream",
+    isHashOrCipher ? "Create it here, or call update()" : "Create it on the thread that pipes it",
+  );
+}
+
+/** process.stdout or process.stderr. */
+function isSharedOutput(stream: any): boolean {
+  return WeakMapPrototypeGet.$call(standardOutputs, stream._writableState) === true;
 }
 
 /** Like `failsForSecureContext`. */
@@ -401,18 +725,124 @@ function failsForWrappedStream(socket: any, stream: unknown): boolean {
   }
 }
 
+const kPassTheData = "Make this call there, and pass only the data between threads";
+
+/** For the methods of a stream or a socket, and of what is built on one. */
+function checkCaller(object: any, what: string): void {
+  if (object?.$owningThread !== currentThread().owner) {
+    ("unlikely");
+    refuseOtherThreads(object, what, kPassTheData);
+  }
+}
+
+/** A stream of a package has no thread, and neither has a mock that only borrows a prototype. */
+function checkCallerIfOwned(object: any, what: string): void {
+  const owner = object?.$owningThread;
+  if (owner !== currentThread().owner) {
+    ("unlikely");
+    if (owner !== undefined) refuseOtherThreads(object, what, kPassTheData);
+  }
+}
+
+function checkGivenStream(stream: any): void {
+  checkCallerIfOwned(stream, "A stream");
+}
+
+/** A `once` that a refused call does not use up. It takes the `$owningThread` of a request, which it must not keep alive. */
+function onceOnThread(owner: number | undefined): Function {
+  const token = { $owningThread: owner };
+  return (callback: (...args: unknown[]) => unknown) => {
+    const callOnce = require("internal/shared").once(callback);
+    let isUsed = false;
+    return (...args: unknown[]) => {
+      if (isUsed) return;
+      checkCallerIfOwned(token, "An HTTP message");
+      isUsed = true;
+      callOnce.$apply(undefined, args);
+    };
+  };
+}
+
+/** A getter, because `for await` is only fast with the original `next`. */
+function methodOfIterator(name: string, original: () => (...args: any[]) => any) {
+  function checked(this: any, value: unknown) {
+    const { stream } = this;
+    // Only a clean end leaves nothing for its owner to miss.
+    if (stream?.$owningThread !== undefined && (cannotIterate(stream) || !stream.readableEnded || stream.errored))
+      checkCaller(this, "The iterator of a stream");
+    return original().$call(this, value);
+  }
+  return {
+    __proto__: null,
+    get(this: any) {
+      return this.$owningThread === currentThread().owner ? original() : checked;
+    },
+    set(this: object, value: unknown) {
+      const descriptor = { __proto__: null, value, writable: true, enumerable: true, configurable: true };
+      Object.$defineProperty(this, name, descriptor);
+    },
+    configurable: true,
+  };
+}
+
+const ObjectIsExtensible = Object.isExtensible;
+const ObjectSetPrototypeOf = Object.setPrototypeOf;
+let prototypeOfIterators: object | undefined;
+
+function createPrototypeOfIterators(inherited: AsyncGenerator): object {
+  const prototype = { __proto__: inherited };
+  Object.$defineProperty(
+    prototype,
+    "next",
+    methodOfIterator("next", () => inherited.next),
+  );
+  Object.$defineProperty(
+    prototype,
+    "return",
+    methodOfIterator("return", () => inherited.return),
+  );
+  Object.$defineProperty(
+    prototype,
+    "throw",
+    methodOfIterator("throw", () => inherited.throw),
+  );
+  return exclusively(() => (prototypeOfIterators ??= prototype));
+}
+
+/** To this thread, because process.stdin has no `$owningThread` that tells its reader. See `keepGenerator`. */
+function keepIteratorOf<T extends AsyncGenerator>(stream: unknown, generator: T): T {
+  checkGivenStream(stream);
+  ObjectSetPrototypeOf(
+    generator,
+    prototypeOfIterators ?? createPrototypeOfIterators(Object.$getPrototypeOf(generator)),
+  );
+  (generator as any).$owningThread = becomeOwner();
+  return generator;
+}
+
 function checkSource(stream: any): void {
   if (stream && refusesThisThread(stream) && checksOwner(stream.pipe) && checksOwner(stream[Symbol.asyncIterator]))
-    checkOwner(stream, "A stream");
+    checkEndOfPipe(stream);
 }
 
 function checkPipeline(streams: unknown[]): void {
   for (let i = 1; i < streams.length; i++) {
     const stream = streams[i];
     checkSource(streams[i - 1]);
-    if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkOwner(stream, "A stream");
+    if ($inheritsWritableStream(stream) || $inheritsTransformStream(stream)) checkEndOfPipe(stream);
     else checkDestination(stream);
   }
+  // Last, because it can make this thread the reader of process.stdin.
+  const checkIsReader = WeakMapPrototypeGet.$call(objectsOfEveryThread, streams[0] as object);
+  if (typeof checkIsReader !== "function") return;
+  // An ordinary function may leave the reading to another thread.
+  const next: any = streams[1];
+  checkIsReader(
+    typeof next?.write === "function" ||
+      $inheritsWritableStream(next) ||
+      $inheritsTransformStream(next) ||
+      require("node:util/types").isGeneratorFunction(next),
+  );
 }
 
 const threadsInListen = new SafeWeakMap<object, object | undefined>();
@@ -439,15 +869,59 @@ function guardListen(prototype: { listen: (...args: any[]) => any }): void {
 
 const socketsCutOff = new SafeWeakMap<object, boolean>();
 
-function warnOfCutOff(): void {
-  process.emitWarning("A connection was cut off because its thread has ended", { code: "ECONNRESET" });
+function warnOfCutOff(what: string): void {
+  process.emitWarning(
+    `${what} was cut off because its thread has ended. Return or await the promise of that work in the thread's function`,
+    { code: "ECONNRESET" },
+  );
+}
+
+/** For work that also gets an error, which a package can drop, or whose peer sees a normal end. */
+function warnOnceOfCutOff(what: string): void {
+  // On an ending thread, a "warning" listener could use neither its own streams nor new connections.
+  if (!hasWarned(what)) callOnThreadOf(asyncContextOfMainThread as any, () => warnOfCutOff(what));
+}
+
+function warnOfQueuedRequest(): void {
+  warnOfCutOff("A request that was waiting for a socket");
+}
+
+/** The queues that an http.Agent has for a Thread are dropped with it. Until then, each socket that it closes can serve them. */
+function didQueueRequest(request: any): void {
+  const thread = currentThread();
+  if (thread === mainThread || request.$owningThread !== thread.owner || request.destroyed) return;
+  const queued = (thread.queuedRequests ??= { isWaiting: new SafeWeakMap(), count: 0 });
+  if (WeakMapPrototypeGet.$call(queued.isWaiting, request)) return;
+  WeakMapPrototypeSet.$call(queued.isWaiting, request, true);
+  if (queued.count++ === 0) setCallAfterEndOfThread(warnOfQueuedRequest);
+}
+
+function forgetQueuedRequest(request: object, socket?: any): void {
+  const queued = currentThread().queuedRequests;
+  if (queued === undefined || !WeakMapPrototypeGet.$call(queued.isWaiting, request)) return;
+  if (isThreadEnding() && socket?.connecting) return forgetUnlessCanceled(request, socket);
+  WeakMapPrototypeSet.$call(queued.isWaiting, request, false);
+  if (--queued.count === 0) setCallAfterEndOfThread(undefined);
+}
+
+/** The next round of closing can cancel the socket, or the timer of its lookup. */
+function forgetUnlessCanceled(request: object, socket: any): void {
+  socket.once("connect", () => forgetQueuedRequest(request));
+  socket.once("close", () => isThreadEnding() || forgetQueuedRequest(request));
+}
+
+function hasReader(socket: any): boolean {
+  return socket.listenerCount("data") + socket.listenerCount("readable") !== 0;
 }
 
 /** The reads of the socket are over because its thread is ending, and not because its peer has finished. */
-function cutOff(socket: any, isUnrefed: boolean, onlyWarns: boolean): void {
+function cutOff(socket: any, isUnrefed: boolean, onlyWarns: boolean, carriesTLS: boolean): void {
   if (wasCutOff(socket)) return;
   WeakMapPrototypeSet.$call(socketsCutOff, socket, isUnrefed || onlyWarns);
-  if (!isUnrefed && onlyWarns && !socket.destroyed) warnOfCutOff();
+  if (isUnrefed || socket.destroyed) return;
+  if (onlyWarns) return warnOfCutOff("A connection");
+  // It is common to leave the body of a response unread.
+  if (!socket._httpMessage && !carriesTLS && hasReader(socket)) warnOnceOfCutOff("A paused connection");
 }
 
 function failCutOff(socket: any, error: Error, isBeingRead: boolean): void {
@@ -460,8 +934,8 @@ function failCutOff(socket: any, error: Error, isBeingRead: boolean): void {
     socket._writableState.errored ??= error;
     return void socket.destroy();
   }
-  if (isQuiet || !(isBeingRead || socket.listenerCount("data") + socket.listenerCount("readable") !== 0)) {
-    if (!isQuiet) warnOfCutOff();
+  if (isQuiet || !(isBeingRead || hasReader(socket))) {
+    if (!isQuiet) warnOfCutOff("A connection");
     socket.once("error", () => {});
   }
   socket.destroy(error);
@@ -472,7 +946,7 @@ function reportCutOffResponse(request: any, response: any, error: Error): void {
   if (response.destroyed || response.listenerCount("error") + response.listenerCount("aborted") !== 0) return;
   if (request.listenerCount("error") === 0) return process.nextTick(() => request.emit("error", error));
   // That listener is often the `reject` of a promise for the response.
-  warnOfCutOff();
+  warnOfCutOff("A connection");
   request.emit("error", error);
 }
 
@@ -491,8 +965,210 @@ function excuseIfThreadIsEnding(error: object): void {
   if (isThreadEnding()) excuseError(error);
 }
 
-function checkNotSpawned(what: string): void {
-  if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
+type Signals = {
+  signal: AbortSignal;
+  next: Signals | undefined;
+  /** The thread that has the listener. */
+  owner: number;
+  /** What waits for the abort to reach this thread. */
+  calls: (() => void)[] | undefined;
+  /** Not the stdin of a child, which gets no error from the abort. */
+  isFailedByAbort: boolean;
+  /** Of the writable side. */
+  isEndWithheld: boolean;
+};
+
+/** Reads what `isNodeStream` reads, whose compiled text gives only a boolean. True for a stream that has no state. */
+function stateOfNodeStream(stream: any): unknown {
+  return (
+    stream._readableState ||
+    stream._writableState ||
+    (typeof stream.write === "function" && typeof stream.on === "function") ||
+    (typeof stream.pipe === "function" && typeof stream.on === "function")
+  );
+}
+
+function behindProxies(value: any): any {
+  while ($isProxyObject(value)) value = $getProxyInternalField(value, $proxyFieldTarget);
+  return value;
+}
+
+/**
+ * For `putsOff`, once a listener of the signal is there to stop `work`.
+ * Given the `state` of a stream, it calls no trap of a Proxy.
+ */
+function stopsWithSignal(work: any, signal: AbortSignal, isFailedByAbort = true, state?: any): void {
+  const entry = {
+    signal,
+    next: work.$abortSignals,
+    owner: becomeOwner(),
+    calls: undefined,
+    isFailedByAbort,
+    isEndWithheld: false,
+  };
+  const isStdio = state ? WeakMapPrototypeGet.$call(objectsOfEveryThread, behindProxies(state)) : work._isStdio;
+  const isShared = isStdio || WeakMapPrototypeGet.$call(objectsOfEveryThread, work);
+  if (!isShared && ObjectIsExtensible(behindProxies(work))) work.$abortSignals = entry;
+}
+
+/** Also while the listeners run, if calls are waiting, which later ones must not overtake. */
+function findDueAbort(work: any): Signals | undefined {
+  for (let entry: Signals | undefined = work.$abortSignals; entry !== undefined; entry = entry.next) {
+    if (!isOfAnotherThread(entry, entry.owner) && (entry.calls !== undefined || isAbortDue(entry.signal))) return entry;
+  }
+}
+
+function callAfterAbort(entry: Signals, call: () => void): void {
+  const earlier = entry.calls;
+  if (earlier !== undefined) return void $arrayPush(earlier, call);
+  const calls = (entry.calls = [call]);
+  const callAll = () => {
+    entry.calls = undefined;
+    for (let i = 0; i < calls.length; i++) {
+      try {
+        calls[i]();
+      } catch (error) {
+        reportError(error);
+      }
+    }
+  };
+  const options = require("internal/shared").resistStopPropagation({ __proto__: null, once: true });
+  entry.signal.addEventListener("abort", callAll, options);
+}
+
+/**
+ * Before `work` ends well. Its input may have been cut short because of an abort that has not reached this thread yet.
+ * Then `method` is called after that listener, which can't run here: the caller may be in the middle of something, or hold a Lock.
+ */
+function putsOff(work: object, method: (...args: any[]) => any, a?: unknown, b?: unknown): boolean {
+  const entry = findDueAbort(work);
+  if (entry === undefined) return false;
+  callAfterAbort(entry, () => void method.$call(work, a, b));
+  return true;
+}
+
+/** The same for `_final()` and "finish" of a Writable, or for an end that would go with its last write. */
+function withholdsFinal(stream: any, state: any, finishMaybe?: (...args: any[]) => any): boolean {
+  const entry = findDueAbort(stream);
+  if (entry === undefined || state.finalCalled) return false;
+  callAfterAbort(entry, () => {
+    entry.isEndWithheld = false;
+    if (state.errored) destroyForAbort(stream, entry);
+    else finishMaybe?.(stream, state, true);
+  });
+  return (entry.isEndWithheld = true);
+}
+
+/**
+ * The same for `end()` of an HTTP message, which counts as ended from now on, and never as finished.
+ * As for a destroyed one, its callback is not called: programs take that for success.
+ */
+function withholdsEndOfMessage(message: any, chunk: unknown): boolean {
+  const entry = findDueAbort(message);
+  if (entry === undefined || message.finished || message.destroyed) return false;
+  const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
+  const isBytes = isArrayBufferView(chunk) || isAnyArrayBuffer(chunk);
+  if (chunk && typeof chunk !== "string" && typeof chunk !== "function" && !isBytes) return false;
+  if (!message.headersSent) message._implicitHeader();
+  callAfterAbort(entry, () => {
+    destroyForAbort(message, entry);
+    // This fails the corked writes. Any earlier it would send them, which can complete the message.
+    for (let corks = message.writableCorked; corks > 0; corks--) message.uncork();
+  });
+  return (entry.isEndWithheld = message.finished = true);
+}
+
+/** An "error" meanwhile, such as that of a write after the end, has removed the listener that would do this. */
+function destroyForAbort(work: any, entry: Signals): void {
+  if (!work.destroyed) work.destroy($makeAbortError(undefined, { cause: entry.signal.reason }));
+}
+
+function isEndWithheld(work: any): boolean {
+  let entry: Signals | undefined = work.$abortSignals;
+  while (entry !== undefined && !entry.isEndWithheld) entry = entry.next;
+  return entry !== undefined;
+}
+
+/** For `destroy()` without an error, after which a stream whose end is put off would neither end nor fail. */
+function errorForWithheldEnd(stream: any): Error | undefined {
+  const state = stream._readableState;
+  if (!isEndWithheld(stream) && !(state?.ended && !state.endEmitted && state.length === 0)) return;
+  const entry = findDueAbort(stream);
+  if (!entry?.isFailedByAbort) return;
+  // The error of an abort is never uncaught.
+  stream.once("error", () => {});
+  return $makeAbortError(undefined, { cause: entry.signal.reason });
+}
+
+/** `putsOff` for a listener of the socket of `request`, whose peer may be a thread that has seen the abort. */
+function putsOffInput(request: any, listener: (...args: any[]) => any, socket: object, data?: unknown): boolean {
+  return putsOff(request, () => request.destroyed || listener.$call(socket, data));
+}
+
+/** `putsOff` for an async function, which awaits the result if there is one. */
+function dueAbortOf(work: object): Promise<void> | undefined {
+  const entry = findDueAbort(work);
+  return entry && new Promise(resolve => callAfterAbort(entry, resolve));
+}
+
+/** Only if `isAbortDue`. It is resolved once this thread's listeners have run. */
+function waitForDueAbort(signal: AbortSignal): Promise<unknown> {
+  const { promise, resolve } = Promise.withResolvers();
+  signal.addEventListener(
+    "abort",
+    resolve,
+    require("internal/shared").resistStopPropagation({ __proto__: null, once: true }),
+  );
+  return promise;
+}
+
+/** For a callback that a listener of the signal, which this thread has added, calls with an error. It ignores a success until then. */
+function unlessAbortIsDue(signal: AbortSignal, callback: (...args: any[]) => any): (...args: any[]) => void {
+  function wrapper(this: unknown, ...args: unknown[]) {
+    if (args[0] || !isAbortDue(signal, isOfAnotherThread(wrapper))) callback.$apply(this, args);
+  }
+  markAsOfThisThread(wrapper);
+  return wrapper;
+}
+
+/** By their state, which a Proxy or an heir of one has too. */
+const standardOutputs = new SafeWeakMap<object, true>();
+
+function markAsStandardOutput(stream: any): void {
+  WeakMapPrototypeSet.$call(standardOutputs, stream._writableState, true);
+  // Not those of a Worker, which can end.
+  if (WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)) exemptFromOwnerCheck(stream._writableState);
+}
+
+/** finished() tests a stream's state and then listens, so it would miss what the stream's thread does in between. */
+function checkForFinished(stream: any): void {
+  const owner = stream?.$owningThread;
+  if (owner === undefined && !$inheritsReadableStream(stream) && !$inheritsWritableStream(stream)) return;
+  if (owner === currentThread().owner || !isOfAnotherThread(stream, owner)) return;
+  if (isSharedOutput(stream)) return;
+  throwConcurrentAccessError(
+    WeakMapPrototypeGet.$call(objectsOfEveryThread, stream)
+      ? "finished() can't wait for process.stdin on a Thread. Use pipeline() on the thread that reads it"
+      : "finished() can't wait for a stream of another thread. Call it on the stream's thread, and share the promise",
+  );
+}
+
+/** Not in eos() itself, which pipeline() and others call halfway through their work. */
+function withCheckForFinished<Eos extends Function>(unchecked: Eos): Eos {
+  function eos(stream: unknown, options: unknown, callback: unknown) {
+    checkForFinished(stream);
+    return arguments.length === 2 ? unchecked(stream, options) : unchecked(stream, options, callback);
+  }
+  return Object.assign(eos, unchecked);
+}
+
+function checkHandleToSend(handle: object): void {
+  refuseOtherThreads(handle, "A server or socket", "Create it on the thread that calls send()");
+}
+
+function checkNotSpawned(what: string, instead?: string): void {
+  if (onSpawnedThread())
+    throwConcurrentAccessError(`${what} can only be used on the main thread${instead ? ". " + instead : ""}`);
 }
 
 export type { ThreadState };
@@ -503,26 +1179,48 @@ export default {
   markAsOfThisThread,
   isOfAnotherThread,
   followSignal,
+  isAbortDue,
+  stateOfNodeStream,
+  stopsWithSignal,
+  putsOff,
+  putsOffInput,
+  findDueAbort,
+  withholdsFinal,
+  withholdsEndOfMessage,
+  isEndWithheld,
+  errorForWithheldEnd,
+  dueAbortOf,
+  waitForDueAbort,
+  unlessAbortIsDue,
   callOnThreadOf,
   leavesCallToItsThread,
   leavesCallToHeir,
   keepToThisThread,
+  firstAnswerHere,
+  answeringHere,
   checkOwnerOrCancel,
   onThisThread,
+  eosHere,
   withHandlersOnThisThread,
   here,
   iterateHere,
   thenHere,
   returnToThreadOf,
   refusesThisThread,
+  markAsStandardOutput,
+  checkForFinished,
+  withCheckForFinished,
   cannotIterate,
   isEventOfOwnStream,
   synchronize,
+  checkReaderOfLines,
+  guardIteratorOfLines,
   mainThread,
   asyncContextOfMainThread,
   currentThread,
   noTickWaits,
   becomeOwner,
+  becomeOwnerThatMayMove,
   ofThread,
   perThread,
   lock,
@@ -534,23 +1232,47 @@ export default {
   claimNumber,
   hasWarned,
   checkOwner,
+  refuseOtherThreads,
+  keepGenerator,
+  keepGeneratorsOf,
+  isSharedOutput,
+  checkOwnerUnlessDestroyed,
+  checkOwnerOrLeaveCallToIt,
+  takeLateCalls,
+  finishLateWrite,
+  finishLateFinal,
   checkSecureContext,
   refusalOfSecureContext,
   failsForSecureContext,
   failsForWrappedStream,
   checkContextsOfServerNames,
   exemptFromOwnerCheck,
+  shareStandardInput,
   markAsCheckingOwner,
+  checkWrapped,
+  checkWriter,
+  checkReader,
+  kPassTheData,
+  checkCaller,
+  checkCallerIfOwned,
+  checkGivenStream,
+  keepIteratorOf,
+  onceOnThread,
   checkDestination,
   checkPipeline,
   guardListen,
   isThreadEnding,
+  isOfEndedThread,
+  didQueueRequest,
+  forgetQueuedRequest,
   cutOff,
+  warnOnceOfCutOff,
   reportCutOffResponse,
   failCutOff,
   wasCutOff,
   excuseIfQuiet,
   excuseIfThreadIsEnding,
+  checkHandleToSend,
   checkNotSpawned,
   throwConcurrentAccessError,
   captureCallSites,

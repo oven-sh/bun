@@ -789,6 +789,7 @@ const flagsOfSource: Record<string, string[]> = {
 /** Sources that know of an intended difference that only shows in the output. */
 const meantOfSource: Record<string, Program["meant"]> = {
   "regexp-heavy-backtracking": (plain, compiled) => require("./regexp-heavy-backtracking.ts").meant(plain, compiled),
+  "results-of-threads": (plain, compiled) => require("./results-of-threads.ts").meant(plain, compiled),
 };
 
 /** A source for the product runner only. `isTyped` says which seeds generate TypeScript. */

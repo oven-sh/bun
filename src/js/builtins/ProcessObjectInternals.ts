@@ -87,7 +87,10 @@ export function getStdioWriteStream(
     };
   }
 
-  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
+  if (USES_THREADS) {
+    require("internal/threads").exemptFromOwnerCheck(stream);
+    require("internal/threads").markAsStandardOutput(stream);
+  }
 
   stream._isStdio = true;
   stream.fd = fd;
@@ -230,7 +233,8 @@ export function getStdinStream(
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
   const stream = new ReadStream(null, { fd, autoClose: false });
-  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(stream);
+  if (USES_THREADS)
+    require("internal/threads").shareStandardInput(stream, takes => (takes || isOpen()) && checkIsReader());
 
   const originalOn = stream.on;
 
@@ -284,6 +288,20 @@ export function getStdinStream(
     };
   }
 
+  if (USES_THREADS) {
+    const { pipe, unpipe } = stream;
+    stream.pipe = function (destination, options) {
+      // First, or a refused call could make this thread the reader.
+      require("internal/threads").checkDestination(destination);
+      checkIsReader();
+      return pipe.$call(this, destination, options);
+    };
+    stream.unpipe = function (destination) {
+      if (isOpen() && !isExiting()) checkIsReader();
+      return unpipe.$call(this, destination);
+    };
+  }
+
   const originalPause = stream.pause;
   stream.pause = function () {
     // "exit" listeners run on whichever thread exits.
@@ -313,6 +331,15 @@ export function getStdinStream(
     }
     return ret;
   };
+
+  if (USES_THREADS) {
+    const { close } = stream;
+    stream.close = function (this: unknown, callback?: $Node.ErrorCallback) {
+      if (isOpen() && !isExiting())
+        require("internal/threads").checkCaller(openStream(), "The reader of process.stdin");
+      return close.$call(this, callback);
+    };
+  }
 
   function rethrowUncaught(err) {
     throw err;

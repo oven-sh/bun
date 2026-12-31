@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 378374feff04c57a0a51b5c111042226f8a68b2015e3088c7cd0782b3b88da77.
+// Written against that file with the SHA-256 3c3006398dd159cc9f299b9652a04b30c2aee1cc9d3bb0e154427d836701ad63.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -200,6 +200,10 @@ async function pumpToNode(
 
     if (end) {
       if (USES_THREADS && refusesThisThread(writable)) await require("internal/threads").returnToThreadOf(resume);
+      if (USES_THREADS) {
+        const abort = require("internal/threads").dueAbortOf(finish);
+        if (abort) await abort;
+      }
       writable.end!();
       await wait();
     }
@@ -304,7 +308,12 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
 
   function finish(err?: Error | null) {
     if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
+    if (USES_THREADS && !err && require("internal/threads").putsOff(finish, finish)) return;
     finishImpl(err, --finishCount === 0);
+  }
+  if (USES_THREADS && outerSignal) {
+    require("internal/threads").stopsWithSignal(finish, outerSignal);
+    require("internal/threads").followSignal(outerSignal, ac === undefined ? makeController() : signal);
   }
   if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 
@@ -357,6 +366,7 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
       if (end) {
         const { destroy, cleanup } = destroyer(stream, reading, writing);
         destroys.push(destroy);
+        if (USES_THREADS && outerSignal) require("internal/threads").stopsWithSignal(stream, signal!);
 
         if (isReadable(stream) && isLastStream) {
           lastStreamCleanup.push(cleanup);
@@ -536,6 +546,7 @@ function pipe(
 
     function endFn() {
       ended = true;
+      if (USES_THREADS && require("internal/threads").putsOff(finish, endFn)) return;
       dst.end!();
     }
 

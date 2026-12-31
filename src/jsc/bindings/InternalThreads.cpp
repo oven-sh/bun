@@ -73,15 +73,13 @@ JSC_DEFINE_HOST_FUNCTION(jsHashOfProperty, (JSGlobalObject * globalObject, CallF
     return JSValue::encode(jsNumber(hashOfProperty(object->getDirect(vm, name))));
 }
 
-static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, JSValue hash)
+static NEVER_INLINE void replaceAccessor(JSGlobalObject* globalObject, JSObject* object, PropertyName name, const PropertyDescriptor& descriptor, unsigned hash)
 {
     auto& vm = globalObject->vm();
     CellLocker locker { object };
-    unsigned attributes = 0;
-    JSValue current = object->getDirect(vm, name, attributes);
-    // A value can have come since the lookup of the accessor, and before its hash.
-    bool isValue = current && !current.isGetterSetter();
-    if (hash.isNull() ? isValue && attributes & PropertyAttribute::ReadOnly : isValue || hashOfProperty(current) != hash.asNumber())
+    JSValue current = object->getDirect(vm, name);
+    // A value can have come between the lookup of the getter and its hash.
+    if ((current && !current.isGetterSetter()) || hashOfProperty(current) != hash)
         return;
 #if ENABLE(AOT)
     // A stop lets go of the lock, so the test has to be inside it.
@@ -101,7 +99,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDefineIfStillLazy, (JSGlobalObject * globalObject, Ca
     toPropertyDescriptor(globalObject, callFrame->argument(2), descriptor);
     RETURN_IF_EXCEPTION(scope, {});
     scope.release();
-    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3));
+    replaceAccessor(globalObject, asObject(callFrame->argument(0)), name, descriptor, callFrame->argument(3).asNumber());
     return encodedJSUndefined();
 }
 
@@ -111,7 +109,10 @@ JSC_DEFINE_HOST_FUNCTION(jsStoreIfEmpty, (JSGlobalObject * globalObject, CallFra
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue base = callFrame->argument(0);
-    PropertyName name(&asSymbol(callFrame->argument(1))->uid());
+    JSValue key = callFrame->argument(1);
+    if (!key.isSymbol()) [[unlikely]]
+        return throwVMTypeError(globalObject, scope, "The key must be a symbol"_s);
+    PropertyName name(&asSymbol(key)->uid());
     JSValue empty = callFrame->argument(2);
     JSValue value = callFrame->argument(3);
     JSObject* object = base.getObject();
@@ -172,6 +173,15 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOnSpawnedThread, (JSGlobalObject * globalObject, Ca
     return JSValue::encode(jsBoolean(globalObject->vm().isThreadVM()));
 }
 
+extern "C" void Bun__JSThreads__setCallAfterEnd(void* bunVM, EncodedJSValue callback);
+
+JSC_DEFINE_HOST_FUNCTION(jsSetCallAfterEndOfThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    if (threadsEnabled() && globalObject->vm().isThreadVM())
+        Bun__JSThreads__setCallAfterEnd(WebCore::clientData(globalObject->vm())->bunVM, JSValue::encode(callFrame->argument(0)));
+    return encodedJSUndefined();
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsIsThreadEnding, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(Bun__JSThreads__isEnding(WebCore::clientData(globalObject->vm())->bunVM)));
@@ -217,6 +227,13 @@ JSC_DEFINE_HOST_FUNCTION(jsExcuseError, (JSGlobalObject * globalObject, CallFram
     return encodedJSUndefined();
 }
 
+static bool isAnotherThread(VM& vm, JSValue owningThread)
+{
+    // Zero is the main thread, and no two others have the same number.
+    uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
+    return !!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id });
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSValue value = callFrame->argument(0);
@@ -226,15 +243,31 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, Ca
     JSValue owningThread = callFrame->argument(1);
     if (!owningThread.isNumber())
         return JSValue::encode(jsBoolean(!Bindgen::isCurrentThread(vm, Bindgen::ownerOf(value.asCell()))));
-    // Zero is the main thread, and no two others have the same number.
-    uint64_t id = static_cast<uint64_t>(owningThread.asNumber());
-    return JSValue::encode(jsBoolean(!!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id })));
+    return JSValue::encode(jsBoolean(isAnotherThread(vm, owningThread)));
+}
+
+extern "C" NEVER_INLINE bool Bun__JSThreads__isNodeStreamOfAnotherThread(JSGlobalObject* globalObject, EncodedJSValue value)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* object = JSValue::decode(value).getObject();
+    if (!object)
+        return false;
+    JSValue owningThread = object->get(globalObject, WebCore::builtinNames(vm).owningThreadPrivateName());
+    RETURN_IF_EXCEPTION(scope, false);
+    return owningThread.isNumber() && isAnotherThread(vm, owningThread);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))
 {
     VM& vm = globalObject->vm();
     return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwner(vm) : 0));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsBecomeOwnerThatMayMove, (JSGlobalObject * globalObject, CallFrame*))
+{
+    VM& vm = globalObject->vm();
+    return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwnerThatMayMove(vm) : 0));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -263,12 +296,21 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOfEndedThread, (JSGlobalObject*, CallFrame* callFra
     return JSValue::encode(jsBoolean(owner.id && (!thread || thread->id() != owner.id)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject*, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFollowSignal, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
-    if (threadsEnabled() && signal)
-        Bindgen::forThisThreadSlow(signal);
+    if (!threadsEnabled() || !signal || !Bindgen::useOnThisThread(signal))
+        return encodedJSUndefined();
+    auto* inner = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(1));
+    if (inner && !Bindgen::belongsToAnotherThread(inner))
+        inner->setOuter(globalObject, signal);
     return encodedJSUndefined();
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsIsAbortDue, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* signal = dynamicDowncast<Bindgen::Generated::JSAbortSignal>(callFrame->argument(0));
+    return JSValue::encode(jsBoolean(threadsEnabled() && signal && signal->isAbortDue(globalObject, callFrame->argument(1).isTrue())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -295,7 +337,12 @@ JSC_DEFINE_HOST_FUNCTION(jsThrowConcurrentAccessError, (JSGlobalObject * globalO
     RETURN_IF_EXCEPTION(scope, {});
     if (!threadsEnabled())
         return throwVMError(globalObject, scope, createError(globalObject, "ConcurrentAccessError does not exist without threads"_s));
-    JSC::throwConcurrentAccessError(globalObject, scope, message);
+    ASCIILiteral advice = ""_s;
+    if (JSValue owningThread = callFrame->argument(2); owningThread.isNumber())
+        advice = Bindgen::adviceAboutOwner(static_cast<uint64_t>(owningThread.asNumber()));
+    else if (JSObject* object = callFrame->argument(1).getObject())
+        advice = Bindgen::adviceAboutOwner(Bindgen::ownerOf(object).id);
+    JSC::throwConcurrentAccessError(globalObject, scope, makeString(message, advice));
     return {};
 }
 

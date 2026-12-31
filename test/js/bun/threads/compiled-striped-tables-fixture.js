@@ -349,6 +349,20 @@ const cases = {
     }
   },
 
+  copiesAreSmall() {
+    const [set, map] = onThreads(1, () => [new Set([1, "b", objects[8]]), new Map([["a", 1]])])[0].map(striped);
+    const sizeOfHeap = () => (Bun.gc(true), heapStats().heapSize);
+    const before = sizeOfHeap();
+    const copies = Array.from({ length: 1000 }, () => [new Set(set), new Map(map)]);
+    same(sizeOfHeap() - before < 4e6, true);
+    const [copyOfSet, copyOfMap] = copies[999];
+    for (let i = 2; i < 100; i++) copyOfMap.set(i, copyOfSet.add(i).size);
+    same(
+      [copyOfSet.has("b"), copyOfSet.has(objects[8]), copyOfMap.get("a"), copyOfMap.get(99), set.size].join(),
+      "true,true,1,101,3",
+    );
+  },
+
   iterationsGoOn() {
     const change = map => {
       for (const key of [0, 2, 5, 6]) map.delete(key);

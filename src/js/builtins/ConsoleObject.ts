@@ -111,6 +111,8 @@ export function asyncIterator(this: Console) {
   }
 
   const symbol = globalThis.Symbol.asyncIterator;
+  if (USES_THREADS)
+    return (this[symbol] = require("internal/process/shared_stdio").keepLinesToReader(stream, ConsoleAsyncIterator))();
   this[symbol] = ConsoleAsyncIterator;
   return ConsoleAsyncIterator();
 }
@@ -280,6 +282,7 @@ export function createConsoleConstructor(console: Console) {
 
   interface ConsoleStream extends $Node.Writable {
     isTTY?: boolean;
+    _isStdio?: boolean;
     getColorDepth?(): number;
   }
 
@@ -539,7 +542,7 @@ export function createConsoleConstructor(console: Console) {
           stream.write(string, errorHandler);
         } catch (e) {
           if (USES_THREADS && (e as Partial<Error> | undefined)?.name === "ConcurrentAccessError")
-            require("internal/process/shared_stdio").warnOfDroppedMessage();
+            require("internal/process/shared_stdio").warnOfDroppedMessage(e as Error);
           if (e != null && typeof e === "object" && (e as Partial<Error>).name === "RangeError") {
             const message = (e as Partial<Error>).message;
             // Console is a debugging utility, so it swallowing errors is not
@@ -616,7 +619,9 @@ export function createConsoleConstructor(console: Console) {
         // from becoming an uncaught exception, but since the handler is
         // removed after the event, non-console.* writes won't be affected.
         // we are only adding noop if there is no one else listening for 'error'
-        if (stream.listenerCount("error") === 0) {
+        if (USES_THREADS && err && stream._isStdio) {
+          require("internal/process/shared_stdio").ignoreNextError(stream, noop);
+        } else if (stream.listenerCount("error") === 0) {
           stream.once("error", noop);
         }
       }

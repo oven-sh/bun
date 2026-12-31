@@ -21,6 +21,8 @@
 
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 const Duplex = require("internal/streams/duplex");
+const checkCaller = USES_THREADS ? require("internal/threads").checkCaller : (undefined as never);
+const checkCallerIfOwned = USES_THREADS ? require("internal/threads").checkCallerIfOwned : (undefined as never);
 const { isUint8Array } = require("node:util/types");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
 const EventEmitter = require("node:events");
@@ -371,6 +373,7 @@ const kUserUnrefed = Symbol("kUserUnrefed");
 const kPausedUnref = Symbol("kPausedUnref");
 // Only with threads.
 const kAdoptedFd = Symbol("kAdoptedFd");
+const kReconnects: unique symbol = (USES_THREADS ? Symbol("kReconnects") : undefined) as never;
 const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
 function onUpgradeAttachedWrite(chunk, encoding, callback, onClose) {
@@ -925,7 +928,7 @@ function onReadEnd(self, err?) {
       // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
       if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
         isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
-      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
+      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns, self.listenerCount(kReadError) !== 0);
       if (self.destroyed) return;
       // read() fails once it has handed out what has arrived.
       const hadBytes = self.readableLength !== 0;
@@ -980,10 +983,20 @@ function isResetBehindEnd(self) {
   );
 }
 
+function isLeftHalfOpen(self: any): boolean {
+  if (!self[kended] || !self.allowHalfOpen || self.writableEnded || self.destroyed) return false;
+  // A pipe() into it has one until its source has ended.
+  if (self.listenerCount("unpipe") === 0) return false;
+  for (let socket = self; socket; socket = socket[kupgraded]) if (socket[kUserUnrefed]) return false;
+  return true;
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
   self[kHungUp] = self[kended];
+  if (USES_THREADS && require("internal/threads").isThreadEnding() && isLeftHalfOpen(self))
+    require("internal/threads").warnOnceOfCutOff("A half-open connection");
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
@@ -1040,7 +1053,14 @@ function stashSNIError(state) {
 function onSNIResolution(state, err, context) {
   if (state.settled) return; // an SNICallback must resolve exactly once
   state.settled = true;
-  consumeSNIResult(state, err, context);
+  if (USES_THREADS) {
+    // The answer can be restricted to another thread.
+    try {
+      consumeSNIResult(state, err, context);
+    } catch (refusal) {
+      state.failed = toSNIError(refusal);
+    }
+  } else consumeSNIResult(state, err, context);
   if (!state.suspended) return; // synchronous resolution - serverName's return carries it
   if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
   if (state.failed !== undefined) {
@@ -1183,12 +1203,21 @@ const SocketHandlers = {
     const queued = socket?.writableLength ?? 0;
     try {
       // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/tls/wrap.js#L298
-      cb.$call(socket, servername, onSNIResolution.bind(null, state));
+      cb.$call(
+        socket,
+        servername,
+        USES_THREADS
+          ? require("internal/threads").firstAnswerHere(onSNIResolution.bind(null, state))
+          : onSNIResolution.bind(null, state),
+      );
       if (socket) socket[kQueuedByCallbacks] = (socket[kQueuedByCallbacks] ?? 0) + socket.writableLength - queued;
     } catch (err) {
       state.settled = true;
       state.failed = toSNIError(err);
     }
+    // A denial of another thread can be on its way, and without a handle the handshake cannot wait for it.
+    if (USES_THREADS && !socketHandle && !state.settled)
+      onSNIResolution(state, new Error("SNICallback did not answer in time"), undefined);
     if (!state.settled) {
       // The SNICallback did not resolve synchronously. Without a connection
       // handle the suspension could never be resumed - keep the legacy
@@ -1989,6 +2018,7 @@ function Socket(options?): void {
       // goes away first (mirrors node's addAbortSignal + eos cleanup).
       addAbortListener ??= require("internal/abort_listener").addAbortListener;
       const disposable = addAbortListener(signal, destroyWhenAborted.bind(this));
+      if (USES_THREADS) require("internal/threads").stopsWithSignal(this, signal);
       this.once("close", disposable[Symbol.dispose]);
     }
   }
@@ -2111,6 +2141,7 @@ function startReadingNT(self) {
 
 Socket.prototype.connect = function connect(...args) {
   if (USES_THREADS) require("internal/threads").checkOwner(this, "A socket");
+  if (USES_THREADS && this.destroyed) this[kReconnects] = (this[kReconnects] ?? 0) + 1;
   $debug("Socket.prototype.connect");
   // The closed handle cancels its queued write from the event loop. By then that would fail this connection.
   if (this.destroyed && this[kWriteReq]) onWriteComplete(this, this[kWriteReq].writeHandle, uv().UV_ECANCELED);
@@ -2409,6 +2440,7 @@ function hasUnflushedWrites(connection) {
 
 function drainOnreadTail(self, fromRead?) {
   if (self[kOnreadTail] === undefined) return false;
+  if (USES_THREADS) checkCallerIfOwned(self, "A socket");
   if (fromRead) self[kOnreadReadRequested] = true;
   if (!self[kOnreadDraining]) {
     self[kOnreadDraining] = true;
@@ -2576,6 +2608,7 @@ Object.defineProperty(Socket.prototype, "readyState", {
 });
 
 Socket.prototype.ref = function ref() {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[kUserUnrefed] = false;
   // An explicit ref() supersedes the hold a pause dropped on the user's behalf;
   // unrefAfterDrain must not give it up again.
@@ -2612,6 +2645,7 @@ Object.defineProperty(Socket.prototype, "remoteFamily", {
 });
 
 Socket.prototype.resetAndDestroy = function resetAndDestroy() {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   if (this._handle) {
     if (this.connecting) {
       this.once("connect", () => this._reset());
@@ -2631,6 +2665,7 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDelayMsecs = 0) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2654,6 +2689,7 @@ Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDel
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(enable = true) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 
@@ -2678,6 +2714,7 @@ function handleHasNoTypeOfService(socket, err) {
 // without a handle yet caches the value and applies it on connect.
 // https://github.com/nodejs/node/blob/614050b657e9757c1097aa85f92f2cb51149dc0d/lib/net.js#L661
 Socket.prototype.setTypeOfService = function setTypeOfService(tos) {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   if (Number.isNaN(tos)) {
     throw $ERR_INVALID_ARG_TYPE("tos", "number", tos);
   }
@@ -2723,6 +2760,7 @@ function onStreamTimeout(stream) {
 
 Socket.prototype.setTimeout = {
   setTimeout(msecs, callback) {
+    if (USES_THREADS) checkCallerIfOwned(this, "A socket");
     if (this.destroyed) return this;
 
     this.timeout = msecs;
@@ -2755,6 +2793,7 @@ Socket.prototype._unrefTimer = function _unrefTimer() {
 };
 
 Socket.prototype.unref = function unref() {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   this[kUserUnrefed] = true;
   const socket = this._handle;
   if (!socket) {
@@ -2769,6 +2808,7 @@ Socket.prototype.unref = function unref() {
 
 // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/net.js#L785
 Socket.prototype.destroySoon = function destroySoon() {
+  if (USES_THREADS) checkCallerIfOwned(this, "A socket");
   if (this.writable) this.end();
   if (this.writableFinished) this.destroy();
   else this.once("finish", this.destroy);
@@ -2950,7 +2990,13 @@ function lookupAndConnect(self, options) {
 
   $debug("connect: find host", host, addressType);
   $debug("connect: dns options", dnsopts);
-  const lookup = optionsLookup || dns.lookup;
+  const lookup = USES_THREADS
+    ? require("internal/threads").answeringHere(
+        optionsLookup || dns.lookup,
+        () => self[kReconnects],
+        () => self.connecting && !self[kUserUnrefed],
+      )
+    : optionsLookup || dns.lookup;
 
   if (dnsopts.family !== 4 && dnsopts.family !== 6 && !localAddress && autoSelectFamily) {
     $debug("connect: autodetecting", host, port);
@@ -3534,12 +3580,14 @@ Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure
 };
 
 Server.prototype.ref = function ref() {
+  if (USES_THREADS) checkCaller(this._handle, "A listening socket");
   this._unref = false;
   this._handle?.ref();
   return this;
 };
 
 Server.prototype.unref = function unref() {
+  if (USES_THREADS) checkCaller(this._handle, "A listening socket");
   this._unref = true;
   this._handle?.unref();
   return this;

@@ -2,6 +2,7 @@ import { SQL } from "bun";
 import { heapStats } from "bun:jsc";
 import { Database } from "bun:sqlite";
 import assert from "node:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import dgram from "node:dgram";
 import dns from "node:dns";
@@ -14,7 +15,8 @@ import net from "node:net";
 import { devNull } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
-import { Duplex, PassThrough, Readable, Writable } from "node:stream";
+import { Duplex, PassThrough, Readable, Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { WebSocket as WS } from "ws";
 
@@ -44,6 +46,53 @@ async function besideBusyThreads(run) {
   await run();
   state.isDone = true;
   await Promise.all(threads);
+}
+
+const raise = (state, name) => (Atomics.store(state, name, true), Atomics.notify(state, name));
+
+// The registry's callback is still queued when the event loop finds nothing left to do, and closes the database.
+function afterEventLoop(run, database = new Database(), attempts = 10) {
+  assert(attempts, "the event loop has not ended");
+  let isCalled = false;
+  globalThis.registry = new FinalizationRegistry(() => {
+    if (isCalled) return;
+    isCalled = true;
+    try {
+      database.run("select 1");
+    } catch (error) {
+      assert.match(error.message, /closed/);
+      return run();
+    }
+    // A loop that has a child process polls once more.
+    process.nextTick(afterEventLoop, run, database, attempts - 1);
+  });
+  for (let i = 0; i < 100; i++) globalThis.registry.register({}, i);
+  Bun.gc(true);
+}
+
+const waysToWait = {
+  blocks: state => Atomics.wait(state, "isSent", false),
+  joins: state => new Thread(() => Atomics.wait(state, "isSent", false)).join(),
+  computes(state) {
+    while (!Atomics.load(state, "isSent"));
+  },
+  awaits: state => Atomics.waitAsync(state, "isHeard", false),
+};
+
+async function abortAfterEventLoop(start) {
+  for (const [name, wait] of Object.entries(waysToWait)) {
+    const [controller, heard] = [new AbortController(), Promise.withResolvers()];
+    const state = { isCalled: false, isSent: false, isHeard: false };
+    await start(() => {
+      const [id, sink] = [Thread.current.id, new Bun.ArrayBufferSink()];
+      controller.signal.onabort = () => (raise(state, "isHeard"), heard.resolve(Thread.current.id === id));
+      afterEventLoop(() => (sink.write("a"), raise(state, "isCalled"), wait(state)));
+    });
+    await Atomics.waitAsync(state, "isCalled", false).value;
+    controller.abort();
+    raise(state, "isSent");
+    assert(await heard.promise, name);
+  }
 }
 
 async function besideBlockedThread(run) {
@@ -130,10 +179,10 @@ const keptToOneThread = {
   "Readable": [() => new Readable({ read: ignore }), it => it.push("text")],
   "Writable": [() => new Writable({ write: ignore }), it => it.write("text")],
   "PassThrough": [() => new PassThrough(), it => it.end()],
-  "Gzip": [() => zlib.createGzip(), it => it.destroy()],
-  "ReadStream": [() => fs.createReadStream(devNull), it => it.destroy()],
+  "Gzip": [() => zlib.createGzip(), it => it.read(), it => it.destroy()],
+  "ReadStream": [() => fs.createReadStream(devNull), it => it.read(), it => it.destroy()],
   "Utf8Stream": [() => new fs.Utf8Stream({ dest: devNull, sync: true }), it => it.end()],
-  "net.Socket": [() => new net.Socket(), it => it.destroy()],
+  "net.Socket": [() => new net.Socket(), it => it.read(), it => it.destroy()],
   "net.Server": [() => listening(net.createServer()), it => it.close(), ignore],
   "http.Server": [() => listening(http.createServer()), it => it.close(), ignore],
   "dgram.Socket": [() => dgram.createSocket("udp4"), it => it.close()],
@@ -198,7 +247,325 @@ async function whileEnding(port, close) {
 const s3File = server =>
   new Bun.S3Client({ endpoint: server.url.href, bucket: "b", accessKeyId: "a", secretAccessKey: "s" }).file("file");
 
+// Each stream gives `later` a callback that it waits for, and is destroyed meanwhile.
+const streamsThatWait = {
+  write: (later, seen) => {
+    const it = new Writable({ write: (chunk, encoding, done) => later(done) });
+    it.write("a", error => seen.push(`write ${error?.code}`));
+    return it.end(error => seen.push(`end ${error?.code}`));
+  },
+  writeFails: later => new Writable({ write: (chunk, encoding, done) => later(() => done(new Error("b"))) }).end("a"),
+  writev: (later, seen) => {
+    const it = new Writable({ writev: (chunks, done) => later(done) });
+    it.cork();
+    for (const chunk of ["a", "b"]) it.write(chunk, error => seen.push(`${chunk} ${error?.code}`));
+    it.uncork();
+    return it;
+  },
+  final: (later, seen) =>
+    new Writable({ write: (chunk, encoding, done) => done(), final: later }).end("a", error =>
+      seen.push(`end ${error?.code}`),
+    ),
+  transformIsParked: (later, seen) => {
+    const transform = (chunk, encoding, done) => later(() => done());
+    const it = new Transform({ readableHighWaterMark: 1, transform });
+    it.push("ab");
+    it.write("a", error => seen.push(`write ${error?.code}`));
+    it.push("c");
+    return it;
+  },
+  destroy: later => new Writable({ destroy: (error, done) => later(() => done(error)) }),
+  construct: (later, seen) =>
+    new Writable({ construct: later, destroy: (error, done) => (seen.push("_destroy"), done(error)) }),
+  transform: (later, seen) => {
+    const it = new Transform({ transform: (chunk, encoding, done) => later(() => done(null, "b")) });
+    it.write("a", error => seen.push(`write ${error?.code}`));
+    return it;
+  },
+  flush: (later, seen) =>
+    new Transform({ transform: (chunk, encoding, done) => done(), flush: done => later(() => done(null, "b")) }).end(
+      "a",
+      error => seen.push(`end ${error?.code}`),
+    ),
+  push: later => {
+    const it = new Readable({ read: ignore });
+    later(() => [it.push("a"), it.push(null)].forEach(wantsMore => assert.ok(!wantsMore)));
+    return it;
+  },
+  destroyAgain: later => {
+    const it = new Writable({ write: ignore });
+    later(() => assert.strictEqual(it.destroy(new Error("b")), it));
+    return it;
+  },
+};
+
+// What each stream tells, when the main thread calls those callbacks once `run` is done.
+async function eventsOfDestroyedStreams(run, names = Object.keys(streamsThatWait)) {
+  const [events, resolvers] = [{}, []];
+  const store = new AsyncLocalStorage();
+  await run(async () => {
+    const self = Thread.current;
+    for (const name of names) {
+      const gate = Promise.withResolvers();
+      resolvers.push([name, gate.resolve]);
+      const seen = (events[name] = []);
+      const it = streamsThatWait[name](callback => void gate.promise.then(() => store.run(name, callback)), seen);
+      for (const event of ["data", "end", "finish", "error", "close"])
+        it.on(event, value => {
+          assert.notStrictEqual(Thread.current, main === self ? null : main);
+          seen.push(`${event} ${value?.message} in ${store.getStore()}`);
+        });
+      // A stream constructs itself, and flushes, in a tick.
+      await new Promise(setImmediate);
+      it.destroy(new Error("gone"));
+    }
+    await new Promise(setImmediate);
+  });
+  for (const [, resolve] of resolvers) resolve();
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  return events;
+}
+const main = Thread.current;
+
 const cases = {
+  "a destroyed stream takes late callbacks on its own thread": async () => {
+    const expected = await eventsOfDestroyedStreams(run => run());
+    const ofWrite = ["error gone in undefined", "close undefined in undefined", "write undefined", "end undefined"];
+    assert.deepStrictEqual(expected.write, ofWrite);
+    assert.ok(expected.destroy.includes("close undefined in destroy"));
+    const isSame = async () => {
+      const actual = await eventsOfDestroyedStreams(onThread);
+      for (const end = Date.now() + 10_000; Date.now() < end; await Bun.sleep(1))
+        if (JSON.stringify(actual) === JSON.stringify(expected)) break;
+      assert.deepStrictEqual(actual, expected);
+    };
+    await besideAnyThreads(isSame);
+  },
+
+  async "a pipeline whose peer is gone does not fail after its Thread has ended"() {
+    const [hasWritten, gate] = [Promise.withResolvers(), Promise.withResolvers()];
+    const server = net.createServer(socket => {
+      quiet(socket).write("a");
+      hasWritten.promise.then(() => socket.resetAndDestroy());
+    });
+    await listening(server);
+    const { port } = server.address();
+    const code = await onThread(async () => {
+      const write = (chunk, encoding, done) => (hasWritten.resolve(), void gate.promise.then(() => done()));
+      return pipeline(net.connect(port, "127.0.0.1"), new Writable({ write })).catch(error => error.code);
+    });
+    assert.strictEqual(code, "ECONNRESET");
+    gate.resolve();
+    await onThread(() => Bun.sleep(1));
+  },
+
+  async "a late callback reaches a stream that is in use again"() {
+    const [made, state, seen] = [Promise.withResolvers(), { isCalled: 0 }, []];
+    const owner = onThread(async () => {
+      const calls = [];
+      const it = new Duplex({ read: ignore, write: (chunk, encoding, done) => void calls.push(done) });
+      quiet(it).write("a", () => seen.push("a"));
+      it.destroy();
+      await new Promise(setImmediate);
+      made.resolve([() => (calls[0](), it.push(null))]);
+      await new Promise(setImmediate);
+      Atomics.wait(state, "isCalled", 0);
+      it._undestroy();
+      const isWritten = new Promise(resolve => it.write("b", () => (seen.push("b"), resolve())));
+      while (calls.length < 2) await new Promise(setImmediate);
+      calls[1]();
+      await isWritten;
+      assert.ok(!it._readableState.ended);
+    });
+    const [call] = await made.promise;
+    call();
+    Atomics.store(state, "isCalled", 1);
+    Atomics.notify(state, "isCalled");
+    await owner;
+    assert.deepStrictEqual(seen, ["a", "b"]);
+  },
+
+  async "late errors do not reach a stream that is in use again"() {
+    const [made, state, seen] = [Promise.withResolvers(), { isCalled: 0 }, []];
+    const owner = onThread(async () => {
+      const calls = [];
+      const writes = new Duplex({ read: ignore, write: (chunk, encoding, done) => void calls.push(done) });
+      const transforms = new Transform({ transform: (chunk, encoding, done) => void calls.push(done) });
+      const ends = new Duplex({ read: ignore, final: done => void calls.push(done) });
+      const all = [writes, transforms, ends];
+      for (const it of all) it.on("error", error => seen.push(`error ${error.message}`));
+      for (const it of [writes, transforms]) it.write("a", error => seen.push(`a ${error?.message}`));
+      ends.end();
+      await new Promise(setImmediate);
+      for (const it of all) it.destroy();
+      await new Promise(setImmediate);
+      made.resolve([() => calls.forEach(done => done(new Error("late")))]);
+      await new Promise(setImmediate);
+      Atomics.wait(state, "isCalled", 0);
+      for (const it of all) it._undestroy();
+      for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+      assert.deepStrictEqual([calls.length, ...all.map(it => it.destroyed)], [3, false, false, false]);
+      const isWritten = new Promise(resolve => writes.write("b", resolve));
+      calls[3]();
+      assert.ok(!(await isWritten));
+    });
+    const [call] = await made.promise;
+    call();
+    Atomics.store(state, "isCalled", 1);
+    Atomics.notify(state, "isCalled");
+    await owner;
+    assert.deepStrictEqual(seen, ["a late", "a late"]);
+  },
+
+  async "a late callback waits for a busy Thread without an event loop"() {
+    for (const [busyFor, prepare] of [
+      [20, ignore],
+      [0, ignore],
+      [0, Object.seal],
+    ]) {
+      const state = { done: null, isDestroyed: false, isCalled: false, isBusy: true };
+      const seen = [];
+      const thread = new Thread(() => {
+        const it = new Writable({ write: (chunk, encoding, done) => void (state.done = done) });
+        it.write("a", () => seen.push([Thread.current.id, state.isBusy]));
+        prepare(it);
+        it.destroy();
+        Atomics.store(state, "isDestroyed", true);
+        while (!Atomics.load(state, "isCalled"));
+        for (const end = performance.now() + busyFor; performance.now() < end;);
+        state.isBusy = false;
+      });
+      while (!Atomics.load(state, "isDestroyed")) await Bun.sleep(1);
+      state.done();
+      Atomics.store(state, "isCalled", true);
+      await thread.asyncJoin();
+      assert.deepStrictEqual(seen, [[thread.id, false]]);
+    }
+  },
+
+  async "a late callback finds the Thread of a stream with a state of another kind"() {
+    const make = () => {
+      const made = [];
+      for (const kind of ["replaced", "proxied", "made elsewhere"]) {
+        const it = new Writable({ write: (chunk, encoding, done) => void made.push([kind, done, seen]) });
+        const seen = [];
+        it.write("a", () => seen.push(Thread.current !== main));
+        const state = it._writableState;
+        if (kind === "proxied") it._writableState = new Proxy(state, {});
+        if (kind === "replaced") it._writableState = Object.create(state);
+        if (kind === "made elsewhere") it._writableState = new Thread(() => Object.create(state)).join();
+        it.destroy();
+      }
+      return made;
+    };
+    for (const [kind, done, seen] of await onThread(make)) {
+      done();
+      for (const end = Date.now() + 10_000; !seen.length && Date.now() < end;) await Bun.sleep(1);
+      assert.deepStrictEqual([kind, ...seen], [kind, true]);
+    }
+  },
+
+  async "a late callback reaches a stream that was destroyed in place of its ended Thread"() {
+    const controller = new AbortController();
+    const [done, seen] = await onThread(() => {
+      const seen = [];
+      let done;
+      const write = (chunk, encoding, callback) => void (done = callback);
+      const it = new Writable({ signal: controller.signal, write });
+      it.on("error", error => seen.push(error.name)).on("close", () => seen.push("close"));
+      it.write("a", () => seen.push(`a ${Thread.current !== main}`));
+      return [done, seen];
+    });
+    const waitFor = async length => {
+      for (const end = Date.now() + 10_000; seen.length < length && Date.now() < end;) await Bun.sleep(1);
+    };
+    controller.abort();
+    await waitFor(2);
+    done();
+    await waitFor(3);
+    assert.deepStrictEqual(seen, ["AbortError", "close", "a true"]);
+  },
+
+  async "a finished request of another Thread takes a late destroy() and push()"() {
+    const isDone = Promise.withResolvers();
+    const isReady = Promise.withResolvers();
+    const owner = onThread(async () => {
+      const server = await listening(http.createServer());
+      const response = fetch(`http://127.0.0.1:${server.address().port}/`);
+      const [request, answer] = await once(server, "request");
+      const isClosed = once(request, "close");
+      request.resume();
+      answer.end("a");
+      await (await response).text();
+      await isClosed;
+      isReady.resolve([request]);
+      await isDone.promise;
+      server.close();
+    });
+    const [request] = await isReady.promise;
+    assert.ok(request.destroyed);
+    assert.strictEqual(request.destroy(), request);
+    assert.deepStrictEqual([request.push("a"), request.push(null)], [false, false]);
+    isDone.resolve();
+    await owner;
+  },
+
+  "a stream that cannot take late callbacks refuses them": async () => {
+    const isDone = Promise.withResolvers();
+    const isReady = Promise.withResolvers();
+    const make = () => {
+      const calls = [];
+      const frozen = new Writable({ write: (chunk, encoding, done) => void calls.push(done) });
+      frozen.write("a");
+      Object.freeze(frozen).destroy();
+      assert.ok(frozen.destroyed);
+      // Its prototype takes them, on another Thread.
+      const heir = new Writable({ write: (chunk, encoding, done) => void calls.push(done) });
+      heir.write("a");
+      const ofAnother = new Thread(() => [new Writable({ write: ignore }).destroy()]).join()[0];
+      Object.freeze(Object.setPrototypeOf(heir, ofAnother));
+      Writable.prototype.destroy.call(heir);
+      const flagged = new Readable({ read: ignore });
+      flagged._readableState.destroyed = true;
+      // Nothing notes on this one which Thread has made it, but for its cell.
+      const copied = Object.assign(Object.create(Readable.prototype), new Readable({ read: ignore }));
+      return [...calls, () => flagged.push(null), () => copied.push("a"), () => copied.destroy()];
+    };
+    const owner = onThread(async () => {
+      isReady.resolve([make()]);
+      await isDone.promise;
+    });
+    const [calls] = await isReady.promise;
+    assert.strictEqual(calls.length, 5);
+    for (const call of calls) assert.throws(call, ConcurrentAccessError);
+    isDone.resolve();
+    await owner;
+  },
+
+  "a stream that is not destroyed refuses the callbacks of others": async () => {
+    const isDone = Promise.withResolvers();
+    const refuses = ({ readable, done, others }) => {
+      const destroys = [readable, ...others].map(stream => () => stream.destroy());
+      for (const call of [done, () => readable.push("a"), () => readable.push(null), ...destroys])
+        assert.throws(call, ConcurrentAccessError);
+    };
+    const make = () => {
+      const others = [zlib.createGzip(), fs.createReadStream(devNull, { autoClose: false }), new net.Socket()];
+      const made = { readable: new Readable({ read: ignore }), others };
+      new Writable({ write: (chunk, encoding, done) => void (made.done = done) }).write("a");
+      return made;
+    };
+    const isReady = Promise.withResolvers();
+    const owner = onThread(async () => {
+      isReady.resolve([make()]);
+      await isDone.promise;
+    });
+    refuses((await isReady.promise)[0]);
+    isDone.resolve();
+    await owner;
+    refuses((await onThread(() => [make()]))[0]);
+  },
+
   "a Thread cannot use the objects of its joiner": () =>
     expectAllRefused((make, use, end = ignore) =>
       onThread(async () => {
@@ -385,6 +752,57 @@ const cases = {
       controller.abort();
       while (state.left || !dependent.aborted || !request.signal.aborted) await Bun.sleep(1);
     }),
+
+  "a Thread that goes on after its event loop runs its own listeners": () =>
+    abortAfterEventLoop(run => void new Thread(run)),
+
+  "the listener of a Thread that has ended keeps its objects after its event loop": () =>
+    abortAfterEventLoop(async run => {
+      const controller = new AbortController();
+      await onThread(() => void (controller.signal.onabort = run));
+      controller.abort();
+    }),
+
+  async "a Thread that goes on after its event loop hears its child process exit"() {
+    const state = { hasExited: false };
+    const thread = new Thread(() => {
+      const onExit = () => ((state.listener = Thread.current.id), raise(state, "hasExited"));
+      const cmd = isWindows ? ["ping", "-n", "100", "127.0.0.1"] : ["sleep", "100"];
+      const child = Bun.spawn({ cmd, stdout: "ignore", onExit });
+      child.unref();
+      afterEventLoop(() => (process.kill(child.pid), Atomics.waitAsync(state, "hasExited", false)));
+    });
+    await thread.asyncJoin();
+    assert.strictEqual(state.listener, thread.id);
+  },
+
+  async "a reaction that comes as its Thread ends keeps that Thread's listeners there"() {
+    for (let round = 0, delay = 0.02; round < 200; round++) {
+      const [controller, trigger] = [new AbortController(), Promise.withResolvers()];
+      const state = { isEnding: false, isCalled: false, isHeard: false };
+      let isOnOwner, listener;
+      const thread = new Thread(() => {
+        const id = Thread.current.id;
+        controller.signal.onabort = () => ((listener = Thread.current.id), raise(state, "isHeard"));
+        trigger.promise.then(() => {
+          isOnOwner = Thread.current.id === id;
+          raise(state, "isCalled");
+          if (isOnOwner) Atomics.waitAsync(state, "isHeard", false);
+        });
+        raise(state, "isEnding");
+      });
+      while (!Atomics.load(state, "isEnding"));
+      for (const end = performance.now() + Math.random() * delay; performance.now() < end;);
+      trigger.resolve();
+      await Atomics.waitAsync(state, "isCalled", false).value;
+      controller.abort();
+      await thread.asyncJoin();
+      await Atomics.waitAsync(state, "isHeard", false).value;
+      assert.strictEqual(listener === thread.id, isOnOwner);
+      // It closes in on the moment at which the Thread ends.
+      delay = Math.min(1, delay * (isOnOwner ? 1.1 : 0.9));
+    }
+  },
 
   "what a Thread has written is flushed by that Thread": () =>
     besideBusyThreads(() =>

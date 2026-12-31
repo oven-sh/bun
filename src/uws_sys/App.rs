@@ -12,8 +12,8 @@ use crate::router::sealed::{Clear, Sealed};
 use crate::router::{RouteKind, Router, Routes};
 use crate::web_socket::{WebSocketHandler, WebSockets, prepare_upgrade};
 use crate::{
-    LIBUS_SOCKET_DESCRIPTOR, OwnedListenSocket, Request, SslCtx, UsIoVec, WebSocketBehavior,
-    WebSocketUpgradeContext, h2, thunk, us_socket_t,
+    LIBUS_SOCKET_DESCRIPTOR, OwnedListenSocket, Request, SocketGroup, SslCtx, UsIoVec,
+    WebSocketBehavior, WebSocketUpgradeContext, h2, thunk, us_socket_t,
 };
 
 // This file provides Rust bindings for the uWebSockets App class.
@@ -130,6 +130,15 @@ impl<const SSL: bool> App<SSL> {
     /// [`close`](Self::close) for a thread that ends: see `thread_ends` in libusockets.h.
     pub fn close_as_thread_ends(&self) {
         c::uws_app_close(&self.as_any(), 1)
+    }
+
+    pub fn for_each_socket_group(&self, f: &mut dyn FnMut(&SocketGroup)) {
+        for of_http2 in [false, true] {
+            if let Some(group) = c::uws_app_socket_group(&self.as_any(), of_http2) {
+                f(group);
+            }
+        }
+        self.web_sockets.for_each_socket_group(f);
     }
 
     pub fn web_sockets(&self) -> &WebSockets {
@@ -428,6 +437,10 @@ mod c {
 
     unsafe extern "C" {
         pub(super) safe fn uws_app_close(app: &AnyApp<'_>, thread_ends: i32);
+        pub(super) safe fn uws_app_socket_group<'a>(
+            app: &AnyApp<'a>,
+            of_http2: bool,
+        ) -> Option<&'a SocketGroup>;
         pub(super) safe fn uws_app_close_idle(app: &AnyApp<'_>, close_when_idle: i32) -> usize;
         pub(super) safe fn uws_app_set_on_clienterror(
             app: &AnyRouter<'_>,

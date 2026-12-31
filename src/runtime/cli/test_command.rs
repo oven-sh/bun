@@ -2078,11 +2078,19 @@ impl CommandLineReporter {
         self.jest.summary.with_taken(update);
     }
 
+    fn count_failure(&self) {
+        self.update_summary(|summary| summary.fail += 1);
+        VirtualMachine::did_fail_test_run();
+    }
+
+    pub(crate) fn count_error_between_tests(&self) {
+        (self.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+        VirtualMachine::did_fail_test_run();
+    }
+
     pub(crate) fn count_failed_file(&self) {
-        self.update_summary(|summary| {
-            summary.fail += 1;
-            summary.files += 1;
-        });
+        self.count_failure();
+        self.update_summary(|summary| summary.files += 1);
     }
 
     pub(crate) fn with_junit(&self, f: impl FnOnce(&mut JunitReporter)) {
@@ -2219,7 +2227,7 @@ impl CommandLineReporter {
             | R::FailBecauseTimeoutWithDoneCallback
             | R::FailBecauseHookTimeout
             | R::FailBecauseHookTimeoutWithDoneCallback => {
-                this.update_summary(|summary| summary.fail += 1);
+                this.count_failure();
 
                 if this.summary().fail == this.jest.bail {
                     this.bail_out(VirtualMachine::get());
@@ -2617,9 +2625,9 @@ fn is_covered(test_name_str: &bun_core::String) -> bool {
 pub(crate) struct TestCommand;
 
 unsafe extern "C" {
-    /// To call before entering a frame that is live while every test file runs: what startup left in slots that the frame never
-    /// writes would keep the first file's global object alive.
-    safe fn Bun__zeroStackForTestCommand();
+    /// To call before entering a frame that is live while test files run: what startup, or the swap of the global object, left in
+    /// slots that the frame never writes would keep the first file's, or the finished file's, global object alive.
+    pub(crate) safe fn Bun__zeroStackForTestCommand();
 }
 
 impl TestCommand {
@@ -3643,6 +3651,7 @@ impl TestCommand {
             || !write_coverage_success
             || reporter.jest.unhandled_errors_between_tests.get() > 0
         {
+            VirtualMachine::did_fail_test_run();
             vm.exit_handler.exit_code.set(1);
         }
         vm.exit_handler
@@ -3669,7 +3678,7 @@ impl TestCommand {
         if vm.take_late_failure_of_js_thread()
             && matches!(sweep, bun_jsc::virtual_machine::SweepResult::Idle)
         {
-            (reporter.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+            reporter.count_error_between_tests();
         }
     }
 
@@ -3731,6 +3740,7 @@ impl TestCommand {
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
                             crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+                            Bun__zeroStackForTestCommand();
                         }
                     }
                 }
@@ -4061,7 +4071,7 @@ impl TestCommand {
             }
 
             if failed_to_load {
-                reporter.update_summary(|summary| summary.fail += 1);
+                reporter.count_failure();
                 // It has no test to list under "N tests failed:".
                 if !reporter.reporters.dots && !reporter.reporters.only_failures {
                     let mut failures = reporter.failures_to_repeat_buf.take();

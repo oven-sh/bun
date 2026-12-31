@@ -1,20 +1,29 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug } from "harness";
-import { encodeTextPatch } from "../../src/codegen/text-patch.ts";
+import { dictionaryOfTextPatches, encodeTextPatch } from "../../src/codegen/text-patch.ts";
 
 /** As applyTextPatch() in InternalModuleRegistry.cpp. */
-function apply(base: string, [...patch]: number[]) {
+function apply(base: string, [...patch]: number[], dictionary = "") {
   const readVarint = (): number => {
     const byte = patch.shift()!;
     return byte & 0x80 ? (byte & 0x7f) | (readVarint() << 7) : byte;
   };
-  let text = "";
+  if (!patch.length) return base;
+  let text = dictionary;
+  let cursor = 0;
   while (patch.length) {
-    const offset = readVarint();
-    text += (offset < base.length ? base.slice(offset) : text.slice(offset - base.length)).slice(0, readVarint());
-    text += String.fromCharCode(...patch.splice(0, readVarint()));
+    const header = readVarint();
+    const [kind, length] = [header & 3, header >> 2];
+    if (kind === 0) text += String.fromCharCode(...patch.splice(0, length));
+    else if (kind === 3) text += text.slice(-readVarint()).slice(0, length);
+    else {
+      const zigzag = readVarint();
+      const offset = cursor + ((zigzag >> 1) ^ -(zigzag & 1));
+      text += base.slice(offset, offset + length);
+      if (kind === 1) cursor = offset + length;
+    }
   }
-  return text;
+  return text.slice(dictionary.length);
 }
 
 const line = Array.from({ length: 100 }, (_, index) => `name${index}`).join();
@@ -31,15 +40,31 @@ const texts = {
 };
 
 test.each(Object.entries(texts))("a patch makes any text out of: %s", (_, base) => {
-  for (const target of Object.values(texts)) expect(apply(base, encodeTextPatch(base, target))).toBe(target);
+  for (const target of Object.values(texts))
+    for (const dictionary of target === texts.long ? [""] : ["", "name7,name8 new"])
+      expect(apply(base, encodeTextPatch(base, target, dictionary), dictionary)).toBe(target);
 });
 
-test("a patch copies parts of a line, from six characters on", () => {
-  expect(encodeTextPatch("abcdefghijkl", "abcdef-hijkl")).toEqual([0, 6, 6, ...Buffer.from("-hijkl")]);
+test("a patch copies parts of a line, from four characters on", () => {
+  expect(encodeTextPatch("abcdefghijkl", "abc-efgh-jkl")).toEqual([
+    16,
+    ...Buffer.from("abc-"),
+    17,
+    8,
+    16,
+    ...Buffer.from("-jkl"),
+  ]);
 });
 
 test("a patch holds a new text once", () => {
-  expect(encodeTextPatch("abcdef", "abcdefUVWXYZ-UVWXYZ")).toEqual([0, 6, 7, ...Buffer.from("UVWXYZ-"), 12, 6, 0]);
+  expect(encodeTextPatch("abcdef", "abcdefUVWXYZ-UVWXYZ")).toEqual([25, 0, 28, ...Buffer.from("UVWXYZ-"), 27, 7]);
+});
+
+test("patches share a name that several of them add", () => {
+  const dictionary = dictionaryOfTextPatches(
+    ["first1", "second", "second"].map(name => ["common", `common ${name} checkOwner`]),
+  );
+  expect([dictionary, encodeTextPatch("", "checkOwner", dictionary)]).toEqual(["checkOwner", [43, 10]]);
 });
 
 // A debug build has no patches.

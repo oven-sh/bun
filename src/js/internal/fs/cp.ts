@@ -369,6 +369,8 @@ async function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: Cp
 
 async function copyDir(src: string, dest: string, opts: CpOptions) {
   const dir = await opendir(src);
+  // Only this call has it, and goes on wherever `filter` settles once its Thread has ended.
+  if (USES_THREADS) require("internal/threads").exemptFromOwnerCheck(dir);
 
   for await (const { name } of dir) {
     const srcItem = join(src, name);

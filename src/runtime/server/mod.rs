@@ -357,6 +357,13 @@ impl<const SSL: bool> Drop for NewServer<SSL> {
         self.abort_handle.leave();
 
         self.listener.set(None);
+        #[cfg(unix)]
+        if self.vm().is_js_thread()
+            && self.vm().script_allowed()
+            && let Some(app) = self.app()
+        {
+            app.for_each_socket_group(&mut jsc::js_threads::closing_sockets::take_from_group);
+        }
         // Destroying an app closes nothing.
         self.terminate(false);
         if Self::HAS_H3 {

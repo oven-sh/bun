@@ -113,9 +113,17 @@ pub(crate) struct Response {
 
 impl Default for Response {
     fn default() -> Self {
+        Self::with(Body::default(), Init::default())
+    }
+}
+
+impl Response {
+    /// `..Default::default()` would make a second body and `Init`, and drop them.
+    #[inline(always)]
+    fn with(body: Body, init: Init) -> Self {
         Self {
-            body: Body::default(),
-            init: JsCell::new(Init::default()),
+            body,
+            init: JsCell::new(init),
             url: JsCell::new(BunString::EMPTY),
             redirected: Cell::new(false),
             ref_count: Cell::new(1),
@@ -710,6 +718,7 @@ impl Response {
         owned.clone_owned(owned.to_js(), cx)
     }
 
+    #[inline(always)]
     fn clone_owned(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
         let cloned = self.clone(cx)?;
@@ -719,6 +728,7 @@ impl Response {
         Ok(js_wrapper)
     }
 
+    #[inline(always)]
     pub(crate) fn clone_value(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Response> {
         let body = Body::new(self.clone_body_value_via_cached_stream(cx)?);
         let init = self.init.get().clone();
@@ -731,6 +741,7 @@ impl Response {
         })
     }
 
+    #[inline(always)]
     pub(crate) fn clone(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<RefPtr<Response>> {
         Ok(RefPtr::new(self.clone_value(cx)?))
     }
@@ -1009,11 +1020,7 @@ impl Response {
             super::body::extract(global_this, body)?
         };
         // Moved before it is borrowed: a body whose address was taken is copied once more.
-        let response = RefPtr::new(Response {
-            body,
-            init: JsCell::new(init),
-            ..Default::default()
-        });
+        let response = RefPtr::new(Response::with(body, init));
         let body = &response.body;
 
         if let Some(headers) = response.get_init_headers() {

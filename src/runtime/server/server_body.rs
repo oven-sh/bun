@@ -2276,6 +2276,13 @@ impl<const SSL: bool> NewServer<SSL> {
             }
         }
 
+        if !MUX
+            && bun_jsc::js_threads::enabled()
+            && let uws::AnyRequest::H1(req) = req
+        {
+            request.save_head(req);
+        }
+
         Some((request, ctx))
     }
 

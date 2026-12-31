@@ -213,6 +213,8 @@ function addCatch(emitter, promise, type, args) {
 function emitUnhandledRejectionOrErr(emitter, err, type, args) {
   if (typeof emitter[kRejection] === "function") {
     emitter[kRejection](err, type, ...args);
+  } else if (USES_THREADS) {
+    require("internal/shared_events").emitRejection(emitter, err);
   } else {
     // If the error handler throws, it is not catchable and it will end up in 'uncaughtException'.
     // We restore the previous value of kCapture in case the uncaughtException is present
@@ -730,7 +732,7 @@ function on(emitter, event, options = kEmptyObject) {
   let error = null;
   let finished = false;
   let size = 0;
-  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)() : undefined!;
+  const sharedQueue = USES_THREADS ? new (require("internal/shared_events").EventQueue)(emitter) : undefined!;
 
   const iterator = Object.setPrototypeOf(
     {
@@ -768,10 +770,12 @@ function on(emitter, event, options = kEmptyObject) {
       },
 
       return() {
+        if (USES_THREADS) sharedQueue.checkThread();
         return closeHandler();
       },
 
       throw(err) {
+        if (USES_THREADS) sharedQueue.checkThread();
         if (!err || !(err instanceof Error)) {
           throw $ERR_INVALID_ARG_TYPE("EventEmitter.AsyncIterator", "Error", err);
         }
@@ -800,6 +804,7 @@ function on(emitter, event, options = kEmptyObject) {
 
   // Adding event handlers
   const { addEventListener, removeAll } = listenersController();
+  if (USES_THREADS && types.isEventTarget(emitter)) sharedQueue.didListenToEventTarget(removeAll);
   addEventListener(
     emitter,
     event,
@@ -815,7 +820,11 @@ function on(emitter, event, options = kEmptyObject) {
   const closeEvents = options?.close;
   if (closeEvents?.length) {
     for (let i = 0; i < closeEvents.length; i++) {
-      addEventListener(emitter, closeEvents[i], closeHandler);
+      addEventListener(
+        emitter,
+        closeEvents[i],
+        USES_THREADS && signal ? () => (sharedQueue.isAbortDue(signal) ? removeAll() : closeHandler()) : closeHandler,
+      );
     }
   }
 
@@ -859,7 +868,7 @@ function on(emitter, event, options = kEmptyObject) {
     if (USES_THREADS) {
       const doneResult = createIterResult(undefined, true);
       sharedQueue.end();
-      removeAll();
+      sharedQueue.removeListeners(removeAll);
       sharedQueue.close(doneResult);
       return Promise.$resolve(doneResult);
     }
@@ -1055,7 +1064,10 @@ class EventEmitterAsyncResource extends EventEmitter {
     // from this[kCapture]. The default branch reads super.emit at call time
     // (Node routes through super.emit) so a userland monkeypatch of
     // EventEmitter.prototype.emit is observed like it is for plain emitters.
-    const emit = this[kCapture] ? emitWithRejectionCapture : super.emit;
+    const emit =
+      this[kCapture] && !(USES_THREADS && require("internal/shared_events").isEmittingRejection(this))
+        ? emitWithRejectionCapture
+        : super.emit;
     ArrayPrototypeUnshift.$call(args, emit, this, event);
     return asyncResource.runInAsyncScope.$apply(asyncResource, args);
   }

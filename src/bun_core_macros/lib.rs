@@ -399,10 +399,13 @@ pub fn derive_shared_ref_counted(input: TokenStream) -> TokenStream {
             }
             #[inline]
             unsafe fn rc_deref(this: *mut Self) {
+                // Inlined, it would make every deref save the registers that it needs.
+                #[inline(never)]
+                fn destroy(_: ::std::boxed::Box<#name>) {}
                 // SAFETY: caller contract — it owns a ref. `RefPtr::new` has boxed it.
                 unsafe {
                     if ::bun_ptr::SharedRefCount::decrement(&(*this).ref_count) {
-                        drop(::std::boxed::Box::from_raw(this));
+                        destroy(::std::boxed::Box::from_raw(this));
                     }
                 }
             }

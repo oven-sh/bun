@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e3cc654673e8e25b9b179aec62094e02f50f9b2733541706feb3219f6947908.
+// Written against that file with the SHA-256 82cc805517aca9571849af476e0ef0feedcde6bc61eda374682eb5cf1bf2df86.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -30,6 +30,14 @@ type AfterWriteTickInfo = import("internal/streams/state").AfterWriteTickInfo;
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
 const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const checkOwnerUnlessDestroyed = USES_THREADS
+  ? require("internal/threads").checkOwnerUnlessDestroyed
+  : (undefined as never);
+const checkOwnerOrLeaveCallToIt = USES_THREADS
+  ? require("internal/threads").checkOwnerOrLeaveCallToIt
+  : (undefined as never);
+const finishLateWrite = USES_THREADS ? require("internal/threads").finishLateWrite : (undefined as never);
+const finishLateFinal = USES_THREADS ? require("internal/threads").finishLateFinal : (undefined as never);
 const ObjectDefineProperties = Object.defineProperties;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const ObjectDefineProperty = Object.defineProperty;
@@ -177,6 +185,7 @@ function Writable(this: $Node.Writable, options?: $Node.WritableOptions): void {
   this._events ??= preallocatedEvents();
 
   if (USES_THREADS) this.$owningThread = becomeOwner();
+  if (USES_THREADS) this.$takesLateCalls = undefined;
   this._writableState = new WritableState(options, this, false);
 
   if (options) {
@@ -331,6 +340,7 @@ Writable.prototype.uncork = function (this: $Node.Writable) {
 };
 
 Writable.prototype.setDefaultEncoding = function setDefaultEncoding(this: $Node.Writable, encoding: string) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   // node::ParseEncoding() requires lower case.
   if (typeof encoding === "string") encoding = StringPrototypeToLowerCase.$call(encoding);
   if (!Buffer.isEncoding(encoding)) throw $ERR_UNKNOWN_ENCODING(encoding);
@@ -428,8 +438,8 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
 }
 
 function onwrite(stream: $Node.Writable, er): void {
-  if (USES_THREADS) checkOwner(stream, "A stream");
   const state = stream._writableState;
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, finishLateWrite, er, state.onwrite)) return;
 
   if ((state[kState] & Flag.ExpectWriteCb) === 0) {
     errorOrDestroy(stream, $ERR_MULTIPLE_CALLBACK());
@@ -721,7 +731,7 @@ function needFinish(state: WritableState): boolean {
 }
 
 function onFinish(stream: $Node.Writable, state: WritableState, err): void {
-  if (USES_THREADS) checkOwner(stream, "A stream");
+  if (USES_THREADS && checkOwnerOrLeaveCallToIt(stream, finishLateFinal, onFinish, state, err)) return;
   if ((state[kState] & Flag.Prefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;
@@ -765,6 +775,12 @@ function prefinish(stream: $Node.Writable, state: WritableState): void {
 
 function finishMaybe(stream: $Node.Writable, state: WritableState, sync: boolean): void {
   if (needFinish(state)) {
+    if (
+      USES_THREADS &&
+      (stream as any).$abortSignals &&
+      require("internal/threads").withholdsFinal(stream, state, finishMaybe)
+    )
+      return;
     prefinish(stream, state);
     if (state.pendingcb === 0) {
       if (sync) {
@@ -969,7 +985,10 @@ internals.writableAccessors = accessors;
 
 const destroy = destroyImpl.destroy;
 Writable.prototype.destroy = function (this: $Node.Writable, err?: Error | null, cb?: WriteCallback) {
-  if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS && checkOwnerUnlessDestroyed(this)) {
+    if (typeof cb === "function") cb();
+    return this;
+  }
   const state: WritableState = this._writableState;
 
   // Invoke pending callbacks.
@@ -1000,6 +1019,7 @@ Writable.toWeb = function (streamWritable) {
 };
 
 Writable.prototype[SymbolAsyncDispose] = function (this: $Node.Writable) {
+  if (USES_THREADS) require("internal/threads").checkCaller(this, "A stream");
   let error;
   if (!this.destroyed) {
     error = this.writableFinished ? null : $makeAbortError();

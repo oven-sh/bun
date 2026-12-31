@@ -22,12 +22,22 @@ namespace Zig {
 
 const JSC::ClassInfo CallSite::s_info = { "CallSite"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(CallSite) };
 
+static JSC_DECLARE_HOST_FUNCTION(callSiteConstructor);
+JSC_DEFINE_HOST_FUNCTION(callSiteConstructor, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    return JSC::throwVMError(globalObject, scope, "Not supported"_s);
+}
+
 void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer& init)
 {
     auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
     auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
+    auto* constructor = JSC::JSFunction::create(init.vm, init.global, 0, "CallSite"_s, callSiteConstructor, JSC::ImplementationVisibility::Public, JSC::NoIntrinsic, callSiteConstructor);
+    constructor->putDirect(init.vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     init.setPrototype(prototype);
     init.setStructure(structure);
+    init.setConstructor(constructor);
 }
 
 static JSC::JSFunction* calleeFunction(JSC::JSCell* callee)
@@ -179,7 +189,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
 
         if (auto* object = thisValue.getObject()) {
             auto topExceptionScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-            auto className = object->calculatedClassName(object);
+            String className = object->calculatedClassName(object);
             if (topExceptionScope.exception()) {
                 (void)topExceptionScope.tryClearException();
             }

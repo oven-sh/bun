@@ -1,3 +1,4 @@
+// Runs alone: it judges by a clock.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunExe, isLinux, isWindows, tempDir } from "harness";
 import { existsSync, readFileSync } from "node:fs";

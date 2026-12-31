@@ -1390,6 +1390,8 @@ class WebSocket extends EventEmitter {
       const status = serverSendFrame(this[kNative] as NativeServer, data, opcode, !!fin, !!compress);
 
       this[kFirstFragment] = !!fin;
+      // A send that has to wait is no sign of activity.
+      if (status !== -1) refreshSocketTimeout(this);
       scheduleSendCallback(this, status === -1, cb);
     } else if (transport === NATIVE_CLIENT) {
       const sent = clientSendFrame(this[kNative] as NativeClient, data, opcode, !!fin, !!compress);
@@ -1523,13 +1525,29 @@ function sendControl(
     throw err;
   }
 
-  if (isStream) flushUnusedWriteCallback(websocket);
-  else scheduleSendCallback(websocket, endedNatively(websocket) || nativeBufferedAmount(websocket) !== 0, cb);
+  if (isStream) {
+    flushUnusedWriteCallback(websocket);
+    return;
+  }
+
+  const buffered = endedNatively(websocket) || nativeBufferedAmount(websocket) !== 0;
+
+  if (!buffered) refreshSocketTimeout(websocket);
+  scheduleSendCallback(websocket, buffered, cb);
 }
 
 // The connection of a native client has ended, so it sends nothing. Its 'close' is queued behind the current task.
 function endedNatively(websocket: WebSocket): boolean {
   return websocket[kTransport] === NATIVE_CLIENT && (websocket[kNative] as NativeClient).readyState !== OPEN;
+}
+
+// What the native server socket reads and writes doesn't pass through `_socket`, so tell its inactivity timer.
+function refreshSocketTimeout(websocket: WebSocket): void {
+  if (websocket[kTransport] !== NATIVE_SERVER) return;
+
+  const socket = websocket._socket as any;
+
+  if (socket?.timeout) socket._unrefTimer();
 }
 
 function nativeBufferedAmount(websocket: WebSocket): number {
@@ -1805,9 +1823,11 @@ function resumeSocket(websocket: WebSocket): void {
 
 const serverHandlers: ServerHandlers = {
   message(data, isBinary) {
+    refreshSocketTimeout(this);
     this.emit("message", isBinary ? binaryMessage(this, data) : data, isBinary);
   },
   ping(data) {
+    refreshSocketTimeout(this);
     // Cap auto-pongs. A peer can send unlimited pings, so unbounded replies would let it exhaust our memory. App sends
     // aren't capped. The native transports have the same limit. RFC 6455 5.5.3 allows answering only the latest ping.
     if (this[kTransport] === STREAM && this._autoPong && nativeBufferedAmount(this) <= 16 * 1024 * 1024) {
@@ -1816,10 +1836,23 @@ const serverHandlers: ServerHandlers = {
     this.emit("ping", data);
   },
   pong(data) {
+    refreshSocketTimeout(this);
     this.emit("pong", data);
   },
   drain() {
-    if (nativeBufferedAmount(this) === 0) settleCallbacks(this, false);
+    refreshSocketTimeout(this);
+    if (nativeBufferedAmount(this) !== 0) return;
+
+    try {
+      settleCallbacks(this, false);
+    } finally {
+      // A callback may have filled the buffer again, and a write of `_socket` itself brings its own 'drain'.
+      const socket = this._socket as ServerSocket;
+
+      if (this[kTransport] === NATIVE_SERVER && nativeBufferedAmount(this) === 0 && socket.writableLength === 0) {
+        socket.emit("drain");
+      }
+    }
   },
   // `code` is one of:
   // - the status code of the peer's Close frame (1005 if it had none), which the native side already echoed

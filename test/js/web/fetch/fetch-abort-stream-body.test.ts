@@ -1,9 +1,19 @@
 import { dlopen, read } from "bun:ffi";
 import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, libcPathForDlopen, tempDir, tls as tlsCert } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isLinux,
+  isMacOS,
+  isMacOSVersionAtLeast,
+  libcPathForDlopen,
+  tempDir,
+  tls as tlsCert,
+} from "harness";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, readSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { join } from "node:path";
@@ -507,6 +517,35 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
     expect((await settled)?.name).toBe("AbortError");
   });
 
+  test("Readable.fromWeb(res.body) does not end short if aborted with the tail of the last chunk buffered", async () => {
+    const { promise: release, resolve } = Promise.withResolvers<void>();
+    const wire = Bun.gzipSync(Buffer.alloc(200_000, "a"));
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        async data(socket) {
+          socket.write(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${wire.length}\r\n\r\n`);
+          await release;
+          socket.write(wire);
+        },
+      },
+    });
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${server.port}/`, { signal: controller.signal });
+    const readable = Readable.fromWeb(res.body as any);
+    const settled = new Promise<any>(resolve => readable.on("error", resolve).on("end", () => resolve("ended")));
+    readable.read();
+    resolve();
+    await once(readable, "readable");
+    controller.abort();
+    let bytes = 0;
+    readable.on("data", chunk => (bytes += chunk.length)).resume();
+    // One read may have taken the whole body already. A part of it never ends cleanly.
+    const result = await settled;
+    expect(result === "ended" ? bytes : result.name).toBeOneOf([200_000, "AbortError"]);
+  });
+
   // The reason is not kept natively: a Strong there would root reason -> Response -> stream.
   test.concurrent("an abort reason that references its Response is collected after the body is read", async () => {
     const script = `
@@ -711,6 +750,75 @@ test.skipIf(!isMacOS)("server socket sees 'end' when a fetch upload is aborted m
     for (const s of sockets) s.destroy();
     server.close();
   }
+});
+
+// A load balancer that allows half-closed clients notices only an RST.
+describe.skipIf(!isMacOS).each(["http", "https"])("aborting a fully sent %s request on macOS", protocol => {
+  async function sendRequest(keepalive: boolean) {
+    const received = Promise.withResolvers<Bun.Socket>();
+    let request = "";
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: protocol === "https" ? tlsCert : undefined,
+      socket: {
+        data(socket, chunk) {
+          if ((request += chunk).endsWith("END")) received.resolve(socket);
+        },
+      },
+    });
+    const controller = new AbortController();
+    fetch(`${protocol}://127.0.0.1:${server.port}/`, {
+      method: "POST",
+      body: "END",
+      keepalive,
+      signal: controller.signal,
+      tls: { ca: tlsCert.cert },
+    }).catch(received.reject);
+    return { controller, received: received.promise, [Symbol.dispose]: () => server.stop(true) };
+  }
+
+  // Blocks, because the event loop would close the socket at the FIN.
+  function readUntilReset(fd: number) {
+    const events = new Set<string>();
+    const buffer = Buffer.alloc(1024);
+    const deadline = performance.now() + 3000;
+    while (performance.now() < deadline) {
+      try {
+        if (readSync(fd, buffer) === 0) events.add("FIN");
+      } catch (error: any) {
+        if (error.code !== "EAGAIN") return [...events, error.code];
+      }
+      Bun.sleepSync(1);
+    }
+    return [...events];
+  }
+
+  test.each([true, false])("sends a FIN, then an RST (keepalive: %p)", async keepalive => {
+    let events: string[];
+    let attempts = 0;
+    // The RST hides the FIN from a reader that was not scheduled between the two.
+    do {
+      using request = await sendRequest(keepalive);
+      const { fd } = (await request.received) as Bun.Socket & { fd: number };
+      request.controller.abort();
+      events = readUntilReset(fd);
+    } while (events[0] === "ECONNRESET" && ++attempts < 5);
+    expect(events).toEqual(["FIN", "ECONNRESET"]);
+  });
+
+  // Since macOS 27, netstat lists no sockets unless it runs as root.
+  test.skipIf(isMacOSVersionAtLeast(27))("leaves no TIME_WAIT when the server closes too", async () => {
+    using request = await sendRequest(true);
+    const { remotePort, localPort } = await request.received;
+    const clientRow = new RegExp(`127.0.0.1.${remotePort} +127.0.0.1.${localPort} +(\\S+)`);
+    const clientState = async () => clientRow.exec(await Bun.$`/usr/sbin/netstat -anp tcp`.text())?.[1];
+    expect(await clientState()).toBe("ESTABLISHED");
+    request.controller.abort();
+    const deadline = performance.now() + 3000;
+    while ((await clientState()) && performance.now() < deadline) await Bun.sleep(5);
+    expect(await clientState()).toBeUndefined();
+  });
 });
 
 // A proxy that has paused reading notices a FIN at once, but an RST only at its next write.

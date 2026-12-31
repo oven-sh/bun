@@ -20,7 +20,16 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -57,6 +66,30 @@ function mordant(targets: string[], extra: string[], env: Record<string, string>
   return run(join(bin, "cargo-mordant"), args, { MORDANT_RUSTFLAGS: RUSTFLAGS, ...env });
 }
 
+/** The pinned z3. pip picks the wheel for this machine, and only the program in it is used. */
+function z3Env(): Record<string, string> {
+  if (process.env.MORDANT_Z3) return {};
+  const pin = join(source, "z3.txt");
+  const isWindows = process.platform === "win32";
+  const name = isWindows ? "z3.exe" : "z3";
+  const program = join(source, "target", `${Bun.hash(readFileSync(pin)).toString(16)}-${name}`);
+  if (!existsSync(program)) {
+    mkdirSync(dirname(program), { recursive: true });
+    const wheel = mkdtempSync(`${program}-`);
+    const pip = ["-m", "pip", "install", "--quiet", "--require-hashes", "--no-deps", "--only-binary=:all:"];
+    // A pip.conf that asks for a virtualenv or for --user refuses --target.
+    const env = { PIP_REQUIRE_VIRTUALENV: "0", PIP_USER: "0" };
+    const status = run(isWindows ? "python" : "python3", [...pip, "--target", wheel, "-r", pin], env);
+    if (status === 0 && !existsSync(program)) renameSync(join(wheel, "bin", name), program);
+    rmSync(wheel, { recursive: true, force: true });
+    if (status !== 0) {
+      console.warn("rust-mordant: pip did not install tools/mordant/z3.txt. Put that z3 in PATH or in MORDANT_Z3.");
+      return {};
+    }
+  }
+  return { MORDANT_Z3: program };
+}
+
 const args = process.argv.slice(2);
 const isTest = args.includes("--test");
 
@@ -78,7 +111,7 @@ if (isTest) {
   // mordant looks for a baseline upward from there, where it would find this repository's.
   const env = { CARGO_TARGET_DIR: join(homedir(), ".cache/bun-mordant-test"), CARGO_BUILD_TARGET: host };
   must(run("cargo", ["fmt", "--all", "--check"], env, source));
-  must(run("cargo", ["test", "--workspace", "--locked"], env, source));
+  must(run("cargo", ["test", "--workspace", "--locked"], { ...env, ...z3Env() }, source));
   must(run("cargo", ["clippy", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
   const itself = join(env.CARGO_TARGET_DIR, host, "debug/cargo-mordant");
   process.exit(

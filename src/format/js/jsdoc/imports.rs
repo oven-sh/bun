@@ -13,6 +13,13 @@ struct ImportInfo {
     module_path: Vec<u8>,
 }
 
+impl ImportInfo {
+    /// `* as a`, which can't be next to `{b}`.
+    fn has_namespace(&self) -> bool {
+        (self.default_import.as_deref()).is_some_and(|it| strings::contains_char(it, b'*'))
+    }
+}
+
 /// `Default, {Named1, Named2} from "module"`
 fn parse_import_tag(comment_text: &[u8]) -> Option<ImportInfo> {
     let text = join(
@@ -76,10 +83,11 @@ fn import_specifier_sort_key(specifier: &[u8]) -> &[u8] {
 fn merge_and_sort_imports(imports: Vec<ImportInfo>) -> Vec<ImportInfo> {
     let mut groups: Vec<ImportInfo> = Vec::new();
     for import in imports {
-        let Some(existing) = groups
-            .iter_mut()
-            .find(|group| group.module_path == import.module_path)
-        else {
+        let Some(existing) = groups.iter_mut().find(|group| {
+            group.module_path == import.module_path
+                && !group.has_namespace()
+                && !import.has_namespace()
+        }) else {
             groups.push(import);
             continue;
         };
@@ -158,8 +166,16 @@ pub(super) fn process_import_tags(
     let mut parsed_indices = smallvec::SmallVec::new();
     for (index, (tag, kind)) in tags.iter().enumerate() {
         if *kind == b"import"
-            && let Some(info) = parse_import_tag(&tag.comment().parsed())
+            && let Some(mut info) = parse_import_tag(&tag.comment().parsed())
         {
+            // The star of a namespace import has been taken for the margin of the comment.
+            if let Some(default) = info
+                .default_import
+                .as_mut()
+                .filter(|it| it.starts_with(b"as "))
+            {
+                default.splice(0..0, *b"* ");
+            }
             imports.push(info);
             parsed_indices.push(index);
         }

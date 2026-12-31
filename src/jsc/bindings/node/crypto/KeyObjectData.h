@@ -18,7 +18,7 @@ struct KeyObjectData : ThreadSafeRefCounted<KeyObjectData> {
     }
 
 public:
-    ~KeyObjectData() = default;
+    ~KeyObjectData() { OPENSSL_cleanse(symmetricKey.mutableSpan().data(), symmetricKey.size()); }
 
     static RefPtr<KeyObjectData> create(WTF::Vector<uint8_t>&& symmetricKey)
     {

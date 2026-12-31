@@ -183,6 +183,20 @@ describe("bundler", () => {
       stdout: "PASS",
     },
   });
+  itBundled("browser/NodeUrlParseQuery", {
+    files: {
+      "/entry.js": /* js */ `
+        import { format, parse } from "node:url";
+        console.log(JSON.stringify(parse("/?token=YWJj==&off=50%&constructor=x&a=1&a=2&b", true).query));
+        console.log(format({ query: { a: null, b: undefined, c: 0 } }));
+        console.log(parse("/a", true).query.constructor, parse("http://a/", true).query.constructor);
+      `,
+    },
+    target: "browser",
+    run: {
+      stdout: '{"token":"YWJj==","off":"50%","constructor":"x","a":["1","2"],"b":""}\n?a=&b=&c=0\nundefined undefined',
+    },
+  });
   // TODO: use nodePolyfillList to generate the code in here.
   const NodePolyfills = itBundled("browser/NodePolyfills", {
     files: {

@@ -105,26 +105,34 @@ var protocolPattern = /^([a-z0-9.+-]+:)/i,
 // https://github.com/Cap32/tiny-querystring/blob/master/tiny-querystring.js
 var querystring = {
   parse(str) {
-    var decode = decodeURIComponent;
+    var decode = function (s) {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s.replace(/(?:%[0-9a-f]{2})+/gi, function (run) {
+          return new URLSearchParams("=" + run).get("");
+        });
+      }
+    };
     return (str + "")
       .replace(/\+/g, " ")
       .split("&")
       .filter(Boolean)
       .reduce(function (obj, item, index) {
-        var ref = item.split("=");
-        var key = decode(ref[0] || "");
-        var val = decode(ref[1] || "");
+        var eq = item.indexOf("=");
+        var key = decode(eq === -1 ? item : item.slice(0, eq));
+        var val = eq === -1 ? "" : decode(item.slice(eq + 1));
         var prev = obj[key];
         obj[key] = prev === undefined ? val : [].concat(prev, val);
         return obj;
-      }, {});
+      }, Object.create(null));
   },
   stringify(obj) {
     var encode = encodeURIComponent;
     return Object.keys(obj || {})
       .reduce(function (arr, key) {
         [].concat(obj[key]).forEach(function (v) {
-          arr.push(encode(key) + "=" + encode(v));
+          arr.push(encode(key) + "=" + (v == null ? "" : encode(v)));
         });
         return arr;
       }, [])
@@ -178,7 +186,7 @@ Url.prototype.parse = function (url, parseQueryString, slashesDenoteHost) {
         }
       } else if (parseQueryString) {
         this.search = "";
-        this.query = {};
+        this.query = Object.create(null);
       }
       return this;
     }
@@ -372,7 +380,7 @@ Url.prototype.parse = function (url, parseQueryString, slashesDenoteHost) {
   } else if (parseQueryString) {
     // no query string, but parseQueryString still requested
     this.search = "";
-    this.query = {};
+    this.query = Object.create(null);
   }
   if (rest) this.pathname = rest;
   if (slashedProtocol[lowerProto] && this.hostname && !this.pathname) {

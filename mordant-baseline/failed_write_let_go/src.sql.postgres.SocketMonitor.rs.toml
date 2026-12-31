@@ -1,0 +1,2 @@
+[bun_sql]
+"failed_write_let_go:src/sql/postgres/SocketMonitor.rs" = 2

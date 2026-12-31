@@ -1,7 +1,9 @@
 // ESM tests are about various esm features in development mode.
 import { expect } from "bun:test";
 import { isWindows } from "harness";
-import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { casesAtOnce, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("a bytes import has only a default export", {
   framework: minimalFramework,
@@ -3037,6 +3039,32 @@ devTest("cannot require a module with top level await", {
         `error: Cannot require "esm.ts" because "dir/async.ts" uses top-level await, but 'require' is a synchronous operation.`,
       ],
     });
+  },
+});
+
+devTest("an import that rejects after a later import threw does not end the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import '../db';
+      import '../config';
+      export default () => new Response('index');
+    `,
+    "routes/other.ts": `
+      globalThis.stopWaiting();
+      await Bun.sleep(1);
+      export default () => new Response('other');
+    `,
+    "db.ts": `
+      await new Promise(resolve => (globalThis.stopWaiting = resolve));
+      throw new Error('db down');
+    `,
+    "config.ts": `throw new Error('no env'); export {};`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.fetch("/other").equals("other");
+    await dev.fetch("/other").equals("other");
   },
 });
 devTest("function that is assigned to should become a live binding", {

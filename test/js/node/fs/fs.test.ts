@@ -958,6 +958,29 @@ describe("copyFileSync", () => {
     expect(Bun.hash(readFileSync(tempdir + "/copyFileSync.dest.blob"))).toBe(Bun.hash(buffer.buffer));
   });
 
+  describe
+    .skipIf(!isLinux && !isMacOS)
+    .each([
+      ["no mode", 0],
+      ["COPYFILE_FICLONE", constants.COPYFILE_FICLONE],
+      ...(isLinux ? [["COPYFILE_FICLONE_FORCE", constants.COPYFILE_FICLONE_FORCE] as const] : []),
+    ])("keeps a file that is copied onto itself, with %s", (_, mode) => {
+    it.each([
+      ["file", "file"],
+      ["link", "file"],
+      ["file", "link"],
+    ])("%s to %s", (from, to) => {
+      // Over 128 KB, macOS clones.
+      const contents = Buffer.alloc(256 * 1024, "a").toString();
+      using dir = tempDir("copy-onto-itself", { file: contents });
+      symlinkSync("file", join(String(dir), "link"));
+
+      copyFileSync(join(String(dir), from), join(String(dir), to), mode);
+      expect(readFileSync(join(String(dir), "file"), "utf8")).toBe(contents);
+      expect(readlinkSync(join(String(dir), "link"))).toBe("file");
+    });
+  });
+
   it("constants are right", () => {
     expect(fs.constants.COPYFILE_EXCL).toBe(1);
     expect(fs.constants.COPYFILE_FICLONE).toBe(2);

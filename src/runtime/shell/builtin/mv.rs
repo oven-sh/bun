@@ -396,14 +396,18 @@ impl ShellMvBatchedTask {
             dst_dir,
             dst,
             O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC | O::NOFOLLOW,
-            mode & 0o7777,
+            mode & 0o777,
         )?;
         let _ = bun_sys::preallocate_file(out.file.fd().native(), 0, st.st_size as _);
         bun_sys::copy_file(in_.fd(), out.file.fd())?;
         #[cfg(unix)]
         {
             // `fchown` first: Linux clears S_ISUID/S_ISGID on chown.
-            let _ = bun_sys::fchown(out.file.fd(), st.st_uid as _, st.st_gid as _);
+            let mode = match bun_sys::fchown(out.file.fd(), st.st_uid as _, st.st_gid as _) {
+                Ok(()) => mode,
+                // The copy is ours now, so with these it would run as us.
+                Err(_) => mode & !(S::ISUID | S::ISGID),
+            };
             let _ = bun_sys::fchmod(out.file.fd(), mode & 0o7777);
         }
         out.keep();

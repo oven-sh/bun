@@ -603,6 +603,8 @@ pub(crate) fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
                 Goal::Expression => bun_sema_parser::Goal::Expression,
                 Goal::Declaration => bun_sema_parser::Goal::Declaration,
                 Goal::Type => bun_sema_parser::Goal::Type,
+                Goal::Pattern => bun_sema_parser::Goal::Pattern,
+                Goal::Parameters => bun_sema_parser::Goal::Parameters,
             },
             from: part.from,
             until: part.until,

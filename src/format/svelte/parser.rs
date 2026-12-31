@@ -1,5 +1,5 @@
-//! Svelte's `compiler/phases/1-parse`, 5.57: `index.js`, `state/*.js`, `read/{expression,context,script,options}.js`,
-//! `utils/bracket.js`. Loose mode isn't ported.
+//! Svelte's `compiler/phases/1-parse`, 5.64: `index.js`, `state/*.js`, `read/{expression,context,script,options}.js`.
+//! Loose mode isn't ported.
 //!
 //! Only a JavaScript parser can tell where an expression ends. That's what [`Js`] is for.
 
@@ -67,12 +67,10 @@ pub(crate) trait Js {
     fn statement_at(&mut self, text: &[u8], at: usize) -> std::result::Result<Statement, usize>;
     /// Parses one type. Returns its span, and true if there's a comment before or inside it.
     fn type_at(&mut self, text: &[u8], at: usize) -> std::result::Result<(Span, bool), usize>;
-    /// Checks `pattern`, which is in brackets or braces, as the left side of an assignment. Returns true if it
-    /// contains a comment.
-    fn check_pattern(&mut self, text: &[u8], pattern: Span) -> std::result::Result<bool, usize>;
-    /// Checks `parameters`, which run from a `<` or `(` to a `)`, as an arrow function's parameters.
-    fn check_parameters(&mut self, text: &[u8], parameters: Span)
-    -> std::result::Result<(), usize>;
+    /// Parses one destructuring pattern. Returns its end, and true if it contains a comment.
+    fn pattern_at(&mut self, text: &[u8], at: usize) -> std::result::Result<(usize, bool), usize>;
+    /// Parses a function's parameters, which start at a `<` or `(`, and returns the end of their `)`.
+    fn parameters_at(&mut self, text: &[u8], at: usize) -> std::result::Result<usize, usize>;
 }
 
 const VOID_ELEMENT_NAMES: [&[u8]; 16] = [
@@ -595,87 +593,6 @@ impl<'a> Parser<'a, '_> {
         Ok(self.read_whole_expression()?.expression)
     }
 
-    // ───────────── utils/bracket.js ─────────────
-
-    /// `match_bracket`. `is_angle` means the brackets are `<` and `>`. Returns the end of the pair that opens at
-    /// `start`.
-    fn match_bracket(&self, start: usize, is_angle: bool) -> Result<usize> {
-        // The brackets that are currently open.
-        let mut open: Vec<u8> = Vec::new();
-        let text = self.template();
-        let mut i = start;
-        // `open.len()` at the `${` of each enclosing template literal.
-        let mut floors: Vec<usize> = vec![0];
-        while i < text.len() {
-            let char = text[i];
-            i += 1;
-            if matches!(char, b'\'' | b'"' | b'`') {
-                // `${`
-                if self.match_quote(&mut i, char)? {
-                    floors.push(open.len());
-                }
-                continue;
-            }
-            match (floors.len() > 1 || !is_angle, char) {
-                (true, b'}' | b')' | b']') | (false, b'>') => {}
-                (true, b'{' | b'(' | b'[') | (false, b'<') => {
-                    open.push(char);
-                    continue;
-                }
-                _ => continue,
-            }
-            let floor = floors.last().copied().unwrap_or(0);
-            let popped = (open.len() > floor).then(|| open.pop()).flatten();
-            let (expected, message) = match popped {
-                Some(b'{') => (b'}', Message::ExpectedClosingBrace),
-                Some(b'(') => (b')', Message::ExpectedClosingParenthesis),
-                Some(b'[') => (b']', Message::ExpectedClosingBracket),
-                Some(b'<') => (b'>', Message::ExpectedEndOfTag),
-                _ => (0, Message::UnexpectedToken),
-            };
-            if char != expected {
-                return fail(message, i - 1);
-            }
-            if open.len() == floor {
-                if floors.len() == 1 {
-                    return Ok(i);
-                }
-                // A template's `${..}` ends here, so continue with the template.
-                floors.pop();
-                if self.match_quote(&mut i, b'`')? {
-                    floors.push(open.len());
-                }
-            }
-        }
-        fail(Message::UnexpectedEnd, text.len())
-    }
-
-    /// `match_quote`. Scans from just after the opening quote to the end of the string, or to a `${`. For a `${` it
-    /// stops before the `{` and returns `true`.
-    fn match_quote(&self, i: &mut usize, quote: u8) -> Result<bool> {
-        let text = self.template();
-        let start = *i;
-        let mut is_escaped = false;
-        while *i < text.len() {
-            let char = text[*i];
-            *i += 1;
-            if is_escaped {
-                is_escaped = false;
-                continue;
-            }
-            if char == quote {
-                return Ok(false);
-            }
-            if char == b'\\' {
-                is_escaped = true;
-            }
-            if quote == b'`' && char == b'$' && text.get(*i) == Some(&b'{') {
-                return Ok(true);
-            }
-        }
-        fail(Message::UnclosedString, start)
-    }
-
     // ───────────── read/context.js ─────────────
 
     /// `read_type_annotation`. Returns its span, and true if it contains a comment.
@@ -724,11 +641,11 @@ impl<'a> Parser<'a, '_> {
         if !matches!(self.text.get(start), Some(b'{' | b'[')) || start >= self.len {
             return fail(Message::ExpectedPattern, start);
         }
-        self.index = self.match_bracket(start, false)?;
-        let span = Span::new(start, self.index);
         let template = self.template();
-        let has_comments = match self.js.check_pattern(template, span) {
-            Ok(has_comments) => has_comments,
+        let has_comments;
+        (self.index, has_comments) = match self.js.pattern_at(template, start) {
+            Ok(pattern) => pattern,
+            Err(at) if at == self.len => return fail(Message::UnexpectedEnd, at),
             Err(at) => return fail(Message::UnexpectedToken, at),
         };
         let annotation = self.read_type_annotation()?;
@@ -1653,8 +1570,7 @@ impl<'a> Parser<'a, '_> {
             Some(b';') => semicolon + 1,
             _ => end,
         };
-        self.index = end;
-        self.allow_whitespace();
+        self.index = skip_trivia(template, end);
         self.expect(Punctuator::ClosingBrace)?;
         Ok(Some(Span::new(start, end)))
     }
@@ -1839,34 +1755,27 @@ impl<'a> Parser<'a, '_> {
                 return fail(Message::ExpectedName, self.index);
             }
             self.allow_whitespace();
-            let parameters_start = self.index;
             // `{#snippet foo<T>(..)}`
-            if self.language == ScriptLanguage::TypeScript && self.matches(b"<") {
-                self.index = self.match_bracket(self.index, true)?;
+            let is_generic = self.language == ScriptLanguage::TypeScript && self.matches(b"<");
+            if !is_generic && !self.matches(b"(") {
+                return self.expect(Punctuator::OpeningParenthesis);
             }
-            self.allow_whitespace();
-            self.expect(Punctuator::OpeningParenthesis)?;
-            let mut parentheses = 1;
-            while self.index < self.len && (!self.matches(b")") || parentheses != 1) {
-                if self.matches(b"(") {
-                    parentheses += 1;
+            let (template, parameters_start) = (self.template(), self.index);
+            self.index = match self.js.parameters_at(template, parameters_start) {
+                Ok(end) => end,
+                Err(at) if at == self.len => return fail(Message::UnexpectedEnd, at),
+                Err(at) if is_generic && template[..at].trim_ascii_end().ends_with(b">") => {
+                    return fail(Message::ExpectedOpeningParenthesis, at);
                 }
-                if self.matches(b")") {
-                    parentheses -= 1;
-                }
-                self.index += 1;
-            }
-            self.expect(Punctuator::ClosingParenthesis)?;
-            let (template, parameters) = (self.template(), Span::new(parameters_start, self.index));
-            if let Err(at) = self.js.check_parameters(template, parameters) {
-                return fail(Message::UnexpectedToken, at);
-            }
+                Err(at) => return fail(Message::UnexpectedToken, at),
+            };
+            let end_of_parameters = self.index as u32;
             self.allow_whitespace();
             self.expect(Punctuator::ClosingBrace)?;
             let body = self.tree.add_fragment();
             let kind = Kind::SnippetBlock {
                 expression: name,
-                end_of_parameters: parameters.end,
+                end_of_parameters,
                 body,
             };
             self.add_block(kind, start, body);
@@ -2227,6 +2136,22 @@ impl<'a> Parser<'a, '_> {
                     }
                 }
                 b"tag" => return fail(Message::DeprecatedTagOption, at),
+                b"customRenderer" => {
+                    // A string or `null`.
+                    let is_fine = match value.parts() {
+                        &[only] => match self.tree[only].kind {
+                            Kind::ExpressionTag(it) => {
+                                it.kind == ExpressionKind::StringLiteral
+                                    || it.span.of(self.text) == b"null"
+                            }
+                            _ => true,
+                        },
+                        _ => false,
+                    };
+                    if !is_fine {
+                        return fail(Message::InvalidOptionValue, at);
+                    }
+                }
                 b"customElement" => {
                     // A text, an object, or `null`.
                     let is_fine =

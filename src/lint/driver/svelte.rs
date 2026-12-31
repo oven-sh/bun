@@ -1680,7 +1680,7 @@ fn nested_too_deeply() -> LintResult {
     }
 }
 
-/// The text Svelte 5.57 reports when it rejects what `message` describes at `at` in `text`, with the link it adds, and
+/// The text Svelte 5.64 reports when it rejects what `message` describes at `at` in `text`, with the link it adds, and
 /// the position it reports. `None` if that isn't known: Svelte reports it in more than one way, or keeps reading. Of
 /// acorn's errors, only the most common one is reproduced in Svelte's words.
 fn svelte_text(message: Message, at: u32, text: &[u8]) -> Option<(Vec<u8>, u32)> {
@@ -1705,7 +1705,6 @@ fn svelte_text(message: Message, at: u32, text: &[u8]) -> Option<(Vec<u8>, u32)>
     };
     let said = match message {
         Message::ExpectedClosingBrace => expected(b"}"),
-        Message::ExpectedClosingBracket => expected(b"]"),
         Message::ExpectedEndOfTag => expected(b">"),
         Message::ExpectedOpeningParenthesis => expected(b"("),
         Message::ExpectedClosingParenthesis => expected(b")"),
@@ -1751,12 +1750,6 @@ fn svelte_text(message: Message, at: u32, text: &[u8]) -> Option<(Vec<u8>, u32)>
         Message::ExpectedPattern => svelte(
             b"expected_pattern",
             &[b"Expected identifier or destructure pattern"],
-        ),
-        // After the quote of a string in a pattern. Svelte reads an unclosed quote in a script's or style's start tag
-        // as part of the value.
-        Message::UnclosedString if !matches!(rest.first(), Some(b'"' | b'\'')) => svelte(
-            b"unterminated_string_constant",
-            &[b"Unterminated string constant"],
         ),
         Message::UnknownSvelteElement => svelte(
             b"svelte_meta_invalid_tag",
@@ -1883,6 +1876,7 @@ fn svelte_text(message: Message, at: u32, text: &[u8]) -> Option<(Vec<u8>, u32)>
             let values: &[u8] = match name_behind(0) {
                 b"namespace" => b"\"html\", \"mathml\" or \"svg\"",
                 b"css" => b"\"injected\"",
+                b"customRenderer" => b"a string or null",
                 _ => b"true or false",
             };
             svelte(

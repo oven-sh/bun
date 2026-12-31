@@ -296,7 +296,7 @@ impl FromParser<'_> {
     ) -> Result<R, usize> {
         let language = match goal {
             Goal::Type => ScriptLanguage::TypeScript,
-            Goal::Expression | Goal::Declaration => self.language,
+            _ => self.language,
         };
         loop {
             let part = Part {
@@ -358,26 +358,6 @@ impl FromParser<'_> {
                 }
             }
         }
-    }
-
-    /// Parses `program` and calls `read` with its first statement. `at` is the offset in the component of `program`'s
-    /// second byte.
-    fn program<R>(
-        &mut self,
-        (program, at): (&[u8], u32),
-        read: impl for<'b> Fn(&'b File<'b>, StmtKind<'b>) -> Option<R>,
-    ) -> Result<R, usize> {
-        let (mut result, mut typescript_at) = (None, None);
-        self.parse.module(self.path(), program, &mut |file| {
-            typescript_at = typescript_in(file);
-            if !file.has_parse_errors() && typescript_at.is_none() {
-                result = (file.body().iter().next()).and_then(|it| read(file, it.kind()));
-            }
-        });
-        let in_component = |it: u32| (at + it) as usize - 1;
-        self.typescript_at =
-            typescript_at.map(|(stops, it)| (in_component(stops), in_component(it)));
-        result.ok_or_else(|| self.typescript_at.map_or(at as usize, |it| it.0))
     }
 }
 
@@ -494,21 +474,17 @@ impl Js for FromParser<'_> {
         )
     }
 
-    fn check_pattern(&mut self, text: &[u8], pattern: Span) -> Result<bool, usize> {
-        let program = [b"(", pattern.of(text), b" = 1\n)"].concat();
-        self.program((&program, pattern.start), |file, _| {
-            Some(file.comments().next().is_some())
+    fn pattern_at(&mut self, text: &[u8], at: usize) -> Result<(usize, bool), usize> {
+        self.part((text.len(), at), Goal::Pattern, |file, _, end| {
+            let mut comments = file.comments().into_iter().map(|it| it.span());
+            let has_comments = comments.any(|it| at + it.end as usize <= end as usize);
+            (!file.has_parse_errors()).then_some((end as usize, has_comments))
         })
     }
 
-    fn check_parameters(&mut self, text: &[u8], parameters: Span) -> Result<(), usize> {
-        let program = [b"(", parameters.of(text), b" => {}\n)"].concat();
-        self.program(
-            (&program, parameters.start),
-            |_, statement| match statement {
-                StmtKind::Expr(e) if matches!(e.kind(), ExprKind::Fn(_)) => Some(()),
-                _ => None,
-            },
-        )
+    fn parameters_at(&mut self, text: &[u8], at: usize) -> Result<usize, usize> {
+        self.part((text.len(), at), Goal::Parameters, |file, _, end| {
+            (!file.has_parse_errors()).then_some(end as usize)
+        })
     }
 }

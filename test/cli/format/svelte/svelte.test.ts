@@ -1,6 +1,6 @@
 // Runs alone: it judges by the processor seconds of a run.
 // Tests for Svelte components. The formatter is a port of prettier-plugin-svelte 4.1.1, which oxfmt calls too, and of
-// Svelte 5.57's parser. cases.json has inputs with the output of Prettier 3.9.9 with the plugin, and of oxfmt 0.72.
+// Svelte 5.64's parser. cases.json has inputs with the output of Prettier 3.9.9 with the plugin, and of oxfmt 0.72.
 // test/cli/format/oracle/svelte/make-fixtures.ts generates it. A case without an output is one that they reject.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
@@ -620,6 +620,8 @@ exports.format = async text => "<!-- by Prettier -->\\n" + text;
     ["{@debug a /* b */, c}\n", "{@debug a /* b */, c}\n", "{@debug a, c}\n"],
     ["{@debug /* b */ a}\n", "{@debug /* b */ a}\n", "{@debug a}\n"],
     ["{@debug a // b\n}\n", "{@debug a // b\n}\n", "{@debug a}\n"],
+    ["{const a = 1 /* b */}\n", "{const a = 1 /* b */}\n", "{const a = 1}\n"],
+    ["{let a = 1 // b\n}\n", "{let a = 1 // b\n}\n", "{let a = 1}\n"],
     ["<p on:click={a  /* b */}>c</p>\n", "<p on:click={a /* b */}>c</p>\n", "<p on:click={a}>c</p>\n"],
     ["<p on:click={/* b */ (a)}>c</p>\n", "<p on:click={/* b */ a}>c</p>\n", "<p on:click={a}>c</p>\n"],
     ["<p bind:a={c  /* b */}>d</p>\n", "<p bind:a={c /* b */}>d</p>\n", "<p bind:a={c}>d</p>\n"],

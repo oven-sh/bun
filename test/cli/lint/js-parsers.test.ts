@@ -3467,6 +3467,44 @@ describe.concurrent("bun lint with svelte-eslint-parser", () => {
       "<style></style><style></style>",
       "1:15 A component can have a single top-level `<style>` element\nhttps://svelte.dev/e/style_duplicate",
     ],
+    [
+      "comments at the end of a declaration tag",
+      "{const a = 1 /* } */}{let b = a // }\n}{const c = b /* d */;}{a}{b}{c}{e}",
+      "2:34 'e' is not defined.",
+    ],
+    [
+      "brackets in the comments, strings and regular expressions of a pattern",
+      `${declared}{#each items as { a /* } */, b = "}", c = /[}]/ }, i (a)}{a}{b}{c}{i}{d}{/each}`,
+      "1:129 'd' is not defined.",
+    ],
+    [
+      "a property as the target of a pattern",
+      `${declared}{#each items as { a: x.b }}{/each}`,
+      "1:80 Unexpected token\nhttps://svelte.dev/e/js_parse_error",
+    ],
+    [
+      "a snippet with open parameters",
+      "{#snippet a(b}{/snippet}",
+      "1:13 Unexpected token\nhttps://svelte.dev/e/js_parse_error",
+    ],
+    [
+      "a pattern without an end",
+      "{#each [] as { a",
+      "1:16 Unexpected end of input\nhttps://svelte.dev/e/unexpected_eof",
+    ],
+    ["parameters without an end", "{#snippet a(b", "1:13 Unexpected end of input\nhttps://svelte.dev/e/unexpected_eof"],
+    [
+      "a snippet with type parameters only",
+      `<script lang="ts"></script>{#snippet a<T>}{/snippet}`,
+      "1:41 Expected token (\nhttps://svelte.dev/e/expected_token",
+    ],
+    ["the name of a custom renderer", `<svelte:options customRenderer="a" />{b}`, "1:39 'b' is not defined."],
+    ["no custom renderer", "<svelte:options customRenderer={null} />{b}", "1:42 'b' is not defined."],
+    [
+      "a number as the custom renderer",
+      "<svelte:options customRenderer={1} />",
+      "1:16 Value must be a string or null, if specified\nhttps://svelte.dev/e/svelte_options_invalid_attribute_value",
+    ],
   ])(
     "what Svelte refuses is told in its words, where it is: %s",
     async (_, text, expected) => {
@@ -3476,6 +3514,27 @@ describe.concurrent("bun lint with svelte-eslint-parser", () => {
         messages.map(it => `${it.line}:${it.column} ${it.message.replace("Parsing error: ", "")}`).join("\n"),
       ).toBe(expected);
       expect(result.exitCode).toBe(expected ? 1 : 0);
+    },
+    timeout,
+  );
+
+  test(
+    "a snippet can have an arrow in its type parameters and a parenthesis in a string in its parameters",
+    async () => {
+      const files = {
+        ...svelteParser,
+        ...typescriptParser,
+        "eslint.config.mjs": `
+          import parser from "svelte-eslint-parser";
+          import * as ts from "@typescript-eslint/parser";
+          export default [
+            { files: ["**/*.svelte"], languageOptions: { parser, parserOptions: { parser: ts } }, rules: { "no-undef": "error" } },
+          ];`,
+        "a.svelte": `<script lang="ts"></script>{#snippet a<T extends () => void>(b: T, c = ")")}{b}{c}{d}{/snippet}`,
+      };
+      const result = await lint(files, ["-f", "json"], []);
+      expect(summary(result.raw)).toBe("a.svelte: 1:84 no-undef 'd' is not defined.");
+      expect(result.exitCode).toBe(1);
     },
     timeout,
   );

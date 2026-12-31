@@ -1129,6 +1129,34 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         Some(self.finish_expr(ExprKind::Fn(func), start))
     }
 
+    /// Parses type parameters and parameters without the rest of a function: see `Goal::Parameters`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn arrow_function_of_parameters(&mut self) -> ExprId {
+        let start = self.pos();
+        let type_params = self.type_parameters();
+        let (this_param, params) = self.parameters(0);
+        let (body, end) = (FnBody::Block(IdList::EMPTY), self.prev_end());
+        let strictness = self.strictness_of_body(body);
+        let func = self.f.add_fn(Func {
+            kind: FnKind::Arrow,
+            flags: Flags::empty(),
+            name: Atom::NONE,
+            name_pos: start,
+            type_params,
+            params,
+            this_param,
+            ret: TypeNodeId::NONE,
+            body,
+            anchor: end,
+            start,
+            text_start: start,
+            strictness,
+        });
+        self.f.body_starts.push((func, end));
+        self.finish_expr(ExprKind::Fn(func), start)
+    }
+
     /// `typeHasArrowFunctionBlockingParseError`, for a type in which an error was reported.
     #[cold]
     fn has_arrow_function_blocking_parse_error(&self, mut ty: TypeNodeId) -> bool {

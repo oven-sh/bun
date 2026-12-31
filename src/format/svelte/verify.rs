@@ -565,6 +565,7 @@ impl Check<'_, '_> {
             }
             Kind::DeclarationTag(declaration) => {
                 self.reader.mark(57);
+                self.count_comments(declaration.end, whole.end);
                 return self.code(STATEMENT, *declaration, &[]);
             }
             Kind::DebugTag(names) => {

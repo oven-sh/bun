@@ -2042,16 +2042,23 @@ impl<'a, 'o> Printer<'a, 'o> {
                     forbids_trailing_comment: false,
                 }),
             ),
-            Kind::DeclarationTag(declaration) => tag(
-                "{",
-                Self::code(Js {
-                    text: self.js_text(declaration.start, declaration.end),
-                    kind: JsKind::Statement,
-                    place: JsPlace::Elsewhere,
-                    remove_parentheses: false,
-                    forbids_trailing_comment: true,
-                }),
-            ),
+            Kind::DeclarationTag(declaration) => {
+                // The plugin drops the comments after the declaration.
+                let (start, end) = (declaration.end as usize, self.tree[id].end as usize);
+                if (self.text.get(start..end)).is_some_and(|it| strings::contains_char(it, b'/')) {
+                    return self.print_verbatim(id);
+                }
+                tag(
+                    "{",
+                    Self::code(Js {
+                        text: self.js_text(declaration.start, declaration.end),
+                        kind: JsKind::Statement,
+                        place: JsPlace::Elsewhere,
+                        remove_parentheses: false,
+                        forbids_trailing_comment: true,
+                    }),
+                )
+            }
             Kind::DebugTag(identifiers) => {
                 // It holds only names, commas and comments, and the plugin drops the comments.
                 let (start, end) = (self.tree[id].start as usize, self.tree[id].end as usize);

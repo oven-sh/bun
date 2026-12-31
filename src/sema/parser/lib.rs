@@ -225,6 +225,10 @@ pub enum Goal {
     Declaration,
     /// `parseType`: the type of an unnamed type alias.
     Type,
+    /// A binding pattern: a `let` without an initializer.
+    Pattern,
+    /// A function's type parameters and parameters: an arrow function with an empty body.
+    Parameters,
 }
 
 /// What a thread reuses from one file to the next: the name caches and every list's allocation.

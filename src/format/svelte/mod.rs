@@ -1,4 +1,4 @@
-//! Svelte: a port of `prettier-plugin-svelte` 4.1.1 and of the parser of Svelte 5.57. See "Svelte" in `../CLAUDE.md`.
+//! Svelte: a port of `prettier-plugin-svelte` 4.1.1 and of the parser of Svelte 5.64. See "Svelte" in `../CLAUDE.md`.
 
 pub mod ast;
 mod code;

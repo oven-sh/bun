@@ -49,16 +49,18 @@ pub(crate) fn parse_manifest<'a>(
     let mut scope = npm::registry::Scope::default();
     scope.set_url(Box::from(registry));
 
-    let maybe_package_manifest =
-        match npm::package_manifest::Serializer::load_by_file(&scope, &manifest_file) {
-            Ok(m) => m,
-            Err(err) => {
-                return Err(heap.error(format_args!(
-                    "failed to load manifest file: {}",
-                    BStr::new(err.name())
-                )));
-            }
-        };
+    let maybe_package_manifest = match npm::package_manifest::Serializer::load_by_file(
+        scope.manifest_cache_key(),
+        &manifest_file,
+    ) {
+        Ok(m) => m,
+        Err(err) => {
+            return Err(heap.error(format_args!(
+                "failed to load manifest file: {}",
+                BStr::new(err.name())
+            )));
+        }
+    };
 
     let package_manifest: npm::PackageManifest = match maybe_package_manifest {
         Some(m) => m,

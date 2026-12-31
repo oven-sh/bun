@@ -127,6 +127,8 @@ struct Complete {
     paths: Vec<Vec<u8>>,
     imports: Vec<Vec<Import>>,
     components: Vec<u32>,
+    /// [`Modules::aliases_in_cycles`], for the modules that have any.
+    aliases: FxHashMap<usize, Vec<ModuleId>>,
 }
 
 /// The extensions that oxlint tries, in oxlint's order.
@@ -1043,6 +1045,7 @@ impl<'h> Graph<'h> {
             paths: vec![Vec::new(); count],
             imports: Vec::new(),
             components: Vec::new(),
+            aliases: FxHashMap::default(),
         };
         all.imports.resize_with(count, Vec::new);
         for (id, path) in paths {
@@ -1090,8 +1093,16 @@ impl<'h> Graph<'h> {
                     .iter()
                     .any(|it| it.module.0 as usize == at && is_value(it))
         };
+        let is_in_cycle = |at: usize| sizes[all.components[at] as usize] > 1;
+        // oxlint's modules are real paths already.
+        if self.flavor() == Flavor::EslintPluginImport {
+            all.aliases = self.find_aliases(&all, &is_in_cycle);
+        }
         let is_checked = |at: usize| {
-            is_always_checked[at] || sizes[all.components[at] as usize] > 1 || imports_itself(at)
+            is_always_checked[at]
+                || is_in_cycle(at)
+                || imports_itself(at)
+                || all.aliases.contains_key(&at)
         };
         let to_relint = linted_as
             .into_iter()
@@ -1101,6 +1112,37 @@ impl<'h> Graph<'h> {
             .collect();
         let _ = self.complete.set(all);
         to_relint
+    }
+
+    /// [`Complete::aliases`]
+    fn find_aliases(
+        &self,
+        all: &Complete,
+        is_in_cycle: &dyn Fn(usize) -> bool,
+    ) -> FxHashMap<usize, Vec<ModuleId>> {
+        let real_path = |at: usize| self.real(all.paths[at].clone());
+        let imports = |at: usize| all.imports[at].iter().map(|it| it.module.0 as usize);
+        let mut in_cycles: FxHashMap<Vec<u8>, Vec<usize>> = FxHashMap::default();
+        for at in (0..all.paths.len()).filter(|&at| is_in_cycle(at)) {
+            in_cycles.entry(real_path(at)).or_default().push(at);
+        }
+        let mut aliases: FxHashMap<usize, Vec<ModuleId>> = FxHashMap::default();
+        if in_cycles.is_empty() {
+            return aliases;
+        }
+        for at in (0..all.paths.len()).filter(|&at| !all.imports[at].is_empty()) {
+            for &other in in_cycles.get(&real_path(at)).into_iter().flatten() {
+                // The same specifier can resolve to a different file from each link.
+                let is_imported =
+                    |next: usize| imports(at).any(|it| real_path(it) == real_path(next));
+                let mut next_in_cycle =
+                    imports(other).filter(|&it| all.components[it] == all.components[other]);
+                if other != at && next_in_cycle.any(is_imported) {
+                    aliases.entry(at).or_default().push(ModuleId(other as u32));
+                }
+            }
+        }
+        aliases
     }
 
     /// Returns when all files that the records lead to have been read.
@@ -1531,6 +1573,13 @@ impl Modules for Graph<'_> {
             .and_then(|it| it.components.get(module.0 as usize))
             .copied()
             .unwrap_or(u32::MAX)
+    }
+
+    fn aliases_in_cycles(&self, module: ModuleId) -> &[ModuleId] {
+        self.complete
+            .get()
+            .and_then(|it| it.aliases.get(&(module.0 as usize)))
+            .map_or(&[], |it| &it[..])
     }
 
     fn package_json(&self, path: &[u8]) -> Option<&Json> {

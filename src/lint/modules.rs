@@ -219,7 +219,7 @@ pub trait Modules: Sync {
     /// Records the imports of the file at `path`. A later call for the same path overwrites an earlier one.
     ///
     /// With `is_always_checked`, the file is linted again whatever it imports. Otherwise it's linted again only if it's
-    /// in a cycle of modules that import values from each other. Passing true in any one call is enough.
+    /// in a cycle of value imports, or an [alias](Modules::aliases_in_cycles) is. Passing true in any one call is enough.
     fn record(&self, path: &[u8], requests: &[Request], is_always_checked: bool, flavor: Flavor);
 
     /// With [`Flavor::EslintPluginImport`]: sets how specifiers are resolved, both in the linted files and in the files
@@ -264,6 +264,9 @@ pub trait Modules: Sync {
     /// The module's strongly connected component. Two modules get the same number if each imports values from the
     /// other, directly or transitively.
     fn component(&self, module: ModuleId) -> u32;
+
+    /// The file's other paths through symbolic links that are in a cycle, by way of a file that `module` imports too.
+    fn aliases_in_cycles(&self, module: ModuleId) -> &[ModuleId];
 
     /// Resolves `specifier` from the file at `from` to an absolute path with `/` separators. Can be called at any time.
     /// As in eslint-import-resolver-node, a file found through a relative entry of [`Lookup::NodeWith`]'s `paths` is

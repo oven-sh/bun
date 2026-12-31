@@ -179,6 +179,86 @@ describe.concurrent("certificate authority", () => {
     expect(err).not.toContain("DEPTH_ZERO_SELF_SIGNED_CERT");
     expect(await exited).toBe(0);
   });
+  // https://github.com/oven-sh/bun/issues/51759
+  describe("a cafile with a block that does not parse", () => {
+    const pem = (base64: string, label = "CERTIFICATE") =>
+      `-----BEGIN ${label}-----\n${base64.replace(/.{1,64}/g, "$&\n")}-----END ${label}-----\n`;
+    const registryCa = tls.cert.trim() + "\n";
+    const otherCa = readFileSync(join(import.meta.dir, "../../js/node/test/fixtures/keys/ca1-cert.pem"), "utf8");
+    // OpenSSL parses a version 1 certificate that has extensions. BoringSSL does not.
+    const der = Buffer.from(otherCa.replace(/-----[^-]+-----|\s/g, ""), "base64");
+    der[der.indexOf("a003020102", 0, "hex") + 4] = 0;
+    const unparsable = pem(der.toString("base64"));
+
+    async function install(cafile: string, ...args: string[]) {
+      const { packageDir, packageJson, env } = await setupTest();
+      using server = Bun.serve({ port: 0, fetch: mockRegistryFetch(), ...tls });
+      const dependencies = { "no-deps": `https://localhost:${server.port}/no-deps-1.0.0.tgz` };
+      await Promise.all([
+        write(packageJson, JSON.stringify({ name: "foo", dependencies })),
+        write(join(packageDir, ".npmrc"), "cafile=ca.pem\n"),
+        write(join(packageDir, "ca.pem"), cafile),
+        write(join(packageDir, "extra-ca"), registryCa),
+      ]);
+      await using proc = spawn({
+        cmd: [bunExe(), "install", ...args],
+        cwd: packageDir,
+        stderr: "pipe",
+        // The default trust store accepts the registry, so an install that fails did not fall back to it.
+        env: { ...env, NODE_EXTRA_CA_CERTS: join(packageDir, "extra-ca"), BUN_CONFIG_HTTP_RETRY_COUNT: "0" },
+      });
+      const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const output = (out + err).replaceAll(join(packageDir, "ca.pem"), "ca.pem");
+      return {
+        installed: existsSync(join(packageDir, "node_modules", "no-deps", "package.json")),
+        warnings: output.match(/^warn: .*/gm) ?? ([] as string[]),
+        error: output.match(/^error: (.*)/m)?.[1],
+        exitCode,
+      };
+    }
+
+    const lineAfter = (text: string) => text.split("\n").length;
+    test.each([
+      ["a certificate at the start", unparsable + registryCa, [1]],
+      ["a certificate in the middle", otherCa + unparsable + registryCa, [lineAfter(otherCa)]],
+      ["a certificate at the end", registryCa + unparsable.trim(), [lineAfter(registryCa)]],
+      ["a certificate among comments and CRLF", `# a\n${unparsable}# b\n${registryCa}`.replaceAll("\n", "\r\n"), [2]],
+      ["invalid base64, twice", pem("!;") + pem("!;") + registryCa, [1, 4]],
+      ["a certificate with no END line", "-----BEGIN CERTIFICATE-----\nAAAA\n" + registryCa, [1]],
+      ["a private key", registryCa + pem("AAAA", "EC PRIVATE KEY"), []],
+      ["two certificates with no newline between them", otherCa.trim() + registryCa, []],
+      ["followed by a byte order mark", unparsable + "\ufeff" + registryCa, [1]],
+      ["followed by a space", unparsable + " " + registryCa, [1]],
+      ["followed by an X509 CERTIFICATE", unparsable + registryCa.replaceAll("CERTIFICATE", "X509 CERTIFICATE"), [1]],
+    ])("installs if it is %s", async (_, cafile, lines) => {
+      const warnings = lines.map(
+        line => `warn: skipping the certificate on line ${line} of the CA file 'ca.pem': it can't be parsed`,
+      );
+      expect(await install(cafile)).toEqual({ installed: true, warnings, error: undefined, exitCode: 0 });
+    });
+
+    test("does not warn with --silent", async () => {
+      const result = await install(unparsable + registryCa, "--silent");
+      expect(result).toEqual({ installed: true, warnings: [], error: undefined, exitCode: 0 });
+    });
+
+    const untrusted = expect.stringContaining("DEPTH_ZERO_SELF_SIGNED_CERT");
+    const notLoaded = "could not load the CA file 'ca.pem': it can't be read, or it holds no valid PEM certificate";
+    test.each([
+      ["no certificate parses", unparsable, notLoaded],
+      ["the only certificate starts on its BEGIN line", registryCa.replace("\n", ""), notLoaded],
+      ["the other certificates did not sign the registry's", unparsable + otherCa, untrusted],
+      ["the registry's CA is commented out", `${unparsable}${otherCa}#${registryCa}`, untrusted],
+      ["the file has trust settings", unparsable + registryCa + pem("AAAA", "TRUSTED CERTIFICATE"), notLoaded],
+    ])("fails if %s", async (_, cafile, error) => {
+      expect(await install(cafile)).toMatchObject({ installed: false, error, exitCode: 1 });
+    });
+
+    test.skipIf(isWindows)("does not read a device to its end", async () => {
+      const error = notLoaded.replace("ca.pem", "/dev/zero");
+      expect(await install("", "--cafile=/dev/zero")).toEqual({ installed: false, warnings: [], error, exitCode: 1 });
+    });
+  });
   test("valid --ca", async () => {
     const { packageDir, packageJson, env } = await setupTest();
     using server = Bun.serve({

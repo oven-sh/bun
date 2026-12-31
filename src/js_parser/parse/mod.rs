@@ -19,6 +19,7 @@ use crate::Error;
 
 use bun_ast::LexerLog as _;
 
+use crate::erased_names::ErasedName;
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
@@ -1046,15 +1047,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !opts.is_typescript_declare {
                 name.as_mut().unwrap().ref_ =
                     p.declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text);
+            } else {
+                p.declare_erased_name(name_text, ErasedName::AmbientValue);
             }
         }
 
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc);
+
         // Even anonymous classes can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let _ = p.skip_type_script_type_parameters(
-                TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
-                    | TypeParameterFlag::ALLOW_CONST_MODIFIER,
-            )?;
+            let _ = p.skip_type_script_type_parameters(TypeParameterFlag::CLASS)?;
         }
         let mut class_opts = ParseClassOptions {
             allow_ts_decorators: true,
@@ -1065,7 +1067,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class_opts.ts_decorators = dec.values;
         }
 
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::ClassName, loc);
         let class = p.parse_class(class_keyword, name, &class_opts)?;
 
         if Self::IS_TYPESCRIPT_ENABLED {

@@ -103,9 +103,16 @@ pub struct ParseTask<'a> {
     // Borrows package_json (resolver arena); valid for the bundle pass.
     pub(crate) package_version: ast::StoreStr,
     pub(crate) package_name: ast::StoreStr,
-    pub(crate) is_entry_point: bool,
+    pub(crate) entry_point: Option<EntryPointRole>,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryPointRole {
+    Regular,
+    /// An entry point of an executable that is the main module only in a Worker or a `fork()` that starts with it.
+    Extra,
 }
 
 pub enum ParseTaskStage<'a> {
@@ -284,7 +291,7 @@ impl<'a> ParseTask<'a> {
                 callback: io_task_callback,
             },
             stage: ParseTaskStage::NeedsSourceCode,
-            is_entry_point: false,
+            entry_point: None,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: resolve_result.plugin_data,
@@ -329,7 +336,7 @@ impl Default for ParseTask<'_> {
             ts_config: Default::default(),
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
-            is_entry_point: false,
+            entry_point: None,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: None,
@@ -628,7 +635,7 @@ pub mod parse_worker {
             ts_config: Default::default(),
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
-            is_entry_point: false,
+            entry_point: None,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: None,
@@ -2314,9 +2321,12 @@ pub mod parse_worker {
 
         // For files that are not user-specified entrypoints, set `import.meta.main` to `false`.
         // Entrypoints will have `import.meta.main` set as "unknown", unless we use `--compile`,
-        // in which we inline `true`.
-        if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
-            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server);
+        // in which we inline `true` for the one that the executable starts with.
+        let is_entry_point = task.entry_point.is_some();
+        let is_inlined = topts.inline_entrypoint_import_meta_main
+            && task.entry_point != Some(EntryPointRole::Extra);
+        if is_inlined || !is_entry_point {
+            opts.import_meta_main_value = Some(is_entry_point && !topts.has_dev_server);
         } else if target == options::Target::Node
             || (output_format == options::Format::Iife && !target.is_bun())
         {
@@ -2336,7 +2346,7 @@ pub mod parse_worker {
             }
         }
         opts.module_type = task.module_type;
-        opts.is_entry_point = task.is_entry_point;
+        opts.is_entry_point = is_entry_point;
         if !task.source_index.is_runtime() {
             opts.trivia = topts.trivia_options();
         }

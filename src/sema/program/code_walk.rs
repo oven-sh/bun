@@ -1233,15 +1233,17 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     }
 
     fn read(&self, batch: Vec<u32>) {
-        let paths = self.paths_of(&batch);
-        for (index, path) in batch.into_iter().zip(paths) {
-            self.read_one(index, path);
+        let keys = self.keys_of(&batch);
+        for (index, key) in batch.into_iter().zip(keys) {
+            self.read_one(index, key);
         }
     }
 
-    fn read_one(&self, index: u32, path: &[u8]) {
-        match self.context.host.read_code(path) {
+    fn read_one(&self, index: u32, key: LoadKey<'_>) {
+        let host = self.context.host;
+        match host.read_code(key.path) {
             CodeRead::Text(text) => {
+                let text = host.run_before_parse(key.path, key.loader, text);
                 self.state.lock().ready.push_back((index, text));
                 self.has_changed.notify_one();
             }
@@ -1254,14 +1256,25 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
     }
 
     fn read_deferred(&self, files: Vec<u32>) {
+        let host = self.context.host;
         let texts: FxHashMap<Vec<u8>, Cow<'static, [u8]>> =
-            (self.context.host.finish_deferred_reads().into_iter()).collect();
-        let paths = self.paths_of(&files);
-        let ready: Vec<(u32, Cow<'static, [u8]>)> = (files.into_iter().zip(paths))
-            .map(|(index, path)| (index, texts.get(path).cloned().unwrap_or_default()))
+            (host.finish_deferred_reads().into_iter()).collect();
+        let keys = self.keys_of(&files);
+        let ready: Vec<(u32, Cow<'static, [u8]>)> = (files.into_iter().zip(keys))
+            .map(|(index, key)| {
+                let file = host.file_of_module(key.path);
+                let text = texts.get(file).cloned().unwrap_or_default();
+                (index, host.run_before_parse(key.path, key.loader, text))
+            })
             .collect();
         self.state.lock().ready.extend(ready);
         self.has_changed.notify_all();
+    }
+
+    fn keys_of(&self, files: &[u32]) -> Vec<LoadKey<'r>> {
+        let state = self.state.lock();
+        let key_of = |&index: &u32| state.files[index as usize].target.key;
+        files.iter().map(key_of).collect()
     }
 
     fn paths_of(&self, files: &[u32]) -> Vec<&'r [u8]> {

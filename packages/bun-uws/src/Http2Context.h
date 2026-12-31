@@ -369,6 +369,7 @@ public:
     /* An open stream has a timeout of its own, so idleTimeoutS depends on which streams are open. */
     bool customTimeouts = false;
     IdleTimeout idleTimer;
+    RemoteAddress remoteAddress;
 
     Http2Connection(us_socket_t *socket, Http2Context *context) : s(socket), ctx(context) {}
 

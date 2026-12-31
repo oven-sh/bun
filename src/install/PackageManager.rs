@@ -2533,6 +2533,7 @@ pub fn init(
     http::http_thread::init(&http::http_thread::InitOpts {
         ca,
         abs_ca_file_name: abs_ca_file_name_static,
+        silent: manager.options.log_level.is_silent(),
         on_init_error: http_thread_on_init_error,
         ..Default::default()
     });

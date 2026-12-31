@@ -1,13 +1,23 @@
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
-use bun_lint_react_compiler::{ErrorCategory, Flavor, rule};
+use bun_lint_react_compiler::{EffectDependencies, ErrorCategory, Flavor, rule, want_effect_dependencies};
 
 /// A React Compiler rule, which reports the diagnostics of one category. `RULE` below `RULES.len()` is oxlint's
 /// `react/..` rule for that entry of [`RULES`]. From `RULES.len()` on it's eslint-plugin-react-hooks' `react-hooks/..`
 /// rule for the same entries.
 ///
-/// The plugin's rule has one option, an object that's merged into the compiler's options. It's ignored here.
-pub struct CompilerRule<const RULE: usize = 0>;
+/// The plugin's rule has one option, an object that's merged into the compiler's options. Only one key is read here.
+pub struct CompilerRule<const RULE: usize = 0> {
+    effect_dependencies: Option<EffectDependencies>,
+}
+
+fn invalid_effect_dependencies(value: &Json) -> Vec<u8> {
+    let mut message =
+        br#""environment.validateExhaustiveEffectDependencies" must be "off", "all", "missing-only" or "extra-only", not "#
+            .to_vec();
+    value.stringify(&mut message);
+    message
+}
 
 /// (name, category, its kind in oxlint, whether it's in the plugin's `recommended` config)
 const RULES: [(&str, ErrorCategory, Kind, bool); 26] = [
@@ -42,6 +52,8 @@ const RULES: [(&str, ErrorCategory, Kind, bool); 26] = [
 impl<const RULE: usize> CompilerRule<RULE> {
     const FLAVOR: Flavor = if RULE < RULES.len() { Flavor::Oxlint } else { Flavor::Eslint };
     const CATEGORY: ErrorCategory = RULES[RULE % RULES.len()].1;
+    const READS_EFFECT_DEPENDENCIES: bool =
+        matches!((Self::FLAVOR, Self::CATEGORY), (Flavor::Eslint, ErrorCategory::EffectExhaustiveDependencies));
 }
 
 impl<const RULE: usize> Rule for CompilerRule<RULE> {
@@ -67,12 +79,27 @@ impl<const RULE: usize> Rule for CompilerRule<RULE> {
     const ON: On = On::new().finish();
     type State<'a> = ();
 
-    fn new(_: &Options) -> Self {
-        Self
+    fn new(options: &Options) -> Self {
+        let effect_dependencies =
+            if Self::READS_EFFECT_DEPENDENCIES { EffectDependencies::of(options).ok() } else { None };
+        Self { effect_dependencies }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        if Self::READS_EFFECT_DEPENDENCIES {
+            EffectDependencies::of(options).map_err(invalid_effect_dependencies)?;
+        }
+        Ok(())
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        rule::starts(file, Self::FLAVOR, Self::CATEGORY).then_some(())
+        if !rule::starts(file, Self::FLAVOR, Self::CATEGORY) {
+            return None;
+        }
+        if let Some(which) = self.effect_dependencies {
+            want_effect_dependencies(file, Self::FLAVOR, which);
+        }
+        Some(())
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {

@@ -142,6 +142,14 @@ declare module "bun" {
     }
 
     type LibEmptyOrBunEventTarget = LibDomIsLoaded extends true ? {} : BunEventTarget;
+
+    /** A base of `FormData`, so that lib.dom's own iterator methods replace these instead of merging as overloads. */
+    interface FormDataIterators {
+      keys(): IterableIterator<string>;
+      values(): IterableIterator<FormDataEntryValue>;
+      entries(): IterableIterator<[string, FormDataEntryValue]>;
+      [Symbol.iterator](): IterableIterator<[string, FormDataEntryValue]>;
+    }
   }
 }
 
@@ -1867,7 +1875,7 @@ declare var AbortSignal: Bun.__internal.UseLibDomIfAvailable<
   }
 >;
 
-interface FormData {
+interface FormData extends Bun.__internal.FormDataIterators {
   /** [MDN Reference](https://developer.mozilla.org/docs/Web/API/FormData/append) */
   append(name: string, value: string | Blob): void;
   append(name: string, value: string): void;
@@ -1885,9 +1893,6 @@ interface FormData {
   set(name: string, value: string): void;
   set(name: string, blobValue: Blob, filename?: string): void;
   forEach(callbackfn: (value: Bun.FormDataEntryValue, key: string, parent: FormData) => void, thisArg?: any): void;
-  keys(): IterableIterator<string>;
-  values(): IterableIterator<string>;
-  entries(): IterableIterator<[string, string]>;
 }
 declare var FormData: Bun.__internal.UseLibDomIfAvailable<"FormData", { prototype: FormData; new (): FormData }>;
 

@@ -99,6 +99,9 @@ pub struct BundleV2<'a> {
     /// The entry point patterns at the onResolve plugins: the first place held in `graph.entry_points`, and the matches.
     globs_at_plugins: Vec<(u32, Vec<Box<[u8]>>)>,
 
+    /// The place in `graph.entry_points` of the entry point that the executable starts with: the first that is no page and no stylesheet.
+    main_entry_point_slot: Option<u32>,
+
     pub(crate) imports_of_copies: Vec<crate::scanned_imports::ImportOfCopy>,
 
     /// By source index.
@@ -2783,9 +2786,11 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::Resolver,
+                None,
             )
         }
 
+        /// `slot`: its place among the entry points that `Bun.build` or `bun build` was given.
         fn enqueue_entry_item_impl(
             &mut self,
             result: &_resolver::Result<'_>,
@@ -2793,6 +2798,7 @@ pub mod bv2_impl {
             target: options::Target,
             loader: Option<Loader>,
             path_source: EntryPathSource,
+            slot: Option<u32>,
         ) -> Result<Option<IndexInt>, Error> {
             let path = result.path_const().expect(
                 "resolve_entry_point rejects disabled results and FileMap results have a path",
@@ -2837,7 +2843,10 @@ pub mod bv2_impl {
             })?;
             let mut task = Box::new(ParseTask::init(result, path, source_index, self));
             task.loader = Some(loader);
-            task.is_entry_point = is_entry_point;
+            task.entry_point = is_entry_point.then_some(match (slot, self.main_entry_point_slot) {
+                (Some(slot), Some(main)) if slot > main => parse_task::EntryPointRole::Extra,
+                _ => parse_task::EntryPointRole::Regular,
+            });
             task.known_target = target;
             task.jsx.development = self
                 .transpiler_for_target(target)
@@ -2926,6 +2935,7 @@ pub mod bv2_impl {
                 records_at_plugins: ArrayHashMap::new(),
                 resolve_dirs_from_plugins: ArrayHashMap::new(),
                 globs_at_plugins: Vec::new(),
+                main_entry_point_slot: None,
                 imports_of_copies: Vec::new(),
                 data_of_on_load: Default::default(),
                 plugin_data: Default::default(),
@@ -3082,14 +3092,20 @@ pub mod bv2_impl {
 
             for entry_point in data {
                 let entry_point: &[u8] = entry_point.as_ref();
+                let slot = self.graph.entry_points.len();
+                if self.transpiler.options.compile_mode.is_executable()
+                    && !(Fs::Path::init(entry_point).loader(&self.transpiler.options.loaders))
+                        .is_some_and(|loader| loader == Loader::Html || loader.is_css())
+                {
+                    self.main_entry_point_slot.get_or_insert(slot as u32);
+                }
                 if self.enqueue_entry_point_on_resolve_plugin_if_needed(
                     entry_point,
                     self.transpiler.options.target,
                     None,
-                    Some(self.graph.entry_points.len()),
+                    Some(slot),
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
-                    let slot = self.graph.entry_points.len();
                     let files = crate::entry_point_globs::expand_one(
                         entry_point,
                         self.file_map,
@@ -3103,7 +3119,7 @@ pub mod bv2_impl {
                     continue;
                 }
 
-                let _ = self.enqueue_unmatched_entry_point(entry_point)?;
+                let _ = self.enqueue_unmatched_entry_point(entry_point, slot as u32)?;
             }
             Ok(())
         }
@@ -3124,7 +3140,7 @@ pub mod bv2_impl {
                 }
                 return;
             }
-            match self.enqueue_unmatched_entry_point(entry_point) {
+            match self.enqueue_unmatched_entry_point(entry_point, slot) {
                 Ok(EntryPointModule::New) => {
                     if let Some(source_index) = self.graph.entry_points.pop() {
                         self.set_entry_point(slot, source_index);
@@ -3147,6 +3163,7 @@ pub mod bv2_impl {
         fn enqueue_unmatched_entry_point(
             &mut self,
             entry_point: &[u8],
+            slot: u32,
         ) -> Result<EntryPointModule, Error> {
             // Check FileMap first for in-memory entry points
             if let Some(file_map) = self.file_map {
@@ -3163,7 +3180,7 @@ pub mod bv2_impl {
                     };
                     (self.transpiler_for_target(target))
                         .configure_virtual_module(&mut file_map_result);
-                    return self.enqueue_entry_point_module(&file_map_result, target);
+                    return self.enqueue_entry_point_module(&file_map_result, target, slot);
                 }
             }
 
@@ -3177,16 +3194,18 @@ pub mod bv2_impl {
                 Some(path) => self.target_of_entry_point(path),
                 None => self.transpiler.options.target,
             };
-            self.enqueue_entry_point_module(&resolved, target)
+            self.enqueue_entry_point_module(&resolved, target, slot)
         }
 
         fn enqueue_entry_point_module(
             &mut self,
             resolved: &_resolver::Result<'_>,
             target: options::Target,
+            slot: u32,
         ) -> Result<EntryPointModule, Error> {
+            let path_source = EntryPathSource::Resolver;
             if self
-                .enqueue_entry_item(resolved, true, target, None)?
+                .enqueue_entry_item_impl(resolved, true, target, None, path_source, Some(slot))?
                 .is_some()
             {
                 return Ok(EntryPointModule::New);
@@ -3213,7 +3232,7 @@ pub mod bv2_impl {
         /// An onLoad plugin made something else of an HTML entry point: it is no page. See `target_of_entry_point`.
         fn build_entry_point_for_main_target(&mut self, task: &mut ParseTask<'_>) {
             let main_target = self.transpiler.options.target;
-            if !task.is_entry_point
+            if task.entry_point.is_none()
                 || self.framework.is_some()
                 || self.dev_server.is_some()
                 || task.known_target != Target::Browser
@@ -3269,6 +3288,7 @@ pub mod bv2_impl {
             };
             // A file that a plugin resolved the record to instead keeps its own loader.
             let loader = record.loader.filter(|_| path.text == record.specifier);
+            let slot = record.import_record_index;
             let mut made_by_import = false;
             let source_index = match self.enqueue_entry_item_impl(
                 answer,
@@ -3276,6 +3296,7 @@ pub mod bv2_impl {
                 target,
                 loader,
                 EntryPathSource::OnResolvePlugin,
+                Some(slot),
             ) {
                 Ok(Some(source_index)) => {
                     // It takes the place held for it, not the end of the list.
@@ -3298,7 +3319,6 @@ pub mod bv2_impl {
                 .iter()
                 .any(|entry_point| entry_point.get() == source_index)
             {
-                let slot = record.import_record_index;
                 if made_by_import {
                     self.set_existing_entry_point(slot, source_index);
                 } else {

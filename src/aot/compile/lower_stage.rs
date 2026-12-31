@@ -716,7 +716,7 @@ impl Build<'_> {
                 let path = files.module(file).file_name();
                 let is_file_on_disk =
                     parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none());
-                (is_file_on_disk && host.is_plugin_source(path))
+                (is_file_on_disk && host.has_text_from_plugin(path))
                     .then(|| (path.to_vec(), host.read_source(path).into_owned()))
             });
             held.chain(given).collect()

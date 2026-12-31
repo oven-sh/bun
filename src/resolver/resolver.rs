@@ -136,7 +136,7 @@ use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
-use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
+use crate::tsconfig_json::{ConfigFileName, StatedJsx, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -468,6 +468,9 @@ pub struct Resolver<'a> {
     /// The importer is a file that the executable loaded from disk, so files on disk take precedence over compiled ones.
     pub resolves_for_code_from_disk: bool,
 
+    /// The folder on disk that the search starts from stands for a folder of the executable.
+    searches_from_folder_of_executable: bool,
+
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
 
@@ -591,6 +594,7 @@ impl<'a> Resolver<'a> {
             // never carried across worker init.
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
+            searches_from_folder_of_executable: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
             folder_versions: bun_collections::StringHashMap::new(),
@@ -790,6 +794,7 @@ impl<'a> Resolver<'a> {
             prefer_module_field: true,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
+            searches_from_folder_of_executable: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
             folder_versions: bun_collections::StringHashMap::new(),
@@ -1161,6 +1166,18 @@ impl<'a> Resolver<'a> {
         // The deepest comes first. The root directory has no folder below the root.
         let folders = graph.directories_of_importer(folder, base);
         std::borrow::Cow::Owned(folders.into_iter().next().unwrap_or_else(|| base.to_vec()))
+    }
+
+    /// The working directory, if the search starts from a folder of an executable that knows no root on disk.
+    fn working_directory_in_place_of_root(&mut self) -> Option<DirInfoRef> {
+        if !self.searches_from_folder_of_executable {
+            return None;
+        }
+        let graph = self.standalone_module_graph?;
+        if graph.compiled_program().is_none() || graph.root_on_disk().is_some() {
+            return None;
+        }
+        self.read_dir_info_ignore_error(Fs::FileSystem::get().top_level_dir())
     }
 
     fn result_of_module_in_executable(
@@ -1580,8 +1597,10 @@ impl<'a> Resolver<'a> {
             return ResultUnion::NotFound;
         }
 
+        this.searches_from_folder_of_executable = looks_beside_source;
         let mut tmp =
             this.resolve_without_symlinks(source_dir_normalized, import_path, kind, global_cache);
+        this.searches_from_folder_of_executable = false;
         // `bun build --compile` looks from the working directory. A package name has been walked up for, and what ended that walk stands.
         if looks_beside_source
             && matches!(tmp, ResultUnion::NotFound)
@@ -2206,6 +2225,7 @@ impl<'a> Resolver<'a> {
                         return answer;
                     }
                     let on_disk = self.folder_on_disk_of_given_folder(given);
+                    self.searches_from_folder_of_executable = is_of_executable;
                     match self.check_package_path(&on_disk, import_path, kind, global_cache) {
                         ResultUnion::Success(res) => return ResultUnion::Success(res),
                         ResultUnion::Failure(p) => return ResultUnion::Failure(p),
@@ -2937,7 +2957,15 @@ impl<'a> Resolver<'a> {
             }
 
             // Then check for the package in any enclosing "node_modules" directories
+            let mut working_directory = this.working_directory_in_place_of_root();
             loop {
+                // From above the root, the walk would reach the parents of the working directory without passing through it.
+                if let Some(skipped) = working_directory
+                    .take_if(|it| bun_paths::strip_prefix(it.abs_path, dir_info.abs_path).is_some())
+                {
+                    dir_info = skipped;
+                }
+
                 // Skip directories that are themselves called "node_modules", since we
                 // don't ever want to search for "node_modules/node_modules"
                 if dir_info.has_node_modules() {
@@ -5681,7 +5709,7 @@ impl<'a> Resolver<'a> {
                     if let Some(tsconfig) = tsconfig.as_deref_mut()
                         && !info.abs_real_path.is_empty()
                     {
-                        tsconfig.name_jsx_files_by_real_path();
+                        tsconfig.mark_jsx_files_behind_link();
                     }
                     let last = busted.and_then(|busted| busted.tsconfig_json);
                     info.tsconfig_json = tsconfig.map(|it| match last {
@@ -5785,8 +5813,8 @@ impl<'a> Resolver<'a> {
             }
 
             let mut merged_config = current;
-            merged_config.jsx_files =
-                vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
+            let base = ConfigFileName::new(&merged_config.abs_path);
+            merged_config.jsx_files = vec![(base, merged_config.jsx_flags)];
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
@@ -5808,7 +5836,7 @@ impl<'a> Resolver<'a> {
                 for (_, of_file) in &mut mc.jsx_files {
                     of_file.remove_all(parent_config.jsx_flags);
                 }
-                let path = parent_config.abs_path.clone();
+                let path = ConfigFileName::new(&parent_config.abs_path);
                 mc.jsx_files.push((path, parent_config.jsx_flags));
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {

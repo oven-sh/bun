@@ -64,9 +64,9 @@
     "src/highway/unzstd/literals.rs": "16603d39feba1bb2",
     "src/highway/unzstd/mod.rs": "1e4b2afd57edf50a",
     "src/highway/unzstd/sequences/aarch64.rs": "0c93cb3c50a6f036",
-    "src/highway/unzstd/sequences/mod.rs": "eb6610dd261c7d7b",
+    "src/highway/unzstd/sequences/mod.rs": "0d133f2518ffb17a",
     "src/highway/unzstd/sequences/tables.rs": "58a8d4ab1665e9f4",
-    "src/highway/unzstd/sequences/x86_64.rs": "89a66f2bc6b470c3",
+    "src/highway/unzstd/sequences/x86_64.rs": "764d98ca5d7d020b",
     "src/zstd/decoder/format.rs": "e23a1c7cda22b32c"
   }
 }

@@ -17,6 +17,12 @@ function spawn(data, env) {
 
 const orNull = v => (v === undefined ? null : v);
 
+const orderedNames = () =>
+  Object.keys(process.env)
+    .filter(key => key.startsWith("ORDER_"))
+    .map(key => key.slice("ORDER_".length))
+    .join("");
+
 async function main() {
   const mode = process.argv[2];
 
@@ -79,6 +85,15 @@ async function main() {
     return;
   }
 
+  if (mode === "order") {
+    for (const name of "ZAMBCQDXEF") process.env[`ORDER_${name}`] = "1";
+    const worker = await spawn({ role: "reader", mode }, SHARE_ENV);
+    const main = orderedNames();
+    const worker_after_writes = await spawn({ role: "writer", mode }, SHARE_ENV);
+    console.log(JSON.stringify({ worker, main, worker_after_writes, main_after_writes: orderedNames() }));
+    return;
+  }
+
   throw new Error(`unknown mode ${mode}`);
 }
 
@@ -133,6 +148,18 @@ async function worker() {
         .filter(k => /^\d+$/.test(k))
         .sort(),
     });
+    return;
+  }
+
+  if (mode === "order") {
+    if (role === "writer") {
+      process.env.ORDER_N = "added";
+      process.env.ORDER_A = "overwritten";
+      delete process.env.ORDER_Q;
+      delete process.env.ORDER_M;
+      process.env.ORDER_M = "added again";
+    }
+    parentPort.postMessage(orderedNames());
     return;
   }
 

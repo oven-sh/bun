@@ -63,7 +63,6 @@ public:
         Vector<Vector<FilterRegExp>> groups = {};
         // onResolve only: the filters registered without a namespace. They match an importer in any namespace.
         Vector<FilterRegExp> anyNamespace = {};
-        BunPluginTarget target { BunPluginTargetBun };
 
         Vector<FilterRegExp>* group(const String& namespaceStr, unsigned& index)
         {
@@ -105,7 +104,6 @@ public:
         Vector<FilterRegExp> fileNamespace = {};
         Vector<String> namespaces = {};
         Vector<Vector<FilterRegExp>> groups = {};
-        BunPluginTarget target { BunPluginTargetBun };
 
         PerNamespaceCallbackList fileCallbacks = {};
         Vector<PerNamespaceCallbackList> namespaceCallbacks = {};
@@ -172,18 +170,16 @@ public:
     // and whatever its JS side delivers later is dropped.
     void tombstone();
 
-    BundlerPlugin(BunPluginTarget target, JSBundlerPluginAddErrorCallback addError, JSBundlerPluginOnLoadAsyncCallback onLoadAsync, JSBundlerPluginOnResolveAsyncCallback onResolveAsync)
+    BundlerPlugin(JSBundlerPluginAddErrorCallback addError, JSBundlerPluginOnLoadAsyncCallback onLoadAsync, JSBundlerPluginOnResolveAsyncCallback onResolveAsync)
         : addError(addError)
         , onLoadAsync(onLoadAsync)
         , onResolveAsync(onResolveAsync)
     {
-        this->target = target;
     }
 
     NamespaceList onLoad = {};
     NamespaceList onResolve = {};
     NativePluginList onBeforeParse = {};
-    BunPluginTarget target { BunPluginTargetBrowser };
 
     WriteBarrierList<JSC::JSPromise> deferredPromises = {};
     // The raw `NapiExternal*` stored in `NativePluginCallback` is dereferenced

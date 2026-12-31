@@ -153,6 +153,8 @@ struct Search<'s, 'a> {
     types: ImportTypes<'a>,
     file: &'a File<'a>,
     me: ModuleId,
+    /// [`Modules::aliases_in_cycles`] of `me`.
+    aliases: &'a [ModuleId],
 }
 
 impl Search<'_, '_> {
@@ -162,8 +164,17 @@ impl Search<'_, '_> {
             && (self.types).is_external_module(name, &self.types.resolvers().resolve(self.file, name, module_system))
     }
 
+    fn is_me(&self, module: ModuleId) -> bool {
+        module == self.me || self.aliases.contains(&module)
+    }
+
     fn is_in_my_component(&self, module: ModuleId, uses_components: bool) -> bool {
-        !uses_components || self.modules.component(module) == self.modules.component(self.me)
+        let component = |module: ModuleId| self.modules.component(module);
+        let is_in_component_of = |&alias: &ModuleId| {
+            let mut paths = std::iter::once(&module).chain(self.modules.aliases_in_cycles(module));
+            paths.any(|&it| component(it) == component(alias))
+        };
+        !uses_components || component(module) == component(self.me) || self.aliases.iter().any(is_in_component_of)
     }
 
     /// Breadth-first search for a path from `imported` back to the file. Returns the declarations along it, or `None`
@@ -191,7 +202,7 @@ impl Search<'_, '_> {
                 {
                     break;
                 }
-                if import.module == self.me && to_traverse.peek().is_some() {
+                if self.is_me(import.module) && to_traverse.peek().is_some() {
                     let mut found = Vec::new();
                     let mut at = route;
                     while let Some((declaration, before)) = at.and_then(|at| routes.get(at)) {
@@ -375,7 +386,9 @@ impl NoCycle {
         let Some(types) = ImportTypes::of(file) else {
             return;
         };
-        let search = Search { rule: self, modules, settings: Settings::new(file.settings()), types, file, me };
+        // A link's imports lead back to its target, not to the link. eslint-plugin-import misses that cycle.
+        let aliases = if file.language().has_no_foreign_config() { modules.aliases_in_cycles(me) } else { &[] };
+        let search = Search { rule: self, modules, settings: Settings::new(file.settings()), types, file, me, aliases };
         // `scc` covers the modules that value imports lead to from here. Without any it's empty, and all modules
         // compare equal in it.
         let imports_value = |it: &Request| {
@@ -396,7 +409,7 @@ impl NoCycle {
                 continue;
             };
             let imported = imported.module;
-            if imported == me || search.settings.is_ignored(modules.path(imported)) || !search.is_in_my_component(imported, uses_components) {
+            if search.is_me(imported) || search.settings.is_ignored(modules.path(imported)) || !search.is_in_my_component(imported, uses_components) {
                 continue;
             }
             let Some(route) = search.find_cycle(imported, uses_components, &mut traversed) else {

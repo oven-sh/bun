@@ -628,6 +628,40 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// In an executable only an extra entry point still reads `import.meta.main`: see `EntryPointRole::Extra`.
+    fn import_meta_main(&self, source_index: Index, chunk: &Chunk) -> js_printer::ImportMetaMain {
+        use js_printer::ImportMetaMain;
+        if !self.options.compile_mode.is_executable() {
+            ImportMetaMain::AsWritten
+        } else if chunk.is_entry_point_file(source_index.get()) {
+            let scope = &self.graph.ast.items_module_scope()[source_index.get() as usize];
+            // Under a direct `eval` or a `with`, a local `module` keeps its name and hides that of the output file.
+            let keeps_names = scope.contains_direct_eval || scope.contains_with;
+            match self.options.output_format == Format::Cjs && keeps_names {
+                true => ImportMetaMain::Known(true),
+                false => ImportMetaMain::OfOutputFile,
+            }
+        } else if self.graph.code_splitting {
+            // The entry point runs from this shared chunk too: https://github.com/oven-sh/bun/issues/51007
+            ImportMetaMain::Known(true)
+        } else {
+            // A copy in the bundle of another entry point.
+            ImportMetaMain::Known(false)
+        }
+    }
+
+    pub(crate) fn initial_reserved_names(&self) -> bun_collections::StringHashMap<u32> {
+        let mut names = renamer::compute_initial_reserved_names(
+            self.options.output_format,
+            self.options.keep_names,
+        );
+        if self.options.compile_mode.is_executable() {
+            // Read by what is printed for `ImportMetaMain::OfOutputFile`.
+            names.put_static_key(b"globalThis", 1);
+        }
+        names
+    }
+
     /// Whether `chunk` is one that bytecode (and, in an executable, module info) is made for. The output file list
     /// counts those files with this before they are made (`OutputFileList::calculate_output_file_list_capacity`).
     pub(crate) fn chunk_gets_bytecode(&self, chunk: &Chunk) -> bool {
@@ -1880,6 +1914,7 @@ impl<'a> LinkerContext<'_, 'a> {
         runtime_require_ref: Option<Ref>,
         source_index: Index,
         source: &Source,
+        chunk: &Chunk,
         module_info: Option<&mut crate::analyze_transpiled_module::ModuleInfo>,
     ) -> js_printer::PrintResult {
         let parts_to_print = &[Part {
@@ -1910,6 +1945,7 @@ impl<'a> LinkerContext<'_, 'a> {
             } else {
                 Ref::NONE
             },
+            import_meta_main: self.import_meta_main(source_index, chunk),
             commonjs_named_exports_deoptimized: flags.wrap == WrapKind::Cjs,
             commonjs_module_exports_assigned_deoptimized: ast
                 .flags

@@ -46,6 +46,25 @@ else {
     "types.d.ts": `declare module "*.txt" { const text: string; export default text; }`,
   };
 
+  const importedWithTypes = {
+    "main.ts": `// @ts-nocheck
+import { readFileSync } from "node:fs";
+import script from "./run.sh" with { type: "text" };
+import path from "./worker.js" with { type: "file" };
+import data from "./data.txt" with { type: "json" };
+import { a } from "./a.ts";
+import source from "./a.ts" with { type: "text" };
+console.log([script, readFileSync(path, "utf8"), data.word, a, source].join("\\n"));`,
+    "run.sh": "echo quiet",
+    "worker.js": `export const word = "quiet";`,
+    "data.txt": `{ "word": "quiet" }`,
+    "a.ts": files["a.ts"],
+  };
+  const printedWithTypes = `echo quiet\nexport const word = "quiet";\nquiet\nquiet a\n${files["a.ts"]}\n`;
+  const forEveryFile = (symbol: string) => [
+    `${napiModule} build.onBeforeParse({ filter: /.*/ }, { napiModule, symbol: "${symbol}" });`,
+  ];
+
   buildBothWays("compile/aot/native plugins of Bun.build", {
     "onBeforeParse changes the text of the files that match": {
       files,
@@ -55,6 +74,115 @@ else {
     "onBeforeParse for every file": {
       files,
       plugins: [`${napiModule} build.onBeforeParse({ filter: /.*/ }, { napiModule, symbol: "shout" });`],
+    },
+    // https://github.com/oven-sh/bun/issues/51780
+    "the type of an import holds for a file that onBeforeParse only reads": {
+      files: importedWithTypes,
+      plugins: forEveryFile("only_read"),
+      prints: printedWithTypes,
+    },
+    "the type of an import holds for a file that onBeforeParse changes": {
+      files: importedWithTypes,
+      plugins: forEveryFile("shout"),
+      prints: printedWithTypes.replaceAll("quiet", "LOUD!"),
+    },
+    "the type of an import holds for a file that is read in the background": {
+      files: importedWithTypes,
+      options: `naming: { asset: "[name].[ext]" }`,
+      plugins: forEveryFile("shout"),
+      prints: printedWithTypes.replaceAll("quiet", "LOUD!"),
+    },
+    "the type of an import holds for a file that onLoad defers and declines": {
+      files: importedWithTypes,
+      plugins: [
+        ...forEveryFile("shout"),
+        `build.onLoad({ filter: /(run\\.sh|a\\.ts)$/ }, async (args: any) => { await args.defer(); });`,
+      ],
+      prints: printedWithTypes.replaceAll("quiet", "LOUD!"),
+    },
+    "onBeforeParse is told the loader that each import asks for": {
+      files: {
+        "main.ts": `// @ts-nocheck
+import { a } from "./a.ts";
+import source from "./a.ts" with { type: "text" };
+const chosen = await import(process.argv.length ? "./b.ts" : "./a.ts", { with: { type: "text" } });
+console.log(a, source, chosen.default);`,
+        "a.ts": files["a.ts"],
+        "b.ts": `"quiet b"`,
+      },
+      plugins: forEveryFile("shout_in_typescript"),
+      prints: `LOUD! a ${files["a.ts"]} "quiet b"\n`,
+    },
+    "an embedded file that onBeforeParse changes keeps its byte order mark, and a Worker starts from one": {
+      files: {
+        "main.ts": `// @ts-nocheck
+import note from "./note.txt" with { type: "file" };
+import worker from "./worker.js" with { type: "file" };
+console.log((await Bun.file(note).bytes()).toHex());
+new Worker(worker).onmessage = event => console.log(event.data);`,
+        "note.txt": "\uFEFFquiet",
+        "worker.js": `postMessage("quiet worker");`,
+      },
+      plugins: forEveryFile("shout"),
+      prints: `${Buffer.from("\uFEFFLOUD!").toHex()}\nLOUD! worker\n`,
+    },
+    "a file that onLoad defers and declines, imported with a query and without": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport { a as b } from "./a.ts?b"; import { a } from "./a.ts"; console.log(a, b);`,
+        "a.ts": files["a.ts"],
+      },
+      plugins: [
+        ...forEveryFile("shout"),
+        `build.onLoad({ filter: /a\\.ts$/ }, async (args: any) => { await args.defer(); });`,
+      ],
+      prints: "LOUD! a LOUD! a\n",
+    },
+    "a file that onBeforeParse reads keeps the type of its package.json": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport * as exported from "./setup.js"; console.log(Object.keys(exported), globalThis.word);`,
+        "package.json": `{ "type": "module" }`,
+        "setup.js": `"use strict"; globalThis.word = "quiet";`,
+      },
+      plugins: forEveryFile("only_read"),
+      prints: "[] quiet\n",
+    },
+    "types are checked in the text that onBeforeParse answers": {
+      files: {
+        "main.ts": `import { a } from "./a"; const word: "quiet" = a; console.log(word);`,
+        "a.ts": `export const a = "quiet";`,
+      },
+      plugins: [`${napiModule} build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "shout" });`],
+      prints: "LOUD!\n",
+      refused: `Type '"LOUD!"' is not assignable to type '"quiet"'`,
+    },
+    // Without `aot` the bundler drops the loader that a native plugin sets: https://github.com/oven-sh/bun/pull/38172
+    "onBeforeParse chooses another loader": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport imported from "./code.txt"; import script from "./run.sh" with { type: "text" }; import text from "./code.txt" with { type: "text" }; console.log(imported, script, text);`,
+        "run.sh": "echo quiet",
+        "code.txt": `export default "quiet";`,
+      },
+      plugins: forEveryFile("shout_as_typescript"),
+      prints: `export default "LOUD!"; echo LOUD! export default "LOUD!";\n`,
+      differs: { stdout: `LOUD! echo LOUD! export default "LOUD!";\n` },
+    },
+    "onBeforeParse chooses another loader for a file that is read in the background: a plain import": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport app from "./App.vue"; console.log(typeof app);`,
+        "App.vue": `export default 1;`,
+      },
+      options: `naming: { asset: "[name].[ext]" }`,
+      plugins: forEveryFile("shout_as_typescript"),
+      refused: `with the loader "ts" when the build treats the file as an asset`,
+    },
+    "onBeforeParse chooses another loader for a file that is read in the background: a typed import": {
+      files: {
+        "main.ts": `// @ts-nocheck\nimport path from "./code.txt" with { type: "file" }; console.log(typeof path);`,
+        "code.txt": `export default 1;`,
+      },
+      options: `naming: { asset: "[name].[ext]" }`,
+      plugins: forEveryFile("shout_as_typescript"),
+      refused: `with the loader "ts" when the build treats the file as an asset`,
     },
     "onBeforeParse gets the text that onLoad yields": {
       files,
@@ -96,6 +224,12 @@ build.onLoad({ filter: /empty\\.node$/ }, (args: any) => { tell("onLoad", args);
     "an error that the native plugin logs": {
       files,
       plugins: [`${napiModule} build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "refuse" });`],
+      fails: "the native plugin refuses this file",
+    },
+    "an error that the native plugin logs for a file that is read in the background": {
+      files: importedWithTypes,
+      options: `naming: { asset: "[name].[ext]" }`,
+      plugins: [`${napiModule} build.onBeforeParse({ filter: /worker\\.js$/ }, { napiModule, symbol: "refuse" });`],
       fails: "the native plugin refuses this file",
     },
     "a symbol that the addon does not have": {

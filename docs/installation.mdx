@@ -283,6 +283,8 @@ For distributions without `glibc` (Alpine Linux, Void Linux):
 - [Linux x64 musl](https://github.com/oven-sh/bun/releases/latest/download/bun-linux-x64-musl.zip)
 - [Linux ARM64 musl](https://github.com/oven-sh/bun/releases/latest/download/bun-linux-aarch64-musl.zip)
 
+The musl binaries need `libstdc++`. On Alpine Linux, run `apk add libstdc++`.
+
 <Note>
   Bun's glibc binaries require glibc 2.17 or newer. If you encounter an error like `bun:
   /lib/x86_64-linux-gnu/libc.so.6: version GLIBC_... not found`, try using the musl binary. Bun's install script

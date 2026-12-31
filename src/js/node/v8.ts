@@ -21,12 +21,15 @@ const {
   startGCProfiler,
   stopGCProfiler,
   discardGCProfiler,
+  ramSize,
 }: {
   isStringOneByteRepresentation(content: string): boolean;
   /** The session's id. */
   startGCProfiler(): number;
   stopGCProfiler(session: number): GCEvent[];
   discardGCProfiler(session: number): void;
+  /** The machine's memory, or the cgroup's limit. JSC has no heap limit of its own. */
+  ramSize: number;
 } = $cpp("NodeV8.cpp", "Bun::createNodeV8Binding");
 
 const setNewContextsHaveGC = $newCppFunction("NodeVM.cpp", "jsFunctionSetNewContextsHaveGC", 1);
@@ -81,6 +84,9 @@ class Serializer {
 }
 class DefaultDeserializer extends Deserializer {}
 class DefaultSerializer extends Serializer {}
+function totalAvailableSize(used: number) {
+  return ramSize > used ? ramSize - used : 0;
+}
 // JSC manages one undivided heap, so a record carries a single space instead
 // of V8's thirteen, and counters JSC does not track are reported as 0 rather
 // than invented.
@@ -91,9 +97,9 @@ function gcHeapSnapshot(used, capacity, external) {
       totalHeapSize: capacity,
       totalHeapSizeExecutable: 0,
       totalPhysicalSize: capacity,
-      totalAvailableSize: available,
+      totalAvailableSize: totalAvailableSize(used),
       usedHeapSize: used,
-      heapSizeLimit: 0,
+      heapSizeLimit: ramSize,
       mallocedMemory: 0,
       peakMallocedMemory: 0,
       externalMemory: external,
@@ -194,15 +200,6 @@ function getHeapSnapshot() {
   return new HeapSnapshotReadable_();
 }
 
-let totalmem_ = -1;
-
-function totalmem() {
-  if (totalmem_ === -1) {
-    totalmem_ = require("node:os").totalmem();
-  }
-  return totalmem_;
-}
-
 function getHeapStatistics() {
   const stats = jsc.heapStats();
   const memory = jsc.memoryUsage();
@@ -216,10 +213,10 @@ function getHeapStatistics() {
     total_heap_size: stats.heapSize,
     total_heap_size_executable: stats.heapSize >> 1,
     total_physical_size: memory.peak,
-    total_available_size: totalmem() - stats.heapSize,
+    total_available_size: totalAvailableSize(stats.heapSize),
     used_heap_size: stats.heapSize,
     total_allocated_bytes: stats.heapCapacity,
-    heap_size_limit: Math.min(memory.peak * 10, totalmem()),
+    heap_size_limit: ramSize,
     malloced_memory: stats.heapSize,
     peak_malloced_memory: memory.peak,
 

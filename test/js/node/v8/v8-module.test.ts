@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
-import { GCProfiler, isStringOneByteRepresentation } from "node:v8";
+import { once } from "node:events";
+import { GCProfiler, getHeapStatistics, isStringOneByteRepresentation } from "node:v8";
+import { Worker } from "node:worker_threads";
 
 describe("v8.isStringOneByteRepresentation", () => {
   test("rejects non-string arguments", () => {
@@ -39,6 +41,39 @@ test("loading node:v8 does not call a replaced Function.prototype.bind", async (
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+describe("heap_size_limit is the memory available to the process", () => {
+  const limit = process.constrainedMemory();
+
+  test("v8.getHeapStatistics(), before and after the heap grows", () => {
+    const before = getHeapStatistics();
+    const kept = Buffer.alloc(32 * 1024 * 1024, 1);
+    const after = getHeapStatistics();
+    expect(kept.at(-1)).toBe(1);
+    for (const stats of [before, after]) {
+      expect(stats).toMatchObject({ heap_size_limit: limit, total_available_size: limit - stats.used_heap_size });
+    }
+  });
+
+  test("worker.getHeapStatistics()", async () => {
+    await using worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+    await once(worker, "online");
+    const stats = await worker.getHeapStatistics();
+    expect(stats).toMatchObject({ heap_size_limit: limit, total_available_size: limit - stats.used_heap_size });
+  });
+
+  test("v8.GCProfiler", () => {
+    const profiler = new GCProfiler();
+    profiler.start();
+    Bun.gc(true);
+    const stats = profiler.stop().statistics[0].afterGC.heapStatistics;
+    expect(stats).toMatchObject({ heapSizeLimit: limit, totalAvailableSize: limit - stats.usedHeapSize });
+  });
+
+  test("process.report", () => {
+    expect((process.report.getReport() as any).javascriptHeap.memoryLimit).toBe(limit);
+  });
 });
 
 describe("v8.GCProfiler", () => {

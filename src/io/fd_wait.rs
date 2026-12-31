@@ -439,7 +439,7 @@ impl Kernel {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn new_epoll() -> sys::Result<sys::File> {
+pub fn new_epoll() -> sys::Result<sys::File> {
     let raw = crate::safe_c::epoll_create1(libc::EPOLL_CLOEXEC);
     match sys::get_errno(raw) {
         E::SUCCESS => Ok(sys::File::from_fd(Fd::from_native(raw))),

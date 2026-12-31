@@ -1,9 +1,8 @@
 use bstr::BStr;
 use bun_alloc::Arena;
-use bun_aot::load::source_provider::{Failed, Loaded, ModuleName, SourceOrigin};
+use bun_aot::load::source_provider::{Failed, ModuleName, NativeAnswer};
 use bun_ast::{Loader, Loc, Log};
 use bun_ptr::{ParentRef, detach_lifetime};
-use std::borrow::Cow;
 
 use super::services::{BuildContext, with_ast_scope};
 use crate::ParseTask;
@@ -22,36 +21,18 @@ pub(crate) fn has_before_parse_plugins(context: &BuildContext) -> bool {
 pub(crate) fn run_before_parse(
     context: &BuildContext,
     module: ModuleName<'_>,
-    loaded: Loaded,
+    contents: &[u8],
+    loader: Loader,
     log: &mut Log,
-) -> Result<Loaded, Failed> {
-    let (contents, loader) = match &loaded {
-        Loaded::Source {
-            contents,
-            loader,
-            origin: SourceOrigin::File,
-            ..
-        } => (&**contents, *loader),
-        // The bundler parses what `onLoad` yields as it is.
-        Loaded::Source {
-            origin: SourceOrigin::Plugin,
-            ..
-        }
-        | Loaded::Deferred
-        | Loaded::NotFound => return Ok(loaded),
-    };
-    if !has_before_parse_plugins(context) {
-        return Ok(loaded);
-    }
-
+) -> Result<Option<NativeAnswer>, Failed> {
     // `get_code_for_parse_task` blames the plugin for every error that is already in its log.
     let mut plugin_log = Log::init();
-    let changed = with_ast_scope(|arena| {
+    let answer = with_ast_scope(|arena| {
         let mut task = create_task(context, module, contents, loader);
         run_plugins(&mut task, loader, arena, &mut plugin_log)
     });
     plugin_log.append_to(log);
-    Ok(changed?.unwrap_or(loaded))
+    answer
 }
 
 fn create_task(
@@ -85,7 +66,7 @@ fn run_plugins(
     mut loader: Loader,
     arena: &Arena,
     log: &mut Log,
-) -> Result<Option<Loaded>, Failed> {
+) -> Result<Option<NativeAnswer>, Failed> {
     let mut file_path = task.path;
     let mut from_plugin = false;
     let entry = get_code_for_parse_task(
@@ -98,11 +79,9 @@ fn run_plugins(
     );
 
     match entry {
-        Ok(entry) if from_plugin => Ok(Some(Loaded::Source {
-            contents: Cow::Owned(entry.contents.to_vec()),
+        Ok(entry) if from_plugin => Ok(Some(NativeAnswer {
+            contents: entry.contents.to_vec(),
             loader,
-            origin: SourceOrigin::Plugin,
-            resolve_dir: None,
         })),
         Ok(_) => Ok(None),
         Err(error) => {
@@ -137,28 +116,9 @@ mod tests {
             |context| {
                 assert!(!has_before_parse_plugins(context));
                 let mut log = Log::init();
-                let source = Loaded::Source {
-                    contents: Cow::Borrowed(b"let a;"),
-                    loader: Loader::Ts,
-                    origin: SourceOrigin::Plugin,
-                    resolve_dir: None,
-                };
                 assert!(matches!(
-                    run_before_parse(context, MODULE, source, &mut log),
-                    Ok(Loaded::Source {
-                        contents: Cow::Borrowed(b"let a;"),
-                        loader: Loader::Ts,
-                        origin: SourceOrigin::Plugin,
-                        ..
-                    })
-                ));
-                assert!(matches!(
-                    run_before_parse(context, MODULE, Loaded::Deferred, &mut log),
-                    Ok(Loaded::Deferred)
-                ));
-                assert!(matches!(
-                    run_before_parse(context, MODULE, Loaded::NotFound, &mut log),
-                    Ok(Loaded::NotFound)
+                    run_before_parse(context, MODULE, b"let a;", Loader::Ts, &mut log),
+                    Ok(None)
                 ));
                 assert!(log.msgs.is_empty());
             },

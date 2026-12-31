@@ -1,7 +1,7 @@
 use crate::diagnostics::LoadMessages;
 use crate::load::source_provider::{
-    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceOrigin, SourceProvider,
+    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, NativeAnswer, Resolution,
+    ResolveRequest, SourceOrigin, SourceProvider,
 };
 use crate::load::{HOST_ROOT, is_host_path, read_file_bytes};
 use crate::module_keys::{DATABASE_NAMESPACE, name_of_database};
@@ -117,6 +117,8 @@ pub(crate) struct PluginModules<'a> {
     in_memory_files: FxHashMap<Vec<u8>, &'a [u8]>,
     resolutions: ShardedMap<ResolutionKey, OnceLock<PluginResolution>>,
     modules: ShardedMap<Vec<u8>, OnceLock<ModuleLoad>>,
+    /// Native plugins get a file once for each loader that it is imported with, as in a bundle.
+    native_answers: ShardedMap<(Vec<u8>, Loader), OnceLock<Result<Option<NativeAnswer>, Failed>>>,
     virtual_modules: ShardedMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
     paths_asked_for_load_plugin: ShardedMap<Vec<u8>, bool>,
     /// The plugins load a path once, with the first attributes that it was imported with.
@@ -131,6 +133,7 @@ impl<'a> PluginModules<'a> {
         Box::new((
             self.resolutions,
             self.modules,
+            self.native_answers,
             self.virtual_modules,
             self.paths_asked_for_load_plugin,
         ))
@@ -154,6 +157,7 @@ impl<'a> PluginModules<'a> {
             in_memory_files: in_memory_files.collect(),
             resolutions: ShardedMap::default(),
             modules: ShardedMap::default(),
+            native_answers: ShardedMap::default(),
             virtual_modules: ShardedMap::default(),
             paths_asked_for_load_plugin: ShardedMap::default(),
             import_attributes: ShardedMap::default(),
@@ -356,10 +360,56 @@ impl<'a> PluginModules<'a> {
         self.read_from_disk_as(path, default_loader, default_loader)
     }
 
-    /// What a plugin answers for a file that is carried unparsed, else the file's own bytes. The plugin is told the loader
+    /// What a plugin answers for a file that is carried unparsed, else the file's own bytes. `onLoad` is told the loader
     /// of the file's name, as ever.
     pub(crate) fn read_bytes(&self, path: &[u8], default_loader: Loader) -> ModuleText {
-        self.read_from_disk_as(path, default_loader, Loader::File)
+        match self.read_from_disk_as(path, default_loader, Loader::File) {
+            ModuleText::Text(bytes) if self.is_for_native_plugins(path) => {
+                self.run_before_parse(path, Loader::File, bytes)
+            }
+            other => other,
+        }
+    }
+
+    /// The bundler parses what `onLoad` yields as it is.
+    pub(crate) fn is_for_native_plugins(&self, path: &[u8]) -> bool {
+        self.provider.has_before_parse_plugins()
+            && (self.loaded(path)).is_some_and(|it| matches!(it.text, StoredText::OnDisk))
+    }
+
+    pub(crate) fn run_before_parse(
+        &self,
+        path: &[u8],
+        loader: Loader,
+        text: Cow<'static, [u8]>,
+    ) -> ModuleText {
+        let cell = (self.native_answers).insert_ref((path.to_vec(), loader), OnceLock::new());
+        let answer = cell.get_or_init(|| {
+            let (module, mut log) = (self.module_name(path), Log::init());
+            let answer = (self.provider).run_before_parse(module, &text, loader, &mut log);
+            self.say_or_hold(path, &answer, log);
+            if let Ok(Some(answer)) = &answer {
+                bun_sema_driver::did_read_source(answer.contents.len());
+            }
+            answer
+        });
+        match answer {
+            Ok(Some(answer)) => ModuleText::Text(Cow::Owned(answer.contents.clone())),
+            Ok(None) => ModuleText::Text(text),
+            Err(Failed) => ModuleText::Failed,
+        }
+    }
+
+    pub(crate) fn native_answer(&self, path: &[u8], loader: Loader) -> Option<&NativeAnswer> {
+        let cell = self.native_answers.get_ref(&(path.to_vec(), loader))?;
+        cell.get()?.as_ref().ok()?.as_ref()
+    }
+
+    fn say_or_hold<T>(&self, path: &[u8], answer: &Result<T, Failed>, log: Log) {
+        match answer.is_err() && self.holds_failures.load(atomic::Ordering::Relaxed) {
+            true => self.failed_loads.lock().push((path.to_vec(), log)),
+            false => self.messages.say(&log),
+        }
     }
 
     fn read_from_disk_as(
@@ -387,10 +437,7 @@ impl<'a> PluginModules<'a> {
             };
             let mut log = Log::init();
             let loaded = self.provider.load(&request, &mut log);
-            match loaded.is_err() && self.holds_failures.load(atomic::Ordering::Relaxed) {
-                true => self.failed_loads.lock().push((path.to_vec(), log)),
-                false => self.messages.say(&log),
-            }
+            self.say_or_hold(path, &loaded, log);
             match loaded {
                 Ok(Loaded::Source {
                     contents,

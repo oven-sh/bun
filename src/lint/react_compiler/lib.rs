@@ -22,7 +22,7 @@ pub mod rule;
 mod suppression;
 
 pub use bun_react_compiler::diagnostics::ErrorCategory;
-pub use compile::Flavor;
+pub use compile::{EffectDependencies, Flavor};
 pub use finding::{Detail, Finding, FindingKind, Suggestion};
 pub use oxlint::{Label, Rendered, render_all};
 
@@ -33,6 +33,7 @@ use std::cell::{Cell, OnceCell};
 #[derive(Default)]
 struct PerFlavor {
     wanted: Cell<Categories>,
+    effect_dependencies: Cell<EffectDependencies>,
     /// The findings, and the value of `wanted` when the compiler ran.
     findings: OnceCell<(Vec<Finding>, Categories)>,
 }
@@ -59,6 +60,13 @@ pub fn want<'a>(file: &'a File<'a>, flavor: Flavor, category: ErrorCategory) {
     }
 }
 
+/// Sets which effect dependencies [`findings`] reports. It only has an effect before the first call.
+pub fn want_effect_dependencies<'a>(file: &'a File<'a>, flavor: Flavor, which: EffectDependencies) {
+    if let Some(per_flavor) = per_flavor(file, flavor) {
+        per_flavor.effect_dependencies.set(which);
+    }
+}
+
 /// The compiler's diagnostics for the file in the [wanted](want) categories, in the compiler's
 /// order. There may be some from other categories too. The compiler runs on the first call.
 pub fn findings<'a>(file: &'a File<'a>, flavor: Flavor) -> &'a [Finding] {
@@ -68,14 +76,15 @@ pub fn findings<'a>(file: &'a File<'a>, flavor: Flavor) -> &'a [Finding] {
     };
     let wanted = per_flavor.wanted.get();
     let (findings, wanted_then) = per_flavor.findings.get_or_init(|| {
-        let findings = program::compile_program(file, flavor, wanted);
+        let effect_dependencies = per_flavor.effect_dependencies.get();
+        let findings = program::compile_program(file, flavor, wanted, effect_dependencies);
         #[cfg(debug_assertions)]
         {
             let only_wanted = |all: &[Finding]| -> Vec<Finding> {
                 let is_wanted = |it: &&Finding| wanted.has(it.category);
                 all.iter().filter(is_wanted).cloned().collect()
             };
-            let all = program::compile_program(file, flavor, Categories::ALL);
+            let all = program::compile_program(file, flavor, Categories::ALL, effect_dependencies);
             debug_assert_eq!(only_wanted(&findings), only_wanted(&all));
         }
         (findings, wanted)

@@ -358,3 +358,30 @@ expectType(await Promise.allKeyed(promisesByName)).is<{ [name: string]: boolean 
 Promise.allKeyed(1);
 // @ts-expect-error
 Promise.allSettledKeyed("text");
+
+// https://github.com/oven-sh/bun/issues/27194
+{
+  const form = new FormData();
+  expectType([...form.keys()]).is<string[]>();
+  expectType([...form.values()]).is<(File | string)[]>();
+  expectType([...form.entries()]).is<[string, File | string][]>();
+  expectType([...form]).is<[string, File | string][]>();
+}
+
+// https://github.com/oven-sh/bun/issues/51811
+{
+  expectAssignable<FormData>(await new Request("http://localhost").formData());
+  expectAssignable<FormData>(await new Response().formData());
+
+  Bun.serve({
+    async fetch(request) {
+      const form = await request.formData();
+      expectAssignable<FormData>(form);
+      for (const [, value] of form) {
+        if (typeof value !== "string") expectType(value.name).is<string>();
+      }
+      await fetch("http://localhost", { method: "POST", body: form });
+      return new Response(form);
+    },
+  });
+}

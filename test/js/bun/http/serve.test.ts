@@ -3428,6 +3428,61 @@ describe("server.requestIP", () => {
     });
   });
 
+  // GET http://a/, as a HEADERS frame that ends its stream.
+  const h2Request = (id: number) => Buffer.from([0, 0, 6, 1, 5, 0, 0, 0, id, 0x82, 0x86, 0x84, 1, 1, 0x61]);
+  const h2Preface = Buffer.from("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\0\0\0\x04\0\0\0\0\0");
+
+  describe.each([
+    ["HTTP/1.1", Buffer.from("GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")],
+    ["HTTP/2", Buffer.concat([h2Preface, h2Request(1), h2Request(3)])],
+  ])("over %s", (protocol, twoRequests) => {
+    /** Resolves with what requestIP() returned for two requests on each connection, and the address of each. */
+    async function ask(connections: number, between: (client: Bun.Socket, server: Server<undefined>) => void) {
+      let client: Bun.Socket;
+      let asked: PromiseWithResolvers<void>;
+      const results: (Bun.SocketAddress | null)[] = [];
+      const clients: Bun.SocketAddress[] = [];
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        http2: protocol === "HTTP/2",
+        fetch(req, server) {
+          if (results.length % 2 === 1) {
+            asked.resolve();
+            between(client, server);
+          }
+          results.push(server.requestIP(req));
+          return new Response();
+        },
+      });
+      for (let i = 0; i < connections; i++) {
+        const { promise, reject } = (asked = Promise.withResolvers());
+        using connection = await Bun.connect({
+          hostname: "127.0.0.1",
+          port: server.port!,
+          socket: { data() {}, close: () => reject(new Error("closed before the second request")) },
+        });
+        client = connection;
+        clients.push({ address: "127.0.0.1", family: "IPv4", port: client.localPort });
+        client.write(twoRequests);
+        await promise;
+      }
+      return { results, clients };
+    }
+
+    // https://github.com/oven-sh/bun/issues/51803
+    it("looks up the address once for each connection", async () => {
+      // getpeername() fails after a reset, which the server has not seen yet.
+      const { results, clients } = await ask(3, client => client.terminate());
+      expect(results).toEqual(clients.flatMap(address => [address, address]));
+    });
+
+    it("is null once the server has closed the connection", async () => {
+      const { results, clients } = await ask(1, (_, server) => server.stop(true));
+      expect(results).toEqual([clients[0], null]);
+    });
+  });
+
   it.if(isPosix)("server.requestIP (unix)", async () => {
     const unix = join(tmpdirSync(), "serve.sock");
     using server = Bun.serve({

@@ -17,6 +17,7 @@ use bun_core::strings;
 use bun_wyhash::Wyhash;
 
 use crate::defines::Define;
+use crate::erased_names::ErasedName;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
@@ -413,6 +414,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) emitted_namespace_vars: RefMap,
     pub(crate) is_exported_inside_namespace: RefRefMap,
     pub(crate) local_type_names: StringBoolMap,
+    /// By the start of the scope and the name. Empty without `emitDecoratorMetadata`.
+    pub(crate) erased_names: HashMap<(i32, &'a [u8]), ErasedName>,
+    /// Like `esm_import_keyword`, without the imports in `declare module "a" {}`.
+    pub(crate) has_own_import: bool,
 
     // This is the reference to the generated function argument for the namespace,
     // which is different than the reference to the namespace itself:
@@ -3206,6 +3211,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     );
                                 }
 
+                                if existing_kind == js_ast::symbol::Kind::Unbound {
+                                    self.note_hoisted_into_unbound(name);
+                                }
+
                                 // "function foo() {} { var foo; }"
                                 if depth == 0
                                     && self.symbols[symbol_idx].kind
@@ -4655,6 +4664,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
                     bind.r#ref =
                         self.declare_symbol(kind, binding.loc, self.load_name_from_ref(bind.r#ref));
+                } else {
+                    let name = self.load_name_from_ref(bind.r#ref);
+                    self.declare_erased_name(name, ErasedName::AmbientValue);
                 }
             }
             js_ast::b::B::BArray(bind) => {
@@ -6916,6 +6928,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         match ts_metadata {
             M::MNone | M::MAny | M::MUnknown | M::MObject => ident!(b"Object"),
+            M::MIdentifier(_) | M::MDot(_) if self.has_no_value(ts_metadata) => ident!(b"Object"),
             M::MNever | M::MUndefined | M::MNull | M::MVoid => {
                 self.new_expr(E::Undefined {}, bun_ast::Loc::EMPTY)
             }
@@ -8710,6 +8723,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             emitted_namespace_vars: RefMap::default(),
             is_exported_inside_namespace: Default::default(),
             local_type_names: StringBoolMap::default(),
+            erased_names: Default::default(),
+            has_own_import: false,
             enclosing_namespace_arg_ref: None,
             jsx_imports: crate::JSXImportSymbols::default(),
             react_refresh: ReactRefresh::default(),

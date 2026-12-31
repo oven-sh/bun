@@ -6,6 +6,7 @@ use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
 use bun_core::strings;
 use bun_lint::ast::{BinOp, File, Func};
+use bun_lint::options::{Json, Options};
 use bun_lint::span::Span;
 use bun_react_compiler::diagnostics::{
     CompilerDiagnostic, CompilerDiagnosticDetail, CompilerError, CompilerErrorOrDiagnostic,
@@ -26,6 +27,32 @@ pub enum Flavor {
     Eslint,
 }
 
+/// The compiler's option `environment.validateExhaustiveEffectDependencies`.
+#[derive(Copy, Clone, Default)]
+pub enum EffectDependencies {
+    #[default]
+    Unset,
+    Off,
+    Report(ExhaustiveDepsReportMode),
+}
+
+impl EffectDependencies {
+    /// Reads it from the options of the plugin's rule. `Err` has the value if it's invalid.
+    pub fn of<'o>(options: &Options<'o>) -> Result<EffectDependencies, &'o Json> {
+        let environment = options.object(0).object("environment");
+        let Some(value) = environment.get("validateExhaustiveEffectDependencies") else {
+            return Ok(EffectDependencies::Unset);
+        };
+        Ok(match value.as_str().ok_or(value)? {
+            b"off" => EffectDependencies::Off,
+            b"all" => EffectDependencies::Report(ExhaustiveDepsReportMode::All),
+            b"missing-only" => EffectDependencies::Report(ExhaustiveDepsReportMode::MissingOnly),
+            b"extra-only" => EffectDependencies::Report(ExhaustiveDepsReportMode::ExtraOnly),
+            _ => return Err(value),
+        })
+    }
+}
+
 /// Per-file state.
 pub(crate) struct Compiler<'a> {
     file: &'a File<'a>,
@@ -38,7 +65,11 @@ pub(crate) struct Compiler<'a> {
 
 /// oxlint's `react_compiler_plugin_options`, or the plugin's `COMPILER_OPTIONS`. With `has_no_foreign_config` we don't
 /// follow the plugin where that would make a rule useless.
-fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
+fn config_of(
+    flavor: Flavor,
+    has_no_foreign_config: bool,
+    effect_dependencies: EffectDependencies,
+) -> EnvironmentConfig {
     let is_oxlint = flavor == Flavor::Oxlint;
     EnvironmentConfig {
         validate_ref_access_during_render: true,
@@ -67,20 +98,34 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         validate_hooks_usage: true,
         validate_no_derived_computations_in_effects: true,
         validate_exhaustive_memoization_dependencies: true,
-        // The plugin keeps this behind a flag that's off, so its `exhaustive-effect-dependencies` never reports.
-        validate_exhaustive_effect_dependencies: (is_oxlint || has_no_foreign_config)
-            .then_some(ExhaustiveDepsReportMode::All),
+        validate_exhaustive_effect_dependencies: match effect_dependencies {
+            // It's off by default in the plugin, so its `exhaustive-effect-dependencies` needs the option to report.
+            EffectDependencies::Unset => {
+                (is_oxlint || has_no_foreign_config).then_some(ExhaustiveDepsReportMode::All)
+            }
+            EffectDependencies::Off => None,
+            EffectDependencies::Report(mode) => Some(mode),
+        },
         ..EnvironmentConfig::default()
     }
 }
 
 impl<'a> Compiler<'a> {
-    pub(crate) fn new(file: &'a File<'a>, flavor: Flavor, wanted: Categories) -> Compiler<'a> {
+    pub(crate) fn new(
+        file: &'a File<'a>,
+        flavor: Flavor,
+        wanted: Categories,
+        effect_dependencies: EffectDependencies,
+    ) -> Compiler<'a> {
         Compiler {
             file,
             flavor,
             wanted,
-            config: config_of(flavor, file.language().has_no_foreign_config()),
+            config: config_of(
+                flavor,
+                file.language().has_no_foreign_config(),
+                effect_dependencies,
+            ),
             arena: bun_alloc::Arena::new(),
         }
     }

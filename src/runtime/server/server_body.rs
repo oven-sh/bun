@@ -619,7 +619,7 @@ impl ServePlugins {
             bun_paths::dirname_or_root(bunfig_path)
         };
 
-        let plugin = JSBundler::OwnedPlugin::new(global, JSBundler::BunPluginTarget::Browser);
+        let plugin = JSBundler::OwnedPlugin::new(global);
         let mut bunstring_array: Vec<StringView<'_>> = Vec::with_capacity(plugin_list.len());
         for raw_plugin in plugin_list {
             bunstring_array.push(StringView::from_bytes(raw_plugin));

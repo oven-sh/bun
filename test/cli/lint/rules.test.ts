@@ -124,6 +124,25 @@ test.concurrent(
   },
 );
 
+// https://github.com/oven-sh/bun/issues/51843. oxlint 1.94.0 reports the same.
+test.concurrent.each([
+  ["oxc/bad-match-all-arg", "matchAll"],
+  ["oxc/bad-replace-all-arg", "replaceAll"],
+])("%s knows that a copy of a regular expression keeps its flags", async (rule, method) => {
+  const withoutGlobal = ["", '"a"', "`a${pattern}`", "1", "/a/", "(/a/i)", "/a/ as RegExp", '/a/g, ""', 'pattern, "i"'];
+  const mayBeGlobal = ["/a/g", "/a/g as RegExp", "WORD", "pattern", "patterns.word", "wordPattern()", "...patterns"];
+  const calls = (args: string[]) =>
+    args.flatMap(it => [`text.${method}(new RegExp(${it}));`, `text.${method}(RegExp(${it}));`]);
+  const lines = [
+    "const WORD = /a/g, copy = new RegExp(WORD);",
+    `text.${method}(copy);`,
+    ...calls(mayBeGlobal),
+    ...calls(withoutGlobal),
+  ];
+  const reports = await lint({ "a.ts": lines.join("\n") }, rule, ["--rule", `${rule}: error`, "a.ts"]);
+  expect(reports.map(it => lines[parseInt(it) - 1])).toEqual(calls(withoutGlobal));
+});
+
 describe.concurrent("React Compiler rules only match eslint-plugin-react-hooks with an ESLint config", () => {
   const effect = `import { useEffect } from "react";\nexport function Room({ roomId }) {\n  useEffect(() => {\n    connect(roomId);\n  }, []);\n  return <i />;\n}\n`;
   const calls = `export function Profile({ user }) {\n  const id = [BigInt(user.id), Symbol("a"), Avatar(user)];\n  return <i>{id}</i>;\n}\n`;

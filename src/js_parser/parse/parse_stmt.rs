@@ -3,6 +3,7 @@
 use bun_collections::VecExt;
 use bun_core;
 
+use crate::erased_names::ErasedName;
 use crate::lexer as js_lexer;
 use crate::p::P;
 use bun_ast as js_ast;
@@ -1465,6 +1466,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ..Default::default()
         };
         let mut was_originally_bare_import = false;
+        let had_own_import = p.has_own_import;
+        p.has_own_import |=
+            !opts.is_typescript_declare && !matches!(p.lexer.token, T::TOpenParen | T::TDot);
 
         // "export import foo = bar"
         if (opts.is_export() || (opts.scope.is_namespace() && !opts.is_typescript_declare))
@@ -1675,6 +1679,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 if !leave_from {
                                     let name = p.lexer.identifier;
                                     let name_loc = p.lexer.loc();
+                                    p.declare_erased_name(name, ErasedName::Import);
                                     p.lexer.next()?;
 
                                     if p.lexer.token == T::TEquals {
@@ -1696,6 +1701,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // "import type * as foo from 'bar';"
                                 p.lexer.next()?;
                                 p.lexer.expect_contextual_keyword(b"as")?;
+                                p.declare_erased_name(p.lexer.identifier, ErasedName::Import);
                                 p.lexer.expect(T::TIdentifier)?;
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
@@ -1705,7 +1711,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             T::TOpenBrace => {
                                 // "import type {foo} from 'bar';"
-                                let _ = p.parse_import_clause()?;
+                                for item in p.parse_import_clause()?.items {
+                                    let name = p.load_name_from_ref(item.name.ref_);
+                                    p.declare_erased_name(name, ErasedName::Import);
+                                }
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
                                 p.lexer.expect_or_insert_semicolon()?;
@@ -1721,6 +1730,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         || (opts.scope.is_namespace() && !opts.is_typescript_declare)
                     {
                         p.esm_import_keyword = previous_import_keyword; // This wasn't an ESM import statement after all;
+                        p.has_own_import = had_own_import;
                         return p.parse_type_script_import_equals_stmt(
                             loc,
                             opts,
@@ -2014,7 +2024,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let scope_index = p.current_scope.children.len();
                     // The decorators belong to this statement, not to the statements in its body.
                     opts.ts_decorators = None;
-                    let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
+                    // The block has no scope, and its names are not those of the file.
+                    let erased_names = core::mem::take(&mut p.erased_names);
+                    let stmts = p.parse_stmts_up_to(T::TCloseBrace, opts);
+                    p.erased_names = erased_names;
+                    let _ = stmts?;
                     p.has_await_binding = had_await_binding;
                     p.lexer.next()?;
                     // The statements inside are dropped, so discard any scopes they recorded.

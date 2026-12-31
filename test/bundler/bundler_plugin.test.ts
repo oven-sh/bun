@@ -1810,6 +1810,7 @@ describe("bundler", () => {
         ["onStart rejects", build => build.onStart(async () => fail()), "failed"],
         ["a plugin is invalid", undefined, "Expected plugin to have a setup() function"],
         ["an option is invalid", build => (build.config.format = "other"), "format must be one of"],
+        ["the target is invalid", build => (build.config.target = "other"), "Expected target to be one of"],
       ])("%s", async (_, setup, message) => {
         const events: string[] = [];
         const { promise, resolve } = Promise.withResolvers<void>();
@@ -4838,7 +4839,34 @@ describe("bundler", () => {
       expect({ success: (await built).success, store }).toEqual({ success: true, store: "caller" });
     });
 
-    test("target, plugins and the number of plugins are read once, before the first setup()", async () => {
+    // https://github.com/oven-sh/bun/issues/51778
+    describe.each([false, true])("a target that setup() sets is used (after an await: %p)", isAsync => {
+      test.each<[BuildConfig["target"], BuildConfig["target"], string]>([
+        [undefined, "bun", "bun"],
+        ["browser", "node", "node"],
+        ["bun", "browser", "browser"],
+        ["bun", undefined, "browser"],
+      ])("%p becomes %p", async (given, target, condition) => {
+        using dir = tempDir("bun-build-setup-target", {
+          "package.json": JSON.stringify({
+            imports: { "#target": { bun: "./bun.js", node: "./node.js", browser: "./browser.js" } },
+          }),
+          "entry.js": `import "#target";`,
+          "bun.js": `import { file } from "bun"; console.log("for bun", file);`,
+          "node.js": `console.log("for node");`,
+          "browser.js": `console.log("for browser");`,
+        });
+        const setTarget = (build: Bun.PluginBuilder) => void (build.config.target = target);
+        const result = await Bun.build({
+          entrypoints: [`${dir}/entry.js`],
+          target: given,
+          plugins: [{ name: "target", setup: isAsync ? build => nextTurn().then(() => setTarget(build)) : setTarget }],
+        });
+        expect((await result.outputs[0].text()).match(/"for \w+"/g)).toEqual([`"for ${condition}"`]);
+      });
+    });
+
+    test("plugins and the number of plugins are read once, before the first setup()", async () => {
       using dir = tempDir("bun-build-setup-read-once", { "entry.js": entry });
       const order: string[] = [];
       const named = (name: string) => ({ name, setup: () => void order.push(name) });
@@ -4850,16 +4878,12 @@ describe("bundler", () => {
             plugins[1] = named("replacement");
             plugins.push(named("appended"));
             build.config.plugins = [named("another array")];
-            build.config.target = "browser";
           },
         },
         named("replaced"),
       ];
-      const result = await Bun.build({ entrypoints: [`${dir}/entry.js`], target: "bun", plugins });
-      expect({ order, pragma: (await result.outputs[0].text()).split("\n")[0] }).toEqual({
-        order: ["replacement"],
-        pragma: "// @bun",
-      });
+      await Bun.build({ entrypoints: [`${dir}/entry.js`], plugins });
+      expect(order).toEqual(["replacement"]);
     });
 
     test.each([

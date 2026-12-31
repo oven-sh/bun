@@ -2414,6 +2414,105 @@ describe("compiled binary validity", () => {
 
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true false\n", stderr: "", exitCode: 0 });
   });
+
+  const routeEntryPoints = (answer: (path: string) => { path: string } | undefined): Bun.BunPlugin => ({
+    name: "route entry points",
+    setup(build) {
+      build.onResolve({ filter: /\.js$/ }, args => (args.kind === "entry-point-build" ? answer(args.path) : undefined));
+    },
+  });
+  test.each<[string, Partial<Bun.BuildConfig>]>([
+    ["esm", {}],
+    ["splitting", { splitting: true }],
+    [
+      "cjs, with a plugin that declines the entry points",
+      { format: "cjs", plugins: [routeEntryPoints(() => undefined)] },
+    ],
+    [
+      "splitting and minify, with a plugin that resolves the entry points",
+      { splitting: true, minify: true, plugins: [routeEntryPoints(path => ({ path }))] },
+    ],
+  ])("import.meta.main is true in an extra entry point only where it is started: %s", async (_, options) => {
+    const report = `
+      if (!Bun.isMainThread) postMessage(isMain);
+      process.send?.(isMain, () => process.disconnect());`;
+    const esm = `export const isMain = [import.meta.main, !import.meta.main];${report}`;
+    const cjs = `const isMain = [require.main === module, require.main !== module]; module.exports = { isMain };${report}`;
+    const breakRequire = `
+      for (const key of Object.keys(require.cache)) delete require.cache[key];
+      require("node:module").prototype.require = id => { throw new Error("required " + id); };`;
+    const entryPoints = {
+      "index.html": `<p>page</p>`,
+      "style.css": `a { color: red }`,
+      "app.js": `
+        import { fork } from "node:child_process";
+        import { dirname } from "node:path";
+        import { globalThis as shared } from "./shared.js";
+        if (!import.meta.main) require("the-main-entry-point-drops-this-branch");
+        const isMainOf = loaded => (loaded.default ?? loaded).isMain;
+        const inWorker = name =>
+          new Promise((resolve, reject) => {
+            const worker = new Worker(name);
+            worker.onmessage = event => resolve(event.data);
+            worker.onerror = reject;
+            worker.addEventListener("close", reject);
+          });
+        const inFork = name =>
+          new Promise((resolve, reject) => fork(name).on("message", resolve).on("error", reject).on("close", reject));
+        const inGraph = name => new Bun.ModuleGraph().import(dirname(Bun.main) + name.slice(1)).then(isMainOf);
+        const started = name => Promise.all([inWorker(name), inFork(name), inGraph(name)]);
+        const loaded = async name => [isMainOf(await import(name)), isMainOf(require(name))];
+        const [esm, cjs, bundled] = process.argv.slice(2);
+        require("./evals.js");
+        shared.read = true;
+        const odd = ["./evals.js", "./breaks-require.js"].map(inWorker);
+        Promise.all([started(esm), started(bundled), Promise.all(odd), loaded(esm), loaded(cjs)]).then(all => {
+          console.log(JSON.stringify({ started: all.slice(0, 3), loaded: all.slice(3), bundled: require("./bundled.js").isMain }));
+        });`,
+      "sub/esm.js": esm,
+      "cjs.js": cjs,
+      "bundled.js": cjs,
+      "evals.js": `eval("1");${cjs}`,
+      "breaks-require.js": `import { globalThis } from "./shared.js"; globalThis.read = true;${breakRequire}${esm}`,
+    };
+    using dir = tempDir("build-compile-import-meta-main-extra", {
+      ...entryPoints,
+      "shared.js": `export const globalThis = {};`,
+    });
+    const outfile = join(dir + "", isWindows ? "app-main.exe" : "app-main");
+
+    await Bun.build({
+      ...options,
+      entrypoints: Object.keys(entryPoints).map(name => join(dir + "", name)),
+      compile: { outfile },
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [outfile, "./sub/esm.js", "./cjs.js", "./bundled.js"],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    const main = [true, false];
+    const notMain = [false, true];
+    const expected = JSON.stringify({
+      started: [
+        [main, main, main],
+        [main, main, main],
+        [main, main],
+      ],
+      loaded: [
+        [notMain, notMain],
+        [notMain, notMain],
+      ],
+      // A chunk that two entry points share cannot tell: https://github.com/oven-sh/bun/issues/51007
+      bundled: options.splitting ? main : notMain,
+    });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
 });
 
 if (isLinux) {

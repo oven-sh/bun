@@ -1,5 +1,6 @@
 #![warn(unused_must_use)]
 use crate::Error;
+use crate::erased_names::ErasedName;
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
@@ -1183,6 +1184,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // expectIdentifier => Mandatory identifier (e.g. after "type Foo <in ___")
             // !expectIdentifier => Optional identifier (e.g. after "type Foo <out ___" since "out" may be the identifier)
             if expect_identifier || self.lexer.token == T::TIdentifier {
+                if flags.contains(TypeParameterFlag::DECLARE_NAMES) {
+                    self.declare_erased_name(self.lexer.identifier, ErasedName::Type);
+                }
                 self.lexer.expect(T::TIdentifier)?;
             }
 
@@ -1262,6 +1266,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
         }
+        self.declare_erased_name(name, ErasedName::Type);
 
         let _ = self.skip_type_script_type_parameters(
             TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
@@ -1284,6 +1289,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
         }
+        self.declare_erased_name(name, ErasedName::Type);
 
         let _ = self.skip_type_script_type_parameters(
             TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS

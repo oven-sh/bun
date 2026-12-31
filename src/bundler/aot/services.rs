@@ -7,7 +7,7 @@ use crate::{BundleV2, OutputFile, Transpiler, Worker};
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::{
     ComponentFile, DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName,
-    PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
+    NativeAnswer, PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
 };
 use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
@@ -826,11 +826,10 @@ impl SourceProvider for BundlerServices {
     }
 
     fn load(&self, request: &LoadRequest<'_>, log: &mut Log) -> Result<Loaded, Failed> {
-        let loaded = match &self.plugins {
-            Some(plugins) => plugins.load(request, log)?,
-            None => WithoutServices.load(request, log)?,
-        };
-        native_plugins::run_before_parse(&self.context, request.module, loaded, log)
+        match &self.plugins {
+            Some(plugins) => plugins.load(request, log),
+            None => WithoutServices.load(request, log),
+        }
     }
 
     fn has_load_plugin(&self, module: ModuleName<'_>) -> bool {
@@ -847,21 +846,26 @@ impl SourceProvider for BundlerServices {
         plugins
             .finish_deferred_loads(log)
             .into_iter()
-            .map(|(namespace, path, answer)| {
-                let module = ModuleName {
-                    namespace: &namespace,
-                    path: &path,
-                };
-                let answer = answer.and_then(|loaded| {
-                    native_plugins::run_before_parse(&self.context, module, loaded, log)
-                });
-                DeferredLoad {
-                    namespace,
-                    path,
-                    answer,
-                }
+            .map(|(namespace, path, answer)| DeferredLoad {
+                namespace,
+                path,
+                answer,
             })
             .collect()
+    }
+
+    fn has_before_parse_plugins(&self) -> bool {
+        native_plugins::has_before_parse_plugins(&self.context)
+    }
+
+    fn run_before_parse(
+        &self,
+        module: ModuleName<'_>,
+        contents: &[u8],
+        loader: Loader,
+        log: &mut Log,
+    ) -> Result<Option<NativeAnswer>, Failed> {
+        native_plugins::run_before_parse(&self.context, module, contents, loader, log)
     }
 
     fn data_url_loader(&self, url: &[u8]) -> Option<Loader> {

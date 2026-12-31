@@ -152,6 +152,64 @@ fn groups_do_what_single_sequences_do() {
     assert!(complete > rounds / 4 && (cfg!(miri) || left_over < all / 10));
 }
 
+/// On x86-64, even what is left behind the output is the same, which tells how matches were copied.
+#[test]
+#[cfg_attr(miri, ignore = "the portable code does not look at the gap")]
+fn what_is_detached_can_be_anywhere() {
+    const DETACHED_LEN: usize = 1 << 21;
+    const ROOM: usize = 1 << 14;
+    const COUNT: usize = 99;
+    let mut noise = Noise(5);
+    let (history, literals) = (noise.bytes(DETACHED_LEN), noise.bytes(ROOM));
+    let (src, mut memory) = (noise.bytes(999), vec![0; (1 << 31) + 2 * DETACHED_LEN]);
+    let offsets: [&[u8]; 2] = [&[5, 8, 11, 12], &[5, 8, 20, 20]];
+    let match_lengths: [&[u8]; 2] = [&[0, 1, 5, 13], &[0, 2, 29, 30, 38]];
+    for round in 0..12 {
+        let usual = [&[1, 2, 9], offsets[round % 2], match_lengths[round / 2 % 2]];
+        let tables = tables(&mut noise, usual, [26, 11, 42], true);
+        let reader = || Reader::new([&tables; 3], (&src, 7900), COUNT, [100, 999, 40]);
+        let (mut expected, mut taken) = (Vec::new(), 0);
+        for it in reader() {
+            let literals = &literals[taken..];
+            assert!(append(&it, literals, &history, &mut expected, ROOM));
+            taken += it.literal_len as usize;
+        }
+
+        let mut run_with_gap = |gap: isize| {
+            let (tape, detached) = if gap > 0 {
+                memory.split_at_mut(gap.unsigned_abs() - DETACHED_LEN)
+            } else {
+                let (detached, tape) = memory.split_at_mut(gap.unsigned_abs() + DETACHED_LEN);
+                (tape, detached)
+            };
+            let (tape, detached) = (&mut tape[..ROOM], &mut detached[..DETACHED_LEN]);
+            tape.fill(0);
+            detached.copy_from_slice(&history);
+            let mut groups = Sequences::new(reader(), 0);
+            loop {
+                groups.run((&literals, 0), detached, Tape::slice(tape), ROOM);
+                let start = groups.positions().1;
+                if groups.take().is_none() {
+                    break;
+                }
+                let left_over = start..groups.positions().1;
+                tape[left_over.clone()].copy_from_slice(&expected[left_over]);
+            }
+            assert!(tape.starts_with(&expected), "{round} {gap:#x}");
+            tape.to_vec()
+        };
+        let adjacent = run_with_gap(0);
+        for distance in [(1 << 29) - 1, 1 << 29, 1 << 30, 1 << 31] {
+            for gap in [distance, -distance] {
+                let is_same = run_with_gap(gap) == adjacent;
+                assert!(is_same || !cfg!(target_arch = "x86_64"), "{round} {gap:#x}");
+            }
+        }
+        // Wide gaps are shortened to this one. It has no rest, so its matches are copied one by one.
+        run_with_gap(7 << 28);
+    }
+}
+
 #[test]
 fn what_is_not_initialized_is_no_history() {
     let tables = tables(&mut Noise(2), [&[1], &[2], &[0]], [1; 3], true);

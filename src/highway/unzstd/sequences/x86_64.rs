@@ -4,9 +4,16 @@ use core::arch::asm;
 use core::mem::offset_of;
 
 use super::{
-    Buffers, CHUNK, Finder, GROUP, GROUP_BYTES_MAX, Group, ORDERS, Periods, Reach, Reader, SLOTS,
-    Sequences,
+    Buffers, CHUNK, Finder, GROUP, GROUP_BYTES_MAX, Group, ORDERS, Periods, REACH_MAX, Reach,
+    Reader, SLOTS, SOURCE_MAX, Sequences, gap,
 };
+
+/// In place of a gap that is too wide for sources. It takes all that are detached above `SOURCE_MAX`.
+const SHORTENED_GAP: isize = REACH_MAX as isize / 4 * 7;
+const _: () = assert!(
+    SHORTENED_GAP - REACH_MAX as isize > SOURCE_MAX
+        && SHORTENED_GAP + SOURCE_MAX <= i32::MAX as isize
+);
 
 /// `r14` points at `ends`, from where a byte is enough for the displacements.
 const _: () = assert!(
@@ -17,8 +24,9 @@ const _: () = assert!(
         && offset_of!(Group, offsets) == 224
         && offset_of!(Sequences<'_>, groups) == 0
         && offset_of!(Sequences<'_>, reader) + offset_of!(Reader<'_>, repeats) == 512
-        && offset_of!(Frame, reach) == 160
+        && offset_of!(Frame, rest_of_gap) == 160
         && offset_of!(Constants, periods) == 256
+        && offset_of!(Constants, source_max) == 784
 );
 
 #[repr(C, align(64))]
@@ -27,6 +35,7 @@ struct Constants {
     /// Moves the bits of four numbers to where `vpmovmskb` looks: the lower two in pairs, then the third.
     spread: [[[u16; 4]; 2]; 2],
     periods: Periods,
+    source_max: [isize; 4],
 }
 
 static CONSTANTS: Constants = {
@@ -43,6 +52,7 @@ static CONSTANTS: Constants = {
         ],
         spread: [[[0x4080; _], [0x2000; _]]; _],
         periods: Periods::ALL,
+        source_max: [SOURCE_MAX; _],
     }
 };
 
@@ -61,6 +71,7 @@ struct Frame {
     out: *const u8,
     detached_len: usize,
     detached_end: *const u8,
+    rest_of_gap: isize,
     reach: Reach,
 }
 
@@ -80,6 +91,7 @@ impl Frame {
             out: buffers.out,
             detached_len: buffers.detached.len(),
             detached_end: buffers.detached.as_ptr_range().end,
+            rest_of_gap: buffers.rest_of_gap,
             reach,
         }
     }
@@ -324,6 +336,31 @@ macro_rules! settle_rows {
     };
 }
 
+/// Puts four sources on the stack in 64 bits each, with the rest of the gap, which is at `rsp + 304`.
+macro_rules! complete_sources {
+    ($from:literal, $to:literal) => {
+        lines!(
+            concat!("vpmovsxdq ymm1, ", $from),
+            "vpcmpgtq ymm2, ymm1, [rip + {constants} + 784]",
+            "vpand ymm2, ymm2, [rsp + 304]",
+            "vpaddq ymm1, ymm1, ymm2",
+            concat!("vmovdqu [rsp + ", $to, "], ymm1"),
+        )
+    };
+}
+
+macro_rules! load_source {
+    ($index:literal, $sources:literal, $completed:literal) => {
+        lines!(
+            ".if {is_distant}",
+            concat!("mov rbx, [rsp + ", $completed, " + 8 * ", $index, "]"),
+            ".else",
+            concat!("movsxd rbx, dword ptr [", $sources, " + 4 * ", $index, "]"),
+            ".endif",
+        )
+    };
+}
+
 /// Finds one sequence and runs another. `r15` lags behind by `$index`.
 macro_rules! step {
     ($index:literal, $slot:literal) => {
@@ -345,11 +382,12 @@ macro_rules! step {
             "vmovdqu ymm0, [rsi]",
             "vmovdqu [rdi], ymm0",
             ".endif",
-            concat!("movsxd rcx, dword ptr [r14 + 32 + 4 * ", $index, "]"),
-            concat!("movsxd rbx, dword ptr [r14 + 64 + 4 * ", $index, "]"),
-            ".p2align 5, , 9",
+            concat!("mov ecx, [r14 + 32 + 4 * ", $index, "]"),
+            load_source!($index, "r14 + 64", 240),
+            ".p2align 5, , 8",
+            "test ecx, ecx",
+            concat!("js 4", $index, "f"),
             "add rcx, rdi",
-            concat!("jc 4", $index, "f"),
             "vmovdqu ymm0, [rdi + rbx]",
             "vmovdqu [rcx], ymm0",
             ".if {is_wide}",
@@ -542,10 +580,10 @@ unsafe fn find(sequences: &mut Sequences<'_>, finder: &mut Finder, end: usize) -
     end - left
 }
 
-/// SAFETY: as `Sequences::run_with()` calls it. The tables are settled, and the output is above the first 2 GB of memory.
+/// SAFETY: as `Sequences::run_with()` calls it. The tables are settled. Unless `IS_DISTANT`, there is no rest of the gap.
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline(never)]
-unsafe fn overlap<const IS_WIDE: bool, const IS_FAR: bool>(
+unsafe fn overlap<const IS_WIDE: bool, const IS_FAR: bool, const IS_DISTANT: bool>(
     sequences: &mut Sequences<'_>,
     buffers: &Buffers<'_>,
     frame: &Frame,
@@ -556,20 +594,28 @@ unsafe fn overlap<const IS_WIDE: bool, const IS_FAR: bool>(
     let mut ends = ends_of_running(sequences);
     let (found_and_ran, mut surplus): (i32, _);
     surplus = sequences.reader.left - GROUP;
-    // SAFETY: it does what `Sequences::overlap()` does.
+    // SAFETY: it does what `Sequences::overlap()` does, with `IS_DISTANT` for `Group::run()`.
     unsafe {
         asm_with_all_vectors!(
             enter!("r12"),
-            "sub rsp, 200",
+            "sub rsp, 200 + 144 * {is_distant}",
             ".irp at, 0, 32, 64, 96, 128",
             "vmovdqu ymm0, [r12 + \\at]",
             "vmovdqu [rsp + \\at], ymm0",
             ".endr",
             "mov [rsp + 160], r11",
+            ".if {is_distant}",
+            "vpbroadcastq ymm0, [r12 + 160]",
+            "vmovdqu [rsp + 304], ymm0",
+            ".endif",
             "xor r11d, r11d",
             "xor r12d, r12d",
             ".p2align 5",
             "20:",
+            ".if {is_distant}",
+            complete_sources!("[r14 + 64]", 240),
+            complete_sources!("[r14 + 80]", 272),
+            ".endif",
             "movzx ebx, word ptr [r14 + 28]",
             "movzx ecx, word ptr [r14 + 30]",
             "add rbx, rsi",
@@ -597,9 +643,15 @@ unsafe fn overlap<const IS_WIDE: bool, const IS_FAR: bool>(
             "vpbroadcastd ymm2, [r14 + 28]",
             "vpsrld ymm2, ymm2, 16",
             "vpaddd ymm6, ymm6, ymm2",
+            ".if {is_distant}",
+            complete_sources!("xmm6", 176),
+            "vperm2i128 ymm6, ymm6, ymm6, 1",
+            complete_sources!("xmm6", 208),
+            ".else",
             "vmovdqu [rsp + 168], ymm6",
+            ".endif",
             ".irp index, 0, 1, 2, 3, 4, 5, 6, 7",
-            "movsxd rbx, dword ptr [rsp + 168 + 4 * \\index]",
+            load_source!("\\index", "rsp + 168", 176),
             "prefetcht0 [rdi + rbx]",
             "prefetcht0 [rdi + rbx + 31 + 32 * {is_wide}]",
             ".endr",
@@ -644,9 +696,10 @@ unsafe fn overlap<const IS_WIDE: bool, const IS_FAR: bool>(
             "26:",
             settle_rows!(),
             "mov r11, [rsp + 160]",
-            "add rsp, 200",
+            "add rsp, 200 + 144 * {is_distant}",
             leave!(),
             constants = sym CONSTANTS,
+            is_distant = const IS_DISTANT as u8,
             is_far = const IS_FAR as u8,
             is_wide = const IS_WIDE as u8,
             inout("rax") finder.spare,
@@ -669,15 +722,36 @@ unsafe fn overlap<const IS_WIDE: bool, const IS_FAR: bool>(
     sequences.catch_up(buffers, finder, found_and_ran as usize, left, at);
 }
 
+#[inline(always)]
+fn is_supported() -> bool {
+    is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+}
+
+#[inline(always)]
+pub(super) fn rest_of_gap(tape: *const u8, detached: &[u8]) -> isize {
+    let gap = gap(tape, detached);
+    if detached.is_empty() || gap.unsigned_abs() < REACH_MAX / 2 || !is_supported() {
+        return 0;
+    }
+    gap.wrapping_sub(SHORTENED_GAP)
+}
+
 pub(super) fn run(sequences: &mut Sequences<'_>, buffers: &Buffers<'_>) {
     /// SAFETY: as for `overlap()`.
     #[target_feature(enable = "avx2,bmi1,bmi2")]
     unsafe fn with_avx2(sequences: &mut Sequences<'_>, buffers: &Buffers<'_>) {
-        let overlap = match (sequences.is_wide(), sequences.is_far()) {
-            (false, true) => overlap::<false, true>,
-            (true, false) => overlap::<true, false>,
-            (true, true) => overlap::<true, true>,
-            (false, false) => overlap::<false, false>,
+        let is_distant = buffers.rest_of_gap != 0;
+        let overlap = match (sequences.is_wide(), sequences.is_far(), is_distant) {
+            (false, true, false) => overlap::<false, true, false>,
+            (true, false, false) => overlap::<true, false, false>,
+            (true, true, false) => overlap::<true, true, false>,
+            (false, false, false) => overlap::<false, false, false>,
+            (false, true, true) => overlap::<false, true, true>,
+            (true, false, true) => overlap::<true, false, true>,
+            (true, true, true) => overlap::<true, true, true>,
+            (false, false, true) => overlap::<false, false, true>,
         };
         let frame = &Frame::new(sequences, buffers);
         sequences.run_with(
@@ -690,11 +764,7 @@ pub(super) fn run(sequences: &mut Sequences<'_>, buffers: &Buffers<'_>) {
         );
     }
 
-    if buffers.out.addr() >= 1 << 31
-        && is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("bmi1")
-        && is_x86_feature_detected!("bmi2")
-    {
+    if is_supported() {
         // SAFETY: see above.
         unsafe { with_avx2(sequences, buffers) }
     } else {

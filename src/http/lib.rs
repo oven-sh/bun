@@ -10,6 +10,7 @@ pub enum LinkedSignatures {}
 
 #[path = "AsyncHTTP.rs"]
 pub mod async_http;
+mod ca_file;
 #[path = "CertificateInfo.rs"]
 pub mod certificate_info;
 pub mod compress_body;

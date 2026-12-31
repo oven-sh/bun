@@ -103,6 +103,12 @@ impl Loaded {
     }
 }
 
+/// What a native plugin's `onBeforeParse` answers for a file.
+pub struct NativeAnswer {
+    pub contents: Vec<u8>,
+    pub loader: Loader,
+}
+
 pub struct DeferredLoad {
     pub namespace: Vec<u8>,
     pub path: Vec<u8>,
@@ -194,6 +200,20 @@ pub trait SourceProvider: Sync {
     }
 
     fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad>;
+
+    fn has_before_parse_plugins(&self) -> bool {
+        false
+    }
+
+    fn run_before_parse(
+        &self,
+        _module: ModuleName<'_>,
+        _contents: &[u8],
+        _loader: Loader,
+        _log: &mut Log,
+    ) -> Result<Option<NativeAnswer>, Failed> {
+        Ok(None)
+    }
 
     /// The loader of a `data:` URL that is written where it is loaded, or `None` if a bundle leaves it to the run time.
     fn data_url_loader(&self, _url: &[u8]) -> Option<Loader> {

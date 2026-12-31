@@ -1,7 +1,7 @@
 use bun_sema::atom::Atom;
 use bun_sema::bind::decorator_metadata::{
     DesignKey, DesignValue, Metadata, MetadataCollector, MetadataGlobal, MetadataReference,
-    SerializedMetadata, entity_names, find_metadata_binding, find_metadata_reference,
+    SerializedMetadata, entity_names, find_metadata_binding, find_metadata_reference, has_no_value,
 };
 use bun_sema::bind::{Binding, SymbolId};
 use bun_sema::hir::{ClassId, FnId, MemberId, NameId, Span, TypeNodeId};
@@ -71,7 +71,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let root = self.find_global_root(class, global);
                 self.serialize_guarded_root(class, root)
             }
-            SerializedMetadata::GuardedName(node) => match self.find_type_name_root(node) {
+            SerializedMetadata::GuardedName(node) => match self.find_type_name_root(class, node) {
                 Some(root) => self.serialize_guarded_root(class, root),
                 None => self.emit_metadata_global(class, MetadataGlobal::Object),
             },
@@ -104,7 +104,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn serialize_qualified_name(&mut self, class: ClassId, node: TypeNodeId) -> ValueId {
         let names = entity_names(self.file.hir, node);
-        let Some(root) = self.find_type_name_root(node) else {
+        let Some(root) = self.find_type_name_root(class, node) else {
             return self.emit_metadata_global(class, MetadataGlobal::Object);
         };
         let use_object = self.create_block();
@@ -182,7 +182,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         matches!(self.file.scopes.form(symbol), BindingForm::NotAValue)
     }
 
-    fn find_type_name_root(&self, node: TypeNodeId) -> Option<MetadataRoot> {
+    fn find_type_name_root(&self, class: ClassId, node: TypeNodeId) -> Option<MetadataRoot> {
         let hir = self.file.hir;
         let references = self.file.bound.runtime.implicit_references();
         let found = find_metadata_reference(references, MetadataReference::TypeName(node));
@@ -191,6 +191,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             "the binder records the binding of every visited name"
         );
         let found = found?;
+        if found.binding == Binding::Free && has_no_value(hir, self.file.bound, class, node) {
+            return None;
+        }
         Some(MetadataRoot {
             binding: found.binding,
             name: hir[entity_names(hir, node).at(0)].text,

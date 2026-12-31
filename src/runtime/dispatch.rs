@@ -841,6 +841,12 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
                 unsafe { (*pipe).on_poll() }
             })
         }
+        #[cfg(not(windows))]
+        PollTag::UvPoll => {
+            in_features!([NativeAddons], (vm: &VirtualMachine = VirtualMachine::get()) {
+                crate::jsc_hooks::runtime_state_of(vm).uv_loop.run_polls(vm);
+            })
+        }
 
         // A ref is held across the handler, which may release every other one.
         PollTag::FileReader => {

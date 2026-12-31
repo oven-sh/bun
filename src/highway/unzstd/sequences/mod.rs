@@ -13,7 +13,7 @@ cfg_select! {
     _ => {}
 }
 
-use core::hint::{Locality, cold_path, prefetch_write};
+use core::hint::{Locality, cold_path, prefetch_write, select_unpredictable};
 use core::mem::MaybeUninit;
 
 use super::{Tape, load};
@@ -33,6 +33,9 @@ const MIN_MATCH: u32 = 3;
 const _: () = assert!(GROUP as u32 * (2 * LONG_LEN + MIN_MATCH) <= 1 << 16);
 /// Matches that start further back are looked at one by one.
 const REACH_MAX: usize = 1 << 30;
+/// No source on the tape is greater.
+const SOURCE_MAX: isize = REACH_MAX as isize / 8;
+const _: () = assert!(SOURCE_MAX >= 1 << 16);
 
 /// Where in [`Group::sums`] and [`Group::bits`].
 const SLOTS: [usize; GROUP] = if cfg!(target_arch = "x86_64") {
@@ -100,6 +103,15 @@ struct Buffers<'a> {
     out: *mut u8,
     /// Up to where sequences may go, by how many chunks follow, unless it is 0.
     out_ends: [usize; 3],
+    /// To be added to sources above `SOURCE_MAX`. It only changes with [`Sequences::addresses`].
+    rest_of_gap: isize,
+}
+
+/// From the start of the tape to the end of what is detached.
+#[cfg(not(miri))]
+#[inline(always)]
+fn gap(tape: *const u8, detached: &[u8]) -> isize {
+    detached.as_ptr_range().end.addr().wrapping_sub(tape.addr()) as isize
 }
 
 /// The part of what is detached to which groups can refer without a closer look.
@@ -107,7 +119,7 @@ struct Buffers<'a> {
 #[repr(C)]
 struct Reach {
     detached_len: i32,
-    /// From the start of the tape to the end of what is detached.
+    /// Without [`Buffers::rest_of_gap`].
     gap: i32,
 }
 
@@ -115,10 +127,10 @@ struct Reach {
 impl Reach {
     #[inline(always)]
     fn new(buffers: &Buffers<'_>) -> Self {
-        let detached_end = buffers.detached.as_ptr_range().end.addr();
-        let gap = detached_end.wrapping_sub(buffers.out.addr()) as isize;
-        let is_near = buffers.out_ends[0].max(gap.unsigned_abs()) < REACH_MAX / 2;
-        let detached_len = buffers.detached.len().min(REACH_MAX / 4) * usize::from(is_near);
+        let gap = gap(buffers.out, buffers.detached).wrapping_sub(buffers.rest_of_gap);
+        let fits = (buffers.out_ends[0] < REACH_MAX / 2)
+            & ((gap.unsigned_abs() < REACH_MAX / 2) | (buffers.rest_of_gap != 0));
+        let detached_len = buffers.detached.len().min(REACH_MAX / 4) * usize::from(fits);
         Self {
             detached_len: detached_len as i32,
             gap: gap as i32,
@@ -389,11 +401,12 @@ impl Group {
         self.match_starts.iter_mut().for_each(|it| *it |= i32::MIN);
     }
 
-    /// The last stage. Returns whether it got the sequence done. SAFETY: it is prepared for `buffers`, in which the group starts at `literals` and `out`. All in front of the sequence is initialized. A chunk follows its end in the literals, and in the output. Two do there, unless it is special.
+    /// The last stage. Returns whether it got the sequence done. SAFETY: it is prepared for `buffers`, in which the group starts at `literals` and `out`. All in front of the sequence is initialized. A chunk follows its end in the literals, and in the output. Two do there, unless it is special. Unless `is_distant`, there is no rest of the gap.
     #[inline(always)]
     unsafe fn run(
         &self,
         is_wide: bool,
+        is_distant: bool,
         index: usize,
         buffers: &Buffers<'_>,
         literals: *const u8,
@@ -409,9 +422,13 @@ impl Group {
                 cold_path();
                 return self.run_special(index, buffers, literals, to);
             }
-            let mut from = out
-                .wrapping_offset(self.sources[index] as isize)
-                .cast_const();
+            let mut source = self.sources[index] as isize;
+            if cfg!(target_arch = "x86_64") && is_distant {
+                cold_path();
+                let rest = select_unpredictable(source > SOURCE_MAX, buffers.rest_of_gap, 0);
+                source = source.wrapping_add(rest);
+            }
+            let mut from = out.wrapping_offset(source).cast_const();
             // Only kernels make it leave the tape.
             if !cfg!(miri) {
                 from = core::ptr::with_exposed_provenance(from.addr());
@@ -747,6 +764,10 @@ impl<'a> Sequences<'a> {
             detached,
             out: tape.start,
             out_ends: [end(0), end(1), end(2)],
+            rest_of_gap: cfg_select! {
+                all(target_arch = "x86_64", not(miri)) => kernel::rest_of_gap(tape.start, detached),
+                _ => 0,
+            },
         };
         if self.ran < self.to_run && !self.fit(self.ran + 1, &buffers, 0) {
             return;
@@ -943,9 +964,10 @@ impl<'a> Sequences<'a> {
                 end -= 1;
             }
         }
-        let group = &self.groups[self.running % 2];
+        let (group, is_distant) = (&self.groups[self.running % 2], buffers.rest_of_gap != 0);
         // SAFETY: it fits, and those before it were run here, or `run()` saw that they were.
-        while ran < end && unsafe { group.run(is_wide, ran % GROUP, buffers, from, to) } {
+        while ran < end && unsafe { group.run(is_wide, is_distant, ran % GROUP, buffers, from, to) }
+        {
             ran += 1;
         }
         while (end..self.to_run).contains(&ran) && self.fit(ran + 1, buffers, 0) {
@@ -994,8 +1016,8 @@ impl<'a> Sequences<'a> {
                     }
                     // SAFETY: it started 8 bytes in front of the end of the source or more, and is not in front of it.
                     finder.word = u64::from_le_bytes(unsafe { *finder.loaded.cast() });
-                    // SAFETY: the same.
-                    if !unsafe { group.run(is_wide, $index, buffers, from, to) } {
+                    // SAFETY: the same. Only kernels get a rest of the gap.
+                    if !unsafe { group.run(is_wide, false, $index, buffers, from, to) } {
                         (self.found, self.ran) = ($index + 1, $index);
                         break;
                     }

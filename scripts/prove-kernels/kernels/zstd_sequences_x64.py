@@ -1,8 +1,9 @@
 """`src/highway/unzstd/sequences/x86_64.rs`"""
 
 from dataclasses import replace
+from itertools import product
 
-from z3 import And, BitVec, BitVecVal, Extract, If, LShR, Or, UGE, ULE, ULT
+from z3 import And, BitVec, BitVecVal, Bool, Extract, If, LShR, Or, UGE, ULE, ULT
 
 from prover import x64
 from prover.build import Site, rust_image
@@ -15,12 +16,34 @@ class X64(Data):
     ISA, FILE = x64, "unzstd/sequences/x86_64.rs"
     FRAME = dict.fromkeys("last_detached last_detached_span gap".split(), (4, 8))
     FRAME |= dict.fromkeys("orders literals_end out_end loaded_min span out detached_len detached_end".split(), (8,))
+    FRAME |= {"rest_of_gap": (8,)}
     CONSTANTS = {"numbers": (4, 56), "spread": (2, 16), "periods.shuffles": (32, 16), "periods.strides": (1, 16)}
+    CONSTANTS |= {"source_max": (8, 4)}
     GROUP, POINTED_AT, FRAME_FOR_PREPARE = "r14", "ends", "rdx"
     SPARE, WORD, LOADED, ROWS, STATES = "rax", "rdx", "r15", ["r8", "r9", "r10"], ["r11", "r12", "r13"]
     LITERALS, OUT, SURPLUS, REACH, REACHES, REPEATS = "rsi", "rdi", "r11", "ecx", "ymm14", "ymm15"
     FROM, TO, MATCH_END, STRIDE, PATTERN = "rdx", "r8", "rax", "rbx", ["ymm0"]
-    STACK_FOR_PREPARE, STACK_FOR_OVERLAP = 32, 240
+    STACK_FOR_PREPARE, STACK_FOR_OVERLAP = 32, 384
+    rest_of_gap, is_distant = BitVec("rest_of_gap", 64), False
+
+    @classmethod
+    def probe(cls):
+        probe = super().probe()
+        return replace(probe, values=probe.values | {"SHORTENED_GAP": "SHORTENED_GAP"})
+
+    def source_at(self, start, source):
+        return super().source_at(start, source) + If(source > self.constants["SOURCE_MAX"], self.rest_of_gap, 0)
+
+    def is_gap(self):
+        gap = self.constants["SHORTENED_GAP"]
+        is_shortened = And(self.gap == gap, self.rest_of_gap == self.detached.end - self.out.base - gap)
+        return If(self.rest_of_gap == 0, super().is_gap(), is_shortened)
+
+    def chosen_rest_of_gap(self):
+        gap, limit = self.detached.end - self.out.base, self.constants["REACH_MAX"] // 2
+        is_supported = And([Bool(f"has {it}") for it in ("avx2", "bmi", "bmi2")])
+        is_distant = And(self.detached.size != 0, Or(gap >= limit, gap <= -limit), is_supported)
+        return If(is_distant, gap - self.constants["SHORTENED_GAP"], 0)
 
     def prepare_cuts(self):
         def resolvable(s, are_due=[False] * 8):
@@ -42,7 +65,7 @@ class X64(Data):
 
     def enter_overlap(self, s):
         s["r12"], s["r13"] = self.frame.base, BitVecVal(0, 64)
-        return {"out is high": UGE(self.out.base, 1 << 31)}
+        return {} if self.is_distant else {"the gap is whole": self.rest_of_gap == 0}
 
     def between_groups(self, s):
         return {}
@@ -95,7 +118,7 @@ def find(data, image, code, running):
     )
 
 
-SITES = sites(X64.FILE, "2 * IS_WIDE as u8 + IS_FAR as u8")
+SITES = sites(X64.FILE, "4 * IS_WIDE as u8 + 2 * IS_FAR as u8 + IS_DISTANT as u8")
 SITES.append(Site(f"{X64.FILE}:find", {"found": "sequences.found", "end": "end", "instance": "0"}, SITES[0].callers))
 
 
@@ -104,9 +127,9 @@ def kernels(data=X64):
     for running in (0, 1):
         yield from (find(data, image, it, running) for it in image.asm_blocks(f"{X64.FILE}:find"))
         yield from (data.prepare(image, it, running) for it in image.asm_blocks(f"{X64.FILE}:prepare"))
-    for is_wide in (False, True):
-        for is_far in (False, True):
-            name = f"overlap<{is_wide}, {is_far}>".lower()
-            overlap = Overlap(data(image, lambda group, name: True, image.values["CHUNK"] << is_wide))
-            for code in image.asm_blocks(f"{X64.FILE}:{name}"):
-                yield replace(overlap.kernel(name, image, code), instance=2 * is_wide + is_far)
+    for instance, (is_wide, is_far, is_distant) in enumerate(product((False, True), repeat=3)):
+        name = f"overlap<{is_wide}, {is_far}, {is_distant}>".lower()
+        d = data(image, lambda group, name: True, image.values["CHUNK"] << is_wide)
+        d.is_distant = is_distant
+        for code in image.asm_blocks(f"{X64.FILE}:{name}"):
+            yield replace(Overlap(d).kernel(name, image, code), instance=instance)

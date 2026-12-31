@@ -1,8 +1,8 @@
 use super::services::{BuildContext, with_ast_scope};
 use crate::bun_fs as Fs;
 use crate::options::Target;
-use crate::parse_task::Step;
 use crate::parse_task::parse_worker::run_with_source_code;
+use crate::parse_task::{EntryPointRole, Step};
 use crate::{ParseTask, Worker};
 use bun_aot::load::source_provider::{ComponentFile, apply_jsx_settings, ts_config_of};
 use bun_ast::{Index, Log};
@@ -107,7 +107,7 @@ fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'s
         jsx,
         source_index: Index::init(SOURCE_INDEX),
         ts_config: ts_config_of(file.settings),
-        is_entry_point: file.is_entry_point,
+        entry_point: file.is_entry_point.then_some(EntryPointRole::Regular),
         ..Default::default()
     }
 }

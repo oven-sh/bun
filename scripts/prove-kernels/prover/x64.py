@@ -478,6 +478,7 @@ LANEWISE = {
     "vpcmpeqd": (4, lambda a, b: mask(a == b, 32)),
     "vpcmpgtb": (1, lambda a, b: mask(a > b, 8)),
     "vpcmpgtd": (4, lambda a, b: mask(a > b, 32)),
+    "vpcmpgtq": (8, lambda a, b: mask(a > b, 64)),
     "vpsllvd": (4, lambda a, b: a << b),
     "vpsrlvd": (4, LShR),
     "vpsrlvq": (8, LShR),
@@ -582,6 +583,12 @@ def _(m, it, to, from_, indices):
 @op("vpmovzxbd", "avx2")
 def _(m, it, to, from_):
     write(m, to, Value.join(byte + Value.zero(3) for byte in read(m, from_)[: to.size // 4].split(1)))
+
+
+@op("vpmovsxdq", "avx2")
+def _(m, it, to, from_):
+    lanes = read(m, from_)[: to.size // 2].split(4)
+    write(m, to, Value.join(Value.of(SignExt(32, a.term), a.poison) for a in lanes))
 
 
 @op("vpackusdw", "avx2")

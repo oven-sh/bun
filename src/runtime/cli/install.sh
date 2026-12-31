@@ -86,7 +86,8 @@ esac
 
 case "$target" in
 'linux'*)
-    if [ -f /etc/alpine-release ]; then
+    # Ask ldd: a glibc system with the musl package installed has /lib/ld-musl-* too.
+    if [[ -f /etc/alpine-release || $(ldd --version 2>&1) = *'musl libc'* ]]; then
         target="$target-musl"
     fi
     ;;
@@ -171,6 +172,11 @@ tildify() {
 }
 
 success "bun was installed successfully to $Bold_Green$(tildify "$exe")"
+
+# Not an error: a Dockerfile can install libstdc++ in a later step.
+if [[ $target = *-musl* && $("$exe" --version 2>&1) = *libstdc++* ]]; then
+    echo "warn: bun needs libstdc++ to run. Install it with your system's package manager." >&2
+fi
 
 if command -v bun >/dev/null; then
     # Install completions, but we don't care if it fails

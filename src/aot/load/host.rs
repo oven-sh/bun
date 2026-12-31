@@ -90,7 +90,9 @@ use crate::load::plugin_modules::{
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
-use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
+use crate::load::source_provider::{
+    ModuleName, NativeAnswer, SourceFile, SourceProvider, is_short_blank_text,
+};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
@@ -888,31 +890,68 @@ impl<'a> LoadHost<'a> {
         }
     }
 
-    fn plugin_loader(&self, path: &[u8]) -> Option<Loader> {
+    /// `None`: the module is one that the build writes around a file.
+    fn file_for_plugins<'p>(&'p self, path: &'p [u8]) -> Option<&'p [u8]> {
         let with_query = self.modules_with_queries.find(path);
         if with_query.is_some_and(|module| module.wrapper.is_some()) {
             return None;
         }
-        let file = with_query.map_or(path, |module| &module.file);
-        let module = self.plugins.loaded(file)?;
+        Some(with_query.map_or(path, |module| &module.file))
+    }
+
+    fn loader_from_on_load(&self, path: &[u8]) -> Option<Loader> {
+        let module = self.plugins.loaded(self.file_for_plugins(path)?)?;
         matches!(module.text, StoredText::OfPlugin(_)).then_some(module.loader)
     }
 
+    /// The file and the loader that native plugins are told.
+    fn native_request<'p>(
+        &'p self,
+        path: &'p [u8],
+        loader: HostLoader,
+    ) -> Option<(&'p [u8], Loader)> {
+        let file = self.file_for_plugins(path)?;
+        (self.plugins.is_for_native_plugins(file)).then(|| match host_loader_kind(loader) {
+            Some(HostLoaderKind::Loader(loader)) => (file, loader),
+            Some(HostLoaderKind::ByName) | None => (file, self.default_loader(file)),
+        })
+    }
+
+    fn native_answer(&self, path: &[u8], loader: HostLoader) -> Option<&NativeAnswer> {
+        let (file, told) = self.native_request(path, loader)?;
+        self.plugins.native_answer(file, told)
+    }
+
+    fn plugin_loader(&self, path: &[u8]) -> Option<Loader> {
+        self.plugin_loader_for(path, BY_NAME)
+    }
+
+    /// A `type` that asks for data wins over the loader of a native plugin, and loses to that of `onLoad`.
+    fn plugin_loader_for(&self, path: &[u8], loader: HostLoader) -> Option<Loader> {
+        let Some((file, told)) = self.native_request(path, loader) else {
+            return self.loader_from_on_load(path);
+        };
+        let answer = self.plugins.native_answer(file, told)?;
+        let is_by_name =
+            loader == BY_NAME || loader == to_host_loader(self.default_loader(file), file);
+        (is_by_name || told.is_javascript_like()).then_some(answer.loader)
+    }
+
     /// `None`: no plugin of the build loads `path`.
-    fn is_web_assembly_of_plugin(&self, path: &[u8]) -> Option<bool> {
+    fn is_web_assembly_of_plugin(&self, path: &[u8], written: Option<Loader>) -> Option<bool> {
         if self.input.options.aot.runs_in_place || !self.is_read_by_plugin(path) {
             return None;
         }
         let file = self.modules_with_queries.file_behind(path);
         let default_loader = self.default_loader(file);
-        // A plugin that waits for `defer()` answers after the import is resolved.
-        if matches!(
-            self.plugins.read(file, default_loader),
-            ModuleText::Deferred
-        ) {
-            return (default_loader == Loader::File).then_some(true);
+        let requested = written.map_or(BY_NAME, to_host_loader_of_attribute);
+        match self.plugins.read(file, default_loader) {
+            // A plugin that waits for `defer()` answers after the import is resolved.
+            ModuleText::Deferred => return (default_loader == Loader::File).then_some(true),
+            ModuleText::Text(text) => drop(self.run_before_parse(path, requested, text)),
+            ModuleText::Missing | ModuleText::Failed => {}
         }
-        let loader = self.plugin_loader(path)?;
+        let loader = self.plugin_loader_for(path, requested)?;
         Some(loader == Loader::Wasm || (loader == Loader::File && file.ends_with(b".wasm")))
     }
 
@@ -983,7 +1022,12 @@ impl<'a> LoadHost<'a> {
             ModuleText::Missing => return self.record_unreadable_asset(path),
             ModuleText::Deferred => return self.refuse_plugin_answer_for_asset(path, None),
         };
-        let plugin_loader = self.plugin_loader(path);
+        // Not `plugin_loader_for`: a plain import can be among those that asked for the file.
+        let plugin_loader =
+            match self.native_answer(path, to_host_loader_of_attribute(Loader::File)) {
+                Some(answer) => Some(answer.loader),
+                None => self.loader_from_on_load(path),
+            };
         if let Some(loader) = plugin_loader.filter(|&loader| loader != Loader::File) {
             return self.refuse_plugin_answer_for_asset(path, Some(loader));
         }
@@ -1113,6 +1157,9 @@ impl Host for LoadHost<'_> {
         }
         if self.loader_in_place_of_typed_file(path).is_some() {
             return self.disk.read_source(path);
+        }
+        if let Some(answer) = self.native_answer(path, BY_NAME) {
+            return Cow::Owned(answer.contents.clone());
         }
         match self.read_code(path) {
             CodeRead::Text(text) => text,
@@ -1728,7 +1775,7 @@ impl CodeHost for LoadHost<'_> {
             (hir::ImportPhase::Defer, _) => Imported::DeferredNamespace,
             (_, Some(path))
                 if self
-                    .is_web_assembly_of_plugin(path)
+                    .is_web_assembly_of_plugin(path, written_loader)
                     .unwrap_or_else(|| is_web_assembly(path)) =>
             {
                 if runs_in_place {
@@ -1972,6 +2019,28 @@ impl CodeHost for LoadHost<'_> {
         }
     }
 
+    fn run_before_parse(
+        &self,
+        path: &[u8],
+        loader: HostLoader,
+        text: Cow<'static, [u8]>,
+    ) -> Cow<'static, [u8]> {
+        let Some((file, told)) = self.native_request(path, loader) else {
+            return text;
+        };
+        // The text was read as the file's name says, which decides about its byte order mark.
+        let is_read_alike = told.reads_raw_bytes() == self.default_loader(file).reads_raw_bytes();
+        let text = match is_read_alike {
+            true => text,
+            false => self.plugins.read_file(file, told).unwrap_or(text),
+        };
+        match self.plugins.run_before_parse(file, told, text) {
+            ModuleText::Text(text) => text,
+            // The plugin's error is already recorded.
+            ModuleText::Deferred | ModuleText::Missing | ModuleText::Failed => Cow::default(),
+        }
+    }
+
     fn is_read_by_plugin(&self, path: &[u8]) -> bool {
         if self
             .modules_with_queries
@@ -2019,6 +2088,10 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn is_plugin_source(&self, path: &[u8]) -> bool {
+        self.loader_from_on_load(path).is_some()
+    }
+
+    fn has_text_from_plugin(&self, path: &[u8]) -> bool {
         self.plugin_loader(path).is_some()
     }
 
@@ -2067,7 +2140,7 @@ impl CodeHost for LoadHost<'_> {
         let is_background_read = requested_loader == Loader::File && self.is_background_read(path);
         let plugin_loader = match is_background_read {
             true => None,
-            false => self.plugin_loader(path),
+            false => self.plugin_loader_for(path, request.loader),
         };
         let loader = match served_by {
             ServedBy::Declarations(_) | ServedBy::RuntimeTypes => Loader::Ts,
@@ -2086,7 +2159,8 @@ impl CodeHost for LoadHost<'_> {
             let is_decoded = !is_from_plugin
                 && !is_background_read
                 && loader.reads_raw_bytes()
-                && !self.default_loader(path).reads_raw_bytes();
+                && !self.default_loader(path).reads_raw_bytes()
+                && self.native_answer(path, request.loader).is_none();
             let file = self.modules_with_queries.file_behind(path);
             let bytes = is_decoded
                 .then(|| self.plugins.read_file(file, loader))

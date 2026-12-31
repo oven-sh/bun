@@ -3,7 +3,7 @@
 from dataclasses import replace
 from functools import partial
 
-from z3 import And, BitVec, BitVecSort, BitVecVal, Extract, Function, If, Implies, LShR, Or, SignExt, Sum
+from z3 import And, BitVec, BitVecSort, BitVecVal, Extract, Function, If, Implies, LShR, Or, Sum
 from z3 import UGE, ULE, ULT, simplify
 
 from prover.contents import Copy, Source, Words, is_same
@@ -249,7 +249,7 @@ class Exact(Meaning):
             lens = match_start - self.ends_of(s, group, i)[1], self.ends_of(s, group, i + 1)[1] - match_start
             for name, it in zip(["offset", "literal_length", "match_length"], [offset, *lens]):
                 facts[f"exact {name} {i}"] = it == t(name, first + i)
-            from_, to, len_ = start + SignExt(32, source), start + wide(match_start), wide(lens[1])
+            from_, to, len_ = self.source_at(start, source), start + wide(match_start), wide(lens[1])
             is_source = self.is_source(from_, to, wide(offset), len_, If(len_ < self.chunk, len_, self.chunk))
             facts[f"exact source {i}"] = Or(flagged < 0, len_ == 0, is_source)
         return facts

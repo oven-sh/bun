@@ -1,5 +1,5 @@
 //! Implements the event loop part of libuv's API for N-API addons:
-//! `uv_default_loop`, the `uv_async_t`, `uv_idle_t`, `uv_prepare_t`, `uv_check_t`
+//! `uv_default_loop`, the `uv_async_t`, `uv_idle_t`, `uv_prepare_t`, `uv_check_t`, `uv_poll_t`
 //! and `uv_timer_t` handles, `uv_queue_work`, and the `uv_handle_t` functions.
 //! Every other `uv_*` symbol is a crash stub (uv_stubs.rs) or needs no loop
 //! (uv-polyfills.c, uv_windows.rs). Bun doesn't run a libuv loop, so these
@@ -18,6 +18,7 @@
 //!   check handles after. It doesn't block while an idle handle is started.
 //! - A timer is an [`EventLoopTimer`] in the VM's timer heap. It's too big for the
 //!   handle, so it's heap-allocated in a [`UvTimerNode`].
+//! - The loop's [`Poller`] watches the sockets of started poll handles.
 //! - `uv_queue_work` schedules a [`Job`] that runs `work_cb` on the thread pool and
 //!   `after_work_cb` when it completes.
 //! - A handle keeps the process alive while it is started and ref'd ([`RefState`]).
@@ -30,9 +31,10 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, Ordering, fence};
 
+use bun_collections::HashMap;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_event_loop::{ContextId, TaskTag, Taskable, task_tag};
-use bun_jsc::event_loop::ConcurrentTaskItem as ConcurrentTask;
+use bun_jsc::event_loop::{ConcurrentTaskItem as ConcurrentTask, Stopped};
 use bun_jsc::job::{OwnedJob, Running};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, Posted, VmHandle};
@@ -41,6 +43,7 @@ use bun_sys::UV_E;
 use bun_threading::Guarded;
 use bun_threading::work_pool::WorkPool;
 
+use super::uv_poller::{Events, Outcome, Poller, Ready, Socket};
 use crate::jsc_hooks::{RuntimeState, runtime_state, try_runtime_state};
 use crate::timer::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
@@ -77,14 +80,30 @@ impl Drop for CallbackScope<'_> {
     }
 }
 
+/// Runs an addon's callback from outside a task, then its microtasks, and reports what it threw.
+fn run_callback(vm: &VirtualMachine, call: impl FnOnce()) -> Result<(), Stopped> {
+    let global = vm.global();
+    {
+        let _scope = vm.enter_event_loop_scope();
+        let _handles = CallbackScope::open(global);
+        call();
+    }
+    if global.has_exception() {
+        return bun_jsc::task::report_error_or_terminate(global, JsError::Thrown);
+    }
+    Ok(())
+}
+
 const UV_EINVAL: c_int = -UV_E::INVAL;
 const UV_EBUSY: c_int = -UV_E::BUSY;
 const UV_ECANCELED: c_int = -UV_E::CANCELED;
+const UV_EEXIST: c_int = -UV_E::EXIST;
 
 // Indexes into uv.h's `UV_HANDLE_TYPE_MAP` and `UV_REQ_TYPE_MAP`.
 const UV_ASYNC: c_uint = 1;
 const UV_CHECK: c_uint = 2;
 const UV_IDLE: c_uint = 6;
+const UV_POLL: c_uint = 8;
 const UV_PREPARE: c_uint = 9;
 const UV_TIMER: c_uint = 13;
 const UV_WORK: c_uint = 7;
@@ -101,6 +120,8 @@ mod layout {
     pub(super) const WATCHER_SIZE: usize = 120;
     pub(super) const TIMER_CB_OFFSET: usize = if cfg!(windows) { 152 } else { 96 };
     pub(super) const TIMER_SIZE: usize = if cfg!(windows) { 160 } else { 152 };
+    pub(super) const POLL_SOCKET_OFFSET: usize = if cfg!(windows) { 104 } else { 152 };
+    pub(super) const MIN_POLL_SIZE: usize = 160;
     pub(super) const REQ_SIZE: usize = if cfg!(windows) { 112 } else { 64 };
     pub(super) const WORK_SIZE: usize = if cfg!(windows) { 176 } else { 128 };
 }
@@ -109,6 +130,7 @@ type UvAsyncCb = unsafe extern "C" fn(*mut UvAsync);
 /// `uv_idle_cb`, `uv_prepare_cb` and `uv_check_cb` all have this signature.
 type UvWatcherCb = unsafe extern "C" fn(*mut UvWatcher);
 type UvTimerCb = unsafe extern "C" fn(*mut UvTimer);
+type UvPollCb = unsafe extern "C" fn(*mut UvPoll, status: c_int, events: c_int);
 type UvCloseCb = unsafe extern "C" fn(*mut UvHandle);
 type UvWorkCb = unsafe extern "C" fn(*mut UvWork);
 type UvAfterWorkCb = unsafe extern "C" fn(*mut UvWork, c_int);
@@ -174,6 +196,8 @@ pub(crate) struct UvLoop {
     idles: WatcherList,
     prepares: WatcherList,
     checks: WatcherList,
+    polls: Guarded<Polls>,
+    poller: Poller,
 }
 
 const _: () = assert!(core::mem::offset_of!(UvLoop, data) == 0);
@@ -220,13 +244,16 @@ impl UvLoopShared {
         }
     }
 
+    fn is_loop_thread(&self) -> bool {
+        try_runtime_state()
+            .is_some_and(|state| core::ptr::eq(&raw const state.uv_loop.shared, self))
+    }
+
     fn add_keep_alive(&self, delta: i32) {
         if delta == 0 {
             return;
         }
-        if !try_runtime_state()
-            .is_some_and(|state| core::ptr::eq(&raw const state.uv_loop.shared, self))
-        {
+        if !self.is_loop_thread() {
             self.handle.add_keep_alive(delta);
         } else if delta > 0 {
             VirtualMachine::get().event_loop().ref_keep_alive();
@@ -346,22 +373,13 @@ impl WatcherList {
             return;
         }
         self.started.begin_walk();
-        let global = vm.global();
         // SAFETY: the loop's thread, and the callback is the last use of the handle.
         while let Some(watcher) = unsafe { self.started.walk_next() } {
             let Some(cb) = watcher.body.cb.get() else {
                 continue;
             };
-            {
-                let _scope = vm.enter_event_loop_scope();
-                let _handles = CallbackScope::open(global);
-                // SAFETY: calls the addon's callback on the loop thread with a
-                // handle it started.
-                unsafe { cb(watcher.into_raw()) };
-            }
-            if global.has_exception()
-                && bun_jsc::task::report_error_or_terminate(global, JsError::Thrown).is_err()
-            {
+            // SAFETY: calls the addon's callback on the loop thread with a handle it started.
+            if run_callback(vm, || unsafe { cb(watcher.into_raw()) }).is_err() {
                 break;
             }
         }
@@ -391,6 +409,8 @@ impl UvLoop {
             idles: WatcherList::new(),
             prepares: WatcherList::new(),
             checks: WatcherList::new(),
+            polls: Guarded::default(),
+            poller: Poller::default(),
         }
     }
 
@@ -464,6 +484,15 @@ impl UvLoop {
         self.shared
             .dispatch_state
             .store(DispatchState::Idle as u8, Ordering::SeqCst);
+        let unsynced = core::mem::take(&mut self.polls.lock().unsynced);
+        for socket in unsynced {
+            // The registration can be of a closed socket that had the same number.
+            #[cfg(windows)]
+            self.poller.unregister(socket);
+            if let Err(status) = self.sync_poll(socket) {
+                self.run_poll(vm, (socket, Outcome::Error(status)));
+            }
+        }
         // A stopping VM runs callbacks only while it waits for a `work_cb`, which may wait for them.
         if vm.script_allowed() || (self.work_count.get() > 0 && completes_work_at_exit(vm)) {
             self.run_pass(vm.global());
@@ -596,6 +625,7 @@ pub(crate) struct HandleRef<'a, T = ()> {
 
 enum AnyHandle<'a> {
     Async(HandleRef<'a, AsyncFields>),
+    Poll(HandleRef<'a, PollFields>),
     Timer(HandleRef<'a, TimerFields>),
     Watcher(HandleRef<'a, WatcherFields>),
 }
@@ -638,7 +668,7 @@ impl<T> HandleRef<'_, T> {
     }
 
     fn uv_loop(&self) -> &UvLoop {
-        // SAFETY: `new`'s contract. Threads other than the loop's use only `shared` and the `HandleList`s.
+        // SAFETY: `new`'s contract. Threads other than the loop's use only `shared`, the `HandleList`s, `polls` and the queue of `poller`.
         unsafe { self.loop_.as_ref() }
     }
 
@@ -675,6 +705,7 @@ impl HandleRef<'_> {
         unsafe {
             Some(match (*self.ptr.as_ptr()).fields.type_ {
                 UV_ASYNC => AnyHandle::Async(HandleRef::new(self.ptr.cast())),
+                UV_POLL => AnyHandle::Poll(HandleRef::new(self.ptr.cast())),
                 UV_TIMER => AnyHandle::Timer(HandleRef::new(self.ptr.cast())),
                 UV_IDLE | UV_PREPARE | UV_CHECK => {
                     AnyHandle::Watcher(HandleRef::new(self.ptr.cast()))
@@ -1194,6 +1225,235 @@ pub(crate) extern "C" fn uv_now(_loop: *const UvLoop) -> u64 {
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn uv_update_time(_loop: *mut UvLoop) {}
 
+// ─── uv_poll_t ─────────────────────────────────────────────────────────────
+
+/// Matches `struct uv_poll_s`.
+type UvPoll = UvHandle<PollFields>;
+
+#[repr(C)]
+pub(crate) struct PollFields {
+    /// Guarded by [`UvLoop::polls`].
+    poll_cb: Cell<Option<UvPollCb>>,
+    #[cfg(unix)]
+    reserved: [usize; 6],
+    /// At the offset of libuv's `io_watcher.fd` (`socket` on Windows), for addons that read it.
+    socket: Socket,
+}
+
+const _: () = assert!(core::mem::offset_of!(UvPoll, fields.body.poll_cb) == layout::HANDLE_SIZE);
+const _: () =
+    assert!(core::mem::offset_of!(UvPoll, fields.body.socket) == layout::POLL_SOCKET_OFFSET);
+const _: () = assert!(core::mem::size_of::<UvPoll>() <= layout::MIN_POLL_SIZE);
+
+#[derive(Default)]
+struct Polls {
+    /// The OS reports sockets and never holds a handle's address, so a late event can't reach a freed handle.
+    started: HashMap<Socket, (NonNull<UvPoll>, Events)>,
+    /// What the running `run_polls` hasn't reported yet, in reverse order.
+    #[cfg(unix)]
+    ready: Vec<Ready>,
+    /// Sockets that another thread started or stopped, which the dispatch task passes to `sync_poll`.
+    unsynced: Vec<Socket>,
+}
+
+impl UvLoop {
+    /// Tells the event loop that `socket` was started or stopped. Only on the loop's thread.
+    fn sync_poll(&self, socket: Socket) -> Result<(), c_int> {
+        if !self.shared.handle.script_allowed() {
+            self.unregister_polls();
+            return Ok(());
+        }
+        let started = &self.polls.lock().started;
+        #[cfg(unix)]
+        if started.contains_key(&socket) {
+            self.poller.register()?;
+        } else if started.is_empty() {
+            self.unregister_polls();
+        }
+        #[cfg(windows)]
+        if let Some(&(_, events)) = started.get(&socket) {
+            self.poller.register(socket, events, |ready| {
+                (runtime_state().uv_loop).run_poll(VirtualMachine::get(), ready);
+            })?;
+        } else {
+            self.poller.unregister(socket);
+        }
+        Ok(())
+    }
+
+    /// Must run before the VM frees its event loop. The handles stay started.
+    pub(crate) fn unregister_polls(&self) {
+        self.poller.unregister_all();
+    }
+
+    /// Calls `poll_cb` for every handle that is ready, like libuv's `uv__io_poll`.
+    #[cfg(unix)]
+    pub(crate) fn run_polls(&self, vm: &VirtualMachine) {
+        {
+            let ready = &mut self.polls.lock().ready;
+            self.poller.take_ready(ready);
+            ready.reverse();
+        }
+        for ready in core::iter::from_fn(|| self.polls.lock().ready.pop()) {
+            self.run_poll(vm, ready);
+        }
+    }
+
+    /// Only on the loop's thread. An error stops the handle, like in libuv.
+    fn run_poll(&self, vm: &VirtualMachine, (socket, outcome): Ready) {
+        if !vm.script_allowed() {
+            self.unregister_polls();
+            return;
+        }
+        let polls = self.polls.lock();
+        let Some(&(poll, wanted)) = polls.started.get(&socket) else {
+            return;
+        };
+        // SAFETY: `uv_close` removes the handle from `started`, and its `close_cb` runs in a later task of this thread.
+        let poll = unsafe { HandleRef::new(poll) };
+        let cb = poll.body.poll_cb.get();
+        drop(polls);
+        let (status, events) = match outcome {
+            Outcome::Events(events) if events.intersects(wanted) => (0, events & wanted),
+            Outcome::Events(_) => return,
+            Outcome::Error(status) => {
+                poll.stop();
+                (status, Events::empty())
+            }
+            #[cfg(windows)]
+            Outcome::Closed => return poll.stop(),
+        };
+        bun_output::scoped_log!(uv, "uv_poll_t {:?}: poll_cb({})", poll.ptr, status);
+        if let Some(cb) = cb {
+            // SAFETY: calls the addon's callback on the loop thread with a handle it started.
+            let call = || unsafe { cb(poll.into_raw(), status, events.bits()) };
+            // On `Err` the VM is stopping, which the next call checks.
+            let _ = run_callback(vm, call);
+        }
+    }
+}
+
+impl HandleRef<'_, PollFields> {
+    /// Replaces the events that the handle waits for. Stops it if there are none. After an `Err`, call [`Self::stop`].
+    fn set_events(&self, events: Events, cb: Option<UvPollCb>) -> Result<(), c_int> {
+        let (uv_loop, socket) = (self.uv_loop(), self.body.socket);
+        let mut polls = uv_loop.polls.lock();
+        match polls.started.get(&socket) {
+            Some(&(started, _)) if started != self.ptr => return Err(UV_EEXIST),
+            #[cfg(unix)]
+            Some(_) => {
+                uv_loop.poller.remove(socket);
+                polls.ready.retain(|&(ready, _)| ready != socket);
+            }
+            _ => {}
+        }
+        if events.is_empty() {
+            polls.started.remove(&socket);
+        } else {
+            #[cfg(unix)]
+            uv_loop.poller.add(socket, events)?;
+            polls.started.put(socket, (self.ptr, events));
+            self.body.poll_cb.set(cb);
+        }
+        self.set_active(!events.is_empty());
+        if !uv_loop.shared.is_loop_thread() {
+            polls.unsynced.push(socket);
+            uv_loop.shared.schedule_dispatch();
+            return Ok(());
+        }
+        drop(polls);
+        uv_loop.sync_poll(socket)
+    }
+
+    /// Implements `uv_poll_stop`. `uv_close` calls it too.
+    fn stop(&self) {
+        if self.is_active() && !has_ended_other_threads() {
+            let result = self.set_events(Events::empty(), None);
+            debug_assert!(result.is_ok());
+        }
+    }
+}
+
+/// SAFETY: same as [`uv_poll_init_socket`].
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn uv_poll_init(
+    loop_: *mut UvLoop,
+    handle: *mut UvPoll,
+    fd: c_int,
+) -> c_int {
+    #[cfg(windows)]
+    let fd = bun_core::Fd::from_crt(fd).native() as Socket;
+    // SAFETY: fn contract.
+    unsafe { uv_poll_init_socket(loop_, handle, fd) }
+}
+
+/// Implements `int uv_poll_init_socket(uv_loop_t*, uv_poll_t*, uv_os_sock_t)`. The handle starts stopped.
+///
+/// SAFETY: same as [`HandleRef::init`], unless a pointer is null. `handle` is not started.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn uv_poll_init_socket(
+    loop_: *mut UvLoop,
+    handle: *mut UvPoll,
+    socket: Socket,
+) -> c_int {
+    let (Some(loop_), Some(handle)) = (NonNull::new(loop_), NonNull::new(handle)) else {
+        return UV_EINVAL;
+    };
+    bun_output::scoped_log!(uv, "uv_poll_t {:?}: uv_poll_init({})", handle, socket);
+    // SAFETY: fn contract.
+    let uv_loop = unsafe { loop_.as_ref() };
+    let polls = uv_loop.polls.lock();
+    if cfg!(unix) && polls.started.contains_key(&socket) {
+        return UV_EEXIST;
+    }
+    if let Err(status) = uv_loop.poller.prepare(socket) {
+        return status;
+    }
+    let body = PollFields {
+        poll_cb: Cell::new(None),
+        #[cfg(unix)]
+        reserved: [0; 6],
+        socket,
+    };
+    // SAFETY: fn contract.
+    unsafe { HandleRef::init(handle, loop_, UV_POLL, body) };
+    0
+}
+
+/// Implements `int uv_poll_start(uv_poll_t*, int events, uv_poll_cb)`. Restarts a handle that's already started.
+///
+/// SAFETY: `cb` takes the handle.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn uv_poll_start(
+    handle: HandleRef<'_>,
+    events: c_int,
+    cb: Option<UvPollCb>,
+) -> c_int {
+    let (Some(AnyHandle::Poll(poll)), Some(events)) =
+        (handle.downcast(), Events::from_bits(events))
+    else {
+        return UV_EINVAL;
+    };
+    if poll.is_closing() || (cb.is_none() && !events.is_empty()) {
+        return UV_EINVAL;
+    }
+    if let Err(status) = poll.set_events(events, cb) {
+        poll.stop();
+        return status;
+    }
+    0
+}
+
+/// Implements `int uv_poll_stop(uv_poll_t*)`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn uv_poll_stop(handle: HandleRef<'_>) -> c_int {
+    let Some(AnyHandle::Poll(poll)) = handle.downcast() else {
+        return UV_EINVAL;
+    };
+    poll.stop();
+    0
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // uv_handle_t (functions that accept any handle type)
 // ──────────────────────────────────────────────────────────────────────────
@@ -1265,6 +1525,7 @@ pub(crate) unsafe extern "C" fn uv_close(handle: HandleRef<'_>, close_cb: Option
             async_.uv_loop().asyncs.remove(&async_);
             async_.set_active(false);
         }
+        AnyHandle::Poll(poll) => poll.stop(),
         AnyHandle::Timer(timer) => timer.close(),
         AnyHandle::Watcher(watcher) => watcher.stop(),
     }
@@ -1598,6 +1859,10 @@ pub(crate) fn fix_dead_code_elimination() {
         uv_is_active,
         uv_is_closing,
         uv_now,
+        uv_poll_init,
+        uv_poll_init_socket,
+        uv_poll_start,
+        uv_poll_stop,
         uv_prepare_init,
         uv_prepare_start,
         uv_prepare_stop,

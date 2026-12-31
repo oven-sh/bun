@@ -39,6 +39,7 @@ fn replay_into(junit: &mut JunitReporter, coord: &Coordinator, files: &[FileTest
                 scopes: Vec::new(),
                 name: name.as_bytes(),
                 status: TestResult::Fail,
+                skip_reason: Vec::new(),
                 assertions: 0,
                 elapsed_ns: 0,
                 line_number: 0,

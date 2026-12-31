@@ -67,6 +67,35 @@ impl InstallCompletionsCommand {
             })
     }
 
+    /// A path in the same `$HOME` as `zshrc` lasts as long as it does, even if `$HOME` is temporary.
+    #[cfg(not(windows))]
+    fn is_temporary(path: &Path, zshrc: &File) -> bool {
+        let mut buf = bun_paths::path_buffer_pool::get();
+        let identity = |dir: &[u8]| {
+            let stat = bun_sys::stat(&Path::from(dir)).ok()?;
+            Some((stat.st_dev, stat.st_ino))
+        };
+        let zshrc_path = zshrc.get_path(&mut buf).unwrap_or_default();
+        let home = (env_var::HOME.get().and_then(identity))
+            .filter(|&home| bun_paths::ancestors(zshrc_path).any(|d| identity(d) == Some(home)));
+        let temp_dirs = [
+            bun_resolver::fs::RealFS::platform_temp_dir(),
+            b"/tmp",
+            b"/var/tmp",
+            b"/var/folders",
+            b"/dev/shm",
+        ]
+        .map(identity);
+
+        let is_in_temp_dir = |path: &[u8]| {
+            bun_paths::ancestors(path)
+                .filter_map(identity)
+                .take_while(|&dir| Some(dir) != home)
+                .any(|dir| temp_dirs.contains(&Some(dir)))
+        };
+        is_in_temp_dir(path) || bun_sys::realpath(path, &mut buf).is_ok_and(is_in_temp_dir)
+    }
+
     #[cfg(windows)]
     fn install_bunx_symlink(_cwd: &[u8]) -> Result<(), crate::Error> {
         use bun_sys::windows;
@@ -453,6 +482,15 @@ impl InstallCompletionsCommand {
                         || strings::contains(contents, b"# bun completions")
                         || strings::contains(contents, b"/.bun/_bun")
                     {
+                        break 'brk false;
+                    }
+
+                    if Self::is_temporary(&Path::resolve(&[cwd, completions_path]), &dot_zshrc) {
+                        note!(
+                            "Not adding {} to .zshrc because it is in a temporary directory",
+                            bun_core::fmt::quote(completions_path),
+                        );
+                        note!("To enable completions, pass 'bun completions' another directory");
                         break 'brk false;
                     }
 

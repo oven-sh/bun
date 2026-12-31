@@ -1674,6 +1674,11 @@ const fileGeneration: () => number = $bindgen("jest.bind.ts", "fileGeneration");
 // `done` binds the intended sequence so a late call after the bun:test watchdog
 // moved on cannot write onto the currently-running test.
 const markCurrentResult: (todo: boolean, done: Done) => void = $bindgen("jest.bind.ts", "nodeTestMarkResult");
+// For the running test that `done` belongs to, or without `done`, for the test that was registered last.
+const setSkipReason: (reason: string, done: Done | undefined) => void = $bindgen(
+  "jest.bind.ts",
+  "nodeTestSetSkipReason",
+);
 
 let rootNode: TestNode | undefined;
 let rootGeneration = -1;
@@ -1787,12 +1792,12 @@ class TestContext {
 
   skip(message?: string) {
     this.#node.skipped = true;
-    if (typeof message === "string") this.#node.message = message;
+    this.#node.message = typeof message === "string" ? message : undefined;
   }
 
   todo(message?: string) {
     this.#node.todoFlag = true;
-    if (typeof message === "string") this.#node.message = message;
+    this.#node.message = typeof message === "string" ? message : undefined;
   }
 
   before(arg0: unknown, arg1: unknown) {
@@ -2728,6 +2733,7 @@ function createTopLevelTestRunner(node: TestNode, fn: TestFn, declaredTodo = fal
     const todoBefore = node.todoFlag;
     executeTestNode(node, fn).then(
       failure => {
+        if (node.skipped || node.todoFlag) setSkipReason(node.message ?? "", done);
         // A runtime t.skip()/t.todo() overrides bun:test's pass/fail accounting
         // (Node counts these as skip/todo even when the body threw); a declared
         // todo body's failure must reach bun:test's own todo accounting instead.
@@ -2801,6 +2807,7 @@ function addTest(
       const runner = function (done: (err?: unknown) => void) {
         traceSkipped(node);
         reportDirectiveOnlyNode(node, "skip");
+        setSkipReason(node.message ?? "", done);
         markCurrentResult(false, done);
         done(undefined);
       };
@@ -2829,6 +2836,7 @@ function addTest(
     } else {
       register(name, body);
     }
+    setSkipReason(node.message ?? "", undefined);
     if (effectiveMode === "skip") traceSkipped(node);
     return Promise.resolve(undefined);
   }

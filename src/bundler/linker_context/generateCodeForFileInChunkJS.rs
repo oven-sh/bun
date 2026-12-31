@@ -296,6 +296,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 None,
                 part_range.source_index,
                 source,
+                chunk,
                 module_info,
             );
         }
@@ -863,6 +864,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         runtime_require_ref,
         part_range.source_index,
         source_ref,
+        chunk,
         module_info,
     )
 }

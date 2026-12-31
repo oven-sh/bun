@@ -226,6 +226,16 @@ pub trait CodeHost: Host {
         CodeRead::Text(self.read_source(path))
     }
 
+    /// What is parsed for `text`, which was read from `path`, where that is loaded with `loader`.
+    fn run_before_parse(
+        &self,
+        _path: &[u8],
+        _loader: HostLoader,
+        text: Cow<'static, [u8]>,
+    ) -> Cow<'static, [u8]> {
+        text
+    }
+
     fn is_read_by_plugin(&self, _path: &[u8]) -> bool {
         false
     }
@@ -250,6 +260,11 @@ pub trait CodeHost: Host {
 
     fn is_plugin_source(&self, _path: &[u8]) -> bool {
         false
+    }
+
+    /// `is_plugin_source`, or a file whose text a native plugin answered, which stays a file in all else.
+    fn has_text_from_plugin(&self, path: &[u8]) -> bool {
+        self.is_plugin_source(path)
     }
 
     fn loader_of_code_in_place_of_typed_file(&self, _path: &[u8]) -> Option<HostLoader> {

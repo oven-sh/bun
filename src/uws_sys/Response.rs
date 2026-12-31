@@ -11,13 +11,14 @@
 
 use core::any::Any;
 use core::cell::Cell;
-use core::ffi::c_void;
+use core::ffi::{c_int, c_uint, c_void};
 use core::marker::PhantomData;
 use core::net::SocketAddr;
 
 use bun_http1::request::RequestParser;
 
 use crate::thunk;
+use crate::us_socket::endpoint;
 use crate::web_socket::AsyncSocket;
 use crate::{UsIoVec, us_socket_t};
 use bun_core::Fd;
@@ -299,7 +300,8 @@ impl<const SSL: bool> Response<SSL> {
     }
 
     pub fn get_remote_socket_info(&self) -> Option<SocketAddress> {
-        self.socket().remote_endpoint().map(Into::into)
+        endpoint(|ip, port| c::uws_res_get_remote_address_info(&self.as_http1(), ip, port))
+            .map(Into::into)
     }
 
     /// Register an on-writable callback.
@@ -1003,6 +1005,11 @@ mod c {
         pub(super) safe fn uws_res_state(res: &Http1Response) -> State;
         pub(super) safe fn uws_res_get_parser(res: &Http1Response) -> *mut c_void;
         pub(super) safe fn uws_res_is_connect_request(res: &Http1Response) -> bool;
+        pub(super) safe fn uws_res_get_remote_address_info(
+            res: &Http1Response,
+            ip: &mut [u8; 16],
+            port: &mut c_int,
+        ) -> c_uint;
         pub(super) safe fn uws_res_uncork(res: &Http1Response);
         pub(super) safe fn uws_res_send_corked(res: &Http1Response);
         pub(super) safe fn uws_res_send_when_complete(res: &Http1Response);

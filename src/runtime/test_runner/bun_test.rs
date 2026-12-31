@@ -2052,6 +2052,8 @@ pub(crate) struct ExecutionEntry {
     pub(crate) repeat_count: u32,
     /// An entry with no callback until this Vitest `beforeAll` returns a function, or this `aroundAll` calls `runSuite()`.
     teardown: Option<EntryId>,
+    /// Why the test was declared as skipped or todo, for the JUnit report.
+    pub(crate) skip_reason: OnceCell<Box<[u8]>>,
 }
 
 impl ExecutionEntry {
@@ -2084,6 +2086,7 @@ impl ExecutionEntry {
             retry_count: cfg.retry_count,
             repeat_count: cfg.repeat_count,
             teardown: None,
+            skip_reason: OnceCell::new(),
         }
     }
 

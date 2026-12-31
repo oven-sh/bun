@@ -1822,6 +1822,7 @@ pub(crate) fn print_build_id_and_exit() -> ! {
         );
         Global::exit(1)
     };
+    Output::stdout_is_the_result();
     Output::writer().write_all(&bun_crash_handler::build_id::write_hexadecimal(&id));
     Output::writer().write_all(b"\n");
     Output::flush();
@@ -1844,6 +1845,7 @@ fn exit_with_decoded_report(report: &[u8]) -> ! {
     use bun_crash_handler::DecodedReport;
     match bun_crash_handler::report_compiled_frames(report) {
         DecodedReport::Frames(frames) => {
+            Output::stdout_is_the_result();
             Output::writer().write_all(&frames);
             Output::flush();
             Global::exit(0)

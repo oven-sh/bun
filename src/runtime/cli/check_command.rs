@@ -730,7 +730,9 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
         }
         format::write_slowest_files(&mut summary, report, &summary_style);
     }
-    super::lint_command::print(&out, &summary, u8::from(!report.is_ok()))
+    super::lint_command::print_result(&out);
+    Output::error_writer().write_all(&summary);
+    u8::from(!report.is_ok())
 }
 
 /// A file or snippet that's about to run.

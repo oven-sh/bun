@@ -101,6 +101,7 @@ const EACCES = 13;
 const EINVAL = 22;
 const ENOSPC = 28;
 const ENOSYS = 38;
+const ENOTCONN = 107;
 // Driver-internal code that leaks to userspace; above EHWPOISON (133), the
 // last errno bun's SystemErrno table declares.
 const ENOTSUPP = 524;
@@ -523,6 +524,34 @@ describe.skipIf(!isLinux)("bun build when getrandom is blocked by seccomp", () =
       });
     });
   }
+});
+
+// A FUSE mount whose server is gone answers ENOTCONN, and so does a socket whose reader is gone.
+describe.skipIf(!isLinux)("bun --version when write fails with ENOTCONN", () => {
+  const helperBin = tryBuildHelper("__NR_write");
+
+  test.concurrent.each([
+    ["fails for a file", "file", 2],
+    ["does not fail for a socket", "pipe", 0],
+  ] as const)("%s", async (_, stdout, expected) => {
+    if (helperBin == null) {
+      console.warn("SKIP write seccomp: cc or seccomp headers not available");
+      return;
+    }
+    using dir = tempDir("write-seccomp-version", {});
+    await using proc = Bun.spawn({
+      cmd: [helperBin, String(ENOTCONN), bunExe(), "--version"],
+      env: bunEnv,
+      stdout: stdout === "file" ? Bun.file(join(String(dir), "out.txt")) : stdout,
+      stderr: "ignore",
+    });
+    const exitCode = await proc.exited;
+    if (exitCode === 77) {
+      console.warn("SKIP write seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    expect(exitCode).toBe(expected);
+  });
 });
 
 // Android's seccomp policy raises SIGSYS for a disallowed syscall instead of returning an errno.

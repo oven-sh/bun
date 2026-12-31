@@ -5,6 +5,7 @@ import {
   bunEnv,
   bunExe,
   isLinux,
+  isMacOS,
   isWindows,
   makeTreeSync,
   MAX_PATH_BYTES,
@@ -13,7 +14,9 @@ import {
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkfifo } from "mkfifo";
+import { existsSync, constants as fsConstants, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { open, writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { constants } from "os";
 import { join } from "path";
@@ -1446,6 +1449,119 @@ describe("output timing", () => {
     // a closed pipe instead of delaying the run by 30s.
     expect(stdout).not.toContain("late-line");
     expect(exitCode).toBe(0);
+  });
+
+  // Windows has no O_NONBLOCK.
+  describe.skipIf(isWindows)("stdout is full and does not block", () => {
+    async function start(stack: AsyncDisposableStack, script: string, command = `exec "$0" run --filter x go >&3`) {
+      const dir = String(
+        stack.use(
+          tempDir("filter-non-blocking-stdout", {
+            "package.json": JSON.stringify({ name: "ws", workspaces: ["packages/*"] }),
+            "packages/x/package.json": JSON.stringify({ name: "x", scripts: { go: script } }),
+            ...Object.fromEntries(
+              [..."abcdefgh"].map(name => [
+                `packages/${name}/package.json`,
+                JSON.stringify({ name, dependencies: { x: "workspace:*" }, scripts: { go: "echo > ../../ran" } }),
+              ]),
+            ),
+          }),
+        ),
+      );
+      mkfifo(join(dir, "stdout"));
+      const reader = stack.use(await open(join(dir, "stdout"), fsConstants.O_RDONLY | fsConstants.O_NONBLOCK));
+      const writer = await open(join(dir, "stdout"), fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+      // Bun.spawn clears O_NONBLOCK on what it passes as stdout.
+      const proc = Bun.spawn({
+        cmd: ["sh", "-c", command, bunExe()],
+        env: bunEnv,
+        cwd: dir,
+        stdio: ["ignore", "ignore", "pipe", writer.fd],
+        detached: true,
+      });
+      stack.defer(() => {
+        try {
+          process.kill(-proc.pid, "SIGKILL");
+        } catch {}
+      });
+      /** Leaves room for less than a line, which macOS reports as writable. */
+      async function fill() {
+        for (const size of [4096, 1]) {
+          while (await writer.write(Buffer.alloc(size)).catch(() => false));
+        }
+        await reader.read(Buffer.alloc(3));
+      }
+      return { dir, proc, reader, writer, fill };
+    }
+
+    test.concurrent("nothing is dropped", async () => {
+      const lines = 50_000;
+      await using stack = new AsyncDisposableStack();
+      const { proc, reader, writer } = await start(stack, `seq ${lines}`);
+      await writer.close();
+      await using cat = Bun.spawn({ cmd: ["cat"], stdin: reader.fd, stdout: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([cat.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout.match(/^x go: \d+$/gm)).toHaveLength(lines);
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("SIGINT does not wait for the reader", async () => {
+      await using stack = new AsyncDisposableStack();
+      const { proc, reader, writer, fill } = await start(stack, "echo started && sleep 60");
+      stack.use(writer);
+      // Bun handles the signal by the time it relays a line.
+      await using head = Bun.spawn({ cmd: ["head", "-n", "1"], stdin: reader.fd, stdout: "pipe" });
+      expect(await head.stdout.text()).toBe("x go: started\n");
+      await fill();
+      process.kill(-proc.pid, "SIGINT");
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+        stderr: "",
+        exitCode: 130,
+        signalCode: null,
+      });
+    });
+
+    test.concurrent.each(["*", "x"])("SIGINT during the wait is no success and starts nothing (%s)", async filter => {
+      await using stack = new AsyncDisposableStack();
+      const { dir, proc, reader, writer, fill } = await start(
+        stack,
+        "echo $$ && read line < ../../end",
+        `mkfifo end && exec "$0" run --filter '${filter}' go >&3`,
+      );
+      stack.use(writer);
+      await using head = Bun.spawn({ cmd: ["head", "-n", "1"], stdin: reader.fd, stdout: "pipe" });
+      const pid = Number((await head.stdout.text()).match(/^x go: (\d+)\n$/)![1]);
+      await fill();
+      await writeFile(join(dir, "end"), "\n");
+      // Once Bun has seen it exit, it waits to say so.
+      try {
+        for (const end = Date.now() + 30_000; Date.now() < end; await Bun.sleep(1)) process.kill(pid, 0);
+      } catch {}
+      proc.kill("SIGINT");
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, ran: existsSync(join(dir, "ran")), exitCode, signalCode: proc.signalCode }).toEqual({
+        stderr: "",
+        ran: false,
+        exitCode: 130,
+        signalCode: null,
+      });
+    });
+
+    // Linux kills it. On macOS it is the event loop that watches the parent.
+    test.concurrent.skipIf(!isLinux && !isMacOS)("--no-orphans does not wait once the parent is gone", async () => {
+      await using stack = new AsyncDisposableStack();
+      const command = `"$0" run --no-orphans --filter x go >&3 & wait`;
+      const { proc, reader, writer, fill } = await start(stack, "yes", command);
+      stack.use(writer);
+      await using head = Bun.spawn({ cmd: ["head", "-n", "1"], stdin: reader.fd, stdout: "pipe" });
+      expect(await head.stdout.text()).toBe("x go: y\n");
+      await fill();
+      proc.kill("SIGKILL");
+      // It ends when Bun, which has the other end too, is gone.
+      expect(await proc.stderr.text()).toBe("");
+    });
   });
 
   // On abort (here: SIGINT), exit alone finishes a script; waiting for pipe

@@ -80,6 +80,14 @@ pub fn ppid_to_watch() -> Option<libc::pid_t> {
     Some(ppid)
 }
 
+/// For a wait that keeps the event loop, which watches the parent here, from running.
+#[cfg(target_os = "macos")]
+pub fn exit_if_parent_is_gone() {
+    if ppid_to_watch().is_some_and(|ppid| ppid != getppid()) {
+        on_parent_exit();
+    }
+}
+
 /// `bun run`/`bunx` set this to the script's pgid (= script pid, since we
 /// `setpgid(0,0)` in the child) so the exit callback can `kill(-pgid, KILL)`.
 /// Process-group membership survives reparenting to launchd/init, so this

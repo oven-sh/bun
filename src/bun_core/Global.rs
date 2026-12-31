@@ -672,7 +672,7 @@ unsafe extern "C" {
     safe fn quick_exit(code: c_int) -> !;
 }
 
-/// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code.
+/// Flushes stdout and stderr (in exit/quick_exit callback) and exits with the given code, or 2 if the result was lost.
 pub fn exit(code: u32) -> ! {
     // MOVE_DOWN: bun_analytics::features → bun_core (move-in pass).
     crate::features::EXITED.fetch_add(1, Ordering::Relaxed);
@@ -683,6 +683,12 @@ pub fn exit(code: u32) -> ! {
 
     // Flush output before exiting to ensure all messages are visible
     Output::flush();
+    // 1 often stands for what the command has found.
+    let code = if Output::report_lost_result() {
+        code.max(2)
+    } else {
+        code
+    };
 
     #[cfg(target_os = "macos")]
     {

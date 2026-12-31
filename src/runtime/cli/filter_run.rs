@@ -91,8 +91,21 @@ impl PrintBuf {
     }
 }
 
+/// Ctrl+C ended a wait for the reader.
+static GAVE_UP_ON_STDOUT: AtomicBool = AtomicBool::new(false);
+
 fn write_to_stdout(bytes: &[u8]) {
-    let _ = bun_sys::File::borrow(&bun_sys::Fd::stdout()).write_all(bytes);
+    if GAVE_UP_ON_STDOUT.load(Ordering::SeqCst) {
+        return;
+    }
+    let written = bun_sys::write_all_to_stdio_or_give_up(bun_sys::Fd::stdout(), bytes, || {
+        #[cfg(target_os = "macos")]
+        bun_io::ParentDeathWatchdog::exit_if_parent_is_gone();
+        SHOULD_ABORT.load(Ordering::SeqCst)
+    });
+    if written.is_err_and(|err| err.get_errno() == bun_sys::E::EAGAIN) {
+        GAVE_UP_ON_STDOUT.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Where both readers of a script deliver.
@@ -358,6 +371,10 @@ impl<'a> State<'a> {
             Some(ProcessInfo { status: Status::Exited(exited), .. }) if exited.code == 0
         );
         for dependent_index in core::mem::take(&mut handle.dependents) {
+            self.abort_if_asked();
+            if self.aborted {
+                return;
+            }
             let is_next = dependent_index == index + 1;
             let dependent = &mut self.handles[dependent_index];
             dependent.remaining_dependencies -= 1;
@@ -644,10 +661,14 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    fn abort(&mut self) {
-        if self.aborted {
+    fn abort_if_asked(&mut self) {
+        if self.aborted || !SHOULD_ABORT.load(Ordering::SeqCst) {
             return;
         }
+        // We uninstall the custom abort handler so that if the user presses Ctrl+C again,
+        // the process is aborted immediately and doesn't wait for the event loop to tick.
+        // This can be useful if one of the processes is stuck and doesn't react to SIGINT.
+        AbortHandler::uninstall();
         // we perform an abort by sending SIGINT to all processes
         self.aborted = true;
         for proc in self.handles.iter().filter_map(|h| h.process.as_ref()) {
@@ -674,6 +695,11 @@ impl<'a> State<'a> {
                     _ => return 1,
                 }
             }
+        }
+        if GAVE_UP_ON_STDOUT.load(Ordering::SeqCst)
+            || (self.aborted && self.handles.iter().any(|h| h.process.is_none()))
+        {
+            return bun_sys::SignalCode::SIGINT.to_exit_code();
         }
         0
     }
@@ -1008,13 +1034,7 @@ pub(crate) fn run_scripts_with_filter(
         if state.is_done() {
             break;
         }
-        if SHOULD_ABORT.load(Ordering::SeqCst) && !state.aborted {
-            // We uninstall the custom abort handler so that if the user presses Ctrl+C again,
-            // the process is aborted immediately and doesn't wait for the event loop to tick.
-            // This can be useful if one of the processes is stuck and doesn't react to SIGINT.
-            AbortHandler::uninstall();
-            state.abort();
-        }
+        state.abort_if_asked();
         event_loop.tick_once(core::ptr::null_mut());
     }
 

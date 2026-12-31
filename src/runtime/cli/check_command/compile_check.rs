@@ -142,6 +142,7 @@ fn report_compile_check(
     let outcome = outcome.ok();
     let log = ctx.log;
     let mut out = Vec::new();
+    Output::stdout_is_the_result();
     match style_for(cwd, options.pretty, Destination::stdout(), false).layout {
         Layout::Plain => log.msgs.with_taken(|msgs| {
             for message in msgs {

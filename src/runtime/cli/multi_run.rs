@@ -381,7 +381,7 @@ impl<'a> State<'a> {
         }
 
         let failed = !slot.status.is_ok();
-        if !self.aborted && !self.must_abort() {
+        if !self.aborted && !self.must_abort() && !SHOULD_ABORT.load(Ordering::SeqCst) {
             self.start_next(index, failed);
         }
     }
@@ -429,6 +429,9 @@ impl<'a> State<'a> {
                     _ => return 1,
                 }
             }
+        }
+        if SHOULD_ABORT.load(Ordering::SeqCst) && self.handles.iter().any(|h| h.process.is_none()) {
+            return bun_sys::SignalCode::SIGINT.to_exit_code();
         }
         0
     }

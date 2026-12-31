@@ -2475,6 +2475,9 @@ pub fn init(
             [None, None],
             subcommand,
         )?;
+        if manager.options.dry_run {
+            Output::stdout_is_the_result();
+        }
 
         // `install.prefer = "offline"` in bunfig (also what `bun --prefer-offline` sets
         // for the runtime's auto-install) means prefer-offline for `bun install` too,

@@ -4,7 +4,7 @@ use bun_core::{Global, Output, env_var};
 use bun_core::{note, print_errorln, strings};
 #[cfg(not(windows))]
 use bun_paths::Path;
-use bun_sys::{self, E, Fd, File};
+use bun_sys::{self, Fd, File};
 
 use crate::shell_completions::{Shell, ShellCompletionsExt as _};
 
@@ -126,15 +126,13 @@ impl InstallCompletionsCommand {
         Output::print_errorln("See https://github.com/oven-sh/bun/issues/8939");
     }
 
-    /// Exits, unless the write fails on something else than a closed pipe.
-    fn write_and_exit(stdout: Fd, completions: &[u8]) -> Result<(), crate::Error> {
-        match File::borrow(&stdout).write_all(completions) {
-            Err(err) if err.get_errno() != E::EPIPE => Err(err.into()),
-            _ => Global::exit(0),
-        }
+    fn write_and_exit(completions: &[u8]) -> ! {
+        Output::stdout_is_the_result();
+        Output::writer().write_all(completions);
+        Global::exit(0)
     }
 
-    pub(crate) fn exec() -> Result<(), crate::Error> {
+    pub(crate) fn exec() {
         // Fail silently on auto-update.
         let fail_exit_code = u32::from(!env_var::IS_BUN_AUTO_UPDATE.get().unwrap_or(false));
 
@@ -153,7 +151,7 @@ impl InstallCompletionsCommand {
                 if fail_exit_code == 1 && !bun_sys::isatty(stdout) {
                     let completions = shell.completions();
                     if !completions.is_empty() {
-                        return Self::write_and_exit(stdout, completions);
+                        Self::write_and_exit(completions);
                     }
                 }
 
@@ -169,7 +167,7 @@ impl InstallCompletionsCommand {
         {
             let _ = Self::install_uninstaller_windows();
             Self::print_powershell_completions_unsupported();
-            return Ok(());
+            return;
         }
 
         #[cfg(not(windows))]
@@ -196,7 +194,7 @@ impl InstallCompletionsCommand {
             };
 
             if !env_var::IS_BUN_AUTO_UPDATE.get().unwrap_or(false) && !bun_sys::isatty(stdout) {
-                return Self::write_and_exit(stdout, shell.completions());
+                Self::write_and_exit(shell.completions());
             }
 
             let mut resolved: Path;
@@ -494,7 +492,6 @@ impl InstallCompletionsCommand {
                 bstr::BStr::new(filename),
             );
             Output::flush();
-            Ok(())
         }
     }
 }

@@ -1983,6 +1983,7 @@ impl<'a> Printer<'a> {
             crate::lockfile::LoadResult::Ok(_) => lockfile.convert_windows_paths(Fd::cwd()),
         }
 
+        Output::stdout_is_the_result();
         match printer::Yarn::print(&lockfile, &mut Output::writer_buffered()) {
             Ok(()) => {}
             Err(crate::Error::Alloc(bun_alloc::AllocError)) => bun_core::out_of_memory(),

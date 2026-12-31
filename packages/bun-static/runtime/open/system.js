@@ -930,6 +930,7 @@ function drainQueues(wasDraining) {
     if (!ticks.length) isDraining = wasDraining;
     if (hasDeferred && !ticks.length) runReporting(runDeferred);
   } while (ticks.length || jobs.length);
+  if (!engineLeads) $c_sys_end_turn();
 }
 /** As `handleRejectedPromises`. The ticks and the jobs of the listeners wait for whatever runs next. */
 function reportRejections() {
@@ -1210,6 +1211,7 @@ function finishAlone() {
       while (jobs.length && isAlone && !hasFirstTick()) runSomeJobs();
       if (!isAlone || hasFirstTick()) return leaveTicks(true);
     }
+    if (isAlone && !ticks.length && !jobs.length) $c_sys_end_turn();
     return false;
   } finally {
     isDraining = wasDraining;
@@ -1951,7 +1953,7 @@ const SYSTEM = {
   },
   /** Runs the ticks and the promise jobs in the middle of a turn. */
   runJobs() {
-    if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return;
+    if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return void $c_sys_end_turn();
     const outer = $c_dyn_context();
     $c_dyn_enter(undefined);
     try {

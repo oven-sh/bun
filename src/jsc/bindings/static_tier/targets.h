@@ -3,7 +3,7 @@
 //
 // A target that a WeakRef has shown stays for the rest of the turn, but only while some WeakRef could show it again.
 // So each has the number of the last turn in which it has shown its target, and the collector looks at that.
-// A turn ends once no job is left. With the engine, that is also whenever its own WeakRefs let go.
+// As in Bun, a turn ends wherever all jobs are run, whether or not there are any. With the engine, that is also whenever its own WeakRefs let go.
 
 NO_ROOT struct Showings {
   // It comes round again, which keeps some targets for one more turn. A larger number could pass for an address.
@@ -15,8 +15,6 @@ NO_ROOT struct Showings {
   B has_left_jobs;
   // The words of the targets that have outlived the WeakRef that has shown them in this turn.
   HashSet<u32>* orphans;
-  // In this turn, a collection has kept a target only for that reason.
-  B has_kept;
 
   // A review is a full collection between two turns. Without one, a target that each turn looks at would never die.
   // There is a reason for one once the heaps have grown.
@@ -42,13 +40,15 @@ NO_ROOT struct Showings {
 
 OUTLINE void end_showings(void) {
   if (!std::exchange(has_shown_targets, false)) return;
-  showings.turn = (showings.turn + 1) % Showings::TURNS, showings.has_kept = false;
+  showings.turn = (showings.turn + 1) % Showings::TURNS;
   delete std::exchange(showings.orphans, nullptr);
 }
+// Only where a job would have run by now. That is between two requests or messages, too, although they have come in one event.
+static void sys_end_turn(void) { if (UNLIKELY(has_shown_targets)) end_showings(); }
 // The engine has started in a job, and goes on with the others.
 static void dyn_hand_over_turn(void) { showings.version = 0; }
 OUTLINE void end_showings_if_idle(void) {
-  if (!LEN(R_P(parts.jobs)) && host_microtasks() <= 0) is_between_jobs() ? end_showings() : (void)0;
+  if (!LEN(R_P(parts.jobs)) && host_microtasks() <= 0) end_showings();
   else if (!job_loop.engine) dyn_hand_over_turn();
   else if (!host_runs_ticks()) showings.has_left_jobs = true;
 }
@@ -158,7 +158,7 @@ static B note_shown_symbols(SymbolSet& is_used) {
   B has_others = false;
   if (has_shown_targets) follow_turns_of_engine();
   each_symbol_target([&](u32, Target t) {
-    if (t.holder && (showings.is_current(t.stamp) || (showings.orphans && showings.orphans->contains(t.object.word)))) is_used[symbol_number(t.object)] = showings.has_kept = true;
+    if (t.holder && (showings.is_current(t.stamp) || (showings.orphans && showings.orphans->contains(t.object.word)))) is_used[symbol_number(t.object)] = true;
     else has_others = true;
   });
   return has_others;
@@ -181,7 +181,7 @@ struct ShownTargets {
   // Of a WeakRef whose target has not been marked.
   B keeps(u32 stamp, R target) {
     if (!has_shown_targets || !(showings.is_current(stamp) || has_other_shown(target))) return false;
-    return is_suspect |= stamp != showings.stamp(), showings.has_kept = true;
+    return is_suspect |= stamp != showings.stamp(), true;
   }
   // Once all is marked. An orphan that has died young only keeps whatever gets its address.
   [[gnu::noinline]] void note_orphans(void) {
@@ -281,7 +281,7 @@ static void give_turn(i32 timer) {
 OUTLINE void tell_of_look(void) { has_looked = true, give_turn(TIMER_OF_LULL); }
 RARE void tell_of_descriptors(void) { if (program.has_system && is_connected() && !has_finished) give_turn(TIMER_OF_DESCRIPTORS); }
 // As in runtime/open/targets.js and runtime/system/references.js.
-enum { NEEDS_REVIEW = 1, HAS_GONE_TARGETS = 2, NEEDS_JOB = 4 };
+enum { NEEDS_REVIEW = 1, HAS_GONE_TARGETS = 2 };
 
 // The place of one that has been cleared is used again.
 INLINE Target* target_of_reference(Address holder, u64 at) {
@@ -336,8 +336,7 @@ static V part_take_gone_target(void) { return i64_V(dyn_take_gone_target()); }
 // Before a WeakRef is made or asked. The argument says whether there is a reason for a review that the collector cannot see.
 static V part_target_news(V is_suspect) {
   follow_turns_of_engine(), showings.suspects_engine |= is_suspect == boolean(true);
-  // Nothing tells of the end of a callback that has left no job.
-  if (LIKELY(has_shown_targets)) return i64_V(std::exchange(showings.has_kept, false) * NEEDS_JOB);
+  if (LIKELY(has_shown_targets)) return i64_V(0);
   B needs_review = review_targets_if_due();
   return has_shown_targets = true, i64_V(needs_review * NEEDS_REVIEW);
 }

@@ -230,6 +230,16 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
     600_000,
   );
 
+  test.skipIf(flag === "--without=parts")(
+    "each event has a turn of its own, even if many arrive at once",
+    async () => {
+      using program = await build(await Bun.file(join(import.meta.dir, "targets/events.mjs")).text());
+      for (const words of [[], ["job"], ["engine"], ["engine", "job"]])
+        expect(await program.$`./main ${words}`.text()).toBe("tick\njob\n");
+    },
+    600_000,
+  );
+
   test("the class may have another name", async () => {
     using program = await build(`import { readFileSync } from "node:fs";
       const Ref = typeof WeakRef !== "undefined" ? WeakRef : Object, cache = new Map();

@@ -1,6 +1,6 @@
 // WeakRef and FinalizationRegistry. The collector has their targets in two lists, and they have the places: see static_tier/targets.h.
 
-const { queueMicrotask, setTimeout } = globalThis;
+const { setTimeout } = globalThis;
 const isWeakKey = x => $isObject(x) || (typeof x === "symbol" && Symbol.keyFor(x) === undefined);
 
 /** The entries of so many registries keep their callbacks and values. Later registries do that themselves, and may die. */
@@ -133,7 +133,6 @@ const NEEDS_REVIEW = 1;
 function beforeShowing(asksEngine) {
   const news = (schedule(), $sys.targetNews(asksEngine));
   if (news === NEEDS_REVIEW) ($prelude.engine("collect"), $sys.reviewTargets());
-  else if (news) queueMicrotask(() => {});
 }
 /** For a program that neither rests nor registers more. A timer would keep a top level waiting. */
 let nextLook = 0;

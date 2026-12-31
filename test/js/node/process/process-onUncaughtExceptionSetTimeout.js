@@ -1,14 +1,6 @@
 import { expect } from "bun:test";
 
 let monitorCalled = false;
-setTimeout(() => {
-  // uncaughtExceptionMonitor should be called
-  if (!monitorCalled) {
-    process.exit(1);
-  }
-  // timeouts should be processed
-  process.exit(42);
-}, 100);
 
 const hello = Math.random().toFixed(1);
 
@@ -39,3 +31,12 @@ process.on("uncaughtException", err => {
 setTimeout(() => {
   throw new Error(hello);
 }, 1);
+
+setTimeout(() => {
+  // uncaughtExceptionMonitor should be called
+  if (!monitorCalled) {
+    process.exit(1);
+  }
+  // timeouts should be processed
+  process.exit(42);
+}, 100);

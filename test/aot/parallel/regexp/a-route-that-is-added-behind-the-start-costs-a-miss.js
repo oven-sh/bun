@@ -1,4 +1,4 @@
-// The build calls the function that the first timer was handed with the router as the start of the program has left it: two routes, and their pattern is in the image. Before that function runs, the other timer has added a route
+// The build calls the function that the timer was handed with the router as the start of the program has left it: two routes, and their pattern is in the image. Before that function runs, a job has added a route
 // whose text only the run knows: the pattern that the program makes has no record, nobody asks for the one in the image, and the run time's own matcher gives the answers of plain Bun.
 // A wrong guess costs a miss, never a wrong match.
 // COUNTER: RegExpsCreatedWithoutRecord = 1
@@ -12,6 +12,6 @@ function match(path) {
 setTimeout(() => {
   console.log(matcher === null, ["/a", "/b/7", "/c", "/d", "/b/x"].map(path => (match(path) ? 1 : 0)).join(""), matcher.source);
 }, 20);
-setTimeout(() => {
+queueMicrotask(() => {
   routes.push("/" + "c".repeat(Math.min(1, process.pid)));
-}, 1);
+});

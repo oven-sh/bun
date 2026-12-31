@@ -35,6 +35,7 @@ for (deed in deeds) {
     if (arrived.endsWith("ok")) whole();
   });
   client.on("close", () => whole());
+  const closed = new Promise(resolve => client.on("close", resolve));
   for (let i = 0; i < 2; i++) {
     seen = [];
     arrived = "";
@@ -42,6 +43,7 @@ for (deed in deeds) {
       whole = resolve;
       client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
     });
+    if (deed === "destroys the request") await closed;
     await new Promise(resolve => setTimeout(resolve, 20));
     const state = last._readableState;
     console.log(deed, "| request", i + 1, "|", arrived.split("\r\n")[0] || "nothing", "|", seen.join(", "));

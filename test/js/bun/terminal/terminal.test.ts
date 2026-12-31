@@ -9,6 +9,28 @@ function enableEcho(terminal: Bun.Terminal) {
   terminal.localFlags = terminal.localFlags | ECHO;
 }
 
+/** A terminal that echoes. `line()` writes one, and resolves once it is back. */
+function echoingTerminal() {
+  const received: Uint8Array[] = [];
+  let next: PromiseWithResolvers<{ term: Bun.Terminal; data: Uint8Array; text: string }> | undefined;
+  const terminal = new Bun.Terminal({
+    data(term, data) {
+      received.push(new Uint8Array(data));
+      if (data.includes(10)) next?.resolve({ term, data, text: Buffer.concat(received).toString() });
+    },
+    exit: (term, code) => next?.reject(new Error(`the terminal ended with ${code}`)),
+  });
+  enableEcho(terminal);
+  return {
+    line(bytes: string | Uint8Array) {
+      next = Promise.withResolvers();
+      terminal.write(bytes);
+      return next.promise;
+    },
+    [Symbol.asyncDispose]: () => terminal[Symbol.asyncDispose](),
+  };
+}
+
 describe("Bun.Terminal", () => {
   test("[Symbol.asyncDispose] is named [Symbol.asyncDispose], and is writable, configurable and not enumerable", () => {
     const { value, ...attributes } = Object.getOwnPropertyDescriptor(Bun.Terminal.prototype, Symbol.asyncDispose)!;
@@ -576,113 +598,44 @@ describe("Bun.Terminal", () => {
   // tests are POSIX-only.
   describe.concurrent.todoIf(isWindows)("data callback", () => {
     test("receives echoed output", async () => {
-      const received: Uint8Array[] = [];
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          received.push(new Uint8Array(data));
-        },
-      });
-
-      // Enable echo for this test (disabled by default)
-      enableEcho(terminal);
-
-      // Write to terminal - data should echo back
-      terminal.write("hello\n");
-
-      // Wait for data to come back
-      await Bun.sleep(100);
-
-      // Should have received the echo
-      expect(received.length).toBeGreaterThan(0);
-      const allData = Buffer.concat(received).toString();
-      expect(allData).toContain("hello");
+      await using echo = echoingTerminal();
+      expect((await echo.line("hello\n")).text).toContain("hello");
     });
 
     test("receives data from multiple writes", async () => {
-      const received: Uint8Array[] = [];
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          received.push(new Uint8Array(data));
-        },
-      });
-
-      // Enable echo for this test
-      enableEcho(terminal);
-
-      terminal.write("first\n");
-      await Bun.sleep(50);
-      terminal.write("second\n");
-      await Bun.sleep(50);
-      terminal.write("third\n");
-      await Bun.sleep(100);
-
-      const allData = Buffer.concat(received).toString();
-      expect(allData).toContain("first");
-      expect(allData).toContain("second");
-      expect(allData).toContain("third");
+      await using echo = echoingTerminal();
+      await echo.line("first\n");
+      await echo.line("second\n");
+      const { text } = await echo.line("third\n");
+      expect(text).toContain("first");
+      expect(text).toContain("second");
+      expect(text).toContain("third");
     });
 
     test("callback receives terminal as first argument", async () => {
-      let receivedTerminal: any = null;
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          receivedTerminal = term;
-        },
-      });
-
-      // Enable echo for this test
-      enableEcho(terminal);
-
-      terminal.write("test\n");
-      await Bun.sleep(100);
-
-      // Check before close so the terminal reference is still valid
-      expect(receivedTerminal).toBeDefined();
-      expect(receivedTerminal.write).toBeFunction();
-      expect(receivedTerminal.close).toBeFunction();
+      await using echo = echoingTerminal();
+      const { term } = await echo.line("test\n");
+      expect(term).toBeInstanceOf(Bun.Terminal);
+      expect(term.write).toBeFunction();
+      expect(term.close).toBeFunction();
     });
 
     test("callback receives Uint8Array as data", async () => {
-      let receivedData: any = null;
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          receivedData = data;
-        },
-      });
-
-      // Enable echo for this test
-      enableEcho(terminal);
-
-      terminal.write("test\n");
-      await Bun.sleep(100);
-
-      expect(receivedData).toBeInstanceOf(Uint8Array);
+      await using echo = echoingTerminal();
+      expect((await echo.line("test\n")).data).toBeInstanceOf(Uint8Array);
     });
 
     test("handles large data in callback", async () => {
-      let totalReceived = 0;
-
+      const { promise, resolve, reject } = Promise.withResolvers<number>();
       await using terminal = new Bun.Terminal({
-        data(term, data) {
-          totalReceived += data.length;
-        },
+        data: (term, data) => resolve(data.length),
+        exit: (term, code) => reject(new Error(`the terminal ended with ${code}`)),
       });
-
-      // Enable echo for this test
       enableEcho(terminal);
 
-      // Write a large amount of data
-      const largeData = Buffer.alloc(10000, "x").toString() + "\n";
-      terminal.write(largeData);
+      terminal.write(Buffer.alloc(10000, "x").toString() + "\n");
 
-      await Bun.sleep(200);
-
-      // Should have received at least some data
-      expect(totalReceived).toBeGreaterThan(0);
+      expect(await promise).toBeGreaterThan(0);
     });
 
     test("no callback means no error", async () => {
@@ -1050,23 +1003,10 @@ describe("Bun.Terminal", () => {
 
   describe("ANSI escape sequences", () => {
     test.todoIf(isWindows)("can write ANSI color codes", async () => {
-      const received: Uint8Array[] = [];
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          received.push(new Uint8Array(data));
-        },
-      });
-
-      // Enable echo for this test
-      enableEcho(terminal);
-
-      terminal.write("\x1b[31mred\x1b[0m \x1b[32mgreen\x1b[0m\n");
-      await Bun.sleep(100);
-
-      const allData = Buffer.concat(received).toString();
-      expect(allData).toContain("red");
-      expect(allData).toContain("green");
+      await using echo = echoingTerminal();
+      const { text } = await echo.line("\x1b[31mred\x1b[0m \x1b[32mgreen\x1b[0m\n");
+      expect(text).toContain("red");
+      expect(text).toContain("green");
     });
 
     test("can write cursor movement codes", async () => {
@@ -1103,23 +1043,8 @@ describe("Bun.Terminal", () => {
     });
 
     test.todoIf(isWindows)("can receive binary data in callback", async () => {
-      const received: Uint8Array[] = [];
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          received.push(new Uint8Array(data));
-        },
-      });
-
-      // Enable echo for this test
-      enableEcho(terminal);
-
-      // Write some data that will be echoed
-      terminal.write(new Uint8Array([0x41, 0x42, 0x43, 0x0a])); // ABC\n
-
-      await Bun.sleep(100);
-
-      expect(received.length).toBeGreaterThan(0);
+      await using echo = echoingTerminal();
+      expect((await echo.line(new Uint8Array([0x41, 0x42, 0x43, 0x0a]))).text).toContain("ABC");
     });
   });
 
@@ -1224,22 +1149,8 @@ describe("Bun.Terminal", () => {
 
   describe("edge cases", () => {
     test.todoIf(isWindows)("handles Unicode characters", async () => {
-      const received: Uint8Array[] = [];
-
-      await using terminal = new Bun.Terminal({
-        data(term, data) {
-          received.push(new Uint8Array(data));
-        },
-      });
-
-      // Enable echo for this test
-      enableEcho(terminal);
-
-      terminal.write("Hello 世界 🌍 émojis\n");
-      await Bun.sleep(100);
-
-      const allData = Buffer.concat(received).toString();
-      expect(allData).toContain("世界");
+      await using echo = echoingTerminal();
+      expect((await echo.line("Hello 世界 🌍 émojis\n")).text).toContain("世界");
     });
 
     test("handles very long lines", async () => {

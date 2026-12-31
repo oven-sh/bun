@@ -414,7 +414,7 @@ describe.concurrent("otp", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("done url on a different origin is not polled and login falls back to the OTP prompt", async () => {
+  test.each(["\n", ""])("done url on a different origin is not polled and the OTP is read up to %j", async end => {
     const otp = "424242";
     using foreign = mockRegistry(() => Response.json({ token: otp }));
     using mock = mockRegistry((req, recorded) => {
@@ -442,7 +442,7 @@ describe.concurrent("otp", () => {
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
-      stdin: Buffer.from(otp + "\n"),
+      stdin: Buffer.from(otp + end),
       env,
     });
     const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

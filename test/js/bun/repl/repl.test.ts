@@ -542,6 +542,11 @@ describe.concurrent("Bun REPL", () => {
   });
 
   describe("error handling", () => {
+    test("evaluates a last line that has no newline", async () => {
+      const { outputs, stderr, exitCode } = await runRepl("1 + 1\n40 + 2");
+      expect({ outputs, stderr, exitCode }).toEqual({ outputs: ["2", "42"], stderr: "", exitCode: 0 });
+    });
+
     test("reports errors and keeps running", async () => {
       const { stdout, outputs, stderr, exitCode } = await runRepl([
         "(1 + ))",
@@ -1121,6 +1126,16 @@ describe.todoIf(isWindows).concurrent("Bun REPL (Terminal)", () => {
       send("40 + 2\n");
       const output = await waitFor("42");
       expect(stripAnsi(output)).toContain("42");
+    });
+  });
+
+  // The terminal is in raw mode, where Enter sends no newline.
+  test("confirm() takes a no", async () => {
+    await withTerminalRepl(async ({ send, waitFor }) => {
+      send("confirm()\r");
+      await waitFor("[y/N]");
+      send("n\r");
+      await waitFor("false");
     });
   });
 

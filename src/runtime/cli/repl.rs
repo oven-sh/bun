@@ -922,6 +922,7 @@ pub(super) struct Repl<'a> {
     stdin_buf: [u8; 256],
     stdin_buf_start: usize,
     stdin_buf_end: usize,
+    stdin_error: Option<sys::Error>,
 
     // JavaScript VM (JSC_BORROW per LIFETIMES.tsv)
     pub(super) vm: Option<&'a VirtualMachine>,
@@ -958,6 +959,7 @@ impl<'a> Repl<'a> {
             stdin_buf: [0u8; 256],
             stdin_buf_start: 0,
             stdin_buf_end: 0,
+            stdin_error: None,
             vm: None,
             global: None,
             last_result: JSValue::UNDEFINED.protected(),
@@ -1097,9 +1099,12 @@ impl<'a> Repl<'a> {
             self.stdin_buf_start += 1;
             return Some(b);
         }
-        let n = match sys::read(Fd::stdin(), &mut self.stdin_buf) {
+        let n = match sys::read_stdin(&mut self.stdin_buf) {
             sys::Result::Ok(n) => n,
-            sys::Result::Err(_) => return None,
+            sys::Result::Err(err) => {
+                self.stdin_error = Some(err);
+                return None;
+            }
         };
         if n == 0 {
             return None;
@@ -2133,7 +2138,7 @@ impl<'a> Repl<'a> {
     // Main Loop
     // ========================================================================
 
-    pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) {
+    pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) -> sys::Result<()> {
         self.vm = vm;
         if let Some(v) = vm {
             self.global = Some(v.global());
@@ -2160,6 +2165,12 @@ impl<'a> Repl<'a> {
         while self.running {
             let Some(key) = self.read_key() else {
                 // EOF
+                if !Output::is_stdin_tty()
+                    && self.stdin_error.is_none()
+                    && !self.line_editor.buffer.is_empty()
+                {
+                    self.handle_enter();
+                }
                 self.leave_input(b"");
                 break;
             };
@@ -2324,6 +2335,7 @@ impl<'a> Repl<'a> {
 
         self.restore_terminal();
         self.history.save();
+        self.stdin_error.take().map_or(Ok(()), Err)
     }
 
     fn handle_enter(&mut self) {

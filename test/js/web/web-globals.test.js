@@ -598,6 +598,8 @@ test.concurrent.each([
   ["hello\r\n", "hello"],
   ["x\r\r\n", "x\r"],
   ["\r\r\n", "\r"],
+  ["no newline", "no newline"],
+  ["", null],
 ])("prompt with stdin %j returns %j", async (stdin, expected) => {
   await using proc = spawn({
     cmd: [bunExe(), "-e", `console.error(JSON.stringify(prompt("Q?")));`],
@@ -616,6 +618,72 @@ test.concurrent.each([
     stderr: JSON.stringify(expected) + "\n",
     exitCode: 0,
   });
+});
+
+test.concurrent.each([
+  ["confirm()", "y", true],
+  ["confirm()", "yes", false],
+  ["confirm()", "", false],
+  ["[prompt(), confirm(), prompt()]", "a\ny\nb\n", ["a", true, "b"]],
+  ["[prompt(), alert(), prompt()]", "a\n\nb\n", ["a", null, "b"]],
+  ["[confirm(), prompt()]", "n\r\na\r\n", [false, "a"]],
+  ["[confirm(), confirm()]", "y\r\ny\r\n", [true, true]],
+  [`[confirm(), require("fs").readFileSync(0, "utf8")]`, "y\nrest", [true, "rest"]],
+])("%s with stdin %j is %j", async (source, stdin, expected) => {
+  await using proc = spawn({
+    cmd: [bunExe(), "-e", `console.error(JSON.stringify(${source}));`],
+    stdin: Buffer.from(stdin),
+    stdout: "ignore",
+    stderr: "pipe",
+    env: bunEnv,
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: JSON.stringify(expected) + "\n", exitCode: 0 });
+});
+
+test.concurrent.skipIf(isWindows).each([
+  ["prompt", "half", "null"],
+  ["confirm", "y", "false"],
+])("Ctrl+D on a terminal cancels %s() after %j", async (name, typed, expected) => {
+  let output = "";
+  const asked = Promise.withResolvers();
+  await using proc = spawn({
+    cmd: [bunExe(), "-e", `process.exitCode = String(${name}("Q?")) === "${expected}" ? 0 : 1;`],
+    env: bunEnv,
+    terminal: {
+      data(_, chunk) {
+        if ((output += Buffer.from(chunk)).includes("Q?")) asked.resolve();
+      },
+    },
+  });
+  await Promise.race([asked.promise, proc.exited]);
+  // The first one hands over what was typed.
+  proc.terminal.write(typed + "\x04\x04");
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent.skipIf(isWindows)("Enter in raw mode does not swallow the next one in line mode", async () => {
+  const answers = { "First?": "n\r", "Second?": "\r" };
+  let output = "";
+  await using proc = spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.stdin.setRawMode(true); confirm("First?"); process.stdin.setRawMode(false); alert("Second?");`,
+    ],
+    env: bunEnv,
+    terminal: {
+      data(terminal, chunk) {
+        output += Buffer.from(chunk);
+        for (const question in answers) {
+          if (!output.includes(question)) continue;
+          terminal.write(answers[question]);
+          delete answers[question];
+        }
+      },
+    },
+  });
+  expect(await proc.exited).toBe(0);
 });
 
 // The child's end of an extra pipe is overlapped. `ReadFile` waits for the signal of such a handle, which the end of any request on it sets.

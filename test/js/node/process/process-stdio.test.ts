@@ -687,6 +687,12 @@ describe.concurrent.skipIf(!isWindows).each([
     expect(await run("read", readyScript + readScript)).toEqual({ stdout: "270004\n", stderr: "", exitCode: 0 });
   });
 
+  // An empty message reads as the end of the input.
+  test.skipIf("message" in flags)("is read by prompt()", async () => {
+    const script = `require("fs").writeFileSync("ready", ""); console.log(prompt("?").length);`;
+    expect(await run("read", script)).toEqual({ stdout: "? 270004\n", stderr: "", exitCode: 0 });
+  });
+
   test.skipIf("nowait" in flags || "remote" in flags)("is written to the end by a Worker that exits", async () => {
     const worker = `Bun.$\`echo -n \${Buffer.alloc(1 << 20, "x").toString()}\`.then(() => {});
       process.on("exit", () => require("fs").writeFileSync("ready", ""));

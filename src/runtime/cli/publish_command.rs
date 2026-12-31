@@ -900,10 +900,10 @@ impl PublishCommand {
                 ..Default::default()
             });
 
-        // This runs on its own thread, and `Output::buffered_stdin()` is for the main thread only.
+        // Not the buffered reader: this thread may never return, and would keep its lock.
         let mut input = [0u8; 1024];
         loop {
-            match bun_sys::read(Fd::stdin(), &mut input) {
+            match bun_sys::read_stdin(&mut input) {
                 Ok(0) | Err(_) => return,
                 Ok(len) if strings::contains_char(&input[..len], b'\n') => break,
                 Ok(_) => continue,

@@ -89,6 +89,14 @@ enum BootMain {
     Bake,
 }
 
+pub(crate) fn read_script_from_stdin() -> &'static [u8] {
+    let script = bun_sys::read_stdin_to_end().unwrap_or_else(|err| {
+        Output::err(err, "failed to read the script from stdin", ());
+        Global::exit(1);
+    });
+    script.leak()
+}
+
 impl RunCommand {
     /// `bun run --help` body.
     pub(crate) fn print_help(package_json: Option<&PackageJSON>) {
@@ -2372,7 +2380,8 @@ impl RunCommand {
 
         // ── stdin (`bun run -`) ─────────────────────────────────────────────
         if matches!(target_name, [b'-']) {
-            return Ok(Self::exec_stdin(ctx));
+            Self::exec_stdin(ctx);
+            return Ok(true);
         }
 
         // ── package.json script lookup ──────────────────────────────────────
@@ -2818,23 +2827,10 @@ impl RunCommand {
 
     /// `bun run -` — read script from stdin into `ctx.runtime_options.eval`
     /// and boot the VM with the synthetic `[stdin]` path.
-    #[must_use]
-    fn exec_stdin(ctx: &mut ContextData) -> bool {
+    fn exec_stdin(ctx: &mut ContextData) {
         bun_core::scoped_log!(RUN_LOG, "Executing from stdin");
 
-        // read from stdin
-        // PERF: could swap to
-        // `SmallVec<[u8; 2048]>` if profiled hot; cold CLI path here.
-        // `read_to_end_into` is the cursor-relative streaming reader
-        // (stdin is a pipe/tty, not seekable; `read_to_end` would `pread(0)`).
-        let mut list: Vec<u8> = Vec::new();
-        if bun_sys::File::borrow(&Fd::stdin())
-            .read_to_end_into(&mut list)
-            .is_err()
-        {
-            return false;
-        }
-        ctx.runtime_options.eval.script = list.leak();
+        ctx.runtime_options.eval.script = read_script_from_stdin();
 
         // Prepend "-" to `ctx.passthrough` so `process.argv[1]` matches
         // Node's `node -` semantics.
@@ -2851,7 +2847,6 @@ impl RunCommand {
         if let Err(err) = Self::boot(ctx, synthetic_entry_point(b"[stdin]"), None) {
             Self::boot_failed_exit(ctx, b"-", &err);
         }
-        true
     }
 
     /// `bun --interactive` — boots the embedded `eval/node-repl.ts` script,

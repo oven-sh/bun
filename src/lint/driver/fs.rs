@@ -194,11 +194,7 @@ pub(crate) fn read_start<'a>(path: &[u8], start: &'a mut [u8]) -> &'a [u8] {
     start.get(..read.unwrap_or(0)).unwrap_or_default()
 }
 
-pub(crate) fn read_stdin() -> bun_sys::Result<Vec<u8>> {
-    let mut all = Vec::new();
-    File::borrow(&Fd::stdin()).read_to_end_into(&mut all)?;
-    Ok(all)
-}
+pub(crate) use bun_sys::read_stdin_to_end as read_stdin;
 
 pub(crate) struct Entry {
     pub(crate) name: Vec<u8>,

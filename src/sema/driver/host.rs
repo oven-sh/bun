@@ -2055,3 +2055,251 @@ impl Host for Disk {
         crate::run_regions_inline_during(work);
     }
 }
+
+/// The packages that declare Bun's types, embedded in the executable as an install lays them out. Each function takes a
+/// path in the checker's format.
+#[derive(Copy, Clone)]
+pub struct EmbeddedTypes {
+    /// The `node_modules/@types` that has `@types/bun`, in `EMBEDDED`.
+    pub type_root: &'static [u8],
+    pub is_file: fn(&[u8]) -> bool,
+    pub is_dir: fn(&[u8]) -> bool,
+    pub read: fn(&[u8]) -> Option<Vec<u8>>,
+    /// `Host::entries`
+    pub entries: fn(&[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>),
+}
+
+/// The directory that holds the `EmbeddedTypes`. It doesn't exist on disk.
+pub const EMBEDDED: &[u8] = b"/$bun";
+
+#[inline]
+pub fn is_embedded(path: &[u8]) -> bool {
+    path.get(1) == Some(&b'$') && matches!(path.strip_prefix(EMBEDDED), Some([] | [b'/', ..]))
+}
+
+/// The host of one program that is checked with the `EmbeddedTypes`. They are all there is in `EMBEDDED`, and `host`
+/// answers for every other path. The other programs of the request, which read what is installed, don't get this host:
+/// what they name in `EMBEDDED` is on disk or nowhere.
+pub struct WithEmbeddedTypes<'a> {
+    pub host: &'a dyn Host,
+    pub types: EmbeddedTypes,
+}
+
+macro_rules! forward_to_host {
+    ($(fn $name:ident$(<$s:lifetime>)?($($argument:ident: $type:ty),*) $(-> $result:ty)?;)*) => {$(
+        fn $name$(<$s>)?(&self, $($argument: $type),*) $(-> $result)? {
+            self.host.$name($($argument),*)
+        }
+    )*};
+}
+
+impl Host for WithEmbeddedTypes<'_> {
+    fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        match is_embedded(path) {
+            true => (self.types.read)(path).map(Cow::Owned),
+            false => self.host.read(path),
+        }
+    }
+    fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
+        // What they don't hold is unreadable, which `host` finds and keeps for `take_unreadable`.
+        let embedded = is_embedded(path).then(|| (self.types.read)(path)).flatten();
+        embedded.map_or_else(|| self.host.read_source(path), Cow::Owned)
+    }
+    fn file_stamp(&self, path: &[u8]) -> Option<FileStamp> {
+        match is_embedded(path) {
+            true => (self.types.is_file)(path).then_some(FileStamp::IMMUTABLE),
+            false => self.host.file_stamp(path),
+        }
+    }
+    fn is_file(&self, path: &[u8]) -> bool {
+        match is_embedded(path) {
+            true => (self.types.is_file)(path),
+            false => self.host.is_file(path),
+        }
+    }
+    fn is_dir(&self, path: &[u8]) -> bool {
+        match is_embedded(path) {
+            true => (self.types.is_dir)(path),
+            false => self.host.is_dir(path),
+        }
+    }
+    fn realpath(&self, path: &[u8]) -> Vec<u8> {
+        match is_embedded(path) {
+            true => path.to_vec(),
+            false => self.host.realpath(path),
+        }
+    }
+    fn list_dir(&self, path: &[u8]) -> Vec<Vec<u8>> {
+        let (mut files, directories) = self.entries(path);
+        files.extend(directories);
+        files
+    }
+    fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        match is_embedded(path) {
+            true => (self.types.entries)(path),
+            false => self.host.entries(path),
+        }
+    }
+
+    forward_to_host! {
+        fn is_seen_in_part(path: &[u8]) -> bool;
+        fn read_part_seen_by_every_file(path: &[u8]) -> Cow<'static, [u8]>;
+        fn is_seen_by_every_file(path: &[u8], position: u32) -> bool;
+        fn origin(path: &[u8]) -> usize;
+        fn take_unreadable() -> Vec<Vec<u8>>;
+        fn case_sensitivity() -> CaseSensitivity;
+        fn script_kind(path: &[u8]) -> Option<ScriptKind>;
+        fn extra_file_extensions() -> &[(Vec<u8>, ScriptKind)];
+        fn scripts_of_page(page: &[u8]) -> Vec<Vec<u8>>;
+        fn parse<'s>(arena: &'s Arena, path: &[u8], text: &[u8], atoms: &Interner<'s>, options: ParseOptions)
+            -> hir::File<'s>;
+        fn parse_head<'s>(arena: &'s Arena, path: &[u8], text: &[u8], atoms: &Interner<'s>, options: ParseOptions)
+            -> Option<hir::File<'s>>;
+        fn parse_top_level<'s>(arena: &'s Arena, path: &[u8], text: &[u8], atoms: &Interner<'s>, options: ParseOptions)
+            -> Option<hir::File<'s>>;
+        fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json>;
+        fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json>;
+        fn content_mapper_processes() -> Option<&Processes>;
+        fn registers_content_mappers() -> bool;
+        fn extended_config(path: &[u8]) -> Option<CachedConfig>;
+        fn cache_extended_config(path: &[u8], parsed: &dyn Fn() -> CachedConfig);
+        fn shared_paths(paths: Arc<Paths>) -> Arc<Paths>;
+        fn parallel(count: usize, work: &(dyn Fn(usize) + Sync));
+        fn parallel_while(count: usize, work: &(dyn Fn(usize) + Sync), meanwhile: &mut dyn FnMut());
+        fn run_regions_inline(work: &mut dyn FnMut());
+        fn is_single_threaded() -> bool;
+        fn ends_the_process(has_a_run: bool) -> bool;
+        fn drop_before_the_process_ends(session: Session);
+        fn helpers_now() -> Option<usize>;
+        fn with_helpers(helpers: usize, count: usize, work: &(dyn Fn(usize) + Sync));
+        fn loaded();
+        fn threads() -> usize;
+        fn log_steps_of_load() -> Option<Box<dyn FnMut(&str) + '_>>;
+        fn io_pool() -> Option<&bun_threading::ThreadPool>;
+    }
+}
+
+#[cfg(test)]
+mod embedded_types_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    const FILE: &[u8] = b"/$bun/packages/node_modules/@types/bun/index.d.ts";
+    const TYPE_ROOT: &[u8] = b"/$bun/packages/node_modules/@types";
+    const TEXT: &[u8] = b"declare var Bun: unknown;\n";
+
+    fn types() -> EmbeddedTypes {
+        EmbeddedTypes {
+            type_root: TYPE_ROOT,
+            is_file: |path| path == FILE,
+            is_dir: |path| FILE.starts_with(path) && FILE[path.len()..].starts_with(b"/"),
+            read: |path| (path == FILE).then(|| TEXT.to_vec()),
+            entries: |path| match path == TYPE_ROOT {
+                true => (Vec::new(), vec![b"bun".to_vec()]),
+                false => Default::default(),
+            },
+        }
+    }
+
+    /// A disk that holds one file in memory, and the paths that it was about to read from the system.
+    fn disk() -> (Disk, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let already_read = AlreadyRead::from_iter([(b"/project/a.ts".to_vec(), b"a".to_vec())]);
+        let mut disk = Disk::with_already_read(1, already_read, b"/project");
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&read);
+        disk.before_read = Some(Box::new(move |path| {
+            seen.lock().unwrap().push(path.to_vec());
+        }));
+        (disk, read)
+    }
+
+    #[test]
+    fn only_a_path_in_the_directory_is_embedded() {
+        for path in [
+            &b"/$bun"[..],
+            b"/$bun/",
+            b"/$bun/packages/node_modules",
+            FILE,
+        ] {
+            assert!(is_embedded(path), "{}", path.escape_ascii());
+        }
+        for path in [
+            &b""[..],
+            b"/",
+            b"/$",
+            b"/$bu",
+            b"/$bunx",
+            b"/$bunx/a",
+            b"/a/$bun/b",
+            b"$bun/a",
+        ] {
+            assert!(!is_embedded(path), "{}", path.escape_ascii());
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_embedded_types_answer_without_the_disk() {
+        let (disk, read) = disk();
+        let host: &dyn Host = &WithEmbeddedTypes {
+            host: &disk,
+            types: types(),
+        };
+        assert!(host.is_file(FILE) && !host.is_dir(FILE));
+        assert!(host.is_dir(TYPE_ROOT) && !host.is_file(TYPE_ROOT));
+        assert_eq!(host.read(FILE).as_deref(), Some(TEXT));
+        assert_eq!(&*host.read_source(FILE), TEXT);
+        assert_eq!(host.file_stamp(FILE), Some(FileStamp::IMMUTABLE));
+        assert_eq!(host.realpath(FILE), FILE);
+        assert_eq!(host.list_dir(TYPE_ROOT), [b"bun".to_vec()]);
+        // What they do not hold is nowhere, whatever the disk has at that path.
+        for missing in [
+            &b"/$bun/node_modules"[..],
+            b"/$bun/packages/node_modules/typescript",
+        ] {
+            assert!(!host.is_file(missing) && !host.is_dir(missing));
+            assert_eq!(host.read(missing), None);
+            assert_eq!(host.file_stamp(missing), None);
+            assert!(host.list_dir(missing).is_empty());
+        }
+        assert!(read.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn every_other_path_is_the_disks() {
+        let (with, read_with) = disk();
+        let (without, read_without) = disk();
+        let with = WithEmbeddedTypes {
+            host: &with,
+            types: types(),
+        };
+        for path in [
+            &b"/project/a.ts"[..],
+            b"/project",
+            b"/project/missing.ts",
+            b"/$bunx/a.ts",
+        ] {
+            let answers = |host: &dyn Host| {
+                let (is_file, is_dir) = (host.is_file(path), host.is_dir(path));
+                let texts = (host.read(path), host.read_source(path));
+                (
+                    is_file,
+                    is_dir,
+                    texts,
+                    host.file_stamp(path),
+                    host.realpath(path),
+                )
+            };
+            assert_eq!(answers(&with), answers(&without), "{}", path.escape_ascii());
+        }
+        assert_eq!(*read_with.lock().unwrap(), *read_without.lock().unwrap());
+        assert_eq!(with.take_unreadable(), without.take_unreadable());
+        // A disk alone does not have them: a program that is not checked with them looks on disk.
+        assert_eq!(without.read(FILE), None);
+        assert_eq!(
+            read_without.lock().unwrap().last().map(Vec::as_slice),
+            Some(FILE)
+        );
+    }
+}

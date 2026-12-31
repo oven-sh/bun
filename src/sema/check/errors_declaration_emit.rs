@@ -7003,12 +7003,17 @@ impl<'p, 's> Checker<'p, 's> {
         else {
             return Vec::new();
         };
-        // `exports` only helps an importing file that finds the package in a `node_modules` above it.
-        if !contains_path(
-            &path[..top_level_node_modules.max(get_root_length(path))],
-            parent_directory(files.module(importing).file_name()),
-            files.case_sensitivity,
-        ) {
+        // `exports` only helps an importing file that finds the package in a `node_modules` above it. Every file finds
+        // the packages that the executable holds.
+        let directory = &path[..top_level_node_modules.max(get_root_length(path))];
+        let is_above_every_file = files.options.directory_of_embedded_packages() == Some(directory);
+        if !is_above_every_file
+            && !contains_path(
+                directory,
+                parent_directory(files.module(importing).file_name()),
+                files.case_sensitivity,
+            )
+        {
             return Vec::new();
         }
         // The package's directory, then each directory from there down to the file's. A file right in `node_modules`

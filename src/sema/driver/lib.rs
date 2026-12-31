@@ -1486,6 +1486,10 @@ pub struct PlanOptions {
     pub type_root_of_last_resort: Option<&'static [u8]>,
     /// `Options::declarations_of_last_resort`. The caller provides the file (`Provided::already_read`).
     pub declarations_of_last_resort: Option<&'static [u8]>,
+    /// A program without a configuration file whose project hasn't installed `@types/bun` is checked with these, exactly as
+    /// if it had (`Options::embedded_type_root`). `tsc` has no such types, so a project that states its own options is left
+    /// to what it installs. The host reads their files when the program asks for them.
+    pub embedded_types: Option<host::EmbeddedTypes>,
     /// `Options::takes_aot_sources_last`, unless the project itself names the condition "aot".
     pub takes_aot_sources_last: bool,
     /// `useSourceOfProjectReferenceRedirect`, as in an editor: an import that leads into a referenced project reads its
@@ -2125,6 +2129,8 @@ pub struct Report {
     pub globals: Vec<GlobalsOf>,
     /// True if `@types/bun` is installed where a checked project would resolve it.
     pub has_bun_types_installed: bool,
+    /// True if the files of a program were checked with `PlanOptions::embedded_types`.
+    pub uses_embedded_bun_types: bool,
     /// By `package.json`.
     pub not_installed: Vec<NotInstalled>,
     /// The scripts of pages that checked files import, which aren't in those files' program.
@@ -2202,6 +2208,7 @@ impl Report {
         self.resolution_trace.extend(other.resolution_trace);
         self.tasks.extend(other.tasks);
         self.has_bun_types_installed |= other.has_bun_types_installed;
+        self.uses_embedded_bun_types |= other.uses_embedded_bun_types;
         self.files_loaded += other.files_loaded;
         self.shared_parses += other.shared_parses;
         self.files_checked += other.files_checked;
@@ -5384,6 +5391,64 @@ fn ends_with_declare(text: &[u8]) -> bool {
     }
 }
 
+/// What the directories of a program without a configuration file say about Bun's types.
+#[derive(Default)]
+struct BunTypesOfFiles {
+    /// `@types/bun` is installed above a root file, with its package.json.
+    is_installed: bool,
+    /// `bun install` decides which types the program has, and has not provided them: a package.json names `@types/bun` or
+    /// `bun-types`, or a `node_modules` has a part of them that no entry of `types` finds.
+    is_asked_for: bool,
+    /// `Options::directories_of_files_with_packages`
+    directories_with_packages: Vec<Vec<u8>>,
+}
+
+/// Looks in each directory of `roots` and above, and above `base_dir`, where an import in that directory finds a package.
+fn bun_types_of_files(host: &dyn Host, base_dir: &[u8], roots: &[Vec<u8>]) -> BunTypesOfFiles {
+    const PACKAGES: [&[u8]; 2] = [b"@types/bun", b"bun-types"];
+    let asks = |manifest: &[u8]| {
+        let Some(text) = host.read(manifest) else {
+            return false;
+        };
+        let Some(fields) = host.parse_package_json(Session::new().arena(), &text) else {
+            // `bun install` reads a package.json with comments and trailing commas, which this parser does not.
+            let quoted = PACKAGES.map(|name| [b"\"", name, b"\""].concat());
+            return quoted.iter().any(|name| strings::contains(&text, name));
+        };
+        let packages_in = |field: &[u8]| fields.get(field)?.as_object();
+        let fields: [&[u8]; 4] = [
+            b"dependencies",
+            b"devDependencies",
+            b"peerDependencies",
+            b"optionalDependencies",
+        ];
+        let mut names = (fields.into_iter().filter_map(packages_in).flatten()).map(|it| &it.0);
+        names.any(|name| PACKAGES.contains(&&name[..]))
+    };
+    let mut found = BunTypesOfFiles::default();
+    let mut seen: FxHashSet<&[u8]> = FxHashSet::default();
+    let directories = roots.iter().map(|root| (parent_directory(root), false));
+    for (directory, is_above_base_dir) in std::iter::once((base_dir, true)).chain(directories) {
+        // The rest of the way up is the way up from a directory that came before.
+        for above in ancestors(directory).take_while(|&above| seen.insert(above)) {
+            let modules = inside(above, b"node_modules");
+            if host.is_dir(&modules) {
+                let has = |package: &[u8]| host.is_dir(&inside(&modules, package));
+                match host.is_file(&inside(&modules, b"@types/bun/package.json")) {
+                    true => found.is_installed = true,
+                    false => found.is_asked_for |= PACKAGES.iter().any(|package| has(package)),
+                }
+                if !is_above_base_dir {
+                    found.directories_with_packages.push(above.to_vec());
+                }
+            }
+            let manifest = inside(above, b"package.json");
+            found.is_asked_for |= host.is_file(&manifest) && asks(&manifest);
+        }
+    }
+    found
+}
+
 /// `check_project`. `named`: of all loaded files, only these files (sorted) and the files they refer to are checked.
 /// `is_owned_elsewhere`: true for a file of a referenced project, which is loaded but not checked. Both identify a file
 /// by its `tspath.Path`.
@@ -5488,6 +5553,33 @@ fn check_named_files(
         let is_file = |path: &[u8]| host.is_file(path);
         compile::take_bun_types_below(root.to_vec(), &is_file, &mut project.options);
     }
+    // Without a configuration file there is no `tsc` to agree with about what is installed. So the types that a root file
+    // finds installed count, wherever the check starts. A project that neither has Bun's types nor asks for them is checked
+    // with the ones that the executable holds, as if it had installed them.
+    let embedded_types = (request.plan_options.embedded_types).filter(|_| {
+        !report.has_bun_types_installed
+            && project.config_path.is_empty()
+            && project.options.types.is_none()
+            && project.options.type_roots.is_none()
+            && !request.plan_options.takes_defaults_of_tsc
+            && request.plan_options.type_root_of_last_resort.is_none()
+    });
+    let of_files =
+        embedded_types.map(|_| bun_types_of_files(host, &project.options.base_dir, &project.files));
+    let with_embedded_types = of_files.and_then(|of_files| {
+        if of_files.is_installed || !of_files.is_asked_for {
+            project.options.directories_of_files_with_packages = of_files.directories_with_packages;
+            project.options.types = Some(vec![b"bun".to_vec()]);
+        }
+        report.has_bun_types_installed = of_files.is_installed;
+        let types = embedded_types.filter(|_| !of_files.is_installed && !of_files.is_asked_for)?;
+        project.options.embedded_type_root = Some(types.type_root.to_vec());
+        Some(host::WithEmbeddedTypes { host, types })
+    });
+    let host: &dyn Host = match &with_embedded_types {
+        Some(with_embedded_types) => with_embedded_types,
+        None => host,
+    };
     let (skip_lib_check, skip_default_lib_check) = (
         project.options.skip_lib_check,
         project.options.skip_default_lib_check,
@@ -5618,8 +5710,9 @@ fn check_named_files(
     let explains_files = is_true(b"explainFiles");
     let explain_files = |has_made_diagnostics: bool| {
         let cwd = host::from_native(request.cwd);
-        let to_relative_file_name = |file_name: &[u8]| {
-            get_relative_path_from_directory(&cwd, file_name, host.case_sensitivity())
+        let to_relative_file_name = |file_name: &[u8]| match host::is_embedded(file_name) {
+            true => file_name.to_vec(),
+            false => get_relative_path_from_directory(&cwd, file_name, host.case_sensitivity()),
         };
         program
             .files
@@ -7679,6 +7772,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let path_of = |file: FileId| program.files.module(file).file_name().to_vec();
     report.times_of_files = times.map(|(file, time)| (path_of(file), time)).collect();
     report.declaration_files = std::mem::take(&mut *declaration_files.lock());
+    report.uses_embedded_bun_types =
+        report.files_checked > 0 && program.files.options.embedded_type_root.is_some();
     if let Some(room_slot) = in_room {
         room_slot.record_final_size(session.allocated_bytes());
     }

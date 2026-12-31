@@ -165,9 +165,17 @@ for (const file of sourceFiles) {
 
 const manifest = lines.join("\n") + "\n";
 
-// A build reads nothing of the comments of a declaration file but the directives behind three slashes. Copyright notices stay.
+// A check reads nothing of the comments of a declaration file but the directives behind three slashes and the ones like
+// `@ts-ignore`, which count on the last line of a comment. A check without installed types names positions in the file, so
+// every line and column is where an install has it, and a line that an error shows keeps the comment behind its code.
+// Copyright notices stay.
 function withoutComments(text: string): string {
   let out = "";
+  const blank = (comment: string) => comment.replace(/[^\n]/g, " ");
+  const isDirective = (comment: string) =>
+    /^[\s/*]*@ts-(ignore|expect-error|nocheck|check)\b/i.test(comment.slice(comment.lastIndexOf("\n") + 1));
+  const isReadOrShown = (comment: string) =>
+    comment.startsWith("///") || isDirective(comment) || out.slice(out.lastIndexOf("\n") + 1).trim() !== "";
   let braces = 0;
   const substitutions: number[] = [];
   const copyTo = (from: number, end: number) => ((out += text.slice(from, end)), end);
@@ -185,12 +193,12 @@ function withoutComments(text: string): string {
       const end = text.indexOf("*/", i + 2);
       const behind = end < 0 ? text.length : end + 2;
       const comment = text.slice(i, behind);
-      out += /copyright/i.test(comment) ? comment : comment.includes("\n") ? "\n" : " ";
+      out += /copyright/i.test(comment) || isDirective(comment) ? comment : blank(comment);
       i = behind;
     } else if (c === "/" && next === "/") {
       const end = text.indexOf("\n", i);
       const behind = end < 0 ? text.length : end;
-      i = text[i + 2] === "/" ? copyTo(i, behind) : behind;
+      i = isReadOrShown(text.slice(i, behind)) ? copyTo(i, behind) : behind;
     } else if (c === '"' || c === "'") {
       let end = i + 1;
       while (end < text.length && text[end] !== c) end += text[end] === "\\" ? 2 : 1;
@@ -205,7 +213,7 @@ function withoutComments(text: string): string {
       i = copyTo(i, i + 1);
     }
   }
-  return out.replace(/[ \t]+$/gm, "").replace(/\n{2,}/g, "\n");
+  return out.replace(/[ \t]+$/gm, "");
 }
 
 // What a build reads in place of `@types/bun` where a project has not installed it.

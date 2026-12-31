@@ -151,11 +151,11 @@ OUTLINE V value_of_room(const Natives::Block& room) {
   V bytes = buffer_with((P)room.start.get(), room.size);
   return take_room(room), bytes;
 }
-// It uses up the bytes.
+// It uses up the bytes, and a huge text that would not fit twice.
 static V value_of(const Natives::Value& value) {
   if (auto* x = std::get_if<double>(&value.held)) return f64_V(purify(*x));
   if (auto* x = std::get_if<bool>(&value.held)) return boolean(*x);
-  if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of(*x));
+  if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of_result(*x));
   if (auto* x = room_in(value)) return value_of_room(*x);
   if (auto x = value.bytes()) return buffer_with(*x, false, has_own_bytes(value));
   if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(x->words.span());

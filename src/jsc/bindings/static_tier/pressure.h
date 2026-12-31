@@ -97,6 +97,14 @@ RARE B has_memory_for(i64 bytes) {
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.room() - bytes > level.reserve || level.room() < 0;
 }
+// To measure here would make a server collect sooner.
+RARE B lacks_memory_for_copy(i64 size) {
+  if (STRESSING || !known_level.reserve) return STRESSING;
+  i64 left = known_level.left + known_level.own - Natives::Memory::ownBytes();
+  return left > -known_level.reserve && left - size < known_level.reserve;
+}
+// Before its cell is allocated, which may find the limit or collect.
+RARE B may_lack_memory_for_copy(i64 size) { return !known_level.reserve || lacks_memory_for_copy(size); }
 // For what can stop halfway. Other threads and the kernel get the other half.
 RARE i64 memory_to_spare(void) {
   if (STRESSING && stress.seed) return stress.below(4) ? PLENTY : stress.below(8 * PAGE);

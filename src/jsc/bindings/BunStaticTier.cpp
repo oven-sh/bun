@@ -205,6 +205,7 @@ public:
 }
 
 namespace Bun {
+extern char adoptedCharacters;
 namespace StaticSolver {
 void solve(const char* directory);
 }

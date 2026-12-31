@@ -393,11 +393,27 @@ INLINE B is_last_owner(const String& text) {
 }
 // As the ASCII of a file, which is read into a longer string.
 INLINE B is_last_part(const String& text) { return text.impl()->hasOneRef() && text.impl()->isSubString() && !text.impl()->isAtom() && is_last_owner(whole_of(*text.impl())); }
+// As the text that Rust has decoded. The last word of an external string is its context.
+INLINE B is_last_adopter(const String& text) {
+  static_assert(sizeof(WTF::ExternalStringImpl) == sizeof(StringImpl) + sizeof(WTF::ExternalStringImplFreeFunction) + sizeof(void*));
+  auto& impl = *text.impl();
+  return impl.hasOneRef() && impl.isExternal() && !impl.isAtom() && ((void**)((P)&impl + sizeof(WTF::ExternalStringImpl)))[-1] == &::Bun::adoptedCharacters;
+}
+RARE B lacks_memory_for_copy(i64 size), may_lack_memory_for_copy(i64 size);
+// It uses up the characters only if they would not fit twice. A copy is faster, since the next file takes the same pages.
+RARE P str_of_huge(const String& text) {
+  waiting_frame = 0;
+  P s = str_new(text.length(), !text.is8Bit()), from = characters_of(text);
+  u64 size = text.sizeInBytes();
+  B is_spent = (is_last_owner(text) || is_last_part(text) || is_last_adopter(text)) && mi_is_in_heap_region(from);
+  return is_spent && lacks_memory_for_copy(size) ? hand_over(DATA(s), from, size) : copy_bytes(DATA(s), from, size), s;
+}
+INLINE P str_of_result(const String& text) { return UNLIKELY(text.length() > HUGE_TEXT) && may_lack_memory_for_copy(text.sizeInBytes()) ? str_of_huge(text) : str_of(text); }
 // Of what a native has made. Nothing may read that afterwards.
 RARE P str_of_spent(String&& given, u64 all = 0) {
   String text = WTF::move(given);
   P from = characters_of(text);
-  if (!(is_last_owner(text) || (all && is_last_part(text))) || !mi_is_in_heap_region(from)) return str_of(text);
+  if (!(is_last_owner(text) || (all && is_last_part(text))) || !mi_is_in_heap_region(from)) return str_of_result(text);
   P s = str_new(text.length(), !text.is8Bit());
   return hand_over(DATA(s), from, text.sizeInBytes(), all), s;
 }

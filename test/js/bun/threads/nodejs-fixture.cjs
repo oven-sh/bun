@@ -1653,6 +1653,40 @@ const cases = {
     });
   },
 
+  async "another thread can only listen for the lines of a readline interface that is paused"() {
+    const { PassThrough } = require("node:stream");
+    const adders = ["on", "addListener", "once", "prependListener", "prependOnceListener"];
+    const refusesListeners = lines =>
+      refusesOtherThreads(
+        () => lines[Symbol.asyncIterator](),
+        () => require("node:events").on(lines, "line"),
+        ...adders.map(name => () => lines[name]("line", () => {})),
+      );
+    await race(async () => {
+      for (const { createInterface } of [require("node:readline"), require("node:readline/promises")]) {
+        const lines = createInterface({ input: new PassThrough().end("a\nb\n") });
+        refusesListeners(lines);
+        assert.strictEqual(lines.listenerCount("line"), 0);
+        assert.strictEqual(new Thread(() => lines.on("close", () => {})).join(), lines);
+        const heard = [];
+        refusesOtherThreads(() => lines.close());
+        lines.pause();
+        new Thread(() => void lines.on("line", line => heard.push(line))).join();
+        lines.resume();
+        // close() pauses it first.
+        lines.on("pause", () => refusesListeners(lines));
+        await require("node:events").once(lines, "close");
+        assert.deepStrictEqual(heard, ["a", "b"]);
+        refusesListeners(lines);
+      }
+    });
+    require("node:fs").writeFileSync("lines", "a\nb\n");
+    const lines = (await require("node:fs/promises").open("lines")).readLines();
+    refusesListeners(lines);
+    assert.strictEqual((await lines[Symbol.asyncIterator]().next()).value, "a");
+    assert.deepStrictEqual(await new Thread(() => Array.fromAsync(lines)).asyncJoin(), ["b"]);
+  },
+
   async "no built-in module changes the stack traces of other threads"() {
     // Or each thread would have its own copies.
     for (const writable of [false, true])

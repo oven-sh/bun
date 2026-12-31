@@ -75,6 +75,7 @@ const sharedLineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
 const kLineObjectStream = Symbol("line object stream");
 const kQuestionCancel = Symbol("kQuestionCancel");
 const kQuestion = Symbol("kQuestion");
+const kIsClosing: unique symbol = (USES_THREADS ? Symbol("kIsClosing") : undefined) as never;
 
 // GNU readline library - keyseq-timeout is 500ms (default)
 const ESCAPE_CODE_TIMEOUT = 500;
@@ -216,6 +217,7 @@ function InterfaceConstructor(
   completer?: Completer,
   terminal?: boolean,
 ) {
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this[kSawReturnAt] = 0;
   // upstream-todo(BridgeAR): Document this property. The name is not ideal, so we
   // might want to expose an alias and document that instead.
@@ -406,6 +408,28 @@ function InterfaceConstructor(
 
 $toClass(InterfaceConstructor, "InterfaceConstructor", EventEmitter);
 
+// Its thread emits lines from the start, so a listener or a new iterator of another would miss some.
+if (USES_THREADS) {
+  const checkEvent = (lines: Interface, type: string | symbol) => {
+    if (type === "line" && (!lines.paused || lines[kIsClosing] || lines.closed)) require("internal/threads").checkOwner(lines, "A readline interface");
+  };
+  const method = (value: (this: Interface, type: string | symbol, listener: (...args: any[]) => void) => unknown) =>
+    ({ __proto__: null, value, writable: true, enumerable: true, configurable: true }) as PropertyDescriptor;
+  const { prototype } = InterfaceConstructor;
+  ObjectDefineProperty(prototype, "on", method(function on(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.on.$call(this, type, listener);
+  }));
+  ObjectDefineProperty(prototype, "addListener", method(function addListener(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.addListener.$call(this, type, listener);
+  }));
+  ObjectDefineProperty(prototype, "prependListener", method(function prependListener(type, listener) {
+    checkEvent(this, type);
+    return EventEmitter.prototype.prependListener.$call(this, type, listener);
+  }));
+}
+
 class Interface extends (InterfaceConstructor as unknown as new (
   input: InputStream | InterfaceOptions,
   output?: OutputStream | null,
@@ -432,6 +456,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
   declare readonly isFlushing: boolean;
   declare [kSawReturnAt]: number;
   declare [kSawKeyPress]: boolean;
+  declare [kIsClosing]: true | undefined;
   declare [kPreviousKey]: KeyLike | null;
   declare [kIsMultiline]: boolean;
   declare [kSubstringSearch]: string | null;
@@ -662,6 +687,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
    */
   close() {
     if (this.closed) return;
+    if (USES_THREADS && !require("internal/threads").isOfAnotherThread(this)) this[kIsClosing] = true;
     this.pause();
     if (this.terminal) {
       this[kSetRawMode](false);

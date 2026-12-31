@@ -4,7 +4,7 @@
  * notes in `ran` that it started. Commands that have to overlap wait for each other's files, never for time.
  */
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, nodeExeAtLeast, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, nodeExeAtLeast, tempDir } from "harness";
 import {
   appendFileSync,
   existsSync,
@@ -1021,9 +1021,14 @@ describe.concurrent("how commands run", () => {
     expect(exitCode).toBe(143);
   });
 
-  /** A build of one command, in a process of its own. `heard` runs on what the command prints. */
-  async function signalled(command: string, heard: string, progress = "terminal: { columns: () => 80 }, quiet: false") {
+  /** A build of one command, or of two `atOnce`, in a process of its own. `heard` runs on what is printed. */
+  async function signalled(
+    command: string,
+    heard: string,
+    { progress = "terminal: { columns: () => 80 }, quiet: false", atOnce = 1, files = {} } = {},
+  ) {
     using p = project({
+      ...files,
       "driver.ts": `
         import { readFileSync } from "node:fs";
         import { build } from ${JSON.stringify(join(scripts, "execute.ts"))};
@@ -1033,7 +1038,7 @@ describe.concurrent("how commands run", () => {
         performance.now = () => now;
         const n = new Graph({ buildDir: import.meta.dirname });
         n.rule("ar", { command: ${JSON.stringify(command)}, description: "ar $out", pool: "dep", stream: { name: "ar" } });
-        n.pool("dep", 1);
+        n.pool("dep", ${atOnce});
         n.build({ outputs: ["out"], rule: "ar", inputs: [] });
         n.build({ outputs: ["never"], rule: "ar", inputs: [] });
         const signal = name => { now += 60_000; process.emit(name, name); };
@@ -1063,12 +1068,11 @@ describe.concurrent("how commands run", () => {
     ["SIGHUP", 129, "stopped: ar out\n"],
     ["SIGTERM", 143, "stopped: ar out\n"],
   ])("%s starts nothing more, and quiet says what was running unless it is ^C", async (name, exitCode, stopped) => {
-    expect(await signalled(forever, `if (text === "") signal("${name}");`, "terminal: undefined, quiet: true")).toEqual(
-      {
-        said: `${stopped}build stopped: interrupted by ${name}.\nlistening: 0\n`,
-        exitCode,
-      },
-    );
+    const progress = "terminal: undefined, quiet: true";
+    expect(await signalled(forever, `if (text === "") signal("${name}");`, { progress })).toEqual({
+      said: `${stopped}build stopped: interrupted by ${name}.\nlistening: 0\n`,
+      exitCode,
+    });
   });
 
   test.skipIf(isWindows)("a signal reaches what a command starts at that very moment", async () => {
@@ -1089,6 +1093,86 @@ describe.concurrent("how commands run", () => {
     });
   });
 
+  const canBlock = isLinux && !!Bun.which("perl");
+  const blocks = (signals: string) => `
+    use POSIX;
+    sub until_file { select undef, undef, undef, 0.01 until -f $_[0] or !-f "ran" }
+    sub until_pending {
+      my $pending = POSIX::SigSet->new;
+      sigpending($pending), select undef, undef, undef, 0.001 until $pending->ismember(SIGTERM) or !-f "ran";
+    }
+    sub touch { open my $file, ">", $_[0]; print $file $$ }
+    sub go_on { sigprocmask(SIG_UNBLOCK, $blocked); until_file $_[0] }
+    $blocked = POSIX::SigSet->new(${signals});
+    sigprocmask(SIG_BLOCK, $blocked);`;
+
+  test.skipIf(!canBlock)("a signal reaches the child of what had it blocked, and no more", async () => {
+    const files = {
+      "until.sh": `for file; do while [ ! -f $file -a -f ran ]; do sleep 0.01; done; done`,
+      "gone.sh": `while [ -e /proc/$1/fd/1 -a -f ran ]; do sleep 0.01; done`,
+      "daemon.sh": `
+        sh until.sh others-are-gone
+        sh until.sh found & : > daemon-has-a-child
+        wait $! && echo left alone`,
+      "looks.pl": `${blocks("SIGTERM, SIGCHLD")}
+        touch "5";
+        until_pending;
+        until_pending, touch "looked" unless fork;
+        go_on "never";`,
+      // Each child is born after a look.
+      "out.pl": `${blocks("SIGTERM, SIGCHLD")}
+        touch "1";
+        until_file $_ for "looked", "daemon-has-a-child";
+        if (!fork) { until_pending; $SIG{TERM} = sub { touch "found"; exit } unless fork }
+        go_on "never";`,
+      "dies.pl": `${blocks("SIGTERM, SIGCHLD")}
+        touch "2";
+        until_file "tidying";
+        go_on "never";`,
+      "takes-it.pl": `${blocks("SIGTERM")}
+        touch "3";
+        until_pending;
+        exit if fork;
+        go_on "found";
+        touch "took-it";`,
+      "stays.sh": `
+        sh until.sh never &
+        trap 'trap - TERM; sh until.sh found; echo stayed; exit' TERM
+        : > 4
+        wait`,
+      "tidies.sh": `
+        tidy() {
+          sh gone.sh $$
+          : > tidying
+          sh gone.sh $(cat 2)
+          sh gone.sh $(cat 3)
+          : > others-are-gone
+          sh until.sh found took-it
+          echo tidied
+        }
+        sh until.sh never &
+        trap 'trap - TERM; tidy & exit 1' TERM
+        sh until.sh 1 2 3 4 5
+        echo started
+        wait`,
+    };
+    const one = "(sh daemon.sh &); exec perl out.pl";
+    const other =
+      "for it in looks takes-it; do perl $$it.pl 2>&1 | cat & done; perl dies.pl & sh stays.sh & sh tidies.sh && :";
+    const heard = `if (text.includes("started")) signal("SIGTERM");`;
+    const { said, exitCode } = await signalled(`if [ $out = out ]; then ${one}; fi; ${other}`, heard, {
+      files,
+      atOnce: 2,
+    });
+    expect(said.match(/started|stayed|tidied|left alone/g)!.sort()).toEqual([
+      "left alone",
+      "started",
+      "stayed",
+      "tidied",
+    ]);
+    expect(exitCode).toBe(143);
+  });
+
   test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {
     const heard = `if (text.includes("started")) signal("SIGINT");`;
     expect(await signalled(`(echo started; ${forever}) & wait`, heard)).toEqual({
@@ -1097,8 +1181,19 @@ describe.concurrent("how commands run", () => {
     });
   });
 
-  test.skipIf(isWindows)("insisting kills what outlived its parent", async () => {
-    const child = `sh -c 'trap "echo asked $$$$" TERM; echo started; ${forever}' & wait`;
+  test
+    .skipIf(isWindows)
+    .each([
+      ["what outlived its parent", `sh -c 'trap "echo asked $$$$" TERM; echo started; ${forever}' & wait`],
+      ...(canBlock ? [["what was found later", "exec perl out.pl"]] : []),
+    ])("insisting kills %s", async (_, child) => {
+    const files = {
+      "out.pl": `${blocks("SIGTERM, SIGCHLD")}
+        syswrite STDOUT, "started\\n";
+        until_pending;
+        $SIG{TERM} = sub { syswrite STDOUT, "asked $$\\n" } unless fork;
+        go_on "never";`,
+    };
     const heard = `
       if (/started|asked/.test(text)) signal("SIGTERM");
       const pid = Number(/asked (\\d+)/.exec(text)?.[1]);
@@ -1111,7 +1206,7 @@ describe.concurrent("how commands run", () => {
         }
       };
       if (pid) while (alive()) Bun.sleepSync(5);`;
-    const { said, exitCode } = await signalled(child, heard);
+    const { said, exitCode } = await signalled(child, heard, { files });
     expect(said).toEndWith("build stopped: interrupted by SIGTERM.\nlistening: 0\n");
     expect(exitCode).toBe(143);
   });

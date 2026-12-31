@@ -1,16 +1,21 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { without } from "./harness/capabilities";
+import { makeCarrier } from "./harness/carrier";
 import { run } from "./harness/run";
-import { test } from "./supported";
+import { test as testIfSupported } from "./supported";
+
+const test = testIfSupported.skipIf(!!without("C compiler"));
+const carrier = makeCarrier();
 
 // `bun test --isolate` gives each test file a fresh realm of one VM, and each realm runs an instance of the compiled program of its own.
-// `Bun.s3` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
+// `carrier` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
 // The closure of a function that is only ever called is made when it is first asked for. Whoever asked made it a closure of the file that was running,
 // so an arrow function in a field of an object of the earlier file counted in this file's variable and threw this file's class.
 const asks = `import { test } from "bun:test";
 import * as ours from "./kit.mjs";
 test("asks", () => {
-  const theirs = Bun.s3.keptFields;
+  const theirs = ${carrier}.keptFields;
   const side = f => (f === ours.Fault ? "ours" : f === theirs.Fault ? "theirs" : f instanceof ours.Fault ? "an instance of ours" : f instanceof theirs.Fault ? "an instance of theirs" : f instanceof ours.ThePromise ? "a promise of ours" : f instanceof theirs.ThePromise ? "a promise of theirs" : Array.isArray(f) ? f.map(side).join() : String(f));
   const tell = (label, run) => { let said; try { said = "returns " + side(run()); } catch (e) { said = "throws " + side(e); } console.log("SEEN", label, said); };
   if (theirs !== undefined) {
@@ -52,7 +57,7 @@ test("asks", () => {
     tell("a literal, bump:", () => { const before = [theirs.readCount(), ours.readCount()]; theirs.literal().bump(); return [theirs.readCount() - before[0], ours.readCount() - before[1]].join(); });
     tell("ours:", () => new ours.Holder().only());
   }
-  Bun.s3.keptFields = ours;
+  ${carrier}.keptFields = ours;
 });
 `;
 

@@ -1,11 +1,16 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { without } from "./harness/capabilities";
+import { makeCarrier } from "./harness/carrier";
 import { run } from "./harness/run";
 // One by one: the runner gives this file a process of its own and eight cases at once, beside two more like it: too many builds for four cores.
-import { testOneByOne as test } from "./supported";
+import { testOneByOne } from "./supported";
+
+const test = testOneByOne.skipIf(!!without("C compiler"));
+const carrier = makeCarrier();
 
 // `bun test --isolate` gives each test file a fresh realm of one VM, and each realm runs an instance of the compiled program of its own.
-// `Bun.s3` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too. A native addon that keeps a reference carries values the same way.
+// `carrier` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too.
 // A run that is compiled as one program was compiled for one instance: a call entered the code of the earlier file's function with the instance of the later file,
 // which read variables of a module that the later file had never loaded, and crashed.
 const files: Record<string, string> = {
@@ -27,13 +32,13 @@ import { read, add, next } from "./only-a.mjs";
 import { bump } from "./shared.mjs";
 test("a", () => {
   console.log("SEEN a:", read(), add(), next(), bump());
-  Bun.s3.kept = { read, add, next, bump };
+  ${carrier}.kept = { read, add, next, bump };
 });
 `,
   "b.test.mjs": `import { test } from "bun:test";
 import { bump } from "./shared.mjs";
 test("b", () => {
-  const kept = Bun.s3.kept;
+  const kept = ${carrier}.kept;
   console.log("SEEN b, variables of a module that this file never loaded:", kept.read(), kept.add(), kept.next());
   console.log("SEEN b, a variable that both files have:", kept.bump(), kept.bump(), bump());
 });

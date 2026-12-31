@@ -138,7 +138,7 @@ pub struct AotOptions {
     /// `bun test --aot --isolate` or `--parallel`: a TypeScript module that exports a name of another module is linked without the export where that module lacks the name, as under plain `bun test` with those flags.
     pub typescript_drops_absent_exports: bool,
     /// `bun test --aot --isolate` or `--parallel`: the runner gives each test file a fresh realm of one VM, and each realm runs an instance of the program of its own.
-    /// `Bun.s3` and the environments of native addons are carried from one realm to the next, so a later file may call a function of an earlier one.
+    /// The environments of native addons are carried from one realm to the next, so a later file may call a function of an earlier one.
     pub runs_in_several_realms: bool,
     pub replaced_by_tests: ReplacedByTests,
     /// Only a build of Bun with Fuzzilli looks at it.

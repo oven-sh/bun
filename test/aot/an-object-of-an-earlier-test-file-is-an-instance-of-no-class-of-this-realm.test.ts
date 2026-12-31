@@ -1,8 +1,10 @@
 import { describe, expect } from "bun:test";
-import { rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join, resolve } from "path";
-import { spawned, unsupported } from "./harness/commands";
+import { rmSync } from "fs";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { join } from "path";
+import { without } from "./harness/capabilities";
+import { buildAddon } from "./harness/carrier";
+import { unsupported } from "./harness/commands";
 import { afterAll, beforeAll, test } from "./harness/default-timeout";
 import { run } from "./harness/run";
 
@@ -115,82 +117,54 @@ const acrossOurs = (name: string) => [
   `SEEN ${name} our function reads the private field of our box: 7`,
 ];
 
-const systemCC = process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-if (!systemCC) console.error(`SKIPPED: ${import.meta.file}: there is no C compiler: not in $CC, no cc, gcc or clang`);
+describe.skipIf(!!without("C compiler") || !!unsupported)(
+  "an object that a native addon kept from the test file before",
+  () => {
+    const folder = String(tempDir("aot-an-object-of-an-earlier-test-file", files));
+    afterAll(() => rmSync(folder, { recursive: true, force: true }));
+    const addon = join(folder, "keep.node");
 
-describe.skipIf(!systemCC || !!unsupported)("an object that a native addon kept from the test file before", () => {
-  const folder = String(tempDir("aot-an-object-of-an-earlier-test-file", { ...files, "keep.c": keep }));
-  afterAll(() => rmSync(folder, { recursive: true, force: true }));
-  const addon = join(folder, "keep.node");
+    beforeAll(() => buildAddon(keep, addon));
 
-  beforeAll(async () => {
-    const functionsOfTheHost = join(folder, "functions-of-the-host.h");
-    if (isWindows) {
-      const called = new Set(keep.match(/\bnapi_\w+(?=\()/g));
-      writeFileSync(
-        functionsOfTheHost,
-        `#include <node_api.h>\nvoid* GetModuleHandleW(const void*);\nvoid* GetProcAddress(void*, const char*);\n#define HOST(function) ((__typeof__(&function))GetProcAddress(GetModuleHandleW(NULL), #function))\n` +
-          [...called].map(name => `#define ${name} HOST(${name})\n`).join(""),
-      );
+    async function runTests(words: string | undefined, ...flags: string[]) {
+      const env = { ...bunEnv, ADDON: addon, ...(words ? { BUN_DEBUG_TEST_AOT_WORDS: words } : {}) };
+      const command = [bunExe(), "test", "--isolate", ...flags, "./a.test.mjs", "./b.test.mjs"];
+      const { stdout, stderr, exitCode } = await run(command, folder, env);
+      if (exitCode !== 0) console.error(stderr);
+      return { stdout: stdout.split("\n").filter(line => line.startsWith("SEEN")), exitCode };
     }
-    const compile = await spawned(
-      [
-        systemCC!,
-        "-shared",
-        ...(isWindows ? ["-include", functionsOfTheHost] : ["-fPIC"]),
-        ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
-        "-I" + resolve(import.meta.dir, "../../src/runtime/napi"),
-        join(folder, "keep.c"),
-        "-o",
-        addon,
-      ],
-      folder,
-      bunEnv,
-    );
-    expect({ stderr: compile.stderr, exitCode: compile.exitCode }).toEqual({
-      stderr: expect.not.stringContaining("error"),
-      exitCode: 0,
-    });
-  });
 
-  async function runTests(words: string | undefined, ...flags: string[]) {
-    const env = { ...bunEnv, ADDON: addon, ...(words ? { BUN_DEBUG_TEST_AOT_WORDS: words } : {}) };
-    const command = [bunExe(), "test", "--isolate", ...flags, "./a.test.mjs", "./b.test.mjs"];
-    const { stdout, stderr, exitCode } = await run(command, folder, env);
-    if (exitCode !== 0) console.error(stderr);
-    return { stdout: stdout.split("\n").filter(line => line.startsWith("SEEN")), exitCode };
-  }
-
-  for (const [way, words] of [["as one program", "TestRunLayers:0"]]) {
-    test(`is an instance of no class of this realm, ${way}`, async () => {
-      const plain = await runTests(undefined);
-      expect(plain).toEqual({
-        stdout: [
-          ...ours("a"),
-          ...acrossOurs("a"),
-          ...ours("b"),
-          `SEEN b theirs instanceof: ${Array(17).fill(false)}`,
-          "SEEN b theirs instanceof another class: false,false,false",
-          "SEEN b theirs after a method has run on it: false",
-          "SEEN b theirs what its methods make: false,false,true",
-          "SEEN b theirs whatever the realm: true,2,1,1",
-          "SEEN b theirs private in: false,false,false,false,false",
-          "SEEN b theirs private read: THROWS TypeError",
-          "SEEN b theirs private read of an instance of a class below: THROWS TypeError",
-          "SEEN b theirs private write: THROWS TypeError",
-          "SEEN b theirs private method: THROWS TypeError",
-          "SEEN b theirs classes of the program: false,false,false",
-          ...acrossOurs("b"),
-          "SEEN b our functions asked about their objects: false,false,false,false,false,false",
-          "SEEN b our function reads the private field of their box: THROWS TypeError",
-          "SEEN b their functions asked about our objects: false,false,false,false,false,false",
-          "SEEN b their function reads the private field of our box: THROWS TypeError",
-          "SEEN b their functions asked about their objects: true,true,true,true,true,true",
-          "SEEN b their function reads the private field of their box: 5",
-        ],
-        exitCode: 0,
-      });
-      expect(await runTests(words, "--aot")).toEqual(plain);
-    }, 180_000);
-  }
-});
+    for (const [way, words] of [["as one program", "TestRunLayers:0"]]) {
+      test(`is an instance of no class of this realm, ${way}`, async () => {
+        const plain = await runTests(undefined);
+        expect(plain).toEqual({
+          stdout: [
+            ...ours("a"),
+            ...acrossOurs("a"),
+            ...ours("b"),
+            `SEEN b theirs instanceof: ${Array(17).fill(false)}`,
+            "SEEN b theirs instanceof another class: false,false,false",
+            "SEEN b theirs after a method has run on it: false",
+            "SEEN b theirs what its methods make: false,false,true",
+            "SEEN b theirs whatever the realm: true,2,1,1",
+            "SEEN b theirs private in: false,false,false,false,false",
+            "SEEN b theirs private read: THROWS TypeError",
+            "SEEN b theirs private read of an instance of a class below: THROWS TypeError",
+            "SEEN b theirs private write: THROWS TypeError",
+            "SEEN b theirs private method: THROWS TypeError",
+            "SEEN b theirs classes of the program: false,false,false",
+            ...acrossOurs("b"),
+            "SEEN b our functions asked about their objects: false,false,false,false,false,false",
+            "SEEN b our function reads the private field of their box: THROWS TypeError",
+            "SEEN b their functions asked about our objects: false,false,false,false,false,false",
+            "SEEN b their function reads the private field of our box: THROWS TypeError",
+            "SEEN b their functions asked about their objects: true,true,true,true,true,true",
+            "SEEN b their function reads the private field of their box: 5",
+          ],
+          exitCode: 0,
+        });
+        expect(await runTests(words, "--aot")).toEqual(plain);
+      }, 180_000);
+    }
+  },
+);

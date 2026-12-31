@@ -57,6 +57,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
         const assetDir = path.dirname(asset);
         const fileLoader = {
           assetExists: fs.existsSync(asset),
+          realpath: (await fs.promises.realpath(asset)) === asset,
           dirExists: fs.existsSync(assetDir),
           dirExistsTrailingSlash: fs.existsSync(assetDir + "/"),
           dirStatIsDir: fs.statSync(assetDir).isDirectory(),
@@ -86,6 +87,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           indexHtmlSize: fs.statSync(indexHtml).size,
           indexHtmlContent: await Bun.file(indexHtml).text(),
           nestedCssExists: fs.existsSync(nestedCss),
+          realpath: fs.realpathSync(nestedCss) === nestedCss,
           nestedCssContent: await Bun.file(nestedCss).text(),
           nestedCssViaReadFile: fs.readFileSync(nestedCss, "utf8"),
           nestedDirIsDir: fs.statSync(path.join(root, "_app", "immutable")).isDirectory(),
@@ -106,6 +108,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           code: errcode(() => fs.readdirSync(missing)),
           path: (() => { try { fs.readdirSync(missing); } catch (e: any) { return e.path; } })(),
           exists: fs.existsSync(missing),
+          realpath: errcode(() => fs.realpathSync(missing)),
           watchCode: errcode(() => fs.watch(missing).close()),
         };
 
@@ -177,6 +180,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
       expect(r).toEqual({
         fileLoader: {
           assetExists: true,
+          realpath: true,
           dirExists: true,
           dirExistsTrailingSlash: true,
           dirStatIsDir: true,
@@ -200,6 +204,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           indexHtmlSize: "<!doctype html><h1>hi</h1>".length,
           indexHtmlContent: "<!doctype html><h1>hi</h1>",
           nestedCssExists: true,
+          realpath: true,
           nestedCssContent: "body{margin:0}",
           nestedCssViaReadFile: "body{margin:0}",
           nestedDirIsDir: true,
@@ -212,7 +217,7 @@ describe.concurrent("compile --asset and /$bunfs/ directory semantics", () => {
           emptyFileBuffer: 0,
           embeddedFileCount: expect.any(Number),
         },
-        enoent: { code: "ENOENT", path: r.missing, exists: false, watchCode: "ENOENT" },
+        enoent: { code: "ENOENT", path: r.missing, exists: false, realpath: "ENOENT", watchCode: "ENOENT" },
         missing: expect.stringMatching(/[/\\]root[/\\]does-not-exist$/),
         singleFile: { exists: true, content: `{"ok":true}`, readdirCode: "ENOTDIR", watchCode: "", watchDirCode: "" },
         glob: {

@@ -473,6 +473,64 @@ describe.concurrent("bun-install", () => {
     });
   });
 
+  // Unlike the default limit of fetch(). Tarballs, because their responses are streamed.
+  it.each([
+    { label: "by default", limit: 64, args: [], extraEnv: {} },
+    { label: "with --network-concurrency=2", limit: 2, args: ["--network-concurrency", "2"], extraEnv: {} },
+    {
+      label: "with BUN_CONFIG_MAX_HTTP_REQUESTS=2",
+      limit: 2,
+      args: [],
+      extraEnv: { BUN_CONFIG_MAX_HTTP_REQUESTS: "2" },
+    },
+  ])("bun install counts event streams toward its limit $label", async ({ limit, args, extraEnv }) => {
+    await withContext(defaultOpts, async ctx => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const limitExceeded = Promise.withResolvers<void>();
+      setContextHandler(ctx, async () => {
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        if (inFlight > limit) limitExceeded.resolve();
+        const body = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(":\n");
+            // The head is out. A request beyond the limit would come while this body is open.
+            await Promise.race([limitExceeded.promise, Bun.sleep(20)]);
+            inFlight--;
+            controller.close();
+          },
+        });
+        return new Response(body, { status: 404, headers: { "Content-Type": "text/event-stream" } });
+      });
+
+      const total = limit + 20;
+      const dependencies = Object.fromEntries(
+        Array.from({ length: total }, (_, i) => [`dep-${i}`, `${ctx.registry_url}dep-${i}.tgz`]),
+      );
+      await writeFile(
+        join(ctx.package_dir, "package.json"),
+        JSON.stringify({ name: "foo", version: "0.0.1", dependencies }),
+      );
+
+      await using proc = spawn({
+        cmd: [bunExe(), "install", ...args],
+        cwd: ctx.package_dir,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...networkConcurrencyEnv, ...extraEnv },
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect({ maxInFlight, requested: ctx.requested, stdout, stderr, exitCode }).toEqual({
+        maxInFlight: limit,
+        requested: total,
+        stdout: expect.stringContaining("bun install v1."),
+        stderr: expect.stringContaining("failed to resolve"),
+        exitCode: 1,
+      });
+    });
+  });
+
   it("should not error when package.json has comments and trailing commas", async () => {
     await withContext(defaultOpts, async ctx => {
       const urls: string[] = [];

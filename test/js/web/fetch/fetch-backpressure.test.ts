@@ -2266,10 +2266,10 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
 
 // No collection runs in these clients, so no finalizer can give a slot back.
 describe.concurrent("fetch() gives the request slot of an unread body to the next request", () => {
-  async function run(script: string, url: string, opts: object = {}) {
+  async function run(script: string, url: string, opts: object = {}, limit: { max?: string } = { max: "4" }) {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", `const url = ${JSON.stringify(url)}, opts = ${JSON.stringify(opts)};${script}`],
-      env: { ...bunEnv, BUN_CONFIG_MAX_HTTP_REQUESTS: "4", BUN_JSC_useGC: "0" },
+      env: { ...bunEnv, BUN_CONFIG_MAX_HTTP_REQUESTS: limit.max, BUN_JSC_useGC: "0" },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -2421,6 +2421,143 @@ describe.concurrent("fetch() gives the request slot of an unread body to the nex
       console.log(total);
     `;
     expect(await run(script, origin.url)).toEqual(printed(`${9 * big.length}\n`));
+  });
+
+  describe("an event stream", () => {
+    const byDefault = { max: undefined };
+    // In turns of 32, because an origin on macOS queues at most 128 connections.
+    const REPEAT = /* js */ `
+      async function repeat(count, once) {
+        for (; count > 0; count -= 32) await Promise.all(Array.from({ length: Math.min(count, 32) }, once));
+      }
+    `;
+    // One more than the default limit, all open and read, and then a request to each origin.
+    const STREAMS = /* js */ `
+      ${REPEAT}
+      const heads = new Set();
+      await repeat(257, async () => {
+        const reader = (await fetch(url, opts)).body.getReader();
+        heads.add(new TextDecoder().decode((await reader.read()).value));
+        // Stays pending: the origin sends no more.
+        reader.read().catch(() => {});
+      });
+      const other = opts.other && (await fetch(opts.other));
+      console.log([...heads].join(), (await fetch(url, opts)).status, other?.status);
+      process.exit(0);
+    `;
+    const chunked = (contentType: string) => [
+      Buffer.from(`Content-Type: ${contentType}\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n:\n\r\n`),
+    ];
+
+    describe("doesn't count toward the default limit once its head is in", () => {
+      test.each(["text/event-stream", "Text/Event-Stream ; charset=utf-8"])("%s", async contentType => {
+        using origin = await serveRaw(chunked(contentType));
+        using other = await serveRaw([Buffer.from("Content-Length: 0\r\n\r\n")]);
+        expect(await run(STREAMS, origin.url, { other: other.url }, byDefault)).toEqual(printed(":\n 200 200\n"));
+      });
+
+      test("read with res.text()", async () => {
+        using origin = await serveRaw(chunked("text/event-stream"));
+        const script = /* js */ `
+          ${REPEAT}
+          await repeat(257, async () => void (await fetch(url)).text().catch(() => {}));
+          console.log((await fetch(url)).status);
+          process.exit(0);
+        `;
+        expect(await run(script, origin.url, {}, byDefault)).toEqual(printed("200\n"));
+      });
+
+      test("over HTTP/2", async () => {
+        const server = createSecureServer({ ...tls, allowHTTP1: false });
+        server.on("stream", (stream: ServerHttp2Stream) => {
+          stream.on("error", () => {});
+          stream.respond({ ":status": 200, "content-type": "text/event-stream" });
+          stream.write(":\n");
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        try {
+          const url = `https://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}/`;
+          const opts = { protocol: "http2", tls: { ca: tls.cert } };
+          expect(await run(STREAMS, url, opts, byDefault)).toEqual(printed(":\n 200 undefined\n"));
+        } finally {
+          server.close();
+        }
+      });
+
+      test.skipIf(isWindows)("over HTTP/3", async () => {
+        using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls,
+          http3: true,
+          http1: false,
+          fetch: () =>
+            new Response(new ReadableStream({ start: controller => controller.enqueue(":\n") }), {
+              headers: { "content-type": "text/event-stream" },
+            }),
+        });
+        const opts = { protocol: "http3", tls: { ca: tls.cert } };
+        expect(await run(STREAMS, `https://127.0.0.1:${server.port}/`, opts, byDefault)).toEqual(
+          printed(":\n 200 undefined\n"),
+        );
+      });
+    });
+
+    // An aborted request shows that the HTTP thread has looked at "/waits". The probes take no slot, so they get to the
+    // origin before "/waits" only if that has none either.
+    const FILL = /* js */ `
+      ${REPEAT}
+      const controller = new AbortController();
+      const { signal } = controller;
+      await repeat(opts.count, async (_, i) => {
+        // The first of each turn is redirected to "/taken".
+        const res = await fetch((i === 0 && opts.redirect) || url + "taken", { signal });
+        res.text().catch(() => {});
+      });
+      const waits = fetch(url + "waits");
+      const aborted = new AbortController();
+      const looked = fetch(url + "aborted", { signal: aborted.signal }).catch(() => {});
+      aborted.abort();
+      await looked;
+      for (let i = 0; i < 3; i++) {
+        const { promise, resolve, reject } = Promise.withResolvers();
+        const socket = { open: it => void it.write("GET /probe HTTP/1.1\\r\\n\\r\\n"), data: resolve, close: reject };
+        await Bun.connect({ hostname: "127.0.0.1", port: new URL(url).port, socket });
+        await promise;
+      }
+      controller.abort();
+      console.log((await waits).status);
+      process.exit(0);
+    `;
+    const waited = (count: number) => [...Array(count).fill("/taken"), "/probe", "/probe", "/probe", "/waits"];
+
+    test.each([4, 256])("counts toward BUN_CONFIG_MAX_HTTP_REQUESTS=%d", async count => {
+      const requests: string[] = [];
+      using origin = await serveRaw(chunked("text/event-stream"), path => requests.push(path));
+      expect(await run(FILL, origin.url, { count }, { max: `${count}` })).toEqual(printed("200\n"));
+      expect(requests).toEqual(waited(count));
+    });
+
+    test("that is a redirect doesn't free the slot of the response it leads to", async () => {
+      const requests: string[] = [];
+      using origin = await serveRaw(quiet, path => requests.push(path));
+      const redirect = createTcpServer(socket => {
+        socket.on("error", () => {});
+        socket.on("data", () => {
+          socket.end(
+            `HTTP/1.1 302 Found\r\nLocation: ${origin.url}taken\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n`,
+          );
+        });
+      });
+      await once(redirect.listen(0, "127.0.0.1"), "listening");
+      const opts = {
+        count: 256,
+        redirect: `http://127.0.0.1:${(redirect.address() as import("node:net").AddressInfo).port}/`,
+      };
+      const result = await run(FILL, origin.url, opts, byDefault).finally(() => redirect.close());
+      expect(result).toEqual(printed("200\n"));
+      expect(requests).toEqual(waited(256));
+    });
   });
 
   // "/waits" can only start when a slot is free, and cancelling a body is what frees one. An aborted request

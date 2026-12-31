@@ -572,7 +572,9 @@ When the limit is exceeded, Bun queues requests and sends them as soon as the ne
 
 A response whose body you are not reading does not count toward the limit. If the body is large, its connection stays open until you read the body, cancel it with `response.body.cancel()`, or the response is garbage collected.
 
-To raise the limit, set the `BUN_CONFIG_MAX_HTTP_REQUESTS` environment variable:
+A `text/event-stream` response stops counting toward the default limit when its headers arrive, because the server can keep it open for as long as it likes. Each one still uses a socket.
+
+To set your own limit, use the `BUN_CONFIG_MAX_HTTP_REQUESTS` environment variable. Event streams that you read count toward this limit until they end, even if you set it to `256`.
 
 ```sh
 BUN_CONFIG_MAX_HTTP_REQUESTS=512 bun ./my-script.ts

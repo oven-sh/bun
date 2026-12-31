@@ -678,6 +678,34 @@ describe("trailing directory separator", async () => {
     const entries = await Array.fromAsync(glob.scan({ onlyFiles: false, cwd: tmpdir }));
     expect(entries.sort()).toEqual(files.slice(2, 3).sort());
   });
+
+  const tree = { "a/build/out.js": "", "b/build": "" };
+  const slashes = (entries: Iterable<string>) => Array.from(entries, p => p.replaceAll(path.sep, "/")).sort();
+
+  test.each([
+    ["a/build/", ["a/build"]],
+    ["b/build/", []],
+    ["*/build/", ["a/build"]],
+    ["*/buil?/", ["a/build"]],
+    ["**/build/", ["a/build"]],
+    ["**/buil?/", ["a/build"]],
+    ["**/*/", ["a", "a/build", "b"]],
+  ])("%s does not match a file", async (pattern, expected) => {
+    using dir = tempDir("glob-scan-trailing-sep", tree);
+    const cwd = String(dir);
+    const glob = new Glob(pattern);
+    expect({
+      sync: slashes(glob.scanSync({ cwd, onlyFiles: false })),
+      async: slashes(await Array.fromAsync(glob.scan({ cwd, onlyFiles: false }))),
+      onlyFiles: slashes(glob.scanSync({ cwd })),
+    }).toEqual({ sync: expected, async: expected, onlyFiles: [] });
+  });
+
+  test.each(["*/build/", "**/build/"])("rm -r %s in the shell keeps a file of that name", async pattern => {
+    using dir = tempDir("glob-scan-trailing-sep", tree);
+    await Bun.$`rm -r ${{ raw: pattern }}`.cwd(String(dir));
+    expect(slashes(new Glob("**").scanSync({ cwd: String(dir), onlyFiles: false }))).toEqual(["a", "b", "b/build"]);
+  });
 });
 
 test("a pattern that ends in /./ keeps the dot", () => {
@@ -1211,6 +1239,14 @@ describe.skipIf(!canCreateDirSymlink)("literal path segment through a symlinked 
     const cwd = path.join(String(dir), "top");
     const result = await Array.fromAsync(new Glob("**/*.txt").scan({ cwd, followSymlinks: true }));
     expect(norm(result)).toEqual(["file.txt", "loop/file.txt"]);
+  });
+
+  test.each(["linkdir/", "**/linkdir/"])("%s matches a symlink to a directory", pattern => {
+    using dir = makeTree("glob-scan-symlink-trailing-sep");
+    for (const followSymlinks of [false, true]) {
+      const entries = new Glob(pattern).scanSync({ cwd: String(dir), onlyFiles: false, followSymlinks });
+      expect(Array.from(entries)).toEqual(["linkdir"]);
+    }
   });
 
   test("async scan resolves a literal path through a symlink", async () => {

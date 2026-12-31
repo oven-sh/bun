@@ -18,6 +18,8 @@ impl Longhands {
     const BOX_SHADOW: u64 = 1 << 49;
     const COLOR: u64 = 1 << 50;
     const TEXT_SHADOW: u64 = 1 << 51;
+    const FILTER: u64 = 1 << 52;
+    const BACKDROP_FILTER: u64 = 1 << 53;
 
     pub(crate) fn of(property_id: PropertyId) -> Self {
         let border_image =
@@ -34,6 +36,8 @@ impl Longhands {
             PropertyId::Color => Self::COLOR,
             PropertyId::TextShadow => Self::TEXT_SHADOW,
             PropertyId::BoxShadow(_) => Self::BOX_SHADOW,
+            PropertyId::Filter(_) => Self::FILTER,
+            PropertyId::BackdropFilter(_) => Self::BACKDROP_FILTER,
             PropertyId::BackgroundClip(_) => background(BackgroundProperty::CLIP),
             PropertyId::Background => {
                 background(BackgroundProperty::all()) | Self::UNKNOWN_BACKGROUND

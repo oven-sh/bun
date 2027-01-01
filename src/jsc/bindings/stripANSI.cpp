@@ -12,7 +12,7 @@ using namespace WTF;
 
 // std::nullopt: the caller reuses the input string. A null String: out of memory.
 template<typename Char>
-static std::optional<WTF::String> stripANSI(const std::span<const Char> input)
+static std::optional<WTF::String> stripANSI(const std::span<const Char> input, bool mayKeepSlack = false)
 {
     if (input.empty()) {
         // Signal that the original string should be used
@@ -82,6 +82,12 @@ static std::optional<WTF::String> stripANSI(const std::span<const Char> input)
     if (!foundANSI)
         return std::nullopt;
 
+    if (mayKeepSlack && cursor != output.data()) [[unlikely]] {
+        Char* characters;
+        auto shortened = WTF::StringImpl::tryReallocate(buffer.releaseImpl().releaseNonNull(), cursor - output.data(), characters);
+        return shortened ? WTF::String(WTF::move(*shortened)) : WTF::String();
+    }
+
     // The buffer has the length of the input. A copy of the part that was written keeps no slack.
     const std::span<const Char> written { output.data(), cursor };
     std::span<Char> copy;
@@ -134,7 +140,9 @@ extern "C" bool Bun__ANSI__next(BunANSIIterator* it)
 }
 std::optional<WTF::String> stripANSIFrom(WTF::StringView text)
 {
-    return text.is8Bit() ? stripANSI<Latin1Character>(text.span8()) : stripANSI<UChar>(text.span16());
+    // The caller copies the result anyway.
+    const bool mayKeepSlack = text.length() > 1 << 20;
+    return text.is8Bit() ? stripANSI<Latin1Character>(text.span8(), mayKeepSlack) : stripANSI<UChar>(text.span16(), mayKeepSlack);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBunStripANSI, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

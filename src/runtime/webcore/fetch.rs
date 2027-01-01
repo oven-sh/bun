@@ -1372,11 +1372,15 @@ fn fetch_impl(
             }
         };
         method = sign_method.into();
+        let is_upload = sign_method == Method::PUT;
 
         let mut result = match credentials_with_options.credentials.sign_request::<false>(
             &SignOptions {
                 path: url.s3_path(),
                 method: sign_method,
+                acl: credentials_with_options.acl.filter(|_| is_upload),
+                storage_class: credentials_with_options.storage_class.filter(|_| is_upload),
+                request_payer: credentials_with_options.request_payer,
                 ..Default::default()
             },
             None,

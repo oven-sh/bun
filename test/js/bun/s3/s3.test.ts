@@ -1612,6 +1612,41 @@ describe.concurrent("s3 missing credentials", () => {
   });
 });
 
+describe.concurrent("the s3 options of fetch()", () => {
+  const options = { acl: "public-read", storageClass: "STANDARD_IA", requestPayer: true } as const;
+
+  async function send(init: RequestInit, options: S3Options) {
+    await using server = serve({ buckets: ["bucket"] });
+    const credentials = server.clientOptions("bucket");
+    await S3Client.write("key", "old", credentials);
+    const { ok } = await fetch("s3://key", { ...init, s3: { ...credentials, ...options } });
+    const { headers } = server.requests.at(-1)!;
+    return { ok, sent: ["x-amz-acl", "x-amz-storage-class", "x-amz-request-payer"].map(name => headers.get(name)) };
+  }
+
+  describe.each(["PUT", "POST"])("%s", method => {
+    it.each([
+      ["a string", () => "new"],
+      ["bytes", () => Buffer.from("new")],
+      ["a Blob", () => new Blob(["new"])],
+      ["a stream", () => new Blob(["new"]).stream().pipeThrough(new TransformStream())],
+    ])("sends them with %s", async (_, body) => {
+      expect(await send({ method, body: body() }, options)).toEqual({
+        ok: true,
+        sent: ["public-read", "STANDARD_IA", "requester"],
+      });
+    });
+  });
+
+  it.each(["GET", "HEAD", "DELETE"])("%s sends only requestPayer", async method => {
+    expect(await send({ method }, options)).toEqual({ ok: true, sent: [null, null, "requester"] });
+  });
+
+  it("sends none by default", async () => {
+    expect(await send({ method: "PUT", body: "new" }, {})).toEqual({ ok: true, sent: [null, null, null] });
+  });
+});
+
 // Archive + S3 integration tests
 describe("Archive with S3", () => {
   const credentials = localCredentials;

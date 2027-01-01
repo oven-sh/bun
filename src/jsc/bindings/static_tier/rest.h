@@ -96,7 +96,7 @@ static void purge_behind_top(void) {
   u64 from = page_top * PAGE, to = std::min(roundUpToMultipleOf<HUGE_PAGE>(from), mapped_end());
   if (from >= to) return;
   SetForScope keeps(errno, +errno);
-  advise(from & -HUGE_PAGE, to, MADV_NOHUGEPAGE), advise(from, to, MADV_DONTNEED), join_delays[page_top / PER_HUGE_PAGE] = 16;
+  advise(from & -HUGE_PAGE, to, MADV_NOHUGEPAGE), release_segments(from, to), join_delays[page_top / PER_HUGE_PAGE] = 16;
 }
 #include "bale_codec.h"
 #include "bales.h"

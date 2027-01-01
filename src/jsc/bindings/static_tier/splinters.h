@@ -58,7 +58,7 @@ NO_ROOT u64 turns_since_split;
 
 // Also for pages that another mapping has replaced. With larger pages, the heap seldom has huge ones. See "delay_of_huge_pages".
 OUTLINE void note_splinters(u64 from, u64 to) {
-  if (!program.trims || is_prebuilding || getpagesize() != Splinters::SIZE) return;
+  if (!program.splits || is_prebuilding || getpagesize() != Splinters::SIZE) return;
   // They are in the order of their addresses.
   Splinters* it = std::ranges::lower_bound(splinters, splinters + splintered, from & -HUGE_PAGE, {}, &Splinters::start);
   for (u64 start = from & -HUGE_PAGE; start < to; start += HUGE_PAGE) {

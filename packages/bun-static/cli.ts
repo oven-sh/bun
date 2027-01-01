@@ -9,7 +9,7 @@ import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,encapsulation,shapes,survey]] [--with tours,floor,thrift,unmapping,stowing,berths,attic,hibernation,squeezing,reaping,refreezing,tomes,ebbs,bales,dikes]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,bodies,closed,layouts,structs,snapshot,caution,encapsulation,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,areas,sums,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,drafts,trimming,tidying,appraisals,decoding,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,predictions,training,precompiled,bootstrap]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,bodies,closed,layouts,structs,snapshot,caution,encapsulation,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,areas,sums,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,drafts,trimming,tidying,appraisals,splinters,decoding,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>] [--keep-recorded-patterns] [--record-coverage <file> | --coverage <file>]] [--map-by-page] [--file-calls threads|inline] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> [--whole-runs] -- <command that starts it>`;
 const SYNTAX = {
@@ -92,7 +92,7 @@ if (
   ) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|bodies|closed|layouts|structs|snapshot|caution|encapsulation|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|stretches|cells|records|embedding|packing|recursion|leanings|areas|sums|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|drafts|trimming|tidying|appraisals|decoding|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|floor|predictions|training|precompiled|bootstrap)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|bodies|closed|layouts|structs|snapshot|caution|encapsulation|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|stretches|cells|records|embedding|packing|recursion|leanings|areas|sums|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|drafts|trimming|tidying|appraisals|splinters|decoding|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|floor|predictions|training|precompiled|bootstrap)$/.test(
         name,
       ),
   )

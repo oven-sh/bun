@@ -64,7 +64,7 @@ describe.concurrent.skipIf(!canSplit || isASAN || targetsASAN || !Bun.which("cc"
     ["are not tried again and again if the kernel refuses", "inference", "work", { REFUSES: "1" }, 2, 200],
     ["keep the pages with zeros that are in use", "inference", "rest", { REWRITES: "1" }, 5, 200],
     ["are left alone once they are filled again", "inference", "refill", {}, 0, 200],
-    ["stay with --without trimming", "inference,trimming", "rest", {}, 0, 0],
+    ["stay with --without splinters", "inference,splinters", "rest", {}, 0, 0],
   ])(
     "%s",
     async (_, without, mode, env, least, most) => {

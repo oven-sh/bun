@@ -1602,6 +1602,10 @@ impl H2FrameParser {
     pub(crate) fn _write(&self, bytes: &[u8]) -> bool {
         if self.held.get() {
             self.write_buffer.with_mut(|wb| wb.extend_from_slice(bytes));
+            if matches!(self.native_socket.get(), BunSocket::None) {
+                // Keeps later writes behind these until flush() has sent them.
+                self.has_nonnative_backpressure.set(true);
+            }
             return true;
         }
         let _keepalive = self.keepalive();

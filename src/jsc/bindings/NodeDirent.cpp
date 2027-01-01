@@ -129,7 +129,7 @@ private:
     void finishCreation(JSC::VM& vm, JSC::JSObject* prototype)
     {
         Base::finishCreation(vm, 3, "Dirent"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
     }
 };
 
@@ -140,7 +140,7 @@ JSC::Structure* createJSDirentObjectStructure(JSC::VM& vm, JSC::JSGlobalObject* 
 
     // Add property transitions for all dirent fields
     PropertyOffset offset = 0;
-    structure = structure->addPropertyTransition(vm, structure, vm.propertyNames->name, 0, offset);
+    structure = structure->addPropertyTransition(vm, structure, JSC::Identifiers::nameAtom(), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, Bun::builtinNames(vm).pathPublicName(), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, Bun::builtinNames(vm).dataPrivateName(), 0, offset);
     structure = structure->addPropertyTransition(vm, structure, Identifier::fromString(vm, "parentPath"_s), 0, offset);
@@ -182,7 +182,7 @@ JSC_DEFINE_HOST_FUNCTION(constructDirent, (JSC::JSGlobalObject * globalObject, J
 
     auto* object = JSC::JSFinalObject::create(vm, structure);
     if (structure->id() != originalStructure->id()) {
-        object->putDirect(vm, vm.propertyNames->name, name, 0);
+        object->putDirect(vm, JSC::Identifiers::nameAtom(), name, 0);
         object->putDirect(vm, Bun::builtinNames(vm).pathPublicName(), path, 0);
         object->putDirect(vm, Bun::builtinNames(vm).dataPrivateName(), type, 0);
         Bun::putDirectNamed(vm, object, "parentPath"_s, path);
@@ -324,14 +324,14 @@ extern "C" JSC::EncodedJSValue Bun__JSDirentObjectConstructor(Zig::GlobalObject*
     return JSValue::encode(globalobject->m_JSDirentClassStructure.constructor(globalobject));
 }
 
-extern "C" JSC::EncodedJSValue Bun__Dirent__toJS(Zig::GlobalObject* globalObject, int type, BunString name, BunString path, JSString** previousPath)
+extern "C" JSC::EncodedJSValue Bun__Dirent__toJS(Zig::GlobalObject* globalObject, int type, OwnedString name, OwnedString path, JSString** previousPath)
 {
     auto& vm = globalObject->vm();
 
     auto* structure = globalObject->m_JSDirentClassStructure.get(globalObject);
     auto* object = JSC::JSFinalObject::create(vm, structure);
     JSString* pathValue = nullptr;
-    if (path.tag == BunStringTag::WTFStringImpl && previousPath && *previousPath) {
+    if (path.get().tag == BunStringTag::WTFStringImpl && previousPath && *previousPath) {
         // The caller (readdir result toJS loop) already deduplicates the
         // underlying StringImpl per directory, so consecutive entries that
         // share a parent path arrive here with the same `path.impl.wtf`
@@ -341,22 +341,21 @@ extern "C" JSC::EncodedJSValue Bun__Dirent__toJS(Zig::GlobalObject* globalObject
         // construction/destruction acquires a WTF::Lock and touches a
         // HashTable per call in debug builds.
         auto* prevImpl = (*previousPath)->tryGetValueImpl();
-        if (prevImpl && (prevImpl == path.impl.wtf || WTF::equal(prevImpl, path.impl.wtf))) {
+        if (prevImpl && (prevImpl == path.get().impl.wtf || WTF::equal(prevImpl, path.get().impl.wtf))) {
             pathValue = *previousPath;
-            path.deref();
         }
     }
 
     if (!pathValue) {
         auto pathString = path.transferToWTFString();
-        pathValue = jsString(vm, WTF::move(pathString));
+        pathValue = jsString(vm, pathString.releaseImpl());
         if (previousPath) {
             *previousPath = pathValue;
         }
     }
 
     auto nameString = name.transferToWTFString();
-    auto nameValue = jsString(vm, WTF::move(nameString));
+    auto nameValue = jsString(vm, nameString.releaseImpl());
     auto typeValue = jsNumber(type);
     object->putDirectOffset(vm, 0, nameValue);
     object->putDirectOffset(vm, 1, pathValue);

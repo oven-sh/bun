@@ -1,6 +1,8 @@
 #include "root.h"
 #include "BunBuiltinNames.h"
+#include <wtf/NeverDestroyed.h>
 #include <algorithm>
+#include <mutex>
 #include <string_view>
 
 namespace WebCore {
@@ -44,14 +46,22 @@ static WTF::SymbolImpl::StaticSymbolImpl* const builtinPrivateNames[BunBuiltinNa
 };
 
 BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
-    : m_vm(vm)
 {
     for (size_t i = 0; i < count; ++i) {
         m_publicNames[i] = JSC::Identifier::fromString(vm, builtinNameStrings[i]);
         m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
     }
-    for (size_t i = 0; i < count; ++i)
-        m_vm.propertyNames->appendExternalName(m_publicNames[i], m_privateNames[i]);
+
+    // The private names are the same symbols in every VM, so the VMs look them up in one set. The engine fills it with
+    // its own tables, at the first lookup of a name by its text: a start that looks none up adds none.
+    static LazyNeverDestroyed<JSC::BuiltinNames::PrivateNameSet> privateNameSet;
+    static std::once_flag onceFlag;
+    std::call_once(onceFlag, [] {
+        privateNameSet.construct();
+        privateNameSet->reserveInitialCapacity(2 * count);
+        JSC::BuiltinNames::singleton().registerExternalNames(privateNameSet.get(), builtinPrivateNames);
+    });
+    vm.setExternalPrivateNameSet(privateNameSet.get());
 }
 
 BunBuiltinNames::~BunBuiltinNames() = default;

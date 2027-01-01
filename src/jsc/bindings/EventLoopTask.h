@@ -1,7 +1,12 @@
+#pragma once
+
 #include "root.h"
-#include "ScriptExecutionContext.h"
+#include <wtf/Function.h>
 
 namespace WebCore {
+
+class ScriptExecutionContext;
+using ScriptExecutionContextIdentifier = uint32_t;
 
 class EventLoopTask {
     WTF_MAKE_TZONE_ALLOCATED(EventLoopTask);
@@ -18,13 +23,9 @@ public:
     {
     }
 
-    void performTask(ScriptExecutionContext& context)
-    {
-        m_task(context);
-        delete this;
-    }
+    void performTask(ScriptExecutionContext& context) { m_task(context); }
 
-protected:
+private:
     Function<void(ScriptExecutionContext&)> m_task;
 };
 

@@ -56,7 +56,7 @@ impl Rule for NoObjectConstructor {
             return;
         }
         // oxc doesn't treat `(Object)` as an identifier.
-        if cx.language().is_oxlint && call.callee().is_parenthesized() {
+        if cx.language().is_oxlint() && call.callee().is_parenthesized() {
             return;
         }
         if cx.file().global(b"Object").is_none() || Node::Expr(e).scope().resolve("Object").is_some() {

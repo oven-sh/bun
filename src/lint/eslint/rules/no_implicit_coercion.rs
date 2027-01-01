@@ -128,7 +128,7 @@ fn is_empty_string(e: Expr) -> bool {
 /// arguments. oxlint doesn't.
 fn call_of(callee: &str, operand: Expr) -> Vec<u8> {
     let (open, close) = match operand.kind() {
-        ExprKind::Binary { op: BinOp::Comma, .. } if !operand.file().language().is_oxlint => ("((", "))"),
+        ExprKind::Binary { op: BinOp::Comma, .. } if !operand.file().language().is_oxlint() => ("((", "))"),
         _ => ("(", ")"),
     };
     [callee.as_bytes(), open.as_bytes(), operand.text(), close.as_bytes()].concat()
@@ -150,7 +150,7 @@ fn first_token_of(recommendation: &[u8]) -> &[u8] {
 fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, recommendation: &[u8]) -> Fix {
     // `can_tokens_be_adjacent` tokenizes a whole text, which for each link of `!!!!..a` is the rest of the chain, so it
     // only gets the first token. oxlint doesn't look at the previous token.
-    let needs_space = !fixer.file().language().is_oxlint
+    let needs_space = !fixer.file().language().is_oxlint()
         && fixer.file().token_before(node).is_some_and(|before| {
             before.end() == node.span().start
                 && !ast_utils::can_tokens_be_adjacent(before, first_token_of(recommendation))
@@ -161,32 +161,23 @@ fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, recommendation: &[u8]) -> Fix {
     }
 }
 
-/// Returns the type that `node` converts its operand to, for oxlint's message.
-fn type_of_coercion(node: Expr) -> &'static str {
-    match (node.unary_op(), node.binary_op()) {
-        (Some(UnOp::Not | UnOp::BitNot), _) => "boolean",
-        (Some(_), _) | (_, Some(BinOp::Mul | BinOp::Sub)) => "number",
-        _ => "string",
-    }
-}
-
 fn report<'a>(node: Expr<'a>, recommendation: &[u8], remedy: Remedy, cx: &Cx<'a, NoImplicitCoercion>) {
     // `"BinaryExpression:exit"`
     let mut report = cx
         .report(node, IMPLICIT_COERCION)
-        .on_exit(node.tag() == ExprTag::Binary)
+        .when(if node.tag() == ExprTag::Binary { When::Leaving } else { When::Entering })
         .data("recommendation", recommendation.to_vec());
-    if cx.language().is_oxlint {
-        let kind = type_of_coercion(node);
-        report = report.data("type", kind).help(match kind {
-            "boolean" => "Use `Boolean(value)` instead",
-            "number" => "Use `Number(value)` instead",
-            _ => "Use `String(value)` instead",
-        });
+    if cx.language().is_oxlint() {
+        let (converted_to, help) = match (node.unary_op(), node.binary_op()) {
+            (Some(UnOp::Not | UnOp::BitNot), _) => ("boolean", "Use `Boolean(value)` instead"),
+            (Some(_), _) | (_, Some(BinOp::Mul | BinOp::Sub)) => ("number", "Use `Number(value)` instead"),
+            _ => ("string", "Use `String(value)` instead"),
+        };
+        report = report.data("type", converted_to).help(help);
     }
-    // ESLint's suggestion is a fix in oxlint.
+    // ESLint's suggestion is a fix in oxlint, and was one in ESLint 8.
     let remedy = match remedy {
-        Remedy::Suggestion if cx.language().is_oxlint => Remedy::Fix,
+        Remedy::Suggestion if cx.language().is_oxlint() || cx.language().eslint_major == 8 => Remedy::Fix,
         _ => remedy,
     };
     // The fix only copies the operand, so the comment in `!!(a /* b */)` would be dropped. ESLint and oxlint drop it.
@@ -206,12 +197,12 @@ impl NoImplicitCoercion {
         let (Some(op), Some(operand)) = (e.unary_op(), e.operand()) else {
             return;
         };
-        let is_numeric = if cx.language().is_oxlint { is_already_numeric } else { is_numeric };
+        let is_numeric = if cx.language().is_oxlint() { is_already_numeric } else { is_numeric };
         match op {
             UnOp::Not if self.checks_double_negation => {
                 // For oxc the operand of `!(!a)` is the parentheses.
                 if let Some(inner) = operand_of(operand, UnOp::Not)
-                    && !(cx.language().is_oxlint && operand.is_parenthesized())
+                    && !(cx.language().is_oxlint() && operand.is_parenthesized())
                 {
                     let remedy = match is_boolean_available(e) {
                         true => Remedy::Fix,
@@ -251,7 +242,7 @@ impl NoImplicitCoercion {
         let (Some(op), Some(left), Some(right)) = (e.binary_op(), e.left(), e.right()) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         match op {
             BinOp::Mul if self.checks_multiplication && is_oxlint => {
                 if let Some(operand) = operand_for_oxlint(e, left, right) {
@@ -293,7 +284,7 @@ impl NoImplicitCoercion {
         {
             let code = target.text();
             // oxlint has no fix here.
-            let remedy = if cx.language().is_oxlint { Remedy::Nothing } else { Remedy::Suggestion };
+            let remedy = if cx.language().is_oxlint() { Remedy::Nothing } else { Remedy::Suggestion };
             report(e, &[code, b" = String(", code, b")"].concat(), remedy, cx);
         }
     }
@@ -366,7 +357,7 @@ impl Rule for NoImplicitCoercion {
         if self.checks_concatenation {
             on = on.binaries(&[BinOp::Add]).exprs(&[ExprTag::Assign]);
         }
-        if self.checks_templates && (self.checks_strings || !file.language().is_oxlint) {
+        if self.checks_templates && (self.checks_strings || !file.language().is_oxlint()) {
             on = on.exprs(&[ExprTag::Template]);
         }
         on

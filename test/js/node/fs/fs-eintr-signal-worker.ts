@@ -2,7 +2,7 @@
 // the main thread while it blocks in open(2), then opens the fifo for writing
 // to unblock it.
 import { dlopen } from "bun:ffi";
-import { closeSync, openSync, writeSync } from "node:fs";
+import { openSync, writeSync } from "node:fs";
 
 declare var self: Worker;
 
@@ -18,8 +18,6 @@ self.onmessage = ({ data: { tid, fifo } }) => {
     libc.symbols.pthread_kill(tid, SIGUSR1);
     Bun.sleepSync(8);
   }
-  // Unblock the reader.
-  const fd = openSync(fifo, "w");
-  writeSync(fd, "unblocked");
-  closeSync(fd);
+  // Unblock the reader. It may still be on its way out of an interrupted open, so both ends stay open for its next one.
+  writeSync(openSync(fifo, "r+"), "unblocked");
 };

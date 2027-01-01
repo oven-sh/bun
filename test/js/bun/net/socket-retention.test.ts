@@ -445,21 +445,19 @@ test("node:net socket nothing references still connects when GC runs during the 
   }
 });
 
-// Windows routes `unix:` through WindowsNamedPipeContext. A connect that fails
-// before libuv queues it (here: a TLS config that cannot build a context)
-// reports the error through `handle_connect_error` while the socket is still
-// detached, so that path releases nothing. The attempt ref taken in
-// `connect_inner` must be released by the caller, as the POSIX path does.
+// Windows routes `unix:` through WindowsNamedPipe. A missing pipe is reported from
+// the loop, but a name with a NUL in it is refused at once. By then the native
+// socket and its pipe exist, and the failed attempt has to release both.
 test.skipIf(!isWindows)(
   "a named-pipe connect that fails synchronously does not leak the native socket",
   async () => {
     const script = /* js */ `
     const { heapStats } = require("bun:jsc");
-    const socket = { open() {}, data() {}, close() {}, error() {}, connectError() {} };
-    const opts = {
-      unix: "\\\\\\\\.\\\\pipe\\\\bun-missing-" + process.pid,
-      tls: { cert: "not a cert", key: "not a key" },
-    };
+    let failed = 0;
+    const socket = { open() {}, data() {}, close() {}, error() {}, connectError() { failed++; } };
+    const opts = { unix: "\\\\\\\\.\\\\pipe\\\\bun-\\0-" + process.pid };
+    Bun.connect({ ...opts, socket }).catch(() => {});
+    const synchronous = failed === 1;
     async function run(n) {
       for (let i = 0; i < n; i += 100) {
         await Promise.all(Array.from({ length: 100 }, () => Bun.connect({ ...opts, socket }).catch(() => {})));
@@ -469,28 +467,28 @@ test.skipIf(!isWindows)(
         await new Promise(r => setImmediate(r));
       }
     }
-    // Live mimalloc pages: allocator bookkeeping, independent of OS reclamation.
-    function pageCount() {
-      return heapStats().mimalloc.page_bins.reduce((a, b) => a + b.current, 0);
+    // Live mimalloc pages by size of block: allocator bookkeeping, independent of OS reclamation.
+    // Not the 16 KB blocks of the heap of JSC, which come and go many pages at a time.
+    function pageCounts() {
+      return heapStats().mimalloc.page_bins.map(bin => (bin.block_size < 16384 ? bin.current : 0));
     }
     await run(4000);
-    const before = pageCount();
+    const before = pageCounts();
     await run(4000);
-    const after = pageCount();
-    console.log(JSON.stringify({ before, after, delta: after - before }));
+    console.log(JSON.stringify({ synchronous, deltas: pageCounts().map((after, bin) => after - before[bin]) }));
   `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
-      env: { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
-    const { before, after, delta } = JSON.parse(stdout.trim().split("\n").pop()!);
-    // Without the balancing deref each run of 4000 leaks about 16 pages
-    // (release) and many more under debug. With it the delta is heap noise.
-    expect(delta, `mimalloc page count: ${before} -> ${after}`).toBeLessThan(10);
+    const { synchronous, deltas } = JSON.parse(stdout);
+    expect(synchronous).toBe(true);
+    // The leaked structs are of one size: 16 pages (release). A thread that starts adds a page to many sizes.
+    expect(Math.max(...deltas)).toBeLessThan(10);
     expect(exitCode).toBe(0);
   },
   60_000,

@@ -173,3 +173,14 @@ describe("debug-info flag order", () => {
     }
   });
 });
+
+test.each([
+  ["Release", true],
+  ["Debug", false],
+] as const)("a %s link merges the tails of strings: %p", (buildType, merges) => {
+  using dir = tempDir("build-debug-info", {});
+  const linux = linuxConfig({ buildType }, String(dir));
+  for (const cfg of [linux, { ...linux, linux: false, freebsd: true }]) {
+    expect(computeFlags(cfg).ldflags.includes("-Wl,-O2")).toBe(merges);
+  }
+});

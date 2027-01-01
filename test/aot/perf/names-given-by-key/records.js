@@ -1,4 +1,5 @@
 // Objects are given names by key while the names are new. They are then read by name, or give names up and are given them again.
+import { readSync } from "node:fs";
 const which = process.argv[2] ?? "";
 const rounds = Number(process.argv[3] ?? "64");
 const fields = ["inner", "flag", "value", "next"];
@@ -37,5 +38,10 @@ const loops = {
   "names come and go on an object that has given many up": n => comeAndGo(worn, n),
   "names come and go on a new object": n => comeAndGo(JSON.parse("{}"), n),
 };
-if (which) console.log(which, loops[which](rounds));
-else for (const name in loops) console.log(name, loops[name](rounds));
+if (which) {
+  const answer = new Uint8Array(1);
+  console.log("ready");
+  readSync(0, answer);
+  console.log(which, loops[which](rounds));
+  readSync(0, answer);
+} else for (const name in loops) console.log(name, loops[name](rounds));

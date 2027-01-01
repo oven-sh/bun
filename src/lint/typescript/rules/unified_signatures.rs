@@ -43,10 +43,15 @@ enum Unify<'a> {
 
 /// The parts of upstream's `getOverloadKey`. Signatures with the same key are overloads.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-struct OverloadKey<'a> {
-    is_computed: bool,
-    is_static: bool,
-    info: OverloadInfo<'a>,
+enum OverloadKey<'a> {
+    Member {
+        is_computed: bool,
+        side: ClassSide,
+        info: OverloadInfo<'a>,
+    },
+    Function(Name<'a>),
+    /// `export default function ()`
+    ExportDefaultDeclaration,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -61,9 +66,6 @@ enum OverloadInfo<'a> {
     Raw(&'a [u8]),
     /// Any other expression in brackets. Upstream has the same key for all of them.
     Expression,
-    Function(Name<'a>),
-    /// `export default function ()`
-    ExportDefaultDeclaration,
 }
 
 #[derive(Copy, Clone)]
@@ -149,9 +151,9 @@ fn overload_of_member(member: Member<'_>) -> Option<Overload<'_>> {
         }
         _ => return None,
     };
-    let key = OverloadKey {
+    let key = OverloadKey::Member {
         is_computed,
-        is_static: member.is_static(),
+        side: ClassSide::of(member.flags()),
         info,
     };
     Some(Overload { key, signature })
@@ -163,14 +165,9 @@ fn overload_of_statement(statement: Stmt<'_>) -> Option<Overload<'_>> {
     if signature.has_body() {
         return None;
     }
-    let info = match signature.name() {
-        Some(name) => OverloadInfo::Function(name.name()),
-        None => OverloadInfo::ExportDefaultDeclaration,
-    };
-    let key = OverloadKey {
-        is_computed: false,
-        is_static: false,
-        info,
+    let key = match signature.name() {
+        Some(name) => OverloadKey::Function(name.name()),
+        None => OverloadKey::ExportDefaultDeclaration,
     };
     Some(Overload { key, signature })
 }
@@ -455,7 +452,7 @@ fn failure_string_start(file: &File<'_>, other: Option<Span>) -> String {
     match other {
         None => "These overloads can be combined into one signature".to_owned(),
         // oxlint doesn't say which one it is.
-        Some(_) if file.language().is_oxlint => {
+        Some(_) if file.language().is_oxlint() => {
             "This overload can be combined with another overload into one signature".to_owned()
         }
         Some(other) => format!(

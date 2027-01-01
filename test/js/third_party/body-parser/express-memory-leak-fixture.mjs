@@ -23,8 +23,13 @@ app.get("/response-body", (req, res) => {
   res.send(body);
 });
 
+let unfinished = 0;
+let onFinished = () => {};
+
 // Special RSS endpoint to check memory usage from inside the process
-app.get("/rss", (req, res) => {
+app.get("/rss", async (req, res) => {
+  // The client does not wait for what it aborts.
+  while (unfinished) await new Promise(resolve => (onFinished = resolve));
   typeof Bun !== "undefined" && Bun.gc(true);
   res.json({
     rss: rss(),
@@ -41,7 +46,12 @@ function smallAssign(obj) {
 }
 
 // The /aborted endpoint
-app.post("/aborted", express.raw({ limit: "100mb" }), (req, res) => {
+function track(req, res, next) {
+  unfinished++;
+  res.once("close", () => --unfinished || setImmediate(onFinished));
+  next();
+}
+app.post("/aborted", track, express.raw({ limit: "100mb" }), (req, res) => {
   // This endpoint should receive an aborted request
   // The test will abort before finishing the request body
   res.status(200).end();

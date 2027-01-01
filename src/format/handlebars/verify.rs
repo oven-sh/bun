@@ -9,6 +9,7 @@
 //! there.
 
 use super::ast::{self, Call, Kind, NOTHING, Node, NodeId, Range, Text, Tree};
+use crate::range::Edge;
 use crate::stack::Stack;
 use crate::tailwind::Tailwind;
 use bun_core::strings;
@@ -121,19 +122,18 @@ impl<'a> Writer<'a> {
     /// `outer`.
     #[optimize(size)]
     fn touches_of(&self, nodes: &[NodeId], index: usize, outer: [bool; 2]) -> [bool; 2] {
-        let has_whitespace_at = |id: NodeId, is_start: bool| {
+        let has_whitespace_at = |id: NodeId, edge: Edge| {
             let (Kind::Text { chars: text } | Kind::String { value: text }) = self.tree.kind(id)
             else {
                 return false;
             };
             let text = self.text(text);
-            let end = if is_start { text.first() } else { text.last() };
-            end.is_some_and(u8::is_ascii_whitespace)
+            edge.byte_of(text).is_some_and(u8::is_ascii_whitespace)
         };
         let before = index.checked_sub(1).and_then(|it| nodes.get(it));
         [
-            before.map_or(outer[0], |it| !has_whitespace_at(*it, false)),
-            (nodes.get(index + 1)).map_or(outer[1], |it| !has_whitespace_at(*it, true)),
+            before.map_or(outer[0], |it| !has_whitespace_at(*it, Edge::End)),
+            (nodes.get(index + 1)).map_or(outer[1], |it| !has_whitespace_at(*it, Edge::Start)),
         ]
     }
 

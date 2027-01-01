@@ -195,7 +195,7 @@ impl<'a> Deprecations<'a> {
 /// `getCallLikeNode`: returns the callee and the call, if the callee is `callee` or a `MemberExpression` whose property
 /// is `callee`.
 fn get_call_like_node(mut callee: Expr<'_>) -> Option<(Expr<'_>, Expr<'_>)> {
-    let is_oxlint = callee.file().language().is_oxlint;
+    let is_oxlint = callee.file().language().is_oxlint();
     loop {
         // Its parent is a `ChainExpression`, or for tsgolint a `ParenthesizedExpression`.
         if callee.is_chain_root() || is_oxlint && callee.is_parenthesized() {
@@ -222,8 +222,8 @@ fn get_call_like_node(mut callee: Expr<'_>) -> Option<(Expr<'_>, Expr<'_>)> {
 
 /// The `a = 1` in `[a = 1] = b`, `({ a = 1 } = b)` and `({ a = 1 })`. For tsgolint only the one in a shorthand
 /// property, whose name `check_object` reports. The others are ordinary assignments.
-fn is_assignment_pattern(assignment: Expr, is_oxlint: bool) -> bool {
-    !is_oxlint && assignment.is_assignment_target()
+fn is_assignment_pattern(assignment: Expr, tool: Tool) -> bool {
+    tool == Tool::Eslint && assignment.is_assignment_target()
         || matches!(assignment.parent(), Node::Prop(prop) if prop.kind() == PropKind::Shorthand)
 }
 
@@ -395,7 +395,7 @@ impl NoDeprecated {
     }
 
     fn report_at<'a>(at: Span, name: Cow<'a, [u8]>, reason: &'a [u8], cx: &Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let reason = match is_oxlint && strings::contains(reason, b"{@link") {
             true => Cow::Owned(without_link_targets(reason)),
             false => Cow::Borrowed(reason),
@@ -432,19 +432,19 @@ impl NoDeprecated {
             return;
         };
         let name = name.bytes();
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let mut node = e.ts_node();
         let reason = match e.parent() {
             // tsgolint treats any name whose parent is an arrow function or a parameter as a declaration. That covers
             // the function's returned expression and a default value.
-            Node::Func(_) | Node::Param(_) if is_oxlint && !e.is_parenthesized() => return,
+            Node::Func(_) | Node::Param(_) if tool == Tool::Oxlint && !e.is_parenthesized() => return,
             Node::Expr(parent) => {
                 match parent.kind() {
                     // `checkMemberExpression` handles it. For tsgolint it's an identifier like any other.
-                    ExprKind::Index { index, .. } if index == e && !is_oxlint => return,
+                    ExprKind::Index { index, .. } if index == e && tool == Tool::Eslint => return,
                     // An element of an `ArrayPattern`, which tsgolint doesn't treat as a declaration.
-                    ExprKind::Array(_) if !is_oxlint && parent.is_assignment_target() => return,
-                    ExprKind::Assign { target, .. } if target == e && is_assignment_pattern(parent, is_oxlint) => {
+                    ExprKind::Array(_) if tool == Tool::Eslint && parent.is_assignment_target() => return,
+                    ExprKind::Assign { target, .. } if target == e && is_assignment_pattern(parent, tool) => {
                         return;
                     }
                     // `check_jsx` handles it.
@@ -459,7 +459,7 @@ impl NoDeprecated {
                 let Node::Expr(object) = prop.parent() else {
                     return;
                 };
-                if is_oxlint && prop.kind() != PropKind::Shorthand {
+                if tool == Tool::Oxlint && prop.kind() != PropKind::Shorthand {
                     // For tsgolint a value, even in a pattern, and a computed key are identifiers like any other.
                     cx.state.for_identifier(node)
                 } else {
@@ -476,7 +476,7 @@ impl NoDeprecated {
             }
             // tsgolint looks up an identifier that's a `BindingElement`'s default as a property of the destructured
             // value, by the property name or else by its own name. A computed key is an identifier like any other.
-            Node::PatProp(prop) if is_oxlint => match prop.default() == Some(e) && !e.is_parenthesized() {
+            Node::PatProp(prop) if tool == Tool::Oxlint => match prop.default() == Some(e) && !e.is_parenthesized() {
                 true => {
                     let Some(property_name) = binding_property_name(prop, name) else {
                         return;
@@ -497,7 +497,7 @@ impl NoDeprecated {
             }
             // A computed key. Upstream doesn't handle abstract members. For tsgolint it's an identifier like any other.
             Node::Member(member)
-                if !is_oxlint
+                if tool == Tool::Eslint
                     && !member.flags().contains(Flags::ABSTRACT)
                     && matches!(member.key().map(Key::kind), Some(KeyKind::Computed(key)) if key == e) =>
             {
@@ -572,7 +572,7 @@ impl NoDeprecated {
             && is_identifier(name)
         {
             let node = IdentifierLike::new(tag.ts_node(), tag.span(), name.bytes());
-            let reason = match cx.language().is_oxlint && jsx.is_self_closing() {
+            let reason = match cx.language().is_oxlint() && jsx.is_self_closing() {
                 // For tsgolint a `JsxSelfClosingElement`'s tag isn't called, so the symbol decides.
                 true => cx.state.for_identifier(node.node),
                 false => cx.state.for_call_like(node.node, element.ts_node()),
@@ -609,7 +609,7 @@ impl NoDeprecated {
             return;
         }
         if !object.is_assignment_target() {
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 self.check_object_literal_as_tsgolint(object, properties, cx);
             }
             return;
@@ -726,14 +726,14 @@ impl Rule for NoDeprecated {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Deprecations<'a>> {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         Some(Deprecations { ignores_inherited_tags: is_oxlint, ..Deprecations::default() })
     }
 
     /// For tsgolint the name of a parameter, a `catch` clause, `namespace A.B {}` or an abstract member is a
     /// declaration, and so is anything an array pattern binds.
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return Self::ON;
         }
         On::new()
@@ -771,7 +771,7 @@ impl Rule for NoDeprecated {
 
     /// The keys of a declaring `ObjectPattern`, and the argument of a `RestElement` in a pattern.
     fn pat<'a>(&self, pattern: Pat<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_binding_pattern_as_tsgolint(pattern, cx);
         }
         match pattern.kind() {

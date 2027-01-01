@@ -25,7 +25,7 @@ void JSECDHConstructor::finishCreation(JSC::VM& vm, JSC::JSObject* prototype)
 {
     Base::finishCreation(vm, 2, "ECDH"_s);
     Bun::reifyStaticPropertyTable(vm, JSECDHConstructor::info(), JSECDHConstructorTableValues, *this);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
 }
 
 JSC_DEFINE_HOST_FUNCTION(callECDH, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -46,7 +46,7 @@ JSC_DEFINE_HOST_FUNCTION(callECDH, (JSC::JSGlobalObject * lexicalGlobalObject, J
 // utf8() asserts on failure. A name too long to convert isn't a curve.
 static int curveNidFromShortName(const WTF::String& name)
 {
-    auto nameUtf8 = name.tryGetUTF8();
+    auto nameUtf8 = tryMakeUTF8CString(name);
     if (!nameUtf8) [[unlikely]]
         return NID_undef;
     return OBJ_sn2nid(nameUtf8->legacyCStringPointer());
@@ -102,7 +102,7 @@ JSC_DEFINE_HOST_FUNCTION(jsECDHConvertKey, (JSC::JSGlobalObject * lexicalGlobalO
     point_conversion_form_t form = JSECDH::getFormat(lexicalGlobalObject, scope, formatValue);
     RETURN_IF_EXCEPTION(scope, {});
 
-    auto curveName = curveValue.toWTFString(lexicalGlobalObject);
+    WTF::String curveName = curveValue.toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     auto buffer = keyView->span();

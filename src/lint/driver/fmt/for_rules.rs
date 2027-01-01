@@ -79,7 +79,7 @@ fn command_line(request: &Request, defaults: Option<&Options>) -> Result<Options
         None => options.ignore_path.take(),
     };
     if request.formatter_kind == FormatterKind::InstalledPrettier {
-        options.is_like_oxfmt = Some(false);
+        options.flavor = Some(Flavor::Prettier);
     }
     if let Some(rule_options) = request.options {
         let rule_flags = config::as_flags(rule_options).ok_or(Reason::Option)?;
@@ -103,18 +103,13 @@ impl<'e> Set<'e> {
             let configs = Configs::owning(options.clone(), environment);
             // Prettier doesn't read oxfmt's config files.
             let is_oxfmt_config = request.formatter_kind == FormatterKind::InstalledPrettier
-                && configs.flavor == Flavor::Oxfmt;
+                && configs.flavor() == Flavor::Oxfmt;
             if is_oxfmt_config || configs.check().is_err() {
                 return Err(Reason::Configuration);
             }
             Ok(Read {
-                ignored: Ignored::new(
-                    &options,
-                    &environment.cwd,
-                    configs.flavor,
-                    configs.is_native(),
-                )
-                .map_err(|_| Reason::Configuration)?,
+                ignored: Ignored::new(&options, &environment.cwd, configs.conventions())
+                    .map_err(|_| Reason::Configuration)?,
                 configs,
                 with_node_modules: options.with_node_modules,
                 allows_unsupported: request.formatter_kind == FormatterKind::BunFormat
@@ -267,7 +262,7 @@ impl<'e> ForRules<'e> {
             Language::Unknown | Language::Other => return Err(Reason::Language),
         }
         let mut resolved = configs.options_for(&scope, path).map_err(unreadable)?;
-        if !allows_unsupported && resolved.has_unsupported_option {
+        if !allows_unsupported && resolved.frontend.has_unsupported_option() {
             return Err(Reason::Option);
         }
         if Kind::with_options(path, &resolved.options).is_none() {

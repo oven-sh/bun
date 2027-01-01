@@ -31,7 +31,7 @@ fn is_key_named(key: Key, name: &str) -> bool {
 
 /// oxlint points at the name.
 fn report_span<'a>(member: Member<'a>, key: Key<'a>, cx: &Cx<'a, NoMisusedNew>) -> Span {
-    if cx.language().is_oxlint { key.inner_span(cx.file()) } else { member.span() }
+    if cx.language().is_oxlint() { key.inner_span(cx.file()) } else { member.span() }
 }
 
 impl Rule for NoMisusedNew {
@@ -55,7 +55,7 @@ impl Rule for NoMisusedNew {
                 {
                     // oxlint points at the `new`.
                     let Span { start, end } = member.span();
-                    let end = if cx.language().is_oxlint { start + "new".len() as u32 } else { end };
+                    let end = if cx.language().is_oxlint() { start + "new".len() as u32 } else { end };
                     cx.report(Span::new(start, end), ERROR_MESSAGE_INTERFACE);
                 }
             }

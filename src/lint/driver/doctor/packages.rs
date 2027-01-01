@@ -4,10 +4,10 @@
 
 use super::{sorted, texts};
 use crate::configs::installed_package;
-use crate::print_config::{object, text};
 use crate::{fs, paths};
 use bstr::BStr;
 use bun_core::strings;
+use bun_lint::json::{object, text};
 use bun_lint::options::Json;
 use std::io::Write;
 

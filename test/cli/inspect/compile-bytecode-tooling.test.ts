@@ -5,7 +5,7 @@
 // Bun.shrink() (like attaching a debugger, or a Worker going away) drops the code decoded from
 // the cache, to be decoded again when it next runs: it has to come back the same.
 import { spawn, type Subprocess } from "bun";
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -188,11 +188,15 @@ if (mode === "debug-open") inspector.close();
 `,
 };
 
+let folder: ReturnType<typeof tempDir>;
 let dir: string;
 let exe: string;
 
+afterAll(() => folder[Symbol.dispose]());
+
 beforeAll(async () => {
-  dir = String(tempDir("compile-bytecode-tooling", files));
+  folder = tempDir("compile-bytecode-tooling", files);
+  dir = String(folder);
   exe = join(dir, isWindows ? "app.exe" : "app");
   await using build = spawn({
     cmd: [bunExe(), "build", "--compile", "--bytecode", "--format=esm", join(dir, "entry.ts"), "--outfile", exe],

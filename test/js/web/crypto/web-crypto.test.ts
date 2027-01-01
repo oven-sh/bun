@@ -1,7 +1,28 @@
 import { spawnSync } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
-import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
+import {
+  bunEnv,
+  bunExe,
+  expectRssDeltaBelow,
+  isASAN,
+  isDebug,
+  isWindows,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
+import {
+  createCipheriv,
+  createDiffieHellman,
+  createECDH,
+  createPrivateKey,
+  createSecretKey,
+  generateKeyPairSync,
+  hkdfSync,
+  KeyObject,
+  verify,
+  type webcrypto,
+} from "node:crypto";
+import { join } from "node:path";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
 type HmacImportParams = webcrypto.HmacImportParams;
@@ -1507,6 +1528,25 @@ describe("CryptoKey.usages ordering", () => {
   });
 });
 
+describe("crypto.getRandomValues", () => {
+  it("never gives the same bytes twice", () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 1000; i++) seen.add(crypto.getRandomValues(new BigUint64Array(2)).join());
+    expect(seen.size).toBe(1000);
+  });
+
+  it.each([0, 1, 16, 255, 256, 257, 2048, 2049, 65536])("fills a view of %d bytes and nothing beside it", length => {
+    const bytes = new Uint8Array(length + 2);
+    const isFilled = new Uint8Array(length);
+    for (let i = 0; i < 20; i++) {
+      crypto.getRandomValues(bytes.subarray(1, length + 1));
+      for (let k = 0; k < length; k++) isFilled[k] |= bytes[k + 1];
+    }
+    expect(isFilled.indexOf(0)).toBe(-1);
+    expect([bytes[0], bytes[length + 1]]).toEqual([0, 0]);
+  });
+});
+
 // getRandomValues takes integer-typed views only; every other ArrayBufferView
 // raises TypeMismatchError rather than being filled.
 describe("crypto.getRandomValues argument types", () => {
@@ -1635,7 +1675,7 @@ describe("exception scope discipline", () => {
         "wrapKey via encrypt = RESOLVED",
         "wrapKey bogus = REJECTED NotSupportedError: Unrecognized algorithm name",
         "wrapKey thrower = REJECTED Error: boom",
-        "wrapKey jwk with throwing Object.prototype.toJSON = REJECTED Error: poisoned toJSON",
+        "wrapKey jwk with throwing Object.prototype.toJSON = RESOLVED",
         "unwrapKey raw = RESOLVED",
         "unwrapKey jwk = RESOLVED",
         "unwrapKey via decrypt = RESOLVED",
@@ -1908,4 +1948,588 @@ it.each(["ECDSA", "ECDH"])("%s: a pkcs8 key that came with a compressed point le
   expect(exported.subarray(-65).toString("hex")).toBe(
     "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
   );
+});
+
+describe("what a script can do in the middle of a call", () => {
+  const { subtle } = crypto;
+  const [secret, iv] = [new Uint8Array(16).fill(1), new Uint8Array(12).fill(2)];
+  const gcmKey = () => subtle.importKey("raw", secret, "AES-GCM", true, ["encrypt"]);
+  function sealed(plaintext: Uint8Array) {
+    const cipher = createCipheriv("aes-128-gcm", secret, iv);
+    return Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  }
+
+  it("sees the name read twice, and then the members in alphabetical order", async () => {
+    const reads: PropertyKey[] = [];
+    const algorithm = new Proxy({ name: "AES-GCM", iv }, { get: (it, key) => (reads.push(key), Reflect.get(it, key)) });
+    await subtle.encrypt(algorithm, await gcmKey(), iv);
+    expect(reads).toEqual(["name", "name", "additionalData", "iv", "tagLength"]);
+  });
+
+  it.each([
+    ["overwrites", (data: Uint8Array<ArrayBuffer>) => data.fill(7), new Uint8Array(4096).fill(7)],
+    ["detaches", (data: Uint8Array<ArrayBuffer>) => (data.buffer.transfer(0), Bun.gc(true)), new Uint8Array(0)],
+  ])("encrypts what is there after a getter %s the data", async (_, change, expected) => {
+    const data = new Uint8Array(4096);
+    const algorithm = {
+      name: "AES-GCM",
+      iv,
+      get tagLength() {
+        change(data);
+        return 128;
+      },
+    };
+    expect(Buffer.from(await subtle.encrypt(algorithm, await gcmKey(), data))).toEqual(sealed(expected));
+  });
+
+  it("does not see a change after the method has returned", async () => {
+    const [data, nonce] = [new Uint8Array(4096), iv.slice()];
+    const promise = subtle.encrypt({ name: "AES-GCM", iv: nonce }, await gcmKey(), data);
+    data.fill(7);
+    nonce.fill(7);
+    expect(Buffer.from(await promise)).toEqual(sealed(new Uint8Array(4096)));
+  });
+});
+
+it.each([
+  ["AES-GCM", 12],
+  ["AES-CBC", 16],
+])("the buffer that %s decrypts into is as long as the plaintext", async (name, ivLength) => {
+  const key = await crypto.subtle.importKey("raw", new Uint8Array(16), name, false, ["encrypt", "decrypt"]);
+  const algorithm = { name, iv: new Uint8Array(ivLength) };
+  const ciphertext = await crypto.subtle.encrypt(algorithm, key, new Uint8Array([1, 2, 3]));
+  const plaintext = await crypto.subtle.decrypt(algorithm, key, ciphertext);
+  expect([plaintext.byteLength, plaintext.maxByteLength, plaintext.resizable]).toEqual([3, 3, false]);
+  expect([...new Uint8Array(plaintext)]).toEqual([1, 2, 3]);
+});
+
+// NIST SP 800-38A, F.3.7 to F.3.12.
+it.each([
+  [128, "2b7e151628aed2a6abf7158809cf4f3c", "3b79424c9c0dd436bace9e0ed4586a4f32b9"],
+  [192, "8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b", "cda2521ef0a905ca44cd057cbf0d47a0678a"],
+  [256, "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", "dc1f1a8520a64db55fcc8ac554844e889700"],
+])("AES-CFB-8 gives the known answers for a key of %d bits", async (_, bytes, ciphertext) => {
+  const plaintext = "6bc1bee22e409f96e93d7e117393172aae2d";
+  const algorithm = { name: "AES-CFB-8", iv: Buffer.from("000102030405060708090a0b0c0d0e0f", "hex") };
+  const key = await crypto.subtle.importKey("raw", Buffer.from(bytes, "hex"), algorithm, false, ["encrypt", "decrypt"]);
+  const apply = async (method: "encrypt" | "decrypt", data: string) =>
+    Buffer.from(await crypto.subtle[method](algorithm, key, Buffer.from(data, "hex"))).toString("hex");
+  expect([await apply("encrypt", plaintext), await apply("decrypt", ciphertext)]).toEqual([ciphertext, plaintext]);
+});
+
+describe("WebCrypto and node:crypto agree on", () => {
+  const [identity, base] = ["01".padEnd(64, "0"), "58".padEnd(64, "6")];
+  const order = 2n ** 252n + 27742317777372353535851937790883648493n;
+
+  // Each point is the base point or has small order. A hash that 8 divides cancels a key of small order.
+  async function verifySolution(a: string, r: string) {
+    for (let i = 0; ; i++) {
+      const data = Buffer.from(`${i}`);
+      const digest = await crypto.subtle.digest("SHA-512", Buffer.concat([Buffer.from(r + a, "hex"), data]));
+      const hash = BigInt("0x" + Buffer.from(digest).reverse().toString("hex")) % order;
+      if (hash % 8n) continue;
+      const s = (BigInt(r === base) + hash * BigInt(a === base)).toString(16).padStart(64, "0");
+      const signature = Buffer.concat([Buffer.from(r, "hex"), Buffer.from(s, "hex").reverse()]);
+      const key = await crypto.subtle.importKey("raw", Buffer.from(a, "hex"), "Ed25519", true, ["verify"]);
+      return [
+        await crypto.subtle.verify("Ed25519", key, signature, data),
+        verify(null, data, KeyObject.from(key), signature),
+      ];
+    }
+  }
+
+  it("an Ed25519 signature whose R has small order", async () => {
+    expect(await verifySolution(base, base)).toEqual([true, true]);
+    expect(await verifySolution(base, identity)).toEqual([false, false]);
+  });
+
+  it.each([
+    identity,
+    "00".padEnd(64, "0"),
+    ...["ec", "ed", "ee"].map(low => low.padEnd(62, "f") + "7f"),
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  ])("the Ed25519 key %s, which has small order with either sign", async point => {
+    const negated = Buffer.from(point, "hex");
+    negated[31] |= 0x80;
+    expect(await verifySolution(point, base)).toEqual([false, false]);
+    expect(await verifySolution(negated.toString("hex"), base)).toEqual([false, false]);
+  });
+
+  const refused = ["DataError", "ERR_CRYPTO_INVALID_JWK"];
+  it.each([
+    ["has 16384 bits", 8191n, 0n, ["private", "private"]],
+    ["has 16385 bits", 8192n, 0n, refused],
+    ["is not the product of its factors", 8191n, 2n, refused],
+  ])("a private RSA key whose modulus %s", async (_, exponent, offset, expected) => {
+    const encode = (number: bigint) => {
+      const hex = number.toString(16);
+      return Buffer.from(hex.length % 2 ? "0" + hex : hex, "hex").toString("base64url");
+    };
+    const factors = [2n ** 8192n + 1n, 2n ** exponent + 1n];
+    const [n, p, q] = [factors[0] * factors[1] + offset, ...factors].map(encode);
+    const key = { kty: "RSA", n, p, q, e: "AQAB", d: "AQAB", dp: "AQAB", dq: "AQAB", qi: "AQAB" };
+    const results = await Promise.allSettled([
+      crypto.subtle.importKey("jwk", key, { name: "RSA-PSS", hash: "SHA-256" }, true, ["sign"]),
+      Promise.try(() => createPrivateKey({ key, format: "jwk" })),
+    ]);
+    expect(
+      results.map((it, i) => (it.status === "fulfilled" ? it.value.type : it.reason[["name", "code"][i]])),
+    ).toEqual(expected);
+  });
+});
+
+it("an RSA key whose modulus is 0 has empty outputs, and verifies nothing", async () => {
+  const { subtle } = crypto;
+  const load = (name: string, usage: "encrypt" | "verify") =>
+    subtle.importKey("jwk", { kty: "RSA", n: "AAA", e: "AQAB" }, { name, hash: "SHA-1" }, true, [usage]);
+  const [data, name] = [new Uint8Array(5), "RSASSA-PKCS1-v1_5"];
+  expect((await subtle.encrypt("RSA-OAEP", await load("RSA-OAEP", "encrypt"), data)).byteLength).toBe(0);
+  expect(await subtle.verify(name, await load(name, "verify"), new Uint8Array(0), data)).toBe(false);
+});
+
+it.concurrent("unwrapKey converts no JWK of a test file that --isolate is done with", async () => {
+  using dir = tempDir("webcrypto-isolate", {
+    "a.test.js": `
+      const { subtle } = crypto;
+      const algorithm = { name: "AES-GCM", iv: new Uint8Array(12) };
+      const key = await subtle.importKey("raw", new Uint8Array(16), algorithm, true, ["encrypt", "unwrapKey"]);
+      // Its conversion throws, which would be uncaught in the next file.
+      const wrapped = await subtle.encrypt(algorithm, key, Buffer.from("1"));
+      const { promise, resolve } = Promise.withResolvers();
+      // Each one starts the next, so one is under way when the file ends.
+      const next = error => (console.log(error.name), resolve(), unwrap());
+      const unwrap = () => void subtle.unwrapKey("jwk", wrapped, key, algorithm, algorithm, true, ["wrapKey"]).catch(next);
+      test("a", () => (unwrap(), promise));
+    `,
+    "b.test.js": `
+      console.log("next file");
+      test("b", async () => {
+        for (let i = 0; i < 100; i++) await crypto.subtle.digest("SHA-256", new Uint8Array(4096));
+      });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--isolate", "./a.test.js", "./b.test.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: expect.stringMatching(/TypeError\nnext file\n$/),
+    stderr: expect.stringContaining("2 pass"),
+    exitCode: 0,
+  });
+});
+
+async function runScript(script: string, options?: { cwd?: string; env?: typeof bunEnv }) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe", ...options });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+// Windows has no Bun.mmap().
+it.concurrent.skipIf(isWindows)("a key or a ciphertext that another thread writes is copied first", async () => {
+  using dir = tempDir("webcrypto-mapped", { bytes: Buffer.alloc(2048) });
+  const script = `
+    // Only the last byte changes, so a copy is one of two versions.
+    const writer = 'const bytes = Bun.mmap("bytes"); postMessage(0); for (;;) Atomics.xor(bytes, 2047, 1);';
+    const worker = new Worker(URL.createObjectURL(new Blob([writer])));
+    await new Promise((onmessage, onerror) => Object.assign(worker, { onmessage, onerror }));
+
+    const { subtle } = crypto, kem = "ML-KEM-768", mapped = Bun.mmap("bytes");
+    const pair = await subtle.generateKey(kem, false, ["encapsulateBits", "decapsulateBits", "decapsulateKey"]);
+    const ciphertext = new Uint8Array((await subtle.encapsulateBits(kem, pair.publicKey)).ciphertext);
+    const pkcs8 = Uint8Array.fromHex("302e020100300506032b657004220420".padEnd(96, "1"));
+    const show = async it =>
+      it instanceof CryptoKey ? JSON.stringify(await subtle.exportKey("jwk", it)) : new Uint8Array(it).toHex();
+    for (const [method, input, argumentsFor] of [
+      ["importKey", pkcs8, it => ["pkcs8", it, "Ed25519", true, ["sign"]]],
+      ["decapsulateBits", ciphertext, it => [kem, pair.privateKey, it]],
+      ["decapsulateKey", ciphertext, it => [kem, pair.privateKey, it, "AES-GCM", true, ["encrypt"]]],
+    ]) {
+      const call = bytes => subtle[method](...argumentsFor(bytes)).then(show);
+      const results = new Set([await call(input), await call(input.with(-1, input.at(-1) ^ 1))]);
+      const view = mapped.subarray(-input.length);
+      view.set(input);
+      const deadline = performance.now() + 30_000;
+      for (let changes = 0, last; changes < 20; ) {
+        if (performance.now() > deadline) throw new Error(method + " saw only " + changes + " changes");
+        const result = await call(view);
+        changes += result !== last;
+        results.add((last = result));
+      }
+      console.log(method, results.size);
+    }
+    await worker.terminate();
+  `;
+  expect(await runScript(script, { cwd: String(dir) })).toEqual({
+    stdout: "importKey 2\ndecapsulateBits 2\ndecapsulateKey 2\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it.concurrent("a short result does not hold the memory of a long input", async () => {
+  const script = `
+    const jwk = { kty: "RSA", n: "AAA", e: "AQAB" }, algorithm = { name: "RSA-OAEP", hash: "SHA-1" };
+    const key = await crypto.subtle.importKey("jwk", jwk, algorithm, true, ["encrypt"]);
+    const data = Buffer.alloc(4 << 20, 1);
+    globalThis.results = [await crypto.subtle.encrypt(algorithm, key, data)];
+    Bun.gc(true);
+    const before = process.memoryUsage.rss();
+    for (let i = 0; i < 64; i++) results.push(await crypto.subtle.encrypt(algorithm, key, data));
+    Bun.gc(true);
+    console.log(JSON.stringify({ deltaMiB: (process.memoryUsage.rss() - before) / 2 ** 20 }));
+  `;
+  // The inputs come to 256 MiB.
+  await expectRssDeltaBelow(["-e", script], { release: 64, debug: 96 });
+});
+
+// Only ASAN can be told to refuse an allocation.
+function envWithMaxAllocation(mebibytes: number) {
+  const limit = `allocator_may_return_null=1:max_allocation_size_mb=${mebibytes}:detect_leaks=0`;
+  return { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, limit].filter(Boolean).join(":") };
+}
+
+describe.concurrent.skipIf(!isASAN)("when no allocation can exceed 4 MiB", () => {
+  const env = envWithMaxAllocation(4);
+
+  it("supports() answers for an operation that is longer than that in UTF-8", async () => {
+    const script = `console.log(SubtleCrypto.supports(Buffer.alloc(3 << 20, 0xe9).toString("latin1"), "SHA-1"));`;
+    expect(await runScript(script, { env })).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
+  });
+
+  it("importKey() rejects a key_ops that repeats itself and is too long to sort", async () => {
+    const script = `
+      const jwk = { kty: "oct", k: "AQID", key_ops: new Array(263_000).fill("x") };
+      const key = crypto.subtle.importKey("jwk", jwk, { name: "HMAC", hash: "SHA-1" }, true, ["sign"]);
+      key.catch(error => console.log(String(error)));
+    `;
+    expect(await runScript(script, { env })).toEqual({
+      stdout: "DataError: Duplicate key operation\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+describe.concurrent("the promise of a ShadowRealm settles", () => {
+  it("when a disposed Bun.ModuleGraph calls into the realm", async () => {
+    const script = `
+      function statuses() {
+        const key = crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, ["encrypt"]);
+        const promises = [key, crypto.subtle.digest("unknown", new Uint8Array(1)), crypto.subtle.digest()];
+        return promises.map(it => (it.catch(() => {}), Bun.peek.status(it))).join();
+      }
+      const statusesInRealm = new ShadowRealm().evaluate("(" + statuses + ")");
+      const graph = new Bun.ModuleGraph();
+      console.log(...graph.run(() => (graph.dispose(), [statusesInRealm(), statuses()])));
+    `;
+    expect(await runScript(script)).toEqual({
+      stdout: "fulfilled,rejected,rejected pending,pending,pending\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it("when nothing else refers to the realm", async () => {
+    const script = `
+      const source = 'void crypto.subtle.digest("SHA-256", new Uint8Array(8)).then(it => console.log(it.byteLength))';
+      for (let i = 0; i < 3; i++) new ShadowRealm().evaluate(source);
+      Bun.gc(true);
+    `;
+    expect(await runScript(script)).toEqual({ stdout: "32\n32\n32\n", stderr: "", exitCode: 0 });
+  });
+});
+
+describe.concurrent("a failure rejects no promise of a Bun.ModuleGraph", () => {
+  const prelude = `
+    const { subtle } = crypto, gcm = { name: "AES-GCM", iv: new Uint8Array(12) };
+    const key = await subtle.importKey("raw", new Uint8Array(16), gcm, true, ["encrypt", "unwrapKey"]);
+    const noKey = Buffer.from("1"), wrapped = await subtle.encrypt(gcm, key, noKey);
+    const graph = new Bun.ModuleGraph();
+  `;
+
+  it.each([
+    ["importKey", `"spki", noKey`],
+    ["unwrapKey", `"spki", wrapped, key, gcm`],
+  ])("that a setter disposes while %s makes the error", async (method, data) => {
+    const script = `${prelude}
+      Object.defineProperty(Error.prototype, "library", { set: () => (console.log("setter"), graph.dispose()) });
+      const promise = graph.run(() => subtle.${method}(${data}, "ML-DSA-44", true, []));
+      process.on("exit", () => console.log(Bun.peek.status(promise)));
+    `;
+    expect(await runScript(script)).toEqual({ stdout: "setter\npending\n", stderr: "", exitCode: 0 });
+  });
+
+  it("that is disposed before unwrapKey converts the JWK, and is uncaught", async () => {
+    const script = `${prelude}
+      process.on("uncaughtException", error => console.log("uncaught", error.name));
+      const unwrap = () =>
+        subtle.unwrapKey("jwk", wrapped, key, gcm, gcm, true, ["encrypt"]).catch(error => console.log(error.name));
+      await graph.run(unwrap);
+      graph.run(unwrap);
+      graph.dispose();
+    `;
+    expect(await runScript(script)).toEqual({ stdout: "TypeError\nuncaught TypeError\n", stderr: "", exitCode: 0 });
+  });
+});
+
+describe("the JSON of a wrapped JWK", () => {
+  const { subtle } = crypto;
+  const gcm = { name: "AES-GCM", iv: new Uint8Array(12) };
+  const hmac = { name: "HMAC", hash: "SHA-256" };
+  const wrappingKey = () =>
+    subtle.importKey("raw", new Uint8Array(16), gcm, false, ["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+  async function unwrap(json: string) {
+    const key = await wrappingKey();
+    const wrapped = await subtle.encrypt(gcm, key, Buffer.from(json, "latin1"));
+    return subtle.unwrapKey("jwk", wrapped, key, gcm, hmac, true, ["sign"]);
+  }
+  const outcome = (promise: Promise<CryptoKey>) =>
+    promise.then(
+      key => subtle.exportKey("jwk", key),
+      error => `${error.name} ${error.code} ${error.message}`,
+    );
+
+  it.concurrent.each(["AES-GCM", "AES-KW"])("is not shown to anything that objects inherit, with %s", async name => {
+    const script = `
+      const { subtle } = crypto, algorithm = { name: "${name}", iv: new Uint8Array(12) };
+      const hmac = { name: "HMAC", hash: "SHA-256" }, usages = new Set(["sign"]);
+      const kek = await subtle.importKey("raw", new Uint8Array(16), algorithm, false, ["wrapKey", "unwrapKey"]);
+      const json = '{"kty":"oct","k":["AQID"],"x":{},"key_ops":["sign"],"oth":[{"d":"AQ","r":"AQ","t":"AQ"}]}';
+      const key = await subtle.importKey("raw", Buffer.from(json.padEnd(96)), hmac, true, usages);
+      const wrapped = await subtle.wrapKey("raw", key, kek, algorithm);
+
+      let seen = "";
+      function spy(object, name) {
+        const value = object[name];
+        Object.defineProperty(object, name, { get: () => ((seen += " " + String(name)), value) });
+      }
+      for (const name of ["alg", "crv", "d", "ext", "use", "toJSON", "toString", Symbol.toPrimitive])
+        spy(Object.prototype, name);
+      spy(Array.prototype, "join");
+      spy(Array.prototype, Symbol.iterator);
+
+      seen = "unwrapKey:";
+      await subtle.unwrapKey("jwk", wrapped, kek, algorithm, hmac, false, usages);
+      seen += "\\nwrapKey:";
+      await subtle.wrapKey("jwk", key, kek, algorithm);
+      seen += "\\nimportKey:";
+      await subtle.importKey("jwk", { kty: "oct", k: "AQID" }, hmac, false, usages);
+      console.log(seen);
+    `;
+    expect(await runScript(script)).toEqual({
+      stdout: "unwrapKey:\nwrapKey:\nimportKey: alg crv d ext use\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it.each([
+    hmac,
+    { name: "RSA-PSS", hash: "SHA-256", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) },
+    { name: "ECDSA", namedCurve: "P-256" },
+    { name: "Ed25519" },
+    { name: "ML-DSA-44" },
+  ])("is what JSON.stringify makes of a $name key", async algorithm => {
+    const kek = await wrappingKey();
+    const made = await subtle.generateKey(algorithm, true, algorithm === hmac ? ["sign", "verify"] : ["sign"]);
+    for (const key of "privateKey" in made ? [made.privateKey, made.publicKey] : [made]) {
+      const [jwk, wrapped] = [await subtle.exportKey("jwk", key), await subtle.wrapKey("jwk", key, kek, gcm)];
+      expect(Buffer.from(await subtle.decrypt(gcm, kek, wrapped)).toString()).toBe(JSON.stringify(jwk));
+      expect(await outcome(subtle.unwrapKey("jwk", wrapped, kek, gcm, algorithm, true, key.usages))).toEqual(jwk);
+    }
+  });
+
+  const withMember = (member: string) => `{"kty":"oct","k":"AQID",${member}}`;
+  it.each([
+    ...["null", "1", '"k"', "true", "[]", '["kty","oct","k","AQID"]', "{}"],
+    ' \t\r\n{ "kty" : "oct" , "k" : "AQID" , "key_ops" : [ "sign" , "verify" ] , "ext" : true } \n',
+    ...[
+      ...['"k":"BAUG"', '"\\u006b":"B\\u0041UG"', '"k":"\\u0141QID"', '"k":"AQ\\nID"', '"kty":"\\u016fct"', '"k":""'],
+      ...['"k":null', '"k":true', '"k":12.34e2', '"k":[ ["BAUG"] ]', '"k":[null]', '"k":["AQ","ID"]', '"k":{}'],
+      ...['"x":{"toString":1}', '"x":[{"valueOf":1}]', '"__proto__":{"use":"enc"}'],
+      ...['"kid":"\xe9\\\\","k":"BAUG"', '"kid":"\\",\\"k\\":\\""', '"x5c":[{"k":"]}"},[]],"k":"BAUG"'],
+      ...["false", "null", "-0.0", "1e-999", '""', "1", '"false"', "[]"].map(it => `"ext":${it}`),
+      ...["[]", "{}", "null", '"sign"', '["sign","\\u0073ign"]', '["sign",1,"1"]'].map(it => `"key_ops":${it}`),
+      ...['"key_ops":["sign",[1,[],null],"1,,"]', '"key_ops":["sign",{},"[object Object]"]'],
+      '"key_ops":["sign","\\b\\f\\n\\r\\t\\/","\\u0008\\u000c\\u000A\\u000d\\u0009/"]',
+      ...["[]", "[1]", "[null]", '[{"d":1,"r":1}]', '[{"d":1,"r":1,"t":1}]'].map(it => `"oth":${it}`),
+    ].map(withMember),
+  ])("is read as JSON.parse reads %j", async json => {
+    expect(await outcome(unwrap(json))).toEqual(
+      await outcome(subtle.importKey("jwk", JSON.parse(json), hmac, true, ["sign"])),
+    );
+  });
+
+  it.each(["", "{", "{}{}", ...["", '"x":01', "'x':1", '"x":"\\x41"', '"x":"\n"', '"x":[}'].map(withMember)])(
+    "is refused if it is %j",
+    async json => {
+      expect(await outcome(unwrap(json))).toBe("DataError 0 WrappedKey cannot be converted to a JSON object");
+    },
+  );
+
+  it("can be nested deeply", async () => {
+    const nested = `${Buffer.alloc(100_000, "[")}${Buffer.alloc(100_000, "]")}`;
+    expect(await outcome(unwrap(withMember(`"other":${nested}`)))).toMatchObject({ k: "AQID" });
+  });
+
+  it.concurrent.skipIf(!isASAN)("is refused if there is no memory for its depth", async () => {
+    const script = `
+      const { subtle } = crypto, gcm = { name: "AES-GCM", iv: new Uint8Array(12) };
+      const key = await subtle.importKey("raw", new Uint8Array(16), gcm, false, ["encrypt", "unwrapKey"]);
+      const wrapped = await subtle.encrypt(gcm, key, Buffer.alloc((4 << 20) + 1, "["));
+      await subtle.unwrapKey("jwk", wrapped, key, gcm, gcm, true, ["encrypt"]).catch(error => console.log(String(error)));
+    `;
+    expect(await runScript(script, { env: envWithMaxAllocation(6) })).toEqual({
+      stdout: "RangeError: Out of memory\n",
+      stderr: expect.stringContaining("failed to allocate 0x800000 bytes"),
+      exitCode: 0,
+    });
+  });
+});
+
+it("node:crypto zeroes no buffer that a script has passed", () => {
+  const secret = Buffer.alloc(32, 1);
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const pem = privateKey.export({ format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: secret });
+  const key = Buffer.from(pem);
+  createPrivateKey({ key, passphrase: secret });
+  createSecretKey(secret);
+  hkdfSync("sha256", secret, "", "", 16);
+  createECDH("prime256v1").setPrivateKey(secret);
+  createDiffieHellman(Buffer.from([23])).setPrivateKey(secret);
+  expect([secret, key]).toEqual([Buffer.alloc(32, 1), Buffer.from(pem)]);
+});
+
+it.each(["base64", "base64url"] as const)("node:crypto decodes a key in 16-bit %s as Buffer.from does", encoding => {
+  for (const text of ["\u0141QID", "AQID+/-_\u3000", "AQ\u013dID", " AQ\nI\u1234\ud800"])
+    expect(createSecretKey(text, encoding).export()).toEqual(Buffer.from(text, encoding));
+});
+
+// The allocator of a debug build overwrites what is freed.
+describe.concurrent.skipIf(isDebug && !isASAN)("Buffer.allocUnsafeSlow()", () => {
+  const { subtle } = crypto;
+  const gcm = { name: "AES-GCM", iv: new Uint8Array(12) };
+  let env = bunEnv;
+  if (isASAN) {
+    // JavaScriptCore and Rust share one allocator, which reuses a block at once and as it is.
+    env = { ...withoutAsanQuarantine(bunEnv), Malloc: "1" };
+    env.ASAN_OPTIONS += ":max_malloc_fill_size=0:detect_leaks=0";
+  }
+  let rsaPair: Promise<CryptoKeyPair>;
+
+  async function findsKey(operation: string, format: "raw" | "pkcs8" | "jwk", length = 1500) {
+    const algorithm = { name: format === "pkcs8" ? "RSA-PSS" : "HMAC", hash: "SHA-256" };
+    const rsa = { ...algorithm, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+    const ascii = Buffer.from(crypto.getRandomValues(Buffer.alloc(length / 2)).toString("hex"));
+    const key =
+      format === "pkcs8"
+        ? (await (rsaPair ??= subtle.generateKey(rsa, true, ["sign"]))).privateKey
+        : await subtle.importKey("raw", ascii, algorithm, true, ["sign"]);
+    const wrappingKey = await subtle.importKey("raw", new Uint8Array(16), gcm, false, ["wrapKey"]);
+    const wrapped = Buffer.from(await subtle.wrapKey(format, key, wrappingKey, gcm)).toString("hex");
+    const bytes = format === "pkcs8" ? Buffer.from(await subtle.exportKey(format, key)) : ascii;
+
+    const input = JSON.stringify({ operation, algorithm, format, wrapped, hex: bytes.toString("hex") });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-deprecation", join(import.meta.dir, "freed-memory-fixture.js"), input],
+      env,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.bytes(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+
+    const { p, k } = await subtle.exportKey("jwk", key);
+    // A hardened allocator overwrites the start of a block, and a buffer can be shorter than its block.
+    const middle = (it: Buffer) => it.subarray(it.length >> 1).subarray(0, 32);
+    const needles: (Buffer | string)[] = [Buffer.from((p ?? k)!, "base64url"), Buffer.from((p ?? k)!)].map(middle);
+    if (format === "pkcs8")
+      needles.push(`${KeyObject.from(key).export({ type: format, format: "pem" })}`.split("\n")[14]);
+    const memory = Buffer.from(stdout.buffer, stdout.byteOffset, stdout.length);
+    return needles.some(it => memory.includes(it));
+  }
+
+  // Shows that the tests below can fail.
+  it("has a key that a script has exported and dropped", async () => {
+    expect(await findsKey("exportKey", "raw")).toBe(true);
+  });
+
+  it.each([
+    ["structuredClone", "pkcs8"],
+    ["structuredClone that grows", "pkcs8"],
+    ["structuredClone that throws", "pkcs8"],
+    ["serialize that grows and throws", "pkcs8"],
+    ["structuredClone of a KeyObject", "pkcs8"],
+    ["MessageChannel", "pkcs8"],
+    ["BroadcastChannel", "pkcs8"],
+    ["wrapKey", "raw"],
+    ["unwrapKey", "jwk"],
+    ["createHmac", "raw"],
+    ["KeyObject.export", "raw"],
+    ["createSecretKey", "raw"],
+    ["hkdfSync", "raw"],
+    ["a passphrase", "raw"],
+    ["ECDH.setPrivateKey", "raw"],
+    ["DiffieHellman.setPrivateKey", "raw"],
+    ["createPrivateKey of PEM", "raw"],
+    ["createPrivateKey of DER", "pkcs8"],
+    ["createPrivateKey of an RSA JWK", "raw"],
+    ["createPrivateKey of an OKP JWK", "raw"],
+  ] as const)("has nothing of the key after %s", async (operation, format) => {
+    expect(await findsKey(operation, format)).toBe(false);
+  });
+
+  it.each([
+    "createSecretKey of a 16-bit string",
+    "createPrivateKey of a 16-bit string",
+    "createPrivateKey of a JWK with a 16-bit string",
+    "setPrivateKey of a 16-bit string",
+    "pbkdf2 of bytes",
+    "pbkdf2Sync of a 16-bit string",
+    "scrypt of a 16-bit string",
+    "scryptSync of a 16-bit string",
+    "argon2 of bytes",
+    "argon2 of a string",
+    "argon2Sync of a 16-bit string",
+    "Bun.password.hash",
+    "Bun.password.hashSync",
+    "Bun.password.verify",
+    "Bun.password.verifySync",
+    "transformSync",
+  ])("has nothing of the key after %s", async operation => {
+    expect(await findsKey(operation, "raw")).toBe(false);
+  });
+
+  it("has nothing of the blocks of argon2", async () => {
+    const script = `
+      import { argon2Sync, hash } from "node:crypto";
+      const parameters = { message: "a", nonce: "12345678", parallelism: 1, tagLength: 64, memory: 8, passes: 1 };
+      const tag = argon2Sync("argon2id", parameters).toString("hex");
+      const buffers = Array.from({ length: 64 }, () => Buffer.allocUnsafeSlow(8192));
+      // RFC 9106, section 3.2, step 8.
+      const tagOf = it => hash("blake2b512", Buffer.concat([Buffer.from([64, 0, 0, 0]), it.subarray(-1024)]));
+      console.log(buffers.map(tagOf).includes(tag));
+    `;
+    expect(await runScript(script, { env })).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
+  });
+
+  // The pipe of Windows has frames and buffers of its own.
+  it.skipIf(isWindows).each(["sending over IPC", "queueing for IPC", "receiving over IPC"])(
+    "has nothing of the key after %s",
+    async operation => {
+      expect(await findsKey(operation, "raw")).toBe(false);
+    },
+  );
+
+  it("has nothing of a long key after structuredClone", async () => {
+    expect(await findsKey("structuredClone", "raw", 5000)).toBe(false);
+  });
+
+  it("has nothing of a short key after a queue of messages has grown", async () => {
+    expect(await findsKey("a queue of messages", "raw", 32)).toBe(false);
+  });
 });

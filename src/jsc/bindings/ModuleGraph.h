@@ -9,7 +9,8 @@
 #include <JavaScriptCore/SymbolTable.h>
 #include <JavaScriptCore/WeakGCMap.h>
 #include <JavaScriptCore/WriteBarrier.h>
-#include "ScriptExecutionContext.h"
+#include "BunPlugin.h"
+#include "GeneratedDomContext.h"
 #include <wtf/Deque.h>
 
 namespace Zig {
@@ -64,6 +65,9 @@ public:
     JSC::JSValue requireCache() const { return m_requireCache.get(); }
     void setRequireCache(JSC::VM& vm, JSC::JSValue cache) { m_requireCache.set(vm, this, cache); }
 
+    Zig::BunPlugin::OnLoad::KeysOfFileURLs keysOfFileURLs;
+    Zig::BunPlugin::OnLoad::AnswersForImports answersForImports; // cellLock()
+
     // The linked wrapper function of a CommonJS module this graph evaluated (ModuleGraphState::commonJSWrappers).
     void keepCommonJSWrapper(JSC::VM&, JSC::CodeBlock*);
     // Keeps an ES module's executable alive, along with the key JSC looks it up by. A finished record doesn't hold it.
@@ -71,6 +75,9 @@ public:
 
     JSC::JSPromise* import(Zig::GlobalObject*, JSC::JSValue specifier, bool mayBecomeMain = true);
     void dispose(Zig::GlobalObject*);
+    // What dispose() does before and after it stops the context.
+    void clearRegistry();
+    void clearRequireCache(Zig::GlobalObject*);
 
 private:
     JSModuleGraph(JSC::VM&, JSC::Structure*, Ref<WebCore::ScriptExecutionContext>&&, JSC::JSModuleLoader*, unsigned overlayShape, JSC::JSObject* onError, JSModuleGraph* maker);
@@ -83,7 +90,7 @@ private:
     JSC::WriteBarrier<JSC::JSObject> m_onError;
     JSC::WriteBarrier<JSModuleGraph> m_maker;
     JSC::WriteBarrier<JSC::JSString> m_mainPath;
-    WTF::UncheckedKeyHashSet<JSC::CodeBlock*> m_commonJSWrappers; // cellLock()
+    WTF::HashSet<JSC::CodeBlock*> m_commonJSWrappers; // cellLock()
     WTF::Vector<std::pair<JSC::ModuleProgramExecutable*, RefPtr<WTF::UniquedStringImpl>>> m_moduleExecutables; // cellLock()
     unsigned m_overlayShape { 0 };
 };
@@ -143,13 +150,15 @@ JSC::JSObject* currentModuleGraphFrame(Zig::GlobalObject*);
 // ── What a graph's require() and import() use ────────────────────────────────────────
 // `graph` null: the global object's.
 JSC::JSMap* requireMapOf(Zig::GlobalObject*, JSModuleGraph*);
+Zig::BunPlugin::OnLoad::KeysOfFileURLs& keysOfFileURLsOf(Zig::GlobalObject*, JSModuleGraph*);
+Zig::BunPlugin::OnLoad::AnswersForImports& answersForImportsOf(Zig::GlobalObject*, JSModuleGraph*);
+void forgetAnswerForImport(Zig::GlobalObject*, JSModuleGraph*, const String& key);
+// As above, unless an import still waits for the answer that a require() got.
+void forgetAnswerOfEvaluatedModule(Zig::GlobalObject*, JSModuleGraph*, const String& key);
 // Throws ERR_INVALID_STATE once the graph (null: none) is disposed.
 void throwIfModuleGraphDisposed(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
 // As above (and returns null).
 JSC::JSModuleLoader* moduleLoaderOf(JSC::JSGlobalObject*, JSC::ThrowScope&, JSModuleGraph*);
-// dispose() of the graph `context` was made for (its context is stopped with it); just the stop
-// if the graph has been collected.
-void disposeModuleGraphOfContext(WebCore::ScriptExecutionContext&);
 
 // ── bun test --isolate=modules ───────────────────────────────────────────────────────
 // What the runner and module mocks use to load modules: the running test file's graph if there is one, otherwise the global object.
@@ -190,9 +199,8 @@ class ModuleGraphContextScope {
 
 public:
     ModuleGraphContextScope(Zig::GlobalObject*, JSModuleGraph*);
-    // Listeners of something a graph's script made run in the graph's context; of something the
-    // realm's own script made, in the realm's, whoever dispatches.
-    explicit ModuleGraphContextScope(WebCore::ScriptExecutionContext&);
+    // The realm's own context, out of whatever graph's is current.
+    explicit ModuleGraphContextScope(Zig::GlobalObject*);
     ~ModuleGraphContextScope();
 
 private:

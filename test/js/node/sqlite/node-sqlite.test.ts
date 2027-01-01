@@ -1829,6 +1829,26 @@ describe("DatabaseSync.prototype.setAuthorizer()", () => {
     expect(db.prepare("SELECT count(*) AS n FROM ft").get()!.n).toBe(2);
     db.close();
   });
+
+  // FTS4 asks for the page size when it connects and goes on if that is denied, so SQLite returns a statement.
+  test("prepare() finalizes the statement when the callback threw and SQLite compiled it anyway", () => {
+    using dir = tempDir("node-sqlite-prepare-throw", {});
+    const file = path.join(String(dir), "x.db");
+    const db = new DatabaseSync(file);
+    db.exec("CREATE VIRTUAL TABLE ft USING fts4(x)");
+    db.close();
+    db.open();
+    // The lock lasts until the connection is really closed, which a leaked statement prevents.
+    db.exec("PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE t (a)");
+    db.setAuthorizer(action => {
+      if (action === constants.SQLITE_PRAGMA) throw new Error("denied");
+      return constants.SQLITE_OK;
+    });
+    expect(() => db.prepare("INSERT INTO ft VALUES (1)")).toThrow("denied");
+    db.close();
+    using next = new DatabaseSync(file);
+    expect(next.prepare("INSERT INTO t VALUES (1)").run().changes).toBe(1);
+  });
 });
 
 describe("db.limits", () => {
@@ -2228,7 +2248,8 @@ describe("row-shape structure caching", () => {
     }
     // A rename gives a new Structure, whichever column it hits.
     const stmt = db.prepare("SELECT * FROM t");
-    let previous = structureId(stmt.get());
+    // The row, because the id of a Structure that was collected is used again.
+    let previous = stmt.get()!;
     for (const [from, to, keys] of [
       ["a", "x", "x,b,c,d,e"],
       ["e", "z", "x,b,c,d,z"],
@@ -2237,9 +2258,9 @@ describe("row-shape structure caching", () => {
       db.exec(`ALTER TABLE t RENAME COLUMN ${from} TO ${to}`);
       const row = stmt.get()!;
       expect(Object.keys(row).join()).toBe(keys);
-      expect(structureId(row)).not.toBe(previous);
-      previous = structureId(row);
-      expect(structureId(stmt.get())).toBe(previous);
+      expect(structureId(row)).not.toBe(structureId(previous));
+      expect(structureId(stmt.get())).toBe(structureId(row));
+      previous = row;
     }
     db.close();
   });
@@ -2462,8 +2483,8 @@ test.concurrent("unclosed sqlite database does not use-after-free on VM teardown
 });
 
 // process.exit() inside a UDF reaches ~JSDatabaseSync with a BusyScope still
-// on the stack; that path must still flag its session records as dbGone or
-// ~JSNodeSqliteSession writes to the already-swept database cell.
+// on the stack; that path must leave the session handles alone, whichever of
+// the database and the session is swept first.
 test.concurrent.skipIf(!sqliteHasSession)(
   "teardown with a busy connection and an unclosed session does not use-after-free",
   async () => {
@@ -2679,22 +2700,36 @@ describe("GC lifetime", () => {
   // The write commits when the statement finishes. An FTS5 index writes to its shadow tables at commit, which
   // calls the authorizer.
   describe("a write statement that iterate() stopped after its first row", () => {
+    const statements = new WeakMap<DatabaseSync, WeakRef<StatementSync>>();
     const open = (file: string, options = {}) => {
       const db = new DatabaseSync(file, options);
       db.exec("CREATE VIRTUAL TABLE ft USING fts5(x)");
-      db.prepare("INSERT INTO ft VALUES ('a') RETURNING 1").iterate().next();
+      const statement = db.prepare("INSERT INTO ft VALUES ('a') RETURNING 1");
+      statements.set(db, new WeakRef(statement));
+      statement.iterate().next();
       return db;
     };
+    const several = <T>(make: (i: number) => T) => Array.from({ length: 8 }, (_, i) => make(i));
+    /** No collection is sure to free one object. Returns those of `all` whose object it has freed. */
+    function collect<T>(all: T[], refOf: (it: T) => WeakRef<object>) {
+      Bun.gc(true);
+      const collected = all.filter(it => !refOf(it).deref());
+      expect(collected.length).toBeGreaterThan(all.length / 2);
+      return collected;
+    }
 
     test("is finished by the next call on the connection after it's collected", () => {
-      const db = open(":memory:");
-      const asked: unknown[] = [];
-      db.setAuthorizer((_action, table) => (asked.push(table), constants.SQLITE_OK));
-      Bun.gc(true);
+      const all = several(() => open(":memory:"));
+      let asked: unknown[] = [];
+      for (const db of all) db.setAuthorizer((_action, table) => (asked.push(table), constants.SQLITE_OK));
+      const collected = collect(all, db => statements.get(db)!);
       expect(asked).toEqual([]);
-      db.exec("SELECT 1");
-      expect(asked).toContain("ft_data");
-      db.close();
+      for (const db of collected) {
+        asked = [];
+        db.exec("SELECT 1");
+        expect(asked).toContain("ft_data");
+      }
+      for (const db of all) db.close();
     });
 
     test.each([
@@ -2704,24 +2739,38 @@ describe("GC lifetime", () => {
       ["prepare", "database is not open"],
       ["all", "statement has been finalized"],
     ])("%s() throws if the authorizer closes the database", (method, message) => {
-      const db = open(":memory:", { allowExtension: sqliteHasLoadExtension });
-      const target = method === "all" ? db.prepare("SELECT 1") : db;
-      db.setAuthorizer(() => (db[Symbol.dispose](), constants.SQLITE_OK));
-      Bun.gc(true);
-      expect(() => target[method]("SELECT 1")).toThrow(message);
-      expect(db.isOpen).toBe(false);
+      const all = several(() => {
+        const db = open(":memory:", { allowExtension: sqliteHasLoadExtension });
+        const target = method === "all" ? db.prepare("SELECT 1") : db;
+        db.setAuthorizer(() => (db[Symbol.dispose](), constants.SQLITE_OK));
+        return { db, target };
+      });
+      for (const { db, target } of collect(all, ({ db }) => statements.get(db)!)) {
+        expect(() => target[method]("SELECT 1")).toThrow(message);
+        expect(db.isOpen).toBe(false);
+      }
+      for (const { db } of all) db[Symbol.dispose]();
     });
 
     test("is rolled back when it's collected along with a database that has an authorizer", () => {
       using dir = tempDir("node-sqlite-collected-write", {});
-      const file = path.join(String(dir), "db.sqlite");
       let asked = 0;
-      (() => open(file).setAuthorizer(() => (asked++, constants.SQLITE_OK)))();
-      Bun.gc(true);
-      expect(asked).toBe(0);
-      const db = new DatabaseSync(file);
-      expect(db.prepare("SELECT count(*) AS n FROM ft").get()!.n).toBe(0);
-      db.close();
+      const all = several(i => {
+        const file = path.join(String(dir), `${i}.sqlite`);
+        const db = open(file);
+        db.setAuthorizer(() => (asked++, constants.SQLITE_OK));
+        return { file, ref: new WeakRef(db) };
+      });
+      try {
+        const collected = collect(all, ({ ref }) => ref);
+        expect(asked).toBe(0);
+        for (const { file } of collected) {
+          using db = new DatabaseSync(file);
+          expect(db.prepare("SELECT count(*) AS n FROM ft").get()!.n).toBe(0);
+        }
+      } finally {
+        for (const { ref } of all) ref.deref()?.close();
+      }
     });
 
     test("doesn't call the authorizer when the graph that opened its database is disposed", () => {
@@ -2886,8 +2935,10 @@ describe("module exports", () => {
     expect(() => new Session()).toThrow(expect.objectContaining({ code: "ERR_ILLEGAL_CONSTRUCTOR" }));
     // SQLTagStore is Bun-internal (createTagStore()) — not a Node export.
     expect(Object.keys(require("node:sqlite")).sort()).toEqual([
+      "Database",
       "DatabaseSync",
       "Session",
+      "Statement",
       "StatementSync",
       "backup",
       "constants",
@@ -3141,7 +3192,7 @@ describe("GC stress", () => {
       Bun.gc(true);
       // Nothing was written while the session was attached.
       expect(s.changeset()).toHaveLength(0);
-      // Half explicitly close, half drop — races wrapperGone/dbGone.
+      // Half explicitly close, half are left to the collector.
       if (i & 1) s.close();
     }
     // A fresh session records one INSERT into a one-column table: 16 bytes.

@@ -1,0 +1,13 @@
+# -- source: main.cjs
+# const zero = JSON.parse("0"), held = JSON.parse("{}");
+# let counted = 0;
+# Object.defineProperty(held, "rows", { get() { counted++; return [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5]; } });
+# function f(data, w) { let s = 0; for (let i = 0; i < data[w].length; i++) s = s + data[w][i]; return s; }
+# print(f([held][zero], ["rows"][zero]), counted);
+# -- end of source
+# RUN(RIGHT): run-in-shell mechanisms=all
+# RIGHT: 84 25
+# RIGHT-NEXT: exited with 0
+# RUN(HELD): run-in-shell mechanisms=all testing=CheckProofsAtRunTime
+# HELD: 84 25
+# HELD-NEXT: exited with 0

@@ -2,9 +2,15 @@ use bun_lint::prelude::*;
 use bun_lint_oxlint::ast_util::get_inner_expression;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    ExceptParens,
+    Always,
+}
+
 /// Disallow assignment operators in conditional expressions.
 pub struct NoCondAssign {
-    is_always: bool,
+    mode: Mode,
 }
 
 const UNEXPECTED: &Message = &Message::new("unexpected", "Unexpected assignment within {{type}}.");
@@ -33,7 +39,7 @@ fn test_of(node: Node<'_>) -> Option<(Expr<'_>, &'static str)> {
 /// Where to report. oxlint reports at the operator.
 fn report_span<'a>(assignment: Expr<'a>, cx: &Cx<'a, NoCondAssign>) -> Span {
     match assignment.operator_span() {
-        Some(operator) if cx.language().is_oxlint => operator,
+        Some(operator) if cx.language().is_oxlint() => operator,
         _ => assignment.span(),
     }
 }
@@ -96,7 +102,7 @@ impl NoCondAssign {
         // `while` and `do`, and none is part of a conditional expression.
         let needed = match node {
             // oxlint looks through the parentheses there.
-            Node::Expr(_) if cx.language().is_oxlint => usize::MAX,
+            Node::Expr(_) if cx.language().is_oxlint() => usize::MAX,
             Node::Expr(_) => 2,
             _ => 1,
         };
@@ -116,15 +122,15 @@ impl Rule for NoCondAssign {
 
     fn new(options: &Options) -> Self {
         NoCondAssign {
-            is_always: options.str(0) == Some("always"),
+            mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::ExceptParens },
         }
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new();
-        if self.is_always {
+        if self.mode == Mode::Always {
             on = on.exprs(&[ExprTag::Assign]);
-            if file.language().is_oxlint {
+            if file.language().is_oxlint() {
                 on = on.stmts(&[StmtTag::If, StmtTag::While, StmtTag::DoWhile, StmtTag::For]);
                 on = on.exprs(&[ExprTag::Cond]);
             }
@@ -143,7 +149,7 @@ impl Rule for NoCondAssign {
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         match e.tag() {
             ExprTag::Assign => self.check_assignment(e, cx),
-            ExprTag::Cond if self.is_always => self.check_test_again(e.into(), cx),
+            ExprTag::Cond if self.mode == Mode::Always => self.check_test_again(e.into(), cx),
             ExprTag::Cond => self.check_test(e.into(), cx),
             _ => {}
         }
@@ -151,7 +157,7 @@ impl Rule for NoCondAssign {
 
     #[inline]
     fn stmt<'a>(&self, stmt: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        if self.is_always {
+        if self.mode == Mode::Always {
             self.check_test_again(stmt.into(), cx);
         } else {
             self.check_test(stmt.into(), cx);

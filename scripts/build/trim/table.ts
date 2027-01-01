@@ -15,8 +15,8 @@ export type { IcuItemRun, IcuPackage, ModuleText, TrimTable } from "./types.ts";
 export { recordBytes };
 
 export const trimTableMagic = "BUNTRIM\0";
-export const trimTableVersion = 5;
-export const trimTableHeaderBytes = 104;
+export const trimTableVersion = 6;
+export const trimTableHeaderBytes = 120;
 
 export interface TableParts {
   featuresHash: bigint;
@@ -77,6 +77,8 @@ interface SectionRecords {
     reserved: number,
   ];
   entryPointNeeds: [start: number, size: number, own: number, always: number, sometimes: number, reserved: number];
+  functionGroups: [firstFunction: number, functionCount: number];
+  groupFunctions: [builtin: number];
 }
 type Sections = Record<SectionName, Buffer>;
 
@@ -143,6 +145,7 @@ export function assembleTable(parts: TableParts): TrimTable {
     baseAddress,
     edges: partition.edges,
     sets,
+    functionGroups: partition.functionGroups,
     ranges,
     icuPackages,
     icuLanguages: parts.icuLanguages,
@@ -227,9 +230,20 @@ function packRemovalMethods({ canBeCut, canBeFilled }: Pick<RemovableRange, "can
 }
 
 function packSections(table: TrimTable): Sections {
-  const { baseAddress, edges, sets, ranges, icuPackages, icuLanguages, moduleTexts, entryPointNeeds } = table;
+  const {
+    baseAddress,
+    edges,
+    sets,
+    functionGroups = [],
+    ranges,
+    icuPackages,
+    icuLanguages,
+    moduleTexts,
+    entryPointNeeds,
+  } = table;
   const nextMemberSpan = createSpanSequence();
   const nextRunSpan = createSpanSequence();
+  const nextFunctionSpan = createSpanSequence();
   const edgeRecords = edges.map(({ from, to, strength, isFollowed }): SectionRecords["edges"] => [
     from,
     to,
@@ -294,6 +308,14 @@ function packSections(table: TrimTable): Sections {
     icuLanguages: packRecords("icuLanguages", languageRecords),
     moduleTexts: packRecords("moduleTexts", moduleTextRecords),
     entryPointNeeds: packRecords("entryPointNeeds", entryPointRecords),
+    functionGroups: packRecords(
+      "functionGroups",
+      functionGroups.map(group => nextFunctionSpan(group.length)),
+    ),
+    groupFunctions: packRecords(
+      "groupFunctions",
+      functionGroups.flat().map((builtin): SectionRecords["groupFunctions"] => [builtin]),
+    ),
   };
 }
 

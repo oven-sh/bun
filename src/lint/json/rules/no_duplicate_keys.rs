@@ -1,15 +1,13 @@
 use crate::{Document, NodeKind};
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::LINEAR_SEARCH_MAX;
 use rustc_hash::FxHashSet;
 
 /// Disallow duplicate keys in JSON objects
 pub struct NoDuplicateKeys;
 
 const DUPLICATE_KEY: &Message = &Message::new("duplicateKey", "Duplicate key \"{{key}}\" found.");
-
-/// An object with at most this many members gets a linear search instead of a hash set.
-const LINEAR_SEARCH_MAX: usize = 16;
 
 impl Rule for NoDuplicateKeys {
     const META: Meta = Meta::plugin(Plugin::Json, "no-duplicate-keys", Kind::Problem)

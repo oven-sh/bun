@@ -118,6 +118,59 @@ describe.concurrent("native binlink optimization", () => {
       await expectPlatformBin();
     });
 
+    test.each([
+      ["bun install", true],
+      ["bun pm trust", false],
+    ])(`lifecycle scripts use the platform-specific bin with linker ${linker}: %s`, async (_, trusted) => {
+      const { packageDir, packageJson } = await verdaccio.createTestDir({ bunfigOpts: { linker } });
+      await mkdir(join(packageDir, "user"));
+      await Promise.all([
+        writeFile(
+          packageJson,
+          JSON.stringify({
+            name: "test-app",
+            dependencies: { user: "file:./user" },
+            nativeDependencies: ["test-native-binlink"],
+            trustedDependencies: trusted ? ["user"] : [],
+          }),
+        ),
+        writeFile(
+          join(packageDir, "user", "package.json"),
+          JSON.stringify({
+            name: "user",
+            version: "1.0.0",
+            dependencies: { "test-native-binlink": "1.0.0" },
+            scripts: { postinstall: "test-binlink-cmd > out.txt" },
+          }),
+        ),
+      ]);
+      const tmpDir = join(packageDir, ".bun-tmp");
+      const run = async (...args: string[]) => {
+        await using proc = spawn({
+          cmd: [bunExe(), ...args],
+          cwd: packageDir,
+          stdout: "pipe",
+          stdin: "ignore",
+          stderr: "pipe",
+          env: {
+            ...bunEnv,
+            BUN_INSTALL_CACHE_DIR: join(packageDir, ".bun-cache"),
+            BUN_TMPDIR: tmpDir,
+            TMPDIR: tmpDir,
+            TEMP: tmpDir,
+          },
+        });
+        const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stderr).not.toContain("error:");
+        expect(exitCode).toBe(0);
+      };
+      await run("install");
+      if (!trusted) await run("pm", "trust", "user");
+      const userDir = realpathSync(join(packageDir, "node_modules", "user"));
+      expect(readFileSync(join(userDir, "out.txt"), "utf8")).toContain("SUCCESS: Using platform-specific bin");
+      expect(existsSync(join(userDir, "node_modules"))).toBe(false);
+    });
+
     // bunx takes the bin of a package from that package's own package.json. Here the entry in `.bin` leads into
     // the platform package, and the file of the main package keeps the mode of its tarball.
     test.skipIf(isWindows).each(["a folder", "a link to another folder"])(
@@ -406,7 +459,12 @@ describe.concurrent("native binlink optimization", () => {
   // differently-versioned esbuild nested under a transitive dependent would
   // still run `node install.js`.
   describe("nested nativeDependencies", () => {
-    async function setup(opts: { linker: "hoisted" | "isolated"; deps: Record<string, string>; extraEnv?: object }) {
+    async function setup(opts: {
+      linker: "hoisted" | "isolated";
+      deps: Record<string, string>;
+      workspaces?: string[];
+      extraEnv?: object;
+    }) {
       let env: NodeJS.Dict<string> = { ...bunEnv, ...(opts.extraEnv ?? {}) };
       const { packageDir, packageJson } = await verdaccio.createTestDir();
       env.BUN_INSTALL_CACHE_DIR = join(packageDir, ".bun-cache");
@@ -428,6 +486,7 @@ describe.concurrent("native binlink optimization", () => {
         JSON.stringify({
           name: "test-app",
           version: "1.0.0",
+          workspaces: opts.workspaces,
           dependencies: opts.deps,
           nativeDependencies: ["test-postinstall-skip"],
           trustedDependencies: ["test-postinstall-skip"],
@@ -602,6 +661,28 @@ describe.concurrent("native binlink optimization", () => {
         );
       }
       expect(await runBin(nestedBinDir, "skip-test-cmd")).toEqual({ out: "native v1.0.0", err: "", code: 0 });
+    });
+
+    test.skipIf(isWindows)("in a workspace (hoisted, platform dep in the root)", async () => {
+      const { packageDir, install, runBin } = await setup({
+        linker: "hoisted",
+        workspaces: ["packages/*"],
+        deps: { "test-postinstall-skip": "2.0.0", "test-postinstall-skip-native": "1.0.0" },
+      });
+      const app = join(packageDir, "packages", "app");
+      await mkdir(app, { recursive: true });
+      await writeFile(
+        join(app, "package.json"),
+        JSON.stringify({ name: "app", dependencies: { "test-postinstall-skip": "1.0.0" } }),
+      );
+      await install();
+
+      expect(existsSync(join(app, "node_modules", "test-postinstall-skip-native"))).toBeFalse();
+      expect(await runBin(join(app, "node_modules", ".bin"), "skip-test-cmd")).toEqual({
+        out: "native v1.0.0",
+        err: "",
+        code: 0,
+      });
     });
 
     test("BUN_FEATURE_FLAG_DISABLE_IGNORE_SCRIPTS runs nested postinstall", async () => {

@@ -4,7 +4,8 @@
 //! (https://github.com/microsoft/typescript-go, Copyright Microsoft Corporation, Apache License 2.0). Comments cite the
 //! upstream function each piece of code corresponds to.
 
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
+#![feature(hint_prefetch)]
 #![feature(thread_local)]
 #![feature(rust_cold_cc)]
 
@@ -14,6 +15,7 @@ pub mod check;
 pub mod components;
 pub mod config;
 pub mod config_options;
+pub mod content_mapper;
 pub mod ecmascript;
 pub mod erasure;
 pub mod file_analysis;

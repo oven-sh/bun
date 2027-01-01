@@ -9,9 +9,11 @@ const { getFreeCallCount } = require(binding);
 // Test that buffers allocated with a free callback through our APIs are
 // released when a Worker owning it exits.
 
+// Bun: upstream asserts this after `new Worker`, whose thread can be done by then.
+assert.strictEqual(getFreeCallCount(), 0);
+
 const w = new Worker(`require(${JSON.stringify(binding)})`, { eval: true });
 
-assert.strictEqual(getFreeCallCount(), 0);
 w.on('exit', common.mustCall(() => {
   assert.strictEqual(getFreeCallCount(), 1);
 }));

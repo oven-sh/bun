@@ -1,6 +1,7 @@
 //! The plugin's `_expandNode`, which prints the patterns of `{#each}`, `{:then}` and `{:catch}`.
 
 use crate::html::js::Parse;
+use crate::options::ScriptLanguage;
 use crate::stack::Stack;
 use bun_lint::ast::{Expr, ExprKind, File, Key, KeyKind, Pat, PatKind, PropKind, StmtKind};
 
@@ -192,10 +193,10 @@ impl<'f> Expander<'f, '_> {
 
 pub(crate) const BEFORE_PATTERN: &[u8] = b"function _(";
 
-pub(crate) fn path_of(is_typescript: bool) -> &'static [u8] {
-    match is_typescript {
-        true => b"dummy.ts",
-        false => b"dummy.js",
+pub(crate) fn path_of(language: ScriptLanguage) -> &'static [u8] {
+    match language {
+        ScriptLanguage::TypeScript => b"dummy.ts",
+        ScriptLanguage::JavaScript => b"dummy.js",
     }
 }
 
@@ -221,11 +222,11 @@ fn repeated_key<'f>(
 pub(crate) fn repeated_keys(
     parse: Parse<'_>,
     pattern: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> Vec<(usize, usize)> {
     let mut keys = Vec::new();
     let program = [BEFORE_PATTERN, pattern, b"\n) {}"].concat();
-    parse.call(path_of(is_typescript), &program, false, &mut |file| {
+    parse.module(path_of(language), &program, &mut |file| {
         let Some(StmtKind::Fn(function)) = file.body().iter().next().map(|it| it.kind()) else {
             return;
         };
@@ -275,7 +276,7 @@ pub(crate) fn repeated_keys(
 pub(crate) fn expand(
     parse: Parse<'_>,
     pattern: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
     stack: &Stack,
 ) -> Vec<u8> {
     let verbatim = || [b" ", pattern].concat();
@@ -285,7 +286,7 @@ pub(crate) fn expand(
     }
     let program = [BEFORE_PATTERN, pattern, b"\n) {}"].concat();
     let mut expanded = None;
-    parse.call(path_of(is_typescript), &program, false, &mut |file| {
+    parse.module(path_of(language), &program, &mut |file| {
         if file.has_parse_errors() {
             return;
         }

@@ -24,6 +24,7 @@ const write = {
     outLen: b.any,
   },
 } as const;
+const pinned = b.bytes({ from: ["buffer"], held: "pinned" });
 const int32 = b.i32.validateInteger();
 
 /** The native handle of a `node:zlib` stream: `kHandle` in `src/js/node/zlib.ts`. */
@@ -35,10 +36,9 @@ const compressionStream = <Init extends object, Params extends object>(
 ) =>
   b.class({
     rustPath,
-    refCounted: true,
     rustTraits: ["crate::node::node_zlib_binding::CompressionStreamImpl"],
     estimatedSize: true,
-    construct: { args: { mode: b.u8.validateInteger(firstMode, lastMode) }, capability: "js", length: 0 },
+    construct: { args: { mode: b.u8.validateInteger(firstMode, lastMode) }, length: 0 },
     internalFields: ["writeCallback", "errorCallback", "pendingInput", "pendingOutput", "writeResult"],
     proto: {
       close: {},
@@ -46,8 +46,15 @@ const compressionStream = <Init extends object, Params extends object>(
       onerror: { getter: b.any, setter: { capability: "js" }, passThis: true },
       params,
       reset: method,
-      write,
-      writeSync: write,
+      write: { ...write, args: { ...write.args, nextOutLen: b.f64.default(0) } },
+      writeSync: { ...write, returns: b.f64.optional },
+      writeAll: { ...method, args: { in_: pinned, maxOutputLength: b.f64, callback: b.any }, returns: b.bool },
+      writeAllSync: {
+        ...method,
+        capability: "heap",
+        args: { in_: b.bytes({ from: ["string", "buffer"] }), maxOutputLength: b.f64 },
+        returns: b.bufferSource.optional,
+      },
     },
   });
 
@@ -86,7 +93,6 @@ export const NativeZstd = compressionStream(
       processCallback: b.any,
       dictionary: b.any,
     },
-    returns: b.bool,
   },
   {},
 );

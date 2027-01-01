@@ -82,18 +82,6 @@ impl<B> FixedBufferStream<B> {
     pub fn new(buffer: B) -> Self {
         Self { buffer, pos: 0 }
     }
-
-    /// Seek to absolute position `p`.
-    #[inline]
-    pub fn seek_to(&mut self, p: usize) {
-        self.pos = p;
-    }
-
-    /// Rewind to position 0.
-    #[inline]
-    pub fn reset(&mut self) {
-        self.pos = 0;
-    }
 }
 
 impl<'a> FixedBufferStream<&'a mut [u8]> {
@@ -121,13 +109,13 @@ impl<B: AsRef<[u8]>> FixedBufferStream<B> {
 
     /// Read up to `out.len()` bytes from the current position, advancing it.
     /// Returns the number of bytes read (may be `< out.len()` at EOF).
-    pub fn read_all(&mut self, out: &mut [u8]) -> Result<usize> {
+    pub fn read_all(&mut self, out: &mut [u8]) -> usize {
         let buf = self.buffer.as_ref();
         let avail = buf.len().saturating_sub(self.pos);
         let n = avail.min(out.len());
         out[..n].copy_from_slice(&buf[self.pos..self.pos + n]);
         self.pos += n;
-        Ok(n)
+        n
     }
 
     /// Read exactly `out.len()` bytes from the current position, advancing it.
@@ -259,7 +247,7 @@ impl<W: fmt::Write> Write for FmtAdapter<'_, W> {
 /// Inverse of [`FmtAdapter`]. Use this when a callee is typed against
 /// `impl core::fmt::Write` (e.g. `Display`, const-generic colour formatters,
 /// `Msg::write_format`) but you hold a `bun_io::Write` byte sink — `Vec<u8>`,
-/// `bun_core::io::Writer`, `&mut dyn Write`, etc.
+/// `&bun_core::io::Writer`, `&mut dyn Write`, etc.
 ///
 /// `write_str` routes through `write_all(s.as_bytes())`.
 ///

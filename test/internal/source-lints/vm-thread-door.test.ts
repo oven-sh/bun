@@ -8,14 +8,16 @@
 // `sql_jsc`, `http_jsc`), the two things that could open one:
 //
 //   1. `unsafe impl Send` / `unsafe impl Sync`, the `owned_task!` macro
-//      (which emits one) and `intrusive_work_task!` (which is what makes a
-//      type schedulable on the pool). `VirtualMachine`,
+//      (which emits one), `intrusive_work_task!` (which is what makes a
+//      type schedulable on the pool), `unsafe impl Waiter` (the same for the
+//      IO thread) and `VmBound<T>` (which is `Send + Sync`
+//      for any `T`). `VirtualMachine`,
 //      `EventLoop` and `JSGlobalObject` are `!Send + !Sync`, so VM state can
 //      only reach another thread inside a type someone declared `Send` by hand.
 //      Every such type must either carry a `Ticket` for the VM whose state it
 //      holds, or hold no VM/JS state at all.
 //   2. Direct calls to the raw thread-crossing primitives — the work pool, the
-//      HTTP thread, thread spawning, `uv_queue_work`. VM code reaches these
+//      HTTP thread, thread spawning. VM code reaches these
 //      through `bun_jsc::Job` or through a struct that holds a `Ticket` for
 //      its in-flight duration; a new direct call site is a new path that has
 //      to be shown to do the same.
@@ -43,13 +45,18 @@ const DOOR = new Set(["src/jsc/VmHandle.rs", "src/jsc/job.rs"]);
 const PATTERNS: [name: string, re: RegExp][] = [
   ["unsafe impl Send", /\bunsafe\s+impl(?:\s*<[^>]*>)?\s+Send\s+for\s+([A-Za-z_][\w:<>, ']*)/g],
   ["unsafe impl Sync", /\bunsafe\s+impl(?:\s*<[^>]*>)?\s+Sync\s+for\s+([A-Za-z_][\w:<>, ']*)/g],
-  ["owned_task!", /\b(?:bun_threading::)?owned_task!\s*\(\s*([A-Za-z_]\w*)/g],
-  ["intrusive_work_task!", /\b(?:bun_threading::)?intrusive_work_task!\s*\(\s*([A-Za-z_]\w*)/g],
-  ["WorkPool::schedule*", /\bWorkPool::(?:schedule|schedule_new|schedule_owned|go)\b/g],
-  ["worker_pool.schedule(Batch)", /\)\s*\.schedule\(\s*(?:bun_threading::thread_pool::)?Batch::from/g],
+  ["unsafe impl Waiter", /\bunsafe\s+impl(?:\s*<[^>]*>)?\s+(?:\w+::)*Waiter\s+for\s+([A-Za-z_][\w:<>, ']*)/g],
+  ["owned_task!", /\b(?:bun_threading::)?owned_task!\s*\(\s*(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)/g],
+  ["intrusive_work_task!", /\b(?:bun_threading::)?intrusive_work_task!\s*\(\s*(?:\[[^\]]*\]\s*)?([A-Za-z_]\w*)/g],
+  ["VmBound<", /\bVmBound<\s*(\w+)/g],
+  ["WorkPool::schedule*", /\bWorkPool::(?:schedule|schedule_new|schedule_owned|go|go_in)\b/g],
+  [
+    "worker_pool.schedule(Batch)",
+    /\)\s*\.schedule\(\s*(?:unsafe\s*\{\s*)?(?:bun_threading::thread_pool::)?Batch::from/g,
+  ],
   ["HTTPThread::schedule", /\bHTTPThread::schedule\s*\(/g],
   ["thread spawn", /\bthread::(?:Builder::new\s*\(|spawn\s*\()/g],
-  ["uv_queue_work", /(?<!fn\s)\buv_queue_work\s*\(/g],
+  ["blocking::spawn", /\bblocking::(?:\{[^}]*\b)?(?:spawn|try_spawn_dedicated)\b/g],
 ];
 
 const tracked: Set<string> | null = (() => {

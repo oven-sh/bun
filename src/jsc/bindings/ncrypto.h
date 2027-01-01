@@ -180,7 +180,7 @@ struct Result final {
         , openssl_error(WTF::move(openssl_error))
     {
     }
-    inline operator bool() const { return has_value; }
+    inline explicit operator bool() const { return has_value; }
 };
 
 // ============================================================================
@@ -257,7 +257,7 @@ public:
 
     inline const EVP_MD* get() const { return md_; }
     inline operator const EVP_MD*() const { return md_; }
-    inline operator bool() const { return md_ != nullptr; }
+    inline explicit operator bool() const { return md_ != nullptr; }
 
     static const Digest FromName(WTF::StringView name);
 
@@ -286,7 +286,7 @@ public:
 
     inline const EVP_CIPHER* get() const { return cipher_; }
     inline operator const EVP_CIPHER*() const { return cipher_; }
-    inline operator bool() const { return cipher_ != nullptr; }
+    inline explicit operator bool() const { return cipher_ != nullptr; }
 
     int getNid() const;
     int getMode() const;
@@ -358,7 +358,7 @@ public:
     Dsa(OSSL3_CONST DSA* dsa);
     NCRYPTO_DISALLOW_COPY_AND_MOVE(Dsa)
 
-    inline operator bool() const { return dsa_ != nullptr; }
+    inline explicit operator bool() const { return dsa_ != nullptr; }
     inline operator OSSL3_CONST DSA*() const { return dsa_; }
 
     const BIGNUM* getP() const;
@@ -379,7 +379,7 @@ public:
     Rsa(OSSL3_CONST RSA* rsa);
     NCRYPTO_DISALLOW_COPY_AND_MOVE(Rsa)
 
-    inline operator bool() const { return rsa_ != nullptr; }
+    inline explicit operator bool() const { return rsa_ != nullptr; }
     inline operator OSSL3_CONST RSA*() const { return rsa_; }
 
     struct PublicKey {
@@ -451,15 +451,15 @@ public:
     ~DataPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return data_ == nullptr; }
-    inline operator bool() const { return data_ != nullptr; }
+    inline explicit operator bool() const { return data_ != nullptr; }
 
     template<typename T = void>
-    inline T* get() const noexcept
+    inline T* get() const noexcept LIFETIME_BOUND
     {
         return static_cast<T*>(data_);
     }
 
-    inline std::span<const uint8_t> span() const { return { get<const uint8_t>(), len_ }; }
+    inline std::span<const uint8_t> span() const LIFETIME_BOUND { return { get<const uint8_t>(), len_ }; }
     inline size_t size() const noexcept { return len_; }
     void reset(void* data = nullptr, size_t len = 0);
     void reset(const Buffer<void>& buffer);
@@ -475,7 +475,7 @@ public:
 
     // Returns a Buffer struct that is a view of the underlying data.
     template<typename T = void>
-    inline operator const Buffer<T>() const
+    inline operator const Buffer<T>() const LIFETIME_BOUND
     {
         return {
             .data = static_cast<T*>(data_),
@@ -512,10 +512,10 @@ public:
     ~BIOPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return bio_ == nullptr; }
-    inline operator bool() const { return bio_ != nullptr; }
-    inline BIO* get() const noexcept { return bio_.get(); }
+    inline explicit operator bool() const { return bio_ != nullptr; }
+    inline BIO* get() const noexcept LIFETIME_BOUND { return bio_.get(); }
 
-    inline operator BUF_MEM*() const
+    inline operator BUF_MEM*() const LIFETIME_BOUND
     {
         BUF_MEM* mem = nullptr;
         if (!bio_) return mem;
@@ -523,7 +523,7 @@ public:
         return mem;
     }
 
-    inline operator BIO*() const { return bio_.get(); }
+    inline operator BIO*() const LIFETIME_BOUND { return bio_.get(); }
 
     void reset(BIO* bio = nullptr);
     BIO* release();
@@ -548,8 +548,8 @@ public:
 
     int operator<=>(const BignumPointer& other) const noexcept;
     int operator<=>(const BIGNUM* other) const noexcept;
-    inline operator bool() const { return bn_ != nullptr; }
-    inline BIGNUM* get() const noexcept { return bn_.get(); }
+    inline explicit operator bool() const { return bn_ != nullptr; }
+    inline BIGNUM* get() const noexcept LIFETIME_BOUND { return bn_.get(); }
     void reset(BIGNUM* bn = nullptr);
     void reset(const unsigned char* data, size_t len);
     BIGNUM* release();
@@ -613,9 +613,9 @@ public:
     {
         return ctx_ == nullptr;
     }
-    inline operator bool() const { return ctx_ != nullptr; }
-    inline EVP_CIPHER_CTX* get() const { return ctx_.get(); }
-    inline operator EVP_CIPHER_CTX*() const { return ctx_.get(); }
+    inline explicit operator bool() const { return ctx_ != nullptr; }
+    inline EVP_CIPHER_CTX* get() const LIFETIME_BOUND { return ctx_.get(); }
+    inline operator EVP_CIPHER_CTX*() const LIFETIME_BOUND { return ctx_.get(); }
     void reset(EVP_CIPHER_CTX* ctx = nullptr);
     EVP_CIPHER_CTX* release();
 
@@ -665,8 +665,8 @@ public:
     {
         return ctx_ == nullptr;
     }
-    inline operator bool() const { return ctx_ != nullptr; }
-    inline EVP_PKEY_CTX* get() const { return ctx_.get(); }
+    inline explicit operator bool() const { return ctx_ != nullptr; }
+    inline EVP_PKEY_CTX* get() const LIFETIME_BOUND { return ctx_.get(); }
     void reset(EVP_PKEY_CTX* ctx = nullptr);
     EVP_PKEY_CTX* release();
 
@@ -801,14 +801,14 @@ public:
 
     bool assign(const ECKeyPointer& eckey);
     bool set(const ECKeyPointer& eckey);
-    operator const EC_KEY*() const;
+    operator const EC_KEY*() const LIFETIME_BOUND;
 
     inline bool operator==(std::nullptr_t) const noexcept
     {
         return pkey_ == nullptr;
     }
-    inline operator bool() const { return pkey_ != nullptr; }
-    inline EVP_PKEY* get() const { return pkey_.get(); }
+    inline explicit operator bool() const { return pkey_ != nullptr; }
+    inline EVP_PKEY* get() const LIFETIME_BOUND { return pkey_.get(); }
     void reset(EVP_PKEY* pkey = nullptr);
     EVP_PKEY* release();
 
@@ -837,8 +837,8 @@ public:
 
     std::optional<uint32_t> getBytesOfRS() const;
     int getDefaultSignPadding() const;
-    operator Rsa() const;
-    operator Dsa() const;
+    operator Rsa() const LIFETIME_BOUND;
+    operator Dsa() const LIFETIME_BOUND;
 
     bool isRsaVariant() const;
     bool isOneShotVariant() const;
@@ -880,8 +880,8 @@ public:
     ~DHPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return dh_ == nullptr; }
-    inline operator bool() const { return dh_ != nullptr; }
-    inline DH* get() const { return dh_.get(); }
+    inline explicit operator bool() const { return dh_ != nullptr; }
+    inline DH* get() const LIFETIME_BOUND { return dh_.get(); }
     void reset(DH* dh = nullptr);
     DH* release();
 
@@ -946,7 +946,7 @@ public:
     inline operator const X509*() const { return cert_; }
 
     inline bool operator==(std::nullptr_t) noexcept { return cert_ == nullptr; }
-    inline operator bool() const { return cert_ != nullptr; }
+    inline explicit operator bool() const { return cert_ != nullptr; }
 
     BIOPointer toPEM() const;
     BIOPointer toDER() const;
@@ -1013,15 +1013,15 @@ public:
     ~X509Pointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return cert_ == nullptr; }
-    inline operator bool() const { return cert_ != nullptr; }
-    inline X509* get() const { return cert_.get(); }
-    inline operator X509*() const { return cert_.get(); }
-    inline operator const X509*() const { return cert_.get(); }
+    inline explicit operator bool() const { return cert_ != nullptr; }
+    inline X509* get() const LIFETIME_BOUND { return cert_.get(); }
+    inline operator X509*() const LIFETIME_BOUND { return cert_.get(); }
+    inline operator const X509*() const LIFETIME_BOUND { return cert_.get(); }
     void reset(X509* cert = nullptr);
     X509* release();
 
-    X509View view() const;
-    operator X509View() const { return view(); }
+    X509View view() const LIFETIME_BOUND;
+    operator X509View() const LIFETIME_BOUND { return view(); }
 
     static WTF::ASCIILiteral ErrorCode(int32_t err);
 
@@ -1040,17 +1040,17 @@ public:
     ~ECDSASigPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return sig_ == nullptr; }
-    inline operator bool() const { return sig_ != nullptr; }
-    inline ECDSA_SIG* get() const { return sig_.get(); }
-    inline operator ECDSA_SIG*() const { return sig_.get(); }
+    inline explicit operator bool() const { return sig_ != nullptr; }
+    inline ECDSA_SIG* get() const LIFETIME_BOUND { return sig_.get(); }
+    inline operator ECDSA_SIG*() const LIFETIME_BOUND { return sig_.get(); }
     void reset(ECDSA_SIG* sig = nullptr);
     ECDSA_SIG* release();
 
     static ECDSASigPointer New();
     static ECDSASigPointer Parse(const Buffer<const unsigned char>& buffer);
 
-    inline const BIGNUM* r() const { return pr_; }
-    inline const BIGNUM* s() const { return ps_; }
+    inline const BIGNUM* r() const LIFETIME_BOUND { return pr_; }
+    inline const BIGNUM* s() const LIFETIME_BOUND { return ps_; }
 
     bool setParams(BignumPointer&& r, BignumPointer&& s);
 
@@ -1073,9 +1073,9 @@ public:
     ~ECGroupPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return group_ == nullptr; }
-    inline operator bool() const { return group_ != nullptr; }
-    inline EC_GROUP* get() const { return group_.get(); }
-    inline operator EC_GROUP*() const { return group_.get(); }
+    inline explicit operator bool() const { return group_ != nullptr; }
+    inline EC_GROUP* get() const LIFETIME_BOUND { return group_.get(); }
+    inline operator EC_GROUP*() const LIFETIME_BOUND { return group_.get(); }
     void reset(EC_GROUP* group = nullptr);
     EC_GROUP* release();
 
@@ -1096,9 +1096,9 @@ public:
     ~ECPointPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return point_ == nullptr; }
-    inline operator bool() const { return point_ != nullptr; }
-    inline EC_POINT* get() const { return point_.get(); }
-    inline operator EC_POINT*() const { return point_.get(); }
+    inline explicit operator bool() const { return point_ != nullptr; }
+    inline EC_POINT* get() const LIFETIME_BOUND { return point_.get(); }
+    inline operator EC_POINT*() const LIFETIME_BOUND { return point_.get(); }
     void reset(EC_POINT* point = nullptr);
     EC_POINT* release();
 
@@ -1124,9 +1124,9 @@ public:
     ~ECKeyPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return key_ == nullptr; }
-    inline operator bool() const { return key_ != nullptr; }
-    inline EC_KEY* get() const { return key_.get(); }
-    inline operator EC_KEY*() const { return key_.get(); }
+    inline explicit operator bool() const { return key_ != nullptr; }
+    inline EC_KEY* get() const LIFETIME_BOUND { return key_.get(); }
+    inline operator EC_KEY*() const LIFETIME_BOUND { return key_.get(); }
     void reset(EC_KEY* key = nullptr);
     EC_KEY* release();
 
@@ -1137,9 +1137,9 @@ public:
     bool generate();
     bool checkKey() const;
 
-    const EC_GROUP* getGroup() const;
-    const BIGNUM* getPrivateKey() const;
-    const EC_POINT* getPublicKey() const;
+    const EC_GROUP* getGroup() const LIFETIME_BOUND;
+    const BIGNUM* getPrivateKey() const LIFETIME_BOUND;
+    const EC_POINT* getPublicKey() const LIFETIME_BOUND;
 
     static ECKeyPointer NewByCurveName(int nid);
 
@@ -1164,9 +1164,9 @@ public:
     ~EVPMDCtxPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return ctx_ == nullptr; }
-    inline operator bool() const { return ctx_ != nullptr; }
-    inline EVP_MD_CTX* get() const { return ctx_.get(); }
-    inline operator EVP_MD_CTX*() const { return ctx_.get(); }
+    inline explicit operator bool() const { return ctx_ != nullptr; }
+    inline EVP_MD_CTX* get() const LIFETIME_BOUND { return ctx_.get(); }
+    inline operator EVP_MD_CTX*() const LIFETIME_BOUND { return ctx_.get(); }
     void reset(EVP_MD_CTX* ctx = nullptr);
     EVP_MD_CTX* release();
 
@@ -1210,9 +1210,9 @@ public:
     ~HMACCtxPointer();
 
     inline bool operator==(std::nullptr_t) noexcept { return ctx_ == nullptr; }
-    inline operator bool() const { return ctx_ != nullptr; }
-    inline HMAC_CTX* get() const { return ctx_.get(); }
-    inline operator HMAC_CTX*() const { return ctx_.get(); }
+    inline explicit operator bool() const { return ctx_ != nullptr; }
+    inline HMAC_CTX* get() const LIFETIME_BOUND { return ctx_.get(); }
+    inline operator HMAC_CTX*() const LIFETIME_BOUND { return ctx_.get(); }
     void reset(HMAC_CTX* ctx = nullptr);
     HMAC_CTX* release();
 

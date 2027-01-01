@@ -9,7 +9,7 @@ use crate::ast::{
 use crate::language::{LanguageOptions, SourceType};
 use crate::semantic::{Declaration, Scope, ScopeKind, Symbol};
 use crate::span::Span;
-use crate::tokens::{skip_trivia, token_len};
+use crate::tokens::{TokenKind, skip_trivia, token_len};
 use smallvec::SmallVec;
 
 /// In a file that can be a script or a module, an `await` outside any function makes the file a module if what follows
@@ -85,6 +85,10 @@ pub fn is_script<'a>(file: &'a File<'a>) -> bool {
 
 /// `ModuleRecord::has_module_syntax`
 pub fn has_module_syntax<'a>(file: &'a File<'a>) -> bool {
+    *(file.lazy.has_module_syntax).get_or_init(|| find_module_syntax(file))
+}
+
+fn find_module_syntax<'a>(file: &'a File<'a>) -> bool {
     let is_module_declaration = |stmt: Stmt| {
         matches!(
             stmt.tag(),
@@ -152,7 +156,7 @@ pub fn is_strict_mode<'a>(scope: Scope<'a>, file: &'a File<'a>) -> bool {
 /// port does that, and so did the rule before ESLint 10. ESLint 8 configurations only have `Promise` if `env` enables
 /// it.
 pub fn checks_name_only(language: &LanguageOptions) -> bool {
-    language.is_oxlint || language.eslint_major < 10
+    language.is_oxlint() || language.eslint_major < 10
 }
 
 /// [`is_global_reference`] for such a rule. Where it [`checks_name_only`], any `e` counts, because the caller has
@@ -396,11 +400,11 @@ pub fn get_function_name_with_kind(func: Func) -> Vec<u8> {
 
 /// The position where oxlint looks for `@ts-ignore` and the like in a line of a comment: after any number of `/`, and
 /// of `*` in a block comment, with whitespace between them.
-pub fn after_comment_decoration(mut line: &[u8], is_block: bool) -> &[u8] {
+pub fn after_comment_decoration(mut line: &[u8], kind: TokenKind) -> &[u8] {
     loop {
         line = match bun_core::strings::trim_unicode_whitespace_start(line) {
             [b'/', after @ ..] => after,
-            [b'*', after @ ..] if is_block => after,
+            [b'*', after @ ..] if kind == TokenKind::Block => after,
             trimmed => return trimmed,
         };
     }

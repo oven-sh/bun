@@ -1,7 +1,7 @@
 # answer	plain	minified	difference	configuration	extension	source
 # answer: + `Removable` says that the statement with MARK in it can be left out when nothing uses it, - that it cannot. Of a statement with several declarations, the one with MARK answers.
 # plain, minified: + `bun build` and `bun build --minify-syntax` leave the statement out, - they keep it, . not asked: nothing of the statement would show in the output.
-# difference: why answer and plain differ. The answer removes more: folded (the folder has a constant or dead code there), table (the table of built-ins knows the value that is read), inert (the statement compiles to nothing), minified (`bun run` leaves it out, as `bun build --minify-syntax` does). The bundler removes more: read (a variable, a field or an export takes a member of a built-in object, which `bun run` reads and the object lists from then on), missed (all else).
+# difference: why answer and plain differ. The answer removes more: folded (the folder has a constant or dead code there), table (the table of built-ins knows the value that is read), inert (the statement compiles to nothing), minified (`bun run` leaves it out, as `bun build --minify-syntax` does). The bundler removes more: read (a variable, a field or an export takes a member that its holder lists from its first read on, and `bun run` reads it), missed (all else).
 # literals and functions
 +	+	+	-	-	ts	const MARK = 1;
 +	+	+	-	-	ts	const MARK = "a";
@@ -33,7 +33,7 @@
 -	-	-	-	-	ts	const MARK = import.meta.env.X;
 -	-	-	-	-	ts	const MARK = import.meta?.url;
 +	+	+	-	-	ts	const MARK = import.meta.main;
--	-	-	-	-	ts	const MARK = import.meta.hot;
++	-	-	folded	-	ts	const MARK = import.meta.hot;
 # names
 +	+	+	-	-	ts	const a = 1; const MARK = a;
 +	+	+	-	-	ts	function f(...a: any[]): any {} let a = f(); const MARK = a;
@@ -54,7 +54,7 @@
 -	+	+	missed	-	ts	const MARK = later ?? 1; const later = 1;
 -	+	+	missed	-	ts	const MARK = later === 1; const later = 1;
 -	+	+	missed	-	ts	const MARK = (later, 1); const later = 1;
--	-	+	-	-	ts	const MARK = [...[later]]; const later = 1;
+-	+	+	missed	-	ts	const MARK = [...[later]]; const later = 1;
 -	-	+	-	-	ts	const MARK = new Set([later]); const later = 1;
 -	-	+	-	-	ts	const MARK = new Map([[later, 1]]); const later = 1;
 -	+	+	missed	-	ts	const MARK = { a: [{ b: [later] }] }; const later = 1;
@@ -72,12 +72,12 @@
 -	+	+	missed	-	ts	const MARK = class extends Later {}; class Later extends Object {}
 -	+	+	missed	-	ts	class MARK extends Later {} class Later extends Object {}
 -	+	+	missed	-	ts	class MARK extends (MARK as any) {}
--	+	+	missed	-	ts	class MARK { [MARK as any]() {} }
--	+	+	missed	-	ts	class MARK { static [MARK as any] = 1; }
+-	-	-	-	-	ts	class MARK { [MARK as any]() {} }
+-	-	-	-	-	ts	class MARK { static [MARK as any] = 1; }
 -	+	+	missed	-	ts	class MARK { static a = [later]; } const later = 1;
 -	+	+	missed	-	ts	class MARK { static { [later]; } } const later = 1;
 -	+	+	missed	-	ts	const MARK = class Inner extends (Inner as any) {};
--	+	+	missed	-	ts	const MARK = class Inner { [Inner as any]() {} };
+-	-	-	-	-	ts	const MARK = class Inner { [Inner as any]() {} };
 -	+	+	missed	-	ts	const MARK = class { static a = class { [later]() {} }; }; const later = 1;
 +	+	+	-	-	ts	let earlier = 1; const MARK = [earlier];
 +	+	+	-	-	ts	class Earlier extends Object {} const MARK = [Earlier];
@@ -123,15 +123,24 @@
 +	+	+	-	-	ts	const MARK = Function;
 +	+	+	-	-	ts	const MARK = Date;
 +	+	+	-	-	ts	const MARK = self;
-+	-	-	table	-	ts	const MARK = Buffer;
+-	-	-	-	-	ts	const MARK = Buffer;
 +	-	-	table	-	ts	const MARK = process;
 +	-	-	table	-	ts	const MARK = Bun;
-+	-	-	table	-	ts	const MARK = WeakRef;
-+	-	-	table	-	ts	const MARK = structuredClone;
-+	-	-	table	-	ts	const MARK = setImmediate;
-+	-	-	table	-	ts	const MARK = SharedArrayBuffer;
-+	-	-	table	-	ts	const MARK = TransformStream;
-+	-	-	table	-	ts	const MARK = global;
+-	-	-	-	-	ts	const MARK = WeakRef;
+-	-	-	-	-	ts	const MARK = structuredClone;
+-	-	-	-	-	ts	const MARK = setImmediate;
+-	-	-	-	-	ts	const MARK = SharedArrayBuffer;
+-	-	-	-	-	ts	const MARK = TransformStream;
+-	-	-	-	-	ts	const MARK = global;
++	.	.	-	-	ts	Date, "MARK";
++	.	.	-	-	ts	Promise, URL, "MARK";
++	.	.	-	-	ts	process, "MARK";
+-	.	.	-	-	ts	structuredClone, "MARK";
+-	.	.	-	-	ts	Buffer, "MARK";
++	+	+	-	-	ts	const MARK = { when: Date };
++	+	+	-	-	ts	const MARK = [URL];
++	+	+	-	-	ts	export default [URL, "MARK"];
++	+	+	-	-	ts	const MARK = { table: Map };
 -	-	-	-	-	ts	const MARK = window;
 -	-	-	-	-	ts	const MARK = gc;
 -	-	-	-	-	ts	const MARK = $vm;
@@ -168,30 +177,37 @@
 -	+	+	read	-	ts	const MARK = Object.keys;
 +	+	+	-	-	ts	const MARK = Math.PI;
 +	+	+	-	-	ts	const MARK = Math.max;
-+	+	+	-	-	ts	const MARK = Math.random;
--	+	+	read	-	ts	const MARK = JSON.parse;
-+	+	+	-	-	ts	const MARK = console.log;
+-	+	+	missed	-	ts	const MARK = Math.random;
+-	+	+	missed	-	ts	const MARK = JSON.parse;
+-	+	+	missed	-	ts	const MARK = console.log;
 +	+	+	-	-	ts	const MARK = Symbol.iterator;
 -	+	+	read	-	ts	const MARK = Reflect.get;
--	+	+	read	-	ts	const MARK = Promise.resolve;
+-	+	+	missed	-	ts	const MARK = Promise.resolve;
 +	+	+	-	-	ts	const MARK = Object.prototype.hasOwnProperty;
 +	+	+	-	-	ts	const MARK = Array.isArray;
 -	+	+	read	-	ts	const MARK = Number.isNaN;
 -	+	+	read	-	ts	const MARK = Symbol.for;
 -	+	+	read	-	ts	const MARK = Object.defineProperty;
--	-	-	-	-	ts	const MARK = Array.prototype.slice;
++	-	-	table	-	ts	const MARK = Array.prototype.slice;
 -	-	-	-	-	ts	const MARK = Date.now;
--	-	-	-	-	ts	const MARK = Number.MAX_SAFE_INTEGER;
++	-	-	table	-	ts	const MARK = Number.MAX_SAFE_INTEGER;
 +	-	-	table	-	ts	const MARK = Object.prototype;
 -	-	-	-	-	ts	const MARK = process.cwd;
 -	-	-	-	-	ts	const MARK = Function.prototype.call;
-+	-	-	table	-	ts	const MARK = globalThis.Object;
+-	-	-	-	-	ts	const MARK = globalThis.Object;
 -	-	-	-	-	ts	const MARK = globalThis.Object.keys;
 -	-	-	-	-	ts	const MARK = String.fromCharCode;
 -	-	+	-	-	ts	const MARK = Object["keys"];
 -	+	+	read	-	ts	class MARK { static a = Object.keys; }
 -	+	+	read	-	ts	const MARK = [Object.keys];
 -	+	+	read	-	ts	const MARK = { a: Object.keys };
+-	+	+	read	-	ts	export default [Reflect.get, "MARK"];
+-	+	+	read	-	ts	function f(...a: any[]): any {} class MARK extends (/* @__PURE__ */ f(Reflect.get)) {}
+-	+	+	read	-	ts	enum MARK { A = typeof Reflect.get === "function" ? 1 : 2 }
+-	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { static { if (!Reflect.get) { f(); } } }
++	+	+	-	-	ts	class MARK { static { Reflect.get; } }
++	+	+	-	-	ts	const MARK = (Reflect.get, 1);
++	+	+	-	-	ts	const MARK = void Reflect.get;
 -	-	-	-	-	ts	const MARK = Buffer.from;
 -	-	-	-	-	ts	const MARK = Bun.serve;
 -	-	-	-	-	ts	const MARK = performance.now;
@@ -204,7 +220,7 @@
 -	-	-	-	-	ts	const MARK = Bun.env;
 -	-	-	-	-	ts	const MARK = Error.stackTraceLimit;
 -	-	-	-	-	ts	const MARK = Object.notThere;
--	-	-	-	-	ts	const MARK = Object?.keys;
+-	+	+	read	-	ts	const MARK = Object?.keys;
 -	-	-	-	-	ts	const MARK = Object.keys.name;
 -	-	-	-	-	ts	const MARK = unknownGlobal.a;
 -	-	-	-	-	ts	const MARK = process.platform;
@@ -241,7 +257,7 @@
 +	+	+	-	-	ts	function f(...a: any[]): any {} const MARK = /* @__PURE__ */ f?.();
 +	+	+	-	-	ts	const MARK = /* @__PURE__ */ (() => { sideEffect(); })();
 +	+	+	-	-	ts	const MARK = /* @__PURE__ */ unknownGlobal();
--	-	-	-	-	ts	const MARK = (() => {})();
+-	+	+	missed	-	ts	const MARK = (() => {})();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = /* a comment */ f();
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = /* @__PURE__ */ f() + f();
 +	+	+	-	-	ts	function f(...a: any[]): any {} /* @__PURE__ */ f("MARK");
@@ -249,16 +265,18 @@
 +	-	+	minified	-	ts	const MARK = new Map();
 +	-	+	minified	-	ts	const MARK = new Set();
 +	-	+	minified	-	ts	const MARK = new Set([1]);
-+	-	+	minified	-	ts	const MARK = new WeakMap();
+-	-	+	-	-	ts	const MARK = new WeakMap();
+-	.	.	-	-	ts	new WeakMap(), "MARK";
 -	-	-	-	-	ts	const MARK = new Error("x");
-+	-	+	minified	-	ts	const MARK = new Date();
+-	-	+	-	-	ts	const MARK = new Date();
+-	.	.	-	-	ts	new Date(), "MARK";
 -	-	-	-	-	ts	const MARK = new Array(1);
 -	-	+	-	-	ts	const MARK = new Object();
 -	-	+	-	-	ts	const MARK = Symbol.for("x");
--	-	-	-	-	ts	const MARK = Symbol("x");
+-	+	+	missed	-	ts	const MARK = Symbol("x");
 -	-	-	-	-	ts	const MARK = Object.freeze({});
--	-	-	-	-	ts	const MARK = Object.create(null);
--	+	+	missed	-	ts	const MARK = "abc".charCodeAt(1);
+-	+	+	missed	-	ts	const MARK = Object.create(null);
++	+	+	-	-	ts	const MARK = "abc".charCodeAt(1);
 -	-	-	-	-	ts	const MARK = Math.max(1, 2);
 -	-	-	-	-	ts	const MARK = String(1);
 -	-	-	-	-	ts	const MARK = Number("1");
@@ -294,7 +312,7 @@
 +	+	+	-	-	ts	const MARK = +"a";
 +	+	+	-	-	ts	const MARK = -Infinity;
 +	-	+	folded	-	ts	const MARK = ~1;
--	-	-	-	-	ts	const MARK = -1n;
+-	+	+	missed	-	ts	const MARK = -1n;
 +	-	+	folded	-	ts	const a = 1; const MARK = -a;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = -a;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; const MARK = +a;
@@ -456,7 +474,7 @@
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = [f()];
 -	-	-	-	-	ts	function f(...a: any[]): any {} const MARK = [1, [f()]];
 -	-	-	-	-	ts	const xs: any[] = []; const MARK = [...xs];
-+	-	+	minified	-	ts	const MARK = [...[1]];
++	+	+	-	-	ts	const MARK = [...[1]];
 -	-	-	-	-	ts	const MARK = [unknownGlobal];
 # objects
 +	+	+	-	-	ts	let a: any = 1, b: any = 2; const MARK = {} as any;
@@ -490,7 +508,7 @@
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { ...{} } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [a]: 1 } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [f()]: 1 } as any;
--	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [Symbol.iterator]: 1 } as any;
+-	+	+	missed	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [Symbol.iterator]: 1 } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [a]() {} } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { a: { b: f() } } as any;
 -	-	-	-	-	ts	let a: any = 1, b: any = 2; function f(...a: any[]): any {} const o: any = { a: 1 }; const MARK = { [{}]: 1 } as any;
@@ -621,8 +639,8 @@
 +	+	+	-	-	ts	const k = "other"; class MARK { static [k]() {} }
 +	+	+	-	-	ts	function f(...a: any[]): any {} class MARK { #a = f(); static #b = 1; #m() {} static #s() {} get #g() { return 1; } }
 -	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { static #b = f(); }
--	-	-	-	-	ts	class MARK { accessor a = 1; }
--	-	-	-	-	ts	class MARK { static accessor a = 1; }
++	+	+	-	-	ts	class MARK { accessor a = 1; }
++	+	+	-	-	ts	class MARK { static accessor a = 1; }
 -	-	-	-	-	ts	function f(...a: any[]): any {} @f class MARK {}
 -	-	-	-	-	ts	function f(...a: any[]): any {} @f() class MARK {}
 -	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { @f m() {} }
@@ -657,7 +675,7 @@
 -	-	-	-	legacy	ts	function f(...a: any[]): any {} class MARK { @f declare a: number; }
 -	-	-	-	legacy	ts	function f(...a: any[]): any {} class MARK { m(@f a: number) {} }
 -	-	-	-	legacy	ts	function f(...a: any[]): any {} class MARK { constructor(@f a: number) {} }
--	.	.	-	legacy	ts	class MARK { accessor a = 1; }
++	+	+	-	legacy	ts	class MARK { accessor a = 1; }
 +	+	+	-	legacy	ts	class MARK { a = 1; static b = 2; }
 # functions
 +	+	+	-	-	ts	function MARK() { sideEffect(); }
@@ -825,7 +843,7 @@
 +	+	+	-	-	ts	enum MARK { A = Math.PI }
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A = f() }
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A, B = f(), C = 1 }
--	-	+	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A = "a".length }
++	-	+	folded	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A = "a".length }
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A = o.x }
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A = unknownGlobal }
 -	-	-	-	-	ts	function f(...a: any[]): any {} const o: any = { a: 1 }; let a = 1; enum MARK { A = f(), B = A }
@@ -891,7 +909,7 @@
 -	.	.	-	-	ts	export * as MARK from "./dep.ts";
 # other statements
 +	.	.	-	-	ts	/* MARK */ ;
-+	-	+	inert	-	ts	"MARK";
++	+	+	-	-	ts	"MARK";
 +	.	.	-	-	ts	/* MARK */ "use strict";
 +	+	+	-	-	ts	const a = 1; "MARK";
 +	+	+	-	-	ts	1, "MARK";

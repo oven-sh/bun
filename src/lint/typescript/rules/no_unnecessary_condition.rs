@@ -111,7 +111,7 @@ fn is_nullish_type(ty: Type) -> bool {
 
 fn is_always_nullish(ty: Type) -> bool {
     // tsgolint's `isAlwaysNullishType` checks the type's own flags, so `void` qualifies and a union doesn't.
-    if ty.file().language().is_oxlint {
+    if ty.file().language().is_oxlint() {
         return ty.has_flags(NULLISH_OR_VOID_FLAG);
     }
     union_constituents(ty).iter().all(is_nullish_type)
@@ -236,13 +236,13 @@ fn is_array_index_expression(node: Expr) -> bool {
         return false;
     };
     // For ESLint it's a `ChainExpression`, for tsgolint the access itself.
-    if node.is_chain_root() && !node.file().language().is_oxlint {
+    if node.is_chain_root() && !node.file().language().is_oxlint() {
         return false;
     }
     // For tsgolint only an index written as a number.
-    let is_literal_index = match node.file().language().is_oxlint {
-        true => index.tag() == ExprTag::Number,
-        false => ast_utils::is_literal(index),
+    let is_literal_index = match node.file().language().tool() {
+        Tool::Oxlint => index.tag() == ExprTag::Number,
+        Tool::Eslint => ast_utils::is_literal(index),
     };
     let parts = union_constituents(get_constrained_type_at_location(obj));
     parts.iter().any(|part| part.is_array_type())
@@ -280,9 +280,9 @@ fn is_nullable_property_type<'a>(obj_type: Type<'a>, property_type: Type<'a>) ->
         && let Some(prop_type) = get_type_of_property_of_name(obj_type, &name, None)
     {
         // tsgolint's `isNullishType`: a property that's `any` or `unknown` doesn't count.
-        return match obj_type.file().language().is_oxlint {
-            true => is_possibly_nullish(prop_type),
-            false => is_nullable_type(prop_type),
+        return match obj_type.file().language().tool() {
+            Tool::Oxlint => is_possibly_nullish(prop_type),
+            Tool::Eslint => is_nullable_type(prop_type),
         };
     }
     let type_name = get_type_name(property_type);
@@ -358,7 +358,7 @@ fn has_possibly_non_nullish_computed_member_property(node: Expr) -> bool {
             .and_then(|name| get_type_of_property_of_name(object_type, &name, None));
         let selected_type = match selected_type {
             // tsgolint's `hasPossiblyNonNullishIndexedRead` also reads through an index signature.
-            None if node.file().language().is_oxlint => get_index_type_of_type(object_type, key_type),
+            None if node.file().language().is_oxlint() => get_index_type_of_type(object_type, key_type),
             selected_type => selected_type,
         };
         let Some(selected_type) = selected_type else {
@@ -393,7 +393,7 @@ fn option_chain_contains_option_array_index(mut node: Expr) -> bool {
 /// tsgolint 7.0 only replaces a type parameter with its constraint. An unresolved conditional type such as `Awaited<T>`
 /// stays as it is, and nothing is reported for it.
 fn tsgolint_is_undecided(e: Expr) -> bool {
-    e.file().language().is_oxlint
+    e.file().language().is_oxlint()
         && union_constituents(e.ty())
             .iter()
             .any(|part| part.has_flags(TypeFlags::CONDITIONAL | TypeFlags::SUBSTITUTION))
@@ -430,10 +430,10 @@ fn tsgolint_resolve_indexed_access_type(ty: Type<'_>) -> Type<'_> {
 /// which only replaces a type parameter with its constraint, not other type variables. `None` for one without a
 /// constraint.
 fn get_resolved_type(e: Expr<'_>) -> Option<Type<'_>> {
-    if !e.file().language().is_oxlint {
+    if !e.file().language().is_oxlint() {
         return Some(get_constrained_type_at_location(e));
     }
-    get_constraint_info(e.ty()).constraint_type.map(tsgolint_resolve_indexed_access_type)
+    get_constraint_info(e.ty()).constraint_type().map(tsgolint_resolve_indexed_access_type)
 }
 
 /// tsgolint's `checkTypeCondition`: returns whether the type is always truthy, and whether it's always falsy. `never`
@@ -577,10 +577,10 @@ fn check_node<'a>(expression: Expr<'a>, cx: &mut Context<'a>) {
     if is_conditional_always_necessary(ty) {
         return;
     }
-    let is_oxlint = cx.language().is_oxlint;
-    let (is_truthy, is_falsy) = match is_oxlint {
-        true => tsgolint_check_type_condition(ty),
-        false => (!is_possibly_falsy(ty), !is_possibly_truthy(ty)),
+    let tool = cx.language().tool();
+    let (is_truthy, is_falsy) = match tool {
+        Tool::Oxlint => tsgolint_check_type_condition(ty),
+        Tool::Eslint => (!is_possibly_falsy(ty), !is_possibly_truthy(ty)),
     };
     let message = if is_type_flag_set(ty, TypeFlags::NEVER) {
         NEVER
@@ -593,7 +593,7 @@ fn check_node<'a>(expression: Expr<'a>, cx: &mut Context<'a>) {
     };
     // oxlint points at the expression whose type it is: the `a` in `!a`. tsgolint doesn't print a literal's type.
     let is_literal = tsgolint_is_self_explanatory(expression);
-    cx.report(if is_oxlint && !is_literal { expression } else { node }, message)
+    cx.report(if tool == Tool::Oxlint && !is_literal { expression } else { node }, message)
         .comments_apply_at(node)
         .labels_with(|labels| {
             if !is_literal {
@@ -646,7 +646,7 @@ fn check_node_for_nullish<'a>(node: Expr<'a>, is_assignment_target: bool, cx: &m
     }
     if is_assignment_target
         && cx.state.is_no_unchecked_indexed_access
-        && cx.language().is_oxlint
+        && cx.language().is_oxlint()
         && tsgolint_reads_index_signature(node)
     {
         return;
@@ -657,7 +657,7 @@ fn check_node_for_nullish<'a>(node: Expr<'a>, is_assignment_target: bool, cx: &m
         NEVER
     } else if !is_possibly_nullish(ty)
         // For tsgolint `a?.[b]` is an access like `a[b]`.
-        && ((is_chain_expression && !cx.language().is_oxlint) || !is_nullable_member_expression(node))
+        && ((is_chain_expression && !cx.language().is_oxlint()) || !is_nullable_member_expression(node))
     {
         // An array element's type doesn't reflect that the index may be out of bounds.
         if !cx.state.is_no_unchecked_indexed_access
@@ -713,7 +713,7 @@ fn check_if_bool_expression_is_necessary_conditional<'a>(
     };
     if let Some(condition_is_true) = condition_is_true {
         // oxlint points at the left operand, which for a `case` is the `switch`'s discriminant.
-        let report_span = if cx.language().is_oxlint { left.outer_span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { left.outer_span() } else { node.span() };
         cx.report(report_span, COMPARISON_BETWEEN_LITERAL_TYPES)
             .comments_apply_at(operator_span(node, (left, right), operator))
             .data("left", left_type.to_text())
@@ -737,9 +737,9 @@ fn check_if_bool_expression_is_necessary_conditional<'a>(
         if matches!(operator, BinOp::EqEq | BinOp::NotEq) {
             flag |= NULLISH_OR_VOID_FLAG;
         }
-        match cx.language().is_oxlint {
-            true => tsgolint_is_comparable(ty, flag),
-            false => is_type_flag_set(ty, flag),
+        match cx.language().tool() {
+            Tool::Oxlint => tsgolint_is_comparable(ty, flag),
+            Tool::Eslint => is_type_flag_set(ty, flag),
         }
     };
     let undefined_or_void = TypeFlags::UNDEFINED | TypeFlags::VOID;
@@ -752,7 +752,7 @@ fn check_if_bool_expression_is_necessary_conditional<'a>(
         // tsgolint 7.0's first label starts where the token before the left operand ends.
         let operand = left.outer_span();
         let start = cx.file().end_of_token_before(operand.start);
-        let report_span = if cx.language().is_oxlint { Span::new(start, operand.end) } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { Span::new(start, operand.end) } else { node.span() };
         cx.report(report_span, NO_OVERLAP_BOOLEAN_EXPRESSION)
             .comments_apply_at(operator_span(node, (left, right), operator))
             .labels_with(|labels| {
@@ -782,7 +782,7 @@ fn is_member_expression_nullable_origin_from_object<'a>(node: Expr<'a>, cx: &Con
         }
         // tsgolint 7.0 looks at every index: `a?.["b"]`.
         ExprKind::Index { obj, index, .. }
-            if matches!(index.kind(), ExprKind::Ident(_)) || node.file().language().is_oxlint =>
+            if matches!(index.kind(), ExprKind::Ident(_)) || node.file().language().is_oxlint() =>
         {
             (obj, Property::Computed(index))
         }
@@ -880,9 +880,9 @@ fn check_optional_chain<'a>(node: Expr<'a>, cx: &mut Context<'a>) {
     };
     // An array element's type doesn't reflect that the index may be out of bounds.
     if !cx.state.is_no_unchecked_indexed_access
-        && match cx.language().is_oxlint {
-            true => tsgolint_has_unguarded_element_access(node_to_check),
-            false => option_chain_contains_option_array_index(node),
+        && match cx.language().tool() {
+            Tool::Oxlint => tsgolint_has_unguarded_element_access(node_to_check),
+            Tool::Eslint => option_chain_contains_option_array_index(node),
         }
     {
         return;
@@ -928,7 +928,7 @@ fn check_optional_chain<'a>(node: Expr<'a>, cx: &mut Context<'a>) {
         ExprKind::Dot { .. } | ExprKind::Index { .. } => Some(get_constrained_type_at_location(node_to_check)),
         _ => None,
     };
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         let is_property_of_call =
             matches!(node_to_check.kind(), ExprKind::Dot { obj, .. } if obj.tag() == ExprTag::Call);
         match tsgolint_type_of(node_to_check) {
@@ -939,7 +939,7 @@ fn check_optional_chain<'a>(node: Expr<'a>, cx: &mut Context<'a>) {
         }
     }
     // `f()?.a`: tsgolint 7.0 uses `f`'s first signature, whichever one is called.
-    if cx.language().is_oxlint
+    if cx.language().is_oxlint()
         && let ExprKind::Call(call) = node_to_check.kind()
         && union_constituents(get_constrained_type_at_location(call.callee())).iter().any(|part| {
             get_call_signatures_of_type(part).first().is_some_and(|it| is_possibly_nullish(it.get_return_type()))
@@ -954,7 +954,7 @@ fn check_optional_chain<'a>(node: Expr<'a>, cx: &mut Context<'a>) {
         return;
     }
     // oxlint points at the expression before the `?.`.
-    let report_span = if cx.language().is_oxlint { node_to_check.outer_span() } else { question_dot_operator };
+    let report_span = if cx.language().is_oxlint() { node_to_check.outer_span() } else { question_dot_operator };
     cx.report(report_span, NEVER_OPTIONAL_CHAIN)
         .comments_apply_at(question_dot_operator)
         .labels_with(|labels| {
@@ -964,6 +964,13 @@ fn check_optional_chain<'a>(node: Expr<'a>, cx: &mut Context<'a>) {
             labels.push(question_dot_operator, "");
         })
         .suggest(SUGGEST_REMOVE_OPTIONAL_CHAIN, |fixer| fixer.replace(question_dot_operator, fix));
+}
+
+/// What a condition always is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Truthiness {
+    Falsy,
+    Truthy,
 }
 
 impl NoUnnecessaryCondition {
@@ -996,10 +1003,10 @@ impl NoUnnecessaryCondition {
         // `any` is assignable to everything. Beyond that, the two types have to be equivalent, or the asserted type has
         // to be a union that the argument's type is a subtype of. A structural subtype whose other members are optional
         // in the asserted type is no reason to report.
-        let is_already_type = match cx.language().is_oxlint {
+        let is_already_type = match cx.language().tool() {
             // tsgolint: the argument's type is the asserted type itself.
-            true => type_of_argument == asserted_type,
-            false => {
+            Tool::Oxlint => type_of_argument == asserted_type,
+            Tool::Eslint => {
                 !type_of_argument.has_flags(TypeFlags::ANY | TypeFlags::UNKNOWN)
                     && type_of_argument.is_assignable_to(asserted_type)
                     && (asserted_type.is_assignable_to(type_of_argument) || asserted_type.is_union())
@@ -1035,7 +1042,7 @@ impl NoUnnecessaryCondition {
             return;
         };
         // tsgolint 7.0 uses the function's return type, even for an inline function.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.tsgolint_check_predicate_function(callback, cx);
             return;
         }
@@ -1063,10 +1070,10 @@ impl NoUnnecessaryCondition {
             return;
         }
         let first_return_type =
-            signatures.first().and_then(|it| get_constraint_info(it.get_return_type()).constraint_type);
+            signatures.first().and_then(|it| get_constraint_info(it.get_return_type()).constraint_type());
         let (mut has_falsy_return_types, mut has_truthy_return_types) = (false, false);
         for signature in signatures {
-            let Some(constraint_type) = get_constraint_info(signature.get_return_type()).constraint_type
+            let Some(constraint_type) = get_constraint_info(signature.get_return_type()).constraint_type()
             else {
                 return;
             };
@@ -1082,29 +1089,30 @@ impl NoUnnecessaryCondition {
                 return;
             }
         }
-        Self::report_predicate_function(callback, !has_falsy_return_types, first_return_type, cx);
+        let truthiness = if has_falsy_return_types { Truthiness::Falsy } else { Truthiness::Truthy };
+        Self::report_predicate_function(callback, truthiness, first_return_type, cx);
     }
 
     /// Reports an array method's callback, whose return type `return_type` is always truthy or always falsy.
     fn report_predicate_function<'a>(
         callback: Expr<'a>,
-        is_truthy: bool,
+        truthiness: Truthiness,
         return_type: Option<Type<'a>>,
         cx: &Context<'a>,
     ) {
         // For an inline function, oxlint points at the body, as it does for a condition.
         let body = match callback.kind() {
-            ExprKind::Fn(function) if cx.language().is_oxlint => match function.body() {
+            ExprKind::Fn(function) if cx.language().is_oxlint() => match function.body() {
                 FnBody::Expr(body) => Some(body.outer_span()),
                 _ => function.body_span(),
             },
             _ => None,
         };
-        let (report_span, message) = match (body, is_truthy) {
-            (Some(body), true) => (body, ALWAYS_TRUTHY),
-            (Some(body), false) => (body, ALWAYS_FALSY),
-            (None, true) => (callback.span(), ALWAYS_TRUTHY_FUNC),
-            (None, false) => (callback.span(), ALWAYS_FALSY_FUNC),
+        let (report_span, message) = match (body, truthiness) {
+            (Some(body), Truthiness::Truthy) => (body, ALWAYS_TRUTHY),
+            (Some(body), Truthiness::Falsy) => (body, ALWAYS_FALSY),
+            (None, Truthiness::Truthy) => (callback.span(), ALWAYS_TRUTHY_FUNC),
+            (None, Truthiness::Falsy) => (callback.span(), ALWAYS_FALSY_FUNC),
         };
         cx.report(report_span, message).labels_with(|labels| {
             let is_literal = matches!(callback.kind(), ExprKind::Fn(function)
@@ -1147,7 +1155,8 @@ impl NoUnnecessaryCondition {
             let return_type = get_constraint_of_type_parameter(return_type).unwrap_or(return_type);
             let (is_truthy, is_falsy) = tsgolint_check_type_condition(return_type);
             if is_truthy || is_falsy {
-                Self::report_predicate_function(callback, is_truthy, Some(return_type), cx);
+                let truthiness = if is_truthy { Truthiness::Truthy } else { Truthiness::Falsy };
+                Self::report_predicate_function(callback, truthiness, Some(return_type), cx);
             }
         }
     }
@@ -1241,7 +1250,7 @@ impl Rule for NoUnnecessaryCondition {
                 CompilerOption::NoUncheckedIndexedAccess,
             ),
             only_used_for_truthiness: AncestorMemo::default(),
-            is_assertion_argument_checked: file.language().is_oxlint && self.check_type_predicates,
+            is_assertion_argument_checked: file.language().is_oxlint() && self.check_type_predicates,
         };
         Some(flags)
     }

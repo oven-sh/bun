@@ -3,7 +3,6 @@
 //! length, so the join-time output buffer can be sized exactly once.
 
 use crate::strings;
-use bun_alloc::AllocError;
 
 // Node and duplicated-string allocations use the global allocator (mimalloc);
 // there is no per-joiner allocator field.
@@ -23,7 +22,7 @@ pub struct StringJoiner<'a> {
 
 enum Node<'a> {
     /// Borrowed for `'a`; the caller's data must stay valid until the joiner's
-    /// last read (`done`/`done_with_end`/`node_slices`/`contains`/`last_byte`).
+    /// last read (`done`/`done_with_end`/`move_to`/`node_slices`/`contains`/`last_byte`).
     Borrowed(&'a [u8]),
     /// Heap-allocated by this joiner (via `push_owned`/`push_cloned`); freed
     /// when the node drops.
@@ -96,69 +95,40 @@ impl<'a> StringJoiner<'a> {
         self.nodes.push(node);
     }
 
-    /// Re-tag every borrowed segment (and `watcher.input`) as `'static` so the
-    /// joiner can be stored in lifetime-free storage and read later (e.g. the
-    /// bundler's deferred `Chunk.intermediate_output`).
-    ///
-    /// # Safety
-    /// Every borrowed segment previously pushed (`push`/`push_static`) and
-    /// `watcher.input` must remain valid — not freed, moved, or reallocated —
-    /// for as long as the returned joiner (or anything it is moved into) is
-    /// alive.
-    pub unsafe fn detach_lifetime(self) -> StringJoiner<'static> {
-        StringJoiner {
-            len: self.len,
-            nodes: self
-                .nodes
-                .into_iter()
-                .map(|node| match node {
-                    Node::Borrowed(slice) => {
-                        // SAFETY: caller contract — the backing storage outlives
-                        // the returned joiner.
-                        Node::Borrowed(unsafe { &*core::ptr::from_ref::<[u8]>(slice) })
-                    }
-                    Node::Owned(boxed) => Node::Owned(boxed),
-                })
-                .collect(),
-            watcher: Watcher {
-                // SAFETY: caller contract — `watcher.input` outlives the
-                // returned joiner.
-                input: unsafe { &*core::ptr::from_ref::<[u8]>(self.watcher.input) },
-                estimated_count: self.watcher.estimated_count,
-                needs_newline: self.watcher.needs_newline,
-            },
-        }
-    }
-
     /// This deinits the string joiner on success, the new string is owned by the caller.
-    pub fn done(&mut self) -> Result<Box<[u8]>, AllocError> {
+    pub fn done(&mut self) -> Box<[u8]> {
         if self.nodes.is_empty() {
             debug_assert!(self.len == 0);
-            return Ok(Box::default());
+            return Box::default();
         }
         let len = self.len;
-        self.len = 0;
 
         // `Vec::with_capacity` + `extend_from_slice` is zero-fill-free
         // (each push is a `memcpy` into spare capacity), and since the final
         // `len == capacity` the `into_boxed_slice` is a no-realloc move.
         let mut out = Vec::<u8>::with_capacity(len);
+        self.move_to(&mut out);
+        debug_assert_eq!(out.len(), len);
+        out.into_boxed_slice()
+    }
+
+    /// For a caller that has reserved the room by itself.
+    pub fn move_to(&mut self, out: &mut Vec<u8>) {
+        self.len = 0;
         for node in self.nodes.drain(..) {
             out.extend_from_slice(node.slice());
             // `drop(node)` frees the buffer when owned.
         }
-        debug_assert_eq!(out.len(), len);
-        Ok(out.into_boxed_slice())
     }
 
     /// Same as `.done`, but appends extra slice `end`
-    pub fn done_with_end(&mut self, end: &[u8]) -> Result<Box<[u8]>, AllocError> {
+    pub fn done_with_end(&mut self, end: &[u8]) -> Box<[u8]> {
         if self.nodes.is_empty() {
             debug_assert!(self.len == 0);
             if !end.is_empty() {
-                return Ok(Box::from(end));
+                return Box::from(end);
             }
-            return Ok(Box::default());
+            return Box::default();
         }
         let len = self.len;
         self.len = 0;
@@ -169,7 +139,7 @@ impl<'a> StringJoiner<'a> {
         }
         debug_assert_eq!(out.len(), len);
         out.extend_from_slice(end);
-        Ok(out.into_boxed_slice())
+        out.into_boxed_slice()
     }
 
     pub fn last_byte(&self) -> u8 {
@@ -217,7 +187,7 @@ mod tests {
         j.push_cloned(&cloned_src);
         drop(cloned_src);
         assert_eq!(j.len, "borrowed static ownedcloned".len());
-        assert_eq!(&*j.done().unwrap(), b"borrowed static ownedcloned");
+        assert_eq!(&*j.done(), b"borrowed static ownedcloned");
         assert_eq!(j.len, 0);
     }
 
@@ -230,16 +200,16 @@ mod tests {
         j.push_cloned(b"");
         assert_eq!(j.len, 0);
         assert_eq!(j.node_slices().count(), 0);
-        assert_eq!(&*j.done().unwrap(), b"");
+        assert_eq!(&*j.done(), b"");
     }
 
     #[test]
     fn done_with_end_appends_suffix() {
         let mut j = StringJoiner::default();
-        assert_eq!(&*j.done_with_end(b"").unwrap(), b"");
-        assert_eq!(&*j.done_with_end(b"suffix").unwrap(), b"suffix");
+        assert_eq!(&*j.done_with_end(b""), b"");
+        assert_eq!(&*j.done_with_end(b"suffix"), b"suffix");
         j.push(b"body");
-        assert_eq!(&*j.done_with_end(b"!\n").unwrap(), b"body!\n");
+        assert_eq!(&*j.done_with_end(b"!\n"), b"body!\n");
     }
 
     #[test]
@@ -261,12 +231,12 @@ mod tests {
         j.push(b"no newline");
         j.ensure_newline_at_end();
         j.ensure_newline_at_end();
-        assert_eq!(&*j.done().unwrap(), b"no newline\n");
+        assert_eq!(&*j.done(), b"no newline\n");
 
         let mut j = StringJoiner::default();
         j.push(b"has newline\n");
         j.ensure_newline_at_end();
-        assert_eq!(&*j.done().unwrap(), b"has newline\n");
+        assert_eq!(&*j.done(), b"has newline\n");
     }
 
     #[test]
@@ -282,27 +252,5 @@ mod tests {
         j.push(b"no match");
         j.push_cloned(b"another KEY");
         assert_eq!(j.watcher.estimated_count, 2);
-    }
-
-    #[test]
-    fn detach_lifetime_round_trips_borrowed_data() {
-        let borrowed = b"KEY borrowed ".to_vec();
-        let input = b"KEY".to_vec();
-        let mut j = StringJoiner {
-            watcher: Watcher {
-                input: &input,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        j.push(&borrowed);
-        j.push_cloned(b"cloned KEY");
-        // SAFETY: `borrowed` and `input` are declared before `detached`, so they outlive it.
-        let mut detached = unsafe { j.detach_lifetime() };
-        assert_eq!(detached.len, "KEY borrowed cloned KEY".len());
-        assert_eq!(detached.watcher.input, b"KEY");
-        assert_eq!(detached.watcher.estimated_count, 2);
-        assert!(detached.watcher.needs_newline);
-        assert_eq!(&*detached.done().unwrap(), b"KEY borrowed cloned KEY");
     }
 }

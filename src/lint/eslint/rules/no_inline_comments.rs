@@ -53,7 +53,7 @@ impl NoInlineComments {
         let before = up_to_last_on_line(head);
         let after = from_first_on_line(text.get(comment.end() as usize..).unwrap_or_default());
         // For oxlint a byte order mark counts as code on the first line.
-        let is_after_mark = cx.language().is_oxlint
+        let is_after_mark = cx.language().is_oxlint()
             && cx.file().has_bom()
             && !strings::contains_js_line_break(head);
         if before.is_none() && after.is_none() && !is_after_mark {
@@ -80,13 +80,13 @@ impl NoInlineComments {
         {
             return;
         }
-        let is_directive = match cx.language().is_oxlint {
-            true => is_directive_for_oxlint(comment),
+        let is_directive = match cx.language().tool() {
+            Tool::Oxlint => is_directive_for_oxlint(comment),
             // Without a config, both tools' directive comments count.
-            false if cx.language().has_no_foreign_config && is_directive_for_oxlint(comment) => {
+            Tool::Eslint if cx.language().has_no_foreign_config() && is_directive_for_oxlint(comment) => {
                 true
             }
-            false => ast_utils::is_directive_comment(&comment),
+            Tool::Eslint => ast_utils::is_directive_comment(&comment),
         };
         if is_directive {
             return;

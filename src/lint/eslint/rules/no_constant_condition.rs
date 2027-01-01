@@ -25,7 +25,7 @@ fn has_yield_from(statement: Stmt, from: u32) -> bool {
 
 /// For oxlint the parentheses around a test are part of it.
 fn report_span(test: Expr) -> Span {
-    if test.file().language().is_oxlint { test.outer_span() } else { test.span() }
+    if test.file().language().is_oxlint() { test.outer_span() } else { test.span() }
 }
 
 impl NoConstantCondition {
@@ -42,7 +42,7 @@ impl NoConstantCondition {
                 // For oxlint `(true)` is a ParenthesizedExpression, not the BooleanLiteral it exempts.
                 if self.check_loops == CheckLoops::AllExceptWhileTrue
                     && test.tag() == ExprTag::True
-                    && !(cx.language().is_oxlint && test.is_parenthesized())
+                    && !(cx.language().is_oxlint() && test.is_parenthesized())
                 {
                     return;
                 }
@@ -53,7 +53,7 @@ impl NoConstantCondition {
             _ => return,
         };
         // oxlint only looks for a `yield` with the default option.
-        let looks_for_yield = !cx.language().is_oxlint || self.check_loops == CheckLoops::AllExceptWhileTrue;
+        let looks_for_yield = !cx.language().is_oxlint() || self.check_loops == CheckLoops::AllExceptWhileTrue;
         if ast_utils::is_constant(test, true) && !(looks_for_yield && has_yield_from(statement, from)) {
             cx.report(report_span(test), UNEXPECTED);
         }

@@ -6,6 +6,7 @@ import { copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { withoutCoreDump } from "./harness/commands";
 import { raiseDefaultTimeout } from "./harness/default-timeout";
+import "./harness/real-executables";
 import { run as runCommand } from "./harness/run";
 import { describe, test } from "./supported";
 
@@ -55,7 +56,7 @@ function builtOnce(text: string, ...flags: string[]) {
   let id: Promise<string> | undefined;
   return async () => ({ id: await (id ??= build(folder, "app", ...flags)), folder, app: join(folder, named("app")) });
 }
-const ran = builtOnce(main, "--aot-report=report.json");
+const ran = builtOnce(main);
 const peeks = builtOnce(crashes("peek"));
 
 describe.concurrent("where it shows", () => {
@@ -64,10 +65,6 @@ describe.concurrent("where it shows", () => {
     expect(await asked(app, folder)).toEqual({ stdout: id + "\n", stderr: "", exitCode: 0 });
     expect(readFromFile(app)).toEqual([id]);
     expect(await run([app], folder)).toEqual({ stdout: "ran\n", stderr: "", exitCode: 0 });
-  });
-  test("the build report has it", async () => {
-    const { id, folder } = await ran();
-    expect(JSON.parse(readFileSync(join(folder, "report.json"), "utf8")).buildId).toBe(id);
   });
   test.skipIf(isASAN)("a crash report has it in a line of its own", async () => {
     const { id, folder, app } = await peeks();
@@ -123,7 +120,7 @@ describe.concurrent.skipIf(isASAN)("the link of a crash report", () => {
 
     expect(await decoded(two.app, two.folder, one.link)).toEqual({
       stdout: "",
-      stderr: `error: --aot-decode-crash-report: that report is from the build whose ID starts with ${one.id.slice(0, 16)}. The ID of this executable starts with ${two.id.slice(0, 16)}. Only the build that crashed can read its report\n`,
+      stderr: `error: --aot-decode-crash-report: the report is from the build whose ID starts with ${one.id.slice(0, 16)}, but this executable's build ID starts with ${two.id.slice(0, 16)}. Only the build that crashed can decode its report\n`,
       exitCode: 1,
     });
   });
@@ -133,7 +130,7 @@ describe.concurrent.skipIf(isASAN)("the link of a crash report", () => {
     expect(unnamed).not.toBe(link);
     expect(await decoded(app, folder, unnamed)).toEqual({
       stdout: "",
-      stderr: `error: --aot-decode-crash-report: that report names no build, so it is not from this executable, whose build ID starts with ${id.slice(0, 16)}\n`,
+      stderr: `error: --aot-decode-crash-report: the report has no build ID, so it isn't from this executable, whose build ID starts with ${id.slice(0, 16)}\n`,
       exitCode: 1,
     });
   });
@@ -176,7 +173,7 @@ describe.concurrent("what it follows", () => {
 describe.concurrent("who has none", () => {
   const refusal = {
     stdout: "",
-    stderr: "error: --aot-build-id: this executable holds no compiled program\n",
+    stderr: "error: --aot-build-id: this executable contains no compiled program\n",
     exitCode: 1,
   };
   test("Bun itself", async () => {

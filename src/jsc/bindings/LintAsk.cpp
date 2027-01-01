@@ -27,7 +27,7 @@ static std::span<const uint8_t> askForLint(JSGlobalObject* globalObject, CallFra
     if (details.isString()) {
         auto text = asString(details)->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        bytes = text.data.utf8();
+        bytes = makeUTF8CString(text.data);
     }
     LintSpan answer = Bun__Lint__ask(globalObject, JSC::toUInt32(kind.asNumber()), bytes.length() ? byteCast<uint8_t>(bytes.span()).data() : nullptr, bytes.length());
     if (!answer.ptr) {
@@ -47,7 +47,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintAskText, (JSGlobalObject * globalObject, CallFram
     auto index = [&](JSValue value, size_t otherwise) { return value.isNumber() ? std::min<size_t>(JSC::toUInt32(value.asNumber()), answer.size()) : otherwise; };
     size_t end = index(callFrame->argument(3), answer.size());
     size_t start = std::min(index(callFrame->argument(2), 0), end);
-    return JSValue::encode(jsString(vm, String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(answer.subspan(start, end - start)))));
+    return JSValue::encode(jsString(vm, String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(answer.subspan(start, end - start))).releaseImpl()));
 }
 
 // `askWords(kind, details, count)`: a `Uint32Array` of the first `count` words of the answer, or of as many as it has.

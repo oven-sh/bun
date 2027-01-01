@@ -1,0 +1,19 @@
+--- a/src/liblsquic/lsquic_full_conn_ietf.c
++++ b/src/liblsquic/lsquic_full_conn_ietf.c
+@@ -1351,6 +1351,8 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
+     conn->ifc_last_tick = now;
+     /* Set the flags early so that correct CID is used for logging */
+     conn->ifc_conn.cn_flags |= LSCONN_IETF;
++    /* bun: cleared once created; lsquic_engine_connect() then queues it */
++    conn->ifc_conn.cn_flags |= LSCONN_NEVER_TICKABLE;
+     conn->ifc_conn.cn_cces = conn->ifc_cces;
+     conn->ifc_conn.cn_n_cces = sizeof(conn->ifc_cces)
+                                                 / sizeof(conn->ifc_cces[0]);
+@@ -1463,6 +1465,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
+             goto full_err;
+         conn->ifc_mflags |= MF_DOING_0RTT;
+     }
++    conn->ifc_conn.cn_flags &= ~LSCONN_NEVER_TICKABLE;  /* bun */
+     conn->ifc_flags |= IFC_CREATED_OK;
+     return &conn->ifc_conn;
+ 

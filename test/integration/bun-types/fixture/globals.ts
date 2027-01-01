@@ -346,3 +346,15 @@ expectType<BunConsumerConvenienceMethods>();
   expectType(a.slice()).is<Blob>();
   expectType(a.slice(1, 2, "text/plain")).is<Blob>();
 }
+
+expectType(await Promise.allKeyed({ count: Promise.resolve(1), text: "text" })).is<{ count: number; text: string }>();
+expectType(await Promise.allSettledKeyed({ count: Promise.resolve(1), text: "text" })).is<{
+  count: PromiseSettledResult<number>;
+  text: PromiseSettledResult<string>;
+}>();
+declare const promisesByName: Readonly<Record<string, Promise<boolean>>>;
+expectType(await Promise.allKeyed(promisesByName)).is<{ [name: string]: boolean }>();
+// @ts-expect-error
+Promise.allKeyed(1);
+// @ts-expect-error
+Promise.allSettledKeyed("text");

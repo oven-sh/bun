@@ -30,6 +30,7 @@ test("CSS bundler should preserve logical border-radius properties", async () =>
     outdir: `${dir}/dist`,
     experimentalCss: true,
     minify: false,
+    cssTarget: ["chrome80", "safari14"],
   } as Bun.BuildConfig);
 
   expect(result.success).toBe(true);
@@ -82,7 +83,7 @@ test("CSS bundler should handle logical border-radius with targets that compile 
     experimentalCss: true,
     minify: false,
     // Target older browsers that don't support logical properties
-    target: "browser",
+    cssTarget: ["chrome80", "safari14"],
   } as Bun.BuildConfig);
 
   expect(result.success).toBe(true);

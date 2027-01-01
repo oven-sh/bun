@@ -320,7 +320,7 @@ describe.concurrent("css module exports", () => {
         export { default as noLocals } from "./no-locals.module.css";
       `,
       "empty.module.css": "",
-      "no-locals.module.css": `div { color: red } :global(.g) { color: red }`,
+      "no-locals.module.css": `div { color: red } :global(.g) { color: red } :global { .reset { margin: 0 } }`,
     });
     expect(await runtimeAndBundled(String(dir))).toEqual({ empty: {}, noLocals: {} });
   });
@@ -364,11 +364,6 @@ describe.concurrent("css module exports", () => {
   test("invalid rules and declarations are skipped", async () => {
     const emptySelector = "Invalid selector. Empty selector is not allowed";
     const cases = {
-      "global-block.module.css": {
-        css: `:global { .reset { margin: 0 } }\n.card { margin: 0 }`,
-        exports: { card: "card_zb_7FQ" },
-        bundler: emptySelector,
-      },
       "global-keyframes.module.css": {
         css: `@keyframes :global(spin) { to { opacity: 1 } }\n.spinner { animation: spin 1s }`,
         exports: { spinner: "spinner_dPaeTg" },
@@ -558,7 +553,7 @@ describe.concurrent("css module exports", () => {
     });
     const { stdout, stderr, exitCode } = await run(String(dir), "e.ts");
     expect({ stdout: normalizeBunSnapshot(stdout, dir), stderr, exitCode }).toEqual({
-      stdout: `BuildMessage: ENOENT reading "<dir>/a.module.css"\n{"b":"b_Kd7Gww"}`,
+      stdout: `BuildMessage: Could not read "<dir>/a.module.css": No such file or directory (ENOENT)\n{"b":"b_Kd7Gww"}`,
       stderr: "",
       exitCode: 0,
     });
@@ -858,4 +853,29 @@ test("css module: a composes chain too deep for the stack is an error", async ()
     ...steps.slice(0, -1).map(([depth]): [number, number] => [depth, depth + 2]),
     [steps.at(-1)![0], "RangeError: Maximum call stack size exceeded."],
   ]);
+});
+
+// A browser drops a whole rule if it doesn't know one of its selectors, but only that selector in the list of :is(). The
+// minifier writes :is(:user-valid) as :user-valid.
+test.concurrent.each([
+  [".a{color:red}.b:is(:user-valid){color:red}", ".a"],
+  [".b:is(:user-valid){color:red}.a{color:red}", ".a"],
+  [".a,.b:is(:user-valid){color:red}", ".a"],
+])("bun build --minify: %s keeps the rule of another selector apart", async (css, selector) => {
+  using dir = tempDir("css-unwrapped-is", { "s.css": css });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "./s.css", "--minify"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const selectors = stdout
+    .trim()
+    .split("}")
+    .filter(Boolean)
+    .map(rule => rule.slice(0, rule.indexOf("{")));
+  expect(selectors).toContain(selector);
+  expect(exitCode).toBe(0);
 });

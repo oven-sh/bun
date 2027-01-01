@@ -536,7 +536,7 @@ fn push_ends_of_remaining_groups<'a>(
 
 /// A name that starts with a capital letter, or consists of `_` and `$`, is likely a factory or a namespace:
 /// `Object.keys(a)`, `_.map(a)`, `$.ajax()`.
-fn is_factory(name: &[u8]) -> bool {
+pub(crate) fn is_factory(name: &[u8]) -> bool {
     match name.split_first() {
         Some((b'_' | b'$', rest)) => rest.iter().all(|b| matches!(b, b'_' | b'$')),
         Some((first, _)) => first.is_ascii_uppercase(),

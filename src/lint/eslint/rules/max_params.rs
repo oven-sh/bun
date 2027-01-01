@@ -66,14 +66,14 @@ impl Config {
 
     #[inline(never)]
     fn check_many<'a, R: Rule>(&self, func: Func<'a>, max: usize, cx: &Cx<'a, R>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let is_checked = match func.kind() {
             FnKind::Decl | FnKind::Expr | FnKind::Arrow | FnKind::FunctionType => true,
             // Without a body it's a `TSEmptyBodyFunctionExpression` or a `TSMethodSignature`. oxlint treats the first
             // as a function.
             FnKind::Method | FnKind::Getter | FnKind::Setter | FnKind::Constructor => {
                 func.has_body()
-                    || is_oxlint && matches!(func.owner(), Node::Member(it) if !it.is_signature())
+                    || tool == Tool::Oxlint && matches!(func.owner(), Node::Member(it) if !it.is_signature())
             }
             _ => false,
         };
@@ -86,20 +86,20 @@ impl Config {
             CountThis::Always => true,
         });
         // oxlint doesn't count a rest parameter.
-        let has_uncounted_rest = is_oxlint && func.params().last().is_some_and(Param::is_rest);
+        let has_uncounted_rest = tool == Tool::Oxlint && func.params().last().is_some_and(Param::is_rest);
         let count =
             func.params().len() + usize::from(counts_this) - usize::from(has_uncounted_rest);
         if count > max {
             // oxlint only uses the function's own name.
-            let name = match (is_oxlint, func.name()) {
-                (false, _) => text::upper_case_first(&ast_utils::get_function_name_with_kind(func))
+            let name = match (tool, func.name()) {
+                (Tool::Eslint, _) => text::upper_case_first(&ast_utils::get_function_name_with_kind(func))
                     .into_owned(),
-                (true, _) if func.is_arrow() => b"Arrow function".to_vec(),
-                (true, Some(name)) => [&b"Function '"[..], name.bytes(), b"'"].concat(),
-                (true, None) => b"Function".to_vec(),
+                (Tool::Oxlint, _) if func.is_arrow() => b"Arrow function".to_vec(),
+                (Tool::Oxlint, Some(name)) => [&b"Function '"[..], name.bytes(), b"'"].concat(),
+                (Tool::Oxlint, None) => b"Function".to_vec(),
             };
             // oxlint reports at the parameters.
-            if is_oxlint && let Some(params) = func.params_span() {
+            if tool == Tool::Oxlint && let Some(params) = func.params_span() {
                 let report = cx.report(params, EXCEED).called_with(func);
                 report
                     .data("name", name)

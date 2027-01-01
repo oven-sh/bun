@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use bun_core::{ZBox, strings, zstr};
+use bun_sys::posix::{Rlimit, RlimitResource, setrlimit};
 use bun_sys::{Fd, File};
 
 pub(crate) struct Limits {
@@ -79,25 +80,26 @@ pub(crate) struct Program<'a> {
     pub(crate) path: &'a [u8],
     pub(crate) text: &'a [u8],
     pub(crate) graph: Fd,
-    pub(crate) hides_function_text: bool,
+    pub(crate) hides_function_source: bool,
     pub(crate) limits: &'a Limits,
 }
 
-/// What a compiled program says when it does something that docs/compiler/compatibility.mdx lists.
-const DOCUMENTED_MESSAGES: [&[u8]; 4] = [
-    b"read-only in a compiled executable",
-    b"Attempted to assign to readonly property",
-    b"this executable was compiled assuming",
-    b"Maximum call stack size exceeded",
-];
+/// What a compiled program says when it refuses a change of a built-in object. test/aot/fuzz/fuzzilli/what-the-page-declares.ts also holds the member that the refusal names against the page's list.
+const REFUSAL_OF_A_CHANGE_TO_A_BUILT_IN: &[u8] =
+    b"because built-in objects are read-only in a compiled executable";
+
+/// How deep the stack goes is nobody's promise where `bun run` itself comes to its end. An executable that alone comes to it has lost a right program.
+const END_OF_THE_STACK: &[u8] = b"Maximum call stack size exceeded";
+
+/// What only a program that runs code from a string may hear.
+const DOCUMENTED_MESSAGES_OF_CODE_FROM_STRINGS: [&[u8]; 2] =
+    [b"was not compiled into this executable", b"Cannot load"];
+const RUNS_CODE_FROM_STRINGS: [&[u8]; 3] = [b"eval(", b"Function(", b"node:vm"];
 
 /// What a program names when its output depends on something that docs/compiler/compatibility.mdx lists, or on the collector.
-const DOCUMENTED_NAMES: [&[u8]; 12] = [
-    b"eval(",
-    b"Function(",
+const DOCUMENTED_NAMES: [&[u8]; 9] = [
     b".caller",
     b".stack",
-    b".message",
     b"WeakRef",
     b"FinalizationRegistry",
     b"import.meta",
@@ -139,7 +141,9 @@ impl Program<'_> {
         if plain.end == End::HitALimit {
             return Verdict::NeitherFinished as u8;
         }
-        if !matches!(compiled.end, End::Signaled(_)) && self.differs_as_documented(&compiled) {
+        if !matches!(compiled.end, End::Signaled(_))
+            && self.differs_as_documented(&compiled, &plain)
+        {
             return Verdict::DocumentedDifference as u8;
         }
         if plain.stdout.is_empty()
@@ -200,12 +204,18 @@ impl Program<'_> {
         );
     }
 
-    fn differs_as_documented(&self, compiled: &Run) -> bool {
-        let says = |message: &&[u8]| {
-            strings::contains(&compiled.stderr, message)
-                || strings::contains(&compiled.stdout, message)
+    fn differs_as_documented(&self, compiled: &Run, plain: &Run) -> bool {
+        let says = |run: &Run, message: &[u8]| {
+            strings::contains(&run.stderr, message) || strings::contains(&run.stdout, message)
         };
-        DOCUMENTED_MESSAGES.iter().any(says)
+        says(compiled, REFUSAL_OF_A_CHANGE_TO_A_BUILT_IN)
+            || says(plain, END_OF_THE_STACK)
+            || (RUNS_CODE_FROM_STRINGS
+                .iter()
+                .any(|name| strings::contains(self.text, name))
+                && DOCUMENTED_MESSAGES_OF_CODE_FROM_STRINGS
+                    .iter()
+                    .any(|message| says(compiled, message)))
             || DOCUMENTED_NAMES
                 .iter()
                 .any(|name| strings::contains(self.text, name))
@@ -229,8 +239,8 @@ impl Program<'_> {
         run(
             &[b"run", self.path],
             &[b"SHM_ID="],
-            self.hides_function_text
-                .then_some(&b"BUN_FUZZILLI_HIDES_FUNCTION_TEXT=1"[..]),
+            self.hides_function_source
+                .then_some(&b"BUN_FUZZILLI_HIDE_FUNCTION_SOURCE=1"[..]),
             None,
             &[self.path, b".plain"].concat(),
             self.limits,
@@ -317,13 +327,8 @@ fn resident_bytes_of(process: libc::pid_t) -> u64 {
     pages.unwrap_or(0) * 4096
 }
 
-fn set_limit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) {
-    let limit = libc::rlimit {
-        rlim_cur: soft,
-        rlim_max: hard,
-    };
-    // SAFETY: the kernel reads one `rlimit`.
-    unsafe { libc::setrlimit(resource, &raw const limit) };
+fn set_limit(resource: RlimitResource, cur: u64, max: u64) {
+    let _ = setrlimit(resource, Rlimit { cur, max });
 }
 
 /// Starts Bun with `arguments` and this process's environment, less the variables that start with one of `removed`.
@@ -366,12 +371,12 @@ fn run(
     let child = unsafe { libc::fork() };
     if child == 0 {
         set_limit(
-            libc::RLIMIT_CPU,
+            RlimitResource::CPU,
             u64::from(limits.cpu_seconds),
             u64::from(limits.cpu_seconds) + 1,
         );
         set_limit(
-            libc::RLIMIT_FSIZE,
+            RlimitResource::FSIZE,
             MAX_OUTPUT_BYTES as u64,
             MAX_OUTPUT_BYTES as u64,
         );
@@ -407,8 +412,7 @@ fn run(
     let mut pause = Duration::from_micros(200);
     let mut hit_a_limit = child < 0;
     let mut status = 0;
-    // SAFETY: the kernel writes one integer.
-    while child > 0 && unsafe { libc::waitpid(child, &raw mut status, libc::WNOHANG) } == 0 {
+    while child > 0 && bun_spawn::ffi::waitpid(child, Some(&mut status), libc::WNOHANG) == 0 {
         std::thread::sleep(pause);
         pause = (pause * 5 / 4).min(Duration::from_millis(10));
         if !hit_a_limit

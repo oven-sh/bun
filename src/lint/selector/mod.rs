@@ -157,10 +157,17 @@ impl Spanned for EsNode<'_> {
     }
 }
 
+/// When a listener is called for a node, in that order.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Phase {
+    Enter,
+    Exit,
+}
+
 /// A compiled selector: ESLint's `ESQueryParsedSelector`.
 pub struct Selector {
     source: Box<[u8]>,
-    is_exit: bool,
+    phase: Phase,
     program: Program,
     root: Id,
     /// The types of nodes that can match. `None` means any.
@@ -202,7 +209,10 @@ impl Selector {
         compile::optimize(&mut program);
         Ok(Selector {
             source: source.into(),
-            is_exit: source.ends_with(b":exit"),
+            phase: match source.ends_with(b":exit") {
+                true => Phase::Exit,
+                false => Phase::Enter,
+            },
             always_matches: compile::always_matches(&program, root),
             tags: match types {
                 Some(types) => types
@@ -224,10 +234,10 @@ impl Selector {
         &self.source
     }
 
-    /// True if it ends with `:exit`.
+    /// `Exit` if it ends with `:exit`.
     #[inline]
-    pub fn is_exit(&self) -> bool {
-        self.is_exit
+    pub fn phase(&self) -> Phase {
+        self.phase
     }
 
     /// The [`crate::ast`] node kinds that can produce a matching node, i.e. what to listen for.

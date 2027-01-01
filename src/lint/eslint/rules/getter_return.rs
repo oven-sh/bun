@@ -174,7 +174,7 @@ impl Rule for GetterReturn {
 impl GetterReturn {
     #[inline(never)]
     fn check<'a>(&self, func: Func<'a>, cx: &Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if is_getter_for_oxlint(func) {
                 self.check_as_oxlint(func, cx);
             }

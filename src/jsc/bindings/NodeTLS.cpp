@@ -10,7 +10,7 @@
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/ArrayConstructor.h"
 #include "libusockets.h"
-#include "bun-usockets/src/internal/internal.h"
+#include "bun-usockets/src/crypto/sni_tree.h"
 
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
@@ -61,7 +61,7 @@ JSC_DEFINE_HOST_FUNCTION(getBundledRootCertificates, (JSC::JSGlobalObject * glob
     size_t size = us_bundled_root_certs_der(&certs, &lens);
     auto rootCertificates = JSC::JSArray::create(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), size);
     for (size_t i = 0; i < size; i++) {
-        rootCertificates->putDirectIndex(globalObject, i, JSC::jsString(vm, pemFromDER({ certs[i], lens[i] }, PEMStyle::RootCertificates)));
+        rootCertificates->putDirectIndex(globalObject, i, JSC::jsString(vm, pemFromDER({ certs[i], lens[i] }, PEMStyle::RootCertificates).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -86,27 +86,27 @@ JSC_DEFINE_HOST_FUNCTION(getExtraCACertificates, (JSC::JSGlobalObject * globalOb
 
     JSC::MarkedArgumentBuffer args;
     for (auto i = 0; i < size; i++) {
-        BIO* bio = BIO_new(BIO_s_mem());
+        auto bio = ncrypto::BIOPointer::NewMem();
         if (!bio) {
+            args.overflowCheckNotNeeded();
             throwOutOfMemoryError(globalObject, scope);
             return {};
         }
 
-        if (PEM_write_bio_X509(bio, sk_X509_value(root_extra_cert_instances, i)) != 1) {
-            BIO_free(bio);
+        if (PEM_write_bio_X509(bio.get(), sk_X509_value(root_extra_cert_instances, i)) != 1) {
+            args.overflowCheckNotNeeded();
             return throwError(globalObject, scope, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "X509 to PEM conversion"_str);
         }
 
         char* bioData = nullptr;
-        long bioLen = BIO_get_mem_data(bio, &bioData);
+        long bioLen = BIO_get_mem_data(bio.get(), &bioData);
         if (bioLen <= 0 || !bioData) {
-            BIO_free(bio);
+            args.overflowCheckNotNeeded();
             return throwError(globalObject, scope, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "Reading PEM data"_str);
         }
 
         auto str = WTF::String::fromUTF8(std::span { bioData, static_cast<size_t>(bioLen) });
-        args.append(JSC::jsString(vm, str));
-        BIO_free(bio);
+        args.append(JSC::jsString(vm, str.impl()));
     }
 
     if (args.hasOverflowed()) {
@@ -130,38 +130,35 @@ JSC_DEFINE_HOST_FUNCTION(getSystemCACertificates, (JSC::JSGlobalObject * globalO
     JSC::MarkedArgumentBuffer args;
     for (size_t i = 0, n = system.lazy ? X509_LAZY_CERT_SET_num(system.lazy) : 0; i < n; i++) {
         const CRYPTO_BUFFER* der = X509_LAZY_CERT_SET_get0_der(system.lazy, i);
-        args.append(JSC::jsString(vm, pemFromDER({ CRYPTO_BUFFER_data(der), CRYPTO_BUFFER_len(der) }, PEMStyle::OpenSSL)));
+        args.append(JSC::jsString(vm, pemFromDER({ CRYPTO_BUFFER_data(der), CRYPTO_BUFFER_len(der) }, PEMStyle::OpenSSL).releaseImpl()));
     }
     STACK_OF(X509)* root_system_cert_instances = system.parsed;
     auto size = sk_X509_num(root_system_cert_instances);
     if (size < 0) size = 0; // no parsed certificates on this platform
 
     for (auto i = 0; i < size; i++) {
-        BIO* bio = BIO_new(BIO_s_mem());
+        auto bio = ncrypto::BIOPointer::NewMem();
         if (!bio) {
+            args.overflowCheckNotNeeded();
             throwOutOfMemoryError(globalObject, scope);
             return {};
         }
         X509* cert = sk_X509_value(root_system_cert_instances, i);
         if (!cert) {
-            BIO_free(bio);
             continue;
         }
-        if (!PEM_write_bio_X509(bio, cert)) {
-            BIO_free(bio);
+        if (!PEM_write_bio_X509(bio.get(), cert)) {
             continue;
         }
 
         char* bioData;
-        long bioLen = BIO_get_mem_data(bio, &bioData);
+        long bioLen = BIO_get_mem_data(bio.get(), &bioData);
         if (bioLen <= 0) {
-            BIO_free(bio);
             continue;
         }
 
         auto str = WTF::String::fromUTF8(std::span { bioData, static_cast<size_t>(bioLen) });
-        args.append(JSC::jsString(vm, str));
-        BIO_free(bio);
+        args.append(JSC::jsString(vm, str.impl()));
     }
 
     if (args.hasOverflowed()) {
@@ -173,6 +170,36 @@ JSC_DEFINE_HOST_FUNCTION(getSystemCACertificates, (JSC::JSGlobalObject * globalO
     RETURN_IF_EXCEPTION(scope, {});
 
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::objectConstructorFreeze(globalObject, rootCertificates)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(getOpenSSLDefaultCertificates, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSC::MarkedArgumentBuffer args;
+    for (X509* cert : us_get_openssl_default_certs()) {
+        uint8_t* der = nullptr;
+        int length = i2d_X509(cert, &der);
+        if (length < 0) {
+            args.overflowCheckNotNeeded();
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
+        auto pem = pemFromDER({ der, static_cast<size_t>(length) }, PEMStyle::OpenSSL);
+        OPENSSL_free(der);
+        args.append(JSC::jsString(vm, pem.releaseImpl()));
+    }
+
+    if (args.hasOverflowed()) {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+
+    auto certificates = JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), args);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::objectConstructorFreeze(globalObject, certificates)));
 }
 
 static int noPasswordCallback(char*, int, int, void*)
@@ -216,7 +243,7 @@ JSC_DEFINE_HOST_FUNCTION(parseCACertificates, (JSC::JSGlobalObject * globalObjec
         if (element.isString()) {
             auto string = element.toWTFString(g);
             RETURN_IF_EXCEPTION(innerScope, );
-            inputs.append(string.utf8());
+            inputs.append(makeUTF8CString(string));
             return;
         }
         if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(element)) {
@@ -298,7 +325,7 @@ JSC_DEFINE_HOST_FUNCTION(parseCACertificates, (JSC::JSGlobalObject * globalObjec
 
     JSC::MarkedArgumentBuffer results;
     for (auto& pem : pems) {
-        results.append(JSC::jsString(vm, pem));
+        results.append(JSC::jsString(vm, pem.impl()));
         if (results.hasOverflowed()) {
             throwOutOfMemoryError(globalObject, scope);
             return {};
@@ -317,11 +344,22 @@ JSC_DEFINE_HOST_FUNCTION(selectServerName, (JSC::JSGlobalObject * globalObject, 
     auto* names = dynamicDowncast<JSC::JSMap>(callFrame->argument(0));
     JSValue servernameValue = callFrame->argument(1);
     if (!names || !servernameValue.isString()) return JSValue::encode(jsUndefined());
-    // The SNI bytes reach JS decoded as Latin-1.
-    Latin1CString servername = servernameValue.toWTFString(globalObject).latin1();
+    String servernameString = servernameValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    // The SNI bytes reach JS decoded as Latin-1.
+    Latin1CString servername;
+    if (servernameString.is8Bit())
+        servername = makeLatin1CString(servernameString);
+    else {
+        // A code unit above 0xFF becomes '?'. makeLatin1CString() would keep its low byte, which can spell another name.
+        std::span<Latin1Character> buffer;
+        servername = Latin1CString::newUninitialized(servernameString.length(), buffer);
+        size_t index = 0;
+        for (char16_t character : servernameString.span16())
+            buffer[index++] = isLatin1(character) ? static_cast<Latin1Character>(character) : Latin1Character { '?' };
+    }
 
-    void* tree = sni_new();
+    sni_node<size_t> tree;
     JSC::MarkedArgumentBuffer values;
     auto* iterator = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), names, JSC::IterationKind::Entries);
     JSValue name, value;
@@ -329,24 +367,21 @@ JSC_DEFINE_HOST_FUNCTION(selectServerName, (JSC::JSGlobalObject * globalObject, 
         auto* string = name.isString() ? asString(name) : nullptr;
         if (!string) continue;
         auto view = string->view(globalObject);
-        if (scope.exception()) [[unlikely]]
-            break;
+        RETURN_IF_EXCEPTION(scope, {});
         // No ClientHello can carry a NUL.
         if (view->contains('\0')) continue;
         values.append(value);
         if (values.hasOverflowed()) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
-            break;
+            return {};
         }
-        sni_add(tree, view->utf8().legacyCStringPointer(), reinterpret_cast<void*>(static_cast<uintptr_t>(values.size())));
+        tree.add(makeUTF8CString(view.data).legacyCStringPointer(), values.size());
     }
-    auto selected = reinterpret_cast<uintptr_t>(sni_find(tree, byteCast<char>(servername.spanIncludingNullTerminator()).data()));
-    sni_free(tree, [](void*) {});
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(selected ? values.at(selected - 1) : jsUndefined());
+    auto* selected = tree.find(byteCast<char>(servername.spanIncludingNullTerminator()).data());
+    return JSValue::encode(selected ? values.at(*selected - 1) : jsUndefined());
 }
 
-// (hash: ArrayBufferView) => void, where hash is the SHA-256 of a DER SubjectPublicKeyInfo.
+// (hash: ArrayBufferView, lastNotBefore?: number, lastNotAfter?: number) => void, where hash is the SHA-256 of a DER SubjectPublicKeyInfo.
 JSC_DEFINE_HOST_FUNCTION(addBlockedSPKIForTesting, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -354,7 +389,15 @@ JSC_DEFINE_HOST_FUNCTION(addBlockedSPKIForTesting, (JSC::JSGlobalObject * global
     auto* hash = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->argument(0));
     if (!hash) return ERR::INVALID_ARG_TYPE(scope, globalObject, "SPKI hash must be a buffer"_s);
     if (hash->byteLength() != SHA256_DIGEST_LENGTH) return ERR::OUT_OF_RANGE(scope, globalObject, "SPKI hash must be 32 bytes"_s);
-    us_add_blocked_spki_for_testing(static_cast<const uint8_t*>(hash->vector()));
+    JSValue lastNotBefore = callFrame->argument(1);
+    if (lastNotBefore.isUndefined()) {
+        us_add_blocked_spki_for_testing(static_cast<const uint8_t*>(hash->vector()));
+    } else {
+        if (!lastNotBefore.isAnyInt()) return ERR::INVALID_ARG_TYPE(scope, globalObject, "lastNotBefore must be an integer"_s);
+        JSValue lastNotAfter = callFrame->argument(2);
+        if (!lastNotAfter.isAnyInt()) return ERR::INVALID_ARG_TYPE(scope, globalObject, "lastNotAfter must be an integer"_s);
+        us_add_distrusted_after_spki_for_testing(static_cast<const uint8_t*>(hash->vector()), lastNotBefore.asAnyInt(), lastNotAfter.asAnyInt());
+    }
     return JSValue::encode(jsUndefined());
 }
 
@@ -379,7 +422,7 @@ JSC_DEFINE_HOST_FUNCTION(takeBoringSSLErrorQueueForTesting, (JSC::JSGlobalObject
     while (uint32_t error = ERR_get_error()) {
         char message[256];
         ERR_error_string_n(error, message, sizeof(message));
-        errors->putDirectIndex(globalObject, errors->length(), jsString(vm, String::fromUTF8(message)));
+        errors->putDirectIndex(globalObject, errors->length(), jsString(vm, String::fromUTF8(message).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, {});
     }
     return JSValue::encode(errors);

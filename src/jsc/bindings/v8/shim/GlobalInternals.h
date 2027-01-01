@@ -2,9 +2,11 @@
 
 #include "BunClientData.h"
 #include <wtf/HashMap.h>
+#include <wtf/SegmentedVector.h>
 #include <wtf/Vector.h>
 
 #include "../V8Isolate.h"
+#include "Handle.h"
 #include "Oddball.h"
 
 namespace Bun {
@@ -16,11 +18,16 @@ namespace v8 {
 namespace shim {
 
 class HandleScopeBuffer;
-struct Handle;
 
 class GlobalInternals : public JSC::JSCell {
 public:
     using Base = JSC::JSCell;
+
+    static constexpr JSC::DestructionMode needsDestruction = JSC::NeedsDestruction;
+    static void destroy(JSC::JSCell* cell)
+    {
+        static_cast<GlobalInternals*>(cell)->GlobalInternals::~GlobalInternals();
+    }
 
     static GlobalInternals* create(JSC::VM& vm, JSC::Structure* structure, Zig::GlobalObject* globalObject);
 
@@ -34,7 +41,7 @@ public:
     {
         if constexpr (mode == JSC::SubspaceAccess::Concurrently)
             return nullptr;
-        return WebCore::subspaceForImpl<GlobalInternals, WebCore::UseCustomHeapCellType::No>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForV8GlobalInternals, m_subspaceForV8GlobalInternals));
+        return WebCore::subspaceForImpl<GlobalInternals, WebCore::UseCustomHeapCellType::Yes>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForV8GlobalInternals, m_subspaceForV8GlobalInternals));
     }
 
     JSC::Structure* objectTemplateStructure(JSC::JSGlobalObject* globalObject) const
@@ -54,6 +61,9 @@ public:
 
     // Returns the scope for v8::Global handles. It's never closed.
     HandleScopeBuffer* globalHandles();
+
+    // Returns the slot for a new v8::Global that holds `value`.
+    TaggedPointer* createGlobalSlot(TaggedPointer value);
 
     // Returns the innermost open scope's V8 handles (GlobalObject::m_currentHandleScopeImpl). Like V8,
     // aborts if no scope is open. Bun opens a scope around every native callback it makes.
@@ -109,7 +119,7 @@ public:
     WTF::Vector<std::pair<Isolate::GCCallbackWithData, void*>>& gcEpilogueCallbacks() { return m_gcEpilogueCallbacks; }
     WTF::Vector<std::pair<NearHeapLimitCallback, void*>>& nearHeapLimitCallbacks() { return m_nearHeapLimitCallbacks; }
 
-    // MakeWeak/ClearWeak bookkeeping: global-handle slot (in globalHandles()) to
+    // MakeWeak/ClearWeak bookkeeping: global-handle slot (from createGlobalSlot()) to
     // the parameter passed to MakeWeak.
     WTF::HashMap<uintptr_t*, void*>& weakHandleParameters() { return m_weakHandleParameters; }
 
@@ -127,10 +137,9 @@ private:
     JSC::LazyClassStructure m_functionTemplateStructure;
     JSC::LazyClassStructure m_v8FunctionStructure;
     WTF::HashMap<void*, EscapeReservation> m_escapeReservations;
-    // No inline capacity, because in-cell inline Vector storage would leave stale ASAN container
-    // annotations behind (this cell is swept without running destructors).
     WTF::Vector<TaggedPointer*> m_activeReturnValueSlots;
     JSC::LazyProperty<GlobalInternals, Bun::HandleScopeImpl> m_globalHandles;
+    WTF::SegmentedVector<GlobalNode, 32> m_globalNodes;
 
     WTF::Vector<std::pair<Isolate::GCCallbackWithData, void*>> m_gcPrologueCallbacks;
     WTF::Vector<std::pair<Isolate::GCCallbackWithData, void*>> m_gcEpilogueCallbacks;

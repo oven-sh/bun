@@ -1,7 +1,8 @@
 use core::cell::Cell;
 
 use bun_collections::VecExt;
-use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult};
+use bun_core::LosslessFrom;
+use bun_jsc::{JSValue, JsCell, JsResult};
 use bun_ptr::RefPtr;
 
 use crate::webcore::blob::store::StoreExt as _;
@@ -11,7 +12,6 @@ use crate::webcore::streams;
 
 pub struct ByteBlobLoader {
     pub offset: Cell<blob::SizeType>,
-    // LIFETIMES.tsv: SHARED — ref() on setup, deref() in clearData
     pub(crate) store: JsCell<Option<RefPtr<Store>>>,
     pub(crate) chunk_size: blob::SizeType,
     pub(crate) remain: Cell<blob::SizeType>,
@@ -42,12 +42,12 @@ pub(crate) type Source = readable_stream::NewSource<ByteBlobLoader>;
 impl readable_stream::SourceContext for ByteBlobLoader {
     crate::source_context_codegen!(js_BlobInternalReadableStreamSource);
 
-    fn on_start(&self) -> streams::Start {
+    fn on_start(self: &Source) -> streams::Start {
         // `streams::BlobSizeType` and `blob::SizeType` are both u64 in the Rust port.
         streams::Start::ChunkSize(self.chunk_size)
     }
 
-    fn on_pull(&self, buffer: &mut [u8], array: JSValue) -> streams::Result {
+    fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], array: JSValue) -> streams::Result<'a> {
         array.ensure_still_alive();
         let _keep = bun_jsc::EnsureStillAlive(array);
         if self.store.get().is_none() || self.done.get() {
@@ -64,7 +64,7 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         debug_assert!(buffer.as_ptr() != rest.as_ptr());
         buffer[..take].copy_from_slice(&rest[..take]);
 
-        let copied = blob::SizeType::try_from(take).expect("int cast");
+        let copied = blob::SizeType::lossless_from(take);
         self.remain.set(self.remain.get().saturating_sub(copied));
         self.offset.set(self.offset.get().saturating_add(copied));
         if self.remain.get() == 0 {
@@ -80,15 +80,11 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         })
     }
 
-    fn on_cancel(&self) {
+    fn on_cancel(self: &Source) {
         self.clear_data();
     }
 
-    fn deinit_fn(&self) {
-        self.clear_data();
-    }
-
-    fn drain_internal_buffer(&self) -> Vec<u8> {
+    fn drain_internal_buffer(self: &Source) -> Vec<u8> {
         let rest = self.remaining();
 
         // A single owning copy (avoids a `ManuallyDrop` borrow dance).
@@ -116,14 +112,12 @@ impl readable_stream::SourceContext for ByteBlobLoader {
     }
 
     fn to_buffered_value(
-        &self,
+        self: &Source,
         cx: &bun_jsc::JsThread<'_>,
         action: streams::BufferActionTag,
     ) -> JsResult<JSValue> {
-        if let Some(mut blob) = self.to_any_blob(cx.global()) {
-            let result = blob.to_promise(cx, action);
-            blob.detach();
-            return result;
+        if let Some(mut blob) = self.to_any_blob() {
+            return blob.to_promise(cx, action);
         }
 
         // globalThis.ERR(.BODY_ALREADY_USED, "...", .{}).reject()
@@ -137,11 +131,8 @@ impl readable_stream::SourceContext for ByteBlobLoader {
     }
 }
 
-bun_core::impl_field_parent! { ByteBlobLoader => Source.context; fn shared parent; }
-
 impl ByteBlobLoader {
-    pub(crate) fn setup(&mut self, blob: &Blob, user_chunk_size: blob::SizeType) {
-        // In-place init — `self` is a pre-allocated slot inside `Source`.
+    pub(crate) fn new(blob: &Blob, user_chunk_size: blob::SizeType) -> Self {
         let store = blob.store.get().as_ref().unwrap().clone();
         // `Blob` is not `Clone`, so use the non-mutating `resolved_size()` helper.
         let (offset, size) = blob.resolved_size();
@@ -150,7 +141,7 @@ impl ByteBlobLoader {
         } else {
             blob::BlobContentType::default()
         };
-        *self = ByteBlobLoader {
+        ByteBlobLoader {
             offset: Cell::new(offset),
             store: JsCell::new(Some(store)),
             chunk_size: (if user_chunk_size > 0 {
@@ -162,7 +153,7 @@ impl ByteBlobLoader {
             remain: Cell::new(size),
             done: Cell::new(false),
             content_type: JsCell::new(content_type),
-        };
+        }
     }
 
     /// The bytes `drain_internal_buffer` and `on_pull` have yet to hand over.
@@ -170,27 +161,23 @@ impl ByteBlobLoader {
         let Some(store) = self.store.get() else {
             return &[];
         };
-        let view = store.shared_view();
-        let view = &view[(self.offset.get() as usize).min(view.len())..];
-        &view[..view.len().min(self.remain.get() as usize)]
+        store.view(self.offset.get(), self.remain.get())
     }
 
-    pub(crate) fn to_any_blob(&self, global: &JSGlobalObject) -> Option<blob::Any> {
+    pub(crate) fn to_any_blob(self: &Source) -> Option<blob::Any> {
         // Take ownership via detach_store() up front.
-        let store = self.detach_store()?;
+        let mut store = self.detach_store()?;
         if self.offset.get() == 0
             && self.remain.get() == store.size()
             && self.content_type.get().is_empty()
         {
-            // SAFETY: `RefPtr<Store>` deref is `&Store`; `to_any_blob` needs `&mut` to move bytes out.
-            // We hold the only outstanding ref (just detached) so exclusive access is sound.
-            if let Some(blob) = unsafe { (*store.as_ptr()).to_any_blob() } {
+            if let Some(blob) = Store::to_any_blob(&mut store) {
                 drop(store);
                 return Some(blob);
             }
         }
 
-        let blob = Blob::init_with_store(store, global);
+        let blob = Blob::init_with_store(store);
         blob.offset.set(self.offset.get());
         blob.size.set(self.remain.get());
 
@@ -202,7 +189,7 @@ impl ByteBlobLoader {
             blob.content_type.set(ct);
         }
 
-        self.parent().is_closed.set(true);
+        self.is_closed.set(true);
         Some(blob::Any::Blob(blob))
     }
 
@@ -218,7 +205,7 @@ impl ByteBlobLoader {
         self.content_type.set(blob::BlobContentType::default());
 
         if let Some(store) = self.store.take() {
-            drop(store); // store.deref()
+            drop(store);
         }
     }
 }

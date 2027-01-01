@@ -13,7 +13,9 @@
 
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/Identifier.h>
+#include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/BuiltinUtils.h>
+#include <wtf/text/SymbolRegistry.h>
 #include "BunBuiltinNames+extras.h"
 
 namespace WebCore {
@@ -38,8 +40,6 @@ using namespace JSC;
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
     macro(abort) \
-    macro(addAbortAlgorithmToSignal) \
-    macro(armedTimeout) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
@@ -65,11 +65,11 @@ using namespace JSC;
     macro(ctimeMs) \
     macro(data) \
     macro(decode) \
+    macro(defaultTimeout) \
     macro(dest) \
     macro(detail) \
     macro(dirname) \
     macro(document) \
-    macro(domain) \
     macro(drain) \
     macro(encoding) \
     macro(end) \
@@ -83,26 +83,26 @@ using namespace JSC;
     macro(evaluateCommonJSModule) \
     macro(evictIsolationSourceProviderCache) \
     macro(exchange) \
-    macro(expires) \
     macro(exports) \
     macro(extname) \
     macro(fastPath) \
     macro(fatal) \
     macro(fd) \
+    macro(fdIsWriteOnly) \
     macro(filename) \
+    macro(filesThatThrew) \
     macro(flush) \
     macro(format) \
     macro(globScan) \
     macro(globScanSync) \
     macro(handleEvent) \
-    macro(hasWaitingResponses) \
     macro(headers) \
     macro(highWaterMark) \
     macro(host) \
     macro(hostDefinedImportType) \
     macro(hostname) \
-    macro(httpOnly) \
     macro(ignoreBOM) \
+    macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
     macro(initialExports) \
@@ -110,7 +110,6 @@ using namespace JSC;
     macro(internalMessage) \
     macro(internalModuleRegistry) \
     macro(internalRequire) \
-    macro(isAbortSignal) \
     macro(isAbsolute) \
     macro(isEqualNode) \
     macro(isOpen) \
@@ -130,7 +129,6 @@ using namespace JSC;
     macro(makeErrorWithCode) \
     macro(makeGetterTypeError) \
     macro(masked) \
-    macro(maxAge) \
     macro(maxHeaderPairs) \
     macro(metafileJson) \
     macro(method) \
@@ -152,14 +150,11 @@ using namespace JSC;
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
-    macro(ownWritableState) \
     macro(parse) \
-    macro(partitioned) \
     macro(path) \
     macro(paths) \
     macro(peekPromiseSettledValue) \
     macro(peekPromiseStatus) \
-    macro(pipelinedResponses) \
     macro(pokePromiseAsHandled) \
     macro(port) \
     macro(prev) \
@@ -169,13 +164,11 @@ using namespace JSC;
     macro(processBindingConstants) \
     macro(pull) \
     macro(rawHeaders) \
-    macro(read) \
     macro(readable) \
-    macro(readableMark) \
     macro(readableType) \
     macro(redirect) \
     macro(relative) \
-    macro(removeAbortAlgorithmFromSignal) \
+    macro(requestListener) \
     macro(require) \
     macro(requireCacheCompiledEntry) \
     macro(requireCacheDidDelete) \
@@ -188,8 +181,6 @@ using namespace JSC;
     macro(resolveSync) \
     macro(resumeUnlessFlowing) \
     macro(runTail) \
-    macro(sameSite) \
-    macro(secure) \
     macro(self) \
     macro(setColumnNameTransform) \
     macro(sharedFd) \
@@ -209,6 +200,7 @@ using namespace JSC;
     macro(textEncoderStreamEncoder) \
     macro(toClass) \
     macro(toNamespacedPath) \
+    macro(traceRequire) \
     macro(transform) \
     macro(type) \
     macro(updateRef) \
@@ -218,7 +210,6 @@ using namespace JSC;
     macro(webStreamClosedPromise) \
     macro(webStreamControllerError) \
     macro(writable) \
-    macro(writableMark) \
     macro(writableType) \
     macro(write) \
     macro(writer) \
@@ -229,17 +220,13 @@ using namespace JSC;
 // Among the names above: those that only src/js reads and writes, never native code. A property under one of them is an
 // ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
 #define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
-    macro(armedTimeout) \
     macro(exchange) \
-    macro(hasWaitingResponses) \
+    macro(ignoresNonReadEvents) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
-    macro(ownWritableState) \
-    macro(pipelinedResponses) \
-    macro(readableMark) \
-    macro(resumeUnlessFlowing) \
-    macro(writableMark)
+    macro(requestListener) \
+    macro(resumeUnlessFlowing)
 
 class BunBuiltinNames {
     WTF_MAKE_NONCOPYABLE(BunBuiltinNames);
@@ -270,16 +257,15 @@ public:
     const JSC::Identifier& publicName(Name name) const { return m_publicNames[static_cast<size_t>(name)]; }
     const JSC::Identifier& privateName(Name name) const { return m_privateNames[static_cast<size_t>(name)]; }
 
-    const JSC::Identifier& resolvePublicName() const { return m_vm.propertyNames->resolve;}
+    const JSC::Identifier& resolvePublicName() const { return JSC::Identifiers::resolveAtom();}
     const JSC::Identifier& inspectCustomPublicName() {
         if (m_inspectCustomPublicName.isEmpty()) [[unlikely]] {
-            m_inspectCustomPublicName = Identifier::fromUid(m_vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s));
+            m_inspectCustomPublicName = Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.util.inspect.custom"_si));
         }
         return m_inspectCustomPublicName;
     }
 
 private:
-    JSC::VM& m_vm;
     JSC::Identifier m_inspectCustomPublicName {};
     std::array<JSC::Identifier, count> m_publicNames;
     std::array<JSC::Identifier, count> m_privateNames;

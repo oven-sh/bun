@@ -6,6 +6,7 @@ use crate::run::Fatal;
 use crate::{fs, paths};
 use bun_core::printer::json_stringify;
 use bun_lint::context::Severity;
+use bun_lint::language::Tool;
 use bun_lint::linter::{LintMessage, RuleId, Suppression, parse_rule_id};
 use bun_lint::options::Json;
 use std::io::Write;
@@ -14,6 +15,13 @@ pub(crate) const DEFAULT_FILE_NAME: &[u8] = b"eslint-suppressions.json";
 /// The same file's name with an oxlint config.
 pub(crate) const OXLINT_FILE_NAME: &[u8] = b"oxlint-suppressions.json";
 
+/// What saving the file did to it.
+#[derive(Copy, Clone)]
+pub(crate) enum Saved {
+    Created,
+    Updated,
+}
+
 /// The error count per rule.
 type ByRule = Vec<(Vec<u8>, u64)>;
 
@@ -21,12 +29,12 @@ type ByRule = Vec<(Vec<u8>, u64)>;
 #[derive(Default)]
 pub(crate) struct Suppressions(Vec<(Vec<u8>, ByRule)>);
 
-/// Returns the file's name for `message`'s rule. `None` if it can't be suppressed. With `is_oxlint`, the file is
+/// Returns the file's name for `message`'s rule. `None` if it can't be suppressed. With `Tool::Oxlint`, the file is
 /// oxlint's. It uses oxlint's diagnostic names, `typescript/array-type` for `typescript(array-type)`, and has no
 /// entries for type checker errors.
-pub(crate) fn rule_of(message: &LintMessage, is_oxlint: bool) -> Option<Vec<u8>> {
+pub(crate) fn rule_of(message: &LintMessage, tool: Tool) -> Option<Vec<u8>> {
     let id = message.rule_id.as_ref()?;
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         return Some(id.to_vec());
     }
     if matches!(id, RuleId::Unknown(_)) {
@@ -41,12 +49,12 @@ pub(crate) fn rule_of(message: &LintMessage, is_oxlint: bool) -> Option<Vec<u8>>
 }
 
 /// `countViolationsByRule`
-fn count_violations(messages: &[LintMessage], is_oxlint: bool) -> ByRule {
+fn count_violations(messages: &[LintMessage], tool: Tool) -> ByRule {
     let mut counts: ByRule = Vec::new();
     for rule in messages
         .iter()
         .filter(|it| it.severity == Severity::Error)
-        .filter_map(|it| rule_of(it, is_oxlint))
+        .filter_map(|it| rule_of(it, tool))
     {
         match counts.iter_mut().find(|it| it.0 == rule) {
             Some(entry) => entry.1 += 1,
@@ -129,11 +137,11 @@ impl Suppressions {
         results: &[FileResult],
         cwd: &[u8],
         rules: Option<&[Vec<u8>]>,
-        is_oxlint: bool,
+        tool: Tool,
     ) {
         for result in results {
             let relative = paths::relative(cwd, &paths::from_native(&result.path));
-            for (rule, count) in count_violations(&result.messages, is_oxlint) {
+            for (rule, count) in count_violations(&result.messages, tool) {
                 if rules.is_none_or(|rules| rules.contains(&rule)) {
                     *entry(entry(&mut self.0, &relative), &rule) = count;
                 }
@@ -142,19 +150,14 @@ impl Suppressions {
     }
 
     /// `applySuppressions`. Returns the unused suppressions.
-    pub(crate) fn apply(
-        &self,
-        results: &mut [FileResult],
-        cwd: &[u8],
-        is_oxlint: bool,
-    ) -> Suppressions {
+    pub(crate) fn apply(&self, results: &mut [FileResult], cwd: &[u8], tool: Tool) -> Suppressions {
         let mut unused = Suppressions::default();
         for result in results {
             let relative = paths::relative(cwd, &paths::from_native(&result.path));
             let Some((_, suppressed)) = self.0.iter().find(|it| it.0 == relative) else {
                 continue;
             };
-            let violations = count_violations(&result.messages, is_oxlint);
+            let violations = count_violations(&result.messages, tool);
             let mut was_suppressed = false;
             for (rule, count) in &violations {
                 let Some(&(_, tolerated)) = suppressed.iter().find(|it| it.0 == *rule) else {
@@ -165,9 +168,9 @@ impl Suppressions {
                     let (mut hidden, remaining): (Vec<_>, Vec<_>) =
                         std::mem::take(&mut result.messages)
                             .into_iter()
-                            .partition(|it| rule_of(it, is_oxlint).as_ref() == Some(rule));
+                            .partition(|it| rule_of(it, tool).as_ref() == Some(rule));
                     for message in &mut hidden {
-                        message.suppressions = vec![Suppression::file()];
+                        message.extras_mut().suppressions = vec![Suppression::file()];
                     }
                     result.messages = remaining;
                     result.suppressed.append(&mut hidden);

@@ -234,8 +234,8 @@ static void buildProfileTree(JSC::VM& vm, CpuProfileImpl& profile, int64_t start
             if (it == nodeByKey.end()) {
                 auto owned = makeUnique<CpuProfileNodeImpl>();
                 owned->id = nextNodeId++;
-                owned->functionName = functionName.utf8();
-                owned->scriptResourceName = url.utf8();
+                owned->functionName = makeUTF8CString(functionName);
+                owned->scriptResourceName = makeUTF8CString(url);
                 owned->scriptId = scriptId;
                 owned->lineNumber = line;
                 owned->columnNumber = column;
@@ -320,7 +320,7 @@ Local<String> CpuProfileNode::GetFunctionName() const
     Isolate* isolate = Isolate::GetCurrent();
     auto& vm = isolate->vm();
     const auto& name = toImpl(this)->functionName;
-    JSC::JSString* js = JSC::jsString(vm, WTF::String::fromUTF8(name.span()));
+    JSC::JSString* js = JSC::jsString(vm, WTF::String::fromUTF8(name.span()).releaseImpl());
     return isolate->currentHandleScope()->createLocal<String>(vm, js);
 }
 
@@ -339,7 +339,7 @@ Local<String> CpuProfileNode::GetScriptResourceName() const
     Isolate* isolate = Isolate::GetCurrent();
     auto& vm = isolate->vm();
     const auto& name = toImpl(this)->scriptResourceName;
-    JSC::JSString* js = JSC::jsString(vm, WTF::String::fromUTF8(name.span()));
+    JSC::JSString* js = JSC::jsString(vm, WTF::String::fromUTF8(name.span()).releaseImpl());
     return isolate->currentHandleScope()->createLocal<String>(vm, js);
 }
 
@@ -400,7 +400,7 @@ Local<String> CpuProfile::GetTitle() const
 {
     Isolate* isolate = Isolate::GetCurrent();
     auto& vm = isolate->vm();
-    JSC::JSString* js = JSC::jsString(vm, toImpl(this)->m_title);
+    JSC::JSString* js = JSC::jsString(vm, toImpl(this)->m_title.impl());
     return isolate->currentHandleScope()->createLocal<String>(vm, js);
 }
 
@@ -483,7 +483,7 @@ void CpuProfiler::SetSamplingInterval(int us)
 
 static WTF::String titleString(shim::CpuProfilerImpl* impl, Local<String> title)
 {
-    return title->localToJSString()->value(impl->m_isolate->globalObject());
+    return WTF::String { title->localToJSString()->value(impl->m_isolate->globalObject())->get() };
 }
 
 CpuProfilingResult CpuProfiler::Start(Local<String> title, CpuProfilingMode, bool record_samples, unsigned)

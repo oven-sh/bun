@@ -21,6 +21,10 @@ console.log(<Component message="Hello world!" />);
 
 Bun reads your `tsconfig.json` or `jsconfig.json` to determine how to perform the JSX transform internally. If you'd rather not use either, you can set the same options in [`bunfig.toml`](/runtime/bunfig).
 
+An option that you set in `bunfig.toml`, with a `--jsx-*` flag, or in the `jsx` option of [`Bun.build`](/bundler#jsx) takes precedence over the same option in your project's `tsconfig.json` (the nearest one to the working directory) and the files it extends. A `tsconfig.json` in a subdirectory or a dependency keeps the options it sets itself, and so does one that you pass explicitly, such as with `--tsconfig-override`.
+
+The runtime, factory, fragment and import source from `bunfig.toml` or a flag also apply to the HTML routes of `Bun.serve()`, unless you pass `--tsconfig-override`. There, the mode of the server selects the development or production runtime.
+
 Bun respects the following compiler options.
 
 ### [`jsx`](https://www.typescriptlang.org/tsconfig#jsx)
@@ -36,7 +40,9 @@ How Bun transforms JSX constructs into vanilla JavaScript internally. The follow
 | `json<br/>{<br/>  "jsx": "react"<br/>}<br/>`        | `tsx<br/>React.createElement(Box, { width: 5 }, "Hello");<br/>`                                                                                                                                                                                                                                                                                                                                                       |
 | `json<br/>{<br/>  "jsx": "react-jsx"<br/>}<br/>`    | `tsx<br/>import { jsx } from "react/jsx-runtime";<br/>jsx(Box, { width: 5, children: "Hello" });<br/>`                                                                                                                                                                                                                                                                                                                |
 | `json<br/>{<br/>  "jsx": "react-jsxdev"<br/>}<br/>` | `tsx<br/>import { jsxDEV } from "react/jsx-dev-runtime";<br/>jsxDEV(<br/>  Box,<br/>  { width: 5, children: "Hello" },<br/>  undefined,<br/>  false,<br/>  undefined,<br/>  this,<br/>);<br/>`<br/><br/>The `jsxDEV` variable name is a React convention. The `DEV` suffix marks code intended for development. The development version of React is slower and includes additional validity checks & debugging tools. |
-| `json<br/>{<br/>  "jsx": "preserve"<br/>}<br/>`     | `tsx<br/>// JSX is not transpiled<br/>// "preserve" is not supported by Bun currently<br/><Box width={5}>Hello</Box><br/>`                                                                                                                                                                                                                                                                                            |
+| `json<br/>{<br/>  "jsx": "preserve"<br/>}<br/>`     | Ignored: Bun still compiles JSX. To leave JSX in the output, use `bun build --jsx-runtime=preserve`.                                                                                                                                                                                                                                                                                                                  |
+
+A bundle treats `react-jsx` and `react-jsxdev` alike: `bun build` uses `jsx`, or `jsxDEV` with [`--development`](/bundler#development).
 
 ### [`jsxFactory`](https://www.typescriptlang.org/tsconfig#jsxFactory)
 

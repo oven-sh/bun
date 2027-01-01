@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"bool_picks_one_of_two:src/react_compiler/validation/validate_exhaustive_dependencies.rs" = 2

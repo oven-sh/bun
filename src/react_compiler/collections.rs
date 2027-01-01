@@ -119,7 +119,7 @@ impl<K: Hash + Eq, V> Entries<K, V> for Hashed<K, V> {
         K: Clone,
         V: Clone,
     {
-        self.clone().expect("OOM")
+        self.clone()
     }
 }
 

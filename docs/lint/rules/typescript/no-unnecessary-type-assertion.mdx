@@ -14,7 +14,7 @@ deprecated: false
 
 An assertion tells the compiler "trust me". If the expression already has that type, or the place that receives it accepts the original type, the assertion does nothing today. But it stays in the code and silences the compiler when the types change later.
 
-`--fix` removes the assertion.
+`--fix` removes the assertion. An assertion can also be what types the parameters of a function, what a call infers its type arguments from, or what narrows the variable it's assigned to. Only `--fix-dangerously` removes those.
 
 `bun lint --type-aware` turns this rule on in TypeScript files.
 

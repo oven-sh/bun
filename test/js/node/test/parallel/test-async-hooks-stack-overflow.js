@@ -15,7 +15,8 @@ if (process.argv[2] === 'child') {
 
   function recursive() {
     // Create a promise to trigger async_hooks init callback
-    new Promise(() => {});
+    // Bun: the call of an executor can be what overflows, which rejects the promise instead of throwing.
+    Promise.resolve();
     // Bun: JavaScriptCore implements proper tail calls in strict mode, so
     // `return recursive()` would never overflow the stack. Keep the call in
     // non-tail position to actually trigger the stack overflow.

@@ -1,3 +1,4 @@
+// The Function constructor comes out of code of the library under the name `constructor`, which the compiler doesn't follow: the call throws an EvalError: out of the session cache of an https.Agent, once that is a function.
 import https from "node:https";
 const agent = new https.Agent();
 console.log(typeof agent._getSession("constructor"));

@@ -6,12 +6,9 @@
 #include "JSBuffer.h"
 #include "JSDOMConvertEnumeration.h"
 #include "JSBufferEncodingType.h"
-#include "JSCryptoKey.h"
-#include "CryptoKeyRSA.h"
 #include "JSVerify.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/MathCommon.h>
-#include "CryptoKeyRaw.h"
 #include "JSKeyObject.h"
 
 namespace Bun {
@@ -85,25 +82,19 @@ namespace ExternZigHash {
 struct Hasher;
 
 extern "C" Hasher* Bun__CryptoHasherExtern__getByName(const char* name, size_t nameLen);
-Hasher* getByName(const StringView& name)
+HasherPointer getByName(const StringView& name)
 {
-    auto utf8 = name.tryGetUTF8();
+    auto utf8 = tryMakeUTF8CString(name);
     if (!utf8) [[unlikely]]
         return nullptr;
     auto bytes = byteCast<char>(utf8->span());
-    return Bun__CryptoHasherExtern__getByName(bytes.data(), bytes.size());
+    return HasherPointer(Bun__CryptoHasherExtern__getByName(bytes.data(), bytes.size()));
 }
 
 extern "C" Hasher* Bun__CryptoHasherExtern__getFromOther(Hasher* hasher);
-Hasher* getFromOther(Hasher* hasher)
+HasherPointer getFromOther(Hasher* hasher)
 {
-    return Bun__CryptoHasherExtern__getFromOther(hasher);
-}
-
-extern "C" void Bun__CryptoHasherExtern__destroy(Hasher* hasher);
-void destroy(Hasher* hasher)
-{
-    Bun__CryptoHasherExtern__destroy(hasher);
+    return HasherPointer(Bun__CryptoHasherExtern__getFromOther(hasher));
 }
 
 extern "C" bool Bun__CryptoHasherExtern__update(Hasher* hasher, const uint8_t* data, size_t len);
@@ -182,8 +173,8 @@ JSValue unsignedBigIntToBuffer(JSGlobalObject* lexicalGlobalObject, ThrowScope& 
     RETURN_IF_EXCEPTION(scope, {});
 
     JSString* paddedHex = hex.length() % 2
-        ? jsString(vm, tryMakeString('0', hex))
-        : jsString(vm, hex);
+        ? jsString(vm, tryMakeString('0', hex).releaseImpl())
+        : jsString(vm, hex.impl());
     if (!paddedHex) [[unlikely]] {
         throwOutOfMemoryError(lexicalGlobalObject, scope);
         return {};
@@ -315,10 +306,10 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
     WTF::String errorMessage = WTF::String::fromUTF8(message);
 
     // Create error object with the message
-    JSC::JSObject* errorObject = createError(globalObject, errorMessage);
+    JSC::JSObject* errorObject = createError(globalObject, errorMessage.impl());
 
     PutPropertySlot messageSlot(errorObject, false);
-    errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "message"_s), jsString(vm, errorMessage), messageSlot);
+    errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "message"_s), jsString(vm, errorMessage.impl()), messageSlot);
     RETURN_IF_EXCEPTION(scope, {});
 
     // Without a code from the caller, the oldest entry describes the error, like Node's CryptoErrorStore::ToException.
@@ -335,7 +326,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
         // Most recent error first, like Node's CryptoErrorStore::Capture.
         unsigned i = 0;
         for (const WTF::String& error : errorStack) {
-            arr->putDirectIndex(globalObject, i++, jsString(vm, error));
+            arr->putDirectIndex(globalObject, i++, jsString(vm, error.impl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
         errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "opensslErrorStack"_s), arr, stackSlot);
@@ -353,7 +344,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
         if (lib) {
             WTF::String libString = WTF::String::fromUTF8(lib);
             PutPropertySlot slot(errorObject, false);
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "library"_s), jsString(vm, libString), slot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "library"_s), jsString(vm, libString.impl()), slot);
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -362,7 +353,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
             WTF::String funcString = WTF::String::fromUTF8(func);
             PutPropertySlot slot(errorObject, false);
 
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "function"_s), jsString(vm, funcString), slot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "function"_s), jsString(vm, funcString.impl()), slot);
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -371,7 +362,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
             WTF::String reasonString = WTF::String::fromUTF8(reason);
             PutPropertySlot reasonSlot(errorObject, false);
 
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "reason"_s), jsString(vm, reasonString), reasonSlot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "reason"_s), jsString(vm, reasonString.impl()), reasonSlot);
             RETURN_IF_EXCEPTION(scope, {});
 
             // Build "ERR_OSSL_<LIB>_THIS_ERROR" like Node's error::Decorate (crypto_util.cc);
@@ -426,7 +417,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
             String code = makeString("ERR_"_s, prefix, lib, upperReason);
 
             PutPropertySlot codeSlot(errorObject, false);
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "code"_s), jsString(vm, code), codeSlot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "code"_s), jsString(vm, code.impl()), codeSlot);
             RETURN_IF_EXCEPTION(scope, {});
         }
     }
@@ -562,10 +553,8 @@ bool convertP1363ToDER(const ncrypto::Buffer<const unsigned char>& p1363Sig,
 
     // Encode the signature in DER format
     auto buf = asn1_sig.encode();
-    if (buf.len < 0) return false;
-    auto bsource = ByteSource::allocated(buf);
-    if (!derBuffer.tryAppend(bsource.span())) return false;
-    return true;
+    ncrypto::DataPointer der(buf.data, buf.len);
+    return der && derBuffer.tryAppend(der.span());
 }
 
 JSC::JSArrayBufferView* getArrayBufferOrView(JSGlobalObject* globalObject, ThrowScope& scope, JSValue value, ASCIILiteral argName, BufferEncodingType encoding)
@@ -674,7 +663,7 @@ JSC::JSArrayBufferView* getArrayBufferOrView(JSGlobalObject* globalObject, Throw
         RETURN_IF_EXCEPTION(scope, {});
 
         encoding = encoding == BufferEncodingType::buffer ? BufferEncodingType::utf8 : encoding;
-        JSValue buf = JSValue::decode(WebCore::constructFromEncoding(globalObject, dataView, encoding));
+        JSValue buf = JSValue::decode(decodeKeyString(globalObject, dataView, encoding));
         RETURN_IF_EXCEPTION(scope, {});
 
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(buf);
@@ -749,6 +738,27 @@ std::optional<Vector<uint8_t>> copyArgumentBytes(JSGlobalObject* globalObject, T
     return Vector<uint8_t>(bytes);
 }
 
+EncodedJSValue decodeKeyString(JSGlobalObject* globalObject, StringView text, BufferEncodingType encoding)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (text.is8Bit() || text.isEmpty() || (encoding != BufferEncodingType::base64 && encoding != BufferEncodingType::base64url))
+        RELEASE_AND_RETURN(scope, WebCore::constructFromEncoding(globalObject, text, encoding));
+
+    auto narrowed = ncrypto::DataPointer::Alloc(text.length());
+    if (!narrowed) {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+    std::ranges::transform(text.span16(), static_cast<uint8_t*>(narrowed.get()), [](char16_t unit) { return static_cast<uint8_t>(unit); });
+    RELEASE_AND_RETURN(scope, WebCore::constructFromEncoding(globalObject, StringView(byteCast<Latin1Character>(narrowed.span())), encoding));
+}
+
+void WipeBuffer::operator()(JSArrayBufferView* buffer) const
+{
+    OPENSSL_cleanse(buffer->vector(), buffer->byteLength());
+    ensureStillAliveHere(buffer);
+}
+
 bool isStringOrBuffer(JSValue value)
 {
     if (value.isString()) {
@@ -808,10 +818,12 @@ std::optional<EVPKeyPointer::PKEncodingType> parseKeyType(JSGlobalObject* global
         return std::nullopt;
     }
 
+    WTF::String keyTypeString;
     WTF::StringView keyTypeView = WTF::nullStringView();
     if (!keyTypeValue.isUndefined()) {
-        keyTypeView = keyTypeValue.toWTFString(globalObject);
+        keyTypeString = keyTypeValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, std::nullopt);
+        keyTypeView = keyTypeString;
     }
 
     if (typeValue.isString()) {
@@ -871,7 +883,7 @@ void parseKeyFormatAndType(JSGlobalObject* globalObject, ThrowScope& scope, JSOb
                 ERR::INVALID_ARG_VALUE(scope, globalObject, makeOptionString(objName, "type"_s), typeValue);
                 return;
             }
-            auto typeStr = typeValue.toWTFString(globalObject);
+            WTF::String typeStr = typeValue.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             if (typeStr == "compressed"_s) {
                 config.ec_point_form = POINT_CONVERSION_COMPRESSED;
@@ -956,6 +968,7 @@ void parseKeyEncoding(JSGlobalObject* globalObject, ThrowScope& scope, JSObject*
     if (!passphraseValue.isUndefined()) {
         JSArrayBufferView* passphraseView = getArrayBufferOrView(globalObject, scope, passphraseValue, "key.passphrase"_s, encodingValue);
         RETURN_IF_EXCEPTION(scope, );
+        DecodedKey decoded { passphraseValue.isString() ? passphraseView : nullptr };
         // BoringSSL's length parameter is an `int`.
         if (passphraseView->byteLength() > INT_MAX) {
             ERR::OUT_OF_RANGE(scope, globalObject, "passphrase is too big"_s);
@@ -1037,55 +1050,6 @@ bool isKeyValidForCurve(const EC_GROUP* group, const ncrypto::BignumPointer& pri
         return false;
 
     return privateKey < order;
-}
-
-ByteSource::ByteSource(ByteSource&& other) noexcept
-    : data_(other.data_)
-    , allocated_data_(other.allocated_data_)
-    , size_(other.size_)
-{
-    other.allocated_data_ = nullptr;
-}
-
-ByteSource::~ByteSource()
-{
-    OPENSSL_clear_free(allocated_data_, size_);
-}
-
-std::span<const uint8_t> ByteSource::span() const
-{
-    return { reinterpret_cast<const uint8_t*>(data_), size_ };
-}
-
-ByteSource& ByteSource::operator=(ByteSource&& other) noexcept
-{
-    if (&other != this) {
-        OPENSSL_clear_free(allocated_data_, size_);
-        data_ = other.data_;
-        allocated_data_ = other.allocated_data_;
-        other.allocated_data_ = nullptr;
-        size_ = other.size_;
-    }
-    return *this;
-}
-
-ByteSource ByteSource::fromBIO(const ncrypto::BIOPointer& bio)
-{
-    ASSERT(bio);
-    BUF_MEM* bptr = bio;
-    auto out = ncrypto::DataPointer::Alloc(bptr->length);
-    memcpy(out.get(), bptr->data, bptr->length);
-    return ByteSource::allocated(out.release());
-}
-
-ByteSource ByteSource::allocated(void* data, size_t size)
-{
-    return ByteSource(data, data, size);
-}
-
-ByteSource ByteSource::foreign(const void* data, size_t size)
-{
-    return ByteSource(data, nullptr, size);
 }
 
 }

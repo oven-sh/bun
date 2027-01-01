@@ -77,7 +77,7 @@ impl<const IS_BLACKLIST: bool> IdList<IS_BLACKLIST> {
         }
         // oxlint looks through type-only wrappers: `a as T`, `a!`.
         let mut subject = e;
-        while cx.language().is_oxlint
+        while cx.language().is_oxlint()
             && let Node::Expr(parent) = subject.parent()
             && matches!(
                 parent.tag(),
@@ -314,7 +314,7 @@ impl<const IS_BLACKLIST: bool> Rule for IdList<IS_BLACKLIST> {
         if let Some(name) = pat.as_ident()
             && self.is_restricted(name)
         {
-            if !cx.language().is_oxlint {
+            if !cx.language().is_oxlint() {
                 return report(utils::estree_span(pat.into()), name.bytes(), cx);
             }
             // For oxlint the type annotation isn't part of the span, and an index signature's parameter has no name.

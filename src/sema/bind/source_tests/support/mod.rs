@@ -8,7 +8,7 @@ pub(crate) use bun_sema::hir::*;
 pub(crate) use bun_sema::import_sites::JsxMode;
 pub(crate) use bun_sema::module_format::DeclaredModuleType;
 pub(crate) use bun_sema::session::{Arena, Session};
-pub(crate) use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+pub(crate) use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use bun_sema_standalone::{for_each_parallel, native};
 use bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE;
@@ -244,8 +244,9 @@ impl<'s> Workspace<'s> {
             script_kind: None,
             experimental_decorators: source.experimental_decorators,
             every_file_is_a_module: false,
-            reads_jsdoc: true,
-            keeps_function_directives: false,
+            jsdoc: JsDocComments::Read,
+            accepts_legacy_octal: false,
+            ignores_pure_comments: false,
         };
         let mut hir = parse_for_compile(self.arena, &options, source.text, &self.atoms);
         hir.text = Cow::Borrowed(self.arena.alloc_slice_copy(source.text));
@@ -279,6 +280,7 @@ impl<'s> Workspace<'s> {
             is_library: false,
             host_values: &[],
             jsx: JsxMode::Classic,
+            own_name: b"",
         };
         let options = bind_options(Some(source.runtime));
         analyze_file(hir, options, &fold, file, &self.atoms, self.arena)

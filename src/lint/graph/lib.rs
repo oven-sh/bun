@@ -15,7 +15,7 @@
 //! Specifiers are resolved the way `bun check` resolves them, with the `tsconfig.json` closest to the file. That covers
 //! `paths`, `./a.js` for `./a.ts`, `exports` and `imports` in `package.json`, and symbolic links. Each directory is
 //! listed only once. For oxlint, specifiers are resolved the way Node.js resolves them, after `paths`. See
-//! [`AsRequire::as_import`].
+//! [`LinterResolver::Oxc`].
 
 #![forbid(unsafe_code)]
 #![deny(clippy::iter_over_hash_type)]
@@ -23,10 +23,10 @@
 use bun_core::strings;
 use bun_glob::{BunGlobWalker, Pattern};
 use bun_lint::ast::File;
-use bun_lint::language::{LanguageOptions, Parser};
+use bun_lint::language::{ConfigFlavor, LanguageOptions, Parser};
 use bun_lint::modules::{
-    Declaration, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId, Modules, Reader,
-    Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
+    Declaration, Flavor, Import, ListFiles, Listed, Lookup, MakeRecord, ModuleId, ModuleSystem,
+    Modules, Reader, Record, Request, RequestKind, ResolveBy, Resolved, requests_of,
 };
 use bun_lint::paths::{is_absolute, relative};
 use bun_sema::atom::Interner;
@@ -37,16 +37,20 @@ use bun_sema::config::{
 };
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
-use bun_sema::resolve::{AsRequire, Host, Resolver, ScriptKind, ancestors, join, typescript_path};
+use bun_sema::resolve::{
+    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, join,
+    typescript_path,
+};
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
 use bun_sema_driver::host::{AlreadyRead, Disk, from_argument, from_native};
-use bun_threading::Guarded;
+use bun_sort::SortByNumber;
+use bun_threading::{Condvar, Guarded};
 use smallvec::SmallVec;
 use std::any::Any;
 use std::borrow::Cow;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The data a [`Graph`] borrows from. It costs nothing until a rule queries it.
 pub struct Store {
@@ -109,8 +113,8 @@ impl Store {
 /// A file's imports, before the files are assigned IDs.
 struct Recorded<'h> {
     path: Vec<u8>,
-    /// The path that each request resolves to, with its declaration and kind.
-    requests: Vec<(Cow<'h, [u8]>, Declaration, RequestKind)>,
+    /// The path that each request resolves to, with its declaration.
+    requests: Vec<(Cow<'h, [u8]>, Declaration)>,
     is_always_checked: bool,
     /// The path it's linted under, if it's one of the linted files.
     linted_as: Option<Vec<u8>>,
@@ -118,9 +122,8 @@ struct Recorded<'h> {
     found_from_link: Vec<Vec<u8>>,
 }
 
-#[derive(Default)]
 struct Complete {
-    ids: FxHashMap<Vec<u8>, ModuleId>,
+    ids: ShardedMap<Vec<u8>, ModuleId>,
     paths: Vec<Vec<u8>>,
     imports: Vec<Vec<Import>>,
     components: Vec<u32>,
@@ -154,6 +157,8 @@ struct Caches<'h> {
     /// The resolution of a non-relative specifier, keyed by the `tsconfig.json`, the directory, the kind of import and
     /// the specifier.
     non_relative: ShardedMap<Vec<u8>, Option<(Vec<u8>, bool)>>,
+    /// Caches [`Graph::resolve_relative_as_node`], keyed by the directory and the specifier.
+    relative: ShardedMap<Vec<u8>, Option<Option<Vec<u8>>>>,
     /// Maps a path to its real path, with symbolic links followed.
     real_paths: ShardedMap<Vec<u8>, Vec<u8>>,
     /// The closest `package.json`, by directory.
@@ -195,16 +200,7 @@ fn with_file<R>(
     let atoms = Interner::new_in(&session);
     let arena = session.arena();
     let how = language.parse_options(path);
-    let mut hir = bun_sema_parser::summarize_as(
-        how.dialect,
-        arena,
-        path,
-        how.script_kind,
-        text,
-        &atoms,
-        how.experimental_decorators,
-        how.every_file_is_a_module,
-    );
+    let mut hir = bun_sema_parser::summarize_as(how, arena, path, text, &atoms);
     hir.text = Cow::Borrowed(text);
     let bind_options = BindOptions {
         emit_standard_class_fields: true,
@@ -469,12 +465,16 @@ impl<'h> Graph<'h> {
             // Match hidden entries and directories too.
             let is_ignored = |name: &[u8]| name == b"node_modules";
             let (cwd, is_ignored) = (typescript_path(cwd), Some(is_ignored as fn(&[u8]) -> bool));
-            let walker = BunGlobWalker::init_with_cwd(
-                project, cwd, true, true, false, false, false, is_ignored,
+            let mut walker = BunGlobWalker::init_with_cwd(
+                project,
+                cwd,
+                bun_glob::walk::Options {
+                    dot: true,
+                    absolute: true,
+                    ..Default::default()
+                },
+                is_ignored,
             );
-            let Ok(Ok(mut walker)) = walker else {
-                continue;
-            };
             let mut matches = bun_glob::walk::Iterator::new(&mut walker);
             if matches!(matches.init(), Ok(Ok(()))) {
                 while let Ok(Ok(Some(path))) = matches.next() {
@@ -666,9 +666,7 @@ impl<'h> Graph<'h> {
             extensions,
             module_directories,
             paths: &paths,
-            through_paths: false,
-            as_import: false,
-            base_url: None,
+            like: LinterResolver::EslintNode,
         };
         // No TypeScript config applies here.
         let plain = self.resolver_of(b"", cwd);
@@ -698,9 +696,7 @@ impl<'h> Graph<'h> {
             extensions,
             module_directories: &[b"node_modules"],
             paths: &[],
-            through_paths: true,
-            as_import: false,
-            base_url: None,
+            like: LinterResolver::EslintTypeScript,
         };
         let from_base_url = || {
             let base_url = base_url
@@ -735,45 +731,60 @@ impl<'h> Graph<'h> {
         &self,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Option<(Cow<'h, [u8]>, bool)> {
         // No system allows a path that long, and the lookup walks up directory by directory.
         if specifier.len() > 4096 {
             return None;
         }
         if let (Flavor::EslintPluginImport, Some(by)) = (self.flavor(), self.resolver.get()) {
-            let found = (by.resolve)(self, typescript_path(from), specifier, is_require)?;
+            let found = (by.resolve)(self, typescript_path(from), specifier, module_system)?;
             return Some((Cow::Owned(join(&self.store.cwd, &found)), false));
         }
-        self.resolve_any_path(self.config_of(from), from, specifier, is_require)
+        self.resolve_any_path(&|| self.config_of(from), from, specifier, module_system)
             .filter(|it| !self.flavor().resolves_as_node() || is_read_by_oxlint(&it.0))
     }
 
-    fn resolve_any_path(
+    fn resolve_any_path<'c>(
         &self,
-        config: &[u8],
+        config: &dyn Fn() -> &'c [u8],
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Option<(Cow<'h, [u8]>, bool)> {
         let is_relative = specifier.starts_with(b"./")
             || specifier.starts_with(b"../")
             || matches!(specifier, b"." | b"..");
         if is_relative {
-            if self.flavor().resolves_as_node()
-                && let Some(found) = self.resolve_relative_as_node(from, specifier)
-            {
-                return found.map(|it| (Cow::Owned(it), false));
+            if self.flavor().resolves_as_node() {
+                let key = [directory_of(from), b"\0", specifier].concat();
+                let found = match self.caches().relative.get_ref(&key[..]) {
+                    Some(found) => found,
+                    None => {
+                        // Lists the directories above, from which `realpath` takes the case of a name.
+                        config();
+                        let found = self.resolve_relative_as_node(from, specifier);
+                        self.caches().relative.insert_ref(key, found)
+                    }
+                };
+                if let Some(found) = found {
+                    return found.clone().map(|it| (Cow::Owned(it), false));
+                }
             }
-            return self.resolve_with_project(config, from, specifier, is_require);
+            let config = config();
+            return self.resolve_with_project(config, from, specifier, module_system);
         }
         // A non-relative specifier resolves the same way in every file of a directory with the same `tsconfig.json`,
         // and it's slow to resolve.
+        let config = config();
         let key = [
             config,
             b"\0",
             directory_of(from),
-            if is_require { b"\0r\0" } else { b"\0i\0" },
+            match module_system {
+                ModuleSystem::Require => b"\0r\0",
+                ModuleSystem::Import => b"\0i\0",
+            },
             specifier,
         ]
         .concat();
@@ -781,7 +792,7 @@ impl<'h> Graph<'h> {
             Some(found) => found,
             None => {
                 let found = self
-                    .resolve_with_project(config, from, specifier, is_require)
+                    .resolve_with_project(config, from, specifier, module_system)
                     .map(|it| (it.0.into_owned(), it.1));
                 self.caches().non_relative.insert_ref(key, found)
             }
@@ -844,12 +855,11 @@ impl<'h> Graph<'h> {
         config: &[u8],
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Option<(Cow<'h, [u8]>, bool)> {
-        let mode = if is_require {
-            ResolutionMode::Require
-        } else {
-            ResolutionMode::Import
+        let mode = match module_system {
+            ModuleSystem::Require => ResolutionMode::Require,
+            ModuleSystem::Import => ResolutionMode::Import,
         };
         let ProjectResolver {
             resolver, base_url, ..
@@ -863,9 +873,9 @@ impl<'h> Graph<'h> {
                 extensions: &EXTENSIONS,
                 module_directories: &[b"node_modules"],
                 paths: &[],
-                through_paths: true,
-                as_import: true,
-                base_url: base_url.map(Vec::as_slice),
+                like: LinterResolver::Oxc {
+                    base_url: base_url.map(Vec::as_slice),
+                },
             };
             let code = self.real(resolver.resolve_as_require(specifier, from, &how)?.0);
             let is_external = is_in_package(&code);
@@ -902,23 +912,18 @@ impl<'h> Graph<'h> {
             let declaration = Declaration {
                 specifier: it.specifier.into(),
                 line: it.line,
-                is_dynamic: it.kind == RequestKind::Dynamic,
-                is_only_importing_types: it.is_only_importing_types,
+                kind: it.kind,
             };
             let resolved = self
-                .resolve_path(&path, it.specifier, it.kind == RequestKind::Other)?
+                .resolve_path(&path, it.specifier, it.module_system())?
                 .0;
-            (!(it.may_reexport_itself && *resolved == *path)).then_some((
-                resolved,
-                declaration,
-                it.kind,
-            ))
+            (!(it.may_reexport_itself && *resolved == *path)).then_some((resolved, declaration))
         });
         let link = linted_as.as_deref().map(from_native);
         let found_from = |link: Vec<u8>| {
-            let found = requests.iter().filter_map(|it| {
-                self.resolve_path(&link, it.specifier, it.kind == RequestKind::Other)
-            });
+            let found = requests
+                .iter()
+                .filter_map(|it| self.resolve_path(&link, it.specifier, it.module_system()));
             found.map(|it| it.0.into_owned()).collect()
         };
         Recorded {
@@ -941,12 +946,15 @@ impl<'h> Graph<'h> {
             return Some(self.make_record(path.to_vec(), &[], false, None));
         }
         // Accept anything that can be parsed.
-        let is_oxlint = self.flavor() == Flavor::Oxlint;
+        let flavor = match self.flavor() {
+            Flavor::Oxlint => ConfigFlavor::Oxlint,
+            Flavor::EslintPluginImport => ConfigFlavor::Eslint,
+        };
         let language = LanguageOptions {
             parser: Parser::TypeScript,
             experimental_decorators: true,
-            is_oxlint,
-            rejects_what_parser_rejects: !is_oxlint,
+            flavor,
+            rejects_what_parser_rejects: flavor != ConfigFlavor::Oxlint,
             ..LanguageOptions::default()
         };
         with_file(path, &text, &language, None, |file| {
@@ -1005,92 +1013,65 @@ impl<'h> Graph<'h> {
     /// Call this once, after every file is linted. Returns the files to lint again now that [`Modules::is_complete`] is
     /// true, each by the path it was linted under.
     pub fn complete(&self, parallel: Parallel) -> Vec<Vec<u8>> {
-        let mut pending = std::mem::take(&mut *self.recorded.lock());
-        if pending.is_empty() {
+        let recorded = std::mem::take(&mut *self.recorded.lock());
+        if recorded.is_empty() {
             return Vec::new();
         }
-        let mut all = Complete::default();
-        // Per module: whether it's been read, whether it's always checked, and the paths it's linted under.
-        let (mut is_known, mut is_always_checked, mut linted_as) =
-            (Vec::new(), Vec::new(), Vec::new());
-        while !pending.is_empty() {
-            let mut unknown: Vec<ModuleId> = Vec::new();
-            for record in pending.drain(..) {
-                let module = all.intern(&record.path);
-                let mut imports: Vec<Import> = Vec::new();
-                // Maps a module to its index in `imports`. Only filled once there are more than a few.
-                let mut positions: FxHashMap<ModuleId, usize> = FxHashMap::default();
-                for (target, declaration, kind) in record.requests {
-                    let target = all.intern(&target);
-                    if imports.len() > 16 && positions.len() < imports.len() {
-                        positions.extend(
-                            imports
-                                .iter()
-                                .enumerate()
-                                .skip(positions.len())
-                                .map(|(at, it)| (it.module, at)),
-                        );
-                    }
-                    let existing = match positions.is_empty() {
-                        true => imports.iter_mut().find(|it| it.module == target),
-                        false => positions.get(&target).and_then(|at| imports.get_mut(*at)),
-                    };
-                    match (kind, existing) {
-                        (RequestKind::Other, _) => {}
-                        // Like eslint-plugin-import: the last dynamic import replaces the others.
-                        (RequestKind::Dynamic, Some(existing)) => {
-                            existing.declarations = SmallVec::from_iter([declaration])
-                        }
-                        (RequestKind::Static, Some(existing)) => {
-                            existing.declarations.push(declaration)
-                        }
-                        (_, None) => imports.push(Import {
-                            module: target,
-                            declarations: SmallVec::from_iter([declaration]),
-                        }),
-                    }
-                    unknown.push(target);
-                }
-                unknown.extend(record.found_from_link.iter().map(|it| all.intern(it)));
-                for list in [&mut is_known, &mut is_always_checked] {
-                    list.resize(all.paths.len(), false);
-                }
-                linted_as.resize(all.paths.len(), Vec::new());
-                let at = module.0 as usize;
-                is_known[at] = true;
-                // A file that has several names through links is linted under each name.
-                linted_as[at].extend(record.linted_as);
-                is_always_checked[at] |= record.is_always_checked;
-                all.imports.resize_with(all.paths.len(), Vec::new);
-                // Several rules may have recorded the same file. One of them may count type imports.
-                let type_import_count = |imports: &[Import]| {
-                    let declarations = imports.iter().flat_map(|it| &it.declarations);
-                    declarations.filter(|it| it.is_only_importing_types).count()
-                };
-                let recorded_imports = &all.imports[at];
-                let is_the_same = recorded_imports.len() == imports.len()
-                    && recorded_imports
-                        .iter()
-                        .zip(&imports)
-                        .all(|(a, b)| a.module == b.module);
-                if !is_the_same || type_import_count(&imports) < type_import_count(recorded_imports)
-                {
-                    all.imports[at] = imports;
-                }
+        let ids = Ids::default();
+        // From here on, a path that has no ID is that of a file that isn't linted.
+        let mut paths = Vec::with_capacity(recorded.len());
+        for record in &recorded {
+            ids.intern(&record.path, &mut paths);
+        }
+        let mut queue = Queue {
+            state: Guarded::new(QueueState {
+                recorded: recorded.into_iter().enumerate().collect(),
+                ..QueueState::default()
+            }),
+            has_changed: Condvar::new(),
+        };
+        parallel(MAX_WORKERS, &|_| self.work_off(&queue, &ids));
+        let QueueState {
+            mut numbered,
+            paths: more_paths,
+            ..
+        } = std::mem::take(queue.state.get_mut());
+        paths.extend(more_paths);
+        let count = ids.next.load(Ordering::Relaxed) as usize;
+        let mut all = Complete {
+            ids: ids.by_path,
+            paths: vec![Vec::new(); count],
+            imports: Vec::new(),
+            components: Vec::new(),
+        };
+        all.imports.resize_with(count, Vec::new);
+        for (id, path) in paths {
+            all.paths[id.0 as usize] = path;
+        }
+        // Per module: whether it's always checked, and the paths it's linted under.
+        let (mut is_always_checked, mut linted_as) = (vec![false; count], vec![Vec::new(); count]);
+        numbered.sort_by_number(|it| it.turn);
+        for record in numbered {
+            let (at, imports) = (record.module.0 as usize, record.imports);
+            // A file that has several names through links is linted under each name.
+            linted_as[at].extend(record.linted_as);
+            is_always_checked[at] |= record.is_always_checked;
+            // Several rules may have recorded the same file. One of them may count type imports.
+            let type_import_count = |imports: &[Import]| {
+                let declarations = imports.iter().flat_map(|it| &it.declarations);
+                declarations
+                    .filter(|it| it.kind == RequestKind::StaticTypes)
+                    .count()
+            };
+            let recorded_imports = &all.imports[at];
+            let is_the_same = recorded_imports.len() == imports.len()
+                && recorded_imports
+                    .iter()
+                    .zip(&imports)
+                    .all(|(a, b)| a.module == b.module);
+            if !is_the_same || type_import_count(&imports) < type_import_count(recorded_imports) {
+                all.imports[at] = imports;
             }
-            unknown.sort_unstable();
-            unknown.dedup();
-            unknown.retain(|it| {
-                !std::mem::replace(&mut is_known[it.0 as usize], true)
-                    && self.should_read(&all.paths[it.0 as usize])
-            });
-            let mut read = Guarded::new(Vec::new());
-            parallel(unknown.len(), &|at| {
-                if let Some(record) = self.read(&all.paths[unknown[at].0 as usize]) {
-                    read.lock().push(record);
-                }
-            });
-            pending = std::mem::take(read.get_mut());
         }
         all.find_components();
         let mut sizes = vec![0u32; all.paths.len()];
@@ -1099,8 +1080,11 @@ impl<'h> Graph<'h> {
             .for_each(|&it| sizes[it as usize] += 1);
         let counts_self_imports = self.flavor().counts_self_imports();
         let imports_itself = |at: usize| {
-            let is_value =
-                |it: &Import| !it.declarations.iter().all(|it| it.is_only_importing_types);
+            let is_value = |it: &Import| {
+                !it.declarations
+                    .iter()
+                    .all(|it| it.kind == RequestKind::StaticTypes)
+            };
             counts_self_imports
                 && all.imports[at]
                     .iter()
@@ -1118,24 +1102,156 @@ impl<'h> Graph<'h> {
         let _ = self.complete.set(all);
         to_relint
     }
+
+    /// Returns when all files that the records lead to have been read.
+    fn work_off(&self, queue: &Queue<'h>, ids: &Ids) {
+        let (mut numbered, mut paths) = (Vec::new(), Vec::new());
+        let mut state = queue.state.lock();
+        loop {
+            let unread = state.unread.pop();
+            let rest = match unread {
+                Some(_) => state.recorded.len(),
+                None => state.recorded.len().saturating_sub(64),
+            };
+            let mut records = state.recorded.split_off(rest);
+            if unread.is_none() && records.is_empty() {
+                if state.busy == 0 {
+                    break;
+                }
+                queue.has_changed.wait_guarded(&mut state);
+                continue;
+            }
+            state.busy += 1;
+            drop(state);
+            records.extend(unread.and_then(|path| Some((usize::MAX, self.read(&path)?))));
+            let known = paths.len();
+            for (turn, record) in records {
+                numbered.push(ids.number(turn, record, &mut paths));
+            }
+            let found = paths[known..].iter().map(|it| &it.1);
+            let found: Vec<Vec<u8>> = found.filter(|it| self.should_read(it)).cloned().collect();
+            state = queue.state.lock();
+            state.busy -= 1;
+            match state.busy == 0 && found.is_empty() {
+                true => queue.has_changed.notify_all(),
+                // This thread takes one.
+                false => queue.has_changed.notify_many(found.len().saturating_sub(1)),
+            }
+            state.unread.extend(found);
+        }
+        state.numbered.append(&mut numbered);
+        state.paths.append(&mut paths);
+    }
 }
 
-impl Complete {
-    fn intern(&mut self, path: &[u8]) -> ModuleId {
-        if let Some(&existing_id) = self.ids.get(path) {
-            return existing_id;
+/// Those that don't get a thread of their own find nothing left to do.
+const MAX_WORKERS: usize = 256;
+
+/// The work of [`Graph::complete`]
+struct Queue<'h> {
+    state: Guarded<QueueState<'h>>,
+    has_changed: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState<'h> {
+    /// Each with [`Numbered::turn`]
+    recorded: Vec<(usize, Recorded<'h>)>,
+    unread: Vec<Vec<u8>>,
+    /// The number of threads that may add to `unread`
+    busy: usize,
+    numbered: Vec<Numbered>,
+    paths: Vec<(ModuleId, Vec<u8>)>,
+}
+
+/// A [`Recorded`], after the files are assigned IDs.
+struct Numbered {
+    /// Orders the records of one file.
+    turn: usize,
+    module: ModuleId,
+    imports: Vec<Import>,
+    is_always_checked: bool,
+    linted_as: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Ids {
+    by_path: ShardedMap<Vec<u8>, ModuleId>,
+    /// An ID stays unused if two threads add a path at the same time.
+    next: AtomicU32,
+}
+
+impl Ids {
+    /// Appends to `added` if `path` had no ID.
+    fn intern(&self, path: &[u8], added: &mut Vec<(ModuleId, Vec<u8>)>) -> ModuleId {
+        if let Some(&id) = self.by_path.get_ref(path) {
+            return id;
         }
-        let id = ModuleId(self.paths.len() as u32);
-        self.ids.insert(path.to_vec(), id);
-        self.paths.push(path.to_vec());
+        let new = ModuleId(self.next.fetch_add(1, Ordering::Relaxed));
+        let id = *self.by_path.insert_ref(path.to_vec(), new);
+        if id == new {
+            added.push((id, path.to_vec()));
+        }
         id
     }
 
+    fn number(
+        &self,
+        turn: usize,
+        record: Recorded<'_>,
+        added: &mut Vec<(ModuleId, Vec<u8>)>,
+    ) -> Numbered {
+        let mut imports: Vec<Import> = Vec::new();
+        // Maps a module to its index in `imports`. Only filled once there are more than a few.
+        let mut positions: FxHashMap<ModuleId, usize> = FxHashMap::default();
+        for (target, declaration) in record.requests {
+            let target = self.intern(&target, added);
+            if imports.len() > 16 && positions.len() < imports.len() {
+                positions.extend(
+                    imports
+                        .iter()
+                        .enumerate()
+                        .skip(positions.len())
+                        .map(|(at, it)| (it.module, at)),
+                );
+            }
+            let existing = match positions.is_empty() {
+                true => imports.iter_mut().find(|it| it.module == target),
+                false => positions.get(&target).and_then(|at| imports.get_mut(*at)),
+            };
+            match (declaration.kind, existing) {
+                (RequestKind::Other, _) => {}
+                // Like eslint-plugin-import: the last dynamic import replaces the others.
+                (RequestKind::Dynamic, Some(existing)) => {
+                    existing.declarations = SmallVec::from_iter([declaration])
+                }
+                (RequestKind::Static | RequestKind::StaticTypes, Some(existing)) => {
+                    existing.declarations.push(declaration)
+                }
+                (_, None) => imports.push(Import {
+                    module: target,
+                    declarations: SmallVec::from_iter([declaration]),
+                }),
+            }
+        }
+        for path in &record.found_from_link {
+            self.intern(path, added);
+        }
+        Numbered {
+            turn,
+            module: self.intern(&record.path, added),
+            imports,
+            is_always_checked: record.is_always_checked,
+            linted_as: record.linted_as,
+        }
+    }
+}
+
+impl Complete {
     /// Tarjan's algorithm on the value imports.
     fn find_components(&mut self) {
         const UNSEEN: u32 = u32::MAX;
         let count = self.paths.len();
-        self.imports.resize_with(count, Vec::new);
         let (mut index, mut low, mut is_on_stack) =
             (vec![UNSEEN; count], vec![0u32; count], vec![false; count]);
         let (mut stack, mut calls): (Vec<u32>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
@@ -1160,7 +1276,7 @@ impl Complete {
                     if import
                         .declarations
                         .iter()
-                        .all(|it| it.is_only_importing_types)
+                        .all(|it| it.kind == RequestKind::StaticTypes)
                     {
                         continue;
                     }
@@ -1240,16 +1356,21 @@ impl Modules for Graph<'_> {
         self.complete
             .get()?
             .ids
-            .get(&self.identity_path(path))
+            .get_ref(&self.identity_path(path)[..])
             .copied()
     }
 
-    fn resolve(&self, from: &[u8], specifier: &[u8], is_require: bool) -> Option<Resolved> {
+    fn resolve(
+        &self,
+        from: &[u8],
+        specifier: &[u8],
+        module_system: ModuleSystem,
+    ) -> Option<Resolved> {
         // Resolve from the file's own name, even if that's a link.
         let from = from_native(from);
-        let (path, is_external) = self.resolve_path(&from, specifier, is_require)?;
+        let (path, is_external) = self.resolve_path(&from, specifier, module_system)?;
         Some(Resolved {
-            module: *self.complete.get()?.ids.get(&path[..])?,
+            module: *self.complete.get()?.ids.get_ref(&path[..])?,
             is_external,
         })
     }
@@ -1258,7 +1379,7 @@ impl Modules for Graph<'_> {
         &self,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
         lookup: &Lookup,
     ) -> Option<Vec<u8>> {
         let from = from_native(from);
@@ -1298,7 +1419,7 @@ impl Modules for Graph<'_> {
                     if let Some(exact_file) = exact_file.filter(is_exact_name) {
                         return Some((Cow::Owned(exact_file), false));
                     }
-                    let found = self.resolve_any_path(config, &real, specifier, is_require);
+                    let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
                     let added: &[&[u8]] = match is_script {
                         true => &[b".json", b".node"],
                         false => &[
@@ -1453,8 +1574,8 @@ impl Host for WithoutListings<'_> {
     fn entries(&self, _: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         (Vec::new(), Vec::new())
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.0.is_case_sensitive()
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.0.case_sensitivity()
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         self.0.script_kind(path)

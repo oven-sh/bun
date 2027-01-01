@@ -155,7 +155,7 @@ impl Input<'_, '_> {
     /// line is removed along with the spaces around it, and with the line break too if nothing else is on the line.
     fn removal_of(&self, comment: Span) -> Fix {
         let surroundings = Removal::of(self.file.text(), comment);
-        if !self.file.language().has_no_foreign_config || surroundings.line_break.is_none() {
+        if !self.file.language().has_no_foreign_config() || surroundings.line_break.is_none() {
             return Fix {
                 span: comment,
                 text: b" ".to_vec(),
@@ -261,17 +261,14 @@ impl Input<'_, '_> {
         LintMessage {
             rule_id: None,
             severity: self.report_unused,
-            message,
+            message: message.into(),
             message_id: None,
             line,
             column,
             end: None,
             is_fatal: false,
-            claim: None,
             fix: self.wants_fixes.then_some(fix),
-            suggestions: Vec::new(),
-            suppressions: Vec::new(),
-            comments_apply_at: None,
+            extras: None,
             not_numbers: NotNumbers::default(),
             details: None,
             constant_help: None,
@@ -356,12 +353,11 @@ impl Input<'_, '_> {
             let for_rule = rule
                 .and_then(|it| active_for.get(it))
                 .map_or(&[][..], |it| &it[..]);
-            let was_suppressed = !message.suppressions.is_empty();
+            let was_suppressed = !message.suppressions().is_empty();
             let mut suppress = |it: u32| {
                 let source = switches[it as usize].source;
                 let parent = &self.parents[self.directives[source as usize].parent as usize];
-                message
-                    .suppressions
+                (message.extras.get_or_insert_default().suppressions)
                     .push(Suppression::directive(parent.justification));
             };
             // The last one decides which comment counts as used.

@@ -43,11 +43,16 @@ pub struct StructuralIndex<'c> {
     src_off: usize,
     kernel_state: [u64; 3],
 
-    use_scalar: bool,
-    s_i: usize,
-    s_prev_scalar: bool,
-    s_pending_escape: bool,
-    s_skip: usize,
+    /// `None` while the SIMD kernel produces the index.
+    scalar: Option<ScalarState>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScalarState {
+    i: usize,
+    prev_scalar: bool,
+    pending_escape: bool,
+    skip: usize,
 }
 
 impl<'c> StructuralIndex<'c> {
@@ -82,11 +87,7 @@ impl<'c> StructuralIndex<'c> {
             done: false,
             src_off: 0,
             kernel_state: [0; 3],
-            use_scalar,
-            s_i: 0,
-            s_prev_scalar: false,
-            s_pending_escape: false,
-            s_skip: 0,
+            scalar: use_scalar.then(ScalarState::default),
         }
     }
 
@@ -120,30 +121,31 @@ impl<'c> StructuralIndex<'c> {
 
     fn refill_once(&mut self) {
         let len = self.contents.len();
-        if bun_core::env::IS_NATIVE && !self.use_scalar {
+        if bun_core::env::IS_NATIVE && self.scalar.is_none() {
             if self.src_off >= len {
                 return self.finish();
             }
             let chunk_len = (len - self.src_off).min(REFILL_INPUT);
             let word_off = self.src_off / 4096;
             let nwords = (chunk_len.div_ceil(64)).div_ceil(64);
-            let filled = self.win.len();
-            let (n, chunk_flags) = bun_highway::json_structural_index_chunk(
-                &self.contents[self.src_off..self.src_off + chunk_len],
-                self.src_off,
-                &mut self.win.spare_capacity_mut()[..chunk_len + 66],
-                &mut self.dirty[word_off..word_off + nwords],
-                &mut self.kernel_state,
-            );
+            let chunk_flags = bun_core::vec::append_with(&mut self.win, usize::MAX, |out| {
+                bun_highway::json_structural_index_chunk(
+                    &self.contents[self.src_off..self.src_off + chunk_len],
+                    self.src_off,
+                    out,
+                    &mut self.dirty[word_off..word_off + nwords],
+                    &mut self.kernel_state,
+                )
+            });
             if chunk_flags & FLAG_ODDITY != 0 {
-                self.use_scalar = true;
-                self.s_skip = self.base + self.win.len();
+                self.scalar = Some(ScalarState {
+                    skip: self.base + self.win.len(),
+                    ..Default::default()
+                });
                 self.dirty.fill(0);
                 return;
             }
             self.flags |= chunk_flags;
-            // SAFETY: the kernel initialized `n` entries of the spare capacity it was given.
-            unsafe { self.win.set_len(filled + n) };
             self.src_off += chunk_len;
             return;
         }
@@ -182,12 +184,17 @@ impl<'c> StructuralIndex<'c> {
         let s = self.contents;
         let n = s.len();
         let emit_cap = self.win.capacity() - SENTINELS - 2;
-        let mut i = self.s_i;
+        let ScalarState {
+            mut i,
+            mut prev_scalar,
+            mut pending_escape,
+            mut skip,
+        } = self.scalar.unwrap_or_default();
 
         macro_rules! emit {
             ($pos:expr) => {{
-                if self.s_skip > 0 {
-                    self.s_skip -= 1;
+                if skip > 0 {
+                    skip -= 1;
                 } else {
                     self.win.push($pos as u32);
                 }
@@ -202,16 +209,21 @@ impl<'c> StructuralIndex<'c> {
 
         while i < n {
             if self.win.len() >= emit_cap {
-                self.s_i = i;
+                self.scalar = Some(ScalarState {
+                    i,
+                    prev_scalar,
+                    pending_escape,
+                    skip,
+                });
                 return;
             }
             let c = s[i];
-            let was_escaped = self.s_pending_escape;
-            self.s_pending_escape = false;
+            let was_escaped = pending_escape;
+            pending_escape = false;
             match c {
                 b'"' | b'\'' if !was_escaped => {
                     emit!(i);
-                    self.s_prev_scalar = false;
+                    prev_scalar = false;
                     let quote = c;
                     i += 1;
                     while i < n {
@@ -241,7 +253,7 @@ impl<'c> StructuralIndex<'c> {
                     }
                 }
                 b'/' => {
-                    self.s_prev_scalar = false;
+                    prev_scalar = false;
                     let start = i;
                     match s.get(i + 1) {
                         Some(b'/') => {
@@ -281,23 +293,22 @@ impl<'c> StructuralIndex<'c> {
                     let cls = JSON_BYTE_CLASS[c as usize];
                     if cls & CLASS_STRUCTURAL != 0 {
                         emit!(i);
-                        self.s_prev_scalar = false;
+                        prev_scalar = false;
                     } else if cls & CLASS_WHITESPACE != 0 {
-                        self.s_prev_scalar = false;
+                        prev_scalar = false;
                     } else {
                         if c == b'\\' && !was_escaped {
-                            self.s_pending_escape = true;
+                            pending_escape = true;
                         }
-                        if !self.s_prev_scalar {
+                        if !prev_scalar {
                             emit!(i);
                         }
-                        self.s_prev_scalar = true;
+                        prev_scalar = true;
                     }
                     i += 1;
                 }
             }
         }
-        self.s_i = i;
         self.finish();
     }
 
@@ -431,7 +442,7 @@ mod tests {
                 assert_eq!(sf, cf);
                 let mut clean = StructuralIndex::new(strict.as_bytes());
                 collect(&mut clean);
-                assert!(!clean.use_scalar || !bun_core::env::IS_NATIVE);
+                assert!(clean.scalar.is_none() || !bun_core::env::IS_NATIVE);
             }
         }
     }

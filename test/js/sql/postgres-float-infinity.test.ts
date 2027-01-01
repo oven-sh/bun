@@ -48,7 +48,7 @@ afterAll(() => new Promise<void>(r => backend.server.close(() => r())));
 
 async function runSimple(cols: PgRowDescriptionColumn[], row: (Buffer | null)[]): Promise<any> {
   reply = { cols, row };
-  const sql = new SQL({ url: `postgres://u@127.0.0.1:${backend.port}/db`, max: 1, connectionTimeout: 2 });
+  const sql = new SQL({ url: `postgres://u@127.0.0.1:${backend.port}/db`, max: 1 });
   try {
     const [r]: any = await sql`select 1`.simple();
     return r;

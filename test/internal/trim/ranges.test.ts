@@ -132,7 +132,7 @@ describe("ranges that can be cut", () => {
   ];
   const smallestRunBytes = 0x100;
   const runsOverLimitIn = (output: string): Section[] =>
-    Array.from({ length: 2100 }, (_, index): Section[] => [
+    Array.from({ length: maxCuttableRanges + 52 }, (_, index): Section[] => [
       [smallestRunBytes + index * 16, [Tools], { output }],
       [16, "retained", { output }],
     ]).flat();
@@ -656,6 +656,24 @@ describe("the items of ICU's data package", () => {
     ["unames.icu", "character-names"],
     ["nfkc_scf.nrm", "nfkc-simple-case-fold"],
     ["windowsZones.res", "windows-zones"],
+    ["zoneinfo64.res", "locale-fallback"],
+    ["root.res", "locale-fallback"],
+    ["pool.res", "locale-fallback"],
+    ["en.res", "locale-fallback"],
+    ["en_US.res", "locale-fallback"],
+    ["res_index.res", "locale-fallback"],
+    ["supplementalData.res", "locale-fallback"],
+    ["metadata.res", "locale-fallback"],
+    ["langInfo.res", "locale-fallback"],
+    ["numberingSystems.res", "locale-fallback"],
+    ["ulayout.icu", "character-properties"],
+    ["uemoji.icu", "character-properties"],
+    ["nfkc.nrm", "compatibility-normalization"],
+    ["nfkc_cf.nrm", "compatibility-normalization"],
+    ["metaZones.res", "locale-fallback"],
+    ["zone/root.res", "locale-fallback"],
+    ["zone/pool.res", "locale-fallback"],
+    ["zone/en.res", "locale-fallback"],
     ["currencyNumericCodes.res", "currency-codes"],
     ["genderList.res", "gender-list"],
     ["dayPeriods.res", "day-periods"],
@@ -670,22 +688,12 @@ describe("the items of ICU's data package", () => {
     expect(classOfIcuItem(name)).toBe(itemClass);
   });
 
-  test.each([
-    "en.res",
-    "en_US.res",
-    "root.res",
-    "res_index.res",
-    "zone/en.res",
-    "zone/root.res",
-    "zone/pool.res",
-    "supplementalData.res",
-    "icuver.res",
-    "zoneinfo64.res",
-    "nfc.nrm",
-    "other/de.res",
-  ])("%s has no class", name => {
-    expect(classOfIcuItem(name)).toBeUndefined();
-  });
+  test.each(["icuver.res", "keyTypeData.res", "timezoneTypes.res", "nfc.nrm", "uts46.nrm", "other/de.res"])(
+    "%s has no class",
+    name => {
+      expect(classOfIcuItem(name)).toBeUndefined();
+    },
+  );
 
   test("the names above cover exactly the item classes", () => {
     expect(new Set(classified.map(([, itemClass]) => itemClass))).toEqual(new Set(icuItemClasses));

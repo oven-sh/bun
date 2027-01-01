@@ -8,7 +8,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { built, spawned } from "./harness/commands";
 import { raiseDefaultTimeout } from "./harness/default-timeout";
-import { test } from "./supported";
+// One by one: the runner gives this file a process of its own and eight cases at once, beside two more like it: too many builds for four cores.
+import { testOneByOne as test } from "./supported";
 
 raiseDefaultTimeout(240_000);
 
@@ -153,7 +154,8 @@ for (const [title, flags] of [
     const command = [bunExe(), "build", "--compile", ...flags, ...others, "--outfile", join(String(dir), "none")];
     const refused = await spawned(command, String(dir), bunEnv);
     expect(refused.exitCode).not.toBe(0);
-    expect(refused.stdout + refused.stderr).toContain("No output files to bundle");
+    expect(refused.stdout + refused.stderr).toContain("needs a script that it starts with");
+    expect(refused.stdout + refused.stderr).toContain("--target=browser");
   });
 }
 

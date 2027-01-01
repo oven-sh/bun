@@ -342,21 +342,37 @@ fn get_construction_expression_type<'a>(e: Expr<'a>) -> Option<&'static str> {
 
 #[derive(Default)]
 struct DepTreeNode<'k> {
-    /// Used in the code.
-    is_used: bool,
+    usage: Usage,
     /// Listed in the dependencies.
     is_satisfied_recursively: bool,
-    /// Something deeper is used in the code.
-    is_subtree_used: bool,
     /// Listed in the dependencies, and it or something deeper is used in the code.
     is_satisfying: bool,
     /// Listed in the dependencies, and declared outside the component.
     is_external: bool,
-    is_suggested: bool,
-    is_duplicate: bool,
-    is_unnecessary: bool,
+    placed: Placed,
     /// In insertion order.
     children: Vec<(&'k [u8], usize)>,
+}
+
+/// What's used in the code.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Usage {
+    #[default]
+    Unused,
+    /// Only something deeper.
+    InSubtree,
+    Itself,
+}
+
+/// The list of [`Recommendations`] that a node's key was last put into.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Placed {
+    #[default]
+    Nowhere,
+    Suggested,
+    /// After `Suggested`.
+    Duplicate,
+    Unnecessary,
 }
 
 struct DepTree<'k> {
@@ -401,8 +417,8 @@ impl<'k> DepTree<'k> {
             path.extend_from_slice(key);
             let child_node = &mut self.nodes[child];
             if child_node.is_satisfied_recursively {
-                child_node.is_satisfying = child_node.is_subtree_used;
-            } else if child_node.is_used {
+                child_node.is_satisfying = child_node.usage != Usage::Unused;
+            } else if child_node.usage == Usage::Itself {
                 missing.push(path.clone());
             } else {
                 stack.push((child, 0, path.len()));
@@ -425,8 +441,8 @@ fn collect_recommendations(dependencies: &[Dependency], declared: &[DeclaredDepe
         child: FxHashMap::default(),
     };
     for dependency in dependencies {
-        let node = tree.get_or_create_node_by_path(&dependency.key, |it| it.is_subtree_used = true);
-        tree.nodes[node].is_used = true;
+        let node = tree.get_or_create_node_by_path(&dependency.key, |it| it.usage = it.usage.max(Usage::InSubtree));
+        tree.nodes[node].usage = Usage::Itself;
     }
     let mut nodes_of_declared = Vec::with_capacity(declared.len());
     for dependency in declared {
@@ -445,15 +461,15 @@ fn collect_recommendations(dependencies: &[Dependency], declared: &[DeclaredDepe
     for (DeclaredDependency { key, .. }, node) in declared.iter().zip(nodes_of_declared) {
         let node = &mut tree.nodes[node];
         // A key goes into each list at most once.
-        let (list, is_in_list) = if node.is_satisfying && node.is_suggested {
-            (&mut duplicate, &mut node.is_duplicate)
+        let (list, placed) = if node.is_satisfying && node.placed != Placed::Nowhere {
+            (&mut duplicate, Placed::Duplicate)
         } else if node.is_satisfying || is_effect && !key.ends_with(b".current") && !node.is_external {
             // An effect may list more dependencies than it uses.
-            (&mut suggested, &mut node.is_suggested)
+            (&mut suggested, Placed::Suggested)
         } else {
-            (&mut unnecessary, &mut node.is_unnecessary)
+            (&mut unnecessary, Placed::Unnecessary)
         };
-        if !std::mem::replace(is_in_list, true) {
+        if std::mem::replace(&mut node.placed, placed) != placed {
             list.push(key.clone());
         }
     }

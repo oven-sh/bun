@@ -1,0 +1,2 @@
+[bun_sql_jsc]
+"tested_then_indexed:src/sql_jsc/shared/datetime_text.rs" = 5

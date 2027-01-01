@@ -3,6 +3,7 @@
 #include "root.h"
 
 #include "JavaScriptCore/Error.h"
+#include "JavaScriptCore/ErrorInstanceInlines.h"
 #include "JavaScriptCore/JSBigInt.h"
 #include "JavaScriptCore/Structure.h"
 #include "JavaScriptCore/ThrowScope.h"
@@ -13,7 +14,7 @@
 #include "JavaScriptCore/JSType.h"
 
 #include "JSSQLStatement.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/MathCommon.h>
 #include <limits>
@@ -109,11 +110,8 @@ public:
     }
 };
 
-struct SQLiteHandleCloser {
-    void operator()(sqlite3* db) const { sqlite3_close_v2(db); }
-};
-// What sqlite3_open_v2 returned (a failed open returns a handle too) until a VersionSqlite3 takes it.
-using SQLiteHandle = std::unique_ptr<sqlite3, SQLiteHandleCloser>;
+using Bun::outPtr;
+using Bun::SqlitePtr;
 
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
@@ -128,13 +126,6 @@ extern "C" void Bun__initializeSQLite()
         sqlite3_config(SQLITE_CONFIG_MULTITHREAD);
         enableFastMallocForSQLite();
     });
-}
-
-static WTF::String sqliteString(const char* str)
-{
-    auto res = WTF::String::fromUTF8(str);
-    sqlite3_free((void*)str);
-    return res;
 }
 
 static void sqlite_free_typed_array(void* buf, void* ctx)
@@ -161,7 +152,7 @@ static constexpr int MAX_SQLITE_PREPARE_FLAG = SQLITE_PREPARE_PERSISTENT | SQLIT
         (connection)->finalizeOrphans(lexicalGlobalObject);
 
 #define CHECK_PREPARED                                                                                              \
-    if (castedThis->stmt == nullptr) [[unlikely]] {                                                                 \
+    if (!castedThis->stmt) [[unlikely]] {                                                                           \
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, finalizedMessage(castedThis))); \
         return {};                                                                                                  \
     }                                                                                                               \
@@ -179,10 +170,10 @@ class VersionSqlite3 final : public WTF::RefCounted<VersionSqlite3> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(VersionSqlite3, VersionSqlite3);
 
 public:
-    static Ref<VersionSqlite3> create(JSC::JSGlobalObject*, SQLiteHandle&&, size_t deserializedSize);
+    static Ref<VersionSqlite3> create(JSC::JSGlobalObject*, SqlitePtr<sqlite3>&&, size_t deserializedSize);
     ~VersionSqlite3();
 
-    sqlite3* db;
+    SqlitePtr<sqlite3> db;
     // The VM (main thread or worker) that opened this connection. Its sqliteDatabases()[liveIndex] is this record.
     JSC::VM* const vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
@@ -191,12 +182,12 @@ public:
     // Statements that no JSSQLStatement owns anymore but that aren't finalized yet. The GC moves a statement here when
     // finalizing it would call the update hook (Bun::sqliteCommitsWhenFinalized). The next call on the connection
     // finalizes it, or closeIfDrained() does if the connection is closed and its last statement is gone.
-    WTF::Vector<sqlite3_stmt*> orphans;
+    WTF::Vector<SqlitePtr<sqlite3_stmt>> orphans;
     // db.handle
     const uint64_t handleNumber;
     const size_t deserializedSize;
     unsigned liveIndex;
-    // close(false) with live db.prepare() statements: JS-visible closed, sqlite3_close deferred until they drain.
+    // close(false) with live db.prepare() statements: JS-visible closed, sqlite3_close_v2 deferred until they drain.
     bool closed = false;
     // SQLite is calling script of the user from inside a statement of this connection. To reset or finalize that
     // statement now, or to close the connection, frees what SQLite returns to. So every call on the connection throws.
@@ -204,28 +195,23 @@ public:
     // True if the connection has ever had an update hook.
     bool hasUpdateHook = false;
 
-    sqlite3* handle() const { return closed ? nullptr : db; }
+    sqlite3* handle() const { return closed ? nullptr : db.get(); }
 
     // The image that Database.deserialize() gave to SQLite. The collector's threads call this.
     size_t extraMemorySize() const { return db ? deserializedSize : 0; }
-
-    void closeHandle()
-    {
-        sqlite3_close_v2(std::exchange(db, nullptr));
-    }
 
     // Defined after JSSQLStatement: they need its definition to inspect `stmt`.
     void closeIfDrained();
     void finalizeOrphans(JSC::JSGlobalObject*);
     // db.close(force). With it every statement is finalized, so the file is released now. Without it db.prepare()
-    // statements stay usable, and sqlite3_close waits until they drain. Returns SQLite's result code.
+    // statements stay usable, and sqlite3_close_v2 waits until they drain. Returns SQLite's result code.
     int close(bool force, bool mayCallScript = true);
     // process.exit() in a callback: sqlite3_step() stays on the stack, so no destructor may finalize a statement.
     void abandonStatements();
 
 private:
-    VersionSqlite3(sqlite3* db, JSC::VM* vm, WebCore::ScriptExecutionContextIdentifier graphContext, uint64_t handleNumber, size_t deserializedSize, unsigned liveIndex)
-        : db(db)
+    VersionSqlite3(SqlitePtr<sqlite3>&& db, JSC::VM* vm, WebCore::ScriptExecutionContextIdentifier graphContext, uint64_t handleNumber, size_t deserializedSize, unsigned liveIndex)
+        : db(WTF::move(db))
         , vm(vm)
         , graphContext(graphContext)
         , handleNumber(handleNumber)
@@ -237,12 +223,12 @@ private:
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(VersionSqlite3);
 
-Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, SQLiteHandle&& handle, size_t deserializedSize)
+Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, SqlitePtr<sqlite3>&& handle, size_t deserializedSize)
 {
     static std::atomic<uint64_t> nextHandleNumber { 0 };
     auto& vm = JSC::getVM(globalObject);
     auto& live = WebCore::clientData(vm)->sqliteDatabases();
-    Ref record = adoptRef(*new VersionSqlite3(handle.release(), &vm, WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject), nextHandleNumber++, deserializedSize, live.size()));
+    Ref record = adoptRef(*new VersionSqlite3(WTF::move(handle), &vm, WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject), nextHandleNumber++, deserializedSize, live.size()));
     live.append(record.ptr());
     return record;
 }
@@ -255,9 +241,6 @@ VersionSqlite3::~VersionSqlite3()
         live[liveIndex] = last;
         last->liveIndex = liveIndex;
     }
-    for (auto* stmt : orphans)
-        Bun::sqliteFinalize(stmt, false);
-    closeHandle();
 }
 
 // Shared with node:sqlite's termination path (Bun__closeAllNodeSqliteDatabasesForTermination):
@@ -275,13 +258,14 @@ extern "C" void Bun__sqliteCheckpointForTermination(sqlite3* db)
 
 // Called from the exiting VM's teardown once script is forbidden and its child workers are
 // joined: closes the connections that VM opened and never touches another VM's entries.
-extern "C" void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSGlobalObject* globalObject)
+// Not inlined: the link cuts the Sqlite feature at this call, and link-time optimization would copy the body into the caller's guard.
+extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSGlobalObject* globalObject)
 {
     for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {
         if (record->inCallback)
             record->abandonStatements();
         else if (record->db) {
-            Bun__sqliteCheckpointForTermination(record->db);
+            Bun__sqliteCheckpointForTermination(record->db.get());
             // This finalizes the statements before it closes. sqlite3_close_v2() discards the entries that a full-text
             // index hasn't written yet, so a write finalized after it would commit rows that are missing from the index.
             record->close(true, false);
@@ -354,9 +338,9 @@ static JSValue createSQLiteError(JSC::JSGlobalObject* globalObject, int code, co
     // not validate as UTF-8, so decode leniently to avoid dropping the message.
     WTF::String str = Bun::sqliteText(msg);
     // JSC::createError asserts that the message is not empty. RAISE(ABORT, '') has an empty one.
-    JSC::JSObject* object = JSC::ErrorInstance::create(vm, globalObject->errorStructure(), str, JSValue());
+    JSC::JSObject* object = JSC::ErrorInstance::create(vm, globalObject->errorStructure(), str.impl(), JSValue());
     auto& builtinNames = WebCore::builtinNames(vm);
-    object->putDirect(vm, vm.propertyNames->name, jsString(vm, String("SQLiteError"_s)), JSC::PropertyAttribute::DontEnum | 0);
+    object->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String("SQLiteError"_s).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
 
     String codeStr;
 
@@ -371,10 +355,10 @@ static JSValue createSQLiteError(JSC::JSGlobalObject* globalObject, int code, co
 #undef MACRO
     }
     if (!codeStr.isEmpty())
-        object->putDirect(vm, builtinNames.codePublicName(), jsString(vm, codeStr), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0);
+        object->putDirect(vm, builtinNames.codePublicName(), jsString(vm, codeStr.impl()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0);
 
     object->putDirect(vm, builtinNames.errnoPublicName(), jsNumber(code), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0);
-    object->putDirect(vm, vm.propertyNames->byteOffset, jsNumber(byteOffset), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0);
+    object->putDirect(vm, JSC::Identifiers::byteOffsetAtom(), jsNumber(byteOffset), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0);
 
     return object;
 }
@@ -459,7 +443,7 @@ public:
         return Bun::createClassStructure(vm, globalObject, JSC::jsNull(), JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
     }
 
-    static JSSQLDatabase* create(JSC::JSGlobalObject* lexicalGlobalObject, SQLiteHandle&& handle, size_t deserializedSize = 0)
+    static JSSQLDatabase* create(JSC::JSGlobalObject* lexicalGlobalObject, SqlitePtr<sqlite3>&& handle, size_t deserializedSize = 0)
     {
         auto& vm = JSC::getVM(lexicalGlobalObject);
         Structure* structure = defaultGlobalObject(lexicalGlobalObject)->JSSQLDatabaseStructure();
@@ -555,10 +539,10 @@ public:
         return Bun::createClassStructure(vm, globalObject, prototype, JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
     }
 
-    static JSSQLStatement* create(JSDOMGlobalObject* globalObject, sqlite3_stmt* stmt, JSSQLDatabase* database)
+    static JSSQLStatement* create(JSDOMGlobalObject* globalObject, SqlitePtr<sqlite3_stmt>&& stmt, JSSQLDatabase* database)
     {
         Structure* structure = globalObject->JSSQLStatementStructure();
-        JSSQLStatement* ptr = new (NotNull, JSC::allocateCell<JSSQLStatement>(globalObject->vm())) JSSQLStatement(structure, *globalObject, stmt, database);
+        JSSQLStatement* ptr = new (NotNull, JSC::allocateCell<JSSQLStatement>(globalObject->vm())) JSSQLStatement(structure, *globalObject, WTF::move(stmt), database);
         if (database)
             database->record().statements.add(ptr);
         ptr->finishCreation(globalObject->vm());
@@ -593,13 +577,13 @@ public:
     {
         if (!stmt)
             return;
-        Bun::sqliteFinalize(std::exchange(stmt, nullptr), mayCallScript);
+        Bun::sqliteFinalize(WTF::move(stmt), mayCallScript);
         if (version_db)
             version_db->closeIfDrained();
     }
 
-    sqlite3_stmt* stmt;
     RefPtr<VersionSqlite3> version_db;
+    SqlitePtr<sqlite3_stmt> stmt;
     // It has the functions that the statement calls. (The destructor needs version_db: this cell can be swept first.)
     const JSC::WriteBarrier<JSSQLDatabase> m_database;
     // The row shape: one key and one slot for each result column. Without slots (too many keys for a Structure), rows are built by key.
@@ -618,12 +602,12 @@ public:
     bool finalizedByClose : 1 = false;
 
 protected:
-    JSSQLStatement(JSC::Structure* structure, JSDOMGlobalObject& globalObject, sqlite3_stmt* stmt, JSSQLDatabase* database)
+    JSSQLStatement(JSC::Structure* structure, JSDOMGlobalObject& globalObject, SqlitePtr<sqlite3_stmt>&& handle, JSSQLDatabase* database)
         : Base(globalObject.vm(), structure)
-        , stmt(stmt)
         , version_db(database ? &database->record() : nullptr)
+        , stmt(WTF::move(handle))
         , m_database(database, JSC::WriteBarrierEarlyInit)
-        , m_statementSize(stmt ? sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_MEMUSED, 0) : 0)
+        , m_statementSize(stmt ? sqlite3_stmt_status(stmt.get(), SQLITE_STMTSTATUS_MEMUSED, 0) : 0)
     {
     }
 
@@ -696,7 +680,7 @@ static JSValue toJS(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Source sourc
         }
 
         if (len < 64) {
-            return jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences({ text, len }));
+            return jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences({ text, len }).releaseImpl());
         }
 
         auto encoded = Bun__encoding__toStringUTF8(text, len, globalObject);
@@ -791,7 +775,7 @@ Structure* createJSSQLStatementStructure(JSGlobalObject* globalObject)
 Identifier JSSQLStatement::columnKey(JSC::JSGlobalObject* globalObject, int column)
 {
     auto& vm = JSC::getVM(globalObject);
-    const char* utf8 = sqlite3_column_name(stmt, column);
+    const char* utf8 = sqlite3_column_name(stmt.get(), column);
     auto name = Bun::sqliteText(utf8 ? utf8 : "");
 
     if (auto* transform = columnNameTransform.get()) [[unlikely]] {
@@ -799,7 +783,7 @@ Identifier JSSQLStatement::columnKey(JSC::JSGlobalObject* globalObject, int colu
         // The statement is on a row.
         WTF::SetForScope inCallback { version_db->inCallback, true };
         MarkedArgumentBuffer arguments;
-        arguments.append(jsString(vm, name));
+        arguments.append(jsString(vm, name.impl()));
         JSValue key = JSC::call(globalObject, transform, JSC::getCallData(transform), jsUndefined(), arguments);
         RETURN_IF_EXCEPTION(scope, {});
         name = key.toWTFString(globalObject);
@@ -821,7 +805,7 @@ void JSSQLStatement::buildRowShape(JSC::JSGlobalObject* globalObject)
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    unsigned count = sqlite3_column_count(stmt);
+    unsigned count = sqlite3_column_count(stmt.get());
     Vector<Identifier> names;
     Vector<SQLiteColumnSlot> slots;
     names.reserveInitialCapacity(count);
@@ -870,7 +854,7 @@ void JSSQLStatement::buildRowShape(JSC::JSGlobalObject* globalObject)
 
 void JSSQLStatement::updateRowShape(JSC::JSGlobalObject* globalObject)
 {
-    if (m_shapedColumnNames.changed(stmt)) [[unlikely]]
+    if (m_shapedColumnNames.changed(stmt.get())) [[unlikely]]
         buildRowShape(globalObject);
 }
 
@@ -931,7 +915,7 @@ static int fromJS(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, Sin
         if (safeIntegers && (JSBigInt::compare(bigInt, std::numeric_limits<int64_t>::min()) == JSBigInt::ComparisonResult::LessThan || JSBigInt::compare(bigInt, std::numeric_limits<int64_t>::max()) == JSBigInt::ComparisonResult::GreaterThan)) [[unlikely]] {
             auto bigIntString = bigInt->toString(globalObject, 10);
             RETURN_IF_EXCEPTION(scope, kExceptionPending);
-            throwRangeError(globalObject, scope, makeString("BigInt value '"_s, bigIntString, "' is out of range"_s));
+            throwRangeError(globalObject, scope, makeString("BigInt value '"_s, bigIntString, "' is out of range"_s).impl());
             return kExceptionPending;
         }
         return sink.int64(JSBigInt::toBigInt64(value));
@@ -991,7 +975,7 @@ struct SQLiteBinder {
             // db.prepare() has always dropped a value that is not a list: `texts.map(db.prepare, db)` passes the index.
             if (atPrepare && values == arguments.asCell())
                 return true;
-            throwException(globalObject, scope, createError(globalObject, makeString("SQLite query expected "_s, required, " values, received "_s, count)));
+            throwException(globalObject, scope, createError(globalObject, makeString("SQLite query expected "_s, required, " values, received "_s, count).impl()));
             return false;
         }
 
@@ -1008,7 +992,7 @@ private:
     // Script that ran during a property read can have finalized `stmt` (statement.finalize(), db.close()).
     bool checkStillAlive()
     {
-        if (statement ? statement->stmt == stmt : versionDB->handle() == db) [[likely]]
+        if (statement ? statement->stmt.get() == stmt : versionDB->handle() == db) [[likely]]
             return true;
         throwException(globalObject, scope, createError(globalObject, statement ? finalizedMessage(statement) : "Database has closed"_s));
         return false;
@@ -1078,7 +1062,7 @@ private:
             if (!value) {
                 if (!strict)
                     continue;
-                throwException(globalObject, scope, createError(globalObject, makeString("Missing parameter \""_s, missingParameter(i), "\""_s)));
+                throwException(globalObject, scope, createError(globalObject, makeString("Missing parameter \""_s, missingParameter(i), "\""_s).impl()));
                 return false;
             }
 
@@ -1117,7 +1101,7 @@ private:
 // For a string that SQLite or dlopen reads up to its first NUL. Null with an exception when that is not the whole string.
 static UTF8CString toCString(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, ASCIILiteral argumentName, JSC::JSValue value)
 {
-    auto string = value.toWTFString(globalObject);
+    WTF::String string = value.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (string.contains('\0')) [[unlikely]] {
         Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, argumentName, value, "must be a string without null bytes"_s);
@@ -1155,7 +1139,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
             sqlite3_lib_path = selectedSQLitePath.legacyCStringPointer();
             WTF::String msg;
             if (lazyLoadSQLiteUnlocked(&msg) == -1) {
-                throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, msg));
+                throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, msg.impl()));
                 return {};
             }
         }
@@ -1202,31 +1186,35 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDeserialize, (JSC::JSGlobalObject * lexic
     }
     // SQLite can read a few bytes past the end of a malformed image.
     constexpr size_t slack = 20;
-    void* data = sqlite3_malloc64(byteLength + slack);
-    if (data == nullptr) [[unlikely]] {
+    SqlitePtr<unsigned char> data { static_cast<unsigned char*>(sqlite3_malloc64(byteLength + slack)) };
+    if (!data) [[unlikely]] {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Failed to allocate memory"_s));
         return {};
     }
-    memcpy(data, ptr, byteLength);
-    memset(static_cast<char*>(data) + byteLength, 0, slack);
+    memcpy(data.get(), ptr, byteLength);
+    memset(data.get() + byteLength, 0, slack);
 
-    sqlite3* db = nullptr;
-    int openStatus = sqlite3_open_v2(":memory:", &db, DEFAULT_SQLITE_FLAGS, nullptr);
-    SQLiteHandle handle { db };
+    // SQLite opens no image in WAL mode: there is no log in memory. Its manual says to set both versions of the format to 1.
+    static constexpr char magic[] = "SQLite format 3";
+    if (byteLength > 19 && !memcmp(data.get(), magic, sizeof(magic))) {
+        for (size_t version : { 18, 19 }) {
+            if (data.get()[version] == 2)
+                data.get()[version] = 1;
+        }
+    }
+
+    SqlitePtr<sqlite3> db;
+    int openStatus = sqlite3_open_v2(":memory:", outPtr(db), DEFAULT_SQLITE_FLAGS, nullptr);
     if (openStatus != SQLITE_OK) {
-        // Ownership of `data` is only transferred by sqlite3_deserialize below;
-        // on open failure it must be released here.
-        sqlite3_free(data);
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Failed to open SQLite"_s));
         return {};
     }
 
-    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
+    sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
 
-    int status = sqlite3_deserialize(db, "main", reinterpret_cast<unsigned char*>(data), byteLength, byteLength + slack, deserializeFlags);
-    // SQLITE_DESERIALIZE_FREEONCLOSE transfers ownership of `data` to SQLite,
-    // which frees it itself when deserialization fails. Do not free it again here.
+    // With SQLITE_DESERIALIZE_FREEONCLOSE, SQLite frees `data` even when this fails.
+    int status = sqlite3_deserialize(db.get(), "main", data.release(), byteLength, byteLength + slack, deserializeFlags);
     if (status == SQLITE_BUSY) {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "SQLITE_BUSY"_s));
         return {};
@@ -1234,11 +1222,11 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDeserialize, (JSC::JSGlobalObject * lexic
 
     if (status != SQLITE_OK) {
         auto message = status == SQLITE_ERROR ? WTF::String("unable to deserialize database"_s) : WTF::String::fromUTF8(sqlite3_errstr(status));
-        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, message));
+        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, message.impl()));
         return {};
     }
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(handle), byteLength + slack)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db), byteLength + slack)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSerialize, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -1309,12 +1297,12 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
         return {};
     }
 
-    char* error;
-    int rc = sqlite3_load_extension(db, extensionPath.legacyCStringPointer(), entryPoint.isEmpty() ? nullptr : entryPoint.legacyCStringPointer(), &error);
+    SqlitePtr<char> error;
+    int rc = sqlite3_load_extension(db, extensionPath.legacyCStringPointer(), entryPoint.isEmpty() ? nullptr : entryPoint.legacyCStringPointer(), outPtr(error));
 
     // TODO: can we disable loading extensions after this?
     if (rc != SQLITE_OK) {
-        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, error ? sqliteString(error) : String::fromUTF8(sqlite3_errmsg(db))));
+        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, String::fromUTF8(error ? error.get() : sqlite3_errmsg(db)).impl()));
         return {};
     }
 
@@ -1341,7 +1329,7 @@ public:
                 m_text = m_ascii.span().first(characters.size());
                 return true;
             }
-        } else if (auto converted = view->tryGetUTF8()) {
+        } else if (auto converted = tryMakeUTF8CString(view.data)) {
             m_converted = WTF::move(converted.value());
             m_text = byteCast<char>(m_converted.span());
             return true;
@@ -1508,8 +1496,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementRunTailFunction, (JSC::JSGlobalObject * l
         return {};
 
     // sqlite3_sql() ends where sqlite3_prepare_v3() stopped.
-    const size_t ownLength = std::min<size_t>(strlen(sqlite3_sql(castedThis->stmt)), sql.end() - sql.begin());
-    auto changes = runStatements(lexicalGlobalObject, scope, castedThis->version_db.get(), sqlite3_db_handle(castedThis->stmt), sql, sql.begin() + ownLength, jsUndefined(), 0, true);
+    const size_t ownLength = std::min<size_t>(strlen(sqlite3_sql(castedThis->stmt.get())), sql.end() - sql.begin());
+    auto changes = runStatements(lexicalGlobalObject, scope, castedThis->version_db.get(), sqlite3_db_handle(castedThis->stmt.get()), sql, sql.begin() + ownLength, jsUndefined(), 0, true);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(changes ? jsNumber(*changes) : jsUndefined());
 }
@@ -1578,9 +1566,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementPrepareStatementFunction, (JSC::JSGlobalO
         flags = static_cast<unsigned int>(prepareFlags);
     }
 
-    sqlite3_stmt* statement = nullptr;
-
-    int rc = sqlite3_prepare_v3(db, sql.begin(), -1, flags, &statement, nullptr);
+    SqlitePtr<sqlite3_stmt> statement;
+    int rc = sqlite3_prepare_v3(db, sql.begin(), -1, flags, outPtr(statement), nullptr);
 
     if (rc != SQLITE_OK) {
         if (!scope.exception())
@@ -1595,7 +1582,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementPrepareStatementFunction, (JSC::JSGlobalO
     }
 
     JSSQLStatement* sqlStatement = JSSQLStatement::create(
-        static_cast<Zig::GlobalObject*>(lexicalGlobalObject), statement, uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0)));
+        static_cast<Zig::GlobalObject*>(lexicalGlobalObject), WTF::move(statement), uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0)));
 
     if (internalFlagsValue.isInt32()) {
         const int32_t internalFlags = internalFlagsValue.asInt32();
@@ -1604,7 +1591,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementPrepareStatementFunction, (JSC::JSGlobalO
         sqlStatement->ownedByDatabase = (internalFlags & kOwnedByDatabaseFlag) != 0;
     }
 
-    if (!bindings.isUndefined() && !SQLiteBinder { lexicalGlobalObject, scope, versionDB, statement, sqlStatement, sqlStatement->m_bindingNames, sqlStatement->useBigInt64 }.bind(bindings, true)) {
+    if (!bindings.isUndefined() && !SQLiteBinder { lexicalGlobalObject, scope, versionDB, sqlStatement->stmt.get(), sqlStatement, sqlStatement->m_bindingNames, sqlStatement->useBigInt64 }.bind(bindings, true)) {
         // Nobody gets this statement. Left to the collector, it would keep the file open after db.close().
         sqlStatement->finalizeStatement();
         return {};
@@ -1648,20 +1635,19 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
         openFlags = JSC::toInt32(flags.asNumber());
     }
 
-    sqlite3* db = nullptr;
-    int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), &db, openFlags, nullptr);
-    SQLiteHandle handle { db };
+    SqlitePtr<sqlite3> db;
+    int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), outPtr(db), openFlags, nullptr);
 
     if (statusCode != SQLITE_OK) {
-        throwException(lexicalGlobalObject, scope, createSQLiteError(lexicalGlobalObject, db));
+        throwException(lexicalGlobalObject, scope, createSQLiteError(lexicalGlobalObject, db.get()));
         return {};
     }
 
-    sqlite3_extended_result_codes(db, 1);
+    sqlite3_extended_result_codes(db.get(), 1);
 
-    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(handle))));
+    sqlite3_db_config(db.get(), SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, NULL);
+    sqlite3_db_config(db.get(), SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSSQLDatabase::create(lexicalGlobalObject, WTF::move(db))));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -1684,7 +1670,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementCloseStatementFunction, (JSC::JSGlobalObj
     if (!versionDB->db)
         uncheckedDowncast<JSSQLDatabase>(callFrame->argument(0))->dropCallbacks();
     if (statusCode != SQLITE_OK) {
-        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, WTF::String::fromUTF8(sqlite3_errstr(statusCode))));
+        throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, WTF::String::fromUTF8(sqlite3_errstr(statusCode)).impl()));
         return {};
     }
     return JSValue::encode(jsUndefined());
@@ -1708,7 +1694,7 @@ struct SQLiteCallbacks {
     {
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
         if (fromJS(globalObject, scope, Bun::SqliteResult { context }, value, safeIntegers) == kUnsupportedValue)
-            throwTypeError(globalObject, scope, makeString("User-defined function "_s, name, "() returned an invalid value"_s));
+            throwTypeError(globalObject, scope, makeString("User-defined function "_s, name, "() returned an invalid value"_s).impl());
     }
 
     struct CallbackScope : WTF::SetForScope<bool> {
@@ -1744,7 +1730,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDefineFunction, (JSC::JSGlobalObject * le
         return {};
     }
 
-    auto name = callFrame->argument(1).toWTFString(lexicalGlobalObject);
+    WTF::String name = callFrame->argument(1).toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, {});
     auto nameUTF8 = toCString(lexicalGlobalObject, scope, "name"_s, callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
@@ -1812,9 +1798,9 @@ static void callUpdateHook(void* cell, int operation, const char* schema, const 
     JSObject* wrapper = database->m_wrapper.get();
     MarkedArgumentBuffer arguments;
     arguments.append(wrapper);
-    arguments.append(jsString(vm, Bun::sqliteText(table)));
+    arguments.append(jsString(vm, Bun::sqliteText(table).releaseImpl()));
     arguments.append(database->m_safeIntegers ? JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid)) : jsNumber(static_cast<int64_t>(rowid)));
-    arguments.append(jsString(vm, Bun::sqliteText(schema)));
+    arguments.append(jsString(vm, Bun::sqliteText(schema).releaseImpl()));
 
     WTF::SetForScope inCallback { database->record().inCallback, true };
     if (!scope.exception()) [[likely]]
@@ -1920,14 +1906,10 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFcntlFunction, (JSC::JSGlobalObject * lex
     }
 
     // SQLite dereferences pArg without a null check. -1 is "query" for the in/out opcodes.
-    union {
-        int64_t number;
-        char* string;
-    } scratch;
-    scratch.number = -1;
+    int64_t scratch = -1;
     void* resultPtr = &scratch;
     if (resultValue.isNumber()) {
-        scratch.number = JSC::toInt32(resultValue.asNumber());
+        scratch = JSC::toInt32(resultValue.asNumber());
     } else if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(resultValue)) {
         if (view->isDetached()) {
             throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "TypedArray is detached"_s));
@@ -1953,15 +1935,15 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFcntlFunction, (JSC::JSGlobalObject * lex
         return {};
     }
 
+    const char* fileName = fileNameStr.isNull() ? nullptr : fileNameStr.legacyCStringPointer();
+    int statusCode;
     // SQLite allocates the string of these two opcodes, and the caller frees it.
-    bool ownsString = resultPtr == &scratch && (op == SQLITE_FCNTL_VFSNAME || op == SQLITE_FCNTL_TEMPFILENAME);
-    if (ownsString)
-        scratch.string = nullptr;
-
-    int statusCode = sqlite3_file_control(db, fileNameStr.isNull() ? nullptr : fileNameStr.legacyCStringPointer(), op, resultPtr);
-
-    if (ownsString)
-        sqlite3_free(scratch.string);
+    if (resultPtr == &scratch && (op == SQLITE_FCNTL_VFSNAME || op == SQLITE_FCNTL_TEMPFILENAME)) {
+        SqlitePtr<char> string;
+        statusCode = sqlite3_file_control(db, fileName, op, outPtr(string));
+    } else {
+        statusCode = sqlite3_file_control(db, fileName, op, resultPtr);
+    }
 
     if (statusCode == SQLITE_ERROR) {
         throwException(lexicalGlobalObject, scope, createSQLiteError(lexicalGlobalObject, db));
@@ -2011,7 +1993,7 @@ void JSSQLStatementConstructor::finishCreation(VM& vm)
     auto* instanceObject = JSSQLStatement::create(static_cast<Zig::GlobalObject*>(globalObject()), nullptr, nullptr);
     JSValue proto = instanceObject->getPrototype(globalObject());
 
-    this->putDirect(vm, vm.propertyNames->prototype, proto, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    this->putDirect(vm, JSC::Identifiers::prototypeAtom(), proto, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
 
     Bun::reifyStaticPropertyTable(vm, JSSQLStatementConstructor::info(), JSSQLStatementConstructorTableValues, *this);
     Bun::putToStringTagWithoutTransition(vm, this, info());
@@ -2024,7 +2006,7 @@ static inline JSC::JSValue constructResultObject(JSC::JSGlobalObject* lexicalGlo
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     JSC::JSObject* result;
 
     if (auto* structure = castedThis->_structure.get()) [[likely]] {
@@ -2088,7 +2070,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetPrototypeFunction, (JSGlobalObject * l
             return {};
         }
 
-        JSValue prototype = classObject->getIfPropertyExists(lexicalGlobalObject, vm.propertyNames->prototype);
+        JSValue prototype = classObject->getIfPropertyExists(lexicalGlobalObject, JSC::Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (!prototype) [[unlikely]] {
             throwTypeError(lexicalGlobalObject, scope, "Expected constructor to have a prototype"_s);
@@ -2117,7 +2099,7 @@ static JSSQLStatement* resetAndBind(JSC::JSGlobalObject* lexicalGlobalObject, JS
     CHECK_THIS
     CHECK_PREPARED
 
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     if (sqlite3_reset(stmt) != SQLITE_OK) [[unlikely]] {
         throwException(lexicalGlobalObject, scope, createSQLiteError(lexicalGlobalObject, sqlite3_db_handle(stmt)));
         return nullptr;
@@ -2162,7 +2144,7 @@ static ALWAYS_INLINE int step(JSC::JSGlobalObject* lexicalGlobalObject, JSC::Thr
 
 static JSC::EncodedJSValue collectRows(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis, int status, const auto& constructRow)
 {
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     JSC::JSArray* rows = JSC::JSArray::create(JSC::getVM(lexicalGlobalObject), lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), 0);
 
     while (status == SQLITE_ROW) {
@@ -2185,7 +2167,7 @@ template<JSValue (*toValue)(JSC::VM&, JSC::JSGlobalObject*, Bun::SqliteColumn)>
 static JSC::EncodedJSValue collectArrays(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     int status = step(lexicalGlobalObject, scope, stmt);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -2195,9 +2177,15 @@ static JSC::EncodedJSValue collectArrays(JSC::JSGlobalObject* lexicalGlobalObjec
         arguments.ensureCapacity(columnCount);
         for (int i = 0; i < columnCount; i++) {
             JSValue value = toValue(vm, lexicalGlobalObject, { stmt, i });
-            if (scope.exception()) [[unlikely]]
+            if (scope.exception()) [[unlikely]] {
+                arguments.overflowCheckNotNeeded();
                 return {};
+            }
             arguments.append(value);
+        }
+        if (arguments.hasOverflowed()) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+            return {};
         }
         return JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous), arguments);
     });
@@ -2213,7 +2201,7 @@ static int runCount(sqlite3_stmt* stmt)
 template<bool isFirstStep>
 static JSC::EncodedJSValue stepIterator(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& scope, JSSQLStatement* castedThis)
 {
-    int status = step(lexicalGlobalObject, scope, castedThis->stmt);
+    int status = step(lexicalGlobalObject, scope, castedThis->stmt.get());
     RETURN_IF_EXCEPTION(scope, {});
     if (status == SQLITE_DONE)
         return JSValue::encode(jsNull());
@@ -2235,7 +2223,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionIterate, (JSC::JS
     if (!castedThis)
         return {};
 
-    StatementRun run { castedThis->stmt };
+    StatementRun run { castedThis->stmt.get() };
     JSC::EncodedJSValue row = stepIterator<true>(lexicalGlobalObject, scope, castedThis);
     RETURN_IF_EXCEPTION(scope, {});
     // iterateNext() goes on from this row.
@@ -2252,7 +2240,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateNext, (JSC::JSGlobalObject
     CHECK_THIS
     CHECK_PREPARED
 
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     // Not busy: a call that failed to bind has reset the statement without a new run.
     if (callFrame->argument(0) != jsNumber(runCount(stmt)) || !sqlite3_stmt_busy(stmt)) {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "This iterator was invalidated: its statement was run again. Use db.prepare() to get a statement with a cursor of its own."_s));
@@ -2274,7 +2262,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementFunctionIterateEnd, (JSC::JSGlobalObject 
 
     CHECK_THIS
 
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     if (!stmt)
         return JSValue::encode(jsUndefined());
     CHECK_NOT_BUSY(castedThis->version_db)
@@ -2296,8 +2284,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionAll, (JSC::JSGlob
     if (!castedThis)
         return {};
 
-    StatementRun run { castedThis->stmt };
-    int status = step(lexicalGlobalObject, scope, castedThis->stmt);
+    StatementRun run { castedThis->stmt.get() };
+    int status = step(lexicalGlobalObject, scope, castedThis->stmt.get());
     RETURN_IF_EXCEPTION(scope, {});
     if (status == SQLITE_ROW) {
         castedThis->updateRowShape(lexicalGlobalObject);
@@ -2321,7 +2309,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionGet, (JSC::JSGlob
     if (!castedThis)
         return {};
 
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     StatementRun run { stmt };
     JSC::EncodedJSValue row = stepIterator<true>(lexicalGlobalObject, scope, castedThis);
     RETURN_IF_EXCEPTION(scope, {});
@@ -2349,7 +2337,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRows, (JSC::JSGlo
     if (!castedThis)
         return {};
 
-    StatementRun run { castedThis->stmt };
+    StatementRun run { castedThis->stmt.get() };
     JSC::EncodedJSValue rows = castedThis->useBigInt64
         ? collectArrays<toJS<true, Bun::SqliteColumn>>(lexicalGlobalObject, scope, castedThis)
         : collectArrays<toJS<false, Bun::SqliteColumn>>(lexicalGlobalObject, scope, castedThis);
@@ -2366,7 +2354,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRawRows, (JSC::JS
     if (!castedThis)
         return {};
 
-    StatementRun run { castedThis->stmt };
+    StatementRun run { castedThis->stmt.get() };
     JSC::EncodedJSValue rows = collectArrays<toJSAsBuffer>(lexicalGlobalObject, scope, castedThis);
     RETURN_IF_EXCEPTION(scope, {});
     run.stmt = nullptr;
@@ -2381,7 +2369,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementExecuteStatementFunctionRun, (JSC::JSGlob
     if (!castedThis)
         return {};
 
-    auto* stmt = castedThis->stmt;
+    auto* stmt = castedThis->stmt.get();
     auto* db = sqlite3_db_handle(stmt);
     // COMMIT and RELEASE are read-only, but they flush FTS5, which moves sqlite3_total_changes64().
     const bool canWrite = !sqlite3_stmt_readonly(stmt);
@@ -2407,12 +2395,11 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementToStringFunction, (JSC::JSGlobalObject * 
 
     CHECK_THIS
 
-    char* string = sqlite3_expanded_sql(castedThis->stmt);
+    SqlitePtr<char> string { sqlite3_expanded_sql(castedThis->stmt.get()) };
     if (!string) {
         RELEASE_AND_RETURN(scope, JSValue::encode(jsEmptyString(vm)));
     }
-    auto* jsString = JSC::jsString(vm, Bun::sqliteText(string));
-    sqlite3_free(string);
+    auto* jsString = JSC::jsString(vm, Bun::sqliteText(string.get()).releaseImpl());
     RELEASE_AND_RETURN(scope, JSValue::encode(jsString));
 }
 
@@ -2424,12 +2411,13 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnNames, (JSGlobalObject * lexical
     CHECK_THIS
     CHECK_PREPARED
 
-    auto* stmt = castedThis->stmt;
+    JSC::EnsureStillAliveScope keepsStatement { castedThis };
+    auto* stmt = castedThis->stmt.get();
     int count = sqlite3_column_count(stmt);
     JSC::JSArray* array = JSC::constructEmptyArray(lexicalGlobalObject, static_cast<ArrayAllocationProfile*>(nullptr), count);
     RETURN_IF_EXCEPTION(scope, {});
     for (int i = 0; i < count; i++) {
-        array->putDirectIndex(lexicalGlobalObject, i, jsString(vm, Bun::sqliteText(sqlite3_column_name(stmt, i))));
+        array->putDirectIndex(lexicalGlobalObject, i, jsString(vm, Bun::sqliteText(sqlite3_column_name(stmt, i)).releaseImpl()));
         RETURN_IF_EXCEPTION(scope, {});
     }
     return JSC::JSValue::encode(array);
@@ -2448,12 +2436,12 @@ static JSC::EncodedJSValue readStatement(JSGlobalObject* lexicalGlobalObject, JS
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnCount, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(sqlite3_column_count(statement->stmt)); });
+    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(sqlite3_column_count(statement->stmt.get())); });
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetParamCount, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(sqlite3_bind_parameter_count(statement->stmt)); });
+    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(sqlite3_bind_parameter_count(statement->stmt.get())); });
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetIsFinalized, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
@@ -2467,12 +2455,12 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetIsFinalized, (JSGlobalObject * lexical
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetReadonly, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsBoolean(sqlite3_stmt_readonly(statement->stmt)); });
+    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsBoolean(sqlite3_stmt_readonly(statement->stmt.get())); });
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetRunCount, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
 {
-    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(runCount(statement->stmt)); });
+    return readStatement(lexicalGlobalObject, thisValue, [](JSSQLStatement* statement) { return jsNumber(runCount(statement->stmt.get())); });
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName attributeName))
@@ -2484,7 +2472,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexical
     CHECK_PREPARED
 
     // The types are those of the first row, so the statement runs. Only one that writes nothing may.
-    auto* stmt = castedThis->stmt;
+    JSC::EnsureStillAliveScope keepsStatement { castedThis };
+    auto* stmt = castedThis->stmt.get();
     if (!sqlite3_stmt_readonly(stmt)) {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "columnTypes is not available for non-read-only statements (INSERT, UPDATE, DELETE, etc.)"_s));
         return {};
@@ -2505,24 +2494,28 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexical
         // Without a row, every column is NULL.
         switch (status == SQLITE_ROW ? sqlite3_column_type(stmt, i) : SQLITE_NULL) {
         case SQLITE_INTEGER:
-            args.append(jsString(vm, makeAtomString("INTEGER"_s)));
+            args.append(jsString(vm, makeAtomString("INTEGER"_s).releaseImpl()));
             break;
         case SQLITE_FLOAT:
-            args.append(jsString(vm, makeAtomString("FLOAT"_s)));
+            args.append(jsString(vm, makeAtomString("FLOAT"_s).releaseImpl()));
             break;
         case SQLITE3_TEXT:
-            args.append(jsString(vm, makeAtomString("TEXT"_s)));
+            args.append(jsString(vm, makeAtomString("TEXT"_s).releaseImpl()));
             break;
         case SQLITE_BLOB:
-            args.append(jsString(vm, makeAtomString("BLOB"_s)));
+            args.append(jsString(vm, makeAtomString("BLOB"_s).releaseImpl()));
             break;
         case SQLITE_NULL:
-            args.append(jsString(vm, makeAtomString("NULL"_s)));
+            args.append(jsString(vm, makeAtomString("NULL"_s).releaseImpl()));
             break;
         default:
             args.append(jsNull());
             break;
         }
+    }
+    if (args.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
     }
 
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(lexicalGlobalObject, static_cast<ArrayAllocationProfile*>(nullptr), args)));
@@ -2536,15 +2529,15 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnDeclaredTypes, (JSGlobalObject *
     CHECK_THIS
     CHECK_PREPARED
 
-    int count = sqlite3_column_count(castedThis->stmt);
+    int count = sqlite3_column_count(castedThis->stmt.get());
     JSC::JSArray* array = JSC::constructEmptyArray(lexicalGlobalObject, static_cast<ArrayAllocationProfile*>(nullptr), count);
     RETURN_IF_EXCEPTION(scope, {});
 
     // Use declared types only - return raw strings as-is, null when no declared type
     for (int i = 0; i < count; i++) {
         // Null for an expression. jsString, not jsNontrivialString: CREATE TABLE t (a "X") declares one character.
-        const char* declType = sqlite3_column_decltype(castedThis->stmt, i);
-        array->putDirectIndex(lexicalGlobalObject, i, declType ? JSValue(jsString(vm, Bun::sqliteText(declType))) : jsNull());
+        const char* declType = sqlite3_column_decltype(castedThis->stmt.get(), i);
+        array->putDirectIndex(lexicalGlobalObject, i, declType ? JSValue(jsString(vm, Bun::sqliteText(declType).releaseImpl())) : jsNull());
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -2620,8 +2613,8 @@ JSSQLStatement::~JSSQLStatement()
 {
     if (this->version_db) {
         this->version_db->statements.remove(this);
-        if (this->version_db->hasUpdateHook && Bun::sqliteCommitsWhenFinalized(stmt)) {
-            this->version_db->orphans.append(stmt);
+        if (this->version_db->hasUpdateHook && Bun::sqliteCommitsWhenFinalized(stmt.get())) {
+            this->version_db->orphans.append(WTF::move(stmt));
             this->version_db->closeIfDrained();
             return;
         }
@@ -2633,7 +2626,7 @@ void JSSQLStatement::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
 {
     auto* thisObject = uncheckedDowncast<JSSQLStatement>(cell);
     if (thisObject->stmt)
-        analyzer.setWrappedObjectForCell(cell, thisObject->stmt);
+        analyzer.setWrappedObjectForCell(cell, thisObject->stmt.get());
 
     Base::analyzeHeap(cell, analyzer);
 }
@@ -2684,7 +2677,7 @@ int VersionSqlite3::close(bool force, bool mayCallScript)
     for (auto* statement : statements) {
         if (!statement->stmt || !(force || statement->ownedByDatabase))
             continue;
-        orphans.append(std::exchange(statement->stmt, nullptr));
+        orphans.append(WTF::move(statement->stmt));
         statement->finalizedByClose = true;
     }
     while (!orphans.isEmpty())
@@ -2698,26 +2691,20 @@ int VersionSqlite3::close(bool force, bool mayCallScript)
     // finalize their cached statements during disconnect inside sqlite3_close*,
     // and a re-entrant close() from a bound-parameter getter leaves db.run()'s
     // transient statement live on this stack (close_v2 defers until it drains).
-    int statusCode = sqlite3_close(db);
-    if (statusCode == SQLITE_BUSY) {
-        sqlite3_close_v2(db);
-        statusCode = SQLITE_OK;
-    }
-    db = nullptr;
-    return statusCode;
+    return sqlite3_close_v2(db.release());
 }
 
 void VersionSqlite3::abandonStatements()
 {
     for (auto* statement : statements)
-        statement->stmt = nullptr;
+        (void)statement->stmt.release();
 }
 
 void VersionSqlite3::finalizeOrphans(JSC::JSGlobalObject* globalObject)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*vm);
     while (!orphans.isEmpty()) {
-        sqlite3_finalize(orphans.takeLast());
+        sqlite3_finalize(orphans.takeLast().release());
         // An exception from a user function is unrelated to the current call, so report it instead of throwing it.
         if (auto* exception = scope.exception(); exception && !vm->hasPendingTerminationException()) [[unlikely]] {
             scope.clearException();
@@ -2740,5 +2727,5 @@ void VersionSqlite3::closeIfDrained()
     // The GC can call this, so don't run JS.
     while (!orphans.isEmpty())
         Bun::sqliteFinalize(orphans.takeLast(), false);
-    closeHandle();
+    db = nullptr;
 }

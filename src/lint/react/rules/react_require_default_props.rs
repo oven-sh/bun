@@ -1,9 +1,10 @@
 use crate::util_ast::name_of_key;
 use crate::util_components::Components;
-use crate::util_components_list::{DeclaredPropTypes, DefaultProps};
+use crate::util_components_list::{DeclaredPropTypes, DefaultProps, Requirement};
 use crate::util_default_props::defaults;
-use crate::util_prop_types::{declared, is_in_object_prototype};
+use crate::util_prop_types::declared;
 use crate::util_prop_types_declaration::UNDEFINED;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use rustc_hash::FxHashSet;
@@ -116,9 +117,9 @@ impl RequireDefaultProps {
             let Some(node) = prop.node else { continue };
             // `defaultProps[propName]` also finds `Object.prototype`'s properties.
             let has_default = default_props.contains(prop_name) || is_in_object_prototype(prop_name);
-            let message = match (prop.is_required == Some(true), has_default) {
-                (true, true) if self.forbid_default_for_required => NO_DEFAULT_WITH_REQUIRED,
-                (false, false) => SHOULD_HAVE_DEFAULT,
+            let message = match (prop.requirement, has_default) {
+                (Requirement::Required, true) if self.forbid_default_for_required => NO_DEFAULT_WITH_REQUIRED,
+                (Requirement::Optional | Requirement::Unspecified, false) => SHOULD_HAVE_DEFAULT,
                 _ => continue,
             };
             cx.report(node, message).data("name", prop_name.to_vec());
@@ -135,14 +136,14 @@ impl RequireDefaultProps {
         let props = (component_node.params_with_this().next())
             .filter(|it| it.default().is_none() && !it.is_rest() && !it.is_parameter_property());
         let identifier = props.filter(|it| {
-            it.pat().tag() == PatTag::Ident && prop_types.iter().any(|(_, it)| it.is_required != Some(true))
+            it.pat().tag() == PatTag::Ident && prop_types.iter().any(|(_, it)| it.requirement != Requirement::Required)
         });
         if has_default_props {
             let at = component_node.estree_span();
             let report = cx.report(at, NO_DEFAULT_PROPS_WITH_FUNCTION);
             // For `props => ..` both reports start at the same position, and this one comes first.
             if identifier.is_some_and(|it| it.binding_span().start == at.start) {
-                report.on_exit(true);
+                report.when(When::Leaving);
             }
         }
         if let Some(identifier) = identifier {
@@ -154,7 +155,7 @@ impl RequireDefaultProps {
             let Some(key) = prop.key() else { continue };
             let prop_name = name_of_key(key).unwrap_or(UNDEFINED);
             let is_prop_required = match prop_types.get(prop_name) {
-                Some(prop_type) => prop_type.is_required == Some(true),
+                Some(prop_type) => prop_type.requirement == Requirement::Required,
                 // `propTypes[propName]` also finds `Object.prototype`'s properties.
                 None if is_in_object_prototype(prop_name) => false,
                 None => continue,

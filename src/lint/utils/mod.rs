@@ -18,7 +18,7 @@
 //! | `./utils/string-utils`, `../shared/string-utils` | [`string_utils`] | `upper_case_first`, `get_grapheme_count`, `graphemes`, `LETTER_PATTERN`: `find_letter`, `contains_letter`, `is_letter` |
 //! | `../shared/naming`, `../shared/directives` | [`naming`], [`directives`] | `normalize_package_name`, `get_shorthand_name`, `get_namespace_from_term`, `directivesPattern`: `match_directives_pattern(text)` |
 //! | `require("natural-compare")`, `esutils.keyword.isIdentifierES5/ES6`, `require("escape-string-regexp")` | [`text`] | `text::natural_compare(a, b)`, `text::is_identifier_es6(name)`, `bun_core::strings::escape_reg_exp(s, &mut out)` |
-//! | `require("ignore")` | [`crate::ignore`] | `IgnoreRules::from_lines(patterns, IgnoreOptions { has_braces: false, ignores_case }).ignores(path)` |
+//! | `require("ignore")` | [`crate::ignore`] | `IgnoreRules::from_lines(patterns, IgnoreFlavor::Package { ignores_case }).ignores(path)` |
 //! | `node.type`, `node.range`, `node.parent`, `ChainExpression`, `SequenceExpression`, patterns in assignments | [`estree_compat`], re-exported from here | `utils::estree_type_name(node)`, `utils::estree_type_at(file, offset)`, `utils::Target` |
 //! | `array.sort((a, b) => a > b ? 1 : -1)`, a comparison that never answers 0 | [`array`] | `utils::array_sort_by(&mut items, \|a, b\| ..)` |
 //! | `array.sort(compare)` with any other comparison, oxlint's `slice::sort_by` | [`sort`] | `sort::sort_by(&mut items, \|a, b\| ..)`. Unlike `slice::sort_by`, it never panics when `compare` isn't a total order |
@@ -61,8 +61,10 @@ pub mod ts_scope;
 pub mod ts_utils;
 pub mod unicode;
 pub mod visible;
+pub mod words;
 
 pub use array::array_sort_by;
+pub use bun_sema::util::is_listed;
 pub use estree_compat::{
     Target, TargetElement, TargetKind, estree_parent, estree_span, estree_type_name,
     get_node_by_range_index, is_assignment_target, is_chain_root, is_expression_statement,
@@ -70,3 +72,6 @@ pub use estree_compat::{
     sequence_root, type_annotation_span,
 };
 pub use estree_type_at::estree_type_at;
+
+/// A list of up to this many names is searched faster than it is hashed.
+pub const LINEAR_SEARCH_MAX: usize = 16;

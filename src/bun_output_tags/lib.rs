@@ -3,6 +3,7 @@
 //! output. Zero-dep `#![no_std]` leaf so both the proc-macro crate and runtime
 //! crates can import it without a cycle.
 
+#![forbid(unsafe_code)]
 #![no_std]
 
 /// Named ANSI SGR escape sequences. One canonical literal per colour/attribute;

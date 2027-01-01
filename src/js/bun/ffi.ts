@@ -65,8 +65,8 @@ const FFIType = {
 const suffix = process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so";
 
 var ffi: $Node.FFIObject = globalThis.Bun.FFI;
-const ptr = (arg1: ArrayBufferView | ArrayBufferLike, arg2?: number) =>
-  typeof arg2 === "undefined" ? ffi.ptr(arg1) : ffi.ptr(arg1, arg2);
+// Not wrapped: it keeps the buffer alive until the function that calls it returns.
+const ptr = ffi.ptr;
 const toBuffer = ffi.toBuffer;
 const toArrayBuffer = ffi.toArrayBuffer;
 const nativeDLOpen = ffi.dlopen;
@@ -211,12 +211,12 @@ function dlopen(path: string | URL | Bun.BunFile | undefined, options: object) {
 
 function cc(options) {
   if (!$isObject(options)) {
-    throw new Error("Expected options to be an object");
+    throw new Error("cc() expects an options object");
   }
 
   let path = options?.source;
   if (!path) {
-    throw new Error("Expected source to be a string to a file path");
+    throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
   if ($isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {

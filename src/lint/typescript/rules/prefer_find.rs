@@ -67,9 +67,9 @@ fn parse_array_filter_expressions(mut node: Expr, found: &mut FilterExpressions)
             }
             ExprKind::Call(call) if !call.is_optional() => {
                 let callee = call.callee();
-                let is_oxlint = node.file().language().is_oxlint;
+                let tool = node.file().language().tool();
                 // ESLint wraps the callee of `(a?.filter)()` in a `ChainExpression`. tsgolint skips the parentheses.
-                if !is_oxlint && callee.is_chain_root() {
+                if tool == Tool::Eslint && callee.is_chain_root() {
                     return false;
                 }
                 let (object, filter_node, is_bracket_syntax_for_filter) = match callee.kind() {
@@ -77,9 +77,9 @@ fn parse_array_filter_expressions(mut node: Expr, found: &mut FilterExpressions)
                     ExprKind::Index { obj, index, .. } => (obj, index.span(), true),
                     _ => return false,
                 };
-                let is_filter = match is_oxlint {
-                    true => tsgolint_is_static_member_access_of_value(callee, b"filter"),
-                    false => is_static_member_access_of_value(callee, &["filter"]),
+                let is_filter = match tool {
+                    Tool::Oxlint => tsgolint_is_static_member_access_of_value(callee, b"filter"),
+                    Tool::Eslint => is_static_member_access_of_value(callee, &["filter"]),
                 };
                 if !is_filter || !is_arrayish(get_constrained_type_at_location(object)) {
                     return false;
@@ -234,7 +234,7 @@ impl PreferFind {
         object: Expr<'a>,
         filter_expressions: &FilterExpressions,
     ) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // unicorn's rule reports the same problem on the `filter` call, which is `object`.
         cx.report(whole, PREFER_FIND).claims(object).suggest(PREFER_FIND_SUGGESTION, |fixer| {
             // tsgolint also suggests `a.find(f) = 1` and `a.find(f)++`, which don't parse.
@@ -279,11 +279,11 @@ impl PreferFind {
         else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let is_at = match is_oxlint {
+        let tool = cx.language().tool();
+        let is_at = match tool {
             // tsgolint only checks the call's own `?.`, as in `a.at?.(0)`, and skips parentheses around the callee.
-            true => !call.is_optional() && tsgolint_is_static_member_access_of_value(callee, b"at"),
-            false => {
+            Tool::Oxlint => !call.is_optional() && tsgolint_is_static_member_access_of_value(callee, b"at"),
+            Tool::Eslint => {
                 !callee.is_optional() && !callee.is_chain_root() && is_static_member_access_of_value(callee, &["at"])
             }
         };
@@ -294,10 +294,10 @@ impl PreferFind {
         if !parse_array_filter_expressions(object, &mut filter_expressions) {
             return;
         }
-        let is_zero = match is_oxlint {
-            true => tsgolint_get_static_value(argument, &mut IdSet::new())
+        let is_zero = match tool {
+            Tool::Oxlint => tsgolint_get_static_value(argument, &mut IdSet::new())
                 .is_some_and(tsgolint_is_treated_as_zero_by_array_at),
-            false => get_static_value(argument, Some(cx.file().scope()))
+            Tool::Eslint => get_static_value(argument, Some(cx.file().scope()))
                 .as_ref()
                 .is_some_and(is_treated_as_zero_by_array_at),
         };
@@ -323,10 +323,10 @@ impl PreferFind {
         if !parse_array_filter_expressions(object, &mut filter_expressions) {
             return;
         }
-        let is_zero = match cx.language().is_oxlint {
-            true => tsgolint_get_static_value(index, &mut IdSet::new())
+        let is_zero = match cx.language().tool() {
+            Tool::Oxlint => tsgolint_get_static_value(index, &mut IdSet::new())
                 .is_some_and(tsgolint_is_treated_as_zero_by_member_access),
-            false => get_static_value(index, Some(cx.file().scope()))
+            Tool::Eslint => get_static_value(index, Some(cx.file().scope()))
                 .as_ref()
                 .is_some_and(is_treated_as_zero_by_member_access),
         };

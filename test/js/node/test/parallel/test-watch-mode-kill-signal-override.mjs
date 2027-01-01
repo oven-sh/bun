@@ -35,7 +35,8 @@ child.stdout.on('data', (data) => {
   const match = dataStr.match(/__(SIGINT|SIGTERM) received__ (\d+)/);
   if (match && match[2] === firstGrandchildPid) {
     console.log(`[PARENT] Sending kill signal to watcher process: ${child.pid}`);
-    child.kill();
+    // Bun: the script is started again in the process of the watcher, and would report a SIGTERM with the same pid.
+    child.kill('SIGKILL');
   }
 });
 

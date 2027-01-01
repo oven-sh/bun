@@ -87,7 +87,7 @@ pub struct State<'a> {
     children_to_array_changes: OnceCell<Vec<u64>>,
     pragma: OnceCell<&'a [u8]>,
     checks: Checks,
-    is_oxlint: bool,
+    tool: Tool,
     /// True if the file mentions `key`, `toArray`.
     mentions_key: bool,
     mentions_to_array: bool,
@@ -127,13 +127,13 @@ impl Rule for JsxKey {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
-        if (is_oxlint && !is_jsx(file)) || !file.has_exprs([ExprTag::Jsx]) {
+        let tool = file.language().tool();
+        if (tool == Tool::Oxlint && !is_jsx(file)) || !file.has_exprs([ExprTag::Jsx]) {
             return None;
         }
         Some(State {
             checks: self.checks(file),
-            is_oxlint,
+            tool,
             mentions_key: file.mentions("key"),
             mentions_to_array: file.mentions("toArray"),
             ..State::default()
@@ -144,12 +144,15 @@ impl Rule for JsxKey {
         match e.tag() {
             ExprTag::Jsx => check_element_or_fragment(e, cx),
             ExprTag::Array => {
-                let is_oxlint = cx.state.is_oxlint;
+                let tool = cx.state.tool;
                 if let ExprKind::Array(elements) = e.kind()
-                    && (is_oxlint || !cx.state.is_within_children_to_array(cx.file(), e.span()))
+                    && (tool == Tool::Oxlint || !cx.state.is_within_children_to_array(cx.file(), e.span()))
                 {
                     // In oxlint's AST a parenthesized element isn't an element.
-                    check_duplicate_keys(&mut elements.iter().filter(|it| !is_oxlint || !it.is_parenthesized()), cx);
+                    check_duplicate_keys(
+                        &mut elements.iter().filter(|it| tool == Tool::Eslint || !it.is_parenthesized()),
+                        cx,
+                    );
                 }
             }
             _ => {}
@@ -159,7 +162,7 @@ impl Rule for JsxKey {
 
 impl JsxKey {
     fn checks(&self, file: &File) -> Checks {
-        if file.language().is_oxlint { self.oxlint } else { self.eslint }
+        if file.language().is_oxlint() { self.oxlint } else { self.eslint }
     }
 }
 
@@ -167,7 +170,7 @@ fn check_element_or_fragment<'a>(e: Expr<'a>, cx: &mut Cx<'a, JsxKey>) {
     let ExprKind::Jsx(jsx) = e.kind() else {
         return;
     };
-    let (checks, is_oxlint) = (cx.state.checks, cx.state.is_oxlint);
+    let (checks, tool) = (cx.state.checks, cx.state.tool);
     if jsx.is_fragment() {
         if checks.fragment_shorthand {
             check_missing_key(e, jsx, cx);
@@ -179,11 +182,12 @@ fn check_element_or_fragment<'a>(e: Expr<'a>, cx: &mut Cx<'a, JsxKey>) {
     } else if checks.key_must_before_spread {
         check_jsx_element_is_key_before_spread(e, jsx, cx);
     }
-    if !cx.state.mentions_key || !(checks.warn_on_duplicates || (checks.key_must_before_spread && !is_oxlint)) {
+    if !cx.state.mentions_key || !(checks.warn_on_duplicates || (checks.key_must_before_spread && tool == Tool::Eslint))
+    {
         return;
     }
     let children = || jsx.children().iter().filter(|it| it.jsx_container_span().is_none());
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         // Upstream iterates over all the children once for each child that's an element.
         let is_listened = |it: &Expr<'a>| {
             as_jsx_element(*it).is_some() && !cx.state.is_within_children_to_array(cx.file(), it.span())
@@ -210,7 +214,7 @@ fn is_key(attribute: Prop) -> bool {
 
 /// Returns the array or iterator that `e` is an element of, unless it's inside `Children.toArray(..)`.
 fn array_or_iterator_of<'a>(e: Expr<'a>, jsx: Jsx<'a>, cx: &mut Cx<'a, JsxKey>) -> Option<InsideArrayOrIterator> {
-    if !cx.state.is_oxlint {
+    if cx.state.tool == Tool::Eslint {
         let outer = cx.state.in_array_or_iter.run(Node::Expr(e), ELEMENT, is_element_of_array_or_iter)?;
         // Upstream listens for arrays, calls and fragments.
         let listened = match outer {
@@ -254,7 +258,7 @@ fn check_missing_key<'a>(e: Expr<'a>, jsx: Jsx<'a>, cx: &mut Cx<'a, JsxKey>) {
     let Some(outer) = array_or_iterator_of(e, jsx, cx) else {
         return;
     };
-    if !cx.state.is_oxlint {
+    if cx.state.tool == Tool::Eslint {
         if matches!(outer, InsideArrayOrIterator::Array(_))
             && !cx.state.checks.arrays_outside_jsx
             && !matches!(e.parent(), Node::Expr(array) if is_rendered_as_a_list(array))
@@ -360,7 +364,7 @@ fn is_in_array_or_iter<'a>(
 fn iterator_of_argument<'a>(e: Expr<'a>, argument: Node<'a>) -> Option<InsideArrayOrIterator> {
     let call = e.as_call()?;
     let callee = Some(call.callee()).filter(|it| !it.is_chain_root())?;
-    let (span, target_arg_index) = if e.file().language().is_oxlint {
+    let (span, target_arg_index) = if e.file().language().is_oxlint() {
         let (span, name) = static_property_info(callee)?;
         match name.bytes() {
             b"from" => (span, 1),
@@ -494,7 +498,7 @@ fn count_keys_if_one_is_after_spread(jsx: Jsx) -> usize {
 }
 
 fn check_jsx_element_is_key_before_spread<'a>(e: Expr<'a>, jsx: Jsx<'a>, cx: &mut Cx<'a, JsxKey>) {
-    if !cx.state.is_oxlint {
+    if cx.state.tool == Tool::Eslint {
         let keys = count_keys_if_one_is_after_spread(jsx);
         if keys == 0 {
             return;
@@ -555,10 +559,10 @@ fn text_of_value(attribute: Prop<'_>) -> &[u8] {
 
 /// `elements`: an array's elements, or an element's children.
 fn check_duplicate_keys<'a>(elements: &mut dyn Iterator<Item = Expr<'a>>, cx: &Cx<'a, JsxKey>) {
-    let is_oxlint = cx.state.is_oxlint;
+    let tool = cx.state.tool;
     let mut keys: SmallVec<[(Cow<'a, [u8]>, Prop<'a>); 4]> = SmallVec::new();
     for element in elements.filter(|it| it.tag() == ExprTag::Jsx) {
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             keys.extend(get_jsx_element_key_value(element));
         } else if let Some(jsx) = as_jsx_element(element) {
             // Upstream compares the source text of all of them.
@@ -574,7 +578,7 @@ fn check_duplicate_keys<'a>(elements: &mut dyn Iterator<Item = Expr<'a>>, cx: &C
         if seen_keys.insert(&**key_value) {
             continue;
         }
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             cx.report(attribute, DUPLICATE_KEY_PROP).data("key_value", key_value.clone());
         } else {
             repeated.insert(&**key_value);

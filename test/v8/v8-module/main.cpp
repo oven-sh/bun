@@ -208,6 +208,10 @@ void test_v8_string_ascii(const FunctionCallbackInfo<Value> &info) {
   perform_string_test_normal_and_internalized(info, "hello world");
 }
 
+void return_empty_string(const FunctionCallbackInfo<Value> &info) {
+  info.GetReturnValue().SetEmptyString();
+}
+
 void test_v8_string_utf8(const FunctionCallbackInfo<Value> &info) {
   const unsigned char trans_flag_unsigned[] = {240, 159, 143, 179, 239, 184,
                                                143, 226, 128, 141, 226, 154,
@@ -490,6 +494,16 @@ void GlobalTestWrapper::store(Isolate *isolate, Local<Value> new_value) {
 
 void GlobalTestWrapper::cleanup(void *unused) { value.Reset(); }
 
+void test_v8_global_node_state(const FunctionCallbackInfo<Value> &info) {
+  for (int i = 0; i < info.Length(); i++) {
+    Global<Value> global(info.GetIsolate(), info[i]);
+    LOG_EXPR(global.IsWeak());
+    LOG_EXPR(global.WrapperClassId());
+    LOG_EXPR(global.Get(info.GetIsolate())->StrictEquals(info[i]));
+  }
+  return ok(info);
+}
+
 // Native data property whose getter returns the holder it was invoked on and
 // whose setter stores it where global_get() can read it, so JS can check what
 // receiver the accessor callbacks see for different ways of reaching them.
@@ -513,6 +527,26 @@ void create_object_with_holder_accessor(
                                holder_getter, holder_setter);
 
   info.GetReturnValue().Set(obj_t->NewInstance(context).ToLocalChecked());
+}
+
+void fill_templates_and_isolate(const FunctionCallbackInfo<Value> &info) {
+  Isolate *isolate = info.GetIsolate();
+  Local<String> name = String::NewFromUtf8Literal(isolate, "name");
+
+  Local<Template> templates[] = {ObjectTemplate::New(isolate),
+                                 FunctionTemplate::New(isolate)};
+  for (Local<Template> t : templates) {
+    t->Set(name, name);
+    t->SetNativeDataProperty(name, holder_getter, holder_setter);
+  }
+
+  isolate->AddGCEpilogueCallback(
+      [](Isolate *, GCType, GCCallbackFlags, void *) {}, nullptr);
+  isolate->GetHeapProfiler();
+  Global<String> weak(isolate, name);
+  weak.SetWeak(
+      isolate, [](const WeakCallbackInfo<Isolate> &) {},
+      WeakCallbackType::kParameter);
 }
 
 void test_many_v8_locals(const FunctionCallbackInfo<Value> &info) {
@@ -2209,6 +2243,7 @@ void initialize(Local<Object> exports, Local<Value> module,
                   test_v8_number_large_int);
   NODE_SET_METHOD(exports, "test_v8_number_fraction", test_v8_number_fraction);
   NODE_SET_METHOD(exports, "test_v8_string_ascii", test_v8_string_ascii);
+  NODE_SET_METHOD(exports, "return_empty_string", return_empty_string);
   NODE_SET_METHOD(exports, "test_v8_string_utf8", test_v8_string_utf8);
   NODE_SET_METHOD(exports, "test_v8_string_invalid_utf8",
                   test_v8_string_invalid_utf8);
@@ -2231,8 +2266,12 @@ void initialize(Local<Object> exports, Local<Value> module,
                   create_object_with_holder_accessor);
   NODE_SET_METHOD(exports, "create_objects_with_internal_fields",
                   create_objects_with_internal_fields);
+  NODE_SET_METHOD(exports, "fill_templates_and_isolate",
+                  fill_templates_and_isolate);
   NODE_SET_METHOD(exports, "global_get", GlobalTestWrapper::get);
   NODE_SET_METHOD(exports, "global_set", GlobalTestWrapper::set);
+  NODE_SET_METHOD(exports, "test_v8_global_node_state",
+                  test_v8_global_node_state);
   NODE_SET_METHOD(exports, "test_many_v8_locals", test_many_v8_locals);
   NODE_SET_METHOD(exports, "test_handle_scope_gc", test_handle_scope_gc);
   NODE_SET_METHOD(exports, "test_v8_escapable_handle_scope",

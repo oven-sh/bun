@@ -152,6 +152,19 @@ const response = await fetch("https://bun.com");
 await Bun.write("index.html", response);
 ```
 
+To change a page in place with [`HTMLRewriter`](/runtime/html-rewriter):
+
+```ts
+const rewriter = new HTMLRewriter().on("img", {
+  element(img) {
+    img.setAttribute("loading", "lazy");
+  },
+});
+await Bun.write("index.html", rewriter.transform(new Response(Bun.file("index.html"))));
+```
+
+`Bun.write()` reads the whole page before it opens the file. A stream of your own, for example from `pipeThrough()`, must not read the file that you write to, because opening the file empties it. Read the whole file first, with `await file.bytes()` or `await file.text()`.
+
 ---
 
 ## Incremental writing with `FileSink`

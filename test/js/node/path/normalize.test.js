@@ -30,6 +30,29 @@ describe("path.normalize", () => {
     assert.strictEqual(path.win32.normalize("foo/bar\\baz"), "foo\\bar\\baz");
   });
 
+  test("win32: a relative path does not become a path on a drive", () => {
+    const { normalize, join } = path.win32;
+    assert.strictEqual(normalize("test/../C:/Windows"), ".\\C:\\Windows");
+    assert.strictEqual(normalize("test/../C:Windows"), ".\\C:Windows");
+    assert.strictEqual(normalize("./upload/../C:/Windows"), ".\\C:\\Windows");
+    assert.strictEqual(normalize("test/C:foo/../../F:"), ".\\F:");
+    assert.strictEqual(normalize("./c:/../c:/foo"), ".\\c:\\foo");
+    assert.strictEqual(normalize("a/../é:/b"), ".\\é:\\b");
+    assert.strictEqual(normalize("a/../☃:/b"), ".\\☃:\\b");
+    assert.strictEqual(normalize("a/b:/c"), ".\\a\\b:\\c");
+    assert.strictEqual(join("./upload", "/../C:/Windows"), ".\\C:\\Windows");
+    assert.strictEqual(join("test", "..", "D:"), ".\\D:");
+    // Neither names a drive.
+    assert.strictEqual(normalize("a/b:c"), "a\\b:c");
+    assert.strictEqual(normalize("/test/../D:/Test"), "\\D:\\Test");
+    assert.strictEqual(normalize("C:/a/../D:/b"), "C:\\D:\\b");
+    // Longer than the buffer that a short path gets.
+    const long = Buffer.alloc(70_000, "x").toString();
+    assert.strictEqual(normalize("C:/../" + "a/../C:/" + long), "C:\\C:\\" + long);
+    assert.strictEqual(normalize("C;:/" + long), ".\\C;:\\" + long);
+    assert.strictEqual(join("C;:", long), ".\\C;:\\" + long);
+  });
+
   test("posix", () => {
     assert.strictEqual(path.posix.normalize("./fixtures///b/../b/c.js"), "fixtures/b/c.js");
     assert.strictEqual(path.posix.normalize("/foo/../../../bar"), "/bar");

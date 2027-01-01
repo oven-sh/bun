@@ -32,31 +32,31 @@ impl Rule for NoDynamicRequire {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         match e.tag() {
             ExprTag::ImportCall => {
                 if let ExprKind::ImportCall { args } = e.kind()
-                    && let Some(source) = args.first().filter(|it| !is_static_value(*it, is_oxlint))
+                    && let Some(source) = args.first().filter(|it| !is_static_value(*it, tool))
                 {
                     // oxlint reports the argument.
-                    match is_oxlint {
-                        true => cx.report(source.outer_span(), OXLINT),
-                        false => cx.report(e, IMPORT),
+                    match tool {
+                        Tool::Oxlint => cx.report(source.outer_span(), OXLINT),
+                        Tool::Eslint => cx.report(e, IMPORT),
                     };
                 }
             }
             ExprTag::Call => {
                 let Some(call) = e.as_call() else { return };
                 // oxlint looks through TypeScript wrappers such as `as` and `!`.
-                let is_require = match is_oxlint {
-                    true => is_specific_id(call.callee(), "require"),
-                    false => call.callee().is_ident("require"),
+                let is_require = match tool {
+                    Tool::Oxlint => is_specific_id(call.callee(), "require"),
+                    Tool::Eslint => call.callee().is_ident("require"),
                 };
-                if is_require && call.args().first().is_some_and(|it| !is_static_value(it, is_oxlint)) {
+                if is_require && call.args().first().is_some_and(|it| !is_static_value(it, tool)) {
                     // oxlint reports `require`.
-                    match is_oxlint {
-                        true => cx.report(call.callee().outer_span(), OXLINT),
-                        false => cx.report(e, REQUIRE),
+                    match tool {
+                        Tool::Oxlint => cx.report(call.callee().outer_span(), OXLINT),
+                        Tool::Eslint => cx.report(e, REQUIRE),
                     };
                 }
             }
@@ -67,12 +67,12 @@ impl Rule for NoDynamicRequire {
 
 /// upstream's `isStaticValue`. For oxlint the only static literal is a string, nothing parenthesized is static, and
 /// `...a` isn't reported.
-fn is_static_value(e: Expr, is_oxlint: bool) -> bool {
+fn is_static_value(e: Expr, tool: Tool) -> bool {
     match e.kind() {
-        _ if is_oxlint && e.is_parenthesized() => false,
-        ExprKind::Spread(_) => is_oxlint,
+        _ if tool == Tool::Oxlint && e.is_parenthesized() => false,
+        ExprKind::Spread(_) => tool == Tool::Oxlint,
         ExprKind::String(_) => true,
         ExprKind::Template(template) => template.exprs().is_empty(),
-        _ => !is_oxlint && ast_utils::is_literal(e),
+        _ => tool == Tool::Eslint && ast_utils::is_literal(e),
     }
 }

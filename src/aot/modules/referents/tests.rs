@@ -14,23 +14,29 @@ type Referent = StaticReferent<BuiltinId, ModuleRef>;
 const UNLINKED_IMPORT: Referent = StaticReferent::Unknown(UnknownReferent::UnlinkedImport);
 const CLASS_FILE: (&str, &str) = ("a.js", "export class A {}\n");
 
-pub(super) struct BoundProgram<'a, 'i, 's> {
-    pub(super) graph: &'a ModuleGraph,
-    pub(super) input: &'a BindInput<'i, 's>,
+pub(in crate::modules) struct BoundProgram<'a, 'i, 's> {
+    pub(in crate::modules) graph: &'a ModuleGraph,
+    pub(in crate::modules) input: &'a BindInput<'i, 's>,
 }
 
-pub(super) fn with_program(files: &[(&str, &str)], check: impl FnOnce(&BoundProgram<'_, '_, '_>)) {
+pub(in crate::modules) fn with_program(
+    files: &[(&str, &str)],
+    check: impl FnOnce(&BoundProgram<'_, '_, '_>),
+) {
     with_graph(files, |graph, input| check(&BoundProgram { graph, input }));
 }
 
 impl<'s> BoundProgram<'_, '_, 's> {
-    pub(super) fn project(&self) -> LinkedProject<'_, 's> {
+    pub(in crate::modules) fn project(&self) -> LinkedProject<'_, 's> {
         LinkedProject {
             files: self.input.files,
             graph: self.graph,
             builtin_names: self.input.builtin_names,
             platform: self.input.platform,
             library: None,
+            known_helpers: None,
+            may_replace_evaluators: false,
+            classes_passed_to_mixins: None,
         }
     }
 
@@ -158,22 +164,118 @@ fn deferred_namespace_is_unknown() {
 }
 
 #[test]
-fn commonjs_import_is_unknown() {
+fn commonjs_import_names_what_the_file_stores_in_its_exports() {
     let main = "
-        import { A } from './legacy.cjs';
+        import { A, missing } from './legacy.cjs';
         import * as ns from './legacy.cjs';
         const member = ns.A;
-        console.log(A, member);
+        console.log(A, missing, member);
     ";
     let files = [("main.js", main), ("legacy.cjs", "exports.A = class {};\n")];
     with_program(&files, |program| {
-        assert_eq!(program.referent("main.js", "A"), UNLINKED_IMPORT);
+        let found = program.referent("main.js", "A");
+        assert!(matches!(found, StaticReferent::Class(_)), "{found:?}");
+        let missing = program.referent("main.js", "missing");
+        assert!(matches!(missing, StaticReferent::Unknown(_)), "{missing:?}");
         assert_eq!(program.referent("main.js", "member"), UNLINKED_IMPORT);
         assert_eq!(
             program.referent("main.js", "ns"),
             program.namespace("legacy.cjs")
         );
     });
+}
+
+#[test]
+fn a_value_unless_the_exports_have_one_is_followed_in_the_body_of_a_wrapped_module() {
+    let find = |object: &str, parameters: &str| {
+        let main = format!(
+            "var __commonJS = (cb, mod) => () => (mod || cb((mod = {{ exports: {{}} }}).exports, mod), mod.exports);
+            var other = globalThis.other;
+            var require_a = __commonJS(({parameters}) => {{
+                var helper = {object} && {object}.helper || function (value) {{ return 1; }};
+                module.exports = helper;
+            }});
+            var found = require_a();
+            export {{}};"
+        );
+        let mut found = None;
+        with_program(&[("main.mjs", main.as_str())], |program| {
+            found = Some(program.referent("main.mjs", "found"));
+        });
+        found.unwrap()
+    };
+    for (object, parameters) in [("exports", "exports, module"), ("first", "first, module")] {
+        let found = find(object, parameters);
+        assert!(
+            matches!(found, StaticReferent::Function(_)),
+            "{object}: {found:?}"
+        );
+    }
+    for object in ["module", "other", "somewhere"] {
+        let found = find(object, "exports, module");
+        assert!(
+            matches!(found, StaticReferent::Unknown(_)),
+            "{object}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn exports_that_the_body_of_a_wrapped_module_stores_by_calls_are_found() {
+    let find = |exports: &str, call: &str, member: &str| {
+        let main = format!(
+            "var __commonJS = (cb, mod) => () => (mod || cb((mod = {{ exports: {{}} }}).exports, mod), mod.exports);
+            var require_tslib = __commonJS((exports, module) => {{
+                var helper;
+                (function (factory) {{
+                    factory(createExporter(globalThis, createExporter({exports})));
+                    function createExporter(exports, previous) {{
+                        return function (id, v) {{ return exports[id] = previous ? previous(id, v) : v; }};
+                    }}
+                }})(function (exporter) {{
+                    helper = function (value) {{ return 1; }};
+                    {call}
+                }});
+            }});
+            var tslib = require_tslib();
+            var found = tslib.{member};
+            export {{}};"
+        );
+        let mut found = None;
+        with_program(&[("main.mjs", main.as_str())], |program| {
+            found = Some(program.referent("main.mjs", "found"));
+        });
+        found.unwrap()
+    };
+    const CALL: &str = "exporter(\"helper\", helper);";
+    for exports in ["module.exports", "exports"] {
+        let found = find(exports, CALL, "helper");
+        assert!(
+            matches!(found, StaticReferent::Function(_)),
+            "{exports}: {found:?}"
+        );
+    }
+    for (exports, call, member) in [
+        ("module.exports", CALL, "other"),
+        ("somewhere", CALL, "helper"),
+        ("module.exports", "", "helper"),
+        (
+            "module.exports",
+            "exporter(\"helper\", helper); exporter(\"helper\", globalThis.other);",
+            "helper",
+        ),
+        (
+            "module.exports",
+            "exporter(\"helper\", helper); exports.helper = globalThis.other;",
+            "helper",
+        ),
+    ] {
+        let found = find(exports, call, member);
+        assert!(
+            matches!(found, StaticReferent::Unknown(_)),
+            "{exports}, {call}, {member}: {found:?}"
+        );
+    }
 }
 
 #[test]
@@ -262,4 +364,56 @@ fn store_in_dead_code_is_ignored() {
             StaticReferent::Unknown(stored)
         );
     });
+}
+
+#[test]
+fn long_literal_answers_as_short_one() {
+    let cases = [
+        ("m: class {}, FILLER", Some(0)),
+        ("FILLER m: class {}", Some(0)),
+        ("m: class {}, FILLER m: class {}", Some(1)),
+        ("m: class {}, m: class {}, FILLER", Some(1)),
+        ("m: class {}, FILLER ...other", None),
+        ("...other, FILLER m: class {}", Some(0)),
+        ("m: class {}, FILLER [key]: 0", None),
+        ("[key]: 0, FILLER m: class {}", Some(0)),
+        ("m: class {}, FILLER get m() { return 0; }", None),
+        ("get m() { return 0; }, FILLER m: class {}", Some(0)),
+        ("m: class {}, FILLER set m(value) {}", None),
+        ("m: class {}, ...other, FILLER n: class {}", None),
+        ("n: class {}, FILLER", None),
+    ];
+    let many: String = (0..20)
+        .map(|index| format!("f{index}: {index}, "))
+        .collect();
+    let mut wrong = Vec::new();
+    for (literal, class) in cases {
+        let referent_with = |filler: &str| {
+            let literal = literal.replace("FILLER", filler);
+            let main = format!(
+                "const other = {{}}, key = String(1);\nconst table = {{ {literal} }};\nconst used = table.m;\nconsole.log(used, other, key);\nexport {{}};\n"
+            );
+            let mut found = None;
+            with_program(&[("main.js", &main)], |program| {
+                let referent = program.referent("main.js", "used");
+                let file = file_named(program.input, "main.js");
+                let expected = class.map(|class| ClassRef {
+                    file,
+                    class: ClassId(class),
+                });
+                let is_expected = match (referent, expected) {
+                    (StaticReferent::Class(found), Some(expected)) => found == expected,
+                    (StaticReferent::Unknown(_), None) => true,
+                    _ => false,
+                };
+                found = Some((referent, is_expected));
+            });
+            found.unwrap()
+        };
+        let (short, long) = (referent_with(""), referent_with(&many));
+        if short != long || !long.1 {
+            wrong.push(literal);
+        }
+    }
+    assert_eq!(wrong, Vec::<&str>::new());
 }

@@ -126,15 +126,16 @@ rewriter.on("div", {
 });
 ```
 
-`transform(response)` returns immediately. The rewrite continues in the
-background, and you read the result off the returned `Response`. Reading it
-paces the rewrite: a streamed input (a file, a `fetch()` response, a
-`ReadableStream`) is pulled through only as fast as the returned body is
-consumed, so a slow reader does not accumulate the whole document in memory. If
-nothing reads the body, the rewrite still runs every handler to the end of the
-document and buffers the output until it is read. Because the rewrite outlives
-`transform()`, an error thrown by an async handler (or a Promise it returns that
-rejects) rejects the response body instead of throwing from `transform()`:
+`transform(response)` returns at once, and the rewrite runs in the background as
+you read the returned `Response`. A streamed input, such as a file, a `fetch()`
+response or a `ReadableStream`, is pulled through only as fast as you read the
+body, so a slow reader doesn't hold the whole document in memory. If nothing
+reads the body, the rewrite still runs every handler to the end of the document,
+and buffers the output.
+
+Because the rewrite outlives `transform()`, an error that an async handler
+throws, or a promise it returns that rejects, rejects the response body instead
+of throwing from `transform()`:
 
 ```ts
 try {
@@ -385,8 +386,7 @@ try {
 
 If a handler creates a Promise but neither returns nor awaits it, a rejection
 from that Promise reaches neither channel. Like any detached rejection, it goes
-to the process-global `unhandledRejection` path. Earlier versions of Bun could
-surface it from `transform()` itself.
+to the process-global `unhandledRejection` path.
 
 ---
 

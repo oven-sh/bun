@@ -27,7 +27,7 @@ fn safely_shadows_undefined(symbol: Symbol) -> bool {
 /// ESLint's `def.name`. typescript-eslint includes the type annotation in the `Identifier`, and oxlint doesn't.
 fn name_span(declaration: Declaration) -> Option<Span> {
     match declaration {
-        Declaration::Var(pat) | Declaration::Param(pat) if !pat.file().language().is_oxlint => {
+        Declaration::Var(pat) | Declaration::Param(pat) if !pat.file().language().is_oxlint() => {
             Some(utils::estree_span(Node::Pat(pat)))
         }
         _ => declaration.name_span(),
@@ -88,11 +88,11 @@ impl NoShadowRestrictedNames {
         // `:function` doesn't match a signature or an overload, so ESLint skips their parameters. oxlint checks them.
         if let Some(Node::Param(param)) = owner
             && !param.func().is_some_and(Func::has_body)
-            && !cx.language().is_oxlint
+            && !cx.language().is_oxlint()
         {
             return;
         }
-        let location = if cx.language().is_oxlint { pat.span() } else { utils::estree_span(Node::Pat(pat)) };
+        let location = if cx.language().is_oxlint() { pat.span() } else { utils::estree_span(Node::Pat(pat)) };
         Self::report(location, name, pat.symbol(), cx);
     }
 }
@@ -123,7 +123,7 @@ impl Rule for NoShadowRestrictedNames {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().pats(&[PatTag::Ident]).funcs().classes();
         // oxlint checks everything oxc has a symbol for: `namespace globalThis {}`, `interface NaN {}`, `<Infinity>`.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             on = on.type_params().stmts(&[
                 StmtTag::Module,
                 StmtTag::Interface,
@@ -205,7 +205,7 @@ impl Rule for NoShadowRestrictedNames {
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         if let Some(name) = func.name()
             && Self::is_restricted(name.name(), cx)
-            && (func.has_body() || cx.language().is_oxlint)
+            && (func.has_body() || cx.language().is_oxlint())
         {
             Self::report(name.span(), name.name(), func.symbol(), cx);
         }

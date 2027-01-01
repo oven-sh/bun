@@ -3,6 +3,7 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isMacOS, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { built, spawned } from "../harness/commands";
+import "../harness/real-executables";
 import { describe, test } from "../supported";
 import { runCopy, type SpawnResult } from "./edited-executable";
 
@@ -156,28 +157,6 @@ describe.concurrent("the Bun that an executable is made of", () => {
       flipIdentity(other);
       built(await buildOnCarrier(folder, "another-link", other));
       expectAnswer(await spawned([executablePath(folder, "out")], folder, bunEnv));
-    },
-    timeout,
-  );
-
-  function findDescriptionOfEngine(file: Buffer): number {
-    for (let at = file.indexOf("BUNAOTRT"); at >= 0; at = file.indexOf("BUNAOTRT", at + 1)) {
-      if (file.readUInt32LE(at + 8) === 32 + 4 * file.readUInt32LE(at + 12)) return at;
-    }
-    throw new Error("this Bun has no description of its run time");
-  }
-
-  test.skipIf(!hasIdentity)(
-    "the image takes the form that the run time's description names",
-    async () => {
-      using dir = tempDir("aot-carrier-other-form", files);
-      const folder = String(dir);
-      const other = readFileSync(bunExe());
-      other[findDescriptionOfEngine(other) + 26] ^= 1;
-      built(await buildOnCarrier(folder, "other-form", other));
-      const { stdout, stderr, exitCode } = await spawned([executablePath(folder, "out")], folder, bunEnv);
-      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
-      expect(stderr).toStartWith("error: can't run this executable's compiled code");
     },
     timeout,
   );

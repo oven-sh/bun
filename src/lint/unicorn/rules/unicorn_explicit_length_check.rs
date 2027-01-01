@@ -6,10 +6,18 @@ use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 
+/// The option `non-zero`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NonZero {
+    /// `> 0`
+    GreaterThan,
+    /// `!== 0`
+    NotEqual,
+}
+
 /// Enforce explicitly comparing the `length` or `size` property of a value.
 pub struct ExplicitLengthCheck {
-    /// `!== 0`, not `> 0`.
-    is_non_zero_not_equal: bool,
+    non_zero: NonZero,
 }
 
 const NON_ZERO: &Message = &Message::new(
@@ -52,10 +60,10 @@ impl ExplicitLengthCheck {
         auto_fix: bool,
         cx: &Cx<'a, Self>,
     ) {
-        let (operator, check_code) = match (is_zero, self.is_non_zero_not_equal) {
+        let (operator, check_code) = match (is_zero, self.non_zero) {
             (true, _) => (BinOp::EqEqEq, "=== 0"),
-            (false, false) => (BinOp::Gt, "> 0"),
-            (false, true) => (BinOp::NotEqEq, "!== 0"),
+            (false, NonZero::GreaterThan) => (BinOp::Gt, "> 0"),
+            (false, NonZero::NotEqual) => (BinOp::NotEqEq, "!== 0"),
         };
         if matches!(node.kind(), ExprKind::Binary { op, right, .. } if op == operator && is_number_value(right, 0.0))
         {
@@ -98,7 +106,10 @@ impl Rule for ExplicitLengthCheck {
 
     fn new(options: &Options) -> Self {
         ExplicitLengthCheck {
-            is_non_zero_not_equal: options.object(0).str("non-zero") == Some("not-equal"),
+            non_zero: match options.object(0).str("non-zero") {
+                Some("not-equal") => NonZero::NotEqual,
+                _ => NonZero::GreaterThan,
+            },
         }
     }
 

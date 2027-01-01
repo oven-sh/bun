@@ -1,6 +1,6 @@
 import { setSocketOptions } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { tls } from "harness";
+import { isWindows, tls } from "harness";
 import crypto from "node:crypto";
 import net from "node:net";
 import nodeTls from "node:tls";
@@ -226,15 +226,14 @@ for (const mode of MODES) {
         ws.send(new Uint8Array(payload));
         sent += payload + 8;
       };
-      const tunnel = mode.secure && mode.proxy !== null;
-      if (tunnel) {
-        // A TLS tunnel accepts each frame whole. A 1536-byte frame passes
+      if (mode.secure || mode.proxy === "https") {
+        // TLS accepts each frame whole. A 1536-byte frame passes
         // through the queue and leaves its read position at 1536.
         while (ws.bufferedAmount === 0 && sent < MAX_TO_SATURATE * FRAME) send(1528);
-        const bufferedInTunnel = ws.bufferedAmount;
+        const sealed = ws.bufferedAmount;
         send(504);
         // Queued whole, filling the ring from 1536 to its end.
-        expect(ws.bufferedAmount - bufferedInTunnel).toBe(512);
+        expect(ws.bufferedAmount - sealed).toBe(512);
       } else {
         // A 1024-byte frame passes through the queue and leaves its read
         // position at 1024.
@@ -298,6 +297,8 @@ describe("WebSocket.bufferedAmount", () => {
       const ws = new WebSocket(`ws://127.0.0.1:${originPort}`);
       await open(ws);
       const peer = await origin.upgraded;
+      // Windows takes a write of any size as soon as the socket is writable. With this much waiting for the peer it is not.
+      if (isWindows) ws.send(new Uint8Array(16 * 1024 * 1024));
       sendUntilCounted(ws);
       const queued = ws.bufferedAmount;
       const closed = new Promise(resolve => (ws.onclose = resolve));

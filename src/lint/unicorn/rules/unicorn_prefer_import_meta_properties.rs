@@ -35,7 +35,14 @@ impl Function {
     }
 }
 
-/// Caches whether a variable is the function (`[_][0]`) or its module (`[_][1]`). The first index is the [`Function`].
+/// What an expression has to resolve to.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Role {
+    Function,
+    Module,
+}
+
+/// Caches whether a variable is the function or its module. The indices are the [`Function`] and the [`Role`].
 type Known<'a> = [[IdMap<Symbol<'a>, bool>; 2]; 2];
 
 /// The call whose first argument is directly `e`.
@@ -69,43 +76,47 @@ fn is_node_builtin_module_function_call<'a>(call: Expr<'a>, function: Function, 
     }
     // The variables that resolve to the same thing as the callee.
     let known = &mut known[function as usize];
-    let mut visited: SmallVec<[(Symbol<'a>, bool); 4]> = SmallVec::new();
-    let (mut node, mut is_module) = (call.callee(), false);
+    let mut visited: SmallVec<[(Symbol<'a>, Role); 4]> = SmallVec::new();
+    let (mut node, mut role) = (call.callee(), Role::Function);
     let answer = loop {
         if node.is_parenthesized() || node.is_chain_root() {
             break false;
         }
         match node.kind() {
-            ExprKind::Dot { obj, name, .. } if !is_module && !node.is_optional() && name.name().is(function.name()) => {
-                (node, is_module) = (obj, true);
+            ExprKind::Dot { obj, name, .. }
+                if role == Role::Function && !node.is_optional() && name.name().is(function.name()) =>
+            {
+                (node, role) = (obj, Role::Module);
             }
-            ExprKind::Call(call) => break is_module && is_process_get_builtin_module_call(call, function.modules()),
+            ExprKind::Call(call) => {
+                break role == Role::Module && is_process_get_builtin_module_call(call, function.modules());
+            }
             ExprKind::Ident(_) => {
                 let Some(symbol) = node.symbol() else {
                     break false;
                 };
                 // A variable that's still being resolved counts as not the function: `const path = path`.
                 let mut is_new = false;
-                let answer = *known[is_module as usize].get_or_insert_with(symbol, || {
+                let answer = *known[role as usize].get_or_insert_with(symbol, || {
                     is_new = true;
                     false
                 });
                 if !is_new {
                     break answer;
                 }
-                visited.push((symbol, is_module));
+                visited.push((symbol, role));
                 match symbol.declarations().next() {
                     Some(Declaration::ImportSpec(specifier)) => {
-                        break !is_module
+                        break role == Role::Function
                             && specifier.import().spec().is_any(function.modules())
                             && specifier.imported().name().is(function.name());
                     }
                     Some(Declaration::ImportDefault(import) | Declaration::ImportNamespace(import)) => {
-                        break is_module && import.spec().is_any(function.modules());
+                        break role == Role::Module && import.spec().is_any(function.modules());
                     }
                     Some(declaration @ Declaration::Var(_)) if !declaration.is_catch_parameter() => {
-                        match initializer_of_constant(declaration, symbol, function, is_module) {
-                            Some(next) => (node, is_module) = next,
+                        match initializer_of_constant(declaration, symbol, function, role) {
+                            Some(next) => (node, role) = next,
                             None => break false,
                         }
                     }
@@ -115,8 +126,8 @@ fn is_node_builtin_module_function_call<'a>(call: Expr<'a>, function: Function, 
             _ => break false,
         }
     };
-    for (symbol, visited_as_module) in visited {
-        known[visited_as_module as usize].insert(symbol, answer);
+    for (symbol, role) in visited {
+        known[role as usize].insert(symbol, answer);
     }
     answer
 }
@@ -127,14 +138,14 @@ fn initializer_of_constant<'a>(
     declaration: Declaration<'a>,
     symbol: Symbol<'a>,
     function: Function,
-    is_module: bool,
-) -> Option<(Expr<'a>, bool)> {
+    role: Role,
+) -> Option<(Expr<'a>, Role)> {
     let Some(Node::VarDecl(declarator)) = declaration.node() else {
         return None;
     };
     let init = declarator.init().filter(|_| declarator.var_kind() == VarKind::Const)?;
     match declarator.pat().kind() {
-        PatKind::Ident(_) => Some((init, is_module)),
+        PatKind::Ident(_) => Some((init, role)),
         PatKind::Object(properties) => {
             let property = properties.iter().find(|it| {
                 it.key().is_some_and(|key| !key.is_computed())
@@ -142,7 +153,7 @@ fn initializer_of_constant<'a>(
                     && it.value().tag() == PatTag::Ident
                     && it.value().symbol() == Some(symbol)
             })?;
-            (!is_module && property.key()?.is(function.name())).then_some((init, true))
+            (role == Role::Function && property.key()?.is(function.name())).then_some((init, Role::Module))
         }
         _ => None,
     }

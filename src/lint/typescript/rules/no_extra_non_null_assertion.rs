@@ -10,7 +10,7 @@ impl NoExtraNonNullAssertion {
     fn check<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // All but the last `!` of `x!!!`.
         // oxlint points at the `!`.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         for inner in e.inner_non_null_spans() {
             let assertion = Span::new(inner.end - 1, inner.end);
             cx.report(if is_oxlint { assertion } else { inner }, NO_EXTRA_NON_NULL_ASSERTION)

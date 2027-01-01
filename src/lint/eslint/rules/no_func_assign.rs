@@ -16,7 +16,7 @@ impl Rule for NoFuncAssign {
 
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint reports it for every function with that name, even one without a body, whatever else shares the name.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !matches!(func.kind(), FnKind::Decl | FnKind::Expr) || !func.has_body() && !is_oxlint {
             return;
         }

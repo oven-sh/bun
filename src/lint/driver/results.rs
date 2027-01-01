@@ -46,6 +46,8 @@ pub(crate) struct Linted {
     pub(crate) config: Arc<ResolvedConfig>,
     /// [`FileResult::text`] is ESLint's `source`.
     pub(crate) has_source: bool,
+    /// [`LintResult::run_keys`](bun_lint::linter::LintResult::run_keys), for when the file is linted again.
+    pub(crate) run_keys: Vec<(u64, u128)>,
 }
 
 pub(crate) struct FileResult {
@@ -63,8 +65,6 @@ pub(crate) struct FileResult {
     pub(crate) text: Option<Vec<u8>>,
     /// The line starts of `text`, if they were computed during linting.
     pub(crate) line_starts: Option<Vec<u32>>,
-    /// [`LintResult::run_keys`](bun_lint::linter::LintResult::run_keys), for when the file is linted again.
-    pub(crate) run_keys: Vec<(u64, u128)>,
     /// Fixes changed the text, so `text` is ESLint's `output`.
     pub(crate) is_fixed: bool,
     /// Number of fixes applied.
@@ -108,15 +108,13 @@ impl FileResult {
         let messages = vec![LintMessage {
             rule_id: None,
             severity,
-            message: message.to_vec(),
+            message: message.to_vec().into(),
             message_id: None,
             line: 0,
             column: 0,
             end: None,
             is_fatal: false,
             fix: None,
-            suggestions: Vec::new(),
-            suppressions: Vec::new(),
             ..LintMessage::default()
         }];
         FileResult {
@@ -128,7 +126,6 @@ impl FileResult {
             had_types: false,
             text: None,
             line_starts: None,
-            run_keys: Vec::new(),
             is_fixed: false,
             fixes: 0,
             fixed_text: None,

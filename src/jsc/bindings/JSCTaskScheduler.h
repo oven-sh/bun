@@ -5,7 +5,6 @@ class JSVMClientData;
 }
 
 #include <JavaScriptCore/DeferredWorkTimer.h>
-#include "BunLoopKind.h"
 
 namespace Bun {
 
@@ -37,20 +36,27 @@ public:
         m_isShuttingDown = true;
     }
 
-public:
+    bool hasWorkNotKeepingEventLoopAlive()
+    {
+        Locker<Lock> holder { m_lock };
+        return !m_pendingTicketsOther.isEmpty();
+    }
+
     // What was current when JSC registered the work.
     struct PendingWork {
-        // Its completion is posted to this loop.
-        BunLoopKind loopKind { BunLoopKind::Regular };
         // The identifier of the Bun.ModuleGraph context whose script asked for the work, or 0 for
         // the realm's own: the completion of a stopped one is dropped.
         uint32_t graphContext { 0 };
     };
 
+    // The only way out of the pending sets. Gives back the event loop ref that onAddPendingWork took.
+    static std::optional<PendingWork> takePendingWork(WebCore::JSVMClientData*, JSC::DeferredWorkTimer::Ticket*);
+
+private:
     Lock m_lock;
     bool m_isShuttingDown WTF_GUARDED_BY_LOCK(m_lock) { false };
-    UncheckedKeyHashMap<Ref<JSC::DeferredWorkTimer::Ticket>, PendingWork> m_pendingTicketsKeepingEventLoopAlive;
-    UncheckedKeyHashMap<Ref<JSC::DeferredWorkTimer::Ticket>, PendingWork> m_pendingTicketsOther;
+    HashMap<Ref<JSC::DeferredWorkTimer::Ticket>, PendingWork> m_pendingTicketsKeepingEventLoopAlive;
+    HashMap<Ref<JSC::DeferredWorkTimer::Ticket>, PendingWork> m_pendingTicketsOther;
 };
 
 }

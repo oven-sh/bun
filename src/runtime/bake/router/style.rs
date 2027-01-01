@@ -1,6 +1,6 @@
 //! Routing styles: how file names map to route patterns (Next.js pages and app router).
 
-use bun_paths::strings;
+use bun_core::strings;
 
 use bun_alloc::{Arena, ArenaVec};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
@@ -103,8 +103,8 @@ impl Style {
     ) -> crate::Result<Option<ParsedPattern<'bump>>> {
         let mut file_path = &file_path_raw[0..file_path_raw.len() - ext.len()];
         let mut kind = ParsedPatternKind::Page;
-        if file_path.ends_with(b"/index") {
-            file_path = &file_path[..file_path.len() - b"/index".len()];
+        if let Some(rest) = file_path.strip_suffix(b"/index") {
+            file_path = rest;
         } else if allow_layouts && file_path.ends_with(b"/_layout") {
             file_path = &file_path[..file_path.len() - b"/_layout".len()];
             kind = ParsedPatternKind::Layout;
@@ -168,7 +168,7 @@ impl Style {
             return Ok(None);
         }
 
-        let dirname = paths::resolve_path::dirname::<paths::platform::Posix>(without_ext);
+        let dirname = paths::dirname_or_root(without_ext);
         if dirname.len() <= 1 {
             return Ok(Some(ParsedPattern { kind, parts: &[] }));
         }

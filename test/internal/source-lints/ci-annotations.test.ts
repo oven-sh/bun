@@ -160,29 +160,6 @@ describe("rustc diagnostics", () => {
 });
 
 describe("other sources", () => {
-  test("CMake messages are attributed to the innermost call-stack frame with a single-spaced body", () => {
-    const message = [
-      "CMake Error at cmake/targets/BuildBun.cmake:12 (message):",
-      "  something bad",
-      "Call Stack (most recent call first):",
-      "  CMakeLists.txt:5 (include)",
-    ];
-    const output = [...message, "", "", "-- Configuring incomplete, errors occurred!"].join("\n");
-
-    expect(parseAnnotations(output).annotations).toEqual([
-      {
-        source: "cmake",
-        level: "error",
-        title: "cmake error",
-        filename: "CMakeLists.txt",
-        line: 5,
-        column: undefined,
-        content: message.join("\n"),
-        metadata: {},
-      },
-    ]);
-  });
-
   test("a workflow command without a title is an annotation too, and does not lose the others", () => {
     const output = [
       "::warning file=b.ts,line=9,title=With a title::and a message",
@@ -211,9 +188,7 @@ describe("other sources", () => {
       "1 error generated.",
     ];
 
-    expect(
-      parseAnnotations([...diagnostic, "ninja: build stopped: subcommand failed."].join("\n")).annotations,
-    ).toEqual([
+    expect(parseAnnotations([...diagnostic, "build stopped: a command failed."].join("\n")).annotations).toEqual([
       {
         source: "clang",
         level: "error",

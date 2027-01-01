@@ -1,9 +1,11 @@
 // A loop inside a try block fills the range of the program's objects with one kind of thing. The RangeError comes to the catch clause of that try block, whatever the loop makes:
 // the loop has its handler for what it makes, not for its own turns.
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { keepsRoomForTexts, ofThisProcess, runFills } from "./hardened-malloc";
 import { built, slot, spawned, unsupported, withoutCoreDump } from "./harness/commands";
+import { test } from "./harness/default-timeout";
 
 const made: Record<string, string> = {
   instances: `new Point(i, i)`,
@@ -73,9 +75,9 @@ ${Array.from({ length: 40 }, (_, index) => `      o.f${index} = i;`).join("\n")}
   }
   return false;
 }
-for (const fill of [${Object.keys(made)
+${keepsRoomForTexts}for (const fill of [${Object.keys(made)
   .map(name => "fill_" + name)
-  .join(", ")}, fill_fieldsAddedToWhatIsThere]) {
+  .join(", ")}, fill_fieldsAddedToWhatIsThere]${ofThisProcess}) {
   caught = 0;
   let escaped = 0;
   let answer = false;
@@ -99,10 +101,12 @@ test.skipIf(!!unsupported)(
       built(
         await spawned([bunExe(), "build", "--compile", "--aot", "entry.ts", "--outfile", executable], folder, bunEnv),
       );
-      const ran = await spawned(withoutCoreDump([executable]), folder, {
-        ...bunEnv,
-        BUN_JSC_markedBlockCageSizeInMB: "64",
-      });
+      const ran = await runFills(Object.keys(made).length + 1, args =>
+        spawned(withoutCoreDump([executable, ...args]), folder, {
+          ...bunEnv,
+          BUN_JSC_markedBlockCageSizeInMB: "64",
+        }),
+      );
       expect({ stdout: ran.stdout, stderr: ran.stderr, exitCode: ran.exitCode, signal: ran.signal }).toEqual({
         stdout: [...Object.keys(made), "fieldsAddedToWhatIsThere"]
           .map(name => "fill_" + name + ": inside 1 true\n")

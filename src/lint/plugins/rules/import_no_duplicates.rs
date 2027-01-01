@@ -1,7 +1,10 @@
 use crate::import_resolve::{Resolved, Resolvers};
 use bun_core::strings;
+use bun_lint::modules::ModuleSystem;
+use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ts_utils;
 use bun_lint_oxlint::import::{ImportImportName, import_declarations, import_entries_of};
 use bun_lint_oxlint::module_record::{
     get_loaded_module, in_hash_order, is_waiting_for_modules, requested_modules,
@@ -67,10 +70,10 @@ impl Rule for NoDuplicates {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint only checks the top level, and uses its module records.
-        match file.language().is_oxlint {
-            true => (!is_waiting_for_modules(file) && import_declarations(file).nth(1).is_some())
+        match file.language().tool() {
+            Tool::Oxlint => (!is_waiting_for_modules(file) && import_declarations(file).nth(1).is_some())
                 .then_some(()),
-            false => file
+            Tool::Eslint => file
                 .stmts_of_kind(StmtTag::Import)
                 .nth(1)
                 .is_some()
@@ -80,7 +83,7 @@ impl Rule for NoDuplicates {
 
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
         let file = cx.file();
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return self.check_resolved(cx);
         }
         let mut by_specifier: FxHashMap<Name<'a>, Imports<'a>> = FxHashMap::default();
@@ -145,7 +148,7 @@ impl NoDuplicates {
         file: &'a File<'a>,
         source: &'a [u8],
     ) -> Cow<'a, [u8]> {
-        let default_resolver = |path: &'a [u8]| match resolvers.resolve(file, path, false) {
+        let default_resolver = |path: &'a [u8]| match resolvers.resolve(file, path, ModuleSystem::Import) {
             Resolved::File(found) => Cow::Owned(found),
             Resolved::Nothing | Resolved::Builtin => Cow::Borrowed(path),
         };
@@ -176,10 +179,11 @@ impl NoDuplicates {
         let Some(resolvers) = Resolvers::of(file.settings()) else {
             return;
         };
+        // `import source a from "a"` can't be merged with another import.
         let imports = || {
             file.stmts_of_kind(StmtTag::Import)
                 .filter_map(|it| match it.kind() {
-                    StmtKind::Import(import) => Some(import),
+                    StmtKind::Import(import) if !import.is_source_phase() => Some(import),
                     _ => None,
                 })
         };
@@ -194,13 +198,20 @@ impl NoDuplicates {
                 Node::File(_) => u32::MAX,
                 parent => parent.span().start,
             };
-            Some((block, self.import_map(it), &**resolved.get(&it.spec())?, it))
+            let path = &**resolved.get(&it.spec())?;
+            // The plugin compares only the files.
+            let name = match file.language().has_no_foreign_config() {
+                true => name_in_shared_types(it.spec().bytes(), path),
+                false => b"",
+            };
+            Some(((block, self.import_map(it), path, name), it))
         };
-        let mut keyed: Vec<(u32, u8, &[u8], Import<'a>)> = imports().filter_map(key).collect();
-        utils::sort::sort_unstable_by_key(&mut keyed, |it| (it.0, it.1, it.2, it.3.span().start));
-        for group in keyed.chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
-            if let [(_, _, module, _), _, ..] = group {
-                let imports: Imports<'a> = group.iter().map(|it| it.3).collect();
+        type GroupKey<'k> = (u32, u8, &'k [u8], &'k [u8]);
+        let mut keyed: Vec<(GroupKey, Import<'a>)> = imports().filter_map(key).collect();
+        utils::sort::sort_unstable_by_key(&mut keyed, |it| (it.0, it.1.span().start));
+        for group in keyed.chunk_by(|a, b| a.0 == b.0) {
+            if let [((_, _, module, _), _), _, ..] = group {
+                let imports: Imports<'a> = group.iter().map(|it| it.1).collect();
                 self.check_duplicates(&imports, Some(*module), cx);
             }
         }
@@ -280,8 +291,23 @@ impl NoDuplicates {
         let Some(first) = first.spec_span() else {
             return;
         };
-        let is_oxlint = module.is_none();
-        let fix = |fixer| merge_imports_fix(fixer, self.prefer_inline, is_oxlint, imports);
+        let tool = if module.is_none() { Tool::Oxlint } else { Tool::Eslint };
+        let fix = |fixer| {
+            let Some(module) = module else {
+                return merge_imports_fix(fixer, self.prefer_inline, tool, imports);
+            };
+            let name_of = |it: &Import<'a>| name_in_shared_types(it.spec().bytes(), module);
+            let mut by_name: FxHashMap<&[u8], Imports<'a>> = FxHashMap::default();
+            for it in imports {
+                by_name.entry(name_of(it)).or_default().push(*it);
+            }
+            // The next pass merges the others.
+            imports
+                .iter()
+                .filter_map(|it| by_name.get(name_of(it)))
+                .filter(|it| it.len() > 1)
+                .find_map(|it| merge_imports_fix(fixer, self.prefer_inline, tool, it))
+        };
         // The plugin reports every import. oxlint reports the first, with a label on each of the others.
         if let Some(module) = module {
             cx.report(first, IMPORTED_MULTIPLE_TIMES)
@@ -319,6 +345,25 @@ impl NoDuplicates {
     }
 }
 
+/// True for `a`, `a/b` and `#a`, which a package.json or a tsconfig.json can map to any file.
+fn is_bare(specifier: &[u8]) -> bool {
+    !specifier.starts_with(b".") && !paths::is_absolute(specifier)
+}
+
+/// Returns what tells `specifier` apart from others that resolve to the file `resolved`. A package can have one
+/// declaration file for several modules: `"./*": { "types": "./all.d.ts", "default": "./*.js" }`. Empty if only the file
+/// matters. `a`, `a.js`, `a/index` and `a/index.js` are the same module.
+fn name_in_shared_types<'a>(specifier: &'a [u8], resolved: &[u8]) -> &'a [u8] {
+    // `considerQueryString` adds the query to the file.
+    let file = strings::split_once_char(resolved, b'?').map_or(resolved, |it| it.0);
+    if !is_bare(specifier) || !ts_utils::is_definition_file(paths::basename(file)) {
+        return b"";
+    }
+    let name = strings::split_once_char(specifier, b'?').map_or(specifier, |it| it.0);
+    let name = name.strip_suffix(b".js").unwrap_or(name);
+    name.strip_suffix(b"/index").unwrap_or(name)
+}
+
 /// Finds the next two `\n` after an offset. Caches the last answer, since the next query is often about the same line.
 #[derive(Default)]
 struct NextNewlines {
@@ -349,54 +394,54 @@ impl NextNewlines {
 }
 
 /// Returns the offset of the first `brace` in `within`. oxlint searches the text, so a brace inside a string counts.
-fn find_brace<'a>(file: &'a File<'a>, within: Span, brace: &str, is_oxlint: bool) -> Option<u32> {
-    match is_oxlint {
-        true => find_next_token_within(file, within, brace.as_bytes()),
-        false => file
+fn find_brace<'a>(file: &'a File<'a>, within: Span, brace: &str, tool: Tool) -> Option<u32> {
+    match tool {
+        Tool::Oxlint => find_next_token_within(file, within, brace.as_bytes()),
+        Tool::Eslint => file
             .tokens_in(within)
             .find(|it| it.is_punctuator(brace))
             .map(Token::start),
     }
 }
 
-fn brace_position(decl: Import, brace: &str, is_oxlint: bool) -> Option<u32> {
-    find_brace(decl.stmt().file(), decl.span(), brace, is_oxlint)
+fn brace_position(decl: Import, brace: &str, tool: Tool) -> Option<u32> {
+    find_brace(decl.stmt().file(), decl.span(), brace, tool)
 }
 
 /// `newlines`: one cache for queries about the comments before the imports, one for the ends of the imports.
 fn has_problematic_comments(
     decl: Import,
     [after_comment, after_import]: &mut [NextNewlines; 2],
-    is_oxlint: bool,
+    tool: Tool,
 ) -> bool {
     let (file, span) = (decl.stmt().file(), decl.span());
     // The plugin checks the comments directly next to the import. oxlint checks the closest ones, whatever is in
     // between.
-    let (mut before, mut after) = match is_oxlint {
-        true => (
+    let (mut before, mut after) = match tool {
+        Tool::Oxlint => (
             file.comments_in(Span::before(0, span)),
             file.comments_in(Span::new(span.end, file.span().end)),
         ),
-        false => (file.comments_before(span), file.comments_after(span)),
+        Tool::Eslint => (file.comments_before(span), file.comments_after(span)),
     };
     // A comment before the import with at most one `\n` in between. The plugin counts lines instead.
     let comment_before = before
         .next_back()
-        .filter(|it| !is_oxlint || !it.text().starts_with(b"#!"));
-    if comment_before.is_some_and(|it| match is_oxlint {
-        true => after_comment.after(file, it.end())[1].is_none_or(|second| second >= span.start),
-        false => file.line_of(it.end()) + 1 >= file.line_of(span.start),
+        .filter(|it| tool == Tool::Eslint || !it.text().starts_with(b"#!"));
+    if comment_before.is_some_and(|it| match tool {
+        Tool::Oxlint => after_comment.after(file, it.end())[1].is_none_or(|second| second >= span.start),
+        Tool::Eslint => file.line_of(it.end()) + 1 >= file.line_of(span.start),
     }) {
         return true;
     }
     // A comment after the import with no `\n` in between.
-    if after.next().is_some_and(|it| match is_oxlint {
-        true => after_import.after(file, span.end)[0].is_none_or(|first| first >= it.start()),
-        false => file.line_of(it.start()) == file.line_of(span.end),
+    if after.next().is_some_and(|it| match tool {
+        Tool::Oxlint => after_import.after(file, span.end)[0].is_none_or(|first| first >= it.start()),
+        Tool::Eslint => file.line_of(it.start()) == file.line_of(span.end),
     }) {
         return true;
     }
-    let braces = brace_position(decl, "{", is_oxlint).zip(brace_position(decl, "}", is_oxlint));
+    let braces = brace_position(decl, "{", tool).zip(brace_position(decl, "}", tool));
     file.comments_in(span)
         .any(|it| braces.is_none_or(|(open, close)| it.end() <= open || it.start() >= close))
 }
@@ -413,7 +458,7 @@ struct MergeSpecifier<'a> {
 fn merge_imports_fix<'a>(
     fixer: Fixer<'a>,
     prefer_inline: bool,
-    is_oxlint: bool,
+    tool: Tool,
     decls: &[Import<'a>],
 ) -> Option<Vec<Fix>> {
     let file = fixer.file();
@@ -421,11 +466,13 @@ fn merge_imports_fix<'a>(
     let mut newlines = [NextNewlines::default(), NextNewlines::default()];
     // oxlint only merges imports with the same written specifier and without attributes.
     let is_unmergeable = |it: &Import<'a>| {
-        it.spec() != first.spec() || it.attributes().is_some() || it.phase().is_some()
+        it.spec() != first.spec()
+            || it.attributes().is_some()
+            || it.phase() != ImportPhase::Evaluation
     };
-    if is_oxlint && decls.iter().any(is_unmergeable)
+    if tool == Tool::Oxlint && decls.iter().any(is_unmergeable)
         || first.namespace().is_some()
-        || has_problematic_comments(first, &mut newlines, is_oxlint)
+        || has_problematic_comments(first, &mut newlines, tool)
     {
         return None;
     }
@@ -437,10 +484,10 @@ fn merge_imports_fix<'a>(
     let (mut specifiers, mut unnecessary): (Vec<MergeSpecifier<'a>>, Imports<'a>) =
         (Vec::new(), Imports::new());
     for &decl in rest {
-        if decl.namespace().is_some() || has_problematic_comments(decl, &mut newlines, is_oxlint) {
+        if decl.namespace().is_some() || has_problematic_comments(decl, &mut newlines, tool) {
             continue;
         }
-        match brace_position(decl, "{", is_oxlint).zip(brace_position(decl, "}", is_oxlint)) {
+        match brace_position(decl, "{", tool).zip(brace_position(decl, "}", tool)) {
             Some((open, close)) => specifiers.push(MergeSpecifier {
                 decl,
                 identifiers: file.slice(Span::new(open + 1, close)),
@@ -455,9 +502,9 @@ fn merge_imports_fix<'a>(
         return None;
     }
     let first_span = first.span();
-    let open_brace = brace_position(first, "{", is_oxlint);
+    let open_brace = brace_position(first, "{", tool);
     let close_brace =
-        |open: u32| find_brace(file, Span::new(open + 1, first_span.end), "}", is_oxlint);
+        |open: u32| find_brace(file, Span::new(open + 1, first_span.end), "}", tool);
     let braces = open_brace.and_then(|open| Some((open, close_brace(open)?)));
     let has_open_brace = open_brace.is_some();
     let import_keyword_end = Span::empty(first_span.start + "import".len() as u32);
@@ -466,14 +513,14 @@ fn merge_imports_fix<'a>(
         file.slice(Span::new(open + 1, close))
     });
     // oxlint checks the text, so a comment after the `,` hides it.
-    let first_has_trailing_comma = match (is_oxlint, braces) {
-        (true, _) => {
+    let first_has_trailing_comma = match (tool, braces) {
+        (Tool::Oxlint, _) => {
             !first_is_empty && strings::trim_js_whitespace_end(first_brace_content).ends_with(b",")
         }
-        (false, Some((_, close))) => file
+        (Tool::Eslint, Some((_, close))) => file
             .token_before(Span::empty(close))
             .is_some_and(|it| it.is_punctuator(",")),
-        (false, None) => false,
+        (Tool::Eslint, None) => false,
     };
     let mut existing: FxHashSet<&[u8]> = FxHashSet::default();
     if !first_is_empty {
@@ -481,7 +528,7 @@ fn merge_imports_fix<'a>(
     }
     // oxlint also does this when merging types with values.
     let should_inline_type_imports = prefer_inline
-        || is_oxlint
+        || tool == Tool::Oxlint
             && (!first.is_type_only() || specifiers.iter().any(|it| !it.decl.is_type_only()));
     let needs_comma = !first_has_trailing_comma && !first_is_empty;
     let specifiers_text = build_specifiers_text(
@@ -489,7 +536,7 @@ fn merge_imports_fix<'a>(
         &mut existing,
         needs_comma,
         should_inline_type_imports,
-        is_oxlint,
+        tool,
     );
 
     let mut fixes = Vec::with_capacity(decls.len() + 1);
@@ -498,20 +545,20 @@ fn merge_imports_fix<'a>(
             let type_end = type_start + 4;
             // The plugin also removes the character after it, whatever it is.
             let after = match file.text().get(type_end as usize..) {
-                Some(tail) if !is_oxlint => strings::js_whitespace_len(tail).max(1) as u32,
+                Some(tail) if tool == Tool::Eslint => strings::js_whitespace_len(tail).max(1) as u32,
                 tail => u32::from(tail.is_some_and(|it| it.starts_with(b" "))),
             };
             fixes.push(fixer.remove(Span::new(type_start, type_end + after)));
         }
         // The plugin works on tokens, so `a as b` is left as is and an imported `from` matches twice.
-        match is_oxlint {
-            true => fixes.extend(
+        match tool {
+            Tool::Oxlint => fixes.extend(
                 first
                     .named()
                     .iter()
                     .map(|it| fixer.insert_before(it, "type ")),
             ),
-            false => {
+            Tool::Eslint => {
                 let known = file
                     .tokens_in(first_span)
                     .filter(|it| existing.contains(it.value()));
@@ -540,7 +587,7 @@ fn merge_imports_fix<'a>(
                     fixer,
                     Span::new(open + 1, close),
                     &specifiers_text,
-                    is_oxlint,
+                    tool,
                 ));
             }
         }
@@ -557,7 +604,7 @@ fn merge_imports_fix<'a>(
                 fixer,
                 Span::new(open + 1, close),
                 &specifiers_text,
-                is_oxlint,
+                tool,
             ));
         }
         _ => {}
@@ -575,7 +622,7 @@ fn build_specifiers_text<'a>(
     existing: &mut FxHashSet<&'a [u8]>,
     mut needs_comma: bool,
     inline_type_imports: bool,
-    is_oxlint: bool,
+    tool: Tool,
 ) -> Vec<u8> {
     let mut result = Vec::new();
     for specifier in specifiers {
@@ -583,7 +630,7 @@ fn build_specifiers_text<'a>(
         for cur in strings::split(specifier.identifiers, b",") {
             let trimmed = strings::trim_js_whitespace(cur);
             // The plugin treats an empty entry as a name too, the first time.
-            if is_oxlint && trimmed.is_empty() || !existing.insert(trimmed) {
+            if tool == Tool::Oxlint && trimmed.is_empty() || !existing.insert(trimmed) {
                 continue;
             }
             // The first one follows the specifiers that are already there.
@@ -596,7 +643,7 @@ fn build_specifiers_text<'a>(
                 result.extend_from_slice(b"type ");
             }
             // The plugin copies it with its surrounding whitespace.
-            if !is_oxlint {
+            if tool == Tool::Eslint {
                 result.extend_from_slice(cur);
             } else if ends_with_line_comment(trimmed) {
                 result.extend_from_slice(trimmed);
@@ -630,13 +677,13 @@ fn strip_leading_inline_whitespace(source: &[u8]) -> &[u8] {
 }
 
 /// `inside`: the span between the braces.
-fn merge_into_braces(fixer: Fixer, inside: Span, specifiers_text: &[u8], is_oxlint: bool) -> Fix {
+fn merge_into_braces(fixer: Fixer, inside: Span, specifiers_text: &[u8], tool: Tool) -> Fix {
     let (content, close) = (fixer.file().slice(inside), inside.end);
     let trailing = content
         .get(strings::trim_js_whitespace_end(content).len()..)
         .unwrap_or_default();
     // The plugin inserts it right before the `}`.
-    if !is_oxlint || trailing.is_empty() && !content.is_empty() {
+    if tool == Tool::Eslint || trailing.is_empty() && !content.is_empty() {
         fixer.insert_before(Span::empty(close), specifiers_text)
     } else if trailing.len() == content.len() {
         fixer.replace(inside, specifiers_text)

@@ -39,7 +39,7 @@ impl Rule for JsxNoUselessFragment {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Pragmas<'a>> {
         // oxlint doesn't read the settings or the pragma comment.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return is_jsx(file).then_some(Pragmas { react: b"React", fragment: b"Fragment" });
         }
         Some(Pragmas { react: get_from_context(file), fragment: get_fragment_from_context(file) })
@@ -49,13 +49,13 @@ impl Rule for JsxNoUselessFragment {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint);
-        let is_fragment_element = |it: Jsx<'a>| match is_oxlint {
-            true => is_jsx_fragment(it),
-            false => is_fragment(it, cx.state.react, cx.state.fragment),
+        let (file, tool) = (cx.file(), cx.language().tool());
+        let is_fragment_element = |it: Jsx<'a>| match tool {
+            Tool::Oxlint => is_jsx_fragment(it),
+            Tool::Eslint => is_fragment(it, cx.state.react, cx.state.fragment),
         };
         // oxlint also keeps a fragment that has a `ref`.
-        let requires_fragment = |name: Name| name.is("key") || (is_oxlint && name.is("ref"));
+        let requires_fragment = |name: Name| name.is("key") || (tool == Tool::Oxlint && name.is("ref"));
         if !jsx.is_fragment()
             && (!is_fragment_element(jsx) || jsx.attrs().iter().filter_map(|it| it.key()?.name()).any(requires_fragment))
         {
@@ -69,12 +69,12 @@ impl Rule for JsxNoUselessFragment {
             },
             _ => None,
         };
-        let is_child_of_html_element = parent.is_some_and(|it| is_html_element(it, is_oxlint));
+        let is_child_of_html_element = parent.is_some_and(|it| is_html_element(it, tool));
         let can_fix = || match parent {
             // `const a = <></>`, `const a = <>cat {meow}</>`
             None => {
                 let is_nonspace_text_or_curly = |it: Child| match it {
-                    Child::Text(raw) => !is_only_whitespace(raw, is_oxlint),
+                    Child::Text(raw) => !is_only_whitespace(raw, tool),
                     _ => matches!(it, Child::ExpressionContainer(_)),
                 };
                 children(file, jsx).next().is_some() && !children(file, jsx).any(is_nonspace_text_or_curly)
@@ -82,7 +82,7 @@ impl Rule for JsxNoUselessFragment {
             // The `Eeee` in `<Eeee><>foo</></Eeee>` may require a single element.
             Some(parent) => {
                 // For oxlint that's any name with a letter that isn't lowercase.
-                let is_html = if is_oxlint { is_all_lowercase(parent) } else { is_child_of_html_element };
+                let is_html = if tool == Tool::Oxlint { is_all_lowercase(parent) } else { is_child_of_html_element };
                 parent.is_fragment() || is_html || is_fragment_element(parent)
             }
         };
@@ -90,14 +90,14 @@ impl Rule for JsxNoUselessFragment {
             let fix = |fixer: Fixer<'a>| {
                 let inside =
                     jsx.closing_span().map_or(&b""[..], |closing| file.slice(jsx.opening_span().between(closing)));
-                fixer.replace(e, trim_like_react(inside, is_oxlint))
+                fixer.replace(e, trim_like_react(inside, tool))
             };
             // oxlint reports the opening tag, and suggests what upstream fixes.
-            match (is_oxlint, can_fix()) {
-                (true, true) => cx.report(jsx.opening_span(), oxlint_message).suggest(oxlint_message, fix),
-                (true, false) => cx.report(jsx.opening_span(), oxlint_message),
-                (false, true) => cx.report(e, message).fix(fix),
-                (false, false) => cx.report(e, message),
+            match (tool, can_fix()) {
+                (Tool::Oxlint, true) => cx.report(jsx.opening_span(), oxlint_message).suggest(oxlint_message, fix),
+                (Tool::Oxlint, false) => cx.report(jsx.opening_span(), oxlint_message),
+                (Tool::Eslint, true) => cx.report(e, message).fix(fix),
+                (Tool::Eslint, false) => cx.report(e, message),
             };
         };
         let is_only_text = || {
@@ -105,8 +105,8 @@ impl Rule for JsxNoUselessFragment {
             matches!((all.next(), all.next()), (Some(Child::Text(_)), None))
         };
         let is_padding = |it: Child<'a>| match it {
-            _ if is_oxlint => is_padding_spaces(it),
-            Child::Text(raw) => is_only_whitespace(raw, is_oxlint) && strings::contains_char(raw, b'\n'),
+            _ if tool == Tool::Oxlint => is_padding_spaces(it),
+            Child::Text(raw) => is_only_whitespace(raw, tool) && strings::contains_char(raw, b'\n'),
             _ => false,
         };
         let mut non_padding_children = children(file, jsx).filter(|it| !is_padding(*it));
@@ -114,7 +114,7 @@ impl Rule for JsxNoUselessFragment {
         // In oxlint's AST a parenthesized call isn't a call.
         let is_call = |it: Child<'a>| {
             matches!(it, Child::ExpressionContainer(e)
-                if e.tag() == ExprTag::Call && !e.is_chain_root() && !(is_oxlint && e.is_parenthesized()))
+                if e.tag() == ExprTag::Call && !e.is_chain_root() && !(tool == Tool::Oxlint && e.is_parenthesized()))
         };
         if !has_more
             && !first.is_some_and(is_call)
@@ -130,17 +130,17 @@ impl Rule for JsxNoUselessFragment {
 }
 
 /// `isOnlyWhitespace`. oxlint uses Unicode's `White_Space`.
-fn is_only_whitespace(text: &[u8], is_oxlint: bool) -> bool {
-    if is_oxlint { strings::is_all_unicode_whitespace(text) } else { strings::is_all_js_whitespace(text) }
+fn is_only_whitespace(text: &[u8], tool: Tool) -> bool {
+    if tool == Tool::Oxlint { strings::is_all_unicode_whitespace(text) } else { strings::is_all_js_whitespace(text) }
 }
 
 /// Trims leading and trailing whitespace that contains a line break. oxlint only trims ASCII whitespace.
-fn trim_like_react(text: &[u8], is_oxlint: bool) -> &[u8] {
+fn trim_like_react(text: &[u8], tool: Tool) -> &[u8] {
     let has_line_break = |blanks: &[u8]| strings::contains_char(blanks, b'\n');
-    let rest = if is_oxlint { text.trim_ascii_start() } else { strings::trim_js_whitespace_start(text) };
+    let rest = if tool == Tool::Oxlint { text.trim_ascii_start() } else { strings::trim_js_whitespace_start(text) };
     let (blanks, rest) = text.split_at(text.len() - rest.len());
     let text = if has_line_break(blanks) { rest } else { text };
-    let rest = if is_oxlint { text.trim_ascii_end() } else { strings::trim_js_whitespace_end(text) };
+    let rest = if tool == Tool::Oxlint { text.trim_ascii_end() } else { strings::trim_js_whitespace_end(text) };
     let (rest, blanks) = text.split_at(rest.len());
     if has_line_break(blanks) { rest } else { text }
 }
@@ -152,8 +152,8 @@ fn is_all_lowercase(jsx: Jsx) -> bool {
 }
 
 /// `isChildOfHtmlElement`: the name matches `/^[a-z]+$/`. For oxlint it starts with a lowercase letter: `<a>`, `<a-b>`.
-fn is_html_element(jsx: Jsx, is_oxlint: bool) -> bool {
-    if !is_oxlint {
+fn is_html_element(jsx: Jsx, tool: Tool) -> bool {
+    if tool == Tool::Eslint {
         return match jsx.tag().map(Expr::kind) {
             Some(ExprKind::Ident(name)) => name.bytes().iter().all(u8::is_ascii_lowercase),
             Some(ExprKind::This) => true,

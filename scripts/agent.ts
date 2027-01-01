@@ -918,13 +918,17 @@ async function install(queueOption: string | undefined): Promise<void> {
 `;
     writeFile(plistPath, plist, 0o644);
 
-    // Matches the script already deployed on the fleet: covers both the
-    // Homebrew-agent layout (older x64 boxes) and the Library layout (this
-    // installer), fixes ownership, then reboots.
+    // The nightly, which runs as root. Its first group empties the symbol
+    // cache of coresymbolicationd: only root can reach it, it grows by about
+    // 63 MiB for each crashed executable that the host has not seen, and the
+    // reboot at the end makes the daemon let go of the file. The wipe covers
+    // both the Homebrew-agent layout (older x64 boxes) and the Library layout
+    // (this installer). Then the script fixes ownership and reboots.
     const cleanupPlistPath = "/Library/LaunchDaemons/com.buildkite.cleanup.plist";
     const cleanupScript =
       `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; ` +
       `BASE_PREFIX=$([ "$(uname -m)" = "arm64" ] && echo "/opt/homebrew" || echo "/usr/local"); ` +
+      `{ rm -rf /System/Volumes/Data/System/Library/Caches/com.apple.coresymbolicationd/* || true; } && ` +
       `{ rm -rf $BASE_PREFIX/{var,etc}/buildkite-agent/{builds,cache}/* ${homePath}/{builds,cache}/* /tmp/* /var/tmp/* || true; } && ` +
       `{ chown -R ${runAsUser}:admin $BASE_PREFIX/var/buildkite-agent $BASE_PREFIX/etc/buildkite-agent || true; } && ` +
       `{ chmod -R 755 $BASE_PREFIX/var/buildkite-agent $BASE_PREFIX/etc/buildkite-agent || true; } && ` +

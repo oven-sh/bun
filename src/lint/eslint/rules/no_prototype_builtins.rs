@@ -74,7 +74,7 @@ impl NoPrototypeBuiltins {
             _ => return,
         };
         // oxlint points at the callee.
-        let location = if cx.language().is_oxlint { callee.span() } else { property };
+        let location = if cx.language().is_oxlint() { callee.span() } else { property };
         let hint = || match prop {
             "hasOwnProperty" => Some("Use Object.hasOwn(object, key).".to_owned()),
             _ => Some(format!("Use Object.prototype.{prop}.call(object, value).")),

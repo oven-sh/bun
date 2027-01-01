@@ -1,0 +1,2 @@
+[bun_http_types]
+"tested_then_indexed:src/http_types/URLPath.rs" = 1

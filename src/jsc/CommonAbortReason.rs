@@ -1,3 +1,5 @@
+use crate::bindgen::JsHeap;
+use crate::webcore::create_common_reason;
 use crate::{JSGlobalObject, JSValue};
 
 // The enum itself lives in `bun_http_types` (lower tier — `bun_http` needs it
@@ -12,15 +14,6 @@ pub trait CommonAbortReasonExt {
 
 impl CommonAbortReasonExt for CommonAbortReason {
     fn to_js(self, global: &JSGlobalObject) -> JSValue {
-        WebCore__CommonAbortReason__toJS(global, self)
+        create_common_reason(JsHeap::from_global(global), self).to_js()
     }
-}
-
-// `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle; C++ allocating
-// the JS error value through it is interior mutation invisible to Rust.
-unsafe extern "C" {
-    safe fn WebCore__CommonAbortReason__toJS(
-        global: &JSGlobalObject,
-        reason: CommonAbortReason,
-    ) -> JSValue;
 }

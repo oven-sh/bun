@@ -1,0 +1,2 @@
+[bun_runtime]
+"never_set:src/runtime/test_runner/pretty_format.rs" = 1

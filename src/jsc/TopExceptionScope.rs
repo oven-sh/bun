@@ -567,13 +567,13 @@ pub fn call_false_is_throw(global: &JSGlobalObject, f: impl FnOnce() -> bool) ->
 pub fn call_null_is_throw_at<T>(
     global: &JSGlobalObject,
     src: SourceLocation,
-    f: impl FnOnce() -> *mut T,
-) -> JsResult<NonNull<T>> {
+    f: impl FnOnce() -> Option<T>,
+) -> JsResult<T> {
     let mut storage = core::mem::MaybeUninit::uninit();
     let mut scope = ExceptionValidationScope::init_guard_at(&mut storage, global, src);
     let v = f();
-    scope.assert_exception_presence_matches(v.is_null());
-    NonNull::new(v).ok_or_else(|| thrown(global))
+    scope.assert_exception_presence_matches(v.is_none());
+    v.ok_or_else(|| thrown(global))
 }
 
 /// `[[ZIG_EXPORT(null_is_throw)]]` — `#[track_caller]` convenience wrapper.
@@ -581,8 +581,8 @@ pub fn call_null_is_throw_at<T>(
 #[inline]
 pub fn call_null_is_throw<T>(
     global: &JSGlobalObject,
-    f: impl FnOnce() -> *mut T,
-) -> JsResult<NonNull<T>> {
+    f: impl FnOnce() -> Option<T>,
+) -> JsResult<T> {
     call_null_is_throw_at(global, SourceLocation::from_caller(), f)
 }
 

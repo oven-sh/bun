@@ -1,40 +1,43 @@
 use bun_alloc::{AstAlloc, AstVec};
-use bun_collections::VecExt;
 
-use crate::StrictModeKind;
 use crate::base::Ref;
-use crate::nodes::StoreRef;
 use crate::symbol::{self, Symbol};
 use crate::ts::TSNamespaceScope;
+use crate::{Loc, StrictModeKind, prefetch_after};
 
-/// One binding of a scope in a `Members::Table`: its name (a slice of the
-/// source text or the lexer's string table, which outlive the arena holding
-/// the scope), the name's `Members::hash`, and the symbol.
+/// One binding of a scope in a `Members::Table`: its name, the name's `Members::hash`, and the symbol.
 #[derive(Clone, Copy)]
-pub struct MemberEntry {
-    pub name: crate::StoreStr,
+pub struct MemberEntry<'a> {
+    pub name: &'a [u8],
     hash: u32,
     pub member: Member,
 }
 
-/// Up to `N` bindings, hashes first so that a lookup that misses (the common
-/// case while resolving an identifier up the scope chain) reads one cache
-/// line. Scopes start with `N = 4` (most have no more) and move to `N = 8`
-/// before becoming a table.
-pub struct InlineMembers<const N: usize> {
-    hashes: [u32; N],
+/// Up to `N` bindings. Scopes start with `N = 4` (most have no more) and move to `N = 8` before becoming a table.
+pub struct InlineMembers<'a, const N: usize> {
     len: u32,
-    members: [Member; N],
-    names: [crate::StoreStr; N],
+    slots: bun_alloc::AstBox<Slots<'a, N>>,
 }
 
-impl<const N: usize> InlineMembers<N> {
+struct Slots<'a, const N: usize> {
+    /// Contiguous, so a lookup that misses (the common case up the scope chain) reads nothing else.
+    hashes: [u32; N],
+    members: [Member; N],
+    names: [&'a [u8]; N],
+}
+
+// Both are size classes of the allocator.
+const _: () = assert!(size_of::<Slots<'_, 4>>() == 128 && size_of::<Slots<'_, 8>>() == 256);
+
+impl<'a, const N: usize> InlineMembers<'a, N> {
     fn new() -> Self {
         InlineMembers {
-            hashes: [0; N],
             len: 0,
-            members: [Member::EMPTY; N],
-            names: [crate::StoreStr::EMPTY; N],
+            slots: bun_alloc::ast_box(Slots {
+                hashes: [0; N],
+                members: [Member::EMPTY; N],
+                names: [&[]; N],
+            }),
         }
     }
 
@@ -42,7 +45,7 @@ impl<const N: usize> InlineMembers<N> {
     #[inline]
     fn matches(&self, hash: u32) -> u32 {
         let mut mask = 0u32;
-        for (i, h) in self.hashes.iter().enumerate() {
+        for (i, h) in self.slots.hashes.iter().enumerate() {
             mask |= u32::from(*h == hash) << i;
         }
         mask & ((1u32 << self.len) - 1)
@@ -53,7 +56,7 @@ impl<const N: usize> InlineMembers<N> {
         let mut mask = self.matches(hash);
         while mask != 0 {
             let i = mask.trailing_zeros() as usize;
-            if self.names[i].slice() == name {
+            if self.slots.names[i] == name {
                 return Some(i);
             }
             mask &= mask - 1;
@@ -63,23 +66,28 @@ impl<const N: usize> InlineMembers<N> {
 
     /// Caller checks `len < N`.
     #[inline]
-    fn push(&mut self, hash: u32, name: &[u8]) -> usize {
+    fn push(&mut self, hash: u32, name: &'a [u8]) -> usize {
         let i = self.len as usize;
-        self.hashes[i] = hash;
-        self.names[i] = crate::StoreStr::new(name);
-        self.members[i] = Member::default();
+        self.slots.hashes[i] = hash;
+        self.slots.names[i] = name;
+        self.slots.members[i] = Member::default();
         self.len += 1;
         i
     }
 
-    fn grow<const M: usize>(&self) -> InlineMembers<M> {
+    fn grow<const M: usize>(&self) -> InlineMembers<'a, M> {
         let mut out = InlineMembers::<M>::new();
         let n = self.len as usize;
-        out.hashes[..n].copy_from_slice(&self.hashes[..n]);
-        out.members[..n].copy_from_slice(&self.members[..n]);
-        out.names[..n].copy_from_slice(&self.names[..n]);
+        out.slots.hashes[..n].copy_from_slice(&self.slots.hashes[..n]);
+        out.slots.members[..n].copy_from_slice(&self.slots.members[..n]);
+        out.slots.names[..n].copy_from_slice(&self.slots.names[..n]);
         out.len = self.len;
         out
+    }
+
+    fn iter(&self) -> MembersIter<'_, 'a> {
+        let n = self.len as usize;
+        MembersIter::Inline(&self.slots.names[..n], &self.slots.members[..n], 0)
     }
 }
 
@@ -88,13 +96,13 @@ impl<const N: usize> InlineMembers<N> {
 /// `INLINE_MAX`. Both live in `AstAlloc` (freed with the arena holding the
 /// `Scope`; a `Scope`'s `Drop` never runs).
 #[derive(Default)]
-pub enum Members {
+pub enum Members<'a> {
     #[default]
     Empty,
     /// In declaration order.
-    Small(bun_alloc::AstBox<InlineMembers<4>>),
-    Inline(bun_alloc::AstBox<InlineMembers<8>>),
-    Table(bun_collections::hashbrown::HashTable<MemberEntry, AstAlloc>),
+    Small(InlineMembers<'a, 4>),
+    Inline(InlineMembers<'a, 8>),
+    Table(bun_collections::hashbrown::HashTable<MemberEntry<'a>, AstAlloc>),
 }
 
 pub struct MembersGetOrPut<'a> {
@@ -102,29 +110,28 @@ pub struct MembersGetOrPut<'a> {
     pub value_ptr: &'a mut Member,
 }
 
-pub enum MembersIter<'a> {
-    Inline(&'a [crate::StoreStr], &'a [Member], usize),
-    Table(bun_collections::hashbrown::hash_table::Iter<'a, MemberEntry>),
+pub enum MembersIter<'s, 'a> {
+    Inline(&'s [&'a [u8]], &'s [Member], usize),
+    Table(bun_collections::hashbrown::hash_table::Iter<'s, MemberEntry<'a>>),
 }
 
-impl<'a> Iterator for MembersIter<'a> {
-    type Item = (&'a [u8], &'a Member);
+impl<'s, 'a> Iterator for MembersIter<'s, 'a> {
+    type Item = (&'a [u8], &'s Member);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             MembersIter::Inline(names, members, i) => {
-                let item = (names.get(*i)?.slice(), &members[*i]);
+                let item = (*names.get(*i)?, &members[*i]);
                 *i += 1;
                 Some(item)
             }
-            MembersIter::Table(it) => it.next().map(|e| (e.name.slice(), &e.member)),
+            MembersIter::Table(it) => it.next().map(|e| (e.name, &e.member)),
         }
     }
 }
 
-impl Members {
-    pub const EMPTY: Members = Members::Empty;
+impl<'a> Members<'a> {
     pub const INLINE_MAX: usize = 8;
 
     /// The low 32 bits of wyhash. A match is always confirmed by comparing
@@ -155,15 +162,11 @@ impl Members {
         self.len()
     }
 
-    pub fn iter(&self) -> MembersIter<'_> {
+    pub fn iter(&self) -> MembersIter<'_, 'a> {
         match self {
             Members::Empty => MembersIter::Inline(&[], &[], 0),
-            Members::Small(m) => {
-                MembersIter::Inline(&m.names[..m.len as usize], &m.members[..m.len as usize], 0)
-            }
-            Members::Inline(m) => {
-                MembersIter::Inline(&m.names[..m.len as usize], &m.members[..m.len as usize], 0)
-            }
+            Members::Small(inline) => inline.iter(),
+            Members::Inline(inline) => inline.iter(),
             Members::Table(table) => MembersIter::Table(table.iter()),
         }
     }
@@ -186,12 +189,10 @@ impl Members {
     pub fn get_hashed(&self, hash: u32, name: &[u8]) -> Option<&Member> {
         match self {
             Members::Empty => None,
-            Members::Small(inline) => inline.find(hash, name).map(|i| &inline.members[i]),
-            Members::Inline(inline) => inline.find(hash, name).map(|i| &inline.members[i]),
+            Members::Small(inline) => inline.find(hash, name).map(|i| &inline.slots.members[i]),
+            Members::Inline(inline) => inline.find(hash, name).map(|i| &inline.slots.members[i]),
             Members::Table(table) => table
-                .find(Self::table_hash(hash), |e| {
-                    e.hash == hash && e.name.slice() == name
-                })
+                .find(Self::table_hash(hash), |e| e.hash == hash && e.name == name)
                 .map(|e| &e.member),
         }
     }
@@ -204,19 +205,19 @@ impl Members {
     }
 
     fn to_table(&mut self, capacity: usize) {
-        fn fill<const N: usize>(
-            inline: &InlineMembers<N>,
+        fn fill<'a, const N: usize>(
+            inline: &InlineMembers<'a, N>,
             capacity: usize,
-        ) -> bun_collections::hashbrown::HashTable<MemberEntry, AstAlloc> {
+        ) -> bun_collections::hashbrown::HashTable<MemberEntry<'a>, AstAlloc> {
             let mut table = bun_collections::hashbrown::HashTable::with_capacity_in(
                 capacity.max(Members::INLINE_MAX * 2),
                 AstAlloc,
             );
             for i in 0..inline.len as usize {
                 let entry = MemberEntry {
-                    name: inline.names[i],
-                    hash: inline.hashes[i],
-                    member: inline.members[i],
+                    name: inline.slots.names[i],
+                    hash: inline.slots.hashes[i],
+                    member: inline.slots.members[i],
                 };
                 table.insert_unique(Members::table_hash(entry.hash), entry, |e| {
                     Members::table_hash(e.hash)
@@ -239,47 +240,36 @@ impl Members {
     }
 
     /// The entry for `name`, inserted with `Member::default()` if absent.
-    ///
-    /// # Safety
-    /// `name` is stored by reference: it must outlive this scope (source
-    /// text, the lexer's string table, or the AST arena all do).
-    pub unsafe fn get_or_put_hashed(&mut self, hash: u32, name: &[u8]) -> MembersGetOrPut<'_> {
+    pub fn get_or_put_hashed(&mut self, hash: u32, name: &'a [u8]) -> MembersGetOrPut<'_> {
         loop {
             match self {
                 Members::Empty => {
-                    *self = Members::Small(bun_alloc::ast_box(InlineMembers::new()));
+                    *self = Members::Small(InlineMembers::new());
                 }
                 Members::Small(inline) => {
                     let found = inline.find(hash, name);
                     if found.is_some() || (inline.len as usize) < 4 {
-                        let Members::Small(inline) = self else {
-                            unreachable!()
-                        };
                         let i = match found {
                             Some(i) => i,
                             None => inline.push(hash, name),
                         };
                         return MembersGetOrPut {
                             found_existing: found.is_some(),
-                            value_ptr: &mut inline.members[i],
+                            value_ptr: &mut inline.slots.members[i],
                         };
                     }
-                    let grown = inline.grow::<8>();
-                    *self = Members::Inline(bun_alloc::ast_box(grown));
+                    *self = Members::Inline(inline.grow());
                 }
                 Members::Inline(inline) => {
                     let found = inline.find(hash, name);
                     if found.is_some() || (inline.len as usize) < Self::INLINE_MAX {
-                        let Members::Inline(inline) = self else {
-                            unreachable!()
-                        };
                         let i = match found {
                             Some(i) => i,
                             None => inline.push(hash, name),
                         };
                         return MembersGetOrPut {
                             found_existing: found.is_some(),
-                            value_ptr: &mut inline.members[i],
+                            value_ptr: &mut inline.slots.members[i],
                         };
                     }
                     self.to_table(Self::INLINE_MAX * 2);
@@ -287,7 +277,7 @@ impl Members {
                 Members::Table(table) => {
                     return match table.entry(
                         Self::table_hash(hash),
-                        |e| e.hash == hash && e.name.slice() == name,
+                        |e| e.hash == hash && e.name == name,
                         |e| Self::table_hash(e.hash),
                     ) {
                         bun_collections::hashbrown::hash_table::Entry::Occupied(o) => {
@@ -301,7 +291,7 @@ impl Members {
                                 found_existing: false,
                                 value_ptr: &mut v
                                     .insert(MemberEntry {
-                                        name: crate::StoreStr::new(name),
+                                        name,
                                         hash,
                                         member: Member::default(),
                                     })
@@ -316,25 +306,20 @@ impl Members {
     }
 
     /// Insert or overwrite.
-    ///
-    /// # Safety
-    /// As for `get_or_put_hashed`.
-    pub unsafe fn put(&mut self, name: &[u8], member: Member) {
-        // SAFETY: forwarded contract.
-        *unsafe { self.get_or_put_hashed(Self::hash(name), name) }.value_ptr = member;
+    pub fn put(&mut self, name: &'a [u8], member: Member) {
+        *self.get_or_put_hashed(Self::hash(name), name).value_ptr = member;
     }
 }
 
-pub struct Scope {
+pub struct Scope<'a> {
     pub kind: Kind,
-    // BACKREF: parent owns this scope via `children`. `StoreRef` (arena
-    // back-pointer with safe `Deref`/`DerefMut`) so callers don't open-code
-    // `unsafe { &*parent.as_ptr() }` at every walk site.
-    pub parent: Option<StoreRef<Scope>>,
-    /// `AstVec` for the same reason as `members` above. Elements are `StoreRef`
-    /// so iteration yields safe `Deref` instead of `unsafe { child.as_ref() }`.
-    pub children: AstVec<StoreRef<Scope>>,
-    pub members: Members,
+    /// The visit pass looks the scope up by it. Empty if its code was dropped.
+    pub loc: Loc,
+    /// `None` while that child is on the parser's scope stack.
+    pub children: AstVec<Option<&'a mut Scope<'a>>>,
+    /// Index after the child that the visit pass entered last.
+    pub next_child: u32,
+    pub members: Members<'a>,
     /// `AstVec`: arena-backed.
     pub generated: AstVec<Ref>,
     /// This scope's index in the visit pass's pre-order walk and the index of
@@ -362,46 +347,54 @@ pub struct Scope {
     pub is_after_const_local_prefix: bool,
 
     // This will be non-null if this is a TypeScript "namespace" or "enum"
-    // ARENA: allocated from p.arena, never freed per-field. `StoreRef` so
-    // callers read `scope.ts_namespace?.exported_members` safely.
-    pub ts_namespace: Option<StoreRef<TSNamespaceScope>>,
+    pub ts_namespace: Option<&'a mut TSNamespaceScope>,
 }
 
-impl Scope {
-    /// All-empty `Scope` as a `const`. Used with struct-update syntax in the
-    /// parser's per-scope allocation hot path (`push_scope_for_parse_pass`
-    /// runs once per `{}` / function / class body) so the unspecified fields
-    /// are filled by a compile-time bit pattern instead of the runtime
-    /// `Default::default()` chain — i.e. no temporary `Scope` is constructed
-    /// and partially dropped, and `members`/`children`/`generated` come from a
-    /// const-folded zero header rather than three out-of-line `default()`
-    /// calls. `AstAlloc::vec` and `StringHashMap::new_in` are both `const fn`.
-    pub const EMPTY: Self = Self {
-        kind: Kind::Block,
-        parent: None,
-        children: AstAlloc::vec(),
-        members: Members::EMPTY,
-        generated: AstAlloc::vec(),
-        visit_span: [u32::MAX, u32::MAX],
-        label_ref: Ref::NONE,
-        label_stmt_is_loop: false,
-        contains_direct_eval: false,
-        contains_with: false,
-        forbid_arguments: false,
-        strict_mode: StrictModeKind::SloppyMode,
-        is_after_const_local_prefix: false,
-        ts_namespace: None,
-    };
-}
-
-impl Default for Scope {
+impl Default for Scope<'_> {
     #[inline]
     fn default() -> Self {
-        Self::EMPTY
+        Self::new(Kind::Block, Loc::EMPTY, StrictModeKind::SloppyMode)
     }
 }
 
-impl Scope {
+impl<'a> Scope<'a> {
+    pub fn new(kind: Kind, loc: Loc, strict_mode: StrictModeKind) -> Self {
+        Self {
+            kind,
+            loc,
+            children: AstAlloc::vec(),
+            next_child: 0,
+            members: Members::Empty,
+            generated: AstAlloc::vec(),
+            visit_span: [u32::MAX, u32::MAX],
+            label_ref: Ref::NONE,
+            label_stmt_is_loop: false,
+            contains_direct_eval: false,
+            contains_with: false,
+            forbid_arguments: false,
+            strict_mode,
+            is_after_const_local_prefix: false,
+            ts_namespace: None,
+        }
+    }
+
+    /// For a walk over all scopes.
+    #[inline]
+    pub fn prefetch_later_scopes(&self) {
+        prefetch_after(self);
+        if let Some(child) = self.children.first() {
+            prefetch_after(child);
+        }
+        if let Members::Small(members) = &self.members {
+            prefetch_after(&raw const *members.slots);
+        }
+    }
+
+    /// Skips a child that is on the parser's scope stack.
+    pub fn children(&self) -> impl DoubleEndedIterator<Item = &Self> {
+        self.children.iter().flatten().map(|child| &**child)
+    }
+
     /// `(first, last)`: this scope and everything inside it, as visit-pass
     /// pre-order indices. `None` if the visit pass did not enter and leave it.
     pub fn visit_span(&self) -> Option<(u32, u32)> {
@@ -417,20 +410,6 @@ impl Scope {
     #[inline]
     pub fn get_member_with_hash(&self, name: &[u8], hash_value: u32) -> Option<Member> {
         self.members.get_hashed(hash_value, name).copied()
-    }
-
-    /// # Safety
-    /// `name` must outlive the scope: see `Members::get_or_put_hashed`. The
-    /// parser's names are slices of the source or of the lexer's string
-    /// table, which outlive the AST arena.
-    #[inline]
-    pub unsafe fn get_or_put_member_with_hash(
-        &mut self,
-        name: &[u8],
-        hash_value: u32,
-    ) -> MembersGetOrPut<'_> {
-        // SAFETY: forwarded contract.
-        unsafe { self.members.get_or_put_hashed(hash_value, name) }
     }
 
     /// Associated-fn form of [`can_merge_symbols`] taking the scope's [`Kind`]
@@ -514,7 +493,8 @@ impl Scope {
         }
 
         // "function() { var arguments }"
-        if existing == Sk::Arguments && new == Sk::Hoisted {
+        // "function() { function arguments() {} }"
+        if existing == Sk::Arguments && (new == Sk::Hoisted || new.is_function()) {
             return SymbolMergeResult::KeepExisting;
         }
 
@@ -529,15 +509,20 @@ impl Scope {
     pub fn recursive_set_strict_mode(&mut self, kind: StrictModeKind) {
         if self.strict_mode == StrictModeKind::SloppyMode {
             self.strict_mode = kind;
-            for child in self.children.slice_mut() {
+            for child in self.children.iter_mut().flatten() {
                 child.recursive_set_strict_mode(kind);
             }
         }
     }
 
+    /// A parameter default has no statement list; its `var` goes outside the function.
+    pub fn is_var_scope(&self) -> bool {
+        self.kind_stops_hoisting() && self.kind != Kind::FunctionArgs
+    }
+
     #[inline]
     pub fn kind_stops_hoisting(&self) -> bool {
-        self.kind as u8 >= Kind::Entry as u8
+        self.kind.stops_hoisting()
     }
 }
 
@@ -547,13 +532,13 @@ impl Scope {
 #[derive(Clone, Copy, Default)]
 pub struct Member {
     pub ref_: Ref,
-    pub loc: crate::Loc,
+    pub loc: Loc,
 }
 
 impl Member {
     pub const EMPTY: Member = Member {
         ref_: Ref::NONE,
-        loc: crate::Loc::EMPTY,
+        loc: Loc::EMPTY,
     };
 }
 
@@ -583,4 +568,10 @@ pub enum Kind {
     FunctionArgs,
     FunctionBody,
     ClassStaticInit,
+}
+
+impl Kind {
+    pub fn stops_hoisting(self) -> bool {
+        self as u8 >= Kind::Entry as u8
+    }
 }

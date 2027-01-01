@@ -60,7 +60,7 @@ impl Rule for NoMultiComp {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        if file.language().is_oxlint { Self::ON } else { On::new().finish() }
+        if file.language().is_oxlint() { Self::ON } else { On::new().finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
@@ -72,7 +72,7 @@ impl Rule for NoMultiComp {
             functions_with_jsx: None,
             component_wrapper_functions: &[],
         };
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return Components::may_have_any(file).then_some(state);
         }
         if !is_jsx(file) {
@@ -120,7 +120,7 @@ impl Rule for NoMultiComp {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             self.report_detected(cx);
             return;
         }

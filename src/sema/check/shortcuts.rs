@@ -106,6 +106,7 @@ pub(super) mod task_fact {
     /// See `union_property`. Set on an intersection that is stored as a `MemberFacts::apparent_type` or a
     /// `MemberFacts::reduced_apparent_type`.
     pub(in super::super) const IS_IN_MEMBER_FACTS: u32 = 1 << 6;
+    pub(in super::super) const HAS_REGULAR_TYPE: u32 = 1 << 7;
 }
 
 /// A set of `task_fact` bits for each type.
@@ -175,6 +176,15 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(super) fn is_mapped_type(&self, ty: TypeId) -> bool {
         self.types().is_mapped_type(ty)
+    }
+
+    /// `ObjectFlagsMapped|ObjectFlagsReverseMapped`. Such a type has no signatures, and `getSignaturesOfStructuredType`
+    /// says so without resolving its members. Only a type with `HAS_REVERSE_MAPPED` has its record read.
+    #[inline]
+    pub(super) fn is_mapped_or_reverse_mapped_type(&self, ty: TypeId) -> bool {
+        self.is_mapped_type(ty)
+            || (self.types().object_flags(ty)).contains(ObjectFlags::HAS_REVERSE_MAPPED)
+                && matches!(self.data(ty), TypeData::ReverseMapped { .. })
     }
 
     /// Equivalent to `every_type(ty, |c, member| c.flags(member) & kind != 0)`.

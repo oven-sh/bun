@@ -41,6 +41,9 @@ private:
     OrdinalNumber m_columnNumber;
     intptr_t m_sourceID;
     unsigned int m_flags;
+#if ENABLE(AOT)
+    JSC::AOT::Typed::ModuleID m_compiledModule;
+#endif
 
 public:
     using Base = JSC::JSNonFinalObject;
@@ -102,6 +105,8 @@ private:
 
     DECLARE_VISIT_CHILDREN;
 };
+
+void initCallSiteClassStructure(JSC::LazyClassStructure::Initializer&);
 
 JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject);
 }

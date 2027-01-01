@@ -36,20 +36,20 @@ impl Stmt {
 }
 
 impl Stmt {
-    pub fn is_super_call(self) -> bool {
-        if let Data::SExpr(s_expr) = self.data {
-            if let expr::Data::ECall(e_call) = s_expr.value.data {
-                return matches!(e_call.target.data, expr::Data::ESuper(_));
+    /// Dev server: this top-level statement reads no import and runs no code. A module of such statements has no body.
+    pub fn declares_without_running(&self) -> bool {
+        match self.data {
+            Data::SImport(_) | Data::SFunction(_) | Data::SEmpty(_) => true,
+            Data::SClass(class) => class.class.can_be_moved(),
+            Data::SLocal(local) => {
+                !local.kind.is_using()
+                    && local.decls.iter().all(|decl| {
+                        matches!(decl.binding.data, crate::b::B::BIdentifier(_))
+                            && decl.value.is_none_or(|value| value.can_be_moved())
+                    })
             }
+            _ => false,
         }
-        false
-    }
-
-    pub fn is_missing_expr(self) -> bool {
-        if let Data::SExpr(s_expr) = self.data {
-            return matches!(s_expr.value.data, expr::Data::EMissing(_));
-        }
-        false
     }
 
     pub fn empty() -> Stmt {
@@ -352,14 +352,6 @@ const _: () = assert!(core::mem::size_of::<StoreRef<S::SExpr>>() == core::mem::s
 impl Data {
     // ── StoreRef<S::*> field-style accessors ────────────────────────────
     #[inline]
-    pub fn s_class(&self) -> Option<StoreRef<S::Class>> {
-        if let Data::SClass(v) = *self {
-            Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn s_class_mut(&mut self) -> Option<&mut S::Class> {
         if let Data::SClass(v) = self {
             Some(&mut **v)
@@ -431,7 +423,7 @@ impl Data {
 }
 
 // `new_store!` emits `pub mod stmt_store { pub struct Store; ... }` with
-// `init/append/reset/destroy`.
+// `create/append/reset/destroy`.
 crate::new_store!(
     stmt_store,
     [

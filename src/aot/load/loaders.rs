@@ -5,9 +5,7 @@ use bun_sema::resolve::{CodeImportKind, ScriptKind};
 use crate::module_keys::loader_by_path_or;
 #[cfg(test)]
 pub(crate) use crate::module_keys::loader_name;
-pub(crate) use crate::module_keys::{
-    loader_by_name, loader_by_query, loader_named_by_path, parses_text_as_data,
-};
+pub(crate) use crate::module_keys::{loader_by_name, loader_named_by_path, parses_text_as_data};
 
 pub(crate) fn loader_by_path<E: AsRef<[u8]>>(
     table: &[(E, Loader)],
@@ -73,6 +71,11 @@ define_host_numbers! {
     Json5 = 20,
     Md = 21,
     Xml = 22,
+    Binary = 23,
+    Empty = 24,
+    Copy = 25,
+    LocalCss = 26,
+    GlobalCss = 27,
 }
 
 pub(crate) fn to_host_loader(loader: Loader, path: &[u8]) -> HostLoader {
@@ -82,31 +85,14 @@ pub(crate) fn to_host_loader(loader: Loader, path: &[u8]) -> HostLoader {
     }
 }
 
-/// `bun run` keeps what a `type` attribute asks for apart from what an import without one gets, even if both read the file alike.
-pub(crate) fn to_host_loader_of_attribute(loader: Loader, path: &[u8]) -> HostLoader {
-    match script_kind_of(loader).is_some() {
-        true => to_host_loader(loader, path),
-        false => HostLoader(host_number(loader)),
-    }
-}
-
-const ASKED_FOR_BY_QUERY: u8 = 1 << 6;
-
-/// `bun run` keeps `./a.css?raw` apart from `./a.css?raw` with `{ type: "text" }` too.
-pub(crate) fn to_host_loader_of_query(loader: Loader) -> HostLoader {
-    HostLoader(ASKED_FOR_BY_QUERY | host_number(loader))
-}
-
-pub(crate) fn is_asked_for_by_query(loader: HostLoader) -> bool {
-    loader.0 & ASKED_FOR_BY_QUERY != 0
+pub(crate) fn to_host_loader_of_attribute(loader: Loader) -> HostLoader {
+    HostLoader(host_number(loader))
 }
 
 pub(crate) fn host_loader_kind(loader: HostLoader) -> Option<HostLoaderKind> {
     match loader {
         BY_NAME => Some(HostLoaderKind::ByName),
-        HostLoader(number) => {
-            loader_from_host_number(number & !ASKED_FOR_BY_QUERY).map(HostLoaderKind::Loader)
-        }
+        HostLoader(number) => loader_from_host_number(number).map(HostLoaderKind::Loader),
     }
 }
 
@@ -120,17 +106,42 @@ pub(crate) fn script_kind_of(loader: Loader) -> Option<ScriptKind> {
     }
 }
 
-pub(crate) fn reads_raw_bytes(loader: Loader) -> bool {
-    matches!(
-        loader,
-        Loader::File
-            | Loader::Wasm
-            | Loader::Napi
-            | Loader::Base64
-            | Loader::Dataurl
-            | Loader::Sqlite
-            | Loader::SqliteEmbedded
-    )
+pub(crate) fn gives_data(loader: Loader) -> bool {
+    match loader {
+        Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx | Loader::Wasm | Loader::Napi => false,
+        Loader::Bunsh
+        | Loader::Md
+        | Loader::Html
+        | Loader::Css
+        | Loader::LocalCss
+        | Loader::GlobalCss
+        | Loader::File
+        | Loader::Json
+        | Loader::Jsonc
+        | Loader::Toml
+        | Loader::Base64
+        | Loader::Dataurl
+        | Loader::Text
+        | Loader::Sqlite
+        | Loader::SqliteEmbedded
+        | Loader::Yaml
+        | Loader::Json5
+        | Loader::Binary
+        | Loader::Empty
+        | Loader::Copy
+        | Loader::Xml => true,
+    }
+}
+
+pub(crate) fn is_taken_by_written_type(own: Loader, written: Loader) -> bool {
+    match written {
+        Loader::Json | Loader::Jsonc | Loader::Json5 => {
+            matches!(own, Loader::Json | Loader::Jsonc | Loader::Json5)
+        }
+        Loader::Text => matches!(own, Loader::Text | Loader::File),
+        Loader::Binary => matches!(own, Loader::Binary | Loader::File),
+        _ => own == written,
+    }
 }
 
 #[cfg(test)]
@@ -141,32 +152,25 @@ mod tests {
     const JS_AS_TS: [(&[u8], Loader); 1] = [(b".js", Loader::Ts)];
 
     #[test]
-    fn host_numbers_invert_and_avoid_reserved_numbers() {
+    fn host_numbers_invert_and_avoid_the_reserved_number() {
         for &loader in ALL_LOADERS {
             let number = host_number(loader);
             assert_eq!(loader_from_host_number(number), Some(loader));
             assert_ne!(HostLoader(number), BY_NAME);
-            assert!(!is_asked_for_by_query(HostLoader(number)));
         }
     }
 
     #[test]
-    fn what_a_query_asks_for_is_apart_from_what_an_attribute_asks_for() {
+    fn what_an_attribute_asks_for_is_apart_from_what_the_name_of_the_file_asks_for() {
         for &loader in ALL_LOADERS {
-            let by_query = to_host_loader_of_query(loader);
-            assert!(is_asked_for_by_query(by_query));
+            let by_attribute = to_host_loader_of_attribute(loader);
+            assert_ne!(by_attribute, BY_NAME);
             assert_eq!(
-                host_loader_kind(by_query),
+                host_loader_kind(by_attribute),
                 Some(HostLoaderKind::Loader(loader))
             );
-            assert_ne!(
-                by_query,
-                to_host_loader_of_attribute(loader, b"/project/a.txt")
-            );
-            assert_ne!(by_query, to_host_loader(loader, b"/project/a.txt"));
         }
-        assert!(!is_asked_for_by_query(BY_NAME));
-        assert_eq!(host_loader_kind(HostLoader(ASKED_FOR_BY_QUERY)), None);
+        assert_eq!(to_host_loader(Loader::Ts, b"/project/a.ts"), BY_NAME);
     }
 
     #[test]
@@ -213,12 +217,12 @@ mod tests {
 
     #[test]
     fn host_loader_kind_rejects_unassigned_numbers() {
-        let xml = HostLoaderKind::Loader(Loader::Xml);
+        let last = HostLoaderKind::Loader(Loader::GlobalCss);
         assert_eq!(host_loader_kind(BY_NAME), Some(HostLoaderKind::ByName));
-        assert_eq!(host_loader_kind(HostLoader(22)), Some(xml));
-        assert_eq!(host_loader_kind(HostLoader(23)), None);
-        assert_eq!(host_loader_kind(HostLoader(200)), None);
-        assert_eq!(host_loader_kind(HostLoader(255)), None);
+        assert_eq!(host_loader_kind(HostLoader(27)), Some(last));
+        for number in 28..=u8::MAX {
+            assert_eq!(host_loader_kind(HostLoader(number)), None);
+        }
     }
 
     #[test]
@@ -285,12 +289,12 @@ mod tests {
 
     #[test]
     fn no_script_loader_reads_raw_bytes() {
-        assert!(reads_raw_bytes(Loader::Wasm));
-        assert!(reads_raw_bytes(Loader::SqliteEmbedded));
-        assert!(!reads_raw_bytes(Loader::Text));
-        assert!(!reads_raw_bytes(Loader::Json));
+        assert!(Loader::Wasm.reads_raw_bytes());
+        assert!(Loader::SqliteEmbedded.reads_raw_bytes());
+        assert!(!Loader::Text.reads_raw_bytes());
+        assert!(!Loader::Json.reads_raw_bytes());
         for &loader in ALL_LOADERS {
-            assert!(script_kind_of(loader).is_none() || !reads_raw_bytes(loader));
+            assert!(script_kind_of(loader).is_none() || !loader.reads_raw_bytes());
         }
     }
 

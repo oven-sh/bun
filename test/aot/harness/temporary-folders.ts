@@ -55,12 +55,18 @@ function removeFoldersOfDeadProcesses(lists: string, namespace: string) {
       const [pid, start, itsNamespace] = name.split("-");
       if (itsNamespace !== namespace || Date.now() - statSync(list).mtimeMs < graceOfDeadProcess) continue;
       if (startOf(Number(pid)) === start) continue;
+      let areRemoved = true;
       for (const folder of readFileSync(list, "utf8").split("\n")) {
-        if (folder && dirname(folder) === dirname(lists)) rmSync(folder, { recursive: true, force: true });
+        try {
+          if (folder && dirname(folder) === dirname(lists)) rmSync(folder, { recursive: true, force: true });
+        } catch {
+          // Another process is removing the same, or the folder cannot be read or belongs to another user.
+          areRemoved = false;
+        }
       }
-      rmSync(list, { force: true });
+      if (areRemoved) rmSync(list, { force: true });
     } catch {
-      // Another process is removing the same, or the folder belongs to another user.
+      // Another process has removed the list, or it belongs to another user.
     }
   }
 }

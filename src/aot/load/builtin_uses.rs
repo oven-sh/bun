@@ -8,70 +8,43 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::SharedSort;
 
-use crate::builtins::resolve::resolve_file_served_by_other_images;
+use crate::builtins::table::{ModuleFlags, module_data};
 use crate::builtins::{
-    BuiltinNames, ImportTargets, Platforms, ReplacedMembersSought, ResolveInput, ResolvedBuiltins,
-    RuntimeFunction, RuntimeModule, SourceDialect, resolve_file, table,
+    BuiltinNames, ImportTargets, LanguageMembers, Platforms, ResolveInput, ResolvedBuiltins,
+    RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect, resolve_file,
 };
-use crate::load::evaluated_texts::{EvaluatedTexts, find_evaluated_function};
 use crate::load::react_compiler;
-use crate::load::replaced_builtins::members_sought_in_file_outside_packages;
-use crate::load::runtime_modules::RuntimeModules;
-use crate::load::sources::{EvaluatedTextSite, ParsedSource, SourceKind};
+use crate::load::runtime_modules::{RuntimeModules, find_module_named};
+use crate::load::sources::ParsedSource;
 
 pub(crate) struct BuiltinUseInput<'a> {
     pub names: &'a BuiltinNames,
     pub platform: Platforms,
     pub replaced: &'a [u32],
-    pub replaced_members_sought: ReplacedMembersSought,
-    /// `AotOptions::imports_are_in_other_images`
-    pub is_served_by_other_images: bool,
+    pub runs_tests: bool,
+    pub language_members: LanguageMembers,
 }
 
 pub(crate) fn finish_application_file(
     input: &BuiltinUseInput<'_>,
-    texts: Option<&EvaluatedTexts>,
     needs_react_declarations: bool,
     request: &FinishedFile<'_, '_>,
     source: &mut ParsedSource,
 ) -> Vec<HostResolution> {
-    source.evaluated_text_sites.clear();
-    source.names_main_module_in_text_left_to_run_time = false;
     source
         .library_modules_named_in_text_left_to_run_time
         .clear();
-    if source.kind == SourceKind::EvaluatedText {
-        source.evaluated_function =
-            find_evaluated_function(request, input.is_served_by_other_images);
-    }
     let resolved = resolve_builtins(input, request, SourceDialect::Program);
     let mut answers: Vec<HostResolution> = collect_host_module_ids(resolved.loaded_modules())
         .into_iter()
         .map(HostResolution::Module)
         .collect();
-    // Where the executable forbids the evaluation of text, a call with constant text stays a call, which throws.
-    let compiled_texts = texts.map_or(&[][..], |_| resolved.evaluated_texts());
-    for (index, text) in compiled_texts.iter().enumerate() {
-        let Some(path) =
-            texts.and_then(|texts| texts.add(request.path, index, text, request.atoms))
-        else {
-            for part in text.texts.iter().map(|&part| request.atoms.bytes(part)) {
-                if !bun_core::strings::contains(part, b"mainModule") {
-                    continue;
-                }
-                source.names_main_module_in_text_left_to_run_time = true;
-                // What stands between two quotes, whatever the text does with it.
-                let quoted = bun_core::strings::split_any(part, b"\"'`");
-                (source.library_modules_named_in_text_left_to_run_time)
-                    .extend(quoted.filter_map(table::module_by_specifier));
-            }
-            continue;
-        };
-        source.evaluated_text_sites.push(EvaluatedTextSite {
-            call: text.call,
-            implied_answer: answers.len() as u32,
-        });
-        answers.push(HostResolution::Path(path));
+    for text in resolved.evaluated_texts() {
+        for part in text.texts.iter().map(|&part| request.atoms.bytes(part)) {
+            let quoted = bun_core::strings::split_any(part, b"\"'`");
+            (source.library_modules_named_in_text_left_to_run_time)
+                .extend(quoted.filter_map(find_module_named));
+        }
     }
     if needs_react_declarations {
         answers.push(HostResolution::Path(
@@ -82,6 +55,29 @@ pub(crate) fn finish_application_file(
     answers
 }
 
+pub(crate) fn is_module_with_source(resolution: &HostResolution) -> bool {
+    let module = match *resolution {
+        HostResolution::Module(id) => RuntimeModule::from_registry_id(id.0),
+        _ => None,
+    };
+    module.is_some_and(|module| (module_data(module).flags).contains(ModuleFlags::HAS_SOURCE))
+}
+
+pub(crate) fn asks_for_what_unseen_code_finds(
+    request: &FinishedFile<'_, '_>,
+    source: &ParsedSource,
+) -> bool {
+    let has_source =
+        |module: RuntimeModule| (module_data(module).flags).contains(ModuleFlags::HAS_SOURCE);
+    let uses = source.builtins.uses();
+    let mut imported = request
+        .resolutions
+        .iter()
+        .copied()
+        .filter_map(target_module);
+    uses.lets_in_what_nobody_names || uses.has_module_of_host() || imported.any(has_source)
+}
+
 pub(crate) fn finish_runtime_file(
     input: &BuiltinUseInput<'_>,
     runtime_modules: &RuntimeModules,
@@ -89,10 +85,11 @@ pub(crate) fn finish_runtime_file(
     source: &mut ParsedSource,
 ) -> Vec<HostResolution> {
     let resolved = resolve_builtins(input, request, SourceDialect::Runtime);
+    let of_receivers = RuntimeUses::of_exposed(&resolved.uses().receivers, input.platform);
     let mut answers = collect_implied_answers(
         runtime_modules,
-        resolved.loaded_modules(),
-        resolved.called_functions(),
+        (resolved.loaded_modules()).chain(of_receivers.modules.iter().copied()),
+        (resolved.called_functions()).chain(of_receivers.functions.iter().copied()),
         request.path,
     );
     let declarations = runtime_modules.declarations_of_module(request.path);
@@ -107,27 +104,19 @@ fn resolve_builtins(
     dialect: SourceDialect,
 ) -> ResolvedBuiltins {
     let targets = collect_import_targets(request.analysis.import_sites, request.resolutions);
-    let resolve = match input.is_served_by_other_images {
-        true => resolve_file_served_by_other_images,
-        false => resolve_file,
-    };
-    resolve(&ResolveInput {
+    resolve_file(&ResolveInput {
         hir: request.hir,
         bound: request.bound,
         decisions: &request.analysis.decisions,
+        atoms: request.atoms,
         module_format: request.analysis.module_format,
         targets: &ImportTargets::new(&targets),
         names: input.names,
         platform: input.platform,
         dialect,
         replaced: input.replaced,
-        replaced_members_sought: match input.replaced_members_sought {
-            // The scan before the first build has read the helpers of the tests.
-            ReplacedMembersSought::WrittenOrNamed => {
-                members_sought_in_file_outside_packages(&targets, false)
-            }
-            sought => sought,
-        },
+        runs_tests: input.runs_tests,
+        language_members: input.language_members,
     })
 }
 
@@ -149,7 +138,6 @@ fn target_module(resolution: SiteResolution<'_>) -> Option<RuntimeModule> {
     let id = match resolution {
         SiteResolution::Constant(CodeResolution::HostModule(id)) => id,
         SiteResolution::Constant(CodeResolution::File(file)) => file.host_module?,
-        // With --no-builtin-modules. The exports of "bun" are the members of the global `Bun`, which needs no module.
         SiteResolution::Constant(CodeResolution::External {
             specifier: b"bun",
             kind: ExternalKind::HostValue,

@@ -1,21 +1,22 @@
 use core::cell::RefCell;
 use core::fmt;
 
+use bun_core::UnwrapOrOom as _;
 use bun_core::fmt::s;
+use bun_core::strings;
 use bun_core::{Output, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, ZStr};
-use bun_paths::strings;
-use bun_paths::{self as path, PathBuffer};
+use bun_paths::{Path, PathBuffer};
 use bun_semver::Version;
-use bun_sys::{self as sys, Dir, Fd};
+use bun_sys as sys;
 
 use bun_archive::{ArchiveAppender, ExtractOptions};
-use bun_install::install::{self as Install, DependencyID, ExtractData};
+use bun_install::install::{self as Install, ExtractData};
 use bun_install::integrity::Integrity;
-use bun_install::npm::{self as Npm};
+use bun_install::npm::registry::FolderCacheKey;
 use bun_install::package_manager_real::PackageManager;
-use bun_install::package_manager_real::directories;
-use bun_install::resolution::{Resolution, Tag as ResolutionTag};
+use bun_install::package_manager_real::directories::{self, TemporaryDirectory};
+use bun_install::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag};
 use bun_resolver::fs::FileSystem;
 
 use crate::cache_publish::{self, StagedEntry};
@@ -24,13 +25,8 @@ type Error = crate::Error;
 pub struct ExtractTarball {
     pub(crate) name: StringOrTinyString,
     pub(crate) resolution: Resolution,
-    /// Borrowed view of `PackageManager`'s cache directory fd; the manager
-    /// owns and closes it, so this stays a non-owning raw `Fd`.
-    pub(crate) cache_dir: Fd,
-    /// Borrowed view of `PackageManager`'s temp directory fd (same ownership
-    /// story as `cache_dir`).
-    pub(crate) temp_dir: Fd,
-    pub(crate) dependency_id: DependencyID,
+    pub(crate) temp_dir: &'static TemporaryDirectory,
+    pub(crate) subject: crate::package_manager_task::Subject,
     /// The value of `PackageManager::skips_verify`, which the cache lookup also uses.
     pub(crate) skip_verify: bool, // = false
     pub(crate) in_trusted_dependencies: bool,
@@ -43,14 +39,14 @@ pub struct ExtractTarball {
     /// copied out because extract workers must not read lockfile buffers. When
     /// set it names the cache folder and `.bun-tag` (cache lookups are keyed by
     /// it); empty on a fresh resolve, which uses the archive's root dir name.
-    pub(crate) github_resolved: StringOrTinyString,
-    /// BACKREF: PackageManager owns the task pool that owns this struct.
-    pub(crate) package_manager: bun_ptr::BackRef<PackageManager>,
+    pub(crate) github_resolved: &'static [u8],
+    /// For an npm resolution. `None` is the default registry.
+    pub(crate) registry: Option<FolderCacheKey>,
 }
 
 impl ExtractTarball {
     #[inline]
-    pub(crate) fn run(&self, log: &mut bun_ast::Log, bytes: &[u8]) -> Result<ExtractData, Error> {
+    pub(crate) fn run(&self, log: &bun_ast::Log, bytes: &[u8]) -> Result<ExtractData, Error> {
         if !self.skip_verify && self.integrity.tag.is_supported() {
             if !self.integrity.verify(bytes) {
                 log.add_error_fmt(
@@ -88,13 +84,13 @@ impl ExtractTarball {
 
 pub(crate) fn build_url(
     registry_: &[u8],
-    full_name_: &StringOrTinyString,
+    full_name: &[u8],
     version: Version,
     string_buf: &[u8],
 ) -> Result<&'static [u8], bun_alloc::AllocError> {
     build_url_with_printer(
         registry_,
-        full_name_,
+        full_name,
         version,
         string_buf,
         // Format directly into the store's tail; no intermediate `String`.
@@ -105,13 +101,12 @@ pub(crate) fn build_url(
 /// Generic URL builder; the closure carries its own context.
 pub fn build_url_with_printer<R, E>(
     registry_: &[u8],
-    full_name_: &StringOrTinyString,
+    full_name: &[u8],
     version: Version,
     string_buf: &[u8],
     mut print: impl FnMut(fmt::Arguments<'_>) -> Result<R, E>,
 ) -> Result<R, E> {
     let registry = strings::trim_right(registry_, b"/");
-    let full_name = full_name_.slice();
 
     let mut name = full_name;
     if name[0] == b'@' {
@@ -128,54 +123,45 @@ pub fn build_url_with_printer<R, E>(
     let full_name = s(full_name);
     let name = s(name);
 
-    if !version.tag.has_pre() && !version.tag.has_build() {
-        print(format_args!(
+    match (version.tag.has_pre(), version.tag.has_build()) {
+        (false, false) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}.tgz",
             version.major, version.minor, version.patch,
-        ))
-    } else if version.tag.has_pre() && version.tag.has_build() {
-        print(format_args!(
+        )),
+        (true, true) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}-{}+{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.pre.slice(string_buf)),
             s(version.tag.build.slice(string_buf)),
-        ))
-    } else if version.tag.has_pre() {
-        print(format_args!(
+        )),
+        (true, false) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}-{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.pre.slice(string_buf)),
-        ))
-    } else if version.tag.has_build() {
-        print(format_args!(
+        )),
+        (false, true) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}+{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.build.slice(string_buf)),
-        ))
-    } else {
-        unreachable!()
+        )),
     }
 }
 
 struct TlBufs {
-    final_path_buf: PathBuffer,
     folder_name_buf: PathBuffer,
-    json_path_buf: PathBuffer,
 }
 
 thread_local! {
     // bun.ThreadlocalBuffers: lazily heap-allocate so only a Box pointer lives in TLS
     // (keeps PT_TLS MemSiz small — see test/js/bun/binary/tls-segment-size).
     static TL_BUFS: RefCell<Box<TlBufs>> = RefCell::new(Box::new(TlBufs {
-        final_path_buf: PathBuffer::ZEROED,
         folder_name_buf: PathBuffer::ZEROED,
-        json_path_buf: PathBuffer::ZEROED,
     }));
 }
 
@@ -205,10 +191,10 @@ impl ExtractTarball {
                     tmp = &tmp[0..i];
                 }
                 tmp = bun_paths::basename(tmp);
-                if strings::ends_with(tmp, b".tgz") {
-                    tmp = &tmp[0..tmp.len() - 4];
-                } else if strings::ends_with(tmp, b".tar.gz") {
-                    tmp = &tmp[0..tmp.len() - 7];
+                if let Some(rest) = tmp.strip_suffix(b".tgz") {
+                    tmp = rest;
+                } else if let Some(rest) = tmp.strip_suffix(b".tar.gz") {
+                    tmp = rest;
                 }
                 if !bun_install::dependency::is_safe_install_folder_name(tmp) {
                     tmp = b"package";
@@ -232,15 +218,26 @@ impl ExtractTarball {
         (name, basename)
     }
 
+    pub(crate) fn warn_about_skipped_header(&self, log: &bun_ast::Log) {
+        log.add_warning_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "Skipped entries with an invalid header in the tarball for \"{}\"",
+                bun_fmt::for_terminal(bstr::BStr::new(self.name_and_basename().0)),
+            ),
+        );
+    }
+
     fn extract(
         &self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         tgz_bytes: &[u8],
         integrity: &Integrity,
     ) -> Result<ExtractData, Error> {
         let _tracer = bun_core::perf::trace("ExtractTarball.extract");
 
-        let tmpdir = Dir::borrow(&self.temp_dir);
+        let tmpdir = &self.temp_dir.handle;
         // UTF-8 on every platform; the Windows tmpdir path is converted to
         // wide at the `open_dir_at_windows_a` boundary, not here.
         let mut tmpname_buf = bun_paths::path_buffer_pool::get();
@@ -268,7 +265,7 @@ impl ExtractTarball {
         let mut resolved: &'static [u8] = b"";
         let tmpname =
             FileSystem::tmpname(tmpname_suffix, &mut tmpname_buf.0, bun_core::fast_random())?;
-        let staging = StagedEntry::new(self.temp_dir, tmpname);
+        let staging = StagedEntry::new(tmpdir.fd(), tmpname);
         {
             let extract_destination = match bun_sys::make_path::make_open_path(
                 tmpdir,
@@ -281,7 +278,7 @@ impl ExtractTarball {
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
-                            "{} when create temporary directory named \"{}\" (while extracting \"{}\")",
+                            "{} while creating the temporary directory \"{}\" to extract \"{}\"",
                             bun_fmt::s(err.name()),
                             bun_fmt::s(tmpname.as_bytes()),
                             bun_fmt::for_terminal(bstr::BStr::new(name)),
@@ -292,59 +289,10 @@ impl ExtractTarball {
             };
 
             use bun_archive::Archiver;
-            let mut zlib_pool = Npm::Registry::BodyPool::get();
-            zlib_pool.reset();
-            // `defer Npm.Registry.BodyPool.release(zlib_pool)` → PoolGuard's Drop releases.
-
             let time_started_for_verbose_logs: u64 = if PackageManager::verbose_install() {
                 bun_core::Timespec::now_allow_mocked_time().ns()
             } else {
                 0
-            };
-
-            // `extract_to_dir` gunzips on the fly,
-            // so hand it the compressed bytes and never buffer the full tar.
-            // Small tarballs still try libdeflate first for speed; the gzip
-            // ISIZE trailer (size mod 2^32) is only trusted when small.
-            let mut decompressed_in_memory = false;
-            if bun_core::FeatureFlags::is_libdeflate_enabled() && tgz_bytes.len() > 16 {
-                let isize: u32 = u32::from_le_bytes(
-                    tgz_bytes[tgz_bytes.len() - 4..][..4]
-                        .try_into()
-                        .expect("infallible: size matches"),
-                );
-                if isize > 16 && isize < 64 * 1024 * 1024 {
-                    if zlib_pool.list.capacity() == 0 {
-                        let _ = zlib_pool.list.try_reserve_exact(isize as usize);
-                    } else {
-                        let _ = zlib_pool.ensure_unused_capacity(isize as usize);
-                    }
-                    if zlib_pool.list.capacity() > 16 {
-                        use bun_libdeflate_sys::libdeflate;
-                        if let Some(mut decompressor) = libdeflate::OwnedDecompressor::new() {
-                            zlib_pool.list.clear();
-                            let result = decompressor.decompress_to_vec(
-                                tgz_bytes,
-                                &mut zlib_pool.list,
-                                libdeflate::Encoding::Gzip,
-                            );
-                            // libdeflate only reads the first gzip member, so a tarball with more
-                            // than one member is left to `extract_to_dir`.
-                            if result.status == libdeflate::Status::Success
-                                && result.read == tgz_bytes.len()
-                            {
-                                decompressed_in_memory = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let tar_input: &[u8] = if decompressed_in_memory {
-                &zlib_pool.list
-            } else {
-                zlib_pool.list.clear();
-                tgz_bytes
             };
 
             if PackageManager::verbose_install() {
@@ -374,7 +322,7 @@ impl ExtractTarball {
                             *self.outdirname = FileSystem::get()
                                 .dirname_store()
                                 .append(first_dirname)
-                                .expect("unreachable");
+                                .unwrap_or_oom();
                         }
                     }
                     let mut dirname_reader = DirnameReader {
@@ -383,7 +331,7 @@ impl ExtractTarball {
                     };
 
                     let _ = Archiver::extract_to_dir(
-                        tar_input,
+                        tgz_bytes,
                         extract_destination.fd(),
                         None,
                         &mut dirname_reader,
@@ -397,12 +345,8 @@ impl ExtractTarball {
                         },
                     )?;
 
-                    let lockfile_tag = self.github_resolved.slice();
-                    if !lockfile_tag.is_empty() {
-                        resolved = FileSystem::get()
-                            .dirname_store()
-                            .append(lockfile_tag)
-                            .expect("unreachable");
+                    if !self.github_resolved.is_empty() {
+                        resolved = self.github_resolved;
                     }
 
                     // This tag is used to know which version of the package was
@@ -412,7 +356,7 @@ impl ExtractTarball {
                         // Create/truncate `.bun-tag`, then write the resolved tag.
                         if sys::File::openat(
                             extract_destination.fd(),
-                            ZStr::from_static(b".bun-tag\0"),
+                            bun_core::zstr!(".bun-tag"),
                             sys::O::WRONLY
                                 | sys::O::CREAT
                                 | sys::O::TRUNC
@@ -424,17 +368,25 @@ impl ExtractTarball {
                         {
                             let _ = sys::unlinkat(
                                 extract_destination.fd(),
-                                ZStr::from_static(b".bun-tag\0"),
+                                bun_core::zstr!(".bun-tag"),
                             );
                         }
                     }
                 }
                 _ => {
+                    struct SkippedHeader(bool);
+                    impl ArchiveAppender for SkippedHeader {
+                        fn on_skipped_header(&mut self) {
+                            self.0 = true;
+                        }
+                    }
+                    let mut skipped_header = SkippedHeader(false);
+
                     let _ = Archiver::extract_to_dir(
-                        tar_input,
+                        tgz_bytes,
                         extract_destination.fd(),
                         None,
-                        &mut (),
+                        &mut skipped_header,
                         ExtractOptions {
                             // packages usually have root directory `package/`, and scoped packages usually have root `<scopename>/`
                             // https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L442
@@ -445,6 +397,10 @@ impl ExtractTarball {
                             ..Default::default()
                         },
                     )?;
+
+                    if skipped_header.0 {
+                        self.warn_about_skipped_header(log);
+                    }
                 }
             }
 
@@ -476,20 +432,19 @@ impl ExtractTarball {
     /// `resolved` names a GitHub cache entry, `integrity` a `file:` / URL tarball's.
     pub(crate) fn move_to_cache_directory(
         &self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         staging: StagedEntry<'_>,
         name: &[u8],
         basename: &[u8],
         resolved: &[u8],
         integrity: &Integrity,
     ) -> Result<ExtractData, Error> {
-        let package_manager = self.package_manager.get();
-
         let tmpname = staging.name();
+        let tmpdir = self.temp_dir.handle.fd();
         TL_BUFS.with_borrow_mut(|bufs| {
             // The entire body lives inside the thread_local borrow closure.
-            let folder_name_z: &ZStr = match self.resolution.tag {
-                ResolutionTag::Npm => {
+            let folder_name_z: &ZStr = match self.resolution.kind() {
+                ResolutionKind::Npm(npm) => {
                     if !bun_install::package_installer::alias_is_safe_install_target(name) {
                         log.add_error_fmt(
                             None,
@@ -502,14 +457,14 @@ impl ExtractTarball {
                         return Err(crate::Error::InstallFailed);
                     }
                     directories::cached_npm_package_folder_name_print(
-                        package_manager,
                         &mut bufs.folder_name_buf,
                         name,
-                        self.resolution.npm().version,
+                        npm.version,
+                        self.registry,
                         None,
                     )
                 }
-                ResolutionTag::Github => {
+                ResolutionKind::Github(_) => {
                     if !bun_install::repository::is_safe_resolved_tag(resolved) {
                         log.add_error_fmt(
                             None,
@@ -528,7 +483,7 @@ impl ExtractTarball {
                         None,
                     )
                 }
-                ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                     // A hash computed from these bytes is as good as a checked one.
                     let unchecked = self.skip_verify && self.integrity.tag.is_supported();
                     // `.bun-tag` does not claim a hash that `--no-verify` left unchecked.
@@ -539,12 +494,9 @@ impl ExtractTarball {
                     };
                     // Records which bytes a copy in node_modules came from. See
                     // `PackageInstall::verify`.
-                    let tag_path = path::resolve_path::join_z_buf::<path::platform::Auto>(
-                        &mut bufs.json_path_buf.0,
-                        &[tmpname.as_bytes(), b".bun-tag"],
-                    );
+                    let tag_path = &Path::from_parts(&[tmpname, b".bun-tag"]);
                     if sys::File::openat(
-                        self.temp_dir,
+                        tmpdir,
                         tag_path,
                         sys::O::WRONLY
                             | sys::O::CREAT
@@ -555,7 +507,7 @@ impl ExtractTarball {
                     .and_then(|f| f.write_all(tag.sri(&mut [0; Integrity::MAX_SRI_LEN])))
                     .is_err()
                     {
-                        let _ = sys::unlinkat(self.temp_dir, tag_path);
+                        let _ = sys::unlinkat(tmpdir, tag_path);
                     }
                     directories::cached_tarball_folder_name_print(
                         &mut bufs.folder_name_buf,
@@ -569,7 +521,7 @@ impl ExtractTarball {
                 _ => unreachable!(),
             };
             let folder_name = folder_name_z.as_bytes();
-            let cache_dir = Dir::borrow(&self.cache_dir);
+            let cache_dir = &self.temp_dir.cache.handle;
 
             // e.g. @next
             // if it's a namespace package, we need to make sure the @name folder exists
@@ -592,14 +544,7 @@ impl ExtractTarball {
             };
             let mut json_buf: Option<Vec<u8>> = None;
             if needs_json {
-                match sys::File::read_from(
-                    self.temp_dir,
-                    path::resolve_path::join_z_buf::<path::platform::Auto>(
-                        &mut bufs.json_path_buf.0,
-                        &[tmpname.as_bytes(), b"package.json"],
-                    )
-                    .as_bytes(),
-                ) {
+                match sys::File::read_from(tmpdir, &Path::from_parts(&[tmpname, b"package.json"])) {
                     Ok(buf) => json_buf = Some(buf),
                     // allow git dependencies without package.json
                     Err(err)
@@ -610,7 +555,7 @@ impl ExtractTarball {
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
-                                "\"package.json\" for \"{}\" failed to open: {}",
+                                "could not open the package.json of \"{}\": {}",
                                 bun_fmt::for_terminal(bstr::BStr::new(name)),
                                 bun_fmt::s(err.name()),
                             ),
@@ -625,7 +570,7 @@ impl ExtractTarball {
                 let mut json_log = bun_ast::Log::init();
                 if let Err(err) = crate::bun_json::ParsedJson::parse_package_json(
                     &bun_ast::Source::init_path_string("package.json", &buf[..]),
-                    &mut json_log,
+                    &json_log,
                 ) {
                     log.add_error_fmt(
                         None,
@@ -637,6 +582,7 @@ impl ExtractTarball {
                             bun_fmt::escape_control_chars(
                                 json_log
                                     .msgs
+                                    .get_mut()
                                     .first()
                                     .map_or(&b"syntax error"[..], |msg| &msg.data.text[..]),
                             ),
@@ -647,45 +593,27 @@ impl ExtractTarball {
             }
 
             // Now that we've extracted the archive, we rename.
-            let final_dir = match staging.publish_and_open(self.cache_dir, folder_name_z, &|_| {
+            if let Err(err) = staging.publish(cache_dir.fd(), folder_name_z, &|_| {
                 directories::is_package_in_cache_at(
-                    self.cache_dir,
+                    cache_dir.fd(),
                     folder_name_z,
                     self.resolution.tag,
                 )
             }) {
-                Ok(d) => d,
-                Err(err) => {
-                    log.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "moving \"{}\" to cache dir failed: {}\n  From: {}\n    To: {}",
-                            bun_fmt::for_terminal(bstr::BStr::new(name)),
-                            err,
-                            bun_fmt::s(tmpname.as_bytes()),
-                            bun_fmt::s(folder_name),
-                        ),
-                    );
-                    return Err(crate::Error::InstallFailed);
-                }
-            };
-            // We return a resolved absolute absolute file path to the cache dir.
-            let final_path = match sys::get_fd_path_z(final_dir.fd(), &mut bufs.final_path_buf) {
-                Ok(p) => p,
-                Err(err) => {
-                    log.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "failed to resolve cache dir for \"{}\": {}",
-                            bun_fmt::for_terminal(bstr::BStr::new(name)),
-                            bun_fmt::s(err.name()),
-                        ),
-                    );
-                    return Err(crate::Error::InstallFailed);
-                }
-            };
+                log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "could not move \"{}\" to the cache directory: {}\n  From: {}\n    To: {}",
+                        bun_fmt::for_terminal(bstr::BStr::new(name)),
+                        err,
+                        bun_fmt::s(tmpname.as_bytes()),
+                        bun_fmt::s(folder_name),
+                    ),
+                );
+                return Err(crate::Error::InstallFailed);
+            }
+            let final_path: &ZStr = &Path::from_parts(&[&self.temp_dir.cache.path, folder_name]);
 
             let url = FileSystem::get()
                 .dirname_store()
@@ -699,11 +627,7 @@ impl ExtractTarball {
                 });
             }
             let json_path: &[u8] = if needs_json {
-                path::resolve_path::join_z_buf::<path::platform::Auto>(
-                    &mut bufs.json_path_buf.0,
-                    &[final_path.as_bytes(), b"package.json"],
-                )
-                .as_bytes()
+                &Path::from_parts(&[final_path, b"package.json"])
             } else {
                 b""
             };
@@ -713,9 +637,8 @@ impl ExtractTarball {
                 && bun_install::dependency::is_safe_install_folder_name(name)
             {
                 cache_publish::create_index_link(
-                    self.cache_dir,
-                    // only set once, should be fine to read not on main thread
-                    package_manager.cache_directory_path.as_bytes(),
+                    cache_dir.fd(),
+                    self.temp_dir.cache.path.as_bytes(),
                     name,
                     match self.resolution.tag {
                         ResolutionTag::Github => &folder_name[b"@GH@".len()..],
@@ -729,9 +652,6 @@ impl ExtractTarball {
 
             let ret_json_path = FileSystem::get().dirname_store().append(json_path)?;
 
-            // Lands in `Task.data.*` (untagged `ManuallyDrop` union); freed by
-            // `Task::deinit_payload()` at the `runTasks.rs` re-pool site, which
-            // calls it before `preallocated_resolve_tasks.put()`.
             Ok(ExtractData {
                 url: url.into(),
                 resolved: resolved.into(),

@@ -128,7 +128,7 @@
   };                                                                           \
   exportNames.reserveCapacity(numberOfExportNames + 1);                        \
   exportValues.ensureCapacity(numberOfExportNames + 1);                        \
-  exportNames.append(vm.propertyNames->defaultKeyword);                        \
+  exportNames.append(JSC::Identifiers::defaultAtom());                         \
   exportValues.append(defaultObject);                                          \
   while (0) {                                                                  \
   }
@@ -157,11 +157,26 @@ BUN_FOREACH_LAZY_ESM_NATIVE_MODULE(FORWARD_DECL_LAZY_GENERATOR)
 // while the module loads, as every export was before exports became lazy.
 inline bool isBunDefinedGetter(JSC::JSObject *getter) {
 #if ENABLE(AOT)
-  if (JSC::AOT::CompiledCallee::isCompiledCallee(getter))
+  if (getter->vm().hasCompiledCode() && JSC::AOT::CompiledCallee::isCompiledCallee(getter))
     return JSC::AOT::belongsToBuiltinModule(getter);
 #endif
   auto *function = dynamicDowncast<JSC::JSFunction>(getter);
   return function && (function->isNonBoundHostFunction() || function->isBuiltinFunction());
+}
+
+// An inherited method finds the object through `this`, which a call of the export does not pass.
+inline JSC::JSValue bindInheritedMethod(JSC::JSGlobalObject *globalObject,
+                                        JSC::JSObject *object,
+                                        const JSC::Identifier &name,
+                                        JSC::JSObject *method) {
+  auto &vm = JSC::getVM(globalObject);
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  JSC::JSValue length = method->get(globalObject, JSC::Identifiers::lengthAtom());
+  RETURN_IF_EXCEPTION(scope, {});
+  RELEASE_AND_RETURN(scope, JSC::JSBoundFunction::create(
+      vm, globalObject, method, object, JSC::ArgList(), length.isNumber() ? length.asNumber() : 0,
+      JSC::jsString(vm, name.string().impl()),
+      JSC::makeSource(name.string(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
 }
 
 // The lazy modules each mirror an object that already exists (the Bun object, process, the Module
@@ -184,11 +199,11 @@ inline JSC::JSObject *exportObjectProperties(
   exportNames.reserveCapacity(propertyNames.size() + 1);
   exportValues.ensureCapacity(propertyNames.size() + 1);
 
-  exportNames.append(vm.propertyNames->defaultKeyword);
+  exportNames.append(JSC::Identifiers::defaultAtom());
   exportValues.append(object);
 
   for (const auto &propertyName : propertyNames) {
-    if (propertyName == vm.propertyNames->defaultKeyword) [[unlikely]]
+    if (propertyName == JSC::Identifiers::defaultAtom()) [[unlikely]]
       continue;
     JSC::JSValue value = object->getDirect(vm, propertyName);
     bool deferred;
@@ -207,14 +222,8 @@ inline JSC::JSObject *exportObjectProperties(
       bool inherited = !value;
       value = object->get(globalObject, propertyName);
       RETURN_IF_EXCEPTION(scope, nullptr);
-      // An inherited method finds the object through `this`, which a call of the export does not pass.
       if (inherited && value.isCallable()) {
-        JSC::JSValue length = asObject(value)->get(globalObject, vm.propertyNames->length);
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        value = JSC::JSBoundFunction::create(
-            vm, globalObject, asObject(value), object, JSC::ArgList(), length.isNumber() ? length.asNumber() : 0,
-            JSC::jsString(vm, propertyName.string()),
-            JSC::makeSource(propertyName.string(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
+        value = bindInheritedMethod(globalObject, object, propertyName, asObject(value));
         RETURN_IF_EXCEPTION(scope, nullptr);
       }
     }

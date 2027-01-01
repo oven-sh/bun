@@ -7,7 +7,11 @@
 
 // RUN(PREFIXED): lower
 // PREFIXED-LABEL: function {{*}}name="prefixed"
-// PREFIXED: SwitchString [[specifier]] strings=["./imports/pages/first.ts", "./imports/pages/second.ts"] -> case [[first]](), case [[second]](), otherwise [[other]]()
+// PREFIXED: SwitchString [[specifier]] strings=["./imports/pages/first.ts", "./imports/pages/second.ts"] -> case [[first]](), case [[second]](), otherwise [[missed]]()
+// PREFIXED: [[missed]]():
+// PREFIXED-NEXT: = TypeTest
+// PREFIXED: = Builtin builtin=StringPrototypeReplaceAll
+// PREFIXED: SwitchString {{*}}strings=["./imports/pages/first.ts", "./imports/pages/second.ts"] -> case [[first]](), case [[second]](), otherwise [[other]]()
 // PREFIXED: [[first]]():
 // PREFIXED-NEXT: = ImportModule module=m
 // PREFIXED: [[second]]():

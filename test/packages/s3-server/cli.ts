@@ -22,6 +22,8 @@ const usage = `Usage: bun cli.ts [options]
   --bucket <name>         Make this bucket at the start. Repeat it for more buckets.
                           <name>@<region> puts the bucket in another region
   --domain <name>         A host name for virtual-hosted-style requests. Default: localhost
+  --tls-cert <file>       With --tls-key: serve HTTPS
+  --tls-key <file>
   --log                   Print each request to stderr
   --exit-on-stdin-close   Stop when stdin closes. A parent process that gives the
                           server a pipe as stdin stops the server when it exits
@@ -39,6 +41,8 @@ const { values } = parseArgs({
     "region": { type: "string" },
     "bucket": { type: "string", multiple: true, default: [] },
     "domain": { type: "string", multiple: true },
+    "tls-cert": { type: "string" },
+    "tls-key": { type: "string" },
     "log": { type: "boolean", default: false },
     "exit-on-stdin-close": { type: "boolean", default: false },
     "help": { type: "boolean", default: false },
@@ -68,11 +72,15 @@ const buckets = values.bucket.map(
   value => parseBucketOption(value) ?? refuse(`"${value}" is not <name> or <name>@<region>`),
 );
 
+const { "tls-cert": cert, "tls-key": key } = values;
+if (!cert !== !key) refuse("--tls-cert and --tls-key go together");
+
 let server: S3Server;
 try {
   server = serve({
     port,
     hostname: values.hostname,
+    tls: cert && key ? { cert: Bun.file(cert), key: Bun.file(key) } : undefined,
     credentials: {
       accessKeyId: values["access-key"]!,
       secretAccessKey: values["secret-key"]!,

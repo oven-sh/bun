@@ -85,23 +85,40 @@ impl Token<'_> {
 }
 
 #[derive(Copy, Clone)]
-enum OptionParseType {
-    LoneShortOption,
-    ShortOptionAndValue,
-    LoneLongOption,
-    LongOptionAndValue,
+enum OptionForm<'a> {
+    /// `-f`, `--foo`
+    Lone,
+    /// `--no-foo`
+    Negated,
+    /// `-f bar`, `--foo bar`
+    ValueInNextArg(JSValue),
+    /// `-fbar`
+    ShortAndValue(&'a String),
+    /// `--foo=bar`
+    LongAndValue(&'a String),
+}
+
+impl<'a> OptionForm<'a> {
+    fn value(self) -> ValueRef<'a> {
+        match self {
+            Self::Lone | Self::Negated => ValueRef::Jsvalue(JSValue::UNDEFINED),
+            Self::ValueInNextArg(value) => ValueRef::Jsvalue(value),
+            Self::ShortAndValue(value) | Self::LongAndValue(value) => ValueRef::Bunstr(value),
+        }
+    }
+
+    fn takes_next_arg(self) -> bool {
+        matches!(self, Self::ValueInNextArg(_))
+    }
 }
 
 #[derive(Copy, Clone)]
 struct OptionToken<'a> {
     index: u32,
     name: ValueRef<'a>,
-    parse_type: OptionParseType,
-    value: ValueRef<'a>,
-    inline_value: bool,
+    form: OptionForm<'a>,
     optgroup_idx: Option<u32>,
     option_idx: Option<usize>,
-    negative: bool,
 
     /// The full raw arg string (e.g. "--arg=1").
     /// If the value existed as-is in the input "args" list, it is stored as so, otherwise is null
@@ -122,13 +139,15 @@ impl fmt::Display for RawNameFormatter<'_> {
             let i = optgroup_idx as usize;
             raw.substring_with_len(i, i + 1).fmt(f)
         } else {
-            match token.parse_type {
-                OptionParseType::LoneShortOption | OptionParseType::LoneLongOption => raw.fmt(f),
-                OptionParseType::ShortOptionAndValue => {
+            match token.form {
+                OptionForm::Lone | OptionForm::Negated | OptionForm::ValueInNextArg(_) => {
+                    raw.fmt(f)
+                }
+                OptionForm::ShortAndValue(_) => {
                     let substr = raw.substring_with_len(0, 2);
                     substr.fmt(f)
                 }
-                OptionParseType::LongOptionAndValue => {
+                OptionForm::LongAndValue(_) => {
                     let equal_index = raw.index_of_ascii_char(b'=').unwrap();
                     let substr = raw.substring_with_len(0, equal_index);
                     substr.fmt(f)
@@ -154,16 +173,16 @@ impl OptionToken<'_> {
             };
             bun_string_jsc::create_utf8_for_js(global, str)
         } else {
-            match self.parse_type {
-                OptionParseType::LoneShortOption | OptionParseType::LoneLongOption => {
+            match self.form {
+                OptionForm::Lone | OptionForm::Negated | OptionForm::ValueInNextArg(_) => {
                     self.raw.as_js_value(global)
                 }
-                OptionParseType::ShortOptionAndValue => {
+                OptionForm::ShortAndValue(_) => {
                     let raw = self.raw.as_bun_string(global)?;
                     let substr = raw.substring_with_len(0, 2);
                     substr.to_js(global)
                 }
-                OptionParseType::LongOptionAndValue => {
+                OptionForm::LongAndValue(_) => {
                     let raw = self.raw.as_bun_string(global)?;
                     let equal_index = raw.index_of_ascii_char(b'=').unwrap();
                     let substr = raw.substring_with_len(0, equal_index);
@@ -225,7 +244,9 @@ fn get_default_args(global: &JSGlobalObject) -> JsResult<ArgsSlice> {
 
 /// In strict mode, throw for possible usage errors like "--foo --bar" where foo was defined as a string-valued arg
 fn check_option_like_value(global: &JSGlobalObject, token: &OptionToken) -> JsResult<()> {
-    if !token.inline_value && is_option_like_value(&*token.value.as_bun_string(global)?) {
+    if let OptionForm::ValueInNextArg(value) = token.form
+        && is_option_like_value(&value.to_bun_string(global)?)
+    {
         let raw = token.raw.as_bun_string(global)?;
         let raw_name = RawNameFormatter { token: *token, raw };
 
@@ -262,8 +283,8 @@ fn check_option_usage(
         let option = &options[option_idx];
         match option.r#type {
             OptionValueType::String => {
-                if matches!(token.value, ValueRef::Jsvalue(v) if !v.is_string()) {
-                    if token.negative {
+                if matches!(token.form.value(), ValueRef::Jsvalue(v) if !v.is_string()) {
+                    if let OptionForm::Negated = token.form {
                         // the option was found earlier because we trimmed 'no-' from the name, so we throw
                         // the expected unknown option error.
                         let raw_name = RawNameFormatter {
@@ -298,7 +319,7 @@ fn check_option_usage(
                 }
             }
             OptionValueType::Boolean => {
-                if !matches!(token.value, ValueRef::Jsvalue(v) if v.is_undefined()) {
+                if !matches!(token.form.value(), ValueRef::Jsvalue(v) if v.is_undefined()) {
                     let err = global.to_type_error(
                         bun_jsc::ErrorCode::PARSE_ARGS_INVALID_OPTION_VALUE,
                         format_args!(
@@ -348,15 +369,14 @@ fn check_option_usage(
 /// Store the option value in `values`.
 /// Parameters:
 /// - `option_name`: long option name e.g. "foo"
-/// - `option_value`: value from user args
+/// - `form`: has the value from user args
 /// - `options`: option configs, from `parseArgs({ options })`
 /// - `values`: option values returned in `values` by parseArgs
 fn store_option(
     global: &JSGlobalObject,
     option_name: ValueRef,
-    option_value: ValueRef,
+    form: OptionForm,
     option_idx: Option<usize>,
-    negative: bool,
     options: &[OptionDefinition],
     values: JSValue,
 ) -> JsResult<()> {
@@ -365,12 +385,12 @@ fn store_option(
         return Ok(());
     }
 
-    let value = option_value.as_js_value(global)?;
+    let value = form.value().as_js_value(global)?;
 
     // We store based on the option value rather than option type,
     // preserving the users intent for author to deal with.
     let new_value: JSValue = if value.is_undefined() {
-        JSValue::from(!negative)
+        JSValue::from(!matches!(form, OptionForm::Negated))
     } else {
         value
     };
@@ -567,12 +587,10 @@ fn tokenize_args(
                 let option_idx = find_option_by_short_name(&short_option, options);
                 let option_type: OptionValueType =
                     option_idx.map_or(OptionValueType::Boolean, |idx| options[idx].r#type);
-                let mut value = ValueRef::Jsvalue(JSValue::UNDEFINED);
-                let mut has_inline_value = true;
+                let mut form = OptionForm::Lone;
                 if option_type == OptionValueType::String && index + 1 < num_args {
                     // e.g. '-f', "bar"
-                    value = ValueRef::Jsvalue(args.get(global, index + 1)?);
-                    has_inline_value = false;
+                    form = OptionForm::ValueInNextArg(args.get(global, index + 1)?);
                     bun_output::scoped_log!(
                         parseArgs,
                         "   (lone_short_option consuming next token as value)"
@@ -580,20 +598,17 @@ fn tokenize_args(
                 }
                 ctx.handle_token(&Token::Option(OptionToken {
                     index,
-                    value,
-                    inline_value: has_inline_value,
+                    form,
                     name: ValueRef::Bunstr(match option_idx {
                         Some(idx) => &options[idx].long_name,
                         None => &short_option,
                     }),
-                    parse_type: OptionParseType::LoneShortOption,
                     raw: arg_ref,
                     option_idx,
                     optgroup_idx: None,
-                    negative: false,
                 }))?;
 
-                if !has_inline_value {
+                if form.takes_next_arg() {
                     index += 1;
                 }
             }
@@ -612,12 +627,10 @@ fn tokenize_args(
                         // Boolean option, or last short in group. Well formed.
 
                         // Immediately process as a lone_short_option (e.g. from input -abc, process -a -b -c)
-                        let mut value = ValueRef::Jsvalue(JSValue::UNDEFINED);
-                        let mut has_inline_value = true;
+                        let mut form = OptionForm::Lone;
                         if option_type == OptionValueType::String && index + 1 < num_args {
                             // e.g. '-f', "bar"
-                            value = ValueRef::Jsvalue(args.get(global, index + 1)?);
-                            has_inline_value = false;
+                            form = OptionForm::ValueInNextArg(args.get(global, index + 1)?);
                             bun_output::scoped_log!(
                                 parseArgs,
                                 "   (short_option_group short option consuming next token as value)"
@@ -626,19 +639,16 @@ fn tokenize_args(
                         ctx.handle_token(&Token::Option(OptionToken {
                             index: original_arg_idx,
                             optgroup_idx: Some(u32::try_from(idx_in_optgroup).expect("int cast")),
-                            value,
-                            inline_value: has_inline_value,
+                            form,
                             name: ValueRef::Bunstr(match option_idx {
                                 Some(i) => &options[i].long_name,
                                 None => &short_option,
                             }),
-                            parse_type: OptionParseType::LoneShortOption,
                             raw: arg_ref,
                             option_idx,
-                            negative: false,
                         }))?;
 
-                        if !has_inline_value {
+                        if form.takes_next_arg() {
                             index += 1;
                         }
                     } else {
@@ -650,16 +660,13 @@ fn tokenize_args(
                         ctx.handle_token(&Token::Option(OptionToken {
                             index: original_arg_idx,
                             optgroup_idx: Some(u32::try_from(idx_in_optgroup).expect("int cast")),
-                            value: ValueRef::Bunstr(&value),
-                            inline_value: true,
+                            form: OptionForm::ShortAndValue(&value),
                             name: ValueRef::Bunstr(match option_idx {
                                 Some(i) => &options[i].long_name,
                                 None => &short_option,
                             }),
-                            parse_type: OptionParseType::ShortOptionAndValue,
                             raw: arg_ref,
                             option_idx,
-                            negative: false,
                         }))?;
 
                         break; // finished short group
@@ -676,17 +683,14 @@ fn tokenize_args(
 
                 ctx.handle_token(&Token::Option(OptionToken {
                     index,
-                    value: ValueRef::Bunstr(&value),
-                    inline_value: true,
+                    form: OptionForm::ShortAndValue(&value),
                     name: ValueRef::Bunstr(match option_idx {
                         Some(idx) => &options[idx].long_name,
                         None => &short_option,
                     }),
-                    parse_type: OptionParseType::ShortOptionAndValue,
                     raw: ValueRef::Bunstr(&raw),
                     option_idx,
                     optgroup_idx: None,
-                    negative: false,
                 }))?;
             }
 
@@ -694,57 +698,52 @@ fn tokenize_args(
                 // e.g. '--foo'
                 let mut long_option = arg.substring(2);
 
-                let negative = if ctx.allow_negative && long_option.starts_with_ascii(b"no-") {
+                let mut form = if ctx.allow_negative && long_option.starts_with_ascii(b"no-") {
                     long_option = arg.substring(2 + 3);
-                    true
+                    OptionForm::Negated
                 } else {
-                    false
+                    OptionForm::Lone
                 };
 
                 let option_idx = find_option_by_long_name(&long_option, options);
                 let option_type: OptionValueType =
                     option_idx.map_or(OptionValueType::Boolean, |idx| options[idx].r#type);
 
-                let mut value: Option<JSValue> = None;
-                if option_type == OptionValueType::String && index + 1 < num_args && !negative {
+                if option_type == OptionValueType::String
+                    && index + 1 < num_args
+                    && matches!(form, OptionForm::Lone)
+                {
                     // e.g. '--foo', "bar"
-                    value = Some(args.get(global, index + 1)?);
+                    form = OptionForm::ValueInNextArg(args.get(global, index + 1)?);
                     bun_output::scoped_log!(parseArgs, "  (consuming next as value)");
                 }
 
                 ctx.handle_token(&Token::Option(OptionToken {
                     index,
-                    value: ValueRef::Jsvalue(value.unwrap_or(JSValue::UNDEFINED)),
-                    inline_value: value.is_none(),
+                    form,
                     name: ValueRef::Bunstr(&long_option),
-                    parse_type: OptionParseType::LoneLongOption,
                     raw: arg_ref,
                     option_idx,
                     optgroup_idx: None,
-                    negative,
                 }))?;
 
-                if value.is_some() {
+                if form.takes_next_arg() {
                     index += 1;
                 }
             }
 
-            TokenSubtype::LongOptionAndValue => {
+            TokenSubtype::LongOptionAndValue { equal_index } => {
                 // e.g. --foo=barconst
-                let equal_index = arg.index_of_ascii_char(b'=');
-                let long_option = arg.substring_with_len(2, equal_index.unwrap());
-                let value = arg.substring(equal_index.unwrap() + 1);
+                let long_option = arg.substring_with_len(2, equal_index);
+                let value = arg.substring(equal_index + 1);
 
                 ctx.handle_token(&Token::Option(OptionToken {
                     index,
-                    value: ValueRef::Bunstr(&value),
-                    inline_value: true,
+                    form: OptionForm::LongAndValue(&value),
                     name: ValueRef::Bunstr(&long_option),
-                    parse_type: OptionParseType::LongOptionAndValue,
                     raw: arg_ref,
                     option_idx: find_option_by_long_name(&long_option, options),
                     optgroup_idx: None,
-                    negative: false,
                 }))?;
             }
 
@@ -791,9 +790,8 @@ impl<'a> ParseArgsState<'a> {
                 store_option(
                     global,
                     token.name,
-                    token.value,
+                    token.form,
                     token.option_idx,
-                    token.negative,
                     self.option_defs,
                     self.values,
                 )?;
@@ -820,7 +818,7 @@ impl<'a> ParseArgsState<'a> {
         if !self.tokens.is_undefined() {
             let num_properties: usize = match &token_generic {
                 Token::Option(token) => {
-                    if matches!(token.value, ValueRef::Jsvalue(v) if v.is_undefined()) {
+                    if matches!(token.form.value(), ValueRef::Jsvalue(v) if v.is_undefined()) {
                         4
                     } else {
                         6
@@ -851,7 +849,7 @@ impl<'a> ParseArgsState<'a> {
                     obj.put(global, b"index", JSValue::js_number(token.index as f64));
 
                     // value exists only for string options, otherwise the property exists with "undefined" as value
-                    let value = token.value.as_js_value(global)?;
+                    let value = token.form.value().as_js_value(global)?;
                     obj.put(global, b"value", value);
                     obj.put(
                         global,
@@ -859,7 +857,7 @@ impl<'a> ParseArgsState<'a> {
                         if value.is_undefined() {
                             JSValue::UNDEFINED
                         } else {
-                            JSValue::from(token.inline_value)
+                            JSValue::from(!token.form.takes_next_arg())
                         },
                     );
                 }
@@ -967,7 +965,7 @@ fn parse_args_impl(
         Some(bun_jsc::JSPropertyIterator::init(
             global,
             config_options.get_object().unwrap(),
-            bun_jsc::JSPropertyIteratorOptions::new(false, true),
+            bun_jsc::JSPropertyIteratorOptions::with_values(),
         )?)
     } else {
         None

@@ -149,7 +149,7 @@ pub(super) fn apply(manager: &mut PackageManager, plan: &super::FixPlan) -> crat
     if edits.is_empty() {
         return Ok(());
     }
-    index_sort::sort_vec_by(&mut edits, |a, b| a.owner.cmp(&b.owner));
+    index_sort::sort_slice_by(&mut edits, |a, b| a.owner.cmp(&b.owner));
 
     let mut start = 0;
     while start < edits.len() {
@@ -181,7 +181,7 @@ fn apply_to_target(
             match &edit.site {
                 EditSite::Dependencies => {
                     for group in bun_install_types::DependencyGroup::FOUR {
-                        if let Some(mut query) = root.as_property(group.prop) {
+                        if let Some(mut query) = root.as_property(group.prop()) {
                             rewrite_property(arena, &mut query.expr, edit);
                         }
                     }

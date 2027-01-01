@@ -1,0 +1,24 @@
+# -- source: main.mjs
+# class Lines {
+#   constructor() { this.column = 0; this.line = 0; this.rows = []; }
+#   fill(count) {
+#     for (let i = 0; i < count; i++) {
+#       this.rows.push([this.column, i, this.line]);
+#       this.column += count > 100 ? 0.5 : 1;
+#     }
+#     return this;
+#   }
+# }
+# const few = (0, eval)("3"), many = (0, eval)("101");
+# print(new Lines().fill(few).rows.join(" ")); print(new Lines().fill(many).rows.slice(0, 4).join(" "));
+# -- end of source
+# A number that may have a fraction mostly has none. The site of the literal remembers whether it ever had, as it does where nothing is known of the number.
+# f1 = fill
+# RUN: walk f1:Body mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: Array @Cell = NewArray {{*}}literalStorage=ByElements
+# RUN(SILENT): walk f1:Body mechanisms=all
+# SILENT-NOT: arrayStorage=Double
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 0,0,0 1,1,0 2,2,0
+# ANSWERS-NEXT: 0,0,0 0.5,1,0 1,2,0 1.5,3,0

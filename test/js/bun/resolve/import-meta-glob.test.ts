@@ -72,6 +72,8 @@ const inSpecialDirectory: Case[] = [
   ['import.meta.glob("/src/*/*/*/p.ts")', [["/src/[id]/(group)/{x}/p.ts", "lazy", {"default":"p"}]]],
   ['import.meta.glob(["./*.ts", "!./p.ts"])', [["./q.ts", "lazy", {"default":"q"}]]],
   ['import.meta.glob("./p.ts", { base: "../" })', []],
+  [String.raw`import.meta.glob("./a.ts", { base: "../..\\..\\dir" })`, [["./a.ts", "lazy", A]]],
+  [String.raw`import.meta.glob("./a.ts", { base: "/src\\dir" })`, [["./a.ts", "lazy", A]]],
 ];
 table("in a directory whose name has glob syntax", inSpecialDirectory, async () => {
   using dir = tempDir("import-meta-glob", tree);
@@ -103,6 +105,8 @@ const tsconfigPaths: Case[] = [
   ['import.meta.glob(["@/dir/[ab].ts", "!@/dir/a.ts"])', [["/src/dir/b.ts", "lazy", B]]],
   ['import.meta.glob("exact")', [["/src/dir/a.ts", "lazy", A]]],
   ['import.meta.glob("multi/*.ts")', []],
+  ['import.meta.glob("sub/*")', [["/src/dir/sub/d.ts", "lazy", {"default":"sub/d"}]]],
+  ['import.meta.glob(["@/dir/sub/*.ts", "!sub/*"])', []],
   ['import.meta.glob("src/dir/a.ts")', [["/src/dir/a.ts", "lazy", A]]],
   ['import.meta.glob("~dir/[ab].ts")', []],
   ['import.meta.glob("@/dir/a.ts", { base: "./dir" })', [["./a.ts", "lazy", A]]],
@@ -119,7 +123,12 @@ table('tsconfig.json "paths" and "baseUrl"', tsconfigPaths, async () => {
     "proj/tsconfig.json": JSON.stringify({
       compilerOptions: {
         baseUrl: ".",
-        paths: { "@/*": ["./src/*"], "exact": ["./src/dir/a.ts"], "multi/*": ["./nope/*", "./src/other/*"] },
+        paths: {
+          "@/*": ["./src/*"],
+          "exact": ["./src/dir/a.ts"],
+          "multi/*": ["./nope/*", "./src/other/*"],
+          "sub/*": ["./src/dir/sub/*"],
+        },
       },
     }),
   });
@@ -486,6 +495,41 @@ describe.concurrent("import.meta.glob", () => {
     });
   });
 
+  test('escapes in a pattern that goes through "imports"', async () => {
+    using dir = tempDir("import-meta-glob-imports", {
+      "package.json": JSON.stringify({ imports: { "#pages/*": "./pages/*" } }),
+      "pages/[id]/a.ts": "",
+      "pages/i/b.ts": "",
+      "entry.ts": String.raw`
+        console.log(...Object.keys(import.meta.glob("#pages/\\[id\\]/*.ts")));
+        console.log(...Object.keys(import.meta.glob(["#pages/**/*.ts", "!#pages/\\[id\\]/*.ts"])));`,
+    });
+    expect(await run(String(dir), ["entry.ts"])).toEqual({
+      stdout: "/pages/[id]/a.ts\n/pages/i/b.ts\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)("in a module whose directory is /", async () => {
+    using dir = tempDir("import-meta-glob-root", {
+      "modules/a.ts": `export default "a";`,
+      "build.ts": `
+        for (const pattern of ["." + import.meta.dir + "/modules/*.ts", "./*.matches-nothing"]) {
+          const { outputs } = await Bun.build({
+            entrypoints: ["/index.ts"],
+            files: { "/index.ts": "console.log(Object.keys(import.meta.glob(" + JSON.stringify(pattern) + ")));" },
+          });
+          new Function(await outputs[0].text())();
+        }`,
+    });
+    expect(await run(String(dir), ["build.ts"])).toEqual({
+      stdout: `[ ".${dir}/modules/a.ts" ]\n[]\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("bun -e", async () => {
     expect(
       await runEntry("", {}, ["-e", `console.log(JSON.stringify(Object.keys(import.meta.glob("./src/dir/[ab].ts"))))`]),
@@ -695,6 +739,20 @@ describe.concurrent("import.meta.glob", () => {
         `[["/src/dir/b.ts"],"b",{"./a.ts":"a","./b.ts":"b"}]`,
         `Expected a glob pattern in a module that is not a file to start with "/", but got "./src/dir/[ab].ts"`,
       ],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)("a name with a backslash is skipped in a module that is not a file", async () => {
+    const source = `export default import.meta.glob("/uploads/*", { eager: true, import: "default" });`;
+    using dir = tempDir("import-meta-glob", {
+      "p\\q/uploads/a.json": `"a"`,
+      "p\\q/uploads/a\\..\\b.json": `"b"`,
+      "p\\q/entry.js": `console.log(JSON.stringify((await import("data:text/javascript,${encodeURIComponent(source)}")).default));`,
+    });
+    expect(await run(join(String(dir), "p\\q"), ["entry.js"])).toEqual({
+      stdout: `{"/uploads/a.json":"a"}\n`,
       stderr: "",
       exitCode: 0,
     });

@@ -13,6 +13,8 @@ export interface SpawnOptions {
   credentials?: Pick<CredentialOptions, "accessKeyId" | "secretAccessKey" | "sessionToken">;
   region?: string;
   domains?: string[];
+  /** The paths of the PEM files for HTTPS. */
+  tls?: { cert: string; key: string };
   /** The buckets that exist at the start. A bucket can be in another region than the server. */
   buckets?: (string | { name: string; region?: string })[];
   /** How long the server can take until it listens, in milliseconds. The default is 60 seconds. */
@@ -56,6 +58,7 @@ export async function spawnServer(options: SpawnOptions = {}): Promise<SpawnedSe
     }
   }
   if (options.region !== undefined) args.push("--region", options.region);
+  if (options.tls) args.push("--tls-cert", options.tls.cert, "--tls-key", options.tls.key);
   for (const domain of options.domains ?? []) args.push("--domain", domain);
   for (const bucket of options.buckets ?? []) {
     const { name, region } = typeof bucket === "string" ? { name: bucket, region: undefined } : bucket;

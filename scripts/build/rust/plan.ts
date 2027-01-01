@@ -1,11 +1,11 @@
 /**
  * The Rust build plan: cargo's own answer to "which rustc invocations, with
  * which features/profile/dependencies, make up `bun_runtime`" — captured as
- * data so configure can emit one ninja edge per compilation unit.
+ * data so configure can emit one edge per compilation unit.
  *
  * Cargo stays the planner (feature resolution, profile inheritance and
  * overrides, `-Zbuild-std` unit injection, host/target split, build-script
- * ordering); ninja is the executor. Nothing here re-implements cargo's
+ * ordering); execute.ts is the executor. Nothing here re-implements cargo's
  * resolver: `cargo build … -Zunstable-options --unit-graph` prints the final
  * unit DAG cargo would execute for exactly the `cargo build` arguments `rust.ts`
  * computes, and `cargo metadata` supplies the per-package facts
@@ -14,11 +14,10 @@
  * would probe (cfg values as seen by build scripts, artifact file naming).
  *
  * This file is both the type definitions configure reads (`readPlan`) and the
- * build-time CLI ninja runs to (re)generate `<buildDir>/rust-target/plan.json`
+ * build-time CLI that (re)generates `<buildDir>/rust-target/plan.json`
  * whenever `Cargo.lock`, a manifest, the toolchain or the planning arguments
- * change. `build.ninja` itself depends on `plan.json`, so a changed plan
- * reconfigures and ninja restarts with the new unit edges (the same manifest
- * self-rebuild the `regen` rule uses for build-script edits).
+ * change. The graph follows from `plan.json`, so a changed plan makes it again
+ * with the new unit edges.
  */
 
 import { spawnSync } from "node:child_process";
@@ -188,7 +187,7 @@ export function planInputPath(dir: string): string {
  * The plan in this graph directory, or undefined when there is none to build from: before the plan edge has run
  * (first configure of a fresh tree), or when the one on disk was made by an older generator or for different cargo
  * arguments (profile/ASAN/LTO toggles change the graph). In every such case configure emits just the plan edge,
- * ninja runs it, and the reconfigure it triggers picks the fresh plan up.
+ * and the reconfigure it triggers picks the fresh plan up.
  */
 export function readPlan(dir: string, input: PlanInput): RustPlan | undefined {
   const path = planPath(dir);
@@ -342,7 +341,7 @@ function main(): void {
     process.stderr.write("usage: plan.ts <plan.input.json> <plan.json>\n");
     process.exit(2);
   }
-  // ninja passes paths relative to the build directory it runs in; cargo runs from the workspace.
+  // A relative path is from the build directory; cargo runs from the workspace.
   const out = resolve(outArg);
   const input = JSON.parse(readFileSync(resolve(inputArg), "utf8")) as PlanInput;
   process.chdir(input.cwd);
@@ -359,10 +358,20 @@ function main(): void {
 
   // 2. Package facts: the workspace's metadata, plus the std workspace's when -Zbuild-std put std units in the graph.
   //    --filter-platform keeps cargo from resolving (and downloading) crates that only other targets use.
-  const platforms = [...new Set([host, triple])].flatMap(t => ["--filter-platform", t]);
+  //    cargo probes every platform named there with the environment's rustflags, and rustc refuses an arm64 host
+  //    with an x64 `-Ctarget-cpu`. So they go in as the target's own.
+  const platforms = [
+    ...[...new Set([host, triple])].flatMap(t => ["--filter-platform", t]),
+    "--config",
+    `target.${JSON.stringify(triple)}.rustflags=${JSON.stringify(rustflags)}`,
+  ];
+  const withoutRustflags = { CARGO_ENCODED_RUSTFLAGS: undefined, RUSTFLAGS: undefined };
   const packages: Record<string, MetadataPackage> = {};
   const meta = JSON.parse(
-    run(cargo, ["metadata", "--format-version=1", "--locked", ...platforms], { inheritStderr: true }),
+    run(cargo, ["metadata", "--format-version=1", "--locked", ...platforms], {
+      env: withoutRustflags,
+      inheritStderr: true,
+    }),
   ) as {
     packages: MetadataPackage[];
     workspace_root: string;
@@ -399,7 +408,7 @@ function main(): void {
         cargo,
         ["metadata", "--format-version=1", "--locked", "--all-features", ...platforms, "--manifest-path", stdManifest],
         {
-          env: { RUSTC_BOOTSTRAP: "1" },
+          env: { ...withoutRustflags, RUSTC_BOOTSTRAP: "1" },
           inheritStderr: true,
         },
       ),
@@ -470,12 +479,6 @@ function main(): void {
     host: targetInfo(rustc, host, [], sysroot),
     target: targetInfo(rustc, triple, rustflags, sysroot),
   };
-  // Only if changed: an identical re-plan (touched Cargo.toml, same graph) must not bump the mtime and reconfigure (restat).
+  // Only if changed: an identical re-plan (touched Cargo.toml, same graph) must not bump the mtime and reconfigure.
   writeIfChanged(out, JSON.stringify(plan) + "\n");
-  const by = new Map<string, number>();
-  for (const u of unitGraph.units) {
-    const kind = `${u.mode === "run-custom-build" ? "run " : ""}${u.target.kind[0]}${u.platform ? "" : " (host)"}`;
-    by.set(kind, (by.get(kind) ?? 0) + 1);
-  }
-  console.log(`${unitGraph.units.length} units: ${[...by].map(([k, n]) => `${n} ${k}`).join(", ")}`);
 }

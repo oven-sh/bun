@@ -325,3 +325,123 @@ describe("dropped TypeScript class members discard scopes", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+describe("names bind in the scope that declares them", () => {
+  const depth = 200;
+  const cases: [name: string, source: string, expected: string][] = [
+    [
+      "after function overloads",
+      `function f(a: string): string; function f(a: number): number; function f(a: any) { { let b = a; return b; } }
+       function g(b: number) { return (a: number) => a + b; }
+       out(f(1), g(2)(3));`,
+      "1,5",
+    ],
+    [
+      "after method overloads and abstract members",
+      `abstract class A { abstract m(a: number): number; n(a: string): string; n(a: any) { return ((b: any) => a + b)("!"); } }
+       class B extends A { m(b: number) { { const a = b * 2; return a; } } }
+       out(new B().m(2), new B().n("x"));`,
+      "4,x!",
+    ],
+    [
+      "after declare statements and namespaces without values",
+      `declare class C { m(a: number): void; } namespace T { export type U = number; } declare function h(a: number): void;
+       namespace N { export const a = ((b: number) => b + 1)(1); }
+       function f(a: number) { return N.a + a; }
+       out(f(10));`,
+      "12",
+    ],
+    [
+      "after parentheses that are not arrow functions",
+      `const a = 1, b = ((a: number) => a + 1)(a), c = (function (b: number) { return b + 1; }, (a: number) => a + 2);
+       const d = a ? (b) : (c: any) => c, e = a ? (b: number): number => b + 3 : c;
+       out(b, c(a), d, e(a));`,
+      "2,3,2,4",
+    ],
+    [
+      "between enums",
+      `function f(a: number) { return a + E.B + F.D; }
+       enum E { A = ((a: number) => a)(1), B = A + 1 }
+       function g(A: number) { return A + 1; }
+       enum F { C = ((B: number) => B)(10), D = C + 1 }
+       function h(D: number) { { const C = D; return C; } }
+       enum E { G = 100 }
+       out(f(1), g(1), h(7), E.G, E[2], F[11]);`,
+      "14,2,7,100,B,D",
+    ],
+    [
+      "between enums in a function and in a namespace",
+      `function f(a: number) { const g = (b: number) => b + E.A; enum E { A = ((a: number) => a)(5) } const h = (A: number) => A + a; enum F { B = 2 } return g(1) + h(1) + F.B; }
+       namespace N { export function g(a: number) { return a + E.A; } enum E { A = 3 } export function h(A: number) { return A; } }
+       out(f(1), N.g(1), N.h(9));`,
+      "10,4,9",
+    ],
+    [
+      "in deeply nested for loops",
+      `let n = 0; ${"for (let a = 0; a < 1; a++) { n++;".repeat(depth)} ${"}".repeat(depth)} out(n);`,
+      String(depth),
+    ],
+  ];
+
+  test.concurrent.each(cases)("%s", async (_name, source, expected) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const source = ${JSON.stringify(source)};
+         const run = code => new Function("out", code)((...values) => console.log(values.join()));
+         const files = { "/entry.ts": 'import "./other.ts";' + source, "/other.ts": "var a, b, E, F; globalThis.keep = [a, b, E, F];" };
+         for (const identifiers of [false, true]) {
+           for (const treeShaking of [false, true]) {
+             const options = { treeShaking, minify: { identifiers } };
+             run(new Bun.Transpiler({ loader: "ts", ...options }).transformSync(source));
+             const { outputs } = await Bun.build({ entrypoints: ["/entry.ts"], files, format: "iife", ...options });
+             run(await outputs[0].text());
+           }
+         }`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toBe("");
+    expect(stdout).toBe((expected + "\n").repeat(8));
+    expect(exitCode).toBe(0);
+  });
+
+  test("enums and functions of a file that is one part are named independently", async () => {
+    const { outputs } = await Bun.build({
+      entrypoints: ["/entry.ts"],
+      files: {
+        "/entry.ts": `import "./other.ts";
+          function f(E2: number) { return E2 + E.A; }
+          enum E { A = ((F2: number) => F2 + g(1))(1) }
+          function g(F2: number) { return F2 + F.B; }
+          enum F { B = ((E2: number) => E2 + E.A)(1) }`,
+        "/other.ts": "var E, F; globalThis.keep = [E, F];",
+      },
+      treeShaking: false,
+    });
+    const code = await outputs[0].text();
+    expect(code.slice(code.indexOf("function f"))).toMatchInlineSnapshot(`
+      "function f(E22) {
+        return E22 + E2.A;
+      }
+      var E2;
+      ((E) => {
+        E[E["A"] = ((F2) => F2 + g(1))(1)] = "A";
+      })(E2 ||= {});
+      function g(F22) {
+        return F22 + F2.B;
+      }
+      var F2;
+      ((F) => {
+        F[F["B"] = ((E22) => E22 + E2.A)(1)] = "B";
+      })(F2 ||= {});
+      "
+    `);
+  });
+});

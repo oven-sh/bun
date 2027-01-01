@@ -147,6 +147,40 @@ describe("Bun.Cookie expires validation", () => {
     });
   });
 
+  test("accepts the epoch as a string", () => {
+    const epoch = "Thu, 01 Jan 1970 00:00:00 GMT";
+    const cookie = new Bun.Cookie("name", "value", { expires: epoch });
+    expect(cookie.expires).toEqual(new Date(0));
+    cookie.expires = new Date(1000);
+    (cookie as any).expires = epoch;
+    expect(cookie.toString()).toBe(`name=value; Path=/; Expires=${epoch}; SameSite=Lax`);
+  });
+
+  test.each([
+    [8.64e12 + 1, false],
+    [1e13, false],
+    [1e300, false],
+    [-1e13, true],
+    [-1e300, true],
+  ])("writes no Expires for %p seconds, which is no date", (expires, isExpired) => {
+    const cookie = new Bun.Cookie("name", "value", { expires });
+    expect({ text: cookie.toString(), time: cookie.expires?.getTime(), isExpired: cookie.isExpired() }).toEqual({
+      text: "name=value; Path=/; SameSite=Lax",
+      time: NaN,
+      isExpired,
+    });
+  });
+
+  test("Expires does not depend on how the string is stored", () => {
+    const text = "a=b; Expires=Jan \xe9\xe9 5 2030 GMT";
+    const wide = Buffer.from(text, "utf16le").toString("utf16le");
+    expect([Bun.Cookie.parse(text).expires, Bun.Cookie.parse(wide).expires]).toEqual([undefined, undefined]);
+  });
+
+  test("the error shows what was received", () => {
+    expect(() => new Bun.Cookie("a", "b", { expires: Symbol("\ud800") as any })).toThrow(/Received Symbol\(\ud800\)$/);
+  });
+
   describe("Conversion edge cases", () => {
     test("correctly divides milliseconds to seconds", () => {
       // Create a date with a known millisecond timestamp

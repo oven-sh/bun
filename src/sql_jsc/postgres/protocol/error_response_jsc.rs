@@ -14,7 +14,7 @@ pub(crate) fn to_js(this: &ErrorResponse, global_object: &JSGlobalObject) -> JSV
     for msg in this.messages.iter() {
         b.cap += msg.payload().utf8_byte_length() + 1;
     }
-    let _ = b.allocate();
+    b.allocate();
 
     let mut severity: &String = &String::DEAD;
     let mut code: &String = &String::DEAD;

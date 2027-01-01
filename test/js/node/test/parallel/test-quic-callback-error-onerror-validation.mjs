@@ -18,6 +18,9 @@ const errorCheck = {
   code: 'ERR_INVALID_ARG_TYPE',
 };
 
+// Bun: the client can read the close along with the end of the handshake.
+const streamsCreated = Promise.withResolvers();
+
 const serverEndpoint = await listen(mustCall(async (serverSession) => {
   await serverSession.opened;
 
@@ -36,6 +39,7 @@ const serverEndpoint = await listen(mustCall(async (serverSession) => {
   serverSession.onerror = undefined;
   strictEqual(serverSession.onerror, undefined);
 
+  await streamsCreated.promise;
   serverSession.close();
 }));
 
@@ -59,5 +63,6 @@ strictEqual(typeof stream.onerror, 'function');
 stream.onerror = undefined;
 strictEqual(stream.onerror, undefined);
 
+streamsCreated.resolve();
 await clientSession.closed;
 await serverEndpoint.close();

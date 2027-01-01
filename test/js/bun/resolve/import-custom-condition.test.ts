@@ -1,6 +1,6 @@
-import { beforeAll, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { writeFileSync } from "fs";
-import { bunEnv, bunExe, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, bunRun, tempDirWithFiles } from "harness";
 
 let dir: string;
 
@@ -166,4 +166,70 @@ it("custom condition when don't match condition should resolves to default", asy
   });
 
   expect(exitCode).toBe(1);
+});
+
+describe("module-sync", () => {
+  const files = {
+    "node_modules/only/package.json": JSON.stringify({
+      name: "only",
+      type: "module",
+      exports: { ".": { types: "./index.d.ts", import: "./index.js", "module-sync": "./index.js" } },
+    }),
+    "node_modules/only/index.js": "export const name = 'only';",
+
+    "node_modules/first/package.json": JSON.stringify({
+      name: "first",
+      exports: { ".": { node: { "module-sync": "./index.mjs", default: "./index.js" }, default: "./index.js" } },
+    }),
+    "node_modules/first/index.mjs": "export const name = 'ES module'; export default {};",
+    "node_modules/first/index.js": "exports.name = 'CommonJS';",
+
+    "node_modules/behind/package.json": JSON.stringify({
+      name: "behind",
+      exports: { require: "./index.js", "module-sync": "./index.mjs" },
+    }),
+    "node_modules/behind/index.mjs": "export const name = 'ES module';",
+    "node_modules/behind/index.js": "exports.name = 'require';",
+
+    "node_modules/callable/package.json": JSON.stringify({
+      name: "callable",
+      exports: { ".": [{ "module-sync": "./require.mjs", default: "./index.js" }, "./index.js"] },
+    }),
+    "node_modules/callable/require.mjs":
+      "import make from './index.js'; export default make; export { make as 'module.exports' };",
+    "node_modules/callable/index.js": "module.exports = () => 'made';",
+
+    "main.cjs": `
+      const [only, first, behind, make] = [require("only"), require("first"), require("behind"), require("callable")];
+      import("first").then(imported => {
+        console.log(only.name, first.name, imported.name, imported.default === first.default, behind.name, make());
+      });
+    `,
+  };
+  const output = "only ES module ES module true require made";
+
+  it("is a condition of require() and import", async () => {
+    const dir = tempDirWithFiles("module-sync", files);
+    const result = await bunRun(`${dir}/main.cjs`);
+    expect(result).toSpawn();
+    expect(result.stdout).toBe(output);
+  });
+
+  it.each(["bun", "node"] as const)("is a condition of a bundle for %s", async target => {
+    const dir = tempDirWithFiles("module-sync", files);
+    const { success, outputs } = await Bun.build({ entrypoints: [`${dir}/main.cjs`], target, outdir: `${dir}/out` });
+    expect(success).toBe(true);
+    const result = await bunRun(outputs[0].path);
+    expect(result).toSpawn();
+    expect(result.stdout).toBe(output);
+  });
+
+  it("is not a condition of a bundle for a browser", async () => {
+    const dir = tempDirWithFiles("module-sync", {
+      ...files,
+      "entry.js": `import { name } from "first"; console.log(name);`,
+    });
+    const { outputs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], target: "browser" });
+    expect(await outputs[0].text()).toContain("CommonJS");
+  });
 });

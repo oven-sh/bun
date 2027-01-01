@@ -17,10 +17,11 @@ mod views;
 mod vnode;
 
 pub(crate) use field::Field;
-pub(crate) use schema::{FieldEntry, NodeType};
+pub(crate) use schema::{FieldEntry, NodeType, Role};
 pub(crate) use value::Sink;
 pub(crate) use value::{Nodes, Object, Value};
-pub(crate) use vnode::VNode;
+pub(crate) use views::is_typescript_estree;
+pub(crate) use vnode::{TypeAtLocation, VNode};
 
 use crate::ast::File;
 
@@ -41,7 +42,7 @@ impl Dialect {
     pub(crate) fn of(file: &File) -> Dialect {
         let language = file.language();
         match language.parser {
-            crate::language::Parser::Espree if file.is_javascript() && !language.is_oxlint => {
+            crate::language::Parser::Espree if file.is_javascript() && !language.is_oxlint() => {
                 Dialect::Espree
             }
             _ => Dialect::TypeScript,
@@ -53,17 +54,20 @@ impl Dialect {
 #[inline]
 pub(crate) fn has_start_end(file: &File) -> bool {
     let language = file.language();
-    Dialect::of(file) == Dialect::Espree || language.is_oxlint || language.has_no_foreign_config
+    Dialect::of(file) == Dialect::Espree || language.is_oxlint() || language.has_no_foreign_config()
 }
 
 impl FieldEntry {
+    /// True if it's one of the visitor keys.
+    #[inline]
+    pub(crate) fn is_child(&self) -> bool {
+        matches!(self.role, Role::Node | Role::Part)
+    }
+
     /// True if `dialect`'s nodes have the field.
     #[inline]
     pub(crate) fn is_in(&self, dialect: Dialect) -> bool {
-        match dialect {
-            Dialect::TypeScript => !self.is_espree_only,
-            Dialect::Espree => !self.is_typescript_only,
-        }
+        self.only_in.is_none_or(|it| it == dialect)
     }
 }
 

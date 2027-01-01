@@ -380,17 +380,12 @@ fn find_file_offset(sections: &[u8], rva: u32) -> Result<usize, IdentityError> {
 mod process {
     use core::slice;
 
-    use bun_sys::elf::find_loaded_module;
+    use bun_sys::elf::find_own_module;
 
     use super::{IdentityError, PT_NOTE, find_build_id, note_alignment};
 
     pub(super) fn find_identity() -> Result<[u8; 16], IdentityError> {
-        let address = super::find_process_identity as *const () as usize;
-        let module = find_loaded_module(address).ok_or(IdentityError::Malformed)?;
-        // SAFETY: this function's own object is never unloaded, so the loader keeps its
-        // `program_header_count` program headers mapped.
-        let headers =
-            unsafe { slice::from_raw_parts(module.program_headers, module.program_header_count) };
+        let (module, headers) = find_own_module().ok_or(IdentityError::Malformed)?;
         headers
             .iter()
             .filter(|segment| segment.p_type == PT_NOTE)
@@ -407,65 +402,29 @@ mod process {
 
 #[cfg(target_os = "macos")]
 mod process {
-    use core::slice;
+    use bun_sys::macho::{MAIN_EXECUTABLE_HEADER, main_executable_load_commands};
 
     use super::{IdentityError, find_uuid};
     use crate::macho_types::MH_MAGIC_64;
 
-    unsafe extern "C" {
-        /// The linker's name for the header of the executable it links. dyld's image 0 is not
-        /// always that one: it puts the libraries of `DYLD_INSERT_LIBRARIES` in front.
-        /// It is mapped read-only for the life of the process, so reading it is safe.
-        #[link_name = "_mh_execute_header"]
-        safe static MAIN_EXECUTABLE_HEADER: bun_sys::macho::mach_header_64;
-    }
-
     pub(super) fn find_identity() -> Result<[u8; 16], IdentityError> {
-        let header_address = &raw const MAIN_EXECUTABLE_HEADER;
         let header = MAIN_EXECUTABLE_HEADER;
         if header.magic != MH_MAGIC_64 {
             return Err(IdentityError::UnrecognizedExecutable);
         }
-        // SAFETY: `sizeofcmds` bytes of load commands follow the header in the same mapped segment.
-        let commands = unsafe {
-            slice::from_raw_parts(
-                header_address.add(1).cast::<u8>(),
-                header.sizeofcmds as usize,
-            )
-        };
-        find_uuid(header.ncmds, commands)
+        find_uuid(header.ncmds, main_executable_load_commands())
     }
 }
 
 #[cfg(windows)]
 mod process {
-    use core::mem::size_of;
-    use core::{ptr, slice};
+    use core::slice;
 
-    use super::{
-        DOSHeader, IdentityError, OptionalHeader64, PEHeader, PeAddressing, builtins,
-        find_code_view_guid,
-    };
+    use super::{IdentityError, PeAddressing, builtins, find_code_view_guid};
 
     pub(super) fn find_identity() -> Result<[u8; 16], IdentityError> {
-        // SAFETY: a null name asks for the executable of the process, and nothing is dereferenced.
-        let base = unsafe { bun_sys::windows::kernel32::GetModuleHandleW(ptr::null()) }
-            .cast_const()
-            .cast::<u8>();
-        if base.is_null() {
-            return Err(IdentityError::Malformed);
-        }
-        // SAFETY: a module handle is the address of the mapped image, and the loader has checked
-        // that the headers lie inside it.
-        let size_of_image = unsafe {
-            let dos_header = base.cast::<DOSHeader>().read_unaligned();
-            let optional_header_offset = dos_header.e_lfanew as usize + size_of::<PEHeader>();
-            let optional_header = base
-                .add(optional_header_offset)
-                .cast::<OptionalHeader64>()
-                .read_unaligned();
-            optional_header.size_of_image as usize
-        };
+        let image = bun_sys::windows::exe_image_range();
+        let (base, size_of_image) = (image.start as *const u8, image.len());
         let mut read = |offset: usize, out: &mut [u8]| {
             let is_mapped = offset
                 .checked_add(out.len())

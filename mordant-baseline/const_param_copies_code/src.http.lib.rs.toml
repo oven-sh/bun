@@ -1,0 +1,2 @@
+[bun_http]
+"const_param_copies_code:src/http/lib.rs" = 1

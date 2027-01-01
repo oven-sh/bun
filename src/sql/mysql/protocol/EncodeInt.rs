@@ -8,33 +8,17 @@ pub struct DecodedLengthInt {
 // Length-encoded integer encoding/decoding
 pub(crate) fn encode_length_int(value: u64) -> BoundedArray<u8, 9> {
     // BoundedArray's storage is private; build into a stack buffer then copy in.
-    let mut buf = [0u8; 9];
-    let len: usize = if value < 0xfb {
-        buf[0] = u8::try_from(value).expect("int cast");
-        1
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let (first, len) = if value < 0xfb {
+        (a, 1)
     } else if value < 0xffff {
-        buf[0] = 0xfc;
-        buf[1] = u8::try_from(value & 0xff).expect("int cast");
-        buf[2] = u8::try_from((value >> 8) & 0xff).expect("int cast");
-        3
+        (0xfc, 3)
     } else if value < 0xffffff {
-        buf[0] = 0xfd;
-        buf[1] = u8::try_from(value & 0xff).expect("int cast");
-        buf[2] = u8::try_from((value >> 8) & 0xff).expect("int cast");
-        buf[3] = u8::try_from((value >> 16) & 0xff).expect("int cast");
-        4
+        (0xfd, 4)
     } else {
-        buf[0] = 0xfe;
-        buf[1] = u8::try_from(value & 0xff).expect("int cast");
-        buf[2] = u8::try_from((value >> 8) & 0xff).expect("int cast");
-        buf[3] = u8::try_from((value >> 16) & 0xff).expect("int cast");
-        buf[4] = u8::try_from((value >> 24) & 0xff).expect("int cast");
-        buf[5] = u8::try_from((value >> 32) & 0xff).expect("int cast");
-        buf[6] = u8::try_from((value >> 40) & 0xff).expect("int cast");
-        buf[7] = u8::try_from((value >> 48) & 0xff).expect("int cast");
-        buf[8] = u8::try_from((value >> 56) & 0xff).expect("int cast");
-        9
+        (0xfe, 9)
     };
+    let buf = [first, a, b, c, d, e, f, g, h];
     BoundedArray::from_slice(&buf[..len]).expect("len <= 9")
 }
 
@@ -47,22 +31,20 @@ pub fn decode_length_int(bytes: &[u8]) -> Option<DecodedLengthInt> {
 
     match first_byte {
         0xfc => {
-            if bytes.len() < 3 {
+            let &[_, second, third, ..] = bytes else {
                 return None;
-            }
+            };
             Some(DecodedLengthInt {
-                value: u64::from(bytes[1]) | (u64::from(bytes[2]) << 8),
+                value: u64::from(second) | (u64::from(third) << 8),
                 bytes_read: 3,
             })
         }
         0xfd => {
-            if bytes.len() < 4 {
+            let &[_, second, third, fourth, ..] = bytes else {
                 return None;
-            }
+            };
             Some(DecodedLengthInt {
-                value: u64::from(bytes[1])
-                    | (u64::from(bytes[2]) << 8)
-                    | (u64::from(bytes[3]) << 16),
+                value: u64::from(second) | (u64::from(third) << 8) | (u64::from(fourth) << 16),
                 bytes_read: 4,
             })
         }

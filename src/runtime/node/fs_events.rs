@@ -1,16 +1,19 @@
-use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use core::time::Duration;
 
-use bun_collections::VecExt;
-use bun_core::zstr;
+use bun_core::{ZBox, zstr};
+use bun_ptr::AliasableBox;
+use bun_sys::darwin::{EV, EVFILT, NOTE};
+use bun_sys::{CloseOnDrop, DynLib, E, Fd, RTLD};
 use bun_threading::{Guarded, Mutex, Semaphore, UnboundedQueue};
+use bun_watcher::WatchItemKind;
 
 // Both siblings are wired into `crate::node`, and intra-crate module cycles
 // are fine in Rust, so import the real shapes instead of mirroring them.
-use super::node_fs_watcher::Event;
 use super::node_fs_watcher::WatchEventKind;
+use super::path_watcher::PathWatcherManager;
 
 type CFAbsoluteTime = f64;
 pub(crate) type CFTimeInterval = f64;
@@ -53,20 +56,12 @@ pub(crate) struct CFRunLoopSourceContext {
 }
 
 #[repr(C)]
-pub(crate) struct FSEventStreamContext {
-    pub(crate) version: CFIndex,
-    pub(crate) info: *mut c_void,
-    pub(crate) pad: [*mut c_void; 3],
-}
-
-impl Default for FSEventStreamContext {
-    fn default() -> Self {
-        Self {
-            version: 0,
-            info: ptr::null_mut(),
-            pad: [ptr::null_mut(); 3],
-        }
-    }
+struct FSEventStreamContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
 }
 
 const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: c_int = 2;
@@ -95,22 +90,6 @@ const K_FS_EVENTS_RENAMED: c_int = K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CREATED
 static FSEVENTS_DEFAULT_LOOP_MUTEX: Mutex = Mutex::new();
 static FSEVENTS_DEFAULT_LOOP: std::sync::OnceLock<&'static FSEventsLoop> =
     std::sync::OnceLock::new();
-
-fn dlsym<T>(handle: *mut c_void, symbol: &core::ffi::CStr) -> Option<T> {
-    const { assert!(core::mem::size_of::<T>() == core::mem::size_of::<*mut c_void>()) };
-    // SAFETY: handle is a valid dlopen handle; symbol is NUL-terminated
-    let ptr = unsafe { bun_sys::c::dlsym(handle, symbol.as_ptr()) };
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: genuine FFI — dlsym yields an opaque address that must be reinterpreted
-    // as the symbol's true type. Callers monomorphise T to the matching `extern "C" fn`
-    // (or pointer-sized data symbol) declared by CoreFoundation/CoreServices; the const
-    // assert above enforces size parity, and the null check rules out the absent-symbol
-    // case so the resulting fn pointer is always non-null. Not expressible via
-    // `as`, which can't cast data→fn pointers.
-    Some(unsafe { core::mem::transmute_copy::<*mut c_void, T>(&ptr) })
-}
 
 // Clone/Copy: bitwise OK — resolved fn pointers plus a framework-static
 // `*const CFStringRef`; the dlopen handle they came from is leaked (never
@@ -167,7 +146,7 @@ pub(crate) struct CoreServices {
     pub(crate) fs_event_stream_create: unsafe extern "C" fn(
         CFAllocatorRef,
         FSEventStreamCallback,
-        *mut FSEventStreamContext,
+        *mut c_void,
         CFArrayRef,
         FSEventStreamEventId,
         CFTimeInterval,
@@ -195,96 +174,179 @@ static FSEVENTS_CF: std::sync::OnceLock<CoreFoundation> = std::sync::OnceLock::n
 static FSEVENTS_CS: std::sync::OnceLock<CoreServices> = std::sync::OnceLock::new();
 
 fn init_core_foundation() -> CoreFoundation {
-    let fsevents_cf_handle = bun_sys::dlopen(
-        zstr!("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"),
-        bun_sys::RTLD::LAZY | bun_sys::RTLD::LOCAL,
-    );
-    let Some(fsevents_cf_handle) = fsevents_cf_handle else {
-        panic!("Cannot Load CoreFoundation");
+    let path =
+        zstr!("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation");
+    let load = || {
+        // SAFETY: a framework of the system, which stays loaded, and the types that its headers give the symbols.
+        unsafe {
+            let cf = DynLib::open_with_flags(path, RTLD::LAZY | RTLD::LOCAL)?.leak();
+            Some(CoreFoundation {
+                array_create: cf.lookup_as(zstr!("CFArrayCreate"))?,
+                retain: cf.lookup_as(zstr!("CFRetain"))?,
+                release: cf.lookup_as(zstr!("CFRelease"))?,
+                run_loop_add_source: cf.lookup_as(zstr!("CFRunLoopAddSource"))?,
+                run_loop_get_current: cf.lookup_as(zstr!("CFRunLoopGetCurrent"))?,
+                run_loop_remove_source: cf.lookup_as(zstr!("CFRunLoopRemoveSource"))?,
+                run_loop_run: cf.lookup_as(zstr!("CFRunLoopRun"))?,
+                run_loop_source_create: cf.lookup_as(zstr!("CFRunLoopSourceCreate"))?,
+                run_loop_source_signal: cf.lookup_as(zstr!("CFRunLoopSourceSignal"))?,
+                run_loop_stop: cf.lookup_as(zstr!("CFRunLoopStop"))?,
+                run_loop_wake_up: cf.lookup_as(zstr!("CFRunLoopWakeUp"))?,
+                string_create_with_file_system_representation: cf
+                    .lookup_as(zstr!("CFStringCreateWithFileSystemRepresentation"))?,
+                run_loop_default_mode: cf.lookup_as(zstr!("kCFRunLoopDefaultMode"))?,
+            })
+        }
     };
-
-    CoreFoundation {
-        array_create: dlsym(fsevents_cf_handle, c"CFArrayCreate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        retain: dlsym(fsevents_cf_handle, c"CFRetain")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        release: dlsym(fsevents_cf_handle, c"CFRelease")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_add_source: dlsym(fsevents_cf_handle, c"CFRunLoopAddSource")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_get_current: dlsym(fsevents_cf_handle, c"CFRunLoopGetCurrent")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_remove_source: dlsym(fsevents_cf_handle, c"CFRunLoopRemoveSource")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_run: dlsym(fsevents_cf_handle, c"CFRunLoopRun")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_source_create: dlsym(fsevents_cf_handle, c"CFRunLoopSourceCreate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_source_signal: dlsym(fsevents_cf_handle, c"CFRunLoopSourceSignal")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_stop: dlsym(fsevents_cf_handle, c"CFRunLoopStop")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_wake_up: dlsym(fsevents_cf_handle, c"CFRunLoopWakeUp")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        string_create_with_file_system_representation: dlsym(
-            fsevents_cf_handle,
-            c"CFStringCreateWithFileSystemRepresentation",
-        )
-        .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-        run_loop_default_mode: dlsym(fsevents_cf_handle, c"kCFRunLoopDefaultMode")
-            .unwrap_or_else(|| panic!("Cannot Load CoreFoundation")),
-    }
+    load().expect("Cannot Load CoreFoundation")
 }
 
 fn init_core_services() -> CoreServices {
-    let fsevents_cs_handle = bun_sys::dlopen(
-        zstr!("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-        bun_sys::RTLD::LAZY | bun_sys::RTLD::LOCAL,
-    );
-    let Some(fsevents_cs_handle) = fsevents_cs_handle else {
-        panic!("Cannot Load CoreServices");
+    let path = zstr!("/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices");
+    let load = || {
+        // SAFETY: as in `init_core_foundation`.
+        unsafe {
+            let cs = DynLib::open_with_flags(path, RTLD::LAZY | RTLD::LOCAL)?.leak();
+            Some(CoreServices {
+                fs_event_stream_create: cs.lookup_as(zstr!("FSEventStreamCreate"))?,
+                fs_event_stream_invalidate: cs.lookup_as(zstr!("FSEventStreamInvalidate"))?,
+                fs_event_stream_release: cs.lookup_as(zstr!("FSEventStreamRelease"))?,
+                fs_event_stream_schedule_with_run_loop: cs
+                    .lookup_as(zstr!("FSEventStreamScheduleWithRunLoop"))?,
+                fs_event_stream_start: cs.lookup_as(zstr!("FSEventStreamStart"))?,
+                fs_event_stream_stop: cs.lookup_as(zstr!("FSEventStreamStop"))?,
+                k_fs_event_stream_event_id_since_now: 18446744073709551615,
+            })
+        }
     };
-
-    CoreServices {
-        fs_event_stream_create: dlsym(fsevents_cs_handle, c"FSEventStreamCreate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_invalidate: dlsym(fsevents_cs_handle, c"FSEventStreamInvalidate")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_release: dlsym(fsevents_cs_handle, c"FSEventStreamRelease")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_schedule_with_run_loop: dlsym(
-            fsevents_cs_handle,
-            c"FSEventStreamScheduleWithRunLoop",
-        )
-        .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_start: dlsym(fsevents_cs_handle, c"FSEventStreamStart")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        fs_event_stream_stop: dlsym(fsevents_cs_handle, c"FSEventStreamStop")
-            .unwrap_or_else(|| panic!("Cannot Load CoreServices")),
-        k_fs_event_stream_event_id_since_now: 18446744073709551615,
-    }
+    load().expect("Cannot Load CoreServices")
 }
 
 pub(crate) struct FSEventsLoop {
     signal_source: AtomicPtr<c_void>,
     loop_: AtomicPtr<c_void>,
-    mutex: Guarded<FSEventsLoopState>,
+    state: Guarded<FSEventsLoopState>,
     sem: Semaphore,
-    tasks: UnboundedQueue<ConcurrentTask>,
-    thread: UnsafeCell<Option<std::thread::JoinHandle<()>>>,
+    tasks: UnboundedQueue<Box<ConcurrentTask>>,
+    thread: Guarded<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Idle,
+    Scheduled,
+    ShutDown,
 }
 
 struct FSEventsLoopState {
-    watchers: Vec<Option<NonNull<FSEventsWatcher>>>,
-    watcher_count: u32,
-    has_scheduled_watchers: bool,
-    fsevent_stream: FSEventStreamRef,
-    paths: Option<Box<[*mut c_void]>>,
-    cf_paths: CFArrayRef,
+    phase: Phase,
+    /// `None` while the CF thread rebuilds them. Those calls wait for fseventsd, which may never answer.
+    streams: Option<Vec<StartedStream>>,
 }
 
-// SAFETY: cross-thread pointers are `AtomicPtr`; the pointers in `FSEventsLoopState` are only used under `mutex`; `thread` is only touched by `init()`/`shutdown()` on the JS thread.
-unsafe impl Sync for FSEventsLoop {}
+/// How often fseventsd has restarted. The `info` of a stream has this above the stream's index.
+static DAEMON_RESTARTS: AtomicUsize = AtomicUsize::new(0);
+const INDEX_BITS: u32 = 32;
+
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Limited, because the streams that did start deliver nothing while the others are tried again.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn watch_daemon_exit(kqueue: Fd) -> Result<(), E> {
+    let mut change: libc::kevent = bun_core::ffi::zeroed();
+    change.ident = daemon_pid()? as usize;
+    change.filter = EVFILT::PROC;
+    change.flags = EV::ADD | EV::ONESHOT;
+    change.fflags = NOTE::EXIT;
+    // SAFETY: nothing reads `udata`.
+    match unsafe { bun_sys::kevent(kqueue, &[change], &mut [], None) } {
+        Ok(_) => Ok(()),
+        Err(err) => Err(err.get_errno()),
+    }
+}
+
+/// `EPERM`: a sandbox hides the processes of the system.
+fn daemon_pid() -> Result<c_int, E> {
+    use bun_sys::c;
+    const LAUNCHD: c_int = 1;
+
+    let info = |pid| {
+        const SIZE: c_int = size_of::<c::struct_proc_bsdshortinfo>() as c_int;
+        let mut info: c::struct_proc_bsdshortinfo = bun_core::ffi::zeroed();
+        let buffer = (&raw mut info).cast();
+        // SAFETY: `buffer` has `SIZE` bytes.
+        let written = unsafe { c::proc_pidinfo(pid, c::PROC_PIDT_SHORTBSDINFO, 0, buffer, SIZE) };
+        (written == SIZE).then_some(info)
+    };
+    if info(LAUNCHD).is_none() {
+        return Err(E::EPERM);
+    }
+
+    // SAFETY: without a buffer it returns an upper bound of the count.
+    let capacity = unsafe { c::proc_listchildpids(LAUNCHD, ptr::null_mut(), 0) };
+    let mut pids: Vec<c_int> = vec![0; capacity.max(0) as usize];
+    let size = size_of_val(pids.as_slice()) as c_int;
+    // SAFETY: `pids` has `size` bytes.
+    let count = unsafe { c::proc_listchildpids(LAUNCHD, pids.as_mut_ptr().cast(), size) };
+    if count <= 0 {
+        return Err(E::EPERM);
+    }
+    pids.truncate(count as usize);
+
+    // Oldest first: it usually runs since boot.
+    let mut infos = pids.iter().rev().filter_map(|&pid| info(pid));
+    infos
+        .find(|info| info.pbsi_uid == 0 && info.pbsi_comm.starts_with(b"fseventsd\0"))
+        .map(|info| info.pbsi_pid as c_int)
+        .ok_or(E::ESRCH)
+}
+
+/// The array does not retain the strings in it.
+struct StreamPaths {
+    strings: Vec<CFStringRef>,
+    array: CFArrayRef,
+}
+
+impl Drop for StreamPaths {
+    fn drop(&mut self) {
+        let cf = CoreFoundation::get();
+        for &object in self.strings.iter().chain([&self.array]) {
+            if !object.is_null() {
+                // SAFETY: from a `Create` function, and released nowhere else.
+                unsafe { (cf.release)(object) };
+            }
+        }
+    }
+}
+
+struct EventStream(NonNull<c_void>);
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        let cs = CoreServices::get();
+        // SAFETY: from `FSEventStreamCreate`, and scheduled on the run loop of this thread.
+        unsafe {
+            (cs.fs_event_stream_invalidate)(self.0.as_ptr());
+            (cs.fs_event_stream_release)(self.0.as_ptr());
+        }
+    }
+}
+
+struct StartedStream {
+    stream: EventStream,
+    _paths: StreamPaths,
+}
+
+impl Drop for StartedStream {
+    fn drop(&mut self) {
+        // SAFETY: `FSEventStreamStart` succeeded.
+        unsafe { (CoreServices::get().fs_event_stream_stop)(self.stream.0.as_ptr()) };
+    }
+}
+
+// SAFETY: a stream holds no VM state, and is made, used and dropped on the CF thread.
+unsafe impl Send for StartedStream {}
 
 pub(crate) struct Task {
     pub ctx: &'static FSEventsLoop,
@@ -306,14 +368,7 @@ pub(crate) struct ConcurrentTask {
     pub(crate) next: bun_threading::Link<ConcurrentTask>,
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<ConcurrentTask>`.
-unsafe impl bun_threading::Linked for ConcurrentTask {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(ConcurrentTask, next: bun_threading::Link<Self>);
 
 impl FSEventsLoop {
     fn cf_thread_loop(&'static self) {
@@ -337,6 +392,43 @@ impl FSEventsLoop {
         }
     }
 
+    /// FSEvents reconnects a stream to a new fseventsd only from the main thread's run loop, which Bun does not run.
+    fn daemon_thread_loop(&'static self) {
+        let Ok(kqueue) = bun_sys::kqueue() else {
+            return;
+        };
+        let _close = CloseOnDrop::new(kqueue);
+        let enqueue = |callback: fn(&FSEventsLoop)| {
+            // Held, so that `shutdown` does not release what this signals.
+            let state = self.state.lock();
+            if state.phase != Phase::ShutDown {
+                self.enqueue_task_concurrent(Task::new(self, callback));
+            }
+        };
+        let mut was_down = false;
+        loop {
+            let mut delay = RETRY_INTERVAL;
+            let watched = loop {
+                match watch_daemon_exit(kqueue) {
+                    // launchd can take 10 seconds to start it again.
+                    Err(E::ESRCH) => std::thread::sleep(delay),
+                    result => break result,
+                }
+                delay = MAX_POLL_INTERVAL.min(delay * 2);
+                was_down = true;
+            };
+            if was_down {
+                enqueue(FSEventsLoop::reconnect);
+            }
+            let mut events: [libc::kevent; 1] = [bun_core::ffi::zeroed()];
+            if watched.is_err() || bun_sys::kevent_wait(kqueue, &mut events, None).is_err() {
+                return;
+            }
+            enqueue(FSEventsLoop::retire_streams);
+            was_down = true;
+        }
+    }
+
     // Runs in CF thread, executed after `enqueueTaskConcurrent()`. Body
     // discharges its own preconditions; safe `extern "C" fn` coerces to the
     // `CFRunLoopSourceContext.perform` fn-pointer slot.
@@ -347,44 +439,25 @@ impl FSEventsLoop {
         // SAFETY: `arg` is the leaked `&'static FSEventsLoop` set as `ctx.info` in `init()`.
         let this: &FSEventsLoop = unsafe { &*arg.cast::<FSEventsLoop>() };
 
-        let concurrent = this.tasks.pop_batch();
-        let count = concurrent.count;
-        if count == 0 {
-            return;
-        }
-
-        let mut iter = concurrent.iterator();
-        loop {
-            let task = iter.next();
-            if task.is_null() {
-                break;
-            }
-            // SAFETY: heap-allocated in `enqueue_task_concurrent`; this thread
-            // owns it exclusively once popped.
-            unsafe { bun_core::heap::take(task) }.task.run();
+        for mut concurrent in this.tasks.pop_batch() {
+            concurrent.task.run();
         }
     }
 
     pub(crate) fn init() -> crate::Result<&'static FSEventsLoop> {
-        // Owning raw pointer first, shared view second: the error paths below reclaim
-        // through `this_ptr`, which must not be derived from a shared reference.
-        let this_ptr: *mut FSEventsLoop = bun_core::heap::into_raw(Box::new(FSEventsLoop {
+        let owned = AliasableBox::new(FSEventsLoop {
             signal_source: AtomicPtr::new(ptr::null_mut()),
             loop_: AtomicPtr::new(ptr::null_mut()),
             sem: Semaphore::default(),
             tasks: UnboundedQueue::default(),
-            thread: UnsafeCell::new(None),
-            mutex: Guarded::new(FSEventsLoopState {
-                watchers: Vec::new(),
-                watcher_count: 0,
-                has_scheduled_watchers: false,
-                fsevent_stream: ptr::null_mut(),
-                paths: None,
-                cf_paths: ptr::null_mut(),
+            thread: Guarded::new(None),
+            state: Guarded::new(FSEventsLoopState {
+                phase: Phase::Idle,
+                streams: Some(Vec::new()),
             }),
-        }));
-        // SAFETY: just allocated and exclusively owned; the CF thread only sees it after spawn.
-        let this: &'static FSEventsLoop = unsafe { &*this_ptr };
+        });
+        // SAFETY: leaked once the CF thread has it, and not used after an early return.
+        let this: &'static FSEventsLoop = unsafe { &*owned.as_ptr() };
 
         let cf = CoreFoundation::get();
 
@@ -407,8 +480,6 @@ impl FSEventsLoop {
         let signal_source =
             unsafe { (cf.run_loop_source_create)(ptr::null_mut(), 0, &raw mut ctx) };
         if signal_source.is_null() {
-            // SAFETY: nothing else has seen the allocation (published only on Ok).
-            drop(unsafe { bun_core::heap::take(this_ptr) });
             return Err(crate::Error::FailedToCreateCoreFoudationSourceLoop);
         }
         this.signal_source.store(signal_source, Ordering::Relaxed);
@@ -419,28 +490,28 @@ impl FSEventsLoop {
         {
             Ok(handle) => handle,
             Err(_) => {
-                // SAFETY: the source was never scheduled on a run loop and the allocation
-                // was never published, so both are exclusively owned here.
-                unsafe {
-                    (cf.release)(signal_source.cast());
-                    drop(bun_core::heap::take(this_ptr));
-                }
+                // SAFETY: the source was never scheduled on a run loop.
+                unsafe { (cf.release)(signal_source.cast()) };
                 return Err(crate::Error::FailedToSpawnFSEventsThread);
             }
         };
-        // SAFETY: `thread` is only touched by `init()`/`shutdown()` on the JS thread; the CF thread never accesses it.
-        unsafe {
-            *this.thread.get() = Some(handle);
-        }
+        owned.into_raw();
+        *this.thread.lock() = Some(handle);
 
         // sync threads
         this.sem.wait();
+
+        // Watching works without it, until fseventsd restarts.
+        let _ = std::thread::Builder::new()
+            .name("fseventsd exit".into())
+            .stack_size(256 * 1024)
+            .spawn(move || this.daemon_thread_loop());
         Ok(this)
     }
 
     fn enqueue_task_concurrent(&self, task: Task) {
         let cf = CoreFoundation::get();
-        self.tasks.push(bun_core::heap::alloc_nn(ConcurrentTask {
+        self.tasks.push(Box::new(ConcurrentTask {
             task,
             next: bun_threading::Link::new(),
         }));
@@ -467,51 +538,47 @@ impl FSEventsLoop {
         let paths_ptr = event_paths as *const *const c_char;
         // SAFETY: event_paths is a `char **` of length num_events per FSEvents API
         let paths = unsafe { bun_core::ffi::slice(paths_ptr, num_events) };
-        // SAFETY: `info` is the leaked `&'static FSEventsLoop` set as `ctx.info` in `schedule()`.
-        let loop_: &FSEventsLoop = unsafe { &*info.cast::<FSEventsLoop>() };
         // SAFETY: event_flags is an array of length num_events per FSEvents API
         let event_flags = unsafe { bun_core::ffi::slice(event_flags.cast_const(), num_events) };
 
-        // Hold the mutex for the whole iteration. `unregisterWatcher` on the
-        // main thread nulls the entry under this same mutex and then the
-        // caller immediately frees the FSEventsWatcher (and its path buffer),
-        // so without this lock we can read `handle.path` / call `handle.emit`
-        // on freed memory. Holding the lock also prevents `registerWatcher`
-        // from reallocating the `watchers` buffer mid-iteration.
-        let state = loop_.mutex.lock();
+        if info.addr() >> INDEX_BITS != DAEMON_RESTARTS.load(Ordering::SeqCst) {
+            return;
+        }
+        let index = info.addr() & ((1 << INDEX_BITS) - 1);
 
-        for watcher in state.watchers.slice() {
-            let Some(handle) = *watcher else { continue };
-            // `handle` is alive while held under the mutex (see comment above);
-            // `BackRef` invariant (pointee outlives holder) holds for this
-            // scope. `emit`/`flush` take `&self`, so a shared borrow suffices.
-            let handle = bun_ptr::BackRef::from(handle);
-            let handle_path = handle.path.slice();
+        for watcher in PathWatcherManager::lock().watchers_of_stream(index) {
+            let watcher_path = watcher.path.as_bytes();
 
             for (i, path_ptr) in paths.iter().enumerate() {
                 let mut flags = event_flags[i];
                 // SAFETY: each path_ptr is a NUL-terminated C string from FSEvents
                 let mut path = unsafe { bun_core::ffi::cstr(*path_ptr) }.to_bytes();
-                // Filter out paths that are outside handle's request
-                if path.len() < handle_path.len() || !path.starts_with(handle_path) {
+                // Filter out paths that are outside watcher's request
+                let Some(rest) = path.strip_prefix(watcher_path) else {
+                    continue;
+                };
+                if !matches!(rest.first(), None | Some(b'/')) && !watcher_path.ends_with(b"/") {
                     continue;
                 }
-                let is_file = (flags & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR) == 0;
+                let kind = match flags & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR {
+                    0 => WatchItemKind::File,
+                    _ => WatchItemKind::Directory,
+                };
 
                 // Remove common prefix, unless the watched folder is "/"
-                if !(handle_path.len() == 1 && handle_path[0] == b'/') {
-                    path = &path[handle_path.len()..];
+                if !matches!(watcher_path, [b'/']) {
+                    path = &path[watcher_path.len()..];
 
                     // Ignore events with path equal to directory itself
-                    if path.len() <= 1 && !is_file {
+                    if path.len() <= 1 && kind == WatchItemKind::Directory {
                         continue;
                     }
 
                     if path.is_empty() {
-                        // Since we're using fsevents to watch the file itself handle_path == path, and we now need to get the basename of the file back
-                        let basename = bun_core::strings::last_index_of_char(handle_path, b'/')
-                            .unwrap_or(handle_path.len());
-                        path = &handle_path[basename..];
+                        // Since we're using fsevents to watch the file itself watcher_path == path, and we now need to get the basename of the file back
+                        let basename = bun_core::strings::last_index_of_char(watcher_path, b'/')
+                            .unwrap_or(watcher_path.len());
+                        path = &watcher_path[basename..];
                         // Created and Removed seem to be always set, but don't make sense
                         flags &= !K_FS_EVENTS_RENAMED;
                     }
@@ -525,7 +592,7 @@ impl FSEventsLoop {
                 // Do not emit events from subdirectories (without option set)
                 if path.is_empty()
                     || (bun_core::strings::index_of_char_usize(path, b'/').is_some()
-                        && !handle.recursive)
+                        && !watcher.recursive)
                 {
                     continue;
                 }
@@ -533,7 +600,7 @@ impl FSEventsLoop {
                 let mut is_rename = true;
 
                 if (flags & K_FS_EVENTS_RENAMED) == 0 {
-                    if (flags & K_FS_EVENTS_MODIFIED) != 0 || is_file {
+                    if (flags & K_FS_EVENTS_MODIFIED) != 0 || kind == WatchItemKind::File {
                         is_rename = false;
                     }
                 }
@@ -543,83 +610,121 @@ impl FSEventsLoop {
                 } else {
                     WatchEventKind::Change
                 };
-                handle.emit(event_type.to_event(path.into()), is_file);
+                watcher.emit(event_type, path, kind);
             }
-            handle.flush();
+            watcher.flush();
         }
     }
 
     // Runs on CF Thread
     fn schedule(&self) {
-        let mut state = self.mutex.lock();
-        state.has_scheduled_watchers = false;
-        let watcher_count = state.watcher_count;
+        if self.state.lock().phase == Phase::ShutDown {
+            return;
+        }
+        // Before `streams` is taken, so that the process does not exit in the middle of `dlopen`.
+        CoreServices::get();
+        // Not held while the streams are rebuilt, which is slow: `reschedule` takes it on the JS thread.
+        let mut state = self.state.lock();
+        if state.phase == Phase::ShutDown {
+            return;
+        }
+        state.phase = Phase::Idle;
+        let previous = state.streams.take();
+        drop(state);
+        drop(previous);
 
+        let count = PathWatcherManager::lock().stream_count();
+        let streams = (0..count).filter_map(|i| self.start_stream(i)).collect();
+        let mut state = self.state.lock();
+        if state.phase == Phase::ShutDown {
+            // `shutdown` did not wait, so no callback may run any more.
+            drop(state);
+            loop {
+                std::thread::park();
+            }
+        }
+        state.streams = Some(streams);
+    }
+
+    // Runs on CF Thread, after fseventsd has exited
+    fn retire_streams(&self) {
+        DAEMON_RESTARTS.fetch_add(1, Ordering::SeqCst);
+        if let Some(streams) = &mut self.state.lock().streams {
+            // Never released: native code that runs the main thread's run loop can make FSEvents use them there at any time.
+            core::mem::take(streams).leak();
+        }
+    }
+
+    // Runs on CF Thread, once there is a new fseventsd
+    fn reconnect(&self) {
+        for _ in 0..RECONNECT_TIMEOUT.as_millis() / RETRY_INTERVAL.as_millis() {
+            self.schedule();
+            if self.has_all_streams() {
+                break;
+            }
+            // Every process is connecting to it at once.
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+        if self.state.lock().phase == Phase::ShutDown {
+            return;
+        }
+        let manager = PathWatcherManager::lock();
+        for index in 0..manager.stream_count() {
+            for watcher in manager.watchers_of_stream(index) {
+                watcher.emit_overflow();
+                watcher.flush();
+            }
+        }
+    }
+
+    /// None is needed after `shutdown`.
+    fn has_all_streams(&self) -> bool {
+        let manager = PathWatcherManager::lock();
+        let needed = (0..manager.stream_count())
+            .filter(|&index| manager.watchers_of_stream(index).next().is_some())
+            .count();
+        drop(manager);
+        let state = self.state.lock();
+        state.phase == Phase::ShutDown
+            || (state.streams.as_ref()).is_some_and(|it| it.len() >= needed)
+    }
+
+    fn start_stream(&self, index: usize) -> Option<StartedStream> {
         let cf = CoreFoundation::get();
         let cs = CoreServices::get();
 
         // SAFETY: all CF/CS calls below operate on handles we own
         unsafe {
-            if !state.fsevent_stream.is_null() {
-                let stream = state.fsevent_stream;
-                // Stop emitting events
-                (cs.fs_event_stream_stop)(stream);
-
-                // Release stream
-                (cs.fs_event_stream_invalidate)(stream);
-                (cs.fs_event_stream_release)(stream);
-                state.fsevent_stream = ptr::null_mut();
-            }
-            // clean old paths
-            if let Some(p) = state.paths.take() {
-                for s in p.iter() {
-                    if !s.is_null() {
-                        (cf.release)(*s);
-                    }
-                }
-                drop(p);
-            }
-            if !state.cf_paths.is_null() {
-                let cfp = state.cf_paths;
-                state.cf_paths = ptr::null_mut();
-                (cf.release)(cfp);
-            }
-
-            if watcher_count == 0 {
-                return;
-            }
-
-            let mut paths: Box<[*mut c_void]> =
-                vec![ptr::null_mut(); watcher_count as usize].into_boxed_slice();
-            let mut count: u32 = 0;
-            for w in state.watchers.slice() {
-                if let Some(watcher) = *w {
-                    // SAFETY: watcher alive under mutex; its `path` borrows from the
-                    // owning PathWatcher, whose `ZBox` storage is NUL-terminated, so
-                    // `as_ptr()` yields a valid C string for CF.
-                    let watcher = &*watcher.as_ptr();
-                    let path = (cf.string_create_with_file_system_representation)(
+            let manager = PathWatcherManager::lock();
+            let mut paths = StreamPaths {
+                strings: Vec::new(),
+                array: ptr::null_mut(),
+            };
+            for watcher in manager.watchers_of_stream(index) {
+                // A FIFO is watched through its directory, so that nothing has to open it.
+                let parent = watcher
+                    .is_fifo
+                    .then(|| bun_paths::dirname(watcher.path.as_bytes()).map(ZBox::from_bytes))
+                    .flatten();
+                // SAFETY: a `ZBox` is NUL-terminated.
+                paths
+                    .strings
+                    .push((cf.string_create_with_file_system_representation)(
                         ptr::null_mut(),
-                        watcher.path.slice().as_ptr().cast(),
-                    );
-                    paths[count as usize] = path;
-                    count += 1;
-                }
+                        parent.as_ref().unwrap_or(&watcher.path).as_ptr().cast(),
+                    ));
+            }
+            drop(manager);
+            if paths.strings.is_empty() {
+                return None;
             }
 
-            let cf_paths = (cf.array_create)(
+            paths.array = (cf.array_create)(
                 ptr::null_mut(),
-                paths.as_mut_ptr(),
-                count as CFIndex,
+                paths.strings.as_mut_ptr(),
+                paths.strings.len() as CFIndex,
                 ptr::null(),
             );
-            let mut ctx = FSEventStreamContext {
-                info: core::ptr::from_ref::<FSEventsLoop>(self)
-                    .cast_mut()
-                    .cast::<c_void>(),
-                ..Default::default()
-            };
-
             let latency: CFAbsoluteTime = 0.05;
             // Explanation of selected flags:
             // 1. NoDefer - without this flag, events that are happening continuously
@@ -643,27 +748,29 @@ impl FSEventsLoop {
             // that is being watched now. Which will cause FSEventStream API to report
             // changes to files from the past.
             //
+            let mut context = FSEventStreamContext {
+                version: 0,
+                info: ptr::without_provenance_mut(
+                    (DAEMON_RESTARTS.load(Ordering::SeqCst) << INDEX_BITS) | index,
+                ),
+                retain: ptr::null(),
+                release: ptr::null(),
+                copy_description: ptr::null(),
+            };
             let r#ref = (cs.fs_event_stream_create)(
                 ptr::null_mut(),
                 Self::events_cb,
-                &raw mut ctx,
-                cf_paths,
+                (&raw mut context).cast(),
+                paths.array,
                 cs.k_fs_event_stream_event_id_since_now,
                 latency,
                 flags,
             );
-            if r#ref.is_null() {
+            let Some(stream) = NonNull::new(r#ref).map(EventStream) else {
                 // FSEventStreamCreate can fail under rapid stream churn (resource
                 // exhaustion); passing NULL into ScheduleWithRunLoop crashes the CF thread.
-                for s in &paths[..count as usize] {
-                    if !s.is_null() {
-                        (cf.release)(*s);
-                    }
-                }
-                drop(paths);
-                (cf.release)(cf_paths);
-                return;
-            }
+                return None;
+            };
 
             (cs.fs_event_stream_schedule_with_run_loop)(
                 r#ref,
@@ -671,74 +778,21 @@ impl FSEventsLoop {
                 *cf.run_loop_default_mode,
             );
             if (cs.fs_event_stream_start)(r#ref) == 0 {
-                //clean in case of failure
-                for s in &paths[..count as usize] {
-                    if !s.is_null() {
-                        (cf.release)(*s);
-                    }
-                }
-                drop(paths);
-                (cf.release)(cf_paths);
-                (cs.fs_event_stream_invalidate)(r#ref);
-                (cs.fs_event_stream_release)(r#ref);
-                return;
+                return None;
             }
-            state.fsevent_stream = r#ref;
-            state.paths = Some(paths);
-            state.cf_paths = cf_paths;
+            Some(StartedStream {
+                stream,
+                _paths: paths,
+            })
         }
     }
 
-    fn register_watcher(&'static self, watcher: *mut FSEventsWatcher) {
-        let mut state = self.mutex.lock();
-        if state.watcher_count as usize == state.watchers.len() {
-            state.watcher_count += 1;
-            state.watchers.push(NonNull::new(watcher));
-        } else {
-            for w in state.watchers.slice_mut() {
-                if w.is_none() {
-                    *w = NonNull::new(watcher);
-                    state.watcher_count += 1;
-                    break;
-                }
-            }
-        }
-
-        if !state.has_scheduled_watchers {
-            state.has_scheduled_watchers = true;
-        } else {
+    fn reschedule(&'static self) {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Idle {
             return;
         }
-        self.enqueue_task_concurrent(Task::new(self, FSEventsLoop::schedule));
-    }
-
-    fn unregister_watcher(&'static self, watcher: *mut FSEventsWatcher) {
-        let mut state = self.mutex.lock();
-        let len = state.watchers.len() as usize;
-        for i in 0..len {
-            if let Some(item) = state.watchers.slice_mut()[i] {
-                if item.as_ptr() == watcher {
-                    state.watchers.slice_mut()[i] = None;
-                    // if is the last one just pop
-                    if i == len - 1 {
-                        let _ = state.watchers.pop();
-                    }
-                    state.watcher_count -= 1;
-                    break;
-                }
-            }
-        }
-
-        // Rebuild the FSEventStream on the CF thread so it stops firing for
-        // the path we just removed. Without this the stream keeps delivering
-        // events for freed paths until another register happens to
-        // reschedule. `events_cb` tolerates the interim (it sees `null` and
-        // skips) because both sides hold `this.mutex`.
-        if !state.has_scheduled_watchers {
-            state.has_scheduled_watchers = true;
-        } else {
-            return;
-        }
+        state.phase = Phase::Scheduled;
         self.enqueue_task_concurrent(Task::new(self, FSEventsLoop::schedule));
     }
 
@@ -749,11 +803,18 @@ impl FSEventsLoop {
         unsafe { (cf.run_loop_stop)(self.loop_.load(Ordering::Relaxed)) };
     }
 
+    /// No callback runs after this returns. A CF thread that is rebuilding the streams is left running, and parks afterwards.
     fn shutdown(&'static self) {
-        // SAFETY: `thread` is only touched here and in `init()`, always on the JS thread under `FSEVENTS_DEFAULT_LOOP_MUTEX`.
-        let Some(thread) = (unsafe { (*self.thread.get()).take() }) else {
+        let Some(thread) = self.thread.lock().take() else {
             return; // already shut down
         };
+        let mut state = self.state.lock();
+        // From here on `reschedule` returns before it signals `signal_source` and `loop_`, released below.
+        state.phase = Phase::ShutDown;
+        if state.streams.is_none() {
+            return;
+        }
+        drop(state);
         // signal close and wait
         self.enqueue_task_concurrent(Task::new(self, FSEventsLoop::stop));
         let _ = thread.join();
@@ -768,103 +829,24 @@ impl FSEventsLoop {
         debug_assert!(!signal_source.is_null());
         // SAFETY: signal_source is a valid CF object until released here
         unsafe { (cf.release)(signal_source) };
-
-        let mut state = self.mutex.lock();
-        if state.watcher_count > 0 {
-            while let Some(watcher) = state.watchers.pop() {
-                if let Some(w) = watcher {
-                    // `w` is a registered, not-yet-freed watcher; `BackRef`
-                    // invariant holds. `loop_` is a `Cell`, so the write goes
-                    // through a shared `&FSEventsWatcher` safely.
-                    bun_ptr::BackRef::from(w).loop_.set(None);
-                }
-            }
-        }
     }
 }
 
-pub(crate) struct FSEventsWatcher {
-    /// Borrowed from the owning `PathWatcher`. The
-    /// PathWatcher heap-allocates this watcher and only frees it after `Drop`
-    /// (→ `unregister_watcher`) has run, so the bytes outlive every read in
-    /// `events_cb` / `schedule` — `RawSlice` invariant. The backing buffer is
-    /// a `ZBox`, so `path.slice().as_ptr()` is NUL-terminated (required by
-    /// `CFStringCreateWithFileSystemRepresentation`).
-    pub path: bun_ptr::RawSlice<u8>,
-    pub callback: Callback,
-    pub(crate) flush_callback: UpdateEndCallback,
-    pub(crate) loop_: core::cell::Cell<Option<&'static FSEventsLoop>>,
-    pub(crate) recursive: bool,
-    pub ctx: *mut c_void,
-}
-
-pub(crate) type Callback = fn(ctx: *mut c_void, event: Event, is_file: bool);
-pub(crate) type UpdateEndCallback = fn(ctx: *mut c_void);
-
-impl FSEventsWatcher {
-    fn init(
-        loop_: &'static FSEventsLoop,
-        path: &[u8],
-        recursive: bool,
-        callback: Callback,
-        update_end: UpdateEndCallback,
-        ctx: *mut c_void,
-    ) -> Box<FSEventsWatcher> {
-        let mut this = Box::new(FSEventsWatcher {
-            path: bun_ptr::RawSlice::new(path),
-            callback,
-            flush_callback: update_end,
-            loop_: core::cell::Cell::new(Some(loop_)),
-            recursive,
-            ctx,
-        });
-
-        loop_.register_watcher(&raw mut *this);
-        this
-    }
-
-    fn emit(&self, event: Event, is_file: bool) {
-        (self.callback)(self.ctx, event, is_file);
-    }
-
-    fn flush(&self) {
-        (self.flush_callback)(self.ctx);
-    }
-}
-
-impl Drop for FSEventsWatcher {
-    fn drop(&mut self) {
-        if let Some(loop_) = self.loop_.get() {
-            loop_.unregister_watcher(std::ptr::from_mut(self));
-        }
-    }
-}
-
-pub(crate) fn watch(
-    path: &[u8],
-    recursive: bool,
-    callback: Callback,
-    update_end: UpdateEndCallback,
-    ctx: *mut c_void,
-) -> crate::Result<Box<FSEventsWatcher>> {
-    if let Some(&loop_) = FSEVENTS_DEFAULT_LOOP.get() {
-        return Ok(FSEventsWatcher::init(
-            loop_, path, recursive, callback, update_end, ctx,
-        ));
+pub(crate) fn start() -> crate::Result<()> {
+    if FSEVENTS_DEFAULT_LOOP.get().is_some() {
+        return Ok(());
     }
     let _guard = FSEVENTS_DEFAULT_LOOP_MUTEX.lock_guard();
-    let loop_: &'static FSEventsLoop = match FSEVENTS_DEFAULT_LOOP.get() {
-        Some(&l) => l,
-        None => {
-            let l = FSEventsLoop::init()?;
-            let _ = FSEVENTS_DEFAULT_LOOP.set(l);
-            bun_core::Global::add_pre_exit_callback(close_and_wait_on_exit);
-            l
-        }
-    };
-    Ok(FSEventsWatcher::init(
-        loop_, path, recursive, callback, update_end, ctx,
-    ))
+    if FSEVENTS_DEFAULT_LOOP.get().is_none() {
+        let _ = FSEVENTS_DEFAULT_LOOP.set(FSEventsLoop::init()?);
+        bun_core::Global::add_pre_exit_callback(close_and_wait_on_exit);
+    }
+    Ok(())
+}
+
+/// Rebuilds the streams for the paths that are watched now.
+pub(crate) fn reschedule() {
+    FSEVENTS_DEFAULT_LOOP.wait().reschedule();
 }
 
 extern "C" fn close_and_wait_on_exit() {

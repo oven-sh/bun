@@ -1,7 +1,10 @@
 // Hardcoded module "node:https"
 // The client portions (Agent, request, get) are a port of Node.js's lib/https.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js
-const http = require("node:http");
+// Loads node:_http_server, which fills httpServerParts.
+require("node:http");
+const { ClientRequest } = require("node:_http_client");
+const { Agent: HttpAgent } = require("node:_http_agent");
 const { isIP } = require("internal/net/isIP");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const { kEmptyObject, once } = require("internal/shared");
@@ -11,8 +14,16 @@ const {
   checkShouldUseProxy,
   kWaitForProxyTunnel,
   kPerRequestCheckServerIdentity,
+  getMaxHTTPHeaderSize,
   isTlsSymbol,
+  httpServerParts,
+  serverSymbol,
+  tlsSymbol,
 } = require("internal/http");
+const { kSNIContexts } = require("internal/net/symbols");
+const buntls = Symbol.for("::buntls::");
+const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
+const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const { validateHeaderValue } = require("node:_http_common");
 const { isAnyArrayBuffer, isDataView } = require("node:util/types");
 
@@ -20,6 +31,9 @@ const ArrayPrototypeShift = Array.prototype.shift;
 const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypeMap = Array.prototype.map;
 const ObjectAssign = Object.assign;
+const ObjectDefineProperties = Object.defineProperties;
+const ObjectSetPrototypeOf = Object.setPrototypeOf;
+const ReflectDefineProperty = Reflect.defineProperty;
 const ArrayPrototypeUnshift = Array.prototype.unshift;
 const JSONStringify = JSON.stringify;
 const WeakMapPrototypeGet = WeakMap.prototype.get;
@@ -50,7 +64,7 @@ function request(...args: [input?: unknown, options?: unknown, cb?: unknown]) {
   options._defaultAgent = https.globalAgent;
   ArrayPrototypeUnshift.$call(args, options);
 
-  return new http.ClientRequest(...args);
+  return new ClientRequest(...args);
 }
 
 function get(input, options, cb) {
@@ -106,6 +120,7 @@ function getTunnelConfigForProxiedHttps(agent, reqOptions) {
   const result = {
     __proto__: null,
     proxyTunnelPayload: payload,
+    maxHeaderSize: reqOptions.maxHeaderSize || getMaxHTTPHeaderSize(),
     requestOptions: {
       // Options used for the request sent after the tunnel is established.
       __proto__: null,
@@ -120,8 +135,8 @@ function getTunnelConfigForProxiedHttps(agent, reqOptions) {
   return result;
 }
 
-function establishTunnel(agent, socket, options, tunnelConfig, afterSocket) {
-  const { proxyTunnelPayload } = tunnelConfig;
+function establishTunnel(agent, socket, tunnelConfig, afterSocket) {
+  const { proxyTunnelPayload, maxHeaderSize } = tunnelConfig;
   // Once the tunnel outcome is decided the raw socket belongs to the TLS
   // wrap; stop reading from it and never re-register the readable listener.
   let tunnelDone = false;
@@ -158,14 +173,20 @@ function establishTunnel(agent, socket, options, tunnelConfig, afterSocket) {
 
   // Read the headers from the chunks and check for the status code. If it fails we
   // clean up the socket and return an error. Otherwise we establish the tunnel.
-  let buffer = "";
+  let buffer;
   function onProxyData(chunk) {
-    const str = chunk.toString();
-    $debug("onProxyData", str);
-    buffer += str;
+    $debug("onProxyData", chunk.length);
+    buffer = buffer === undefined ? chunk : Buffer.concat([buffer, chunk], buffer.length + chunk.length);
     const headerEndIndex = buffer.indexOf("\r\n\r\n");
+    const headerLength = headerEndIndex === -1 ? buffer.length : headerEndIndex + 4;
+    if (headerLength > maxHeaderSize) {
+      $debug(`Proxy response headers exceed ${maxHeaderSize} bytes, cleaning up`);
+      cleanup();
+      afterSocket($ERR_PROXY_TUNNEL(`Proxy response headers exceeded ${maxHeaderSize} bytes`), socket);
+      return headerLength;
+    }
     if (headerEndIndex === -1) return headerEndIndex;
-    const statusLine = buffer.substring(0, buffer.indexOf("\r\n"));
+    const statusLine = buffer.subarray(0, buffer.indexOf("\r\n")).toString();
     const statusCode = statusLine.split(" ")[1];
     if (statusCode !== "200") {
       $debug(`onProxyData receives ${statusCode}, cleaning up`);
@@ -340,7 +361,7 @@ function createConnection(...args) {
     });
     function onProxyConnection() {
       socket.removeListener("error", onError);
-      establishTunnel(agent, socket, options, tunnelConfig, cleanupAndPropagate);
+      establishTunnel(agent, socket, tunnelConfig, cleanupAndPropagate);
     }
     if (this[kProxyConfig].protocol === "http:") {
       socket = require("node:net").connect(connectOptions, onProxyConnection);
@@ -383,7 +404,7 @@ function Agent(options): void {
   options = { __proto__: null, ...options };
   options.defaultPort ??= 443;
   options.protocol ??= "https:";
-  http.Agent.$call(this, options);
+  HttpAgent.$call(this, options);
 
   this.maxCachedSessions = this.options.maxCachedSessions;
   if (this.maxCachedSessions === undefined) this.maxCachedSessions = 100;
@@ -393,7 +414,7 @@ function Agent(options): void {
     list: [],
   };
 }
-$toClass(Agent, "Agent", http.Agent);
+$toClass(Agent, "Agent", HttpAgent);
 Agent.prototype.createConnection = createConnection;
 
 // `"" + value` is "[object ...]" for every value but a string, a Buffer, a TypedArray or an array of those.
@@ -411,6 +432,10 @@ function poolKeyPart(value: unknown): unknown {
   const { pem } = value as { pem?: unknown };
   if (pem != null) return poolKeyPart(pem);
   // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
+  return poolKeyOfIdentity(value);
+}
+
+function poolKeyOfIdentity(value: object) {
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
   if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
   return `[object #${id}]`;
@@ -439,7 +464,7 @@ function pfxPoolKey(pfx: unknown, passphrase: unknown) {
  * Gets a unique name for a set of options.
  */
 Agent.prototype.getName = function getName(options = kEmptyObject) {
-  let name = http.Agent.prototype.getName.$call(this, options);
+  let name = HttpAgent.prototype.getName.$call(this, options);
 
   const {
     ca,
@@ -469,10 +494,13 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
     caFile,
     allowPartialTrustChain,
     secureContext,
+    pskCallback,
   } = options;
 
   name += ":";
+  const caStart = name.length;
   if (ca) name += poolKeyPart(ca);
+  const caIsEmpty = ca && name.length === caStart;
 
   name += ":";
   if (cert) name += poolKeyPart(cert);
@@ -537,6 +565,9 @@ Agent.prototype.getName = function getName(options = kEmptyObject) {
   if (caFile) name += `:caFile=${JSONStringify(caFile)}`;
   if (allowPartialTrustChain) name += ":allowPartialTrustChain";
   if (secureContext) name += `:secureContext=${poolKeyPart(secureContext)}`;
+  if (typeof pskCallback === "function") name += `:pskCallback=${poolKeyOfIdentity(pskCallback)}`;
+  // It trusts nothing, so it can't take what the default roots verified.
+  if (caIsEmpty) name += ":ca=empty";
 
   const perRequestCheckServerIdentity = options[kPerRequestCheckServerIdentity];
   if (perRequestCheckServerIdentity) name += `:${perRequestCheckServerIdentity}`;
@@ -583,6 +614,7 @@ const { shouldUseEnvProxy } = require("node:_http_agent");
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L82-L97
 function Server(options, requestListener): void {
   if (!(this instanceof Server)) return new Server(options, requestListener);
+  if (!serverClassLinked) linkServerClass();
   if (typeof options === "function") {
     requestListener = options;
     options = {};
@@ -590,14 +622,15 @@ function Server(options, requestListener): void {
     options = {};
   } else {
     validateObject(options, "options");
-    options = { ...options };
+    // tls.Server gets the caller's own enumerable options, as in Node. What Node reads by name is still found on the caller's object.
+    options = { __proto__: options, ...options };
   }
   if (!options.ALPNProtocols && !options.ALPNCallback) {
     // http/1.0 is not defined as a Protocol ID in the IANA registry, so
     // ALPN requests are always answered with http/1.1.
     options.ALPNProtocols = ["http/1.1"];
   }
-  http.Server.$call(this, options, requestListener);
+  httpServerParts.initHttpServer!.$call(this, options, requestListener);
   const optionsALPNProtocols = options.ALPNProtocols;
   if (optionsALPNProtocols) {
     require("node:tls").convertALPNProtocols(optionsALPNProtocols, this);
@@ -612,9 +645,49 @@ function Server(options, requestListener): void {
   }
   return this;
 }
-$toClass(Server, "Server", http.Server);
+// https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L115-L122, with the tls.Server link deferred to first use.
+$toClass(Server, "Server", require("node:events"));
+ObjectDefineProperties(Server.prototype, httpServerParts.serverPrototypeDescriptors!);
 // A listener of this class speaks TLS whatever its options hold.
 Server.prototype[isTlsSymbol] = true;
+
+let serverClassLinked = false;
+function linkServerClass() {
+  const TLSServer = require("node:tls").Server;
+  ObjectSetPrototypeOf(Server.prototype, TLSServer.prototype);
+  ObjectSetPrototypeOf(Server, TLSServer);
+  serverClassLinked = true;
+}
+
+// Replaces the accessor with a data property. On a frozen `exports` defineProperty returns false and the accessor stays.
+function materializeServerExport(value) {
+  ReflectDefineProperty(https, "Server", { value, writable: true, configurable: true });
+  return value;
+}
+
+Server.prototype.addContext = function addContext(hostname, context) {
+  const tlsServer = this[tlsSymbol];
+  tlsServer.addContext(hostname, context);
+  const handle = this[serverSymbol];
+  if (handle) addServerName(handle, hostname, tlsServer[kSNIContexts].$get(hostname).context);
+};
+
+Server.prototype.setSecureContext = function setSecureContext(options) {
+  validateObject(options, "options");
+  const tlsServer = this[tlsSymbol];
+  // Inherits, because tls.Server reads each option by name: one that is inherited, a getter or non-enumerable counts, as in Node.
+  tlsServer.setSecureContext({ __proto__: options, ...require("internal/tls").ignoredByHttpsServer });
+  const handle = this[serverSymbol];
+  if (handle) setListenerSecureContext(handle, tlsServer[buntls](null)[0].secureContext);
+};
+
+Server.prototype.getTicketKeys = function getTicketKeys() {
+  return this[tlsSymbol].getTicketKeys();
+};
+
+Server.prototype.setTicketKeys = function setTicketKeys(keys) {
+  this[tlsSymbol].setTicketKeys(keys);
+};
 
 function createServer(options, requestListener) {
   return new Server(options, requestListener);
@@ -628,7 +701,13 @@ var https = {
     timeout: 5000,
     proxyEnv: shouldUseEnvProxy() ? process.env : undefined,
   }),
-  Server,
+  get Server() {
+    if (!serverClassLinked) linkServerClass();
+    return materializeServerExport(Server);
+  },
+  set Server(value) {
+    materializeServerExport(value);
+  },
   createServer,
   get,
   request,

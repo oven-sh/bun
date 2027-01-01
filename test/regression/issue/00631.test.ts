@@ -1,7 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+import { TestRegistry } from "registry";
 import { bunEnv, bunExe, tmpdirSync } from "../../harness.js";
+
+const registry = new TestRegistry().start();
+afterAll(() => registry.stop());
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url };
 
 describe.concurrent("issue/00631", () => {
   it("JSON strings escaped properly", async () => {
@@ -19,7 +24,7 @@ describe.concurrent("issue/00631", () => {
     //  survive the roundtrip
     await using proc = Bun.spawn({
       cmd: [bunExe(), "add", "left-pad"],
-      env: bunEnv,
+      env,
       cwd: testDir,
       stdout: "pipe",
       stderr: "pipe",
@@ -34,7 +39,7 @@ describe.concurrent("issue/00631", () => {
     expect(packageContents).toBe(String.raw`{
   "testRegex": "\\a\n\\b\\",
   "dependencies": {
-    "left-pad": "^1.3.0"
+    "left-pad": "^1.0.0"
   }
 }`);
 

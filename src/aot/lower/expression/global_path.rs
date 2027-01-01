@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use bun_sema::atom::Atom;
+use bun_sema::atom::{Atom, known};
 use bun_sema::hir::ExprId;
 
 use crate::builtins::id::BuiltinId;
@@ -41,7 +41,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         GlobalPathMember { holder, name }
     }
 
-    // The functions of Bun's own modules are created in the scope of the global object, below the `let` and `const` bindings of scripts, so a script that declares `let process` does not shadow the global there.
     fn sees_script_bindings(&self) -> bool {
         match self.file.source.dialect() {
             SourceDialect::Program => true,
@@ -65,8 +64,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn report_global_without_support(&mut self, name: Atom) {
-        let text = self.file.queries.atom_bytes(name);
-        if text == b"ShadowRealm" && self.sees_script_bindings() {
+        if name == known::ShadowRealm && self.sees_script_bindings() {
             let span = self.file.span_at(self.position());
             self.file
                 .diagnostics
@@ -81,7 +79,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let global = self.builder.builtin(BuiltinId::GlobalThis, false);
         self.file.fragment.note_write(key);
         self.builder
-            .prop_set(global, key, mode, value, is_free_name);
+            .prop_set(global, key, mode, value, None, is_free_name);
     }
 
     pub(in crate::lower) fn emit_free_name_delete(&mut self, name: Atom) -> ValueId {

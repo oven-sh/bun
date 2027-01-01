@@ -70,6 +70,10 @@
 
 #include <wtf/Platform.h>
 
+#if !ENABLE(AOT)
+#error "Bun needs a JavaScriptCore with the ahead-of-time compiler. A prebuilt one without it is from a WebKit commit from before every tarball had it"
+#endif
+
 #ifdef __cplusplus
 #if OS(LINUX)
 #include <limits>
@@ -77,17 +81,20 @@
 #include <wtf/PlatformCallingConventions.h>
 #include <JavaScriptCore/JSCJSValue.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/SymbolRegistry.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/StrongSet.h>
 #include <wtf/Ref.h>
 #include <wtf/ThreadSafeRefCounted.h>
+// Parsed before USE_OPENSSL is defined below: it changes the members of WTF::SHA1, and WTF is built without it.
+#include <wtf/SHA1.h>
 #include "RemovableFeatures.h"
-#include "BunWithoutAOT.h"
 #endif
 
-#define ENABLE_WEB_CRYPTO 1
-#define USE_OPENSSL 1
-#define HAVE_RSA_PSS 1
+#if OS(WINDOWS)
+#include <stdint.h>
+typedef intptr_t ssize_t;
+#endif
 
 #if OS(WINDOWS)
 #define BUN_DECLARE_HOST_FUNCTION(name) extern "C" __attribute__((visibility("default"))) JSC_DECLARE_HOST_FUNCTION(name)
@@ -105,6 +112,7 @@ void putDirectNamed(JSC::VM&, JSC::JSObject*, WTF::ASCIILiteral name, JSC::JSVal
 
 // can be nothrow | zero_is_throw | check_slow
 #define ZIG_EXPORT(...)
+// Borrowed for the call only. cppbind.ts emits a safe fn, so every argument value must be accepted.
 #define ZIG_NONNULL
 
 #endif

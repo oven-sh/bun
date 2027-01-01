@@ -30,6 +30,7 @@ describe("bun.intFromFloat function", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/input.css`],
       outdir: dir,
+      allowOverwrite: true,
     });
 
     expect(result.success).toBe(true);
@@ -58,6 +59,7 @@ describe("bun.intFromFloat function", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/input.css`],
       outdir: dir,
+      allowOverwrite: true,
     });
 
     expect(result.success).toBe(true);
@@ -89,6 +91,7 @@ describe("bun.intFromFloat function", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/input.css`],
       outdir: dir,
+      allowOverwrite: true,
     });
 
     expect(result.success).toBe(true);
@@ -126,6 +129,7 @@ describe("bun.intFromFloat function", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/input.css`],
       outdir: dir,
+      allowOverwrite: true,
     });
 
     expect(result.success).toBe(true);

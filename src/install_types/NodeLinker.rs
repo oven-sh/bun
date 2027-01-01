@@ -67,50 +67,19 @@ pub mod npm {
 // `ini` (T3) constructs PnpmMatcher from .npmrc `public-hoist-pattern` /
 // `hoist-pattern`. Moved down from `bun_install` so the npmrc loader does not
 // depend on the full package manager.
-//
-// Calling `bun_jsc::RegularExpression` (tier-6) directly would invert the
-// layering; that edge is broken with link-time `extern "Rust"`
-// (`__bun_regex_*`) defined `#[no_mangle]` in `bun_jsc::regular_expression`.
 // ══════════════════════════════════════════════════════════════════════════
 
 use core::cell::OnceCell;
-use core::ptr::NonNull;
 
 use bun_alloc::Arena;
 use bun_ast as ast;
 use bun_core::escape_reg_exp::escape_reg_exp_for_package_name_matching;
 use bun_core::{String as BunString, StringView, strings};
 
-// LAYERING: `bun_jsc::RegularExpression` (Yarr FFI) lives in a higher tier.
-// The bodies are defined `#[no_mangle]` in
-// `bun_jsc::regular_expression`; declared here as `extern "Rust"` and
-// resolved at link time.
-unsafe extern "Rust" {
-    /// Compile `pattern` with no flags. `None` ⇔ the pattern does not compile.
-    /// Initializes JSC first (idempotent), so it must only run from
-    /// [`RegularExpression::matches`]; see the type's docs.
-    safe fn __bun_regex_compile(pattern: &BunString) -> Option<NonNull<()>>;
-    fn __bun_regex_matches(regex: NonNull<()>, input: &BunString) -> bool;
-    fn __bun_regex_drop(regex: NonNull<()>);
-}
-
-/// Owned, type-erased compiled JSC regex; drops through the vtable.
-// FORWARD_DECL(b0): bun_jsc::RegularExpression — stored as raw NonNull<()>
-// (NOT Box<ZST>: a zero-sized opaque Box is a dangling sentinel that would
-// leak the real JSC allocation and skip its destructor).
-struct CompiledRegularExpression(NonNull<()>);
-
-impl Drop for CompiledRegularExpression {
-    fn drop(&mut self) {
-        // SAFETY: self.0 was produced by `__bun_regex_compile`; runs JSC destructor + free.
-        unsafe { __bun_regex_drop(self.0) }
-    }
-}
-
 /// A package-name pattern, compiled on first use.
 ///
 /// Matchers are built while bunfig.toml / .npmrc load, before the command
-/// initializes JSC. `__bun_regex_compile` initializes JSC, and the first
+/// initializes JSC. Compiling initializes JSC, and the first
 /// `jsc::initialize` of the process fixes JSC's options, so compiling here
 /// would drop the options the command passes later (`bun -p` needs eval mode
 /// to keep the script's completion value, `bun test --isolate` its JIT
@@ -122,21 +91,17 @@ pub struct RegularExpression {
     /// `None` if the pattern failed to compile; it then never matches. The
     /// escaping in [`create_matcher`] leaves Yarr's pattern size limit as the
     /// only way to fail.
-    compiled: OnceCell<Option<CompiledRegularExpression>>,
+    compiled: OnceCell<Option<bun_yarr::OwnedRegularExpression>>,
 }
 
 impl RegularExpression {
     fn matches(&self, input: &BunString) -> bool {
         let compiled = self.compiled.get_or_init(|| {
-            __bun_regex_compile(&StringView::borrow_utf8(&self.source))
-                .map(CompiledRegularExpression)
+            let pattern = StringView::borrow_utf8(&self.source);
+            bun_yarr::__bun_yarr_initialize();
+            bun_yarr::RegularExpression::init(&pattern, bun_yarr::Flags::None)
         });
-        match compiled {
-            // SAFETY: `regex.0` was produced by `__bun_regex_compile` and stays
-            // live until `regex` drops.
-            Some(regex) => unsafe { __bun_regex_matches(regex.0, input) },
-            None => false,
-        }
+        compiled.as_ref().is_some_and(|regex| regex.matches(input))
     }
 }
 
@@ -145,9 +110,16 @@ pub struct PnpmMatcher {
     pub behavior: Behavior,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Polarity {
+    Include,
+    /// The pattern starts with `!`.
+    Exclude,
+}
+
 pub struct Matcher {
     pub(crate) pattern: Pattern,
-    pub is_exclude: bool,
+    pub polarity: Polarity,
 }
 
 pub enum Pattern {
@@ -179,7 +151,7 @@ impl PnpmMatcher {
     // transient UTF-16→UTF-8 transcoding inside `slice`/`string_cloned`.
     pub fn from_expr(
         expr: &ast::Expr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
     ) -> Result<PnpmMatcher, FromExprError> {
         // Scratch arena for `E::String::slice` / `as_string_cloned`.
@@ -193,16 +165,16 @@ impl PnpmMatcher {
         match expr.data {
             ast::ExprData::EString(mut s) => {
                 let matcher = create_matcher(s.slice(&arena));
-                has_include = has_include || !matcher.is_exclude;
-                has_exclude = has_exclude || matcher.is_exclude;
+                has_include = has_include || matcher.polarity == Polarity::Include;
+                has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
                 matchers.push(matcher);
             }
             ast::ExprData::EArray(patterns) => {
                 for pattern_expr in patterns.slice() {
-                    if let Some(pattern) = pattern_expr.as_string_cloned(&arena)? {
+                    if let Some(pattern) = pattern_expr.as_string_cloned(&arena) {
                         let matcher = create_matcher(pattern);
-                        has_include = has_include || !matcher.is_exclude;
-                        has_exclude = has_exclude || matcher.is_exclude;
+                        has_include = has_include || matcher.polarity == Polarity::Include;
+                        has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
                         matchers.push(matcher);
                     } else {
                         log.add_error_opts(
@@ -287,11 +259,11 @@ impl PnpmMatcher {
                 for matcher in self.matchers.iter() {
                     match &matcher.pattern {
                         Pattern::MatchAll => {
-                            matches = !matcher.is_exclude;
+                            matches = matcher.polarity == Polarity::Include;
                         }
                         Pattern::Regex(regex) => {
                             if regex.matches(&name_str) {
-                                matches = !matcher.is_exclude;
+                                matches = matcher.polarity == Polarity::Include;
                             }
                         }
                     }
@@ -305,16 +277,16 @@ impl PnpmMatcher {
 pub fn create_matcher(raw: &[u8]) -> Matcher {
     let mut trimmed = strings::trim(raw, &strings::WHITESPACE_CHARS);
 
-    let mut is_exclude = false;
+    let mut polarity = Polarity::Include;
     if strings::starts_with_char(trimmed, b'!') {
-        is_exclude = true;
+        polarity = Polarity::Exclude;
         trimmed = &trimmed[1..];
     }
 
     if trimmed == b"*" {
         return Matcher {
             pattern: Pattern::MatchAll,
-            is_exclude,
+            polarity,
         };
     }
 
@@ -330,6 +302,6 @@ pub fn create_matcher(raw: &[u8]) -> Matcher {
             source: source.into_boxed_slice(),
             compiled: OnceCell::new(),
         }),
-        is_exclude,
+        polarity,
     }
 }

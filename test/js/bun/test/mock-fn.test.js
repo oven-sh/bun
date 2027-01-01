@@ -3781,6 +3781,11 @@ if (isBun) {
         expect(returns.length).toBe(0);
       });
 
+      test("after mockReturnThis(), returns undefined when a closure calls it without a receiver", () => {
+        const returnsThis = fn().mockReturnThis().getMockImplementation();
+        expect((() => returnsThis())()).toBeUndefined();
+      });
+
       test("is the same function until the mock is configured again, and keeps its value afterwards", () => {
         const mocked = fn().mockReturnValue(1);
         const first = mocked.getMockImplementation();
@@ -3797,6 +3802,12 @@ if (isBun) {
         expect(mocked.mockImplementation(implementation).getMockImplementation()).toBe(implementation);
         expect(mocked.mockReturnValue(4).getMockImplementation()()).toBe(4);
         expect(mocked.mockReset().getMockImplementation()).toBeUndefined();
+      });
+
+      // jest-mock-extended passes its optional implementation on like this.
+      test("is undefined for a mock made with undefined", () => {
+        expect(fn(undefined).getMockImplementation()).toBeUndefined();
+        expect(fn(undefined)()).toBeUndefined();
       });
 
       test("is still undefined after mockImplementation() without a function", () => {

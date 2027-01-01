@@ -52,7 +52,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
             unsigned length = butterfly->length();
             args.ensureCapacity(length);
             for (unsigned i = 0; i < length; ++i) {
-                args.append(butterfly->get(i));
+                args.appendWithCrashOnOverflow(butterfly->get(i));
             }
         } else if (!argumentsValue.isUndefined()) {
             // Otherwise, it's a single argument.
@@ -78,6 +78,9 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
 
     if (asyncContextData) {
         asyncContextData->putInternalField(vm, 0, restoreAsyncContext);
+    } else if (hadException) {
+        // The next immediate is called with no microtask checkpoint in between.
+        defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
     }
 
     return hadException;

@@ -1,0 +1,39 @@
+warning: `is_a` and `is_b` of `S` hold one state: `is_a` and `is_b` are never both `true`
+  --> $DIR/state_reachable.rs:11:16
+   |
+LL |     struct S { is_a: bool, is_b: bool }
+   |                ^^^^
+   |
+note: `is_a` can be `true` from here
+  --> $DIR/state_reachable.rs:13:65
+   |
+LL |     pub fn base(x: bool) -> bool { let mut s = S::new(); if x { s.a() } else { s.b() } s.both() }
+   |                                                                 ^^^^^
+note: `is_b` can be `true` from here
+  --> $DIR/state_reachable.rs:13:80
+   |
+LL |     pub fn base(x: bool) -> bool { let mut s = S::new(); if x { s.a() } else { s.b() } s.both() }
+   |                                                                                ^^^^^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `is_a`, `is_b`
+   = note: `#[warn(bool_cluster)]` on by default
+
+warning: `is_x` and `is_y` of `C` hold one state: `is_x` and `is_y` are never both `true`
+  --> $DIR/state_reachable.rs:18:16
+   |
+LL |     struct C { is_x: Cell<bool>, is_y: Cell<bool> }
+   |                ^^^^
+   |
+note: `is_x` can be `true` from here
+  --> $DIR/state_reachable.rs:20:61
+   |
+LL |     pub fn base(k: bool) -> bool { let c = C::new(); if k { c.x() } else { c.y() } c.both() }
+   |                                                             ^^^^^
+note: `is_y` can be `true` from here
+  --> $DIR/state_reachable.rs:20:76
+   |
+LL |     pub fn base(k: bool) -> bool { let c = C::new(); if k { c.x() } else { c.y() } c.both() }
+   |                                                                            ^^^^^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `is_x`, `is_y`
+
+warning: 2 warnings emitted
+

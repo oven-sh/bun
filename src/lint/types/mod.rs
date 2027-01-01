@@ -118,7 +118,7 @@ pub use signature::{IndexInfo, Signature, SignatureIter, SignatureList, TypePred
 pub use symbol::{SymbolIter, SymbolList, TsSymbol};
 pub use ty::{Literal, TupleTarget, Type, TypeIter, TypeList, TypeStructure};
 
-use crate::ast::File;
+use crate::ast::{File, FileKind};
 use bun_sema::check::services::{
     Child, FileInfo, IndexInfoData, LiteralValue, Location, NodeRef, Relation, SignatureInfo,
     Structure, SymbolInfo, SymbolOp, SymbolRef, SymbolTable, TupleInfo, TypeOp, TypePredicateData,
@@ -178,8 +178,7 @@ absent! {
         file_name: b"",
         is_default_library: false,
         is_from_external_library: false,
-        is_declaration_file: false,
-        is_javascript: false,
+        kind: FileKind::default(),
         package_name: None,
     },
 }
@@ -268,6 +267,8 @@ queries! {
     fn symbol_in_scope(node: NodeRef, meaning: SymbolFlags, name: &[u8]) -> Option<SymbolRef>;
     fn resolve_name(node: NodeRef, name: &[u8], meaning: SymbolFlags, exclude_globals: bool) -> Option<SymbolRef>;
     fn context_free_type_of_freshly_resolved_call(node: NodeRef) -> TypeId;
+    fn type_of_expression_in_context(node: NodeRef, contextual_type: Option<TypeId>) -> TypeId;
+    fn is_context_sensitive(node: NodeRef) -> bool;
 
     // ── types ──
     fn type_flags(ty: TypeId) -> TypeFlags;
@@ -285,6 +286,7 @@ queries! {
     fn type_op(op: TypeOp, ty: TypeId) -> Option<TypeId>;
     fn type_test(test: TypeTest, ty: TypeId) -> bool;
     fn is_related(relation: Relation, source: TypeId, target: TypeId) -> bool;
+    fn is_deeply_nested_type(ty: TypeId, stack: &[TypeId], max_depth: usize) -> bool;
     fn base_types(ty: TypeId) -> &'a [TypeId];
     fn properties_of_type(ty: TypeId) -> &'a [SymbolRef];
     fn property_of_type(ty: TypeId, name: &[u8]) -> Option<SymbolRef>;
@@ -535,7 +537,7 @@ pub fn with_file_and_modules<R>(
 ) -> Option<R> {
     let module = checker.p.files.module(file);
     let (hir, bound) = (checker.hir(file), checker.bound(file));
-    if module.is_lib || hir.ran_out_of_stack || bound.ran_out_of_stack {
+    if module.is_lib() || hir.ran_out_of_stack || bound.ran_out_of_stack {
         return None;
     }
     let path = path.unwrap_or_else(|| module.file_name());

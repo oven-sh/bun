@@ -145,7 +145,7 @@ function functionOption(options, key: string): UserFunction | undefined {
 
 function parameterCount(fn: UserFunction): number {
   const length = fn.length;
-  if (!isInteger(length) || length < 0) throw new TypeError("Expected function.length to be a positive integer");
+  if (!isInteger(length) || length < 0) throw new TypeError("Expected function.length to be a non-negative integer");
   return length;
 }
 
@@ -346,6 +346,11 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
 
 const cachedCount = Symbol.for("Bun.Database.cache.count");
 
+const findEmbeddedFile: (path: string) => Buffer | string | undefined = $bindgen(
+  "node_fs_binding.bind.ts",
+  "findEmbeddedFile",
+);
+
 class Database implements SqliteTypes.Database {
   declare exec: Database["run"];
 
@@ -414,7 +419,16 @@ class Database implements SqliteTypes.Database {
       throw new Error("Cannot open an anonymous database in read-only mode.");
     }
 
-    this.#handle = SQL.open(anonymous ? ":memory:" : filename, flags);
+    try {
+      this.#handle = SQL.open(anonymous ? ":memory:" : filename, flags);
+    } catch (error) {
+      const isReadOnly = (flags & constants.SQLITE_OPEN_READONLY) !== 0;
+      // SQLite opens paths of the disk alone.
+      const file = isReadOnly ? findEmbeddedFile(filename) : undefined;
+      if (file === undefined) throw error;
+      this.#handle =
+        typeof file === "string" ? SQL.open(file, flags) : SQL.deserialize(file, constants.SQLITE_DESERIALIZE_READONLY);
+    }
     this.filename = filename;
   }
 

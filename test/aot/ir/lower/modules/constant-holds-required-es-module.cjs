@@ -12,9 +12,18 @@
 // CALLED: EvaluateModule module=m
 // CALLED-NOT: PropGet
 // CALLED: [[read]] = GetModuleVariable
-// CALLED: [[receiver]] = ModuleNamespace module=m
-// CALLED: = Call {{*}}[[receiver]]
+// CALLED-NOT: ModuleNamespace
+// CALLED: = Call
 // CALLED: Return
+
+// RUN(THIS): lower
+// THIS-LABEL: function {{*}}name="calledWithThis"
+// THIS: EvaluateModule module=m
+// THIS-NOT: PropGet
+// THIS: = GetModuleVariable
+// THIS: [[receiver]] = ModuleNamespace module=m
+// THIS: = Call {{*}}[[receiver]]
+// THIS: Return
 
 // RUN(ABSENT): lower
 // ABSENT-LABEL: function {{*}}name="absent"
@@ -36,6 +45,13 @@
 // MARKER-NOT: PropGet
 // MARKER: = Boolean boolean=true
 // MARKER: Return
+
+// RUN(TAKEN): lower
+// TAKEN-LABEL: function {{*}}name="markerOfWhatIsHandedOn"
+// TAKEN: EvaluateModule module=m
+// TAKEN: = ModuleNamespace module=m
+// TAKEN: = PropGet {{*}}key="__esModule"
+// TAKEN: Return
 
 // RUN(STORED): lower
 // STORED-LABEL: function {{*}}name="storedAgain"
@@ -74,12 +90,23 @@ function called() {
   return all.bump();
 }
 
+function calledWithThis() {
+  const all = require("./imports/reads-this");
+  return all.own();
+}
+
 function handedOn() {
   const all = require("./imports/values");
   return all;
 }
 
 function marker() {
+  const all = require("./imports/nested");
+  return all.__esModule;
+}
+
+// `handedOn` gives the object away, and whoever has it may store the name on it.
+function markerOfWhatIsHandedOn() {
   const all = require("./imports/values");
   return all.__esModule;
 }
@@ -95,4 +122,4 @@ function storedAgain() {
   return all.one;
 }
 
-module.exports = { absent, bound, called, handedOn, marker, ofCommonJs, storedAgain };
+module.exports = { absent, bound, called, calledWithThis, handedOn, marker, markerOfWhatIsHandedOn, ofCommonJs, storedAgain };

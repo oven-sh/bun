@@ -11,6 +11,7 @@
 import { existsSync } from "fs";
 import { bunEnv, bunExe, isCI, isWindows } from "harness";
 import { dirname, join } from "path";
+import { declare } from "../harness/capabilities";
 import { unsupported } from "../harness/commands";
 import { canWriteProgram, findTool, whyNoScriptStarts } from "./find-tools";
 
@@ -22,7 +23,7 @@ export const testaot = process.env.TESTAOT ?? findTool(bunExe(), "testaot");
 // CI packs both wherever Bun has the compiler, and unpacks them in a shard that has one of the tests that start them.
 if (isCI && !isWindows && !unsupported && !(jsc && testaot))
   throw new Error(
-    `There is no jsc or no testaot beside ${bunExe()}: does ../harness/tests-that-start-tools-of-the-engine.ts see how ${Bun.main} imports this file?`,
+    `jsc or testaot is missing next to ${bunExe()}. CI unpacks them only for the test files that ../harness/tests-that-start-tools-of-the-engine.ts finds: check that it recognizes how ${Bun.main} imports this file`,
   );
 export const python = Bun.which("python3");
 export const frontEnd =
@@ -49,3 +50,10 @@ export const scriptSkipReason = whyNoScriptStarts(bunExe(), unsupported, { jsc, 
 export function scriptEnvironment(): Record<string, string | undefined> {
   return { ...bunEnv, JSC: jsc, TESTAOT: testaot, FRONT_END: frontEnd, PLAIN: bunExe() };
 }
+
+declare("jsc", () =>
+  jsc
+    ? undefined
+    : "jsc not found: $JSC is not set, and there is no jsc next to the Bun under test or in build/release-local or build/release",
+);
+declare("AOT shell scripts", () => scriptSkipReason);

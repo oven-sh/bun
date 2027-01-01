@@ -1,5 +1,6 @@
 use super::id_length::key_identifier;
 use bun_lint::linter::GlobalVariable;
+use bun_lint::linter::globals::{LibDefinition, Meaning};
 use bun_lint::prelude::*;
 use bun_lint::source::ByName;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -65,7 +66,7 @@ fn is_in_assignment_to_property(member: Expr<'_>, name: &[u8]) -> bool {
         return false;
     }
     // oxlint only looks at the assignment target.
-    if member.file().language().is_oxlint {
+    if member.file().language().is_oxlint() {
         return target == member;
     }
     match target.kind() {
@@ -81,9 +82,9 @@ fn is_in_assignment_to_property(member: Expr<'_>, name: &[u8]) -> bool {
 /// `node.type === "PropertyDefinition"`
 fn is_property_definition(member: Member<'_>) -> bool {
     // oxlint treats an abstract field and an `accessor` like any other field.
-    let others = match member.file().language().is_oxlint {
-        true => Flags::empty(),
-        false => Flags::ABSTRACT | Flags::ACCESSOR,
+    let others = match member.file().language().tool() {
+        Tool::Oxlint => Flags::empty(),
+        Tool::Eslint => Flags::ABSTRACT | Flags::ACCESSOR,
     };
     member.kind() == MemberKind::Property && !member.is_signature() && !member.flags().intersects(others)
 }
@@ -92,7 +93,7 @@ fn is_property_definition(member: Member<'_>) -> bool {
 /// options of an `import()`, oxlint only counts `with` and the keys of the object that's its value.
 fn is_key_of_import_attribute<'a>(prop: Prop<'a>, name: Name<'a>, object: Expr<'a>) -> bool {
     let is_key = is_import_attribute_key(prop);
-    if !is_key || !prop.file().language().is_oxlint {
+    if !is_key || !prop.file().language().is_oxlint() {
         return is_key;
     }
     let is_options = |it: Expr<'a>| matches!(it.parent(), Node::Expr(parent) if parent.tag() == ExprTag::ImportCall);
@@ -108,9 +109,9 @@ fn is_key_of_import_attribute<'a>(prop: Prop<'a>, name: Name<'a>, object: Expr<'
 /// True if `reference`, which nothing in the file declares, resolves to `global`.
 fn resolves_to(reference: Reference<'_>, global: &GlobalVariable<'_>) -> bool {
     reference.symbol().is_none()
-        && (!global.is_only_in_lib
-            || (reference.is_value() && global.is_value)
-            || (reference.is_type() && global.is_type))
+        && (global.lib != LibDefinition::Sole
+            || (reference.is_value() && global.accepts(Meaning::Value))
+            || (reference.is_type() && global.accepts(Meaning::Type)))
 }
 
 /// ESLint's `isReferenceToGlobalVariable`: the user has no control over the name.
@@ -198,7 +199,7 @@ impl IdMatch {
         }
         if is_assignment_target(object) {
             // oxlint checks a computed key there like anywhere else.
-            if e.file().language().is_oxlint && matches!(key.kind(), KeyKind::Computed(it) if it == e) {
+            if e.file().language().is_oxlint() && matches!(key.kind(), KeyKind::Computed(it) if it == e) {
                 return !self.only_declarations;
             }
             let key_equals_value = key_identifier(key) == Some(name)
@@ -218,7 +219,7 @@ impl IdMatch {
     /// True if the identifier `e`, named `name`, is checked in its position.
     fn checks_reference<'a>(&self, e: Expr<'a>, name: Name<'a>, state: &mut State<'a>) -> bool {
         // oxlint looks through type-only wrappers: `a as T`, `a!`.
-        let is_oxlint = e.file().language().is_oxlint;
+        let is_oxlint = e.file().language().is_oxlint();
         let mut e = e;
         while is_oxlint
             && let Node::Expr(parent) = e.parent()
@@ -274,9 +275,9 @@ impl IdMatch {
         if let Some(name) = e.as_ident()
             && self.is_invalid(name, cx)
             // For oxc the `A` of `<A />` and `<A.b />` is a reference, and `A.b` isn't a member expression.
-            && match (e.is_jsx_tag_name(), cx.language().is_oxlint) {
-                (true, true) => !self.only_declarations,
-                (true, false) => false,
+            && match (e.is_jsx_tag_name(), cx.language().tool()) {
+                (true, Tool::Oxlint) => !self.only_declarations,
+                (true, Tool::Eslint) => false,
                 (false, _) => self.checks_reference(e, name, &mut cx.state),
             }
             && !is_reference_to_global_variable(e)
@@ -325,7 +326,7 @@ impl IdMatch {
         let is_checked = match pat.parent() {
             // For oxlint an index signature's parameter has no name.
             Node::Param(param)
-                if cx.language().is_oxlint && param.func().is_some_and(|it| it.kind() == FnKind::IndexSignature) =>
+                if cx.language().is_oxlint() && param.func().is_some_and(|it| it.kind() == FnKind::IndexSignature) =>
             {
                 false
             }
@@ -356,7 +357,7 @@ impl IdMatch {
         };
         if is_checked {
             // For oxlint the type annotation isn't part of the span.
-            let report_span = if cx.language().is_oxlint { pat.span() } else { estree_span(pat.into()) };
+            let report_span = if cx.language().is_oxlint() { pat.span() } else { estree_span(pat.into()) };
             self.report(report_span, name.bytes(), cx);
         }
     }
@@ -499,7 +500,7 @@ impl IdMatch {
             // type.
             TypeKind::Ref { name, .. }
                 if name.len() > 1
-                    && !cx.language().is_oxlint
+                    && !cx.language().is_oxlint()
                     && estree_type_name(ty.into()) != "TSTypeReference" =>
             {
                 if !self.checks_properties {

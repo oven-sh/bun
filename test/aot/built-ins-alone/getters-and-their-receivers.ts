@@ -19,6 +19,7 @@ const otherInstances = [
   'import { statfsSync } from "node:fs";\nstatfsSync(".")',
   'import { readdirSync } from "node:fs";\nreaddirSync("/", { withFileTypes: true })[0]',
   'import { opendirSync } from "node:fs";\nconst folder = opendirSync("/");\nfolder.closeSync();\nfolder',
+  'new Bun.RedisClient("redis://127.0.0.1:1", { autoReconnect: false })',
   'new File(["a"], "n")',
   "new FormData()",
   'new MessageEvent("x", { data: { a: 1 }, ports: [] })',
@@ -48,6 +49,7 @@ const otherInstances = [
   `${temporary}\nnew Bun.FileSystemRouter({ style: "nextjs", dir: folder }).match("/a")`,
   'await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign"])',
   'new Bun.S3Client({}).file("a")',
+  "new Bun.RedisClient()",
 ];
 
 /** The message of the TypeError for a receiver that is no Script prints the receiver, which inherits the getter. */

@@ -6,6 +6,10 @@ use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
 
+use bun_core::String as BunString;
+
+pub enum LinkedSignatures {}
+
 /// `JSC::Yarr::Flags`
 pub mod flags {
     pub const HAS_INDICES: u16 = 1 << 0;
@@ -16,6 +20,21 @@ pub mod flags {
     pub const UNICODE: u16 = 1 << 5;
     pub const UNICODE_SETS: u16 = 1 << 6;
     pub const STICKY: u16 = 1 << 7;
+}
+
+#[repr(u16)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum Flags {
+    None = 0,
+
+    HasIndices = flags::HAS_INDICES,
+    Global = flags::GLOBAL,
+    IgnoreCase = flags::IGNORE_CASE,
+    Multiline = flags::MULTILINE,
+    DotAll = flags::DOT_ALL,
+    Unicode = flags::UNICODE,
+    UnicodeSets = flags::UNICODE_SETS,
+    Sticky = flags::STICKY,
 }
 
 /// `JSC::Yarr::offsetNoMatch`: where a group starts that took no part in the match.
@@ -61,29 +80,55 @@ unsafe extern "C" {
         flags: u16,
         offsets_size: &mut u32,
         refusal: &mut u8,
-    ) -> *mut c_void;
+    ) -> Option<OwnedRegularExpression>;
     fn Yarr__RegularExpression__exec(
-        this: *mut c_void,
+        this: *mut RegularExpression,
         characters: *const c_void,
         length: u32,
         is_8_bit: bool,
         start: u32,
         offsets: *mut u32,
     ) -> bool;
-    fn Yarr__RegularExpression__deinit(this: *mut c_void);
+    fn Yarr__RegularExpression__deinit(this: *mut RegularExpression);
+    safe fn Yarr__RegularExpression__init(
+        pattern: &BunString,
+        flags: Flags,
+    ) -> OwnedRegularExpression;
+    safe fn Yarr__RegularExpression__isValid(this: &RegularExpression) -> bool;
+    safe fn Yarr__RegularExpression__matches(this: &RegularExpression, string: &BunString) -> i32;
 }
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Starts JavaScriptCore if nothing has: a match reads its options. Defined in `bun_jsc`, which is above this crate.
-    safe fn __bun_yarr_initialize();
+    pub fn __bun_yarr_initialize();
 }
 
-/// The C++ object: the bytecode of a pattern, and what a match of it can go back to. So one match at a time.
-struct Instance(NonNull<c_void>);
+bun_opaque::opaque_handle! {
+    /// The C++ object: the bytecode of a pattern, and what a match of it can go back to. So one match at a time.
+    pub struct RegularExpression;
+}
+bun_opaque::owned_handle! {
+    pub OwnedRegularExpression(RegularExpression) => #[inline] Yarr__RegularExpression__deinit;
+}
 
-impl Instance {
+impl RegularExpression {
+    /// `None` if the pattern is not valid.
+    #[inline]
+    pub fn init(pattern: &BunString, flags: Flags) -> Option<OwnedRegularExpression> {
+        let regex = Yarr__RegularExpression__init(pattern, flags);
+        Yarr__RegularExpression__isValid(&regex).then_some(regex)
+    }
+
+    /// Simple boolean matcher
+    #[inline]
+    pub fn matches(&self, str: &BunString) -> bool {
+        Yarr__RegularExpression__matches(self, str) >= 0
+    }
+}
+
+impl OwnedRegularExpression {
     /// With how long the `offsets` of a match have to be.
-    fn new(pattern: Text<'_>, bits: u16) -> Result<(Instance, u32), Error> {
+    fn new(pattern: Text<'_>, bits: u16) -> Result<(OwnedRegularExpression, u32), Error> {
         let Some((characters, length, is_8_bit)) = pattern.parts() else {
             return Err(Error::TooLarge);
         };
@@ -99,50 +144,51 @@ impl Instance {
                 &mut refusal,
             )
         };
-        match (NonNull::new(handle), refusal) {
-            (Some(handle), _) => Ok((Instance(handle), offsets_len)),
+        match (handle, refusal) {
+            (Some(handle), _) => Ok((handle, offsets_len)),
             (None, 1) => Err(Error::TooLarge),
             (None, 2) => Err(Error::UnknownProperty),
             (None, _) => Err(Error::Syntax),
         }
     }
 
+    #[inline]
+    pub fn leak(self) -> &'static RegularExpression {
+        // SAFETY: `into_raw` skips `Drop`, so the object is never freed.
+        unsafe { &*self.into_raw() }
+    }
+
     /// For a [`Place`].
-    fn into_raw(self) -> *mut c_void {
+    fn into_raw(self) -> *mut RegularExpression {
         core::mem::ManuallyDrop::new(self).0.as_ptr()
     }
 }
 
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // SAFETY: made by `Yarr__RegularExpression__compile`, and nothing uses it after this.
-        unsafe { Yarr__RegularExpression__deinit(self.0.as_ptr()) }
-    }
-}
-
-/// Where an [`Instance`] that nobody is using waits, or null.
+/// A pool slot that owns an idle [`OwnedRegularExpression`], or is null.
 #[derive(Debug, Default)]
-struct Place(AtomicPtr<c_void>);
+struct Place(AtomicPtr<RegularExpression>);
 
 impl Place {
     /// Whichever thread put it there: nothing in the C++ object belongs to the thread that made it or ran it last.
     #[inline]
-    fn take(&self) -> Option<Instance> {
+    fn take(&self) -> Option<OwnedRegularExpression> {
         if self.0.load(Ordering::Relaxed).is_null() {
             return None;
         }
-        NonNull::new(self.0.swap(null_mut(), Ordering::Acquire)).map(Instance)
+        NonNull::new(self.0.swap(null_mut(), Ordering::Acquire)).map(OwnedRegularExpression)
     }
 
     /// Gives it back if the place is taken.
     #[inline]
-    fn put(&self, instance: Instance) -> Option<Instance> {
+    fn put(&self, instance: OwnedRegularExpression) -> Option<OwnedRegularExpression> {
         if !self.0.load(Ordering::Relaxed).is_null() {
             return Some(instance);
         }
         let raw = instance.into_raw();
         let put = (self.0).compare_exchange(null_mut(), raw, Ordering::Release, Ordering::Relaxed);
-        put.err().and_then(|_| NonNull::new(raw)).map(Instance)
+        put.err()
+            .and_then(|_| NonNull::new(raw))
+            .map(OwnedRegularExpression)
     }
 }
 
@@ -157,7 +203,7 @@ impl Drop for Place {
 #[repr(align(128))]
 struct Apart(Place);
 
-/// How often a thread looks for an [`Instance`] that has come back, if it cannot make one: for four seconds, as long as Yarr itself tries.
+/// How many times a thread that cannot compile an instance checks the pool: four seconds, as long as Yarr itself tries.
 const PATIENCE: u32 = 4096;
 
 /// The characters of a pattern.
@@ -167,7 +213,7 @@ enum Pattern {
     Utf16(Box<[u16]>),
 }
 
-/// A pattern that is compiled. It does not change, and threads can share it: each that searches has an [`Instance`] to itself meanwhile.
+/// A compiled pattern. It is immutable and `Sync`: each search has exclusive use of an [`OwnedRegularExpression`].
 #[derive(Debug)]
 pub struct Compiled {
     pattern: Pattern,
@@ -188,7 +234,7 @@ impl Compiled {
         if bits >> 8 != 0 || bits & both == both {
             return Err(Error::Syntax);
         }
-        let (instance, offsets_len) = Instance::new(pattern, bits)?;
+        let (instance, offsets_len) = OwnedRegularExpression::new(pattern, bits)?;
         Ok(Compiled {
             pattern: match pattern {
                 Text::Latin1(it) => Pattern::Latin1(it.into()),
@@ -245,7 +291,7 @@ impl Compiled {
                 Pattern::Utf16(it) => Text::Utf16(it),
             };
             // It can fail where the first did not: with less of the stack left. One is only freed when it finds no place, so another comes back.
-            match Instance::new(pattern, self.bits) {
+            match OwnedRegularExpression::new(pattern, self.bits) {
                 Ok((instance, offsets_len)) => {
                     debug_assert_eq!(offsets_len, self.offsets_len);
                     return Some(Taken::new(self, instance));
@@ -259,7 +305,7 @@ impl Compiled {
 
     /// One that finds no place is freed.
     #[inline]
-    fn put(&self, instance: Instance) {
+    fn put(&self, instance: OwnedRegularExpression) {
         match self.more.get() {
             None => {
                 // Only the first instance is ever there: the others are made, and put back, by threads that see `more`. This thread has it.
@@ -270,7 +316,7 @@ impl Compiled {
         }
     }
 
-    fn put_in(more: &[Apart], instance: Instance) {
+    fn put_in(more: &[Apart], instance: OwnedRegularExpression) {
         let mut instance = Some(instance);
         for place in Self::from_home(more) {
             let Some(it) = instance.take() else { break };
@@ -308,15 +354,15 @@ impl Compiled {
     }
 }
 
-/// An [`Instance`] that a thread has to itself. It goes back when this is dropped.
+/// An [`OwnedRegularExpression`] that one thread uses exclusively. `Drop` returns it to the pool.
 struct Taken<'a> {
     of: &'a Compiled,
-    handle: NonNull<c_void>,
+    handle: NonNull<RegularExpression>,
 }
 
 impl<'a> Taken<'a> {
     #[inline]
-    fn new(of: &'a Compiled, instance: Instance) -> Self {
+    fn new(of: &'a Compiled, instance: OwnedRegularExpression) -> Self {
         let handle = core::mem::ManuallyDrop::new(instance).0;
         Taken { of, handle }
     }
@@ -325,6 +371,6 @@ impl<'a> Taken<'a> {
 impl Drop for Taken<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.of.put(Instance(self.handle));
+        self.of.put(OwnedRegularExpression(self.handle));
     }
 }

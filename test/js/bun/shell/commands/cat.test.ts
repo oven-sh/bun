@@ -123,3 +123,34 @@ test.skipIf(isWindows)("cat (builtin) stops reading while nothing takes its outp
   expect(taken).toBeLessThan(limit / 4);
   expect(await proc.exited).toBe(0);
 });
+
+test("cat (builtin) does not take an empty operand for the working directory", async () => {
+  expect(await runScript(`cat "" 2>&1`, "", true)).toEqual({
+    stdout: "cat: No such file or directory\nexit=1\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.skipIf(!isWindows)("cat (builtin) leaves the rest of stdin to the next command after a write error", async () => {
+  using dir = tempDir("shell-cat-write-error", {
+    input: Buffer.alloc(1 << 20),
+    output: "",
+    "count.js": `console.error(require("fs").readFileSync(0).length > 1 << 19);`,
+  });
+  const readOnly = openSync(join(String(dir), "output"), "r");
+  try {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", "await Bun.$`cat; ${process.execPath} count.js`"],
+      env: builtinEnv,
+      cwd: String(dir),
+      stdin: Bun.file(join(String(dir), "input")),
+      stdout: readOnly,
+      stderr: "pipe",
+    });
+    expect(await proc.stderr.text()).toBe("true\n");
+    expect(await proc.exited).toBe(0);
+  } finally {
+    closeSync(readOnly);
+  }
+});

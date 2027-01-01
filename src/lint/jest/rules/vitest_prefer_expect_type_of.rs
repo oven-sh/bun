@@ -35,7 +35,7 @@ fn run<'a>(possible_jest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
         && let ExprKind::Unary { op: UnOp::Typeof, operand } = typeof_expression.kind()
         && !typeof_expression.is_parenthesized()
         && expect_call.matcher().is_some_and(|it| it.is_name_equal("toBe") || it.is_name_equal("toEqual"))
-        && let Some(type_expected) = expect_call.matcher_arguments.and_then(List::first)
+        && let Some(type_expected) = expect_call.matcher_arguments().and_then(List::first)
         && type_expected.tag() != ExprTag::Spread
     {
         let file = ctx.file;

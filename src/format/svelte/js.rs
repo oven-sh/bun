@@ -3,7 +3,7 @@
 use super::ast::{Expression, ExpressionKind, Span};
 use super::parser::{Js, ParsedExpression, Statement};
 use crate::html::js::Parse;
-use crate::options::{Goal, ParsePart, Part};
+use crate::options::{Goal, ParsePart, Part, ScriptLanguage};
 use bun_lint::ast::walk::{Visitor, walk};
 use bun_lint::ast::{BinOp, Expr, ExprKind, File, FnBody, Node, Stmt, StmtKind, VarKind};
 
@@ -12,7 +12,7 @@ pub(crate) struct FromParser<'p> {
     pub(crate) parse: Parse<'p>,
     /// Parses the code at a given offset in the component.
     pub(crate) parse_part: ParsePart<'p>,
-    pub(crate) is_typescript: bool,
+    pub(crate) language: ScriptLanguage,
     /// Parsing a part ran out of stack.
     pub(crate) is_nested_too_deeply: bool,
     /// Offset of the last error, if that error is TypeScript-only syntax in JavaScript.
@@ -90,7 +90,7 @@ fn assertion_at_end(e: Expr<'_>) -> Option<(u32, u32)> {
 
 /// Finds the errors that acorn reports and TypeScript's parser leaves to the checker.
 struct EarlyErrors {
-    is_typescript: bool,
+    language: ScriptLanguage,
     /// Number of non-arrow functions and classes that enclose the current node.
     depth: u32,
     first_error: Option<u32>,
@@ -142,7 +142,9 @@ impl<'a> Visitor<'a> for EarlyErrors {
             ExprKind::Ident(_) => (e.text() == b"yield").then(|| e.span().start),
             ExprKind::As { .. } | ExprKind::AsConst(_) if e.is_angle_bracket_assertion() => {
                 let start = e.span().start;
-                if !self.is_typescript && self.first_assertion.is_none_or(|it| start < it) {
+                if self.language == ScriptLanguage::JavaScript
+                    && self.first_assertion.is_none_or(|it| start < it)
+                {
                     self.first_assertion = Some(start);
                 }
                 None
@@ -152,7 +154,9 @@ impl<'a> Visitor<'a> for EarlyErrors {
             | ExprKind::AsConst(expr)
             | ExprKind::NonNull(expr) => {
                 let end = expr.outer_span().end;
-                if !self.is_typescript && self.first_typescript_operator.is_none_or(|it| end < it) {
+                if self.language == ScriptLanguage::JavaScript
+                    && self.first_typescript_operator.is_none_or(|it| end < it)
+                {
                     self.first_typescript_operator = Some(end);
                 }
                 None
@@ -171,9 +175,9 @@ impl<'a> Visitor<'a> for EarlyErrors {
 
 impl FromParser<'_> {
     fn path(&self) -> &'static [u8] {
-        match self.is_typescript {
-            true => b"dummy.ts",
-            false => b"dummy.js",
+        match self.language {
+            ScriptLanguage::TypeScript => b"dummy.ts",
+            ScriptLanguage::JavaScript => b"dummy.js",
         }
     }
 
@@ -185,18 +189,21 @@ impl FromParser<'_> {
         goal: Goal,
         read: impl for<'b> Fn(&'b File<'b>, Stmt<'b>, u32) -> Option<R>,
     ) -> Result<R, usize> {
-        let is_typescript = self.is_typescript || goal == Goal::Type;
+        let language = match goal {
+            Goal::Type => ScriptLanguage::TypeScript,
+            Goal::Expression | Goal::Declaration => self.language,
+        };
         loop {
             let part = Part {
                 goal,
                 from: at as u32,
                 until: until as u32,
-                is_typescript,
+                language,
             };
             let (mut result, mut stops_at, mut typescript_at) = (Err(at), None, None);
             let parsed = (self.parse_part)(part, &mut |file, end| {
                 let mut early = EarlyErrors {
-                    is_typescript,
+                    language,
                     depth: 0,
                     first_error: None,
                     first_typescript_operator: None,
@@ -209,7 +216,8 @@ impl FromParser<'_> {
                     .chain(early.first_assertion)
                     .min()
                     .filter(|it| {
-                        !is_typescript && early.first_error.is_none_or(|error| *it < error)
+                        language == ScriptLanguage::JavaScript
+                            && early.first_error.is_none_or(|error| *it < error)
                     })
                     .map(|it| at + it as usize);
                 result = match (early.first_error, file.body().iter().next()) {
@@ -245,7 +253,7 @@ impl FromParser<'_> {
         read: impl for<'b> Fn(&'b File<'b>, StmtKind<'b>) -> Option<R>,
     ) -> Result<R, usize> {
         let (mut result, mut typescript_at) = (None, None);
-        self.parse.call(self.path(), program, false, &mut |file| {
+        self.parse.module(self.path(), program, &mut |file| {
             typescript_at = file.first_typescript_syntax_in_javascript();
             if !file.has_parse_errors() && typescript_at.is_none() {
                 result = (file.body().iter().next()).and_then(|it| read(file, it.kind()));
@@ -257,8 +265,8 @@ impl FromParser<'_> {
 }
 
 impl Js for FromParser<'_> {
-    fn start(&mut self, is_typescript: bool) {
-        self.is_typescript = is_typescript;
+    fn start(&mut self, language: ScriptLanguage) {
+        self.language = language;
     }
 
     fn expression_at(&mut self, text: &[u8], at: usize) -> Result<ParsedExpression, usize> {
@@ -290,7 +298,7 @@ impl Js for FromParser<'_> {
         const BEFORE: &[u8] = b"_=";
         let program = [BEFORE, text.get(at..until).unwrap_or_default()].concat();
         let mut ends = Vec::new();
-        self.parse.call(self.path(), &program, false, &mut |file| {
+        self.parse.module(self.path(), &program, &mut |file| {
             let Some(StmtKind::Expr(whole)) = file.body().iter().next().map(|it| it.kind()) else {
                 return;
             };

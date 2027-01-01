@@ -35,9 +35,7 @@ impl Framework {
         ];
         let mut built_in_modules = StringArrayHashMap::new();
         for (path, code) in built_in {
-            bun_core::handle_oom(
-                built_in_modules.put(path, BuiltInModule::Code(Cow::Borrowed(code))),
-            );
+            built_in_modules.put(path, BuiltInModule::Code(Cow::Borrowed(code)));
         }
 
         Framework {
@@ -87,12 +85,12 @@ impl Framework {
             fw.react_fast_refresh = Some(ReactFastRefresh {
                 import_source: Utf8Bytes::Borrowed(b"react-refresh/runtime/index.js"),
             });
-            bun_core::handle_oom(fw.built_in_modules.put(
+            fw.built_in_modules.put(
                 b"react-refresh/runtime/index.js",
                 BuiltInModule::Code(Cow::Borrowed(
                     bun_zstd::embed_compressed!(codegen "node-fallbacks/react-refresh.js"),
                 )),
-            ));
+            );
         }
 
         fw
@@ -103,21 +101,19 @@ impl Framework {
     /// server components.
     pub(crate) fn bake_pages(resolver: &mut bun_resolver::Resolver) -> Framework {
         let mut fw = Self::auto(resolver, Vec::new());
-        bun_core::handle_oom(fw.built_in_modules.put(
+        fw.built_in_modules.put(
             b"bun-bake-react/client.tsx",
             // Browser-side source: compressed in release builds.
             BuiltInModule::Code(Cow::Borrowed(bun_zstd::embed_compressed!(
                 src "runtime/bake/bun-bake-react/client.tsx"
             ))),
-        ));
-        bun_core::handle_oom(
-            fw.built_in_modules.put(
-                b"bun-bake-react/server.tsx",
-                BuiltInModule::Code(Cow::Borrowed(
-                    bun_core::runtime_embed_file!(Src, "runtime/bake/bun-bake-react/server.tsx")
-                        .as_bytes(),
-                )),
-            ),
+        );
+        fw.built_in_modules.put(
+            b"bun-bake-react/server.tsx",
+            BuiltInModule::Code(Cow::Borrowed(
+                bun_core::runtime_embed_file!(Src, "runtime/bake/bun-bake-react/server.tsx")
+                    .as_bytes(),
+            )),
         );
         fw.file_system_router_types.push(FileSystemRouterType {
             root: Utf8Bytes::Borrowed(b"app/pages"),
@@ -139,7 +135,7 @@ impl Framework {
         fw
     }
 
-    pub(crate) fn add_react_install_command_note(log: &mut bun_ast::Log) {
+    pub(crate) fn add_react_install_command_note(log: &bun_ast::Log) {
         log.add_msg(bun_ast::Msg {
             kind: bun_ast::Kind::Note,
             data: bun_ast::range_data(
@@ -161,7 +157,7 @@ fn resolve_or_null(r: &mut bun_resolver::Resolver, path: &[u8]) -> Option<Utf8By
     match resolve_path(r, path) {
         Ok(resolved) => Some(resolved),
         Err(_) => {
-            r.log_mut().reset();
+            r.log.reset();
             None
         }
     }

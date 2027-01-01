@@ -5,13 +5,14 @@
 use crate::bunfig::BunfigRule;
 use crate::cli::{Options, Wildcard};
 use crate::configs::{CATEGORIES, is_category, plugin_longhand, severity_name};
-use crate::print_config::object;
 use crate::{Linter, fs, paths};
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::Plugin as JsPlugin;
+use bun_lint::json::object;
+use bun_lint::language::Tool;
 use bun_lint::linter::{
-    Missing, NamedPlugin, Registry, RuleId, Step, mistake_in_options, oxlint_category,
+    EntryPart, Missing, NamedPlugin, Registry, RuleId, Step, mistake_in_options, oxlint_category,
     parse_rule_id, severity_of, write_json,
 };
 use bun_lint::options::Json;
@@ -193,17 +194,16 @@ pub(crate) fn invalid_severity(rule: &[u8], invalid_value: &Json) -> Vec<u8> {
 
 /// Returns the first mistake in `[lint.rules]`, `--rule`, `-A` / `-W` / `-D` or the `rules` of `[[lint.overrides]]`: an
 /// unknown rule, an invalid severity, or options the rule doesn't accept. Turning off a rule that Bun left out on
-/// purpose is fine. `plugins` holds the loaded JavaScript plugins. `only_plugin_rules` is set if there's a config file,
-/// whose tool has its own messages for the other rules. `Some(true)` means the tool is ESLint, which doesn't validate a
-/// rule that's off.
+/// purpose is fine. `plugins` holds the loaded JavaScript plugins. `config_tool` is set if there's a config file. Only
+/// the plugins' rules are checked then, because the tool has its own messages for the other rules.
 pub(crate) fn check_rules(
     linter: &Linter,
     options: &Options,
     plugins: &[NamedPlugin],
-    only_plugin_rules: Option<bool>,
+    config_tool: Option<Tool>,
 ) -> Result<(), Mistake> {
     let check = |rules: &[(Vec<u8>, Json)], rule_locations: &[BunfigRule]| {
-        check(linter, plugins, rules, rule_locations, only_plugin_rules)
+        check(linter, plugins, rules, rule_locations, config_tool)
     };
     let filters = options.filters.iter().filter(|it| !is_category(&it.1));
     let filters: Vec<(Vec<u8>, Json)> = filters
@@ -214,7 +214,7 @@ pub(crate) fn check_rules(
     for it in &options.overrides {
         check(&it.rules, &it.rule_locations)?;
     }
-    if only_plugin_rules.is_some() {
+    if config_tool.is_some() {
         return Ok(());
     }
     let override_wildcards = options.overrides.iter().flat_map(|it| &it.wildcards);
@@ -256,7 +256,7 @@ fn check(
     plugins: &[NamedPlugin],
     rules: &[(Vec<u8>, Json)],
     rule_locations: &[BunfigRule],
-    only_plugin_rules: Option<bool>,
+    config_tool: Option<Tool>,
 ) -> Result<(), Mistake> {
     let registry = linter.registry();
     for (at, (id, setting)) in rules.iter().enumerate() {
@@ -279,7 +279,8 @@ fn check(
         let (prefix, name) = parse_rule_id(id);
         if let Some((plugin, _)) = plugins.iter().find(|it| *it.0.name == *prefix) {
             let Some(rule) = plugin.rule(name) else {
-                if only_plugin_rules == Some(true) && severity == Some(Severity::Off) {
+                // ESLint doesn't validate a rule that's off.
+                if config_tool == Some(Tool::Eslint) && severity == Some(Severity::Off) {
                     continue;
                 }
                 return Err(Mistake {
@@ -307,13 +308,14 @@ fn check(
                             .collect();
                         return Err(Mistake {
                             message: [b"Invalid options for ", &id[..], b"\n", &lines].concat(),
-                            at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], false)),
+                            at: rule_location
+                                .map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
                         });
                     }
                 },
             }
         }
-        if only_plugin_rules.is_some() {
+        if config_tool.is_some() {
             continue;
         }
         let found = registry.find_by_any_name(id);
@@ -354,14 +356,14 @@ fn check(
             let path: Vec<Step> = after_severity.collect();
             return Err(Mistake {
                 message: mistake.message,
-                at: rule_location.map(|it| it.offsets.find(&path, mistake.is_about_key)),
+                at: rule_location.map(|it| it.offsets.find(&path, mistake.part)),
             });
         }
         // Some errors get past the schema, like an invalid selector or regular expression.
         if let Some(Err(thrown)) = entry.map(|it| linter.validate(it, given)) {
             return Err(Mistake {
                 message: [b"Invalid options for ", &id[..], b"\n  ", &thrown].concat(),
-                at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], false)),
+                at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
             });
         }
     }
@@ -400,7 +402,7 @@ fn turns_on_typed_rule(registry: &Registry, object: &Json) -> bool {
         };
         let needs_types = registry
             .find_by_any_name(name)
-            .is_some_and(|it| it.meta.requires_types);
+            .is_some_and(|it| it.meta.needs_types());
         needs_types && severity.is_some_and(|it| it != Severity::Off)
     })
 }
@@ -463,7 +465,7 @@ pub(crate) fn split_pairs(registry: &Registry, objects: Vec<Json>, types: Types)
             let given = for_typescript.as_array().and_then(|it| it.get(1..));
             let accepts_options =
                 |it| mistake_in_options(it, b"", given.unwrap_or_default()).is_none();
-            let can_run = has_types || !extension.requires_types;
+            let can_run = has_types || !extension.needs_types();
             let (runs, rests) =
                 match can_run && (accepts_options(extension) || !accepts_options(base)) {
                     true => (extension, base),
@@ -503,7 +505,7 @@ pub(crate) fn split_pairs(registry: &Registry, objects: Vec<Json>, types: Types)
         first.retain(|it| it.0 != b"rules");
         first.push((b"rules".to_vec(), Json::Object(everywhere)));
         split.push(Json::Object(first));
-        split.push(crate::print_config::object(second));
+        split.push(bun_lint::json::object(second));
     }
     split
 }

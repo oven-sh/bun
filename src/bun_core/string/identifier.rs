@@ -26,9 +26,26 @@ use crate::strings::{CodePoint, CodepointIterator, Cursor};
 /// and the two-stage Unicode tables it bottoms out in, and
 /// `CodepointIterator` lives in this crate.
 pub fn is_identifier(text: &[u8]) -> bool {
-    if text.is_empty() {
+    static IS_ASCII_PART: [bool; 256] = {
+        let mut table = [false; 256];
+        let mut byte = 0u8;
+        while byte < 0x80 {
+            table[byte as usize] = byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+            byte += 1;
+        }
+        table
+    };
+    let Some(first) = text.first() else {
         return false;
+    };
+    if !first.is_ascii_digit() && text.iter().all(|byte| IS_ASCII_PART[*byte as usize]) {
+        return true;
     }
+    !text.is_ascii() && is_unicode_identifier(text)
+}
+
+#[cold]
+fn is_unicode_identifier(text: &[u8]) -> bool {
     let iter = CodepointIterator::init(text);
     let mut cursor = Cursor::default();
     if !iter.next(&mut cursor) || !is_identifier_start(cursor.c) {

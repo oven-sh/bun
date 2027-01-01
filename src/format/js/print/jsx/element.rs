@@ -1,6 +1,6 @@
 use super::child_list::{FormatChildrenResult, format_children};
 use super::opening_element::FormatOpeningElement;
-use super::{FormatJsxChild, write_jsx_closing_element, write_jsx_fragment_tag};
+use super::{FormatJsxChild, FragmentTag, write_jsx_closing_element, write_jsx_fragment_tag};
 use crate::js::attach::Marker;
 use crate::js::format::format_node;
 use crate::js::parentheses::expression::needs_parentheses;
@@ -79,7 +79,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         match self.jsx.is_fragment() {
             true => {
                 let comments = self.comments_in_fragment_tag(Marker::None, f);
-                write_jsx_fragment_tag(self.jsx.opening_span(), comments, false, f);
+                write_jsx_fragment_tag(self.jsx.opening_span(), comments, FragmentTag::Opening, f);
             }
             false => FormatOpeningElement {
                 expr: self.expr,
@@ -94,7 +94,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
             (Some(name), _) => write_jsx_closing_element(name, f),
             (None, Some(tag)) if self.jsx.is_fragment() => {
                 let comments = self.comments_in_fragment_tag(Marker::ClosingFragment, f);
-                write_jsx_fragment_tag(tag, comments, true, f);
+                write_jsx_fragment_tag(tag, comments, FragmentTag::Closing, f);
             }
             _ => {}
         }
@@ -141,7 +141,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
                 let multiple_attributes = self.jsx.attrs().len() > 1;
 
                 // Prettier's `isMdxBlock`
-                let is_mdx_block = f.options().is_mdx_jsx && self.span().start == 0;
+                let is_mdx_block = f.options().mdx == Some(MdxBlock::Jsx) && self.span().start == 0;
                 match format_children(
                     self.jsx,
                     multiple_attributes || opening_breaks,

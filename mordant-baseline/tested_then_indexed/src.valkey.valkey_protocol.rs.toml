@@ -1,0 +1,2 @@
+[bun_valkey]
+"tested_then_indexed:src/valkey/valkey_protocol.rs" = 1

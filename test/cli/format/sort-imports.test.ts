@@ -55,6 +55,12 @@ const fileComments = [
   "// @bun",
   "// Copyright 2026 Someone. MIT license.",
   "// SPDX-License-Identifier: MIT",
+  "// Licensed under the MIT license.",
+  "/*\n * Licensed to the Apache Software Foundation (ASF) under one or more\n */",
+  "/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */",
+  "// (c) 2026 Someone",
+  "/*\n * The MIT License (MIT)\n *\n * Copyright (c) Someone\n */",
+  "// © Someone",
   "/* @license MIT */",
   "/*! x 1.0 */",
   "/** @jest-environment jsdom */",
@@ -91,6 +97,36 @@ const cases: [name: string, input: string, output: string][] = [
     "keeps every comment above a comment about the file",
     `// Copyright 2026 Someone.\n// See the file LICENSE.\n// @ts-check\n${unsorted}`,
     `// Copyright 2026 Someone.\n// See the file LICENSE.\n// @ts-check\n${sorted}`,
+  ],
+  [
+    "keeps a license on several lines above the imports",
+    `// Copyright (c) Someone.\n// Some rights reserved.\n//\n// See the file LICENSE.\n${unsorted}`,
+    `// Copyright (c) Someone.\n// Some rights reserved.\n//\n// See the file LICENSE.\n${sorted}`,
+  ],
+  [
+    "moves a directive below a license with the first import",
+    `// Copyright (c) Someone.\n// Some rights reserved.\n// @ts-ignore\n${unsorted}`,
+    `// Copyright (c) Someone.\n// Some rights reserved.\nimport a from "a";\n// @ts-ignore\nimport z from "z";\n`,
+  ],
+  [
+    "moves Deno's directive below a license with the first import",
+    `// Copyright (c) Someone.\n// @deno-types="./z.d.ts"\n${unsorted}`,
+    `// Copyright (c) Someone.\nimport a from "a";\n// @deno-types="./z.d.ts"\nimport z from "z";\n`,
+  ],
+  [
+    "moves a comment that's an empty line below a license with the first import",
+    `// Copyright (c) Someone.\n\n// first\n${unsorted}`,
+    `// Copyright (c) Someone.\n\nimport a from "a";\n// first\nimport z from "z";\n`,
+  ],
+  [
+    "moves a block comment below a license with the first import",
+    `// Copyright (c) Someone.\n/* first */\n${unsorted}`,
+    `// Copyright (c) Someone.\nimport a from "a";\n/* first */\nimport z from "z";\n`,
+  ],
+  [
+    "moves a list about the first import with it",
+    `// (a) one\n// (b) two\n// (c) three\n${unsorted}`,
+    `import a from "a";\n// (a) one\n// (b) two\n// (c) three\nimport z from "z";\n`,
   ],
   ["changes nothing if the first import stays first", `// @ts-nocheck\n${sorted}`, `// @ts-nocheck\n${sorted}`],
   [
@@ -869,6 +905,80 @@ describe.concurrent("sortImports sources", () => {
     for (const result of results) {
       expect(result.files["a.ts"]).toBe(`// @ts-nocheck\n${sorted}`);
       expect(result.second.files).toEqual(result.files);
+    }
+  });
+
+  test("an import keeps its phase, whichever sorter moves it", async () => {
+    const lines = [
+      `import source a from "a.wasm";`,
+      `import z from "z";`,
+      `import source b from "./b.wasm";`,
+      `import defer * as d from "./d";`,
+      `console.log(a, z, b, d);`,
+    ];
+    const files = { "a.ts": [1, 2, 3, 0, 4].map(at => `${lines[at]}\n`).join("") };
+    const plugin = (name: string, options?: object) => ({
+      ".prettierrc": JSON.stringify({ plugins: [name], ...options }),
+    });
+    const results = await Promise.all([
+      format({ ...bunfig, ...files }),
+      format({ ".oxfmtrc.json": `{ "sortImports": true }`, ...files }),
+      format({ ...plugin("@trivago/prettier-plugin-sort-imports", { importOrder: ["^[./]"] }), ...files }),
+      format({ ...plugin("@ianvs/prettier-plugin-sort-imports", { importOrder: ["^[./]"] }), ...files }),
+      format({ ...plugin("prettier-plugin-organize-imports"), ...files }),
+    ]);
+    for (const result of results) {
+      expect(result.files["a.ts"].split("\n").filter(Boolean)).toEqual(lines);
+      expect(result.second.files).toEqual(result.files);
+      expect(result.exitCode).toBe(0);
+    }
+  });
+
+  test("an import with a phase is never merged with another import of the module", async () => {
+    const source = `import source a from "./m.wasm";`;
+    const deferred = `import defer * as a from "./m";`;
+    const pairs = [
+      [source, `import { b } from "./m.wasm";`],
+      [source, `import * as b from "./m.wasm";`],
+      [source, `import b from "./m.wasm";`],
+      [source, `import source b from "./m.wasm";`],
+      [source, `import type { b } from "./m.wasm";`],
+      [deferred, `import { b } from "./m";`],
+      [deferred, `import * as b from "./m";`],
+      [deferred, `import b from "./m";`],
+      [deferred, `import defer * as b from "./m";`],
+      [deferred, `import source b from "./m";`],
+    ];
+    // Which import the others are merged into depends on the order.
+    const cases = pairs.flatMap(pair => [pair, pair.toReversed()]);
+    const uses = "console.log(a as typeof b);\n";
+    const files = Object.fromEntries(cases.map((lines, index) => [`${index}.ts`, `${lines.join("\n")}\n${uses}`]));
+    // The imports around it still merge, where the sorter merges.
+    const around = [`import { c } from "./m.wasm";`, source, `import { b } from "./m.wasm";`];
+    files["around.ts"] = `${around.join("\n")}\nconsole.log(a, b, c);\n`;
+    const merged = [`import { b, c } from "./m.wasm";`, source];
+    const plugin = (name: string, options?: object) => ({
+      ".prettierrc": JSON.stringify({ plugins: [name], ...options }),
+    });
+    const sorters: [config: Record<string, string>, around: string[]][] = [
+      [bunfig, merged],
+      [{ ".oxfmtrc.json": `{ "sortImports": true }` }, around],
+      [plugin("@trivago/prettier-plugin-sort-imports", { importOrder: ["^[./]"] }), around],
+      [plugin("@ianvs/prettier-plugin-sort-imports", { importOrder: ["^[./]"] }), merged],
+      [plugin("prettier-plugin-organize-imports"), merged],
+    ];
+    const results = await Promise.all(sorters.map(([config]) => format({ ...config, ...files })));
+    const importsOf = (text: string) =>
+      text
+        .split("\n")
+        .filter(line => line.startsWith("import "))
+        .sort();
+    for (const [at, result] of results.entries()) {
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      const found = cases.map((_, index) => importsOf(result.files[`${index}.ts`]));
+      expect(found).toEqual(cases.map(lines => lines.toSorted()));
+      expect(importsOf(result.files["around.ts"])).toEqual(sorters[at][1].toSorted());
+      expect(result.second).toMatchObject({ stderr: "", exitCode: 0, files: result.files });
     }
   });
 

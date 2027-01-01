@@ -67,8 +67,8 @@ enum Cause<'a> {
 /// ESLint's `getErrorCause`: the last `cause` wins. oxlint's `has_cause_property` differs: the first `cause` with an
 /// identifier key wins, only a spread property before it makes the cause unknown, a spread argument does so even after
 /// the options, and options that aren't an object literal have no cause.
-fn get_error_cause<'a>(args: List<'a, Expr<'a>>, options_index: usize, is_oxlint: bool) -> Cause<'a> {
-    let checked_count = if is_oxlint { usize::MAX } else { options_index + 1 };
+fn get_error_cause<'a>(args: List<'a, Expr<'a>>, options_index: usize, tool: Tool) -> Cause<'a> {
+    let checked_count = if tool == Tool::Oxlint { usize::MAX } else { options_index + 1 };
     if args.iter().take(checked_count).any(|arg| arg.tag() == ExprTag::Spread) {
         return Cause::Unknown;
     }
@@ -76,8 +76,8 @@ fn get_error_cause<'a>(args: List<'a, Expr<'a>>, options_index: usize, is_oxlint
         return Cause::Missing;
     };
     let properties = match options.kind() {
-        ExprKind::Object(properties) if !(is_oxlint && options.is_parenthesized()) => properties,
-        _ if is_oxlint => return Cause::Missing,
+        ExprKind::Object(properties) if !(tool == Tool::Oxlint && options.is_parenthesized()) => properties,
+        _ if tool == Tool::Oxlint => return Cause::Missing,
         _ => return Cause::Unknown,
     };
     let (mut last, mut count) = (None, 0);
@@ -85,13 +85,15 @@ fn get_error_cause<'a>(args: List<'a, Expr<'a>>, options_index: usize, is_oxlint
         if property.kind() == PropKind::Spread {
             return Cause::Unknown;
         }
-        let is_cause = match is_oxlint {
-            true => matches!(property.key().map(|key| key.kind()), Some(KeyKind::Ident(name)) if name.is("cause")),
-            false => ast_utils::get_static_property_name(property).is_some_and(|name| *name == *b"cause"),
+        let is_cause = match tool {
+            Tool::Oxlint => {
+                matches!(property.key().map(|key| key.kind()), Some(KeyKind::Ident(name)) if name.is("cause"))
+            }
+            Tool::Eslint => ast_utils::get_static_property_name(property).is_some_and(|name| *name == *b"cause"),
         };
         if is_cause {
             (last, count) = (Some(property), count + 1);
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 break;
             }
         }
@@ -113,7 +115,7 @@ fn find_parent_catch<'a>(
     known: &mut ParentCatches<'a>,
 ) -> Option<(Stmt<'a>, Option<VarDecl<'a>>)> {
     // oxlint looks into arrow functions and static blocks.
-    let is_oxlint = statement.file().language().is_oxlint;
+    let is_oxlint = statement.file().language().is_oxlint();
     let parent = known.find(statement.into(), |child, ancestor| match ancestor {
         Node::Func(func) if is_oxlint && (func.is_arrow() || func.kind() == FnKind::StaticBlock) => None,
         Node::Func(_) => Some(None),
@@ -251,9 +253,9 @@ impl PreserveCaughtError {
         let StmtKind::Throw(thrown) = statement.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint doesn't look into parentheses here.
-        if is_oxlint && thrown.is_parenthesized() {
+        if tool == Tool::Oxlint && thrown.is_parenthesized() {
             return;
         }
         // In an optional chain it's a `ChainExpression` that's thrown or called.
@@ -263,18 +265,18 @@ impl PreserveCaughtError {
             _ => return,
         };
         let callee = call.callee();
-        if is_oxlint && callee.is_parenthesized() {
+        if tool == Tool::Oxlint && callee.is_parenthesized() {
             return;
         }
         let (class_name, can_be_built_in) = match callee.kind() {
-            ExprKind::Ident(name) if is_oxlint => (name, name.is_any(OXLINT_ERROR_TYPES)),
+            ExprKind::Ident(name) if tool == Tool::Oxlint => (name, name.is_any(OXLINT_ERROR_TYPES)),
             ExprKind::Ident(name) => (name, name.is_any(BUILT_IN_ERROR_TYPES)),
             ExprKind::Dot { name, chain: Chain::No, .. } if !name.bytes().starts_with(b"#") => (name.name(), false),
             _ => return,
         };
         let mut configured = self.error_class_names.iter().rev();
         // oxlint has no such option.
-        let configured = configured.find(|it| *it.0 == *class_name.bytes() && !is_oxlint).map(|it| it.1);
+        let configured = configured.find(|it| *it.0 == *class_name.bytes() && tool == Tool::Eslint).map(|it| it.1);
         if !can_be_built_in && configured.is_none() {
             return;
         }
@@ -282,21 +284,21 @@ impl PreserveCaughtError {
             return;
         };
         // For oxlint a type-only declaration doesn't shadow the class.
-        let is_global = if is_oxlint { is_global_reference(callee) } else { ast_utils::is_global_reference(callee) };
-        let (options_index, placeholders) =
-            match (can_be_built_in && is_global, configured) {
-                (true, _) if class_name.is("AggregateError") => (2, AGGREGATE_ERROR_PLACEHOLDERS),
-                (true, _) => (1, ERROR_PLACEHOLDERS),
-                (false, Some(options_index)) => (options_index, NO_PLACEHOLDERS),
-                (false, None) => return,
-            };
+        let is_global =
+            if tool == Tool::Oxlint { is_global_reference(callee) } else { ast_utils::is_global_reference(callee) };
+        let (options_index, placeholders) = match (can_be_built_in && is_global, configured) {
+            (true, _) if class_name.is("AggregateError") => (2, AGGREGATE_ERROR_PLACEHOLDERS),
+            (true, _) => (1, ERROR_PLACEHOLDERS),
+            (false, Some(options_index)) => (options_index, NO_PLACEHOLDERS),
+            (false, None) => return,
+        };
 
         let param_span = param.map_or_else(Span::default, |param| param.pat().span());
         let caught = match param.map(|param| param.pat().kind()) {
             Some(PatKind::Ident(name)) => name,
             // oxlint continues as if the parameter were a name that no `cause` can match, and points at the statement.
-            Some(_) if is_oxlint => {
-                if !matches!(get_error_cause(call.args(), options_index, true), Cause::Unknown) {
+            Some(_) if tool == Tool::Oxlint => {
+                if !matches!(get_error_cause(call.args(), options_index, Tool::Oxlint), Cause::Unknown) {
                     cx.report(statement, PARTIALLY_LOST_ERROR);
                 }
                 return;
@@ -309,25 +311,25 @@ impl PreserveCaughtError {
             }
             None => {
                 // oxlint reports this at the `catch`, whatever is thrown in it.
-                if self.requires_catch_parameter && !is_oxlint {
+                if self.requires_catch_parameter && tool == Tool::Eslint {
                     cx.report(statement, MISSING_CATCH_ERROR_PARAM);
                 }
                 return;
             }
         };
 
-        let (property, has_multiple_definitions) = match get_error_cause(call.args(), options_index, is_oxlint) {
+        let (property, has_multiple_definitions) = match get_error_cause(call.args(), options_index, tool) {
             Cause::Unknown => return,
             Cause::Missing => {
                 let report = cx.report(statement, MISSING_CAUSE).hint_with(|| {
                     let caught = bstr::BStr::new(caught.bytes());
                     Some(format!("Pass {{ cause: {caught} }} as the last argument to keep the caught error."))
                 });
-                match cx.language().is_oxlint {
-                    true => report.fix(|fixer| {
+                match cx.language().tool() {
+                    Tool::Oxlint => report.fix(|fixer| {
                         oxlint_include_cause(fixer, (thrown, call), options_index == 2, (caught, param_span))
                     }),
-                    false => report.suggest(INCLUDE_CAUSE, |fixer| {
+                    Tool::Eslint => report.suggest(INCLUDE_CAUSE, |fixer| {
                         include_cause(fixer, thrown, call, options_index, placeholders, caught)
                     }),
                 };
@@ -341,17 +343,17 @@ impl PreserveCaughtError {
 
         let is_plain = matches!(property.kind(), PropKind::Init | PropKind::Shorthand);
         // oxlint doesn't look into parentheses.
-        if !(is_plain && value.as_ident() == Some(caught) && !(is_oxlint && value.is_parenthesized())) {
+        if !(is_plain && value.as_ident() == Some(caught) && !(tool == Tool::Oxlint && value.is_parenthesized())) {
             let value_span = property.func().map_or_else(|| value.span(), Func::span_from_params);
             // oxlint points at the statement.
-            let location = if cx.language().is_oxlint { statement.span() } else { value_span };
+            let location = if cx.language().is_oxlint() { statement.span() } else { value_span };
             let report = cx.report(location, INCORRECT_CAUSE);
             // With several definitions of `cause`, a suggestion could be confusing.
             let replace = |fixer: Fixer<'a>| match property.kind() {
                 PropKind::Init => fixer.replace(value, caught),
                 _ => fixer.replace(property, [&b"cause: "[..], caught.bytes()].concat()),
             };
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 // oxlint only handles the options of `Error` and `TypeError`.
                 if options_index == 1 && call.args().len() == 2 && !has_multiple_definitions {
                     report.fix(|fixer| [fixer.replace(param_span, fixer.file().slice(param_span)), replace(fixer)]);
@@ -363,7 +365,7 @@ impl PreserveCaughtError {
         }
 
         // For oxlint a type-only declaration doesn't shadow anything.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             if symbol_of(value) != param.and_then(|it| it.pat().symbol()) {
                 cx.report(statement, CAUGHT_ERROR_SHADOWED);
             }
@@ -405,7 +407,7 @@ impl Rule for PreserveCaughtError {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().stmts(&[StmtTag::Throw]);
-        match self.requires_catch_parameter && file.language().is_oxlint {
+        match self.requires_catch_parameter && file.language().is_oxlint() {
             true => on.stmts(&[StmtTag::Try]),
             false => on,
         }

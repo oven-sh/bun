@@ -38,7 +38,7 @@ static const JSC::Identifier* identifierAt(VM& vm, CommonStrings::Index index)
 #undef BUN_COMMON_STRINGS_BUILTIN_NAME_CASE
 #define BUN_COMMON_STRINGS_VM_PROPERTY_NAME_CASE(name, propertyName, literal) \
     case CommonStrings::Index::name:                                          \
-        return &vm.propertyNames->propertyName;
+        return &JSC::Identifiers::propertyName();
         BUN_COMMON_STRINGS_EACH_VM_PROPERTY_NAME(BUN_COMMON_STRINGS_VM_PROPERTY_NAME_CASE)
 #undef BUN_COMMON_STRINGS_VM_PROPERTY_NAME_CASE
     default:
@@ -52,10 +52,10 @@ void CommonStrings::initialize(JSString*& slot, Index index)
     auto literal = commonStringLiterals[static_cast<size_t>(index)];
     if (const auto* identifier = identifierAt(m_vm, index)) {
         ASSERT(identifier->string() == literal);
-        slot = jsOwnedString(m_vm, identifier->string());
+        slot = jsOwnedString(m_vm, identifier->string().impl());
         return;
     }
-    slot = jsString(m_vm, AtomString(literal));
+    slot = jsString(m_vm, AtomString(literal).releaseImpl());
 }
 
 #define BUN_COMMON_STRINGS_SLOT_ENTRY(name, ...) &CommonStrings::m_##name,
@@ -226,6 +226,7 @@ enum class CommonStringsForRust : uint8_t {
     fetchOptionTls = 30,
     fetchOptionUnix = 31,
     fetchOptionVerbose = 32,
+    fetchBasic = 33,
 };
 
 static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust commonString)
@@ -298,6 +299,8 @@ static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust c
         return commonStrings.fetchOptionUnixString();
     case CommonStringsForRust::fetchOptionVerbose:
         return commonStrings.fetchOptionVerboseString();
+    case CommonStringsForRust::fetchBasic:
+        return commonStrings.fetchBasicString();
     default: {
         ASSERT_NOT_REACHED();
         return jsUndefined();

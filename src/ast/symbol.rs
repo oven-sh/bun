@@ -5,14 +5,11 @@ use crate::ImportItemStatus;
 use crate::base::Ref;
 use crate::g as G;
 
-pub struct Symbol {
+pub struct Symbol<'a> {
     /// This is the name that came from the parser. Printed names may be renamed
     /// during minification or to avoid name collisions. Do not use the original
     /// name during printing.
-    // Arena-owned slice (parser/AST crate). `StoreStr` is the lifetime-erased
-    // `[u8]` wrapper used uniformly across AST string fields; it derefs to
-    // `[u8]` and is valid until the owning arena resets.
-    pub original_name: crate::StoreStr,
+    pub original_name: &'a [u8],
 
     /// This is used for symbols that represent items in the import clause of an
     /// ES6 import statement. These should always be referenced by EImportIdentifier
@@ -108,7 +105,10 @@ pub struct Symbol {
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
-    pub struct SymbolFlags: u8 {
+    pub struct SymbolFlags: u16 {
+        /// Holds a function that returns the value. See `defer_requires.rs` in the parser.
+        const IS_DEFERRED_REQUIRE = 1 << 0;
+
         const MUST_START_WITH_CAPITAL_LETTER_FOR_JSX = 1 << 1;
 
         /// Certain symbols must not be renamed or minified. For example, the
@@ -131,12 +131,36 @@ bitflags::bitflags! {
 
         /// A call of this function declaration or lifted export ignores `this`.
         const CALL_IGNORES_THIS = 1 << 7;
+
+        /// Declared with `@__NO_SIDE_EFFECTS__`: each call counts as `@__PURE__`.
+        const CALL_CAN_BE_UNWRAPPED_IF_UNUSED = 1 << 8;
+
+        /// `function f() {}`, never reassigned. The printer inlines its calls.
+        const IS_EMPTY_FUNCTION = 1 << 9;
+
+        /// `function f(x) { return x }`, never reassigned. The printer inlines `f(a)`.
+        const IS_IDENTITY_FUNCTION = 1 << 10;
+
+        /// The generated `file_default` that holds an anonymous `export default`.
+        const IS_DEFAULT_EXPORT_NAME = 1 << 11;
+
+        /// No call of this name is inlined. An import has its own flag.
+        const CALLS_ARE_KEPT = 1 << 12;
+
+        /// The `a` of `a = () => {}` or `a = class {}`. Only set for `--keep-names`.
+        const NAMES_ITS_VALUE = 1 << 13;
+
+        /// A top-level `process` in a file that uses the define value "process.env". It is minified out of the way.
+        const HIDES_DEFINED_PATH = 1 << 14;
+
+        /// The `ns` of the type `ns.A` in decorator metadata, which does not count as a use of an `import * as ns`.
+        const STARTS_DOTTED_TYPE = 1 << 15;
     }
 }
 
 macro_rules! symbol_flag_accessors {
     ($($getter:ident, $setter:ident => $flag:ident;)*) => {
-        impl Symbol {
+        impl Symbol<'_> {
             $(
                 #[inline]
                 pub fn $getter(&self) -> bool {
@@ -152,6 +176,7 @@ macro_rules! symbol_flag_accessors {
 }
 
 symbol_flag_accessors! {
+    is_deferred_require, set_is_deferred_require => IS_DEFERRED_REQUIRE;
     must_start_with_capital_letter_for_jsx, set_must_start_with_capital_letter_for_jsx => MUST_START_WITH_CAPITAL_LETTER_FOR_JSX;
     must_not_be_renamed, set_must_not_be_renamed => MUST_NOT_BE_RENAMED;
     import_used_as_value, set_import_used_as_value => IMPORT_USED_AS_VALUE;
@@ -159,18 +184,24 @@ symbol_flag_accessors! {
     has_been_assigned_to, set_has_been_assigned_to => HAS_BEEN_ASSIGNED_TO;
     called_as_method, set_called_as_method => CALLED_AS_METHOD;
     call_ignores_this, set_call_ignores_this => CALL_IGNORES_THIS;
+    call_can_be_unwrapped_if_unused, set_call_can_be_unwrapped_if_unused => CALL_CAN_BE_UNWRAPPED_IF_UNUSED;
+    is_default_export_name, set_is_default_export_name => IS_DEFAULT_EXPORT_NAME;
+    calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
+    names_its_value, set_names_its_value => NAMES_ITS_VALUE;
+    hides_defined_path, set_hides_defined_path => HIDES_DEFINED_PATH;
+    starts_dotted_type, set_starts_dotted_type => STARTS_DOTTED_TYPE;
 }
 
 const _: () = assert!(core::mem::size_of::<Option<bun_alloc::AstBox<G::NamespaceAlias>>>() == 8);
-const _: () = assert!(core::mem::size_of::<Symbol>() <= 48);
+const _: () = assert!(core::mem::size_of::<Symbol<'_>>() <= 48);
 
 const INVALID_CHUNK_INDEX: u32 = u32::MAX;
 pub const INVALID_NESTED_SCOPE_SLOT: u32 = u32::MAX;
 
-impl Default for Symbol {
+impl Default for Symbol<'_> {
     fn default() -> Self {
         Self {
-            original_name: crate::StoreStr::EMPTY,
+            original_name: b"",
             namespace_alias: None,
             link: Cell::new(Ref::NONE),
             use_count_estimate: 0,
@@ -195,7 +226,7 @@ pub enum SlotNamespace {
 // Inherent associated types are nightly-only; expose as a free alias.
 pub(crate) type SlotNamespaceCountsArray = enum_map::EnumMap<SlotNamespace, u32>;
 
-impl Symbol {
+impl Symbol<'_> {
     /// This is for generating cross-chunk imports and exports for code splitting.
     #[inline]
     pub fn chunk_index(&self) -> Option<u32> {
@@ -215,6 +246,16 @@ impl Symbol {
         } else {
             Some(i)
         }
+    }
+
+    /// "Foo" for "foo" if this is the tag of a preserved JSX element, since "<foo />" is a string.
+    pub fn capitalized_name_for_jsx(&self) -> Option<Vec<u8>> {
+        if !self.must_start_with_capital_letter_for_jsx() {
+            return None;
+        }
+        let mut name = self.original_name.to_vec();
+        name.first_mut()?.make_ascii_uppercase();
+        Some(name)
     }
 
     pub fn slot_namespace(&self) -> SlotNamespace {
@@ -245,6 +286,22 @@ impl Symbol {
     #[inline]
     pub fn is_bound_import_item(&self) -> bool {
         self.import_item_status != ImportItemStatus::None && self.has_link()
+    }
+
+    #[inline]
+    pub fn is_empty_function(&self) -> bool {
+        self.flags.contains(SymbolFlags::IS_EMPTY_FUNCTION)
+    }
+
+    #[inline]
+    pub fn is_identity_function(&self) -> bool {
+        self.flags.contains(SymbolFlags::IS_IDENTITY_FUNCTION)
+    }
+
+    /// Whether a read prints as the value if this is bound to a constant. A JSX tag has to stay a name.
+    #[inline]
+    pub fn can_inline_imported_const(&self) -> bool {
+        self.kind == Kind::Import && !self.must_start_with_capital_letter_for_jsx()
     }
 }
 
@@ -410,12 +467,12 @@ impl Use {
     }
 }
 
-pub type List<'a> = bun_alloc::ArenaVec<'a, Symbol>;
+pub type List<'a> = bun_alloc::ArenaVec<'a, Symbol<'a>>;
 /// `Map.symbols_for_source` storage. Decoupled from [`List`] (which is
 /// arena-backed): the linker clones every per-source symbol table here so it
 /// can mutate them independently of the parsed `BundledAst.symbols`, and those
 /// clones are owned for the link lifetime — global allocator, no arena tag.
-pub type NestedList = Vec<Vec<Symbol>>;
+pub type NestedList<'a> = Vec<Vec<Symbol<'a>>>;
 
 /// Like [`Map::follow`], including path compression, but for the parser's flat per-file symbol table.
 pub fn follow_symbols(symbols: &[Symbol], ref_: Ref) -> Ref {
@@ -434,20 +491,8 @@ pub fn follow_symbols(symbols: &[Symbol], ref_: Ref) -> Ref {
     root
 }
 
-impl Symbol {
-    pub(crate) fn merge_contents_with(&mut self, old: &Symbol) {
-        self.use_count_estimate += old.use_count_estimate;
-        if old.must_not_be_renamed() {
-            self.original_name = old.original_name;
-            self.set_must_not_be_renamed(true);
-        }
-
-        // TODO: MustStartWithCapitalLetterForJSX
-    }
-}
-
 #[derive(Default)]
-pub struct Map {
+pub struct Map<'a> {
     // This could be represented as a "map[Ref]Symbol" but a two-level array was
     // more efficient in profiles. This appears to be because it doesn't involve
     // a hash. This representation also makes it trivial to quickly merge symbol
@@ -455,10 +500,10 @@ pub struct Map {
     // single inner array, so you can join the maps together by just make a
     // single outer array containing all of the inner arrays. See the comment on
     // "Ref" for more detail.
-    pub symbols_for_source: NestedList,
+    pub symbols_for_source: NestedList<'a>,
 }
 
-impl Map {
+impl<'a> Map<'a> {
     // Debug-only dump of the symbol table.
     #[cfg(debug_assertions)]
     pub fn dump(&self) {
@@ -474,9 +519,7 @@ impl Map {
                         crate::base::RefTag::Symbol,
                     )
                 };
-                // SAFETY: original_name is an arena-owned slice valid for the lifetime of
-                // symbols_for_source (the parser/AST arena outlives this Map).
-                let name = symbol.original_name.slice();
+                let name = symbol.original_name;
                 bun_core::prettyln!(
                     " name: {}\n  tag: {}\n       {}",
                     bstr::BStr::new(name),
@@ -500,7 +543,7 @@ impl Map {
     pub fn assign_chunk_index(&self, decls_: &crate::DeclaredSymbolList, chunk_index: u32) {
         use crate::DeclaredSymbol;
         struct Iterator<'a> {
-            map: &'a Map,
+            map: &'a Map<'a>,
             chunk_index: u32,
         }
 
@@ -558,48 +601,27 @@ impl Map {
             return merged;
         }
 
-        self.get_const(old).unwrap().link.set(new);
-        // `merge_contents_with` mutates non-Cell fields (use_count_estimate,
-        // must_not_be_renamed, original_name) on `new` while reading `old`.
-        let old_symbol = self.get(old).unwrap();
-        let new_symbol = self.get(new).unwrap();
-        // SAFETY: `old != new` (checked above) so the two slots are disjoint
-        // elements of the NestedList; `get()` derives `*mut` from Vec's raw
-        // `NonNull` (write provenance preserved). Neither reference outlives this
-        // block (cf. split_at_mut).
-        unsafe {
-            (&mut *new_symbol).merge_contents_with(&*old_symbol);
+        let old_symbol = self.get_const(old).unwrap();
+        old_symbol.link.set(new);
+        let use_count_estimate = old_symbol.use_count_estimate;
+        let is_jsx_tag = old_symbol.must_start_with_capital_letter_for_jsx();
+        let pinned_name = old_symbol
+            .must_not_be_renamed()
+            .then_some(old_symbol.original_name);
+
+        let new_symbol = self.get_mut(new).unwrap();
+        new_symbol.use_count_estimate += use_count_estimate;
+        if let Some(original_name) = pinned_name {
+            new_symbol.original_name = original_name;
+            new_symbol.set_must_not_be_renamed(true);
+        }
+        if is_jsx_tag {
+            new_symbol.set_must_start_with_capital_letter_for_jsx(true);
         }
         new
     }
 
-    // Returns a raw *mut Symbol because callers (merge/follow/assign_chunk_index/
-    // get_with_link) hold aliasing pointers into the NestedList and/or recurse through
-    // &mut self while holding the pointer.
-    //
-    // SOUNDNESS: the *mut is derived directly from `Vec.ptr: NonNull<T>` — a raw
-    // pointer field whose provenance is independent of the `&self` borrow used to read
-    // it. We deliberately do NOT go through `.slice()`/`.at()` (which produce `&[T]`/`&T`
-    // and would yield read-only provenance, making any later write UB). Callers may write
-    // through the result as long as the backing storage is not reallocated and they do
-    // not materialize overlapping `&mut`.
-    pub fn get(&self, ref_: Ref) -> Option<*mut Symbol> {
-        if Ref::is_source_index_null(ref_.source_index()) || ref_.is_source_contents_slice() {
-            return None;
-        }
-        let src = ref_.source_index() as usize;
-        let idx = ref_.inner_index() as usize;
-        debug_assert!(src < self.symbols_for_source.len());
-        // SAFETY: src in-bounds (parser-produced ref); raw-ptr field read — no `&` to the
-        // element is created. idx in-bounds of the inner list.
-        unsafe {
-            let inner: *mut Vec<Symbol> = self.symbols_for_source.as_ptr().cast_mut().add(src);
-            debug_assert!(idx < (*inner).len());
-            Some((*inner).as_mut_ptr().add(idx))
-        }
-    }
-
-    pub fn get_const(&self, ref_: Ref) -> Option<&Symbol> {
+    pub fn get_const(&self, ref_: Ref) -> Option<&Symbol<'a>> {
         if Ref::is_source_index_null(ref_.source_index()) || ref_.is_source_contents_slice() {
             return None;
         }
@@ -629,23 +651,17 @@ impl Map {
     // Takes ownership of `list` and boxes it into a one-element NestedList.
     // PERF: one extra allocation — profile if needed (single caller is the
     // printer one-shot, cold).
-    // OWNERSHIP: returned `Map` is *owned*; the `Vec<List>` allocated here leaks if a
-    // consumer parks it in `ManuallyDrop` (e.g. renamer.rs `MinifyRenamer.symbols`).
-    pub fn init_with_one_list(list: Vec<Symbol>) -> Map {
+    pub fn init_with_one_list(list: Vec<Symbol<'a>>) -> Self {
         Self::init_list(vec![list])
     }
 
-    pub fn init_list(list: NestedList) -> Map {
+    pub fn init_list(list: NestedList<'a>) -> Self {
         Map {
             symbols_for_source: list,
         }
     }
 
-    /// Safe `&mut` lookup via the `Vec`/`Vec<Symbol>` backing storage. Mirrors
-    /// [`get_const`] but returns a unique borrow tied to `&mut self`, so callers
-    /// that only need to flip a flag (e.g. `must_not_be_renamed`) don't need the
-    /// raw `*mut Symbol` from [`get`] + an open-coded `(*ptr).field = ...`.
-    pub fn get_mut(&mut self, ref_: Ref) -> Option<&mut Symbol> {
+    pub fn get_mut(&mut self, ref_: Ref) -> Option<&mut Symbol<'a>> {
         if Ref::is_source_index_null(ref_.source_index()) || ref_.is_source_contents_slice() {
             return None;
         }
@@ -754,9 +770,21 @@ impl Map {
 
         root
     }
+
+    /// `follow` and `get_const`, with one lookup for a symbol that has no link.
+    #[inline]
+    pub fn follow_and_get(&self, ref_: Ref) -> (Ref, Option<&Symbol<'a>>) {
+        match self.get_const(ref_) {
+            Some(symbol) if symbol.has_link() => {
+                let root = self.follow(ref_);
+                (root, self.get_const(root))
+            }
+            symbol => (ref_, symbol),
+        }
+    }
 }
 
-impl Symbol {
+impl Symbol<'_> {
     #[inline]
     pub fn is_hoisted(&self) -> bool {
         Symbol::is_kind_hoisted(self.kind)

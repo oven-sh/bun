@@ -1,4 +1,5 @@
-#![feature(adt_const_params, allocator_api)]
+#![forbid(unsafe_code)]
+#![feature(adt_const_params)]
 #![warn(unused_must_use)]
 
 pub mod error;

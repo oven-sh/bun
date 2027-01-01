@@ -1,21 +1,18 @@
 use bun_sema::bind::CommonJsVariable;
-use bun_sema::check::aot::{
-    ClassDeclaration, ClassRef, FunctionRef, ObjectOrigin, TypeIdentity, TypeParameterRef,
-};
-use bun_sema::hir::MemberId;
+use bun_sema::check::aot::{ClassDeclaration, ClassRef, FunctionRef, ObjectOrigin, TypeIdentity};
+use bun_sema::hir::{ExprId, FnId, MemberId};
 use bun_sema::program::{FileId, Sym};
 
+use crate::builtins::RuntimeModule;
 use crate::modules::SyntheticExportId;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum FunctionKey {
     ModuleBody(FileId),
-    /// The text of a CommonJS file as a function of `this` and the five names, for a file that stores to one of them or shows them to `eval`.
     WrappedModuleBody(FileId),
-    /// The body of the module that ES modules request in place of a CommonJS file.
-    FaceBody(FileId),
-    /// The body of the module that throws for a name that the ES graph below a file imports and no CommonJS file stores.
+    FacadeBody(FileId),
     CheckBody(FileId),
+    Instantiation(FileId),
     Source(FunctionRef),
     Signature(FunctionRef),
     ClassSignature(ClassRef),
@@ -34,13 +31,29 @@ pub enum FunctionKey {
         file: FileId,
         member: MemberId,
     },
+    ModuleRequest {
+        file: FileId,
+        call: ExprId,
+    },
+    /// The getter that a helper defines on a copy. `helper` is the one that it would create, `getter` the one that it would enter.
+    CopiedGetter {
+        file: FileId,
+        helper: FnId,
+        getter: FnId,
+    },
+    /// Constructs what Object.create() makes below the literal that the variable holds.
+    PrototypeMaker(Sym),
+    /// The setter without any effect that a helper of a bundler lays beside its getters.
+    ExportSetter {
+        file: FileId,
+        call: ExprId,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum LayoutKey {
     Class(ClassRef),
     ConstructorFunction(FunctionRef),
-    /// A class or a constructor function of Bun's own modules, as a file of the application names it.
     Library(ClassDeclaration),
     ObjectType {
         origin: ObjectOrigin,
@@ -50,11 +63,20 @@ pub enum LayoutKey {
         file: FileId,
         members: TypeIdentity,
     },
+    CreatedObject {
+        file: FileId,
+        call: u32,
+    },
+    PrototypeMaker(Sym),
     Container(Sym),
-    TypeParameter(TypeParameterRef),
     Environment {
         file: FileId,
         environment: u32,
+    },
+    ModuleInstance(FileId),
+    MorePrivateNames {
+        class: ClassRef,
+        first: MemberId,
     },
 }
 
@@ -66,6 +88,7 @@ pub enum ClassSlot {
     StaticField(MemberId),
     PrivateMethod(MemberId),
     DecoratorState,
+    TokenOfMorePrivateNames(MemberId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -77,30 +100,39 @@ pub enum PrivateStatePart {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum VariableKey {
     Symbol(Sym),
-    /// A name of a CommonJS module, which its body stores, or of a library module, which the loader fills.
     SyntheticExport(SyntheticExportId),
-    /// What ES importers hold of a name of a CommonJS module. The face of the module stores it.
     Copy(SyntheticExportId),
-    /// `module.exports` of a CommonJS file whose exports are one value.
     ModuleExports(FileId),
-    /// The same for the callback of `__commonJS(cb)`.
     InnerModuleExports(FunctionRef),
     ClassSlot {
         class: ClassRef,
         slot: ClassSlot,
     },
-    /// `__filename` or `__dirname` of an ES module that stores to it.
     ModulePath {
         file: FileId,
         variable: CommonJsVariable,
     },
-    /// What the program keeps for a variable whose `WeakMap` or `WeakSet` is private state of a class.
     PrivateState {
         state: Sym,
         part: PrivateStatePart,
     },
-    /// What `require` answered in the initializer of a name that holds it in place of the copy that a bundler's helper makes. Nothing is stored where the helper made the copy.
     RequiredAnswer(Sym),
+    MockOf(FileId),
+    InstantiationState(FileId),
+    EnvironmentMadeAhead(FileId),
+    MockOfRuntimeModule(RuntimeModule),
+    RequiresMadeForOwnFile(FileId),
+    RequiresMadeForOtherFolders(FileId),
+    /// The requires that the real createRequire() made in the file for a written path other than the file's own.
+    RequiresMadeForPaths(FileId),
+    InstanceOf(FileId),
+    InstanceAllocator(FileId),
+    HasSeveralInstances(FileId),
+    /// `true` as soon as a direct eval of the file has been handed a text.
+    EvaluationMark(FileId),
+    /// A static field that assignments add to a class: `C.name = value`.
+    AddedStatic(Sym),
+    PrototypeMaker(Sym),
 }
 
 impl FunctionKey {
@@ -108,11 +140,16 @@ impl FunctionKey {
         match *self {
             FunctionKey::ModuleBody(file)
             | FunctionKey::WrappedModuleBody(file)
-            | FunctionKey::FaceBody(file)
+            | FunctionKey::FacadeBody(file)
             | FunctionKey::CheckBody(file)
+            | FunctionKey::Instantiation(file)
             | FunctionKey::AccessorGetter { file, .. }
             | FunctionKey::AccessorSetter { file, .. }
-            | FunctionKey::PrivateNameTest { file, .. } => file,
+            | FunctionKey::PrivateNameTest { file, .. }
+            | FunctionKey::ModuleRequest { file, .. }
+            | FunctionKey::CopiedGetter { file, .. }
+            | FunctionKey::ExportSetter { file, .. } => file,
+            FunctionKey::PrototypeMaker(variable) => variable.file,
             FunctionKey::Source(function) | FunctionKey::Signature(function) => function.file,
             FunctionKey::ClassSignature(class)
             | FunctionKey::ImplicitConstructor(class)
@@ -123,7 +160,6 @@ impl FunctionKey {
 }
 
 impl LayoutKey {
-    // The layout of a plain object belongs to no file: each file that lists the same names defines it.
     pub fn has_united_definitions(&self) -> bool {
         matches!(
             self,
@@ -134,9 +170,36 @@ impl LayoutKey {
         )
     }
 
+    /// The second word of an identity tells files apart. True if it alone tells these two apart.
+    pub fn differs_in_files_alone(&self, other: &LayoutKey) -> bool {
+        match (*self, *other) {
+            (
+                LayoutKey::ObjectType {
+                    origin: ObjectOrigin::Computed,
+                    instantiation: TypeIdentity([text, _]),
+                },
+                LayoutKey::ObjectType {
+                    origin: ObjectOrigin::Computed,
+                    instantiation: TypeIdentity([other_text, _]),
+                },
+            ) => text == other_text,
+            (
+                LayoutKey::UntypedLiteral {
+                    file,
+                    members: TypeIdentity([text, _]),
+                },
+                LayoutKey::UntypedLiteral {
+                    file: other_file,
+                    members: TypeIdentity([other_text, _]),
+                },
+            ) => file == other_file && text == other_text,
+            _ => false,
+        }
+    }
+
     pub fn home_file(&self) -> Option<FileId> {
         match *self {
-            LayoutKey::Class(class) => Some(class.file),
+            LayoutKey::Class(class) | LayoutKey::MorePrivateNames { class, .. } => Some(class.file),
             LayoutKey::ConstructorFunction(function) => Some(function.file),
             LayoutKey::Library(_) => None,
             LayoutKey::ObjectType { origin, .. } => match origin {
@@ -146,11 +209,11 @@ impl LayoutKey {
                 | ObjectOrigin::ObjectLiteral { file, .. } => Some(file),
                 ObjectOrigin::Computed => None,
             },
-            LayoutKey::UntypedLiteral { file, .. } | LayoutKey::Environment { file, .. } => {
-                Some(file)
-            }
-            LayoutKey::Container(symbol) => Some(symbol.file),
-            LayoutKey::TypeParameter(parameter) => Some(parameter.file),
+            LayoutKey::UntypedLiteral { file, .. }
+            | LayoutKey::CreatedObject { file, .. }
+            | LayoutKey::Environment { file, .. }
+            | LayoutKey::ModuleInstance(file) => Some(file),
+            LayoutKey::Container(symbol) | LayoutKey::PrototypeMaker(symbol) => Some(symbol.file),
         }
     }
 }
@@ -160,11 +223,27 @@ impl VariableKey {
         match *self {
             VariableKey::Symbol(symbol) => Some(symbol.file),
             VariableKey::ClassSlot { class, .. } => Some(class.file),
-            VariableKey::ModuleExports(file) | VariableKey::ModulePath { file, .. } => Some(file),
+            VariableKey::ModuleExports(file)
+            | VariableKey::ModulePath { file, .. }
+            | VariableKey::MockOf(file)
+            | VariableKey::InstantiationState(file)
+            | VariableKey::EvaluationMark(file)
+            | VariableKey::RequiresMadeForOwnFile(file)
+            | VariableKey::RequiresMadeForOtherFolders(file)
+            | VariableKey::RequiresMadeForPaths(file)
+            | VariableKey::EnvironmentMadeAhead(file)
+            | VariableKey::InstanceOf(file)
+            | VariableKey::InstanceAllocator(file)
+            | VariableKey::HasSeveralInstances(file) => Some(file),
             VariableKey::InnerModuleExports(callback) => Some(callback.file),
             VariableKey::PrivateState { state, .. } => Some(state.file),
             VariableKey::RequiredAnswer(holder) => Some(holder.file),
-            VariableKey::SyntheticExport(_) | VariableKey::Copy(_) => None,
+            VariableKey::AddedStatic(symbol) | VariableKey::PrototypeMaker(symbol) => {
+                Some(symbol.file)
+            }
+            VariableKey::SyntheticExport(_)
+            | VariableKey::Copy(_)
+            | VariableKey::MockOfRuntimeModule(_) => None,
         }
     }
 }
@@ -172,7 +251,7 @@ impl VariableKey {
 #[cfg(test)]
 mod tests {
     use bun_sema::bind::SymbolId;
-    use bun_sema::hir::{ClassId, ExprId, FnId, TypeNodeId, TypeParamId};
+    use bun_sema::hir::{ClassId, ExprId, FnId, TypeNodeId};
 
     use super::*;
 
@@ -197,8 +276,9 @@ mod tests {
         let keys = [
             FunctionKey::ModuleBody(FILE),
             FunctionKey::WrappedModuleBody(FILE),
-            FunctionKey::FaceBody(FILE),
+            FunctionKey::FacadeBody(FILE),
             FunctionKey::CheckBody(FILE),
+            FunctionKey::Instantiation(FILE),
             FunctionKey::Source(FUNCTION),
             FunctionKey::Signature(FUNCTION),
             FunctionKey::ClassSignature(CLASS),
@@ -216,6 +296,19 @@ mod tests {
             FunctionKey::PrivateNameTest {
                 file: FILE,
                 member: MEMBER,
+            },
+            FunctionKey::ModuleRequest {
+                file: FILE,
+                call: ExprId(3),
+            },
+            FunctionKey::CopiedGetter {
+                file: FILE,
+                helper: FnId(1),
+                getter: FnId(2),
+            },
+            FunctionKey::ExportSetter {
+                file: FILE,
+                call: ExprId(3),
             },
         ];
         for key in keys {
@@ -248,13 +341,14 @@ mod tests {
                 members: IDENTITY,
             },
             LayoutKey::Container(SYMBOL),
-            LayoutKey::TypeParameter(TypeParameterRef {
-                file: FILE,
-                parameter: TypeParamId(3),
-            }),
             LayoutKey::Environment {
                 file: FILE,
                 environment: 0,
+            },
+            LayoutKey::ModuleInstance(FILE),
+            LayoutKey::MorePrivateNames {
+                class: CLASS,
+                first: MEMBER,
             },
         ];
         keys.extend(origins.map(|origin| LayoutKey::ObjectType {
@@ -280,6 +374,7 @@ mod tests {
             ClassSlot::StaticField(MEMBER),
             ClassSlot::PrivateMethod(MEMBER),
             ClassSlot::DecoratorState,
+            ClassSlot::TokenOfMorePrivateNames(MEMBER),
         ];
         for slot in slots {
             let key = VariableKey::ClassSlot { class: CLASS, slot };
@@ -291,6 +386,12 @@ mod tests {
             VariableKey::InnerModuleExports(FUNCTION).home_file(),
             Some(FILE)
         );
+        assert_eq!(VariableKey::RequiredAnswer(SYMBOL).home_file(), Some(FILE));
+        for part in [PrivateStatePart::Collection, PrivateStatePart::Token] {
+            let state = SYMBOL;
+            let key = VariableKey::PrivateState { state, part };
+            assert_eq!(key.home_file(), Some(FILE), "{key:?}");
+        }
         let synthetic_export = VariableKey::SyntheticExport(SyntheticExportId(9));
         assert_eq!(synthetic_export.home_file(), None);
         assert_eq!(VariableKey::Copy(SyntheticExportId(9)).home_file(), None);

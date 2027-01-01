@@ -17,6 +17,7 @@ use crate::context::Severity;
 use crate::fix::{Fix, SuggestionKind};
 use crate::span::Span;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -413,7 +414,8 @@ pub(crate) fn apply<'a>(
             continue;
         };
         let reported_start = (problem.line, problem.column);
-        let (start, end) = (problem.comments_apply_at)
+        let (start, end) = (problem.extras.as_ref())
+            .and_then(|it| it.comments_apply_at)
             .unwrap_or_else(|| (reported_start, problem.end.unwrap_or(reported_start)));
         overlapping.clear();
         index.overlapping(b"", &positions, (start, end), &mut overlapping);
@@ -437,7 +439,7 @@ pub(crate) fn apply<'a>(
             RuleId::Unknown(_) => {}
         }
         if for_all_rules > 0 && overlapping.len() > for_all_rules {
-            overlapping.sort_unstable();
+            overlapping.sort_numbers();
         }
         for &number in &overlapping {
             let (range, (from, to)) = (&mut ranges[number as usize], positions[number as usize]);
@@ -445,8 +447,7 @@ pub(crate) fn apply<'a>(
                 && range.name.is_none_or(|name| name_matches_rule(name, id))
             {
                 range.is_used = true;
-                problem
-                    .suppressions
+                (problem.extras.get_or_insert_default().suppressions)
                     .push(Suppression::directive(range.justification));
             }
         }
@@ -471,7 +472,7 @@ pub(crate) fn apply<'a>(
         let mut problem = locator.problem(span, input.report_unused, None, message);
         problem.reported = u32::MAX;
         if let Some(span) = removal.filter(|_| input.wants_fixes) {
-            problem.suggestions.push(Suggestion {
+            problem.extras_mut().suggestions.push(Suggestion {
                 message_id: Cow::Borrowed(""),
                 message: b"remove unused disable directive".to_vec(),
                 data: Data::None,

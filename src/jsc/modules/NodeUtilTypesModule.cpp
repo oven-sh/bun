@@ -1,6 +1,6 @@
 #include "BunClientData.h"
 #include "GeneratedResolveMessage.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "JSDOMWrapper.h"
 #include "node/crypto/JSKeyObject.h"
 #include <JavaScriptCore/DateInstance.h>
@@ -14,13 +14,12 @@
 #include <JavaScriptCore/JSSetIterator.h>
 #include <JavaScriptCore/ObjectPrototypeInlines.h>
 #include <cmath>
-#include "JSEventTarget.h"
+#include "GeneratedEventTarget.h"
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "_NativeModule.h"
 
 #include "napi_external.h"
-#include "webcrypto/JSCryptoKey.h"
-#include "webcrypto/JSJsonWebKey.h"
+#include "GeneratedSubtleCrypto.h"
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AggregateError.h>
 #include <JavaScriptCore/AsyncFunctionPrototype.h>
@@ -424,6 +423,10 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             gcBuffer.append(value);
             entryCount++;
         }
+        if (gcBuffer.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return false;
+        }
         usedIndices.fill(false, entryCount);
         return true;
     };
@@ -475,6 +478,10 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
                 RETURN_IF_EXCEPTION(scope, false);
                 if (equal) {
                     usedIdentityKeys.append(expectedKey);
+                    if (usedIdentityKeys.hasOverflowed()) [[unlikely]] {
+                        JSC::throwOutOfMemoryError(globalObject, scope);
+                        return false;
+                    }
                     if (identityIndex != SIZE_MAX)
                         usedIndices[identityIndex] = true;
                     consumed = true;
@@ -534,6 +541,10 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
             gcBuffer.append(item);
             itemCount++;
         }
+        if (gcBuffer.hasOverflowed()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return false;
+        }
     }
     WTF::Vector<bool, 8> usedIndices;
     usedIndices.fill(false, itemCount);
@@ -570,8 +581,8 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
     JSC::JSObject* expectedObject = expected.getObject();
 
     const JSC::Identifier keys[3] = {
-        vm.propertyNames->message,
-        vm.propertyNames->name,
+        JSC::Identifiers::messageAtom(),
+        JSC::Identifiers::nameAtom(),
         JSC::Identifier::fromString(vm, "errors"_s),
     };
     for (const auto& key : keys) {
@@ -579,7 +590,7 @@ static bool errorSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBu
         RETURN_IF_EXCEPTION(scope, false);
         if (expectedValue.isUndefined())
             continue;
-        if (key == vm.propertyNames->message && expectedValue.isString()) {
+        if (key == JSC::Identifiers::messageAtom() && expectedValue.isString()) {
             auto* str = JSC::asString(expectedValue);
             if (!str->length())
                 continue;
@@ -746,26 +757,30 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<WebCore::JSCryptoKey>();
-    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<WebCore::JSCryptoKey>();
+    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<Bun::JSCryptoKey>();
+    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<Bun::JSCryptoKey>();
     if (actualIsCryptoKey || expectedIsCryptoKey) {
         if (!actualIsCryptoKey || !expectedIsCryptoKey)
             return false;
-        auto& actualKey = uncheckedDowncast<WebCore::JSCryptoKey>(actual.asCell())->wrapped();
-        auto& expectedKey = uncheckedDowncast<WebCore::JSCryptoKey>(expected.asCell())->wrapped();
+        auto& actualKey = *uncheckedDowncast<Bun::JSCryptoKey>(actual.asCell());
+        auto& expectedKey = *uncheckedDowncast<Bun::JSCryptoKey>(expected.asCell());
         if (!Bun::KeyObject::cryptoKeysEqual(actualKey, expectedKey))
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<WebCore::JSDOMURL>();
-    const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<WebCore::JSDOMURL>();
+    const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
+    const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
     if (actualIsURL || expectedIsURL) {
         if (!actualIsURL || !expectedIsURL)
             return false;
-        auto& actualURL = uncheckedDowncast<WebCore::JSDOMURL>(actual.asCell())->wrapped();
-        auto& expectedURL = uncheckedDowncast<WebCore::JSDOMURL>(expected.asCell())->wrapped();
-        if (actualURL.href() != expectedURL.href())
+        JSValue actualHref = uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(actual.asCell())->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        JSValue expectedHref = uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(expected.asCell())->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        bool isSameHref = JSValue::strictEqual(globalObject, actualHref, expectedHref);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isSameHref)
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
@@ -912,14 +927,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsError,
         // https://github.com/nodejs/node/blob/cf8c6994e0f764af02da4fa70bc5962142181bf3/doc/api/util.md#L2923
         // util.isError is deprecated and removed in node 23
         PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
-        bool has = object->getPropertySlot(globalObject, vm.propertyNames->toStringTagSymbol, slot);
+        bool has = object->getPropertySlot(globalObject, JSC::Identifiers::toStringTagSymbol(), slot);
         scope.assertNoException();
         slot.disallowVMEntry.reset();
         if (has) {
             if (slot.isValue()) {
-                JSValue value = slot.getValue(globalObject, vm.propertyNames->toStringTagSymbol);
+                JSValue value = slot.getValue(globalObject, JSC::Identifiers::toStringTagSymbol());
                 if (value.isString()) {
-                    String tag = asString(value)->value(globalObject);
+                    String tag { asString(value)->value(globalObject)->get() };
                     RETURN_IF_EXCEPTION(scope, {});
                     if (tag == "Error"_s)
                         return JSValue::encode(jsBoolean(true));
@@ -972,7 +987,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAsyncFunction,
 
     auto* function = dynamicDowncast<JSFunction>(value);
 #if ENABLE(AOT)
-    if (value.isCell()) {
+    if (value.isCell() && value.asCell()->vm().hasCompiledCode()) {
         auto declaredAs = JSC::AOT::declaredAs(value.asCell());
         if (declaredAs != JSC::AOT::DeclaredAs::NotCompiled)
             return JSValue::encode(jsBoolean(declaredAs == JSC::AOT::DeclaredAs::AsyncFunction || declaredAs == JSC::AOT::DeclaredAs::AsyncGeneratorFunction));
@@ -1005,7 +1020,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsGeneratorFunction,
     GET_FIRST_VALUE
     auto* function = dynamicDowncast<JSFunction>(value);
 #if ENABLE(AOT)
-    if (value.isCell()) {
+    if (value.isCell() && value.asCell()->vm().hasCompiledCode()) {
         auto declaredAs = JSC::AOT::declaredAs(value.asCell());
         if (declaredAs != JSC::AOT::DeclaredAs::NotCompiled)
             return JSValue::encode(jsBoolean(declaredAs == JSC::AOT::DeclaredAs::GeneratorFunction || declaredAs == JSC::AOT::DeclaredAs::AsyncGeneratorFunction));
@@ -1028,7 +1043,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsGeneratorObject,
     GET_FIRST_CELL
 
 #if ENABLE(AOT)
-    if (JSC::AOT::isGeneratorObject(cell))
+    if (cell->vm().hasCompiledCode() && JSC::AOT::isGeneratorObject(cell))
         return JSValue::encode(jsBoolean(true));
 #endif
     return JSValue::encode(jsBoolean(cell->type() == JSGeneratorType || cell->type() == JSAsyncGeneratorType));
@@ -1117,7 +1132,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsModuleNamespaceObject,
     GET_FIRST_CELL
 
 #if ENABLE(AOT)
-    if (JSC::AOT::isModuleNamespace(cell))
+    if (cell->vm().hasCompiledCode() && JSC::AOT::isModuleNamespace(cell))
         return JSValue::encode(jsBoolean(true));
 #endif
     return JSValue::encode(jsBoolean(cell->type() == ModuleNamespaceObjectType));
@@ -1257,14 +1272,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsCryptoKey,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSCryptoKey>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::JSCryptoKey>()));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsEventTarget,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSEventTarget>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::Bindgen::Generated::JSEventTarget>()));
 }
 
 namespace Zig {

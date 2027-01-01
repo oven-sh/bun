@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"found_then_looked_up:src/react_compiler/inference/propagate_scope_dependencies_hir.rs" = 1

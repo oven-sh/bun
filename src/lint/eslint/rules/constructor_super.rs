@@ -112,7 +112,7 @@ fn super_class_of(constructor: Func<'_>) -> Option<Expr<'_>> {
 
 /// ESLint's `isPossibleConstructor`
 fn is_possible_constructor(mut e: Expr<'_>) -> bool {
-    if e.file().language().is_oxlint {
+    if e.file().language().is_oxlint() {
         return !is_plain_null(e) && oxlint_is_possible_constructor(e);
     }
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
@@ -212,7 +212,7 @@ fn calls_super_plainly<'a>(constructor: Func<'a>, cx: &mut Cx<'a, ConstructorSup
     };
     let (file, callee, whole) = (constructor.file(), call.callee().span(), constructor.span());
     // oxlint doesn't find a parenthesized call or an unreachable one. Here only a `throw` can make it unreachable.
-    if file.language().is_oxlint
+    if file.language().is_oxlint()
         && let Node::Expr(e) = call.callee().parent()
         && (e.is_parenthesized()
             || strings::contains(file.slice(Span::new(whole.start, callee.start)), b"throw")
@@ -394,7 +394,7 @@ impl ConstructorSuper {
         else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return Self::on_end_for_oxlint(func, super_is_constructor, code_path, cx);
         }
         let returned_segments = code_path.returned_segments();
@@ -451,7 +451,7 @@ impl ConstructorSuper {
         let id = segment.id();
         cx.state.seg_info_map.insert(id, unknown);
         let before = cx.state.seen_prev_segments(segment);
-        let is_other_branch_of_call = cx.language().is_oxlint
+        let is_other_branch_of_call = cx.language().is_oxlint()
             && matches!((node, node.parent()), (Node::Expr(e), Node::Expr(parent))
                 if oxlint_branches(parent).is_some_and(|(_, other)| other == e));
         let called = Called {
@@ -477,7 +477,7 @@ impl ConstructorSuper {
         let Some(code_path) = cx.state.constructor().map(|it| it.code_path) else {
             return;
         };
-        code_path.traverse_segments_between(Some(to_segment), Some(from_segment), |segment, controller| {
+        code_path.traverse_segments_between(to_segment, from_segment, |segment, controller| {
             // A segment that hasn't been seen yet is after the loop.
             match cx.state.seg_info_map.contains_key(&segment.id()) {
                 true => Self::revisit_segment(segment, cx),
@@ -497,7 +497,7 @@ impl ConstructorSuper {
         };
         if before.called.in_some_paths {
             let again = std::mem::take(&mut info.valid_nodes);
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 // oxlint assumes a loop runs either zero times or several times.
                 cx.state.can_be_bypassed |= !again.is_empty();
                 cx.state.is_repeated |= !again.is_empty();
@@ -513,7 +513,7 @@ impl ConstructorSuper {
         let Node::Expr(e) = node else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !is_super_call(e) || is_oxlint && !oxlint_finds(e) {
             return;
         }
@@ -585,7 +585,7 @@ impl Rule for ConstructorSuper {
         };
         let is_constructor = |it: &Member<'a>| it.kind() == MemberKind::Constructor && !it.flags().contains(Flags::STATIC);
         // oxlint only looks at the first constructor, which has no body if there are overloads.
-        let count = if cx.language().is_oxlint { 1 } else { usize::MAX };
+        let count = if cx.language().is_oxlint() { 1 } else { usize::MAX };
         let constructors = class.members().iter().filter(is_constructor).take(count);
         for constructor in constructors.filter_map(Member::func).filter(|it| it.has_body()) {
             if !(is_possible_constructor(super_class) && calls_super_plainly(constructor, cx)) {

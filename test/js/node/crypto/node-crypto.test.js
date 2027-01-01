@@ -1704,6 +1704,29 @@ describe("the BoringSSL error queue", () => {
       { code: "ERR_OUT_OF_RANGE" },
     ],
     [
+      "cloning a public key BoringSSL cannot encode",
+      () => structuredClone(crypto.generateKeyPairSync("dh", { group: "modp5" }).publicKey),
+      { name: "DataCloneError" },
+    ],
+    [
+      "cloning a private key BoringSSL cannot encode",
+      () => new MessageChannel().port1.postMessage(crypto.generateKeyPairSync("dh", { group: "modp5" }).privateKey),
+      { name: "DataCloneError" },
+    ],
+    [
+      "exporting a key BoringSSL cannot encode",
+      () => crypto.generateKeyPairSync("dh", { group: "modp5" }).publicKey.export({ type: "spki", format: "der" }),
+      { code: "ERR_OSSL_EVP_UNSUPPORTED_ALGORITHM" },
+    ],
+    [
+      "toCryptoKey of a key BoringSSL cannot encode",
+      () =>
+        crypto
+          .generateKeyPairSync("dh", { group: "modp5" })
+          .publicKey.toCryptoKey({ name: "ECDH", namedCurve: "P-256" }, true, []),
+      { name: "OperationError" },
+    ],
+    [
       "getCipherInfo with an impossible key length",
       () => crypto.getCipherInfo("aes-128-gcm", { keyLength: 5 }),
       { returns: undefined },
@@ -1767,6 +1790,22 @@ describe("the BoringSSL error queue", () => {
     const expected = await outcome(fail);
     putBoringSSLErrorForTesting();
     expect(await outcome(fail)).toEqual(expected);
+  });
+
+  it.each([
+    ["size", 2, hasher => hasher.byteLength],
+    ["update", 0, hasher => hasher.update("data")],
+    ["digest", 0, hasher => hasher.digest()],
+    ["copy", 0, hasher => hasher.copy()],
+    ["hash", 0, () => Bun.CryptoHasher.hash("sha256", "data")],
+    ["copy with a key", 0, (_, hmac) => hmac.copy()],
+    ["new with a key", 0, () => new Bun.CryptoHasher("sha256", "key")],
+  ])("after %s of Bun.CryptoHasher has %d of 2 earlier failures left", (_, left, use) => {
+    const hashers = [new Bun.CryptoHasher("sha256"), new Bun.CryptoHasher("sha256", "key")];
+    putBoringSSLErrorForTesting();
+    putBoringSSLErrorForTesting();
+    use(...hashers);
+    expect(takeBoringSSLErrorQueueForTesting()).toHaveLength(left);
   });
 
   it("does not lend a job's callback a failure from while the job ran", async () => {

@@ -292,7 +292,7 @@ impl Rule for NoExtraneousDependencies {
             if !self.include_types && is_type_import(visited.importer) {
                 continue;
             }
-            let (name, is_require) = (visited.specifier, visited.is_require);
+            let (name, module_system) = (visited.specifier, visited.module_system);
             // Check the declared names first, because resolving a name is the most expensive step.
             let import_package_name = get_module_original_name(name);
             let mut declaration_status = deps.check_dependency_declaration(&import_package_name, 0);
@@ -302,12 +302,12 @@ impl Rule for NoExtraneousDependencies {
             let Some(types) = types.get_or_insert_with(|| ImportTypes::of(file)) else {
                 return;
             };
-            match types.of_name(name, is_require) {
+            match types.of_name(name, module_system) {
                 ImportType::External => {}
                 ImportType::Internal if self.include_internal => {}
                 _ => continue,
             }
-            let resolved = types.resolvers().resolve(file, name, is_require);
+            let resolved = types.resolvers().resolve(file, name, module_system);
             let Some(resolved) = resolved.file() else {
                 continue;
             };

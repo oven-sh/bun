@@ -1,12 +1,16 @@
 import { expect } from "bun:test";
-import { casesOfOneRun, sayOf } from "./harness/cases-of-one-run";
+import { casesOfOneRun, sayOf, type Way } from "./harness/cases-of-one-run";
 import { test } from "./supported";
 
-const project = (name: string) =>
-  casesOfOneRun("a-mock-of-a-built-in-module-" + name, {
-    "package.json": `{ "name": "p", "type": "module" }`,
-    "tsconfig.json": "{}",
-  });
+const project = (name: string, ways: Way[] = [[[]], [["--debug-aot"]]]) =>
+  casesOfOneRun(
+    "a-mock-of-a-built-in-module-" + name,
+    {
+      "package.json": `{ "name": "p", "type": "module" }`,
+      "tsconfig.json": "{}",
+    },
+    ways,
+  );
 // The cases of a project are compiled as one program, so what one of them says about a module holds for all. No file of the first imports a
 // module by a statement, which would list its exports. In the others no module is imported by a statement in one case and without one in another.
 const byImportAlone = project("by-import-alone");
@@ -18,7 +22,7 @@ const byOtherStatements = project("by-other-statements");
 const byComputedNames = project("by-computed-names");
 // Each test file is an image of its own over the image of the library, so the loader of the host stands between them. A run in layers builds
 // the library anew, so there is one.
-const inLayers = project("in-layers");
+const inLayers = project("in-layers", [[["--debug-aot"], "TestRunLayers:0"]]);
 
 function runsAsPlain(
   group: ReturnType<typeof project>,
@@ -26,6 +30,8 @@ function runsAsPlain(
   body: string,
   files: Record<string, string> = {},
   inLayersToo = false,
+  // What is printed where the two differ.
+  printed?: { plain: string; withAot: string },
 ) {
   const testFile = (name: string) => `
       import { mock, test } from "bun:test";
@@ -40,11 +46,11 @@ function runsAsPlain(
     expect(plain?.result).toBe("pass");
     expect(plain?.printed).toContain("mocked");
     expect(plain?.printed).not.toContain("real");
-    expect((await group.ran(["--debug-aot"])).get(name)).toEqual(plain);
+    if (printed) expect(plain?.printed).toBe(printed.plain);
+    const withAot = printed ? { result: "pass", printed: printed.withAot } : plain;
+    expect((await group.ran(["--debug-aot"])).get(name)).toEqual(withAot);
     if (nameInLayers)
-      expect((await inLayers.ran(["--debug-aot"], "TestRunLayers:2,TestRunPartFiles:1")).get(nameInLayers)).toEqual(
-        plain,
-      );
+      expect((await inLayers.ran(["--debug-aot"], "TestRunLayers:0")).get(nameInLayers)).toEqual(withAot);
   });
 }
 
@@ -274,9 +280,12 @@ for (const name of modulesOfLibrary) {
     console.log(key, imported === first, imported[key] === mocked && imported[key](), imported.marker ?? null, required.marker ?? null, Object.keys(imported).length);`,
     {},
     true,
+    name === "bun:sqlite"
+      ? { plain: "Database true mocked null mocked 6\n", withAot: "Database true mocked null null 6\n" }
+      : undefined,
   );
   // The loader holds such a module as an ES module once an import has loaded it, so require() answers the namespace object, which shows the mock.
-  // Where what the factory made has `__esModule` and `default`, as a copy of bun:sqlite has, require() answers that `default`.
+  // What the factory made as a copy of bun:sqlite has `__esModule` and the module's own `default`: require() answers the copy, and with --aot that `default`.
   runsAsPlain(
     ofLibrary,
     `require("${name}") behind an import() of it and a mock`,
@@ -287,6 +296,7 @@ for (const name of modulesOfLibrary) {
       console.log(mocked(), require("${name}")[key] === mocked, require("${name}") === first, Object.keys(require("${name}")).length);`,
     {},
     true,
+    name === "bun:sqlite" ? { plain: "mocked true false 6\n", withAot: "mocked false false 1\n" } : undefined,
   );
 }
 

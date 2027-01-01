@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./harness/run";
@@ -13,6 +13,10 @@ const files = {
   `,
 };
 
+// An engine with assertions parses each built-in function that a realm makes, to compare the parse with what the build
+// stored of the function. That parse looks names up by their text, so the tables of the names are filled from the start.
+const tablesOfNamesWithoutText = isDebug || isASAN ? 1 : 0;
+
 async function whatIsMade(dir: string, entry: string) {
   const executable = join(dir, entry.replace(".ts", isWindows ? ".exe" : ""));
   const built = await run([bunExe(), "build", "--compile", "--aot", entry, "--outfile", executable], dir, bunEnv);
@@ -22,7 +26,8 @@ async function whatIsMade(dir: string, entry: string) {
   const made = readFileSync(path, "utf8")
     .split("\n")
     .filter(line => line.includes("\tmade:"))
-    .map(line => line.split("\tmade:").reverse().join(" "));
+    .map(line => line.split("\tmade:").reverse().join(" "))
+    .sort();
   return { stdout, exitCode, made };
 }
 
@@ -31,11 +36,15 @@ test("the tables that only the parser and the bytecode generator read are made w
   expect(await whatIsMade(String(dir), "compiled.ts")).toEqual({
     stdout: "6,2,4\n",
     exitCode: 0,
-    made: ["BytecodeIntrinsicRegistry 0", "StackListingsAfterGivenUpCaptures 0"],
+    made: [
+      "BytecodeIntrinsicRegistry 0",
+      "ReturnAddressTraceFallbacks 0",
+      `TablesOfBuiltinNamesInProcess ${tablesOfNamesWithoutText}`,
+    ],
   });
   expect(await whatIsMade(String(dir), "text.ts")).toEqual({
     stdout: "12\n",
     exitCode: 0,
-    made: ["BytecodeIntrinsicRegistry 1", "StackListingsAfterGivenUpCaptures 0"],
+    made: ["BytecodeIntrinsicRegistry 1", "ReturnAddressTraceFallbacks 0", "TablesOfBuiltinNamesInProcess 1"],
   });
 }, 240_000);

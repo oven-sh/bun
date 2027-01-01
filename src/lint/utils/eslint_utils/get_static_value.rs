@@ -1,6 +1,6 @@
 //! `get-static-value.mjs`
 
-use super::builtins::{Member, get_member, global_value, set_property};
+use super::builtins::{Member, ObjectBuilder, get_member, global_value};
 use super::calls::{assign, call, construct, iterate, sorted_flags, string_raw};
 use super::find_variable::find_variable_of;
 use super::operators::{binary, unary};
@@ -60,21 +60,27 @@ struct Evaluator<'a> {
     symbols: SmallVec<[Symbol<'a>; 4]>,
 }
 
-/// A value, and upstream's `optional`.
-type Link<'a> = (StaticValue<'a>, bool);
-
-const SHORT_CIRCUITED: Link<'static> = (StaticValue::Undefined, true);
+enum Link<'a> {
+    Value(StaticValue<'a>),
+    /// Upstream's `{ value: undefined, optional: true }`.
+    ShortCircuited,
+}
 
 impl<'a> Evaluator<'a> {
     fn eval(&mut self, e: Expr<'a>) -> Eval<StaticValue<'a>> {
-        Ok(self.eval_link(e)?.0)
+        Ok(match self.eval_link(e)? {
+            Link::Value(value) => value,
+            Link::ShortCircuited => StaticValue::Undefined,
+        })
     }
 
     /// Evaluates the object of a member access or the callee of a call. ESTree wraps a parenthesized optional chain in
     /// a `ChainExpression`, which is where `optional` ends.
     fn eval_object(&mut self, e: Expr<'a>) -> Eval<Link<'a>> {
-        let (value, is_optional) = self.eval_link(e)?;
-        Ok((value, is_optional && !e.is_parenthesized()))
+        Ok(match self.eval_link(e)? {
+            Link::ShortCircuited if e.is_parenthesized() => Link::Value(StaticValue::Undefined),
+            link => link,
+        })
     }
 
     fn eval_link(&mut self, e: Expr<'a>) -> Eval<Link<'a>> {
@@ -85,7 +91,7 @@ impl<'a> Evaluator<'a> {
             ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => self.member(e, obj),
             ExprKind::Call(call) => self.call(e, call),
             ExprKind::NonNull(inner) => self.eval_object(inner),
-            _ => self.eval_other(e).map(|value| (value, false)),
+            _ => self.eval_other(e).map(Link::Value),
         }
     }
 
@@ -221,8 +227,8 @@ impl<'a> Evaluator<'a> {
         }
         self.symbols.push(symbol);
         let result = self.eval(init).and_then(|value| {
-            match value.type_of() == "object"
-                && value != StaticValue::Null
+            match value.is_object()
+                && !value.is_callable()
                 && self.has_mutation_in_property(symbol)?
             {
                 true => Err(Stop::NotStatic),
@@ -313,12 +319,14 @@ impl<'a> Evaluator<'a> {
         if matches!(e.as_dot(), Some((_, name, _)) if name.bytes().starts_with(b"#")) {
             return Err(Stop::NotStatic);
         }
-        let (object, is_optional) = self.eval_object(obj)?;
-        if object.is_nullish() && (is_optional || e.is_optional()) {
-            return Ok(SHORT_CIRCUITED);
+        let Link::Value(object) = self.eval_object(obj)? else {
+            return Ok(Link::ShortCircuited);
+        };
+        if object.is_nullish() && e.is_optional() {
+            return Ok(Link::ShortCircuited);
         }
         let key = self.member_name(e)?.to_property_key()?;
-        Ok((get_member(&object, &key)?, false))
+        Ok(Link::Value(get_member(&object, &key)?))
     }
 
     fn call(&mut self, e: Expr<'a>, call_: Call<'a>) -> Eval<Link<'a>> {
@@ -331,9 +339,11 @@ impl<'a> Evaluator<'a> {
                 if matches!(callee.as_dot(), Some((_, name, _)) if name.bytes().starts_with(b"#")) {
                     return Err(Stop::NotStatic);
                 }
-                let (object, is_optional) = self.eval_object(obj)?;
-                if object.is_nullish() && (is_optional || e.is_optional()) {
-                    return Ok(SHORT_CIRCUITED);
+                let Link::Value(object) = self.eval_object(obj)? else {
+                    return Ok(Link::ShortCircuited);
+                };
+                if object.is_nullish() && e.is_optional() {
+                    return Ok(Link::ShortCircuited);
                 }
                 let key = self.member_name(callee)?.to_property_key()?;
                 (get_member(&object, &key)?, object)
@@ -341,7 +351,7 @@ impl<'a> Evaluator<'a> {
             _ => {
                 let function = self.eval(callee)?;
                 if function.is_nullish() && e.is_optional() {
-                    return Ok(SHORT_CIRCUITED);
+                    return Ok(Link::ShortCircuited);
                 }
                 (function, StaticValue::Undefined)
             }
@@ -350,10 +360,9 @@ impl<'a> Evaluator<'a> {
             return Err(Stop::NotStatic);
         };
         match function.member() {
-            Member::Call => Ok((call(function, &this, &args)?, false)),
-            Member::PassThrough => Ok((
+            Member::Call => Ok(Link::Value(call(function, &this, &args)?)),
+            Member::PassThrough => Ok(Link::Value(
                 args.into_iter().next().unwrap_or(StaticValue::Undefined),
-                false,
             )),
             _ => Err(Stop::NotStatic),
         }
@@ -363,19 +372,19 @@ impl<'a> Evaluator<'a> {
         let Some(props) = e.as_object() else {
             return Err(Stop::NotStatic);
         };
-        let mut properties = Vec::with_capacity(props.len());
+        let mut object = ObjectBuilder::default();
         for prop in props {
             let value = prop.value().ok_or(Stop::NotStatic)?;
             match prop.kind() {
                 PropKind::Init | PropKind::Shorthand | PropKind::Method => {
                     let key = self.key_name(prop.key().ok_or(Stop::NotStatic)?)?;
-                    set_property(&mut properties, key, self.eval(value)?)?;
+                    object.set(key, self.eval(value)?)?;
                 }
-                PropKind::Spread => assign(&mut properties, &self.eval(value)?)?,
+                PropKind::Spread => assign(&mut object, &self.eval(value)?)?,
                 PropKind::Getter | PropKind::Setter => return Err(Stop::NotStatic),
             }
         }
-        Ok(StaticValue::Object(properties))
+        Ok(object.finish())
     }
 
     fn template(&mut self, template: Template<'a>) -> Eval<StaticValue<'a>> {

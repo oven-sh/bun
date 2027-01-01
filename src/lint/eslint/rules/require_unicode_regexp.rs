@@ -138,10 +138,10 @@ impl Rule for RequireUnicodeRegexp {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Regex]);
-        match file.language().is_oxlint {
-            true if file.mentions("RegExp") => on.exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
-            true => on,
-            false => on.finish(),
+        match file.language().tool() {
+            Tool::Oxlint if file.mentions("RegExp") => on.exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
+            Tool::Oxlint => on,
+            Tool::Eslint => on.finish(),
         }
     }
 

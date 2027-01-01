@@ -261,6 +261,7 @@ int64_t ownBytes();
 std::pair<int64_t, int64_t> pagedBytes();
 // After EMFILE: another thread may have had the last descriptor for a moment, to measure. Returns whether to try again. Only the loop waits for that.
 bool awaitReport(unsigned tries);
+size_t ramSize();
 // The size of memory and the like must be looked up while there are descriptors. The last is for each call that may take some.
 void lookUpMachine();
 void planLookup(int64_t freeDescriptors);

@@ -49,6 +49,7 @@ extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void mi_option_set(int option, long value) noexcept;
 extern std::atomic<bool (*)()> Bun__giveUpThread;
+extern std::atomic<size_t (*)()> Bun__ramSizeOfProgram;
 extern std::atomic<int (*)()> Bun__processorCountOfProgram;
 extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));
@@ -723,7 +724,7 @@ static bool giveUpThread(), makeRoomForChild(bool);
 static bool startThread(void* (*run)(void*), void* argument, size_t stackSize)
 {
     SetForScope scope(isStartingThread, true);
-    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild, Bun__processorCountOfProgram = processorCount;
+    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild, Bun__ramSizeOfProgram = Memory::ramSize, Bun__processorCountOfProgram = processorCount;
     sigset_t all, old;
     pthread_t thread;
     sigfillset(&all);
@@ -2030,15 +2031,14 @@ struct Helper {
 int processorCount()
 {
     // If two threads ask WTF at once, it keeps the later answer. One may wait here with the lock of the pool, so nothing is allocated.
-    static int count = [] {
+    return Memory::lookedUpOnce<[] {
         // WTF counts those of the thread that asks. A helper has only one, and so has a thread that it starts.
         cpu_set_t own {}, all {};
         syscall(SYS_sched_getaffinity, 0, sizeof own, &own), syscall(SYS_sched_getaffinity, getpid(), sizeof all, &all);
         if (!CPU_EQUAL(&own, &all) && !prctl(PR_GET_SECCOMP) && !syscall(SYS_sched_setaffinity, 0, sizeof all, &all) && Helper::current)
             Helper::current->core = -1;
         return WTF::numberOfProcessorCores();
-    }();
-    return count;
+    }>();
 }
 
 // To copy large files would take the loop longer than it takes the threads to read them. But they must not wait for a loop that is busy.

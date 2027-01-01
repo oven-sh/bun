@@ -9,9 +9,13 @@ import { hasTier } from "./tier";
 const FILES = {
   // A control group with 2 GB and one processor.
   "group.c": String.raw`#include <fcntl.h>
+    #include <stdlib.h>
     #include <string.h>
     #include <sys/syscall.h>
     #include <unistd.h>
+    int setrlimit(int kind, const void* limits) {
+      return getenv("FIXED_LIMITS") ? -1 : syscall(SYS_prlimit64, 0, kind, limits, NULL);
+    }
     int feigned_open(const char* path, int flags, int mode) __asm__("open");
     int feigned_open(const char* path, int flags, int mode) {
       if (!strcmp(path, "/proc/self/cgroup") || !strncmp(path, "/sys/fs/cgroup/", 15))
@@ -123,6 +127,11 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the size of memory and 
 
     test("if most descriptors are inherited", async () => {
       const setup = 'ulimit -n 1000 && for fd in {4..960}; do eval "exec $fd< /dev/null"; done';
+      expect(await inGroup(setup, await build("system", flags), "files", "program")).toMatchObject(IN_GROUP);
+    }, 300_000);
+
+    test("if the limit cannot be raised", async () => {
+      const setup = "ulimit -Sn 100 && export FIXED_LIMITS=1";
       expect(await inGroup(setup, await build("system", flags), "files", "program")).toMatchObject(IN_GROUP);
     }, 300_000);
 

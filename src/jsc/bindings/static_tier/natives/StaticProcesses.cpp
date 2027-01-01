@@ -119,7 +119,8 @@ void start()
     rlimit limit {};
     if (!getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur < std::min<rlim_t>(limit.rlim_max, 1 << 20)) {
         limit.rlim_cur = std::min<rlim_t>(limit.rlim_max, 1 << 20);
-        setrlimit(RLIMIT_NOFILE, &limit);
+        if (setrlimit(RLIMIT_NOFILE, &limit))
+            getrlimit(RLIMIT_NOFILE, &limit);
     }
     // If it has inherited many, this is behind them.
     int last = std::span(spareDescriptors).back();

@@ -28,14 +28,26 @@ bool awaitReport(unsigned tries)
         usleep(50);
     return hasClosedReport.exchange(false);
 }
+// For what comes from the files of the cgroup the first time. That may be on a thread that reads a file.
+template<auto lookUp> static auto lookedUpOnce()
+{
+    static auto value = [] {
+        openReports++;
+        auto value = lookUp();
+        return hasClosedReport = true, openReports--, value;
+    }();
+    return value;
+}
+size_t ramSize() { return lookedUpOnce<WTF::ramSize>(); }
 
 // WTF and malloc read these from files, once, and keep the answer even if there was no descriptor to read with.
 // Bun asks when it starts, but that takes long for a short run. So it is done before there have been enough calls to take all descriptors.
 static std::atomic<bool> isLookupPending;
+// It is too high if the limit has been lowered since, or if descriptors were inherited behind a gap. A lookup may then get the last one.
 static std::atomic<int64_t> surelyFree;
 // Those that this thread has already taken off that number.
 static thread_local int paidCalls;
-void lookUpMachine() { WTF::ramSize(), Loop::processorCount(), mi_os_has_overcommit(), isLookupPending = false; }
+void lookUpMachine() { ramSize(), Loop::processorCount(), lookedUpOnce<mi_os_has_overcommit>(), isLookupPending = false; }
 NEVER_INLINE static void payForCalls()
 {
     // A database keeps the most, which is three.
@@ -43,9 +55,10 @@ NEVER_INLINE static void payForCalls()
     paidCalls = calls - 1;
     if (!isLookupPending || (surelyFree -= calls * descriptorsOfCall) >= 0)
         return;
-    // Another process may have lowered the limit.
+    openReports++;
     if (int fd = open("/", O_PATH | O_CLOEXEC); fd >= 0)
-        close(fd), lookUpMachine();
+        close(fd), lookUpMachine(), hasClosedReport = true;
+    openReports--;
 }
 void planLookup(int64_t freeDescriptors) { surelyFree = freeDescriptors, isLookupPending = true, payForCalls(); }
 void countCall()

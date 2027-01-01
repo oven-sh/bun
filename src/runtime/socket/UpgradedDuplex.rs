@@ -335,6 +335,10 @@ impl UpgradedDuplex {
 
             let corked = match Self::write_would_overtake(duplex, &global) {
                 Ok(overtakes) => overtakes && self.call_method(duplex, "cork"),
+                // A transport that doesn't expose its state can still be written to.
+                Err(bun_jsc::JsError::Thrown) if global.clear_exception_except_termination() => {
+                    false
+                }
                 Err(err) => {
                     self.on_error(global.take_error(err));
                     return;

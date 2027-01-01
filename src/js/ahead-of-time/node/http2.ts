@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d49ad1c9714de2123fc09833685793361614f51525a9c14606c7e84432209f3f.
+// Written against that file with the SHA-256 f7e83281d62846746cf597e96b465ed0e167ad9d52200d9a3fed79da37127301.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5354,10 +5354,18 @@ function streamCancel(stream: Http2Stream) {
   stream.close(NGHTTP2_CANCEL);
 }
 // Unlike in Node, a session can write from inside its transport's _write, where an uncorked write overtakes the buffer.
+function writeWouldOvertake(socket: TLSSocket | Socket): boolean {
+  try {
+    const state = socket._writableState;
+    // readable-stream 1.0 has this state but no cork().
+    return !!state?.bufferProcessing && !!state.length && typeof socket.cork === "function";
+  } catch {
+    // A transport that doesn't expose its state can still be written to.
+    return false;
+  }
+}
 function writeToTransport(socket: TLSSocket | Socket, buffer: Uint8Array) {
-  const state = socket._writableState;
-  // readable-stream 1.0 has this state but no cork().
-  if (!state?.bufferProcessing || !state.length || typeof socket.cork !== "function") return socket.write(buffer);
+  if (!writeWouldOvertake(socket)) return socket.write(buffer);
   socket.cork();
   try {
     return socket.write(buffer);

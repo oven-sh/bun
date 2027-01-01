@@ -5231,10 +5231,18 @@ function streamCancel(stream: Http2Stream) {
   stream.close(NGHTTP2_CANCEL);
 }
 // Unlike in Node, a session can write from inside its transport's _write, where an uncorked write overtakes the buffer.
+function writeWouldOvertake(socket: TLSSocket | Socket): boolean {
+  try {
+    const state = (socket as { _writableState?: $Node.WritableState })._writableState;
+    // readable-stream 1.0 has this state but no cork().
+    return !!state?.bufferProcessing && !!state.length && typeof socket.cork === "function";
+  } catch {
+    // A transport that doesn't expose its state can still be written to.
+    return false;
+  }
+}
 function writeToTransport(socket: TLSSocket | Socket, buffer: Uint8Array) {
-  const state = (socket as { _writableState?: $Node.WritableState })._writableState;
-  // readable-stream 1.0 has this state but no cork().
-  if (!state?.bufferProcessing || !state.length || typeof socket.cork !== "function") return socket.write(buffer);
+  if (!writeWouldOvertake(socket)) return socket.write(buffer);
   socket.cork();
   try {
     return socket.write(buffer);

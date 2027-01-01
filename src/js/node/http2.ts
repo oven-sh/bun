@@ -2126,17 +2126,27 @@ const kClosedWritesLimitMs = 1000;
 // How long a server does so at a stretch, before it lets the event loop turn.
 const kClosedWritesSliceMs = 2;
 type ClosedWrites = { start: number; sliceStart: number; yielded: number; untilSlice: number };
-function completeClosedWrite(session: Http2Session, callback: () => void) {
+function completeClosedWrite(session: Http2Session, stream: Http2Stream, callback: () => void) {
   const now = monotonicNowMs();
   const writes = (session[kClosedWrites] ??= { start: now, sliceStart: now, yielded: 0, untilSlice: 0 });
-  // A client only yields at the limit, or it would be handed new requests meanwhile.
-  const sliceIsOver = session instanceof ServerHttp2Session && now - writes.sliceStart >= kClosedWritesSliceMs;
-  if (sliceIsOver || now - writes.start >= kClosedWritesLimitMs) {
-    writes.yielded++;
-    setImmediate(completeYieldedWrite, writes, callback);
-  } else {
-    session[kDeferWriteCallback](callback);
+  if (now - writes.start < kClosedWritesLimitMs) {
+    // A client only yields at the limit, or it would be handed new requests meanwhile.
+    if (!(session instanceof ServerHttp2Session) || now - writes.sliceStart < kClosedWritesSliceMs) {
+      session[kDeferWriteCallback](callback);
+      return;
+    }
+    // Timers run while this write yields, and a stream that is writing isn't idle.
+    session[kTimeout]?.refresh();
+    stream[kTimeout]?.refresh();
   }
+  writes.yielded++;
+  setSessionImmediate(session, () => completeYieldedWrite(writes, callback));
+}
+// A Bun.ModuleGraph's immediates go with its dispose(). This one only goes with the graph that owns the session.
+function setSessionImmediate(session: Http2Session, callback: () => void) {
+  const frame = $getInternalField($asyncContext, 0);
+  if (moduleGraphOfFrame(frame) === moduleGraphOfFrame(session[bunHTTP2AsyncContextFrame])) setImmediate(callback);
+  else runInFrame(undefined, () => setImmediate(() => runInFrame(frame, callback)));
 }
 function completeYieldedWrite(writes: ClosedWrites, callback: () => void) {
   // At most one slice a turn, however many streams have yielded. Skipping a full round hands it to each of them in order.
@@ -3035,7 +3045,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          completeClosedWrite(session, callback);
+          completeClosedWrite(session, this, callback);
           return;
         }
         let batchLength = 0;
@@ -3105,7 +3115,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          completeClosedWrite(session, callback);
+          completeClosedWrite(session, this, callback);
           return;
         }
         let wireChunk = chunk;
@@ -4536,7 +4546,7 @@ class ServerHttp2Session extends Http2Session {
     // A stream that has yielded still gets to end ahead of this, and so to keep its unread input. See completeClosedWrite.
     const writes = this[kClosedWrites];
     if (writes !== null && writes.yielded > 0 && monotonicNowMs() - writes.start < kClosedWritesLimitMs) {
-      setImmediate(() => this.#onClose());
+      setSessionImmediate(this, () => this.#onClose());
       return;
     }
     this[kTransportClosed] = true;

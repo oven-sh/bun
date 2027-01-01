@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fb3ace16801db66a87c42e638b7188687930a92f3435cf104ec0c50436a9ec54.
+// Written against that file with the SHA-256 6351d797a8e6b88b726134ccbf7f31160aa45bc8d4609fab36dd5c38748da6d6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2207,17 +2207,27 @@ const kClosedWritesLimitMs = 1000;
 // How long a server does so at a stretch, before it lets the event loop turn.
 const kClosedWritesSliceMs = 2;
 type ClosedWrites = { start: number; sliceStart: number; yielded: number; untilSlice: number };
-function completeClosedWrite(session: Http2Session, callback: () => void) {
+function completeClosedWrite(session: Http2Session, stream: Http2Stream, callback: () => void) {
   const now = monotonicNowMs();
   const writes = (session[kClosedWrites] ??= { start: now, sliceStart: now, yielded: 0, untilSlice: 0 });
-  // A client only yields at the limit, or it would be handed new requests meanwhile.
-  const sliceIsOver = session instanceof ServerHttp2Session && now - writes.sliceStart >= kClosedWritesSliceMs;
-  if (sliceIsOver || now - writes.start >= kClosedWritesLimitMs) {
-    writes.yielded++;
-    setImmediate(completeYieldedWrite, writes, callback);
-  } else {
-    session[kDeferWriteCallback](callback);
+  if (now - writes.start < kClosedWritesLimitMs) {
+    // A client only yields at the limit, or it would be handed new requests meanwhile.
+    if (!(session instanceof ServerHttp2Session) || now - writes.sliceStart < kClosedWritesSliceMs) {
+      session[kDeferWriteCallback](callback);
+      return;
+    }
+    // Timers run while this write yields, and a stream that is writing isn't idle.
+    session[kTimeout]?.refresh();
+    stream[kTimeout]?.refresh();
   }
+  writes.yielded++;
+  setSessionImmediate(session, () => completeYieldedWrite(writes, callback));
+}
+// A Bun.ModuleGraph's immediates go with its dispose(). This one only goes with the graph that owns the session.
+function setSessionImmediate(session: Http2Session, callback: () => void) {
+  const frame = $getInternalField($asyncContext, 0);
+  if (moduleGraphOfFrame(frame) === moduleGraphOfFrame(session[bunHTTP2AsyncContextFrame])) setImmediate(callback);
+  else runInFrame(undefined, () => setImmediate(() => runInFrame(frame, callback)));
 }
 function completeYieldedWrite(writes: ClosedWrites, callback: () => void) {
   // At most one slice a turn, however many streams have yielded. Skipping a full round hands it to each of them in order.
@@ -3112,7 +3122,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          completeClosedWrite(session, callback);
+          completeClosedWrite(session, this, callback);
           return;
         }
         let batchLength = 0;
@@ -3182,7 +3192,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          completeClosedWrite(session, callback);
+          completeClosedWrite(session, this, callback);
           return;
         }
         let wireChunk = chunk;
@@ -4659,7 +4669,7 @@ class ServerHttp2Session extends Http2Session {
     // A stream that has yielded still gets to end ahead of this, and so to keep its unread input. See completeClosedWrite.
     const writes = this[kClosedWrites];
     if (writes !== null && writes.yielded > 0 && monotonicNowMs() - writes.start < kClosedWritesLimitMs) {
-      setImmediate(() => this.#onClose());
+      setSessionImmediate(this, () => this.#onClose());
       return;
     }
     this[kTransportClosed] = true;

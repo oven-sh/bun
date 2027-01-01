@@ -82,6 +82,21 @@ When the package has no changes left, Bun removes it from `"patchedDependencies"
 
 You can also delete the entry from `"patchedDependencies"` and the patch file yourself, then run `bun install`.
 
+#### Unused patches
+
+An entry in `"patchedDependencies"` that matches no package in the lockfile is not applied, such as a patch for a version you have since updated past or for a dependency you removed. `bun install` prints a warning that names the entry and the version installed now. Delete the entry, or patch the installed version with `bun patch <pkg>`.
+
+To make it an error instead, so that CI catches it, set [`install.allowUnusedPatches`](/runtime/bunfig#install-allowunusedpatches) to `false`:
+
+```toml title="bunfig.toml" icon="settings"
+[install]
+allowUnusedPatches = false
+```
+
+`--allow-unused-patches` turns the error back into a warning for one command, as in a pruned workspace checkout that keeps patches for packages it does not install.
+
+A missing patch file, or a patch that does not apply, fails the install either way.
+
 #### A missing patch file
 
 `bun install` and `bun patch <pkg>` fail when a file in `"patchedDependencies"` does not exist, and leave `node_modules` alone. While the patched package is still in `node_modules`, `bun patch --commit <pkg>` writes the file again. To start over, delete the entry from `"patchedDependencies"` and run `bun install`.

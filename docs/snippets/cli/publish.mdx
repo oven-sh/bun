@@ -208,6 +208,10 @@ bun publish --cafile ./ca-cert.pem
   Disallow changes to lockfile
 </ParamField>
 
+<ParamField path="--allow-unused-patches" type="boolean">
+  Warn instead of failing when a patchedDependencies entry matches no package
+</ParamField>
+
 <ParamField path="--yarn" type="boolean">
   Generate yarn.lock file (yarn v1 compatible)
 </ParamField>

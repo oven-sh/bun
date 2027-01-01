@@ -69,6 +69,10 @@ bun add <package> <@version>
   Disallow changes to lockfile
 </ParamField>
 
+<ParamField path="--allow-unused-patches" type="boolean">
+  Warn instead of failing when a patchedDependencies entry matches no package
+</ParamField>
+
 <ParamField path="--trust" type="boolean">
   Add to <code>trustedDependencies</code> in the project's <code>package.json</code> and install the package(s)
 </ParamField>

@@ -4,6 +4,7 @@ use std::io::Write as _;
 use bstr::BStr;
 use bun_collections::bit_set::Range as BitRange;
 use bun_collections::{DynamicBitSet, IdSet, IdVec, MapEntry, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver as Semver;
 
@@ -760,12 +761,13 @@ pub(crate) fn patched_dependency_keys(manager: &mut PackageManager) -> Vec<Box<[
 
 /// A `patchedDependencies` key without a version matches no package, so its patch is never applied.
 #[cold]
-fn warn_patch_key_without_version(
+fn report_patch_key_without_version(
     log: &bun_ast::Log,
     source: &bun_ast::Source,
     key_loc: bun_ast::Loc,
     name: &[u8],
     lockfile: &Lockfile,
+    allow_unused: bool,
 ) {
     let buf = lockfile.buffers.string_bytes.as_slice();
     let installed: &[PackageID] = lockfile
@@ -775,35 +777,35 @@ fn warn_patch_key_without_version(
     let mut keys: Vec<u8> = Vec::new();
     for &id in installed {
         let resolution = &lockfile.packages.items_resolution()[id];
+        if !resolution.can_enqueue_install_task() {
+            continue;
+        }
         let separator = if keys.is_empty() { "" } else { ", " };
-        let _ = write!(
-            keys,
+        keys.push_fmt(format_args!(
             "{separator}{}@{}",
             BStr::new(name),
             resolution.fmt(buf, bun_core::fmt::PathSep::Posix)
-        );
+        ));
     }
     if keys.is_empty() {
-        let _ = write!(keys, "{}@<version>", BStr::new(name));
+        keys.push_fmt(format_args!("{}@<version>", BStr::new(name)));
     }
-    log.add_range_warning_fmt(
-        Some(source),
-        source.range_of_string(key_loc),
-        format_args!(
-            "patchedDependencies keys need a version: {}",
-            bun_core::fmt::for_terminal(BStr::new(&keys))
-        ),
+    let message = format_args!(
+        "patchedDependencies keys need a version: {}",
+        bun_core::fmt::for_terminal(BStr::new(&keys))
     );
+    let kind = if allow_unused {
+        bun_ast::Kind::Warn
+    } else {
+        bun_ast::Kind::Err
+    };
+    log.add_fmt_no_excerpt(kind, source, key_loc, message);
 }
 
-/// Runs after the lockfile is cleaned. Prints one warning per `patchedDependencies` key that
-/// doesn't match an installed package.
-pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
-    if manager.lockfile.patched_dependencies.count() == 0
-        || manager.options.log_level == LogLevel::Silent
-    {
-        return;
-    }
+/// Reports each `patchedDependencies` key that matches no package in the cleaned lockfile; an error unless allowed.
+pub(crate) fn check_unused_patches(manager: &mut PackageManager) -> crate::Result<()> {
+    let allow_unused = manager.options.allow_unused_patches;
+    let silent = manager.options.log_level == LogLevel::Silent;
     let log = manager.log;
     let path = manager.root_package_json_path.as_bytes();
     let root_dir = manager.root_dir.dir;
@@ -813,24 +815,33 @@ pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
         path,
         root_dir,
     ) else {
-        return;
+        return Ok(());
     };
     let mut keys: Vec<(Box<[u8]>, bun_ast::Loc)> = Vec::with_capacity(patched.property_count());
-    patched.for_each_property(|key, loc, _| keys.push((Box::from(key), loc)));
+    patched.for_each_property(|key, loc, value| {
+        if value.is_string() {
+            keys.push((Box::from(key), loc));
+        }
+    });
 
     let lockfile: &Lockfile = &manager.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
     let pkg_res = lockfile.packages.items_resolution();
+    let mut unused = false;
     for (key, key_loc) in keys {
         // Split at the first `@` after the scope's. A URL in place of the version can contain more.
         let Some(at) = strings::index_of_char_pos(&key, b'@', 1) else {
-            warn_patch_key_without_version(log, source, key_loc, &key, lockfile);
-            continue;
-        };
-        let Some(patch) = lockfile
-            .patched_dependencies
-            .get(&Semver::string::Builder::string_hash(&key))
-        else {
+            unused = true;
+            if !silent {
+                report_patch_key_without_version(
+                    log,
+                    source,
+                    key_loc,
+                    &key,
+                    lockfile,
+                    allow_unused,
+                );
+            }
             continue;
         };
         let (name, version) = (&key[..at], &key[at + 1..]);
@@ -838,45 +849,61 @@ pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
             .package_index
             .get(&Semver::string::Builder::string_hash(name))
             .map_or(&[], PackageIndexEntry::as_slice);
-        // `file:` folders, `link:` dependencies and workspaces are never patched.
-        if installed
-            .iter()
-            .any(|&id| !pkg_res[id].can_enqueue_install_task())
-        {
-            continue;
-        }
         let mut now: Vec<u8> = Vec::new();
         let mut still_applies = false;
         for &id in installed {
-            let current = text(pkg_res[id].fmt(buf, bun_core::fmt::PathSep::Posix));
-            if &*current == version {
-                still_applies = true;
-                break;
-            }
             if !now.is_empty() {
                 now.extend_from_slice(b", ");
             }
-            now.extend_from_slice(&current);
+            let start = now.len();
+            now.push_fmt(format_args!(
+                "{}",
+                pkg_res[id].fmt(buf, bun_core::fmt::PathSep::Posix)
+            ));
+            // `file:` folders, `link:` dependencies and workspaces are never patched.
+            if pkg_res[id].can_enqueue_install_task() && &now[start..] == version {
+                still_applies = true;
+                break;
+            }
         }
         if still_applies {
             continue;
         }
+        unused = true;
+        if silent {
+            continue;
+        }
+        let mut reason: Vec<u8> = Vec::new();
         if now.is_empty() {
-            bun_core::warn!(
-                "{} no longer applies ({} is no longer installed)",
-                bun_core::fmt::escape_control_chars(patch.path.slice(buf)),
-                bun_core::fmt::EscapeControlChars(BStr::new(name))
-            );
+            reason.push_fmt(format_args!("{} is not installed", BStr::new(name)));
         } else {
-            bun_core::warn!(
-                "{} no longer applies ({} is now {})",
-                bun_core::fmt::escape_control_chars(patch.path.slice(buf)),
-                bun_core::fmt::EscapeControlChars(BStr::new(name)),
-                bun_core::fmt::for_terminal(BStr::new(&now))
-            );
+            reason.push_fmt(format_args!(
+                "{} is now {}",
+                BStr::new(name),
+                BStr::new(&now)
+            ));
+        }
+        let key = bun_core::fmt::for_terminal(BStr::new(&key));
+        let reason = bun_core::fmt::for_terminal(BStr::new(&reason));
+        if allow_unused {
+            bun_core::warn!("patch \"{}\" was not used ({})", key, reason);
+        } else {
+            bun_core::err_generic!("patch \"{}\" was not used ({})", key, reason);
         }
     }
+    let failed = unused && !allow_unused;
+    if failed && !silent {
+        log.print(Output::error_writer())?;
+        log.reset();
+        bun_core::note!(
+            "remove or regenerate the unused patches, or pass --allow-unused-patches to keep them"
+        );
+    }
     Output::flush();
+    if failed {
+        return Err(crate::Error::InstallFailed);
+    }
+    Ok(())
 }
 
 /// Newest release the rows still resolving to `pkg_id` allow, when it is newer than the installed one.

@@ -17,6 +17,7 @@ export type BunfigOptions = {
   publicHoistPattern?: string | string[];
   hoistPattern?: string | string[];
   hoist?: boolean;
+  allowUnusedPatches?: boolean;
 };
 
 /** The packages that bun's install tests share: `test/cli/install/registry/packages`. */
@@ -105,6 +106,7 @@ export class TestRegistry extends Registry {
           publicHoistPattern: options.publicHoistPattern,
           hoistPattern: options.hoistPattern,
           hoist: options.hoist,
+          allowUnusedPatches: options.allowUnusedPatches,
         },
       }),
     );

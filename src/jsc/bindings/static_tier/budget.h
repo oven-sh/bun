@@ -62,7 +62,7 @@ OUTLINE i64 until_joint_look(B has_ended) {
   return began = now, due ? i64_max(due - now, 0) : NO_LULL;
 }
 static f64 collect_by_clock(void) {
-  if (!Natives::Memory::hasServed && Natives::Loop::isServing()) Natives::Memory::hasServed = true, shorten_first_credit();
+  if (!Natives::Memory::hasServed && Natives::Loop::isServing()) Natives::Memory::noteServing(), shorten_first_credit();
   if (!Natives::Memory::hasServed || !is_connected() || has_finished || STRESSING) return NO_LULL;
   if (i64 wait = until_joint_look(false)) return wait;
   return sys_wipe(), relieve_for_clients(), until_joint_look(true);

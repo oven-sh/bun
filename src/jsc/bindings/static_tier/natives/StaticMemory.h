@@ -163,7 +163,7 @@ NEVER_INLINE static std::pair<int64_t, int64_t> findMachine(int64_t own)
 [[gnu::always_inline]] static void findLimit(int64_t own)
 {
     auto& limit = currentLimit() = {};
-    if (const char* given = getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
+    if (const char* given = limitOfThread ? givenLimit : getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
         return limit.around.first = plenty, void(limit.isFatal = true);
     auto [machine, allSwap] = findMachine(own);
     int64_t ownSwap = allSwap;
@@ -198,11 +198,11 @@ NEVER_INLINE static std::pair<int64_t, int64_t> findMachine(int64_t own)
     wipeBytes(folder, sizeof folder);
 }
 // For a thread with a large stack, until the loop has looked. Whether that would be far from its reserve, and from "has_little_memory".
-NEVER_INLINE static bool hasPlentyFor(int64_t coming)
+NEVER_INLINE static bool hasPlentyFor(int64_t own, int64_t coming)
 {
     static std::atomic<int64_t> room;
-    int64_t own = ownBytes();
-    if (own && !room) {
+    // Each thread that looks takes a descriptor, which the program may need meanwhile.
+    if (own && !room && Network::hasFreeDescriptors(64)) {
         Limit found;
         SetForScope scope(limitOfThread, &found);
         findLimit(own), room = std::min(found.around.first, found.bytes - otherBytes(found.group, own));

@@ -1802,8 +1802,9 @@ void Memory::renewCreditOfThread(int64_t coming)
     bool makesResults = loopOfEngine && isLittleLeft && Bun__StaticTier__isInPoolOfEngine();
     // For the loop to look sooner would delay each server's first answer. This is read before the grant, and set after it.
     bool mayLook = !isGrantFirm && (isInPool || Files::sharesCore || (loopOfEngine && Bun__StaticTier__isInPoolOfEngine()));
-    int64_t room = (hasServed || makesResults) && !(thread && thread->gcThreadType() != GCThreadType::None) ? granted - ownBytes() - all : 0;
-    bool awaitsCollection = hasServed && room < 0 && !(mayLook && hasPlentyFor(all));
+    bool mayWait = (hasServed || makesResults) && !(thread && thread->gcThreadType() != GCThreadType::None);
+    int64_t most = granted, own = mayWait ? ownBytes() : 0, room = mayWait ? most - own - all : 0;
+    bool awaitsCollection = hasServed && room < 0 && !(mayLook && hasPlentyFor(own, all));
     // The loop needs room to copy them, and the threads only notice a few megabytes late.
     if (makesResults)
         room -= std::min<int64_t>(granted / 8, (16 << 20) + 2 * coming);

@@ -271,6 +271,9 @@ extern "C" void mi_set_on_failure(bool (*const*)(size_t, unsigned)) noexcept;
 extern "C" size_t mi_unmap_free_groups(bool onlyCounts) noexcept;
 inline pthread_t threadOfProgram;
 inline std::atomic<bool> hasServed;
+// BUN_STATIC_MEMORY_MB at that time. Other threads cannot call getenv, since foreign code may be changing the environment.
+inline const char* givenLimit;
+inline void noteServing() { givenLimit = getenv("BUN_STATIC_MEMORY_MB"), hasServed = true; }
 // Other threads may let the process grow to this many bytes without asking.
 inline std::atomic<int64_t> granted;
 // Otherwise that is low only because the program has yet to look for its limit. Under stress it never does, and threads should wait.
@@ -393,6 +396,7 @@ namespace Network {
 inline bool hasAccepted;
 // The loop of the engine, once that has listened.
 inline us_loop_t* servingInEngine;
+bool hasFreeDescriptors(int count);
 }
 namespace Files {
 // For "--file-calls inline", in parts.

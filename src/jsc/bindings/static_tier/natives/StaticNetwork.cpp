@@ -165,7 +165,7 @@ static int socketShutDown(int fd) { return Loop::awaitOutbox(fd), shutdown(fd, S
 static void socketShutDownInput(int fd) { shutdown(fd, SHUT_RD); }
 static int socketDuplicate(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
 // The highest numbers are the last to be given out.
-static bool hasFreeDescriptors(int count)
+bool hasFreeDescriptors(int count)
 {
     rlimit limit;
     int fd = getrlimit(RLIMIT_NOFILE, &limit) ? 0 : std::min<rlim_t>(limit.rlim_cur, INT_MAX);

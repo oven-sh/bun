@@ -95,9 +95,9 @@ describe.skipIf(!canMeasure).each(["inference", "parts", "closed,parts"])(
   "a server's first read, without %s,",
   without => {
     let built: Promise<string> | undefined;
-    async function isLate(way: string, variables = {}) {
+    async function isLate(way: string, variables = {}, prefix: string[] = []) {
       using directory = tempDir("bun-static-backlog", {});
-      const cmd = [await (built ??= build("first.mjs", "--without " + without)), way];
+      const cmd = [...prefix, await (built ??= build("first.mjs", "--without " + without)), way];
       await using server = Bun.spawn({
         cmd,
         cwd: String(directory),
@@ -114,6 +114,18 @@ describe.skipIf(!canMeasure).each(["inference", "parts", "closed,parts"])(
 
     test("lets it make room first if there is not", async () => {
       await expectBelow(1, async () => 1 - (await isLate("readFile", { BUN_STATIC_MEMORY_MB: "260" })));
+    });
+
+    test("leaves the looking to the loop if few descriptors are left", async () => {
+      const prefix = ["sh", "-c", 'ulimit -n 64 && exec "$@"', "sh"];
+      await expectBelow(1, async () => 1 - (await isLate("readFile", {}, prefix)));
+    });
+
+    test.if(!!Bun.which("cc"))("does not read the environment, which foreign code may be changing", async () => {
+      const LD_PRELOAD = join(String(outputs), without.replace(",", "-") + ".so");
+      const compiled = await run(["cc", "-shared", "-fPIC", source("getenv.c"), "-o", LD_PRELOAD]);
+      expect(compiled).toMatchObject({ exitCode: 0 });
+      await expectBelow(1, () => isLate("readFile", { LD_PRELOAD }));
     });
   },
 );

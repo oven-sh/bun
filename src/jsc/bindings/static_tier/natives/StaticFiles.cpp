@@ -287,7 +287,7 @@ static uint64_t fileOfferRead(std::string path, StringView encoding, uint64_t id
         return 0;
     // The loop would only notice once it has taken all the files of a first request.
     if (!Memory::hasServed && Loop::isServing())
-        Memory::hasServed = true;
+        Memory::noteServing();
     return offer([id, path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
         auto* promise = JSC::JSPromise::create(realm->vm(), realm->promiseStructure());
         auto* read = new PendingRead { id, std::move(path), std::move(encoding), { realm->vm(), promise }, {} };

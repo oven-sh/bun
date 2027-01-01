@@ -2108,6 +2108,8 @@ enum StreamState {
   HasSignal = 1 << 12,
   // The socket's 'close' ended the writable side.
   EndedBySocket = 1 << 13,
+  // The socket has closed, and keepForReader cancels and destroys the stream.
+  KeptForReader = 1 << 14,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -2148,7 +2150,10 @@ function completeWriteAfterClose(stream: Http2Stream, session: Http2Session, cal
   }
   // The socket's 'close' needs a turn of the event loop.
   stream[kHeldWriteCallback] = callback;
-  setImmediate(completeHeldWrite, stream);
+  setImmediate(resumeWriter, stream);
+}
+function resumeWriter(stream: Http2Stream) {
+  if ((stream[bunHTTP2StreamStatus] & StreamState.KeptForReader) === 0) completeHeldWrite(stream);
 }
 function completeHeldWrite(stream: Http2Stream) {
   const callback = stream[kHeldWriteCallback];
@@ -2756,6 +2761,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       } else {
         this.once("finish", rstNextTick.bind(null, session, this.#id, code));
       }
+      if ((this[bunHTTP2StreamStatus] & StreamState.KeptForReader) !== 0) return;
       // node destroys the stream once both halves have finished; without this a stream closed
       // while idle never emits 'close'.
       if (this.writableFinished) {
@@ -2980,11 +2986,15 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   write(chunk, encoding?, callback?) {
     // respond() (HEAD, 204, 304) and the peer's reset end the writable side themselves. A write() after that is dropped, unless the stream has an 'error' listener.
     const status = this[bunHTTP2StreamStatus];
+    const isKept = (status & StreamState.KeptForReader) !== 0;
     // A stream that its socket ended can be destroyed as late as its 'finish'. Node destroys it at once, so a write() emits no 'error' there.
-    const endedBySocket = (status & StreamState.EndedBySocket) !== 0;
+    const endedBySocket = (status & StreamState.EndedBySocket) !== 0 || (isKept && this.writableEnded);
     if (endedBySocket || ((status & StreamState.EndedForUser) !== 0 && this.listenerCount("error") === 0)) {
       if (typeof encoding === "function") callback = encoding;
-      if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
+      if (typeof callback !== "function") return false;
+      // A writer that only stops once the stream is destroyed has to let keepForReader get there.
+      if (isKept) setImmediate(callback, $ERR_STREAM_WRITE_AFTER_END());
+      else process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
       return false;
     }
     return super.write(chunk, encoding, callback);
@@ -5207,6 +5217,46 @@ function settleUnreadClosedStreams(
   }
 }
 function streamCancel(stream: Http2Stream) {
+  // If its write weren't held, the stream could have ended by now and kept its input, see settleUnreadClosedStreams.
+  if (stream[kHeldWriteCallback] !== undefined && hasWholeUnreadBody(stream)) keepForReader(stream);
+  else cancelForClosedSocket(stream);
+}
+function hasWholeUnreadBody(stream: Http2Stream) {
+  return !stream.closed && !stream.destroyed && stream._readableState.ended && stream.readableLength > 0;
+}
+// A reader that takes nothing for this long may never do so, and the writer must not wait forever.
+const kIdleReaderMilliseconds = 5000;
+function keepForReader(stream: Http2Stream) {
+  stream[bunHTTP2StreamStatus] |= StreamState.KeptForReader;
+  let unread = Infinity;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function check() {
+    if (stream.destroyed) return;
+    if (stream.readableFlowing !== null && stream.readableLength < unread) {
+      // Not cancelled meanwhile: 'aborted' or a failed write would stop a pipeline() that reads.
+      unread = stream.readableLength;
+      timer = setTimeout(check, kIdleReaderMilliseconds);
+    } else if (stream.closed) {
+      stream.destroy();
+    } else {
+      // Two turns, as a failed write takes one to call back. Scheduled first, in case a callback throws.
+      setImmediate(() => setImmediate(check));
+      // The writer may read once it stops.
+      cancelForClosedSocket(stream);
+    }
+  }
+  function finish() {
+    clearTimeout(timer);
+    if (stream.destroyed) return completeHeldWrite(stream);
+    cancelForClosedSocket(stream);
+    stream.destroy();
+  }
+  // After the reader's own 'end' listeners.
+  stream.once("end", () => setImmediate(finish));
+  stream.once("close", finish);
+  check();
+}
+function cancelForClosedSocket(stream: Http2Stream) {
   const wasEnded = stream.writableEnded;
   stream.close(NGHTTP2_CANCEL);
   if (!wasEnded && stream.writableEnded) stream[bunHTTP2StreamStatus] |= StreamState.EndedBySocket;
@@ -5227,7 +5277,7 @@ function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socke
 // which hard-destroys every stream that is still alive after the
 // close(NGHTTP2_CANCEL) pass.
 function streamSocketClosed(stream: Http2Stream) {
-  if (!stream.destroyed) {
+  if (!stream.destroyed && (stream[bunHTTP2StreamStatus] & StreamState.KeptForReader) === 0) {
     stream.destroy();
   }
 }

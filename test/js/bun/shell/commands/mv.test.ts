@@ -6,6 +6,7 @@ import {
   chmodSync,
   constants,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -319,6 +320,35 @@ describe("mv", async () => {
         }
       },
     );
+
+    test.skipIf(skip || isRoot).each([
+      ["file", 0o755],
+      ["file", 0o555],
+      ["link", 0o755],
+      ["link", 0o555],
+    ])("%s onto a file across devices needs a writable directory (%#)", async (name, mode) => {
+      const [src, dst] = crossDevicePair(`replace-${name}-${mode}`);
+      try {
+        const [from, to] = [join(src, name), join(dst, "out")];
+        writeFileSync(join(src, "file"), "new");
+        symlinkSync(join(src, "file"), join(src, "link"));
+        writeFileSync(to, "old");
+        linkSync(to, join(dst, "hard-link"));
+        chmodSync(dst, mode);
+
+        const { stderr, exitCode } = await $`mv ${from} ${to}`.quiet();
+        expect({ stderr: stderr.toString(), from: existsSync(from), to: readFileSync(to, "utf8"), exitCode }).toEqual(
+          mode & 0o200
+            ? { stderr: "", from: false, to: "new", exitCode: 0 }
+            : { stderr: `mv: ${to}: Permission denied\n`, from: true, to: "old", exitCode: 13 },
+        );
+        expect(readFileSync(join(dst, "hard-link"), "utf8")).toBe("old");
+      } finally {
+        chmodSync(dst, 0o755);
+        rmSync(src, { recursive: true, force: true });
+        rmSync(dst, { recursive: true, force: true });
+      }
+    });
 
     test.skipIf(skip)("FIFO across devices fails fast", async () => {
       const [src, dst] = crossDevicePair("fifo");

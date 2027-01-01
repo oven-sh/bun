@@ -64,7 +64,7 @@ if ("d_born" in last)
       .join(", "),
   );
 const columns =
-  "ms cpu turns t_all b_new b_anon b_top b_pages b_large b_free b_holes b_used b_live b_young b_newcomers b_bulk b_allowance b_headroom b_haste b_fullAt n_leisure".split(
+  "ms cpu turns t_all b_new b_expanded b_anon b_top b_pages b_large b_free b_holes b_used b_live b_young b_newcomers b_bulk b_allowance b_headroom b_haste b_fullAt n_leisure".split(
     " ",
   );
 const most = (list: Row[], key = "d_born" in last ? "b_live" : "b_top") =>

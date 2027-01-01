@@ -79,6 +79,10 @@ export interface PartOptions {
   withSqueezing?: boolean;
   /** A rest also compresses strings of several megabytes, which makes their next few reads slower. See cold.h. */
   withTomes?: boolean;
+  /** A compressed string that is read only stays expanded until the next collection, which makes its next few reads slower. See thawed.h. */
+  withRefreezing?: boolean;
+  /** See reaping.h. */
+  withReaping?: boolean;
   /** The memory of a surge goes back within seconds, at the price of some time. See ebbs.h. */
   withEbbs?: boolean;
   /** See static_tier/pages.h. */

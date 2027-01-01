@@ -59,10 +59,10 @@ class Owners {
 
 public:
   Owners(Marker& m) : m(m) {}
-  // A small heap has little to gain, and so has one that has not grown.
+  // A small heap has little to gain, and so has one that has not grown. A thawed string only gets this chance.
   static B is_due(void) {
     settled_bytes = std::min<u64>(settled_bytes, marked_bytes);
-    return state.used_pages > (4 << 20) / PAGE && (is_pressed || marked_bytes >= settled_bytes + settled_bytes / 16);
+    return thawed.length || (state.used_pages > (4 << 20) / PAGE && (is_pressed || marked_bytes >= settled_bytes + settled_bytes / 16));
   }
   [[gnu::noinline]] void settle(void) {
     Stretch last {};
@@ -72,6 +72,7 @@ public:
     });
     if (last.bytes) add(last);
     std::ranges::sort(stretches, {}, &Stretch::owner), m.work += 64 * stretches.size(), keep_borrowed();
+    if (thawed.length) std::ranges::sort(thawed.all(), {}, &Thawed::flat);
     // Nothing is freed before the sweep, so each copy adds to the peak. What does not fit is left to the next collection.
     u64 most = stretches.isEmpty() ? 0 : std::min<u64>(state.used_pages * PAGE / 8, memory_to_spare()), total = 0;
     for (auto at = stretches.begin(); at != stretches.end();) {
@@ -79,7 +80,7 @@ public:
       while (at != stretches.end() && at->owner == word) bytes += at++->bytes;
       // The heap cannot be extended here. Each bin may need a page, and some are shunned.
       B fits = total + bytes <= most && !may_be_unmapped((page_top + BINS + 2 * ROUND_PAGES + shunned_count + 2) * PAGE + 2 * (total + bytes));
-      if (fits && m.is_dead(owner) && is_plain(owner) && are_copies_smaller(bytes, owner)) total += bytes, note_freed_text(size_of_cell(owner) - bytes);
+      if (fits && m.is_dead(owner) && is_plain(owner) && are_copies_smaller(bytes, owner) && may_copy_thawed(m, owner, bytes)) total += bytes, note_freed_text(size_of_cell(owner) - bytes);
       else m.keep_cell(owner);
     }
     if (total) each_lonely_view([&](P view) {

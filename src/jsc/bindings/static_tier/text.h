@@ -24,8 +24,10 @@ INLINE void flatten_first(auto s) {
   if (UNLIKELY(is_rope(s))) flatten_rope_first((P)s);
   if (is_rope(s)) __builtin_unreachable();
 }
+RARE __attribute__((preserve_most)) void drop_parcel(P);
 // One of many, between which the operation may collect.
-INLINE void flatten_in_turn(P s) { if (UNLIKELY(is_rope(s))) flatten(s), collect_between_items(); }
+// It may well come back to this one, which is spared another expansion. It still has to flatten it again: one that was thawed earlier may turn back into a rope.
+INLINE void flatten_in_turn(P s) { if (UNLIKELY(is_rope(s))) flatten(s), drop_parcel(s), collect_between_items(); }
 #define CHARS(s) (flatten(s), DATA(s))
 
 INLINE B is_string(V v) { return V_is_ref(v) && TAG(v) == STRING_TAG; }

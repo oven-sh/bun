@@ -117,6 +117,7 @@ class Mover {
     if (credit -= bytes + 2048; !size) return false;
     u32 to = take_hole(BINS + bin_of(sizeof(Rope)));
     *ROPE(R_P(to)) = cold_rope(s, room, size, [&](P data, u64 length) { return new_string(data, length, 0); });
+    if (was_compressed(s)) cold_uses(R_P(to)).thaws = cold_uses(s).thaws;
     // What the program keeps reading would make it rest over and over.
     saved += was_compressed(s) ? 0 : bytes - size;
     return make_old(to), leave(from, to), true;

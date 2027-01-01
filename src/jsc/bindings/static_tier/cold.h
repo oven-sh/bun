@@ -3,6 +3,7 @@
 //
 // "left" and "right" are the two parts of a parcel, and "split" is the size in UTF-8, or 0 with a lone surrogate. To ropes.h it is a draft.
 // - Between two jobs, any string of more than MAX_COPIED characters may become a rope again, unless it is pinned. It has its hash.
+//   With thawed.h, one that has been compressed may do so in any collection.
 // - Like the flat string that it was, it may be longer than its share of a sum or a draft.
 // - No view has it as its owner, and nothing reads its characters during a collection until all references are mended.
 
@@ -100,11 +101,47 @@ static P string_apart(u64 length, u32 wide) {
   P s = PAGE_START(n) + std::exchange(SWEPT(state.pages[n]), SWEPT(state.pages[n]) + state.pages[n].size);
   return *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide }, s;
 }
+// In place of "uses": the reads since some collection, the sixteenths that slices have copied, and how often it has lately been expanded.
+struct __attribute__((may_alias)) ColdUses { u16 reads : 5, collection : 3, sliced : 5, thaws : 3; };
+INLINE ColdUses& cold_uses(P s) { return (ColdUses&)ROPE(s)->uses; }
+// The expanded strings that still have their parcels. See thawed.h.
+struct Thawed { u32 string, flat, left, right; };
+NO_ROOT struct ThawedStrings {
+  Thawed* items;
+  u32 length, capacity;
+  // In milliseconds of the thread, or 0.
+  f64 paid_at;
+  // Since the last collection, as "cost_of".
+  u64 cost;
+  std::span<Thawed> all(void) { return { items, length }; }
+} thawed;
+// So many take about as long as to compress the string anew. After that it stays flat.
+constexpr u32 MAX_THAWS = 5, MAX_THAWED = 1 << 14;
+INLINE B can_refreeze(void) {
+  return program.refreezes && program.compresses_at_work && !program.tours && !the_bridge && !upper_size && !lean.is_on && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING;
+}
+static void keep_parcel(P s, P flat) {
+  if (thawed.length == thawed.capacity) {
+    SetForScope keeps(errno, +errno);
+    u32 capacity = 2 * thawed.capacity ?: 64;
+    auto* items = capacity > MAX_THAWED ? nullptr : (Thawed*)realloc(thawed.items, capacity * sizeof(Thawed));
+    if (!items) return;
+    thawed.items = items, thawed.capacity = capacity;
+  }
+  cold_uses(s).thaws++, thawed.items[thawed.length++] = { P_R(s), P_R(flat), ROPE(s)->left.word, ROPE(s)->right.word };
+}
+// Of a string that has just been flattened.
+RARE __attribute__((preserve_most)) void drop_parcel(P s) { thawed.length -= thawed.length && thawed.all().back().string == P_R(s); }
+INLINE void view_all_of(P s, P flat) { point_data(s, DATA(flat)), ROPE(s)->left = P_R(flat), ROPE(s)->right = 0; }
 static void expand(P s) {
   if (is_shelved(s)) return take_from_shelf(s);
-  P flat = string_apart(LEN(s), IS_WIDE(s));
-  for (u64 n = 0; n < count_blocks(s); n++) unpack_block(DATA(flat) + (n * cold_block() << IS_WIDE(s)), s, n);
-  point_data(s, DATA(flat)), ROPE(s)->left = P_R(flat), ROPE(s)->right = 0, note_store(s + 16);
+  B is_brief = can_refreeze() && cold_uses(s).thaws < MAX_THAWS && !is_tome(s);
+  // Then the address of its end has to keep it too.
+  P flat = string_apart(LEN(s) + is_brief, IS_WIDE(s));
+  LEN(flat) = LEN(s), diary.expanded += bytes_of_text(s);
+  for (u64 n = 0; n < count_blocks(s); n++) thawed.cost += is_brief * unpack_block(DATA(flat) + (n * cold_block() << IS_WIDE(s)), s, n);
+  if (is_brief) keep_parcel(s, flat);
+  view_all_of(s, flat), note_store(s + 16);
 }
 
 // Reading a string that stays compressed
@@ -122,18 +159,26 @@ static B has_reading_credit(P s) {
   const Parcel& parcel = parcel_of(s);
   return -reading_credit < (i64)((bytes_of_text(s) - parcel.starts[count_blocks(s)]) * (4 << 20) / cost_of(((P)&parcel)[parcel.starts[0]], LEN(s)));
 }
-// In place of "uses": the reads since some collection, and the sixteenths that slices have copied.
-struct __attribute__((may_alias)) ColdUses { u16 reads : 5, collection : 6, sliced : 5; };
 // As "is_seldom_read".
 static B stays_cold(P s, u64 count) {
-  auto& uses = (ColdUses&)ROPE(s)->uses;
-  if (uses.collection != collections % 64) uses.collection = collections, uses.reads = 0;
+  auto& uses = cold_uses(s);
+  if (uses.collection != collections % 8) uses.collection = collections, uses.reads = 0;
   return (uses.reads = std::min(uses.reads + 1 + 4 * count / LEN(s), MAX_USES)) < MAX_USES && has_reading_credit(s);
 }
 // Many slices take less room as views.
 static B may_copy_cold(P s, u64 count) {
-  auto& uses = (ColdUses&)ROPE(s)->uses;
+  auto& uses = cold_uses(s);
   return (uses.sliced = std::min(uses.sliced + 1 + 16 * count / LEN(s), 31ul)) < 31;
+}
+// For owners.h, once "thawed" is sorted by "flat". Each expansion may lead to more copies, where a flat string would have served all slices.
+// So they get a quarter of it in all, apart from tiny ones.
+static B may_copy_thawed(Marker& m, Address flat, u64 bytes) {
+  auto all = thawed.all();
+  auto t = std::ranges::lower_bound(all, flat, {}, &Thawed::flat);
+  if (t == all.end() || t->flat != flat || !m.refreezes || m.is_dead(t->string)) return true;
+  auto& uses = cold_uses(R_P(t->string));
+  u64 share = (32 * bytes / bytes_of_text(R_P(flat)) + 1) / 2;
+  return !share || (uses.sliced + share <= 4 && (uses.sliced += share));
 }
 // The characters from there to the end of their block, which is not within a pair. They last until another string is unpacked.
 static Sequence cold_piece(P s, u64 from, B overlaps = false) {

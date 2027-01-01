@@ -586,6 +586,8 @@ struct Marker {
   }
   void set(Address p) { pin(p), set_loosely(p); }
   void mark(V v) { pin(v), mark_loosely(v); }
+  // See thawed.h.
+  B refreezes = false;
   // See owners.h.
   B defers_owners = false;
   B defers_owner_of(Address view) { return defers_owners && view >= first_own() && PAGE_OF(view)->bin == bin_of(VIEW_SIZE); }
@@ -1410,9 +1412,11 @@ static void mark_fixed_objects(Marker& m) {
     if (m.work++; (was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !has_much_in_image(R_P(*o))) *m.top++ = *o, m.work -= 32;
   for (u64 at = 0; at < symbol_bytes; at += 16) if (*m.top++ = P_R(NEW_SYMBOLS + at); at % PAGE == 0) m.drain();
 }
+OUTLINE void refreeze_strings(Marker&);
 // The stack is searched from that frame on. The collector's own variables are below it, among words that the program has left there.
 static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (!has_finished) m.search_stack(frame);
+  if (m.refreezes) refreeze_strings(m);
   diary.lap("t_stack");
   // The lists that it would outgrow would stay.
   NO_ROOT u64 last_found;
@@ -1499,6 +1503,7 @@ static B are_ages_forgotten;
 #include "attic.h"
 #include "moving.h"
 #include "owners.h"
+#include "thawed.h"
 #include "upper_moving.h"
 // In parts, before a young collection: the survivors that are not old either lose their marks, or are taken for old.
 static void review_survivors(B again) {
@@ -1815,6 +1820,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   frame = std::max(frame, end_of_native);
   // The mover has its own way. Foreign code that calls malloc may have the address of any characters.
   B may_copy_views = (reason & (FULLY | MOVING | TOURED)) == FULLY && !is_in_malloc && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING;
+  m.refreezes = thawed.items || thawed.paid_at;
   hide_weak_lists(m), mark_roots(m, frame, may_copy_views && (Owners::is_due() || STRESSING || program.inspects));
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
@@ -1828,6 +1834,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (the_bridge) sweep_long_strings(m);
   if (has_crossed_sums()) sweep_crossed_sums(m);
   if (m.defers_owners) Owners(m).settle();
+  if (m.refreezes) Refreezer::after_marking(m);
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
   if (has_finished) once = twice = {};
   for (Address p : std::span(retired_shapes.items, retired_shapes.length)) m.set(p);

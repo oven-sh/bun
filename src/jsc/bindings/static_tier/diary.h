@@ -9,7 +9,7 @@ static struct Diary {
   i64 tick, allocated_before, lap_at, began_at;
   struct Item { const char* name; i64 value; } items[160];
   u32 count;
-  i64 cards, written_pages, drained;
+  i64 cards, written_pages, drained, expanded;
   u8* hidden_cards;
   u16* births;
 
@@ -75,6 +75,7 @@ static struct Diary {
     for (u64 n = first_own() / PAGE; n < page_top; n++) large -= page_state[n] == USED && state.pages[n].size;
     note("ms", (now() - began_at) / 1000000), note("cpu", thread_time()), note("reason", reason), note("turns", loop_turns);
     note("b_new", allocated() - allocated_before), note("b_pages", state.used_pages * PAGE), note("b_large", large * PAGE), note("b_free", dirty_pages * PAGE), note("b_holes", holes);
+    note("b_expanded", std::exchange(expanded, 0));
     recall_ages(), count_cards(), note_memory("b_anon"), cards = written_pages = drained = 0;
   }
   // Before the sweep. The ages go by powers of four, from 1 MB.

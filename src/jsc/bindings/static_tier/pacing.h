@@ -85,11 +85,14 @@ INLINE i64 old_bytes(void) { return marked_bytes - young_bytes * !trust; }
 static i64 last_live, live_after_move;
 // The old part of the first.
 static i64 last_old;
-// The holes are where new cells go, so it only pays to close them as much more stays alive. Such collections get 2% of the time.
-static MonotonicTime move_paid_at;
-INLINE B is_move_due(void) { return last_live > live_after_move + live_after_move / 4 + (8 << 20) && MonotonicTime::now() > move_paid_at; }
 // While full collections take under 3% of the time, they do not wait for as much old garbage.
 static B is_full_paid;
+// In the marker's work. It takes a few milliseconds.
+constexpr i64 LONG_PAUSE = 12 << 20;
+#include "reaping.h"
+// The holes are where new cells go, so it only pays to close them as much more stays alive. Such collections get 2% of the time.
+static MonotonicTime move_paid_at;
+INLINE B is_move_due(void) { return (last_live > live_after_move + live_after_move / 4 + (8 << 20) || reaper.wants_move) && MonotonicTime::now() > move_paid_at; }
 // Goes up as the heap outgrows its peak, and down with the garbage.
 static i64 spurt;
 // Whether the last few have taken over 2% of the time.
@@ -245,6 +248,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   full_at = room < least_room ? -1 : i64_min(last_old + spare * (old_cells_die && is_full_paid ? 1 : 3) / 8 + patience, most);
   if (is_prebuilding) return INSPECTS(THE_BUILD) ? 0 : 256 << 10;
   if (is_full_overdue(m, young) && !typed_at) full_at = -1;
+  if (typed_at && program.reaps && !is_launching && reaper.review(m, usage, young_plain_bytes - were_plain, died)) full_at = -1;
   i64 least = i64_min(typed_at ? pace_spurt(m.reason, usage.live, young - (usage.live - before)) : pace_waves(m, usage, young, spare), room / 2);
   i64 steady = ((least_heap() >> has_leisure) + spare) / 6 + i64_min(young_work / 4, spare / 6), usual = std::max({ last_live + spare / 2 - usage.used, least, steady });
   B squeezes = typed_at && program.squeezes && !is_launching && usual < room / 4;
@@ -259,8 +263,6 @@ static void pace_launch(Marker& m) {
 
 // Pauses. See tour.h.
 
-// In the marker's work. It takes a few milliseconds.
-constexpr i64 LONG_PAUSE = 12 << 20;
 static MonotonicTime collected_at;
 // Whether the thread has lately been idle for much of the time.
 static B often_waits(MonotonicTime now) {

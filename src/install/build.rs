@@ -4,14 +4,11 @@
     clippy::disallowed_types,
     clippy::disallowed_macros
 )]
-//! Generates the sorted `DEFAULT_TRUSTED_DEPENDENCIES_LIST` slice from
-//! `default-trusted-dependencies.txt`.
-//!
-//! Rust cannot tokenize/sort at const time without a build script, so we
-//! emit a `&[&[u8]]` literal here and `include!` it from `lockfile.rs`.
+//! Checks `default-trusted-dependencies.txt`: not too many names, no name
+//! twice, and in a debug build no byte that a package name cannot have.
+//! `lockfile.rs` embeds the file itself with `include_bytes!`.
 
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -30,7 +27,7 @@ fn main() {
         .filter(|s| !s.is_empty())
         .collect();
 
-    // Alphabetical byte-wise sort so `bun pm trusted --default` doesn't need to sort.
+    // Sorted, so that a name that is there twice is next to itself.
     names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
     assert!(
@@ -45,21 +42,14 @@ fn main() {
     for w in names.windows(2) {
         assert!(w[0] != w[1], "Duplicate trusted dependency: {}", w[0]);
     }
-
-    let mut out = String::from("&[\n");
     for name in &names {
-        // Package names are plain ASCII (npm scope/name charset); emit as b"..".
+        // No npm package name has a byte outside ASCII, a quote or a backslash.
         debug_assert!(
             name.bytes()
-                .all(|b| b.is_ascii() && b != b'"' && b != b'\\')
+                .all(|b| b.is_ascii() && b != b'"' && b != b'\\'),
+            "Invalid trusted dependency name: {name}"
         );
-        writeln!(out, "    b\"{name}\",").unwrap();
     }
-    out.push_str("]\n");
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    fs::write(out_dir.join("default_trusted_dependencies_list.rs"), out)
-        .expect("write default_trusted_dependencies_list.rs");
 
     // ── Windows .bin/ shim PE ───────────────────────────────────────────────
     // `BinLinkingShim.rs` does

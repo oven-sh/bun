@@ -17,7 +17,6 @@ if [ ! -f "$BUN_CODEGEN_DIR/json_byte_class.h" ]; then
   echo "error: $BUN_CODEGEN_DIR/json_byte_class.h not found — run \`bun bd\` once first" >&2
   exit 1
 fi
-CC=${CC:-cc}
 CXX=${CXX:-c++}
 SIMDUTF_VERSION=v7.3.6
 SIMDUTF_STAMP="$SUP/.simdutf-$SIMDUTF_VERSION"

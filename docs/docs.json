@@ -565,6 +565,7 @@
               "/guides/test/rerun-each",
               "/guides/test/testing-library",
               "/guides/test/happy-dom",
+              "/guides/test/webview",
               "/guides/test/svelte-test"
             ]
           },

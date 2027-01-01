@@ -21,6 +21,8 @@ On macOS, `Bun.WebView` uses the system's `WKWebView` — nothing to install. On
 
 Each view runs its page in a separate renderer process. All input methods (`click`, `type`, `press`, `scroll`) dispatch **native** browser events, so the page sees `isTrusted: true` — the same as a real user.
 
+To use `Bun.WebView` in `bun test`, see the [browser tests guide](/guides/test/webview).
+
 ---
 
 ## Creating a view

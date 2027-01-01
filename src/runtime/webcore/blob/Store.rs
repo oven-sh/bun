@@ -255,6 +255,7 @@ impl S3Ext for S3 {
             &aws_options.credentials,
             cx.context(),
             &options,
+            aws_options.request_payer,
             Box::new(move |result| match result {
                 S3ListObjectsResult::Success(list_result) => match list_result.to_js(&global) {
                     Ok(list_result) => promise.resolve(&global, list_result),

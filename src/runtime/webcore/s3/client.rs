@@ -169,6 +169,7 @@ pub(crate) fn list_objects(
     this: &S3Credentials,
     context: &bun_jsc::ScriptExecutionContext,
     list_options: &S3ListObjectsOptions,
+    request_payer: bool,
     callback: s3_simple_request::OnListObjects,
 ) -> JsResult<()> {
     bun_removable_features::removable_definition!(S3Client, list_objects);
@@ -249,7 +250,7 @@ pub(crate) fn list_objects(
             content_encoding: None,
             acl: None,
             storage_class: None,
-            request_payer: false,
+            request_payer,
         },
         None,
     ) {

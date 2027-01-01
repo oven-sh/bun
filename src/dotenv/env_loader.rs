@@ -1201,12 +1201,12 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn parse_value<const IS_PROCESS: bool>(&mut self) -> &[u8] {
+    fn parse_value<const IS_PROCESS: bool>(&mut self) -> (&[u8], Option<u8>) {
         let start = self.pos;
         self.skip_whitespaces();
         let mut end = self.pos;
         if end >= self.src.len() {
-            return &self.src[self.src.len()..];
+            return (&self.src[self.src.len()..], None);
         }
         // reshaped for borrowck — `parse_quoted` returns a borrow of
         // `self.value_buffer`; capture only its length, then re-borrow the buffer
@@ -1219,11 +1219,14 @@ impl<'a> Parser<'a> {
         };
         if let Some(len) = quoted_len {
             let value = &self.value_buffer[..len];
-            return if IS_PROCESS {
-                value
-            } else {
-                &value[1..value.len() - 1]
-            };
+            return (
+                if IS_PROCESS {
+                    value
+                } else {
+                    &value[1..value.len() - 1]
+                },
+                Some(self.src[end]),
+            );
         }
         end = start;
         while end < self.src.len() {
@@ -1234,7 +1237,7 @@ impl<'a> Parser<'a> {
             end += 1;
         }
         self.pos = end;
-        strings::trim(&self.src[start..end], WHITESPACE_CHARS)
+        (strings::trim(&self.src[start..end], WHITESPACE_CHARS), None)
     }
 
     /// `read` gets the places of the variables whose values are taken.
@@ -1369,12 +1372,14 @@ impl<'a> Parser<'a> {
     ) -> Vec<VariableRead> {
         let mut reads = Vec::new();
         let mut count = map.map.count();
+        let mut expand_indices = Vec::new();
         while self.pos < self.src.len() {
             let Some(key) = self.parse_key::<true>() else {
                 self.skip_line();
                 continue;
             };
-            let value = self.parse_value::<IS_PROCESS>();
+            let (value, quote) = self.parse_value::<IS_PROCESS>();
+            let should_expand = EXPAND && quote != Some(b'\'');
             // reshaped for borrowck — value borrows self.value_buffer; copy before map mut.
             let value_owned: Box<[u8]> = Box::from(value);
             let entry = map.map.get_or_put(key);
@@ -1389,16 +1394,21 @@ impl<'a> Parser<'a> {
                 // else: previous value freed by Drop on assignment below
             }
             *entry.value_ptr = HashTableValue::new(value_owned);
+            if should_expand {
+                if !expand_indices.contains(&entry.index) {
+                    expand_indices.push(entry.index);
+                }
+            } else {
+                expand_indices.retain(|&idx| idx != entry.index);
+            }
         }
         if !IS_PROCESS && EXPAND {
             // borrowck — index-based iteration: clone the value bytes, run
             // expansion against an immutable `&Map`, then write back via
             // `values_mut()`. Values are dupe'd by `parse` above, so length
             // is bounded by file size.
-            let total = map.map.count();
-            let mut idx = count;
             let mut read = Vec::new();
-            while idx < total {
+            for idx in expand_indices {
                 let current: Box<[u8]> = Box::from(&*map.map.values()[idx].value);
                 if let Some(expanded) = self.expand_value(map, &current, &mut read) {
                     map.map.values_mut()[idx] = HashTableValue::new(Box::from(expanded));
@@ -1407,9 +1417,7 @@ impl<'a> Parser<'a> {
                     read.drain(..)
                         .map(|read| VariableRead { reader: idx, read }),
                 );
-                idx += 1;
             }
-            count = 0;
         }
         let _ = count;
         reads

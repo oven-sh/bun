@@ -29,6 +29,15 @@ Off by default. This rule needs types, so turning it on makes `bun lint` type ch
 "@typescript-eslint/await-thenable" = "error" # or "warn"
 ```
 
+Every option, set to its default:
+
+```toml bunfig.toml
+[lint.rules]
+"@typescript-eslint/await-thenable" = ["error", {
+  allowMixedPromiseArrays = false,
+}]
+```
+
 {/* End of the generated section. */}
 
 ## Examples
@@ -90,3 +99,29 @@ async function resolve(value: string | Promise<string>, other: unknown) {
   return [await value, await other];
 }
 ```
+
+## Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `allowMixedPromiseArrays` | `false` | Allow `Promise.all`, `Promise.allSettled`, `Promise.any` and `Promise.race` to get an array or iterable in which at least one value can be a promise. One with no such value is still reported. |
+
+Not reported with `allowMixedPromiseArrays: true`:
+
+{/* good {"options": [{"allowMixedPromiseArrays": true}]} */}
+```ts
+async function load(id: number): Promise<string> {
+  return String(id);
+}
+
+await Promise.all([load(1), 2]);
+```
+
+Still reported:
+
+{/* bad {"options": [{"allowMixedPromiseArrays": true}]} */}
+```ts
+await Promise.all([1, 2]);
+```
+
+This option is from typescript-eslint 8.72 and oxlint 1.90.

@@ -14,7 +14,9 @@ use bun_lint::utils::ts_utils::{
 };
 
 /// Disallow awaiting a value that is not a Thenable.
-pub struct AwaitThenable;
+pub struct AwaitThenable {
+    allow_mixed_promise_arrays: bool,
+}
 
 const AWAIT: &Message =
     &Message::new("await", "Unexpected `await` of a non-Promise (non-\"Thenable\") value.");
@@ -61,27 +63,35 @@ fn contains_non_awaitable_type<'a>(ty: Type<'a>, node: Expr<'a>) -> bool {
     union_constituents(ty).iter().any(|part| needs_to_be_awaited(node, part) == Awaitable::Never)
 }
 
-/// True if one of upstream's `getValueTypesOfArrayLike(type)` contains a non-awaitable type.
-fn has_non_awaitable_value_type<'a>(ty: Type<'a>, node: Expr<'a>) -> bool {
+/// Upstream's `getValueTypesOfArrayLike(type)?.some(test)`.
+fn some_value_type_of_array_like<'a>(ty: Type<'a>, node: Expr<'a>, test: impl Fn(Type<'a>) -> bool) -> bool {
     if ty.is_tuple_type() {
-        return ty.get_type_arguments().iter().any(|it| contains_non_awaitable_type(it, node));
+        return ty.get_type_arguments().iter().any(test);
     }
     // tsgolint uses any type's number index type, and falls back to the type argument only if there isn't one.
     if node.file().language().is_oxlint() {
         if let Some(number_index_type) = ty.get_number_index_type() {
-            return contains_non_awaitable_type(number_index_type, node);
+            return test(number_index_type);
         }
     } else if ty.is_array_like_type() {
-        return ty.get_number_index_type().is_some_and(|it| contains_non_awaitable_type(it, node));
+        return ty.get_number_index_type().is_some_and(test);
     }
     // `Iterable<...>`
-    is_type_reference(ty)
-        && ty.get_type_arguments().first().is_some_and(|it| contains_non_awaitable_type(it, node))
+    is_type_reference(ty) && ty.get_type_arguments().first().is_some_and(test)
 }
 
 fn is_invalid_promise_aggregator_input<'a>(node: Expr<'a>, ty: Type<'a>) -> bool {
     // Anything that isn't an array, a tuple or an iterable is already a type error.
-    is_iterable(ty) && union_constituents(ty).iter().any(|part| has_non_awaitable_value_type(part, node))
+    is_iterable(ty)
+        && union_constituents(ty).iter().any(|part| {
+            some_value_type_of_array_like(part, node, |value_type| contains_non_awaitable_type(value_type, node))
+        })
+}
+
+fn has_maybe_awaitable_value<'a>(node: Expr<'a>, ty: Type<'a>) -> bool {
+    union_constituents(ty).iter().any(|part| {
+        some_value_type_of_array_like(part, node, |value_type| !is_always_non_awaitable_type(value_type, node))
+    })
 }
 
 impl AwaitThenable {
@@ -133,6 +143,11 @@ impl AwaitThenable {
             return;
         };
         if !is_promise_aggregator_method(node) {
+            return;
+        }
+        if self.allow_mixed_promise_arrays
+            && has_maybe_awaitable_value(argument, get_constrained_type_at_location(argument))
+        {
             return;
         }
         // In tsgolint a range includes the parentheses.
@@ -224,8 +239,10 @@ impl Rule for AwaitThenable {
         .stmts(&[StmtTag::ForOf, StmtTag::Var]);
     no_state!();
 
-    fn new(_: &Options) -> Self {
-        AwaitThenable
+    fn new(options: &Options) -> Self {
+        AwaitThenable {
+            allow_mixed_promise_arrays: options.object(0).bool_or("allowMixedPromiseArrays", false),
+        }
     }
 
     fn expr<'a>(&self, expr: Expr<'a>, cx: &mut Cx<'a, Self>) {

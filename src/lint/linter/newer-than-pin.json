@@ -1,0 +1,25 @@
+{
+  "oxlint": {
+    "typescript/await-thenable": {
+      "since": "1.90.0",
+      "to": "f(AwaitThenableConfig allowMixedPromiseArrays:b)"
+    }
+  },
+  "typescript-eslint": {
+    "@typescript-eslint/await-thenable": {
+      "since": "8.72.0",
+      "to": {
+        "meta": {
+          "schema": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "allowMixedPromiseArrays": { "type": "boolean" } }
+            }
+          ]
+        },
+        "defaultOptions": [{ "allowMixedPromiseArrays": false }]
+      }
+    }
+  }
+}

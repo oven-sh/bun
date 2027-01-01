@@ -47,7 +47,7 @@ const kInfoHeaders = Symbol("sent-info-headers");
 const kDeferWriteCallback = Symbol("deferWriteCallback");
 const kTransportClosed = Symbol("transportClosed");
 const kWritesAfterClose = Symbol("writesAfterClose");
-const kWritesAfterCloseDeadline = Symbol("writesAfterCloseDeadline");
+const kWritesAfterCloseStart = Symbol("writesAfterCloseStart");
 const kHeldWriteCallback = Symbol("heldWriteCallback");
 const kProxySocket = Symbol("proxySocket");
 const kSessions = Symbol("sessions");
@@ -1869,7 +1869,7 @@ abstract class Http2Session extends EventEmitter {
   [kDeferWriteCallback]: typeof process.nextTick | typeof setImmediate = setImmediate;
   [kTransportClosed] = false;
   [kWritesAfterClose] = 0;
-  [kWritesAfterCloseDeadline] = 0;
+  [kWritesAfterCloseStart] = 0;
   // The GOAWAY this side received (not one it sent), like node's Http2Session getters.
   get goawayCode() {
     return this[kGoawayCode] || NGHTTP2_NO_ERROR;
@@ -2128,13 +2128,21 @@ function deferWriteCallbackForSocket(nativeSocket) {
 // A stream that ends ahead of the socket's 'close' can keep its unread input. A session gets this many writes for that, then this much time.
 const kWritesAheadOfClose = 100;
 const kMillisecondsAheadOfClose = 10;
-function mayWriteAheadOfClose(session: Http2Session) {
-  if (++session[kWritesAfterClose] <= kWritesAheadOfClose) return true;
+// A stream's own first writes get more time, or a long body would use up a short one's.
+const kShortBodyMillisecondsAheadOfClose = 50;
+// Fake timers stop the clock.
+const kMaxWritesAheadOfClose = 100_000;
+function mayWriteAheadOfClose(stream: Http2Stream, session: Http2Session) {
+  const isShort = ++stream[kWritesAfterClose] <= kWritesAheadOfClose;
+  const writes = ++session[kWritesAfterClose];
+  if (writes <= kWritesAheadOfClose) return true;
+  if (writes > kMaxWritesAheadOfClose) return false;
   const now = performance.now();
-  return now < (session[kWritesAfterCloseDeadline] ||= now + kMillisecondsAheadOfClose);
+  const elapsed = now - (session[kWritesAfterCloseStart] ||= now);
+  return elapsed < (isShort ? kShortBodyMillisecondsAheadOfClose : kMillisecondsAheadOfClose);
 }
 function completeWriteAfterClose(stream: Http2Stream, session: Http2Session, callback: () => void) {
-  if (stream.writableEnded || stream[kEndingWithChunk] || mayWriteAheadOfClose(session)) {
+  if (stream.writableEnded || stream[kEndingWithChunk] || mayWriteAheadOfClose(stream, session)) {
     session[kDeferWriteCallback](callback);
     return;
   }
@@ -2476,6 +2484,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   [kAborted]: boolean = false;
   [kHeadRequest]: boolean = false;
   [kPendingWrite]: (() => void) | undefined = undefined;
+  [kWritesAfterClose] = 0;
   [kHeldWriteCallback]: (() => void) | undefined = undefined;
   constructor(streamId, session, headers, writable = true) {
     super({

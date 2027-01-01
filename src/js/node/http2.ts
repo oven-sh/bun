@@ -2155,6 +2155,13 @@ function completeWriteAfterClose(stream: Http2Stream, session: Http2Session, cal
 function resumeWriter(stream: Http2Stream) {
   if ((stream[bunHTTP2StreamStatus] & StreamState.KeptForReader) === 0) completeHeldWrite(stream);
 }
+// After a refused write, no 'drain' comes.
+function wakeWriter(stream: Http2Stream) {
+  if (stream.listenerCount("drain") === 0 || stream.listenerCount("error", ignoreError) > 0) return;
+  // pipe()'s listener throws the error again if it is the only one.
+  stream.on("error", ignoreError);
+  stream.emit("error", $ERR_STREAM_WRITE_AFTER_END());
+}
 function completeHeldWrite(stream: Http2Stream) {
   const callback = stream[kHeldWriteCallback];
   stream[kHeldWriteCallback] = undefined;
@@ -2987,10 +2994,11 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     // respond() (HEAD, 204, 304) and the peer's reset end the writable side themselves. A write() after that is dropped, unless the stream has an 'error' listener.
     const status = this[bunHTTP2StreamStatus];
     const isKept = (status & StreamState.KeptForReader) !== 0;
-    // A stream that its socket ended can be destroyed as late as its 'finish'. Node destroys it at once, so a write() emits no 'error' there.
+    // A stream that its socket ended can be destroyed as late as its 'finish'. Node destroys it at once, so a write() causes no uncaught 'error' there.
     const endedBySocket = (status & StreamState.EndedBySocket) !== 0 || (isKept && this.writableEnded);
     if (endedBySocket || ((status & StreamState.EndedForUser) !== 0 && this.listenerCount("error") === 0)) {
       if (typeof encoding === "function") callback = encoding;
+      if (endedBySocket && !this.destroyed) process.nextTick(wakeWriter, this);
       if (typeof callback !== "function") return false;
       // A writer that only stops once the stream is destroyed has to let keepForReader get there.
       if (isKept) setImmediate(callback, $ERR_STREAM_WRITE_AFTER_END());

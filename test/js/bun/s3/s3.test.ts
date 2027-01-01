@@ -2156,6 +2156,53 @@ describe("s3 upload stream body error", () => {
   });
 });
 
+describe.concurrent("reserved characters in a signed query", () => {
+  it.each(["plain-_.~", "user@example.com", "tenant:user", "a+b==", "a&b#c%41"])("access key %s", async accessKeyId => {
+    await using server = serve({ buckets: ["bucket"], credentials: { accessKeyId, secretAccessKey: "secret" } });
+    const file = S3Client.file("key", server.clientOptions("bucket"));
+    await file.write("content");
+    const response = await fetch(file.presign());
+    expect(await response.text()).toBe("content");
+  });
+
+  it("region", async () => {
+    await using server = serve({ buckets: ["bucket"], region: "default:placement" });
+    const file = S3Client.file("key", server.clientOptions("bucket"));
+    await file.write("content");
+    const response = await fetch(file.presign());
+    expect(await response.text()).toBe("content");
+  });
+
+  it.each(["2~plain-_.", "2~a+b/c==", "a%41"])("upload id %s", async uploadId => {
+    await using server = serve({
+      buckets: ["bucket"],
+      onRequest({ operation }) {
+        if (operation !== "CreateMultipartUpload") return;
+        const { uploads } = server.buckets.get("bucket")!;
+        uploads.set(uploadId, [...uploads.values()][0]);
+      },
+    });
+    using front = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const response = await server.fetch(request);
+        if (!request.url.endsWith("?uploads=")) return response;
+        return new Response((await response.text()).replace(/(?<=<UploadId>)[^<]+/, uploadId));
+      },
+    });
+    const partSize = 5 * 1024 * 1024;
+    const file = S3Client.file("key", { ...server.clientOptions("bucket"), endpoint: front.url.href });
+    const writer = file.writer({ partSize, retry: 0 });
+    writer.write(Buffer.alloc(partSize));
+    await writer.end();
+    expect(server.requests.map(({ operation, status }) => [operation, status])).toEqual([
+      ["CreateMultipartUpload", 200],
+      ["UploadPart", 200],
+      ["CompleteMultipartUpload", 200],
+    ]);
+  });
+});
+
 describe("presigned url signature", () => {
   function verifyPresignedUrl(presigned: string, credentials: { secretAccessKey: string; region: string }) {
     const url = new URL(presigned);

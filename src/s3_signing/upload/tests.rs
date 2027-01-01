@@ -395,6 +395,7 @@ fn an_upload_id_that_is_not_safe_in_a_query_fails_the_upload() {
         b"a b",
         b"\xc3\xa9",
         &[b'x'; UploadId::MAX_LEN + 1],
+        &[b'/'; UploadId::MAX_LEN / 3 + 1],
     ] {
         let mut upload = Upload::new(OPTIONS);
         upload.write(b"aaaa");

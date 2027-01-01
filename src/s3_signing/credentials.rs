@@ -535,6 +535,9 @@ impl S3Credentials {
             };
 
             if sign_query {
+                let encoded_access_key_id = encode_query_value(&self.access_key_id);
+                let encoded_region = encode_query_value(region);
+
                 let mut token_encoded_buffer = [0u8; 2048]; // token is normaly like 600-700 but can be up to 2k
                 let mut encoded_session_token: Option<&[u8]> = None;
                 if let Some(token) = session_token {
@@ -591,9 +594,9 @@ impl S3Credentials {
                     query_parts.push(alloc_print!("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
                     query_parts.push(alloc_print!(
                         "X-Amz-Credential={}%2F{}%2F{}%2F{}%2Faws4_request",
-                        BStr::new(&self.access_key_id),
+                        BStr::new(&encoded_access_key_id),
                         BStr::new(amz_day),
-                        BStr::new(region),
+                        BStr::new(&encoded_region),
                         service_name
                     ));
                     query_parts.push(alloc_print!("X-Amz-Date={}", BStr::new(&amz_date)));
@@ -678,9 +681,9 @@ impl S3Credentials {
                 url_query_parts.push(alloc_print!("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
                 url_query_parts.push(alloc_print!(
                     "X-Amz-Credential={}%2F{}%2F{}%2F{}%2Faws4_request",
-                    BStr::new(&self.access_key_id),
+                    BStr::new(&encoded_access_key_id),
                     BStr::new(amz_day),
-                    BStr::new(region),
+                    BStr::new(&encoded_region),
                     service_name
                 ));
                 url_query_parts.push(alloc_print!("X-Amz-Date={}", BStr::new(&amz_date)));
@@ -1034,12 +1037,12 @@ pub fn guess_region(endpoint: &[u8]) -> &[u8] {
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, thiserror::Error, strum::IntoStaticStr)]
-pub enum EncodeError {
+enum EncodeError {
     #[error("BufferTooSmall")]
     BufferTooSmall,
 }
 
-pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
+fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
     input: &[u8],
     buffer: &'b mut [u8],
 ) -> Result<&'b [u8], EncodeError> {
@@ -1079,6 +1082,14 @@ pub fn encode_uri_component<'b, const ENCODE_SLASH: bool>(
 
     // `written <= buffer.len()` by construction; safe sub-slice of the owning buffer.
     Ok(&buffer[..written])
+}
+
+pub fn encode_query_value(value: &[u8]) -> Vec<u8> {
+    let mut buffer = vec![0u8; value.len() * 3];
+    let encoded = encode_uri_component::<true>(value, &mut buffer);
+    let len = encoded.expect("a byte takes at most three").len();
+    buffer.truncate(len);
+    buffer
 }
 
 fn normalize_name(name: &[u8]) -> &[u8] {

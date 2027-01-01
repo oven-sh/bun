@@ -319,7 +319,7 @@ pub(crate) fn prompt<'a>(
             ..Default::default()
         });
 
-    // SAFETY: only this function uses the process-global buffer, and only while it has the turn.
+    // SAFETY: while JavaScript runs, only the holder of the turn uses the process-global buffer.
     let reader: &mut bun_core::output::BufferedStdin =
         unsafe { &mut *Output::buffered_stdin_reader() };
     let mut second_byte: Option<u8> = None;

@@ -24,7 +24,7 @@ static void trim_allocator(f64 now) {
 // When the program has last asked a terminal for keys, which it does again after each.
 static MonotonicTime typed_at;
 static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(), note_key_for_patterns(); }
-// The milliseconds of this period that have gone to lull.h. The program has waited meanwhile.
+// The milliseconds of this period that have gone to lull.h and ebbs.h. The program has waited meanwhile.
 NO_ROOT f64 time_of_looks;
 static f64 until_rest_is_due(f64 now) {
   constexpr f64 period = 1000;

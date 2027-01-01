@@ -121,7 +121,8 @@ struct Ebbs {
       purge_if_due(), ebbed_pages = i64_max(ebbed_pages + i64_max(pages - all_pages(), 0), risk);
     }
     if (u64* word = word_of_text()) UNTYPED(u64, word) = -1;
-    work = acts ? thread_time() : start, credit -= work - start;
+    // That is no work of the program, so it must not put off a rest.
+    work = acts ? thread_time() : start, credit -= work - start, time_of_looks += work - start;
     since = now, used_pages = pages_in_use(), least_free_pages = all_dirty_pages(), resident_pages = all_pages(), collections_before = collections;
   }
 };

@@ -58,6 +58,22 @@ for (let n = 0; n < 10; n++) {
 }
 clearInterval(animation);
 console.log(drops);`,
+      // The second rest takes 30 seconds of waiting. Amid those, the buffers bring a collection that is too long to pass for that.
+      "waits.mjs": String.raw`import { readFileSync } from "node:fs";
+const reasons = () => readFileSync("diary." + process.pid, "latin1").trim().split("\n").map(line => JSON.parse(line).reason);
+const [FULLY, TIGHTLY, ON_REQUEST] = [2, 256, 2048];
+const isRest = reason => reason & TIGHTLY, isEbb = reason => (reason & (FULLY | TIGHTLY | ON_REQUEST)) === FULLY;
+globalThis.lasting = Array.from({ length: 4e5 * process.argv.length }, (_, n) => ({ n, text: "row " + n, items: [n] }));
+// This pays for half of it.
+const work = ({ user, system } = process.cpuUsage()) => user + system;
+while (work() < 18e5);
+do await Bun.sleep(3000);
+while (!reasons().some(isRest));
+globalThis.buffers = Array.from({ length: 10 }, () => Buffer.alloc(4e6, 1));
+await Bun.sleep(1);
+const before = reasons().length;
+await Bun.sleep(40e3);
+console.log(reasons().slice(before).some(isEbb), reasons().slice(before).some(isRest));`,
     });
     await Promise.all([build("main.mjs", "main", "--with", "ebbs"), build("main.mjs", "without")]);
   }, 300_000);
@@ -75,5 +91,10 @@ console.log(drops);`,
   test("pages that are needed again and again mostly stay", async () => {
     await build("waves.mjs", "waves", "--with", "ebbs");
     expect(+(await run("./waves"))).toBeLessThan(5);
+  }, 300_000);
+
+  test("their collections do not put off a rest", async () => {
+    await build("waits.mjs", "waits", "--with", "ebbs");
+    expect(await run("env", "BUN_STATIC_DIARY=diary", "./waits")).toBe("true true\n");
   }, 300_000);
 });

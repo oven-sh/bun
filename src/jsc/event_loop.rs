@@ -1476,7 +1476,7 @@ pub(crate) struct QueuesOfThread {
 impl QueuesOfThread {
     pub(crate) fn enqueue_task(&self, task: Task) {
         let mut tasks = self.tasks.replace(Queue::init());
-        let _ = tasks.write_item(task);
+        bun_core::handle_oom(tasks.write_item(task));
         self.tasks.set(tasks);
     }
 }

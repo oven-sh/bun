@@ -1,5 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tls, withoutAsanQuarantine } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  isASAN,
+  isDebug,
+  isGlibc,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls,
+  withoutAsanQuarantine,
+} from "harness";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { dependsOnLoad } from "../../../../scripts/ci-retries";
 
 const prelude = `
@@ -381,6 +395,25 @@ describe.concurrent.skipIf(isWindows)("a connection that is closing when the thr
       `);
       expect(result).toEqual({ size: 5e5, rest: isWebSocket ? closeFrame : "" });
     });
+  });
+
+  const canPreload = isGlibc && Bun.which("cc");
+  test.skipIf(!canPreload)("does not wait for an idle one to time out if the wake-up is lost", async () => {
+    using dir = tempDir("lost-wake-up", {});
+    const marker = join(String(dir), "lost");
+    const result = await run(
+      `${leave}
+      const options = { size: 8e6, isWebSocket: true };
+      globalThis.idle = await leave(options);
+      // The idle connection can cause a last wake-up while the first of these is added.
+      const readTwo = async () => [await read(await leave(options)), await read(await leave(options))];
+      // The same bytes arrive once the idle one times out, so this has to stay below GRACE_MS of closing_sockets.rs.
+      return Promise.race([readTwo(), Bun.sleep(12_000).then(() => "still waiting")]);
+    `,
+      { ...bunEnv, MARKER: marker, LD_PRELOAD: compileFixture(join(import.meta.dir, "lost-wake-up-libc.c")) },
+    );
+    expect(result).toEqual(Array(2).fill({ size: 8e6, rest: closeFrame }));
+    expect(existsSync(marker)).toBe(true);
   });
 
   test.skipIf(!isLinux)("is not reset by a late HTTP/2 frame", async () => {

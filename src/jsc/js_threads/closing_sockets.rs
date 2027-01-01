@@ -20,6 +20,7 @@ unsafe extern "C" {
 const GRACE_MS: u64 = 16_000;
 const BYTES_TO_EARN_MS: u64 = 16;
 const MOST_EARNED_MS: u64 = 32_000;
+const LONGEST_POLL_MS: u64 = 500;
 
 struct Connection {
     socket: File,
@@ -89,7 +90,8 @@ fn take(sockets: Vec<ClosingSocket<'_>>) {
         let is_whole = output.is_some();
         if let Some(output) = output {
             if queue.added.is_empty() {
-                // If it is full, the native thread wakes up anyway.
+                // If this fails, the native thread still wakes up within `LONGEST_POLL_MS`.
+                #[cfg_attr(mordant, allow(result_let_go))]
                 let _ = bun_sys::send_non_block(queue.waker.handle(), &[0]);
             }
             let mut connection = Connection {
@@ -129,6 +131,7 @@ fn run(woken: &File) {
     Output::Source::configure_thread_no_js();
     let (mut all, mut scratch) = (Vec::new(), vec![0; 64 * 1024]);
     loop {
+        #[cfg_attr(mordant, allow(result_let_go))] // It is empty unless this thread was woken.
         let _ = bun_sys::read(woken.handle(), &mut scratch);
         let mut guard = QUEUE.lock();
         let queue = guard.as_mut().expect("only this thread removes it");
@@ -148,7 +151,8 @@ fn run(woken: &File) {
                 revents: 0,
             })
             .collect();
-        let result = poll(&mut polls, deadline.saturating_sub(now_ms()) as i32);
+        let timeout_ms = deadline.saturating_sub(now_ms()).min(LONGEST_POLL_MS);
+        let result = poll(&mut polls, timeout_ms as i32);
         // This slows down a peer that floods. To stop reading would hang one that has to finish an upload.
         if result.is_err()
             || polls

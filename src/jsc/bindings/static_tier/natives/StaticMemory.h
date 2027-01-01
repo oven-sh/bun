@@ -83,7 +83,7 @@ struct Report {
 };
 
 // WTF::ramSize() will not do: it takes a mere reservation for the limit, and does not say which group shares that.
-static struct {
+static struct Limit {
     int64_t bytes;
     // Whether the process would be killed there, rather than slowed down.
     bool isFatal;
@@ -95,6 +95,9 @@ static struct {
     // The machine or a wider group may be full first. The least that one of them leaves to this process, with swap, and what the others use there.
     std::pair<int64_t, int64_t> around;
 } limit;
+// That is the loop's. Another thread brings its own to "findLimit" and what that calls.
+static thread_local Limit* limitOfThread;
+static Limit& currentLimit() { return limitOfThread ? *limitOfThread : limit; }
 
 // Without the pages of files, which the kernel can drop. It is 0 if unknown.
 int64_t ownBytes()
@@ -115,6 +118,7 @@ NEVER_INLINE static int64_t otherBytes(const char* group, int64_t own)
 {
     if (!*group)
         return 0;
+    auto& limit = currentLimit();
     Report use(group, "/memory.stat");
     // Each has pages that the kernel takes back when it needs them: the first the unmapped rest of huge pages, the second what has been given up with MADV_FREE.
     int64_t listed = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ");
@@ -125,17 +129,18 @@ NEVER_INLINE static int64_t otherBytes(const char* group, int64_t own)
     int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + kernel + use.number("\nsock ") : use.number("\ntotal_unevictable "));
     // What the kernel has for each connection is listed along with caches that it could drop.
     int64_t sockets = 0;
-    if (int64_t count = Loop::connectionCount(); count > 256)
+    if (int64_t count = limitOfThread ? 0 : Loop::connectionCount(); count > 256)
         sockets = limit.isUnified ? std::min(use.number("\nslab_reclaimable "), 1024 * count) : std::min(kernelBytes(group), 1600 * count);
     // The tables of pages are not listed everywhere.
     return std::max<int64_t>(all - own, 0) + sockets + all / 400;
 }
 // Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
-NEVER_INLINE static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").size("\nVmSwap:\t") : 0; }
+NEVER_INLINE static int64_t swappedBytes() { return currentLimit().hasSwap ? Report("/proc/self/status").size("\nVmSwap:\t") : 0; }
 
 // Returns the real sizes of its memory and its swap.
 NEVER_INLINE static std::pair<int64_t, int64_t> findMachine(int64_t own)
 {
+    auto& limit = currentLimit();
     struct sysinfo machine {};
     int64_t total = sysinfo(&machine) ? plenty : machine.totalram * machine.mem_unit, swap = machine.totalswap * machine.mem_unit;
     int64_t keptFree = Report("/proc/sys/vm/min_free_kbytes").size();
@@ -155,9 +160,9 @@ NEVER_INLINE static std::pair<int64_t, int64_t> findMachine(int64_t own)
     limit.around = { limit.utmost - others, others };
     return { total, swap };
 }
-static void findLimit(int64_t own)
+[[gnu::always_inline]] static void findLimit(int64_t own)
 {
-    limit = {};
+    auto& limit = currentLimit() = {};
     if (const char* given = getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
         return limit.around.first = plenty, void(limit.isFatal = true);
     auto [machine, allSwap] = findMachine(own);
@@ -191,6 +196,18 @@ static void findLimit(int64_t own)
         }
     }
     wipeBytes(folder, sizeof folder);
+}
+// For a thread with a large stack, until the loop has looked. Whether that would be far from its reserve, and from "has_little_memory".
+NEVER_INLINE static bool hasPlentyFor(int64_t coming)
+{
+    static std::atomic<int64_t> room;
+    int64_t own = ownBytes();
+    if (own && !room) {
+        Limit found;
+        SetForScope scope(limitOfThread, &found);
+        findLimit(own), room = std::min(found.around.first, found.bytes - otherBytes(found.group, own));
+    }
+    return own && room - (own + coming) / 2 * 3 > 256 << 20;
 }
 
 static Level level;

@@ -273,6 +273,8 @@ inline pthread_t threadOfProgram;
 inline std::atomic<bool> hasServed;
 // Other threads may let the process grow to this many bytes without asking.
 inline std::atomic<int64_t> granted;
+// Otherwise that is low only because the program has yet to look for its limit. Under stress it never does, and threads should wait.
+inline std::atomic<bool> isGrantFirm;
 // For those threads: has_little_memory, and whether a collection is under way that is the first since a job of the engine has begun or ended.
 inline std::atomic<bool> isLittleLeft, isCollectingAfterJobs;
 inline bool hadJobsSinceCollection;

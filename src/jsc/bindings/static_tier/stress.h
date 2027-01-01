@@ -8,7 +8,7 @@ static void start_stress(void) {
   B is_given = seed && *seed;
   if (!(is_given || CHECKING) || program.prebuilt == PREBUILDS) return;
   stress.seed = is_given ? atol(seed) : !program.finds_dangling, stress.random = stress.seed * 0x9e3779b97f4a7c15 | 1;
-  stress.is_on = true, stress.credit = stress.moving_credit = is_given ? 1e8 : 2e7;
+  stress.is_on = Natives::Memory::isGrantFirm = true, stress.credit = stress.moving_credit = is_given ? 1e8 : 2e7;
   stress.effort = 2000 * (is_given && strchr(seed, 'x') ? atol(strchr(seed, 'x') + 1) : 1);
   if (getenv("BUN_STATIC_FENCES")) start_fences();
   stress.counts_reads = getenv("BUN_STATIC_READS");

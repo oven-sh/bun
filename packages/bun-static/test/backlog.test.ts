@@ -25,7 +25,7 @@ async function run(cmd: string[], variables = {}) {
 async function build(name: string, flags = "--without parts") {
   const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(String(outputs), name + flags.replace(/\W/g, ""))];
   const built = await run([bunExe(), cli, source(name), "-o", output, ...flags.split(" ")]);
-  if (!flags.includes("closed")) expect(built.stdout + built.stderr).not.toContain("objects are dynamic");
+  if (!/closed|inference/.test(flags)) expect(built.stdout + built.stderr).not.toContain("objects are dynamic");
   expect(built).toMatchObject({ exitCode: 0 });
   return output;
 }
@@ -90,6 +90,33 @@ describe.skipIf(!canMeasure)("a burst of reads in a closed server", () => {
     expect((await burst("blob", 1000, 100_000, LITTLE)).atOnce).toBeLessThan(20e6);
   });
 });
+
+describe.skipIf(!canMeasure).each(["inference", "parts", "closed,parts"])(
+  "a server's first read, without %s,",
+  without => {
+    let built: Promise<string> | undefined;
+    async function isLate(way: string, variables = {}) {
+      using directory = tempDir("bun-static-backlog", {});
+      const cmd = [await (built ??= build("first.mjs", "--without " + without)), way];
+      await using server = Bun.spawn({
+        cmd,
+        cwd: String(directory),
+        env: { ...bunEnv, ...variables },
+        timeout: 60_000,
+      });
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      return parseInt(await (await fetch("http://127.0.0.1:" + port)).text());
+    }
+
+    test.each(["readFile", "Bun.file"])("does not wait for the loop if there is plenty of room: %s", async way => {
+      await expectBelow(1, () => isLate(way));
+    });
+
+    test("lets it make room first if there is not", async () => {
+      await expectBelow(1, async () => 1 - (await isLate("readFile", { BUN_STATIC_MEMORY_MB: "260" })));
+    });
+  },
+);
 
 describe.skipIf(!canMeasure)("with little memory, the engine's threads", () => {
   let built: Promise<string> | undefined;

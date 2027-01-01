@@ -5771,6 +5771,11 @@ impl NodeFS {
                 // at least, on an M1 with an NVME SSD.
                 if stat_.st_size > 128 * 1024 {
                     if !args.mode.shouldnt_overwrite() {
+                        if sys::stat(dest)
+                            .is_ok_and(|it| is_self_copy(&stat_, &it, &|| sys::stat(src)))
+                        {
+                            return Ok(());
+                        }
                         // clonefile() will fail if it already exists
                         let _ = sys::unlink(dest);
                     }
@@ -5800,6 +5805,12 @@ impl NodeFS {
                         Ok(result) => sys::File::from_fd(result),
                         Err(err) => return Err(err.with_path(args.dest.slice())),
                     };
+                    if !args.mode.shouldnt_overwrite()
+                        && sys::fstat(dest_file.fd())
+                            .is_ok_and(|it| is_self_copy(&stat_, &it, &|| sys::fstat(src_fd)))
+                    {
+                        return Ok(());
+                    }
                     let mut out = CopyDest::new(dest_file, flags, stat_.st_mode as Mode);
 
                     return Self::copy_file_using_read_write_loop(
@@ -5967,6 +5978,12 @@ impl NodeFS {
 
             let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
             let dest_fd = dest_file.fd();
+            if !args.mode.shouldnt_overwrite()
+                && sys::fstat(dest_fd)
+                    .is_ok_and(|it| is_self_copy(&stat_, &it, &|| sys::fstat(src_fd)))
+            {
+                return Ok(());
+            }
 
             let size: usize = stat_.st_size.max(0) as usize;
 
@@ -8773,6 +8790,11 @@ impl NodeFS {
             // at least, on an M1 with an NVME SSD.
             if stat_.st_size > 128 * 1024 {
                 if !mode.shouldnt_overwrite() {
+                    if sys::lstat(dest)
+                        .is_ok_and(|it| is_self_copy(&stat_, &it, &|| sys::stat(src)))
+                    {
+                        return Ok(());
+                    }
                     // clonefile() will fail if it already exists
                     let _ = sys::unlink(dest);
                 }
@@ -8802,6 +8824,12 @@ impl NodeFS {
 
                 let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
                 let dest_fd = dest_file.fd();
+                if !mode.shouldnt_overwrite()
+                    && sys::fstat(dest_fd)
+                        .is_ok_and(|it| is_self_copy(&stat_, &it, &|| sys::fstat(src_fd)))
+                {
+                    return Ok(());
+                }
                 let mut out = CopyDest::new(dest_file, flags, stat_.st_mode as Mode);
 
                 return Self::copy_file_using_read_write_loop(
@@ -8885,6 +8913,12 @@ impl NodeFS {
 
             let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
             let dest_fd = dest_file.fd();
+            if !mode.shouldnt_overwrite()
+                && sys::fstat(dest_fd)
+                    .is_ok_and(|it| is_self_copy(&stat_, &it, &|| sys::fstat(src_fd)))
+            {
+                return Ok(());
+            }
 
             let size: usize = stat_.st_size.max(0) as usize;
 
@@ -9767,6 +9801,30 @@ fn dt_delete_file(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
 #[inline]
 fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
+}
+
+pub(crate) fn same_inode(a: &sys::Stat, b: &sys::Stat) -> bool {
+    // Some file systems number nothing.
+    !matches!(a.st_ino as u64, 0 | u64::MAX) && a.st_ino == b.st_ino && a.st_dev == b.st_dev
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn is_self_copy(
+    src: &sys::Stat,
+    dest: &sys::Stat,
+    stat_src: &dyn Fn() -> Maybe<sys::Stat>,
+) -> bool {
+    if dest.st_size == 0 && src.st_size != 0 {
+        return false;
+    }
+    // On overlayfs, opening a file for writing changes its ctime and can change its inode number.
+    stat_src().is_ok_and(|now| {
+        // Two files can also share a number there, so `dest` must be in a state that `src` could have had.
+        let ctime = |it: &sys::Stat| (it.st_ctime, it.st_ctime_nsec);
+        same_inode(&now, dest)
+            && (ctime(src).min(ctime(&now))..=ctime(&now)).contains(&ctime(dest))
+            && (src.st_size.min(now.st_size)..=src.st_size.max(now.st_size)).contains(&dest.st_size)
+    })
 }
 
 #[cfg(unix)]

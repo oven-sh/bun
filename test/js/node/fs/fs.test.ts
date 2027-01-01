@@ -968,6 +968,42 @@ describe("copyFileSync", () => {
     expect(fs.constants.COPYFILE_FICLONE_FORCE).toBe(4);
   });
 
+  // FreeBSD refuses with EINVAL, and Windows leaves the copy to CopyFileW.
+  describe.skipIf(!isLinux && !isMacOS)("onto the same file", () => {
+    // On macOS a forced clone fails with EEXIST for any existing destination.
+    const modes = [0, constants.COPYFILE_FICLONE, ...(isLinux ? [constants.COPYFILE_FICLONE_FORCE] : [])];
+
+    // macOS copies a file over 128 KB another way.
+    it.concurrent.each([0, 5, 256 * 1024])("keeps its %d bytes", async size => {
+      const contents = Buffer.alloc(size, "hello");
+      using dir = tempDir("copy-onto-itself", { file: contents });
+      const [file, hard, soft] = ["file", "hard", "soft"].map(name => join(String(dir), name));
+      fs.linkSync(file, hard);
+      fs.symlinkSync(file, soft);
+      fs.utimesSync(file, 1000, 1000);
+
+      for (const src of [file, soft]) {
+        for (const dest of [file, hard, soft]) {
+          for (const mode of modes) {
+            copyFileSync(src, dest, mode);
+            await fs.promises.copyFile(src, dest, mode);
+            expect(() => copyFileSync(src, dest, mode | constants.COPYFILE_EXCL)).toThrow(
+              expect.objectContaining({ code: "EEXIST", syscall: "copyfile" }),
+            );
+            expect(readFileSync(dest).equals(contents)).toBe(true);
+          }
+        }
+      }
+      expect(statSync(file)).toMatchObject({ nlink: 2, mtimeMs: 1_000_000 });
+      expect(fs.readlinkSync(soft)).toBe(file);
+
+      const other = join(String(dir), "other");
+      writeFileSync(other, Buffer.alloc(size, "other"));
+      copyFileSync(file, other);
+      expect(readFileSync(other).equals(contents)).toBe(true);
+    });
+  });
+
   it("FICLONE option does not error ever", () => {
     const tempdir = tmpdirTestMkdir();
 

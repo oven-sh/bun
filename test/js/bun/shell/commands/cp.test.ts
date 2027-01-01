@@ -1,8 +1,17 @@
 import { $ } from "bun";
 import { shellInternals } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, isMacOS, isWindows, tempDir, tempDirWithFiles } from "harness";
-import { mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { bunEnv, isLinux, isMacOS, isWindows, tempDir, tempDirWithFiles } from "harness";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join, sep } from "node:path";
 import { bunExe, createTestBuilder } from "../test_builder";
 import { sortedShellOutput } from "../util";
@@ -267,6 +276,23 @@ describe.concurrent("bunshell cp src/dest validation", () => {
 
   const tree = { d: { f: "hi", sub: {} }, e: { g: "there" } };
   const list = (dir: unknown, sub: string) => readdirSync(join(String(dir), sub)).sort();
+
+  // FreeBSD refuses with EINVAL, and Windows leaves the copy to CopyFileW.
+  test.skipIf(!isLinux && !isMacOS)("cp -R leaves a file alone when its destination leads back to it", async () => {
+    // macOS copies a file over 128 KB another way.
+    const files = { "src/sub/small": Buffer.from("small"), "src/sub/large": Buffer.alloc(256 * 1024, "large") };
+    using dir = tempDir("cp-onto-itself", files);
+    const at = (name: string) => join(String(dir), name);
+    mkdirSync(at("out/src"), { recursive: true });
+    symlinkSync(at("src/sub"), at("out/src/sub"));
+    for (const name in files) utimesSync(at(name), 1000, 1000);
+
+    expect(await cp(String(dir), "cp -R src out")).toEqual({ stderr: "", exitCode: 0 });
+    for (const [name, contents] of Object.entries(files)) {
+      expect(readFileSync(at(name)).equals(contents)).toBe(true);
+      expect(statSync(at(name)).mtimeMs).toBe(1_000_000);
+    }
+  });
 
   test("cp -R dir dir/sub fails and still copies the other sources", async () => {
     using dir = tempDir("cp-self", tree);

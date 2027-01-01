@@ -784,9 +784,13 @@ function writeBuffered(stream, state) {
     state[kState] |= kInWritev;
     try {
       doWrite(stream, state, true, state.length, chunks, "", callback);
-    } finally {
+    } catch (err) {
       state[kState] &= ~kInWritev;
+      // What _writev wrote before it threw goes ahead of later writes.
+      if ((state[kState] & kBufferProcessing) === 0) afterClearBuffer(stream, state);
+      throw err;
     }
+    state[kState] &= ~kInWritev;
 
     if ((state[kState] & kBufferProcessing) !== 0) resetBuffer(state);
   } else {

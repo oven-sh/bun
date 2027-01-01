@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a49a0dcba917bd17bb4c744d9199debbc926d55ee2d05ca3fed11359b42dd4d7.
+// Written against that file with the SHA-256 837b217ea6a2648aaf59a27fe0f9a076104a89b45d03b5c9978602fdc23a233f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -661,9 +661,13 @@ function writeBuffered(stream: $Node.Writable, state: WritableState): void {
     state[kState] |= Flag.InWritev;
     try {
       doWrite(stream, state, true, state.length, chunks, "", callback);
-    } finally {
+    } catch (err) {
       state[kState] &= ~Flag.InWritev;
+      // What _writev wrote before it threw goes ahead of later writes.
+      if ((state[kState] & Flag.BufferProcessing) === 0) afterClearBuffer(stream, state);
+      throw err;
     }
+    state[kState] &= ~Flag.InWritev;
 
     if ((state[kState] & Flag.BufferProcessing) !== 0) resetBuffer(state);
   } else {

@@ -1548,6 +1548,22 @@ describe("s3-server", () => {
   });
 });
 
+describe.concurrent("whitespace in a signed header", () => {
+  it.each([
+    ["contentDisposition", 'attachment; filename="a b.txt"', "content-disposition"],
+    ["contentDisposition", 'attachment; filename="a  b   c.txt"', "content-disposition"],
+    ["contentDisposition", "attachment;\tfilename=a.txt", "content-disposition"],
+    ["contentDisposition", " attachment; ", "content-disposition"],
+    ["contentEncoding", "gzip,  br", "content-encoding"],
+    ["sessionToken", "token ", "x-amz-security-token"],
+  ])("%s: %j", async (option, value, header) => {
+    const credentials = { accessKeyId: "id", secretAccessKey: "secret", sessionToken: "token" };
+    await using server = serve({ buckets: ["bucket"], credentials });
+    await S3Client.write("key", "content", { ...server.clientOptions("bucket"), [option]: value });
+    expect(server.requests.map(({ status, headers }) => [status, headers.get(header)])).toEqual([[200, value.trim()]]);
+  });
+});
+
 describe.concurrent("s3 missing credentials", () => {
   async function assertMissingCredentials(fn: () => Promise<any>) {
     try {

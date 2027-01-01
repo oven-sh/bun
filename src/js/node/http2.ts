@@ -4507,7 +4507,7 @@ class ServerHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        return socket.write(buffer) === false ? 0 : 1;
+        return writeToTransport(socket, buffer) === false ? 0 : 1;
       }
       return -1;
     },
@@ -5230,6 +5230,18 @@ function settleUnreadClosedStreams(
 function streamCancel(stream: Http2Stream) {
   stream.close(NGHTTP2_CANCEL);
 }
+// Unlike in Node, a session can write from inside its transport's _write, where an uncorked write overtakes the buffer.
+function writeToTransport(socket: TLSSocket | Socket, buffer: Uint8Array) {
+  const state = (socket as { _writableState?: $Node.WritableState })._writableState;
+  // readable-stream 1.0 has this state but no cork().
+  if (!state?.bufferProcessing || !state.length || typeof socket.cork !== "function") return socket.write(buffer);
+  socket.cork();
+  try {
+    return socket.write(buffer);
+  } finally {
+    socket.uncork();
+  }
+}
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;
   // allowHalfOpen keeps the socket open past 'end', and nothing else ends it once its handle closed.
@@ -5624,7 +5636,7 @@ class ClientHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        return socket.write(buffer) === false ? 0 : 1;
+        return writeToTransport(socket, buffer) === false ? 0 : 1;
       }
       return -1;
     },

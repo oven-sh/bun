@@ -31,7 +31,7 @@ using RequestArguments = MarkedArgumentBufferWithSize<16>;
 
 static JSString* jsStringFromUTF8(VM& vm, std::string_view text)
 {
-    return jsString(vm, String::fromUTF8ReplacingInvalidSequences({ reinterpret_cast<const Latin1Character*>(text.data()), text.length() }));
+    return jsString(vm, String::fromUTF8ReplacingInvalidSequences({ reinterpret_cast<const Latin1Character*>(text.data()), text.length() }).releaseImpl());
 }
 
 static constexpr uWS::NodeHttpSocketHooks nodeHttpSocketHooks = {

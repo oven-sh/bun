@@ -176,7 +176,7 @@ impl From<SerializeFor> for Purpose {
 /// How deep the graph is followed on the native stack at a time.
 const MAX_NESTED_CALLS: u32 = 16;
 
-/// `minBytesOfSharedString`. A message shares such a string with the sender, where it can no longer become an atom.
+/// `minBytesOfSharedString`. A message shares such a string with the sender.
 const LONG_STRING: usize = 256;
 /// How many cheap steps there are between two looks at whether to stop.
 const STEPS_PER_POLL: u32 = 1 << 16;
@@ -229,11 +229,40 @@ impl<T: Default> Kept<T> {
     }
 }
 
+/// Zeroed when it is dropped, if there is a key in it.
+#[derive(Default)]
+pub struct Serialized {
+    bytes: Vec<u8>,
+    holds_secret: bool,
+}
+
+impl Serialized {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn holds_secret(&self) -> bool {
+        self.holds_secret
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for Serialized {
+    fn drop(&mut self) {
+        if self.holds_secret {
+            bun_alloc::secure_zero(&mut self.bytes);
+        }
+    }
+}
+
 pub(crate) fn to_bytes<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     purpose: Purpose,
-) -> Result<Vec<u8>> {
+) -> Result<Serialized> {
     assert!(purpose.context == Context::Default && purpose.leaves_memory());
     let request = Request {
         purpose,
@@ -242,10 +271,13 @@ pub(crate) fn to_bytes<'a>(
         transferred: None,
         attachments: &mut Attachments::new(),
     };
-    let mut bytes = Vec::new();
-    serializer::serialize(cx, value, request, &mut |writer| bytes = writer.take())?;
+    let mut serialized = Serialized::default();
+    serializer::serialize(cx, value, request, &mut |writer| {
+        serialized.bytes = writer.take();
+        serialized.holds_secret = writer.holds_secret;
+    })?;
     cx.heap.check_termination()?;
-    Ok(bytes)
+    Ok(serialized)
 }
 
 /// `purpose` is what they have been written for.
@@ -355,7 +387,7 @@ pub(crate) fn serialize<'a>(
     }
     let bytes = to_bytes(cx, value, Purpose::STORAGE);
     let bytes = bytes.map_err(|failure| failure.into_error(&cx.heap))?;
-    Ok(cx.heap.share_bytes(bytes, kind)?)
+    Ok(cx.heap.share_bytes(bytes.into_vec(), kind)?)
 }
 
 pub(crate) fn deserialize<'a>(

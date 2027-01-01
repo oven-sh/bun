@@ -1,0 +1,2 @@
+[bun_runtime]
+"error_taken_as_absent:src/runtime/cli/pm_view_command.rs" = 1

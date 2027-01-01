@@ -299,6 +299,39 @@ static void sharedPages()
     std::thread([&] { std::generate(blocks.begin(), blocks.end(), [] { return touch(mi_malloc(256)); }); }).join();
 }
 
+// Memory that the process did not have before.
+static void fresh(size_t size, size_t total)
+{
+    for (size_t done = 0; done < total; done += size)
+        memset(mi_malloc(size), 1, size);
+}
+
+// A buffer that doubles, and never has room where it is.
+static void growBlocked()
+{
+    char* block = nullptr;
+    for (size_t size = MB, old = 0; size <= 256 * MB; old = size, size *= 2) {
+        block = static_cast<char*>(mi_realloc(block, size));
+        touchPages(block + old, size - old);
+        mi_malloc(size);
+    }
+}
+
+// Memory is given back between its uses, with a live block after each `size` bytes.
+static void purges(size_t size)
+{
+    std::vector<void*> blocks(64 * MB / size);
+    for (int round = 0; round < 20; round++) {
+        for (auto& block : blocks) {
+            block = memset(mi_malloc(size), 1, size);
+            if (!round)
+                mi_malloc(MB);
+        }
+        std::ranges::for_each(blocks, mi_free);
+        mi_collect(true);
+    }
+}
+
 static const std::pair<const char*, void (*)()> workloads[] = {
     { "startup", [] { for (size_t size = 8; size <= MB; size += size / 4) touch(mi_malloc(size)); } },
     { "pair-16", [] { pairs(16, 60'000'000); } },
@@ -325,6 +358,11 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "realloc-small", [] { grow(100, 4 * KB, 8000); } },
     { "realloc-large", [] { grow(8, MB, 200); } },
     { "realloc-huge", [] { grow(1, 256 * MB, 3); } },
+    { "realloc-huge-pair", [] { grow(2, 256 * MB, 1); } },
+    { "realloc-huge-blocked", growBlocked },
+    { "fresh", [] { fresh(KB, 256 * MB); } },
+    { "purge-1m", [] { purges(MB); } },
+    { "purge-64m", [] { purges(64 * MB); } },
     { "tree", [] { for (int i = 0; i < 20; i++) Node::make(19)->destroy(); } },
     { "marked-blocks", markedBlocks },
     { "heap-tiny", [] { heaps(20, 100'000); } },
@@ -333,6 +371,7 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "phases", phases },
     { "idle-small", [] { survivors(2'000'000, 4, 9, 200); } },
     { "idle-medium", [] { survivors(50'000, 9, 16, 20); } },
+    { "mt-fresh", [] { onThreads(8, [](unsigned) { fresh(KB, 64 * MB); }); } },
     { "mt-churn-small", [] { onThreads(16, [](unsigned i) { churn(10'000, 3, 9, 10'000'000, i); }); } },
     { "mt-churn-large", [] { onThreads(16, [](unsigned i) { churn(100, 14, 20, 200'000, i); }); } },
     { "mt-batch-4k", [] { onThreads(16, [](unsigned) { batches(4 * KB, 500, 3'000'000); }); } },

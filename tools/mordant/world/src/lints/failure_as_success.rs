@@ -38,7 +38,7 @@ fn is_failure(world: &World, variant: &Variant) -> bool {
     variant.fields.len() == 1 && is_named(world, variant, FAILURES)
 }
 
-fn error_of(world: &World, ty: Ty) -> Option<Ty> {
+pub(super) fn error_of(world: &World, ty: Ty) -> Option<Ty> {
     let (def, args) = world.as_adt(ty)?;
     first_ty(args.get(1..)?).filter(|_| world.path(def) == "core::result::Result")
 }
@@ -276,7 +276,7 @@ fn is_straight(world: &World, def: Def) -> bool {
 }
 
 /// Whether the function returns anything but an `Ok` that it writes.
-fn can_fail(world: &World, def: Def) -> bool {
+pub(super) fn can_fail(world: &World, def: Def) -> bool {
     world.body(def).is_some_and(|body| {
         let is_other = |it: &Stmt| {
             matches!(&it.kind, StmtKind::Assign(to, it) if to.local == RETURN

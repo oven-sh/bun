@@ -21,7 +21,8 @@ struct Scout {
   static constexpr u16 VALUE = 0, WORD = 32;
   struct Places { Address at; u32 count; u16 stride, shift; };
 
-  u64 low, end, object_count, list_count;
+  // It only counts the cells from "low" up to "high".
+  u64 low, high, end, object_count, list_count;
   // The second is what the engine has behind the handles that have been reached.
   i64 live, held;
   struct { u64 passes, table, entry; i64 live_before; } weak;
@@ -31,20 +32,28 @@ struct Scout {
   MonotonicTime paused_at;
   R objects[MAX_OBJECTS];
   Places lists[MAX_LISTS];
+  // The pages of the executable that it keeps away from. See appraisal.h.
+  std::bitset<(1ul << 32) / SMALLEST_PAGE> absent;
   u64 seen[];
 
   static u64 size_for(u64 end) { return sizeof(Scout) + end / GRANULE / 8 + 8; }
-  static Scout* start(void) {
+  static Scout* make(void) {
     u64 end = page_top * PAGE;
     auto* made = (Scout*)mmap(0, size_for(end), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (made == MAP_FAILED) return nullptr;
     madvise(made, size_for(end), MADV_NOHUGEPAGE);
-    made->low = is_build_worth_reading() ? HEAP : HEAP + program.heap_size, made->end = end;
+    return made->high = made->end = end, made;
+  }
+  static Scout* start(void) {
+    Scout* made = make();
+    if (!made) return nullptr;
+    made->low = is_build_worth_reading() ? HEAP : HEAP + program.heap_size;
     if (made->low == HEAP) end_survey();
     return made->add_roots(), made->read_near_roots(), made->paused_at = MonotonicTime::now(), made;
   }
   void stop(void) { munmap(this, size_for(end)); }
 
+  B is_absent(V p) { return p < HEAP + program.heap_size && absent[p / SMALLEST_PAGE]; }
   // See "enclose_shapes". Not all of that can be read, and each shape would pass for the whole of it.
   B is_in_use(V p) { return p - HEAP < end - HEAP && page_state[p / PAGE] == USED && (p < HEAP_END || p >= FIRST_UPPER); }
   B is_cell(Address p) {
@@ -54,13 +63,19 @@ struct Scout {
     return !page.size || is_span(page) || p % PAGE < SWEPT(page) || (p % PAGE < page.carved && (HAS_PARTS && !are_ages_forgotten ? has_bit(older_bits, p) || has_bit(ripe_bits, p) : has_bit(live_bits, p)));
   }
   ALWAYS_INLINE B count(V p) {
-    if (p % (p < UPPER ? 4 : 16) || p < low || !is_in_use(p) || has_bit(seen, p)) return false;
+    if (p % (p < UPPER ? 4 : 16) || p - low >= high - low || !is_in_use(p) || has_bit(seen, p)) return false;
     return put_bit(seen, p, true), live += p < first_own() ? 0 : size_of_cell(p), true;
   }
-  void push(Address p) { if (object_count < MAX_OBJECTS) objects[object_count++] = p; }
+  void push(Address p) { if (object_count < MAX_OBJECTS && !is_absent(p)) objects[object_count++] = p; }
   ALWAYS_INLINE void add(V p) { if (count(p) && Marker::leads_on[PAGE_OF(p)->bin]) push(p); }
   [[gnu::noinline]] void read(Places list) {
-    for (; list.count-- && is_in_use(list.at); list.at += list.stride) add(list.shift ? +UNTYPED(R, R_P(list.at)) : UNTYPED(V, R_P(list.at)));
+    for (; list.count-- && is_in_use(list.at); list.at += list.stride)
+      if (!is_absent(list.at)) add(list.shift ? +UNTYPED(R, R_P(list.at)) : UNTYPED(V, R_P(list.at)));
+  }
+  void read_some(void) {
+    Places &rest = lists[list_count - 1], part = rest;
+    part.count = std::min<u32>(rest.count, 4 * BATCH), rest.at += part.count * part.stride, list_count -= !(rest.count -= part.count);
+    read(part);
   }
   // Those in the image are among the roots.
   void add_all(const void* at, u32 count, u16 stride = 8, u16 shift = VALUE) {
@@ -142,31 +157,35 @@ struct Scout {
     return next_target < length;
   }
 
-  [[gnu::noinline]] void add_roots(void) {
+  // See "scan_words" in tracing.h.
+  void add_card(Address card, auto is_dead) {
+    P at = R_P(card);
+    auto guess = [&](Address p) { if (is_cell(p) && may_refer(p, at)) add(p); };
+    for (; at < R_P(card) + CARD; at += 4)
+      if ((UNTYPED(u32, at) - low < high - low || upper_size) && !is_dead(P_V(at)) && !is_number(at)) if (guess(UNTYPED(u32, at)); upper_size) each_upper_reading(at, guess);
+  }
+  // What has been stored in the cells of the build, of those that pass for roots.
+  void add_cards_of_build(auto is_root) {
+    for (Address card = HEAP; card < HEAP + program.heap_size; card += CARD) {
+      if (!was_written(card) || !is_in_use(card) || has_no_references(*PAGE_OF(card))) continue;
+      if (!has_objects(*PAGE_OF(card))) add_card(card, [&](Address p) { return !is_root(start_of_cell(p)); });
+      else for (Address cell = start_of_cell(card); cell < card + CARD; cell += PAGE_OF(card)->size) if (is_root(cell)) push(cell);
+    }
+  }
+  [[gnu::noinline]] void add_roots(B with_links = true) {
     end_runs();
     for (Address list : std::span(weak_lists.items, weak_lists.length)) put_bit(seen, list + GRANULE, true);
-    for (R link : attic.links()) add(link.word);
+    if (with_links) for (R link : attic.links()) add(link.word);
     {
       std::optional<ImageSearch> image;
       if (program.piece_count) image.emplace().run_without_heap();
       auto is_dead = [&](Address p) { return image && image->is_unreached(p); };
       // These come first, since a guess does not look into storage.
       for (u32* o = (u32*)R_P(program.objects); *o; o++)
-        if ((was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !is_dead(*o)) visit(R_P(*o));
-      // See "scan_words" in tracing.h.
-      auto add_card = [&](Address card) {
-        P at = R_P(card);
-        auto guess = [&](Address p) { if (is_cell(p) && may_refer(p, at)) add(p); };
-        for (; at < R_P(card) + CARD; at += 4)
-          if (!is_dead(P_V(at)) && !is_number(at)) if (guess(UNTYPED(u32, at)); upper_size) each_upper_reading(at, guess);
-      };
-      for (Address card = IMAGE; card < IMAGE + program.data_size; card += CARD) if (was_written(card)) add_card(card);
-      if (low == HEAP) for (Address card : std::span(cards_of_build.items, cards_of_build.length)) add_card(card);
-      for (Address card = HEAP; card < low; card += CARD) {
-        if (!was_written(card) || !is_in_use(card) || has_no_references(*PAGE_OF(card))) continue;
-        if (!has_objects(*PAGE_OF(card))) add_card(card);
-        else for (Address cell = start_of_cell(card); cell < card + CARD; cell += PAGE_OF(card)->size) push(cell);
-      }
+        if ((was_written(*o) || was_written(*o + 28)) && !is_absent(*o) && HEADER(R_P(*o)) && !is_dead(*o)) visit(R_P(*o));
+      for (Address card = IMAGE; card < IMAGE + program.data_size; card += CARD) if (was_written(card)) add_card(card, is_dead);
+      if (low != HEAP) add_cards_of_build([](Address) { return true; });
+      else for (Address card : std::span(cards_of_build.items, cards_of_build.length)) if (!is_absent(card)) add_card(card, is_dead);
     }
     Scratch::release();
   }
@@ -188,9 +207,7 @@ struct Scout {
     for (u64 round = 1; object_count || list_count || add_weak_values() || weigh_handles() || find_lost_target(); round++) {
       if (round % 16 == 0 && (paused_at = MonotonicTime::now()) >= deadline) return false;
       if (list_count && (object_count < BATCH || list_count > MAX_LISTS / 64)) {
-        Places &rest = lists[list_count - 1], part = rest;
-        part.count = std::min<u32>(rest.count, 4 * BATCH), rest.at += part.count * part.stride, list_count -= !(rest.count -= part.count);
-        if (read(part); list_count > MAX_LISTS / 64) continue;
+        if (read_some(); list_count > MAX_LISTS / 64) continue;
       }
       Address batch[BATCH], *last = batch;
       while (last < std::end(batch) && object_count) __builtin_prefetch(R_P(*last++ = objects[--object_count]));

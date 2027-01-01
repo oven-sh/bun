@@ -1753,7 +1753,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   // So the work of the full collections pays for a complete one too, which then earns the heap no more room than they do.
   static i64 unpaid_work = INT64_MAX;
   if (m.reason & COMPLETELY) {
-    complete_at = i64_max(4 * usage.live, 64 << 20);
+    complete_at = i64_max(4 * usage.live, 64 << 20), is_complete_owed = false;
     if (std::exchange(unpaid_work, 16 * m.work) < 0) m.work = i64_min(m.work, full_work);
     else if (is_build_suspected) m.work = i64_min(m.work, full_work ?: usage.live);
   } else if (!m.is_young() && !(m.reason & TOURED) && (unpaid_work -= (i64)m.work) < 0) complete_at = 64 << 20;

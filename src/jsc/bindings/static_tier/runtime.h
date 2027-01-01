@@ -577,6 +577,7 @@ END_UNSANITIZED
 #include "suspicion.h"
 #include "reviews.h"
 #include "scout.h"
+#include "appraisal.h"
 #include "lull.h"
 #include "ebbs.h"
 #include "dikes.h"

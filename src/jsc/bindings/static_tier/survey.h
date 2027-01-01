@@ -10,19 +10,22 @@ constexpr u64 MAX_SURVEYED_PAGES = 40 << 10;
 // It has a byte for each page, unless there is no survey.
 NO_ROOT u8* uses_of_pages;
 
-RARE void note_uses_of_pages(void) {
-  if (!uses_of_pages) return;
-  constexpr u64 IS_PRESENT = 1ul << 63, IS_OF_FILE = 1ul << 61;
+constexpr u64 SMALLEST_PAGE = 4096;
+// With bits such as PAGE_IS_PRESENT for each SMALLEST_PAGE, as far as the kernel tells.
+static void each_mapping_of_page(u64 from, u64 to, auto visit) {
   SetForScope keeps(errno, +errno);
   int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-  u64 entries[128], step = getpagesize(), end = HEAP + program.heap_size;
-  for (u64 at = HEAP; at < end && pread(fd, entries, sizeof entries, at / step * 8) == sizeof entries;)
-    for (u64 entry : entries) {
-      for (u64 page = at; entry & IS_PRESENT && page < std::min(at + step, end); page += PAGE)
-        __atomic_fetch_or(uses_of_pages + (page - HEAP) / PAGE, entry & IS_OF_FILE ? PAGE_TOUCHED : PAGE_TOUCHED | PAGE_WRITTEN, __ATOMIC_RELAXED);
-      at += step;
-    }
+  u64 entries[128], step = getpagesize();
+  for (u64 at = from; at < to && pread(fd, entries, sizeof entries, at / step * 8) == sizeof entries;)
+    for (u64 entry : entries)
+      for (u64 end = std::min(at + step, to); at < end; at += SMALLEST_PAGE) visit(at, entry);
   close(fd);
+}
+RARE void note_uses_of_pages(void) {
+  if (!uses_of_pages) return;
+  each_mapping_of_page(HEAP, HEAP + program.heap_size, [](u64 page, u64 bits) {
+    if (bits & PAGE_IS_PRESENT && page % PAGE == 0) __atomic_fetch_or(uses_of_pages + (page - HEAP) / PAGE, bits & PAGE_IS_FILE ? PAGE_TOUCHED : PAGE_TOUCHED | PAGE_WRITTEN, __ATOMIC_RELAXED);
+  });
 }
 // Before anything reads all of that heap, and at the exit.
 INLINE void end_survey(void) { if (UNLIKELY(uses_of_pages)) note_uses_of_pages(), uses_of_pages = nullptr; }

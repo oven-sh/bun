@@ -717,6 +717,8 @@ static u64 pages_of_windows(void);
 RARE void follow_wasm_tables(void);
 // A collection reads these objects, and the code of a module has the addresses of what they hold. So none of them may sleep. See sleep.h.
 RARE void put_bits_of_wasm_records(u64* bits);
+// The memory outside the heap that belongs to those with a bit.
+RARE i64 weigh_wasm_records(const u64* bits);
 RARE Ref<JSC::ArrayBuffer> share_wasm_bytes(P bytes, Ref<JSC::ArrayBuffer>&&);
 RARE u64 count_wasm_bytes(P bytes);
 static JSValue real_wasm_memory(JSC::JSGlobalObject*, u64 address);

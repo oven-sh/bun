@@ -15,7 +15,7 @@ RARE void weigh_leftovers(const char* occasion) {
   };
   complete_at = INT64_MAX;
   auto earlier = collections;
-  i64 before = live(), of_files = mapped();
+  i64 before = live(), appraised = appraise_leftovers(), of_files = mapped();
   // None can run on the engine's stack.
   if (collections == earlier) return (void)close(fd);
   f64 start = thread_time();
@@ -23,6 +23,6 @@ RARE void weigh_leftovers(const char* occasion) {
   f64 time = thread_time() - start;
   // A complete collection keeps the idle variables of frames.
   i64 after = live();
-  dprintf(fd, "%d %s: %ld KB alive, %ld KB freed, %ld KB of files mapped, %.1f ms, build of %u KB\n", getpid(), occasion, before, before - after, mapped() - of_files, time, program.heap_size >> 10);
+  dprintf(fd, "%d %s: %ld KB alive, %ld KB freed, %ld KB of files mapped, %.1f ms, build of %u KB, appraised at %ld KB\n", getpid(), occasion, before, before - after, mapped() - of_files, time, program.heap_size >> 10, appraised >> 10);
   close(fd);
 }

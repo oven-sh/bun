@@ -606,6 +606,11 @@ RARE void follow_wasm_tables(void) { for (Table* table : world->lists) table->fo
 RARE void put_bits_of_wasm_records(u64* bits) {
   for (auto& thing : world->things) if (P record = marked_object_at(P_R(thing->record))) put_bit(bits, P_R(record), true);
 }
+RARE i64 weigh_wasm_records(const u64* bits) {
+  i64 bytes = 0;
+  for (auto& thing : world->things) if (has_bit(bits, P_R(thing->record))) bytes += thing->weight;
+  return bytes;
+}
 // The engine must not transfer the buffer of a memory, and has to lose it when that grows.
 RARE Ref<JSC::ArrayBuffer> share_wasm_bytes(P bytes, Ref<JSC::ArrayBuffer>&& buffer) {
   for (Memory* memory : world->memories) {

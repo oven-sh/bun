@@ -569,6 +569,8 @@ RARE B extends_instead(u64 bytes);
 static i64 full_at = -1, complete_at = 64 << 20;
 // See suspicion.h.
 NO_ROOT B is_build_suspected, has_found_dead_in_build;
+// Whether a complete collection has been put off. See reviews.h.
+NO_ROOT B is_complete_owed;
 RARE B suspect_build(B is_vital = false), is_room_behind_build(u64 bytes, B attempt(u64), B is_vital = false);
 RARE void begin_suspicion(void), end_suspicion(void);
 OUTLINE void review_addresses(void);

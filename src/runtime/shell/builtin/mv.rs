@@ -301,11 +301,23 @@ impl ShellMvBatchedTask {
             }
         }
 
+        // Like `rename(2)`, replace `dst` instead of writing into it.
+        let unlink_dst = || match bun_sys::unlinkat(dst_dir, dst) {
+            Err(e) if e.get_errno() == E::ENOENT => Ok(()),
+            // Some Windows drivers refuse the kind of delete that `unlinkat` asks for.
+            Err(_) if cfg!(windows) => Ok(()),
+            result => result,
+        };
+
         // Bind mounts can alias one inode through two vfsmounts (renameat()
         // still returns EXDEV); treat same-inode as the POSIX rename() no-op.
         if let Ok(d) = bun_sys::lstatat(dst_dir, dst) {
             if st.st_dev == d.st_dev && st.st_ino == d.st_ino {
                 return Ok(());
+            }
+            // `unlinkat` would say EPERM on macOS.
+            if cfg!(unix) && S::ISDIR(d.st_mode as bun_core::Mode) && !S::ISDIR(mode) {
+                return Err(bun_sys::Error::from_code(E::EISDIR, Tag::rename).with_path(dst));
             }
         }
 
@@ -316,7 +328,7 @@ impl ShellMvBatchedTask {
                 return Err(bun_sys::Error::from_code(E::ENAMETOOLONG, Tag::readlink));
             }
             let target = ZStr::nul_terminate(&mut buf, n);
-            let _ = bun_sys::unlinkat(dst_dir, dst);
+            unlink_dst()?;
             bun_sys::symlinkat(target, dst_dir, dst)?;
             return bun_sys::unlinkat(src_dir, src);
         }
@@ -390,12 +402,12 @@ impl ShellMvBatchedTask {
         }
         let st = fst;
         let mode = st.st_mode as bun_core::Mode;
-        // Unlink first so a symlink-at-dest isn't followed by `O_TRUNC`; also avoids ETXTBUSY.
-        let _ = bun_sys::unlinkat(dst_dir, dst);
+        unlink_dst()?;
+        let if_exists = if cfg!(windows) { O::TRUNC } else { O::EXCL };
         let out = bun_sys::Tmpfile::open(
             dst_dir,
             dst,
-            O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC | O::NOFOLLOW,
+            O::WRONLY | O::CREAT | if_exists | O::CLOEXEC | O::NOFOLLOW,
             mode & 0o7777,
         )?;
         let _ = bun_sys::preallocate_file(out.file.fd().native(), 0, st.st_size as _);

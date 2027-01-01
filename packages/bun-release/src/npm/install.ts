@@ -129,7 +129,11 @@ export function optimizeBun(path: string): void {
   const installScript =
     os === "win32" ? 'powershell -c "irm bun.sh/install.ps1 | iex"' : "curl -fsSL https://bun.com/install | bash";
   try {
-    rename(path, join(__dirname, "bin", "bun.exe"));
+    // The executable lives in the @oven platform package, which a package manager may share
+    // between projects (pnpm's global virtual store hard-links one copy for every project
+    // using it). Linking keeps that directory intact; moving the file out leaves every other
+    // project without a binary.
+    link(path, join(__dirname, "bin", "bun.exe"));
     link(join(__dirname, "bin", "bun.exe"), join(__dirname, "bin", "bunx.exe"));
     return;
   } catch (error) {

@@ -107,12 +107,19 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
     300_000,
   );
 
-  // The engine reads the second one when it starts, and a closed server has that.
-  test.if(!!Bun.which("cc")).each(flags === "--without=parts" ? ["statm"] : ["statm", "cgroup"])(
-    "the last descriptor is the program's while a thread reads /proc/self/%s",
-    async name => {
+  // Each with its file, and how often a thread has read that before.
+  const lookups = [
+    ["memory in use", "statm", 0],
+    ["size of memory", "cgroup", 0],
+    ["number of processors", "cgroup", 1],
+  ];
+  // The engine looks up the last two when it starts, and a closed server has that.
+  test.if(!!Bun.which("cc")).each(flags === "--without=parts" ? lookups.slice(0, 1) : lookups)(
+    "the last descriptor is the program's while a thread looks up the %s",
+    async (_, name, before) => {
       using directory = tempDir("bun-static-budget", {
         "slow.c": `#include <fcntl.h>
+        #include <errno.h>
         #include <stdlib.h>
         #include <string.h>
         #include <sys/syscall.h>
@@ -120,8 +127,12 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
         int slow_open(const char* path, int flags, int mode) __asm__("open");
         int slow_open(const char* path, int flags, int mode) {
           int fd = syscall(SYS_openat, AT_FDCWD, path, flags, mode);
-          if (fd < 0 || syscall(SYS_gettid) == getpid() || strcmp(path, "/proc/self/${name}")) return fd;
-          if (!rmdir(getenv("WANTED"))) usleep(100000);
+          if (syscall(SYS_gettid) == getpid() || strcmp(path, "/proc/self/${name}")) return fd;
+          // The loop may be measuring too.
+          while (fd < 0 && !access(getenv("WANTED"), F_OK)) fd = syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+          if (fd < 0) return errno = EMFILE, fd;
+          static _Atomic int count;
+          if (count++ >= ${before} && !rmdir(getenv("WANTED"))) usleep(100000);
           return fd;
         }`,
         "large": "",
@@ -132,12 +143,13 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
       const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
       await fetch(server.url), await Bun.sleep(10);
       truncateSync(process.env.LARGE, 60e6);
+      const large = openSync(process.env.LARGE, "r");
       const all = [];
       try {
         for (;;) all.push(openSync("/dev/null", "r"));
       } catch {}
-      closeSync(all.pop()), closeSync(all.pop()), mkdirSync(process.env.WANTED);
-      const read = readFile(process.env.LARGE);
+      closeSync(all.pop()), mkdirSync(process.env.WANTED);
+      const read = readFile(large);
       for (const end = performance.now() + 30_000; existsSync(process.env.WANTED); )
         if (performance.now() > end) throw new Error("No thread has read it");
       openSync("/dev/null", "r");

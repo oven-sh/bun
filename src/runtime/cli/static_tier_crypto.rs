@@ -37,7 +37,7 @@ impl From<bool> for Verdict {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__StaticTier__threadCount() -> u32 {
+extern "C" fn Bun__StaticTier__lookUpThreadCount() -> u32 {
     bun_core::get_thread_count().into()
 }
 

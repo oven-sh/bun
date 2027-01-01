@@ -1177,7 +1177,8 @@ static int jobSignal()
 // Later there may be no descriptors left.
 void start() { poller(), jobSignal(); }
 
-extern "C" unsigned Bun__StaticTier__threadCount();
+extern "C" unsigned Bun__StaticTier__lookUpThreadCount();
+extern "C" unsigned Bun__StaticTier__threadCount() { return Memory::lookedUpOnce<Bun__StaticTier__lookUpThreadCount>(); }
 extern "C" bool Bun__StaticTier__isInPoolOfEngine();
 
 // Only as many of these run at once as Bun's pool has threads, since one password takes 64 MB. They are not among the "maxThreads".

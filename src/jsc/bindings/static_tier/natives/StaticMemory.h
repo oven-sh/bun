@@ -27,16 +27,17 @@ bool awaitReport(unsigned tries)
         usleep(50);
     return hasClosedReport.exchange(false);
 }
-// A read of a file asks for it. The first time, it comes from those of the cgroup.
-size_t ramSize()
+// For what comes from the files of the cgroup the first time. That may be on a thread that reads a file.
+template<auto lookUp> static auto lookedUpOnce()
 {
-    static size_t size = [] {
+    static auto value = [] {
         openReports++;
-        size_t size = WTF::ramSize();
-        return hasClosedReport = true, openReports--, size;
+        auto value = lookUp();
+        return hasClosedReport = true, openReports--, value;
     }();
-    return size;
+    return value;
 }
+size_t ramSize() { return lookedUpOnce<WTF::ramSize>(); }
 
 // A small file of the kernel's. It is empty if it cannot be read.
 struct Report {

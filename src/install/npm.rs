@@ -1219,7 +1219,6 @@ pub mod package_manifest {
                 writer.write_all(bytes)?;
                 pos += bytes.len() as u64;
             }
-
             Self::write_array(writer, &this.string_buf, &mut pos)?;
             Self::write_array(writer, &this.versions, &mut pos)?;
             Self::write_array(writer, &this.external_strings, &mut pos)?;
@@ -1445,6 +1444,7 @@ pub mod package_manifest {
         }
 
         /// Returns false unless that makes the file what `write` would make it.
+        #[cfg_attr(mordant, allow(error_taken_as_absent))] // `save` writes a new file then.
         fn write_expiry(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,

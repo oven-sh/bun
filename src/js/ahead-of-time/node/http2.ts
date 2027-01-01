@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20539a0002b538ed276ec53b628ae704dd8caa0118c3b560e01495495151fd6a.
+// Written against that file with the SHA-256 6351d797a8e6b88b726134ccbf7f31160aa45bc8d4609fab36dd5c38748da6d6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -55,6 +55,7 @@ const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REP
 const kInfoHeaders = Symbol("sent-info-headers");
 const kDeferWriteCallback = Symbol("deferWriteCallback");
 const kTransportClosed = Symbol("transportClosed");
+const kClosedWrites = Symbol("closedWrites");
 const kProxySocket = Symbol("proxySocket");
 const kSessions = Symbol("sessions");
 const kOptions = Symbol("options");
@@ -381,6 +382,7 @@ const bunHTTP2SessionTeardownFrame = Symbol("::bunhttp2sessionteardownframe::");
 const kNoSessionTeardown = Symbol("::bunhttp2noteardown::");
 const runInFrame = require("internal/async_context_frame").run;
 const moduleGraphOfFrame = require("internal/async_context_frame").graphOf;
+const monotonicNowMs: () => number = $bindgen("Timer.bind.ts", "monotonicNowMs");
 
 const ReflectGetPrototypeOf = Reflect.getPrototypeOf;
 
@@ -1946,6 +1948,7 @@ abstract class Http2Session extends EventEmitter {
   // process.nextTick or setImmediate.
   [kDeferWriteCallback]: (callback: $Node.ErrorCallback) => unknown = setImmediate;
   [kTransportClosed] = false;
+  [kClosedWrites]: ClosedWrites | null = null;
   // The GOAWAY this side received (not one it sent), like node's Http2Session getters.
   get goawayCode() {
     return this[kGoawayCode] || NGHTTP2_NO_ERROR;
@@ -2198,6 +2201,42 @@ const kWriteFlushedWithoutCallback = 0x10;
 // (test-http2-backpressure). Chosen once per session.
 function deferWriteCallbackForSocket(nativeSocket: object | null | undefined) {
   return nativeSocket ? process.nextTick : setImmediate;
+}
+// How long a session may go on writing to a closed transport before the socket's 'close' cancels its streams.
+const kClosedWritesLimitMs = 1000;
+// How long a server does so at a stretch, before it lets the event loop turn.
+const kClosedWritesSliceMs = 2;
+type ClosedWrites = { start: number; sliceStart: number; yielded: number; untilSlice: number };
+function completeClosedWrite(session: Http2Session, stream: Http2Stream, callback: () => void) {
+  const now = monotonicNowMs();
+  const writes = (session[kClosedWrites] ??= { start: now, sliceStart: now, yielded: 0, untilSlice: 0 });
+  if (now - writes.start < kClosedWritesLimitMs) {
+    // A client only yields at the limit, or it would be handed new requests meanwhile.
+    if (!(session instanceof ServerHttp2Session) || now - writes.sliceStart < kClosedWritesSliceMs) {
+      session[kDeferWriteCallback](callback);
+      return;
+    }
+    // Timers run while this write yields, and a stream that is writing isn't idle.
+    session[kTimeout]?.refresh();
+    stream[kTimeout]?.refresh();
+  }
+  writes.yielded++;
+  setSessionImmediate(session, () => completeYieldedWrite(writes, callback));
+}
+// A Bun.ModuleGraph's immediates go with its dispose(). This one only goes with the graph that owns the session.
+function setSessionImmediate(session: Http2Session, callback: () => void) {
+  const frame = $getInternalField($asyncContext, 0);
+  if (moduleGraphOfFrame(frame) === moduleGraphOfFrame(session[bunHTTP2AsyncContextFrame])) setImmediate(callback);
+  else runInFrame(undefined, () => setImmediate(() => runInFrame(frame, callback)));
+}
+function completeYieldedWrite(writes: ClosedWrites, callback: () => void) {
+  // At most one slice a turn, however many streams have yielded. Skipping a full round hands it to each of them in order.
+  if (writes.untilSlice-- === 0) {
+    writes.untilSlice = writes.yielded;
+    writes.sliceStart = monotonicNowMs();
+  }
+  writes.yielded--;
+  callback();
 }
 // Whether this chunk is the writable's last: end() ran, nothing queued behind it (writableLength
 // includes the in-flight chunk, string chunks in code units), no trailers pending (END_STREAM
@@ -3083,7 +3122,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          session[kDeferWriteCallback](callback);
+          completeClosedWrite(session, this, callback);
           return;
         }
         let batchLength = 0;
@@ -3153,7 +3192,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          session[kDeferWriteCallback](callback);
+          completeClosedWrite(session, this, callback);
           return;
         }
         let wireChunk = chunk;
@@ -4627,6 +4666,12 @@ class ServerHttp2Session extends Http2Session {
     this.#parser?.read(data);
   }
   #onClose() {
+    // A stream that has yielded still gets to end ahead of this, and so to keep its unread input. See completeClosedWrite.
+    const writes = this[kClosedWrites];
+    if (writes !== null && writes.yielded > 0 && monotonicNowMs() - writes.start < kClosedWritesLimitMs) {
+      setSessionImmediate(this, () => this.#onClose());
+      return;
+    }
     this[kTransportClosed] = true;
     this.#parser?.readHeldInput();
     this.#finishClosingStreams();
@@ -5287,7 +5332,12 @@ function settleUnreadClosedStreams(
   }
 }
 function streamCancel(stream: Http2Stream) {
+  // close() ends the stream, which can then last until 'finish'. Node destroys it at once, so a write() in between is no uncaught error.
+  if (!stream.writableEnded) stream.on(EventEmitter.errorMonitor, ignoreWriteAfterEnd);
   stream.close(NGHTTP2_CANCEL);
+}
+function ignoreWriteAfterEnd(this: Http2Stream, error: unknown) {
+  if ((error as NodeJS.ErrnoException)?.code === "ERR_STREAM_WRITE_AFTER_END") this.once("error", ignoreError);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;

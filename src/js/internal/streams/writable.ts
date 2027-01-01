@@ -707,17 +707,23 @@ function errorBuffer(state) {
     return;
   }
 
-  if ((state[kState] & kBuffered) !== 0) {
-    state[kBufferedValue][kFailing] = true;
-    for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
-      const { chunk, callback } = state[kBufferedValue][n];
-      const len = (state[kState] & kObjectMode) !== 0 ? 1 : chunk.length;
-      state.length -= len;
-      callback(state.errored ?? $ERR_STREAM_DESTROYED("write"));
+  const buffered = state[kBufferedValue];
+  try {
+    if ((state[kState] & kBuffered) !== 0) {
+      buffered[kFailing] = true;
+      for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
+        const { chunk, callback } = state[kBufferedValue][n];
+        const len = (state[kState] & kObjectMode) !== 0 ? 1 : chunk.length;
+        state.length -= len;
+        callback(state.errored ?? $ERR_STREAM_DESTROYED("write"));
+      }
     }
-  }
 
-  callFinishedCallbacks(state, state.errored ?? $ERR_STREAM_DESTROYED("end"));
+    callFinishedCallbacks(state, state.errored ?? $ERR_STREAM_DESTROYED("end"));
+  } finally {
+    // A callback that throws leaves the buffer in place.
+    if (buffered) buffered[kFailing] = false;
+  }
 
   resetBuffer(state);
 }

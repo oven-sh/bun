@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e58437fe5e6186d699e9176c1d2ca0c72d6243cdd6f31238fa9dbc592260a824.
+// Written against that file with the SHA-256 6e01fd0c8093851544cc68dc07142ee6901e167dec99305404b02fa5cf8ad0bf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -581,17 +581,23 @@ function errorBuffer(state: WritableState): void {
     return;
   }
 
-  if ((state[kState] & Flag.Buffered) !== 0) {
-    state[kBufferedValue]![kFailing] = true;
-    for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
-      const { chunk, callback } = state[kBufferedValue]![n]!;
-      const len = (state[kState] & Flag.ObjectMode) !== 0 ? 1 : (chunk.length as number);
-      state.length -= len;
-      callback(state.errored ?? $ERR_STREAM_DESTROYED("write"));
+  const buffered = state[kBufferedValue];
+  try {
+    if ((state[kState] & Flag.Buffered) !== 0) {
+      buffered![kFailing] = true;
+      for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
+        const { chunk, callback } = state[kBufferedValue]![n]!;
+        const len = (state[kState] & Flag.ObjectMode) !== 0 ? 1 : (chunk.length as number);
+        state.length -= len;
+        callback(state.errored ?? $ERR_STREAM_DESTROYED("write"));
+      }
     }
-  }
 
-  callFinishedCallbacks(state, state.errored ?? $ERR_STREAM_DESTROYED("end"));
+    callFinishedCallbacks(state, state.errored ?? $ERR_STREAM_DESTROYED("end"));
+  } finally {
+    // A callback that throws leaves the buffer in place.
+    if (buffered) buffered[kFailing] = false;
+  }
 
   resetBuffer(state);
 }

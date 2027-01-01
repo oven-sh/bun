@@ -612,6 +612,19 @@ pub struct Exited {
     pub raw: u32,
 }
 
+impl Exited {
+    pub fn js_exit_code(self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.raw
+        }
+        #[cfg(not(windows))]
+        {
+            u32::from(self.code)
+        }
+    }
+}
+
 impl Status {
     pub fn is_ok(&self) -> bool {
         matches!(self, Status::Exited(e) if e.code == 0)

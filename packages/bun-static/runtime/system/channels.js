@@ -310,6 +310,10 @@ const MAX_HELD = 512 * 1024;
 const codedError = (code, message) => Object.assign(new Error(message), { code });
 const errorOf = outcome => (outcome[1] ? codedError(outcome[1], outcome[2]) : null);
 const releaser = id => () => $sys.tlsFree(id);
+/** Whether a write has failed, and the report of that waits for the input. Such writes leave nothing unsent. */
+const failsLate = channel => channel instanceof SecureChannel && channel.lateErrno < 0;
+/** So many of those may answer one piece of the input, whose rest is then still read. Any more count as lost. */
+const MAX_LATE_WRITES = 64;
 
 /** The owner also has onHandshake(isComplete, error), onFailure(error), and onEvent(isSession, bytes). It closes this to refuse the peer. */
 class SecureChannel {
@@ -583,4 +587,4 @@ class SecureChannel {
   }
 }
 
-module.exports = { has, copyLast, Channel, SecureChannel, codedError };
+module.exports = { has, copyLast, failsLate, MAX_LATE_WRITES, Channel, SecureChannel, codedError };

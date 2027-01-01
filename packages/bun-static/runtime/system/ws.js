@@ -25,6 +25,8 @@ class Peer {
   isOutermost = true;
   isCorked = false;
   hasStopped = false;
+  /** Since the last frame that it has read. See MAX_LATE_WRITES. */
+  lateWrites = 0;
   #isReading = false;
   #more;
   constructor(owner, handlers) {
@@ -58,6 +60,7 @@ class Peer {
   }
   #take(kind, payload, code) {
     const { handlers } = this;
+    this.lateWrites = 0;
     if (kind === PING && this.answersPings && this.bufferedAmount <= MAX_PONGS) this.pong(payload);
     if (kind > CLOSE) return this.tell(kind === PING ? handlers.ping : handlers.pong, payload);
     if (kind > 0 && kind < CLOSE) return this.tell(handlers.message, payload, kind === BINARY);
@@ -150,8 +153,13 @@ class Served extends Peer {
     if (this.#channel.unsent && require("./channels").has(this.#channel, "retry")) this.#channel.retry();
     const rest = this.frames.outputFor(this.#channel);
     this.corkedSize = 0;
-    if (rest && this.#channel.write(rest) < 0) this.#lost += rest.length;
+    const status = !rest || this.#channel.write(rest);
+    if (status < 0 || (status === false && this.#losesLate())) this.#lost += rest.length;
     this.#isBehind ||= !!this.#channel.unsent;
+  }
+  #losesLate() {
+    const { failsLate, MAX_LATE_WRITES } = require("./channels");
+    return failsLate(this.#channel) && (!!this.#lost || ++this.lateWrites > MAX_LATE_WRITES);
   }
   get bufferedAmount() {
     return this.#channel.unsent + this.#lost;
@@ -163,6 +171,8 @@ class Served extends Peer {
     this.#channel.end();
   }
   pause() {
+    // That would drop the input that a late failure waits for.
+    if (this.#lost && require("./channels").failsLate(this.#channel)) return;
     if (!this.hasStopped) this.#channel.pause(true);
   }
   resume() {

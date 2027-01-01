@@ -1,7 +1,7 @@
 // A connection of a server of node:http. It follows HttpContext.h of bun-uws and JSNodeHTTPServerSocket.cpp, over their parser.
 // Until an upgrade, it stands between the channel and the handle of node:net.
 
-const { copyLast } = require("./channels");
+const { copyLast, failsLate, MAX_LATE_WRITES } = require("./channels");
 const { NodeHTTPResponse, guarded, areJoined } = require("./responses");
 
 const [EBADF, EPIPE, ECONNRESET] = [-9, -32, -104];
@@ -78,6 +78,7 @@ class NodeHTTPServerSocket {
   #willUncork = false;
   /** What a broken connection did not take. It counts as unsent, so that writers stop. */
   #lost = 0;
+  #lateWrites = 0;
 
   #hasEnded = false;
   #isShutDown = false;
@@ -231,6 +232,7 @@ class NodeHTTPServerSocket {
     const hasBody = !isConnect && !!(hasLength || hasEncoding);
     this.#since ||= $prelude.clock(1);
     this.#isTunnel ||= isConnect;
+    this.#lateWrites = 0;
     [this.#hasHead, this.#hasPartialHead, this.#hasPartialBody, this.#isIdle] = [true, false, hasLength, false];
 
     const awaitsDrain = !!this.#current?.awaitsDrain;
@@ -252,6 +254,7 @@ class NodeHTTPServerSocket {
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #onBody(from, to, isLast, input) {
+    this.#lateWrites = 0;
     if (isLast) this.#noteMessageEnd();
     this.#reader?.onBody(to - from === input.length ? input : copyOfBody(input, from, to), isLast);
     return isLast || (!this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
@@ -295,6 +298,8 @@ class NodeHTTPServerSocket {
   }
   #pause(reason, isOn) {
     if (isOn && reason !== FOR_SOCKET && this.#isDetached) return;
+    // That would drop the input that a late failure waits for.
+    if (isOn && this.#lost && failsLate(this.#channel)) return;
     const before = this.#pauses;
     this.#pauses = isOn ? before | reason : before & ~reason;
     if (!before === !this.#pauses) return;
@@ -311,6 +316,8 @@ class NodeHTTPServerSocket {
     const status = this.#lost ? EPIPE : channel.write(bytes, offered);
     if (status === false && mayChange) copyLast(channel, bytes);
     if (status < 0) this.#lose(status, bytes.length);
+    else if (status === false && failsLate(channel) && ++this.#lateWrites > MAX_LATE_WRITES)
+      (this.#pause(this.#pauses, false), (this.#lost += bytes.length));
     if (status !== true) this.updateHold();
   }
   #lose(errno, count) {

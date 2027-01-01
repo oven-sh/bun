@@ -58,6 +58,26 @@ for (let n = 0; n < 10; n++) {
 }
 clearInterval(animation);
 console.log(drops);`,
+      "young.mjs": String.raw`import { readFileSync } from "node:fs";
+const last = () => JSON.parse(readFileSync("diary." + process.pid, "latin1").trim().split("\n").at(-1));
+${ANIMATION}
+await Bun.sleep(1);
+globalThis.lasting = Array.from({ length: 2e4 * process.argv.length }, (_, n) => ({ n, items: [n] }));
+function collectYoung() {
+  for (const { ms } = last(); last().ms === ms; ) for (let n = 0; n < 1e4; n++) globalThis.garbage = { n };
+}
+const grow = () => void (globalThis.text = Buffer.alloc(12e6 * process.argv.length, "a").toString());
+// Only some collections leave their survivors young.
+for (let n = 0; n < 30 && last().b_allowance <= 2e7; n++) {
+  for (let k = 0; k < 20 + n; k++) collectYoung();
+  grow(), Bun.gc(true), Bun.gc(true);
+  globalThis.text = null;
+  await Bun.sleep(1), collectYoung();
+}
+const hasGrown = last().b_allowance > 2e7;
+for (let n = 0; n < 30 && last().b_allowance > 1e7; n++) await Bun.sleep(1500);
+console.log(hasGrown, last().b_allowance <= 1e7);
+clearInterval(animation);`,
       // The second rest takes 30 seconds of waiting. Amid those, the buffers bring a collection that is too long to pass for that.
       "waits.mjs": String.raw`import { readFileSync } from "node:fs";
 const reasons = () => readFileSync("diary." + process.pid, "latin1").trim().split("\n").map(line => JSON.parse(line).reason);
@@ -87,6 +107,11 @@ console.log(reasons().slice(before).some(isEbb), reasons().slice(before).some(is
     },
     300_000,
   );
+
+  test("garbage does not take the place of a surge that has died young", async () => {
+    await build("young.mjs", "young", "--with", "ebbs");
+    expect(await run("env", "BUN_STATIC_DIARY=diary", "./young")).toBe("true true\n");
+  }, 300_000);
 
   test("pages that are needed again and again mostly stay", async () => {
     await build("waves.mjs", "waves", "--with", "ebbs");

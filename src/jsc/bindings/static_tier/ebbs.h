@@ -44,7 +44,9 @@ struct Ebbs {
   i64 least_surge(void) { return (4 << 20) + usual_live / 8; }
   B has_surged(void) { return live_bytes() > usual_live + least_surge() && may_pause(); }
   B has_much_new(void) { return new_bytes() > 2 * least_surge() && may_pause(); }
-  B may_gain(void) { return has_surged() || has_much_new() || spare_pages() > (i64)tolerated_pages() || word_of_text(); }
+  // The allowance still goes by what the last full collection has found, so garbage would take the place of that surge.
+  B has_died_young(void) { return last_live > marked_bytes + least_surge() && may_pause(); }
+  B may_gain(void) { return has_surged() || has_much_new() || has_died_young() || spare_pages() > (i64)tolerated_pages() || word_of_text(); }
   // A program that takes keys is there to stay, and so is one that has been calm for long. They may borrow.
   f64 funds(void) { return credit + !!typed_at * 25 + std::min(calm_time, LONG_CALM) / 1e3; }
   // And the more is at stake, the more may be borrowed for a collection.
@@ -80,6 +82,7 @@ struct Ebbs {
     // A rest would do all of this too, so it gets its chance first.
     B is_time = calm_periods > 1 + is_idle && (has_surged() || (retry_at && now >= retry_at));
     if (is_time && funds_for_collection() > cost_of_collection()) collect_fully(now, is_idle);
+    else if (calm_periods > 1 && has_died_young()) last_live = marked_bytes, sys_wipe(), collect(0);
     else if (has_much_new() && collections == collections_before) sys_wipe(), collect(0);
     else return 0;
     return least_free_pages = all_dirty_pages(), risk;

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 837b217ea6a2648aaf59a27fe0f9a076104a89b45d03b5c9978602fdc23a233f.
+// Written against that file with the SHA-256 e58437fe5e6186d699e9176c1d2ca0c72d6243cdd6f31238fa9dbc592260a824.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -25,7 +25,7 @@ const kAfterWriteTickInfoValue: typeof streamState.kAfterWriteTickInfoValue = st
 const kBufferedValue: typeof streamState.kBufferedValue = streamState.kBufferedValue;
 // Marks a buffer that errorBuffer is going through. Writes have to join it, or its loop would skip them.
 const kFailing = Symbol("kFailing");
-// The state's error at the time a write last failed.
+// The state's error from a failed write until the buffer has been failed too. An http2 transport keeps it.
 const kWriteErrorValue = Symbol("kWriteErrorValue");
 type WritableState = $Node.WritableState;
 type WriteCallback = import("internal/streams/state").WriteCallback;
@@ -451,6 +451,7 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
   // it's related to one specific write, not to the buffered
   // writes.
   errorBuffer(state);
+  if (!isFailedTransport(stream, state)) state[kWriteErrorValue] = undefined;
   // This can emit error, but error must always follow cb.
   errorOrDestroy(stream, er);
 }

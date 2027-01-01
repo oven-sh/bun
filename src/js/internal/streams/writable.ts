@@ -44,7 +44,7 @@ const kAfterWriteTickInfoValue = Symbol("kAfterWriteTickInfoValue");
 const kBufferedValue = Symbol("kBufferedValue");
 // Marks a buffer that errorBuffer is going through. Writes have to join it, or its loop would skip them.
 const kFailing = Symbol("kFailing");
-// The state's error at the time a write last failed.
+// The state's error from a failed write until the buffer has been failed too. An http2 transport keeps it.
 const kWriteErrorValue = Symbol("kWriteErrorValue");
 
 const kSync = 1 << 9;
@@ -588,6 +588,7 @@ function onwriteError(stream, state, er, cb) {
   // it's related to one specific write, not to the buffered
   // writes.
   errorBuffer(state);
+  if (!isFailedTransport(stream, state)) state[kWriteErrorValue] = undefined;
   // This can emit error, but error must always follow cb.
   errorOrDestroy(stream, er);
 }

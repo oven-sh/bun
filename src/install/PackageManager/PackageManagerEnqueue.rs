@@ -2569,9 +2569,57 @@ fn report_resolve_error(
         _ => {}
     }
     let buf = this.lockfile.buffers.string_bytes.as_slice();
-    let name = escape(name.slice(buf));
-    let age_gate_s = this.options.minimum_release_age_ms.unwrap_or(0.0) / MS_PER_S;
     let log = this.log;
+    if log_no_version_found(
+        log,
+        name.slice(buf),
+        version,
+        buf,
+        err,
+        this.options.minimum_release_age_ms,
+    ) {
+        return Ok(());
+    }
+    let name = escape(name.slice(buf));
+    match err {
+        E::MissingPackageJSON if let dependency::Value::Folder(folder) = &version.value => log
+            .add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "package.json not found for \"file:{}\" dependency \"{name}\"",
+                    escape(folder.slice(buf)),
+                ),
+            ),
+        E::MissingPackageJSON => log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("package.json not found for dependency \"{name}\""),
+        ),
+        _ => log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("{} while resolving package \"{name}\"", err.name()),
+        ),
+    }
+    Ok(())
+}
+
+/// Adds the error for a manifest of `name` that has no version for `version`, whose strings are in
+/// `buf`. Returns false if `err` is not about that.
+#[cold]
+pub fn log_no_version_found(
+    log: &bun_ast::Log,
+    name: &[u8],
+    version: &dependency::Version,
+    buf: &[u8],
+    err: crate::Error,
+    minimum_release_age_ms: Option<f64>,
+) -> bool {
+    use crate::Error as E;
+    use bun_fmt::escape_control_chars as escape;
+    let name = escape(name);
+    let age_gate_s = minimum_release_age_ms.unwrap_or(0.0) / MS_PER_S;
     match err {
         E::DistTagNotFound if let dependency::Value::DistTag(dist_tag) = &version.value => log
             .add_error_fmt(
@@ -2610,27 +2658,9 @@ fn report_resolve_error(
             name,
             age_gate_s,
         ),
-        E::MissingPackageJSON if let dependency::Value::Folder(folder) = &version.value => log
-            .add_error_fmt(
-                None,
-                bun_ast::Loc::EMPTY,
-                format_args!(
-                    "package.json not found for \"file:{}\" dependency \"{name}\"",
-                    escape(folder.slice(buf)),
-                ),
-            ),
-        E::MissingPackageJSON => log.add_error_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!("package.json not found for dependency \"{name}\""),
-        ),
-        _ => log.add_error_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!("{} while resolving package \"{name}\"", err.name()),
-        ),
+        _ => return false,
     }
-    Ok(())
+    true
 }
 
 /// An unmet peer stays unresolved instead of failing the install. See `may_stay_unresolved`.

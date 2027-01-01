@@ -215,6 +215,16 @@ const ACCEPT_HEADER_VALUE: &str =
     "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
 const ACCEPT_HEADER_VALUE_EXTENDED: &str = "application/json, */*";
 
+impl ManifestFormat {
+    /// The `Accept` header that asks a registry for this document.
+    pub fn accept_header(self) -> &'static str {
+        match self {
+            ManifestFormat::Extended => ACCEPT_HEADER_VALUE_EXTENDED,
+            ManifestFormat::Abbreviated => ACCEPT_HEADER_VALUE,
+        }
+    }
+}
+
 const DEFAULT_HEADERS_BUF: &str = concat!(
     "Accept",
     "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*",
@@ -502,10 +512,7 @@ impl NetworkTask {
 
         let mut if_modified_since = http::headers::api::StringPointer::default();
         let headers_buf: Cow<'static, [u8]> = if header_builder.header_count > 0 {
-            let accept_header = match format {
-                ManifestFormat::Extended => ACCEPT_HEADER_VALUE_EXTENDED,
-                ManifestFormat::Abbreviated => ACCEPT_HEADER_VALUE,
-            };
+            let accept_header = format.accept_header();
             header_builder.count("Accept", accept_header);
             let trailing_last_modified = !last_modified.is_empty() && !etag.is_empty();
             if trailing_last_modified {

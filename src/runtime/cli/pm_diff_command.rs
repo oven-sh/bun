@@ -840,41 +840,7 @@ fn fetch_registry_tree(
 ) -> Result<Tree, crate::Error> {
     let bump = Bump::new();
     let scope = pm.scope_for_package_name(name);
-
-    let manifest_url = format!(
-        "{}/{}",
-        BStr::new(strings::without_trailing_slash(scope.url.href())),
-        bun_fmt::dependency_url(name),
-    );
-    let body = registry_get(
-        pm,
-        scope,
-        URL::parse(manifest_url.as_bytes()),
-        true,
-        Some((name, version)),
-    )?;
-
-    let log = bun_ast::Log::init();
-    let manifest = match PackageManifest::parse(
-        scope.manifest_cache_key(),
-        &log,
-        body.list.as_slice(),
-        name,
-        b"",
-        b"",
-        0,
-        ManifestFormat::Extended,
-    ) {
-        Some(m) => m,
-        None => {
-            Status::clear();
-            Output::err_generic(
-                "failed to parse the registry manifest for {}",
-                (BStr::new(name),),
-            );
-            Global::exit(1);
-        }
-    };
+    let (body, manifest) = fetch_manifest(pm, scope, name, version, ManifestFormat::Abbreviated)?;
 
     let version = if version.is_empty() {
         b"latest".as_slice()
@@ -942,7 +908,74 @@ fn fetch_registry_tree(
         })
     });
 
-    let mut tarball_url: Vec<u8> = found.tarball_url(&manifest);
+    let tarball = fetch_tarball(pm, scope, name, &manifest, found, &label)?;
+
+    Ok(Tree {
+        label,
+        files: BTreeMap::new(),
+        modes: BTreeMap::new(),
+        registry_entry,
+        packed: Some(tarball),
+    })
+}
+
+/// Downloads the document that the registry has about `name`, in `format`, and parses it. `version`
+/// is what was asked for, which an error names.
+pub(crate) fn fetch_manifest(
+    pm: &PackageManager,
+    scope: &npm::registry::Scope,
+    name: &[u8],
+    version: &[u8],
+    format: ManifestFormat,
+) -> Result<(MutableString, PackageManifest), crate::Error> {
+    let manifest_url = format!(
+        "{}/{}",
+        BStr::new(strings::without_trailing_slash(scope.url.href())),
+        bun_fmt::dependency_url(name),
+    );
+    let body = registry_get(
+        pm,
+        scope,
+        URL::parse(manifest_url.as_bytes()),
+        true,
+        Some((name, version, format)),
+    )?;
+
+    let log = bun_ast::Log::init();
+    let manifest = match PackageManifest::parse(
+        scope.manifest_cache_key(),
+        &log,
+        body.list.as_slice(),
+        name,
+        b"",
+        b"",
+        0,
+        format,
+    ) {
+        Some(m) => m,
+        None => {
+            Status::clear();
+            Output::err_generic(
+                "failed to parse the registry manifest for {}",
+                (BStr::new(name),),
+            );
+            Global::exit(1);
+        }
+    };
+    Ok((body, manifest))
+}
+
+/// Downloads the tarball of `found`, a version of `name` in `manifest`, and checks the bytes against
+/// the integrity that the manifest and the lockfile have for it. `label` names it in an error.
+pub(crate) fn fetch_tarball(
+    pm: &PackageManager,
+    scope: &npm::registry::Scope,
+    name: &[u8],
+    manifest: &PackageManifest,
+    found: npm::FindResult<'_>,
+    label: &[u8],
+) -> Result<Vec<u8>, crate::Error> {
+    let mut tarball_url: Vec<u8> = found.tarball_url(manifest);
     if tarball_url.is_empty() {
         tarball_url = bun_install::extract_tarball::build_url_with_printer(
             scope.url.href(),
@@ -969,20 +1002,14 @@ fn fetch_registry_tree(
                 Status::clear();
                 Output::err_generic(
                     "Integrity check failed for tarball: {}",
-                    (BStr::new(&defang(&label)),),
+                    (BStr::new(&defang(label)),),
                 );
                 Global::exit(1);
             }
         }
     }
 
-    Ok(Tree {
-        label,
-        files: BTreeMap::new(),
-        modes: BTreeMap::new(),
-        registry_entry,
-        packed: Some(tarball.list),
-    })
+    Ok(tarball.list)
 }
 
 fn registry_get(
@@ -990,15 +1017,14 @@ fn registry_get(
     scope: &npm::registry::Scope,
     url: URL<'_>,
     normalized: bool,
+    // The name and the version that were asked for, and which of the package's documents to get.
     // `None` for a tarball, which gets the HTTP client's default `Accept` header as in `bun install`.
-    manifest_of: Option<(&[u8], &[u8])>,
+    manifest_of: Option<(&[u8], &[u8], ManifestFormat)>,
 ) -> Result<MutableString, crate::Error> {
-    // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
-    const ACCEPT_MANIFEST: &[u8] =
-        b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
+    let accept = manifest_of.map(|(_, _, format)| format.accept_header().as_bytes());
     let mut headers = http::HeaderBuilder::default();
-    if manifest_of.is_some() {
-        headers.count(b"Accept", ACCEPT_MANIFEST);
+    if let Some(accept) = accept {
+        headers.count(b"Accept", accept);
     }
     // The same rule as `bun install` decides which credentials, if any, follow the URL.
     let authorization = pm
@@ -1011,8 +1037,8 @@ fn registry_get(
         headers.count(b"npm-auth-type", b"legacy");
     }
     headers.allocate()?;
-    if manifest_of.is_some() {
-        headers.append(b"Accept", ACCEPT_MANIFEST);
+    if let Some(accept) = accept {
+        headers.append(b"Accept", accept);
     }
     // Raw-byte append: a non-UTF-8 token through Display would grow past the reserved count.
     if let Some((scheme, value)) = authorization {
@@ -1044,7 +1070,12 @@ fn registry_get(
     };
     if res.status_code() >= 400 {
         Status::clear();
-        npm::response_error::<false>(display_url, &res, manifest_of, &mut response_buf)?;
+        npm::response_error::<false>(
+            display_url,
+            &res,
+            manifest_of.map(|(name, version, _)| (name, version)),
+            &mut response_buf,
+        )?;
     }
     Ok(response_buf)
 }

@@ -133,6 +133,7 @@ impl PackageManagerCommand {
 
   <b><green>bun pm<r> <blue>scan<r>                 scan all packages in lockfile for security vulnerabilities
   <b><green>bun pm<r> <blue>pack<r>                 create a tarball of the current workspace
+  <d>├<r> <cyan>name@version<r>              download the tarball of a package from the registry instead
   <d>├<r> <cyan>--dry-run<r>                 do everything except for writing the tarball to disk
   <d>├<r> <cyan>--destination<r>             the directory the tarball will be saved in
   <d>├<r> <cyan>--filename<r>                the name of the tarball
@@ -214,7 +215,7 @@ use bun_install::{
 // Sub-module re-exports (thin re-exports — bodies live in their own files)
 // ──────────────────────────────────────────────────────────────────────────
 
-pub use self::command_line_arguments::CommandLineArguments;
+pub use self::command_line_arguments::{CommandLineArguments, PackSpec};
 pub use self::package_manager_options::Options;
 // `PackageJSONEditor` is a module-level namespace (no struct) — re-export
 // the module itself so `PackageJSONEditor::edit(...)` resolves to the free fns.

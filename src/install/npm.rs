@@ -1683,6 +1683,11 @@ impl MinimumReleaseAgeExcludes {
         MinimumReleaseAgeExcludes(list)
     }
 
+    /// Returns true if every version of `name` bypasses the minimum release age.
+    pub fn excludes_package(&self, name: &[u8]) -> bool {
+        (self.0.iter()).any(|&(p, v)| p == name && v.is_none())
+    }
+
     fn excludes_version(&self, name: &[u8], version: Semver::Version) -> bool {
         self.0
             .iter()
@@ -1775,7 +1780,7 @@ impl PackageManifest {
         &self,
         exclusions: Option<&MinimumReleaseAgeExcludes>,
     ) -> bool {
-        exclusions.is_some_and(|e| (e.0.iter()).any(|&(p, v)| p == self.name() && v.is_none()))
+        exclusions.is_some_and(|e| e.excludes_package(self.name()))
     }
 
     /// Too recent for the gate and not listed in `exclusions`.
@@ -1923,7 +1928,9 @@ pub(crate) fn is_any_version_range(literal: &[u8]) -> bool {
 }
 
 impl PackageManifest {
-    pub(crate) fn find_for_dependency(
+    /// The version of this manifest that a new resolution of `version` picks. The strings of
+    /// `version` are in `buf`. A lockfile, an override or a workspace can decide otherwise.
+    pub fn find_for_dependency(
         &self,
         version: &crate::dependency::Version,
         buf: &[u8],
@@ -1976,7 +1983,7 @@ impl PackageManifest {
 
     /// Resolves npm's `*`: `latest`, even if it's a prerelease, unless it's deprecated. Otherwise
     /// the highest release.
-    pub(crate) fn find_any_version(
+    pub fn find_any_version(
         &self,
         minimum_release_age_ms: Option<f64>,
         exclusions: Option<&MinimumReleaseAgeExcludes>,

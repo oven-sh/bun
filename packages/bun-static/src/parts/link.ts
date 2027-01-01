@@ -811,6 +811,7 @@ export class Linker {
         stows: +!!this.front.options.withStowing,
         tidies: +!this.front.options.without?.includes("tidying"),
         sleep_rules,
+        hibernates: +(!!sleep_rules && !!this.front.options.withHibernation),
         squeezes: +!!this.front.options.withSqueezing,
         compresses_tomes: +!!this.front.options.withTomes,
         ebbs: +(!!this.front.options.withEbbs && !this.front.options.without?.includes("trimming")),

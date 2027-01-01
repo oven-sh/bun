@@ -1995,7 +1995,10 @@ const SYSTEM = {
     eventSources += numberOnly(difference);
   },
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
-  noteKeys: () => void (hasKeys = true),
+  noteKeys(isLetter) {
+    hasKeys = true;
+    if (isLetter) $c_sys_note_letter();
+  },
   isHeapNearlyFull,
   hasRoom: bytes => $c_has_room(bytes >>> 0),
   /** Before a client of a server is read or accepted. It may collect. */

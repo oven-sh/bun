@@ -129,6 +129,7 @@ struct Ebbs {
 NO_ROOT Ebbs ebbs;
 
 static void end_ebb(void) { if (program.ebbs) ebbed_pages = 0, ebbs.settle(Natives::Loop::coarseTime()); }
+static void raise_usual_live(i64 bytes) { if (program.ebbs) ebbs.usual_live += bytes; }
 RARE void provoke_ebb(void) {
   SetForScope keeps(errno, +errno);
   if (stress.below(2)) sys_wipe(), collect(FULLY * stress.below(2));

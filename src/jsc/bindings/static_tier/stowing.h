@@ -5,11 +5,11 @@
 
 class Stower {
   Marker& m;
-  // Until all are stowed, a crate refers to one of this collection by the number of its mark, from the first of theirs on, with this bit.
-  static constexpr u32 IS_MARK = MAX_ATTIC / 2;
+  // Until all are stowed, a crate refers to one of this collection by the number of its mark, from the first of theirs on, behind all positions.
+  const u32 most_marks = std::min<u64>(m.size / GRANULE + 1, MAX_ATTIC / 2), end_of_positions = MAX_ATTIC - most_marks;
   u64 first_mark = 0;
   // This keeps the pause short.
-  static constexpr u32 MAX_CELLS = 1 << 18;
+  const u32 most_cells = program.hibernates ? 1 << 19 : 1 << 18;
   // Of storage. All of its values are fetched at once.
   static constexpr u32 MAX_PAGES = 16;
   // Each of these takes a single look, so some duplicates are missed. They have numbers or positions, plus 1.
@@ -18,7 +18,7 @@ class Stower {
   // Of the cells that it means to stow: how many, how many of them are strings, and the most links and bytes that they may take.
   u64 cells = 0, strings = 0, most_links = attic.link_count + attic.live_crates, most_bytes = attic.size;
   // The numbers of their molds, in order, and their marks. Those take the place of the pins.
-  u16* molds = (u16*)Scratch::malloc(MAX_CELLS * sizeof(u16));
+  u16* molds = (u16*)Scratch::malloc(most_cells * sizeof(u16));
   u64* reserved_bits = m.pin_bits;
 
   static std::span<u32> new_table(u64 least) { return { (u32*)Scratch::calloc(std::bit_ceil(least) * sizeof(u32)), std::bit_ceil(least) }; }
@@ -91,7 +91,8 @@ class Stower {
   // Returns whether it can be stowed, and sets aside the room.
   B reserve_crate(P p, const Page& page) {
     first_mark = first_mark ?: P_R(p) / GRANULE;
-    if (is_pinned(P_R(p)) || P_R(p) / GRANULE - first_mark >= IS_MARK || cells == MAX_CELLS || most_bytes > IS_MARK - SEGMENT || most_links > MAX_LINKS - SEGMENT) return false;
+    if (is_pinned(P_R(p))) return false;
+    if (P_R(p) / GRANULE - first_mark >= most_marks || cells == most_cells || most_bytes > end_of_positions - SEGMENT || most_links > MAX_LINKS - SEGMENT) return attic.left_out++, false;
     B sleeps = is_asleep(p), had_tickets = sleeps && has_tickets(p);
     if (sleeps) end_sleep(p);
     const CrateMold* mold = mold_for(p, page);
@@ -143,7 +144,7 @@ class Stower {
       if (i64_V(n) != v || n < -UINT8_MAX || n > UINT32_MAX) return UNTYPED(V, at) = v, DOUBLE_FORM;
       return UNTYPED(u32, at) = std::abs(n), n < 0 ? +NEGATIVE_FORM : ZERO_FORM + size_of(n);
     }
-    if (is_cold(v)) return UNTYPED(u32, at) = IS_MARK + v / GRANULE - first_mark, CRATE_FORM;
+    if (is_cold(v)) return UNTYPED(u32, at) = end_of_positions + v / GRANULE - first_mark, CRATE_FORM;
     if (is_ticket(v)) return UNTYPED(u32, at) = position_of_ticket(v), CRATE_FORM;
     return SHORT_LINK_FORM + size_of((UNTYPED(u32, at) = link_for(v)) >> 8);
   }
@@ -173,7 +174,7 @@ class Stower {
     auto drop = [](Address cell) { put_bit(live_bits, cell, false), attic.counts.stowed_bytes += size_of_cell(cell); };
     if (mold.bin_of_slots) drop(body_of(p)->slots);
     if (mold.bin_of_elements) drop(P_R(DATA(p)));
-    drop(P_R(p)), attic.size += size, attic.live_crates++, attic.counts.stowed++, attic.counts.crate_bytes += size;
+    drop(P_R(p)), attic.size += size, attic.cell_bytes += size ? mold.size() : 0, attic.live_crates++, attic.counts.stowed++, attic.counts.crate_bytes += size;
     *(FreeCell*)p = { 0, ticket_for(position) };
   }
   static u32 ticket_in(V stowed) { return ((FreeCell*)stowed)->next.word; }
@@ -197,14 +198,14 @@ public:
   }
   void run(void) {
     Mover::prepare(m), forward_targets(m, [&](Address p) { return m.pin(p), p; });
-    warm_what_stays();
+    attic.left_out = 0, warm_what_stays();
     known_links = new_table(1024 + (cells ? attic.link_count + cells / 4 : 0)), known_strings = new_table(1 + strings);
     for (u32 n = attic.link_count; cells && n; n--) entry_of(known_links, attic.tables->links[n - 1].word) = n;
     u32 first = attic.size;
     each_cell_with_bit(has_cells_to_stow, [&](u64 at) { return reserved_bits[at]; }, [&](P p) {
       if (u32 mold = *molds++; !has_bit(m.warm_bits, P_R(p))) stow(p, attic.tables->molds[mold]);
     });
-    redirect_crates(first, [&](u32 n) { return n < IS_MARK ? n : position_of_ticket(ticket_in(P_V(cell_of_mark(n - IS_MARK + first_mark)))); });
+    redirect_crates(first, [&](u32 n) { return n < end_of_positions ? n : position_of_ticket(ticket_in(P_V(cell_of_mark(n - end_of_positions + first_mark)))); });
     for (R& link : attic.links()) if (is_cold(link.word)) link.word = ticket_in(link.word);
     m.sleepers.removeAllMatching([](u32 o) { return !has_bit(live_bits, o); });
     for (u32& o : m.sleepers) __builtin_prefetch(R_P(*std::min(&o + 12, &m.sleepers.last())), 1), hand_out_tickets(R_P(o));
@@ -213,6 +214,16 @@ public:
     m.reason &= ~(MOVING | STOWING);
   }
 };
+
+// A cell that comes back has been there before, so it brings no collection any nearer. Nor a rest, if hibernation.h takes care of its gap.
+static void note_fetched_pages(u64 count) {
+  if (until_collection += count * PAGE; program.hibernates) pages_at_rest += count, pages_since_rest -= count;
+}
+static void raise_usual_live(i64 bytes);
+static void note_fetched_bytes(i64 bytes) {
+  for (i64* size : { &last_live, &last_old, &live_after_move, &attic.least_live }) *size += bytes;
+  if (raise_usual_live(bytes); full_at >= 0 && full_at < INT64_MAX / 2) full_at += bytes;
+}
 
 // When
 
@@ -227,11 +238,24 @@ NO_ROOT struct {
   MonotonicTime first_keys, first_sleep;
 } stowing;
 constexpr i64 USUAL_GAIN = 64;
-// It is for a program that is there to stay, and has no clients that would notice the pause.
-static B suits_attic(void) {
-  if (marked_inside() < 8 << 20 && !attic.tables) return false;
-  return can_have_attic() && state.used_pages < (256 << 20) / PAGE && (typed_at || (has_leisure && !Natives::Network::hasAccepted));
+INLINE i64 saved_by_attic(void) { return attic.counts.stowed_bytes - attic.counts.crate_bytes; }
+static B is_fit_for_attic(i64 least_bytes) {
+  if (marked_inside() < least_bytes && !attic.tables) return false;
+  return can_have_attic() && state.used_pages < (256 << 20) / PAGE;
 }
+// Both stowing and fetching have the cells and their crates at once, and fetching cannot be refused. So the attic is only for a process that is far from its limit.
+static B has_memory_for_attic(void) {
+  i64 bytes = 3 * (marked_inside() + attic.cell_bytes);
+  auto level = Natives::Memory::measure(bytes);
+  return !level.reserve || level.room() > bytes + level.reserve;
+}
+// As the limit comes nearer, the attic is emptied while that still fits.
+static B is_last_chance_for_attic(void) {
+  i64 room = known_level.room(), bytes = attic.cell_bytes;
+  return bytes && known_level.reserve && !STRESSING && room > bytes + bytes / 4 && room < 2 * bytes + known_level.reserve;
+}
+// A program that takes keys is there to stay.
+static B suits_attic(void) { return typed_at && is_fit_for_attic(8 << 20); }
 // A program that has answered keys for a while need not save up either. It may have loaded much and do little, and its first rest can only stow what sleeps by then.
 static B has_begun_session(void) {
   if (!stowing.first_keys) stowing.first_keys = typed_at;
@@ -252,9 +276,13 @@ static B is_stowing_worthwhile(B is_at_rest) {
   if (gain < (is_at_rest ? (256 << 10) + marked_inside() / 64 : (1 << 20) + marked_inside() / 32)) return false;
   // It takes the place of the next full collection.
   if (!is_at_rest && old_bytes() < full_at - (full_at - last_live) / 4) return false;
-  return 150 * (stowing.time_for_stowing + attic.counts.fetched * 80e-6 + !is_at_rest * gain * 2e-6) < thread_time();
+  return 150 * (stowing.time_for_stowing + attic.counts.fetched * 80e-6 + !is_at_rest * gain * 2e-6) < thread_time() && has_memory_for_attic();
 }
-// These two are for a pause between jobs.
+// These three are for a pause between jobs.
+static void collect_for_attic(void) {
+  B was_overdue = is_move_overdue;
+  collect(FULLY | MOVING | STOWING), is_move_overdue = was_overdue, is_attic_due = false;
+}
 static void sleep_in_pause(void) {
   stowing.least_old = marked_inside() - young_bytes;
   if (!open_attic()) return;
@@ -263,18 +291,19 @@ static void sleep_in_pause(void) {
   if (!stowing.first_sleep) stowing.first_sleep = MonotonicTime::now();
 }
 static void stow_in_pause(void) {
-  auto saved = [] -> i64 { return attic.counts.stowed_bytes - attic.counts.crate_bytes; };
   f64 start = thread_time();
-  i64 saved_before = saved(), sleepers = attic.counts.sleeps - attic.counts.wakes - stowing.sleepers;
-  B was_overdue = is_move_overdue;
-  collect(FULLY | MOVING | STOWING), is_move_overdue = was_overdue, is_attic_due = false;
-  stowing.sleepers += sleepers, stowing.shortfall = USUAL_GAIN - std::clamp<i64>((saved() - saved_before) / i64_max(sleepers, 1), USUAL_GAIN / 4, USUAL_GAIN);
+  i64 saved_before = saved_by_attic(), sleepers = attic.counts.sleeps - attic.counts.wakes - stowing.sleepers;
+  collect_for_attic();
+  stowing.sleepers += sleepers, stowing.shortfall = USUAL_GAIN - std::clamp<i64>((saved_by_attic() - saved_before) / i64_max(sleepers, 1), USUAL_GAIN / 4, USUAL_GAIN);
   f64 took = thread_time() - start;
   attic.counts.milliseconds += took, stowing.time_for_stowing += took * 2 / 3 + attic.live_crates * 25e-6;
 }
-// Returns whether it has collected.
+static B hibernate_in_pause(void);
+// Returns whether it has done enough for one pause.
 OUTLINE B tend_attic(B is_at_rest, B is_provoked) {
-  if (is_provoked ? !can_have_attic() : !suits_attic()) return false;
+  if (is_provoked || program.hibernates ? !can_have_attic() : !suits_attic()) return false;
+  if (program.hibernates && !is_provoked) return hibernate_in_pause();
+  while (program.hibernates && attic.tables && stress.below(2)) empty_some_of_attic(stress.below(256));
   if (is_provoked && stress.below(2)) sleep_in_pause(), stress.moving_credit -= 512 * state.used_pages;
   B stows = attic.tables && (is_provoked ? stress.below(2) : is_stowing_worthwhile(is_at_rest));
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);

@@ -575,6 +575,7 @@ END_UNSANITIZED
 #include "scout.h"
 #include "lull.h"
 #include "ebbs.h"
+#include "hibernation.h"
 #include "leftovers.h"
 BEGIN_UNSANITIZED
 #include "census.h"

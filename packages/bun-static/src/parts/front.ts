@@ -73,6 +73,8 @@ export interface PartOptions {
   withShapes?: boolean;
   /** Objects that are left alone take less memory, at the price of some time. See static_tier/attic.h. */
   withAttic?: boolean;
+  /** The attic is only used while nobody is there, and then takes all that it can. See static_tier/hibernation.h. */
+  withHibernation?: boolean;
   /** See squeezing.h. */
   withSqueezing?: boolean;
   /** A rest also compresses strings of several megabytes, which makes their next few reads slower. See cold.h. */

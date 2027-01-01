@@ -13,6 +13,12 @@ struct CrateMold {
   // Those of storage are 0 if there is none. Large storage has the number of its pages instead.
   u8 bin, bin_of_slots, bin_of_elements;
   u8 head_words : 4, has_slots_inside : 1, has_prototype : 1, may_sleep : 1, has_large_storage : 1;
+
+  // In the heap, with its storage.
+  u64 size(void) const {
+    u64 elements = has_large_storage ? bin_of_elements * PAGE : bin_of_elements ? cell_size(bin_of_elements) : 0;
+    return cell_size(bin) + (bin_of_slots ? cell_size(bin_of_slots) : 0) + elements;
+  }
 };
 static_assert(std::has_unique_object_representations_v<CrateMold>);
 // The values up to HOLE are their own forms.
@@ -21,7 +27,7 @@ static_assert(CRATE_FORM == 15);
 INLINE u32 size_of_form(u64 form) { return 0x3321814321000000ul >> 4 * form & 15; }
 // The low bits of the first byte.
 enum { IS_CRATE = 1, IS_STUB = 2 };
-constexpr u32 STUB_SIZE = 3, MAX_LINKS = 1 << (8 * STUB_SIZE - 2), MAX_CRATE_MOLDS = 1 << 14, MAX_WOKEN = 1 << 15, MAX_SAMPLES = 1 << 12, SAMPLED_BYTES = 1 << 16;
+constexpr u32 STUB_SIZE = 3, MAX_LINKS = 1 << (8 * STUB_SIZE - 2), MAX_CRATE_MOLDS = 1 << 14, MAX_WOKEN = 1 << 15, MAX_WATCHED = 1 << 18, SORTS = 1 << 13, MAX_SAMPLES = 1 << 12, SAMPLED_BYTES = 1 << 16;
 INLINE u32 three_bytes(const u8* at) { return UNTYPED(u32, at) & 0xffffff; }
 INLINE void put_three_bytes(u8* at, u32 n) { memcpy(at, &n, 3); }
 
@@ -35,33 +41,43 @@ NO_ROOT struct Attic {
     u64 prototype_links[MAX_LINKS / 64];
     CrateMold molds[MAX_CRATE_MOLDS];
     // Objects that have been woken, and are not put to sleep again for a while. Any may have died since.
-    struct Woken { u32 object, rounds_left; } woken[MAX_WOKEN];
+    struct Woken { u32 object, rounds_left; } woken[MAX_WATCHED];
     // A sleeper for each SAMPLED_BYTES of the crates and their links, by which a collection that does not read those can tell how much has died.
     u32 samples[MAX_SAMPLES];
     // For each word of the marks, a hash of those that "put_all_to_sleep" has last looked at.
     u8 tried[1 << 18];
     // Of the molds, the numbers plus 1, by their hashes.
     u16 known_molds[2 * MAX_CRATE_MOLDS];
+    // A bit for each page in which "empty_some_of_attic" has left no sleeper.
+    u64 searched[LOWER_PAGES / 64];
+    // During a watch, for each sort of object: how many more have been woken than not.
+    i32 votes[SORTS];
   }* tables;
   // Of the bytes of crates, of the links and of the molds. And no link in front of the fourth is free.
   u32 size, link_count, mold_count, first_free_link;
   // As the last collection that has read them has left them: the crates, and their bytes.
   u32 live_crates, live_size;
-  // Since then: the bytes that other full collections have gone through, and those of the samples that have died or woken.
+  // What it would take of the heap to fetch them all.
+  i64 cell_bytes;
+  // Since they were read: the bytes that other full collections have gone through, and those of the samples that have died or woken.
   u64 credit, lost;
   // The least that a full collection has left since then, and how many of the next ones have to read them.
   i64 least_live, readings_owed;
-  // The number of the last collection that has stowed.
-  u64 stowed_at;
+  // The number of the last collection that has stowed, and the cells that it has had no room for.
+  u64 stowed_at, left_out;
   u32 woken_count, sample_count;
   i64 unsampled;
   B has_young_links, lacks_samples;
+  // Whether hibernation.h wants to know what is woken.
+  B is_watched;
   // During a collection that reads them: a bit for every STUB_SIZE bytes of the crates, and one for each link.
   u64 *crate_marks, *link_marks;
   struct { u64 rounds, sleeps, wakes, stowed, stowed_bytes, crate_bytes, fetched, readings; f64 milliseconds; } counts;
 
   std::span<R> links(void) { return { tables ? tables->links : nullptr, link_count }; }
   std::span<u32> samples(void) { return { tables ? tables->samples : nullptr, sample_count }; }
+  // It shrinks as cells are fetched, since their crates leave gaps and links.
+  i64 savings(void) { return cell_bytes - size - link_count * sizeof(R) - mold_count * sizeof(CrateMold); }
   u32 add_link(V v) {
     while (first_free_link < link_count && tables->links[first_free_link].word) first_free_link++;
     link_count += first_free_link == link_count;
@@ -89,7 +105,9 @@ struct CrateReader {
   ALWAYS_INLINE V value(void) {
     u32 f = form();
     if (f <= HOLE) return f;
-    if (f >= SHORT_LINK_FORM) return attic.follow_stub(f == CRATE_FORM ? ticket_for(number()) : +attic.tables->links[number()]);
+    // Whether that is a stub is found out later, when it no longer has to be waited for.
+    if (f == CRATE_FORM) return __builtin_prefetch(attic.tables->crates + number(), 1), ticket_for(number());
+    if (f >= SHORT_LINK_FORM) return attic.tables->links[number()];
     return f == DOUBLE_FORM ? UNTYPED(V, at) : i64_V(f == NEGATIVE_FORM ? -(i64)number() : number());
   }
 };
@@ -140,13 +158,14 @@ INLINE void each_cell_with_bit(auto takes_page, auto bits, auto visit) {
 
 // Fetching
 
+static void note_fetched_pages(u64 count), note_fetched_bytes(i64 bytes);
 // Any code may wake an object, even what has just looked at a run. So this leaves the runs alone, and never collects. The cell is old from the start.
 static P take_old_cell(u32 bin) {
   NO_ROOT struct { u32 page, offset; } cursors[ALL_BINS];
   NO_ROOT u64 valid_at;
   if (std::exchange(valid_at, collections) != collections) memset(cursors, 0, sizeof cursors);
   for (auto& [n, offset] = cursors[bin];; partial[bin] = state.pages[n].next) {
-    if (!partial[bin]) partial[bin] = new_page(bin) - state.pages;
+    if (!partial[bin]) note_fetched_pages(1), partial[bin] = new_page(bin) - state.pages;
     if (n != partial[bin]) n = partial[bin], offset = 0;
     for (Page& page = state.pages[n]; offset < page.carved;) {
       Address cell = n * PAGE + std::exchange(offset, offset + page.size);
@@ -154,11 +173,13 @@ static P take_old_cell(u32 bin) {
       for (u64* bits : { live_bits, older_bits, ripe_bits }) put_bit(bits, cell, true);
       // The second makes the next sweep count its cells.
       page.used = std::min<u32>(page.used + 1, page.carved / page.size), page.has_young = true, page_contents[n] = UNSEARCHED;
-      return marked_bytes += page.size, note_stores(R_P(cell), page.size), R_P(cell);
+      if (attic.has_young_links) note_stores(R_P(cell), page.size);
+      return marked_bytes += page.size, R_P(cell);
     }
   }
 }
 static P take_old_pages(u64 count) {
+  note_fetched_pages(count);
   P p = take_pages(count * PAGE, true);
   for (u64* bits : { live_bits, older_bits, ripe_bits }) put_bit(bits, P_R(p), true);
   return PAGE_OF(p)->bin = OF_VALUES, marked_bytes += count * PAGE, note_stores(p, count * PAGE), p;
@@ -166,7 +187,9 @@ static P take_old_pages(u64 count) {
 class Fetcher {
   // The mark stack has the cells that cannot sleep and still have tickets, and the tables that lack their index, each with its mold.
   struct Unfinished { R cell; u32 mold; }* top = (Unfinished*)mark_stack;
-  B lets_sleep;
+  // Once so many cells have been fetched in all, it leaves asleep what it can.
+  u64 lazy_from;
+  i64 marked_before = marked_bytes;
   InHeap in_heap;
   SetForScope<B> keeps_runs { is_flattening, true };
 
@@ -180,6 +203,7 @@ class Fetcher {
     else if (TAG(p) == ARRAY_TAG || TAG(p) == STRING_TAG) point_data(p, p + ((Sequence*)p)->data_word);
     return p;
   }
+  static void forget_search(u64 page) { if (program.hibernates && page < LOWER_PAGES) attic.tables->searched[page / 64] &= ~(1ul << page % 64); }
   [[gnu::noinline]] V fetch(V ticket) {
     CrateReader crate(position_of_ticket(ticket));
     P p = cell_for(crate.mold);
@@ -190,24 +214,28 @@ class Fetcher {
     };
     each_part_of_cell(p, crate.mold,
       [&](P at, u64 count) { for (; count--; at += 8) UNTYPED(V, at) = next(); },
-      [&](P at, u64 count) { for (; count--; at += 4) UNTYPED(R, at) = next(); },
+      [&](P at, u64 count) { for (; count--; at += 4) UNTYPED(u32, at) = next(); },
       [&](P at, u64 count) { for (; count--; at += 4) UNTYPED(u32, at) = crate.word(), crate.skip(); },
       [&](P at, u64 count) { if (count) memcpy(at, std::exchange(crate.bytes, crate.bytes + count), count); });
     memset(crate.start, 0, crate.at - crate.start), put_three_bytes(crate.start, attic.add_link(P_V(p)) << 2 | IS_STUB);
-    catch_up_on_revocation(p), attic.counts.fetched++;
-    if (has_tickets && crate.mold.may_sleep && lets_sleep) put_to_sleep(p, true);
+    catch_up_on_revocation(p), attic.counts.fetched++, attic.cell_bytes -= crate.mold.size();
+    if (has_tickets && crate.mold.may_sleep && attic.counts.fetched > lazy_from) put_to_sleep(p, true), forget_search(P_R(p) / PAGE);
     else if (has_tickets || (TAG(p) == ARRAY_TAG && is_hashed_table(p))) *top++ = { P_R(p), u32(&crate.mold - attic.tables->molds) };
     return P_V(p);
   }
 
 public:
-  Fetcher(B lets_sleep) : lets_sleep(lets_sleep) {}
+  Fetcher(u64 lazy_from) : lazy_from(lazy_from) {}
   // Of its mold, this only needs what is true of any object.
   void redeem_tickets(P p, const CrateMold& mold = {}) {
-    auto redeemed = [&](V v) { return is_ticket(v = attic.follow_stub(v)) ? fetch(v) : v; };
+    auto redeemed = [&](P at) {
+      if (attic.has_young_links) note_store(at);
+      V v = attic.follow_stub(UNTYPED(u32, at));
+      return is_ticket(v) ? fetch(v) : v;
+    };
     each_part_of_cell(p, mold,
-      [&](P at, u64 count) { for (; count--; at += 8) if (is_ticket(UNTYPED(V, at))) UNTYPED(V, at) = redeemed(UNTYPED(V, at)), note_store(at); },
-      [&](P at, u64 count) { for (; count--; at += 4) if (is_ticket(UNTYPED(u32, at))) UNTYPED(R, at) = redeemed(UNTYPED(u32, at)); },
+      [&](P at, u64 count) { for (; count--; at += 8) if (is_ticket(UNTYPED(V, at))) UNTYPED(V, at) = redeemed(at); },
+      [&](P at, u64 count) { for (; count--; at += 4) if (is_ticket(UNTYPED(u32, at))) UNTYPED(u32, at) = redeemed(at); },
       [](P, u64) {}, [](P, u64) {});
   }
   ~Fetcher() {
@@ -216,28 +244,36 @@ public:
       redeem_tickets(R_P(cell), attic.tables->molds[mold]);
       if (TAG(R_P(cell)) == ARRAY_TAG && is_hashed_table(R_P(cell))) index_again(cell);
     }
+    note_fetched_bytes(marked_bytes - marked_before);
   }
 };
-static void wake_and_fetch(P o, B lets_sleep) {
+static void wake_and_fetch(P o, u64 lazy_from) {
   if (is_collecting || (STRESSING && !has_bit(live_bits, P_R(o)))) die("an object is woken that has to stay asleep");
   B needs_more = has_tickets(o);
   end_sleep(o), catch_up_on_revocation(o), attic.counts.wakes++;
   if (!needs_more) return;
   int error = errno;
-  Fetcher(lets_sleep).redeem_tickets(o), errno = error;
+  Fetcher(lazy_from).redeem_tickets(o), errno = error;
 }
+// Takes an object that is awake.
+INLINE u32 sort_of(P o) { return (u64)((HEADER(o) * 0x85ebca6b + BODY(o)->shape.word) * 0x9e3779b1) * SORTS >> 32; }
 OUTLINE void wake_sleeper(P o) {
   if (!is_asleep(o)) return;
   // What the answer to a key needs stays awake for good.
-  if (attic.woken_count < MAX_WOKEN && !STRESSING) attic.tables->woken[attic.woken_count++] = { P_R(o), grace ? UINT32_MAX : 3 };
-  wake_and_fetch(o, true);
+  if (attic.woken_count < (program.hibernates ? MAX_WATCHED * attic.is_watched : MAX_WOKEN) && !STRESSING) attic.tables->woken[attic.woken_count++] = { P_R(o), grace ? UINT32_MAX : 3 };
+  wake_and_fetch(o, 0);
+  if (attic.is_watched) attic.tables->votes[sort_of(o)] += 2;
 }
 static std::span<Attic::Tables::Woken> woken_objects(void) { return { attic.tables ? attic.tables->woken : nullptr, attic.woken_count }; }
+// Those that the answer to a key has woken, which never sleep. Any may have died since. See hibernation.h.
+NO_ROOT std::span<u32> objects_for_keys;
+// Where it has woken most objects, it will need the new ones too.
+NO_ROOT WTF::BitSet<SORTS> sorts_for_keys;
 // A link may be any other word.
 static void each_address_in_attic(auto visit) {
   for (R& link : attic.links()) visit(link.word);
   for (auto& woken : woken_objects()) visit(woken.object);
-  std::ranges::for_each(attic.samples(), visit);
+  std::ranges::for_each(attic.samples(), visit), std::ranges::for_each(objects_for_keys, visit);
 }
 // Takes any address.
 static P marked_object_at(u32 p) {
@@ -254,6 +290,7 @@ OUTLINE void put_all_to_sleep(void) {
   Marker m { first_own(), page_top * PAGE - first_own(), 0 };
   u64* restless = m.new_bits();
   for (auto woken : woken_objects()) if (m.is_inside(woken.object)) put_bit(restless, woken.object, true);
+  for (u32 o : objects_for_keys) if (m.is_inside(o) && !attic.is_watched) put_bit(restless, o, true);
   // The runtime may count on the shape of one that it keeps.
   m.warm_bits = restless, each_stretch_of_roots(m, [](Marker& m, P from, P to) {
     m.each_word(from, to, [&](Address word, P) { if (P o = marked_object_at(word)) put_bit(m.warm_bits, P_R(o), true); });
@@ -262,14 +299,18 @@ OUTLINE void put_all_to_sleep(void) {
   SleepTest can_sleep;
   auto untried = [&](u64 at) {
     u64 bits = live_bits[at] & ~restless[at] & (are_ages_forgotten || STRESSING ? ~0ul : older_bits[at] & ripe_bits[at]);
+    if (program.hibernates) return bits;
     u8 hash = (bits ^ bits >> 32) * 0x9e3779b97f4a7c15 >> 56;
     return std::exchange(attic.tables->tried[at % std::size(attic.tables->tried)], hash) == hash && !STRESSING ? 0 : bits;
   };
   each_cell_with_bit(has_objects, untried, [&](P o) {
     if (is_asleep(o) || !can_sleep(o)) return;
+    u32 sort = sort_of(o);
+    if (sorts_for_keys.get(sort) && !attic.is_watched) return;
     B leads_on = STRESSING;
     put_to_sleep(o, false), each_value_of_sleeper(o, [&](V v, P) { leads_on |= m.is_inside(v); });
     leads_on ? (void)attic.counts.sleeps++ : end_sleep(o);
+    if (attic.is_watched) attic.tables->votes[sort] -= leads_on;
   });
   Scratch::release(true);
 }
@@ -305,14 +346,25 @@ RARE void print_attic(void) {
   for (auto [kind, size] : sizes) fprintf(stderr, "beside the attic, %s: %lu bytes\n", kind.data(), size);
 }
 RARE void empty_attic(void) {
-  each_object(first_own(), [](P o, B is_marked) { if (is_marked && is_asleep(o)) wake_and_fetch(o, false); });
+  each_object(first_own(), [](P o, B is_marked) { if (is_marked && is_asleep(o)) wake_and_fetch(o, UINT64_MAX); });
   munmap(attic.tables, sizeof *attic.tables), attic = { .counts = attic.counts };
+}
+// Returns whether it was set before.
+INLINE B test_and_set(u64* bits, u64 n) { return std::exchange(bits[n / 64], bits[n / 64] | 1ul << n % 64) >> n % 64 & 1; }
+// Takes as long as fetching so many cells. The last call takes care of any sleeper that has moved meanwhile.
+OUTLINE void empty_some_of_attic(i64 cells) {
+  i64 end = attic.counts.fetched + cells;
+  B has_searched = false;
+  for (u64 n = first_own() / PAGE; (n = past_gap(n)) < std::min<u64>(page_top, LOWER_PAGES); n++) {
+    if (page_state[n] != USED || !has_objects(state.pages[n]) || test_and_set(attic.tables->searched, n)) continue;
+    each_cell(n, [&](P o, B is_marked) { if (is_marked && is_asleep(o)) wake_and_fetch(o, end); });
+    if (has_searched = true; (i64)attic.counts.fetched >= (end -= 16)) return;
+  }
+  if (!has_searched) empty_attic();
 }
 
 // Collections
 
-// Returns whether it was set before.
-INLINE B test_and_set(u64* bits, u64 n) { return std::exchange(bits[n / 64], bits[n / 64] | 1ul << n % 64) >> n % 64 & 1; }
 INLINE B has_attic_lost_much(void) { return UNLIKELY(attic.lost > 4 * SAMPLED_BYTES + state.used_pages * PAGE / 32); }
 // Before any sleeper is read. A crate takes longer to read than a cell, and seldom dies. So unless it matters, that only gets a small share of the work.
 static void choose_reading_of_crates(Marker& m) {
@@ -322,7 +374,7 @@ static void choose_reading_of_crates(Marker& m) {
   if (!(m.reads_crates = matters || is_paid)) return (void)(attic.credit += state.used_pages * PAGE + state.outside_bytes);
   auto new_marks = [](u64 count) { return (u64*)Scratch::calloc(count / 8 + 8); };
   attic.crate_marks = new_marks(attic.size / STUB_SIZE), attic.link_marks = new_marks(attic.link_count);
-  attic.credit = attic.lost = attic.live_crates = attic.live_size = attic.sample_count = attic.unsampled = attic.lacks_samples = 0, attic.counts.readings++;
+  attic.credit = attic.lost = attic.live_crates = attic.live_size = attic.cell_bytes = attic.sample_count = attic.unsampled = attic.lacks_samples = 0, attic.counts.readings++;
 }
 // Once a full collection that does not read the crates has marked all.
 OUTLINE void review_samples(Marker& m) {
@@ -332,9 +384,9 @@ OUTLINE void review_samples(Marker& m) {
 // After the sweep of a full collection. No sample notices a single link that is no longer needed, and its cell may come to hold any number of others.
 // So the heap only grows a little before the crates are read, and if it has grown much, they are at once.
 static void review_growth_beside_attic(Marker& m, i64 live) {
-  i64 growth = live - attic.least_live;
+  i64 growth = attic.link_count ? live - attic.least_live : 0;
   // Any of the next ones may have to, so they come no more often than they would with the cells.
-  m.work += 64ul * attic.live_crates;
+  m.work += (program.hibernates ? 32ul : 64ul) * attic.live_crates;
   attic.least_live = m.reads_crates ? live : i64_min(attic.least_live, live);
   attic.readings_owed = i64_max(attic.readings_owed - m.reads_crates, growth > (256 << 10) + live / 32);
   if (!m.reads_crates && growth > (1 << 20) + live / 16) attic.lost += growth, attic.readings_owed = 8;
@@ -383,7 +435,7 @@ OUTLINE void mark_crates(Marker& m, P sleeper) {
       // It may have many owners.
       if (m.reason & FOR_OWNERS) m.mark_loosely(v);
     }
-    attic.live_crates++, attic.live_size += crate.at - crate.start, attic.unsampled += crate.at - crate.start + sizeof(R);
+    attic.live_crates++, attic.live_size += crate.at - crate.start, attic.cell_bytes += crate.mold.size(), attic.unsampled += crate.at - crate.start + sizeof(R);
   }
   for (; attic.unsampled >= SAMPLED_BYTES && attic.sample_count < MAX_SAMPLES; attic.unsampled -= SAMPLED_BYTES) attic.tables->samples[attic.sample_count++] = P_R(sleeper);
 }
@@ -405,20 +457,25 @@ static void each_sleeper(auto visit) {
 }
 // Closes the gaps between the marked crates.
 OUTLINE void tidy_attic(void) {
-  // From this position on, they move by so much.
-  struct Shift { u32 from, by; };
-  List<Shift> shifts { Shift {} };
   u8* crates = attic.tables->crates;
-  u32 end = std::exchange(attic.size, 0);
+  u32 end = std::exchange(attic.size, 0), words = end / STUB_SIZE / 64 + 1, count = 0;
+  // For each word of the marks, how many the words before it have. And for each mark, the new position.
+  u32 *earlier_marks = (u32*)Scratch::malloc(words * sizeof(u32)), *positions = (u32*)Scratch::malloc((attic.live_crates + 1) * sizeof(u32));
+  for (u32 n = 0, sum = 0; n < words; sum += std::popcount(attic.crate_marks[n++])) earlier_marks[n] = sum;
   for (u32 at = 0, size; at < end; at += size) {
-    if (!(crates[at] & IS_CRATE)) { size = crates[at] ? STUB_SIZE : 1; continue; }
+    if (!(crates[at] & IS_CRATE)) {
+      size = crates[at] ? STUB_SIZE : 0, size += std::countr_zero(UNTYPED(u64, crates + at + size)) / 8;
+      continue;
+    }
     CrateReader crate(at);
     while (crate.has_more()) crate.skip();
-    if (size = crate.at - crate.start; !test_and_set(attic.crate_marks, at / STUB_SIZE)) continue;
-    if (shifts.last().by != at - attic.size) shifts.append({ at, at - attic.size });
-    memmove(crates + attic.size, crates + at, size), attic.size += size;
+    if (size = crate.at - crate.start; !(attic.crate_marks[at / STUB_SIZE / 64] >> at / STUB_SIZE % 64 & 1)) continue;
+    memmove(crates + attic.size, crates + at, size), positions[count++] = attic.size, attic.size += size;
   }
-  auto moved = [&](u32 position) { return position - std::ranges::upper_bound(shifts, position, {}, &Shift::from)[-1].by; };
+  auto moved = [&](u32 position) {
+    u32 mark = position / STUB_SIZE;
+    return positions[earlier_marks[mark / 64] + std::popcount(attic.crate_marks[mark / 64] & ((1ul << mark % 64) - 1))];
+  };
   auto redirect = [&](V v, P at) { if (is_ticket(v)) UNTYPED(u32, at) = ticket_for(moved(position_of_ticket(v))); };
   redirect_crates(0, moved);
   for (R& link : attic.links()) redirect(link.word, (P)&link);

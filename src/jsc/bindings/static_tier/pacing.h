@@ -83,6 +83,8 @@ static i64 young_bytes, rest_of_epoch;
 INLINE i64 old_bytes(void) { return marked_bytes - young_bytes * !trust; }
 // What the last full collection has left, and the least of that since cells have moved.
 static i64 last_live, live_after_move;
+// The old part of the first.
+static i64 last_old;
 // The holes are where new cells go, so it only pays to close them as much more stays alive. Such collections get 2% of the time.
 static MonotonicTime move_paid_at;
 INLINE B is_move_due(void) { return last_live > live_after_move + live_after_move / 4 + (8 << 20) && MonotonicTime::now() > move_paid_at; }
@@ -207,7 +209,7 @@ static i64 slack_for(i64 live) {
 #include "squeezing.h"
 // As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
-  static i64 newcomers, streak, patience, last_old, least_room;
+  static i64 newcomers, streak, patience, least_room;
   // Whether an eighth of what got old between the last two full collections has died.
   static B old_cells_die;
   i64 died = before + usage.newcomers - usage.live, were_young = std::exchange(young_bytes, usage.young), many = 4 << 20;

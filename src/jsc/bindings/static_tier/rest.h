@@ -24,8 +24,17 @@ static void trim_allocator(f64 now) {
 // When the program has last asked a terminal for keys, which it does again after each.
 static MonotonicTime typed_at;
 static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(), note_key_for_patterns(); }
-// The milliseconds of this period that have gone to lull.h and ebbs.h. The program has waited meanwhile.
+// Counts the keys that are neither control characters nor escape sequences.
+NO_ROOT u64 typed_letters;
+static void sys_note_letter(void) { typed_letters++; }
+// The milliseconds of this period that have gone to lull.h, ebbs.h and hibernation.h. The program has waited meanwhile.
 NO_ROOT f64 time_of_looks;
+INLINE i64 growth_since_rest(void) { return pages_in_use() + dirty_pages + dirty_pages_outside() - pages_at_rest; }
+INLINE B has_grown_since_rest(void) {
+  // A trimmed heap may not grow at all while most of it dies, so all new pages count, and not only those that are left.
+  i64 growth = i64_max(growth_since_rest(), program.trims ? pages_since_rest : 0);
+  return growth >= (i64)(pages_at_rest / 16 + (2 << 20) / PAGE);
+}
 static f64 until_rest_is_due(f64 now) {
   constexpr f64 period = 1000;
   NO_ROOT f64 since, spent, waited;
@@ -33,9 +42,7 @@ static f64 until_rest_is_due(f64 now) {
   static u64 largest, put_off;
   if (INSPECTOR_WANTS(TO_REST)) return 0;
   if (STRESSING && stress.seed && stress.credit > 0 && !stress.below(4)) return 0;
-  // A trimmed heap may not grow at all while most of it dies, so all new pages count, and not only those that are left.
-  i64 growth = i64_max(pages_in_use() + dirty_pages + dirty_pages_outside() - pages_at_rest, program.trims ? pages_since_rest : 0);
-  if (growth < (i64)(pages_at_rest / 16 + (2 << 20) / PAGE)) return since = 0, 1 << 30;
+  if (!has_grown_since_rest()) return since = 0, 1 << 30;
   if (since && put_off) {
     // It begins when a key has just been answered, even from a timer, unless that has started some work.
     f64 quiet = (MonotonicTime::now() - typed_at).milliseconds(), work = thread_time();
@@ -91,10 +98,12 @@ static void purge_behind_top(void) {
   SetForScope keeps(errno, +errno);
   advise(from & -HUGE_PAGE, to, MADV_NOHUGEPAGE), advise(from, to, MADV_DONTNEED), join_delays[page_top / PER_HUGE_PAGE] = 16;
 }
+static f64 until_hibernation(void);
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
   review_reads_if_due();
   f64 delay = until_rest(now);
+  if (delay && program.hibernates) delay = std::min(until_hibernation(), delay);
   // The heap is at its largest, and that collection takes memory too.
   if (!delay && program.trims) purge(), purge_behind_top();
   return program.unmaps ? std::min(until_unmapping(now), delay) : delay;

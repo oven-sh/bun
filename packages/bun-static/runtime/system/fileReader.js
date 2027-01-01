@@ -508,7 +508,7 @@ class FileReader {
       return (this.#flow === FLOWING && this.#bufferedSize < HIGH_WATER_MARK) || (this.#pause(), false);
     }
     // The pieces of a paste are better shown together. Outside of raw mode, each line is one.
-    if (this.#isTerminal && bytes.length < 256 && bytes[bytes.length - 1] !== 10) $prelude.noteKeys();
+    if (this.#isTerminal && bytes.length < 256 && bytes[bytes.length - 1] !== 10) $prelude.noteKeys(bytes[0] >= 32);
     if (!isInEvent || !this.#bypassesPull(bytes)) this.#takePending().resolve(this.#fitted(bytes));
     // The program may pause it, or pull again, before it goes on.
     if (isInEvent) $prelude.runJobs();

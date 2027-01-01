@@ -1513,6 +1513,7 @@ static void forget_ages(Marker& m) {
     if (memset((P)from, 0, middle - from); middle < to && madvise((P)middle, to - middle, MADV_DONTNEED)) memset((P)middle, 0, to - middle);
   };
   forget((P)CARDS), forget(earlier_cards), forget(older_bits), forget(ripe_bits), forget(lone_bits), are_ages_forgotten = true;
+  if (attic.tables) attic.has_young_links = false;
   for (Address cell : m.pinned) if (cell >= first_own()) note_stores(R_P(cell), PAGE_OF(cell)->size);
 }
 static void recall_ages(void) {
@@ -1763,7 +1764,9 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
   if (program.tours && m.is_young() && !STRESSING) note_surge(usage.live - before, start);
   if (shelf.text && has_shelf() && !upper_size && !has_finished) plan_shelving(room);
-  if (program.sleep_rules && !is_prebuilding && !has_finished) is_attic_due = suits_attic() && (is_sleep_worthwhile(false) || is_stowing_worthwhile(false));
+  // Until the crates are read, a link may hold on to all that is made.
+  if (has_attic_lost_much()) allowance = i64_min(allowance, 1 << 20);
+  if (program.sleep_rules && !program.hibernates && !is_prebuilding && !has_finished) is_attic_due = suits_attic() && (is_sleep_worthwhile(false) || is_stowing_worthwhile(false));
   least_allowance = i64_min(((i64)((page_top - FIRST_PAGE - pages_in_gap) * PAGE) - (1 << 30)) / 256, room / 4);
   allowance = i64_max(allowance, least_allowance);
   // Each collection reads all of the stack.
@@ -1790,7 +1793,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (STRESSING && stress.seed & 1) poison_stale_words();
   auto served_until = is_closed_server() ? MonotonicTime::now() : MonotonicTime();
   i64 used_up = served_until ? bytes_since_collection() : 0;
-  if (attic.tables && !can_have_attic()) empty_attic();
+  if (attic.tables && (!can_have_attic() || (!(reason & STOWING) && is_last_chance_for_attic()))) empty_attic();
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
@@ -1875,7 +1878,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (is_touring) prune_tour();
   if (!m.is_young()) tour_delay -= !!tour_delay;
   if (reason & MOVING) text_after_move = std::min(text_after_move, old_text());
-  if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason, reason & TOURED ? tour.time : 0_s);
+  if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & (TIGHTLY | program.hibernates * STOWING))) note_time(start, reason, reason & TOURED ? tour.time : 0_s);
   if (served_until) server_meter.note(MonotonicTime::now() - served_until, used_up), BRIDGE.at_collection = { BRIDGE.realm->vm().heap.totalBytesAllocated(), BRIDGE.held_bytes };
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);

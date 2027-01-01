@@ -186,11 +186,7 @@ type ReleaseServer = Bun.Server<undefined> & { env: Record<string, string> };
 const downloadEnv = {
   ...env,
   NODE_TLS_REJECT_UNAUTHORIZED: "0",
-  // The upgrade-failure path exits via Global::exit(1) while the HTTP
-  // thread and the intentionally-leaked progress/download buffers are
-  // still live; LeakSanitizer reports those at exit and abort_on_error
-  // turns the clean exit(1) into SIGABRT on the ASAN lane. Leak
-  // detection is not what these tests assert.
+  // LeakSanitizer can turn Global::exit(1) into SIGABRT while the download buffers are still live.
   ASAN_OPTIONS: [env.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
 };
 
@@ -343,7 +339,7 @@ describe.concurrent(() => {
         return new Response(null, { status: 404 });
       },
     });
-    // Canary downloads bypass GITHUB_API_DOMAIN. Route the CONNECT tunnel to the local release server.
+    // Canary downloads bypass GITHUB_API_DOMAIN.
     await using proxy = createServer();
     proxy.on("connect", (_, client) => {
       const upstream = connect(origin.port!, "127.0.0.1", () => {

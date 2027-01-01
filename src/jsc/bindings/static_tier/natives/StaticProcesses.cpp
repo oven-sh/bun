@@ -24,7 +24,6 @@
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
-#include <wtf/NumberOfCores.h>
 #include <wtf/RAMSize.h>
 
 namespace Bun::StaticTier::Natives::Processes {
@@ -117,12 +116,16 @@ void start()
             fd = fcntl(model, F_DUPFD_CLOEXEC, 24);
     }
     close(model);
-    Loop::start();
-    signalPipe();
-    if (rlimit limit; !getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur < std::min<rlim_t>(limit.rlim_max, 1 << 20)) {
+    rlimit limit {};
+    if (!getrlimit(RLIMIT_NOFILE, &limit) && limit.rlim_cur < std::min<rlim_t>(limit.rlim_max, 1 << 20)) {
         limit.rlim_cur = std::min<rlim_t>(limit.rlim_max, 1 << 20);
         setrlimit(RLIMIT_NOFILE, &limit);
     }
+    // If it has inherited many, this is behind them.
+    int last = std::span(spareDescriptors).back();
+    Memory::planLookup(last < 0 ? 0 : limit.rlim_cur - last);
+    Loop::start();
+    signalPipe();
 }
 void finish()
 {
@@ -191,7 +194,7 @@ static double processFact(int which)
     case 5:
         return Bun__Os__getFreeMemory();
     case 6:
-        return WTF::numberOfProcessorCores();
+        return Loop::processorCount();
     case 7:
         return sysconf(_SC_NPROCESSORS_ONLN);
     case 8:

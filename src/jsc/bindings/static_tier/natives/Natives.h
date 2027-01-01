@@ -261,7 +261,10 @@ int64_t ownBytes();
 std::pair<int64_t, int64_t> pagedBytes();
 // After EMFILE: another thread may have had the last descriptor for a moment, to measure. Returns whether to try again. Only the loop waits for that.
 bool awaitReport(unsigned tries);
-size_t ramSize();
+// The size of memory and the like must be looked up while there are descriptors. The last is for each call that may take some.
+void lookUpMachine();
+void planLookup(int64_t freeDescriptors);
+void countCall();
 // Whether it is time to measure again.
 bool isStale();
 // Far beyond the limit, that is evidently none.
@@ -378,6 +381,8 @@ std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
 std::shared_ptr<uint8_t> roomForResult(size_t);
 // For a job that has found no descriptor. Returns whether another may have closed one since.
 bool awaitDescriptor(MonotonicTime lastTry);
+// In place of WTF::numberOfProcessorCores().
+int processorCount();
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);

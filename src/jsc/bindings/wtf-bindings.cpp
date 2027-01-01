@@ -230,6 +230,9 @@ extern "C" double WTF__parseDate(const Latin1Character* string, size_t length)
     return WTF::parseDate({ string, length });
 }
 
+// Set by a static program that has threads of its own.
+std::atomic<int (*)()> Bun__processorCountOfProgram;
+
 namespace Bun {
 // https://github.com/oven-sh/WebKit/blob/b7bc2ba65db9774d201018f2e1a0a891d6365c13/Source/JavaScriptCore/runtime/DatePrototype.cpp#L323-L345
 size_t toISOString(JSC::VM& vm, double date, char in[64])
@@ -284,6 +287,8 @@ extern "C" void WTF__DumpStackTrace(void** stack, size_t stack_count)
 
 extern "C" int WTF__numberOfProcessorCores()
 {
+    if (auto processorCount = Bun__processorCountOfProgram.load())
+        return processorCount();
     return WTF::numberOfProcessorCores();
 }
 

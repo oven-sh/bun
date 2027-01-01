@@ -21,12 +21,13 @@ RARE void keep_spare_descriptors(void) {
   int model = open("/", O_PATH | O_CLOEXEC), first = std::min<rlim_t>(limit.rlim_cur, 64) - std::size(spareDescriptors.all);
   for (int& fd : spareDescriptors.all) if ((fd = fcntl(model, F_DUPFD_CLOEXEC, first)) >= 0) spareDescriptors.count++; else break;
   close(model);
+  Natives::Memory::planLookup(spareDescriptors.count ? limit.rlim_cur - spareDescriptors.all[spareDescriptors.count - 1] : 0);
 }
 // Bun raises the limit when it starts.
 static int open_file(const char* path, int flags, int mode) {
   rlimit limit;
   int fd = open(path, flags, mode);
-  if (fd >= 8) keep_spare_descriptors();
+  if (fd >= 8) keep_spare_descriptors(), Natives::Memory::countCall();
   if (fd >= 0 || errno != EMFILE || getrlimit(RLIMIT_NOFILE, &limit)) return fd;
   limit.rlim_cur = limit.rlim_max;
   setrlimit(RLIMIT_NOFILE, &limit);

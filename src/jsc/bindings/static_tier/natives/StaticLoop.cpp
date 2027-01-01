@@ -49,7 +49,7 @@ extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void mi_option_set(int option, long value) noexcept;
 extern std::atomic<bool (*)()> Bun__giveUpThread;
-extern std::atomic<size_t (*)()> Bun__ramSizeOfProgram;
+extern std::atomic<int (*)()> Bun__processorCountOfProgram;
 extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
@@ -108,6 +108,7 @@ Value call(unsigned number, Arguments given)
     RELEASE_ASSERT(number >> 8 < areas.size());
     auto natives = areas[number >> 8]();
     RELEASE_ASSERT((number & 255) < natives.size());
+    Memory::countCall();
     return natives[number & 255].call(given);
 }
 
@@ -722,7 +723,7 @@ static bool giveUpThread(), makeRoomForChild(bool);
 static bool startThread(void* (*run)(void*), void* argument, size_t stackSize)
 {
     SetForScope scope(isStartingThread, true);
-    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild, Bun__ramSizeOfProgram = Memory::ramSize;
+    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild, Bun__processorCountOfProgram = processorCount;
     sigset_t all, old;
     pthread_t thread;
     sigfillset(&all);
@@ -1183,8 +1184,7 @@ static int jobSignal()
 // Later there may be no descriptors left.
 void start() { poller(), jobSignal(); }
 
-extern "C" unsigned Bun__StaticTier__lookUpThreadCount();
-extern "C" unsigned Bun__StaticTier__threadCount() { return Memory::lookedUpOnce<Bun__StaticTier__lookUpThreadCount>(); }
+extern "C" unsigned Bun__StaticTier__threadCount();
 extern "C" bool Bun__StaticTier__isInPoolOfEngine();
 
 // Only as many of these run at once as Bun's pool has threads, since one password takes 64 MB. They are not among the "maxThreads".
@@ -1934,9 +1934,10 @@ struct Helper {
     // With the lock of the pool.
     State afterLate = Idle;
     static inline thread_local Helper* current;
+    // While it has a job, this only changes to -1.
+    std::atomic<int> core = -1;
     // These are the loop's.
     static inline Helper* all[4];
-    int core = -1;
     MonotonicTime lateSince;
 
     static void* run(void* given)
@@ -2025,6 +2026,20 @@ struct Helper {
         return nullptr;
     }
 };
+
+int processorCount()
+{
+    // If two threads ask WTF at once, it keeps the later answer. One may wait here with the lock of the pool, so nothing is allocated.
+    static int count = [] {
+        // WTF counts those of the thread that asks. A helper has only one, and so has a thread that it starts.
+        cpu_set_t own {}, all {};
+        syscall(SYS_sched_getaffinity, 0, sizeof own, &own), syscall(SYS_sched_getaffinity, getpid(), sizeof all, &all);
+        if (!CPU_EQUAL(&own, &all) && !prctl(PR_GET_SECCOMP) && !syscall(SYS_sched_setaffinity, 0, sizeof all, &all) && Helper::current)
+            Helper::current->core = -1;
+        return WTF::numberOfProcessorCores();
+    }();
+    return count;
+}
 
 // To copy large files would take the loop longer than it takes the threads to read them. But they must not wait for a loop that is busy.
 std::shared_ptr<uint8_t> askForRoom(size_t size, bool isForText)
@@ -2423,7 +2438,7 @@ bool sendBehind(int fd, std::span<const uint8_t> bytes)
     crowding = std::clamp(crowding + (std::exchange(batchHasSent, true) ? 1 : -4), 0, 256);
     if (crowding < 128 || bytes.size() > 8192)
         return false;
-    static bool hasThread = WTF::numberOfProcessorCores() > 1 && (outbox = new Outbox, startThread(runOutbox));
+    static bool hasThread = processorCount() > 1 && (outbox = new Outbox, startThread(runOutbox));
     if (!hasThread)
         return false;
     // The thread does not wait for room, and a server may answer before it has read the request.

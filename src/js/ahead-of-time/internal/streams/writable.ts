@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c4f69041e727ea49f8d66fa3f8f67afdeb35bed13010cbc51b1284fa631e851b.
+// Written against that file with the SHA-256 d1aa4d4db92823332b21cc0be2c3779ada4c01e73798ac7d9d6207692880613a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -23,6 +23,10 @@ const kOnFinishedValue: typeof streamState.kOnFinishedValue = streamState.kOnFin
 const kWriteCbValue: typeof streamState.kWriteCbValue = streamState.kWriteCbValue;
 const kAfterWriteTickInfoValue: typeof streamState.kAfterWriteTickInfoValue = streamState.kAfterWriteTickInfoValue;
 const kBufferedValue: typeof streamState.kBufferedValue = streamState.kBufferedValue;
+// Marks a buffer that errorBuffer is going through. Writes have to join it, or its loop would skip them.
+const kFailing = Symbol("kFailing");
+// The state's error from a failed write until the buffer has been failed too. An http2 transport keeps it.
+const kWriteErrorValue = Symbol("kWriteErrorValue");
 type WritableState = $Node.WritableState;
 type WriteCallback = import("internal/streams/state").WriteCallback;
 type AfterWriteTickInfo = import("internal/streams/state").AfterWriteTickInfo;
@@ -70,6 +74,8 @@ const enum Flag {
   AfterWritePending = 1 << 28,
   Buffered = 1 << 29,
   Ended = 1 << 30,
+  // clearBuffer is inside _writev. With BufferProcessing the buffer is its batch, without it the writes made since.
+  InWritev = 1 << 31,
   WritingErroredCorkedOrConstructed = Writing | Errored | Corked | Constructed,
   WritingSync = Writing | Sync | ExpectWriteCb,
   WritingSyncWithCallback = Writing | Sync | ExpectWriteCb | WriteCb,
@@ -345,7 +351,11 @@ function writeOrBuffer(
   state.length += len;
 
   const flags = state[kState];
-  if ((flags & Flag.WritingErroredCorkedOrConstructed) !== Flag.Constructed) {
+  if (
+    (flags & Flag.WritingErroredCorkedOrConstructed) !== Flag.Constructed ||
+    // Not in Node: wait behind what _writev wrote before it called back.
+    ((flags & Flag.InWritev) !== 0 && !state.bufferProcessing)
+  ) {
     bufferWrite(state, chunk, encoding, callback);
   } else {
     state.writelen = len;
@@ -373,7 +383,10 @@ function writeOrBuffer(
 }
 
 function bufferWrite(state: WritableState, chunk, encoding, callback: WriteCallback): void {
-  if ((state[kState] & Flag.Buffered) === 0) {
+  if ((state[kState] & (Flag.InWritev | Flag.BufferProcessing)) === (Flag.InWritev | Flag.BufferProcessing)) {
+    ("unlikely");
+    startNextBuffer(state);
+  } else if ((state[kState] & Flag.Buffered) === 0) {
     state[kState] |= Flag.Buffered;
     state[kBufferedValue] = [];
   }
@@ -385,6 +398,16 @@ function bufferWrite(state: WritableState, chunk, encoding, callback: WriteCallb
   if ((state[kState] & Flag.AllNoop) !== 0 && callback !== nop) {
     state[kState] &= ~Flag.AllNoop;
   }
+}
+
+// Unlike Node, which resets the buffer after _writev and so drops a write made inside it:
+// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/streams/writable.js#L775-L777
+function startNextBuffer(state: WritableState): void {
+  if (state.buffered[kFailing]) return;
+
+  resetBuffer(state);
+  state[kState] = (state[kState] | Flag.Buffered) & ~Flag.BufferProcessing;
+  state[kBufferedValue] = [];
 }
 
 function doWrite(
@@ -402,9 +425,21 @@ function doWrite(
   }
   state[kState] |= Flag.Writing | Flag.Sync | Flag.ExpectWriteCb;
   if ((state[kState] & Flag.Destroyed) !== 0) state.onwrite($ERR_STREAM_DESTROYED("write"));
+  else if ((state[kState] & Flag.Errored) !== 0 && isFailedTransport(stream, state))
+    state.onwrite(state[kErroredValue]);
   else if (writev) stream._writev!(chunk, state.onwrite);
   else stream._write(chunk, encoding, state.onwrite);
   state[kState] &= ~Flag.Sync;
+}
+
+// Other errors, such as a write after end(), do not stop the writes that are already buffered.
+function hasFailedWrite(state: WritableState): boolean {
+  return (state[kState] & Flag.Errored) !== 0 && state[kErroredValue] === state[kWriteErrorValue];
+}
+
+// Not in Node: an http2 session's frames cannot continue after a failed write, so doWrite fails the buffered ones.
+function isFailedTransport(stream: $Node.Writable, state: WritableState): boolean {
+  return hasFailedWrite(state) && stream[require("internal/net/symbols").kCarriesHttp2] === true;
 }
 
 function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: WriteCallback): void {
@@ -416,6 +451,7 @@ function onwriteError(stream: $Node.Writable, state: WritableState, er, cb: Writ
   // it's related to one specific write, not to the buffered
   // writes.
   errorBuffer(state);
+  if (!isFailedTransport(stream, state)) state[kWriteErrorValue] = undefined;
   // This can emit error, but error must always follow cb.
   errorOrDestroy(stream, er);
 }
@@ -450,6 +486,7 @@ function onwrite(stream: $Node.Writable, er): void {
       state[kErroredValue] = er;
       state[kState] |= Flag.Errored;
     }
+    state[kWriteErrorValue] = state[kErroredValue];
 
     // In case of duplex streams we need to notify the readable side of the
     // error.
@@ -544,16 +581,23 @@ function errorBuffer(state: WritableState): void {
     return;
   }
 
-  if ((state[kState] & Flag.Buffered) !== 0) {
-    for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
-      const { chunk, callback } = state[kBufferedValue]![n]!;
-      const len = (state[kState] & Flag.ObjectMode) !== 0 ? 1 : (chunk.length as number);
-      state.length -= len;
-      callback(state.errored ?? $ERR_STREAM_DESTROYED("write"));
+  const buffered = state[kBufferedValue];
+  try {
+    if ((state[kState] & Flag.Buffered) !== 0) {
+      buffered![kFailing] = true;
+      for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
+        const { chunk, callback } = state[kBufferedValue]![n]!;
+        const len = (state[kState] & Flag.ObjectMode) !== 0 ? 1 : (chunk.length as number);
+        state.length -= len;
+        callback(state.errored ?? $ERR_STREAM_DESTROYED("write"));
+      }
     }
-  }
 
-  callFinishedCallbacks(state, state.errored ?? $ERR_STREAM_DESTROYED("end"));
+    callFinishedCallbacks(state, state.errored ?? $ERR_STREAM_DESTROYED("end"));
+  } finally {
+    // A callback that throws leaves the buffer in place.
+    if (buffered) buffered[kFailing] = false;
+  }
 
   resetBuffer(state);
 }
@@ -561,11 +605,35 @@ function errorBuffer(state: WritableState): void {
 // If there's something in the buffer waiting, then process it.
 function clearBuffer(stream: $Node.Writable, state: WritableState): void {
   if (
-    (state[kState] & (Flag.Destroyed | Flag.BufferProcessing | Flag.Corked | Flag.Buffered | Flag.Constructed)) !==
+    (state[kState] &
+      (Flag.Destroyed | Flag.BufferProcessing | Flag.InWritev | Flag.Corked | Flag.Buffered | Flag.Constructed)) !==
     (Flag.Buffered | Flag.Constructed)
   ) {
     return;
   }
+
+  // A function of its own, so that the check above can be inlined.
+  writeBuffered(stream, state, false);
+}
+
+function afterClearBuffer(stream: $Node.Writable, state: WritableState): void {
+  // Once _writev has called back, nothing else processes what was written inside it.
+  while (
+    (state[kState] & (Flag.Writing | Flag.Destroyed | Flag.Corked)) === 0 &&
+    state.bufferedRequestCount > 0 &&
+    !hasFailedWrite(state)
+  ) {
+    writeBuffered(stream, state, true);
+  }
+
+  // Not in Node: onwrite cannot finish while the buffer is in use, and no callback is left to try again.
+  if ((state[kState] & Flag.Ending) !== 0 && state.pendingcb === 0) process.nextTick(finishMaybe, stream, state, true);
+}
+
+function writeBuffered(stream: $Node.Writable, state: WritableState, isFollowUp: boolean): void {
+  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
+  if ((state[kState] & Flag.Errored) !== 0 && state[kBufferedValue]![kFailing] && isFailedTransport(stream, state))
+    return;
 
   const objectMode = (state[kState] & Flag.ObjectMode) !== 0;
   const buffered = state[kBufferedValue]!;
@@ -595,9 +663,18 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
     const chunks = (state[kState] & Flag.AllNoop) !== 0 && i === 0 ? buffered : ArrayPrototypeSlice.$call(buffered, i);
     (chunks as any).allBuffers = (state[kState] & Flag.AllBuffers) !== 0;
 
-    doWrite(stream, state, true, state.length, chunks, "", callback);
+    state[kState] |= Flag.InWritev;
+    try {
+      doWrite(stream, state, true, state.length, chunks, "", callback);
+    } catch (err) {
+      state[kState] &= ~Flag.InWritev;
+      // What _writev wrote before it threw goes ahead of later writes.
+      if ((state[kState] & Flag.BufferProcessing) === 0) afterClearBuffer(stream, state);
+      throw err;
+    }
+    state[kState] &= ~Flag.InWritev;
 
-    resetBuffer(state);
+    if ((state[kState] & Flag.BufferProcessing) !== 0) resetBuffer(state);
   } else {
     do {
       const { chunk, encoding, callback } = buffered[i]!;
@@ -616,6 +693,10 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
     }
   }
   state[kState] &= ~Flag.BufferProcessing;
+
+  if ((state[kState] & (Flag.Buffered | Flag.Ending)) !== 0 && (state[kState] & Flag.Writing) === 0 && !isFollowUp) {
+    afterClearBuffer(stream, state);
+  }
 }
 
 Writable.prototype._write = function (this: $Node.Writable, chunk: unknown, encoding: string, cb: WriteCallback) {

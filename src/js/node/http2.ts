@@ -2104,8 +2104,6 @@ enum StreamState {
   EndedBeforeHeaders = 1 << 11,
   // One 'close' listener is not the program's: it lets go of the request's AbortSignal.
   HasSignal = 1 << 12,
-  // The socket's 'close' ended the writable side.
-  EndedBySocket = 1 << 13,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -2972,9 +2970,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   write(chunk, encoding?, callback?) {
     // respond() (HEAD, 204, 304) and the peer's reset end the writable side themselves. A write() after that is dropped, unless the stream has an 'error' listener.
     const status = this[bunHTTP2StreamStatus];
-    // A stream that its socket ended can be destroyed as late as its 'finish'. Node destroys it at once, so a write() emits no 'error' there.
-    const endedBySocket = (status & StreamState.EndedBySocket) !== 0;
-    if (endedBySocket || ((status & StreamState.EndedForUser) !== 0 && this.listenerCount("error") === 0)) {
+    if ((status & StreamState.EndedForUser) !== 0 && this.listenerCount("error") === 0) {
       if (typeof encoding === "function") callback = encoding;
       if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
       return false;
@@ -5203,9 +5199,9 @@ function settleUnreadClosedStreams(
   }
 }
 function streamCancel(stream: Http2Stream) {
-  const wasEnded = stream.writableEnded;
+  // close() ends the stream, which can then last until 'finish'. Node destroys it at once, so a write() in between is no uncaught error.
+  if (!stream.writableEnded) stream.on("error", ignoreError);
   stream.close(NGHTTP2_CANCEL);
-  if (!wasEnded && stream.writableEnded) stream[bunHTTP2StreamStatus] |= StreamState.EndedBySocket;
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;

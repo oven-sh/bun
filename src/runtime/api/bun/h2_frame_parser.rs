@@ -110,6 +110,8 @@ struct NativeSocket {
     attachment: JsCell<Option<Attachment>>,
     /// The attached socket closed. Sticky until `attach`; `onWrite` tells the session.
     closed: Cell<bool>,
+    /// A read of the socket has reached the parser.
+    has_read: Cell<bool>,
 }
 
 impl NativeSocket {
@@ -134,6 +136,7 @@ impl NativeSocket {
     fn attach(&self, attachment: Attachment) {
         debug_assert!(self.attachment.get().is_none());
         self.closed.set(false);
+        self.has_read.set(false);
         self.attachment.set(Some(attachment));
     }
 
@@ -343,6 +346,7 @@ impl Handlers {
         install!(on_origin_set_cached, handlers.origin);
         install!(on_frame_error_set_cached, handlers.frame_error);
         install!(on_stream_push_set_cached, handlers.stream_push);
+        install!(on_read_ahead_set_cached, handlers.read_ahead);
     }
 }
 
@@ -1229,6 +1233,23 @@ impl H2FrameParser {
                 JSValue::from(self.native_socket.closed.get()),
             ],
         )
+    }
+
+    /// `onReadAhead(context)`.
+    fn call_on_read_ahead(&self) -> Option<Vec<u8>> {
+        let this_value = self.strong_this.try_get()?;
+        let ctx_value = js::context_get_cached(this_value)?;
+        // A checkpoint could deliver more input before the caller has queued these bytes.
+        let _no_checkpoint = self.handlers.vm.enter_event_loop_scope_without_checkpoint();
+        let bytes = self.handlers.call_event_handler_with_result(
+            js::on_read_ahead_get_cached,
+            this_value,
+            &[ctx_value],
+        );
+        if bytes.is_empty_or_undefined_or_null() {
+            return None;
+        }
+        Some(bytes.as_array_buffer(&self.global())?.byte_slice().to_vec())
     }
 
     pub(crate) fn dispatch_write_callback(&self, callback: JSValue) {
@@ -3955,7 +3976,7 @@ impl H2FrameParser {
         Ok(())
     }
 
-    /// What a JS transport read. `on_native_read` is the same for a native socket.
+    /// What a JS transport read. `on_native_data` is the same for a native socket.
     pub(crate) fn read<'a>(&self, cx: &mut JsScope<'a>, data: JsBytes<'a>) -> JsResult<()> {
         // A handler can detach or transfer the buffer between two frames, so a copy is parsed.
         let copied = data.get(&cx.heap).to_vec();
@@ -4024,6 +4045,21 @@ impl H2FrameParser {
 
     pub(crate) fn read_held_input_from_js(&self, _: &mut JsScope<'_>) -> JsResult<()> {
         self.read_held_input()
+    }
+
+    /// A read of the native socket. The first one goes behind what the JS socket has read but not delivered.
+    pub(crate) fn on_native_data(&self, data: &[u8]) -> JsResult<()> {
+        if self.native_socket.has_read.replace(true) {
+            return self.on_native_read(data);
+        }
+        let _keepalive = self.keepalive();
+        let Some(mut input) = self.call_on_read_ahead() else {
+            return self.on_native_read(data);
+        };
+        input.extend_from_slice(data);
+        // The session's constructor can still be running.
+        self.hold_answers_until_caller_returns();
+        self.on_native_read(&input)
     }
 
     pub(crate) fn on_native_writable(&self) {

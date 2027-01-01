@@ -30,6 +30,8 @@ export const H2Handlers = b.dictionary({
   origin: b.callable.optional,
   frameError: b.callable.optional,
   streamPush: b.callable.optional,
+  /** Returns the bytes that come before the first read of the native socket, if any. */
+  readAhead: b.callable.optional,
 });
 /** `native` is the handle of a `net.Socket` or `tls.TLSSocket`, `settings` the session's options and initial settings, and `type` 0 for a server. */
 export const H2FrameParserOptions = b.dictionary({
@@ -86,6 +88,7 @@ export const H2FrameParser = b.class({
     "onOrigin",
     "onFrameError",
     "onStreamPush",
+    "onReadAhead",
   ],
   proto: {
     altsvc: { ...js, args: { origin: b.any, value: b.any, streamId: b.u32 } },

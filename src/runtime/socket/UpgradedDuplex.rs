@@ -251,6 +251,10 @@ impl UpgradedDuplex {
         if duplex.is_empty() {
             return false;
         }
+        self.call_method(duplex, name)
+    }
+
+    fn call_method(&self, duplex: JSValue, name: &str) -> bool {
         let global = self.global;
         let result = match duplex.get(&global, name) {
             Ok(Some(method)) if method.is_callable() => method.call(&global, duplex, &[]),
@@ -329,14 +333,46 @@ impl UpgradedDuplex {
             };
             buffer.ensure_still_alive();
 
+            let corked = match Self::write_would_overtake(duplex, &global) {
+                Ok(overtakes) => overtakes && self.call_method(duplex, "cork"),
+                // A transport that doesn't expose its state can still be written to.
+                Err(bun_jsc::JsError::Thrown) if global.clear_exception_except_termination() => {
+                    false
+                }
+                Err(err) => {
+                    self.on_error(global.take_error(err));
+                    return;
+                }
+            };
             if let Err(err) = write_or_end.call(&global, duplex, &[buffer]) {
                 self.on_error(global.take_error(err));
+            }
+            // Not `call_origin`: the write can have closed the engine, which clears `origin`.
+            if corked && !global.has_exception() {
+                self.call_method(duplex, "uncork");
             }
         } else {
             if let Err(err) = write_or_end.call(&global, duplex, &[JSValue::NULL]) {
                 self.on_error(global.take_error(err));
             }
         }
+    }
+
+    /// Unlike in Node, the engine can write from inside the transport's `_write`, where an uncorked write overtakes the buffer.
+    fn write_would_overtake(duplex: JSValue, global: &JSGlobalObject) -> JsResult<bool> {
+        let state = match duplex.get(global, "_writableState")? {
+            Some(state) if state.is_object() => state,
+            _ => return Ok(false),
+        };
+        for property in ["length", "bufferProcessing"] {
+            if !state
+                .get(global, property)?
+                .is_some_and(JSValue::to_boolean)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Not the 'end' event, which a paused transport holds back. No public property tells.

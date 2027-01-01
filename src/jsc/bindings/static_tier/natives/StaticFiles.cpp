@@ -184,6 +184,8 @@ static void noteSize(size_t size)
 }
 // Whether the loop can decode a room, which saves a copy of the text.
 static thread_local bool leavesDecoding;
+// Unless the loop lends a room.
+constexpr size_t maxExactSize = 16 << 20;
 // Replies with all of a regular file, if it has just that size. That is its text if ASCII or UTF-8 will do, and otherwise its bytes.
 extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, bool takesASCII, bool takesUTF8)
 {
@@ -195,11 +197,11 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     if (noteSize(size); size >= 64 << 10)
         Loop::noteRead(size);
     // With room to find out that there is more.
-    auto lent = isLarge && (!isForText || leavesUTF8 || wasASCII || size > 16 << 20) ? Loop::askForRoom(size + 1, isForText) : nullptr;
+    auto lent = isLarge && (!isForText || leavesUTF8 || wasASCII || size > maxExactSize) ? Loop::askForRoom(size + 1, isForText) : nullptr;
     RefPtr<StringImpl> storage;
     if (lent)
         characters = { byteCast<Latin1Character>(lent.get()), size + 1 };
-    else if (size > 16 << 20 || !(storage = StringImpl::tryCreateUninitialized(size + 1, characters)))
+    else if (size > maxExactSize || !(storage = StringImpl::tryCreateUninitialized(size + 1, characters)))
         return false;
     takesUTF8 &= !(lent && leavesUTF8);
     Detour detour(characters.size());
@@ -242,6 +244,8 @@ struct Contents {
     // Undefined if the engine has to read the file.
     Value value;
     int error = 0;
+    // Whether its bytes go straight into a string, and not into a Buffer first. See native_take_read_text.
+    bool isLargeText = false;
     size_t size() const
     {
         if (auto* text = std::get_if<String>(&value.held))
@@ -258,7 +262,12 @@ static Contents contentsOf(std::string path, const String& encoding)
         return {};
     SetForScope scope(worksForServer, true);
     List reply = std::get<List>(fileJob(encoding == "text"_s ? "readPart" : "readFile", { 0, {}, byteCast<uint8_t>(std::span(path)) }, { 0, encoding, {} }, 0, -1, 0, 0).held);
-    return { reply.size() == 2 ? std::move(reply[0]) : Value() };
+    if (reply.size() != 2)
+        return {};
+    auto bytes = reply[0].bytes();
+    // Unless it may start with a byte order mark.
+    bool isLargeText = encoding == "text"_s && bytes && bytes->size() > maxExactSize && bytes->front() < 0xef;
+    return { std::move(reply[0]), 0, isLargeText };
 }
 static auto& finishedReads()
 {
@@ -295,7 +304,7 @@ static uint64_t fileOfferRead(std::string path, StringView encoding, uint64_t id
         return Bun__StaticFiles__readInPool(realm, read, PendingRead::run, PendingRead::finish), promise;
     });
 }
-// The text or the bytes, and the room that they take. Only the error if the file is missing, and nothing if the engine has to read it.
+// The text or the bytes, the room that they take, and true if they are a large text. Only the error if the file is missing, and nothing if the engine has to read it.
 // It gets 0 once a large one has been copied.
 static List fileTakeRead(uint64_t id)
 {
@@ -305,6 +314,8 @@ static List fileTakeRead(uint64_t id)
     else if (auto& contents = found.mapped(); contents.value.held.index()) {
         size_t size = contents.size();
         reply.emplace_back(std::move(contents.value)), reply.emplace_back(size), Loop::noteCopyOfResult(size);
+        if (contents.isLargeText)
+            reply.emplace_back(true);
     } else if (contents.error == -ENOENT)
         reply.emplace_back(contents.error);
     return reply;

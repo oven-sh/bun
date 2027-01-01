@@ -51,8 +51,19 @@ static f64 native_take_number(u64 n) {
 static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
 // The last argument of "hand_over" for a result. With hardly any memory left, what a burst of reads leaves behind in malloc matters as much as a huge one.
 INLINE u64 bytes_of_burst(void) { return (UNLIKELY(has_little_memory) && std::abs(known_level.left) < 32 << 20) || STRESSING ? UINT64_MAX : 0; }
+// Null if there may be no room to decode it. Then the bytes stay.
+RARE P take_large_text(void) {
+  auto bytes = native_result_bytes(0);
+  P s = bytes && has_own_bytes(native_state().results[0]) ? sys_blank_text(bytes->size()) : 0;
+  if (!s) return 0;
+  // Where huge pages are the default, its end would bring in up to 2 MB that it does not need.
+  if (int error = errno; madvise((P)(((u64)DATA(s) + bytes->size()) & -HUGE_PAGE), HUGE_PAGE, MADV_NOHUGEPAGE)) errno = error;
+  hand_over(DATA(s), (P)bytes->data(), bytes->size(), bytes_of_burst()), native_state().results[0] = {};
+  return sys_filled_text(s, true);
+}
 // Of a file that a thread of the engine has read.
 static P native_take_read_text(void) {
+  if (UNLIKELY(native_result<bool>(2))) return take_large_text();
   auto* text = native_result<String>(0);
   return text && text->sizeInBytes() > MAX_SMALL && bytes_of_burst() ? str_of_spent(WTF::move(*text), bytes_of_burst()) : native_take_text(0);
 }

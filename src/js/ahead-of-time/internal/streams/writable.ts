@@ -354,7 +354,7 @@ function writeOrBuffer(
   if (
     (flags & Flag.WritingErroredCorkedOrConstructed) !== Flag.Constructed ||
     // Not in Node: wait behind what _writev wrote before it called back.
-    (flags & (Flag.InWritev | Flag.BufferProcessing)) === Flag.InWritev
+    ((flags & Flag.InWritev) !== 0 && !state.bufferProcessing)
   ) {
     bufferWrite(state, chunk, encoding, callback);
   } else {

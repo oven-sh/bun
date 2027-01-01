@@ -113,7 +113,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 72: `module.require()` is printed as it is written in a file that gives its own `module` a value.
 /// Version 79: Source maps count lines after a malformed byte, and map a macro's JSON to its call.
 /// Version 80: In TypeScript, an arrow function between `?` and `:` is read as tsc reads it.
-const EXPECTED_VERSION: u32 = 80;
+/// Version 81: The written `()` of a `new` with no arguments is printed, its `(` mapped to `new`.
+const EXPECTED_VERSION: u32 = 81;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

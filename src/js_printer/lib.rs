@@ -3987,12 +3987,22 @@ pub(crate) mod __gated_printer {
                     self.print_space();
                     self.print_expr(e.target, Level::New, ExprFlag::is_new_target());
                     let args = e.args.slice();
-                    if !args.is_empty() || level.gte(Level::Postfix) {
+                    let can_omit_parens = args.is_empty() && !level.gte(Level::Postfix);
+                    let has_written_parens = e.has_written_parens(expr.loc);
+                    // `bun pm diff` compares `new X()` and `new X` as one text.
+                    let omits_parens = !has_written_parens
+                        || self.options.minify_whitespace
+                        || self.options.normalize;
+                    if !can_omit_parens || !omits_parens {
+                        if can_omit_parens {
+                            // JSC reports a failed `new X()` at the `(`, and a failed `new X` at `new`.
+                            self.add_source_mapping(expr.loc);
+                        }
                         self.print(b"(");
 
                         self.print_call_args(args);
 
-                        if e.close_parens_loc.start > expr.loc.start {
+                        if has_written_parens {
                             self.add_source_mapping(e.close_parens_loc);
                         }
 

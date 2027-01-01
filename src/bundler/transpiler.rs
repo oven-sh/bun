@@ -2152,14 +2152,28 @@ impl<'a> Transpiler<'a> {
     /// one passed in `ParseOptions.arena`) — the printer uses it for rope /
     /// template-string flattening and the flattened bytes share the AST's
     /// lifetime. See `print_with_source_map_maybe`.
+    ///
+    /// What `Bun.Transpiler` prints with. `ts_config` is the one the file was parsed with;
+    /// `TSConfig::default()` prints every import as written.
     #[inline(never)]
-    pub fn print(
+    pub fn print<'r>(
         &self,
-        print_arena: &Arena,
-        result: ParseResult,
+        print_arena: &'r Arena,
+        mut result: ParseResult<'r>,
+        ts_config: bun_options_types::tsconfig::TSConfig,
         writer: &mut js_printer::BufferPrinter,
         format: js_printer::Format,
     ) -> crate::Result<usize> {
+        // Without dead code elimination, as in a REPL, `import()` has no import record, and only
+        // the other imports would change.
+        if ts_config.rewrite_relative_import_extensions == Some(true)
+            && self.options.dead_code_elimination
+        {
+            no_bundle::rewrite_relative_import_extensions(
+                print_arena,
+                &mut result.ast.import_records,
+            );
+        }
         self.print_with_source_map_maybe(
             false,
             print_arena,
@@ -2581,6 +2595,12 @@ impl<'a> Transpiler<'a> {
                 let Some(mut result) = self.parse(parse_opts, None) else {
                     return Ok(None);
                 };
+                if ts_config.rewrite_relative_import_extensions == Some(true) {
+                    no_bundle::rewrite_relative_import_extensions(
+                        arena,
+                        &mut result.ast.import_records,
+                    );
+                }
 
                 if !self.options.transform_only {
                     let mut file_path = Fs::Path::init(file_path_text);

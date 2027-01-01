@@ -125,3 +125,5 @@ async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCa
     loaded satisfies Bun.OnLoadResult;
   }
 }
+
+new Bun.Transpiler({ loader: "ts", tsconfig: { compilerOptions: { rewriteRelativeImportExtensions: true } } });

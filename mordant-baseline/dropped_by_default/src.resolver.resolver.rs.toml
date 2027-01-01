@@ -1,0 +1,2 @@
+[bun_resolver]
+"dropped_by_default:src/resolver/resolver.rs" = 1

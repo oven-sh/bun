@@ -9,8 +9,8 @@ const READERS = new Map([
   ["bytes", "bytesOfRequest"],
   ["arrayBuffer", "bufferOfRequest"],
 ]);
-/** None of these leads back to the request. Not `body` or `clone`, after which each reader takes its own number of jobs. */
-const MEMBERS = /^(url|method|headers|params|cookies|signal|bodyUsed|text|json|bytes|arrayBuffer|blob|formData)$/;
+/** None of these leads back to the request. */
+const MEMBERS = /^(url|method|headers|params|cookies|signal|body|bodyUsed|text|json|bytes|arrayBuffer|blob|formData)$/;
 /** The methods of a server that only look at a request. */
 const TAKERS = /^(upgrade|requestIP|timeout)$/;
 /** The ways to the prototype of requests, and to a handler. */
@@ -114,6 +114,13 @@ function mayInterfere(n: Node, name: string): boolean {
 }
 const isTaker = (callee: Node) =>
   TAKERS.test(keyOf(callee)) && isServer(callee.object) && !mayInterfere(callee, keyOf(callee));
+/** The variable that gets this argument. */
+function receiverOf(n: Node) {
+  const { callee, arguments: args } = n.parent;
+  if (!args) return;
+  const f = callee.v?.kind === "self" ? callee.v.fn.node : isFixed(callee.v) && callee.v.value;
+  return parameterOf(f, args.indexOf(n));
+}
 /** Whether the object in a variable stays as it is, and gets nowhere else. */
 function isLeftAlone(v: Var | undefined, seen = new Set<Var>()): boolean {
   if (!v || seen.has(v)) return !!v;
@@ -123,20 +130,58 @@ function isLeftAlone(v: Var | undefined, seen = new Set<Var>()): boolean {
     if (p.type === "MemberExpression") return p.object === n && MEMBERS.test(keyOf(p)) && isRead(p);
     if (p.type === "VariableDeclarator") return p.id.properties?.every((p: Node) => MEMBERS.test(keyOf(p)));
     if (p.type !== "CallExpression" || p.callee === n || spreads(p)) return false;
-    const { callee } = p;
-    if (callee.type === "MemberExpression") return isTaker(callee);
-    const f = callee.v?.kind === "self" ? callee.v.fn.node : isFixed(callee.v) && callee.v.value;
-    return isLeftAlone(parameterOf(f, p.arguments.indexOf(n)), seen);
+    return p.callee.type === "MemberExpression" ? isTaker(p.callee) : isLeftAlone(receiverOf(n), seen);
   });
 }
-/** Whether a variable can only have a request that is as a server has made it. */
-function hasRequest(v: Var | undefined, seen = new Set<Var>()): boolean {
-  if (v?.kind !== "param" || seen.has(v)) return seen.has(v!);
+
+/** Whether this mention of a request asks for its `body`. After that, each reader takes its own number of jobs. */
+function takesStream(n: Node, seen = new Set<Var>()): boolean {
+  const [{ parent: p }, v] = [n, receiverOf(n)];
+  if (!v) return isMember(p, "body") || !!p.id?.properties?.some((p: Node) => keyOf(p) === "body");
+  return !seen.has(v) && mentionsOf(v).some(other => takesStream(other, seen.add(v)));
+}
+const streams = new WeakMap<Var, Node[]>();
+/** All such mentions. Each read of a router asks for the same. */
+function streamsOf(v: Var) {
+  const found = streams.get(v) ?? mentionsOf(v).filter(n => takesStream(n));
+  streams.set(v, found);
+  return found;
+}
+/** It and the nodes around it, up to that one. */
+function pathOf(n: Node, end: Node) {
+  const path: Node[] = [];
+  for (; n !== end; n = n.parent) path.push(n);
+  return path;
+}
+const mayRepeat = (n: Node) => isFunction(n) || /^(For|While|DoWhile|Class)/.test(n.type);
+const mayRunEarly = (n: Node) =>
+  n.type === "FunctionDeclaration" || (n.parent.type === "SwitchCase" && n.parent.test === n);
+const returns = (n?: Node): boolean =>
+  n?.type === "ReturnStatement" ||
+  (/^(BlockStatement|SwitchCase)$/.test(n?.type) && returns((n.body ?? n.consequent).at(-1)));
+/** Whether no call of the function gets to both mentions, as with two routes. If they are the same, whether none gets to it twice. */
+function areApart(f: Node, ...mentions: Node[]) {
+  const [first, second] = mentions.sort((a, b) => a.start - b.start).map(n => pathOf(n, f));
+  const around = first.filter((n, at) => n === second.at(at - first.length));
+  if (around.some(mayRepeat) || [...first, ...second].some(mayRunEarly)) return false;
+  if (first[0] === second[0]) return true;
+  if (first.includes(around[0]?.consequent) && second.includes(around[0].alternate)) return true;
+  const own = first.slice(0, first.length - around.length);
+  const branch = own.findLast(n => returns(n) || mayRepeat(n) || n.parent.type === "TryStatement");
+  return (
+    returns(branch) && branch.parent.type !== "TryStatement" && !contains(branch, n => n.type === "BreakStatement")
+  );
+}
+/** Whether it can only be a request that is as a server has made it. */
+function isRequest(mention?: Node, seen = new Set<Var>()): boolean {
+  const v: Var | undefined = mention?.v;
+  if (v?.kind !== "param" || streamsOf(v).some(n => !areApart(v.fn.node, n, mention))) return false;
+  if (seen.has(v)) return true;
   seen.add(v);
   const position = v.fn.node.params.findIndex((p: Node) => p.v === v);
   const getsRequest = (n: Node) =>
     isCallee(n)
-      ? !spreads(n.parent) && hasRequest(n.parent.arguments[position]?.v, seen)
+      ? !spreads(n.parent) && isRequest(n.parent.arguments[position], seen)
       : !position && isHandler(n) && isLeftAlone(v);
   return parameterOf(v.fn.node, position) === v && usesOf(v.fn.node).every(getsRequest);
 }
@@ -145,6 +190,6 @@ function hasRequest(v: Var | undefined, seen = new Set<Var>()): boolean {
 export function readerOfBody({ callee, arguments: args, optional }: Node, source: string) {
   const reader = callee.type === "MemberExpression" && READERS.get(keyOf(callee));
   if (!reader || args.length || optional || callee.optional || callee.object.type !== "Identifier") return;
-  if (!hasRequest(callee.object.v) || INTERFERENCES.some(pattern => pattern.test(source))) return;
+  if (!isRequest(callee.object) || INTERFERENCES.some(pattern => pattern.test(source))) return;
   if (!mayInterfere(callee, "fetch")) return reader;
 }

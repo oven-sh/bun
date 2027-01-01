@@ -297,8 +297,8 @@ function isHugeView(x, { encoding }) {
 }
 function isAttachedView(x) {
   if ($is(x, "typed")) return !isEmptied(x);
+  if ($is(x, "host")) return $c_host_view_size(idOf(x) | 0, 4) >= 0;
   if (!ArrayBuffer.isView(x)) return false;
-  if (__open && $is(x, "host")) return $c_host_view_size(idOf(x) | 0, 0) > 0 || !x.buffer?.detached;
   return !(__open && isEmptied(x.$$view ?? x.$$words));
 }
 const viewToDecode = x => (isAttachedView(x) ? x : throwTypeError("Expected Uint8Array"));

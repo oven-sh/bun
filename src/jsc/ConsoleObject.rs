@@ -5693,6 +5693,23 @@ pub(crate) extern "C" fn Bun__ConsoleObject__printOneText(
     }
 }
 
+/// For the static tier: whether a message would have no colors, no indent and the default depth,
+/// and would not be in the middle of another.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__ConsoleObject__isPlain(global: &JSGlobalObject, is_stderr: bool) -> bool {
+    let console = vm_console(global);
+    let has_colors = if is_stderr {
+        Output::enable_ansi_colors_stderr()
+    } else {
+        Output::enable_ansi_colors_stdout()
+    };
+    !has_colors
+        && console.default_indent.get() == 0
+        && console.max_depth == DEFAULT_CONSOLE_LOG_DEPTH
+        && STDOUT_LOCK_COUNT.get() == 0
+        && STDERR_LOCK_COUNT.get() == 0
+}
+
 // HOST_EXPORT(Bun__ConsoleObject__messageWithTypeAndLevel, jsc)
 pub fn message_with_raw_type_and_level(
     message_type: u32,

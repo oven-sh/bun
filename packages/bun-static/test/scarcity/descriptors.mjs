@@ -48,6 +48,11 @@ const withNoneLeft = f => async () => {
   await f();
   for (const fd of rest) fs.closeSync(fd);
 };
+/** For longer than there is time for precautions. So many of the latest owners stay. */
+const forLong = (kept, needed) => async () => {
+  const opener = inEngine("OPENER");
+  for (let n = 0; n < 20000; n++) ((owners[n % kept] = await open()), n % 7 || opener(needed));
+};
 const uses = {
   open: withNoneLeft(() => fs.closeSync(fs.openSync("large"))),
   serve: withNoneLeft(() => serve(() => new Response()).stop()),
@@ -86,6 +91,22 @@ const uses = {
   async busy() {
     const opener = inEngine("OPENER");
     for (let n = 0; n < 500; n++) (await open(), opener(8));
+  },
+  endure: forLong(1, 40),
+  age: forLong(60, 8),
+  /** It has dropped a few, and comes near the limit right after a search in vain. That is no reason for another. */
+  async approach() {
+    inEngine("OPENER");
+    const reference = (() => new WeakRef((globalThis.kept = { time: Date.now() })))();
+    (await openMany(), (owners.length = 20), await Bun.sleep(1));
+    const rest = [];
+    try {
+      while (true) rest.push(fs.openSync("large"));
+    } catch {}
+    for (const fd of rest.splice(-100)) fs.closeSync(fd);
+    globalThis.kept = undefined;
+    for (let n = 0; n < 96; n++) owners.push(open());
+    if (!reference.deref()) console.log("collected");
   },
   async idle() {
     const opener = inEngine("OPENER");

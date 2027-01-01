@@ -610,9 +610,20 @@ function bridge(roots, units, open) {
     }
     if (now.closure !== undefined && now.closure !== before?.closure) request(Op.FREEZE, o, now.closure);
   }
+  const warnOfAddon = () =>
+    isQuiet() || warnOfUnseen("what an addon does to the properties of a buffer, a date or the like");
+  /** An addon seals or freezes a copy. */
+  function closeOriginal(o, change) {
+    // Of PropertyChange in BunStaticTierLikeness.h.
+    const [CLOSING, FREEZING] = [3, 5];
+    if (!open) return change !== CLOSING && warnOfAddon();
+    // It cannot catch up with its original once it is closed.
+    if (change === CLOSING) request(Op.ORIGINAL, o);
+    else request(Op.FREEZE, o, change === FREEZING ? 6 : 4);
+  }
   /** An addon has changed this one. The others may be out of date. */
   function giveProperty(o, key) {
-    if (!open) return isQuiet() || warnOfUnseen("what an addon does to the properties of a buffer, a date or the like");
+    if (!open) return warnOfAddon();
     if (binding.hasOtherCode() && !agreed.has(o)) giveProperties(o);
     const d = Reflect.getOwnPropertyDescriptor(o, key);
     if (d) return (agreed.get(o)?.set(key, d), decorationsAsSet(o).add(key), defineInOriginal(o, key, d));
@@ -2794,6 +2805,7 @@ function bridge(roots, units, open) {
         fail("replacing a method of a request that the build took for a server's");
       if (binding.hasPlainBody(o)) return Reflect.apply(Request.prototype.bytes, o, []);
     },
+    freeBody: bytes => void transfer.call(bytes.buffer, 0),
     readRequest: (o, reader) => Reflect.apply(Request.prototype[BODY_READERS[reader]], o, []),
     /** A text or new bytes that give the same result. */
     sourceOfResult(promise, reader) {
@@ -4277,7 +4289,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, giveProperty, OPERATIONS, USUAL_CLASSES, runJob, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, OPERATIONS.moveTimer, OPERATIONS.noteInstance, giveProperty, closeOriginal, OPERATIONS, USUAL_CLASSES, runJob, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

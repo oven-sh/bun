@@ -19,7 +19,7 @@ describe.skipIf(!hasTier)("a server", () => {
     run([bunExe(), join(import.meta.dir, "../cli.ts"), sourceOf(name), "-o", name, "--without=inference"]);
   beforeAll(async () => {
     directory = tempDir("bun-static-schedule", {});
-    await Promise.all(["order", "costs", "idle"].map(build));
+    await Promise.all(["order", "costs", "idle", "writes"].map(build));
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
@@ -33,6 +33,12 @@ describe.skipIf(!hasTier)("a server", () => {
     ["does not read as much again before an immediate if a timeout is due", "overdue"],
     ["reads datagrams before a timeout of the engine", "datagrams"],
     ["streams one file before the next", "files"],
+    ["takes no turn to stream a file of the kernel", "kernel"],
+    ["takes no turn to stream a device", "device"],
+    ["runs a timeout while it compresses an endless device", "endless"],
+    ["takes no turn to stream a file after a slow read", "stopped"],
+    ["streams a file for one request before it takes the next", "streamers"],
+    ["runs a timeout while it uploads a slow stream", "upload"],
     ["has the result of a thread before it closes the response to a client that has left", "departure"],
     ["has that result before it reports the rejection of the body", "rejection"],
   ])(
@@ -43,6 +49,15 @@ describe.skipIf(!hasTier)("a server", () => {
     },
     120_000,
   );
+
+  describe.each(["", "engine"])("with writes %s", engine => {
+    test("cancels a write of TLS whose stream destroys the socket in that write", async () => {
+      expect(await run(["./writes", "inside", engine])).toBe("write:ECANCELED\n");
+    }, 120_000);
+    test("calls back once for a failed write of TLS over a stream, although that ends the request", async () => {
+      expect(await run(["./writes", "twice", engine])).toBe("EPIPE\n");
+    }, 120_000);
+  });
 
   test.skipIf(isASAN).each([
     ["buffers", 9000, 1.03],

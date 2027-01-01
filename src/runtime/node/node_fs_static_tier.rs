@@ -409,6 +409,8 @@ fn read_slice(fd: Fd, size: u64, offset: u64, limit: f64, reply: &Reply) -> Mayb
         }
         room = 1;
     }
+    // Where read() would have left the descriptor. The bytes are good either way.
+    #[cfg_attr(mordant, allow(result_let_go))]
     let _ = sys::set_file_offset(fd, offset + bytes.len() as u64);
     let bytes = StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into()));
     reply.contents(&PathOrFileDescriptor::Fd(fd), bytes)
@@ -488,6 +490,8 @@ fn write_blob(
         }
     }
     if opened.is_some() {
+        // As in Blob.rs. The path may be a FIFO or a device, which cannot be truncated.
+        #[cfg_attr(mordant, allow(failed_write_let_go))]
         let _ = sys::ftruncate(fd, count as i64);
     }
     reply.integer(count as u64);

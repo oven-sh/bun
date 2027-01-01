@@ -47,6 +47,8 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
 
   const cc = Bun.which("cc") ?? Bun.which("clang");
   test.skipIf(!cc).each([
+    ["freezing", "--without parts --check"],
+    ["freezing", "--without inference"],
     ["imported", "--check"],
     ["lifetimes", "--check"],
     ["lifetimes", "--without closed --check"],

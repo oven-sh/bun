@@ -930,6 +930,7 @@ function drainQueues(wasDraining) {
     if (!ticks.length) isDraining = wasDraining;
     if (hasDeferred && !ticks.length) runReporting(runDeferred);
   } while (ticks.length || jobs.length);
+  if (!engineLeads) $c_sys_end_turn();
 }
 /** As `handleRejectedPromises`. The ticks and the jobs of the listeners wait for whatever runs next. */
 function reportRejections() {
@@ -1210,6 +1211,7 @@ function finishAlone() {
       while (jobs.length && isAlone && !hasFirstTick()) runSomeJobs();
       if (!isAlone || hasFirstTick()) return leaveTicks(true);
     }
+    if (isAlone && !ticks.length && !jobs.length) $c_sys_end_turn();
     return false;
   } finally {
     isDraining = wasDraining;
@@ -1716,7 +1718,7 @@ const SYSTEM = {
   promiseThen: Promise.prototype.then,
   plainClone(x) {
     const copies = newCopies();
-    const copy = cloneOf($any(x), copies, 0);
+    const copy = cloneWhole($any(x), copies);
     return copy === copies ? undefined : [copy];
   },
   resolvePromise: (promise, value) => void resolvePromise(objectOnly(promise), value),
@@ -1951,7 +1953,7 @@ const SYSTEM = {
   },
   /** Runs the ticks and the promise jobs in the middle of a turn. */
   runJobs() {
-    if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return;
+    if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return void $c_sys_end_turn();
     const outer = $c_dyn_context();
     $c_dyn_enter(undefined);
     try {
@@ -1995,6 +1997,7 @@ const SYSTEM = {
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
+  hasRoom: bytes => $c_has_room(bytes >>> 0),
   /** Before a client of a server is read or accepted. It may collect. */
   beforeInput: () => void $c_sys_before_input(),
   shouldLeaveHeap: count => $c_should_leave_heap(numberOnly(count) >>> 0),

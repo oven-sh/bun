@@ -362,17 +362,22 @@ const clonePlainly = (x, copies, depth) => {};
 /** The objects that the latest clone has met. */
 let clonedCount = 0;
 const newCopies = () => ((clonedCount = 0), $any(new Map()));
+const knownCopy = (copies, x) => $call(MAP_GET, copies, x);
+const noteClone = (copies, x, copy) => void $call(MAP_SET, copies, x, copy);
+const countOriginal = () => ++clonedCount;
+const cloneWhole = (x, copies) => cloneOf(x, copies, 0);
 /** Returns `copies` itself if it meets anything but plain data. It runs none of the program's code. */
 function cloneOf(x, copies, depth) {
   "use shared";
   // Each mention of it gets a copy, so a long one stays shared.
   if (typeof x === "string" && x.length <= 256) return $c_str_excerpt(x, 0, x.length);
   if (!$is(x, "object")) return typeof x === "symbol" ? copies : x === x ? x : NaN;
-  const known = $call(MAP_GET, copies, x);
+  const known = knownCopy(copies, x);
   if (known) return known;
   // Bun refuses what is a little deeper.
   if (typeof x === "function" || !isOrdinaryData(x) || depth > 39990) return copies;
-  if (!(++clonedCount & 4095)) needRoomToGrow(48 * clonedCount);
+  const count = countOriginal();
+  if (!(count & 4095)) needRoomToGrow(48 * count);
   const plain = clonePlainly(x, copies, depth);
   if (plain) return plain;
   // With an anchor, it may have been marked as uncloneable.
@@ -392,7 +397,8 @@ function cloneOf(x, copies, depth) {
   const out = $any(
     isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+timeOf(x)) : isMap(x) ? new Map() : new Set(),
   );
-  let isPlain = !!$call(MAP_SET, copies, x, out);
+  noteClone(copies, x, out);
+  let isPlain = true;
   const inner = value => {
     const copy = isPlain && cloneOf(value, copies, depth + 1);
     return copy === copies ? (isPlain = false) : copy;
@@ -412,7 +418,7 @@ function cloneElements(list, copies, depth) {
   $c_expect_length(list.length);
   const out = [];
   needRoomToCopy(list.length, true);
-  ($reserve(out, list.length), $call(MAP_SET, copies, list, $any(out)));
+  ($reserve(out, list.length), noteClone(copies, list, $any(out)));
   for (let i = 0; i < list.length; i++) {
     const copy = cloneOf($at(list, i), copies, depth + 1);
     if (copy === copies) return copies;
@@ -423,6 +429,6 @@ function cloneElements(list, copies, depth) {
 const cloneLeaf = (x, copies) => copies;
 HOST.structuredClone = (...args) => {
   const copies = newCopies();
-  const copy = args.length === 1 ? cloneOf($any(args[0]), copies, 0) : copies;
+  const copy = args.length === 1 ? cloneWhole($any(args[0]), copies) : copies;
   return copy === copies ? forward(structuredClone, undefined, ...args) : copy;
 };

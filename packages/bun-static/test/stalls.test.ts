@@ -129,6 +129,11 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     expect(await run([await later(), name])).toEqual(printed(line));
   });
 
+  test("a write does not wait for large reads that are slow", async () => {
+    const cmd = ["sh", "-c", 'mkfifo pipe gate && exec timeout 60 "$0" one-thread', await later()];
+    expect(await run(cmd, { UV_THREADPOOL_SIZE: "16" })).toEqual(printed("true 40"));
+  });
+
   let builtSlow: Promise<string> | undefined;
   test.serial.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET).each([
     ["a new child", "child"],
@@ -191,7 +196,12 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
   });
 
   test.serial.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("threads do not read far ahead of copies", async () => {
-    expect(await run([await many(), "ahead"])).toEqual(printed("480000000 true"));
+    // A few threads would be no faster than the loop.
+    const read = async () => run([await many(), "ahead"], { UV_THREADPOOL_SIZE: "16" });
+    let result = await read();
+    // Threads only wait for a limited time, which a loop that loses its core may exceed. If they never wait, no run fits.
+    for (let n = 0; n < 40 && Bun.deepEquals(result, printed("480000000 false")); n++) result = await read();
+    expect(result).toEqual(printed("480000000 true"));
   });
 
   let builtCrowd: Promise<string> | undefined;

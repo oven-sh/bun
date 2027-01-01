@@ -6,7 +6,7 @@ import { exits, type RegInstr } from "../ssa";
 import { BITWISE } from "../types";
 import { ACCESSORS } from "./binary";
 import { INT, INTEGER, NUMBER, OTHER, within, type Block, type Flow } from "./flow";
-import { isLoopHead } from "./inlining";
+import { givesBits, isLongFormula, isLoopHead } from "./inlining";
 import { blocksOf, readsCode } from "./loops";
 import { formulaNamed } from "./math";
 import { ANY_NUMBER, REFERENCE } from "./optimize";
@@ -34,6 +34,7 @@ const MIN_CASES = 4;
 const [MAX_BLOCKS, MAX_HUNCHES, MAX_STEP] = [400, 24, 64];
 /** Outside of a loop, fewer operators spare too little. */
 const MIN_OPERATORS = 4;
+const MAX_FORMULA_SOURCE = 300;
 
 const COMPARES = new Set("lt le gt ge".split(" "));
 const NEEDS = new Set([...COMPARES, ..."binary tonumber get set".split(" ")]);
@@ -80,15 +81,29 @@ export class Numbers {
   /** By the head of a loop and a register with a hunch, where the loop has that or a copy as an operand. */
   operands = new Map<Block, Map<Reg, (readonly [Block, RegInstr, Reg])[]>>();
   #marks: Uint16Array;
+  /** The calls of formulas that count as bitwise operators. */
+  #hashings = new Set<RegInstr>();
+  /** Next to a long formula, those whose slow path is the usual one for some data. That has to stay in its lane. */
+  detours = new Set<RegInstr>();
 
   /** "views" is of the source around the function. */
   constructor(
     private flow: Flow,
     public views: Views,
+    otherFunction: (id: number, maxSize: number) => Flow | undefined,
   ) {
     this.#marks = new Uint16Array(flow.types.length);
     const instrs = flow.blocks.flatMap(b => b.instrs);
-    if (!instrs.some(i => i.op === "binary")) return;
+    let hasLongFormula = false;
+    for (const i of instrs) {
+      const callee = i.op === "call" && i.x.known && otherFunction(i.x.known.id, MAX_FORMULA_SOURCE);
+      if (callee && givesBits(callee)) this.#hashings.add(i);
+      if (callee && isLongFormula(callee)) hasLongFormula = true;
+    }
+    const mayBeSlow = (i: RegInstr) =>
+      i.x === "%" || i.op === "next" || (i.op === "get" && !within(flow.types[i.args[1]], NUMBER));
+    if (hasLongFormula) this.detours = new Set(instrs.filter(mayBeSlow));
+    if (!this.#hashings.size && !instrs.some(i => i.op === "binary")) return;
     this.#findSources(instrs);
     this.#findUses(instrs.toReversed());
     for (const head of flow.blocks.filter(isLoopHead).reverse()) {
@@ -206,6 +221,7 @@ export class Numbers {
         for (const r of args) marks[r] |= AS_BITS | AS_NUMBER;
       if (this.#isElement(i)) marks[args[1]] |= isOfView(dst) ? AS_INDEX | AS_NUMBER : AS_INDEX;
       else if (readsCode(i)) marks[args[2]] |= AS_INDEX | AS_NUMBER;
+      else if (this.#hashings.has(i)) marks[dst] |= AS_NUMBER | FROM_OPERATOR;
       else if (positionOf(i)) marks[positionOf(i)!] |= AS_INDEX | AS_NUMBER;
       else if (math) for (const r of args.slice(2)) marks[r] |= math === "imul" ? AS_BITS | AS_NUMBER : AS_NUMBER;
       else if (op === "binary" && x !== "+") {
@@ -251,6 +267,7 @@ export class Numbers {
         const { op, dst, args } = i;
         if (op === "binary" && this.isNumber(dst)) (operators++, balance++);
         else if (readsCode(i) || mathCalledBy(i) || positionOf(i)) balance += 2;
+        else if (this.#hashings.has(i)) ((operators += MIN_OPERATORS), (balance += MIN_OPERATORS));
         else if (this.#isElement(i)) balance += +this.isNumber(args[1]);
         else if (!FREE.has(op) && !COMPARES.has(op)) {
           const isOfNumber = this.isNumber(op === "set" || op === "store" ? args.at(-1)! : dst);
@@ -303,7 +320,7 @@ export class Numbers {
       b.instrs.flatMap(i => (i.op === "mov" ? [] : i.args.map(a => [b, i, a] as const))),
     );
     let tries = 4 * MAX_HUNCHES;
-    const computing = instrs.filter(i => i.op !== "call" || readsCode(i));
+    const computing = instrs.filter(i => i.op !== "call" || readsCode(i) || this.#hashings.has(i));
     for (const r of new Set(computing.flatMap(i => (i.op === "set" ? i.args.slice(0, 2) : i.args)))) {
       if (hunches.size === MAX_HUNCHES || !tries) break;
       if (constants[r] || slots.has(r) || r <= this.flow.lowering.sentValue || !this.flow.crossesBlocks[r]) continue;
@@ -326,7 +343,7 @@ export class Numbers {
       // A counter has no box, but neither has it the bounds that show a result to be exact.
       if (within(types[r], INTEGER)) mixed.some(a => isSame(a)) && hunches.set(r, INDEX);
       else if (isObject) hunches.set(r, REFERENCE);
-      else if (changes && isAlways(r, i => BITWISE.has(i.x))) hunches.set(r, SHORT);
+      else if (changes && isAlways(r, i => BITWISE.has(i.x) || this.#hashings.has(i))) hunches.set(r, SHORT);
       else if (changes && isAlways(r, isStep)) hunches.set(r, INDEX);
       else hunches.set(r, this.isInteger(r) ? this.bitsOf(r) : ANY_NUMBER);
     }
@@ -334,8 +351,12 @@ export class Numbers {
   }
 }
 const found = new WeakMap<Flow, Numbers>();
-export const numbersOf = (flow: Flow, viewsNear: (position: number) => Views) =>
-  found.get(flow) ?? found.getOrInsert(flow, new Numbers(flow, viewsNear(flow.lowering.fn.node.start)));
+export const numbersOf = (
+  flow: Flow,
+  viewsNear: (position: number) => Views,
+  otherFunction: (id: number, maxSize: number) => Flow | undefined,
+) =>
+  found.get(flow) ?? found.getOrInsert(flow, new Numbers(flow, viewsNear(flow.lowering.fn.node.start), otherFunction));
 
 /** In the order of their tags. */
 export const VIEWS = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64".split(" ");

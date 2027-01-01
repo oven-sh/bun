@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Refuse, Inherit, List, Get, Set, Call, New, Watch, Advance, UsualObject, Object, Record, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "refuse"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "new"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "record"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, Operations, UsualClasses, RunJob, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, MoveTimer, NoteInstance, GiveProperty, CloseOriginal, Operations, UsualClasses, RunJob, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -183,6 +183,7 @@ struct Bridge {
     B has_returned { false };
     // See "shared_string". The first counts from the last use as a key.
     u32 crossings { 0 }, uses_as_key { 0 };
+    // If the text is a copy, this is its cell from "copy_by_content", if any.
     JSC::Weak<JSC::JSString> latest {};
     inline B is_used_by_engine(void) const;
   } long_strings[4];
@@ -231,7 +232,7 @@ struct Bridge {
     B is_copied_often(void) const { return string && copies > (STRESSING ? 2u : 16u); }
   };
   HashMap<JSC::JSString*, CrossedText> crossed_texts;
-  u32 text_crossings { 0 };
+  u32 text_crossings { 0 }, most_crossed_texts { 256 };
   // No more of them stay through a collection than there are keys.
   B is_recent(const CrossedText& text) const { return text_crossings - text.crossing < std::size(long_keys); }
   // The second is about what the latest literal takes.
@@ -314,7 +315,7 @@ struct Bridge {
   // See `guarded_reaction`.
   JSC::NativeExecutable* reactor { nullptr };
   // See stepping.h.
-  JSObject *watchers[3] {}, *step_in_form { nullptr };
+  JSObject *watchers[4] {}, *step_in_form { nullptr };
   u64 form_entries { 0 }, most_form_entries { 0 }, crumbs { 0 }, chunks_to_share { 0 };
   // A chunk that has crossed as a copy and has had no handle since, and what it was given to. The engine's next collection ends it.
   struct Copy { JSObject *view, *entrance; u32 version; B goes_back; } *copies { nullptr }, latest_copy {};
@@ -335,6 +336,21 @@ struct Bridge {
   struct Storage { RefPtr<JSC::ArrayBuffer> buffer; JSC::Strong<JSObject> view; };
   HashMap<void*, Storage> recent_bytes, earlier_bytes;
   u64 recent_size { 0 };
+  // See "copy_by_content".
+  struct SentCopies {
+    // By a hash of all of their characters.
+    HashMap<u64, JSC::Weak<JSC::JSString>> cells;
+    // By one of their samples.
+    std::bitset<4096> are_kept;
+    // One that has been sent again before any collection.
+    JSC::Weak<JSC::JSString> on_trial;
+    u64 most_cells { 0 }, misses_left { 0 };
+    // Anyone may have chosen the texts. Which of them have the same hash tells much about the seed, but nothing about the salt.
+    static u64 secret(void) { return STRESSING ? 0 : WTF::cryptographicallyRandomNumber<u64>(); }
+    u64 seed { secret() }, salt { secret() };
+  }* sent_copies { nullptr };
+  i32 until_pick { 1 << 16 };
+  B has_kept_copies { false };
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -377,11 +393,27 @@ INLINE B is_last_owner(const String& text) {
 }
 // As the ASCII of a file, which is read into a longer string.
 INLINE B is_last_part(const String& text) { return text.impl()->hasOneRef() && text.impl()->isSubString() && !text.impl()->isAtom() && is_last_owner(whole_of(*text.impl())); }
+// As the text that Rust has decoded. The last word of an external string is its context.
+INLINE B is_last_adopter(const String& text) {
+  static_assert(sizeof(WTF::ExternalStringImpl) == sizeof(StringImpl) + sizeof(WTF::ExternalStringImplFreeFunction) + sizeof(void*));
+  auto& impl = *text.impl();
+  return impl.hasOneRef() && impl.isExternal() && !impl.isAtom() && ((void**)((P)&impl + sizeof(WTF::ExternalStringImpl)))[-1] == &::Bun::adoptedCharacters;
+}
+RARE B lacks_memory_for_copy(i64 size), may_lack_memory_for_copy(i64 size);
+// It uses up the characters only if they would not fit twice. A copy is faster, since the next file takes the same pages.
+RARE P str_of_huge(const String& text) {
+  waiting_frame = 0;
+  P s = str_new(text.length(), !text.is8Bit()), from = characters_of(text);
+  u64 size = text.sizeInBytes();
+  B is_spent = (is_last_owner(text) || is_last_part(text) || is_last_adopter(text)) && mi_is_in_heap_region(from);
+  return is_spent && lacks_memory_for_copy(size) ? hand_over(DATA(s), from, size) : copy_bytes(DATA(s), from, size), s;
+}
+INLINE P str_of_result(const String& text) { return UNLIKELY(text.length() > HUGE_TEXT) && may_lack_memory_for_copy(text.sizeInBytes()) ? str_of_huge(text) : str_of(text); }
 // Of what a native has made. Nothing may read that afterwards.
 RARE P str_of_spent(String&& given, u64 all = 0) {
   String text = WTF::move(given);
   P from = characters_of(text);
-  if (!(is_last_owner(text) || (all && is_last_part(text))) || !mi_is_in_heap_region(from)) return str_of(text);
+  if (!(is_last_owner(text) || (all && is_last_part(text))) || !mi_is_in_heap_region(from)) return str_of_result(text);
   P s = str_new(text.length(), !text.is8Bit());
   return hand_over(DATA(s), from, text.sizeInBytes(), all), s;
 }
@@ -781,6 +813,53 @@ static String earlier_text(P s, B is_shared, JSC::Weak<JSC::JSString>*& place) {
   }
   return place = &entry.text, String();
 }
+// Takes a flat string.
+static B has_same_characters(JSC::JSString* cell, P s) {
+  StringView text(*cell->getValueImpl());
+  return text.length() == LEN(s) && IS_WIDE(s) != text.is8Bit() && !memcmp(text.rawCharacters(), DATA(s), text.sizeInBytes());
+}
+// On average, one in 64 copies of this size or more is picked. The chance of a smaller one goes by its size.
+constexpr i32 PICKED_BYTES = 8 << 10;
+OUTLINE JSC::JSString* find_or_copy(P s) {
+  constexpr u64 MISSES = 256;
+  auto& vm = BRIDGE.realm->vm();
+  auto& all = *(BRIDGE.sent_copies = BRIDGE.sent_copies ?: new Bridge::SentCopies);
+  u64 bytes = (u64)LEN(s) << IS_WIDE(s);
+  auto is_kept = all.are_kept[hash_of_samples(DATA(s), bytes) % all.are_kept.size()];
+  // Some order of texts would defeat any count. With little memory, there is no time to wait for chance.
+  if (BRIDGE.until_pick < 0) BRIDGE.until_pick = STRESSING || program.inspects || is_known_not_to_fit(2 * engine_size()) ? 0 : vm.random().getUint32() % (128 * PICKED_BYTES);
+  else if (!is_kept && !all.misses_left) return nullptr;
+  // Under stress, different texts often have the same.
+  u64 hash = highway_xxhash3_64((u8*)DATA(s), bytes, all.seed) ^ all.salt, key = 1 + (STRESSING ? hash % 64 : hash / 2 + IS_WIDE(s));
+  if (all.on_trial && vm.heap.isMarked(all.on_trial.get())) all.on_trial.clear(), all.misses_left = MISSES, BRIDGE.has_kept_copies = true;
+  if (auto* cell = all.cells.get(key); cell && has_same_characters(cell, s)) {
+    if (is_kept) return cell;
+    if (vm.heap.isMarked(cell)) is_kept = BRIDGE.has_kept_copies = true;
+    else if (!all.on_trial) all.on_trial = JSC::Weak(cell);
+    // Others may take turns with it or follow it, and would each have to wait for their chance.
+    return all.misses_left = MISSES * BRIDGE.has_kept_copies, cell;
+  }
+  all.misses_left -= !!all.misses_left;
+  if (all.cells.size() >= all.most_cells) {
+    // An entry adds up to a quarter to a short copy, which may never be sent again. So only some thousands of those have one.
+    u32 most = STRESSING ? 32 : 8192;
+    auto is_old = [&](auto& cell) { return cell && vm.heap.isMarked(cell.get()); };
+    // Most of the young ones are garbage already, and must not push out those that the engine keeps.
+    B is_full = all.cells.size() > most, spares_old = is_full && 2 * std::count_if(all.cells.begin(), all.cells.end(), [&](auto& entry) { return is_old(entry.value); }) <= most;
+    all.cells.removeIf([&](auto& entry) {
+      return !entry.value || (is_full && entry.value->length() < PICKED_BYTES && !(spares_old && is_old(entry.value)) && vm.random().getUint32() % 4);
+    });
+    all.most_cells = 2 * all.cells.size() + 64;
+  }
+  auto* cell = JSC::jsString(vm, text_of(s).releaseImpl());
+  return all.cells.set(key, JSC::Weak(cell)), cell;
+}
+// The engine may keep a copy each time that a text crosses, and enough other texts push it out of any table of the recent ones.
+// So a few copies, picked by chance, can be found for as long as the engine has them. If one outlasts a collection and is sent again,
+// so can the next few, and all later ones with the same samples. This takes a flat string, and returns a cell with its characters, or null if it is left out.
+INLINE JSC::JSString* copy_by_content(P s) {
+  return UNLIKELY((BRIDGE.until_pick -= i64_min((u64)LEN(s) << IS_WIDE(s), PICKED_BYTES)) < 0 || BRIDGE.has_kept_copies) ? find_or_copy(s) : nullptr;
+}
 // The cell may be null.
 static Bridge::LongKey& remember_key(P s, const String& atom, JSC::JSString* cell) {
   auto& all = BRIDGE.long_keys;
@@ -957,7 +1036,14 @@ OUTLINE void update_original(JSObject* o) {
   BRIDGE.depth++, call_part(PART(Update), { o, JSC::jsNumber(is_ahead * kind), JSC::jsBoolean(has_properties) }), BRIDGE.depth--;
   scope.clearExceptionExceptTermination();
 }
+OUTLINE void share_closing(JSObject* o, Bun::PropertyChange change) {
+  if (!is_copy(o)) return;
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
+  BRIDGE.depth++, call_part(PART(CloseOriginal), { o, JSC::jsNumber((u8)change) }), BRIDGE.depth--;
+  scope.clearExceptionExceptTermination();
+}
 OUTLINE void share_property(JSObject* o, UniquedStringImpl* key, Bun::PropertyChange change) {
+  if (!key) return share_closing(o, change);
   auto& vm = o->vm();
   unsigned attributes = 0;
   // The structure has neither the elements nor the "lastIndex" of a pattern.
@@ -1158,7 +1244,7 @@ struct Message {
   INLINE JSC::JSString* string(P s) { return (u64)s < HEAP ? constant(s).string.get() : string_of_heap(s); }
   OUTLINE JSC::JSString* string_of_heap(P s) {
     if (auto* sum = UNLIKELY(is_rope(s)) && may_be_common(LEN(s), IS_WIDE(s)) ? sum_for_engine(s) : nullptr) return sum;
-    if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
+    if (CHARS(s); LEN(s) < 1024) return (LEN(s) > MAX_COPIED ? copy_by_content(s) : nullptr) ?: JSC::jsString(BRIDGE.realm->vm(), text_of(s).releaseImpl());
     // The engine has the last few lengths only as ropes.
     if (std::span units((const char16_t*)DATA(s), LEN(s)); IS_WIDE(s) && !StringImpl::isValidLength<char16_t>(units.size()))
       return JSC::jsString(BRIDGE.realm, String(units.first(1024)).impl(), String(units.subspan(1024)).impl());
@@ -1174,17 +1260,22 @@ struct Message {
       SetForScope borrows(BRIDGE.may_borrow_room, true);
       B is_in_common = may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared);
       String text;
+      JSC::JSString* copy = nullptr;
       if (!is_in_common && !is_shared)
-        for (auto& entry : all) if (text.isNull() && has_equal_copy(entry, s)) text = WTF::move(entry.text), *(found = &entry) = {};
+        for (auto& entry : all) if (text.isNull() && has_equal_copy(entry, s)) text = WTF::move(entry.text), copy = entry.latest.get(), *(found = &entry) = {};
       if (text.isNull()) forget_long(*found), text = earlier_text(s, is_in_common || is_shared, place);
+      if (text.isNull() && !is_in_common && !is_shared && (copy = copy_by_content(s))) text = copy->getValueImpl();
       if (text.isNull()) text = is_in_common ? common_text(s, LEN(s)) : is_shared ? share_text(s) : text_of(s);
       // The crossing counts all the same.
       else if (is_in_common) count_common_text(s, LEN(s));
       else if (is_shared) BRIDGE.shared_text_bytes += text.sizeInBytes();
       *found = { s, WTF::move(text) };
+      if (UNLIKELY(copy)) found->latest = JSC::Weak(copy);
     }
     std::rotate(all, found, found + 1);
-    auto* cell = all->text.impl()->isExternal() ? shared_string(*all) : JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    // A copy is only found by its cell, so that has to be the one that the engine keeps.
+    auto* cell = all->text.impl()->isExternal() ? shared_string(*all) : all->latest.get() ?: JSC::jsString(BRIDGE.realm->vm(), all->text.impl());
+    if (STRESSING && all->latest && !all->text.impl()->isExternal() && !WTF::equal(cell->getValueImpl(), all->text.impl())) die("the engine's copy of a string has other characters");
     if (place) *place = JSC::Weak(cell);
     return cell;
   }
@@ -1543,10 +1634,18 @@ static P shared_copy(P s) {
   if (LEN(s) <= MAX_COPIED || !shares_long_texts(0)) return s;
   return shared_long_text(IS_WIDE(s) ? StringView(std::span((const char16_t*)DATA(s), LEN(s))) : std::span((const Latin1Character*)DATA(s), LEN(s)), nullptr, s);
 }
+// The other tables do not see the crossings that this one answers. So a copy that the program keeps must not be forgotten while it can cross again.
+RARE void forget_dead_texts(void) {
+  auto& all = BRIDGE.crossed_texts;
+  all.removeIf([](auto& entry) { return !entry.value.cell || !entry.value.string; });
+  // Each collection reads all entries. A copy has pages of its own, but any number of equal cells may share it.
+  if (all.size() > 256 + i64_min(state.used_pages, 4096)) all.clear();
+  BRIDGE.most_crossed_texts = 2 * all.size() + 256;
+}
 // To compare or copy the characters again would make each crossing take as long as the first.
 static P text_of_cell(const String& text, JSC::JSString* cell, auto find_equal) {
   auto& all = BRIDGE.crossed_texts;
-  if (all.size() >= 256 && !all.contains(cell)) all.clear();
+  if (all.size() >= BRIDGE.most_crossed_texts) forget_dead_texts();
   auto& known = all.add(cell, Bridge::CrossedText {}).iterator->value;
   // A dead one may have had the same address.
   B is_new = !known.cell;
@@ -1821,7 +1920,7 @@ OUTLINE JSValue guarded_reaction(JSValue receiver, JSValue on_value, JSValue on_
   auto* guard = JSC::JSFunctionWithFields::create(vm, BRIDGE.realm, BRIDGE.reactor);
   return guard->setField(vm, REACTION, on_value), guard->setField(vm, FALLBACK, on_error), guard;
 }
-static JSValue watch_promise(JSValue promise, JSValue follower, B is_gift), advance_stream(JSValue follower, JSValue next, JSValue source);
+static JSValue watch_promise(JSValue promise, JSValue follower, JSValue is_gift), advance_stream(JSValue follower, JSValue next, JSValue source);
 // As "serve" of engine.js. No operation is replaced once the program runs.
 static JSValue call_operation(Bridge::Constant& name, const JSC::ArgList& values) {
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
@@ -1869,7 +1968,7 @@ static JSValue perform(Bridge::Constant& operation, B is_question, JSC::MarkedAr
     return JSValue(o).putInline(realm, key, values.at(3), slot), JSC::jsUndefined();
   }
   scope.release();
-  if (o && word == Word::Watch) return watch_promise(o, values.at(2), values.at(3).isTrue());
+  if (o && word == Word::Watch) return watch_promise(o, values.at(2), values.at(3));
   if (o && word == Word::Advance) return advance_stream(o, values.at(2), values.at(3));
   // It may be too long for the arguments of a call.
   if (JSC::ArgList items; word == Word::List) return JSC::ArgList(values).getSlice(1, items), JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, items);
@@ -2246,7 +2345,7 @@ BINDING(give) {
   return ARGUMENT(0);
 }
 BINDING(isTree) { return JSC::jsBoolean(is_tree(ARGUMENT(0))); }
-BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()); }
+BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
 BINDING(advance) { return advance_stream(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
 // Takes the "next" of a form's iterators, and how many entries may cross as copies if the heap cannot grow by much.
 BINDING(expectForms) { return JSC::gcProtect(BRIDGE.step_in_form = JSC::asObject(ARGUMENT(0))), BRIDGE.most_form_entries = ARGUMENT(1).asNumber(), JSC::jsUndefined(); }
@@ -2817,6 +2916,22 @@ static void host_warn_of_preloads(i64 reads_disk) {
   const char* what = heldEntry.stage == HeldEntry::Expected ? "this program may miss what a preload does to globals and built-ins" : "a preload may run late or not at all, and this program may miss its changes";
   fprintf(stderr, "warn: %s. Build with \"%s--without system,inference\" to make it apply\n", what, reads_disk ? "" : "--allow-code-from-disk ");
 }
+// Whether the engine's console would print plain data as "Printer" of process.js does, and at once.
+static B host_prints_plainly(u64 fd) {
+  if (!is_connected() || has_preloads() || BRIDGE.realm->inspectable() || !Bun__ConsoleObject__isPlain(BRIDGE.realm, fd == 2)) return false;
+  auto* realm = uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm);
+  auto& vm = realm->vm();
+  using enum Bun::DiagnosticsHook;
+  for (auto hook : { ConsoleLog, ConsoleInfo, ConsoleDebug, ConsoleWarn, ConsoleError })
+    if (realm->diagnosticsHook(hook)) return false;
+  // Any other search may allocate in the engine's heap, which takes its stack.
+  auto has = [](JSObject* o, const JSC::Identifier& key) { return o && JSC::isValidOffset(o->structure()->getConcurrently(key.impl())); };
+  // These are made when they are first needed.
+  auto prototype_of = [](JSC::Structure* structure) { return structure ? structure->storedPrototypeObject() : nullptr; };
+  for (JSObject* prototype : { (JSObject*)realm->objectPrototype(), (JSObject*)realm->arrayPrototype(), prototype_of(realm->mapStructureConcurrently()), prototype_of(realm->setStructureConcurrently()), prototype_of(realm->dateStructureConcurrently()) })
+    if (has(prototype, WebCore::builtinNames(vm).inspectCustomPublicName())) return false;
+  return !has(realm->objectPrototype(), JSC::Identifiers::toStringTagSymbol()) && realm->mapIteratorProtocolWatchpointSet().isStillValid() && realm->setIteratorProtocolWatchpointSet().isStillValid();
+}
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }
@@ -2950,12 +3065,17 @@ static V host_get_member(P handle, Key key) {
 INLINE JSC::JSArrayBufferView* view_at(u64 id) { return dynamicDowncast<JSC::JSArrayBufferView>(BRIDGE.hosts[id].get()); }
 INLINE JSC::JSArrayBufferView* real_view_at(u64 id) { return BRIDGE.hosts[id].is_parked() ? nullptr : view_at(id); }
 // In bytes. Negative if it is no view, or with `only_bytes` no Uint8Array.
-// Mode 1 only takes a Uint8Array. Mode 2 only asks whether it is a view, however large. Mode 3 also takes one that is better left to the engine.
+// Mode 1 only takes a Uint8Array that is not detached. Mode 2 only asks whether it is a view, however large. Mode 3 also takes one that is better left to the engine.
+// Mode 4 is as mode 2, but refuses a detached view.
 static i64 host_view_size(u64 id, u64 mode) {
   auto* view = view_at(id);
   if (mode == 2) return view ? 0 : -1;
   if (mode == 3) return view && view->byteLength() <= (u64)MAX_BYTES ? view->byteLength() : -1l;
-  return view && (!mode || view->type() == JSC::Uint8ArrayType) && view->byteLength() <= (u64)(program.realm ? MAX_LENGTH : MAX_BYTES) ? view->byteLength() : -1l;
+  if (mode == 4) return view && !view->isDetached() ? 0 : -1;
+  if (!view || (mode && view->type() != JSC::Uint8ArrayType)) return -1;
+  u64 size = view->byteLength();
+  if (!size) return mode && view->isDetached() ? -1 : 0;
+  return size <= (u64)(program.realm ? MAX_LENGTH : MAX_BYTES) ? size : -1l;
 }
 // Gives its bytes to an empty Buffer, for as long as the engine does not run. Returns whether it did.
 static B host_view_lend(u64 id, P to) {
@@ -2979,6 +3099,13 @@ static void host_view_move(u64 id, P to) {
 }
 static void host_view_copy(u64 id, P to) {
   if (auto* view = view_at(id); view && view->byteLength()) memmove(BYTES_OF(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));
+}
+// As "bytes_move", from all of a view.
+static i64 host_view_write(P target, u64 at, u64 id) {
+  auto* view = view_at(id);
+  u64 count = view && at < LEN(target) ? std::min<u64>(view->byteLength(), LEN(target) - at) : 0;
+  if (count) memmove(BYTES_OF(target) + at, view->vector(), count);
+  return count;
 }
 // False unless it is an element of a typed array of numbers.
 static B host_set_byte(P handle, u64 n, f64 x) {

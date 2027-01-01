@@ -63,7 +63,7 @@ export const patches: Area["patches"] = {
         try { return (isForOneCall = true), new ctor(opts); } finally { isForOneCall = false; }
       }
       function needChunk(self) {
-        if (self._outBuffer === noChunkYet) self._outBuffer = Buffer.allocUnsafe(Z_DEFAULT_CHUNK);
+        if (self?._outBuffer === noChunkYet) self._outBuffer = Buffer.allocUnsafe(Z_DEFAULT_CHUNK);
       }
       $&`,
     ],

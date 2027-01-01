@@ -198,6 +198,12 @@ class Printer {
     // Bun counts UTF-16 twice.
     return this.add(quoted, isWide ? width + quoted.length : width);
   }
+  argument(x, position, count) {
+    "use shared";
+    this.add(position ? " " : "", 0);
+    // Bun counts the bytes of what might be a format.
+    return typeof x === "string" && position < count - 1 ? this.add(x, $c_str_utf8_size(x)) : this.value(x);
+  }
   value(x) {
     "use shared";
     if (typeof x === "string") return this.depth ? this.quoted(x, x.length) : this.add(x, x.length);
@@ -229,6 +235,8 @@ class Printer {
           : $is(x, "array")
             ? !$isSparse(x) && x.length <= 100 && $prototypeOf(x) === Array.prototype && this.list(x) && "Array"
             : !$is(x, "indexed") &&
+              !$hasOwn(x, "constructor") &&
+              (__open || $raw("peek", x, "constructor") === Object) &&
               x.constructor === Object &&
               $prototypeOf(x) === Object.prototype &&
               this.record(x) &&
@@ -342,8 +350,9 @@ function formatted(items) {
 }
 function printObjects(fd, items) {
   const printer = new Printer();
-  let isPlain = !__mentions.groups && !engineLeads && !hasFormats(items, 0) && !mayHaveColors(fd);
-  for (let i = 0; isPlain && i < items.length; i++) isPlain = printer.add(i ? " " : "", 0) && printer.value(items[i]);
+  let isPlain = !__mentions.groups && items.length < 256 && !hasFormats(items, 0);
+  isPlain &&= engineLeads ? !__open && $c_host_prints_plainly(fd) : !mayHaveColors(fd);
+  for (let i = 0; isPlain && i < items.length; i++) isPlain = printer.argument(items[i], i, items.length);
   isPlain ? $c_sys_write(fd, `${printer.text}\n`) : showTo(fd === 1 ? console.log : console.error, console, ...items);
 }
 /** That of open/printing.js also takes the name of the method. */

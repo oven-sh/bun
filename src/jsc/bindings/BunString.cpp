@@ -999,12 +999,17 @@ WTF::String BunString::transferToWTFString() &&
     return WTF::String();
 }
 
+// Its address is the context of the external strings that free their characters. See is_last_adopter in static_tier/bridge.h.
+namespace Bun {
+char adoptedCharacters;
+}
+
 extern "C" BunString BunString__createExternalGloballyAllocatedLatin1(
     const Latin1Character* bytes,
     size_t length)
 {
     ASSERT(length > 0);
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ bytes, length }, nullptr, [](void*, void* ptr, size_t) {
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ bytes, length }, &Bun::adoptedCharacters, [](void*, void* ptr, size_t) {
         // `bytes` came from a Rust `Vec` (the global allocator); free with
         // `defaultAllocatorFree` so it agrees with the `#[global_allocator]`.
         Bun::defaultAllocatorFree(ptr);
@@ -1017,7 +1022,7 @@ extern "C" BunString BunString__createExternalGloballyAllocatedUTF16(
     size_t length)
 {
     ASSERT(length > 0);
-    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ bytes, length }, nullptr, [](void*, void* ptr, size_t) {
+    Ref<WTF::ExternalStringImpl> impl = WTF::ExternalStringImpl::create({ bytes, length }, &Bun::adoptedCharacters, [](void*, void* ptr, size_t) {
         // `bytes` came from a Rust `Vec` (the global allocator); free with
         // `defaultAllocatorFree` so it agrees with the `#[global_allocator]`.
         Bun::defaultAllocatorFree(ptr);

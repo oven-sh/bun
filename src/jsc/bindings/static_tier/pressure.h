@@ -36,6 +36,8 @@ NO_ROOT i64 least_own;
 NO_ROOT B is_image_search_due;
 constexpr i64 PLENTY = 8l << 30;
 static B is_near_limit(void) { return STRESSING && stress.seed ? stress.seed & 1 : Natives::Memory::isNearLimit(known_level); }
+// A limit that the process is well beyond has turned out to be none.
+static B is_known_not_to_fit(i64 bytes) { return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < bytes; }
 // About the bytes that collecting both heaps has to read.
 static int64_t work_of_both(void) { return marking_work() + (is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0); }
 // The most that this process has had left since both heaps were last collected together.
@@ -95,6 +97,14 @@ RARE B has_memory_for(i64 bytes) {
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.room() - bytes > level.reserve || level.room() < 0;
 }
+// To measure here would make a server collect sooner.
+RARE B lacks_memory_for_copy(i64 size) {
+  if (STRESSING || !known_level.reserve) return STRESSING;
+  i64 left = known_level.left + known_level.own - Natives::Memory::ownBytes();
+  return left > -known_level.reserve && left - size < known_level.reserve;
+}
+// Before its cell is allocated, which may find the limit or collect.
+RARE B may_lack_memory_for_copy(i64 size) { return !known_level.reserve || lacks_memory_for_copy(size); }
 // For what can stop halfway. Other threads and the kernel get the other half.
 RARE i64 memory_to_spare(void) {
   if (STRESSING && stress.seed) return stress.below(4) ? PLENTY : stress.below(8 * PAGE);
@@ -323,4 +333,4 @@ static f64 sys_lull(void) {
   return until_end_of_refills(until_end_of_spell(until_ebb(wait)));
 }
 RARE void tell_of_descriptors(void);
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [](size_t size) -> bool { InHeap in_heap; return has_room_for_copy(size, false); }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, tell_of_descriptors, []() -> size_t { return is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0; }, make_room_for_threads, have_chunks_piled_up, release_chunks };
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [](size_t size) -> bool { InHeap in_heap; return has_room_for_copy(size, false); }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, tell_of_descriptors, []() -> size_t { return is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0; }, make_room_for_threads, have_chunks_piled_up, release_chunks, []() -> size_t { return still_allowed().least(); } };

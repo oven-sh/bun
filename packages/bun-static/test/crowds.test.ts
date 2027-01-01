@@ -357,24 +357,32 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     expect(await proc.stdout.text()).toBe("120 true\n");
   }, 60_000);
 
-  async function peakOfBrokenUploads(program?: string[]) {
+  async function askAfterBrokenUploads(path: string, program?: string[]) {
     using server = await start("http", undefined, program);
     const sockets = await times(400, server.connect);
     for (const socket of sockets) socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n");
     while ((await server.ask("/open")) < sockets.length);
     await server.fill(340);
     server.proc.kill("SIGSTOP");
+    // On a busy machine, its last poll could still find uploads that have not broken yet.
+    while (!readFileSync("/proc/" + server.proc.pid + "/stat", "utf8").includes(") T ")) await Bun.sleep(1);
     for (const socket of sockets) await new Promise(resolve => socket.write(Buffer.alloc(5e4), resolve));
     await Promise.all(sockets.map(socket => once(socket.resetAndDestroy(), "close")));
     server.proc.kill("SIGCONT");
     while (await server.ask("/open"));
-    return await server.ask("/peak");
+    return await server.ask(path);
   }
   test("uploads that break together are only in memory together where they are in Bun", async () => {
-    // The engine's node:http, which is Bun's, closes none of them before the end of the turn.
-    const plain = [bunExe(), join(import.meta.dir, "scarcity/crowds.mjs")];
-    const most = without === "inference" ? 400 : await peakOfBrokenUploads(plain);
-    expect(await peakOfBrokenUploads()).toBeLessThanOrEqual(most);
+    let most = 400;
+    if (without !== "inference") {
+      // The engine's node:http, which is Bun's, closes none of them before the end of the turn.
+      const [plain, sent] = [[bunExe(), join(import.meta.dir, "scarcity/crowds.mjs")], 400 * 5e4];
+      const held = await askAfterBrokenUploads("/held", plain);
+      expect(held).toBe(8 * sent);
+      // Half of the chunks may not have been collected yet. Bun has more of them left, but how many varies.
+      most = 340 + (held + sent / 2) / MB;
+    }
+    expect(await askAfterBrokenUploads("/peak")).toBeLessThanOrEqual(most);
   }, 60_000);
   test.skipIf(!hasDescriptors)(
     "thousands of those cost little more than with enough memory",

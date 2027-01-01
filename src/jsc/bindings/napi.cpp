@@ -1852,7 +1852,12 @@ extern "C" napi_status napi_object_freeze(napi_env env, napi_value object_value)
     Zig::GlobalObject* globalObject = toJS(env);
     NAPI_CHECK_TO_OBJECT(env, globalObject, object, toJS(object_value));
 
+    if (Bun::staticTierMakesCopies.load(std::memory_order_relaxed)) [[unlikely]] {
+        shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Closing);
+        NAPI_RETURN_IF_VM_EXCEPTION(env);
+    }
     objectConstructorFreeze(globalObject, object);
+    shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Freezing);
     NAPI_RETURN_IF_EXCEPTION(env);
 
     NAPI_RETURN_SUCCESS(env);
@@ -1865,7 +1870,12 @@ extern "C" napi_status napi_object_seal(napi_env env, napi_value object_value)
     Zig::GlobalObject* globalObject = toJS(env);
     NAPI_CHECK_TO_OBJECT(env, globalObject, object, toJS(object_value));
 
+    if (Bun::staticTierMakesCopies.load(std::memory_order_relaxed)) [[unlikely]] {
+        shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Closing);
+        NAPI_RETURN_IF_VM_EXCEPTION(env);
+    }
     objectConstructorSeal(globalObject, object);
+    shareWithStaticTier(napi_preamble_throw_scope__, object, {}, Bun::PropertyChange::Sealing);
     NAPI_RETURN_IF_EXCEPTION(env);
 
     NAPI_RETURN_SUCCESS(env);

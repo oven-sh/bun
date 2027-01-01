@@ -157,6 +157,11 @@ static P bytes_text(P bytes, u64 from, u64 to, B utf8) {
   if (from >= to) return EMPTY;
   return utf8 ? str_decode((u8*)BYTES_OF(bytes) + from, to - from) : str_latin1(BYTES_OF(bytes) + from, to - from);
 }
+// For bytes that have just been decoded into this text, and that nothing will read again.
+static void bytes_give_way(P bytes, P text) {
+  if (u64 size = LEN(bytes), room = (u64)LEN(text) << IS_WIDE(text); room)
+    hand_over_by(BYTES_OF(bytes), size, size, [&](u64, u64 end) { return DATA(text) + (room - 1) * end / size; });
+}
 // There are 16 digits or 64.
 static P bytes_digits(P bytes, u64 from, u64 to, P digits, B pads) {
   to = std::min<u64>(to, LEN(bytes));
@@ -578,6 +583,7 @@ BEGIN_UNSANITIZED
 #include "dangling.h"
 END_UNSANITIZED
 #include "borrowers.h"
+#include "sweeping.h"
 #include "joint.h"
 #include "pending.h"
 #include "webassembly.h"

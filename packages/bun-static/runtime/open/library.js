@@ -179,7 +179,7 @@ const optionsIfSeen = options =>
     : options;
 /** By buffer: how many calls are writing it to a file. */
 const writersOfBuffers = new Map();
-function keepAttached(bytes, receive) {
+function keepAttached(bytes, receive, endsAtOnce) {
   if (!$is(bytes, "typed")) return receive;
   const buffer = bufferOf(bytes);
   const count = change => {
@@ -187,7 +187,7 @@ function keepAttached(bytes, receive) {
     writers ? writersOfBuffers.set(buffer, writers) : writersOfBuffers.delete(buffer);
     if (engineLeads && exposedIds.has(buffer)) engine("pin", buffer, writers > 0 || isEmbeddedMemory(buffer));
   };
-  return (count(1), length => void (soon(() => count(-1)), receive(length)));
+  return (count(1), length => void (endsAtOnce ? count(-1) : soon(() => count(-1)), receive(length)));
 }
 const isOnThread = buffer => writersOfBuffers.size > 0 && writersOfBuffers.has(buffer);
 /** See ../wasm.js. */

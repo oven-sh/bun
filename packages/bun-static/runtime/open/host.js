@@ -650,6 +650,8 @@ function serveObject(request, o, values) {
       return listInEngine(listOnly(name ? $c_dyn_added_keys(o) : ownKeys(o)));
     case Op.DECORATIONS:
       return listDecorations(o);
+    case Op.ORIGINAL:
+      return o;
   }
   // If the program deletes it, so must the copy.
   if (isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;

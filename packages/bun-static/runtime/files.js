@@ -652,7 +652,7 @@ const readerOfEngine = () => __module("node:fs/promises").readFile;
 const dataToWrite = (data, encoding) =>
   typeof data === "string" && isUTF8(encoding ?? "utf8") && $c_str_is_plain(data) ? data : bytesOf(data, encoding);
 /** As in Bun, a transfer only copies their buffer until the call has ended. Returns the receiver of its reply. */
-const keepAttached = (bytes, receive) => receive;
+const keepAttached = (bytes, receive, endsAtOnce) => receive;
 const threadedWriter = (name, usual) => (done, fail, path, data, options) => {
   const [flags, mode] = [openFlags(flagIn(options, usual) ?? usual) | 0, numberOnly(modeIn(options) ?? 0o666) | 0];
   const [bytes, receive] = [dataToWrite(data, encodingIn(options)), replyTaker(fail, () => done(undefined))];

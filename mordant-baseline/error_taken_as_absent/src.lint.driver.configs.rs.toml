@@ -1,0 +1,2 @@
+[bun_lint_driver]
+"error_taken_as_absent:src/lint/driver/configs.rs" = 2

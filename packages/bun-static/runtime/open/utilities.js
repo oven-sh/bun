@@ -113,7 +113,7 @@ function cloneLeaf(x, copies) {
     : $prototypeOf(x) === ArrayBuffer.prototype && $hasOwn(x, "$$bytes") && !isSharedBuffer(x) && !x.$$detached
       ? cloneOfBytes(x.$$bytes)
       : $prototypeOf(x) === RegExp.prototype && $hasOwn(x, "$$pattern") && regExpLiteral(x.$$pattern);
-  return copy ? ($call(MAP_SET, copies, x, copy), $any(copy)) : copies;
+  return copy ? (noteClone(copies, x, $any(copy)), $any(copy)) : copies;
 }
 function cloneOfView(view, copies) {
   const C = VIEWS[view.$$kindOfArray];

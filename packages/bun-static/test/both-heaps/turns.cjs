@@ -46,6 +46,13 @@ function side() {
         return error.name;
       }
     },
+    catchAndKeep(size) {
+      try {
+        for (;;) kept.push(new Uint8Array(size));
+      } catch (error) {
+        return error.name;
+      }
+    },
     workAfterErrors() {
       let sum = 0;
       for (let round = 0; round < 3; round++) {
@@ -210,6 +217,15 @@ const cases = {
     return [engine.drop(), engine.fill(20, 1)];
   },
   firstCollection: () => [engine.catchAndDrop(200_000)],
+  async dueWhileFull() {
+    const pauses = process.argv[3] === "between";
+    const name = engine.catchAndKeep(200_000);
+    for (let n = 0; n < 600; n++) {
+      program.keep(Array(125).fill(n + 0.5));
+      if (pauses) await n;
+    }
+    return [name, program.drop()];
+  },
   withinCall: () => (Bun.gc(true), [engine.workAfterErrors()]),
   tooManyLists: () => overfill("list"),
   tooManyBytes: () => overfill("bytes"),

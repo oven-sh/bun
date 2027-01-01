@@ -140,6 +140,8 @@ export interface SnapshotOptions {
   typesBodies?: boolean;
   /** Whether preloads run ahead of what is left of the top level. */
   awaitsPreloads?: boolean;
+  /** Whether the same statements have kept the time limit for an earlier plan, if only just. */
+  wasInTime?: boolean;
   /** As in the options of the build. A program in parts has that in its header. */
   inlinesFiles?: boolean;
   /** Whether there are dynamic objects. */
@@ -402,6 +404,12 @@ const BUILD_SCRIPT = "build:program";
 const ENV = "(__build_code,__build_value)=>eval(__build_code)";
 /** In milliseconds. It includes the engine's compiling of the script. */
 const timeLimit = (source: string) => 5000 + Math.floor(source.length / 200);
+/** How many times as long a run may take on a busy machine. */
+const MAX_SLOWDOWN = 8;
+function timeOfThread() {
+  const { user, system } = process.threadCpuUsage();
+  return (user + system) / 1000;
+}
 /** A compiled compiler interprets the program. Once this many milliseconds are used up, it leaves the build to a JIT. */
 let patience = 300;
 /** In bytes of the engine's heap. More data takes minutes to compile, and is made about as fast as it is paged in. */
@@ -787,6 +795,8 @@ export class Snapshot {
   sharesHashes = false;
   leavesBytes = false;
   awaitsPreloads = false;
+  wasInTime = false;
+  #hasTimedOut = false;
   typesBodies = false;
   /** Whether `typesBodies` makes a difference. */
   hasBodies = false;
@@ -902,8 +912,19 @@ export class Snapshot {
     const preludeScript = new vm.Script(this.inRealm(prelude.script(prelude.statements)));
     const run = (statements: Node[], timeout?: number, known = 0) =>
       this.#run(intrinsics, preludeScript, program.script(statements), timeout, known);
+    const runInTime = (fitting: number) => {
+      const limit = timeLimit(source);
+      for (let slowdown = this.wasInTime ? MAX_SLOWDOWN : 1; ; slowdown *= 2) {
+        const before = timeOfThread();
+        const count = run(program.statements, slowdown * limit, fitting);
+        if (!this.#hasTimedOut) return count;
+        // Otherwise it has mostly waited for a processor.
+        clock.hasRunOut ||= slowdown === MAX_SLOWDOWN || timeOfThread() - before > limit / 2;
+        if (clock.hasRunOut) return count;
+      }
+    };
     const runAll = (fitting = 0) => {
-      let count = run(program.statements, timeLimit(source), fitting);
+      let count = runInTime(fitting);
       if (!this.avoidsHoles || !hasManyHoles(this, program.main)) return count;
       while (fitting < count) {
         const tried = (fitting + count + 1) >> 1;
@@ -1740,6 +1761,7 @@ export class Snapshot {
     if (timeout) holdsTooMuch = watchHeap(heapLimit(this.source), fitting);
     if (timeout && HOME.compiler) timeout = Math.ceil((patience += this.source.length / 2000));
     const started = performance.now();
+    this.#hasTimedOut = false;
     try {
       vm.runInContext(`/^/.test("")`, context);
       [this.#script, this.#mender] = [program, undefined];
@@ -1751,7 +1773,7 @@ export class Snapshot {
     } catch (error: any) {
       if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
       if (HOME.compiler) throw new ToolFailure("the program needs a JIT");
-      clock.hasRunOut = true;
+      this.#hasTimedOut = true;
     }
     isInProgram = false;
     if (timeout) patience = Math.max(1, patience - (performance.now() - started));

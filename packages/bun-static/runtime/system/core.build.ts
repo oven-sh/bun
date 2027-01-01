@@ -29,7 +29,14 @@ export const patches: Area["patches"] = {
       "if (!Duplex.prototype[method] || Duplex.prototype[method] === {}[method]) Duplex.prototype[method] =",
     ],
   ],
-  "internal/streams/writable": [["Number(kDestroyed !== 0)", "1"]],
+  "internal/streams/writable": [
+    ["Number(kDestroyed !== 0)", "1"],
+    // The callback of a failed write of TLS may end its request. That uncorks the socket, and the write would get a second callback.
+    [
+      "clearBuffer(this, state);",
+      `if ((state[kState] & kErrored) === 0 || !$$optional("./handles")?.isOverStream(this)) $&`,
+    ],
+  ],
   "internal/url": [[/\$bindgen\(/g, `require("support")["$$bindgen"](`]],
   "internal/util/deprecate": [[/const codesWarned = .*/, "const codesWarned = $$codesWarned();"]],
   "node:async_hooks": [

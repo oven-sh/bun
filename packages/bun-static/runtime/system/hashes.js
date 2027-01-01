@@ -25,7 +25,7 @@ function isText(name, x, isASCII) {
     x instanceof DataView || (x instanceof ArrayBuffer && require("node:util/types").isArrayBuffer(x) && x.detached)
       ? undefined
       : $typedArrayOf(x);
-  return bytes && (bytes.length || !bytes.buffer.detached)
+  return bytes && (bytes.length || !($prelude.isHost(x) || bytes.buffer.detached))
     ? $sys.bytesAreText(bytes, isASCII)
     : $leaveToEngine(`node:buffer.${name}`, x);
 }

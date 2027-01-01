@@ -83,14 +83,15 @@ static B put_copy(JSObject* o) {
 // In an open program, the source is its own follower. That of another follower is noted like a copy.
 INLINE JSObject* source_of_step(JSObject* follower) { return copy_of(follower) ? copy_of(follower)->entrance : follower; }
 
-enum class Watched { Value, Gift, Step };
+// The last is only a gift if its bytes are too few to be lent. See "isWorthLending" in node.js.
+enum class Watched { Value, Gift, Step, ShortGift };
 // Takes the value and the follower. For a step that goes on, the program gets 1 in place of true, and only the item.
 template<Watched kind> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES tell_follower(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) {
   JSValue values[] = { ARGUMENT(1), JSC::jsBoolean(true), ARGUMENT(0) };
   if (JSValue item = kind == Watched::Step ? item_of_step(values[2]) : JSValue(); item && !room_to_cross(item)) values[1] = JSC::jsNumber(1), values[2] = item;
   if (kind == Watched::Step && BRIDGE.copies) offer_copy(values[2], source_of_step(JSC::asObject(values[0])));
   if (is_too_long(values[2])) return JSValue::encode(call_part(PART(Refuse), { values[0] }));
-  if (kind == Watched::Gift && values[2].isObject()) JSC::gcProtect(BRIDGE.gift = JSC::asObject(values[2]));
+  if (JSObject* o = values[2].getObject(); o && (kind == Watched::Gift || (kind == Watched::ShortGift && bytes_behind(o) <= 1 << 20))) JSC::gcProtect(BRIDGE.gift = o);
   return JSValue::encode(Binding::make_request(realm, SETTLED_OP, std::size(values), [&](u64 n) { return values[n]; }));
 }
 template<Watched kind> static JSValue watch_as(JSValue given, JSValue follower) {
@@ -103,8 +104,10 @@ template<Watched kind> static JSValue watch_as(JSValue given, JSValue follower) 
   scope.release();
   return promise->performPromiseThenWithContext(realm->vm(), realm, watcher, PART(Reject), JSC::jsUndefined(), follower), JSC::jsUndefined();
 }
-static JSValue watch_promise(JSValue promise, JSValue follower, B is_gift) {
-  return is_gift ? watch_as<Watched::Gift>(promise, follower) : watch_as<Watched::Value>(promise, follower.isObject() ? follower : promise);
+// The last argument is a boolean, or a number for a short gift.
+static JSValue watch_promise(JSValue promise, JSValue follower, JSValue is_gift) {
+  if (is_gift.isNumber()) return watch_as<Watched::ShortGift>(promise, follower);
+  return is_gift.isTrue() ? watch_as<Watched::Gift>(promise, follower) : watch_as<Watched::Value>(promise, follower.isObject() ? follower : promise);
 }
 // To wait for a pending promise queues no job, so it needs no request. Returns whether it is one.
 static B host_watch(u64 id) {

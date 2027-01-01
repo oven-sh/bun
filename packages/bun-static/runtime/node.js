@@ -47,6 +47,10 @@ function nativeBytes(...call) {
 }
 /** For a codec, which reads its input where that is. Undefined also if the output finds no room. */
 function takeOutput(count) {
+  if (count && $c_native_has_room()) {
+    const bytes = $typed("Buffer", 0);
+    return ($c_native_take_room(bytes), bytes);
+  }
   const size = count ? $c_native_take_number(0) : Infinity;
   const fits = size <= HUGE || (size <= mostOutput(size) && $c_has_room_for_bytes(size >>> 0));
   const bytes = $typed("Buffer", fits ? size >>> 0 : 0);
@@ -262,10 +266,9 @@ Object.assign(HOST.Buffer, {
     );
     if (!$is(out, "typed")) return hostOnly(onBytes(concat, Buffer, list, length));
     let at = 0;
-    for (const given of list) {
-      const part = $is(given, "host") && isWorthLending(given) ? borrowedBytes(given) : localBytes(given);
+    for (const part of list)
       if ($is(part, "typed")) at = (at + $c_bytes_move(out, at, part, 0, part.length)) >>> 0;
-    }
+      else if ($is(part, "host")) at = (at + $c_host_view_write(out, at, idOf(part) | 0)) >>> 0;
     return out;
   },
 });

@@ -229,12 +229,12 @@ static bool turnHasTraffic;
 static uint64_t quietFrom;
 static uint32_t turns;
 static int64_t turnOfLoop() { return turns; }
-static void endTurn()
+static void endTraffic()
 {
-    turns++;
     if (std::exchange(turnHasTraffic, false))
         quietFrom = us_internal_coarse_ms() + afterTraffic;
 }
+static void endTurn() { turns++, endTraffic(); }
 // The open connections of acceptors.js.
 static BitVector* clients;
 void noteClient(int fd)
@@ -301,6 +301,17 @@ static void beforeInputOfPoll(us_poll_t* poll)
 }
 static bool usesFifthOfMemory() { return Memory::level.own > Memory::level.left / 4; }
 static bool hasMuchMemory() { return Memory::level.hasMoreThan(4l << 30); }
+// What is left under the nearest limit of any kind, and what the process has, or 0. To measure each time would put off the checks of the heap.
+static Value roomAndUse()
+{
+    if (!Memory::level.reserve)
+        Memory::measure(16 << 20);
+    int64_t own = Memory::ownBytes();
+    double room = Memory::level.reserve && Memory::level.room() > -Memory::level.reserve ? Memory::level.room() + Memory::level.own - own : 1ll << 50;
+    if (Memory::isLimited)
+        room = std::min<double>(room, Memory::runtime->stillAllowed());
+    return List { std::max(room, 0.0), static_cast<double>(own) };
+}
 // Takes the bytes that the measurement misses.
 static bool isShortOfMemory(int64_t unlisted)
 {
@@ -594,6 +605,8 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             lookAtEngine(loop), endTurn(), reviewTurn(true), answerThreads(), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
             beginTick(loop);
+            // The events stay until the next wait, so a collection just now has found them again. They are no traffic of the next turn.
+            endTraffic();
         });
 }
 
@@ -870,7 +883,7 @@ struct Overflow {
         auto& job = jobs.front();
         changes += job.isChange;
         // One that has begun must not start over.
-        if (!job.suspended && job.size() >= firstNumber && job.size() <= firstNumber + maxNumbers && (job.isPlain || isFileJob(job)))
+        if (!job.suspended && job.size() >= firstNumber && job.size() <= firstNumber + maxNumbers && (!job.copies[0].isNull() || isFileJob(job)))
             pack(job), jobs.pop_front();
         else
             calls.push_back({}), others.splice(others.end(), jobs, jobs.begin());
@@ -1077,6 +1090,7 @@ struct Pool {
     // Once the queue has been long.
     std::optional<Overflow> overflow;
     bool overflows() const { return overflow && !overflow->calls.empty(); }
+    size_t lengthOfQueue() const { return waiting.size() + (overflow ? overflow->calls.size() : 0); }
     void enqueue(std::list<Job>& jobs)
     {
         if (!overflows() && waiting.size() + jobs.size() <= maxWholeJobs)
@@ -1121,7 +1135,7 @@ struct Pool {
     {
         if (!isFarAhead() || bytesAhead <= memoryLeft / 2)
             return false;
-        size_t jobs = running.size() + waiting.size() + (overflow ? overflow->calls.size() : 0);
+        size_t jobs = running.size() + lengthOfQueue();
         size_t each = recentBytes / recentJobs, rest = jobs * each;
         // Later calls may have much smaller results, so this does not look far. But a server needs the room for its clients.
         if (!waiting.empty() && waiting.front().isPaced)
@@ -1187,7 +1201,8 @@ static bool isComputation(Arguments job)
     enum class Area { STATIC_NATIVE_AREAS(X) };
 #undef X
     auto area = static_cast<Area>(job[1].as<unsigned>() / 256);
-    return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto;
+    return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto
+        || (area == Area::Compression && nameOf(job[1].as<unsigned>()) == "codecPlainJob");
 }
 
 // Returns false once the time is over.
@@ -1429,6 +1444,13 @@ static bool findsUrgentJob(bool alsoOfServers)
         queue.splice(queue.begin(), queue, next);
     return true;
 }
+// Then it goes ahead of them, as in Bun, even if they are too slow to be held back.
+// But not if Bun might be through with them, since they might see it through a link. So most have to be left, and small files, which get fewer threads here, do not count.
+static bool mayChangeFollowLargeReads()
+{
+    return pool().bytesAhead > Pace::lead && pool().recentBytes > pool().recentJobs * (256 << 10) && pool().lengthOfQueue() > 3 * pool().recentJobs
+        && lastChange.load() > pool().waiting.front().askedAt;
+}
 void finishReadsBefore(Arguments call)
 {
     if (!isChange(call))
@@ -1603,6 +1625,8 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
             bool isAhead = pool().bytesAhead > Pace::lead
                 && (now < std::min(pool().readsAreDue, pace.lastEnd + 20_ms) || pace.countOfQuick(now) >= Bun__StaticTier__threadCount()
                     || (now < pool().waitsSince + 1_s && pool().fillsMemory()));
+            if (mayChangeFollowLargeReads())
+                findsUrgentJob(false);
             bool isHeld = (isAhead || awaitsTurnToRead()) && !findsUrgentJob(false);
             if (!pool().waiting.front().isPaced)
                 return true;
@@ -2176,6 +2200,12 @@ static Value startPlainJob(Arguments given)
         job[2 + n].text = job.copies[n] = job[2 + n].text.toString();
     return awaitOrAdd(std::move(added), given[0].as<int>());
 }
+// As startJob, for such a program. The function has to return a list.
+static Value startPlainComputation(Arguments given)
+{
+    auto added = newJob(given);
+    return added.front().isPlain = true, addJob(std::move(added));
+}
 static void noteCopy(const Finished&);
 // The list that a job has returned, and then its id. Or nothing, after at most so many milliseconds. With fewer than none, it has to have finished before the last other call.
 static Value takePlainJob(double timeout)
@@ -2443,7 +2473,8 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleDescriptors), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory),
+        STATIC_NATIVE(startPlainComputation), STATIC_NATIVE(roomAndUse) };
     return natives;
 }
 

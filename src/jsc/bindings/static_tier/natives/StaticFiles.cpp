@@ -686,13 +686,13 @@ static bool fileIsCached(std::string path)
     return !cachedStatus(path.c_str(), true, s);
 }
 extern "C" unsigned Bun__StaticTier__threadCount();
-// As in files.js and bunfile.js. They come with the use.
-constexpr int First = 32, EvenInServers = 64, AmongMany = 128, BesideOthers = 256;
+// As in files.js. They come with the use.
+constexpr int First = 32, AmongMany = 128, BesideOthers = 256;
 // Takes the use in front of the arguments of fileJob, and returns nothing if that has to be given to a thread.
 static Value fileTry(Arguments given)
 {
     RELEASE_ASSERT(given.size() > 4);
-    int use = given[0].as<int>() & ~(First | EvenInServers | AmongMany | BesideOthers);
+    int use = given[0].as<int>() & ~(First | AmongMany | BesideOthers);
     prepare(given[2]);
     auto name = given[1].text;
     bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
@@ -701,7 +701,7 @@ static Value fileTry(Arguments given)
         bytesOfBurst = 0;
     bool isFarAhead = triesCache && bytesOfBurst > 4 << 20;
     if (!(triesCache && Loop::isServing())) {
-        if (!areInline && !(given[0].as<int>() & EvenInServers)) {
+        if (!areInline) {
             if (given[0].as<int>() & AmongMany || isFarAhead)
                 return {};
             Value reply = triesCache ? cachedContent(given[2], given[3].text) : cachedAnswer(given.subspan(1));
@@ -710,9 +710,9 @@ static Value fileTry(Arguments given)
             return reply;
         }
         triesCache = false;
-    } else if (isFarAhead && !(given[0].as<int>() & EvenInServers) && !Loop::hasRoomForBurst(bytesOfBurst)) {
+    } else if (isFarAhead && !Loop::hasRoomForBurst(bytesOfBurst)) {
         return {};
-    } else if (static int crowding; !areInline && !(given[0].as<int>() & EvenInServers)) {
+    } else if (static int crowding; !areInline) {
         // The loop is what limits a busy server.
         crowding = std::clamp(crowding + (given[0].as<int>() & BesideOthers ? 1 : -1), 0, 256);
         if (crowding > 128 && wasFileSmall.load(std::memory_order_relaxed) && Bun__StaticTier__threadCount() > 2)
@@ -722,7 +722,7 @@ static Value fileTry(Arguments given)
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s
         || ((name == "readFile"_s || name == "open"_s) && !(flags & O_CREAT));
     bool frees = flags & O_TRUNC || name == "unlink"_s || name == "rm"_s || name == "writeBlob"_s || name.endsWith("truncate"_s);
-    if (!inlineTime.begin(given[0].as<int>() & First, triesCache || given[0].as<int>() & EvenInServers))
+    if (!inlineTime.begin(given[0].as<int>() & First, triesCache))
         return {};
     SetForScope scope(wantsTime, name == "readPart"_s);
     timeSeen.reset();

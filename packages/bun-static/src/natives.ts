@@ -21,7 +21,7 @@ const LIBM =
 
 /** Their results go up to the size of the program's largest buffer. */
 export const COUNT_BYTES = new Set(
-  "bytes_write bytes_move bytes_find bytes_encode bytes_encode_key typed_find array_find_integer host_view_size".split(
+  "bytes_write bytes_move bytes_find bytes_encode bytes_encode_key typed_find array_find_integer host_view_size host_view_write".split(
     " ",
   ),
 );
@@ -46,6 +46,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   num_exponential: native("di", STRING),
   bytes_adopt: native("tti", VOID),
   bytes_hand_over: native("tt", VOID),
+  bytes_give_way: native("ts", VOID),
   bytes_view: native("ttiii", T.make(T.BOOL)),
   bytes_offset: native("tt", T.int(0, T.MAX_BUFFER)),
   bytes_detach: native("ti", VOID),
@@ -181,6 +182,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_note_reaction: native("i", VOID),
   host_has_detached: native("i", T.make(T.BOOL)),
   host_has_other_zone: native("", T.make(T.BOOL)),
+  host_prints_plainly: native("i", T.make(T.BOOL)),
   host_has_server: native("", T.make(T.BOOL)),
   host_is_serving: native("", T.make(T.BOOL)),
   host_wake: native("di", VOID),
@@ -198,6 +200,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_enter: native("i", VOID),
   host_view_size: native("ii", POSITION),
   host_view_copy: native("it", VOID),
+  host_view_write: native("tii", T.LENGTH),
   host_view_move: native("it", VOID),
   host_view_lend: native("it", T.make(T.BOOL)),
   host_take_number: native("", DOUBLE),
@@ -270,6 +273,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   sys_sleep: native("d", VOID),
   sys_note_keys: native("", VOID),
   sys_pause: native("", VOID),
+  sys_end_turn: native("", VOID),
   sys_before_input: native("", VOID),
   sys_wipe: native("", VOID),
   sys_lull: native("", DOUBLE),

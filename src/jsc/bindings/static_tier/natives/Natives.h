@@ -300,6 +300,8 @@ inline const struct Runtime {
     void (*makeRoomForThreads)(int64_t coming);
     bool (*haveChunksPiledUp)();
     void (*releaseChunks)(int waiting);
+    // What the system would still map, with "isLimited".
+    size_t (*stillAllowed)();
 }* runtime;
 }
 namespace Loop {

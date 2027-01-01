@@ -12,6 +12,8 @@ const kept = [];
 const megabytes = count => new Uint8Array(count << 20).fill(1);
 const size = () => parseInt(readFileSync("/proc/" + process.pid + "/status", "utf8").split("RssAnon:")[1]) >> 10;
 let [open, sent, jobs, overlaps] = [0, 0, 0, 0];
+/** The bytes that unfinished uploads keep. */
+let [held, mostHeld] = [0, 0];
 let lastSocket;
 
 function answer(path) {
@@ -22,6 +24,7 @@ function answer(path) {
   if (name === "count") return "<" + ++open + ">";
   if (name === "job") ((overlaps += jobs++), queueMicrotask(() => jobs--));
   if (name === "overlaps") return "<" + overlaps + ">";
+  if (name === "held") return "<" + mostHeld + ">";
   if (name === "close") lastSocket?.destroy();
   if (name === "drop") kept.length = 0;
   if (name === "work") Bun.sleepSync(+value);
@@ -88,8 +91,13 @@ if (kind === "serve") {
   function respond(request, response) {
     if (request.method === "GET") return response.end(answer(request.url));
     let chunks = (open++, []);
-    request.on("data", chunk => request.method === "PUT" || chunks.push(Buffer.concat(Array(8).fill(chunk))));
-    request.on("error", () => {}).on("close", () => (open--, (chunks = [])));
+    const hold = bytes => (chunks.push(bytes), (mostHeld = Math.max(mostHeld, (held += bytes.length))));
+    request.on("data", chunk => request.method === "PUT" || hold(Buffer.concat(Array(8).fill(chunk))));
+    function close() {
+      for (const bytes of chunks) held -= bytes.length;
+      (open--, (chunks = []));
+    }
+    request.on("error", () => {}).on("close", close);
   }
   // On a busy machine, thousands of others take seconds to connect.
   listen(http.createServer({ keepAliveTimeout: 0 }, respond));

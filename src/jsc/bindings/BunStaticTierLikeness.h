@@ -38,11 +38,15 @@ enum class PropertyChange : uint8_t {
     Store,
     Definition,
     Deletion,
+    // These have no key, and engine.js has their numbers. The first comes before an object is sealed or frozen.
+    Closing,
+    Sealing,
+    Freezing,
 };
 // Spares other programs the call below.
 inline std::atomic<bool> staticTierMakesCopies;
 }
-// Has to follow what an addon does to a property. If the object is a copy of one of the static tier, that gets the change. Only throws for a termination.
+// Has to follow what an addon does to an object. If the object is a copy of one of the static tier, that gets the change. Only throws for a termination.
 extern "C" void Bun__StaticTier__shareProperty(JSC::JSObject*, WTF::UniquedStringImpl* key, Bun::PropertyChange);
 
 // Has to come before the text of a module runs.

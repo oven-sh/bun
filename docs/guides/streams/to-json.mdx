@@ -7,7 +7,7 @@ mode: center
 Bun provides several conveniences for reading the contents of a [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) into other formats. To read a stream and parse it as JSON, call its `json()` method.
 
 ```ts
-const stream = new ReadableStream();
+const stream = new Blob(['{"ok":true}']).stream();
 const json = await stream.json();
 ```
 

@@ -7,7 +7,7 @@ mode: center
 `Bun.readableStreamToArrayBuffer` reads the contents of a [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) into an `ArrayBuffer`.
 
 ```ts
-const stream = new ReadableStream();
+const stream = new Blob(["hello world"]).stream();
 const buf = await Bun.readableStreamToArrayBuffer(stream);
 ```
 

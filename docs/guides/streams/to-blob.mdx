@@ -7,7 +7,12 @@ mode: center
 Bun provides several conveniences for reading the contents of a [`ReadableStream`](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream) into other formats. To read a stream into a `Blob`, call its `blob()` method.
 
 ```ts
-const stream = new ReadableStream();
+const stream = new ReadableStream({
+  start(controller) {
+    controller.enqueue(new Uint8Array([1, 2, 3]));
+    controller.close();
+  },
+});
 const blob = await stream.blob();
 ```
 

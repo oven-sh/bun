@@ -86,6 +86,7 @@ export const H2FrameParser = b.class({
     "onOrigin",
     "onFrameError",
     "onStreamPush",
+    "holdCallback",
   ],
   proto: {
     altsvc: { ...js, args: { origin: b.any, value: b.any, streamId: b.u32 } },
@@ -121,9 +122,11 @@ export const H2FrameParser = b.class({
       args: { parentId: b.u32, promisedId: b.u32, headers: b.any, sensitiveHeaders: b.any },
       returns: b.any.returning("number"),
     },
+    hold: { args: { atEndOfTick: b.any }, capability: "js" },
     read: { ...js, args: { data: buffer } },
     readHeldInput: { ...js, rustName: "read_held_input_from_js" },
     refusePushesAbove: { args: { lastStreamId: b.u32 }, capability: "js" },
+    releaseHold: { args: { evenAfterError: b.bool }, returns: b.bool, capability: "js" },
     releaseStream: { args: { streamId: b.u32, unread: b.bool.default(false) }, returns: b.bool },
     request: {
       ...js,

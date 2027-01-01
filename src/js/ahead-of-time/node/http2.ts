@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20539a0002b538ed276ec53b628ae704dd8caa0118c3b560e01495495151fd6a.
+// Written against that file with the SHA-256 98342baf7befbceb34c6e2f638e43dea4ca84a569c3ecb31a39635469e1ffb3c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -32,6 +32,7 @@
  */
 const { isTypedArray } = require("node:util/types");
 const {
+  guardCallback,
   hideFromStack,
   hasObserver,
   enqueueNodeEntry,
@@ -52,6 +53,7 @@ const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::bunnetserveroptions::") as typeof netSymbols.bunSocketServerOptions)
   : netSymbols.bunSocketServerOptions;
+const kHeldCallbacks = Symbol("heldCallbacks");
 const kInfoHeaders = Symbol("sent-info-headers");
 const kDeferWriteCallback = Symbol("deferWriteCallback");
 const kTransportClosed = Symbol("transportClosed");
@@ -1940,10 +1942,12 @@ abstract class Http2Session extends EventEmitter {
     kNoSessionTeardown;
   [bunHTTP2Socket]: SessionSocket | null | undefined;
   [bunHTTP2OriginSet]: Set<string> | undefined = undefined;
+  // While a TLS client's output is held, the callbacks of its writes and ends.
+  [kHeldCallbacks]: (() => void)[] | undefined = undefined;
   // Session-level frame (Node's Http2Session AsyncWrap): destroy()'s emits
   // run inside it so 'close' doesn't inherit the last stream's frame.
   [bunHTTP2AsyncContextFrame] = $getInternalField($asyncContext, 0);
-  // process.nextTick or setImmediate.
+  // process.nextTick or setImmediate, except in a TLS client's connect tick.
   [kDeferWriteCallback]: (callback: $Node.ErrorCallback) => unknown = setImmediate;
   [kTransportClosed] = false;
   // The GOAWAY this side received (not one it sent), like node's Http2Session getters.
@@ -2211,6 +2215,30 @@ function isFinalWrite(stream: Http2Stream, pendingLength: number) {
     !stream[bunHTTP2WaitForTrailers] &&
     (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0
   );
+}
+// The engine calls a queued write's callback from whichever event flushes it. Node calls it in the async context of the write.
+function withWriteFrame(callback: () => void) {
+  const frame = $getInternalField($asyncContext, 0);
+  return frame === undefined ? callback : FunctionPrototypeBind.$call(callInWriteFrame, undefined, frame, callback);
+}
+function callInWriteFrame(frame, callback: () => void) {
+  // A writer inside another Bun.ModuleGraph doesn't get its context installed around the stream's listeners.
+  const current = $getInternalField($asyncContext, 0);
+  runInFrame(moduleGraphOfFrame(frame) === moduleGraphOfFrame(current) ? frame : current, callback);
+}
+// A write's callback or a 'finish' listener can destroy the socket, so neither may run while its frame is held.
+function callAfterHold(session: Http2Session, callback: () => void) {
+  const held = session[kHeldCallbacks];
+  if (held === undefined) return callback();
+  // Whoever ends the hold doesn't lend it their async context, and doesn't get what it throws.
+  const frame = $getInternalField($asyncContext, 0);
+  held.push(() => runInFrame(frame, guardCallback(callback)));
+}
+function callHeldCallbacks(session: Http2Session) {
+  const held = session[kHeldCallbacks];
+  if (held === undefined) return;
+  session[kHeldCallbacks] = undefined;
+  for (const callback of held) callback();
 }
 
 function markWritableDone(stream: Http2Stream) {
@@ -2891,6 +2919,9 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       this.once("ready", this._final.bind(this, callback));
       return;
     }
+    if (this[bunHTTP2Session]?.[kHeldCallbacks] !== undefined) {
+      callback = FunctionPrototypeBind.$call(callAfterHold, undefined, this[bunHTTP2Session], callback);
+    }
     const status = this[bunHTTP2StreamStatus];
 
     if (onClientStreamBodySentChannel.hasSubscribers && this instanceof ClientHttp2Stream) {
@@ -2902,7 +2933,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       } else {
         // The final DATA is still in flight; the drain-side streamEnd(5) dispatch
         // completes the writable through markWritableDone.
-        this[bunHTTP2StreamFinal] = callback;
+        this[bunHTTP2StreamFinal] = withWriteFrame(callback);
       }
       return;
     }
@@ -2979,7 +3010,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
           callback();
           return;
         }
-        const settled = native.writeStream(this.#id, "", "ascii", true, callback);
+        const settled = native.writeStream(this.#id, "", "ascii", true, withWriteFrame(callback));
         // Same as above: don't leave the END_STREAM frame in the cork on what may be the
         // program's last live turn.
         native.flush();
@@ -2993,7 +3024,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
     if ((status & StreamState.WritableClosed) !== 0 || (status & StreamState.Closed) !== 0) {
       callback();
     } else {
-      this[bunHTTP2StreamFinal] = callback;
+      this[bunHTTP2StreamFinal] = withWriteFrame(callback);
     }
   }
 
@@ -3115,7 +3146,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         if (session[kTimeout]) session[kTimeout].refresh();
         if (this[kTimeout]) this[kTimeout].refresh();
         const endStream = isFinalWrite(this, batchLength);
-        const status = native.writeStream(this.#id, chunk, undefined, endStream, callback, true);
+        const status = native.writeStream(this.#id, chunk, undefined, endStream, withWriteFrame(callback), true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
         if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
@@ -3167,7 +3198,7 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
         if (session[kTimeout]) session[kTimeout].refresh();
         if (this[kTimeout]) this[kTimeout].refresh();
         const endStream = isFinalWrite(this, chunk.length);
-        const status = native.writeStream(this.#id, wireChunk, wireEncoding, endStream, callback, true);
+        const status = native.writeStream(this.#id, wireChunk, wireEncoding, endStream, withWriteFrame(callback), true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
         if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
@@ -3408,7 +3439,14 @@ function doSendFileFD(
         return;
       }
       if (stream[kTimeout]) stream[kTimeout].refresh();
-      const status = native.writeStream(stream.id, chunk as Uint8Array, undefined, false, cb, true) as number;
+      const status = native.writeStream(
+        stream.id,
+        chunk as Uint8Array,
+        undefined,
+        false,
+        withWriteFrame(cb),
+        true,
+      ) as number;
       if (status & kWriteFlushedWithoutCallback) process.nextTick(cb);
     },
     final(cb) {
@@ -5162,6 +5200,10 @@ function hideClosingSocket(session: Http2Session) {
 function endThenDestroySessionSocket(socket: SessionSocket, error: Error | null | undefined) {
   socket.end(() => setImmediate(destroySessionSocketDelayedNT, socket, error));
 }
+// A TLSSocket only learns on a later turn that the socket it wraps has been destroyed.
+function isTransportDestroyed(socket): boolean {
+  return socket.destroyed || (socket instanceof TLSSocket && !!socket._parent && isTransportDestroyed(socket._parent));
+}
 function destroyTransportSoon(this: $Node.Duplex) {
   if (this.writable) this.end();
   if (this.writableFinished) this.destroy();
@@ -5361,6 +5403,7 @@ class ClientHttp2Session extends Http2Session {
   #strictFieldWhitespaceValidation: boolean = true;
   // Requests without an id yet, like node's: they wait, in order, for the socket to connect or for a slot under the peer's SETTINGS_MAX_CONCURRENT_STREAMS.
   #pendingRequests: Set<ClientHttp2Stream> | null = null;
+  #connectEmitted: boolean = false;
 
   static #Handlers = {
     streamPush(
@@ -5606,9 +5649,10 @@ class ClientHttp2Session extends Http2Session {
       const status = stream[bunHTTP2StreamStatus];
       if ((status & StreamState.WantTrailer) !== 0) return;
       stream[bunHTTP2StreamStatus] = status | StreamState.WantTrailer;
-      if (stream.listenerCount("wantTrailers") === 0) {
+      // sendTrailers() throws after close(). Without an error code, that still waits for END_STREAM.
+      if (stream.listenerCount("wantTrailers") === 0 || (stream.closed && !stream.rstCode)) {
         self[bunHTTP2Native]?.noTrailers(stream.id);
-      } else {
+      } else if (!stream.closed) {
         stream.emit("wantTrailers");
       }
     }),
@@ -5725,11 +5769,33 @@ class ClientHttp2Session extends Http2Session {
       this.#parser!.setNativeSocket(nativeSocket);
       this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
     }
-    this.#parser!.flush();
+    this.#parser!.releaseHold(true);
+    this.#parser?.flush();
+    if (socket instanceof TLSSocket) {
+      this[kHeldCallbacks] ??= [];
+      // In a tick of its own, since callHeldCallbacks can be in the middle of destroy().
+      this[kDeferWriteCallback] = callback => setImmediate(callAfterHold, this, () => process.nextTick(callback));
+      // Node doesn't write the first requests during the ticks and microtasks of 'secureConnect' either.
+      this.#parser?.hold(() => {
+        this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
+        this.#endHold(socket, false);
+      });
+    }
+  }
+
+  #endHold(socket, evenAfterError: boolean) {
+    if (process._exiting) return;
+    if (isTransportDestroyed(socket) || this.#parser?.releaseHold(evenAfterError) !== false) {
+      callHeldCallbacks(this);
+      return;
+    }
+    // An uncaught error usually ends the process first. `bun test` and a top-level await keep running.
+    setTimeout(() => this.#endHold(socket, true), 1000);
   }
 
   // Requests made while connecting go out after the 'connect' listeners, which can still destroy() or close() the session.
   #emitConnect(socket, wasConnecting: boolean) {
+    this.#connectEmitted = true;
     // On a transport that was already connected, Node sends a request from inside request(). So it goes out first, and close() waits for it.
     if (!wasConnecting) this.#flushPendingRequests();
     this.emit("connect", this, socket);
@@ -5742,6 +5808,7 @@ class ClientHttp2Session extends Http2Session {
 
   #onClose() {
     this[kTransportClosed] = true;
+    callHeldCallbacks(this);
     this.#parser?.readHeldInput();
     const parser = this.#parser;
     const err = this.connecting ? $ERR_SOCKET_CLOSED() : null;
@@ -6066,6 +6133,8 @@ class ClientHttp2Session extends Http2Session {
     closeDuplexTransportOnEnd(socket);
     initHttp2SessionPerf(this, "client");
     if (connectOnNextTick) {
+      // Keeps the peer's frames behind 'connect'. #onConnect ends this hold.
+      if (this.#encrypted) this.#parser.hold(() => {});
       // Queued only now that the session is fully built: the parser's construction
       // re-enters JS, which can drain the tick queue, and an earlier-queued onConnect
       // would then run against a session whose #parser is not assigned yet.
@@ -6200,6 +6269,9 @@ class ClientHttp2Session extends Http2Session {
       const unread = unreadClosedStreams(this.#parser);
       this.#closed = true;
       this.#cancelPendingRequests(error, code);
+      // The GOAWAY can only leave behind what is held.
+      if (socket && !isTransportDestroyed(socket)) this.#parser?.releaseHold(false);
+      callHeldCallbacks(this);
       if (socket && (!this[kGoawaySent] || code)) {
         // close() already sent GOAWAY(NO_ERROR), so only an error code is worth a second frame.
         sendGoaway(this, code || constants.NGHTTP2_NO_ERROR, 0);
@@ -6633,6 +6705,12 @@ class ClientHttp2Session extends Http2Session {
   #flushPendingRequests() {
     const queue = this.#pendingRequests;
     if (queue === null || queue.size === 0) return;
+    // Over a JS transport, the peer's SETTINGS can arrive ahead of the tick that emits 'connect'.
+    if (!this.#connectEmitted) {
+      // #emitConnect doesn't get to the queue if a listener throws.
+      if (this.#connected) setImmediate(() => this.#flushPendingRequests());
+      return;
+    }
     for (const req of queue) {
       const queued = req[kQueuedRequest];
       // A GOAWAY or destroy() during this loop detaches the queue and destroys what's left in it.

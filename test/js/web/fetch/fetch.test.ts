@@ -2120,6 +2120,52 @@ it("should work with http 100 continue on the same buffer", async () => {
   }
 });
 
+// https://github.com/oven-sh/bun/issues/51379
+describe("Accept-Language and Sec-Fetch-Mode", () => {
+  const seen = (req: Request) => Response.json([req.headers.get("accept-language"), req.headers.get("sec-fetch-mode")]);
+
+  it.concurrent("are sent like Node's fetch does, unless the caller sets them", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: seen });
+    const url = `http://127.0.0.1:${server.port}/`;
+    const ask = async (input: string | Request, init?: RequestInit) => await (await fetch(input, init)).json();
+    expect({
+      default: await ask(url),
+      callerSet: await ask(url, { headers: { "Accept-Language": "ja", "Sec-Fetch-Mode": "navigate" } }),
+      emptyAcceptLanguage: await ask(url, { headers: { "Accept-Language": "" } }),
+      noCors: await ask(url, { mode: "no-cors" }),
+      request: await ask(new Request(url, { mode: "same-origin" })),
+    }).toEqual({
+      default: ["*", "cors"],
+      callerSet: ["ja", "navigate"],
+      emptyAcceptLanguage: ["", "cors"],
+      noCors: ["*", "no-cors"],
+      request: ["*", "same-origin"],
+    });
+  });
+
+  it.concurrent("leave Sec-Fetch-Mode out for a URL that is not potentially trustworthy", async () => {
+    const { promise: head, resolve } = Promise.withResolvers<string>();
+    const proxy = net.createServer(socket => {
+      let received = "";
+      socket.on("data", chunk => {
+        received += chunk.toString("latin1");
+        if (!received.includes("\r\n\r\n")) return;
+        resolve(received);
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      });
+    });
+    try {
+      await once(proxy.listen(0, "127.0.0.1"), "listening");
+      const { port } = proxy.address() as AddressInfo;
+      await (await fetch("http://example.com/", { proxy: `http://127.0.0.1:${port}` })).text();
+      const fields = (await head).split("\r\n").filter(line => /^(accept-language|sec-fetch-mode):/i.test(line));
+      expect(fields).toEqual(["Accept-Language: *"]);
+    } finally {
+      proxy.close();
+    }
+  });
+});
+
 describe("should strip headers", () => {
   it("status code 303", async () => {
     using server = Bun.serve({

@@ -591,16 +591,56 @@ fn check_node<'a>(expression: Expr<'a>, cx: &mut Context<'a>) {
     } else {
         return;
     };
-    // oxlint points at the expression whose type it is: the `a` in `!a`. tsgolint doesn't print a literal's type.
-    let is_literal = tsgolint_is_self_explanatory(expression);
-    cx.report(if tool == Tool::Oxlint && !is_literal { expression } else { node }, message)
-        .comments_apply_at(node)
-        .labels_with(|labels| {
-            if !is_literal {
-                labels.first(format!("Type: {}", tsgolint_type_name(ty)));
-                labels.push(node.outer_span(), "");
-            }
-        });
+    // For tsgolint the parentheses around the condition are a node.
+    cx.report(if tool == Tool::Oxlint { node.outer_span() } else { node.span() }, message)
+        .oxlint_help_with(|| tsgolint_checked_value_help(ty, expression));
+}
+
+/// tsgolint's `buildTypedValueDiagnostic`: it doesn't print a literal's type.
+#[cold]
+fn tsgolint_checked_value_help(ty: Type, node: Expr) -> String {
+    match tsgolint_is_self_explanatory(node) {
+        true => String::new(),
+        false => format!("The checked value has type `{}`.", tsgolint_type_name(ty)),
+    }
+}
+
+/// `node` is what's before the `?.`, and `ty` the type that tsgolint uses for it, if it finds one.
+#[cold]
+fn tsgolint_optional_chain_help<'a>(node: Expr<'a>, ty: Option<Type<'a>>) -> String {
+    let advice = "Remove the optional chain; the value cannot be `null` or `undefined`.";
+    if tsgolint_is_self_explanatory(node) {
+        return advice.to_owned();
+    }
+    // Without the `undefined` from a `?.` further left.
+    let ty = ty.unwrap_or_else(|| get_constrained_type_at_location(node));
+    let ty = tsgolint_distinct_type_names(ty.get_non_nullable_type());
+    format!("The checked value has type `{ty}`. {advice}")
+}
+
+/// tsgolint doesn't print the type that a callback returns if its body is a literal.
+#[cold]
+fn tsgolint_callback_help(callback: Expr, return_type: Option<Type>) -> String {
+    let is_literal = matches!(callback.kind(), ExprKind::Fn(function)
+        if matches!(function.body(), FnBody::Expr(body) if tsgolint_is_self_explanatory(body)));
+    match return_type {
+        Some(ty) if !is_literal => format!("The callback returns type `{}`.", tsgolint_type_name(ty)),
+        _ => String::new(),
+    }
+}
+
+/// tsgolint's `buildTypeGuardDiagnostic`
+#[cold]
+fn tsgolint_type_guard_help(value: Type, predicate: Type) -> String {
+    let (value, predicate) = (tsgolint_type_name(value), tsgolint_type_name(predicate));
+    format!("Type `{value}` already satisfies predicate type `{predicate}`. Remove the redundant type check.")
+}
+
+/// tsgolint's `buildComparisonDiagnostic`
+#[cold]
+fn tsgolint_comparison_help(left: Type, right: Type) -> String {
+    let (left, right) = (tsgolint_type_name(left), tsgolint_type_name(right));
+    format!("The left side has type `{left}`, and the right side has type `{right}`.")
 }
 
 /// tsgolint's `typeNameForDiagnostic`: at most 120 characters.
@@ -674,21 +714,21 @@ fn check_node_for_nullish<'a>(node: Expr<'a>, is_assignment_target: bool, cx: &m
     } else {
         return;
     };
-    cx.report(node, message).labels_with(|labels| {
-        if !tsgolint_is_self_explanatory(node) {
-            labels.first(format!("Type: {}", tsgolint_type_name(ty)));
-            labels.push(node, "");
-        }
-    });
+    // tsgolint only skips the parentheses around the operand for `neverNullish`.
+    let report_span = match cx.language().is_oxlint() && message.id != NEVER_NULLISH.id {
+        true => node.outer_span(),
+        false => node.span(),
+    };
+    cx.report(report_span, message).oxlint_help_with(|| tsgolint_checked_value_help(ty, node));
 }
 
-/// The span of the operator after `left`. `switch (left) { case node: }` has none, so it's `node`.
-fn operator_span<'a>(node: Expr<'a>, (left, right): (Expr<'a>, Expr<'a>), operator: BinOp) -> Span {
-    if node == right {
-        return node.outer_span();
+/// Where a comparison is reported. In `switch (left) { case node: }`, `node` is `right`, and for tsgolint the
+/// parentheses around it are a node.
+fn comparison_span<'a>(node: Expr<'a>, right: Expr<'a>) -> Span {
+    match node == right && node.file().language().is_oxlint() {
+        true => node.outer_span(),
+        false => node.span(),
     }
-    let start = skip_trivia(left.file().text(), left.outer_span().end);
-    Span::new(start, start + bin_op_text(operator).len() as u32)
 }
 
 /// Reports a comparison of two literal types, and a comparison with `null` or `undefined` of something that can't be
@@ -712,19 +752,12 @@ fn check_if_bool_expression_is_necessary_conditional<'a>(
         _ => big_int_comparison(left_type, operator, right_type),
     };
     if let Some(condition_is_true) = condition_is_true {
-        // oxlint points at the left operand, which for a `case` is the `switch`'s discriminant.
-        let report_span = if cx.language().is_oxlint() { left.outer_span() } else { node.span() };
-        cx.report(report_span, COMPARISON_BETWEEN_LITERAL_TYPES)
-            .comments_apply_at(operator_span(node, (left, right), operator))
+        cx.report(comparison_span(node, right), COMPARISON_BETWEEN_LITERAL_TYPES)
             .data("left", left_type.to_text())
             .data("operator", bin_op_text(operator))
             .data("right", right_type.to_text())
             .data("trueOrFalse", if condition_is_true { "true" } else { "false" })
-            .labels_with(|labels| {
-                labels.first(format!("Type: {}", tsgolint_type_name(left_type)));
-                labels.push(right.outer_span(), format!("Type: {}", tsgolint_type_name(right_type)));
-                labels.push(operator_span(node, (left, right), operator), "");
-            });
+            .oxlint_help_with(|| tsgolint_comparison_help(left_type, right_type));
         return;
     }
 
@@ -749,20 +782,8 @@ fn check_if_bool_expression_is_necessary_conditional<'a>(
         || left_flags == TypeFlags::NULL && !is_comparable(right_type, TypeFlags::NULL)
         || right_flags == TypeFlags::NULL && !is_comparable(left_type, TypeFlags::NULL)
     {
-        // tsgolint 7.0's first label starts where the token before the left operand ends.
-        let operand = left.outer_span();
-        let start = cx.file().end_of_token_before(operand.start);
-        let report_span = if cx.language().is_oxlint() { Span::new(start, operand.end) } else { node.span() };
-        cx.report(report_span, NO_OVERLAP_BOOLEAN_EXPRESSION)
-            .comments_apply_at(operator_span(node, (left, right), operator))
-            .labels_with(|labels| {
-                // The second label does the same.
-                let operand = right.outer_span();
-                let operand = Span::new(cx.file().end_of_token_before(operand.start), operand.end);
-                labels.first(format!("Type: {}", tsgolint_type_name(left_type)));
-                labels.push(operand, format!("Type: {}", tsgolint_type_name(right_type)));
-                labels.push(operator_span(node, (left, right), operator), "");
-            });
+        cx.report(comparison_span(node, right), NO_OVERLAP_BOOLEAN_EXPRESSION)
+            .oxlint_help_with(|| tsgolint_comparison_help(left_type, right_type));
     }
 }
 
@@ -953,16 +974,10 @@ fn check_optional_chain<'a>(node: Expr<'a>, cx: &mut Context<'a>) {
     if cx.slice(question_dot_operator) != b"?." {
         return;
     }
-    // oxlint points at the expression before the `?.`.
-    let report_span = if cx.language().is_oxlint() { node_to_check.outer_span() } else { question_dot_operator };
+    // tsgolint reports the whole step of the chain.
+    let report_span = if cx.language().is_oxlint() { node.span() } else { question_dot_operator };
     cx.report(report_span, NEVER_OPTIONAL_CHAIN)
-        .comments_apply_at(question_dot_operator)
-        .labels_with(|labels| {
-            // The type it uses, without the `undefined` from a `?.` further left.
-            let ty = tsgolint_type_of(node_to_check).unwrap_or_else(|| get_constrained_type_at_location(node_to_check));
-            labels.first(format!("Type: {}", tsgolint_distinct_type_names(ty.get_non_nullable_type())));
-            labels.push(question_dot_operator, "");
-        })
+        .oxlint_help_with(|| tsgolint_optional_chain_help(node_to_check, tsgolint_type_of(node_to_check)))
         .suggest(SUGGEST_REMOVE_OPTIONAL_CHAIN, |fixer| fixer.replace(question_dot_operator, fix));
 }
 
@@ -1013,19 +1028,14 @@ impl NoUnnecessaryCondition {
             }
         };
         if is_already_type {
-            cx.report(type_guard_asserted_argument.argument, TYPE_GUARD_ALREADY_IS_TYPE)
-                .data(
-                    "typeGuardOrAssertionFunction",
-                    match type_guard_asserted_argument.asserts {
-                        true => "assertion function",
-                        false => "type guard",
-                    },
-                )
-                .labels_with(|labels| {
-                    let (value, predicate) = (tsgolint_type_name(type_of_argument), tsgolint_type_name(asserted_type));
-                    labels.first(format!("Type {value} already satisfies predicate type {predicate}"));
-                    labels.push(type_guard_asserted_argument.argument, "");
-                });
+            cx.report(type_guard_asserted_argument.argument, TYPE_GUARD_ALREADY_IS_TYPE).data(
+                "typeGuardOrAssertionFunction",
+                match type_guard_asserted_argument.asserts {
+                    true => "assertion function",
+                    false => "type guard",
+                },
+            )
+            .oxlint_help_with(|| tsgolint_type_guard_help(type_of_argument, asserted_type));
         }
     }
 
@@ -1114,14 +1124,7 @@ impl NoUnnecessaryCondition {
             (None, Truthiness::Truthy) => (callback.span(), ALWAYS_TRUTHY_FUNC),
             (None, Truthiness::Falsy) => (callback.span(), ALWAYS_FALSY_FUNC),
         };
-        cx.report(report_span, message).labels_with(|labels| {
-            let is_literal = matches!(callback.kind(), ExprKind::Fn(function)
-                if matches!(function.body(), FnBody::Expr(body) if tsgolint_is_self_explanatory(body)));
-            if !is_literal && let Some(ty) = return_type {
-                labels.first(format!("Return type: {}", tsgolint_type_name(ty)));
-                labels.push(report_span, "");
-            }
-        });
+        cx.report(report_span, message).oxlint_help_with(|| tsgolint_callback_help(callback, return_type));
     }
 
     /// tsgolint's `checkPredicateFunction`: checks each of the callback's call signatures separately.
@@ -1143,12 +1146,7 @@ impl NoUnnecessaryCondition {
                 };
                 cx.report(report_span, TYPE_GUARD_ALREADY_IS_TYPE)
                     .data("typeGuardOrAssertionFunction", "type guard")
-                    .labels_with(|labels| {
-                        let value = tsgolint_type_name(parameter.get_type());
-                        let predicate = tsgolint_type_name(predicate_type);
-                        labels.first(format!("Type {value} already satisfies predicate type {predicate}"));
-                        labels.push(report_span, "");
-                    });
+                    .oxlint_help_with(|| tsgolint_type_guard_help(parameter.get_type(), predicate_type));
                 return;
             }
             let return_type = signature.get_return_type();

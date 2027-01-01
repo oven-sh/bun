@@ -1006,6 +1006,7 @@
  },
  {
   "name": "audit/no-unnecessary-condition/option-check-type-predicates",
+  "tsgolint": "7.0.2004",
   "about": "what tsgolint's no-unnecessary-condition reports and bun lint did not, or the reverse: option-check-type-predicates",
   "config": {
    "categories": {
@@ -1033,6 +1034,7 @@
  },
  {
   "name": "audit/no-unnecessary-condition/reported",
+  "tsgolint": "7.0.2004",
   "about": "what tsgolint's no-unnecessary-condition reports and bun lint did not, or the reverse: reported",
   "config": {
    "categories": {
@@ -1342,6 +1344,7 @@
  },
  {
   "name": "audit/no-unsafe-return/default",
+  "tsgolint": "7.0.2004",
   "about": "what tsgolint's no-unsafe-return reports and bun lint did not, or the reverse: default",
   "config": {
    "categories": {
@@ -1388,6 +1391,7 @@
  },
  {
   "name": "audit/no-unsafe-type-assertion/default",
+  "tsgolint": "7.0.2004",
   "about": "what tsgolint's no-unsafe-type-assertion reports and bun lint did not, or the reverse: default",
   "config": {
    "categories": {
@@ -3298,6 +3302,7 @@
  },
  {
   "name": "audit/no-unsafe-assignment/exact-optional-property-types",
+  "tsgolint": "7.0.2004",
   "about": "what tsgolint's no-unsafe-assignment reports and bun lint did not, or the reverse: exact-optional-property-types",
   "config": {
    "categories": {
@@ -3315,6 +3320,7 @@
  },
  {
   "name": "audit/no-unsafe-assignment/not-strict",
+  "tsgolint": "7.0.2004",
   "about": "what tsgolint's no-unsafe-assignment reports and bun lint did not, or the reverse: not-strict",
   "config": {
    "categories": {

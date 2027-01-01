@@ -1,16 +1,22 @@
 // `bun lint` ports the rules that oxlint shares with ESLint and typescript-eslint from the originals. With an oxlint
 // config, their messages use oxlint's text.
 //
-//   OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2003> bun messages.ts <oxlint 1.87>
+//   OXLINT_TSGOLINT_PATHS=<tsgolint 7.0.2003>:<tsgolint 7.0.2004> bun messages.ts <oxlint 1.87>
 //
 // For each message id whose text is replaced, messages.json has a short input for which oxlint reports the problem that
 // `bun lint` reports with that id, plus oxlint's text and `help`. That problem is the only one reported for the input,
-// or the last one if the entry has an `index`. This script records the text and `help` from oxlint again.
+// or the last one if the entry has an `index`. This script records the text and `help` from oxlint again. An entry
+// with `tsgolint` is recorded with that version of tsgolint, the others with 7.0.2003.
+//
+// tsgolint 7.0.2004 puts the types in the `help` of typescript/no-unnecessary-condition, typescript/no-unsafe-assignment,
+// typescript/no-unsafe-return and typescript/no-unsafe-type-assertion (oxc-project/tsgolint#1271). These rules also
+// have inputs for the forms of that `help`, under the id of a message whose text isn't replaced.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { TSGOLINT, tsgolintEnv } from "./projects.ts";
 
 export type Entry = {
   /** oxlint's name for the rule. */
@@ -29,10 +35,15 @@ export type Entry = {
   message: string;
   /** The help text oxlint prints under it, if any. */
   help?: string;
+  /** The recording is from this version of tsgolint and not from `TSGOLINT`. See `Project.tsgolint`. */
+  tsgolint?: string;
 };
 
 const path = join(import.meta.dir, "messages.json");
 export const entries: Entry[] = JSON.parse(readFileSync(path, "utf8"));
+
+/** The tsgolint that an entry's recording is from. */
+export const versionOf = (it: Entry) => it.tsgolint ?? TSGOLINT;
 
 /** Returns an entry's directory. */
 export const directoryOf = (index: number) => String(index);
@@ -87,24 +98,31 @@ if (import.meta.main) {
       mkdirSync(dirname(join(cwd, file)), { recursive: true });
       writeFileSync(join(cwd, file), text);
     }
-    const { stdout, stderr } = spawnSync(oxlint, ["--type-aware", "-f", "json", "."], {
-      cwd,
-      encoding: "utf8",
-      maxBuffer: 1 << 28,
-    });
-    if (!stdout.startsWith("{")) throw new Error(stderr || stdout);
     let changed = 0;
-    messagesOf(stdout, entries).forEach((messages, index) => {
-      const it = entries[index];
-      const at = it.index ?? 0;
-      if (messages.length !== at + 1)
-        throw new Error(`${it.rule} ${it.id}: oxlint reports ${messages.length} problems: ${JSON.stringify(it.code)}`);
-      const help = helpsOf(stdout, entries)[index];
-      if (it.message !== messages[at] || it.help !== help) changed++;
-      it.message = messages[at];
-      delete it.help;
-      if (help !== undefined) it.help = help;
-    });
+    // One run for each tsgolint that an entry is recorded with.
+    for (const version of new Set(entries.map(versionOf))) {
+      const { stdout, stderr } = spawnSync(oxlint, ["--type-aware", "-f", "json", "."], {
+        cwd,
+        env: tsgolintEnv(version),
+        encoding: "utf8",
+        maxBuffer: 1 << 28,
+      });
+      if (!stdout.startsWith("{")) throw new Error(stderr || stdout);
+      messagesOf(stdout, entries).forEach((messages, index) => {
+        const it = entries[index];
+        if (versionOf(it) !== version) return;
+        const at = it.index ?? 0;
+        if (messages.length !== at + 1)
+          throw new Error(
+            `${it.rule} ${it.id}: oxlint reports ${messages.length} problems: ${JSON.stringify(it.code)}`,
+          );
+        const help = helpsOf(stdout, entries)[index];
+        if (it.message !== messages[at] || it.help !== help) changed++;
+        it.message = messages[at];
+        delete it.help;
+        if (help !== undefined) it.help = help;
+      });
+    }
     writeFileSync(path, JSON.stringify(entries, null, 1) + "\n");
     console.log(`${entries.length} messages, ${changed} changed`);
   } finally {

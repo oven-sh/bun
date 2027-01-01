@@ -2,7 +2,9 @@
 // identifier 'x' with the same name as a label." This script finds values like that hard-coded in the text `bun lint`
 // copies from oxlint: messages, help, labels and notes.
 //
-//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2003> bun mutants.ts
+//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATHS=<tsgolint 7.0.2003>:<tsgolint 7.0.2004> bun mutants.ts
+//
+// oxlint lints an input with the tsgolint that its entry is recorded with.
 //
 // For each input in messages.json, it takes every word or number that's in both oxlint's output and the input (the
 // code, the options, the filename) and replaces it in the input with another one of the same shape. If oxlint reports
@@ -13,7 +15,8 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { entries, filesOf, type Entry } from "./messages.ts";
+import { entries, filesOf, versionOf, type Entry } from "./messages.ts";
+import { tsgolintEnv } from "./projects.ts";
 
 const [ours, ...oursArgs] = (process.env.BUN_LINT ?? "bun lint").split(" ");
 const oxlint = process.env.OXLINT_BIN;
@@ -65,18 +68,21 @@ function replaced(value: unknown, from: string, to: string, inKeys: boolean): un
 
 type Report = { code: string; message: string; help: string; labels: string[]; note: string };
 
-/** Returns a tool's reports in each entry's directory, in source order, or `null` if it rejects the entry's config. */
-function lint(command: string, before: string[], all: Entry[]): (Report[] | null)[] {
+/**
+ * Returns a tool's reports in each entry's directory, in source order, or `null` if it rejects the entry's config.
+ * `byVersion` is for oxlint: one run for each tsgolint that an entry is recorded with.
+ */
+function lint(command: string, before: string[], all: Entry[], byVersion = false): (Report[] | null)[] {
   const cwd = mkdtempSync(join(tmpdir(), "oxlint-mutants-"));
   const reportsByEntry: (Report[] | null)[] = all.map(() => []);
   // A rejected config ends the whole run, so bisect until the run has only that entry.
-  const run = (some: number[]) => {
+  const run = (some: number[], env?: Record<string, string | undefined>) => {
     if (some.length === 0) return;
     const args = [...before, "--type-aware", "--no-ignore", "-f", "json", ...some.map(String)];
-    const { stdout } = spawnSync(command, args, { cwd, encoding: "utf8", maxBuffer: 1 << 28 });
+    const { stdout } = spawnSync(command, args, { cwd, env, encoding: "utf8", maxBuffer: 1 << 28 });
     if (!stdout.startsWith("{")) {
       if (some.length === 1) return void (reportsByEntry[some[0]] = null);
-      return void (run(some.slice(0, some.length >> 1)), run(some.slice(some.length >> 1)));
+      return void (run(some.slice(0, some.length >> 1), env), run(some.slice(some.length >> 1), env));
     }
     const found: Record<number, [number, Report][]> = {};
     for (const it of JSON.parse(stdout).diagnostics) {
@@ -97,23 +103,32 @@ function lint(command: string, before: string[], all: Entry[]): (Report[] | null
       mkdirSync(dirname(join(cwd, file)), { recursive: true });
       writeFileSync(join(cwd, file), text);
     }
-    run(all.map((_, index) => index));
+    const indexes = all.map((_, index) => index);
+    if (!byVersion) run(indexes);
+    else
+      for (const version of new Set(all.map(versionOf)))
+        run(
+          indexes.filter(it => versionOf(all[it]) === version),
+          tsgolintEnv(version),
+        );
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
   return reportsByEntry;
 }
 const both = (all: Entry[]) => {
-  const [theirs, mine] = [lint(oxlint, [], all), lint(ours, oursArgs, all)];
+  const [theirs, mine] = [lint(oxlint, [], all, true), lint(ours, oursArgs, all)];
   return all.map((_, index) => ({ theirs: theirs[index], mine: mine[index] }));
 };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 type Value = { entry: Entry; from: string; taken: Set<string> };
 let values: Value[] = [];
+let differing = 0;
 both(entries).forEach(({ theirs, mine }, index) => {
   const entry = entries[index];
   // Entries that already differ without a mutation are covered by other oracles.
+  if (theirs?.length && !same(theirs, mine)) differing++;
   if (!theirs?.length || !same(theirs, mine)) return;
   const given = `${entry.code} ${JSON.stringify(entry.options)} ${basename(entry.file)}`;
   const texts = theirs.map(it => [it.message, it.help, ...it.labels, it.note].join(" ")).join(" ");
@@ -159,6 +174,6 @@ for (const round of [1, 2]) {
   values = values.filter((_, index) => !alive.has(index));
 }
 console.log(
-  `mutants: ${live - failed} of ${live} agree; ${all} values, ${mutants} mutants, ${values.length} values about which oxlint says nothing`,
+  `mutants: ${live - failed} of ${live} agree; ${all} values, ${mutants} mutants, ${values.length} values about which oxlint says nothing; ${differing} of ${entries.length} inputs left out because the tools differ on them as they are`,
 );
 process.exit(failed ? 1 : 0);

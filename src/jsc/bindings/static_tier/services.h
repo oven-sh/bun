@@ -53,6 +53,9 @@ static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*
 INLINE u64 bytes_of_burst(void) { return (UNLIKELY(has_little_memory) && std::abs(known_level.left) < 32 << 20) || STRESSING ? UINT64_MAX : 0; }
 // Null if there may be no room to decode it. Then the bytes stay.
 RARE P take_large_text(void) {
+  // Under a limit on addresses, other threads may take that room while the bytes move, and then it would be too late to throw.
+  // In parts, a Buffer has huge pages too, and invalid text would be copied once more.
+  if (lean.is_on || HAS_PARTS) return 0;
   auto bytes = native_result_bytes(0);
   P s = bytes && has_own_bytes(native_state().results[0]) ? sys_blank_text(bytes->size()) : 0;
   if (!s) return 0;

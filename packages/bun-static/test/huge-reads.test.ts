@@ -76,7 +76,7 @@ describe.skipIf(!hasTier || isASAN).each([
   }, 300_000);
 });
 
-describe.skipIf(!hasTier || isASAN)("a large Bun.file in a closed server", () => {
+describe.skipIf(!hasTier || isASAN)("a large Bun.file in a server without the system library", () => {
   const source = String.raw`import { readFileSync } from "node:fs";
   const peak = () => 1024 * /VmHWM:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1];
   const held = [];
@@ -84,13 +84,13 @@ describe.skipIf(!hasTier || isASAN)("a large Bun.file in a closed server", () =>
     const [file, how] = [Bun.file("text"), process.argv[2]];
     // A program only looks for its limit once it has taken some memory.
     if (how === "grown") while (held.length < 24) held.push(Buffer.alloc(1e6, 1));
+    if (how === "caught") return file.text().then(() => "read", error => String(error.name));
     const before = peak();
     let hash = 0;
     if (how === "bytes") {
       const bytes = await file.bytes();
-      const maps = readFileSync("/proc/self/smaps", "utf8");
       for (let n = 0; n < bytes.length; n++) hash = (Math.imul(hash, 31) + bytes[n]) | 0;
-      return JSON.stringify({ hash, length: bytes.length, maps });
+      return JSON.stringify({ hash, length: bytes.length });
     }
     const text = how === "json" ? String(await file.json().catch(error => error.name)) : await file.text();
     const growth = peak() - before;
@@ -109,10 +109,11 @@ describe.skipIf(!hasTier || isASAN)("a large Bun.file in a closed server", () =>
       join(String(directory), "text"),
       Buffer.concat([Buffer.from(start), Buffer.alloc(size, "some words "), Buffer.from(end)]),
     );
+  const compile = (output: string, without: string, ...options: string[]) =>
+    run([bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "--without", without, "-o", output, ...options]);
   beforeAll(async () => {
     directory = tempDir("bun-static-huge-reads", { "main.mjs": source + SERVER });
-    const compile = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "--without", "parts", "-o"];
-    await Promise.all([run([...compile, "main"]), run([...compile, "checked", "--check"])]);
+    await Promise.all([compile("main", "parts"), compile("checked", "parts", "--check")]);
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
@@ -126,6 +127,43 @@ describe.skipIf(!hasTier || isASAN)("a large Bun.file in a closed server", () =>
       const { length, growth } = JSON.parse(await run(["./main", "grown"], env));
       expect(length).toBe(2 * SIZE);
       expect(growth / length).toBeLessThan(1.6);
+    },
+    120_000,
+  );
+
+  test.skipIf(targetsASAN)(
+    "invalid text is not there twice in parts",
+    async () => {
+      const bytes = Buffer.alloc(2 * SIZE, "слово 12, abc");
+      bytes[0] = 0xe9;
+      await Promise.all([compile("parts", "inference,system"), Bun.write(join(String(directory), "text"), bytes)]);
+      const { length, growth } = JSON.parse(await run(["./parts", "text"]));
+      expect(length).toBe(bytes.toString().length);
+      expect(growth / (bytes.length + 2 * length)).toBeLessThan(1.12);
+    },
+    600_000,
+  );
+
+  test.skipIf(targetsASAN || !Bun.which("cc"))(
+    "the read is rejected if the last addresses go while its bytes move",
+    async () => {
+      // It stands in for threads that read other files.
+      const taker = `#include <sys/mman.h>
+      #include <sys/syscall.h>
+      #include <unistd.h>
+      int madvise(void* start, size_t size, int advice) {
+        static int count;
+        if (advice == MADV_DONTNEED && size == 2 << 20 && syscall(SYS_gettid) == getpid() && ++count == 8) {
+          void* rest = mmap(0, 32 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          while (mmap(0, 1 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED) {}
+          munmap(rest, 32 << 20), usleep(50000);
+        }
+        return syscall(SYS_madvise, start, size, advice);
+      }`;
+      await Promise.all([write(2 * SIZE, "→"), Bun.write(join(String(directory), "taker.c"), taker)]);
+      await run(["cc", "-shared", "-fPIC", "taker.c", "-o", "taker.so"]);
+      const cmd = ["sh", "-c", "ulimit -v 2000000 && LD_PRELOAD=./taker.so exec ./main caught"];
+      expect(await run(cmd)).toBe("RangeError\n");
     },
     120_000,
   );

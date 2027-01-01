@@ -334,6 +334,11 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
   that isn't in the executable from disk at run time. Makes it larger and slower
 </ParamField>
 
+<ParamField path="--aot-allow-executable-memory" type="boolean">
+  With <code>--aot</code>: on Linux, don't deny the executable writable and executable memory when it starts, so a
+  native library loaded with <code>bun:ffi</code> or as an addon can generate machine code
+</ParamField>
+
 <ParamField path="--aot-order" type="string">
   With <code>--aot</code>: lay the executable out by the order file that runs of it wrote (
   <code>--aot-record-order</code>), so that it starts faster from a cold disk. Takes a list of files, most important

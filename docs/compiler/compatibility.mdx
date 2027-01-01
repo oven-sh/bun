@@ -5,7 +5,7 @@ description: "What behaves differently in an executable built with bun compile, 
 
 <Warning>Ahead-of-time compilation is experimental.</Warning>
 
-Most programs behave the same under [`bun compile`](/compiler/aot) as under `bun run`. The language, every `node:` and `bun:` module, Workers, native addons and nearly all npm packages work.
+Most programs behave the same under [`bun compile`](/compiler/aot) as under `bun run`. The language, every `node:` and `bun:` module, Workers, native addons and nearly all npm packages work. On Linux, a native library that generates machine code needs [a build flag](#native-libraries-with-a-jit).
 
 The differences come from doing the work at build time. The executable only contains the code and files that the build found, it assumes built-in objects never change, and it has no JIT.
 
@@ -20,6 +20,7 @@ The differences come from doing the work at build time. The executable only cont
 | [Uses `eval` or `new Function`](#code-from-strings)               | Keep that code out of hot paths            |
 | [Hooks `require()`](#loader-hooks-and-the-module-cache)           | Use `paths` in `tsconfig.json`             |
 | [Imports a package for its side effects](#sideeffects-false)      | Build with `--ignore-dce-annotations`      |
+| [Loads a native library with a JIT](#native-libraries-with-a-jit) | Build with `--aot-allow-executable-memory` |
 | [Matches on `error.message`](#error-messages)                     | Check `error.name` or use `instanceof`     |
 
 The build [warns about many of these](#build-warnings). To run your tests as compiled code, use [`bun test --aot`](/compiler/debugging#run-your-tests-compiled).
@@ -385,6 +386,25 @@ The build keeps imports in an entry point, `require()` calls and `import()` call
 
 Some packages set the field even though they do work when they load. If a polyfill or plugin stops working, build with `--ignore-dce-annotations`. For example, `zod/v4` in `zod@3.25.76` needs the flag, or every error message is `Invalid input`.
 
+## Native libraries with a JIT
+
+On Linux, the executable asks the kernel once, when it starts, to deny it memory that is both writable and executable (`prctl(PR_SET_MDWE)`). The executable has no JIT, so Bun's runtime never needs such memory. Linux 6.7 and later accept the request, and so does the 6.6 series from 6.6.4. Older kernels refuse it, and nothing is denied there.
+
+A native library that generates machine code at runtime does need such memory. Examples are Mesa's software drivers for Vulkan and OpenGL (lavapipe, llvmpipe) and the NVIDIA Vulkan driver. In the executable, the library's `mprotect()` and `mmap()` calls fail with `EACCES`. A library that doesn't check the result crashes. [`cc()` from `bun:ffi`](/runtime/c-compiler) throws `ERR_FFI_CC_DISABLED`.
+
+Build with `--aot-allow-executable-memory` to leave the request out:
+
+```bash terminal icon="terminal"
+bun compile ./app.ts --outfile app --aot-allow-executable-memory
+```
+
+In `Bun.build`, set `compile.aotAllowExecutableMemory: true`.
+
+- The flag leaves out the executable's own request. If the process inherits a denial, such as one from systemd's `MemoryDenyWriteExecute=yes`, the denial stays.
+- Child processes don't inherit the executable's request. A child that runs the same executable, through `process.execPath` or `fork()`, makes the request again. Without the flag, run the library in a different program, such as an installed `bun` or a second executable that you build with `--no-aot`.
+- On macOS and Windows, the executable makes no request, and the flag changes nothing.
+- [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) doesn't take the flag. Run tests that load such a library without `--aot`.
+
 ## Error messages
 
 Errors nearly always have the same class and line numbers as under `bun run`. What differs:
@@ -429,7 +449,7 @@ These differences are rare, and most of them come without a warning.
 | The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Leave out `--compile-autoload-bunfig`                          |
 | `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS` | Pass the flag at build time with `--compile-exec-argv`                                     |
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
-| `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |
+| `cc()` from `bun:ffi`, on Linux                                 | `dlopen()` a compiled file, or build with `--aot-allow-executable-memory`                  |
 | `?raw` and `?url` imports                                       | Use `with { type: "text" }` or `with { type: "file" }`                                     |
 | `console.*` diagnostics channels for the global `console`       | Replace the methods of `console`, or log through `new console.Console()`                   |
 | More than 32 GB of objects in one thread                        | Build with `--aot-huge-heap`                                                               |

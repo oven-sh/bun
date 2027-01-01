@@ -4789,6 +4789,13 @@
           "multiple": false
         },
         {
+          "name": "aot-allow-executable-memory",
+          "description": "With --aot: on Linux, don't deny the executable writable and executable memory when it starts, so a native library loaded with bun:ffi or as an addon can generate machine code",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "aot-harden",
           "description": "With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower",
           "hasValue": true,

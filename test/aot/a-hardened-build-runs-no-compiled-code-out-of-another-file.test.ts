@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened } from "./hardened";
 import { run } from "./harness/run";
@@ -33,5 +33,28 @@ test.skipIf(!isHardened)("a hardened build neither writes nor runs a program fil
     stderr:
       "error: --aot-program-file is not available in this build of Bun. It only runs compiled code that is part of an executable\n",
     exitCode: 1,
+  });
+});
+
+test.skipIf(!isHardened)("a hardened build refuses --aot-allow-executable-memory", async () => {
+  using directory = tempDir("aot-hardened-executable-memory", {
+    "program.ts": `console.log("answer", 1 + 1);\n`,
+    "build.ts": `try {
+  await Bun.build({ entrypoints: ["./program.ts"], compile: { aot: true, aotAllowExecutableMemory: true, outfile: "./program" } });
+} catch (error) {
+  console.log((error as Error).message);
+}
+`,
+  });
+  const refused = " is not available in this build of Bun. Its executables only run code that was compiled into them\n";
+  const flag = [bunExe(), "compile", "--aot-allow-executable-memory", "program.ts", "--outfile", "program"];
+  expect(await run(flag, String(directory), { ...bunEnv, NO_COLOR: "1" })).toEqual({
+    stdout: "",
+    stderr: "error: --aot-allow-executable-memory" + refused,
+    exitCode: 1,
+  });
+  expect(await run([bunExe(), "build.ts"], String(directory), { ...bunEnv, NO_COLOR: "1" })).toMatchObject({
+    stdout: "compile.aotAllowExecutableMemory" + refused,
+    exitCode: 0,
   });
 });

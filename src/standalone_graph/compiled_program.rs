@@ -53,6 +53,7 @@ const EMBEDDED_FILES_DEVICE: u32 = 0x6275_6e66;
 
 /// Behind the loaders: the length of `CompiledProgramInput::files_for_file_system_alone`, then the bytes.
 const HAS_FILES_FOR_FILE_SYSTEM_ALONE: u32 = 8192;
+const ALLOWS_EXECUTABLE_MEMORY: u32 = 16384;
 /// The length of the path, what `require` and what `import` find, and what the name hides.
 const PACKAGE_NAME_SIZE: usize = 4 * size_of::<u32>();
 /// The number of names and the size of their records and strings.
@@ -135,6 +136,8 @@ pub struct CompiledProgramInput<'a> {
     pub root_below_working_directory: Option<&'a [u8]>,
     /// `--aot-allow-code-from-disk`
     pub allows_code_from_disk: bool,
+    /// `--aot-allow-executable-memory`
+    pub allows_executable_memory: bool,
     pub names_plugin: bool,
     /// `CompiledProgram::root_folders_spelled`. Empty where the program spells none.
     pub root_folders_spelled: &'a [u8],
@@ -301,6 +304,7 @@ pub(crate) fn append_record(
             | (u32::from(input.root_below_working_directory.is_some())
                 * HAS_ROOT_BELOW_WORKING_DIRECTORY)
             | (u32::from(input.allows_code_from_disk) * ALLOWS_CODE_FROM_DISK)
+            | (u32::from(input.allows_executable_memory) * ALLOWS_EXECUTABLE_MEMORY)
             | (u32::from(input.names_plugin) * NAMES_PLUGIN)
             | (u32::from(!input.root_folders_spelled.is_empty()) * HAS_ROOT_FOLDERS_SPELLED)
             | (u32::from(input.root_from_executable.is_some()) * HAS_ROOT_FROM_EXECUTABLE)
@@ -790,6 +794,7 @@ fn try_read(
     ));
     let program = program.with_root_below_working_directory(root_below_working_directory);
     let program = program.with_code_from_disk(header.flags & ALLOWS_CODE_FROM_DISK != 0);
+    let program = program.with_executable_memory(header.flags & ALLOWS_EXECUTABLE_MEMORY != 0);
     let program = program.with_plugin_named(header.flags & NAMES_PLUGIN != 0);
     let program = program.with_root_folders_spelled(root_folders_spelled);
     let program = program.with_root_from_executable(root_from_executable);
@@ -2680,6 +2685,7 @@ pub(crate) mod tests {
             path_aliases: &[],
             root_below_working_directory: None,
             allows_code_from_disk: false,
+            allows_executable_memory: false,
             names_plugin: false,
             root_folders_spelled: b"",
             root_from_executable: None,
@@ -2783,6 +2789,33 @@ pub(crate) mod tests {
         patch(&mut bytes, record_at + 12, 0);
         let (program, _) = read_back(bytes, record_at).unwrap();
         assert!(!program.preserves_source_paths);
+    }
+
+    #[test]
+    fn executable_memory_round_trips() {
+        let entry_points = [entry_point(10, b"/a/b.ts")];
+        let mut input = program(&IMAGE, ALIGNMENT, &entry_points, false);
+        let (without, record_at, _) = write(&input, &[Some(0)], 3).unwrap();
+        input.allows_executable_memory = true;
+        let (with, _, _) = write(&input, &[Some(0)], 3).unwrap();
+        input.allows_executable_memory = false;
+        input.names_plugin = true;
+        let (with_plugin, _, _) = write(&input, &[Some(0)], 3).unwrap();
+
+        let flags_at = record_at + 12;
+        let flags = |bytes: &[u8]| u32::from_le_bytes(bytes[flags_at..][..4].try_into().unwrap());
+        assert_eq!(flags(&with) ^ flags(&without), 16384);
+        let mut cleared = with.clone();
+        patch(&mut cleared, flags_at, flags(&without));
+        assert_eq!(cleared, without);
+
+        let read = |bytes: Vec<u8>| {
+            let (program, _) = read_back(bytes, record_at).unwrap();
+            (program.allows_executable_memory, program.names_plugin)
+        };
+        assert_eq!(read(without), (false, false));
+        assert_eq!(read(with), (true, false));
+        assert_eq!(read(with_plugin), (false, true));
     }
 
     #[test]

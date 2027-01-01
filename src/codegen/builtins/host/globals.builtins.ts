@@ -826,6 +826,7 @@ const bundlerOptionNames = [
   "allowOverwrite",
   "aot",
   "aotAllowCodeFromDisk",
+  "aotAllowExecutableMemory",
   "aotCheck",
   "aotExplain",
   "aotHarden",

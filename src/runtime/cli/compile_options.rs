@@ -31,6 +31,7 @@ const CODE_GENERATION_FLAG: &[u8] = b"--disallow-code-generation-from-strings";
 const COMPILE_AOT_KEYS: &[&str] = &[
     "aot",
     "aotAllowCodeFromDisk",
+    "aotAllowExecutableMemory",
     "aotHarden",
     "aotOrder",
     "aotRecordOrder",
@@ -160,6 +161,7 @@ const BUILD_FLAGS: FlagGroup = FlagGroup {
     flags: &[
         "--aot",
         "--aot-allow-code-from-disk",
+        "--aot-allow-executable-memory",
         "--aot-harden",
         "--aot-huge-heap",
         "--aot-order",
@@ -184,6 +186,7 @@ pub(crate) enum OptionName {
     ExternalSourceMap,
     Inspector,
     CodeFromDisk,
+    ExecutableMemory,
     ExecArgv,
     Trim,
     TrimWithout,
@@ -242,6 +245,7 @@ pub(crate) struct CompileFlags<'a> {
     pub has_external_source_map: bool,
     pub admits_inspector: bool,
     pub allows_code_from_disk: bool,
+    pub allows_executable_memory: bool,
     /// `--check`
     pub checks_types: bool,
     pub trim: TrimFlags<'a>,
@@ -338,6 +342,8 @@ fn write_spelling(option: OptionName, origin: RequestOrigin, out: &mut Vec<u8>) 
         (Name::Inspector, BuildApi) => "compile.inspector",
         (Name::CodeFromDisk, BuildFlag | CompileCommand) => "--aot-allow-code-from-disk",
         (Name::CodeFromDisk, BuildApi) => "compile.aotAllowCodeFromDisk",
+        (Name::ExecutableMemory, BuildFlag | CompileCommand) => "--aot-allow-executable-memory",
+        (Name::ExecutableMemory, BuildApi) => "compile.aotAllowExecutableMemory",
         (Name::ExecArgv, BuildFlag | CompileCommand) => "--compile-exec-argv",
         (Name::ExecArgv, BuildApi) => "compile.execArgv",
         (Name::CodeGenerationFromStrings, BuildFlag | CompileCommand) => {
@@ -546,6 +552,7 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
         features_of_embedded_options: embedded.features(),
         warns_of_rejections: embedded.warns_of_rejections,
         loads_code_from_disk: flags.allows_code_from_disk,
+        allows_executable_memory: flags.allows_executable_memory,
         runs_in_place: flags.is_in_place,
         looks_for_type_errors: flags.checks_types,
         ..Default::default()
@@ -609,6 +616,8 @@ fn check_requires_aot<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a
         OptionName::Inspector
     } else if flags.allows_code_from_disk {
         OptionName::CodeFromDisk
+    } else if flags.allows_executable_memory {
+        OptionName::ExecutableMemory
     } else if let Some(&(key, _)) = flags.developer_words.first() {
         OptionName::Developer(key)
     } else {
@@ -626,6 +635,10 @@ fn check_aot_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError
     }
     if flags.allows_code_from_disk && cfg!(bun_hardened) {
         let option = OptionName::CodeFromDisk;
+        return Err(OptionError::HardenedBunRunsOnlyCompiledCode { option });
+    }
+    if flags.allows_executable_memory && cfg!(bun_hardened) {
+        let option = OptionName::ExecutableMemory;
         return Err(OptionError::HardenedBunRunsOnlyCompiledCode { option });
     }
     if flags.output == CompiledOutput::ProgramFile {
@@ -1112,6 +1125,7 @@ fn read_build_flags<'c>(
         has_external_source_map: args.option(b"--sourcemap") == Some(b"external"),
         admits_inspector: args.flag(b"--compile-inspector"),
         allows_code_from_disk: args.flag(b"--aot-allow-code-from-disk"),
+        allows_executable_memory: args.flag(b"--aot-allow-executable-memory"),
         checks_types: args.flag(b"--check"),
         trim: TrimFlags {
             removes_unused: args.flag(b"--trim"),

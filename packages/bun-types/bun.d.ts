@@ -4290,6 +4290,23 @@ declare module "bun" {
      */
     aotAllowCodeFromDisk?: boolean;
     /**
+     * With `aot`: on Linux, don't deny the executable memory that is both writable and executable.
+     *
+     * On Linux, an executable built with `aot` calls `prctl(PR_SET_MDWE)` when it starts. Where
+     * the kernel accepts the call, a native library that generates machine code at run time, such
+     * as a graphics driver or a JIT loaded through `bun:ffi` or as an addon, fails or crashes.
+     * This option leaves that call out, so the executable gives up that protection.
+     *
+     * It doesn't lift a denial that the process inherits, such as one from systemd's
+     * `MemoryDenyWriteExecute=yes`. It changes nothing on macOS and Windows. A value that is not
+     * a boolean throws.
+     *
+     * Equivalent CLI flag: `--aot-allow-executable-memory`
+     *
+     * @default false
+     */
+    aotAllowExecutableMemory?: boolean;
+    /**
      * Whether the standalone executable loads .env files when it runs
      *
      * Equivalent CLI flags: `--compile-autoload-dotenv`, `--no-compile-autoload-dotenv`

@@ -549,6 +549,7 @@ pub(crate) mod js_bundler {
         obfuscates: bool,
         admits_inspector: bool,
         allows_code_from_disk: bool,
+        allows_executable_memory: bool,
         autoload_dotenv: Option<bool>,
         autoload_bunfig: Option<bool>,
         removes_unused: bool,
@@ -585,6 +586,9 @@ pub(crate) mod js_bundler {
                     "allowCodeFromDisk",
                 )?
                 .is_some_and(JSValue::to_boolean),
+                allows_executable_memory: compile
+                    .get_boolean_strict(global_this, "aotAllowExecutableMemory")?
+                    .unwrap_or(false),
                 autoload_dotenv: compile.get_boolean_loose(global_this, "autoloadDotenv")?,
                 autoload_bunfig: compile.get_boolean_loose(global_this, "autoloadBunfig")?,
                 ..Default::default()
@@ -683,6 +687,7 @@ pub(crate) mod js_bundler {
                 has_external_source_map: source_map == options::SourceMapOption::External,
                 admits_inspector: self.admits_inspector,
                 allows_code_from_disk: self.allows_code_from_disk,
+                allows_executable_memory: self.allows_executable_memory,
                 checks_types,
                 trim: TrimFlags {
                     removes_unused: self.removes_unused,

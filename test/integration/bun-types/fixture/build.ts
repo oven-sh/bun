@@ -45,6 +45,11 @@ Bun.build({
 
 Bun.build({
   entrypoints: ["hey"],
+  compile: { aot: true, aotAllowExecutableMemory: true },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
   compile: { aot: true, aotHarden: ["proof-checks"] },
 });
 

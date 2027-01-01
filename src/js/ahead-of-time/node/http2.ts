@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f7e83281d62846746cf597e96b465ed0e167ad9d52200d9a3fed79da37127301.
+// Written against that file with the SHA-256 1e2fbe4e060e0847213e26321c3f3b47a432c109d66212399471db96091ae668.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5210,7 +5210,8 @@ function trackEmittedChunks(session: Http2Session, socket: TLSSocket | Socket, o
     if (ArrayPrototypeIndexOf.$call(listeners, onData) <= ArrayPrototypeIndexOf.$call(listeners, onChunkEmitted))
       return;
     ArrayPrototypePush.$call(emitted, chunk);
-    session[kPendingEmits]++;
+    // An earlier event has not reached the session's listener. If a listener keeps throwing, none will.
+    if (session[kPendingEmits]++ > 0) process.nextTick(readEmittedChunks, session);
   });
 }
 function listenForData(session: Http2Session, socket: TLSSocket | Socket, onData: (chunk: Uint8Array) => void) {
@@ -5219,9 +5220,15 @@ function listenForData(session: Http2Session, socket: TLSSocket | Socket, onData
   socket.on("data", onData);
 }
 function readSocketData(session: Http2Session, chunk: Uint8Array) {
+  if (session[kPendingEmits] > 0) {
+    session[kPendingEmits]--;
+    return readEmittedChunks(session);
+  }
   session[kBytesInSocket] = session[bunHTTP2Socket]?.readableLength ?? 0;
-  if (session[kPendingEmits] === 0) return readChunk(session, chunk);
-  session[kPendingEmits]--;
+  readChunk(session, chunk);
+}
+function readEmittedChunks(session: Http2Session) {
+  session[kBytesInSocket] = session[bunHTTP2Socket]?.readableLength ?? 0;
   const emitted = session[kEmittedChunks]!;
   while (emitted.length > 0) readChunk(session, ArrayPrototypeShift.$call(emitted));
 }

@@ -1245,10 +1245,10 @@ impl CanonicalRequest {
             BStr::new(query)
         );
         if let Some(value) = content_disposition {
-            w!("content-disposition:{}\n", BStr::new(value));
+            w!("content-disposition:{}\n", CanonicalHeaderValue(value));
         }
         if let Some(value) = content_encoding {
-            w!("content-encoding:{}\n", BStr::new(value));
+            w!("content-encoding:{}\n", CanonicalHeaderValue(value));
         }
         if let Some(value) = content_md5 {
             w!("content-md5:{}\n", BStr::new(value));
@@ -1266,7 +1266,7 @@ impl CanonicalRequest {
             w!("x-amz-request-payer:requester\n");
         }
         if let Some(value) = session_token {
-            w!("x-amz-security-token:{}\n", BStr::new(value));
+            w!("x-amz-security-token:{}\n", CanonicalHeaderValue(value));
         }
         if let Some(value) = storage_class {
             w!("x-amz-storage-class:{}\n", BStr::new(value));
@@ -1276,6 +1276,21 @@ impl CanonicalRequest {
 
         let len = c.at;
         Ok(&c.buf[..len])
+    }
+}
+
+/// A header value as SigV4 signs it: trimmed, with one space for each run of whitespace.
+/// https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
+struct CanonicalHeaderValue<'a>(&'a [u8]);
+
+impl core::fmt::Display for CanonicalHeaderValue<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut separator = "";
+        for word in strings::tokenize_any(self.0, b" \t") {
+            write!(f, "{separator}{}", BStr::new(word))?;
+            separator = " ";
+        }
+        Ok(())
     }
 }
 

@@ -4,6 +4,7 @@
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
 // - Flattening makes it a view, at least until the job ends or, with thawed.h, while a root has it. That does not collect, and leaves a cell in each run that has one, so it can happen wherever a string is read.
 //   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back, or before its next item. See returns.h.
+//   With dikes.h, "flatten_first" may also collect after it has flattened.
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece of a sum is ever handed out.
 
@@ -148,6 +149,7 @@ RARE __attribute__((preserve_most)) void flatten_rope(P s) {
     if (UNLIKELY(s == cramped.rope) && (sum.growing = false, !cramped.fits)) return;
     sum.outgrows(), sum.move(string_for_rope), (is_draft(s) ? copy_draft : copy_range)(sum.data, wide, s, 0, length);
     copying_credit = i64_min(copying_credit + 32 * length, 16 << 20), last_flattened = length << wide;
+    if (may_need_dike(last_flattened)) owe_dike(last_flattened);
   }
   for (Spine next { s }; next.is_long() && is_rope(s = next.piece) && !is_compressed(s) && !is_repeat(s) && IS_WIDE(s) == wide;) {
     P data = sum.data + (next.from << wide);
@@ -205,7 +207,11 @@ static B str_can_be_read(P s) {
 }
 // For what can do without. A shelved text mostly has its room.
 static B gets_flat(P rope) { return (is_shelved(rope) || makes_room_to_read(rope, finds_room)) && (flatten(rope), true); }
-RARE __attribute__((preserve_most)) void flatten_rope_first(P s) { is_shelved(s) || str_can_be_flat(s), flatten(s); }
+RARE __attribute__((preserve_most)) void flatten_rope_first(P s) {
+  is_shelved(s) || str_can_be_flat(s), flatten(s);
+  // The caller is about to read it. It has to be on the stack, so that the collection leaves it flat and its characters where they are.
+  if (may_need_dike(size_when_flat(s))) raises_dike(0), keep(P_V(s));
+}
 static P str_flatten(P s) { return flatten_first(s), DATA(s); }
 // A few characters go to "DESK.window", and the rope stays one.
 OUTLINE B fills_window(P s, u64 from, u64 count) {

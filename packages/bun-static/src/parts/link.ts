@@ -816,6 +816,7 @@ export class Linker {
         compresses_tomes: +!!this.front.options.withTomes,
         refreezes: +!!this.front.options.withRefreezing,
         reaps: +!!this.front.options.withReaping,
+        dikes: +(!!this.front.options.withDikes && !this.front.options.without?.includes("trimming")),
         ebbs: +(!!this.front.options.withEbbs && !this.front.options.without?.includes("trimming")),
         tours: +!!this.front.options.withTours,
         has_bales: +!!options.withBales,

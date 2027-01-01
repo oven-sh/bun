@@ -317,6 +317,11 @@ RARE void purge(u64 count = dirty_pages) {
 }
 static void purge_all(void);
 static void stop_refilling(void) { if (returned_pages = 0; std::exchange(refilled_pages, 0)) purge_all(); }
+// See dikes.h. Whether the next full collection is one, and whether any has ever been due.
+NO_ROOT B is_dike_due, has_dikes;
+INLINE B may_need_dike(u64 bytes) { return UNLIKELY(bytes > HUGE_PAGE || STRESSING) && program.dikes && HAS_PARTS; }
+RARE void note_huge_cell(u64 bytes), owe_dike(u64 bytes), end_dike(u64 dirty_before);
+RARE B raises_dike(u64 bytes), follows_dike(void);
 // After so many pages have been freed. Large cells die together, and the next ones would fault all of their pages in again.
 // So as many as have come back at once stay from then on, for as long as the heap keeps coming back for them.
 OUTLINE void purge_surplus(u64 freed) {
@@ -704,6 +709,7 @@ OUTLINE P alloc_pages(u64 bytes, B zeroed, B is_plain = false) {
   B is_bulk = count_large_cell(size);
   P start = (is_plain && suits_berth(size) ? take_berth(bytes, zeroed) : 0) ?: take_large_cell(bytes, zeroed);
   IS_BULK(*PAGE_OF(start)) = is_bulk;
+  if (may_need_dike(bytes)) note_huge_cell(bytes);
   if (!zeroed) advise_size((u64)start, bytes, MADV_HUGEPAGE);
   return census ? count_allocation(start, size) : start;
 }

@@ -89,6 +89,8 @@ export interface PartOptions {
   withReaping?: boolean;
   /** The memory of a surge goes back within seconds, at the price of some time. See ebbs.h. */
   withEbbs?: boolean;
+  /** The copies of a huge text do not pile up, at the price of a few full collections. See dikes.h. */
+  withDikes?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */

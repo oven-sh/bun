@@ -240,6 +240,9 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
     if (m.reason & MOVING || last_live < live_after_move) live_after_move = last_live;
     // Slices may be keeping long texts alive.
     is_move_overdue = is_move_needed || last_live > 2 * live_after_move + (16 << 20) + 4 * full_work;
+  } else if (UNLIKELY(has_dikes) && last_live > usage.live + (i64)HUGE_TEXT && follows_dike()) {
+    // A dike comes while a huge text is alive. That has died young, and garbage must not take its place.
+    last_live = usage.live;
   }
   i64 spare = (headroom + haste) >> has_leisure, holes = i64_max(filled_holes + (1 << 20), 0);
   filled_holes = -(1 << 20) - haste;

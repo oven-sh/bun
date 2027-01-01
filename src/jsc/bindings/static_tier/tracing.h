@@ -8,6 +8,7 @@
 // These are all the places where a collection may start. Each kind has its own test under BUN_STATIC_STRESS.
 // 1. In the runtime, where it takes an object, a string or the large storage of an array, or asks for room. Not in "alloc" or "flatten".
 //    Also before it calls a function of the program or unwinds the stack, and between the items of a loop that reads strings. See "collect_between_items".
+//    With dikes.h, also at the end of "flatten_first", and in "call_native" once it has taken the views of its arguments.
 //    Without parts, also where generated code asks for storage of any size. See "give_storage".
 //    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
 //    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
@@ -1896,8 +1897,10 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release(!(reason & (TIGHTLY | MOVING | ON_REQUEST)));
   if (keeps_no_spare(reason)) stop_refilling();
+  u64 dirty_before = all_dirty_pages();
   purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
+  if (UNLIKELY(has_dikes)) end_dike(dirty_before);
   if (UNLIKELY(lean.is_on)) vacate_surplus();
   review_reads_if_due();
   if (STRESSING && !is_in_malloc && collections % 8 == 0) provoke_bales();
@@ -2094,6 +2097,7 @@ OUTLINE void collect_for(i64 bytes) {
 }
 OUTLINE void pace_large_cell(i64 bytes) {
   if (UNLIKELY(fresh_bytes + bytes > FIRST_CHECK)) check_memory(bytes);
+  if (may_need_dike(bytes) && raises_dike(bytes)) return;
   if (UNLIKELY(is_pressed)) collect(AMID_OBJECT | FULLY);
   else if (is_bulky(bytes)) collect_for_bulk(bytes);
   else if (!HAS_PARTS && until_collection < bytes && 4 * until_collection < 4 * allowance - bytes && bytes > full_work / 2 && bytes > marked_bytes / 8) collect(AMID_OBJECT | FULLY);

@@ -579,6 +579,7 @@ END_UNSANITIZED
 #include "scout.h"
 #include "lull.h"
 #include "ebbs.h"
+#include "dikes.h"
 #include "hibernation.h"
 #include "leftovers.h"
 BEGIN_UNSANITIZED

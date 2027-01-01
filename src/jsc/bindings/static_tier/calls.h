@@ -237,6 +237,9 @@ static V call_native(V number, u64 count, P values) {
     else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG)) && !lend_host_bytes(number, x, given[n].bytes)) return std::destroy_n(given, n + 1), too_long();
     else given[n].number = x == boolean(true);
   }
+  // The way back would be too late for what the native makes. If the detour has been dropped, this may be any native.
+  // "given" has to be on the stack, so that the characters of its views stay where they are.
+  if (UNLIKELY(is_dike_due) || (STRESSING && may_need_dike(0) && is_place_provoked())) raises_dike(0);
   if (Natives::callback) lending->given = { given, count };
   // Most give a number, which needs no destructor.
   union Made {

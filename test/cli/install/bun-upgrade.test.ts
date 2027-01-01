@@ -6,6 +6,7 @@ import {
   canHideFdPaths,
   dirWithoutFdPaths,
   bunEnv as env,
+  isAndroid,
   isDebug,
   isLinux,
   isMusl,
@@ -15,8 +16,11 @@ import {
   tls,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
 import { readdirSync, statSync } from "node:fs";
 import { copyFile, link, mkdir, realpath, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { type AddressInfo, connect } from "node:net";
 import { crc32, deflateRawSync } from "node:zlib";
 import { basename, join } from "path";
 import { build, field, u16, u32 } from "../../js/bun/archive-zip/zip";
@@ -24,9 +28,9 @@ const { openTempDirWithoutSharingDelete, closeTempDirHandle } = upgrade_test_hel
 
 // The asset `bun upgrade` picks for the target this test runs on, and the
 // folder inside it.
-const releaseOs = process.platform === "win32" ? "windows" : process.platform === "darwin" ? "darwin" : "linux";
+const releaseOs = isWindows ? "windows" : isAndroid ? "linux" : process.platform;
 const releaseArch = process.arch === "arm64" ? "aarch64" : "x64";
-const releaseFolder = `bun-${releaseOs}-${releaseArch}${isMusl ? "-musl" : ""}`;
+const releaseFolder = `bun-${releaseOs}-${releaseArch}${isMusl ? "-musl" : isAndroid ? "-android" : ""}`;
 const releaseAsset = `${releaseFolder}.zip`;
 
 // Last line `bun upgrade` prints when the downloaded archive is not a zip.
@@ -78,9 +82,9 @@ function fakeReleaseScript(version: string): string {
 // whichever target this test runs on. Non-matching names are ignored.
 function allAssetNames(profile = false) {
   const names: string[] = [];
-  for (const os of ["windows", "linux", "darwin"]) {
+  for (const os of ["windows", "linux", "darwin", "freebsd"]) {
     for (const arch of ["x64", "aarch64"]) {
-      for (const abi of ["", "-musl"]) {
+      for (const abi of os === "linux" ? ["", "-musl", "-android"] : [""]) {
         for (const cpu of ["", "-baseline"]) {
           names.push(`bun-${os}-${arch}${abi}${cpu}${profile ? "-profile" : ""}.zip`);
         }
@@ -179,6 +183,13 @@ async function writeFakeReleaseZip(outPath: string, version: string): Promise<vo
 
 type ReleaseServer = Bun.Server<undefined> & { env: Record<string, string> };
 
+const downloadEnv = {
+  ...env,
+  NODE_TLS_REJECT_UNAUTHORIZED: "0",
+  // LeakSanitizer can turn Global::exit(1) into SIGABRT while the download buffers are still live.
+  ASAN_OPTIONS: [env.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
+};
+
 function startReleaseServer(opts: {
   tagName: string;
   assetNames?: string[];
@@ -211,15 +222,8 @@ function startReleaseServer(opts: {
     },
   }) as ReleaseServer;
   server.env = {
-    ...env,
-    NODE_TLS_REJECT_UNAUTHORIZED: "0",
+    ...downloadEnv,
     GITHUB_API_DOMAIN: `${server.hostname}:${server.port}`,
-    // The upgrade-failure path exits via Global::exit(1) while the HTTP
-    // thread and the intentionally-leaked progress/download buffers are
-    // still live; LeakSanitizer reports those at exit and abort_on_error
-    // turns the clean exit(1) into SIGABRT on the ASAN lane. Leak
-    // detection is not what these tests assert.
-    ASAN_OPTIONS: [env.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
   };
   return server;
 }
@@ -318,6 +322,47 @@ describe.concurrent(() => {
     const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(out).toBe("");
     expect(err).toBe("error: choose exactly one of --use-system-ca, --use-openssl-ca, or --use-bundled-ca\n");
+    expect(exitCode).toBe(1);
+  });
+
+  it.each([
+    { flags: ["--canary"], asset: releaseAsset },
+    { flags: ["--canary", "--profile"], asset: `${releaseFolder}-profile.zip` },
+  ] as const)("requests the canary archive $asset and names it on a 404", async ({ flags, asset }) => {
+    const requests: string[] = [];
+    using origin = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls,
+      fetch(req) {
+        requests.push(req.url);
+        return new Response(null, { status: 404 });
+      },
+    });
+    // Canary downloads bypass GITHUB_API_DOMAIN.
+    await using proxy = createServer();
+    proxy.on("connect", (_, client) => {
+      const upstream = connect(origin.port!, "127.0.0.1", () => {
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        client.pipe(upstream).pipe(client);
+      });
+      upstream.on("error", () => client.destroy());
+      client.on("error", () => upstream.destroy());
+      client.on("close", () => upstream.destroy());
+    });
+    await once(proxy.listen(0, "127.0.0.1"), "listening");
+    const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    await using proc = spawn({
+      cmd: [standInExe, "upgrade", ...flags],
+      cwd: standInDir,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...downloadEnv, https_proxy: url, HTTPS_PROXY: url, no_proxy: "", NO_PROXY: "" },
+    });
+    const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(requests).toEqual([`https://github.com/oven-sh/bun/releases/download/canary/${asset}`]);
+    expect(out).toBe("");
+    expect(err.trimEnd()).toEndWith(`Filename: ${asset}`);
     expect(exitCode).toBe(1);
   });
 

@@ -15,13 +15,17 @@ static struct Diary {
 
   static i64 now(void) { return MonotonicTime::now().secondsSinceEpoch().nanoseconds(); }
   static i64 allocated(void) { return small_bytes + state.allocated; }
+  // Both tables only cover the lower heap. The upper one may begin while cards are hidden.
+  static u64 lower_top(void) { return std::min<u64>(page_top, LOWER_PAGES); }
   void start(void) {
     const char* path = is_prebuilding || has_finished || !HAS_PARTS || std::exchange(has_looked, true) ? nullptr : getenv("BUN_STATIC_DIARY");
     if (!path) return;
     char name[512];
     snprintf(name, sizeof name, "%s.%d", path, getpid()), fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), began_at = now();
     tick = atol(getenv("BUN_STATIC_LIVES") ?: "0") << 10;
-    hidden_cards = (u8*)map_room(UPPER / CARD), births = (u16*)map_room(UPPER / 8);
+    // These count toward a limit on data or addresses, so they are only mapped if they are needed.
+    if (tick) births = (u16*)map_room(UPPER / 8);
+    else if (!lean.is_on && !program.tours && !getenv("BUN_STATIC_NO_CARDS")) hidden_cards = (u8*)try_map_room(UPPER / CARD);
   }
   void note(const char* name, i64 value) { if (fd && count < std::size(items)) items[count++] = { name, value }; }
   void lap(const char* name) { if (fd) { i64 before = std::exchange(lap_at, now()); if (name) note(name, lap_at - before); } }
@@ -43,7 +47,7 @@ static struct Diary {
     if (!std::exchange(has_hidden_cards, false)) return;
     i64 own[3] {}, large[3] {}, fixed[3] {};
     auto add = [](i64* to, B is_written, B is_fresh, u64 at, u64 size) { to[0] += is_written, to[1] += is_fresh, to[2] += is_written && holds_young(at, size); };
-    for (u64 n = first_own() / PAGE; n < page_top; n++) {
+    for (u64 n = first_own() / PAGE; n < lower_top(); n++) {
       Page& page = state.pages[n];
       u64 size = page.size ?: CARD;
       if (page_state[n] == USED && !is_span(page) && !has_no_references(page.size ? page : state.pages[page.head]))
@@ -87,7 +91,7 @@ static struct Diary {
       if (has_bit(live_bits, cell)) born += !birth * size, birth = birth ?: clock;
       else if (birth) died[std::min<u64>((std::bit_width<u64>((clock - std::exchange(birth, 0)) / 4) + 1) / 2, 6)] += size;
     };
-    for (u64 n = first_own() / PAGE; n < page_top; n++)
+    for (u64 n = first_own() / PAGE; n < lower_top(); n++)
       if (Page& page = state.pages[n]; page_state[n] != USED || is_span(page)) continue;
       else if (page.size) for (u64 at = 0; at < page.carved; at += page.size) visit(n * PAGE + at, page.size);
       else if (page.head == n) visit(n * PAGE, page.count * PAGE);
@@ -101,6 +105,6 @@ static struct Diary {
     for (auto [name, value] : std::span(items, std::exchange(count, 0))) at += snprintf(at, 50, "%c\"%s\":%ld", at == line ? '{' : ',', name, value);
     *at++ = '}', *at++ = '\n', (void)!write(fd, line, at - line);
     allocated_before = allocated(), collection_at = tick ? allocated() + tick : INT64_MAX;
-    if (!tick && collections % 8 == 0 && !upper_size && !program.tours && !getenv("BUN_STATIC_NO_CARDS")) hide_cards();
+    if (hidden_cards && collections % 8 == 0 && !upper_size) hide_cards();
   }
 } diary;

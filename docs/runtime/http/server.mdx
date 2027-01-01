@@ -307,7 +307,7 @@ Bun.serve({
 });
 ```
 
-`idleTimeout` is also how long Bun keeps an idle keep-alive connection open between requests. Behind a load balancer or a reverse proxy, set it above the keep-alive time the proxy uses for its upstream connections, or to `0`. Otherwise the proxy can send a request on a connection that Bun is closing.
+`idleTimeout` is also how long Bun keeps an idle keep-alive connection open between requests, unless the last request on that connection set a shorter timeout with [`server.timeout()`](#server-timeout-request-seconds). Behind a load balancer or a reverse proxy, set it above the keep-alive time the proxy uses for its upstream connections, or to `0`. Otherwise the proxy can send a request on a connection that Bun is closing.
 
 <Note>
   **Streaming & Server-Sent Events** — The idle timer applies while a response is being streamed. If your stream goes
@@ -439,6 +439,8 @@ Use this for development and hot reloading. You can update only `fetch`, `error`
 ### `server.timeout(Request, seconds)`
 
 Override the idle timeout for an individual request. Pass `0` to disable the timeout entirely for that request. The maximum is `255`, and larger values are clamped to it.
+
+When `idleTimeout` is not `0`, an override of `0` or above `idleTimeout` lasts until Bun has sent the response. The HTTP/1.1 connection then waits for its next request under `idleTimeout`. An override below `idleTimeout` also applies while the connection waits for its next request. So does every override when `idleTimeout` is `0`. Over HTTP/2, every override ends with its request.
 
 ```ts
 const server = Bun.serve({

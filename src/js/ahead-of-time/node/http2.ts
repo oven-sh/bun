@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cc39c9dc2c20ea35b42551b56b2c573c929057c1238570786915675ab5136390.
+// Written against that file with the SHA-256 2b585413685d14cf5a6e54d8a4ec300c398bc5166b865829e5334c8c58266133.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -52,6 +52,7 @@ const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::bunnetserveroptions::") as typeof netSymbols.bunSocketServerOptions)
   : netSymbols.bunSocketServerOptions;
+const kHeldCallbacks = Symbol("heldCallbacks");
 const kInfoHeaders = Symbol("sent-info-headers");
 const kDeferWriteCallback = Symbol("deferWriteCallback");
 const kTransportClosed = Symbol("transportClosed");
@@ -1940,10 +1941,12 @@ abstract class Http2Session extends EventEmitter {
     kNoSessionTeardown;
   [bunHTTP2Socket]: SessionSocket | null | undefined;
   [bunHTTP2OriginSet]: Set<string> | undefined = undefined;
+  // While a TLS client's output is held, the callbacks of its writes and ends.
+  [kHeldCallbacks]: (() => void)[] | undefined = undefined;
   // Session-level frame (Node's Http2Session AsyncWrap): destroy()'s emits
   // run inside it so 'close' doesn't inherit the last stream's frame.
   [bunHTTP2AsyncContextFrame] = $getInternalField($asyncContext, 0);
-  // process.nextTick or setImmediate.
+  // process.nextTick or setImmediate, except in a TLS client's connect tick.
   [kDeferWriteCallback]: (callback: $Node.ErrorCallback) => unknown = setImmediate;
   [kTransportClosed] = false;
   // The GOAWAY this side received (not one it sent), like node's Http2Session getters.
@@ -2221,6 +2224,19 @@ function callInWriteFrame(frame, callback: () => void) {
   // A writer inside another Bun.ModuleGraph doesn't get its context installed around the stream's listeners.
   const current = $getInternalField($asyncContext, 0);
   runInFrame(moduleGraphOfFrame(frame) === moduleGraphOfFrame(current) ? frame : current, callback);
+}
+// A write's callback or a 'finish' listener can destroy the socket, so neither may run while its frame is held.
+function callAfterHold(session: Http2Session, callback: () => void) {
+  const held = session[kHeldCallbacks];
+  if (held === undefined) callback();
+  else held.push(withWriteFrame(callback));
+}
+function callHeldCallbacks(session: Http2Session) {
+  const held = session[kHeldCallbacks];
+  if (held === undefined) return;
+  session[kHeldCallbacks] = undefined;
+  // Not in the context of whoever ends the hold.
+  for (const callback of held) runInFrame(undefined, callback);
 }
 
 function markWritableDone(stream: Http2Stream) {
@@ -2900,6 +2916,9 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       // Not submitted yet (queued behind the peer's concurrency limit): wait for the id.
       this.once("ready", this._final.bind(this, callback));
       return;
+    }
+    if (this[bunHTTP2Session]?.[kHeldCallbacks] !== undefined) {
+      callback = FunctionPrototypeBind.$call(callAfterHold, undefined, this[bunHTTP2Session], callback);
     }
     const status = this[bunHTTP2StreamStatus];
 
@@ -5750,8 +5769,9 @@ class ClientHttp2Session extends Http2Session {
     this.#parser!.releaseHold(true);
     this.#parser?.flush();
     if (socket instanceof TLSSocket) {
-      // A write's callback can destroy the socket, so it must not run while the write is held.
-      this[kDeferWriteCallback] = setImmediate;
+      this[kHeldCallbacks] ??= [];
+      // In a tick of its own, since callHeldCallbacks can be in the middle of destroy().
+      this[kDeferWriteCallback] = callback => setImmediate(callAfterHold, this, () => process.nextTick(callback));
       // Node doesn't write the first requests during the ticks and microtasks of 'secureConnect' either.
       this.#parser?.hold(() => {
         this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
@@ -5761,9 +5781,13 @@ class ClientHttp2Session extends Http2Session {
   }
 
   #endHold(socket, evenAfterError: boolean) {
-    if (isTransportDestroyed(socket) || process._exiting) return;
+    if (process._exiting) return;
+    if (isTransportDestroyed(socket) || this.#parser?.releaseHold(evenAfterError) !== false) {
+      callHeldCallbacks(this);
+      return;
+    }
     // An uncaught error usually ends the process first. `bun test` and a top-level await keep running.
-    if (this.#parser?.releaseHold(evenAfterError) === false) setTimeout(() => this.#endHold(socket, true), 1000);
+    setTimeout(() => this.#endHold(socket, true), 1000);
   }
 
   // Requests made while connecting go out after the 'connect' listeners, which can still destroy() or close() the session.
@@ -5781,6 +5805,7 @@ class ClientHttp2Session extends Http2Session {
 
   #onClose() {
     this[kTransportClosed] = true;
+    callHeldCallbacks(this);
     this.#parser?.readHeldInput();
     const parser = this.#parser;
     const err = this.connecting ? $ERR_SOCKET_CLOSED() : null;
@@ -6243,6 +6268,7 @@ class ClientHttp2Session extends Http2Session {
       this.#cancelPendingRequests(error, code);
       // The GOAWAY can only leave behind what is held.
       if (socket && !isTransportDestroyed(socket)) this.#parser?.releaseHold(false);
+      callHeldCallbacks(this);
       if (socket && (!this[kGoawaySent] || code)) {
         // close() already sent GOAWAY(NO_ERROR), so only an error code is worth a second frame.
         sendGoaway(this, code || constants.NGHTTP2_NO_ERROR, 0);

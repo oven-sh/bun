@@ -1659,10 +1659,13 @@ impl H2FrameParser {
         }
     }
 
+    /// What is held until the end of this tick counts as written, like what is corked.
+    fn is_held_for_tick(&self) -> bool {
+        self.held.get() && self.has_hold_callback.get()
+    }
+
     fn has_backpressure(&self) -> bool {
-        // What is held until the end of this tick counts as written, like what is corked.
-        let held_for_tick = self.held.get() && self.has_hold_callback.get();
-        !held_for_tick
+        !self.is_held_for_tick()
             && (self.write_buffer.get().len_u32() > 0 || self.has_nonnative_backpressure.get())
     }
 
@@ -2524,7 +2527,11 @@ impl Sink for H2FrameParser {
     }
 
     fn buffered_output(&self) -> usize {
-        self.write_buffer.get().len_u32() as usize + self.queued_data_size.get() as usize
+        let queued = self.queued_data_size.get() as usize;
+        if self.is_held_for_tick() {
+            return queued;
+        }
+        self.write_buffer.get().len_u32() as usize + queued
     }
 
     fn on_push_promise(&self, _parent_id: u32, promised_id: u32) {

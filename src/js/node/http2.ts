@@ -46,6 +46,9 @@ const bunSocketServerOptions = Symbol.for("::bunnetserveroptions::");
 const kInfoHeaders = Symbol("sent-info-headers");
 const kDeferWriteCallback = Symbol("deferWriteCallback");
 const kTransportClosed = Symbol("transportClosed");
+const kWritesAfterClose = Symbol("writesAfterClose");
+const kWritesAfterCloseDeadline = Symbol("writesAfterCloseDeadline");
+const kHeldWriteCallback = Symbol("heldWriteCallback");
 const kProxySocket = Symbol("proxySocket");
 const kSessions = Symbol("sessions");
 const kOptions = Symbol("options");
@@ -1865,6 +1868,8 @@ abstract class Http2Session extends EventEmitter {
   [bunHTTP2AsyncContextFrame] = $getInternalField($asyncContext, 0);
   [kDeferWriteCallback]: typeof process.nextTick | typeof setImmediate = setImmediate;
   [kTransportClosed] = false;
+  [kWritesAfterClose] = 0;
+  [kWritesAfterCloseDeadline] = 0;
   // The GOAWAY this side received (not one it sent), like node's Http2Session getters.
   get goawayCode() {
     return this[kGoawayCode] || NGHTTP2_NO_ERROR;
@@ -2119,6 +2124,28 @@ const kWriteFlushedWithoutCallback = 0x10;
 // (test-http2-backpressure). Chosen once per session.
 function deferWriteCallbackForSocket(nativeSocket) {
   return nativeSocket ? process.nextTick : setImmediate;
+}
+// A stream that ends ahead of the socket's 'close' can keep its unread input. A session gets this many writes for that, then this much time.
+const kWritesAheadOfClose = 100;
+const kMillisecondsAheadOfClose = 10;
+function mayWriteAheadOfClose(session: Http2Session) {
+  if (++session[kWritesAfterClose] <= kWritesAheadOfClose) return true;
+  const now = performance.now();
+  return now < (session[kWritesAfterCloseDeadline] ||= now + kMillisecondsAheadOfClose);
+}
+function completeWriteAfterClose(stream: Http2Stream, session: Http2Session, callback: () => void) {
+  if (stream.writableEnded || stream[kEndingWithChunk] || mayWriteAheadOfClose(session)) {
+    session[kDeferWriteCallback](callback);
+    return;
+  }
+  // The socket's 'close' needs a turn of the event loop.
+  stream[kHeldWriteCallback] = callback;
+  setImmediate(completeHeldWrite, stream);
+}
+function completeHeldWrite(stream: Http2Stream) {
+  const callback = stream[kHeldWriteCallback];
+  stream[kHeldWriteCallback] = undefined;
+  callback?.();
 }
 // Whether this chunk is the writable's last: end() ran, nothing queued behind it (writableLength
 // includes the in-flight chunk, string chunks in code units), no trailers pending (END_STREAM
@@ -2449,6 +2476,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
   [kAborted]: boolean = false;
   [kHeadRequest]: boolean = false;
   [kPendingWrite]: (() => void) | undefined = undefined;
+  [kHeldWriteCallback]: (() => void) | undefined = undefined;
   constructor(streamId, session, headers, writable = true) {
     super({
       decodeStrings: false,
@@ -3010,7 +3038,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          session[kDeferWriteCallback](callback);
+          completeWriteAfterClose(this, session, callback);
           return;
         }
         let batchLength = 0;
@@ -3080,7 +3108,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       if (native) {
         if (session[kTransportClosed]) {
           // Sent, see writeToClosedTransport. No frames are built for it.
-          session[kDeferWriteCallback](callback);
+          completeWriteAfterClose(this, session, callback);
           return;
         }
         let wireChunk = chunk;
@@ -5171,6 +5199,8 @@ function streamCancel(stream: Http2Stream) {
   const wasEnded = stream.writableEnded;
   stream.close(NGHTTP2_CANCEL);
   if (!wasEnded && stream.writableEnded) stream[bunHTTP2StreamStatus] |= StreamState.EndedBySocket;
+  // 'finish' only fires if the writes complete before the stream is destroyed.
+  while (stream[kHeldWriteCallback] !== undefined && stream.writableEnded) completeHeldWrite(stream);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;

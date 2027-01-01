@@ -5200,8 +5200,11 @@ function settleUnreadClosedStreams(
 }
 function streamCancel(stream: Http2Stream) {
   // close() ends the stream, which can then last until 'finish'. Node destroys it at once, so a write() in between is no uncaught error.
-  if (!stream.writableEnded) stream.on("error", ignoreError);
+  if (!stream.writableEnded) stream.on(EventEmitter.errorMonitor, ignoreWriteAfterEnd);
   stream.close(NGHTTP2_CANCEL);
+}
+function ignoreWriteAfterEnd(this: Http2Stream, error: unknown) {
+  if ((error as NodeJS.ErrnoException)?.code === "ERR_STREAM_WRITE_AFTER_END") this.once("error", ignoreError);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;

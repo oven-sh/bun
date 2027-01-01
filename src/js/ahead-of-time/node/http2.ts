@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c81086ecc2ee68bc6ef24e9e63a7b33a43c25e20756932715a6c618621de253d.
+// Written against that file with the SHA-256 fb3ace16801db66a87c42e638b7188687930a92f3435cf104ec0c50436a9ec54.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5323,8 +5323,11 @@ function settleUnreadClosedStreams(
 }
 function streamCancel(stream: Http2Stream) {
   // close() ends the stream, which can then last until 'finish'. Node destroys it at once, so a write() in between is no uncaught error.
-  if (!stream.writableEnded) stream.on("error", ignoreError);
+  if (!stream.writableEnded) stream.on(EventEmitter.errorMonitor, ignoreWriteAfterEnd);
   stream.close(NGHTTP2_CANCEL);
+}
+function ignoreWriteAfterEnd(this: Http2Stream, error: unknown) {
+  if ((error as NodeJS.ErrnoException)?.code === "ERR_STREAM_WRITE_AFTER_END") this.once("error", ignoreError);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;

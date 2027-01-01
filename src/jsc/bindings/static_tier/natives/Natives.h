@@ -259,6 +259,9 @@ inline bool isLimited;
 int64_t ownBytes();
 // Those of files that are resident, and those that are swapped out.
 std::pair<int64_t, int64_t> pagedBytes();
+// After EMFILE: another thread may have had the last descriptor for a moment, to measure. Returns whether to try again. Only the loop waits for that.
+bool awaitReport(unsigned tries);
+size_t ramSize();
 // Whether it is time to measure again.
 bool isStale();
 // Far beyond the limit, that is evidently none.

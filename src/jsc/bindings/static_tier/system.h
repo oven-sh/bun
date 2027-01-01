@@ -29,7 +29,8 @@ static int open_file(const char* path, int flags, int mode) {
   if (fd >= 8) keep_spare_descriptors();
   if (fd >= 0 || errno != EMFILE || getrlimit(RLIMIT_NOFILE, &limit)) return fd;
   limit.rlim_cur = limit.rlim_max;
-  return setrlimit(RLIMIT_NOFILE, &limit), open(path, flags, mode);
+  setrlimit(RLIMIT_NOFILE, &limit);
+  for (u32 tries = 0;; tries++) if ((fd = open(path, flags, mode)) >= 0 || errno != EMFILE || !Natives::Memory::awaitReport(tries)) return fd;
 }
 // As `FileCall` in files.js.
 static i64 sys_file(u64 operation, P name, P other_name, i64 a, i64 b) {

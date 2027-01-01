@@ -42,12 +42,14 @@
 #include <wtf/MainThread.h>
 #include <wtf/NumberOfCores.h>
 #include <wtf/PageBlock.h>
+#include <wtf/RAMSize.h>
 #include <wtf/SetForScope.h>
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void mi_option_set(int option, long value) noexcept;
 extern std::atomic<bool (*)()> Bun__giveUpThread;
+extern std::atomic<size_t (*)()> Bun__ramSizeOfProgram;
 extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
@@ -720,7 +722,7 @@ static bool giveUpThread(), makeRoomForChild(bool);
 static bool startThread(void* (*run)(void*), void* argument, size_t stackSize)
 {
     SetForScope scope(isStartingThread, true);
-    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild;
+    Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild, Bun__ramSizeOfProgram = Memory::ramSize;
     sigset_t all, old;
     pthread_t thread;
     sigfillset(&all);

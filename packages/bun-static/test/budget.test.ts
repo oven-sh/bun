@@ -107,6 +107,53 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
     300_000,
   );
 
+  // The engine reads the second one when it starts, and a closed server has that.
+  test.if(!!Bun.which("cc")).each(flags === "--without=parts" ? ["statm"] : ["statm", "cgroup"])(
+    "the last descriptor is the program's while a thread reads /proc/self/%s",
+    async name => {
+      using directory = tempDir("bun-static-budget", {
+        "slow.c": `#include <fcntl.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        int slow_open(const char* path, int flags, int mode) __asm__("open");
+        int slow_open(const char* path, int flags, int mode) {
+          int fd = syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+          if (fd < 0 || syscall(SYS_gettid) == getpid() || strcmp(path, "/proc/self/${name}")) return fd;
+          if (!rmdir(getenv("WANTED"))) usleep(100000);
+          return fd;
+        }`,
+        "large": "",
+      });
+      await run(["cc", "-shared", "-fPIC", `${directory}/slow.c`, "-o", `${directory}/slow.so`]);
+      const source = `import { closeSync, existsSync, mkdirSync, openSync, truncateSync } from "node:fs";
+      import { readFile } from "node:fs/promises";
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      await fetch(server.url), await Bun.sleep(10);
+      truncateSync(process.env.LARGE, 60e6);
+      const all = [];
+      try {
+        for (;;) all.push(openSync("/dev/null", "r"));
+      } catch {}
+      closeSync(all.pop()), closeSync(all.pop()), mkdirSync(process.env.WANTED);
+      const read = readFile(process.env.LARGE);
+      for (const end = performance.now() + 30_000; existsSync(process.env.WANTED); )
+        if (performance.now() > end) throw new Error("No thread has read it");
+      openSync("/dev/null", "r");
+      console.log((await read).length);
+      process.exit();`;
+      const env = {
+        BUN_STATIC_MEMORY_MB: "60",
+        LD_PRELOAD: `${directory}/slow.so`,
+        WANTED: `${directory}/wanted`,
+        LARGE: `${directory}/large`,
+      };
+      expect(await outputOf(source, flags, env, ["sh", "-c", 'ulimit -n 100 && exec "$0"'])).toBe(60e6);
+    },
+    300_000,
+  );
+
   test("a server frees what it has dropped of the engine's within seconds, with no limit in sight", async () => {
     const source = `const make = inEngine("return { bytes: new Uint8Array(1 << 20).fill(1), get size() { return 1 } }");
       const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("" + state.held.length) });

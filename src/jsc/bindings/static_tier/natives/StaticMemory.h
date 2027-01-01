@@ -14,13 +14,44 @@ static void wipeBytes(void* bytes, size_t size)
 
 extern "C" ssize_t bun_close_range(unsigned first, unsigned last, unsigned flags);
 
+// How many may have one of the program's descriptors, and whether one has given it back since "awaitReport" has last looked.
+static std::atomic<unsigned> openReports;
+static std::atomic<bool> hasClosedReport;
+bool awaitReport(unsigned tries)
+{
+    // The call may need more than that one, and threads may go on measuring.
+    if (tries >= 16 || !pthread_equal(pthread_self(), threadOfProgram))
+        return false;
+    SetForScope error(errno, errno);
+    for (auto end = MonotonicTime::now() + 1_s; openReports && !hasClosedReport && MonotonicTime::now() < end;)
+        usleep(50);
+    return hasClosedReport.exchange(false);
+}
+// A read of a file asks for it. The first time, it comes from those of the cgroup.
+size_t ramSize()
+{
+    static size_t size = [] {
+        openReports++;
+        size_t size = WTF::ramSize();
+        return hasClosedReport = true, openReports--, size;
+    }();
+    return size;
+}
+
 // A small file of the kernel's. It is empty if it cannot be read.
 struct Report {
     char text[4096];
     explicit Report(const char* folder, const char* name = "")
     {
         *std::ranges::copy(std::string_view(name), std::ranges::copy(std::string_view(folder), text).out).out = 0;
-        if (int fd = open(text, O_RDONLY | O_CLOEXEC); fd >= 0 || errno != EMFILE || !fillApart())
+        openReports++;
+        int fd = open(text, O_RDONLY | O_CLOEXEC);
+        // Even a missing file takes one while the kernel looks for it.
+        bool hasNone = fd < 0 && errno == EMFILE;
+        if (!hasNone)
+            fill(fd), hasClosedReport = true;
+        openReports--;
+        if (hasNone && !fillApart())
             fill(fd);
     }
     void fill(int fd)

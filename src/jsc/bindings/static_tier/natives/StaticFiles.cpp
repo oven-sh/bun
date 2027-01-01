@@ -134,9 +134,10 @@ static Value fileJob(std::string name, Argument file, Argument other, double a, 
         bool isRaised = std::exchange(limit.rlim_cur, limit.rlim_max) < limit.rlim_max && !setrlimit(RLIMIT_NOFILE, &limit);
         // A copy of a tree would find its own files.
         bool triesAgain = isRaised || name != "cp";
+        unsigned tries = 0;
         for (auto start = MonotonicTime::now(), now = start; triesAgain; now = MonotonicTime::now()) {
             error = (list.clear(), Bun__StaticFiles__call(request, { &list }));
-            triesAgain = error == -EMFILE && name != "cp" && now < start + 1_s && Loop::awaitDescriptor(now);
+            triesAgain = error == -EMFILE && name != "cp" && now < start + 1_s && (Loop::awaitDescriptor(now) || Memory::awaitReport(tries++));
         }
     }
     if (!detour.room.empty() && !error)

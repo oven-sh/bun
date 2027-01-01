@@ -637,6 +637,12 @@ pub(crate) struct H2FrameParser {
     asked_in_pass: Cell<Option<u32>>,
     /// `inbound_tail` has bytes that wait for `read_held_input`, whose task is queued.
     holds_input: Cell<bool>,
+    /// Output stays in `write_buffer`, and input waits for a task.
+    held: Cell<bool>,
+    /// What the next auto-flush calls to ask JS for the end of the hold.
+    hold_callback: Cell<Option<Strong>>,
+    /// The VM's `unhandled_error_counter` when this parser was made.
+    initial_error_count: usize,
     held_input_read_in_drain: Cell<u64>,
     /// `engine.receive()` is on the stack, so events go to `deferred`.
     receiving: Cell<bool>,
@@ -1519,6 +1525,9 @@ impl H2FrameParser {
         let _keepalive = self.keepalive();
 
         let mut written = self.uncork();
+        if self.held.get() {
+            return 0;
+        }
         written += match self.native_socket.get() {
             BunSocket::Tls(socket) => self.generic_flush(&*socket.ref_guard()),
             BunSocket::Tcp(socket) => self.generic_flush(&*socket.ref_guard()),
@@ -1591,6 +1600,10 @@ impl H2FrameParser {
     }
 
     pub(crate) fn _write(&self, bytes: &[u8]) -> bool {
+        if self.held.get() {
+            self.write_buffer.with_mut(|wb| wb.extend_from_slice(bytes));
+            return true;
+        }
         let _keepalive = self.keepalive();
         // JS under the write can close the socket.
         match self.native_socket.get() {
@@ -1643,7 +1656,10 @@ impl H2FrameParser {
     }
 
     fn has_backpressure(&self) -> bool {
-        self.write_buffer.get().len_u32() > 0 || self.has_nonnative_backpressure.get()
+        // What is held until the end of this tick counts as written, like what is corked.
+        let held_for_tick = self.held.get() && self.hold_callback.is_some();
+        !held_for_tick
+            && (self.write_buffer.get().len_u32() > 0 || self.has_nonnative_backpressure.get())
     }
 
     /// Checks this stream's queue only. Another stream's queue can wait on its own window forever.
@@ -1735,7 +1751,7 @@ impl H2FrameParser {
     }
 
     fn unregister_auto_flush(&self) {
-        if self.auto_flush_ref.is_none() {
+        if self.auto_flush_ref.is_none() || self.hold_callback.is_some() {
             return;
         }
         // A write that drains the buffer must not cancel the deferred tick that a pending session
@@ -1831,6 +1847,9 @@ impl H2FrameParser {
         let _keepalive = self.keepalive();
         // Flushing can call JS (a JS transport's write, write callbacks, the socket's 'close').
         self.global_this.bun_vm().deferred_task_called_js.set(true);
+        if let Some(callback) = self.hold_callback.take() {
+            self.handlers.call_write_callback(callback.get(), &[]);
+        }
         // An empty write buffer here means a later write in the same flush()
         // cycle already drained the bytes the failing send left behind (racy
         // one-off errnos, e.g. macOS EPROTOTYPE) - the transport recovered, and
@@ -3964,7 +3983,8 @@ impl H2FrameParser {
 
     pub(crate) fn on_native_read(&self, data: &[u8]) -> JsResult<()> {
         bun_output::scoped_log!(H2FrameParser, "onNativeRead");
-        if self.asked_in_pass.get() == Some(self.current_pass()) && self.transport_write_runs_js() {
+        let just_asked = self.asked_in_pass.get() == Some(self.current_pass());
+        if self.held.get() || (just_asked && self.transport_write_runs_js()) {
             self.hold_input(data);
             return Ok(());
         }
@@ -3989,6 +4009,22 @@ impl H2FrameParser {
     /// A peer in this process answers inside the transport's write, before the caller can listen for the answer.
     fn hold_answers_until_caller_returns(&self) {
         self.asked_in_pass.set(Some(self.current_pass()));
+    }
+
+    pub(crate) fn hold(&self, _: &mut JsScope<'_>, at_end_of_tick: JsLocal<'_>) {
+        self.held.set(true);
+        self.hold_callback
+            .set(Some(Strong::create(at_end_of_tick.to_js(), &self.global())));
+        self.register_auto_flush();
+    }
+
+    pub(crate) fn release_hold(&self, _: &mut JsScope<'_>, even_after_error: bool) -> bool {
+        let errors = self.handlers.vm.unhandled_error_counter.get();
+        let may_release = even_after_error || errors <= self.initial_error_count;
+        if may_release && self.held.replace(false) {
+            self.flush();
+        }
+        !self.held.get()
     }
 
     fn hold_input(&self, data: &[u8]) {
@@ -4183,6 +4219,9 @@ impl H2FrameParser {
             inbound_tail_pos: Cell::new(0),
             asked_in_pass: Cell::new(None),
             holds_input: Cell::new(false),
+            held: Cell::new(false),
+            hold_callback: Cell::new(None),
+            initial_error_count: global_object.bun_vm().unhandled_error_counter.get(),
             held_input_read_in_drain: Cell::new(u64::MAX),
             receiving: Cell::new(false),
             deferred: JsCell::new(VecDeque::new()),
@@ -4405,7 +4444,8 @@ impl H2FrameParser {
     /// this function can be called multiple times, it will erase stream info
     pub(crate) fn detach(&self, keep_output: bool) {
         self.uncork();
-        let draining = keep_output && self.owes_output();
+        let draining = keep_output && !self.held.get() && self.owes_output();
+        self.hold_callback.set(None);
         self.transport_write_fatal.set(false);
         self.unregister_auto_flush();
         if !draining {
@@ -4442,6 +4482,7 @@ impl H2FrameParser {
         // Removes the deferred task (its ctx is `self`) and releases the ref it holds.
         self.transport_write_fatal.set(false);
         self.pending_header_compression_error.set(false);
+        self.hold_callback.set(None);
         self.unregister_auto_flush();
         let stranded = self.native_keepalives.replace(0);
         for _ in 0..stranded {

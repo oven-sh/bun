@@ -1290,6 +1290,10 @@ declare namespace $Node {
     read(data: ArrayBuffer | SharedArrayBuffer | ArrayBufferView): undefined;
     /** Parses now what arrived inside a write and waits for its turn. */
     readHeldInput(): undefined;
+    /** Buffers output and leaves input to a task until `releaseHold()`. `atEndOfTick` runs after the ticks and microtasks. */
+    hold(atEndOfTick: () => void): undefined;
+    /** Writes what is held. Returns false, and keeps holding, after an uncaught error in the parser's lifetime, unless `evenAfterError`. */
+    releaseHold(evenAfterError: boolean): boolean;
     /** How many bytes still wait. `socketDrained`: a socket written in JS takes bytes again. */
     flush(socketDrained?: boolean): number;
     detach(keepOutput?: boolean): undefined;

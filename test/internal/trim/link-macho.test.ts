@@ -61,6 +61,7 @@ import {
   spelledBuiltin,
   spellingsSource,
   start,
+  toolOnPath,
   toyHeader,
   trimmedSpellingsOutput,
   wholeSpellingsOutput,
@@ -1339,7 +1340,7 @@ describeEachMachine("Mach-O $name", machine => {
         `,
       });
       const folder = String(dir);
-      const rustc = Bun.which("rustc");
+      const rustc = toolOnPath("rustc");
       const crate = rustc === null ? undefined : await buildGuardCrate(folder, rustc, rustTarget);
       if (crate === undefined) return skipNotice(testFile, `rustc cannot build for ${rustTarget}`);
       const archive = await compileRust(folder, rustc!, crate, "toy.rs", { target: rustTarget });

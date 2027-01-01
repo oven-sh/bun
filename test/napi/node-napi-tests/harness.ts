@@ -12,7 +12,8 @@ const abortingJsNativeApiTests = ["test_finalizer/test_fatal_finalize.js"];
 // Must match the npm_config_target passed to node-gyp below (without the leading "v").
 const NODE_HEADERS_VERSION = "26.12.1";
 
-const linuxClang = !isMusl ? "/opt/llvm/bin/clang" : "/usr/lib/llvm23/bin/clang";
+// Where CI's images have clang: the pinned LLVM on glibc, Alpine's own on musl (scripts/build/ci-images/spec.ts).
+const linuxClang = !isMusl ? "/opt/llvm/bin/clang" : "/usr/bin/clang";
 
 // node-gyp does not find this by itself: the agent's LOCALAPPDATA is elsewhere.
 const windowsImageCache = "C:\\buildkite-agent\\AppData\\Local\\node-gyp\\Cache";

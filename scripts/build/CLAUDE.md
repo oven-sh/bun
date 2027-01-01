@@ -286,7 +286,7 @@ It is configured by `configureCodegen()`, not `configure()`, and resolves a `Cod
 
 ## CI machine images (`ci-images/`)
 
-What is on CI's build and test machines, and the generator of what bakes them. `ci-images/spec.ts` is also where the versions this build system uses are written (LLVM, Node.js, xwin and the Windows SDK, the macOS SDK, the Android API level, FreeBSD): `tools.ts`, `deps/nodejs-headers.ts`, `winsysroot.ts`, `macos-sdk.ts` and `config.ts` import them from `pins`, and the sysroot and download-cache lookups import where things are from `locations`. `findLlvmTool()` accepts only the pinned LLVM release series on every machine, and on a Buildkite agent `checkImageTools()` compares `bun`, `cmake`, `clang` and `node` with their pins exactly. How the images work and how to change them: `ci-images/CLAUDE.md`.
+What is on CI's build and test machines, and the generator of what bakes them. `ci-images/spec.ts` is also where the versions this build system uses are written (LLVM, Node.js, xwin and the Windows SDK, the macOS SDK, the Android API level, FreeBSD): `tools.ts`, `deps/nodejs-headers.ts`, `winsysroot.ts`, `macos-sdk.ts` and `config.ts` import them from `pins`, and the sysroot and download-cache lookups import where things are from `locations`. `findLlvmTool()` accepts only the pinned LLVM release series wherever a build is configured, and on a Buildkite agent `checkImageTools()` compares `bun`, `cmake`, `clang` and `node` with their pins exactly. An Alpine test image has the LLVM of its own release of Alpine, and configures no full build. How the images work and how to change them: `ci-images/CLAUDE.md`.
 
 ## Key types
 

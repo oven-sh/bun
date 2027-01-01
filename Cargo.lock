@@ -506,7 +506,6 @@ dependencies = [
  "bun_threading",
  "const_format",
  "libc",
- "scopeguard",
  "thiserror",
 ]
 

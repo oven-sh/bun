@@ -185,7 +185,6 @@ static void sha256(const void *data, size_t len, uint8_t out[32]) {
 
 #define MH_MAGIC_64 0xfeedfacfu
 #define CPU_TYPE_ARM64 0x0100000cu
-#define CPU_TYPE_X86_64 0x01000007u
 
 #define LC_REQ_DYLD 0x80000000u
 #define LC_SEGMENT_64 0x19u

@@ -1082,7 +1082,6 @@ impl PublishCommand {
             b"",
         ) {
             Ok(v) => Ok(v.into()),
-            Err(crate::Error::Alloc(_)) => Err(AllocError),
             Err(e) => {
                 Output::err(e, "failed to read OTP input", ());
                 Global::crash();

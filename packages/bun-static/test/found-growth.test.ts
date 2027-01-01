@@ -21,7 +21,10 @@ for (const name of readdirSync(programs))
         const limited = ["sh", "-c", "ulimit -t 40 && ulimit -n 256 && exec ./program"];
         // Otherwise a sanitized program hashes without a secret.
         const env = process.env.BUN_STATIC_TARGET ? { BUN_STATIC_LAYOUT: "2" } : {};
-        expect(await run(limited, cwd, env)).toMatchObject({ stdout: "done\n", stderr: "", code: 0 });
+        const result = await run(limited, cwd, env);
+        const usage = `${result.seconds.toFixed(1)} s of CPU and ${Math.round(result.maxRSS / 1e6)} MB`;
+        const summary = `It has ended with ${result.code}, after ${usage}`;
+        expect(result, summary).toMatchObject({ stdout: "done\n", stderr: "", code: 0 });
       },
       300e3,
     );

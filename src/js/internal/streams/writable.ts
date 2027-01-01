@@ -42,6 +42,10 @@ const kDefaultEncodingValue = Symbol("kDefaultEncodingValue");
 const kWriteCbValue = Symbol("kWriteCbValue");
 const kAfterWriteTickInfoValue = Symbol("kAfterWriteTickInfoValue");
 const kBufferedValue = Symbol("kBufferedValue");
+// Marks a buffer that errorBuffer is going through. Writes have to join it, or its loop would skip them.
+const kFailing = Symbol("kFailing");
+// The state's error at the time a write last failed.
+const kWriteErrorValue = Symbol("kWriteErrorValue");
 
 const kSync = 1 << 9;
 const kFinalCalled = 1 << 10;
@@ -65,6 +69,8 @@ const kAfterWriteTickInfo = 1 << 27;
 const kAfterWritePending = 1 << 28;
 const kBuffered = 1 << 29;
 const kEnded = 1 << 30;
+// clearBuffer is inside _writev. With kBufferProcessing the buffer is its batch, without it the writes made since.
+const kInWritev = 1 << 31;
 
 // TODO(benjamingr) it is likely slower to do it this way than with free functions
 function makeBitMapDescriptor(bit) {
@@ -500,8 +506,14 @@ function writeOrBuffer(stream, state, chunk, encoding, callback) {
 
   state.length += len;
 
-  if ((state[kState] & (kWriting | kErrored | kCorked | kConstructed)) !== kConstructed) {
-    if ((state[kState] & kBuffered) === 0) {
+  if (
+    (state[kState] & (kWriting | kErrored | kCorked | kConstructed)) !== kConstructed ||
+    // Not in Node: wait behind what _writev wrote before it called back.
+    ((state[kState] & kInWritev) !== 0 && !state.bufferProcessing)
+  ) {
+    if ((state[kState] & (kInWritev | kBufferProcessing)) === (kInWritev | kBufferProcessing)) {
+      startNextBuffer(state);
+    } else if ((state[kState] & kBuffered) === 0) {
       state[kState] |= kBuffered;
       state[kBufferedValue] = [];
     }
@@ -534,6 +546,16 @@ function writeOrBuffer(stream, state, chunk, encoding, callback) {
   return ret && (state[kState] & (kDestroyed | kErrored)) === 0;
 }
 
+// Unlike Node, which resets the buffer after _writev and so drops a write made inside it:
+// https://github.com/nodejs/node/blob/v26.3.0/lib/internal/streams/writable.js#L775-L777
+function startNextBuffer(state) {
+  if (state.buffered[kFailing]) return;
+
+  resetBuffer(state);
+  state[kState] = (state[kState] | kBuffered) & ~kBufferProcessing;
+  state[kBufferedValue] = [];
+}
+
 function doWrite(stream, state, writev, len, chunk, encoding, cb) {
   state.writelen = len;
   if (cb !== nop) {
@@ -544,6 +566,11 @@ function doWrite(stream, state, writev, len, chunk, encoding, cb) {
   else if (writev) stream._writev(chunk, state.onwrite);
   else stream._write(chunk, encoding, state.onwrite);
   state[kState] &= ~kSync;
+}
+
+// Other errors, such as a write after end(), do not stop the writes that are already buffered.
+function hasFailedWrite(state) {
+  return (state[kState] & kErrored) !== 0 && state[kErroredValue] === state[kWriteErrorValue];
 }
 
 function onwriteError(stream, state, er, cb) {
@@ -583,6 +610,7 @@ function onwrite(stream, er) {
       state[kErroredValue] = er;
       state[kState] |= kErrored;
     }
+    state[kWriteErrorValue] = state[kErroredValue];
 
     // In case of duplex streams we need to notify the readable side of the
     // error.
@@ -673,6 +701,7 @@ function errorBuffer(state) {
   }
 
   if ((state[kState] & kBuffered) !== 0) {
+    state[kBufferedValue][kFailing] = true;
     for (let n = state.bufferedIndex; n < state.buffered.length; ++n) {
       const { chunk, callback } = state[kBufferedValue][n];
       const len = (state[kState] & kObjectMode) !== 0 ? 1 : chunk.length;
@@ -689,12 +718,33 @@ function errorBuffer(state) {
 // If there's something in the buffer waiting, then process it.
 function clearBuffer(stream, state) {
   if (
-    (state[kState] & (kDestroyed | kBufferProcessing | kCorked | kBuffered | kConstructed)) !==
+    (state[kState] & (kDestroyed | kBufferProcessing | kInWritev | kCorked | kBuffered | kConstructed)) !==
     (kBuffered | kConstructed)
   ) {
     return;
   }
 
+  writeBuffered(stream, state);
+  if ((state[kState] & (kBuffered | kEnding)) !== 0 && (state[kState] & kWriting) === 0) {
+    afterClearBuffer(stream, state);
+  }
+}
+
+function afterClearBuffer(stream, state) {
+  // Once _writev has called back, nothing else processes what was written inside it.
+  while (
+    (state[kState] & (kWriting | kDestroyed | kCorked)) === 0 &&
+    state.bufferedRequestCount > 0 &&
+    !hasFailedWrite(state)
+  ) {
+    writeBuffered(stream, state);
+  }
+
+  // Not in Node: onwrite cannot finish while the buffer is in use, and no callback is left to try again.
+  if ((state[kState] & kEnding) !== 0 && state.pendingcb === 0) process.nextTick(finishMaybe, stream, state, true);
+}
+
+function writeBuffered(stream, state) {
   const objectMode = (state[kState] & kObjectMode) !== 0;
   const { [kBufferedValue]: buffered, bufferedIndex } = state;
   const bufferedLength = buffered.length - bufferedIndex;
@@ -722,9 +772,14 @@ function clearBuffer(stream, state) {
     const chunks = (state[kState] & kAllNoop) !== 0 && i === 0 ? buffered : ArrayPrototypeSlice.$call(buffered, i);
     chunks.allBuffers = (state[kState] & kAllBuffers) !== 0;
 
-    doWrite(stream, state, true, state.length, chunks, "", callback);
+    state[kState] |= kInWritev;
+    try {
+      doWrite(stream, state, true, state.length, chunks, "", callback);
+    } finally {
+      state[kState] &= ~kInWritev;
+    }
 
-    resetBuffer(state);
+    if ((state[kState] & kBufferProcessing) !== 0) resetBuffer(state);
   } else {
     do {
       const { chunk, encoding, callback } = buffered[i];

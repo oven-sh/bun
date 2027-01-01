@@ -2998,6 +2998,8 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       return super.end(undefined, undefined as unknown as BufferEncoding, callback);
     }
     this[bunHTTP2StreamStatus] = status | StreamState.EndedCalled;
+    // A stream that the program has ended doesn't wait for the socket's 'close', see completeWriteAfterClose.
+    if (this[kHeldWriteCallback] !== undefined && !this[kAborted]) process.nextTick(completeHeldWrite, this);
     // Don't create an empty buffer for end() without data - let the Duplex stream
     // handle it naturally (just calls _final without _write for empty data).
     // Creating an empty buffer here causes an extra empty DATA frame to be sent.
@@ -5199,8 +5201,8 @@ function streamCancel(stream: Http2Stream) {
   const wasEnded = stream.writableEnded;
   stream.close(NGHTTP2_CANCEL);
   if (!wasEnded && stream.writableEnded) stream[bunHTTP2StreamStatus] |= StreamState.EndedBySocket;
-  // 'finish' only fires if the writes complete before the stream is destroyed.
-  while (stream[kHeldWriteCallback] !== undefined && stream.writableEnded) completeHeldWrite(stream);
+  // 'finish' only fires if a held write completes before the stream is destroyed.
+  if (stream.writableEnded) completeHeldWrite(stream);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
   session[kTransportClosed] = true;

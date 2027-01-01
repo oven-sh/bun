@@ -656,6 +656,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   - In a burst of calls, several times as long.
   - Near a memory limit, in parts or not, threads pause while the program deals with their earlier results. Otherwise far more programs would be killed. That also holds up the jobs behind them, and outside parts those may be writes. In tests of bursts that Bun got through with the same limit, calls were made up to half a second after they were asked for, against a tenth in Bun. If the program is slow to take the results, it can be seconds.
   - In a server, a thread may also wait for the event loop to make room, even for a single read. That happens near a memory or descriptor limit, or where `/proc` is not mounted. While the loop is busy, it waits for about 20 ms plus 1 ms per MB of the file, up to half a second, and then for a collection that is under way.
+  - If the engine starts while descriptors are nearly used up, calls that name a file, DNS lookups and the jobs behind them wait the few milliseconds until it has started. That takes about 80 ms longer if other such calls are under way and slow to end.
   - In a closed server, the read of a file of more than 256 MB, a pipe or a device may only begin once the program has returned to the event loop, however long that takes. That needs no memory limit.
 - An error message quotes the source as the bundler has printed it. One that the engine makes may quote the bridge.
 - **Differs silently:** the order of the keys of a built-in, patched iteration

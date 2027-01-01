@@ -1136,6 +1136,10 @@ struct Pool {
     std::condition_variable changeMayPass;
     // See hurryChange.
     bool isEnding = false;
+    // See yieldsToEngine.
+    bool isEngineStarting = false;
+    // The descriptors from this one up have been found free, and are enough for the engine and the jobs so far. With 0, they have to be counted again.
+    int lowestCounted = 0;
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
     unsigned threads = 0, starting = 0, idle = 0, paused = 0;
@@ -1231,6 +1235,66 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
     auto* sleeper = pool().sleepers.back();
     pool().sleepers.pop_back(), pool().isWaking = true;
     locker.unlock(), sleeper->notify_one();
+}
+
+// How many it may yet take.
+static int descriptorsOf(const Job& job)
+{
+    auto function = nameOf(job[1].as<unsigned>());
+    // Its thread may be about to suspend it. Then it has opened its files.
+    if (isComputation(job) || function.starts_with("code") || function == "imageRun" || __atomic_load_n(&job.suspended, __ATOMIC_RELAXED))
+        return 0;
+    // A lookup may have a socket for each name server.
+    if (!function.starts_with("file"))
+        return 4;
+    auto name = job[2].text;
+    // One for each level of a tree.
+    if (name == "glob"_s || name == "cp"_s || ((name == "readdir"_s || name.startsWith("rm"_s)) && job[5].number))
+        return 32;
+    return job[3].text.isNull() && !job[3].bytes.data() && !name.startsWith("copy"_s) ? 0 : 2;
+}
+// These two with the lock. The kernel gives out the highest numbers last.
+static bool findsMoreDescriptors(int wanted)
+{
+    for (int& fd = pool().lowestCounted; wanted > 0; wanted--) {
+        if (!fd || fcntl(--fd, F_GETFD) >= 0)
+            return fd = 0, false;
+    }
+    return true;
+}
+// Whether so many are left once the running jobs have theirs.
+static bool leavesDescriptors(int wanted)
+{
+    for (auto& job : pool().running)
+        wanted += descriptorsOf(job);
+    if (rlimit limit {}; wanted > 0)
+        getrlimit(RLIMIT_NOFILE, &limit), pool().lowestCounted = std::min<rlim_t>(limit.rlim_cur, INT_MAX);
+    return findsMoreDescriptors(wanted);
+}
+// So many the engine needs to start. Twice as many are kept for it.
+constexpr int descriptorsOfEngine = 4;
+// Any thread could take those once they are closed. So a job that might do that stays in the queue until the engine has started.
+static bool yieldsToEngine(const Job& job)
+{
+    // The engine may be waiting for the last thread, which only leaves an empty queue.
+    if (!pool().isEngineStarting || pool().mustShrink)
+        return false;
+    int own = descriptorsOf(job);
+    return own && !findsMoreDescriptors(own) && !leavesDescriptors(own + descriptorsOfEngine);
+}
+static void makeWayForEngine(bool isStarting)
+{
+    std::unique_lock locker(pool().lock);
+    if (!(pool().isEngineStarting = isStarting))
+        return unlockAndWake(locker);
+    // The running jobs may take those that it does not need. It does not wait long for them, since an "open" that hangs already has its number.
+    for (int left = 500; left && !leavesDescriptors(-descriptorsOfEngine); left--) {
+        locker.unlock(), usleep(100), locker.lock();
+        // A change in the queue has not had its moment yet. See finishChanges.
+        if (MonotonicTime::now() < lastChange.load() + 100_ms)
+            lastChange = MonotonicTime::now();
+    }
+    pool().lowestCounted = 0;
 }
 
 static size_t sizeOfFile(const Job& job, const Value& result)
@@ -1569,7 +1633,7 @@ static void* passReads(void*)
         bool mustWait = maySeeChange(reads, changed, name);
         locker.lock();
         job = std::ranges::find(queue, id, [](auto& other) { return other[0].number; });
-        if (!mustWait && job != queue.end())
+        if (!mustWait && job != queue.end() && !yieldsToEngine(*job))
             queue.splice(queue.begin(), queue, job), runNextJob(locker);
     }
     return pool().hasPasser = false, nullptr;
@@ -1647,7 +1711,7 @@ static void* runJobs(void* formerHelper)
     std::unique_lock locker(pool().lock);
     for (pool().starting -= !formerHelper;; runNextJob(locker)) {
         pool().idle++;
-        for (bool hasSpare = true; !pool().letsThreadLeave() && !findsJob(locker);) {
+        for (bool hasSpare = true; !pool().letsThreadLeave() && (!findsJob(locker) || yieldsToEngine(pool().waiting.front()));) {
             pool().sleepers.insert(hasSpare ? pool().sleepers.end() : pool().sleepers.begin(), &hasWork);
             // Or this thread would keep what its last job has freed.
             bool isParked = mi_on_thread_idle_start();
@@ -1717,6 +1781,7 @@ static void findThread(std::unique_lock<std::mutex>& locker)
 static std::list<Job> newJob(Arguments given)
 {
     RELEASE_ASSERT(given.size() >= 2);
+    noteEngineStart = makeWayForEngine;
     std::list<Job> added;
     added.emplace_back(given.begin(), given.end()).isOfServer = !Files::areInline || hasServer();
     return added;

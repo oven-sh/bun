@@ -589,6 +589,8 @@ static void enterImage(decltype(&Fast::start) start)
 #if ASSERT_ENABLED
     forgetAssertNoGC();
 #endif
+    if (Natives::Loop::noteEngineStart)
+        Natives::Loop::noteEngineStart(true);
     if (program.has_system)
         Natives::Processes::beforeEngine();
     for (spareDescriptors.isSettled = true; spareDescriptors.count;)
@@ -629,6 +631,8 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
             return JSC::encodedJSUndefined();
         });
     }
+    if (awaitsEngine && Natives::Loop::noteEngineStart)
+        Natives::Loop::noteEngineStart(false);
     if (!std::exchange(awaitsEngine, false))
         return nullptr;
     Natives::Processes::keepEnvironment();

@@ -381,6 +381,8 @@ bool awaitDescriptor(MonotonicTime lastTry);
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);
+// Once there has been a job. With true before the spare descriptors are closed, and with false when the engine has taken its own.
+inline void (*noteEngineStart)(bool isUnderWay);
 // Before the engine's loop first runs.
 void followEngine();
 bool sendBehind(int fd, std::span<const uint8_t>);

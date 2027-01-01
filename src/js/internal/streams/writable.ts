@@ -737,13 +737,8 @@ function clearBuffer(stream, state) {
     return;
   }
 
-  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
-  if ((state[kState] & kErrored) !== 0 && state[kBufferedValue][kFailing] && isFailedTransport(stream, state)) return;
-
-  writeBuffered(stream, state);
-  if ((state[kState] & (kBuffered | kEnding)) !== 0 && (state[kState] & kWriting) === 0) {
-    afterClearBuffer(stream, state);
-  }
+  // A function of its own, so that the check above can be inlined.
+  writeBuffered(stream, state, false);
 }
 
 function afterClearBuffer(stream, state) {
@@ -753,14 +748,17 @@ function afterClearBuffer(stream, state) {
     state.bufferedRequestCount > 0 &&
     !hasFailedWrite(state)
   ) {
-    writeBuffered(stream, state);
+    writeBuffered(stream, state, true);
   }
 
   // Not in Node: onwrite cannot finish while the buffer is in use, and no callback is left to try again.
   if ((state[kState] & kEnding) !== 0 && state.pendingcb === 0) process.nextTick(finishMaybe, stream, state, true);
 }
 
-function writeBuffered(stream, state) {
+function writeBuffered(stream, state, isFollowUp) {
+  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
+  if ((state[kState] & kErrored) !== 0 && state[kBufferedValue][kFailing] && isFailedTransport(stream, state)) return;
+
   const objectMode = (state[kState] & kObjectMode) !== 0;
   const { [kBufferedValue]: buffered, bufferedIndex } = state;
   const bufferedLength = buffered.length - bufferedIndex;
@@ -818,6 +816,10 @@ function writeBuffered(stream, state) {
     }
   }
   state[kState] &= ~kBufferProcessing;
+
+  if ((state[kState] & (kBuffered | kEnding)) !== 0 && (state[kState] & kWriting) === 0 && !isFollowUp) {
+    afterClearBuffer(stream, state);
+  }
 }
 
 Writable.prototype._write = function (chunk, encoding, cb) {

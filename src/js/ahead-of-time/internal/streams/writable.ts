@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/writable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6e01fd0c8093851544cc68dc07142ee6901e167dec99305404b02fa5cf8ad0bf.
+// Written against that file with the SHA-256 d1aa4d4db92823332b21cc0be2c3779ada4c01e73798ac7d9d6207692880613a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // A bit simpler than readable streams.
@@ -612,14 +612,8 @@ function clearBuffer(stream: $Node.Writable, state: WritableState): void {
     return;
   }
 
-  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
-  if ((state[kState] & Flag.Errored) !== 0 && state[kBufferedValue]![kFailing] && isFailedTransport(stream, state))
-    return;
-
-  writeBuffered(stream, state);
-  if ((state[kState] & (Flag.Buffered | Flag.Ending)) !== 0 && (state[kState] & Flag.Writing) === 0) {
-    afterClearBuffer(stream, state);
-  }
+  // A function of its own, so that the check above can be inlined.
+  writeBuffered(stream, state, false);
 }
 
 function afterClearBuffer(stream: $Node.Writable, state: WritableState): void {
@@ -629,14 +623,18 @@ function afterClearBuffer(stream: $Node.Writable, state: WritableState): void {
     state.bufferedRequestCount > 0 &&
     !hasFailedWrite(state)
   ) {
-    writeBuffered(stream, state);
+    writeBuffered(stream, state, true);
   }
 
   // Not in Node: onwrite cannot finish while the buffer is in use, and no callback is left to try again.
   if ((state[kState] & Flag.Ending) !== 0 && state.pendingcb === 0) process.nextTick(finishMaybe, stream, state, true);
 }
 
-function writeBuffered(stream: $Node.Writable, state: WritableState): void {
+function writeBuffered(stream: $Node.Writable, state: WritableState, isFollowUp: boolean): void {
+  // A callback that errorBuffer calls has uncorked. doWrite would fail the same writes again.
+  if ((state[kState] & Flag.Errored) !== 0 && state[kBufferedValue]![kFailing] && isFailedTransport(stream, state))
+    return;
+
   const objectMode = (state[kState] & Flag.ObjectMode) !== 0;
   const buffered = state[kBufferedValue]!;
   const bufferedIndex = state.bufferedIndex;
@@ -695,6 +693,10 @@ function writeBuffered(stream: $Node.Writable, state: WritableState): void {
     }
   }
   state[kState] &= ~Flag.BufferProcessing;
+
+  if ((state[kState] & (Flag.Buffered | Flag.Ending)) !== 0 && (state[kState] & Flag.Writing) === 0 && !isFollowUp) {
+    afterClearBuffer(stream, state);
+  }
 }
 
 Writable.prototype._write = function (this: $Node.Writable, chunk: unknown, encoding: string, cb: WriteCallback) {

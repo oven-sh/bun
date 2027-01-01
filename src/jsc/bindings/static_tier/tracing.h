@@ -327,7 +327,13 @@ struct Scratch {
   }
   static void* calloc(size_t size) { return memset(malloc(size), 0, size); }
   static void* tryMalloc(size_t size) { return malloc(size); }
-  static void free(void* p) { if (UNLIKELY(frees_scratch) && p) purge((Overflow*)p - 1); }
+  static void free(void* p) {
+    if (LIKELY(!frees_scratch)) return;
+    // A vector that gets its first buffer has just passed null to "memcpy", with a length of 0.
+    // With _FORTIFY_SOURCE, the compiler concludes that it is not null, and would drop this check along with the vector's own.
+    asm("" : "+r"(p));
+    if (p) purge((Overflow*)p - 1);
+  }
   [[gnu::noinline]] static void purge(Overflow* block) {
     u64 step = getpagesize(), from = roundUpToMultipleOf(step, (u64)(block + 1)), to = ((u64)block + block->size) & -step;
     SetForScope keeps(errno, +errno);

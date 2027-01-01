@@ -63,6 +63,13 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     expect(await run(cwd, ["./main"])).toBe("true 1 7\n");
   });
 
+  // This only fails in a build with _FORTIFY_SOURCE that may drop checks for null. See "Scratch::free".
+  test.skipIf(isASAN)("does not free null when a list gets its first buffer amid a move", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "first-buffer.mjs", "--sealed", "--without", "inference");
+    expect(await run(cwd, ["./main"])).toBe("true\n");
+  });
+
   test.skipIf(isASAN)("needs little memory for a move", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "places.mjs", "--sealed", "--without", "inference");

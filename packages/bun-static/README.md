@@ -402,6 +402,8 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 
 These are from earlier versions, and have not been measured again.
 
+Memory is measured as RSS. With transparent huge pages, RSS leaves out the part of a huge page that has been given back but that the kernel has not yet split off, so a static executable may hold more physical memory than it shows, above all when idle. The counters of a cgroup include that part.
+
 Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.** When this was measured, a program of up to 1.5 MB that could not be closed was always open.
 
 **The figures for packages are for loops that call one library,** on a small input and without I/O, and most of those programs are closed. They need not carry over to whole applications, which are mostly in parts, and may take more CPU time than with AOT.

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d0012df606073edee0a5a275c2435cb5b2c84c6b20af5dc89842be4e03e324ad.
+// Written against that file with the SHA-256 98342baf7befbceb34c6e2f638e43dea4ca84a569c3ecb31a39635469e1ffb3c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -32,6 +32,7 @@
  */
 const { isTypedArray } = require("node:util/types");
 const {
+  guardCallback,
   hideFromStack,
   hasObserver,
   enqueueNodeEntry,
@@ -2228,15 +2229,16 @@ function callInWriteFrame(frame, callback: () => void) {
 // A write's callback or a 'finish' listener can destroy the socket, so neither may run while its frame is held.
 function callAfterHold(session: Http2Session, callback: () => void) {
   const held = session[kHeldCallbacks];
-  if (held === undefined) callback();
-  else held.push(withWriteFrame(callback));
+  if (held === undefined) return callback();
+  // Whoever ends the hold doesn't lend it their async context, and doesn't get what it throws.
+  const frame = $getInternalField($asyncContext, 0);
+  held.push(() => runInFrame(frame, guardCallback(callback)));
 }
 function callHeldCallbacks(session: Http2Session) {
   const held = session[kHeldCallbacks];
   if (held === undefined) return;
   session[kHeldCallbacks] = undefined;
-  // Not in the context of whoever ends the hold.
-  for (const callback of held) runInFrame(undefined, callback);
+  for (const callback of held) callback();
 }
 
 function markWritableDone(stream: Http2Stream) {

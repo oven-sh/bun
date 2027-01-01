@@ -28,6 +28,7 @@
  */
 const { isTypedArray } = require("node:util/types");
 const {
+  guardCallback,
   hideFromStack,
   hasObserver,
   enqueueNodeEntry,
@@ -2147,15 +2148,16 @@ function callInWriteFrame(frame, callback: () => void) {
 // A write's callback or a 'finish' listener can destroy the socket, so neither may run while its frame is held.
 function callAfterHold(session: Http2Session, callback: () => void) {
   const held = session[kHeldCallbacks];
-  if (held === undefined) callback();
-  else held.push(withWriteFrame(callback));
+  if (held === undefined) return callback();
+  // Whoever ends the hold doesn't lend it their async context, and doesn't get what it throws.
+  const frame = $getInternalField($asyncContext, 0);
+  held.push(() => runInFrame(frame, guardCallback(callback)));
 }
 function callHeldCallbacks(session: Http2Session) {
   const held = session[kHeldCallbacks];
   if (held === undefined) return;
   session[kHeldCallbacks] = undefined;
-  // Not in the context of whoever ends the hold.
-  for (const callback of held) runInFrame(undefined, callback);
+  for (const callback of held) callback();
 }
 
 function markWritableDone(stream: Http2Stream) {

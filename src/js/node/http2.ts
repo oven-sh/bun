@@ -2131,6 +2131,16 @@ function isFinalWrite(stream: Http2Stream, pendingLength: number) {
     (stream[bunHTTP2StreamStatus] & StreamState.RstPending) === 0
   );
 }
+// The engine calls a queued write's callback from whichever event flushes it. Node calls it in the async context of the write.
+function withWriteFrame(callback: () => void) {
+  const frame = $getInternalField($asyncContext, 0);
+  return frame === undefined ? callback : FunctionPrototypeBind.$call(callInWriteFrame, undefined, frame, callback);
+}
+function callInWriteFrame(frame, callback: () => void) {
+  // A writer inside another Bun.ModuleGraph doesn't get its context installed around the stream's listeners.
+  const current = $getInternalField($asyncContext, 0);
+  runInFrame(moduleGraphOfFrame(frame) === moduleGraphOfFrame(current) ? frame : current, callback);
+}
 
 function markWritableDone(stream: Http2Stream) {
   const _final = stream[bunHTTP2StreamFinal];
@@ -2902,7 +2912,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
           callback();
           return;
         }
-        const settled = native.writeStream(this.#id, "", "ascii", true, callback);
+        const settled = native.writeStream(this.#id, "", "ascii", true, withWriteFrame(callback));
         // Same as above: don't leave the END_STREAM frame in the cork on what may be the
         // program's last live turn.
         native.flush();
@@ -3038,7 +3048,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
         if (session[kTimeout]) session[kTimeout].refresh();
         if (this[kTimeout]) this[kTimeout].refresh();
         const endStream = isFinalWrite(this, batchLength);
-        const status = native.writeStream(this.#id, chunk, undefined, endStream, callback, true);
+        const status = native.writeStream(this.#id, chunk, undefined, endStream, withWriteFrame(callback), true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
         if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);
@@ -3090,7 +3100,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
         if (session[kTimeout]) session[kTimeout].refresh();
         if (this[kTimeout]) this[kTimeout].refresh();
         const endStream = isFinalWrite(this, chunk.length);
-        const status = native.writeStream(this.#id, wireChunk, wireEncoding, endStream, callback, true);
+        const status = native.writeStream(this.#id, wireChunk, wireEncoding, endStream, withWriteFrame(callback), true);
         // The stream is closed, and native has called the callback.
         if (status === false) return;
         if (status & kWriteFlushedWithoutCallback) session[kDeferWriteCallback](callback);

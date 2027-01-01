@@ -1,0 +1,2 @@
+[bun_lint_react]
+"result_let_go:src/lint/react/rules/react_no_invalid_html_attribute.rs" = 1

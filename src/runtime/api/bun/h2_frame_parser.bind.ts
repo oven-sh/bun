@@ -86,6 +86,7 @@ export const H2FrameParser = b.class({
     "onOrigin",
     "onFrameError",
     "onStreamPush",
+    "holdCallback",
   ],
   proto: {
     altsvc: { ...js, args: { origin: b.any, value: b.any, streamId: b.u32 } },

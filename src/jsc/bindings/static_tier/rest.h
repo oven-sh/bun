@@ -98,6 +98,8 @@ static void purge_behind_top(void) {
   SetForScope keeps(errno, +errno);
   advise(from & -HUGE_PAGE, to, MADV_NOHUGEPAGE), advise(from, to, MADV_DONTNEED), join_delays[page_top / PER_HUGE_PAGE] = 16;
 }
+#include "bale_codec.h"
+#include "bales.h"
 static f64 until_hibernation(void);
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
@@ -107,6 +109,7 @@ static f64 sys_until_rest(f64 now) {
   if (UNLIKELY(uses_of_pages)) delay = std::min(delay, update_survey());
   // The heap is at its largest, and that collection takes memory too.
   if (!delay && program.trims) purge(), purge_behind_top();
+  if (program.has_bales && delay) delay = std::min(delay, until_baling(now));
   return program.unmaps ? std::min(until_unmapping(now), delay) : delay;
 }
 // Whether a WeakRef has shown its target in this turn. See targets.h.
@@ -116,6 +119,7 @@ static void sys_pause(void) {
   // The engine may call in the middle of its own turn.
   if (UNLIKELY(has_shown_targets) && !is_connected()) end_showings_if_idle();
   loop_turns++, pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewTurn();
+  if (STRESSING) provoke_bales();
 }
 static void sys_before_input(void) { Natives::Loop::beforeInput(); }
 OUTLINE void clear_litter(void);
@@ -141,5 +145,6 @@ static void sys_rest(void) {
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
   pages_since_rest = 0, end_ebb();
   if (program.unmaps) unmap_executable();
+  if (program.has_bales) baling.has_rested = true;
   pages_at_rest = std::exchange(has_more_to_compress, false) ? 0 : pages_in_use(), rest_cost = thread_time() - rested_at, rested_at += rest_cost;
 }

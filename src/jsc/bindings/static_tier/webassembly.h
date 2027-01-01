@@ -269,6 +269,7 @@ NAKED void restore_frame(void) {
 [[noreturn]] INLINE void leave(i32 outcome) { leave_code(world->call->frame, outcome); }
 
 static bool handle_fault(void*& address, void* context) {
+  if (open_bale_at_fault(address, context)) return true;
   auto& saved = ((ucontext_t*)context)->uc_mcontext;
 #if CPU(X86_64)
   auto &pc = saved.gregs[REG_RIP], &base = saved.gregs[REG_R14], &frame = saved.gregs[REG_RDI], &outcome = saved.gregs[REG_RSI];

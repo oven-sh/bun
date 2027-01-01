@@ -108,7 +108,7 @@ template<B writes> INLINE V transfer_directly(V file, V data, V start, V size, V
   if (is_prebuilding || !(is_narrow || is_bytes(data))) return 0;
   i64 fd = whole(file, INT32_MAX), from = whole(start, LEN(data)), count = whole(size, LEN(data) - from), at = whole(position, 1ul << 50), result;
   if (fd < 0 || from < 0 || count <= 0 || (at < 0 && position > 1)) return 0;
-  P bytes = (is_narrow ? CHARS(data) : BYTES_OF(data)) + from;
+  P bytes = is_narrow ? CHARS(data) + from : open_bales(BYTES_OF(data) + from, count);
   if (is_narrow && !is_ascii(bytes, count)) return 0;
   Natives::Files::Bun__StaticFiles__prepare(false);
   do result = writes || at >= 0 ? system_call(at < 0 ? SYS_write : writes ? SYS_pwrite64 : SYS_pread64, fd, bytes, count, at) : Natives::Files::Bun__StaticFiles__read(fd, { bytes, (u64)count });

@@ -527,6 +527,7 @@ static f64 sys_random(void) {
   return (seed * 0x2545f4914f6cdd1d >> 11) * 0x1p-53;
 }
 static void verify_exit(void), print_attic(void);
+RARE void print_bales(const char* occasion);
 [[noreturn]] static void sys_exit(int code) {
   if (INSPECTS(THE_REST)) Fast::inspect_end();
   if (FENCING) end_fences();
@@ -536,6 +537,7 @@ static void verify_exit(void), print_attic(void);
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (const char* wanted = getenv(names.statistics); wanted && !strcmp(wanted, "attic")) print_attic();
+  if (const char* wanted = program.has_bales ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "bales")) print_bales("the exit");
   if (Natives::Loop::beforeExit) Natives::Loop::beforeExit();
   if (program.has_system) Natives::Processes::finish();
   verify_exit();

@@ -85,7 +85,7 @@ static V bind_value(i64 statement, int index, V x) {
     else value.emplace<double>(V_f64(x));
   } else if (is_text(x)) flatten_in_turn(V_P(x)), value = view_of(V_P(x));
   else if (x == boolean(false) || x == boolean(true)) value.emplace<int64_t>(x == boolean(true));
-  else if (is_tagged(x, I8_TAG, BUFFER_TAG)) value.emplace<std::span<const u8>>(bytes_in(x));
+  else if (is_tagged(x, I8_TAG, BUFFER_TAG)) value.emplace<std::span<const u8>>(lend_bytes(bytes_in(x)));
   else if (is_tagged(x, BIGINT_TAG, ZERO_TAG)) {
     P words = R_P(UNTYPED(R, x + 4));
     if (WORD_COUNT(words) > 1) return 0;

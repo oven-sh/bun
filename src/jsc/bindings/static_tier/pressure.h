@@ -34,7 +34,7 @@ NO_ROOT i64 asked_bytes;
 NO_ROOT i64 least_own;
 // See mortal.h. An idle program allocates nothing that could pay for it.
 NO_ROOT B is_image_search_due;
-constexpr i64 PLENTY = 8l << 30;
+constexpr i64 PLENTY = 8l << 30, LITTLE_MEMORY = 256 << 20;
 static B is_near_limit(void) { return STRESSING && stress.seed ? stress.seed & 1 : Natives::Memory::isNearLimit(known_level); }
 // A limit that the process is well beyond has turned out to be none.
 static B is_known_not_to_fit(i64 bytes) { return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < bytes; }
@@ -73,10 +73,11 @@ RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = known_level = Natives::Memory::measure(coming);
+  if (bale_count && level.reserve && level.left - coming < LITTLE_MEMORY && open_bales_in(0, UPPER)) level = known_level = Natives::Memory::measure(coming);
   least_own = i64_min(least_own, level.own), Natives::Memory::noteComing(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
-  Natives::Memory::isLittleLeft = has_little_memory = level.reserve && level.left < 256 << 20;
+  Natives::Memory::isLittleLeft = has_little_memory = level.reserve && level.left < LITTLE_MEMORY;
   if (level.reserve) fit_outside_to(level.own + level.left);
   if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
   if (level.reserve) review_growth(level);

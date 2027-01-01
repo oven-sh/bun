@@ -15,7 +15,7 @@ static void hand_over_by(P from, u64 bytes, u64 all, auto copy, P to = 0) {
   for (u64 at = 0, end, page = getpagesize(); at < bytes; at = end) {
     end = std::min(bytes, at + HUGE_PAGE - (u64)((to ?: from) + at) % HUGE_PAGE);
     u64 first = std::max((u64)from + page - 1, (u64)from + at) & -page, last = ((u64)from + end) & -page;
-    if (was_absent(copy(at, end)) && first < last) madvise((P)first, last - first, MADV_DONTNEED);
+    if (was_absent(copy(at, end)) && first < last) madvise(open_bales((P)first, last - first), last - first, MADV_DONTNEED);
     // It shows whatever does read them again.
     else if (STRESSING) memset(from + at, 0, end - at);
   }

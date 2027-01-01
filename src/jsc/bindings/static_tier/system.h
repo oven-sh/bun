@@ -56,7 +56,7 @@ static i64 sys_file(u64 operation, P name, P other_name, i64 a, i64 b) {
 // A negative position is the current one.
 static i64 sys_transfer(B writes, i64 fd, P bytes, u64 from, u64 count, f64 position) {
   if (from > LEN(bytes) || count > LEN(bytes) - from) return -EINVAL;
-  P at = BYTES_OF(bytes) + from;
+  P at = open_bales(BYTES_OF(bytes) + from, count);
   return checked_call([&] { return position < 0 ? (writes ? write(fd, at, count) : read(fd, at, count)) : writes ? pwrite(fd, at, count, position) : pread(fd, at, count, position); });
 }
 // Whether a file has had just so many bytes. Its position stays, so it can be read again in another way.
@@ -65,7 +65,7 @@ static B read_exactly(int fd, P to, u64 size) {
   iovec pieces[] = { { to, size }, { &more, 1 } };
   return checked_call([&] { return preadv(fd, pieces, 2, 0); }) == (i64)size;
 }
-static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)BYTES_OF(bytes), LEN(bytes) }); }
+static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)open_bales(BYTES_OF(bytes), LEN(bytes)), LEN(bytes) }); }
 INLINE B is_read_at_once(u64 size) { return size >= 16 && size < TOO_LONG && (size < MAX_LENGTH ? !cannot_get_pages_for(4 * size) : has_room(4 * size)); }
 // Room for the bytes of a file, or null.
 static P sys_blank_text(u64 size) { return is_read_at_once(size) ? str_new(size, 0) : 0; }
@@ -171,7 +171,7 @@ static void sys_sleep(f64 ms) {
 static void bytes_random(P bytes) {
   static u8 pool[2048];
   static u64 left;
-  if (LEN(bytes) > sizeof pool / 8) return (void)RAND_bytes((u8*)BYTES_OF(bytes), LEN(bytes));
+  if (LEN(bytes) > sizeof pool / 8) return (void)RAND_bytes((u8*)open_bales(BYTES_OF(bytes), LEN(bytes)), LEN(bytes));
   if (left < LEN(bytes)) RAND_bytes(pool, left = sizeof pool);
   copy_bytes(BYTES_OF(bytes), (P)pool + (left -= LEN(bytes)), LEN(bytes));
   memset(pool + left, 0, LEN(bytes));

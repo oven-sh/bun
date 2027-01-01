@@ -320,8 +320,13 @@ static void listenToSignal(unsigned number, bool listens)
 static int sendSignal(int pid, int number)
 {
     if (number && (!pid || pid == getpid() || pid == -getpgrp())) {
-        if (CrashHandler__isCrashSignal(number) && !isNoted(number))
-            signal(number, SIG_DFL);
+        if (CrashHandler__isCrashSignal(number) && !isNoted(number)) {
+            // The first process of a container goes on, and still needs what serves its faults.
+            struct sigaction action {};
+            action.sa_handler = SIG_DFL;
+            action.sa_flags = SA_RESTART | SA_ONSTACK;
+            Bun::setSignalAction(number, &action, nullptr);
+        }
         Bun__willSendSignalToSelf(number);
     }
     return kill(pid, number) ? errno : 0;

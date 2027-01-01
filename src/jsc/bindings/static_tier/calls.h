@@ -39,7 +39,7 @@ static V part_join_bytes(V list) {
 static V part_discard_bytes(V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end) || (u64)BYTES_OF(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return 0;
   u64 page = getpagesize(), from = ((u64)BYTES_OF(bytes) + clamped(start, LEN(bytes), 0) + page - 1) & -page, to = ((u64)BYTES_OF(bytes) + clamped(end, LEN(bytes), 0)) & -page;
-  return from < to && madvise((P)from, to - from, MADV_DONTNEED), 0;
+  return from < to && madvise(open_bales((P)from, to - from), to - from, MADV_DONTNEED), 0;
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
@@ -233,7 +233,7 @@ static V call_native(V number, u64 count, P values) {
     std::construct_at(given + n);
     if (V_is_number(x)) given[n].number = V_f64(x);
     else if (is_text(x)) given[n].text = view_of(V_P(x));
-    else if (is_tagged(x, I8_TAG, BUFFER_TAG)) given[n].bytes = bytes_in(x);
+    else if (is_tagged(x, I8_TAG, BUFFER_TAG)) given[n].bytes = lend_bytes(bytes_in(x));
     else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG)) && !lend_host_bytes(number, x, given[n].bytes)) return std::destroy_n(given, n + 1), too_long();
     else given[n].number = x == boolean(true);
   }

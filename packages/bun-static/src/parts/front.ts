@@ -67,6 +67,8 @@ export interface PartOptions {
   withTours?: boolean;
   /** See static_tier/unmapping.h. */
   withUnmapping?: boolean;
+  /** See static_tier/bales.h. */
+  withBales?: boolean;
   /** Compress the compiled patterns that are seldom used. The next search with each takes a few microseconds longer. See static_tier/stowed_patterns.h. */
   withStowing?: boolean;
   /** Make the shapes that the profile has seen. They tell which of the program's names its objects have had, also from input. See static_tier/foreseen_shapes.h. */

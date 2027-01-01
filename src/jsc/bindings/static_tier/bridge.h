@@ -353,7 +353,7 @@ struct Bridge {
   B has_kept_copies { false };
 };
 static Bridge* the_bridge;
-RARE void make_bridge(void) { the_bridge = new Bridge; }
+RARE void make_bridge(void) { open_bales(0, UPPER), the_bridge = new Bridge; }
 #define BRIDGE (*the_bridge)
 #define PART(name) BRIDGE.parts[(int)Part::name]
 static JSC::JSObject* native_hooks(void) { return PART(NativeHooks); }

@@ -32,7 +32,7 @@ INLINE i64 native_call_with(u64 number, u64 count, auto lend) {
 // The arguments at two positions may be the program's own bytes.
 static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
   return native_call_with(number, count, [&](Natives::Argument* given) {
-    if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
+    if (first < count && second < count) given[first].bytes = lend_bytes({ (u8*)BYTES_OF(input), LEN(input) }), given[second].bytes = lend_bytes({ (u8*)BYTES_OF(output), LEN(output) });
   });
 }
 // Or one may be its own text.
@@ -234,7 +234,7 @@ static B host_lacks_global(P key) {
   return true;
 }
 
-static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, BYTES_OF(bytes), LEN(bytes)); }
+static i64 sys_write_bytes(i64 fd, P bytes) { return write_all(fd, open_bales(BYTES_OF(bytes), LEN(bytes)), LEN(bytes)); }
 
 // Without a chain of calls, for loops over the bytes of the engine. Null if it is no Uint8Array of a fixed length.
 INLINE JSC::JSArrayBufferView* plain_bytes(u64 id) {

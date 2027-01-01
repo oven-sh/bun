@@ -1715,7 +1715,7 @@ RARE void sweep_spent_bytes(Marker& m) {
     // Within malloc, this thread may have the lock of the jobs.
     if (is_in_malloc || some_native_may_have({ (u8*)it.start, it.size })) return true;
     u64 from = ((u64)it.start + page - 1) & -page, to = ((u64)it.start + it.size) & -page;
-    if (from < to) madvise((P)from, to - from, MADV_DONTNEED);
+    if (from < to) madvise(open_bales((P)from, to - from), to - from, MADV_DONTNEED);
     return it.is_given_back = true, spares;
   };
   for (u32 n = 1 + !m.is_young(); n--;)
@@ -1900,6 +1900,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();
   review_reads_if_due();
+  if (STRESSING && !is_in_malloc && collections % 8 == 0) provoke_bales();
   diary.lap("t_after"), diary.note("n_drained", diary.drained), diary.note("n_work", m.work), diary.note("n_leisure", has_leisure), diary.note("n_amidEpoch", !!(reason & AMID_EPOCH));
   diary.note("b_used", usage.used), diary.note("b_live", usage.live), diary.note("b_young", usage.young), diary.note("b_newcomers", usage.newcomers), diary.note("b_bulk", marked_bulk);
   diary.note("b_allowance", allowance), diary.note("b_headroom", headroom), diary.note("b_haste", haste), diary.note("b_fullAt", full_at);

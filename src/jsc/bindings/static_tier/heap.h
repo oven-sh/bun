@@ -710,7 +710,13 @@ OUTLINE P alloc_pages(u64 bytes, B zeroed, B is_plain = false) {
 INLINE void note_free_pages(u64 start) {
   for (u32 n = 0; n < std::size(first_fits); n++) first_fits[n] = std::min(first_fits[n], std::max<u32>(start - n, first_own_page));
 }
+// See bales.h. The second page of a cell has that tag from when it is made for a typed array until a native gets it.
+constexpr u32 NEVER_LENT = 1;
+NO_ROOT u32 bale_count;
+RARE B open_bales_in(u64 from, u64 to, B are_freed = false);
+INLINE P open_bales(P at, u64 size) { return UNLIKELY(bale_count) && open_bales_in((u64)at, (u64)at + size), at; }
 OUTLINE void free_pages(u64 start, u64 count) {
+  if (UNLIKELY(bale_count) && !state.pages[start].size) open_bales_in(start * PAGE, (start + count) * PAGE, true);
   if (UNLIKELY(twins) && count > 1) end_twin(start);
   state.used_pages -= count;
   if (start < first_own_page) return (void)memset(page_state + start, CLEAN, count);
@@ -827,6 +833,7 @@ INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
   if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size, kind), 0, size) : alloc(size, kind);
   P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed, is_typed), size, is_typed * size);
   if (kind == OF_WORDS) note_rows(p, TAG(array));
+  if (is_typed) PAGE_OF(p)[1].tag = NEVER_LENT;
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }
 INLINE void unfence(P p) {

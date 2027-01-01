@@ -104,6 +104,7 @@ static f64 sys_until_rest(f64 now) {
   review_reads_if_due();
   f64 delay = until_rest(now);
   if (delay && program.hibernates) delay = std::min(until_hibernation(), delay);
+  if (UNLIKELY(uses_of_pages)) delay = std::min(delay, update_survey());
   // The heap is at its largest, and that collection takes memory too.
   if (!delay && program.trims) purge(), purge_behind_top();
   return program.unmaps ? std::min(until_unmapping(now), delay) : delay;

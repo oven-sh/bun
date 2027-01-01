@@ -146,6 +146,7 @@ KEPT_VARIABLES
 #include "headroom.h"
 #include "pressure.h"
 #include "unmapping.h"
+#include "survey.h"
 #include "rest.h"
 
 #include "symbols.h"
@@ -529,6 +530,7 @@ static void verify_exit(void), print_attic(void);
 [[noreturn]] static void sys_exit(int code) {
   if (INSPECTS(THE_REST)) Fast::inspect_end();
   if (FENCING) end_fences();
+  end_survey();
   if (FINDS_DANGLING) search_dangling();
   if (program.heap_size && getenv(names.leftovers)) weigh_leftovers("exit");
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);

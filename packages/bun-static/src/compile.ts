@@ -53,7 +53,7 @@ import { OpenInference } from "./open/infer";
 import { Origins } from "./origins";
 import { Ownership } from "./ownership";
 import { showPositions } from "./parts/annotations";
-import { caveatsOfCoverage } from "./parts/coverage";
+import { caveatsOfCoverage, caveatsOfSurvey } from "./parts/coverage";
 import { Front, type PartOptions } from "./parts/front";
 import { Linker } from "./parts/link";
 import { assumesEncapsulation, prebuild } from "./parts/prebuilt";
@@ -303,6 +303,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
       ...caveatsOfParts(options),
       ...(prebuilds && front.profile ? caveatsOfProfile(front.profile.unsteady) : []),
       ...caveatsOfCoverage(front.coverage),
+      ...(options.withSurvey ? caveatsOfSurvey(front.coverage) : []),
       ...(prebuilds && front.profile ? caveatsOfEncapsulation(front.profile, assumesEncapsulation(options)) : []),
       ...caveats,
     ],

@@ -6,10 +6,13 @@
 
 import { readFileSync } from "node:fs";
 import { RUNTIME } from "../runtime";
+import { parseSurvey } from "./survey";
 
 export interface Coverage {
   /** The file. All threads share it. */
   marks: Uint8Array;
+  /** What "parseSurvey" returns. */
+  survey?: number[];
   records: boolean;
   /** Of the functions in parts that the profile has run: how many it does not know, and how many it does. */
   tally?: Int32Array;
@@ -23,10 +26,18 @@ export function newCoverage(): Coverage {
 }
 export function readCoverage(path: string): Coverage {
   const [file, { marks }] = [readFileSync(path), newCoverage()];
-  if (file.length !== marks.length) throw new Error(`"${path}" was not made by --record-coverage`);
-  if (!file.some(mark => mark & 1)) throw new Error(`"${path}" has no runs`);
-  marks.set(file);
-  return { marks, records: false, tally: new Int32Array(new SharedArrayBuffer(8)) };
+  const survey = parseSurvey(file.subarray(marks.length));
+  if (file.length < marks.length || !survey) throw new Error(`"${path}" was not made by --record-coverage`);
+  file.copy(marks);
+  if (!marks.some(mark => mark & 1)) throw new Error(`"${path}" has no runs`);
+  return { marks, survey, records: false, tally: new Int32Array(new SharedArrayBuffer(8)) };
+}
+export function caveatsOfSurvey(coverage?: Coverage) {
+  if (coverage?.survey?.length !== 0) return [];
+  return [
+    "the coverage has no survey. That takes --with survey for its recording too, /proc/self/pagemap for its runs, " +
+      "and more than a megabyte of objects that the build makes",
+  ];
 }
 /** Once all code has been laid out. */
 export function caveatsOfCoverage(coverage?: Coverage) {

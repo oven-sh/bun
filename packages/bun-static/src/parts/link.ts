@@ -88,8 +88,8 @@ const MAX_SHARED_NOTE = 24;
 /** The least bytes of data in a program that plans its reads. See static_tier/pages.h. */
 const MIN_PLANNED = +(process.env.BUN_STATIC_MIN_PLANNED ?? 8 << 20);
 const [SOON, AT_ONCE, BY_PAGE, MAX_READS] = [0, 1, 2, 16];
-/** Each round has a list of links for each zone. */
-const ZONES = 4;
+/** Each round has a list of links for each zone. In static_tier/zones.h, those are the reaches. */
+const REACHES = 4;
 /** A variable needs its function, and that its description. */
 const IMPLIED: Record<string, string> = { F: "f", f: "i" };
 const { VENEER } = RUNTIME;
@@ -356,11 +356,11 @@ export class Linker {
     const order: number[] = [];
     for (const n of this.#used.splice(0)) if (n >= first) order.push(n - first);
     for (let n = 0; n < places.length; n++) if (this.#groups[first + n] === UNUSED) order.push(n);
-    const lists: Record<string, number[]>[] = Array.from({ length: ZONES }, () => ({ all: [] }));
+    const lists: Record<string, number[]>[] = Array.from({ length: REACHES }, () => ({ all: [] }));
     for (const n of sortedBy(places, new Uint32Array(order))) {
       const name = this.#names[first + n];
       const [kind, zone] = [name[0], zoneOf(groups[n], name[0])];
-      const links = lists[zone && kind === "s" && name.length > MAX_MIXED_STRING ? ZONES - 1 : zone];
+      const links = lists[zone && kind === "s" && name.length > MAX_MIXED_STRING ? REACHES - 1 : zone];
       ((links[kind] ??= []).push(first + n), links.all.push(first + n));
     }
     this.#links.push(...lists);
@@ -606,7 +606,7 @@ export class Linker {
     };
     const place = (n: number): number => (addresses[n] ||= kinds[this.#names[n][0]](this.#names[n].slice(1), n));
     const next = async () => {
-      const lists = this.#links.slice(-ZONES);
+      const lists = this.#links.slice(-REACHES);
       (addresses = new Int32Array(this.#names.length)).set(this.#addresses);
       this.#addresses = addresses;
       while (described.length < addresses.length) described.push(undefined);
@@ -887,6 +887,7 @@ export class Linker {
       declared,
       shapeSteps: this.#profile?.shapeSteps ?? [],
       zones: this.#profile && this.#savesPages ? this.#zones : [],
+      survey: this.front.coverage?.survey ?? [],
       unsteady: differing.flatMap(d => d.address || []),
       stores: wordsOfStores(await this.front.stores, at, variableAt),
       steps: [

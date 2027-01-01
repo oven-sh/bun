@@ -1786,6 +1786,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & FULLY && !(reason & (TOURED | STOWING)) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;
   if (reason & (FULLY | AGAIN) && HAS_PARTS && !is_prebuilding && !has_finished && (STRESSING && stress.seed ? stress.below(2) : rest_of_epoch && !trust)) reason |= AMID_EPOCH;
+  if (UNLIKELY(uses_of_pages)) reason & COMPLETELY ? end_survey() : (void)update_survey();
   Address low = reason & COMPLETELY ? HEAP : first_own();
   // Inferred code fills an object before it allocates again.
   if (!program.realm) reason &= ~AMID_OBJECT;

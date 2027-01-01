@@ -71,6 +71,8 @@ export interface PartOptions {
   withStowing?: boolean;
   /** Make the shapes that the profile has seen. They tell which of the program's names its objects have had, also from input. See static_tier/foreseen_shapes.h. */
   withShapes?: boolean;
+  /** A coverage also lays out the objects of the build. Their order tells which of them its input has led to. See survey.ts. */
+  withSurvey?: boolean;
   /** Objects that are left alone take less memory, at the price of some time. See static_tier/attic.h. */
   withAttic?: boolean;
   /** The attic is only used while nobody is there, and then takes all that it can. See static_tier/hibernation.h. */

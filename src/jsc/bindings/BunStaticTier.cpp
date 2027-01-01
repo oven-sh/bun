@@ -527,7 +527,7 @@ RARE bool mapCoverage()
     if (program.prebuilt == PREBUILDS)
         return provide(COVERAGE, COVERAGE_SIZE);
     int fd = open((P)(u64)program.coverage, O_RDWR | O_CLOEXEC);
-    bool isMapped = lseek(fd, 0, SEEK_END) == COVERAGE_SIZE && mmap((P)COVERAGE, COVERAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+    bool isMapped = lseek(fd, 0, SEEK_END) >= (i64)COVERAGE_SIZE && mmap((P)COVERAGE, COVERAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
     return close(fd), isMapped;
 }
 

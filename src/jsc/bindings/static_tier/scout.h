@@ -40,6 +40,7 @@ struct Scout {
     if (made == MAP_FAILED) return nullptr;
     madvise(made, size_for(end), MADV_NOHUGEPAGE);
     made->low = is_build_worth_reading() ? HEAP : HEAP + program.heap_size, made->end = end;
+    if (made->low == HEAP) end_survey();
     return made->add_roots(), made->read_near_roots(), made->paused_at = MonotonicTime::now(), made;
   }
   void stop(void) { munmap(this, size_for(end)); }

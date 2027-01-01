@@ -3,6 +3,7 @@
 import { closeSync, fstatSync, openSync, readSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { FUNCTIONS, PROGRAM_FIELDS, RUNTIME, SYSTEM_NATIVES } from "../runtime";
+import { startSurvey } from "./survey";
 
 const [PREBUILDS, RESTORES, VERIFIES] = [1, 2, 3];
 export const [DECLARATION, MEMBER, EFFECT, UNTRIED, UNRELATED] = Array(5).keys();
@@ -21,6 +22,8 @@ export interface Plan {
   unsteady: number[];
   /** Pairs of an address in the image and a zone. See static_tier/zones.h. */
   zones: number[];
+  /** As in a `Coverage`. */
+  survey: number[];
   /** See stores.ts. */
   stores: Int32Array<ArrayBuffer>;
   /** Of a module by its number, and of a step or a variable by its address. */
@@ -112,10 +115,17 @@ export async function prebuild(
     keep?: string;
     without?: string[];
     profile?: string;
+    recordCoverage?: string;
+    withSurvey?: boolean;
     withEncapsulation?: boolean;
   },
 ) {
   const isCautious = !options.without?.includes("caution");
+  const [uses, recordCoverage] = options.withSurvey ? [plan.survey, options.recordCoverage] : [[]];
+  // Unlike its address, the name of a step is the same in both builds.
+  const hashes = [...(recordCoverage || uses.length ? plan.names() : [])].flatMap(([at, name]) =>
+    at ? [at, Bun.hash.crc32(name)] : [],
+  );
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
     try {
@@ -147,6 +157,11 @@ export async function prebuild(
           0,
           plan.shapeSteps.length,
           ...plan.shapeSteps,
+          +!!recordCoverage,
+          uses.length,
+          ...uses,
+          hashes.length,
+          ...hashes,
           plan.modules,
           PURE.length,
           ...PURE.map(name => SYSTEM_NATIVES.get(name)!),
@@ -220,6 +235,8 @@ export async function prebuild(
     write(heap, (fields.heap_offset = Math.ceil((size + notes.length) / RUNTIME.SEGMENT) * RUNTIME.SEGMENT));
     write(shapes, fields.heap_offset + heap.length);
     fields.built_shapes_size = shapes.length;
+    const pages = lines(last, "page").map(([, ...numbers]) => numbers.map(Number));
+    if (pages.length) startSurvey(recordCoverage!, heap.length / 2 ** RUNTIME.PAGE_BITS, pages);
   });
   const count = groups.reduce((sum, { steps }) => sum + steps.length, 0);
   const caveat = () =>

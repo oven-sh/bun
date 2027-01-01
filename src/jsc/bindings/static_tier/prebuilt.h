@@ -923,6 +923,8 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   while (u32 at = next()) b.unsteady.add(at);
   while (u32 at = next()) b.declared.append({ at, next(), next() });
   WTF::Vector<u32> steps_of_shapes(next(), [&](size_t) { return next(); });
+  B is_for_survey = next();
+  WTF::Vector<u32> uses(next(), [&](size_t) { return next(); }), names_of_steps(next(), [&](size_t) { return next(); });
   b.modules.fill({}, next());
   pure_natives = new WTF::Vector<u32>(next(), [&](size_t) { return next(); });
   WTF::Vector<std::pair<u32, u32>> plan, stretches;
@@ -939,6 +941,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   if (b.shared == MAP_FAILED || b.is_final == MAP_FAILED) die("out of memory");
   advise(HEAP, HEAP_END, MADV_NOHUGEPAGE), madvise(b.is_final, HEAP_END >> 5, MADV_NOHUGEPAGE);
   if (stretches.size() && !b.lists_digests && !parts.lane) (zones = new Zones)->stretches = stretches;
+  if (zones) zones->take_survey(is_for_survey, uses.span(), names_of_steps.span());
   // A step may have used a value before another showed that it changes.
   while (pid_t child = fork_process()) if (int status = await_child(child); status || !std::exchange(b.shared->starts_over, false)) _exit(!!status);
 
@@ -986,6 +989,8 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   memset(recent_handlers, 0, sizeof recent_handlers);
   has_finished = true, collect_all(), has_finished = false;
   if (zones && !zones->are_planned() && state.used_pages * PAGE > MIN_ZONED) zones->plan(), b.shared->starts_over = true, _exit(0);
+  if (zones && zones->fills_more()) b.shared->starts_over = true, _exit(0);
+  if (zones) zones->list_cells();
   purge();
   end_tracing();
   for (u32 at : unset) UNTYPED(V, R_P(at)) = HOLE;
@@ -1030,4 +1035,5 @@ static void start_from_build(void) {
   }
   advise((u64)from, (u64)at, MADV_DONTNEED);
   leave_gap();
+  if (program.coverage) start_survey();
 }

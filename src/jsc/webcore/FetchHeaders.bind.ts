@@ -115,6 +115,7 @@ const lookUp = { args: { name: b.string.loose.local }, requiredArguments: 1, ...
 const store = {
   args: { name: b.string.loose.wtf, value: b.string.loose.wtf },
   requiredArguments: 2,
+  passThis: true,
   ...heap,
 } as const;
 const iterates = { returns: b.instance(() => HeadersIterator), capability: "heap", passThis: true } as const;

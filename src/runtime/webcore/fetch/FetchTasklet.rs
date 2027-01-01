@@ -1622,7 +1622,7 @@ impl FetchTasklet {
         error.put(
             global_this,
             b"headers".as_slice(),
-            headers.to_js(global_this),
+            headers.into_js(global_this),
         );
         Ok(error)
     }

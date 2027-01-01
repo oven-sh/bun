@@ -66,6 +66,10 @@ impl VM {
         self.report_extra_memory(size);
     }
 
+    /// `Heap::minExtraMemory`: [`report_extra_memory_allocated`](Self::report_extra_memory_allocated) does nothing
+    /// with a size that is not above it.
+    pub const MIN_EXTRA_MEMORY: usize = 256;
+
     /// `Heap::reportExtraMemoryAllocated`, for memory that `owner` reports each time it is marked (`estimatedSize` in
     /// bindgen). `owner` is `undefined` if the bytes are those of more than one object. This can collect.
     pub fn report_extra_memory_allocated(&self, owner: JSValue, size: usize) {

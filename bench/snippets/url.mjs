@@ -1,3 +1,4 @@
+import { urlToHttpOptions } from "node:url";
 import { bench, group, run } from "../runner.mjs";
 
 const kinds = {
@@ -82,6 +83,14 @@ group("new URL(invalid) throws", () => {
       return null;
     }
   });
+});
+
+// What `http.request(url)` and `https.request(url)` do with a URL.
+const forRequest = new URL(kinds["GitHub API"]);
+group("urlToHttpOptions", () => {
+  bench("new URL()", () => urlToHttpOptions(new URL(kinds["GitHub API"])));
+  bench("parsed URL", () => urlToHttpOptions(forRequest));
+  bench("IPv6 host", () => urlToHttpOptions(new URL(kinds["IPv6 host"])));
 });
 
 await run();
